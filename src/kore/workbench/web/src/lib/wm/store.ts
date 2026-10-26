@@ -47,7 +47,7 @@ function save() {
       JSON.stringify({
         cur: state.cur,
         view: state.view,
-        workspaces: state.workspaces.map((w) => ({ id: w.id, name: w.name, focused: w.focused, root: w.root })),
+        workspaces: state.workspaces.map((w) => ({ id: w.id, name: w.name, focused: w.focused, root: w.root, group: w.group })),
         wins: state.wins,
       }),
     )
@@ -85,7 +85,14 @@ function restore(): boolean {
     const root = cleanTree(w.root, wmap, seen)
     if (!root) continue
     for (const id of seen) wins[id] = { id, type: wmap[id].type, state: wmap[id].state || {} }
-    out.push({ id: w.id || uid('ws'), name: w.name || '工作区', focused: seen.has(w.focused) ? w.focused : null, zoom: null, root })
+    out.push({
+      id: w.id || uid('ws'),
+      name: w.name || '工作区',
+      focused: seen.has(w.focused) ? w.focused : null,
+      zoom: null,
+      root,
+      group: typeof w.group === 'string' ? w.group : undefined,
+    })
   }
   if (!out.length) return false
   state.wins = wins
@@ -323,6 +330,24 @@ export const wmStore = {
       node.r = r
       emit()
     }
+  },
+
+  // Assign a workspace to a custom tab group (null = ungrouped). See lib/tabgroups.
+  setWsGroup(wsId: string, group: string | null) {
+    const ws = state.workspaces.find((w) => w.id === wsId)
+    if (!ws) return
+    ws.group = group ?? undefined
+    emit()
+  },
+
+  // The machine a workspace belongs to for 'machine' grouping: the node_ip of its first terminal
+  // window (document order). null = no terminal (web/files-only workspace → catch-all section).
+  wsMachine(ws: Workspace): string | null {
+    for (const id of listWins(ws.root)) {
+      const w = state.wins[id]
+      if (w && w.type === 'term' && w.state.node_ip) return w.state.node_ip as string
+    }
+    return null
   },
 
   // list of workspace terminal windows for tab labels

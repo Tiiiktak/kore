@@ -5,6 +5,8 @@ import { Button } from '@/components/ui/button'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { applyTheme, getTheme, setTheme, type Theme } from '@/lib/theme'
 import { fontGet, fontSet, rendererGet, type Renderer } from '@/lib/term/settings'
+import { canNotify, requestNotifyPermission, setNotifySettings, useNotifySettings } from '@/lib/notify'
+import { setMode, useTabGroups, type GroupMode } from '@/lib/tabgroups'
 import { broadcastTerminalSettings } from '@/lib/term/terminal'
 import { kConfigGet, kConfigSet, kLatest, kNode, type LatestResp } from '@/lib/api'
 import { useRosterCtx } from '@/lib/roster-context'
@@ -19,6 +21,11 @@ const RENDERERS: { v: Renderer; label: string }[] = [
   { v: 'auto', label: '自动' },
   { v: 'dom', label: 'DOM' },
   { v: 'webgl', label: 'WebGL' },
+]
+const GROUP_MODES: { v: GroupMode; label: string }[] = [
+  { v: 'none', label: '无' },
+  { v: 'machine', label: '按机器' },
+  { v: 'custom', label: '自定义' },
 ]
 
 function Seg<T extends string>({
@@ -56,6 +63,99 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
     <div className="flex items-center justify-between gap-4">
       <span className="text-sm font-medium">{label}</span>
       {children}
+    </div>
+  )
+}
+
+// iOS-style switch; knob is bg-background so it reads in both themes.
+function Switch({ checked, onChange, disabled }: { checked: boolean; onChange: (v: boolean) => void; disabled?: boolean }) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+      className={cn(
+        'relative h-5 w-9 shrink-0 rounded-full transition-colors',
+        disabled ? 'cursor-not-allowed opacity-40' : '',
+        checked ? 'bg-[var(--claude)]' : 'bg-muted',
+      )}
+    >
+      <span
+        className={cn('bg-background absolute top-0.5 size-4 rounded-full shadow transition-all', checked ? 'left-[18px]' : 'left-0.5')}
+      />
+    </button>
+  )
+}
+
+function EventPill({ on, onClick, children }: { on: boolean; onClick: () => void; children: React.ReactNode }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-pressed={on}
+      className={cn(
+        'rounded-sm px-2 py-1 text-xs transition-colors',
+        on ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground',
+      )}
+    >
+      {children}
+    </button>
+  )
+}
+
+// Workspace-tab grouping mode. Custom groups themselves are made/assigned from each tab's
+// right-click menu (WorkspaceTabs); this just picks how the strip is bucketed.
+function TabGroupRow() {
+  const tg = useTabGroups()
+  return (
+    <Row label="标签分组">
+      <Seg value={tg.mode} options={GROUP_MODES} onPick={setMode} />
+    </Row>
+  )
+}
+
+// Notification prefs — browser (Notification API) + sound (WebAudio beep) + which events fire.
+// All alerts route through lib/notify; this is just its control surface.
+function NotifySection() {
+  const s = useNotifySettings()
+  const supported = canNotify()
+
+  const toggleBrowser = async (v: boolean) => {
+    if (v && typeof Notification !== 'undefined' && Notification.permission !== 'granted') {
+      const ok = await requestNotifyPermission()
+      if (!ok) {
+        setNotifySettings({ browser: false })
+        return
+      }
+    }
+    setNotifySettings({ browser: v })
+  }
+
+  return (
+    <div className="flex flex-col gap-2.5 border-t pt-2.5">
+      <Row label="浏览器通知">
+        <Switch checked={s.browser && supported} disabled={!supported} onChange={toggleBrowser} />
+      </Row>
+      {!supported && (
+        <p className="text-muted-foreground text-[11px] leading-relaxed">
+          浏览器通知需安全上下文：从 <kbd className="bg-muted rounded px-1">127.0.0.1</kbd>/localhost 或 HTTPS 打开才可用。
+        </p>
+      )}
+      <Row label="声音提示">
+        <Switch checked={s.sound} onChange={(v) => setNotifySettings({ sound: v })} />
+      </Row>
+      <Row label="通知事件">
+        <div className="bg-muted flex items-center gap-0.5 rounded-md p-0.5">
+          <EventPill on={s.events.waiting} onClick={() => setNotifySettings({ events: { waiting: !s.events.waiting } })}>
+            需要你
+          </EventPill>
+          <EventPill on={s.events.done} onClick={() => setNotifySettings({ events: { done: !s.events.done } })}>
+            刚完成
+          </EventPill>
+        </div>
+      </Row>
     </div>
   )
 }
@@ -117,6 +217,8 @@ export function SettingsMenu() {
               </Button>
             </div>
           </Row>
+          <TabGroupRow />
+          <NotifySection />
           <VersionSection />
           <AdvancedSection />
           <p className="text-muted-foreground border-t pt-2 text-xs leading-relaxed">
