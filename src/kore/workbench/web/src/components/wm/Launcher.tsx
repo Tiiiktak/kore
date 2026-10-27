@@ -9,6 +9,7 @@ import { buildNodes, emptyLabels, nodeName, nodeOrder, sessName, sessKey, type N
 import type { Labels, Session } from '@/lib/types'
 import { normUrl } from '@/lib/wm/web'
 import { StatusDot } from '@/components/StatusDot'
+import { DirPicker } from '@/components/DirPicker'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { ScrollArea } from '@/components/ui/scroll-area'
@@ -442,10 +443,16 @@ function CreateSession({
 }) {
   const [creating, setCreating] = useState(false)
   const [newName, setNewName] = useState('')
+  const [cwd, setCwd] = useState('~')
   const ips = useMemo(() => Object.keys(nodes).sort((a, b) => (nodeOrder(a, nodes) < nodeOrder(b, nodes) ? -1 : 1)), [nodes])
   const [ip, setIp] = useState(() => (ctx && nodes[ctx.node_ip] ? ctx.node_ip : ips.find((i) => nodes[i]?.self) || ips[0] || ''))
   const target = ctx ? ctx.node_ip : ip
-  const cwd = ctx ? ctxCwd || '~' : '~'
+
+  // Seed the working dir from the sibling terminal's live cwd when entering the create form (and
+  // whenever that context resolves/changes), so the picker opens pointed at the same place.
+  useEffect(() => {
+    if (creating) setCwd(ctxCwd || '~')
+  }, [creating, ctxCwd])
 
   const submit = async () => {
     const ok = await create.run(target, newName, cwd)
@@ -488,6 +495,7 @@ function CreateSession({
           新建
         </Button>
       </div>
+      <DirPicker nodeIp={target} value={cwd} onChange={setCwd} disabled={!target} />
     </div>
   )
 }

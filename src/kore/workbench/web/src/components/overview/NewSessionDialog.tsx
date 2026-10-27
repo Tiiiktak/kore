@@ -12,6 +12,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { kPost } from '@/lib/api'
+import { DirPicker } from '@/components/DirPicker'
 import { buildNodes, emptyLabels, nodeName, nodeOrder } from '@/lib/kore'
 import type { Roster } from '@/lib/types'
 
@@ -97,7 +98,7 @@ export function NewSessionDialog({
             />
           </Field>
           <Field label="工作目录">
-            <Input value={cwd} onChange={(e) => setCwd(e.target.value)} placeholder="~" />
+            <DirPicker nodeIp={node} value={cwd} onChange={setCwd} disabled={!node} />
           </Field>
           <Field label="角色说明（可空，仅备注）">
             <Input value={role} onChange={(e) => setRole(e.target.value)} placeholder="做什么用的" />

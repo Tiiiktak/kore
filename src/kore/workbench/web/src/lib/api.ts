@@ -62,6 +62,30 @@ export async function kFsWrite<T = unknown>(
   return d as T
 }
 
+// ---- file-browser reads (directory navigation) ----------------------------------------
+// Shared read helpers over the node's fs endpoints (path policy enforced node-side after
+// realpath): roots = $HOME + each session's live cwd; list returns a dir's entries.
+export interface FsEntry {
+  name: string
+  kind: 'dir' | 'file' | 'link' | 'other'
+}
+export interface FsRoot {
+  label: string
+  path: string
+}
+export const kFsRoots = (nodeIp: string) =>
+  apiGet<{ ok: boolean; roots?: FsRoot[]; error?: string }>(
+    '/api/kore/fs/roots?node_ip=' + encodeURIComponent(nodeIp),
+  )
+export const kFsList = (nodeIp: string, path: string, hidden = false) =>
+  apiGet<{ ok: boolean; entries?: FsEntry[]; error?: string }>(
+    '/api/kore/fs/list?node_ip=' +
+      encodeURIComponent(nodeIp) +
+      '&path=' +
+      encodeURIComponent(path) +
+      (hidden ? '&hidden=1' : ''),
+  )
+
 export interface ReadBResp {
   ok: boolean
   data: string // base64 of this range

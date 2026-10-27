@@ -216,7 +216,7 @@ export function WorkspaceTabs({ vertical = false, trailing }: { vertical?: boole
           vertical ? 'w-full px-1 py-1' : 'bg-muted/50 shrink-0 rounded-md px-1.5 py-1',
         )}
       >
-        <ChevronRight className={cn('size-3.5 shrink-0 transition-transform', !collapsed && 'rotate-90')} />
+        <ChevronRight className={cn('size-3.5 shrink-0 transition-transform duration-200', !collapsed && 'rotate-90')} />
         {label}
         <span className="opacity-60">{sec.items.length}</span>
       </button>
@@ -252,9 +252,26 @@ export function WorkspaceTabs({ vertical = false, trailing }: { vertical?: boole
         : sections().map((sec) => {
             const collapsed = isCollapsed(sec.key)
             return (
-              <div key={sec.key} className={cn(vertical ? 'flex flex-col items-stretch gap-1' : 'flex items-center gap-1')}>
+              <div key={sec.key} className={cn(vertical ? 'flex flex-col items-stretch' : 'flex items-center')}>
                 {renderHeader(sec, collapsed)}
-                {!collapsed && sec.items.map(({ ws, i }) => renderTab(ws, i))}
+                {/* Collapsible body: animates HEIGHT in the sidebar, WIDTH in the top bar
+                    (horizontal collapse). The grid 0fr↔1fr trick eases to the content's natural
+                    size and degrades to an instant show/hide where fr isn't animatable. */}
+                <div
+                  className={cn(
+                    'grid transition-[grid-template-rows,grid-template-columns] duration-200 ease-out',
+                    vertical ? (collapsed ? 'grid-rows-[0fr]' : 'grid-rows-[1fr]') : collapsed ? 'grid-cols-[0fr]' : 'grid-cols-[1fr]',
+                  )}
+                >
+                  <div
+                    className={cn(
+                      'min-h-0 min-w-0 overflow-hidden',
+                      vertical ? 'flex flex-col items-stretch gap-1 pt-1' : 'flex items-center gap-1 pl-1',
+                    )}
+                  >
+                    {sec.items.map(({ ws, i }) => renderTab(ws, i))}
+                  </div>
+                </div>
               </div>
             )
           })}
