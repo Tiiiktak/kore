@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from 'react'
 import { ChevronRight, Columns2, FolderOpen, Globe, Plus, Rows2, TerminalSquare, X } from 'lucide-react'
+import { toast } from 'sonner'
 import { StatusDot } from '@/components/StatusDot'
 import { Hint } from '@/components/Hint'
 import {
@@ -111,10 +112,15 @@ export function WorkspaceTabs({ vertical = false, trailing }: { vertical?: boole
         <button
           onClick={(e) => {
             e.stopPropagation()
-            wmStore.closeWs(ws.id)
+            const title = names.map((n) => n.title).join(' | ')
+            const undo = wmStore.closeWs(ws.id)
+            toast('已关闭工作区', { description: title, action: { label: '撤销', onClick: undo } })
           }}
           aria-label="关闭工作区"
-          className="hover:bg-[var(--bad-bg)] hover:text-[var(--bad)] flex size-6 shrink-0 items-center justify-center rounded-lg opacity-0 group-hover:opacity-100 aria-[selected=true]:opacity-100"
+          className={cn(
+            'hover:bg-[var(--bad-bg)] hover:text-[var(--bad)] flex size-6 shrink-0 items-center justify-center rounded-lg opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 touch:opacity-100',
+            activeTab && 'opacity-100',
+          )}
         >
           <X className="size-4" />
         </button>

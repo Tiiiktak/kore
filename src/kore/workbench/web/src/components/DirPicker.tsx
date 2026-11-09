@@ -161,7 +161,7 @@ export function DirPicker({
                 onClick={() => setBrowsePath(r.path)}
                 className="hover:bg-accent flex items-center gap-2 rounded-md px-2 py-1 text-left text-[13px]"
               >
-                <Folder className="text-[var(--done)] size-4 shrink-0" />
+                <Folder className="text-info size-4 shrink-0" />
                 <span className="min-w-0 truncate">{r.label}</span>
                 <span className="text-muted-foreground ml-auto max-w-[55%] truncate font-mono text-[11px] [direction:rtl]">{r.path}</span>
               </button>
@@ -178,7 +178,7 @@ export function DirPicker({
                 onClick={() => setBrowsePath((browsePath === '/' ? '' : browsePath) + '/' + e.name)}
                 className="hover:bg-accent flex items-center gap-2 rounded-md px-2 py-1 text-left text-[13px]"
               >
-                <Folder className="text-[var(--done)] size-4 shrink-0" />
+                <Folder className="text-info size-4 shrink-0" />
                 <span className="min-w-0 flex-1 truncate font-mono">{e.name}</span>
                 <ChevronRight className="text-muted-foreground size-3.5 shrink-0" />
               </button>

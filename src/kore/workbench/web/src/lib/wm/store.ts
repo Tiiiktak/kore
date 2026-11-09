@@ -234,20 +234,37 @@ export const wmStore = {
     this.switchWs(state.workspaces.length - 1)
   },
 
-  closeWs(id: string) {
+  // Returns an undo that puts the workspace (and its windows) back where it was — closing is
+  // reversible (sessions keep running), so the caller offers 撤销 instead of a confirm.
+  closeWs(id: string): () => void {
     const idx = state.workspaces.findIndex((w) => w.id === id)
-    if (idx < 0) return
-    for (const wid of listWins(state.workspaces[idx].root)) delete state.wins[wid]
+    if (idx < 0) return () => {}
+    const ws = state.workspaces[idx]
+    const saved: Record<string, Win> = {}
+    for (const wid of listWins(ws.root)) {
+      saved[wid] = state.wins[wid]
+      delete state.wins[wid]
+    }
+    const undo = () => {
+      if (state.workspaces.some((w) => w.id === ws.id)) return
+      Object.assign(state.wins, saved)
+      const at = Math.min(idx, state.workspaces.length)
+      state.workspaces.splice(at, 0, ws)
+      state.cur = at
+      state.view = 'stage'
+      emit()
+    }
     state.workspaces.splice(idx, 1)
     if (!state.workspaces.length) {
       state.cur = 0
       state.view = 'home'
       emit()
-      return
+      return undo
     }
     if (idx < state.cur) state.cur -= 1
     state.cur = Math.min(state.cur, state.workspaces.length - 1)
     emit()
+    return undo
   },
 
   focus(winId: string) {
