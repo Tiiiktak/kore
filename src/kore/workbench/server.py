@@ -1027,9 +1027,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             op = path.rsplit("/", 1)[1]
             try:
                 if op == "roots":
-                    r = koreops.fs_roots(one("node_ip"))
+                    r = koreops.fs_roots(one("node_ip"), cwd_pick=one("cwd") == "1")
                 elif op == "list":
-                    r = koreops.fs_list(one("node_ip"), one("path"), hidden=one("hidden") == "1")
+                    r = koreops.fs_list(one("node_ip"), one("path"), hidden=one("hidden") == "1",
+                                        cwd_pick=one("cwd") == "1")
                 elif op == "readb":
                     r = koreops.fs_readb(one("node_ip"), one("path"),
                                          offset=_qint(one("offset"), 0, 0, 1 << 40),
@@ -1955,7 +1956,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 # 页面本身不许被缓存住（改页面是常事，而且不能让人看到旧的那一份），但
                 # 带 ETag：内容没变时浏览器拿 304，省掉 166KB 的重传。
                 # One file for everyone — its CSS is downleveled at build time (see
-                # vite.config.ts), so old in-app WebViews (如流 = Chrome 97) and modern
+                # vite.config.ts), so old in-app WebViews (Chrome 97) and modern
                 # browsers both render it identically.
                 self._send_static(os.path.join(HERE, "index.html"),
                                   "text/html; charset=utf-8", "no-cache")

@@ -52,7 +52,7 @@ export function DirPicker({
     let alive = true
     setLoading(true)
     setErr('')
-    kFsRoots(nodeIp)
+    kFsRoots(nodeIp, true)
       .then((d) => {
         if (!alive) return
         if (!d.ok) throw new Error(d.error || '读取失败')
@@ -71,7 +71,7 @@ export function DirPicker({
     let alive = true
     setLoading(true)
     setErr('')
-    kFsList(nodeIp, browsePath)
+    kFsList(nodeIp, browsePath, false, true)
       .then((d) => {
         if (!alive) return
         if (!d.ok) throw new Error(d.error || '无法进入')

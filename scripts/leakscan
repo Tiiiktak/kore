@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""leakscan — block internal details from leaving this repo. Stdlib only.
+
+  scripts/leakscan --staged            added lines of the index        (pre-commit)
+  scripts/leakscan --range A..B        commits A..B: added lines, commit messages,
+                                       author/committer emails          (pre-push)
+  scripts/leakscan --push BASE TIP     what pushing TIP over remote BASE publishes: the tree
+                                       diff, plus metadata of commits not already public
+                                       (BASE all-zeros = new ref: the whole tip tree)
+  scripts/leakscan --tree [REV]        every tracked file at REV (default HEAD) incl. the
+                                       built index.html                 (ship, CI)
+
+Two rule sets, deliberately split:
+  * GENERIC (below, tracked): private IPs, user:pass@host, home paths, tokens, key blocks.
+  * LOCAL (untracked): words that identify YOUR environment (company/host/user names).
+    Naming them in a tracked file would itself leak them, so they live in
+    $KORE_LEAK_PATTERNS, else .git/leakscan.local, else ~/.config/kore/leak-patterns:
+    one regex per line, `#` comments. Missing => a warning, never a silent pass of the
+    local rules (use --no-local only in CI, which has no such environment).
+Allowlist (tracked): scripts/leakscan.allow, lines `path-glob<TAB>regex<TAB>reason`.
+Exit 0 clean, 1 findings, 2 usage/error.
+"""
+from __future__ import annotations
+
+import fnmatch
+import os
+import re
+import subprocess
+import sys
+
+ROOT = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip() or "."
+GENERIC = [
+    ("private-ip", r"(?<![\d.])(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})(?![\d])"),
+    ("url-credentials", r"[a-z][a-z0-9+.-]*://[^\s/:@'\"<>]+:[^\s/@'\"<>]+@"),
+    ("home-path", r"(?<![\w.~-])/(root|home/[a-z_][\w-]*|Users/[\w.-]+)/[\w.-]"),
+    ("mount-path", r"/(gpfs|lustre|nfs|mnt/[a-z]+)[\w.-]*/[\w.-]+"),
+    ("private-key", r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    ("token-literal", r"(?i)\b(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_\w{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[\w-]{10,})\b"),
+    ("secret-assign", r"(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?token)\b\s*[:=]\s*['\"][^'\"\s]{8,}['\"]"),
+    ("internal-email", r"[\w.+-]+@(?!users\.noreply\.github\.com\b)[\w-]+\.(corp|internal|intra|lan|local)\b"),
+]
+
+
+def sh(*a: str) -> str:
+    r = subprocess.run(a, capture_output=True, text=True, cwd=ROOT, errors="replace")
+    if r.returncode != 0:
+        sys.stderr.write(r.stderr)
+        sys.exit(2)
+    return r.stdout
+
+
+def load_local() -> list[tuple[str, re.Pattern]]:
+    cands = [os.environ.get("KORE_LEAK_PATTERNS", ""), os.path.join(ROOT, ".git", "leakscan.local"),
+             os.path.expanduser("~/.config/kore/leak-patterns")]
+    for p in cands:
+        if p and os.path.isfile(p):
+            out = []
+            for ln in open(p, encoding="utf-8"):
+                ln = ln.strip()
+                if ln and not ln.startswith("#"):
+                    out.append(("local", re.compile(ln, re.I)))
+            return out
+    return []
+
+
+def load_allow() -> list[tuple[str, re.Pattern]]:
+    out = []
+    p = os.path.join(ROOT, "scripts", "leakscan.allow")
+    if os.path.isfile(p):
+        for ln in open(p, encoding="utf-8"):
+            if ln.strip() and not ln.startswith("#"):
+                parts = ln.rstrip("\n").split("\t")
+                if len(parts) >= 3 and parts[2].strip():      # a reason is mandatory
+                    out.append((parts[0], re.compile(parts[1])))
+    return out
+
+
+RULES = [(n, re.compile(p)) for n, p in GENERIC]
+
+
+def scan_line(path: str, line: str, rules, allow):
+    hits = []
+    for name, rx in rules:
+        for m in rx.finditer(line):
+            tok = m.group(0)
+            if any(fnmatch.fnmatch(path, g) and a.search(tok) for g, a in allow):
+                continue
+            hits.append((name, tok))
+    return hits
+
+
+def added_lines(diff: str):
+    path, ln = "", 0
+    for raw in diff.splitlines():
+        if raw.startswith("+++ "):
+            path = raw[6:] if raw.startswith("+++ b/") else raw[4:]
+        elif raw.startswith("@@"):
+            m = re.search(r"\+(\d+)", raw)
+            ln = int(m.group(1)) - 1 if m else 0
+        elif raw.startswith("+") and not raw.startswith("+++"):
+            ln += 1
+            yield path, ln, raw[1:]
+        elif not raw.startswith("-"):
+            ln += 1
+
+
+def long_line_chunks(line: str):
+    # the single-file bundle is one multi-MB line: scan windows so a hit prints in context
+    if len(line) < 4000:
+        yield line
+        return
+    for i in range(0, len(line), 3000):
+        yield line[max(0, i - 200): i + 3200]
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 2
+    no_local = "--no-local" in argv
+    argv = [a for a in argv if a != "--no-local"]
+    rules = list(RULES)
+    local = [] if no_local else load_local()
+    if not no_local and not local:
+        sys.stderr.write("leakscan: WARNING no local pattern file (see --help); company/host/user "
+                         "names are NOT being checked on this machine.\n")
+    rules += local
+    allow = load_allow()
+    findings: list[str] = []
+
+    def check(where: str, path: str, text: str):
+        for chunk in long_line_chunks(text):
+            for name, tok in scan_line(path, chunk, rules, allow):
+                findings.append(f"{where}  [{name}]  {tok[:80]}")
+
+    mode = argv[0]
+    if mode == "--staged":
+        for p, ln, t in added_lines(sh("git", "diff", "--cached", "-U0", "--no-color", "--diff-filter=ACMR")):
+            check(f"{p}:{ln}", p, t)
+    elif mode == "--range" and len(argv) > 1:
+        rng = argv[1]
+        for p, ln, t in added_lines(sh("git", "log", "-p", "-U0", "--no-color", "--format=", "--diff-filter=ACMR", rng)):
+            check(f"{p}:{ln}", p, t)
+        for rec in sh("git", "log", "--format=%H%x1f%an <%ae>%x1f%cn <%ce>%x1f%B%x1e", rng).split("\x1e"):
+            if not rec.strip():
+                continue
+            h, a, c, body = (rec.strip().split("\x1f") + ["", "", "", ""])[:4]
+            for lbl, txt in (("author", a), ("committer", c), ("message", body)):
+                check(f"commit {h[:8]} {lbl}", "<commit>", txt)
+    elif mode == "--push" and len(argv) > 2:
+        base, tip = argv[1], argv[2]
+        empty = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+        if set(base) == {"0"}:
+            base = empty
+        for p, ln, t in added_lines(sh("git", "diff", "-U0", "--no-color", "--diff-filter=ACMR", base, tip)):
+            check(f"{p}:{ln}", p, t)
+        revs = ["git", "rev-list", tip, "--not", "--remotes=origin/pr"]
+        if base != empty:
+            revs.append(base)
+        for h in sh(*revs).split():
+            rec = sh("git", "log", "-1", "--format=%an <%ae>%x1f%cn <%ce>%x1f%B", h)
+            a, c, body = (rec.split("\x1f") + ["", "", ""])[:3]
+            for lbl, txt in (("author", a), ("committer", c), ("message", body)):
+                check(f"commit {h[:8]} {lbl}", "<commit>", txt)
+    elif mode == "--tree":
+        rev = argv[1] if len(argv) > 1 else "HEAD"
+        files = sh("git", "ls-tree", "-r", "--name-only", rev).splitlines()
+        for f in files:
+            r = subprocess.run(["git", "show", f"{rev}:{f}"], capture_output=True, cwd=ROOT)
+            if b"\x00" in r.stdout[:4096]:
+                continue
+            for i, ln in enumerate(r.stdout.decode("utf-8", "replace").splitlines(), 1):
+                check(f"{f}:{i}", f, ln)
+    else:
+        print(__doc__)
+        return 2
+    if findings:
+        print(f"leakscan: {len(findings)} finding(s) — BLOCKED")
+        for f in findings[:60]:
+            print("  " + f)
+        if len(findings) > 60:
+            print(f"  … and {len(findings) - 60} more")
+        print("Fix them, or (placeholders only) add a reasoned line to scripts/leakscan.allow.")
+        return 1
+    print("leakscan: clean")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

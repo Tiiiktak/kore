@@ -1,0 +1,5 @@
+# path-glob<TAB>regex (matched against the hit)<TAB>reason (mandatory)
+*	^10\.\d\.\d\.\d$	documentation/test placeholder: every octet after the first is a single digit
+*	^10\.255\.255\.255$	UDP-connect trick to learn the outbound interface; nothing is sent
+*	://(user:pass|x-access-token:\{tok\})@	URL-shape placeholder in help text / a runtime-filled template
+tests/*	^/home/user/	fake home inside a test fixture

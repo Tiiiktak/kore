@@ -816,6 +816,7 @@ for f in A.get("deny_extra") or []:
         DENY_FILES.update((os.path.normpath(f), os.path.realpath(f)))
 SECRET_NAME = re.compile(r"^(id_(rsa|dsa|ecdsa|ed25519).*|.*\.pem|.*\.key|\.?[A-Za-z0-9_-]*\.token"
                          r"|\.netrc|\.git-credentials|\.pgpass)$")
+SECRET_DIR_NAMES = (".ssh", ".kore", ".cc-bridge-dsh", ".gnupg", ".aws")
 def denied(p):
     for b in SYS_DIRS:
         if under(p, b):
@@ -823,6 +824,10 @@ def denied(p):
     for b in SECRET_DIRS:
         if under(p, b):
             return "这个目录存放密钥或凭据（~/.ssh、~/.kore 等），不允许浏览"
+    # cwd_pick opens whole cwd_roots (/home, /data, ...), which hold OTHER users' homes and
+    # project trees: SECRET_DIRS only names this user's $HOME, so match by directory name.
+    if A.get("cwd_pick") and any(c in SECRET_DIR_NAMES for c in p.split("/")):
+        return "这个目录存放密钥或凭据（.ssh、.kore 等），不允许浏览"
     if p in DENY_FILES or SECRET_NAME.match(os.path.basename(p)):
         return "疑似密钥或令牌文件，不允许读取"
     return None
@@ -842,7 +847,15 @@ def roots():
     h = homes()
     if h:
         found.append((None, h[0]))
-    found += [("", x) for x in EXTRA_ROOTS]
+    found += [("", x) for x in EXTRA_ROOTS]      # KORE_FS_ROOTS, set on the node itself
+    # cwd-pick scenario (new-session directory picker): also offer cwd_roots, the SAME range
+    # `start` accepts for a session cwd — so "a directory you can browse to" matches "a cwd
+    # you can create". File-manager browsing does NOT set this, so its sandbox is unchanged;
+    # denied() still blocks key dirs (~/.ssh, ~/.kore) and /proc here too.
+    if A.get("cwd_pick"):
+        for c in (A.get("cwd_roots") or []):
+            if isinstance(c, str) and c.startswith("/"):
+                found.append(("", c))   # "" = a cwd_root (labelled by its path, not 主目录)
     res, seen = [], set()
     for nm, path in found:
         rp = os.path.realpath(path)
@@ -1081,6 +1094,10 @@ def _fs_run(br: Any, node_ip: str, req: dict[str, Any]) -> dict[str, Any]:
     extra = [os.environ.get("WB_TOKEN_FILE") or "",
              os.path.join(HERE, "workbench", ".token")]
     req["deny_extra"] = [p for p in extra if p.startswith("/")]
+    # cwd-pick scenario: hand the node the cwd_roots it may offer as browsable roots, matching
+    # `start`'s own cwd_roots gate. Only when asked (the file manager never sets cwd_pick).
+    if req.get("cwd_pick"):
+        req["cwd_roots"] = policy().get("cwd_roots") or []
     r = br.sh(node_ip, _fs_cmd(req), int(policy().get("fs_timeout_s", 10)))
     got = _fs_parse(r.get("stdout") or "")
     if got is None:
@@ -2652,15 +2669,18 @@ def _fs_call(node_ip: str, req: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "node_ip": node_ip, **{k: v for k, v in data.items() if k != "ok"}}
 
 
-def fs_roots(node_ip: str) -> dict[str, Any]:
+def fs_roots(node_ip: str, cwd_pick: bool = False) -> dict[str, Any]:
     """The browsable roots on a node: each prefixed session's cwd, then $HOME, then the
-    node's own $KORE_FS_ROOTS (read where the fixed script runs, i.e. per node)."""
-    return _fs_call(node_ip, {"op": "roots"})
+    node's own $KORE_FS_ROOTS (read where the fixed script runs, i.e. per node). With
+    `cwd_pick` (the new-session directory picker) it also offers cwd_roots — the range
+    `start` accepts for a cwd — so a browsable dir matches a creatable cwd."""
+    return _fs_call(node_ip, {"op": "roots", "cwd_pick": bool(cwd_pick)})
 
 
-def fs_list(node_ip: str, path: str, hidden: bool = False) -> dict[str, Any]:
-    """One directory listing (dirs first, natural sort, capped at 2000)."""
-    return _fs_call(node_ip, {"op": "list", "path": _fs_path_arg(path), "hidden": bool(hidden)})
+def fs_list(node_ip: str, path: str, hidden: bool = False, cwd_pick: bool = False) -> dict[str, Any]:
+    """One directory listing (dirs first, natural sort, capped at 2000). `cwd_pick` widens
+    the allowed roots to cwd_roots, same as fs_roots — so drilling into a cwd_root works."""
+    return _fs_call(node_ip, {"op": "list", "path": _fs_path_arg(path), "hidden": bool(hidden), "cwd_pick": bool(cwd_pick)})
 
 
 def fs_read(node_ip: str, path: str, tail: int | None = None) -> dict[str, Any]:

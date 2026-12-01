@@ -477,3 +477,35 @@ def test_extra_roots_writes(env, tmp_path):
     assert runw(env, op="mkdir", path=str(work / "new"))["ok"] is True
     assert (work / "new").is_dir()
     assert "refused" in runw(env, op="mkdir", path=str(tmp_path / "outside"))
+
+
+# ------------------------------------------------------------------ cwd_pick (new-session picker)
+
+def test_cwd_pick_offers_cwd_roots_only_when_asked(env, tmp_path):
+    cr = tmp_path / "work"
+    (cr / "proj").mkdir(parents=True)
+    plain = run(env, op="roots", prefix="")
+    assert [x["path"] for x in plain["roots"]] == [real(env["home"])]   # file manager unchanged
+    pick = run(env, op="roots", prefix="", cwd_pick=True, cwd_roots=[str(cr)])
+    assert [x["path"] for x in pick["roots"]] == [real(env["home"]), real(cr)]
+    assert pick["roots"][1]["label"] == real(cr)                        # labelled by its path
+
+
+def test_cwd_pick_lists_inside_cwd_root_only_when_asked(env, tmp_path):
+    cr = tmp_path / "work"
+    (cr / "proj").mkdir(parents=True)
+    denied = run(env, op="list", path=str(cr), prefix="")
+    assert denied["ok"] is False or denied.get("refused")
+    ok = run(env, op="list", path=str(cr), prefix="", cwd_pick=True, cwd_roots=[str(cr)])
+    assert ok["ok"] is True and [e["name"] for e in ok["entries"]] == ["proj"]
+
+
+def test_cwd_pick_still_denies_secrets(env, tmp_path):
+    cr = tmp_path / "work"
+    (cr / ".ssh").mkdir(parents=True)
+    r = run(env, op="list", path=str(cr / ".ssh"), prefix="", cwd_pick=True, cwd_roots=[str(cr)])
+    assert r["ok"] is False or r.get("refused")
+    (env["home"] / ".ssh").mkdir()
+    r = run(env, op="list", path=str(env["home"] / ".ssh"), prefix="", cwd_pick=True,
+            cwd_roots=[str(env["home"])])
+    assert r["ok"] is False or r.get("refused")

@@ -19,11 +19,11 @@ server keeps serving a single `index.html` with zero changes; deploy stays a `cp
     # command cp -f dist/index.html ../index.html   # (NOT done yet — parity first)
     # then install to the live board as usual.
 
-## Network / proxy (Baidu internal host)
-- npm registry: configured in ~/.npmrc (proxy=yy). Plain `npm i` works.
+## Network / proxy (behind a corporate proxy)
+- npm registry: set it in ~/.npmrc. Plain `npm i` then works.
 - shadcn CLI fetches ui.shadcn.com with its OWN client (ignores ~/.npmrc). Prefix every
-  shadcn command with the proxy env:
-    HTTPS_PROXY="http://yy:...@10.251.112.49:8207" HTTP_PROXY="..." no_proxy="" NO_PROXY="" npx shadcn@latest add <c>
+  shadcn command with the proxy env, taken from your environment, never typed into a file:
+    HTTPS_PROXY="$YOUR_PROXY" HTTP_PROXY="$YOUR_PROXY" no_proxy="" NO_PROXY="" npx shadcn@latest add <c>
 - Do NOT use shadcn's `init --template vite` here: it git-clones shadcn-ui/ui (proxy chokes).
   Scaffold with `npm create vite` first, then `shadcn init` in the existing project.
 

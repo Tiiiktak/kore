@@ -1,0 +1,5 @@
+#!/bin/bash
+# kore pre-commit — nothing internal enters history. (Installed by scripts/install-hooks.)
+set -e
+SCAN="$(git rev-parse --show-toplevel)/scripts/leakscan"
+"$SCAN" --staged || { echo "pre-commit: leakscan blocked this commit (see above)." >&2; exit 1; }

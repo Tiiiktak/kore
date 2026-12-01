@@ -52,9 +52,9 @@ Cutting a frontend change over to the served board is a copy:
   The split: code + `KORE_RUNTIME_DIR` (logs, pid/run, `ccops/` ledgers, `agents.json`,
   hook `agent-state/`; host-local, default `/tmp/kore-<uid>`) vs `KORE_STATE_HOME`
   (`~/.kore`: tokens, labels, config, `sessions.json` — durable, read at start/on change).
-  `kore doctor` warns if the install or runtime dir is on a network fs. On this host the
-  board runs from the local clone `/root/kore` (launcher `/root/.local/bin/kore`); edits
-  in the NFS dev repo only go live once synced there.
+  `kore doctor` warns if the install or runtime dir is on a network fs. Run the board from a local-disk
+  install (`kore doctor` checks), not from a network-mounted dev checkout; edits in that
+  checkout only go live once reinstalled (see docs/DEVELOPMENT.md).
 - The hyphenated scripts (`kore-bridge.py`, `kore-agent.py`) are run BY PATH, not imported —
   see CONTRIBUTING.md before renaming.
 - `dispatch-allowlist.json` (`kore` section) IS the write policy — editing it is config, not

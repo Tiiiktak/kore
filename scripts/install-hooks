@@ -1,0 +1,8 @@
+#!/bin/sh
+# Install the tracked hooks into .git/hooks. Idempotent; re-run after editing them.
+set -e
+top="$(git rev-parse --show-toplevel)"
+hooks="$(git rev-parse --git-path hooks)"
+for h in pre-commit pre-push; do
+  cp "$top/scripts/$h" "$hooks/$h" && chmod +x "$hooks/$h" && echo "installed $h"
+done

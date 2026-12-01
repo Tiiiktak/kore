@@ -78,7 +78,7 @@ All notable changes to **kore** are documented here. The format follows
   (window/pane are independently validated integer fields, never folded into the session name).
 
 ### Changed
-- **One downleveled front-end for every browser.** The CSS that old in-app WebViews (如流 =
+- **One downleveled front-end for every browser.** The CSS that old in-app WebViews (an embedded in-app WebView =
   Chrome 97) can't parse — `@layer`, `oklch()`, `color-mix()`, nesting — is now flattened at
   build time into the single shipped `index.html`. A modern browser renders it identically
   (verified side by side), so the previous modern/legacy split and the server-side UA sniffing

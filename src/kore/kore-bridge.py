@@ -547,8 +547,10 @@ def _read_registry_file() -> dict[str, Any]:
 REGISTRY_RECHECK_S = 2.0
 REGISTRY_WAIT_S = 0.5          # wait for a re-check when a copy already exists
 REGISTRY_FIRST_WAIT_S = 10.0   # wait for the first load (no copy yet)
+REGISTRY_STUCK_S = 30.0        # a refresh older than this is presumed wedged on a dead mount
 _reg_mu = threading.Lock()
-_reg_cache: dict[str, Any] = {"data": None, "sig": None, "checked": 0.0, "thread": None}
+_reg_cache: dict[str, Any] = {"data": None, "sig": None, "checked": 0.0, "thread": None,
+                              "started": 0.0}
 
 
 def _registry_refresh() -> None:
@@ -577,7 +579,10 @@ def _registry_refresh() -> None:
                 _reg_cache["data"], _reg_cache["sig"] = data, sig
     finally:
         with _reg_mu:
-            _reg_cache["thread"] = None
+            # Only the refresh that is still the current one clears the slot: a wedged
+            # thread that finally returns must not wipe out its replacement.
+            if _reg_cache["thread"] is threading.current_thread():
+                _reg_cache["thread"] = None
 
 
 def load_registry() -> dict[str, Any]:
@@ -587,8 +592,13 @@ def load_registry() -> dict[str, Any]:
         have = _reg_cache["data"] is not None
         fresh = have and time.monotonic() - _reg_cache["checked"] < REGISTRY_RECHECK_S
         t = _reg_cache["thread"]
+        # A refresh stuck in open() on a dead mount never returns; without this the slot
+        # stays taken forever and the copy never updates again, even after the mount heals.
+        # Abandon it (it is a daemon thread) and start a fresh one.
+        if t is not None and time.monotonic() - _reg_cache["started"] > REGISTRY_STUCK_S:
+            t = None
         if not fresh and t is None:
-            _reg_cache["checked"] = time.monotonic()
+            _reg_cache["checked"] = _reg_cache["started"] = time.monotonic()
             t = threading.Thread(target=_registry_refresh, daemon=True, name="kore-registry")
             _reg_cache["thread"] = t
             t.start()

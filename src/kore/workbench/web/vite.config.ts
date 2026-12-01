@@ -14,8 +14,8 @@ import { transform } from 'lightningcss'
 // server keeps serving a single file with zero changes.
 const BOARD = 'http://127.0.0.1:8198'
 
-// The single shipped `index.html` is downleveled for old in-app WebViews (如流 / baiduhi =
-// Chrome 97, below Tailwind v4's Chrome-111 baseline). This is served to EVERYONE: a modern
+// The single shipped `index.html` is downleveled for old in-app WebViews (Chrome 97,
+// below Tailwind v4's Chrome-111 baseline). This is served to EVERYONE: a modern
 // browser renders the downleveled sheet identically (verified by side-by-side diff), so the
 // one file replaces the old modern/legacy split and the board needs no UA sniffing. Two gaps
 // break the page on Chrome 97:

@@ -683,7 +683,7 @@ def install_hooks() -> bool:
             groups = list(groups) if isinstance(groups, list) else []
             kept = [g for g in groups if not _is_our_group(g)]
             # Guarded: settings.json often lives on a shared home that outlives this install
-            # (a reimaged machine keeps ~/.claude but loses a local /root/kore). A missing
+            # (a reimaged machine keeps ~/.claude but loses a local install). A missing
             # script makes python exit 2, and exit 2 from UserPromptSubmit BLOCKS the user's
             # prompt — so a missing file is a silent no-op, and the hook always exits 0.
             # `timeout`: Claude's own cap (default 30s) — our hook is done in ~0.1s.

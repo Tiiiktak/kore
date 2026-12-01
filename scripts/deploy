@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""deploy — canary, atomic switch, auto-rollback. Stdlib only.
+
+  scripts/deploy [--install-dir D] [--bin-dir B] [--keep N] [--no-switch] [--dry-run]
+  scripts/deploy --rollback              switch back to the previous version and restart
+
+Flow: export HEAD (git archive, clean tree) -> versions/<sha> -> CANARY: boot that exact
+build on a spare port with throwaway state and run the smoke e2e against it -> only then
+repoint `current`, restart the live board, probe /api/health + a roster, and on any
+failure repoint to the previous version and restart again. Keeps the last N versions.
+The live board's tokens/state are never touched. `install.sh` (the public installer) is
+unchanged: it keeps ONE version; this keeps several so rollback exists.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+
+ROOT = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
+
+
+def say(m: str) -> None:
+    print(f"deploy: {m}", flush=True)
+
+
+def run(*a, **k):
+    return subprocess.run(a, capture_output=True, text=True, **k)
+
+
+def die(m: str, code: int = 1):
+    print(f"deploy: FAILED — {m}", file=sys.stderr)
+    sys.exit(code)
+
+
+def health(port: str, host: str = "127.0.0.1", timeout: float = 2) -> bool:
+    try:
+        with urllib.request.urlopen(f"http://{host}:{port}/api/health", timeout=timeout) as r:
+            return r.status == 200
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def live_port() -> str:
+    return os.environ.get("WB_PORT", "8198")
+
+
+def restart_live(cur: str, bindir: str, py: str) -> bool:
+    env = {**os.environ}
+    r = subprocess.run([py, os.path.join(cur, "kore"), "server", "--restart"], env=env,
+                       capture_output=True, text=True, timeout=120)
+    if r.returncode != 0:
+        say("restart output: " + (r.stdout + r.stderr)[-400:])
+    end = time.time() + 30
+    while time.time() < end:
+        if health(live_port()):
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def switch(installdir: str, target: str) -> None:
+    tmp = os.path.join(installdir, ".current.new")
+    if os.path.lexists(tmp):
+        os.remove(tmp)
+    os.symlink(target, tmp)
+    os.replace(tmp, os.path.join(installdir, "current"))        # atomic on POSIX
+
+
+def current_target(installdir: str) -> str:
+    p = os.path.join(installdir, "current")
+    return os.path.realpath(p) if os.path.lexists(p) else ""
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--install-dir", default=os.environ.get("KORE_INSTALL_DIR", os.path.expanduser("~/.local/share/kore")))
+    ap.add_argument("--bin-dir", default=os.environ.get("KORE_BIN_DIR", os.path.expanduser("~/.local/bin")))
+    ap.add_argument("--keep", type=int, default=4)
+    ap.add_argument("--no-switch", action="store_true", help="canary only; do not touch the live board")
+    ap.add_argument("--rollback", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--rev", default="HEAD")
+    a = ap.parse_args()
+    inst = os.path.abspath(a.install_dir)
+    vers = os.path.join(inst, "versions")
+    py = sys.executable
+    os.makedirs(vers, exist_ok=True)
+
+    prev = current_target(inst)
+    if a.rollback:
+        olds = sorted((os.path.join(vers, d) for d in os.listdir(vers)),
+                      key=os.path.getmtime, reverse=True)
+        olds = [d for d in olds if d != prev and os.path.isdir(d)]
+        if not olds:
+            die("no previous version to roll back to")
+        say(f"rolling back {os.path.basename(prev)} -> {os.path.basename(olds[0])}")
+        switch(inst, olds[0])
+        return 0 if restart_live(os.path.join(inst, "current"), a.bin_dir, py) else die("live board did not come back")
+
+    sha = run("git", "rev-parse", "--short=12", a.rev, cwd=ROOT).stdout.strip()
+    if not sha:
+        die("cannot resolve " + a.rev)
+    dirty = run("git", "status", "--porcelain", "--untracked-files=no", cwd=ROOT).stdout.strip()
+    if dirty and a.rev == "HEAD":
+        die("working tree has uncommitted changes; deploy ships a commit, not a tree:\n" + dirty[:400])
+    dest = os.path.join(vers, sha)
+    say(f"building {sha}")
+    if a.dry_run:
+        say("dry run: stopping before any write")
+        return 0
+    stage = tempfile.mkdtemp(prefix="kore-deploy-", dir=vers)
+    try:
+        tarp = os.path.join(stage, "src.tar")
+        subprocess.run(["git", "archive", "--format=tar", "-o", tarp, a.rev], cwd=ROOT, check=True)
+        build = os.path.join(stage, "tree")
+        os.makedirs(build)
+        with tarfile.open(tarp) as t:
+            t.extractall(build, filter="data") if sys.version_info >= (3, 12) else t.extractall(build)
+        os.remove(tarp)
+        for must in ("kore", "src/kore/workbench/index.html", "src/kore/koreops.py"):
+            if not os.path.exists(os.path.join(build, must)):
+                die(f"export is missing {must}")
+        os.chmod(os.path.join(build, "kore"), 0o755)
+        with open(os.path.join(build, ".kore-install"), "w") as f:
+            f.write(f"method=script\nversion={sha}\nrepo=local\nbin_dir={a.bin_dir}\n")
+        say("canary: boot this exact build on a spare port with throwaway state")
+        env = {**os.environ, "KORE_UNDER_TEST": "1", "KORE_UNDER_TEST_ROOT": build}
+        r = subprocess.run([py, "-m", "pytest", "-q", "-x", "tests/e2e/test_canary.py"], cwd=build, env=env,
+                           capture_output=True, text=True, timeout=300)
+        if r.returncode != 0:
+            die("canary failed — live board untouched:\n" + (r.stdout + r.stderr)[-1500:])
+        say("canary passed")
+        if os.path.isdir(dest):
+            shutil.rmtree(dest)
+        os.replace(build, dest)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+    os.utime(dest)
+    if a.no_switch:
+        say(f"--no-switch: {sha} installed at {dest}, live board untouched")
+        return 0
+
+    say(f"switching live board {os.path.basename(prev) or '(none)'} -> {sha}")
+    switch(inst, dest)
+    os.makedirs(a.bin_dir, exist_ok=True)
+    launcher = os.path.join(a.bin_dir, "kore")
+    with open(launcher, "w") as f:
+        f.write(f'#!/bin/sh\n# kore launcher (scripts/deploy)\nexec "{py}" "{inst}/current/kore" "$@"\n')
+    os.chmod(launcher, 0o755)
+    ok = restart_live(os.path.join(inst, "current"), a.bin_dir, py)
+    if ok:
+        try:
+            tok = open(os.path.expanduser(os.environ.get("WB_TOKEN_FILE", "~/.kore/wb.token"))).read().strip()
+            rq = urllib.request.Request(f"http://127.0.0.1:{live_port()}/api/kore/roster?force=1",
+                                        headers={"Authorization": "Bearer " + tok})
+            with urllib.request.urlopen(rq, timeout=30) as resp:
+                ok = resp.status == 200 and json.loads(resp.read()).get("ok") is True
+        except Exception as e:  # noqa: BLE001
+            say(f"post-switch roster probe failed: {e}")
+            ok = False
+    if not ok:
+        if prev and os.path.isdir(prev):
+            say("live probe FAILED — rolling back")
+            switch(inst, prev)
+            back = restart_live(os.path.join(inst, "current"), a.bin_dir, py)
+            die("new version failed its live probe; rolled back "
+                + ("and the previous version is serving" if back else "BUT THE PREVIOUS VERSION DID NOT COME BACK"), 3)
+        die("new version failed its live probe and there is no previous version", 3)
+    keep = sorted((os.path.join(vers, d) for d in os.listdir(vers)
+                   if os.path.isdir(os.path.join(vers, d)) and not d.startswith("kore-deploy-")),
+                  key=os.path.getmtime, reverse=True)
+    for old in keep[a.keep:]:
+        if old not in (dest, prev):
+            shutil.rmtree(old, ignore_errors=True)
+    say(f"live on {sha} (previous kept for `deploy --rollback`)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

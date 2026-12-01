@@ -78,17 +78,21 @@ export interface FsRoot {
   label: string
   path: string
 }
-export const kFsRoots = (nodeIp: string) =>
+// cwdPick=true widens the browsable roots to the node's cwd_roots (the range a new session's
+// cwd may use), for the new-session directory picker. The file manager omits it, keeping its
+// tighter sandbox (session cwds + $HOME).
+export const kFsRoots = (nodeIp: string, cwdPick = false) =>
   apiGet<{ ok: boolean; roots?: FsRoot[]; error?: string }>(
-    '/api/kore/fs/roots?node_ip=' + encodeURIComponent(nodeIp),
+    '/api/kore/fs/roots?node_ip=' + encodeURIComponent(nodeIp) + (cwdPick ? '&cwd=1' : ''),
   )
-export const kFsList = (nodeIp: string, path: string, hidden = false) =>
+export const kFsList = (nodeIp: string, path: string, hidden = false, cwdPick = false) =>
   apiGet<{ ok: boolean; entries?: FsEntry[]; error?: string }>(
     '/api/kore/fs/list?node_ip=' +
       encodeURIComponent(nodeIp) +
       '&path=' +
       encodeURIComponent(path) +
-      (hidden ? '&hidden=1' : ''),
+      (hidden ? '&hidden=1' : '') +
+      (cwdPick ? '&cwd=1' : ''),
   )
 
 export interface ReadBResp {

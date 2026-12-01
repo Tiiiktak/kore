@@ -83,3 +83,36 @@ def test_stalled_file_does_not_block_caller(tmp_path):
     finally:
         gate.set()
         br.os.stat = real_stat
+
+
+def test_wedged_refresh_is_abandoned_and_later_refresh_recovers(tmp_path):
+    """A refresh parked forever in open() (dead mount) must not freeze the copy for good."""
+    br = _bridge(tmp_path, "t_reg_wedge")
+    br.REGISTRY_RECHECK_S = 0.0
+    br.REGISTRY_WAIT_S = 0.1
+    br.REGISTRY_STUCK_S = 0.3
+    _write(br.REGISTRY_FILE, {"a": {"node_ip": "1.2.3.4"}})
+    assert set(br.load_registry()) == {"a"}
+
+    gate = threading.Event()
+    real_stat = os.stat
+    wedged = {"on": True}
+
+    def stat(p, *a, **k):
+        if p == br.REGISTRY_FILE and wedged["on"]:
+            gate.wait(30)                   # the mount hangs "forever"
+        return real_stat(p, *a, **k)
+
+    br.os.stat = stat
+    try:
+        br.load_registry()                  # starts the wedged refresh
+        wedged["on"] = False                # the mount heals; the old thread stays parked
+        _write(br.REGISTRY_FILE, {"a": {"node_ip": "1.2.3.4"}, "b": {"node_ip": "1.2.3.5"}})
+        os.utime(br.REGISTRY_FILE, ns=(time.time_ns() + 10**9,) * 2)
+        time.sleep(0.4)                     # past REGISTRY_STUCK_S
+        br.load_registry()                  # abandons the wedged thread, starts a new one
+        time.sleep(0.2)
+        assert set(br.load_registry()) == {"a", "b"}
+    finally:
+        gate.set()
+        br.os.stat = real_stat
