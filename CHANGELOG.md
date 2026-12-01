@@ -6,6 +6,31 @@ All notable changes to **kore** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.1] — 2026-12-01
+
+### Fixed
+- **Sessions no longer flicker out when the state directory's mount stalls.** The roster
+  re-opened `sessions.json` on every poll; on a network mount one stalled `open()` parked the
+  resident read agent until its watchdog killed it. The registry is now served from memory and
+  refreshed off-thread (a refresh stuck on a dead mount is abandoned, never blocks a caller).
+- **The new-session directory picker could list `.ssh` / `.aws` / `.gnupg` / `.kore` under any
+  `cwd_roots` entry other than the caller's own home.** Secret directory names are now denied
+  wherever they appear while that picker is active.
+- When a terminal stream ends on its own, the reason is written to the server log, and
+  read/write-agent log lines are timestamped.
+
+### Added
+- `KORE_FS_ROOTS` / `KORE_FS_DENY`: extra browsable roots and extra denied directories for the
+  file browser, read on each node (contributed by Junpeng Yang).
+- The dashboard can be served under a reverse-proxy sub-path (contributed by Junpeng Yang).
+- Development tooling: `scripts/ship` (gated test → deploy → publish), `scripts/deploy`
+  (canary, atomic switch, auto-rollback), `scripts/leakscan` (blocks internal details from
+  being committed or pushed), an isolated end-to-end suite with fault injection, and
+  `docs/DEVELOPMENT.md` / `docs/LESSONS.md`.
+
+### Changed
+- Removed internal hostnames, paths and proxy details from docs and comments.
+
 ## [0.6.0] — 2026-11-09
 
 ### Added
