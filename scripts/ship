@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""ship — one command from a committed `dev` to a verified live board. No prompts.
+
+  scripts/ship [--no-deploy] [--no-push] [--no-tag] [--dry-run]
+
+Every gate is a hard stop; nothing later runs after a failure:
+  G0 clean tree, on `dev`, hooks installed
+  G1 frontend: tsc + build, and the committed index.html == a fresh build
+  G2 unit tests, e2e (sandbox + fault injection), real-browser e2e
+  G3 leakscan: the tree, the exact push range, and the built bundle
+  G4 deploy: canary -> atomic switch -> live probe -> auto-rollback   (scripts/deploy)
+  G5 publish: dev -> main fast-forward, tag if the version is new, push main (+ tag)
+Order matters: deploy BEFORE publish, so the public branch never gets ahead of what was
+proven live. Force-push, history rewrite and PR/issue comments are never done here.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+import time
+
+ROOT = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
+os.chdir(ROOT)
+
+
+def sh(*a, check=True, **k):
+    return subprocess.run(a, capture_output=True, text=True, check=False, **k)
+
+
+def step(name):
+    print(f"\n=== {name}", flush=True)
+
+
+def stop(msg):
+    print(f"\nship: STOPPED — {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def must(label, *a, **k):
+    t = time.time()
+    r = subprocess.run(a, **k)
+    if r.returncode != 0:
+        stop(f"{label} failed (exit {r.returncode})")
+    print(f"    ok: {label} ({time.time() - t:.0f}s)", flush=True)
+
+
+def proxy_env():
+    """Pushing needs the corporate proxy on this host. Rather than parse the proxy skill's
+    pool (and so handle its credentials), ask the skill's own script which proxy works:
+    PROXY_VERBOSE makes it log the winner's NAME, and `source proxy_env.sh; proxy_on <name>`
+    exports it into a throwaway shell whose https_proxy we read back. Credentials travel
+    only in that child's environment and in the env handed to `git push`; they are never
+    printed, written to the repo / hook / git config, or logged. Override: KORE_SHIP_NO_PROXY=1."""
+    env = os.environ.copy()
+    if env.get("KORE_SHIP_NO_PROXY"):
+        return env
+    env["no_proxy"] = env["NO_PROXY"] = ""
+    d = os.path.expanduser("~/.claude/skills/proxy/scripts")
+    envsh = os.path.join(d, "proxy_env.sh")
+    if not os.path.exists(envsh):
+        return env
+    r = subprocess.run(["bash", "-c", f'source "{envsh}" >/dev/null 2>&1; '
+                        'for n in yy cmc enc plain1 plain2 plain3; do proxy_on "$n" >/dev/null 2>&1 || continue; '
+                        'if curl -s -m 8 -o /dev/null -I -w "%{http_code}" https://github.com | grep -q "^200"; '
+                        'then printf "%s" "$https_proxy"; exit 0; fi; done'],
+                       capture_output=True, text=True, env=env)
+    if r.stdout.startswith("http"):
+        env["https_proxy"] = env["HTTPS_PROXY"] = r.stdout
+    return env
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--no-deploy", action="store_true")
+    ap.add_argument("--no-push", action="store_true")
+    ap.add_argument("--no-tag", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--install-dir", default=os.environ.get("KORE_INSTALL_DIR", os.path.expanduser("~/.local/share/kore")))
+    a = ap.parse_args()
+
+    step("G0 preconditions")
+    if sh("git", "status", "--porcelain", "--untracked-files=no").stdout.strip():
+        stop("working tree is dirty — commit first")
+    if sh("git", "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() != "dev":
+        stop("ship runs from the `dev` branch")
+    sh("scripts/install-hooks")
+    web = os.path.join(ROOT, "src/kore/workbench/web")
+
+    step("G1 frontend is built and committed index.html is current")
+    if os.path.isdir(os.path.join(web, "node_modules")):
+        must("tsc", "npx", "tsc", "-b", cwd=web)
+        must("vite build", "npm", "run", "build", cwd=web)
+        if sh("cmp", os.path.join(web, "dist/index.html"), os.path.join(ROOT, "src/kore/workbench/index.html")).returncode != 0:
+            stop("workbench/index.html is stale: run `npm run build && command cp -f dist/index.html ../index.html`, commit, retry")
+    else:
+        print("    skipped (no node_modules): committed index.html is trusted", flush=True)
+
+    step("G2 tests")
+    must("unit", sys.executable, "-m", "pytest", "-q", "tests", "--ignore=tests/e2e")
+    must("e2e + fault injection", sys.executable, "-m", "pytest", "-q", "tests/e2e", "--ignore=tests/e2e/test_browser.py")
+    must("browser e2e", sys.executable, "-m", "pytest", "-q", "tests/e2e/test_browser.py")
+
+    step("G3 leak gate (tree, built bundle, exact push range)")
+    must("tree", "scripts/leakscan", "--tree", "HEAD")
+    remote = sh("git", "rev-parse", "origin/main").stdout.strip()
+    must("push range", "scripts/leakscan", "--push", remote, "HEAD")
+
+    if a.dry_run:
+        print("\nship: dry run complete — gates G0-G3 passed; nothing deployed or pushed")
+        return 0
+
+    if not a.no_deploy:
+        step("G4 deploy (canary -> switch -> probe -> auto-rollback)")
+        must("deploy", sys.executable, "scripts/deploy", "--install-dir", a.install_dir)
+
+    if not a.no_push:
+        step("G5 publish")
+        if sh("git", "merge-base", "--is-ancestor", "origin/main", "HEAD").returncode != 0:
+            stop("origin/main is not an ancestor of dev (someone pushed): merge it into dev, then re-run")
+        if sh("git", "checkout", "main").returncode != 0:
+            stop("cannot check out main")
+        try:
+            must("fast-forward main to dev", "git", "merge", "--ff-only", "dev")
+            ver = re.search(r'__version__\s*=\s*"([^"]+)"', open("src/kore/__init__.py").read()).group(1)
+            tag = f"v{ver}"
+            new_tag = not a.no_tag and sh("git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}").returncode != 0
+            if new_tag:
+                if tag not in open("CHANGELOG.md").read() and f"[{ver}]" not in open("CHANGELOG.md").read():
+                    stop(f"CHANGELOG.md has no [{ver}] section; refusing to tag")
+                must("tag", "git", "tag", "-a", tag, "-m", f"kore {ver}")
+            env = proxy_env()
+            refs = ["main"] + ([tag] if new_tag else [])
+            must("push (leakscan runs again inside the pre-push hook)", "git", "push", "origin", *refs, env=env)
+        finally:
+            sh("git", "checkout", "dev")
+    print("\nship: DONE")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

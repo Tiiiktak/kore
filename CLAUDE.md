@@ -5,6 +5,12 @@ engine. `CONTRIBUTING.md` has the module layout, the two token domains, the rout
 contract, and the release model — read it; this file is the fast path for common tasks.
 Keep the runtime stdlib-only.
 
+## Ship it
+
+`scripts/ship` is the definition of done: gates → deploy (canary, auto-rollback) → publish.
+Read `docs/DEVELOPMENT.md` (method) and `docs/LESSONS.md` (every incident, each tied to a test).
+Never push anything that has not passed `scripts/leakscan`; hooks enforce it, don't bypass them.
+
 ## Commands
 
 Backend (Python, stdlib + pytest):
