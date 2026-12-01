@@ -445,6 +445,15 @@ _stream_mu = threading.Lock()
 _streams_open = 0
 
 
+def _log_tap_end(node_ip: str, name: str, reason: str) -> None:
+    """A tap ended on its own (not because the viewer let go). The browser gets the
+    reason in an `err` frame; this puts it in the board log too, with a time, so a
+    terminal that "keeps disconnecting" can be traced after the fact."""
+    sys.stderr.write(f"[workbench] {time.strftime('%Y-%m-%d %H:%M:%S')} tap ended "
+                     f"{node_ip}/{name}: {reason}\n")
+    sys.stderr.flush()
+
+
 # ============================================================ WebSocket (RFC 6455)
 #
 # One multiplexed, READ-ONLY output transport for the dashboard. A browser showing N
@@ -1472,8 +1481,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 except queue.Empty:
                     continue
                 if not raw:
+                    _log_tap_end(node_ip, name, f"tap 子进程 stdout 到头，没有 e 行（rc={child.poll()}）")
                     self._sse_frame("err", {"error": "tap 子进程没了（看板子的 stderr）"})
                     return
+                if raw.startswith(b"e"):
+                    _log_tap_end(node_ip, name, raw[1:].strip().decode("utf8", "replace"))
                 if not self._tap_relay(raw):
                     return
         except (BrokenPipeError, ConnectionResetError, OSError):
@@ -1788,9 +1800,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 elif kind == b"h":
                     continue                     # tap heartbeat; WS has its own ping
                 elif kind == b"e":
+                    _log_tap_end(node_ip, name, rest.decode("utf8", "replace"))
                     send_json({"t": "err", "id": sid,
                                "error": rest.decode("utf8", "replace")})
                     break
+            else:
+                if not stop.is_set():
+                    _log_tap_end(node_ip, name, f"tap 子进程 stdout 到头，没有 e 行（rc={child.poll()}）")
         except (OSError, ValueError):
             pass
         except Exception as exc:                 # noqa: BLE001 - one sub's fault, say it

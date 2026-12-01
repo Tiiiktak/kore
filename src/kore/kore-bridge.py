@@ -523,12 +523,80 @@ def summarize(node_ip: str, name: str) -> str:
 # ---------------------------------------------------------------- registry (disk)
 
 
-def load_registry() -> dict[str, Any]:
+def _read_registry_file() -> dict[str, Any]:
+    """Direct read. Only for the write path (register/unregister); readers use
+    load_registry(), which never blocks the caller on the file."""
     try:
         with open(REGISTRY_FILE) as f:
-            return json.load(f)
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
     except (OSError, json.JSONDecodeError):
         return {}
+
+
+# REGISTRY_FILE lives in KORE_STATE_HOME (~/.kore), which can be on NFS/GPFS, and
+# kore_list() reads it on every roster poll. An open() that stalls there wedged the
+# resident read agent past its deadline and got it SIGKILLed, so the board showed
+# sessions dropping out. So readers get an in-memory copy. A background thread
+# re-checks the file (stat, then re-read only if mtime/size changed) at most every
+# REGISTRY_RECHECK_S, and a caller waits for that check only briefly. A stalled
+# mount makes the copy stale; it never makes the caller wait. The writer is another
+# process (the write agent), so the re-check is still needed. Stale data costs
+# little: the roster takes the session list from tmux, and the registry only adds
+# role/cwd.
+REGISTRY_RECHECK_S = 2.0
+REGISTRY_WAIT_S = 0.5          # wait for a re-check when a copy already exists
+REGISTRY_FIRST_WAIT_S = 10.0   # wait for the first load (no copy yet)
+_reg_mu = threading.Lock()
+_reg_cache: dict[str, Any] = {"data": None, "sig": None, "checked": 0.0, "thread": None}
+
+
+def _registry_refresh() -> None:
+    try:
+        try:
+            st = os.stat(REGISTRY_FILE)
+            sig: Any = (st.st_mtime_ns, st.st_size)
+        except FileNotFoundError:
+            sig = "missing"
+        except OSError:
+            return                              # keep the copy we have; retry later
+        with _reg_mu:
+            if sig == _reg_cache["sig"] and _reg_cache["data"] is not None:
+                return
+        if sig == "missing":
+            data: dict[str, Any] | None = {}
+        else:
+            try:
+                with open(REGISTRY_FILE) as f:
+                    d = json.load(f)
+                data = d if isinstance(d, dict) else {}
+            except (OSError, json.JSONDecodeError):
+                data = None                     # torn/unreadable: keep the old copy
+        if data is not None:
+            with _reg_mu:
+                _reg_cache["data"], _reg_cache["sig"] = data, sig
+    finally:
+        with _reg_mu:
+            _reg_cache["thread"] = None
+
+
+def load_registry() -> dict[str, Any]:
+    """name -> {node_ip, cwd, role, created_at}, as a copy. Never blocks on the file for
+    longer than REGISTRY_WAIT_S once a first copy exists."""
+    with _reg_mu:
+        have = _reg_cache["data"] is not None
+        fresh = have and time.monotonic() - _reg_cache["checked"] < REGISTRY_RECHECK_S
+        t = _reg_cache["thread"]
+        if not fresh and t is None:
+            _reg_cache["checked"] = time.monotonic()
+            t = threading.Thread(target=_registry_refresh, daemon=True, name="kore-registry")
+            _reg_cache["thread"] = t
+            t.start()
+    if not fresh and t is not None:
+        t.join(REGISTRY_WAIT_S if have else REGISTRY_FIRST_WAIT_S)
+    with _reg_mu:
+        data = _reg_cache["data"] or {}
+        return {k: dict(v) if isinstance(v, dict) else v for k, v in data.items()}
 
 
 def save_registry(reg: dict[str, Any]) -> None:
@@ -537,10 +605,14 @@ def save_registry(reg: dict[str, Any]) -> None:
     with open(tmp, "w") as f:
         json.dump(reg, f, ensure_ascii=False, indent=2)
     os.replace(tmp, REGISTRY_FILE)
+    with _reg_mu:
+        # This process sees its own write at once. sig=None makes the next re-check
+        # read the file again, which also picks up the new mtime.
+        _reg_cache["data"], _reg_cache["sig"] = dict(reg), None
 
 
 def register(name: str, node_ip: str, cwd: str, role: str) -> None:
-    reg = load_registry()
+    reg = _read_registry_file()
     reg[name] = {
         "node_ip": node_ip,
         "cwd": cwd,
@@ -551,7 +623,7 @@ def register(name: str, node_ip: str, cwd: str, role: str) -> None:
 
 
 def unregister(name: str) -> None:
-    reg = load_registry()
+    reg = _read_registry_file()
     if reg.pop(name, None) is not None:
         save_registry(reg)
 

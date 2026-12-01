@@ -1477,7 +1477,9 @@ def _agent_log_write(role: _Role, line: str) -> None:
         pass
     try:
         with open(role.log, "a", encoding="utf-8") as f:
-            f.write(line if line.endswith("\n") else line + "\n")
+            # A time on every line: without it, a retire/SIGKILL burst cannot be lined up
+            # with the board log or the tap ledger.
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + line.rstrip("\n") + "\n")
     except OSError:
         pass        # a log write must never be the reason a job fails
 
