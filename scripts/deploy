@@ -132,7 +132,11 @@ def main() -> int:
         with open(os.path.join(build, ".kore-install"), "w") as f:
             f.write(f"method=script\nversion={sha}\nrepo=local\nbin_dir={a.bin_dir}\n")
         say("canary: boot this exact build on a spare port with throwaway state")
-        env = {**os.environ, "KORE_UNDER_TEST": "1", "KORE_UNDER_TEST_ROOT": build}
+        # A canary must not inherit the live board's identity: any KORE_*/WB_* var (state
+        # home, port, token file, allowlist) would point the throwaway board at the real one.
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("KORE_", "WB_", "RSI_")) and k not in ("TMUX", "TMUX_PANE")}
+        env.update({"KORE_UNDER_TEST": "1", "KORE_UNDER_TEST_ROOT": build})
         r = subprocess.run([py, "-m", "pytest", "-q", "-x", "tests/e2e/test_canary.py"], cwd=build, env=env,
                            capture_output=True, text=True, timeout=300)
         if r.returncode != 0:
