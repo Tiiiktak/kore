@@ -438,7 +438,7 @@ def test_extra_roots_browsable_and_listed(env, tmp_path):
     (work / "proj").mkdir(parents=True)
     (work / "proj" / "a.txt").write_text("hi")
     (tmp_path / "other").mkdir()
-    env["env"]["KORE_FS_ROOTS"] = os.pathsep.join([str(work), "relative/ignored"])
+    env["env"]["KORE_FS_ROOTS"] = str(work)
     r = run(env, op="roots", prefix="")
     assert r["ok"] is True
     assert [x["path"] for x in r["roots"]] == [real(env["home"]), real(work)]
@@ -509,3 +509,15 @@ def test_cwd_pick_still_denies_secrets(env, tmp_path):
     r = run(env, op="list", path=str(env["home"] / ".ssh"), prefix="", cwd_pick=True,
             cwd_roots=[str(env["home"])])
     assert r["ok"] is False or r.get("refused")
+
+
+def test_relative_entry_in_fs_deny_fails_closed(env, tmp_path):
+    """LESSON fs-deny-silent-drop: a mistyped (relative) KORE_FS_DENY entry used to be dropped,
+    leaving the directory the owner meant to protect fully browsable."""
+    work = tmp_path / "work"
+    (work / "creds").mkdir(parents=True)
+    env["env"]["KORE_FS_ROOTS"] = str(work)
+    env["env"]["KORE_FS_DENY"] = "creds"                      # relative: a typo
+    assert "refused" in run(env, op="list", path=str(work / "creds"))
+    assert "refused" in run(env, op="roots", prefix="")
+    assert "refused" in runw(env, op="mkdir", path=str(work / "new"))

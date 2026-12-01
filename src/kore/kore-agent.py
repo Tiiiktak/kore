@@ -285,7 +285,12 @@ class PaneTap:
                               b"%session-window-changed", b"%window-add")):
             self.recheck = True
             self.ev.set()
-        elif line.startswith((b"%exit", b"%session-closed", b"%unlinked-window-close")):
+        elif line == b"%exit" or line.startswith(b"%exit "):
+            # The ONLY end-of-stream signal: tmux sends it when THIS control client is done
+            # (its session was killed, or it was detached). `%unlinked-window-close` is NOT
+            # one — tmux sends it to every control client whenever a window not linked to
+            # the attached session closes ANYWHERE on the server, so treating it as death
+            # made every terminal reattach each time an unrelated session closed a window.
             self.dead = self.dead or "对面的 tmux 说 %exit —— session 关了或者被 kill 了"
             self.ev.set()
 

@@ -149,3 +149,45 @@ def test_board_restart_preserves_sessions_and_token():
         assert open(os.path.join(b.env["KORE_STATE_HOME"], "wb.token")).read().strip() == tok
         s, d, _ = roster(b)
         assert s == 200 and any(x["name"] == PREFIX + "keep" for x in d["sessions"])
+
+
+def test_closing_a_window_in_ANOTHER_session_does_not_end_this_tap():
+    """LESSON tap-false-exit: tmux sends %unlinked-window-close to every control client when
+    a window that is not linked to its session closes anywhere on the server. The tap read
+    that as 'my session is gone', so terminals reattached every time some other session
+    closed a window — the 'keeps disconnecting' report."""
+    with board() as b:
+        b.new_session("watched", cmd="cat")
+        b.new_session("other", cmd="cat")
+        assert b.tmux("new-window", "-t", PREFIX + "other", "cat").returncode == 0
+        ws = WS(b)
+        ws.send_json({"t": "sub", "id": "w1", "node_ip": NODE, "name": PREFIX + "watched"})
+        assert ws.collect(lambda fr: any(f.get("t") == "hello" for f in fr), 15)
+        for _ in range(3):                                   # churn windows elsewhere
+            b.tmux("new-window", "-t", PREFIX + "other", "cat")
+            time.sleep(0.4)
+            b.tmux("kill-window", "-t", PREFIX + "other:{end}")
+            time.sleep(0.4)
+        got = ws.collect(lambda fr: any(f.get("t") in ("err", "end") for f in fr), 4)
+        assert not [f for f in got if f.get("t") in ("err", "end")], \
+            f"tap was ended by an unrelated session's window closing: {got}"
+        assert "tap ended" not in b.log()
+        # and it still streams
+        b.post("/api/kore/input", {"node_ip": NODE, "name": "watched", "hex": "71 71 0d",
+                                   "confirm": f"input:{NODE}:{PREFIX}watched", "echo": False})
+        got = ws.collect(lambda fr: b"qq" in b"".join(
+            __import__("base64").b64decode(f.get("b64", "")) for f in fr if f.get("t") == "out"), 10)
+        assert any(f.get("t") == "out" for f in got)
+        ws.close()
+
+
+def test_killing_the_watched_session_itself_still_ends_the_tap():
+    with board() as b:
+        b.new_session("victim", cmd="cat")
+        ws = WS(b)
+        ws.send_json({"t": "sub", "id": "v1", "node_ip": NODE, "name": PREFIX + "victim"})
+        ws.collect(lambda fr: any(f.get("t") == "hello" for f in fr), 15)
+        b.tmux("kill-session", "-t", PREFIX + "victim")
+        got = ws.collect(lambda fr: any(f.get("t") in ("err", "end") for f in fr), 15)
+        assert any(f.get("t") in ("err", "end") for f in got), got
+        ws.close()

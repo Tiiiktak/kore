@@ -6,6 +6,17 @@ All notable changes to **kore** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.2] — 2026-12-01
+
+### Fixed
+- **Terminals no longer reattach on their own while their session is alive.** The live-stream tap
+  treated tmux's `%unlinked-window-close` — sent to every control client whenever a window in
+  any *other* session closes — as "this session is gone", so busy hosts saw reconnects every
+  minute or two. Only `%exit` ends a stream now.
+- `KORE_FS_DENY` / `KORE_FS_ROOTS`: a non-absolute entry used to be silently dropped, weakening
+  the deny list. The file browser now refuses everything until the value is fixed.
+- README: extra roots are writable when the allowlist's `fs` ops are enabled.
+
 ## [0.6.1] — 2026-12-01
 
 ### Fixed

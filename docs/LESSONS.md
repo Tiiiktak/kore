@@ -76,3 +76,21 @@ it; the "registry" was never registered, so the FIFO was never opened).
 **Rule:** after writing a regression test, run it against the pre-fix code and watch it FAIL.
 A test that has never been red proves nothing.
 **Test:** tests/e2e/test_fault_injection.py::test_roster_survives_a_hung_state_mount
+
+## tap-false-exit
+**Symptom:** terminals kept reattaching every minute or two while their session was alive; the
+server log showed hundreds of "tmux said %exit — session closed or killed" for live sessions.
+**Cause:** the tap treated `%unlinked-window-close` as "my session is gone". tmux sends that to
+every control client whenever a window not linked to its session closes anywhere on the server.
+**Rule:** end a stream only on the notification that means exactly that (`%exit`). Never infer
+death from a server-wide event. And: if you add logging for a mystery, read it the next day —
+the 431 log lines already named the culprit.
+**Test:** tests/e2e/test_fault_injection.py::test_closing_a_window_in_ANOTHER_session_does_not_end_this_tap
+
+## fs-deny-silent-drop
+**Symptom:** (found in review, shipped anyway, fixed in the next release) a mistyped relative
+entry in `KORE_FS_DENY` was dropped without a word, leaving the directory fully browsable.
+**Cause:** the env parser kept only absolute paths and discarded the rest.
+**Rule:** a deny list must fail closed. Never silently ignore part of a security setting; refuse
+to operate until it is fixed. And do not merge a known defect with a note to "ask the author".
+**Test:** tests/test_fs_api.py::test_relative_entry_in_fs_deny_fails_closed

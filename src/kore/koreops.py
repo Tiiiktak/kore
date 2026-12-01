@@ -802,6 +802,10 @@ def homes():
 def env_paths(name):
     return [os.path.normpath(x) for x in (os.environ.get(name) or "").split(os.pathsep) if x.startswith("/")]
 EXTRA_ROOTS = env_paths("KORE_FS_ROOTS")
+# A deny list that silently drops an entry denies less than its owner thinks. Any non-absolute
+# entry in KORE_FS_DENY / KORE_FS_ROOTS makes the whole browser refuse (fail closed) until fixed.
+BAD_FS_ENV = [x for n in ("KORE_FS_DENY", "KORE_FS_ROOTS")
+              for x in (os.environ.get(n) or "").split(os.pathsep) if x and not x.startswith("/")]
 SYS_DIRS = ("/proc", "/sys", "/dev")
 SECRET_DIRS = []
 for h in homes() + EXTRA_ROOTS:
@@ -1039,6 +1043,8 @@ def do_readb():
          "data": base64.b64encode(data).decode("ascii")})
 try:
     OP = A.get("op")
+    if BAD_FS_ENV:
+        refuse("KORE_FS_DENY/KORE_FS_ROOTS 里有非绝对路径 %r —— 为了不让 deny 悄悄失效，文件浏览整体拒绝，请修正后重启" % BAD_FS_ENV[0])
     if OP == "roots":
         out({"ok": True, "roots": [{k: v for k, v in r.items() if k != "_raw"} for r in roots()]})
     elif OP == "list":
@@ -1161,6 +1167,10 @@ def homes():
 def env_paths(name):
     return [os.path.normpath(x) for x in (os.environ.get(name) or "").split(os.pathsep) if x.startswith("/")]
 EXTRA_ROOTS = env_paths("KORE_FS_ROOTS")
+# A deny list that silently drops an entry denies less than its owner thinks. Any non-absolute
+# entry in KORE_FS_DENY / KORE_FS_ROOTS makes the whole browser refuse (fail closed) until fixed.
+BAD_FS_ENV = [x for n in ("KORE_FS_DENY", "KORE_FS_ROOTS")
+              for x in (os.environ.get(n) or "").split(os.pathsep) if x and not x.startswith("/")]
 SYS_DIRS = ("/proc", "/sys", "/dev")
 SECRET_DIRS = []
 for h in homes() + EXTRA_ROOTS:
@@ -1296,6 +1306,8 @@ def do_put():
          "size": int(size), "append": append})
 try:
     OP = A.get("op")
+    if BAD_FS_ENV:
+        refuse("KORE_FS_DENY/KORE_FS_ROOTS 里有非绝对路径 %r —— 为了不让 deny 悄悄失效，文件浏览整体拒绝，请修正后重启" % BAD_FS_ENV[0])
     if OP == "mkdir":
         do_mkdir()
     elif OP == "rename":
