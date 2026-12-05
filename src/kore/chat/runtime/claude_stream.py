@@ -18,6 +18,11 @@ import threading
 from typing import Any, Callable
 
 from ..events import make_event
+from ..providers.claude import (
+    _make_unified_diff,
+    _one_line,
+    _tool_summary,
+)
 
 
 class ClaudeStreamError(RuntimeError):
@@ -93,6 +98,30 @@ def translate_claude_message(
 
     if msg_type == "system":
         subtype = str(msg.get("subtype") or "system")
+        if subtype in ("hook_started", "hook_response"):
+            return events
+        if subtype == "api_retry":
+            attempt = msg.get("attempt", "?")
+            max_retries = msg.get("max_retries", "?")
+            error_status = msg.get("error_status")
+            if error_status is None or error_status == "":
+                error_status = msg.get("error") or ""
+            detail = (
+                f"API 重试 {attempt}/{max_retries} ({error_status})"
+                if error_status != ""
+                else f"API 重试 {attempt}/{max_retries}"
+            )
+            events.append(
+                make_event(
+                    "status",
+                    session_id=sid,
+                    seq=_seq(),
+                    provider=provider,
+                    state="busy",
+                    detail=detail,
+                )
+            )
+            return events
         state = "ready" if subtype == "init" else subtype
         events.append(
             make_event(
@@ -143,15 +172,22 @@ def translate_claude_message(
         elif inner_type == "content_block_start":
             block = inner.get("content_block") if isinstance(inner.get("content_block"), dict) else {}
             if block.get("type") == "tool_use":
+                tool_call_id = str(block.get("id") or "")
+                tool_name = str(block.get("name") or "tool")
+                tool_input = block.get("input")
+                summary = _tool_summary(tool_name, tool_input) if isinstance(tool_input, dict) else ""
                 events.append(
                     make_event(
                         "tool_start",
                         session_id=sid,
                         seq=_seq(),
                         provider=provider,
-                        tool_call_id=str(block.get("id") or ""),
-                        tool=str(block.get("name") or "tool"),
-                        input=block.get("input"),
+                        tool_id=tool_call_id,
+                        tool_call_id=tool_call_id,
+                        name=tool_name,
+                        tool=tool_name,
+                        summary=summary or None,
+                        input=tool_input,
                         status="running",
                     )
                 )
@@ -207,14 +243,18 @@ def translate_claude_message(
                     tool_call_id = str(block.get("id") or "")
                     tool_name = str(block.get("name") or "tool")
                     tool_input = block.get("input")
+                    summary = _tool_summary(tool_name, tool_input) if isinstance(tool_input, dict) else ""
                     events.append(
                         make_event(
                             "tool_start",
                             session_id=sid,
                             seq=_seq(),
                             provider=provider,
+                            tool_id=tool_call_id,
                             tool_call_id=tool_call_id,
+                            name=tool_name,
                             tool=tool_name,
+                            summary=summary or None,
                             input=tool_input,
                             status="running",
                         )
@@ -222,16 +262,41 @@ def translate_claude_message(
                     if tool_name.lower() in _FILE_WRITE_TOOLS and isinstance(tool_input, dict):
                         file_path = tool_input.get("file_path") or tool_input.get("path") or tool_input.get("notebook_path")
                         if file_path:
+                            fpath = str(file_path)
                             action = "write" if tool_name.lower() in ("write", "create") else "edit"
+                            fc_kind = "create" if action == "write" else "edit"
+                            diff_str = ""
+                            if tool_name.lower() == "edit" or (
+                                "old_string" in tool_input or "new_string" in tool_input
+                            ):
+                                diff_str = _make_unified_diff(
+                                    fpath,
+                                    str(tool_input.get("old_string") or ""),
+                                    str(tool_input.get("new_string") or ""),
+                                )
+                            elif tool_name.lower() == "multiedit" and isinstance(tool_input.get("edits"), list):
+                                parts = [
+                                    _make_unified_diff(
+                                        fpath,
+                                        str(ed.get("old_string") or ""),
+                                        str(ed.get("new_string") or ""),
+                                    )
+                                    for ed in tool_input["edits"]
+                                    if isinstance(ed, dict)
+                                ]
+                                diff_str = "\n".join(p for p in parts if p)
                             events.append(
                                 make_event(
                                     "file_change",
                                     session_id=sid,
                                     seq=_seq(),
                                     provider=provider,
-                                    path=str(file_path),
+                                    path=fpath,
                                     tool=tool_name,
+                                    tool_id=tool_call_id,
                                     tool_call_id=tool_call_id,
+                                    kind=fc_kind,
+                                    diff=diff_str,
                                     action=action,
                                 )
                             )
@@ -254,13 +319,15 @@ def translate_claude_message(
         if isinstance(content, list):
             for block in content:
                 if isinstance(block, dict) and block.get("type") == "tool_result":
+                    tool_use_id = str(block.get("tool_use_id") or "")
                     events.append(
                         make_event(
                             "tool_result",
                             session_id=sid,
                             seq=_seq(),
                             provider=provider,
-                            tool_call_id=str(block.get("tool_use_id") or ""),
+                            tool_id=tool_use_id,
+                            tool_call_id=tool_use_id,
                             output=_extract_tool_result_text(block.get("content")),
                             is_error=bool(block.get("is_error", False)),
                             status="failed" if block.get("is_error") else "completed",
@@ -315,9 +382,21 @@ def translate_claude_message(
         req = msg.get("request") if isinstance(msg.get("request"), dict) else {}
         tool_name = str(req.get("tool_name") or req.get("tool") or req.get("subtype") or "tool")
         tool_input = req.get("input") if "input" in req else req.get("tool_input")
+        description = ""
+        if isinstance(tool_input, dict):
+            description = _tool_summary(tool_name, tool_input)
+            if not description and tool_input:
+                try:
+                    description = _one_line(json.dumps(tool_input, ensure_ascii=False), 240)
+                except (TypeError, ValueError):
+                    description = ""
+        elif isinstance(tool_input, str) and tool_input.strip():
+            description = _one_line(tool_input, 240)
+        if not description:
+            description = _one_line(str(req.get("description") or req.get("subtype") or tool_name), 240)
         options = [
-            {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
-            {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+            {"id": "allow", "label": "Allow", "optionId": "allow", "name": "Allow", "kind": "allow_once"},
+            {"id": "deny", "label": "Deny", "optionId": "deny", "name": "Deny", "kind": "reject_once"},
         ]
         events.append(
             make_event(
@@ -326,7 +405,9 @@ def translate_claude_message(
                 seq=_seq(),
                 provider=provider,
                 request_id=request_id,
+                tool_name=tool_name,
                 tool=tool_name,
+                description=description,
                 input=tool_input,
                 subtype=req.get("subtype"),
                 options=options,
@@ -349,7 +430,7 @@ class ClaudeStreamSession:
         resume_id: str = "",
         fork_session: bool = False,
         permission_mode: str = "",
-        include_partial_messages: bool = False,
+        include_partial_messages: bool = True,
         env: dict[str, str] | None = None,
         provider: str = "claude",
         on_event: Callable[[dict[str, Any]], None] | None = None,
@@ -456,6 +537,8 @@ class ClaudeStreamSession:
             if self._closed:
                 raise ClaudeStreamError("cannot start a closed ClaudeStreamSession")
             proc_env = os.environ.copy()
+            for _k in ("TMUX", "TMUX_PANE", "KORE_SESSION"):
+                proc_env.pop(_k, None)
             if self.env:
                 proc_env.update(self.env)
             self._proc = subprocess.Popen(

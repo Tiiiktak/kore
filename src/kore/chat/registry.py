@@ -4,9 +4,11 @@ Pure Python standard library.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
+import time
 from typing import Any
 
 from .providers import (
@@ -19,6 +21,9 @@ from .transcript import (
     DEFAULT_MAX_READ_BYTES,
     DEFAULT_PAGE_MAX_BYTES,
     IncrementalJsonlReader,
+    _claude_project_slugs,
+    allowed_transcript_roots,
+    resolve_provider_transcript,
     validate_transcript_path,
 )
 
@@ -90,23 +95,32 @@ def detect_provider(
     hook_meta: dict[str, Any] | None = None,
 ) -> str:
     """Detect chat provider ('claude', 'agy', 'codex', or 'shell')."""
+    from_cmd = _detect_from_command(command)
+
     if isinstance(hook_meta, dict):
-        explicit = str(hook_meta.get("provider") or "").strip().lower()
+        tpath = str(hook_meta.get("transcript_path") or "").replace("\\", "/").lower()
+        # AGY can trigger Claude-compatible hooks; transcript path or live command `agy`
+        # must always normalize to "agy" rather than "claude".
+        if "antigravity-cli/brain/" in tpath:
+            return "agy"
+        if from_cmd == "agy":
+            return "agy"
+
+        explicit = str(hook_meta.get("provider") or hook_meta.get("agent") or "").strip().lower()
         if explicit in _PROVIDER_MAP:
             return _PROVIDER_MAP[explicit].provider
 
-        tpath = str(hook_meta.get("transcript_path") or "").replace("\\", "/").lower()
         if "/.claude/projects/" in tpath:
             return "claude"
-        if "/.gemini/antigravity-cli/brain/" in tpath:
-            return "agy"
         if "/.codex/sessions/" in tpath:
             return "codex"
+
+        if from_cmd:
+            return from_cmd
 
         if hook_meta.get("hook_event_name") or hook_meta.get("claude_session_id"):
             return "claude"
 
-    from_cmd = _detect_from_command(command)
     if from_cmd:
         return from_cmd
 
@@ -115,6 +129,219 @@ def detect_provider(
         return from_title
 
     return "shell"
+
+
+_CLAUDE_DISCOVER_MAX_AGE_S = 7 * 86400.0
+
+
+def _collect_claimed_transcripts(
+    agent_state_dir: str,
+    *,
+    exclude_session: str = "",
+    live_sessions: set[str] | None = None,
+) -> set[str]:
+    """Collect realpaths of transcripts already claimed by other sessions in agent-state/.
+
+    Reads only the flat host-local `agent-state/` directory (never recursive, never $HOME).
+    """
+    claimed: set[str] = set()
+    if not agent_state_dir or not os.path.isdir(agent_state_dir):
+        return claimed
+    try:
+        entries = list(os.scandir(agent_state_dir))
+    except OSError:
+        return claimed
+
+    for entry in entries:
+        if not entry.name.endswith(".json"):
+            continue
+        try:
+            if not entry.is_file(follow_symlinks=True):
+                continue
+        except OSError:
+            continue
+        stem = entry.name[:-5]
+        base_sess = stem.split("__p", 1)[0]
+        if exclude_session and (stem == exclude_session or base_sess == exclude_session):
+            continue
+        if live_sessions is not None and base_sess not in live_sessions:
+            continue
+        try:
+            with open(entry.path, "r", encoding="utf-8") as fh:
+                rec = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(rec, dict):
+            continue
+        if str(rec.get("state") or "").lower() == "ended":
+            continue
+        tp = rec.get("transcript_path")
+        if isinstance(tp, str) and tp.strip():
+            claimed.add(os.path.realpath(os.path.expanduser(tp.strip())))
+        panes = rec.get("panes")
+        if isinstance(panes, dict):
+            for sub in panes.values():
+                if isinstance(sub, dict) and str(sub.get("state") or "").lower() != "ended":
+                    stp = sub.get("transcript_path")
+                    if isinstance(stp, str) and stp.strip():
+                        claimed.add(os.path.realpath(os.path.expanduser(stp.strip())))
+    return claimed
+
+
+def _discover_claude_transcript(
+    cwd: str,
+    *,
+    session_name: str = "",
+    agent_state_dir: str = "",
+    claimed_paths: set[str] | None = None,
+    extra_roots: list[str] | None = None,
+    live_sessions: set[str] | None = None,
+    max_age_s: float = _CLAUDE_DISCOVER_MAX_AGE_S,
+) -> tuple[str, str]:
+    """O(1) single-directory discovery of a Claude Code transcript from *cwd*.
+
+    Never globs `$HOME` or recurses: only scans `~/.claude/projects/<slug>` via `os.scandir`.
+    Excludes `agent-*` subagent files and transcripts already claimed by another session's
+    hook metadata in `agent-state/`. Picks the most recently modified `.jsonl` (within
+    `max_age_s`, or the sole file if only one exists).
+    """
+    if not cwd or not isinstance(cwd, str):
+        return "", ""
+    slugs = _claude_project_slugs(cwd)
+    if not slugs:
+        return "", ""
+
+    claimed: set[str] = set()
+    if claimed_paths:
+        for p in claimed_paths:
+            if isinstance(p, str) and p.strip():
+                claimed.add(os.path.realpath(os.path.expanduser(p.strip())))
+    if agent_state_dir:
+        claimed.update(
+            _collect_claimed_transcripts(
+                agent_state_dir,
+                exclude_session=session_name,
+                live_sessions=live_sessions,
+            )
+        )
+
+    roots = allowed_transcript_roots(provider="claude", extra_roots=extra_roots)
+    now = time.time()
+    seen_dirs: set[str] = set()
+
+    for root in roots:
+        for slug in slugs:
+            proj_dir = os.path.join(root, slug)
+            if proj_dir in seen_dirs or not os.path.isdir(proj_dir):
+                continue
+            seen_dirs.add(proj_dir)
+            candidates: list[tuple[float, str, str]] = []
+            try:
+                with os.scandir(proj_dir) as it:
+                    for entry in it:
+                        name = entry.name
+                        if not name.endswith(".jsonl") or name.startswith("agent-"):
+                            continue
+                        try:
+                            if not entry.is_file(follow_symlinks=True):
+                                continue
+                            st = entry.stat(follow_symlinks=True)
+                        except OSError:
+                            continue
+                        try:
+                            validated = validate_transcript_path(
+                                entry.path,
+                                provider="claude",
+                                extra_roots=extra_roots,
+                            )
+                        except ValueError:
+                            continue
+                        if validated in claimed:
+                            continue
+                        candidates.append((float(st.st_mtime), validated, name[:-6]))
+            except OSError:
+                continue
+
+            if not candidates:
+                continue
+            candidates.sort(key=lambda x: x[0], reverse=True)
+            if len(candidates) == 1:
+                _, best_path, best_sid = candidates[0]
+                return best_path, best_sid
+            recent = [c for c in candidates if (now - c[0]) <= max_age_s]
+            if recent:
+                _, best_path, best_sid = recent[0]
+                return best_path, best_sid
+
+    return "", ""
+
+
+def resolve_session(
+    session: str = "",
+    *,
+    provider: str = "",
+    command: str = "",
+    title: str = "",
+    cwd: str = "",
+    pane_id: str = "",
+    hook_meta: dict[str, Any] | None = None,
+    agent_state_dir: str = "",
+    extra_roots: list[str] | None = None,
+    live_sessions: set[str] | None = None,
+) -> dict[str, Any]:
+    """Resolve provider, session_id, and validated transcript path for a session.
+
+    Falls back to O(1) Claude project-slug discovery when `provider == "claude"` and
+    hook metadata lacks a valid `transcript_path`.
+    """
+    hook = hook_meta if isinstance(hook_meta, dict) else {}
+    detected = detect_provider(command=command, title=title, hook_meta=hook)
+
+    # Normalize explicit provider; AGY transcript path or `agy` command overrides stale "claude".
+    tpath = str(hook.get("transcript_path") or "")
+    tpath_low = tpath.replace("\\", "/").lower()
+    if "antigravity-cli/brain/" in tpath_low or _detect_from_command(command) == "agy":
+        eff_provider = "agy"
+    elif provider:
+        key = provider.strip().lower()
+        eff_provider = _PROVIDER_MAP[key].provider if key in _PROVIDER_MAP else key
+    else:
+        eff_provider = detected
+
+    if eff_provider == "shell" and tpath:
+        eff_provider = "agy" if "antigravity-cli/brain/" in tpath_low else "claude"
+
+    sid = str(hook.get("provider_session_id") or "")
+    eff_cwd = cwd or str(hook.get("cwd") or "")
+
+    resolved = resolve_provider_transcript(
+        eff_provider,
+        session_id=sid,
+        transcript_path=tpath,
+        cwd=eff_cwd,
+        extra_roots=extra_roots,
+    )
+    if not resolved and eff_provider == "claude" and eff_cwd:
+        disc_path, disc_sid = _discover_claude_transcript(
+            eff_cwd,
+            session_name=session,
+            agent_state_dir=agent_state_dir,
+            extra_roots=extra_roots,
+            live_sessions=live_sessions,
+        )
+        if disc_path:
+            resolved = disc_path
+            if not sid and disc_sid:
+                sid = disc_sid
+
+    return {
+        "provider": eff_provider,
+        "provider_session_id": sid,
+        "transcript_path": resolved or "",
+        "cwd": eff_cwd,
+        "state": str(hook.get("state") or "idle"),
+        "pane_id": str(hook.get("pane_id") or pane_id or ""),
+    }
 
 
 _RENDERABLE_TYPES = frozenset({

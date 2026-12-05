@@ -182,6 +182,28 @@ def _load_node_runtime():
     return _nr
 
 
+def _load_chat_registry():
+    pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if pkg_parent not in sys.path:
+        sys.path.insert(0, pkg_parent)
+    from kore.chat import registry as _reg  # noqa: PLC0415
+    return _reg
+
+
+_OLD_AGENT_RUNTIME_ERROR = (
+    "该节点 kore-agent 版本较旧，不支持原生对话/交接；请在总览页点击该机器的「升级并重启」完成升级。"
+)
+
+
+def _is_http_404(exc: Exception) -> bool:
+    import urllib.error  # noqa: PLC0415
+
+    if isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
+        return True
+    msg = str(exc)
+    return "HTTP Error 404" in msg or "404: Not Found" in msg
+
+
 def node_runtime_call(
     node_ip: str,
     op: str,
@@ -870,7 +892,21 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
         if "NONE" not in r["stdout"]:
             facts = jm.get(ip, {})
             states = node_hook_states(ip)   # one round-trip; hook records for all this node's sessions
-            for line in r["stdout"].strip().splitlines():
+            raw_lines = [ln for ln in r["stdout"].strip().splitlines() if ln.strip()]
+            live_sess_names = {ln.split("\t", 1)[0].strip() for ln in raw_lines if ln.split("\t", 1)[0].strip()}
+            is_local_ip = ip == _local_node_ip()
+            chat_reg = None
+            local_state_dir = ""
+            if is_local_ip:
+                try:
+                    chat_reg = _load_chat_registry()
+                    local_state_dir = os.path.join(
+                        os.environ.get("KORE_RUNTIME_DIR") or os.path.join(tempfile.gettempdir(), f"kore-{os.getuid()}"),
+                        "agent-state",
+                    )
+                except Exception:  # noqa: BLE001
+                    chat_reg = None
+            for line in raw_lines:
                 parts = line.split("\t")
                 name = parts[0].strip()
                 if not name:
@@ -888,17 +924,38 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
                     pass
                 reg_rec = reg.get(name) or {}
                 rec = states.get(name)
+                hook_tpath = str(rec.get("transcript_path") or "") if isinstance(rec, dict) else ""
+                hook_tpath_low = hook_tpath.replace("\\", "/").lower()
                 hook_agent = str(rec.get("agent") or "") if isinstance(rec, dict) else ""
                 cmd_low = f"{command} {title}".lower()
-                detected_provider = (
-                    hook_agent
-                    or str(reg_rec.get("provider") or "")
-                    or ("agy" if "agy" in cmd_low or "antigravity" in cmd_low
-                        else "codex" if "codex" in cmd_low
-                        else "claude" if "claude" in cmd_low
-                        else "shell")
-                )
-                has_transcript = bool(isinstance(rec, dict) and rec.get("transcript_path"))
+                if "antigravity-cli/brain/" in hook_tpath_low or os.path.basename(command.strip()).lower() in ("agy", "antigravity", "antigravity-cli"):
+                    detected_provider = "agy"
+                else:
+                    detected_provider = (
+                        hook_agent
+                        or str(reg_rec.get("provider") or "")
+                        or ("agy" if "agy" in cmd_low or "antigravity" in cmd_low
+                            else "codex" if "codex" in cmd_low
+                            else "claude" if "claude" in cmd_low
+                            else "shell")
+                    )
+                has_transcript = bool(hook_tpath)
+                discovered_sid = ""
+                if not has_transcript and is_local_ip and detected_provider == "claude" and chat_reg is not None:
+                    eff_cwd = live_cwd or (str(rec.get("cwd") or "") if isinstance(rec, dict) else "") or str(reg_rec.get("cwd") or "")
+                    if eff_cwd:
+                        try:
+                            disc_path, disc_sid = chat_reg._discover_claude_transcript(
+                                eff_cwd,
+                                session_name=name,
+                                agent_state_dir=local_state_dir,
+                                live_sessions=live_sess_names,
+                            )
+                            if disc_path:
+                                has_transcript = True
+                                discovered_sid = disc_sid
+                        except Exception:  # noqa: BLE001
+                            pass
                 entry = {
                     "name": name,
                     "node_ip": ip,
@@ -931,6 +988,8 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
                         entry["provider_session_id"] = str(rec["provider_session_id"])
                     if rec.get("pane_id"):
                         entry["pane_id"] = str(rec["pane_id"])
+                if discovered_sid and not entry.get("provider_session_id"):
+                    entry["provider_session_id"] = discovered_sid
                 if with_summary:
                     entry["summary"] = summarize(ip, name)
                 sessions.append(entry)
@@ -1126,13 +1185,18 @@ def kore_start(
 
     with session_lock(node_ip, name):
         if runtime == "structured":
-            res = node_runtime_call(node_ip, "chat_create", {
-                "name": name,
-                "provider": provider if provider in ("agy", "claude") else "agy",
-                "cwd": target,
-                "role": role,
-                "resume_id": resume_id,
-            }, timeout=30)
+            try:
+                res = node_runtime_call(node_ip, "chat_create", {
+                    "name": name,
+                    "provider": provider if provider in ("agy", "claude") else "agy",
+                    "cwd": target,
+                    "role": role,
+                    "resume_id": resume_id,
+                }, timeout=30)
+            except Exception as exc:  # noqa: BLE001
+                if _is_http_404(exc):
+                    return {"ok": False, "error": _OLD_AGENT_RUNTIME_ERROR, "name": name}
+                raise
             if not res.get("ok"):
                 return {"ok": False, "error": str(res.get("error") or "structured session create failed"), "name": name}
             register(name, node_ip, cwd, role, provider=provider, runtime="structured", view="chat")
@@ -1150,14 +1214,19 @@ def kore_start(
             }
 
         if runtime == "native-pty":
-            res = node_runtime_call(node_ip, "pty_create", {
-                "name": name,
-                "provider": provider,
-                "cwd": target,
-                "role": role,
-                "view": view,
-                "resume_id": resume_id,
-            }, timeout=30)
+            try:
+                res = node_runtime_call(node_ip, "pty_create", {
+                    "name": name,
+                    "provider": provider,
+                    "cwd": target,
+                    "role": role,
+                    "view": view,
+                    "resume_id": resume_id,
+                }, timeout=30)
+            except Exception as exc:  # noqa: BLE001
+                if _is_http_404(exc):
+                    return {"ok": False, "error": _OLD_AGENT_RUNTIME_ERROR, "name": name}
+                raise
             if not res.get("ok"):
                 return {"ok": False, "error": str(res.get("error") or "native-pty create failed"), "name": name}
             register(name, node_ip, cwd, role, provider=provider, runtime="native-pty", view=view)

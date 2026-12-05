@@ -1,9 +1,22 @@
 import { useEffect, useRef, useState } from 'react'
-import { ChevronDown, Columns2, LayoutPanelLeft, MessageSquare, RotateCw, Rows2, Terminal, X } from 'lucide-react'
+import {
+  ChevronDown,
+  Columns2,
+  GripVertical,
+  LayoutPanelLeft,
+  Maximize2,
+  MessageSquare,
+  Minimize2,
+  RotateCw,
+  Rows2,
+  Terminal,
+  X,
+} from 'lucide-react'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { TerminalView } from '@/components/terminal/TerminalView'
 import { ChatView } from '@/components/chat/ChatView'
 import { Segmented } from '@/components/Segmented'
+import { StatusDot } from '@/components/StatusDot'
 import { BrowserView } from './BrowserView'
 import { FilesView } from './FilesView'
 import { Launcher } from './Launcher'
@@ -12,16 +25,74 @@ import { WindowSwitcher } from './WindowSwitcher'
 import { ShareMenu } from './ShareMenu'
 import { PaneGrid } from './PaneGrid'
 import { TmuxStatusBar } from './TmuxStatusBar'
+import { KORE_PANE_DRAG_MIME, PaneCard, type PaneDropZone } from './PaneCard'
 import { Hint } from '@/components/Hint'
 import { useRosterCtx } from '@/lib/roster-context'
+import { effectiveState, useSeenVersion } from '@/lib/seen'
 import { getSessionPref, sessionPrefKey } from '@/lib/session-prefs'
 import { wmStore, winSub, winTitle } from '@/lib/wm/store'
 import { WM_MIN_H, WM_MIN_W, type Rect } from '@/lib/wm/tree'
 import { cn } from '@/lib/utils'
 
-export function WmWindow({ rect, active, mobile = false }: { rect: Rect; active: boolean; mobile?: boolean }) {
+export interface WmWindowProps {
+  rect: Rect
+  active: boolean
+  mobile?: boolean
+  singlePane?: boolean
+  zoomed?: boolean
+  hidden?: boolean
+  isDragSource?: boolean
+  dragActive?: boolean
+  dropZone?: PaneDropZone | null
+  dropMode?: 'move' | 'open'
+  onPaneDragStart?: (winId: string) => void
+  onPaneDragEnd?: () => void
+  onPaneDragOver?: (winId: string, e: React.DragEvent<HTMLDivElement>) => void
+  onPaneDrop?: (winId: string, e: React.DragEvent<HTMLDivElement>) => void
+}
+
+function ProviderBadge({ provider }: { provider?: string }) {
+  if (!provider || provider === 'shell') return null
+  const p = provider.toLowerCase()
+  const meta =
+    p === 'claude'
+      ? { label: 'Claude', cls: 'text-[var(--claude)] bg-[var(--claude)]/10' }
+      : p === 'agy' || p === 'antigravity'
+        ? { label: 'AGY', cls: 'text-[var(--brand)] bg-[var(--brand)]/10' }
+        : p === 'codex'
+          ? { label: 'Codex', cls: 'text-[var(--ok)] bg-[var(--ok)]/10' }
+          : { label: provider.slice(0, 8), cls: 'text-muted-foreground bg-muted' }
+  return (
+    <span
+      className={cn(
+        'hidden shrink-0 items-center rounded px-1.5 py-px text-[10px] leading-4 font-medium tracking-tight md:inline-flex',
+        meta.cls,
+      )}
+    >
+      {meta.label}
+    </span>
+  )
+}
+
+export function WmWindow({
+  rect,
+  active,
+  mobile = false,
+  singlePane = true,
+  zoomed = false,
+  hidden = false,
+  isDragSource = false,
+  dragActive = false,
+  dropZone = null,
+  dropMode = 'move',
+  onPaneDragStart,
+  onPaneDragEnd,
+  onPaneDragOver,
+  onPaneDrop,
+}: WmWindowProps) {
+  useSeenVersion()
   const win = wmStore.get().wins[rect.win]
-  const { roster, refresh } = useRosterCtx()
+  const { roster, fetchedAt, refresh } = useRosterCtx()
   const [reloadKey, setReloadKey] = useState(0)
   const [switchOpen, setSwitchOpen] = useState(false)
   const isTerm = win?.type === 'term'
@@ -61,6 +132,12 @@ export function WmWindow({ rect, active, mobile = false }: { rect: Rect; active:
 
   const canRow = mobile || rect.w >= 2 * WM_MIN_W + 6
   const canCol = mobile || rect.h >= 2 * WM_MIN_H + 6
+  const canDragPane = !mobile && !singlePane && !zoomed
+  const showChatSurface = isTerm && !isEmpty && (view === 'chat' || isStructured)
+  const showTermSurface = isTerm && !isEmpty && !isStructured && view === 'terminal'
+  const visible = wmStore.visibleSessionKeys()
+  const sessionState = session ? effectiveState(session, visible, fetchedAt) : undefined
+  const effectiveActive = active && !hidden
 
   // tmux-style status bar (session name + window tabs + clock). Rendered INSIDE the terminal
   // subtree — above the mobile key row, not below it — so the key row stays pinned to the
@@ -70,91 +147,195 @@ export function WmWindow({ rect, active, mobile = false }: { rect: Rect; active:
       <TmuxStatusBar winId={rect.win} nodeIp={win.state.node_ip} name={win.state.name} label={winTitle(win)} window={win.state.window} />
     ) : null
 
-  return (
-    <div
-      className="absolute flex flex-col overflow-hidden"
-      style={{ left: rect.x, top: rect.y, width: rect.w, height: rect.h }}
-      onPointerDownCapture={() => wmStore.focus(rect.win)}
-    >
-      {/* header */}
-      <div className="bg-secondary flex h-8 shrink-0 items-center gap-0.5 pr-1 pl-1">
-        <Popover open={switchOpen} onOpenChange={setSwitchOpen}>
-          <PopoverTrigger asChild>
-            <button
-              className="hover:bg-foreground/10 aria-expanded:bg-foreground/10 mr-auto flex h-6 min-w-0 items-center gap-1 rounded-lg pr-1.5 pl-2.5 text-left transition-colors"
-              title="切换这个窗口的内容"
-            >
-              <span className="min-w-0 truncate text-[14px] font-medium">
-                {winTitle(win)}
-                {winSub(win) && <span className="text-muted-foreground ml-1.5 text-[12px] font-normal">{winSub(win)}</span>}
-              </span>
-              <ChevronDown className={cn('text-muted-foreground size-3 shrink-0 transition-opacity', active || switchOpen ? 'opacity-100' : 'opacity-0')} />
-            </button>
-          </PopoverTrigger>
-          <PopoverContent align="start" className="w-[340px]">
-            <QuickSwitch winId={rect.win} onPicked={() => setSwitchOpen(false)} />
-          </PopoverContent>
-        </Popover>
+  const surfaceClassName = showChatSurface
+    ? 'bg-chat-canvas'
+    : showTermSurface
+      ? 'bg-[var(--term-bg)]'
+      : 'bg-card'
 
-        {isTerm && !isEmpty && (
-          isStructured ? (
-            <span className="bg-muted text-muted-foreground shrink-0 rounded-md px-1.5 py-0.5 text-[11px] font-medium">
-              原生对话
-            </span>
-          ) : (
-            <Segmented
-              size="xs"
-              ariaLabel="切换终端或会话视图"
-              value={view}
-              onChange={(nextView) => wmStore.setWinView(rect.win, nextView)}
-              options={[
-                {
-                  value: 'terminal',
-                  title: '终端视图',
-                  label: (
-                    <>
-                      <Terminal className="size-3" />
-                      <span className="hidden sm:inline">终端</span>
-                    </>
-                  ),
-                },
-                {
-                  value: 'chat',
-                  title: '会话视图',
-                  label: (
-                    <>
-                      <MessageSquare className="size-3" />
-                      <span className="hidden sm:inline">会话</span>
-                    </>
-                  ),
-                },
-              ]}
+  const openSideTerminal =
+    isTerm && !isEmpty && !isStructured && view === 'chat'
+      ? () => {
+          wmStore.splitWinWith(rect.win, 'row', 'after', {
+            node_ip: win.state.node_ip,
+            name: win.state.name,
+            writable: session ? session.writable : !!win.state.writable,
+            label: win.state.label,
+            node: win.state.node,
+            provider,
+            runtime,
+            view: 'terminal',
+          })
+        }
+      : undefined
+
+  return (
+    <PaneCard
+      active={effectiveActive}
+      singlePane={singlePane}
+      zoomed={zoomed}
+      isDragSource={isDragSource}
+      dropZone={hidden ? null : dropZone}
+      dropMode={dropMode}
+      surfaceClassName={surfaceClassName}
+      className={cn(
+        'absolute',
+        mobile && 'rounded-none border-0',
+        hidden ? 'invisible pointer-events-none z-0' : 'z-10',
+      )}
+      style={{ left: rect.x, top: rect.y, width: rect.w, height: rect.h }}
+      onPointerDownCapture={() => !hidden && wmStore.focus(rect.win)}
+      onDragOver={(e) => onPaneDragOver?.(rect.win, e)}
+      onDrop={(e) => onPaneDrop?.(rect.win, e)}
+    >
+      {/* sleek single 34px header bar */}
+      <div
+        draggable={canDragPane}
+        onDragStart={(e) => {
+          if (!canDragPane) return
+          const target = e.target as HTMLElement | null
+          if (target?.closest('input, textarea')) {
+            e.preventDefault()
+            return
+          }
+          e.dataTransfer.setData(KORE_PANE_DRAG_MIME, rect.win)
+          e.dataTransfer.effectAllowed = 'move'
+          onPaneDragStart?.(rect.win)
+        }}
+        onDragEnd={() => onPaneDragEnd?.()}
+        className={cn(
+          'group/pane-hdr flex h-[34px] shrink-0 items-center gap-1 border-b pr-1.5 pl-1.5 select-none',
+          showTermSurface
+            ? 'bg-card border-border/75'
+            : 'border-border/55 bg-transparent',
+        )}
+      >
+        {canDragPane && (
+          <span
+            className="text-muted-foreground/45 group-hover/pane-hdr:text-muted-foreground -ml-0.5 flex size-5 shrink-0 cursor-grab items-center justify-center rounded opacity-0 transition-opacity group-hover/pane-hdr:opacity-100 active:cursor-grabbing"
+            title="拖拽移动或分屏"
+            aria-hidden="true"
+          >
+            <GripVertical className="size-3.5" />
+          </span>
+        )}
+
+        <div className="mr-auto flex min-w-0 items-center gap-1.5">
+          <Popover open={switchOpen} onOpenChange={setSwitchOpen}>
+            <PopoverTrigger asChild>
+              <button
+                className="hover:bg-foreground/[0.06] aria-expanded:bg-foreground/[0.08] flex h-6 min-w-0 items-center gap-1.5 rounded-md pr-1.5 pl-1.5 text-left transition-colors"
+                title="切换这个窗口的内容"
+              >
+                {sessionState && <StatusDot state={sessionState} />}
+                <span className="text-foreground min-w-0 truncate text-[13px] font-medium tracking-[-0.01em]">
+                  {winTitle(win)}
+                </span>
+                {winSub(win) && (
+                  <span className="text-muted-foreground/75 hidden shrink-0 items-center gap-1 text-[11.5px] font-normal sm:inline-flex">
+                    <span aria-hidden>·</span>
+                    <span className="max-w-[92px] truncate">{winSub(win)}</span>
+                  </span>
+                )}
+                <ChevronDown
+                  className={cn(
+                    'text-muted-foreground/70 size-3 shrink-0 transition-opacity',
+                    effectiveActive || switchOpen ? 'opacity-100' : 'opacity-0 group-hover/pane-hdr:opacity-100',
+                  )}
+                />
+              </button>
+            </PopoverTrigger>
+            <PopoverContent align="start" className="w-[340px]">
+              <QuickSwitch winId={rect.win} onPicked={() => setSwitchOpen(false)} />
+            </PopoverContent>
+          </Popover>
+
+          {isTerm && !isEmpty && <ProviderBadge provider={provider} />}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-0.5">
+          {isTerm && !isEmpty && (
+            isStructured ? (
+              <span className="bg-muted/80 text-muted-foreground shrink-0 rounded-md px-1.5 py-0.5 text-[11px] font-medium">
+                原生对话
+              </span>
+            ) : (
+              <Segmented
+                size="xs"
+                ariaLabel="切换终端或会话视图"
+                value={view}
+                onChange={(nextView) => wmStore.setWinView(rect.win, nextView)}
+                options={[
+                  {
+                    value: 'terminal',
+                    title: '终端视图',
+                    label: (
+                      <>
+                        <Terminal className="size-3" />
+                        <span className="hidden sm:inline">终端</span>
+                      </>
+                    ),
+                  },
+                  {
+                    value: 'chat',
+                    title: '会话视图',
+                    label: (
+                      <>
+                        <MessageSquare className="size-3" />
+                        <span className="hidden sm:inline">会话</span>
+                      </>
+                    ),
+                  },
+                ]}
+              />
+            )
+          )}
+          {isTerm && !isEmpty && view !== 'chat' && runtime === 'tmux' && (
+            <WindowSwitcher
+              nodeIp={win.state.node_ip}
+              name={win.state.name}
+              winId={rect.win}
+              current={win.state.window}
+              currentPane={win.state.pane}
             />
-          )
-        )}
-        {isTerm && !isEmpty && view !== 'chat' && runtime === 'tmux' && (
-          <WindowSwitcher nodeIp={win.state.node_ip} name={win.state.name} winId={rect.win} current={win.state.window} currentPane={win.state.pane} />
-        )}
-        {isTerm && !isEmpty && <ShareMenu nodeIp={win.state.node_ip} name={win.state.name} />}
-        {isTerm && !isEmpty && view !== 'chat' && (
-          <Hint label="重连">
-            <button
-              onClick={() => setReloadKey((k) => k + 1)}
-              className="text-muted-foreground hover:bg-foreground/10 hover:text-foreground flex size-6 items-center justify-center rounded-lg transition-colors"
-              aria-label="重连终端"
-            >
-              <RotateCw className="size-4" />
-            </button>
-          </Hint>
-        )}
-        <SplitMenu winId={rect.win} canRow={canRow} canCol={canCol} />
-        <button
-          onClick={() => wmStore.close(rect.win)}
-          className="text-muted-foreground hover:bg-[var(--bad-bg)] hover:text-[var(--bad)] flex size-6 items-center justify-center rounded-lg transition-colors"
-          aria-label="关闭窗口"
-        >
-          <X className="size-4" />
-        </button>
+          )}
+          {isTerm && !isEmpty && <ShareMenu nodeIp={win.state.node_ip} name={win.state.name} />}
+          {isTerm && !isEmpty && view !== 'chat' && (
+            <Hint label="重连">
+              <button
+                onClick={() => setReloadKey((k) => k + 1)}
+                className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-6 items-center justify-center rounded-md transition-colors"
+                aria-label="重连终端"
+              >
+                <RotateCw className="size-3.5" />
+              </button>
+            </Hint>
+          )}
+          {!mobile && !singlePane && (
+            <Hint label={zoomed ? '还原分屏' : '最大化窗口'}>
+              <button
+                onClick={() => wmStore.toggleZoom(rect.win)}
+                className={cn(
+                  'flex size-6 items-center justify-center rounded-md transition-colors',
+                  zoomed
+                    ? 'bg-accent text-foreground'
+                    : 'text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground',
+                )}
+                aria-label={zoomed ? '还原分屏' : '最大化窗口'}
+              >
+                {zoomed ? <Minimize2 className="size-3.5" /> : <Maximize2 className="size-3.5" />}
+              </button>
+            </Hint>
+          )}
+          <SplitMenu winId={rect.win} canRow={canRow} canCol={canCol} onSideTerminal={openSideTerminal} />
+          <button
+            onClick={() => wmStore.close(rect.win)}
+            className="text-muted-foreground hover:bg-[var(--bad-bg)] hover:text-[var(--bad)] flex size-6 items-center justify-center rounded-md transition-colors"
+            aria-label="关闭窗口"
+          >
+            <X className="size-3.5" />
+          </button>
+        </div>
       </div>
 
       {/* body */}
@@ -169,8 +350,8 @@ export function WmWindow({ rect, active, mobile = false }: { rect: Rect; active:
             provider={provider}
             runtime={runtime}
             pane={session?.pane_id}
-            active={active}
-            visible={true}
+            active={effectiveActive}
+            visible={!hidden}
             onSwitchToTerminal={() => wmStore.setWinView(rect.win, 'terminal')}
             onHandoffComplete={(newName) => {
               refresh()
@@ -196,7 +377,7 @@ export function WmWindow({ rect, active, mobile = false }: { rect: Rect; active:
                   name={win.state.name}
                   window={win.state.window}
                   writable={win.state.writable}
-                  focused={active && view === 'terminal'}
+                  focused={effectiveActive && view === 'terminal'}
                   mobile={mobile}
                   statusBar={statusBar}
                 />
@@ -208,7 +389,7 @@ export function WmWindow({ rect, active, mobile = false }: { rect: Rect; active:
                   winId={rect.win}
                   window={win.state.window}
                   pane={win.state.pane}
-                  focused={active && view === 'terminal'}
+                  focused={effectiveActive && view === 'terminal'}
                   mobile={mobile}
                   reloadKey={reloadKey}
                   statusBar={statusBar}
@@ -224,8 +405,8 @@ export function WmWindow({ rect, active, mobile = false }: { rect: Rect; active:
                   provider={provider}
                   runtime={runtime}
                   pane={session?.pane_id}
-                  active={active && view === 'chat'}
-                  visible={view === 'chat'}
+                  active={effectiveActive && view === 'chat'}
+                  visible={!hidden && view === 'chat'}
                   onSwitchToTerminal={() => wmStore.setWinView(rect.win, 'terminal')}
                   onHandoffComplete={(newName) => {
                     refresh()
@@ -244,17 +425,36 @@ export function WmWindow({ rect, active, mobile = false }: { rect: Rect; active:
         ) : win.type === 'web' ? (
           <BrowserView winId={rect.win} url={win.state.url} />
         ) : (
-          <FilesView winId={rect.win} nodeIp={win.state.node_ip} root={win.state.root} path={win.state.path} nodeName={win.state.nodeName} mobile={mobile} />
+          <FilesView
+            winId={rect.win}
+            nodeIp={win.state.node_ip}
+            root={win.state.root}
+            path={win.state.path}
+            nodeName={win.state.nodeName}
+            mobile={mobile}
+          />
         )}
+        {/* Transparent drag shield during Kore pane/session drags so iframes/xterm never swallow dragover/drop */}
+        {dragActive && !hidden && <div className="absolute inset-0 z-30" aria-hidden="true" />}
       </div>
-    </div>
+    </PaneCard>
   )
 }
 
 // Side-by-side ("并排") a new dashboard window next to this one — a web-layout split, distinct from
 // a tmux pane split (分屏). Opens on hover (mouse) AND on click / Enter (keyboard, touch); closes on
 // pick, outside press, Esc or pointer leave. The wrapper's `pt-1` bridges the gap so hover holds.
-function SplitMenu({ winId, canRow, canCol }: { winId: string; canRow: boolean; canCol: boolean }) {
+function SplitMenu({
+  winId,
+  canRow,
+  canCol,
+  onSideTerminal,
+}: {
+  winId: string
+  canRow: boolean
+  canCol: boolean
+  onSideTerminal?: () => void
+}) {
   const [open, setOpen] = useState(false)
   const ref = useRef<HTMLDivElement>(null)
   const leaveT = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -277,7 +477,8 @@ function SplitMenu({ winId, canRow, canCol }: { winId: string; canRow: boolean; 
     setOpen(false)
     wmStore.split(winId, dir)
   }
-  const item = 'hover:bg-accent focus-visible:bg-accent flex items-center gap-1.5 rounded-md px-2 py-1 text-sm whitespace-nowrap outline-none disabled:pointer-events-none disabled:opacity-50'
+  const item =
+    'hover:bg-accent focus-visible:bg-accent flex items-center gap-1.5 rounded-md px-2 py-1 text-sm whitespace-nowrap outline-none disabled:pointer-events-none disabled:opacity-50'
 
   return (
     <div
@@ -308,11 +509,11 @@ function SplitMenu({ winId, canRow, canCol }: { winId: string; canRow: boolean; 
         aria-haspopup="menu"
         aria-expanded={open}
         className={cn(
-          'text-muted-foreground hover:bg-foreground/10 hover:text-foreground flex size-6 items-center justify-center rounded-lg transition-colors',
-          open && 'bg-foreground/10 text-foreground',
+          'text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-6 items-center justify-center rounded-md transition-colors',
+          open && 'bg-foreground/[0.08] text-foreground',
         )}
       >
-        <LayoutPanelLeft className="size-4" />
+        <LayoutPanelLeft className="size-3.5" />
       </button>
       <div
         role="menu"
@@ -328,6 +529,22 @@ function SplitMenu({ winId, canRow, canCol }: { winId: string; canRow: boolean; 
           <button role="menuitem" disabled={!canCol} onClick={() => pick('col')} className={item}>
             <Rows2 className="size-4" /> 上下并排
           </button>
+          {onSideTerminal && (
+            <>
+              <div className="bg-border my-0.5 h-px" />
+              <button
+                role="menuitem"
+                disabled={!canRow}
+                onClick={() => {
+                  setOpen(false)
+                  onSideTerminal()
+                }}
+                className={item}
+              >
+                <Terminal className="size-4" /> 并排终端
+              </button>
+            </>
+          )}
         </div>
       </div>
     </div>

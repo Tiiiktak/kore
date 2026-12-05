@@ -9,7 +9,6 @@ import {
 } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Segmented } from '@/components/Segmented'
 import { useSessionCreate } from '@/hooks/useSessionCreate'
 import { DirPicker } from '@/components/DirPicker'
@@ -17,6 +16,7 @@ import { apiGet } from '@/lib/api'
 import { buildNodes, emptyLabels, nodeName, nodeOrder } from '@/lib/kore'
 import type { AgentProvider, SessionRuntime, SessionView } from '@/lib/chat/events'
 import type { Roster } from '@/lib/types'
+import { cn } from '@/lib/utils'
 
 interface ChatCapabilities {
   ok: boolean
@@ -26,6 +26,8 @@ interface ChatCapabilities {
   native_pty?: { available?: boolean }
 }
 
+type LaunchMode = 'tmux-terminal' | 'tmux-chat' | 'structured' | 'native-pty'
+
 const PROVIDER_OPTIONS: Array<{ value: AgentProvider; label: string }> = [
   { value: 'claude', label: 'Claude' },
   { value: 'agy', label: 'AGY' },
@@ -33,8 +35,19 @@ const PROVIDER_OPTIONS: Array<{ value: AgentProvider; label: string }> = [
   { value: 'shell', label: 'Shell' },
 ]
 
-// Create a new kore session from the overview, via the shared create flow (useSessionCreate).
-// It doesn't open the session — the card appears in the overview once the roster catches up.
+function modeToRuntimeView(mode: LaunchMode): { runtime: SessionRuntime; view: SessionView } {
+  switch (mode) {
+    case 'tmux-chat':
+      return { runtime: 'tmux', view: 'chat' }
+    case 'structured':
+      return { runtime: 'structured', view: 'chat' }
+    case 'native-pty':
+      return { runtime: 'native-pty', view: 'terminal' }
+    default:
+      return { runtime: 'tmux', view: 'terminal' }
+  }
+}
+
 export function NewSessionDialog({
   open,
   onOpenChange,
@@ -47,21 +60,21 @@ export function NewSessionDialog({
   const prefix = roster?.prefix || 'kore-'
   const labels = roster?.labels || emptyLabels
   const nodes = useMemo(() => buildNodes(roster?.nodes || []), [roster])
-  const ips = useMemo(() => Object.keys(nodes).sort((a, b) => (nodeOrder(a, nodes) < nodeOrder(b, nodes) ? -1 : 1)), [nodes])
+  const ips = useMemo(
+    () => Object.keys(nodes).sort((a, b) => (nodeOrder(a, nodes) < nodeOrder(b, nodes) ? -1 : 1)),
+    [nodes],
+  )
 
   const [node, setNode] = useState('')
   const [name, setName] = useState('')
   const [cwd, setCwd] = useState('~')
   const [role, setRole] = useState('')
   const [provider, setProvider] = useState<AgentProvider>('claude')
-  const [runtime, setRuntime] = useState<SessionRuntime>('tmux')
-  const [view, setView] = useState<SessionView>('terminal')
+  const [mode, setMode] = useState<LaunchMode>('tmux-chat')
   const [capsState, setCapsState] = useState<{ node: string; data: ChatCapabilities } | null>(null)
   const [busy, setBusy] = useState(false)
   const create = useSessionCreate()
 
-  // Reset only when the dialog OPENS. `nodes`/`ips` are rebuilt on every roster poll (~6s),
-  // so keying the reset on them wiped whatever the user had picked or typed mid-dialog.
   useEffect(() => {
     if (!open) return
     setNode('')
@@ -69,17 +82,14 @@ export function NewSessionDialog({
     setCwd('~')
     setRole('')
     setProvider('claude')
-    setRuntime('tmux')
-    setView('terminal')
+    setMode('tmux-chat')
     setCapsState(null)
   }, [open])
-  // Default machine: once the list is there and nothing is picked yet (also covers a
-  // roster that was still loading when the dialog opened).
+
   useEffect(() => {
     if (open && !node && ips.length) setNode(ips.find((i) => nodes[i]?.self) || ips[0])
   }, [open, node, ips, nodes])
 
-  // Probe agent/runtime capabilities on node change while open.
   useEffect(() => {
     if (!open || !node) return
     let alive = true
@@ -96,22 +106,25 @@ export function NewSessionDialog({
   }, [open, node])
 
   const caps = capsState?.node === node ? capsState.data : null
-
   const structuredAllowed = provider === 'claude' || provider === 'agy'
-  const effectiveRuntime: SessionRuntime = !structuredAllowed && runtime === 'structured' ? 'tmux' : runtime
-  const effectiveView: SessionView = effectiveRuntime === 'structured' ? 'chat' : view
+  const tmuxChatAllowed = provider !== 'shell'
+
+  const effectiveMode: LaunchMode = useMemo(() => {
+    if (mode === 'structured' && !structuredAllowed) {
+      return tmuxChatAllowed ? 'tmux-chat' : 'tmux-terminal'
+    }
+    if (mode === 'tmux-chat' && !tmuxChatAllowed) {
+      return 'tmux-terminal'
+    }
+    return mode
+  }, [mode, structuredAllowed, tmuxChatAllowed])
 
   const handleProviderChange = (next: AgentProvider) => {
     setProvider(next)
-    if ((next === 'codex' || next === 'shell') && runtime === 'structured') {
-      setRuntime('tmux')
-    }
-  }
-
-  const handleRuntimeChange = (next: SessionRuntime) => {
-    setRuntime(next)
-    if (next === 'structured') {
-      setView('chat')
+    if (next === 'shell' && (mode === 'structured' || mode === 'tmux-chat')) {
+      setMode('tmux-terminal')
+    } else if (next === 'codex' && mode === 'structured') {
+      setMode('tmux-chat')
     }
   }
 
@@ -121,19 +134,23 @@ export function NewSessionDialog({
       : 'ACP 就绪'
     : null
 
-  const description =
-    effectiveRuntime === 'structured'
-      ? '在选定机器上创建原生对话会话（ACP / Stream，无终端直接对话）。'
-      : effectiveRuntime === 'native-pty'
-        ? '在选定机器上通过 Native PTY 启动会话。'
-        : '在选定机器上建一个 tmux session 并输入启动命令（不自动回车）。'
+  const modeHint =
+    effectiveMode === 'structured'
+      ? '直接启动原生结构化对话，无需终端。'
+      : effectiveMode === 'tmux-chat'
+        ? '在 tmux 中运行 Agent，默认以对话视图打开，可随时切回终端。'
+        : effectiveMode === 'native-pty'
+          ? '通过 Native PTY 启动轻量终端会话。'
+          : '在选定机器创建 tmux 会话并预填启动命令（不自动回车）。'
 
   const submit = async () => {
+    if (!name.trim() || !node || busy) return
+    const { runtime, view } = modeToRuntimeView(effectiveMode)
     setBusy(true)
     const ok = await create.run(node, name, cwd, role, {
       provider,
-      runtime: effectiveRuntime,
-      view: effectiveView,
+      runtime,
+      view,
     })
     setBusy(false)
     if (ok) onOpenChange(false)
@@ -141,35 +158,73 @@ export function NewSessionDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-[500px]">
+      <DialogContent className="sm:max-w-[468px]">
         <DialogHeader>
           <DialogTitle>新建 session</DialogTitle>
-          <DialogDescription>{description}</DialogDescription>
+          <DialogDescription>{modeHint}</DialogDescription>
         </DialogHeader>
-        <div className="flex flex-col gap-3 py-1">
+
+        <div className="flex flex-col gap-3.5 py-1">
+          {/* Machine chips */}
           <Field label="机器">
-            <Select value={node} onValueChange={setNode}>
-              <SelectTrigger className="w-full">
-                <SelectValue placeholder="选择机器" />
-              </SelectTrigger>
-              <SelectContent>
-                {ips.map((ip) => (
-                  <SelectItem key={ip} value={ip}>
-                    {nodeName(ip, nodes, labels)} · {ip}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            {ips.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-border px-3 py-2 text-xs text-muted-foreground">
+                暂无可用机器
+              </div>
+            ) : (
+              <div className="scrollbar-sleek flex max-h-24 flex-wrap gap-1.5 overflow-y-auto">
+                {ips.map((ip) => {
+                  const selected = ip === node
+                  const info = nodes[ip]
+                  return (
+                    <button
+                      key={ip}
+                      type="button"
+                      onClick={() => setNode(ip)}
+                      className={cn(
+                        'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition-colors',
+                        selected
+                          ? 'border-foreground/30 bg-foreground text-background font-medium'
+                          : 'border-border bg-background text-muted-foreground hover:border-foreground/20 hover:text-foreground',
+                      )}
+                      title={`${nodeName(ip, nodes, labels)} (${ip})`}
+                    >
+                      <span>{nodeName(ip, nodes, labels)}</span>
+                      {info?.self && (
+                        <span
+                          className={cn(
+                            'rounded px-1 text-[10px]',
+                            selected ? 'bg-background/20 text-background' : 'bg-muted text-muted-foreground',
+                          )}
+                        >
+                          本机
+                        </span>
+                      )}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
           </Field>
-          <Field label={`名字（自动加 ${prefix} 前缀）`}>
-            <Input
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="worker1"
-              autoFocus
-              onKeyDown={(e) => e.key === 'Enter' && submit()}
-            />
+
+          {/* Session name with inline prefix */}
+          <Field label="名称">
+            <div className="border-input bg-background focus-within:border-ring focus-within:ring-ring/40 flex items-center rounded-md border px-2.5 transition-shadow focus-within:ring-2">
+              <span className="shrink-0 font-mono text-xs text-muted-foreground select-none">
+                {prefix}
+              </span>
+              <input
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="worker1"
+                autoFocus
+                onKeyDown={(e) => e.key === 'Enter' && submit()}
+                className="h-9 min-w-0 flex-1 bg-transparent pl-0.5 text-sm text-foreground placeholder:text-muted-foreground outline-none"
+              />
+            </div>
           </Field>
+
+          {/* Agent selector */}
           <Field label="Agent">
             <Segmented
               ariaLabel="选择 Agent"
@@ -179,57 +234,59 @@ export function NewSessionDialog({
               className="self-start"
             />
           </Field>
+
+          {/* Unified Mode selector (runtime + default view) */}
           <Field
-            label="运行后端"
+            label="模式"
             extra={
               acpBadge ? (
-                <span className="bg-muted text-muted-foreground rounded px-1.5 py-0.5 font-mono text-[10px]">
+                <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
                   {acpBadge}
                 </span>
               ) : null
             }
           >
             <Segmented
-              ariaLabel="选择运行后端"
-              value={effectiveRuntime}
-              onChange={handleRuntimeChange}
-              className="self-start"
+              ariaLabel="选择模式"
+              value={effectiveMode}
+              onChange={setMode}
+              className="self-start flex-wrap"
               options={[
-                { value: 'tmux', label: 'tmux' },
+                { value: 'tmux-terminal', label: '终端', title: 'tmux 后端 · 终端视图' },
+                {
+                  value: 'tmux-chat',
+                  label: '终端 + 对话',
+                  disabled: !tmuxChatAllowed,
+                  title: tmuxChatAllowed ? 'tmux 后端 · 默认对话视图' : 'Shell 仅支持终端模式',
+                },
                 {
                   value: 'structured',
-                  label: '原生对话 (ACP/Stream)',
+                  label: '原生对话',
                   disabled: !structuredAllowed,
-                  title: structuredAllowed ? '原生结构化对话后端' : '仅 Claude 和 AGY 支持原生对话',
+                  title: structuredAllowed ? '无终端原生结构化对话' : '仅 Claude 和 AGY 支持原生对话',
                 },
-                { value: 'native-pty', label: 'Native PTY' },
+                { value: 'native-pty', label: 'Native PTY', title: 'Native PTY 后端 · 终端视图' },
               ]}
             />
           </Field>
-          <Field label="默认视图">
-            <Segmented
-              ariaLabel="选择默认视图"
-              value={effectiveView}
-              onChange={setView}
-              className="self-start"
-              options={[
-                {
-                  value: 'terminal',
-                  label: '终端',
-                  disabled: effectiveRuntime === 'structured',
-                  title: effectiveRuntime === 'structured' ? '原生对话模式仅支持会话视图' : '默认打开终端视图',
-                },
-                { value: 'chat', label: '会话', title: '默认打开会话视图' },
-              ]}
-            />
-          </Field>
+
+          {/* Working directory */}
           <Field label="工作目录">
             <DirPicker nodeIp={node} value={cwd} onChange={setCwd} disabled={!node} />
           </Field>
-          <Field label="角色说明（可空，仅备注）">
-            <Input value={role} onChange={(e) => setRole(e.target.value)} placeholder="做什么用的" />
+
+          {/* Compact role note */}
+          <Field label="备注（可选）">
+            <Input
+              value={role}
+              onChange={(e) => setRole(e.target.value)}
+              placeholder="用途或任务说明"
+              onKeyDown={(e) => e.key === 'Enter' && submit()}
+              className="h-8.5 text-sm"
+            />
           </Field>
         </div>
+
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)}>
             取消
@@ -243,11 +300,19 @@ export function NewSessionDialog({
   )
 }
 
-function Field({ label, extra, children }: { label: string; extra?: React.ReactNode; children: React.ReactNode }) {
+function Field({
+  label,
+  extra,
+  children,
+}: {
+  label: string
+  extra?: React.ReactNode
+  children: React.ReactNode
+}) {
   return (
     <div className="flex flex-col gap-1.5">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-muted-foreground text-xs">{label}</span>
+        <span className="text-xs font-medium text-muted-foreground">{label}</span>
         {extra}
       </div>
       {children}

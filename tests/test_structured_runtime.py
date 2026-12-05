@@ -899,3 +899,280 @@ def test_probe_agy_acp_live_smoke() -> None:
     assert res["protocol_version"] == 1
     assert isinstance(res["capabilities"], dict)
     assert res["version"]
+
+
+# ---------------------------------------------------------------------------
+# ChatEvent v1 Schema Alignment & Env Isolation Tests
+# ---------------------------------------------------------------------------
+
+
+def test_acp_schema_alignment_context_pct_prompt_usage_and_env_strip(
+    tmp_path: Path, mock_acp_script: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kore.chat.runtime.acp import translate_acp_update
+
+    # 1. translate_acp_update emits both UI ChatEvent v1 fields and legacy fields
+    start_evs = translate_acp_update(
+        {
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-99",
+                "title": "Run pytest",
+                "kind": "execute",
+                "rawInput": {"command": "pytest -q"},
+            },
+        }
+    )
+    assert len(start_evs) == 1
+    ev = start_evs[0]
+    assert ev["tool_id"] == "tc-99"
+    assert ev["tool_call_id"] == "tc-99"
+    assert ev["name"] == "Run pytest"
+    assert ev["tool"] == "Run pytest"
+    assert ev["summary"] == "pytest -q"
+
+    res_evs = translate_acp_update(
+        {
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-99",
+                "title": "Edit app.py",
+                "status": "completed",
+                "content": [{"type": "diff", "path": "app.py", "oldText": "x = 1\n", "newText": "x = 2\n"}],
+                "rawOutput": "ok",
+            },
+        }
+    )
+    tr = next(e for e in res_evs if e["type"] == "tool_result")
+    fc = next(e for e in res_evs if e["type"] == "file_change")
+    assert tr["tool_id"] == "tc-99" and tr["tool_call_id"] == "tc-99"
+    assert tr["name"] == "Edit app.py" and tr["tool"] == "Edit app.py"
+    assert fc["kind"] == "edit" and fc["action"] == "edit"
+    assert "-x = 1" in fc["diff"] and "+x = 2" in fc["diff"]
+
+    usage_evs = translate_acp_update(
+        {
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "usage_update",
+                "used": 42000,
+                "size": 200000,
+                "usage": {"inputTokens": 30000, "outputTokens": 12000, "cachedReadTokens": 5000},
+            },
+        }
+    )
+    assert len(usage_evs) == 1
+    u = usage_evs[0]
+    assert u["context_pct"] == 21
+    assert u["input_tokens"] == 30000
+    assert u["output_tokens"] == 12000
+    assert u["cache_read_tokens"] == 5000
+
+    # 2. Permission request emits tool_name, description, and dual-key options
+    perm_seen = threading.Event()
+    captured_perms: list[dict] = []
+
+    def on_ev(e: dict) -> None:
+        if e["type"] == "permission_request":
+            captured_perms.append(e)
+            perm_seen.set()
+
+    sess = AcpSession(str(tmp_path), command=[sys.executable, str(mock_acp_script)], on_event=on_ev)
+    try:
+        sess.start()
+
+        def approve_soon() -> None:
+            assert perm_seen.wait(timeout=5.0)
+            sess.respond_permission(captured_perms[-1]["request_id"], "approve")
+
+        t = threading.Thread(target=approve_soon, daemon=True)
+        t.start()
+        sess.prompt("need_permission check", timeout=5.0)
+        t.join(timeout=5.0)
+        assert captured_perms
+        p = captured_perms[-1]
+        assert p["tool_name"] == "Run shell command"
+        assert "echo hi" in p["description"]
+        assert p["options"][0]["id"] == "allow_once"
+        assert p["options"][0]["label"] == "Allow once"
+        assert p["options"][0]["optionId"] == "allow_once"
+        assert p["options"][0]["name"] == "Allow once"
+    finally:
+        sess.close()
+
+    # 3. AcpSession.prompt() emits usage before turn_end + strips TMUX/TMUX_PANE/KORE_SESSION
+    env_script = tmp_path / "env_acp.py"
+    env_script.write_text(
+        r'''
+import json, os, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        res = {"protocolVersion": 1, "agentInfo": {"name": "env-acp"}, "agentCapabilities": {}}
+    elif m == "session/new":
+        res = {"sessionId": "env-s1"}
+    elif m == "session/prompt":
+        leaked = {k: os.environ.get(k) for k in ("TMUX", "TMUX_PANE", "KORE_SESSION") if k in os.environ}
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "env-s1", "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": json.dumps(leaked)},
+            }},
+        }) + "\n")
+        sys.stdout.flush()
+        res = {
+            "stopReason": "end_turn",
+            "used": 50000,
+            "size": 100000,
+            "usage": {"inputTokens": 40000, "outputTokens": 10000, "cachedReadTokens": 12000},
+        }
+    else:
+        res = {}
+    if rid is not None:
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}) + "\n")
+        sys.stdout.flush()
+''',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TMUX", "/tmp/tmux-1000/default,123,0")
+    monkeypatch.setenv("TMUX_PANE", "%9")
+    monkeypatch.setenv("KORE_SESSION", "kore-parent")
+    ev_log: list[dict] = []
+    rt_dir = tmp_path / "rt-env"
+    mgr = StructuredSessionManager(
+        str(rt_dir),
+        acp_cmd_factory=lambda: [sys.executable, str(env_script)],
+    )
+    unsub = mgr.subscribe("env-acp", ev_log.append)
+    try:
+        mgr.create_session("env-acp", "agy", str(tmp_path))
+        mgr.send_prompt("env-acp", "ping", wait=True, timeout=5.0)
+        delta_text = "".join(e["text"] for e in ev_log if e["type"] == "assistant_delta")
+        assert json.loads(delta_text) == {}
+        types = [e["type"] for e in ev_log]
+        assert types.index("usage") < types.index("turn_end")
+        usage_ev = next(e for e in ev_log if e["type"] == "usage")
+        assert usage_ev["cache_read_tokens"] == 12000
+        assert usage_ev["context_pct"] == 50
+
+        hist = mgr.get_history("env-acp")
+        assert hist["status"] == "idle"
+        assert hist["context_pct"] == 50
+        assert hist["runtime"] == "structured"
+        assert hist["transcript_bound"] is True
+    finally:
+        unsub()
+        mgr.close_all()
+
+
+def test_claude_stream_schema_alignment_filters_and_env_strip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kore.chat.runtime.claude_stream import translate_claude_message
+
+    # Default include_partial_messages=True adds --include-partial-messages when command is None
+    default_sess = ClaudeStreamSession(str(tmp_path))
+    assert default_sess.include_partial_messages is True
+    assert "--include-partial-messages" in default_sess.command
+
+    # Noisy hook frames skipped; api_retry mapped cleanly
+    assert translate_claude_message({"type": "system", "subtype": "hook_started"}) == []
+    assert translate_claude_message({"type": "system", "subtype": "hook_response"}) == []
+    retry_evs = translate_claude_message(
+        {"type": "system", "subtype": "api_retry", "attempt": 2, "max_retries": 5, "error_status": 529}
+    )
+    assert len(retry_evs) == 1
+    assert retry_evs[0]["state"] == "busy"
+    assert retry_evs[0]["detail"] == "API 重试 2/5 (529)"
+
+    # tool_start + file_change (Edit with diff, Write with kind=create) + tool_result + control_request
+    asst_evs = translate_claude_message(
+        {
+            "type": "assistant",
+            "session_id": "cs-1",
+            "message": {
+                "id": "m1",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "tu-edit",
+                        "name": "Edit",
+                        "input": {"file_path": "/w/a.py", "old_string": "a = 1\n", "new_string": "a = 2\n"},
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "tu-write",
+                        "name": "Write",
+                        "input": {"file_path": "/w/b.py", "content": "print(1)\n"},
+                    },
+                ],
+            },
+        }
+    )
+    ts_edit = next(e for e in asst_evs if e["type"] == "tool_start" and e["tool_id"] == "tu-edit")
+    assert ts_edit["tool_call_id"] == "tu-edit"
+    assert ts_edit["name"] == "Edit" and ts_edit["tool"] == "Edit"
+    assert ts_edit["summary"] == "/w/a.py"
+    fc_edit = next(e for e in asst_evs if e["type"] == "file_change" and e["path"] == "/w/a.py")
+    assert fc_edit["kind"] == "edit" and fc_edit["action"] == "edit"
+    assert "-a = 1" in fc_edit["diff"] and "+a = 2" in fc_edit["diff"]
+    fc_write = next(e for e in asst_evs if e["type"] == "file_change" and e["path"] == "/w/b.py")
+    assert fc_write["kind"] == "create" and fc_write["action"] == "write"
+    assert fc_write["diff"] == ""
+
+    tr_evs = translate_claude_message(
+        {
+            "type": "user",
+            "session_id": "cs-1",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "tu-edit", "content": "done"}]},
+        }
+    )
+    assert tr_evs[0]["tool_id"] == "tu-edit"
+    assert tr_evs[0]["tool_call_id"] == "tu-edit"
+
+    perm_evs = translate_claude_message(
+        {
+            "type": "control_request",
+            "request_id": "req-7",
+            "session_id": "cs-1",
+            "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "rm -rf /tmp/x"}},
+        }
+    )
+    p = perm_evs[0]
+    assert p["tool_name"] == "Bash" and p["tool"] == "Bash"
+    assert "rm -rf /tmp/x" in p["description"]
+    assert p["options"][0]["id"] == "allow" and p["options"][0]["label"] == "Allow"
+    assert p["options"][0]["optionId"] == "allow" and p["options"][0]["name"] == "Allow"
+
+    # ClaudeStreamSession.start() strips TMUX, TMUX_PANE, KORE_SESSION
+    env_claude = tmp_path / "env_claude.py"
+    env_claude.write_text(
+        r'''
+import json, os, sys
+leaked = {k: os.environ.get(k) for k in ("TMUX", "TMUX_PANE", "KORE_SESSION") if k in os.environ}
+sys.stdout.write(json.dumps({"type": "system", "subtype": "init", "session_id": "cs-env"}) + "\n")
+sys.stdout.flush()
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    sys.stdout.write(json.dumps({"type": "result", "subtype": "success", "session_id": "cs-env", "result": json.dumps(leaked)}) + "\n")
+    sys.stdout.flush()
+''',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TMUX", "/tmp/tmux-1000/default,123,0")
+    monkeypatch.setenv("TMUX_PANE", "%5")
+    monkeypatch.setenv("KORE_SESSION", "kore-parent")
+    sess = ClaudeStreamSession(str(tmp_path), command=[sys.executable, str(env_claude)])
+    try:
+        sess.start()
+        res = sess.send_prompt("hi", wait=True, timeout=5.0)
+        assert json.loads(res["result"]) == {}
+    finally:
+        sess.close()

@@ -64,6 +64,36 @@ def _canonical_provider(provider: str) -> str:
     raise ValueError(f"unsupported structured runtime provider: {provider!r}")
 
 
+def _extract_context_pct_from_usage(ev: dict[str, Any]) -> int | None:
+    if ev.get("type") != "usage":
+        return None
+    cp = ev.get("context_pct")
+    if isinstance(cp, (int, float)) and not isinstance(cp, bool):
+        return int(round(cp))
+    used = ev.get("used")
+    size = ev.get("size")
+    if (
+        isinstance(used, (int, float))
+        and not isinstance(used, bool)
+        and isinstance(size, (int, float))
+        and not isinstance(size, bool)
+        and used > 0
+        and size > 0
+    ):
+        return round(used * 100 / size)
+    return None
+
+
+def _latest_context_pct(events: Any) -> int | None:
+    latest: int | None = None
+    for ev in events:
+        if isinstance(ev, dict):
+            pct = _extract_context_pct_from_usage(ev)
+            if pct is not None:
+                latest = pct
+    return latest
+
+
 def _pid_alive(pid: int) -> bool:
     if not isinstance(pid, int) or pid <= 0:
         return False
@@ -321,6 +351,7 @@ class StructuredSessionManager:
         ev_type = ev_copy.get("type", "")
         meta_dirty = False
         new_provider_sid = ""
+        signal_turn_done = False
 
         with rec.lock:
             rec.seq += 1
@@ -345,19 +376,24 @@ class StructuredSessionManager:
                 if cur_state != "ended":
                     rec.meta["state"] = "idle"
                     meta_dirty = True
-                rec.turn_done.set()
+                signal_turn_done = True
             elif ev_type == "error":
                 if cur_state != "ended":
                     rec.meta["state"] = "idle"
                     meta_dirty = True
-                rec.turn_done.set()
+                signal_turn_done = True
+            elif ev_type == "usage":
+                pct = _extract_context_pct_from_usage(ev_copy)
+                if pct is not None and pct != rec.meta.get("context_pct"):
+                    rec.meta["context_pct"] = pct
+                    meta_dirty = True
             elif ev_type == "status":
                 st = ev_copy.get("state")
                 if st in ("idle", "busy", "waiting", "ended") and st != cur_state:
                     rec.meta["state"] = st
                     meta_dirty = True
                     if st in ("idle", "ended"):
-                        rec.turn_done.set()
+                        signal_turn_done = True
                 psid = ev_copy.get("provider_session_id")
                 if isinstance(psid, str) and psid and psid != rec.meta.get("provider_session_id"):
                     rec.meta["provider_session_id"] = psid
@@ -386,6 +422,8 @@ class StructuredSessionManager:
                 cb(ev_copy)
             except Exception:
                 pass
+        if signal_turn_done:
+            rec.turn_done.set()
         return ev_copy
 
     # -- Public session lifecycle API ------------------------------------------
@@ -510,6 +548,7 @@ class StructuredSessionManager:
                     resume_id=target_resume,
                     fork_session=is_fork,
                     permission_mode=permission_mode,
+                    include_partial_messages=(cmd is None),
                     provider=canon,
                     on_event=_on_runtime_event,
                 )
@@ -614,12 +653,20 @@ class StructuredSessionManager:
                     has_more = len(filtered) > limit
                     sliced = filtered[:limit]
                     last_seq = int(sliced[-1]["seq"]) if sliced else (rec.seq if rec.seq > after_seq else after_seq)
+                    ctx_pct = _latest_context_pct(rec.ring)
+                    if ctx_pct is None:
+                        ctx_pct = meta.get("context_pct")
+                    st = meta.get("state", "idle")
                     return {
                         "session": name,
                         "events": sliced,
                         "last_seq": last_seq,
                         "has_more": has_more,
-                        "state": meta.get("state", "idle"),
+                        "state": st,
+                        "status": st,
+                        "context_pct": ctx_pct,
+                        "runtime": "structured",
+                        "transcript_bound": True,
                         "provider": meta.get("provider", ""),
                         "provider_session_id": meta.get("provider_session_id", ""),
                     }
@@ -634,6 +681,7 @@ class StructuredSessionManager:
         events: list[dict[str, Any]] = []
         has_more = False
         last_seq = after_seq
+        latest_ctx_pct: int | None = meta.get("context_pct")
         if os.path.isfile(events_path):
             with open(events_path, "r", encoding="utf-8", errors="replace") as fh:
                 for line in fh:
@@ -644,6 +692,9 @@ class StructuredSessionManager:
                         ev = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+                    pct = _extract_context_pct_from_usage(ev)
+                    if pct is not None:
+                        latest_ctx_pct = pct
                     seq = int(ev.get("seq", 0))
                     if seq <= after_seq:
                         continue
@@ -652,14 +703,18 @@ class StructuredSessionManager:
                         last_seq = max(last_seq, seq)
                     else:
                         has_more = True
-                        break
 
+        st = meta.get("state", "ended")
         return {
             "session": name,
             "events": events,
             "last_seq": last_seq,
             "has_more": has_more,
-            "state": meta.get("state", "ended"),
+            "state": st,
+            "status": st,
+            "context_pct": latest_ctx_pct,
+            "runtime": "structured",
+            "transcript_bound": True,
             "provider": meta.get("provider", ""),
             "provider_session_id": meta.get("provider_session_id", ""),
         }

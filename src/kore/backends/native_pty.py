@@ -857,6 +857,8 @@ class PtyDaemon:
             argv = build_provider_command(provider, resume_id=resume_id)
 
         child_env = dict(os.environ)
+        for _k in ("TMUX", "TMUX_PANE"):
+            child_env.pop(_k, None)
         child_env["TERM"] = "xterm-256color"
         child_env["COLORTERM"] = "truecolor"
         child_env.setdefault("LANG", "en_US.UTF-8")

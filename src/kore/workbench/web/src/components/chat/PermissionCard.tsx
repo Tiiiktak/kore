@@ -38,8 +38,10 @@ export function PermissionCard({
   return (
     <div
       className={cn(
-        'rounded-xl border border-border p-3.5 transition-colors',
-        event.resolved ? 'bg-card' : 'bg-[var(--warn-bg)]/55',
+        'rounded-xl border px-3.5 py-3 transition-colors',
+        event.resolved
+          ? 'border-chat-code-border bg-chat-code-surface/60'
+          : 'border-[var(--warn)]/30 bg-[var(--warn-bg)]/45',
         className,
       )}
     >
@@ -49,29 +51,29 @@ export function PermissionCard({
         ) : (
           <ShieldAlert className="size-4 shrink-0 text-[var(--warn)]" />
         )}
-        <span className="text-foreground text-[13px] font-semibold">
-          {event.resolved ? '权限请求已处理' : 'Agent 请求确认操作'}
+        <span className="text-[13px] font-medium text-chat-foreground-strong">
+          {event.resolved ? '权限请求已处理' : '请求确认操作'}
         </span>
         {event.tool_name && (
-          <span className="bg-background/80 text-foreground rounded border border-border px-1.5 py-0.5 font-mono text-[11px]">
+          <span className="rounded-md border border-chat-inline-code-border bg-chat-inline-code-surface px-1.5 py-0.5 font-mono text-[11px] text-chat-foreground-strong">
             {event.tool_name}
           </span>
         )}
         {event.resolved && event.decision && (
-          <span className="bg-[var(--ok-bg)] text-[var(--ok)] ml-auto rounded-full px-2 py-0.5 text-[11px] font-medium">
+          <span className="ml-auto rounded-full bg-[var(--ok-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--ok)]">
             {event.decision}
           </span>
         )}
       </div>
 
       {event.description && (
-        <p className="text-foreground/90 mt-2 text-[13px] leading-relaxed whitespace-pre-wrap break-words">
+        <p className="mt-2 text-[13px] leading-relaxed whitespace-pre-wrap break-words text-chat-foreground">
           {event.description}
         </p>
       )}
 
       {!event.resolved && (
-        <div className="mt-3 flex flex-wrap items-center gap-2">
+        <div className="mt-3 flex flex-wrap items-center gap-1.5">
           {options.map((opt) => {
             const deny = isDenyOption(opt)
             const allow = isAllowOption(opt)
@@ -80,15 +82,16 @@ export function PermissionCard({
                 key={opt.id}
                 type="button"
                 size="sm"
-                variant={deny ? 'destructive' : allow ? 'default' : 'outline'}
+                variant={deny ? 'outline' : allow ? 'default' : 'outline'}
                 disabled={!writable || submitting}
                 onClick={() => onRespond(opt.kind || opt.id, opt.id)}
                 className={cn(
-                  'h-8 text-xs',
-                  allow && 'bg-[var(--claude)] text-white hover:bg-[var(--claude)]/90',
+                  'h-7.5 rounded-lg px-3 text-xs',
+                  allow && 'bg-foreground text-background hover:bg-foreground/90',
+                  deny && 'border-destructive/30 text-destructive hover:bg-destructive/10',
                 )}
               >
-                {submitting && <Loader2 className="mr-1 size-3.5 animate-spin" />}
+                {submitting && <Loader2 className="mr-1 size-3 animate-spin" />}
                 {opt.label}
               </Button>
             )
@@ -96,9 +99,9 @@ export function PermissionCard({
           <Button
             type="button"
             size="sm"
-            variant="outline"
+            variant="ghost"
             onClick={onSwitchToTerminal}
-            className="ml-auto h-8 gap-1 text-xs"
+            className="ml-auto h-7.5 gap-1 rounded-lg px-2.5 text-xs text-chat-foreground-faint hover:text-chat-foreground"
           >
             <Terminal className="size-3.5" />
             切到终端
@@ -107,7 +110,7 @@ export function PermissionCard({
       )}
 
       {!event.resolved && !writable && (
-        <p className="text-muted-foreground mt-2 text-[11px]">
+        <p className="mt-2 text-[11px] text-chat-foreground-faint">
           当前会话为只读模式，无法直接批准操作。
         </p>
       )}

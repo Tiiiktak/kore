@@ -874,3 +874,226 @@ def test_read_chat_history_and_delta_end_to_end(tmp_path):
         read_chat_history("claude", str(outside), extra_roots=[str(root)])
     with pytest.raises(ValueError):
         read_chat_delta("claude", str(outside), extra_roots=[str(root)])
+
+
+# ------------------------------------------------------------------ O(1) discovery & 404 fallback
+
+
+def test_discover_claude_transcript_o1_and_provider_normalization(tmp_path):
+    from kore.chat.registry import _discover_claude_transcript, resolve_session
+
+    # 1. Provider normalization: antigravity-cli/brain/ or `agy` command -> "agy" (not "claude")
+    assert detect_provider(
+        command="node",
+        hook_meta={
+            "agent": "claude",
+            "hook_event_name": "Stop",
+            "transcript_path": "/tmp/fakehome/.gemini/antigravity-cli/brain/abc/.system_generated/logs/transcript.jsonl",
+        },
+    ) == "agy"
+    assert detect_provider(
+        command="agy",
+        hook_meta={"agent": "claude", "hook_event_name": "Stop"},
+    ) == "agy"
+
+    # 2. O(1) single-dir Claude transcript discovery skips agent-* and claimed transcripts
+    claude_root = tmp_path / "claude_projects"
+    work_cwd = "/work/demo_app.v2"
+    proj_dir = claude_root / "-work-demo-app-v2"
+    proj_dir.mkdir(parents=True)
+
+    claimed_file = proj_dir / "11111111-1111-1111-1111-111111111111.jsonl"
+    unclaimed_file = proj_dir / "22222222-2222-2222-2222-222222222222.jsonl"
+    subagent_file = proj_dir / "agent-sub-9999.jsonl"
+    _write_jsonl(claimed_file, [{"type": "user", "uuid": "u1", "message": {"content": "other"}}])
+    _write_jsonl(unclaimed_file, [{"type": "user", "uuid": "u2", "message": {"content": "target"}}])
+    _write_jsonl(subagent_file, [{"type": "user", "uuid": "u3", "message": {"content": "sub"}}])
+
+    now = os.path.getmtime(str(unclaimed_file))
+    # Make subagent newest, claimed second newest, unclaimed third newest
+    os.utime(str(unclaimed_file), (now - 20, now - 20))
+    os.utime(str(claimed_file), (now - 10, now - 10))
+    os.utime(str(subagent_file), (now, now))
+
+    state_dir = tmp_path / "agent-state"
+    state_dir.mkdir()
+    # Another live session claims claimed_file
+    (state_dir / "kore-other.json").write_text(
+        json.dumps({"state": "idle", "agent": "claude", "transcript_path": str(claimed_file)}),
+        encoding="utf-8",
+    )
+    # Target session hook meta lacks transcript_path
+    target_hook = {"state": "idle", "agent": "claude", "cwd": work_cwd}
+    (state_dir / "kore-arena.json").write_text(json.dumps(target_hook), encoding="utf-8")
+
+    disc_path, disc_sid = _discover_claude_transcript(
+        work_cwd,
+        session_name="kore-arena",
+        agent_state_dir=str(state_dir),
+        extra_roots=[str(claude_root)],
+    )
+    assert disc_path == os.path.realpath(str(unclaimed_file))
+    assert disc_sid == "22222222-2222-2222-2222-222222222222"
+
+    resolved = resolve_session(
+        "kore-arena",
+        cwd=work_cwd,
+        hook_meta=target_hook,
+        agent_state_dir=str(state_dir),
+        extra_roots=[str(claude_root)],
+    )
+    assert resolved["provider"] == "claude"
+    assert resolved["transcript_path"] == os.path.realpath(str(unclaimed_file))
+    assert resolved["provider_session_id"] == "22222222-2222-2222-2222-222222222222"
+
+
+def test_koreops_remote_404_fallback_history_delta_send_cancel_handoff(tmp_path, monkeypatch):
+    import subprocess
+    import threading
+    import urllib.error
+    from kore import koreops
+
+    # Create a fake remote Claude transcript + hook state under isolated HOME & KORE_RUNTIME_DIR
+    fake_home = tmp_path / "rhome"
+    fake_rt = tmp_path / "rrun"
+    proj_dir = fake_home / ".claude" / "projects" / "-tmp-remote-work"
+    proj_dir.mkdir(parents=True)
+    tpath = proj_dir / "remote-sid-1.jsonl"
+    _write_jsonl(
+        tpath,
+        [
+            {"type": "api-request-blob", "uuid": "noise-1", "blob": "x" * 2048},
+            {
+                "type": "user",
+                "uuid": "ru-1",
+                "timestamp": "2026-12-05T08:00:00Z",
+                "message": {"role": "user", "content": "远端节点你好"},
+            },
+            {
+                "type": "assistant",
+                "uuid": "ra-1",
+                "timestamp": "2026-12-05T08:00:02Z",
+                "message": {
+                    "id": "m-r1",
+                    "model": "claude-sonnet-4-5",
+                    "content": [{"type": "text", "text": "收到，远端已响应"}],
+                },
+            },
+        ],
+    )
+    sdir = fake_rt / "agent-state"
+    sdir.mkdir(parents=True)
+    (sdir / "kore-rem1.json").write_text(
+        json.dumps(
+            {
+                "state": "idle",
+                "agent": "claude",
+                "provider_session_id": "remote-sid-1",
+                "transcript_path": str(tpath),
+                "cwd": "/tmp/remote/work",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    sh_calls: list[str] = []
+    keys_calls: list[tuple[str, str, str]] = []
+    lock_obj = threading.Lock()
+
+    class FakeOldAgentBridge:
+        TMUX_PREFIX = "kore-"
+
+        def validate_ip(self, ip: str) -> str:
+            return ip
+
+        def norm_name(self, name: str) -> str:
+            return name if name.startswith("kore-") else "kore-" + name
+
+        def session_lock(self, _ip: str, _name: str):
+            return lock_obj
+
+        def has_session(self, _ip: str, _name: str) -> bool:
+            return True
+
+        def mark_busy(self, _ip: str, _name: str) -> None:
+            pass
+
+        def kore_keys(self, ip: str, name: str, key: str) -> dict:
+            keys_calls.append((ip, name, key))
+            return {"ok": True, "name": name, "sent_key": key}
+
+        def node_runtime_call(self, _ip: str, op: str, _params: dict, _timeout: int = 30) -> dict:
+            raise urllib.error.HTTPError(
+                f"http://10.0.0.2:7701/runtime?op={op}", 404, "Not Found", {}, None
+            )
+
+        def sh(self, _ip: str, cmd: str, timeout: int = 25) -> dict:
+            sh_calls.append(cmd)
+            if "tmux send-keys" in cmd or "tmux display-message" in cmd and "pane_in_mode" in cmd:
+                return {"stdout": "", "stderr": "", "rc": 0}
+            env = dict(os.environ)
+            env["HOME"] = str(fake_home)
+            env["KORE_RUNTIME_DIR"] = str(fake_rt)
+            env["TMUX_TMPDIR"] = str(tmp_path / "no-tmux")
+            r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout, env=env)
+            return {"stdout": r.stdout, "stderr": r.stderr, "rc": r.returncode}
+
+    br = FakeOldAgentBridge()
+
+    # 1. chat_history falls back on 404 and returns normalized ChatEvent v1
+    hist = koreops._read_dispatch(
+        "chat",
+        {"node_ip": "10.0.0.2", "op": "chat_history", "params": {"session": "kore-rem1", "limit": 20}},
+        br,
+    )
+    assert hist["ok"] is True, hist
+    assert hist["provider"] == "claude"
+    assert hist["runtime"] == "tmux"
+    assert hist["transcript_bound"] is True
+    assert [e["type"] for e in hist["events"]] == ["user_message", "assistant_message"]
+    assert hist["events"][0]["text"] == "远端节点你好"
+    assert hist["events"][1]["text"] == "收到，远端已响应"
+
+    # 2. chat_delta falls back on 404 and picks up appended record
+    with open(tpath, "a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "uuid": "ra-2",
+                    "timestamp": "2026-12-05T08:00:10Z",
+                    "message": {"id": "m-r2", "content": [{"type": "text", "text": "增量到达"}]},
+                },
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
+    delta = koreops._read_dispatch(
+        "chat",
+        {
+            "node_ip": "10.0.0.2",
+            "op": "chat_delta",
+            "params": {"session": "kore-rem1", "offset": hist["end_offset"], "inode": hist["inode"]},
+        },
+        br,
+    )
+    assert delta["ok"] is True, delta
+    assert delta["compacted"] is False
+    assert [e["text"] for e in delta["events"]] == ["增量到达"]
+
+    # 3. chat_send falls back to tmux delivery on 404
+    send_res = koreops._chat_write_exec(br, "10.0.0.2", "rem1", {"op": "send", "text": "hello remote"})
+    assert send_res["ok"] is True and send_res["runtime"] == "tmux"
+    assert any("tmux send-keys" in c for c in sh_calls)
+
+    # 4. chat_cancel falls back to tmux C-c on 404
+    cancel_res = koreops._chat_write_exec(br, "10.0.0.2", "rem1", {"op": "cancel"})
+    assert cancel_res["ok"] is True
+    assert keys_calls == [("10.0.0.2", "kore-rem1", "C-c")]
+
+    # 5. chat_handoff returns clear upgrade prompt on 404
+    hoff_res = koreops._chat_write_exec(
+        br, "10.0.0.2", "rem1", {"op": "handoff", "target_runtime": "structured", "mode": "resume"}
+    )
+    assert hoff_res["ok"] is False
+    assert "升级并重启" in hoff_res["error"]

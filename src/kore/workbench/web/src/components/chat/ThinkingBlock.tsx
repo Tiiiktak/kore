@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Brain, ChevronDown, ChevronRight, Loader2 } from 'lucide-react'
+import { ChevronRight } from 'lucide-react'
 import { cn } from '@/lib/utils'
 
 function formatLengthHint(text: string): string {
@@ -25,28 +25,36 @@ export function ThinkingBlock({
   if (!text.trim() && !streaming) return null
 
   return (
-    <div className={cn('overflow-hidden rounded-lg border border-border bg-muted/40', className)}>
+    <div className={cn('min-w-0', className)}>
       <button
         type="button"
         onClick={() => setOverride({ base: defaultOpen, open: !open })}
         aria-expanded={open}
-        className="text-muted-foreground hover:text-foreground flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs transition-colors"
+        data-state={open ? 'open' : 'closed'}
+        className="group/reasoning inline-flex max-w-full items-center gap-1.5 rounded-md py-0.5 text-left text-xs text-chat-foreground-faint transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
         {streaming ? (
-          <Loader2 className="size-3.5 shrink-0 animate-spin text-[var(--brand)]" />
+          <span className="shimmer font-medium text-chat-foreground">正在思考…</span>
         ) : (
-          <Brain className="size-3.5 shrink-0 text-[var(--brand)]" />
+          <span className="truncate">
+            思考过程
+            {text.trim().length > 0 && (
+              <span className="ml-1 tabular-nums opacity-75">· {formatLengthHint(text)}</span>
+            )}
+          </span>
         )}
-        <span className="font-medium">{streaming ? '正在思考…' : '思考过程'}</span>
-        <span className="text-muted-foreground/80 text-[11px] tabular-nums">
-          {formatLengthHint(text)}
-        </span>
-        <span className="ml-auto shrink-0">
-          {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
-        </span>
+        <ChevronRight
+          aria-hidden
+          className={cn(
+            'size-3.5 shrink-0 text-chat-foreground-faint transition-all',
+            'opacity-0 group-hover/reasoning:opacity-100 group-focus-visible/reasoning:opacity-100 touch:opacity-100',
+            open && 'rotate-90 opacity-100',
+          )}
+        />
       </button>
-      {open && (
-        <div className="border-t border-border/70 px-3 py-2 text-xs leading-relaxed text-muted-foreground whitespace-pre-wrap break-words">
+
+      {open && text.trim().length > 0 && (
+        <div className="scrollbar-sleek ml-2 mt-1 max-h-72 overflow-y-auto border-l border-border/50 py-1 pl-3 text-xs leading-relaxed whitespace-pre-wrap break-words text-chat-foreground-faint">
           {text}
         </div>
       )}

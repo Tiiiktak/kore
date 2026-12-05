@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import collections
 import dataclasses
+import difflib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -84,6 +86,122 @@ def _extract_text(content: Any) -> str:
         parts = [_extract_text(item) for item in content]
         return "".join(p for p in parts if p)
     return str(content)
+
+
+def _one_line(s: str, max_len: int = 100) -> str:
+    flat = re.sub(r"\s+", " ", s or "").strip()
+    return (flat[: max_len - 1] + "…") if len(flat) > max_len else flat
+
+
+def _summarize_acp_tool(title: str, raw_input: Any) -> str:
+    """Build a crisp one-line summary for an ACP tool call from rawInput or title."""
+    if isinstance(raw_input, dict):
+        for key in (
+            "command",
+            "cmd",
+            "CommandLine",
+            "file_path",
+            "path",
+            "Path",
+            "TargetFile",
+            "AbsolutePath",
+            "pattern",
+            "query",
+            "Query",
+            "url",
+            "Url",
+            "description",
+            "prompt",
+        ):
+            val = raw_input.get(key)
+            if isinstance(val, str) and val.strip():
+                return _one_line(val)
+    elif isinstance(raw_input, str) and raw_input.strip():
+        return _one_line(raw_input)
+    if title and title.strip():
+        return _one_line(title)
+    return ""
+
+
+def _make_unified_diff(path: str, old_text: str, new_text: str) -> str:
+    old_lines = (old_text or "").splitlines(keepends=True)
+    new_lines = (new_text or "").splitlines(keepends=True)
+    label = path or "file"
+    diff_lines = list(
+        difflib.unified_diff(
+            old_lines,
+            new_lines,
+            fromfile=f"a/{label}",
+            tofile=f"b/{label}",
+            lineterm="",
+        )
+    )
+    return "\n".join(line.rstrip("\n") for line in diff_lines)
+
+
+def _compute_context_pct(used: Any, size: Any) -> int | None:
+    if (
+        isinstance(used, int)
+        and not isinstance(used, bool)
+        and isinstance(size, int)
+        and not isinstance(size, bool)
+        and used > 0
+        and size > 0
+    ):
+        return round(used * 100 / size)
+    return None
+
+
+def _normalize_int_token(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return int(val)
+    return None
+
+
+def _normalize_permission_options(raw_options: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_options, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for raw in raw_options:
+        if not isinstance(raw, dict):
+            continue
+        opt = dict(raw)
+        oid = str(opt.get("optionId") or opt.get("id") or "")
+        label = str(opt.get("name") or opt.get("label") or oid)
+        kind = str(opt.get("kind") or "")
+        opt["optionId"] = oid
+        opt["name"] = label
+        opt["id"] = oid
+        opt["label"] = label
+        if kind:
+            opt["kind"] = kind
+        out.append(opt)
+    return out
+
+
+def _format_permission_description(tool_call: dict[str, Any]) -> str:
+    raw_input = tool_call.get("rawInput")
+    summary = _summarize_acp_tool("", raw_input)
+    if summary:
+        return summary
+    if isinstance(raw_input, dict) and raw_input:
+        try:
+            return _one_line(json.dumps(raw_input, ensure_ascii=False), 240)
+        except (TypeError, ValueError):
+            pass
+    locs = tool_call.get("locations")
+    if isinstance(locs, list) and locs:
+        paths = [
+            str(loc.get("path") or loc.get("uri") or "")
+            for loc in locs
+            if isinstance(loc, dict)
+        ]
+        paths = [p for p in paths if p]
+        if paths:
+            return _one_line(", ".join(paths), 240)
+    return _one_line(str(tool_call.get("title") or tool_call.get("kind") or ""), 240)
 
 
 def _format_tool_output(content: Any, raw_output: Any) -> Any:
@@ -215,24 +333,31 @@ def translate_acp_update(
         )
     elif kind == "tool_call":
         tool_call_id = str(update.get("toolCallId") or "")
-        tool_name = str(update.get("title") or update.get("name") or update.get("kind") or "tool")
+        title = str(update.get("title") or "")
+        tool_name = str(title or update.get("name") or update.get("kind") or "tool")
+        raw_input = update.get("rawInput")
+        summary = _summarize_acp_tool(title, raw_input)
         events.append(
             make_event(
                 "tool_start",
                 session_id=sid,
                 seq=_seq(),
                 provider=provider,
+                tool_id=tool_call_id,
                 tool_call_id=tool_call_id,
+                name=tool_name,
                 tool=tool_name,
+                summary=summary or None,
                 kind=update.get("kind"),
                 status=update.get("status") or "pending",
-                input=update.get("rawInput"),
+                input=raw_input,
                 locations=update.get("locations"),
             )
         )
     elif kind == "tool_call_update":
         tool_call_id = str(update.get("toolCallId") or "")
-        tool_name = str(update.get("title") or update.get("name") or update.get("kind") or "")
+        title = str(update.get("title") or "")
+        tool_name = str(title or update.get("name") or update.get("kind") or "")
         status = str(update.get("status") or "")
         has_output = ("content" in update and update.get("content") is not None) or (
             "rawOutput" in update and update.get("rawOutput") is not None
@@ -246,7 +371,9 @@ def translate_acp_update(
                     session_id=sid,
                     seq=_seq(),
                     provider=provider,
+                    tool_id=tool_call_id,
                     tool_call_id=tool_call_id,
+                    name=tool_name or None,
                     tool=tool_name or None,
                     status=status or "completed",
                     output=output,
@@ -259,29 +386,53 @@ def translate_acp_update(
             if isinstance(content_items, list):
                 for item in content_items:
                     if isinstance(item, dict) and item.get("type") == "diff" and item.get("path"):
+                        fpath = str(item["path"])
+                        has_old = "oldText" in item and item.get("oldText") is not None
+                        has_new = "newText" in item and item.get("newText") is not None
+                        old_text = str(item.get("oldText") or "") if has_old else ""
+                        new_text = str(item.get("newText") or "") if has_new else ""
+                        if has_old or has_new:
+                            diff_str = _make_unified_diff(fpath, old_text, new_text)
+                            if not old_text and new_text:
+                                fc_kind = "create"
+                            elif old_text and has_new and not new_text:
+                                fc_kind = "delete"
+                            else:
+                                fc_kind = "edit"
+                        else:
+                            diff_str = ""
+                            fc_kind = "edit"
                         events.append(
                             make_event(
                                 "file_change",
                                 session_id=sid,
                                 seq=_seq(),
                                 provider=provider,
-                                path=str(item["path"]),
+                                path=fpath,
+                                tool_id=tool_call_id,
                                 tool_call_id=tool_call_id,
-                                action="edit",
+                                kind=fc_kind,
+                                diff=diff_str,
+                                action="edit" if fc_kind == "edit" else fc_kind,
                             )
                         )
         else:
+            raw_input = update.get("rawInput")
+            summary = _summarize_acp_tool(title, raw_input)
             events.append(
                 make_event(
                     "tool_start",
                     session_id=sid,
                     seq=_seq(),
                     provider=provider,
+                    tool_id=tool_call_id,
                     tool_call_id=tool_call_id,
+                    name=tool_name or "tool",
                     tool=tool_name or "tool",
+                    summary=summary or None,
                     kind=update.get("kind"),
                     status=status or "in_progress",
-                    input=update.get("rawInput"),
+                    input=raw_input,
                     locations=update.get("locations"),
                     update=True,
                 )
@@ -319,20 +470,40 @@ def translate_acp_update(
         usage_obj = update.get("usage") if isinstance(update.get("usage"), dict) else {}
         cost_obj = update.get("cost") if isinstance(update.get("cost"), dict) else {}
         cost_usd = cost_obj.get("amount") if "amount" in cost_obj else update.get("cost_usd")
-        input_tokens = usage_obj.get("inputTokens", update.get("inputTokens", update.get("input_tokens")))
-        output_tokens = usage_obj.get("outputTokens", update.get("outputTokens", update.get("output_tokens")))
-        total_tokens = usage_obj.get("totalTokens", update.get("totalTokens", update.get("total_tokens")))
+        in_tok = _normalize_int_token(
+            usage_obj.get("inputTokens", update.get("inputTokens", update.get("input_tokens")))
+        )
+        out_tok = _normalize_int_token(
+            usage_obj.get("outputTokens", update.get("outputTokens", update.get("output_tokens")))
+        )
+        cache_read = _normalize_int_token(
+            usage_obj.get(
+                "cachedReadTokens",
+                usage_obj.get(
+                    "cacheReadTokens",
+                    update.get("cachedReadTokens", update.get("cache_read_tokens")),
+                ),
+            )
+        )
+        total_tokens = _normalize_int_token(
+            usage_obj.get("totalTokens", update.get("totalTokens", update.get("total_tokens")))
+        )
+        used = update.get("used")
+        size = update.get("size")
+        context_pct = _compute_context_pct(used, size)
         events.append(
             make_event(
                 "usage",
                 session_id=sid,
                 seq=_seq(),
                 provider=provider,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
+                input_tokens=in_tok if in_tok is not None else 0,
+                output_tokens=out_tok if out_tok is not None else 0,
+                cache_read_tokens=cache_read,
                 total_tokens=total_tokens,
-                used=update.get("used"),
-                size=update.get("size"),
+                used=used,
+                size=size,
+                context_pct=context_pct,
                 cost_usd=cost_usd,
                 usage=usage_obj or None,
             )
@@ -437,6 +608,8 @@ class AcpClient:
             if self._closed:
                 raise AcpClosedError("cannot start a closed AcpClient")
             proc_env = os.environ.copy()
+            for _k in ("TMUX", "TMUX_PANE", "KORE_SESSION"):
+                proc_env.pop(_k, None)
             if self.env:
                 proc_env.update(self.env)
             self._proc = subprocess.Popen(
@@ -653,8 +826,11 @@ class AcpClient:
             session_id = str(params.get("sessionId") or "")
             tool_call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
             raw_options = params.get("options")
-            options = [dict(o) for o in raw_options if isinstance(o, dict)] if isinstance(raw_options, list) else []
+            options = _normalize_permission_options(raw_options)
             request_id = f"perm-{rpc_id}"
+            tool_call_id = str(tool_call.get("toolCallId") or "")
+            tool_name = str(tool_call.get("title") or tool_call.get("kind") or "tool")
+            description = _format_permission_description(tool_call)
 
             pending = _PendingPermission(
                 request_id=request_id,
@@ -673,8 +849,11 @@ class AcpClient:
                 seq=self._next_seq(),
                 provider=self.provider,
                 request_id=request_id,
-                tool_call_id=str(tool_call.get("toolCallId") or ""),
-                tool=str(tool_call.get("title") or tool_call.get("kind") or "tool"),
+                tool_id=tool_call_id,
+                tool_call_id=tool_call_id,
+                tool_name=tool_name,
+                tool=tool_name,
+                description=description,
                 kind=tool_call.get("kind"),
                 input=tool_call.get("rawInput"),
                 options=options,
@@ -1032,15 +1211,30 @@ class AcpSession:
             stop_reason = str(res.get("stopReason") or "end_turn")
             if isinstance(res.get("usage"), dict):
                 usage = res["usage"]
+                in_tok = _normalize_int_token(usage.get("inputTokens", usage.get("input_tokens")))
+                out_tok = _normalize_int_token(usage.get("outputTokens", usage.get("output_tokens")))
+                cache_read = _normalize_int_token(
+                    usage.get(
+                        "cachedReadTokens",
+                        usage.get("cacheReadTokens", usage.get("cache_read_tokens")),
+                    )
+                )
+                total_tok = _normalize_int_token(usage.get("totalTokens", usage.get("total_tokens")))
+                used = res.get("used", usage.get("used"))
+                size = res.get("size", usage.get("size"))
                 self._handle_client_event(
                     make_event(
                         "usage",
                         session_id=self.session_id,
                         seq=self.client._next_seq(),
                         provider=self.provider,
-                        input_tokens=usage.get("inputTokens", usage.get("input_tokens")),
-                        output_tokens=usage.get("outputTokens", usage.get("output_tokens")),
-                        total_tokens=usage.get("totalTokens", usage.get("total_tokens")),
+                        input_tokens=in_tok if in_tok is not None else 0,
+                        output_tokens=out_tok if out_tok is not None else 0,
+                        cache_read_tokens=cache_read,
+                        total_tokens=total_tok,
+                        used=used,
+                        size=size,
+                        context_pct=_compute_context_pct(used, size),
                         usage=usage,
                     )
                 )

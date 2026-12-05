@@ -591,3 +591,31 @@ def test_clean_kill_tears_down_process_group_no_zombies(pty_env, tmp_path: Path)
     assert not _pid_alive(child_pid), f"child pid {child_pid} orphaned"
     assert backend.get_meta("kore-killpg1") is None
     assert not os.path.exists(os.path.join(rdir, "sessions", "kore-killpg1.json"))
+
+
+def test_native_pty_strips_tmux_env_vars(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("TMUX", "/tmp/tmux-1000/default,999,0")
+    monkeypatch.setenv("TMUX_PANE", "%42")
+    rdir = str(tmp_path / "pty-env")
+    client = NativePtyClient(runtime_dir=rdir, node_ip="127.0.0.1")
+    backend = NativePtyBackend(client=client)
+    try:
+        backend.create(
+            SessionSpec(
+                name="envchk",
+                cwd=str(tmp_path),
+                provider="shell",
+                runtime="native-pty",
+                command=[
+                    "/bin/sh",
+                    "-c",
+                    'printf "TMUX=%s|PANE=%s|KORE=%s\\n" "${TMUX:-NONE}" "${TMUX_PANE:-NONE}" "${KORE_SESSION:-NONE}"; sleep 2',
+                ],
+            )
+        )
+        with backend.attach("kore-envchk", since_seq=0) as stream:
+            out, _ = _read_until(stream, b"KORE=kore-envchk", timeout=5.0)
+            text = out.decode("utf-8", "replace")
+            assert "TMUX=NONE|PANE=NONE|KORE=kore-envchk" in text
+    finally:
+        client.shutdown(kill_sessions=True)

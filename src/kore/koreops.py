@@ -1355,6 +1355,789 @@ def _fs_write_exec(br: Any, node_ip: str, req: dict[str, Any]) -> dict[str, Any]
     return got
 
 
+# ---------------------------------------------------- legacy remote chat fallback (404)
+
+_CHAT_SENTINEL = "<<<KORE-CHAT>>>"
+_OLD_AGENT_RUNTIME_ERROR = (
+    "该节点 kore-agent 版本较旧，不支持原生对话/交接；请在总览页点击该机器的「升级并重启」完成升级。"
+)
+
+_REMOTE_CHAT_PROBE_SCRIPT = r'''
+import base64, json, os, re, shutil, subprocess, sys, tempfile, time
+
+def out(obj):
+    sys.stdout.write("<<<KORE-CHAT>>>" + json.dumps(obj, ensure_ascii=True) + "\n")
+    sys.stdout.flush()
+    sys.exit(0)
+
+try:
+    A = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
+    assert isinstance(A, dict)
+except Exception:
+    out({"ok": False, "error": "invalid remote chat probe args"})
+
+OP = str(A.get("op") or "")
+SESSION = str(A.get("session") or "").strip()
+PANE = str(A.get("pane") or "").strip()
+
+SGR_RE = re.compile(r"\x1b\[[0-9;:?]*[A-Za-z]")
+SGR_COLOR_RE = re.compile(r"\x1b\[[0-9;:]*m")
+RULE_RE = re.compile(r"^[─━]{16,}\s*$")
+ART_RE = re.compile(r"[░▒▓█▄▀▐▌▛▜▝▘▗▖]")
+SPIN_RE = re.compile(r"^\s*[·✢✳✶✻✽*⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+([A-Z][^…]{1,48}…)\s*(?:\((.*)\))?\s*$")
+RE_WATCH = re.compile(r"❯\s*1\.|No, and tell Claude what to do|Do you want to proceed\?|Do you trust the files")
+OPT_RE = re.compile(r"^\s*(?:❯\s*)?(\d)\.\s+(.+?)\s*$")
+CTX_RE = re.compile(r"(?:^|·|\s)(\d{1,3})%(?:\s|·|$)")
+SHELL_RE = re.compile(r"^-?(bash|zsh|sh|fish|dash)$")
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+ALLOWED_KEYS = set(["1","2","3","4","5","6","7","8","9","Escape","Enter","Up","Down","Left","Right","Tab","BTab","C-c"])
+NOISE_TYPES = set([
+    "queue-operation","attachment","api-request","api-request-shape","api-request-blob",
+    "last-prompt","cost-state","atis-latch","progress","file-history-snapshot",
+    "mode","permission-mode","tools-used",
+])
+
+def tmux_run(args, timeout=4.0):
+    try:
+        return subprocess.run(["tmux"] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              universal_newlines=True, timeout=timeout)
+    except Exception:
+        return None
+
+def target_of(sess, pane):
+    if pane and re.match(r"^%[0-9]{1,8}$", pane):
+        return pane
+    return "=" + sess + ":"
+
+def exit_copy_mode(tgt):
+    r = tmux_run(["display-message", "-p", "-t", tgt, "#{pane_in_mode}"], 3.0)
+    if r and r.returncode == 0 and (r.stdout or "").strip() == "1":
+        tmux_run(["copy-mode", "-q", "-t", tgt], 3.0)
+
+def parse_spinner(plain_cap):
+    lines = [x for x in plain_cap.splitlines() if x.strip()][-16:]
+    for ln in reversed(lines):
+        m = SPIN_RE.match(ln)
+        if m:
+            verb = m.group(1).strip()
+            if "done" in verb.lower():
+                continue
+            return {"verb": verb, "meta": (m.group(2) or "").strip()[:120]}
+    return None
+
+def parse_draft(ansi_cap):
+    if not ansi_cap:
+        return None
+    raw = ansi_cap.splitlines()
+    plain = [SGR_COLOR_RE.sub("", l) for l in raw]
+    boxes = [i for i in range(1, len(plain))
+             if RULE_RE.match(plain[i - 1]) and re.match(r"^❯[\s\u00a0]", plain[i])]
+    if not boxes:
+        return None
+    i = boxes[-1]
+    m = re.match(r"^(?:\x1b\[[0-9;:]*m)*❯[\s\u00a0]*((?:\x1b\[[0-9;:]*m)*)", raw[i])
+    if m and re.search(r"\[(?:2|90|38;5;(?:2[3-4]\d|8))m", m.group(1)):
+        return ""
+    res = [plain[i][2:].rstrip()]
+    for ln in plain[i + 1:]:
+        if RULE_RE.match(ln):
+            break
+        res.append(ln[2:].rstrip())
+    return "\n".join(res).strip()
+
+def parse_prompt_screen(plain_cap):
+    if not plain_cap:
+        return None
+    lines = [l.replace("│", " ").rstrip() for l in plain_cap.splitlines() if l.strip()]
+    if not lines or not RE_WATCH.search("\n".join(lines[-16:])):
+        return None
+    first = None
+    for i in range(len(lines) - 1, -1, -1):
+        m = OPT_RE.match(lines[i])
+        if m and m.group(1) == "1":
+            first = i
+            break
+    if first is None:
+        return None
+    opts = []
+    for ln in lines[first:]:
+        m = OPT_RE.match(ln)
+        if m:
+            opts.append({"n": m.group(1), "label": m.group(2).strip()})
+        elif opts and ln.startswith("   ") and not re.match(r"^\s*(Esc to|Enter to|Tab to)", ln):
+            opts[-1]["label"] += " " + ln.strip()
+        else:
+            break
+    if not opts:
+        return None
+    qi = first - 1
+    q = lines[qi].strip() if qi >= 0 and lines[qi].strip().endswith(("?", ":", "？", "：")) else ""
+    top = qi if q else first
+    rule = max(0, top - 14)
+    for i in range(top - 1, -1, -1):
+        if re.match(r"^\s*[─━-]{8,}\s*$", lines[i]):
+            rule = i
+            break
+    detail = []
+    tip = False
+    for ln in lines[rule + 1:top]:
+        if ART_RE.search(ln):
+            continue
+        if ln.strip().startswith("Tip:"):
+            tip = True
+            continue
+        if tip and ln.startswith(" ") and not ln.startswith("   "):
+            continue
+        tip = False
+        detail.append(ln)
+    for o in opts:
+        o["label"] = o["label"][:120]
+    return {"question": q[:200], "opts": opts[:9], "detail": "\n".join(detail)[:1500]}
+
+def parse_footer_meta(plain_cap):
+    tail = "\n".join(plain_cap.splitlines()[-10:])
+    mode = ""
+    if "bypass permissions" in tail:
+        mode = "bypass"
+    elif "auto mode on" in tail:
+        mode = "auto"
+    elif "accept edits on" in tail:
+        mode = "accept-edits"
+    elif "plan mode on" in tail:
+        mode = "plan"
+    elif re.search(r"manual mode on|\? for shortcuts|esc to interrupt", tail):
+        mode = "normal"
+    ctx_pct = None
+    for ln in reversed(tail.splitlines()):
+        if any(ch in ln for ch in ("━", "─", "█", "▓", "·", "context")):
+            m = CTX_RE.search(ln)
+            if m:
+                v = int(m.group(1))
+                if 0 <= v <= 100:
+                    ctx_pct = v
+                    break
+    return mode, ctx_pct
+
+def inspect_pane(sess, pane_id, hook_state):
+    tgt = target_of(sess, pane_id)
+    r = tmux_run(["display-message", "-p", "-t", tgt, "#{pane_current_command}\t#{pane_current_path}\t#{pane_title}\t#{pane_id}"], 3.0)
+    cmd = cwd = title = pid = ""
+    if r and r.returncode == 0 and r.stdout:
+        parts = r.stdout.rstrip("\r\n").split("\t")
+        cmd = parts[0] if len(parts) > 0 else ""
+        cwd = parts[1] if len(parts) > 1 else ""
+        title = parts[2] if len(parts) > 2 else ""
+        pid = parts[3] if len(parts) > 3 else ""
+    if not cmd:
+        return {"live": False, "cmd": "", "cwd": "", "title": "", "pane_id": pid, "away": None,
+                "status": hook_state or "idle", "spinner": None, "terminal_draft": "",
+                "prompt_screen": None, "permission_mode": "", "context_pct": None}
+    if SHELL_RE.match(cmd):
+        return {"live": True, "cmd": cmd, "cwd": cwd, "title": title, "pane_id": pid,
+                "away": {"cmd": cmd, "shell": True}, "status": "idle", "spinner": None,
+                "terminal_draft": "", "prompt_screen": None, "permission_mode": "", "context_pct": None}
+    cap = tmux_run(["capture-pane", "-p", "-e", "-t", tgt, "-S", "-60"], 4.0)
+    ansi_cap = cap.stdout if cap and cap.returncode == 0 else ""
+    plain_cap = SGR_RE.sub("", ansi_cap)
+    spin = parse_spinner(plain_cap)
+    scr = parse_prompt_screen(plain_cap)
+    dr = parse_draft(ansi_cap)
+    mode, ctx_pct = parse_footer_meta(plain_cap)
+    if scr is not None:
+        st = "waiting"
+    elif spin is not None:
+        st = "busy"
+    elif dr is not None:
+        st = "idle"
+    elif plain_cap and any("esc to interrupt" in ln for ln in plain_cap.splitlines()[-6:]):
+        st = "busy"
+    else:
+        st = hook_state if hook_state in ("busy", "waiting", "idle") else "idle"
+    return {"live": True, "cmd": cmd, "cwd": cwd, "title": title, "pane_id": pid,
+            "away": None, "status": st, "spinner": spin, "terminal_draft": dr or "",
+            "prompt_screen": scr, "permission_mode": mode, "context_pct": ctx_pct}
+
+if OP == "chat_capabilities":
+    msg = "该节点 kore-agent 版本较旧，升级后支持原生对话与 PTY"
+    out({
+        "ok": True,
+        "legacy_agent": True,
+        "agy_acp": {"available": False, "error": msg},
+        "claude_stream": {"available": False, "error": msg},
+        "codex_cli": {"available": bool(shutil.which("codex"))},
+        "native_pty": {"available": False, "error": msg},
+    })
+
+if OP == "chat_sessions":
+    out({"ok": True, "sessions": [], "legacy_agent": True})
+
+if OP == "chat_permission":
+    if not SESSION:
+        out({"ok": False, "error": "session required"})
+    tgt = target_of(SESSION, PANE)
+    exit_copy_mode(tgt)
+    act = str(A.get("option_id") or A.get("decision") or "").strip()
+    if act == "send-draft":
+        r = tmux_run(["send-keys", "-t", tgt, "Enter"], 3.0)
+        out({"ok": bool(r and r.returncode == 0), "action": "send-draft"})
+    if act == "clear-draft":
+        tmux_run(["send-keys", "-t", tgt, "Escape"], 3.0)
+        time.sleep(0.25)
+        r = tmux_run(["send-keys", "-t", tgt, "Escape"], 3.0)
+        out({"ok": bool(r and r.returncode == 0), "action": "clear-draft"})
+    if act in ALLOWED_KEYS:
+        r = tmux_run(["send-keys", "-t", tgt, act], 3.0)
+        out({"ok": bool(r and r.returncode == 0), "key": act})
+    out({"ok": False, "error": "unsupported tmux screen action " + repr(act)})
+
+if OP not in ("chat_history", "chat_delta"):
+    out({"ok": False, "error": "unsupported remote chat op " + repr(OP)})
+
+if not SESSION:
+    out({"ok": False, "error": "session required"})
+
+def state_dirs():
+    rdir = os.environ.get("KORE_RUNTIME_DIR") or os.path.join(tempfile.gettempdir(), "kore-" + str(os.getuid()))
+    ds = [os.path.join(rdir, "agent-state"), os.path.join(os.path.expanduser("~"), ".kore", "agent-state")]
+    return [d for d in ds if os.path.isdir(d)]
+
+def read_hook(sess, pane):
+    cands = []
+    clean_p = re.sub(r"[^A-Za-z0-9_-]", "", pane.lstrip("%")) if pane else ""
+    for d in state_dirs():
+        if clean_p:
+            cands.append(os.path.join(d, sess + "__p" + clean_p + ".json"))
+        cands.append(os.path.join(d, sess + ".json"))
+    for p in cands:
+        try:
+            with open(p, "r", encoding="utf-8") as fh:
+                rec = json.load(fh)
+            if isinstance(rec, dict):
+                if pane and isinstance(rec.get("panes"), dict) and isinstance(rec["panes"].get(pane), dict):
+                    return rec["panes"][pane]
+                return rec
+        except Exception:
+            continue
+    return {}
+
+def allowed_roots(prov):
+    home = os.path.expanduser("~")
+    rels = {"claude": [".claude/projects"], "agy": [".gemini/antigravity-cli/brain"], "codex": [".codex/sessions"]}
+    raw = []
+    if prov in rels:
+        for r in rels[prov]:
+            raw.append(os.path.join(home, r))
+    else:
+        for rs in rels.values():
+            for r in rs:
+                raw.append(os.path.join(home, r))
+    for part in (os.environ.get("KORE_CHAT_TRANSCRIPT_ROOTS") or "").split(os.pathsep):
+        if part.strip():
+            raw.append(part.strip())
+    out_r, seen = [], set()
+    for p in raw:
+        rp = os.path.realpath(os.path.expanduser(p))
+        if rp not in seen:
+            seen.add(rp)
+            out_r.append(rp)
+    return out_r
+
+def validate_path(path, prov):
+    if not isinstance(path, str) or not path.strip() or "\x00" in path:
+        return None
+    rp = os.path.realpath(os.path.expanduser(path.strip()))
+    if not rp.lower().endswith(".jsonl") or not os.path.isfile(rp):
+        return None
+    for root in allowed_roots(prov):
+        try:
+            if os.path.commonpath([rp, root]) == root and rp != root:
+                return rp
+        except ValueError:
+            continue
+    return None
+
+def claude_slugs(cwd):
+    if not cwd:
+        return []
+    paths = [cwd.rstrip("/") or "/"]
+    rc = os.path.realpath(cwd)
+    if rc and rc not in paths:
+        paths.append(rc)
+    cands = []
+    for p in paths:
+        for s in (re.sub(r"[^A-Za-z0-9-]", "-", p), p.replace("/", "-")):
+            if s and s not in cands:
+                cands.append(s)
+    return cands
+
+def claimed_paths(exclude_sess):
+    claimed = set()
+    live = None
+    r = tmux_run(["list-sessions", "-F", "#{session_name}"], 3.0)
+    if r and r.returncode == 0:
+        live = set([x.strip() for x in (r.stdout or "").splitlines() if x.strip()])
+    for d in state_dirs():
+        try:
+            entries = list(os.scandir(d))
+        except OSError:
+            continue
+        for e in entries:
+            if not e.name.endswith(".json"):
+                continue
+            stem = e.name[:-5]
+            base_s = stem.split("__p", 1)[0]
+            if exclude_sess and (stem == exclude_sess or base_s == exclude_sess):
+                continue
+            if live is not None and base_s not in live:
+                continue
+            try:
+                with open(e.path, "r", encoding="utf-8") as fh:
+                    rec = json.load(fh)
+            except Exception:
+                continue
+            if not isinstance(rec, dict) or str(rec.get("state") or "").lower() == "ended":
+                continue
+            tp = rec.get("transcript_path")
+            if isinstance(tp, str) and tp.strip():
+                claimed.add(os.path.realpath(os.path.expanduser(tp.strip())))
+            if isinstance(rec.get("panes"), dict):
+                for sub in rec["panes"].values():
+                    if isinstance(sub, dict) and str(sub.get("state") or "").lower() != "ended":
+                        stp = sub.get("transcript_path")
+                        if isinstance(stp, str) and stp.strip():
+                            claimed.add(os.path.realpath(os.path.expanduser(stp.strip())))
+    return claimed
+
+hook = read_hook(SESSION, PANE)
+hook_state = str(hook.get("state") or "idle")
+probe = inspect_pane(SESSION, str(hook.get("pane_id") or PANE or ""), hook_state)
+
+tpath = str(hook.get("transcript_path") or "")
+tlow = tpath.replace("\\", "/").lower()
+cmd_base = os.path.basename((probe.get("cmd") or "").strip()).lower()
+explicit_prov = str(A.get("provider") or hook.get("provider") or hook.get("agent") or "").strip().lower()
+prov_aliases = {"claude": "claude", "claude-code": "claude", "claude_code": "claude",
+                "agy": "agy", "antigravity": "agy", "codex": "codex", "openai-codex": "codex"}
+
+if "antigravity-cli/brain/" in tlow or cmd_base in ("agy", "antigravity", "antigravity-cli"):
+    prov = "agy"
+elif explicit_prov in prov_aliases:
+    prov = prov_aliases[explicit_prov]
+elif "/.claude/projects/" in tlow:
+    prov = "claude"
+elif "/.codex/sessions/" in tlow:
+    prov = "codex"
+elif cmd_base in ("claude", "claude-code"):
+    prov = "claude"
+elif cmd_base == "codex":
+    prov = "codex"
+elif hook.get("hook_event_name") or hook.get("claude_session_id"):
+    prov = "claude"
+else:
+    txt = ((probe.get("cmd") or "") + " " + (probe.get("title") or "")).lower()
+    prov = "agy" if ("agy" in txt or "antigravity" in txt) else ("codex" if "codex" in txt else ("claude" if "claude" in txt else "shell"))
+
+sid = str(hook.get("provider_session_id") or "")
+eff_cwd = str(A.get("cwd") or probe.get("cwd") or hook.get("cwd") or "")
+
+resolved = validate_path(tpath, prov) if tpath else None
+if resolved and os.path.basename(resolved) == "transcript.jsonl":
+    fc = validate_path(os.path.join(os.path.dirname(resolved), "transcript_full.jsonl"), prov)
+    if fc:
+        resolved = fc
+
+if not resolved and prov == "agy" and sid and SAFE_ID_RE.match(sid) and ".." not in sid:
+    for root in allowed_roots("agy"):
+        for fn in ("transcript_full.jsonl", "transcript.jsonl"):
+            cand = validate_path(os.path.join(root, sid, ".system_generated", "logs", fn), "agy")
+            if cand:
+                resolved = cand
+                break
+        if resolved:
+            break
+
+if not resolved and prov == "claude" and eff_cwd:
+    slugs = claude_slugs(eff_cwd)
+    if sid and SAFE_ID_RE.match(sid) and ".." not in sid:
+        for root in allowed_roots("claude"):
+            for sl in slugs:
+                cand = validate_path(os.path.join(root, sl, sid + ".jsonl"), "claude")
+                if cand:
+                    resolved = cand
+                    break
+            if resolved:
+                break
+    if not resolved:
+        claimed = claimed_paths(SESSION)
+        now = time.time()
+        seen_d = set()
+        for root in allowed_roots("claude"):
+            for sl in slugs:
+                pdir = os.path.join(root, sl)
+                if pdir in seen_d or not os.path.isdir(pdir):
+                    continue
+                seen_d.add(pdir)
+                cands = []
+                try:
+                    with os.scandir(pdir) as it:
+                        for e in it:
+                            if not e.name.endswith(".jsonl") or e.name.startswith("agent-"):
+                                continue
+                            try:
+                                if not e.is_file(follow_symlinks=True):
+                                    continue
+                                st = e.stat(follow_symlinks=True)
+                            except OSError:
+                                continue
+                            vp = validate_path(e.path, "claude")
+                            if vp and vp not in claimed:
+                                cands.append((float(st.st_mtime), vp, e.name[:-6]))
+                except OSError:
+                    continue
+                if cands:
+                    cands.sort(key=lambda x: x[0], reverse=True)
+                    if len(cands) == 1:
+                        resolved, sid = cands[0][1], sid or cands[0][2]
+                        break
+                    rec_c = [c for c in cands if (now - c[0]) <= 7 * 86400.0]
+                    if rec_c:
+                        resolved, sid = rec_c[0][1], sid or rec_c[0][2]
+                        break
+            if resolved:
+                break
+
+if not resolved:
+    out({
+        "ok": True,
+        "provider": prov,
+        "provider_session_id": sid,
+        "transcript_bound": False,
+        "probe": probe,
+        "records": [],
+        "next_before_offset": None,
+        "has_more": False,
+        "end_offset": 0,
+        "offset": max(0, int(A.get("offset") or 0)),
+        "inode": max(0, int(A.get("inode") or 0)),
+        "size": 0,
+        "compacted": False,
+    })
+
+def is_noise(rec):
+    if prov != "claude":
+        return False
+    rt = str(rec.get("type") or "")
+    if not rt or rt in NOISE_TYPES:
+        return True
+    if rec.get("isSidechain") is True:
+        return True
+    if rt == "user" and rec.get("isMeta") is True:
+        return True
+    return False
+
+try:
+    st = os.stat(resolved)
+except OSError as exc:
+    out({"ok": False, "error": "transcript stat failed: " + str(exc)})
+
+if OP == "chat_history":
+    limit = max(1, min(500, int(A.get("limit") or 80)))
+    before = A.get("before_offset")
+    end = st.st_size if before is None else max(0, min(int(before), st.st_size))
+    if end <= 0:
+        out({
+            "ok": True, "provider": prov, "provider_session_id": sid, "transcript_bound": True,
+            "probe": probe, "records": [], "next_before_offset": None, "has_more": False,
+            "end_offset": 0, "inode": st.st_ino, "size": st.st_size,
+        })
+    window = 256 * 1024
+    max_win = 16 * 1024 * 1024
+    want_recs = max(limit * 2, limit + 24)
+    while True:
+        start = max(0, end - window)
+        with open(resolved, "rb") as fh:
+            fh.seek(start)
+            raw = fh.read(end - start)
+        parts = raw.split(b"\n")
+        entries = []
+        pos = start
+        for pt in parts:
+            entries.append((pos, pt))
+            pos += len(pt) + 1
+        if start > 0 and entries:
+            entries.pop(0)
+        tail_end = end
+        if before is None and entries:
+            lo, lb = entries[-1]
+            if lb.strip():
+                try:
+                    pl = json.loads(lb.decode("utf-8"))
+                    if not isinstance(pl, dict):
+                        tail_end = lo
+                        entries.pop()
+                except Exception:
+                    tail_end = lo
+                    entries.pop()
+        recs = []
+        for off, lb in entries:
+            if not lb.strip():
+                continue
+            try:
+                obj = json.loads(lb.decode("utf-8", "replace"))
+            except Exception:
+                continue
+            if not isinstance(obj, dict) or is_noise(obj):
+                continue
+            recs.append([off, obj])
+        if len(recs) >= want_recs or start == 0 or window >= max_win:
+            if len(recs) > want_recs:
+                recs = recs[-want_recs:]
+            out({
+                "ok": True,
+                "provider": prov,
+                "provider_session_id": sid,
+                "transcript_bound": True,
+                "probe": probe,
+                "records": recs,
+                "window_start": start,
+                "end_offset": tail_end,
+                "inode": st.st_ino,
+                "size": st.st_size,
+            })
+        window = min(window * 4, max_win)
+
+# chat_delta
+offset = max(0, int(A.get("offset") or 0))
+inode = max(0, int(A.get("inode") or 0))
+compacted = False
+if (inode and st.st_ino != inode) or st.st_size < offset:
+    compacted = True
+    offset = 0
+avail = st.st_size - offset
+recs = []
+committed = offset
+if avail > 0:
+    to_read = min(avail, 2 * 1024 * 1024)
+    with open(resolved, "rb") as fh:
+        fh.seek(offset)
+        chunk = fh.read(to_read)
+    if chunk:
+        lines = chunk.split(b"\n")
+        partial = lines.pop()
+        committed = offset + len(chunk) - len(partial)
+        for lb in lines:
+            if not lb.strip():
+                continue
+            try:
+                obj = json.loads(lb.decode("utf-8", "replace"))
+            except Exception:
+                continue
+            if isinstance(obj, dict) and not is_noise(obj):
+                recs.append(obj)
+out({
+    "ok": True,
+    "provider": prov,
+    "provider_session_id": sid,
+    "transcript_bound": True,
+    "probe": probe,
+    "records": recs,
+    "offset": committed,
+    "inode": st.st_ino,
+    "size": st.st_size,
+    "compacted": compacted,
+})
+'''
+
+
+def _is_runtime_404(exc_or_res: Any) -> bool:
+    """Return True when a remote kore-agent rejected POST /runtime with HTTP 404."""
+    import urllib.error  # noqa: PLC0415
+
+    if isinstance(exc_or_res, urllib.error.HTTPError):
+        return exc_or_res.code == 404
+    if isinstance(exc_or_res, BaseException):
+        msg = str(exc_or_res)
+        return "HTTP Error 404" in msg or "404: Not Found" in msg
+    if isinstance(exc_or_res, dict) and not exc_or_res.get("ok"):
+        err = str(exc_or_res.get("error") or "")
+        return (
+            "HTTP Error 404" in err
+            or "404: Not Found" in err
+            or ("404" in err and "HTTPError" in err)
+        )
+    return False
+
+
+def _remote_chat_probe_cmd(req: dict[str, Any]) -> str:
+    arg = base64.b64encode(json.dumps(req, ensure_ascii=False).encode("utf-8")).decode("ascii")
+    return f"python3 -I -c {shlex.quote(_REMOTE_CHAT_PROBE_SCRIPT)} {shlex.quote(arg)}"
+
+
+def _remote_chat_probe_parse(stdout: str) -> dict[str, Any] | None:
+    for ln in reversed((stdout or "").splitlines()):
+        if ln.startswith(_CHAT_SENTINEL):
+            try:
+                obj = json.loads(ln[len(_CHAT_SENTINEL):])
+            except json.JSONDecodeError:
+                return None
+            return obj if isinstance(obj, dict) else None
+    return None
+
+
+def _remote_chat_probe_run(
+    br: Any,
+    node_ip: str,
+    op: str,
+    params: dict[str, Any],
+    timeout: int = 25,
+) -> dict[str, Any]:
+    """Execute the pure-stdlib chat fallback probe over `br.sh` on an older remote agent."""
+    br.validate_ip(node_ip)
+    req = {"op": op, **dict(params or {})}
+    r = br.sh(node_ip, _remote_chat_probe_cmd(req), timeout)
+    got = _remote_chat_probe_parse(r.get("stdout") or "")
+    if got is None:
+        why = (r.get("stderr") or "").strip()[-300:]
+        return {
+            "ok": False,
+            "error": f"远端兼容聊天探针未返回结果（rc={r.get('rc')}）" + (f"：{why}" if why else ""),
+        }
+    if not got.get("ok") or op in ("chat_capabilities", "chat_sessions", "chat_permission"):
+        return got
+
+    # Convert raw transcript records into normalized ChatEvent v1 using Kore's real adapters.
+    pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if pkg_parent not in sys.path:
+        sys.path.insert(0, pkg_parent)
+    from kore.chat.registry import _RENDERABLE_TYPES, get_adapter  # noqa: PLC0415
+
+    session = str(params.get("session") or "")
+    provider = str(got.get("provider") or "shell")
+    probe = got.get("probe") if isinstance(got.get("probe"), dict) else {}
+    bound = bool(got.get("transcript_bound"))
+    base_meta = {
+        "ok": True,
+        "provider": provider,
+        "runtime": "tmux",
+        "session_id": session,
+        "provider_session_id": str(got.get("provider_session_id") or ""),
+        "status": str(probe.get("status") or "idle"),
+        "spinner": probe.get("spinner"),
+        "terminal_draft": str(probe.get("terminal_draft") or ""),
+        "prompt_screen": probe.get("prompt_screen"),
+        "permission_mode": str(probe.get("permission_mode") or ""),
+        "context_pct": probe.get("context_pct"),
+        "away": probe.get("away"),
+        "transcript_bound": bound,
+    }
+
+    if not bound:
+        if op == "chat_history":
+            return {
+                **base_meta,
+                "events": [],
+                "next_before_offset": None,
+                "has_more": False,
+                "end_offset": 0,
+                "inode": 0,
+                "size": 0,
+            }
+        return {
+            **base_meta,
+            "events": [],
+            "offset": int(got.get("offset") or 0),
+            "inode": int(got.get("inode") or 0),
+            "size": 0,
+            "compacted": False,
+        }
+
+    try:
+        adapter = get_adapter(provider)
+    except ValueError:
+        adapter = get_adapter("claude")
+
+    if op == "chat_history":
+        want = max(1, int(params.get("limit") or 80))
+        raw_pairs = got.get("records") or []
+        parsed_records: list[tuple[int, dict[str, Any]]] = []
+        collected: list[tuple[int, dict[str, Any]]] = []
+        for item in raw_pairs:
+            if not (isinstance(item, list) and len(item) == 2 and isinstance(item[1], dict)):
+                continue
+            off = int(item[0])
+            rec = item[1]
+            parsed_records.append((off, rec))
+            for ev in adapter.parse_record(rec, session_id=session):
+                collected.append((off, ev))
+        renderable = [c for c in collected if c[1].get("type") in _RENDERABLE_TYPES]
+        if len(renderable) > want:
+            first_kept = renderable[-want][0]
+        elif collected:
+            first_kept = collected[0][0]
+        else:
+            first_kept = int(got.get("window_start") or 0)
+        kept_records = [rec for off, rec in parsed_records if off >= first_kept]
+        fresh_adapter = get_adapter(adapter.provider)
+        events = fresh_adapter.parse_records(kept_records, session_id=session)
+        has_more = first_kept > 0
+        return {
+            **base_meta,
+            "provider": fresh_adapter.provider,
+            "events": events,
+            "next_before_offset": first_kept if has_more else None,
+            "has_more": has_more,
+            "end_offset": int(got.get("end_offset") or 0),
+            "inode": int(got.get("inode") or 0),
+            "size": int(got.get("size") or 0),
+        }
+
+    # chat_delta
+    raw_recs = [rec for rec in (got.get("records") or []) if isinstance(rec, dict)]
+    events = adapter.parse_records(raw_recs, session_id=session)
+    return {
+        **base_meta,
+        "provider": adapter.provider,
+        "events": events,
+        "offset": int(got.get("offset") or 0),
+        "inode": int(got.get("inode") or 0),
+        "size": int(got.get("size") or 0),
+        "compacted": bool(got.get("compacted")),
+    }
+
+
+def _runtime_call(
+    br: Any,
+    node_ip: str,
+    op: str,
+    params: dict[str, Any] | None = None,
+    timeout: int = 25,
+) -> dict[str, Any]:
+    """Call `br.node_runtime_call` with seamless HTTP 404 fallback for older remote agents."""
+    p = dict(params or {})
+    try:
+        res = br.node_runtime_call(node_ip, op, p, timeout)
+    except Exception as exc:  # noqa: BLE001
+        if not _is_runtime_404(exc):
+            raise
+        res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    if not _is_runtime_404(res):
+        return res
+
+    if op in ("chat_history", "chat_delta", "chat_capabilities", "chat_sessions", "chat_permission"):
+        return _remote_chat_probe_run(br, node_ip, op, p, timeout=timeout)
+    if op == "list_extra_sessions":
+        return {"ok": True, "structured": [], "native_pty": [], "legacy_agent": True}
+    if op in (
+        "chat_create",
+        "pty_create",
+        "chat_handoff_to_structured",
+        "chat_handoff_to_terminal",
+    ):
+        return {"ok": False, "error": _OLD_AGENT_RUNTIME_ERROR}
+    return res
+
+
 def _read_dispatch(kind: str, args: dict[str, Any], br: Any) -> Any:
     """The five reads, enumerated. The ONLY place that maps a kind to a bridge call.
 
@@ -1398,7 +2181,7 @@ def _read_dispatch(kind: str, args: dict[str, Any], br: Any) -> Any:
         op = str(args.get("op") or "")
         if op not in ("chat_history", "chat_delta", "chat_capabilities", "chat_sessions"):
             raise KoreOpsError(f"refused: chat read op {op!r} not allowed")
-        return br.node_runtime_call(str(args["node_ip"]), op, dict(args.get("params") or {}), 25)
+        return _runtime_call(br, str(args["node_ip"]), op, dict(args.get("params") or {}), 25)
     raise KoreOpsError(f"refused: {kind!r} is not a probe kind")
 
 
@@ -2063,16 +2846,16 @@ def _chat_write_exec(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dic
         if op == "send":
             text = str(p.get("text") or "")
             pane = str(p.get("pane") or "")
-            # 1. Try structured runtime first
-            extra = br.node_runtime_call(node_ip, "list_extra_sessions", {}, timeout=10)
+            # 1. Try structured runtime first (404 on old agents falls back cleanly to tmux)
+            extra = _runtime_call(br, node_ip, "list_extra_sessions", {}, timeout=10)
             struct_names = {str(s.get("name") or "") for s in (extra.get("structured") or [])}
             pty_names = {str(s.get("name") or "") for s in (extra.get("native_pty") or [])}
             if full in struct_names or name in struct_names:
-                return br.node_runtime_call(node_ip, "chat_send", {"session": full, "text": text}, timeout=30)
+                return _runtime_call(br, node_ip, "chat_send", {"session": full, "text": text}, timeout=30)
             if full in pty_names:
                 payload = text.encode("utf-8") + b"\r"
-                wr = br.node_runtime_call(
-                    node_ip, "pty_write",
+                wr = _runtime_call(
+                    br, node_ip, "pty_write",
                     {"session": full, "data_b64": base64.b64encode(payload).decode("ascii")},
                     timeout=20,
                 )
@@ -2083,14 +2866,14 @@ def _chat_write_exec(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dic
             return _tmux_deliver_chat_text(br, node_ip, full, text, pane=pane)
 
         if op == "cancel":
-            extra = br.node_runtime_call(node_ip, "list_extra_sessions", {}, timeout=10)
+            extra = _runtime_call(br, node_ip, "list_extra_sessions", {}, timeout=10)
             struct_names = {str(s.get("name") or "") for s in (extra.get("structured") or [])}
             pty_names = {str(s.get("name") or "") for s in (extra.get("native_pty") or [])}
             if full in struct_names or name in struct_names:
-                return br.node_runtime_call(node_ip, "chat_cancel", {"session": full}, timeout=15)
+                return _runtime_call(br, node_ip, "chat_cancel", {"session": full}, timeout=15)
             if full in pty_names:
-                return br.node_runtime_call(
-                    node_ip, "pty_write",
+                return _runtime_call(
+                    br, node_ip, "pty_write",
                     {"session": full, "data_b64": base64.b64encode(b"\x03").decode("ascii")},
                     timeout=15,
                 )
@@ -2099,7 +2882,7 @@ def _chat_write_exec(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dic
             return {"ok": False, "error": f"session {full!r} not found on {node_ip}"}
 
         if op == "permission":
-            return br.node_runtime_call(node_ip, "chat_permission", {
+            return _runtime_call(br, node_ip, "chat_permission", {
                 "session": full,
                 "request_id": str(p.get("request_id") or ""),
                 "decision": str(p.get("decision") or "deny"),
@@ -2112,7 +2895,7 @@ def _chat_write_exec(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dic
             new_name = str(p.get("new_name") or "").strip()
             if target_runtime == "structured":
                 target_full = br.norm_name(new_name) if new_name else br.norm_name(f"{name}-chat")
-                res = br.node_runtime_call(node_ip, "chat_handoff_to_structured", {
+                res = _runtime_call(br, node_ip, "chat_handoff_to_structured", {
                     "source_session": full,
                     "new_name": target_full,
                     "mode": mode,
@@ -2132,7 +2915,7 @@ def _chat_write_exec(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dic
                     "provider_session_id": srec.get("provider_session_id", ""),
                 }
             if target_runtime in ("tmux", "native-pty"):
-                info = br.node_runtime_call(node_ip, "chat_handoff_to_terminal", {
+                info = _runtime_call(br, node_ip, "chat_handoff_to_terminal", {
                     "source_session": full,
                     "mode": mode,
                 }, timeout=20)

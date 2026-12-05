@@ -1,21 +1,40 @@
-// The multi-window store: mutable state + a version counter emitted to React via
-// useSyncExternalStore. Mutating in place (like the old board) keeps window host identity
-// stable; React reconciles leaves by key and only repositions them. Persisted to localStorage.
+// The multi-window store: state + a version counter emitted to React via useSyncExternalStore.
+// Window IDs remain stable across splits, moves, and zoom toggles so React reconciles leaves
+// by key and only repositions them — xterm/iframe/ChatView hosts survive layout changes intact.
 import { useSyncExternalStore } from 'react'
 import { getSessionPref, sessionPrefKey, setSessionPref } from '@/lib/session-prefs'
 import {
   findSplit,
+  insertSplitAt,
   leafOf,
   leaves,
   listWins,
-  parentOf,
+  moveWinInTree,
+  removeLeafImmutable,
+  type DropZone,
   type Node,
+  type SplitPlace,
   type Win,
   type WinType,
   type Workspace,
 } from './tree'
 
 const KEY = 'kore.wm.v2'
+
+export interface SessionWinPayload {
+  node_ip: string
+  name: string
+  writable?: boolean
+  label?: string
+  node?: string
+  view?: 'terminal' | 'chat'
+  provider?: string
+  runtime?: string
+}
+
+export type SplitWinPayload =
+  | { type: WinType; state: Record<string, any> }
+  | SessionWinPayload
 
 interface State {
   workspaces: Workspace[]
@@ -124,6 +143,18 @@ function newWin(type: WinType, winState: Record<string, any> = {}): string {
 function leaf(type: WinType, winState?: Record<string, any>): Node {
   return { t: 'leaf', win: newWin(type, winState) }
 }
+
+export function normalizeSessionWinState(session: SessionWinPayload): Record<string, any> {
+  const savedView = getSessionPref(sessionPrefKey(session.node_ip, session.name)).view
+  const initialView: 'terminal' | 'chat' =
+    session.runtime === 'structured' ? 'chat' : (session.view ?? savedView ?? 'terminal')
+  return {
+    ...session,
+    writable: session.writable ?? true,
+    view: initialView,
+  }
+}
+
 export function termKey(winId: string): string {
   const w = state.wins[winId]
   return w && w.type === 'term' && w.state.node_ip ? w.state.node_ip + '/' + w.state.name : ''
@@ -152,25 +183,21 @@ function blankWsIndex(): number {
 }
 
 // Remove one window from a workspace's tree (sibling absorbs its space; a removed root becomes
-// a fresh empty window). Deletes the window record and refocuses. Works on ANY workspace,
-// so it backs both close() (active) and pruneSessions() (all).
+// a fresh empty window). Deletes the window record, clears invalid zoom, and refocuses.
 function removeLeaf(ws: Workspace, winId: string) {
-  const lf = leafOf(ws.root, winId)
   delete state.wins[winId]
-  if (ws.root.t === 'leaf' && ws.root.win === winId) {
+  const nextRoot = removeLeafImmutable(ws.root, winId)
+  if (!nextRoot) {
     ws.root = leaf('term', {})
-    ws.focused = (ws.root as any).win
-  } else if (lf) {
-    const par = parentOf(ws.root, lf, null) as any
-    if (par && par.t === 'split') {
-      const sib = par.a === lf ? par.b : par.a
-      Object.keys(par).forEach((k) => delete par[k])
-      Object.assign(par, sib)
-    }
+    ws.focused = (ws.root as Extract<Node, { t: 'leaf' }>).win
+  } else {
+    ws.root = nextRoot
   }
-  if (ws.zoom === winId) ws.zoom = null
   const set = new Set<string>()
   leaves(ws.root, set)
+  if (ws.zoom === winId || set.size <= 1 || (ws.zoom && !set.has(ws.zoom))) {
+    ws.zoom = null
+  }
   if (!ws.focused || !set.has(ws.focused)) ws.focused = [...set][0] || null
 }
 
@@ -180,6 +207,13 @@ export const wmStore = {
   active,
   termKey,
   visibleSessionKeys,
+
+  zoomedWinId(ws?: Workspace): string | null {
+    const target = ws ?? active()
+    if (!target || !target.zoom) return null
+    const ids = listWins(target.root)
+    return ids.length > 1 && ids.includes(target.zoom) ? target.zoom : null
+  },
 
   setView(view: 'home' | 'stage') {
     state.view = view
@@ -209,8 +243,8 @@ export const wmStore = {
     this.switchWs(state.workspaces.length - 1)
   },
 
-  // Open a session from the overview: jump to the workspace already showing it, else a new
-  // workspace. NEVER replaces an existing window (owner's locked model).
+  // Open a session from the overview / sidebar: jump to the workspace already showing it, else
+  // a new workspace. NEVER replaces an existing window (owner's locked model).
   openSession(session: {
     node_ip: string
     name: string
@@ -226,23 +260,21 @@ export const wmStore = {
       const wid = listWins(state.workspaces[i].root).find((id) => termKey(id) === key)
       if (wid) {
         state.workspaces[i].focused = wid
+        if (state.workspaces[i].zoom && state.workspaces[i].zoom !== wid) {
+          state.workspaces[i].zoom = null
+        }
         this.switchWs(i)
         return
       }
     }
-    const savedView = getSessionPref(sessionPrefKey(session.node_ip, session.name)).view
-    const initialView: 'terminal' | 'chat' =
-      session.view ?? savedView ?? (session.runtime === 'structured' ? 'chat' : 'terminal')
-    const winState = {
-      ...session,
-      view: session.runtime === 'structured' ? 'chat' : initialView,
-    }
+    const winState = normalizeSessionWinState(session)
     const blank = blankWsIndex()
     if (blank >= 0) {
       const ws = state.workspaces[blank]
       const winId = (ws.root as any).win
       state.wins[winId] = { id: winId, type: 'term', state: winState }
       ws.focused = winId
+      ws.zoom = null
       this.switchWs(blank)
       return
     }
@@ -321,17 +353,64 @@ export const wmStore = {
   },
 
   split(winId: string, dir: 'row' | 'col'): string | null {
+    return this.splitWinWith(winId, dir, 'after', { type: 'term', state: {} })
+  },
+
+  // Dynamically split ANY existing pane on its left/right/top/bottom edge and place a new
+  // session or window into the new half. Clears zoom so both halves are immediately visible.
+  splitWinWith(
+    targetWinId: string,
+    dir: 'row' | 'col',
+    place: SplitPlace,
+    payload: SplitWinPayload,
+  ): string | null {
     const ws = active()
-    const lf = leafOf(ws.root, winId)
-    if (!lf || lf.t !== 'leaf') return null
-    const empty = leaf('term', {})
-    const keep: Node = { t: 'leaf', win: lf.win }
-    Object.assign(lf, { t: 'split', id: uid('s'), dir, r: 0.5, a: keep, b: empty } as any)
-    delete (lf as any).win
+    if (!ws || !leafOf(ws.root, targetWinId)) return null
+    const winType: WinType = 'type' in payload ? payload.type : 'term'
+    const winState: Record<string, any> =
+      'type' in payload ? payload.state : normalizeSessionWinState(payload)
+    const newId = newWin(winType, winState)
+    const nextRoot = insertSplitAt(ws.root, targetWinId, dir, place, newId, uid('s'))
+    if (!nextRoot) {
+      delete state.wins[newId]
+      return null
+    }
+    ws.root = nextRoot
     ws.zoom = null
-    ws.focused = (empty as any).win
+    ws.focused = newId
     emit()
-    return (empty as any).win
+    return newId
+  },
+
+  // Reposition an existing pane relative to another pane in the active workspace:
+  // 'center' swaps their positions; 'left' | 'right' | 'top' | 'bottom' detaches sourceWinId
+  // from its old parent and inserts it as a split beside targetWinId.
+  moveWin(sourceWinId: string, targetWinId: string, zone: DropZone): boolean {
+    const ws = active()
+    if (!ws || sourceWinId === targetWinId) return false
+    const nextRoot = moveWinInTree(ws.root, sourceWinId, targetWinId, zone, uid('s'))
+    if (!nextRoot) return false
+    ws.root = nextRoot
+    ws.zoom = null
+    ws.focused = sourceWinId
+    emit()
+    return true
+  },
+
+  // Orca-style pane maximize/restore within the active workspace.
+  toggleZoom(winId: string) {
+    const ws = active()
+    if (!ws) return
+    if (ws.zoom === winId) {
+      ws.zoom = null
+      emit()
+      return
+    }
+    const ids = listWins(ws.root)
+    if (ids.length <= 1 || !ids.includes(winId)) return
+    ws.zoom = winId
+    ws.focused = winId
+    emit()
   },
 
   close(winId: string) {
@@ -368,6 +447,7 @@ export const wmStore = {
 
   setRatio(splitId: string, r: number) {
     const ws = active()
+    if (!ws) return
     const node = findSplit(ws.root, splitId)
     if (node) {
       node.r = r

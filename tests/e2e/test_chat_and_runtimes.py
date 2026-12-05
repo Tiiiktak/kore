@@ -218,93 +218,95 @@ def test_native_pty_lifecycle_stream_input_resize_and_stop():
     with board() as b:
         work = os.path.join(b.tmp, "work")
         full = PREFIX + "ptydemo"
-        # 1. Create Native PTY shell session through standard POST /api/kore/start
-        code, job = b.post("/api/kore/start", {
-            "node_ip": SELF_IP,
-            "name": "ptydemo",
-            "cwd": work,
-            "provider": "shell",
-            "runtime": "native-pty",
-            "view": "terminal",
-            "confirm": f"start:{SELF_IP}:{full}",
-        })
-        assert code == 202 and job.get("id"), job
-        jid = job["id"]
-        b.wait_for(
-            lambda: (b.get(f"/api/kore/job?id={jid}")[1].get("state") in ("done", "failed")),
-            timeout=15,
-            what="native-pty start job",
-        )
-        _, jstate = b.get(f"/api/kore/job?id={jid}")
-        assert jstate["state"] == "done", jstate
-
-        # 2. Roster surfaces the Native PTY session
-        code, ros = b.get("/api/kore/roster?scan=cluster&force=1")
-        assert code == 200 and ros["ok"]
-        sess = next((s for s in ros["sessions"] if s["name"] == full), None)
-        assert sess is not None and sess["runtime"] == "native-pty", ros["sessions"]
-
-        # 3. Multiplexed WS /ws streams raw Native PTY bytes & accepts input/resize
-        ws = WS(b)
-        assert ws.status == 101
-        ws.send_json({"t": "sub", "id": "p1", "node_ip": SELF_IP, "name": "ptydemo"})
-        hello_frames = ws.collect(lambda fs: any(f.get("t") == "hello" for f in fs), timeout=10)
-        assert any(f.get("t") == "hello" for f in hello_frames), hello_frames
-
-        cmd_txt = "echo NATIVE_PTY_OK_中文\r"
-        hex_str = " ".join(f"{ord(ch):x}" for ch in cmd_txt)
-        code, inp = b.post("/api/kore/input", {
-            "node_ip": SELF_IP,
-            "name": "ptydemo",
-            "hex": hex_str,
-            "echo": False,
-            "confirm": f"input:{SELF_IP}:{full}",
-        })
-        assert code == 200 and inp["ok"], inp
-
-        def _has_marker(fs):
-            joined = b"".join(base64.b64decode(f.get("b64", "")) for f in fs if f.get("t") == "out")
-            return "NATIVE_PTY_OK_中文".encode("utf-8") in joined
-
-        out_frames = ws.collect(_has_marker, timeout=10)
-        assert _has_marker(out_frames), out_frames
-
-        # Resize works on Native PTY
-        code, rres = b.post("/api/kore/resize", {
-            "node_ip": SELF_IP,
-            "name": "ptydemo",
-            "cols": 132,
-            "rows": 42,
-            "confirm": f"resize:{SELF_IP}:{full}",
-        })
-        assert code == 200 and rres["ok"], rres
-
-        ws.send_json({"t": "unsub", "id": "p1"})
-        ws.close()
-
-        # 4. Stop cleanly kills the Native PTY session
-        code, stop_job = b.post("/api/kore/stop", {
-            "node_ip": SELF_IP,
-            "name": "ptydemo",
-            "confirm": f"stop:{SELF_IP}:{full}",
-        })
-        assert code == 202 and stop_job.get("id"), stop_job
-        sjid = stop_job["id"]
-        b.wait_for(
-            lambda: (b.get(f"/api/kore/job?id={sjid}")[1].get("state") in ("done", "failed")),
-            timeout=15,
-            what="native-pty stop job",
-        )
-        _, sj = b.get(f"/api/kore/job?id={sjid}")
-        assert sj["state"] == "done", sj
-
-        # Cleanly shut down the isolated test PTY daemon inside tmp runtime dir
-        import sys as _sys  # noqa: PLC0415
-        src_dir = os.path.join(ROOT, "src")
-        if src_dir not in _sys.path:
-            _sys.path.insert(0, src_dir)
-        from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
         try:
-            NativePtyClient(runtime_dir=b.env["KORE_RUNTIME_DIR"]).shutdown_daemon()
-        except Exception:
-            pass
+            # 1. Create Native PTY shell session through standard POST /api/kore/start
+            code, job = b.post("/api/kore/start", {
+                "node_ip": SELF_IP,
+                "name": "ptydemo",
+                "cwd": work,
+                "provider": "shell",
+                "runtime": "native-pty",
+                "view": "terminal",
+                "confirm": f"start:{SELF_IP}:{full}",
+            })
+            assert code == 202 and job.get("id"), job
+            jid = job["id"]
+            b.wait_for(
+                lambda: (b.get(f"/api/kore/job?id={jid}")[1].get("state") in ("done", "failed")),
+                timeout=15,
+                what="native-pty start job",
+            )
+            _, jstate = b.get(f"/api/kore/job?id={jid}")
+            assert jstate["state"] == "done", jstate
+
+            # 2. Roster surfaces the Native PTY session
+            code, ros = b.get("/api/kore/roster?scan=cluster&force=1")
+            assert code == 200 and ros["ok"]
+            sess = next((s for s in ros["sessions"] if s["name"] == full), None)
+            assert sess is not None and sess["runtime"] == "native-pty", ros["sessions"]
+
+            # 3. Multiplexed WS /ws streams raw Native PTY bytes & accepts input/resize
+            ws = WS(b)
+            assert ws.status == 101
+            ws.send_json({"t": "sub", "id": "p1", "node_ip": SELF_IP, "name": "ptydemo"})
+            hello_frames = ws.collect(lambda fs: any(f.get("t") == "hello" for f in fs), timeout=10)
+            assert any(f.get("t") == "hello" for f in hello_frames), hello_frames
+
+            cmd_txt = "echo NATIVE_PTY_OK_中文\r"
+            hex_str = " ".join(f"{ord(ch):x}" for ch in cmd_txt)
+            code, inp = b.post("/api/kore/input", {
+                "node_ip": SELF_IP,
+                "name": "ptydemo",
+                "hex": hex_str,
+                "echo": False,
+                "confirm": f"input:{SELF_IP}:{full}",
+            })
+            assert code == 200 and inp["ok"], inp
+
+            def _has_marker(fs):
+                joined = b"".join(base64.b64decode(f.get("b64", "")) for f in fs if f.get("t") == "out")
+                return "NATIVE_PTY_OK_中文".encode("utf-8") in joined
+
+            out_frames = ws.collect(_has_marker, timeout=10)
+            assert _has_marker(out_frames), out_frames
+
+            # Resize works on Native PTY
+            code, rres = b.post("/api/kore/resize", {
+                "node_ip": SELF_IP,
+                "name": "ptydemo",
+                "cols": 132,
+                "rows": 42,
+                "confirm": f"resize:{SELF_IP}:{full}",
+            })
+            assert code == 200 and rres["ok"], rres
+
+            ws.send_json({"t": "unsub", "id": "p1"})
+            ws.close()
+
+            # 4. Stop cleanly kills the Native PTY session
+            code, stop_job = b.post("/api/kore/stop", {
+                "node_ip": SELF_IP,
+                "name": "ptydemo",
+                "confirm": f"stop:{SELF_IP}:{full}",
+            })
+            assert code == 202 and stop_job.get("id"), stop_job
+            sjid = stop_job["id"]
+            b.wait_for(
+                lambda: (b.get(f"/api/kore/job?id={sjid}")[1].get("state") in ("done", "failed")),
+                timeout=15,
+                what="native-pty stop job",
+            )
+            _, sj = b.get(f"/api/kore/job?id={sjid}")
+            assert sj["state"] == "done", sj
+        finally:
+            # Cleanly shut down any isolated test PTY daemon inside tmp runtime dir
+            import sys as _sys  # noqa: PLC0415
+            src_dir = os.path.join(ROOT, "src")
+            if src_dir not in _sys.path:
+                _sys.path.insert(0, src_dir)
+            from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
+            for rdir in (b.env["KORE_RUNTIME_DIR"], os.path.join(b.env["KORE_RUNTIME_DIR"], "pty")):
+                try:
+                    NativePtyClient(runtime_dir=rdir, auto_start=False).shutdown(kill_sessions=True)
+                except Exception:
+                    pass

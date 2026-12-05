@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -28,7 +29,7 @@ from kore.backends.base import (
     normalize_session_name,
 )
 from kore.backends.native_pty import NativePtyBackend, NativePtyClient, pty_runtime_dir
-from kore.chat.registry import detect_provider, read_chat_delta, read_chat_history
+from kore.chat.registry import detect_provider, read_chat_delta, read_chat_history, resolve_session
 from kore.chat.tmux_probe import inspect_tmux_pane, send_tmux_screen_action
 from kore.chat.runtime.acp import probe_agy_acp
 from kore.chat.runtime.manager import (
@@ -36,7 +37,6 @@ from kore.chat.runtime.manager import (
     SessionNotFoundError,
     StructuredSessionManager,
 )
-from kore.chat.transcript import resolve_provider_transcript
 
 _MANAGER_LOCK = threading.Lock()
 _MANAGER: StructuredSessionManager | None = None
@@ -102,6 +102,39 @@ def _read_hook_binding(session: str, pane_id: str = "") -> dict[str, Any]:
     return {}
 
 
+def _tmux_pane_meta(session: str, pane_id: str = "") -> tuple[str, str, str, set[str] | None]:
+    """Query live local tmux pane command, cwd, title, and live session names (O(1) local tmux)."""
+    tgt = pane_id if (pane_id and re.match(r"^%[0-9]{1,8}$", pane_id)) else f"={session}:"
+    cmd, cwd, title = "", "", ""
+    live: set[str] | None = None
+    try:
+        r = subprocess.run(
+            ["tmux", "display-message", "-p", "-t", tgt, "#{pane_current_command}\t#{pane_current_path}\t#{pane_title}"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+        )
+        if r.returncode == 0 and r.stdout:
+            parts = r.stdout.rstrip("\r\n").split("\t")
+            cmd = parts[0] if len(parts) > 0 else ""
+            cwd = parts[1] if len(parts) > 1 else ""
+            title = "\t".join(parts[2:]) if len(parts) > 2 else ""
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        ls = subprocess.run(
+            ["tmux", "list-sessions", "-F", "#{session_name}"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+        )
+        if ls.returncode == 0:
+            live = {ln.strip() for ln in ls.stdout.splitlines() if ln.strip()}
+    except Exception:  # noqa: BLE001
+        pass
+    return cmd, cwd, title, live
+
+
 def _resolve_transcript_binding(
     session: str,
     *,
@@ -110,30 +143,21 @@ def _resolve_transcript_binding(
     cwd: str = "",
 ) -> dict[str, Any]:
     hook = _read_hook_binding(session, pane)
-    eff_provider = (
-        provider
-        or str(hook.get("agent") or "")
-        or detect_provider(hook_meta=hook)
+    live_cmd, live_cwd, live_title, live_sessions = _tmux_pane_meta(
+        session,
+        pane_id=str(hook.get("pane_id") or pane or ""),
     )
-    if eff_provider == "shell" and hook.get("transcript_path"):
-        eff_provider = "claude"
-    sid = str(hook.get("provider_session_id") or "")
-    tpath = str(hook.get("transcript_path") or "")
-    eff_cwd = cwd or str(hook.get("cwd") or "")
-    resolved = resolve_provider_transcript(
-        eff_provider,
-        session_id=sid,
-        transcript_path=tpath,
-        cwd=eff_cwd,
+    return resolve_session(
+        session,
+        provider=provider,
+        command=live_cmd,
+        title=live_title,
+        cwd=cwd or live_cwd,
+        pane_id=pane,
+        hook_meta=hook,
+        agent_state_dir=agent_state_dir(),
+        live_sessions=live_sessions,
     )
-    return {
-        "provider": eff_provider,
-        "provider_session_id": sid,
-        "transcript_path": resolved or "",
-        "cwd": eff_cwd,
-        "state": str(hook.get("state") or "idle"),
-        "pane_id": str(hook.get("pane_id") or pane or ""),
-    }
 
 
 def _find_structured(session: str) -> dict[str, Any] | None:
@@ -191,7 +215,8 @@ def chat_history(params: dict[str, Any]) -> dict[str, Any]:
             "end_offset": last_seq,
             "inode": 0,
             "size": len(events),
-            "status": srec.get("state", "idle"),
+            "status": hist.get("status", srec.get("state", "idle")),
+            "context_pct": hist.get("context_pct"),
             "transcript_bound": True,
         }
 
@@ -279,7 +304,9 @@ def chat_delta(params: dict[str, Any]) -> dict[str, Any]:
             "inode": 0,
             "size": last_seq,
             "compacted": False,
-            "status": srec.get("state", "idle"),
+            "status": hist.get("status", srec.get("state", "idle")),
+            "context_pct": hist.get("context_pct"),
+            "transcript_bound": True,
         }
 
     bind = _resolve_transcript_binding(session, pane=pane, provider=provider, cwd=cwd)

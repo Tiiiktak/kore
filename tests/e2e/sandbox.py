@@ -148,8 +148,37 @@ def board(allowlist: dict | None = None, extra_env: dict | None = None):
             subprocess.run([sys.executable, KORE, "down"], env=env, capture_output=True,
                            timeout=60, cwd=tmp)
             subprocess.run(["tmux", "kill-server"], env=env, capture_output=True)
+            _shutdown_test_pty_daemons(env["KORE_RUNTIME_DIR"])
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _shutdown_test_pty_daemons(runtime_dir: str) -> None:
+    """Cleanly shut down any NativePtyDaemon spawned inside an isolated test runtime dir."""
+    import signal as _signal  # noqa: PLC0415
+
+    src_dir = os.path.join(ROOT, "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    try:
+        from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        NativePtyClient = None  # type: ignore[assignment]
+
+    for cand in (runtime_dir, os.path.join(runtime_dir, "pty")):
+        if NativePtyClient is not None:
+            try:
+                NativePtyClient(runtime_dir=cand, auto_start=False).shutdown(kill_sessions=True)
+            except Exception:  # noqa: BLE001
+                pass
+        pid_file = os.path.join(cand, "daemon.pid")
+        if os.path.isfile(pid_file):
+            try:
+                pid = int(open(pid_file, encoding="utf-8").read().strip())
+                if pid > 1 and pid != os.getpid():
+                    os.kill(pid, _signal.SIGTERM)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 # ---------------------------------------------------------------- minimal WS client

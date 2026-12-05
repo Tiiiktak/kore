@@ -2,23 +2,14 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import {
   AlertTriangle,
   ArrowDown,
-  ArrowRightLeft,
-  Brain,
   Check,
   ChevronUp,
   Clock,
   Copy,
-  GitFork,
   Loader2,
   MessageSquare,
-  PencilLine,
   RotateCw,
-  SendHorizontal,
-  ShieldAlert,
-  SlidersHorizontal,
   Terminal,
-  Trash2,
-  Wrench,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import type { ChatEvent, ToolStartEvent } from '@/lib/chat/events'
@@ -50,16 +41,6 @@ import { useRosterCtx } from '@/lib/roster-context'
 import { copyText } from '@/lib/clipboard'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
-import { Hint } from '@/components/Hint'
-import {
-  DropdownMenu,
-  DropdownMenuCheckboxItem,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from '@/components/ui/dropdown-menu'
 import { MarkdownMessage } from './MarkdownMessage'
 import { ThinkingBlock } from './ThinkingBlock'
 import { ToolCallCard, ToolCallGroup } from './ToolCallCard'
@@ -80,29 +61,35 @@ export interface ChatViewProps {
   onHandoffComplete?: (newName: string) => void
 }
 
-const PROVIDER_META: Record<string, { label: string; cls: string }> = {
-  claude: { label: 'Claude', cls: 'bg-[var(--claude)]/15 text-[var(--claude)]' },
-  agy: { label: 'Antigravity', cls: 'bg-[var(--brand-bg)] text-[var(--brand)]' },
-  codex: { label: 'Codex', cls: 'bg-[var(--ok-bg)] text-[var(--ok)]' },
-  shell: { label: 'Shell', cls: 'bg-muted text-muted-foreground' },
+const PROVIDER_LABELS: Record<string, string> = {
+  claude: 'Claude',
+  agy: 'Antigravity',
+  codex: 'Codex',
+  shell: 'Shell',
 }
 
-const RUNTIME_META: Record<string, { label: string }> = {
-  structured: { label: '原生对话' },
-  tmux: { label: 'tmux' },
-  'native-pty': { label: 'PTY' },
-}
-
-function fmtTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`
-  return String(n)
+const RUNTIME_LABELS: Record<string, string> = {
+  structured: '原生',
+  tmux: 'tmux',
+  'native-pty': 'PTY',
 }
 
 function fmtTime(ts: number): string {
   if (!ts) return ''
   const d = new Date(ts * 1000)
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+function isRemoteUpgradeError(msg: string): boolean {
+  const lower = msg.toLowerCase()
+  return (
+    lower.includes('upgrade') ||
+    lower.includes('升级') ||
+    lower.includes('not found') ||
+    lower.includes('unknown action') ||
+    lower.includes('404') ||
+    lower.includes('unsupported')
+  )
 }
 
 type RenderGroup =
@@ -125,7 +112,6 @@ function groupEventsIntoTurns(events: ChatEvent[], toolStartIds: Set<string>): R
       continue
     }
     if (ev.type === 'tool_result' && ev.tool_id && toolStartIds.has(ev.tool_id)) {
-      // Paired directly into its ToolStartEvent card
       continue
     }
     if (ev.type === 'user_message') {
@@ -193,10 +179,9 @@ function CopyMessageButton({ text }: { text: string }) {
       onClick={onCopy}
       aria-label="复制回复"
       title="复制回复"
-      className="text-muted-foreground hover:bg-muted hover:text-foreground inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] opacity-0 transition-opacity group-hover/msg:opacity-100 touch:opacity-100"
+      className="flex size-6 items-center justify-center rounded-md text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground"
     >
-      {copied ? <Check className="size-3 text-[var(--ok)]" /> : <Copy className="size-3" />}
-      <span>{copied ? '已复制' : '复制'}</span>
+      {copied ? <Check className="size-3.5 text-[var(--ok)]" /> : <Copy className="size-3.5" />}
     </button>
   )
 }
@@ -316,7 +301,7 @@ export function ChatView({
     return unsub
   }, [visible, key, nodeIp, name, pane])
 
-  // Keep pinned to bottom whenever inner content or scroll viewport resizes (Markdown tables, code blocks, streaming tokens, tool cards)
+  // Keep pinned to bottom whenever inner content or scroll viewport resizes
   useEffect(() => {
     const contentEl = contentRef.current
     const scrollEl = scrollRef.current
@@ -331,7 +316,7 @@ export function ChatView({
     return () => ro.disconnect()
   }, [key])
 
-  // Restore scroll position & catch up via lightweight delta when returning from Terminal view (visible: false -> true)
+  // Restore scroll position & catch up via lightweight delta when returning from Terminal view
   useEffect(() => {
     const wasVisible = prevVisibleRef.current
     prevVisibleRef.current = visible
@@ -376,7 +361,7 @@ export function ChatView({
     }
   }, [visible, key, nodeIp, name, pane])
 
-  // Snap cleanly to bottom on first load completion (double rAF so Markdown/layout paint settles) or restore cached scroll
+  // Snap cleanly to bottom on first load completion (double rAF so layout settles)
   useEffect(() => {
     const wasLoading = prevLoadingRef.current
     prevLoadingRef.current = session.loading
@@ -420,8 +405,7 @@ export function ChatView({
     const spinSig = session.spinner ? `${session.spinner.verb}:${session.spinner.meta || ''}` : ''
     if (len === 0) return `0:${session.pendingText || ''}:${spinSig}`
     const last = session.events[len - 1]
-    const textLen =
-      'text' in last && typeof last.text === 'string' ? last.text.length : 0
+    const textLen = 'text' in last && typeof last.text === 'string' ? last.text.length : 0
     return `${len}:${last.id}:${textLen}:${session.pendingText || ''}:${spinSig}`
   }, [session.events, session.pendingText, session.spinner])
 
@@ -488,7 +472,6 @@ export function ChatView({
       await sendChatMessage(nodeIp, name, text, pane)
       patchChatSession(key, { sending: false, status: 'busy' })
     } catch (err) {
-      // Restore draft on send failure so user never loses typed text
       setDraft(key, text)
       setPendingText(key, null)
       patchChatSession(key, { sending: false })
@@ -625,14 +608,10 @@ export function ChatView({
 
   const effectiveProvider = (session.provider || propProvider || '').toLowerCase()
   const effectiveRuntime = (session.runtime || propRuntime || 'tmux').toLowerCase()
-  const providerInfo = PROVIDER_META[effectiveProvider] ??
-    (effectiveProvider ? { label: effectiveProvider, cls: 'bg-muted text-muted-foreground' } : null)
-  const runtimeInfo = RUNTIME_META[effectiveRuntime] ??
-    (effectiveRuntime ? { label: effectiveRuntime } : null)
-
-  const canHandoff =
-    writable &&
-    (effectiveProvider === 'claude' || effectiveProvider === 'agy' || effectiveProvider === 'codex')
+  const providerLabel = PROVIDER_LABELS[effectiveProvider] ?? (effectiveProvider || undefined)
+  const runtimeLabel = RUNTIME_LABELS[effectiveRuntime] ?? (effectiveRuntime || undefined)
+  const effectiveProviderSessionId =
+    session.providerSessionId || rosterSession?.provider_session_id || ''
 
   const hasTmuxPrompt = Boolean(
     session.promptScreen &&
@@ -672,10 +651,6 @@ export function ChatView({
 
   const trimmedTerminalDraft = session.terminalDraft.trim()
   const showTerminalDraft = trimmedTerminalDraft.length > 0 && !isBusy
-  const terminalDraftPreview = useMemo(() => {
-    const singleLine = trimmedTerminalDraft.replace(/\s+/g, ' ')
-    return singleLine.length > 72 ? `${singleLine.slice(0, 72)}…` : singleLine
-  }, [trimmedTerminalDraft])
 
   const toolStartIds = useMemo(() => {
     const ids = new Set<string>()
@@ -697,275 +672,117 @@ export function ChatView({
     return -1
   }, [groups])
 
-  const totalTokens = session.usage.inputTokens + session.usage.outputTokens
   const isEmptyUnbound =
     !session.loading &&
     groups.length === 0 &&
     !session.pendingText &&
     (effectiveProvider === 'shell' || session.transcriptBound === false)
 
+  const showUpgradeHint = Boolean(session.error && isRemoteUpgradeError(session.error))
+
   return (
-    <div className="bg-background absolute inset-0 flex min-w-0 flex-col overflow-hidden">
-      {/* Top info bar */}
-      <div className="bg-card flex h-9 shrink-0 items-center gap-2 border-b border-border px-3">
-        {/* Live status dot */}
-        <span
-          className={cn(
-            'relative inline-block size-2 shrink-0 rounded-full',
-            isBusy && 'bg-[var(--st-busy)] text-[var(--st-busy)] kore-pulse',
-            isWaiting && 'bg-[var(--st-waiting)] kore-blink',
-            !isBusy && !isWaiting && 'bg-[var(--st-idle)]',
-          )}
-          title={session.statusDetail || (isBusy ? '运行中' : isWaiting ? '等待确认' : '空闲')}
-        />
-
-        {providerInfo && (
-          <span className={cn('shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium', providerInfo.cls)}>
-            {providerInfo.label}
-          </span>
-        )}
-        {runtimeInfo && (
-          <span className="bg-muted text-muted-foreground shrink-0 rounded-full px-2 py-0.5 text-[11px]">
-            {runtimeInfo.label}
-          </span>
-        )}
-        {session.contextPct != null && (
-          <span
-            className={cn(
-              'shrink-0 rounded-full px-2 py-0.5 font-mono text-[11px] tabular-nums',
-              session.contextPct >= 85
-                ? 'bg-[var(--warn-bg)] text-[var(--warn)]'
-                : 'bg-muted text-muted-foreground',
-            )}
-            title={`上下文占用 ${session.contextPct}%`}
-          >
-            {session.contextPct}% ctx
-          </span>
-        )}
-        {session.permissionMode && (
-          <span
-            className="bg-muted text-muted-foreground hidden max-w-28 shrink-0 truncate rounded-full px-2 py-0.5 text-[11px] sm:inline-flex"
-            title={`权限模式: ${session.permissionMode}`}
-          >
-            {session.permissionMode}
-          </span>
-        )}
-        {session.away?.cmd && (
-          <span
-            className="bg-[var(--warn-bg)] text-[var(--warn)] hidden max-w-28 shrink-0 truncate rounded-full px-2 py-0.5 font-mono text-[11px] md:inline-flex"
-            title={`终端前台运行: ${session.away.cmd}`}
-          >
-            {session.away.cmd}
-          </span>
-        )}
-
-        {totalTokens > 0 && (
-          <span
-            className="text-muted-foreground hidden shrink-0 font-mono text-[11px] tabular-nums sm:inline-flex items-center gap-1"
-            title={`输入 ${session.usage.inputTokens.toLocaleString()} / 输出 ${session.usage.outputTokens.toLocaleString()}${
-              session.usage.cacheReadTokens
-                ? ` / 缓存读取 ${session.usage.cacheReadTokens.toLocaleString()}`
-                : ''
-            }${session.usage.model ? ` · ${session.usage.model}` : ''}`}
-          >
-            <span>
-              in {fmtTokens(session.usage.inputTokens)} / out {fmtTokens(session.usage.outputTokens)}
-            </span>
-            {session.usage.hasCost && (
-              <span className="text-muted-foreground/80">
-                · ${session.usage.costUsd.toFixed(3)}
-              </span>
-            )}
-          </span>
-        )}
-
-        <div className="ml-auto flex shrink-0 items-center gap-1">
-          {session.hasMore && (
-            <button
-              type="button"
-              onClick={loadOlder}
-              disabled={session.loadingMore}
-              className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] transition-colors disabled:opacity-50"
-            >
-              {session.loadingMore ? (
-                <Loader2 className="size-3 animate-spin" />
-              ) : (
-                <ChevronUp className="size-3" />
-              )}
-              <span>更早消息</span>
-            </button>
-          )}
-
-          {canHandoff && (
-            <DropdownMenu>
-              <Hint label="会话交接">
-                <DropdownMenuTrigger asChild>
-                  <button
-                    type="button"
-                    disabled={handoffing}
-                    aria-label="会话交接"
-                    className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] transition-colors disabled:opacity-50"
-                  >
-                    {handoffing ? (
-                      <Loader2 className="size-3.5 animate-spin" />
-                    ) : (
-                      <ArrowRightLeft className="size-3.5" />
-                    )}
-                    <span className="hidden sm:inline">交接</span>
-                  </button>
-                </DropdownMenuTrigger>
-              </Hint>
-              <DropdownMenuContent align="end" className="w-48">
-                <DropdownMenuLabel>运行时交接</DropdownMenuLabel>
-                <DropdownMenuSeparator />
-                {effectiveRuntime !== 'structured' && (
-                  <DropdownMenuItem onSelect={() => handleHandoff('structured', 'resume')}>
-                    <MessageSquare className="size-3.5" />
-                    <span>继续为原生对话</span>
-                  </DropdownMenuItem>
-                )}
-                <DropdownMenuItem onSelect={() => handleHandoff('structured', 'fork')}>
-                  <GitFork className="size-3.5" />
-                  <span>Fork 原生对话</span>
-                </DropdownMenuItem>
-                {effectiveRuntime === 'structured' && (
-                  <DropdownMenuItem onSelect={() => handleHandoff('tmux', 'resume')}>
-                    <Terminal className="size-3.5" />
-                    <span>交接到终端</span>
-                  </DropdownMenuItem>
-                )}
-              </DropdownMenuContent>
-            </DropdownMenu>
-          )}
-
-          {/* Per-session chat display preferences */}
-          <DropdownMenu>
-            <Hint label="对话显示选项">
-              <DropdownMenuTrigger asChild>
-                <button
-                  type="button"
-                  aria-label="对话显示选项"
-                  className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-6 items-center justify-center rounded-md transition-colors"
-                >
-                  <SlidersHorizontal className="size-3.5" />
-                </button>
-              </DropdownMenuTrigger>
-            </Hint>
-            <DropdownMenuContent align="end" className="w-44">
-              <DropdownMenuLabel>显示偏好</DropdownMenuLabel>
-              <DropdownMenuSeparator />
-              <DropdownMenuCheckboxItem
-                checked={!!prefs.showThinking}
-                onCheckedChange={(v) => setSessionPref(prefKey, { showThinking: !!v })}
-              >
-                <Brain className="size-3.5" />
-                <span>默认展开思考</span>
-              </DropdownMenuCheckboxItem>
-              <DropdownMenuCheckboxItem
-                checked={!!prefs.autoExpandTools}
-                onCheckedChange={(v) => setSessionPref(prefKey, { autoExpandTools: !!v })}
-              >
-                <Wrench className="size-3.5" />
-                <span>自动展开工具</span>
-              </DropdownMenuCheckboxItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-
-          <Hint label="刷新对话">
-            <button
-              type="button"
-              onClick={() => loadInitialHistory(true)}
-              aria-label="刷新对话"
-              className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-6 items-center justify-center rounded-md transition-colors"
-            >
-              <RotateCw className={cn('size-3.5', session.loading && 'animate-spin')} />
-            </button>
-          </Hint>
-        </div>
-      </div>
-
-      {/* Message stream */}
+    <div className="bg-chat-canvas absolute inset-0 flex min-w-0 flex-col overflow-hidden">
+      {/* Message stream — fills entire pane cleanly (no double header) */}
       <div className="relative min-h-0 flex-1">
         <div
           ref={scrollRef}
           onScroll={handleScroll}
-          className="absolute inset-0 overflow-y-auto px-3 py-4 sm:px-5"
+          className="scrollbar-sleek absolute inset-0 overflow-y-auto px-4 pt-5 pb-4 sm:px-6"
         >
-          <div ref={contentRef} className="mx-auto flex max-w-3xl flex-col gap-4">
-            {/* Load older button at top of stream */}
+          <div ref={contentRef} className="mx-auto flex w-full max-w-[46rem] flex-col gap-5">
+            {/* Load older messages pill */}
             {session.hasMore && (
               <div className="flex justify-center">
-                <Button
+                <button
                   type="button"
-                  variant="outline"
-                  size="sm"
                   disabled={session.loadingMore}
                   onClick={loadOlder}
-                  className="h-7 rounded-full px-3 text-xs"
+                  className="inline-flex h-7 items-center gap-1.5 rounded-full border border-border/70 bg-chat-composer-surface/80 px-3 text-xs text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground disabled:opacity-50"
                 >
                   {session.loadingMore ? (
                     <>
-                      <Loader2 className="mr-1.5 size-3 animate-spin" />
-                      加载中…
+                      <Loader2 className="size-3 animate-spin" />
+                      <span>加载中…</span>
                     </>
                   ) : (
                     <>
-                      <ChevronUp className="mr-1 size-3.5" />
-                      加载更早消息
+                      <ChevronUp className="size-3.5" />
+                      <span>加载更早消息</span>
                     </>
                   )}
-                </Button>
-              </div>
-            )}
-
-            {/* Fetch error banner */}
-            {session.error && (
-              <div className="bg-[var(--bad-bg)] text-[var(--bad)] flex items-start gap-2 rounded-xl border border-border px-3.5 py-2.5 text-xs">
-                <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-                <div className="min-w-0 flex-1">
-                  <div className="font-medium">加载对话时出错</div>
-                  <div className="mt-0.5 opacity-90 break-words">{session.error}</div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => loadInitialHistory(true)}
-                  className="shrink-0 rounded px-2 py-1 font-medium underline hover:opacity-80"
-                >
-                  重试
                 </button>
               </div>
             )}
 
-            {/* Initial loading skeleton */}
-            {session.loading && groups.length === 0 && (
-              <div className="text-muted-foreground flex flex-col items-center justify-center gap-2 py-16 text-xs">
-                <Loader2 className="size-5 animate-spin" />
-                <span>正在加载对话记录…</span>
+            {/* Fetch error / remote node upgrade notice */}
+            {session.error && (
+              <div className="rounded-xl border border-destructive/25 bg-destructive/5 px-4 py-3 text-xs text-chat-foreground">
+                <div className="flex items-start gap-2.5">
+                  <AlertTriangle className="mt-0.5 size-4 shrink-0 text-destructive" />
+                  <div className="min-w-0 flex-1">
+                    <div className="font-medium text-chat-foreground-strong">
+                      {showUpgradeHint ? '远端节点需要升级以支持对话视图' : '加载对话时出错'}
+                    </div>
+                    <div className="mt-1 break-words text-chat-foreground-faint">
+                      {session.error}
+                    </div>
+                    <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => loadInitialHistory(true)}
+                        className="h-7 gap-1.5 rounded-lg text-xs"
+                      >
+                        <RotateCw className="size-3" />
+                        重试
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={onSwitchToTerminal}
+                        className="h-7 gap-1.5 rounded-lg text-xs text-chat-foreground-faint hover:text-chat-foreground"
+                      >
+                        <Terminal className="size-3" />
+                        切换到终端视图
+                      </Button>
+                    </div>
+                  </div>
+                </div>
               </div>
             )}
 
-            {/* Unlinked / plain shell empty state */}
+            {/* Initial loading state */}
+            {session.loading && groups.length === 0 && (
+              <div className="flex flex-col items-center justify-center gap-2.5 py-20 text-xs text-chat-foreground-faint">
+                <Loader2 className="size-4 animate-spin" />
+                <span>正在加载对话…</span>
+              </div>
+            )}
+
+            {/* Calm minimal empty / unbound state (no chunky bordered box) */}
             {isEmptyUnbound && !session.error && (
-              <div className="mx-auto my-12 flex max-w-md flex-col items-center rounded-2xl border border-border bg-card px-6 py-8 text-center">
-                <div className="bg-muted text-muted-foreground mb-3 flex size-10 items-center justify-center rounded-xl">
-                  <Terminal className="size-5" />
+              <div className="mx-auto my-20 flex max-w-sm flex-col items-center text-center">
+                <div className="mb-3 flex size-9 items-center justify-center rounded-full bg-muted/70 text-chat-foreground-faint">
+                  <Terminal className="size-4" />
                 </div>
-                <h3 className="text-foreground text-sm font-semibold">
+                <h3 className="text-[14px] font-medium text-chat-foreground-strong">
                   {effectiveProvider === 'shell'
                     ? '当前是普通 Shell 会话'
                     : '暂未关联到结构化对话记录'}
                 </h3>
-                <p className="text-muted-foreground mt-1.5 text-xs leading-relaxed">
+                <p className="mt-1.5 text-xs leading-relaxed text-chat-foreground-faint">
                   {effectiveProvider === 'shell'
-                    ? '普通终端会话没有结构化对话流，你可以直接切回终端视图进行操作。'
-                    : 'Agent 可能尚未开始第一轮对话，或当前会话的 transcript 尚未绑定。你可以切到终端视图查看实时画面，或直接在此发送第一条消息。'}
+                    ? '普通终端会话没有结构化对话流，可直接切到终端视图操作。'
+                    : 'Agent 尚未开始第一轮对话，或 transcript 尚未绑定。可切到终端查看实时画面，或直接发送首条消息。'}
                 </p>
                 <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
                   <Button
                     type="button"
                     size="sm"
                     onClick={onSwitchToTerminal}
-                    className="gap-1.5"
+                    className="h-8 gap-1.5 rounded-lg bg-foreground px-3.5 text-xs text-background hover:bg-foreground/90"
                   >
                     <Terminal className="size-3.5" />
                     切换到终端视图
@@ -975,7 +792,9 @@ export function ChatView({
                     size="sm"
                     variant="outline"
                     onClick={() => loadInitialHistory(true)}
+                    className="h-8 gap-1.5 rounded-lg px-3 text-xs"
                   >
+                    <RotateCw className="size-3" />
                     刷新检测
                   </Button>
                 </div>
@@ -988,11 +807,11 @@ export function ChatView({
               !session.error &&
               groups.length === 0 &&
               !session.pendingText && (
-                <div className="text-muted-foreground mx-auto my-14 flex max-w-sm flex-col items-center text-center">
-                  <MessageSquare className="mb-2.5 size-7 opacity-40" />
-                  <p className="text-foreground text-sm font-medium">开始新对话</p>
-                  <p className="mt-1 text-xs leading-relaxed">
-                    在下方输入框发送消息，回复、工具调用和文件变更会以结构化卡片实时呈现。
+                <div className="mx-auto my-20 flex max-w-xs flex-col items-center text-center">
+                  <MessageSquare className="mb-2.5 size-6 text-chat-foreground-faint/50" />
+                  <p className="text-[14px] font-medium text-chat-foreground-strong">开始新对话</p>
+                  <p className="mt-1 text-xs leading-relaxed text-chat-foreground-faint">
+                    在下方输入框发送消息，回复、工具调用与文件变更会在此实时呈现。
                   </p>
                 </div>
               )}
@@ -1005,11 +824,11 @@ export function ChatView({
                   groupIdx === lastUserGroupIdx &&
                   group.text.trim() === trimmedTerminalDraft
                 return (
-                  <div key={group.key} className="flex flex-col items-end gap-1">
+                  <div key={group.key} className="group/user flex flex-col items-end gap-1">
                     <div
                       className={cn(
-                        'bg-secondary text-foreground max-w-[88%] rounded-2xl border border-border/60 px-3.5 py-2.5 text-[14px] leading-[1.6] whitespace-pre-wrap break-words sm:max-w-[78%]',
-                        isUnsentDraftBubble && 'opacity-60 border-dashed',
+                        'min-w-0 max-w-[82%] rounded-2xl border border-chat-user-border bg-chat-user-surface px-3.5 py-2.5 text-[14px] leading-[1.6] whitespace-pre-wrap break-words text-chat-foreground-strong',
+                        isUnsentDraftBubble && 'border-dashed opacity-60',
                       )}
                     >
                       {group.text}
@@ -1018,7 +837,7 @@ export function ChatView({
                           {group.attachments.map((att, idx) => (
                             <span
                               key={idx}
-                              className="bg-background/80 text-muted-foreground rounded-md border border-border px-2 py-0.5 font-mono text-[11px]"
+                              className="rounded-md border border-chat-inline-code-border bg-chat-inline-code-surface px-2 py-0.5 font-mono text-[11px] text-chat-foreground-faint"
                             >
                               {String(att.name || att.path || att.type || `附件 ${idx + 1}`)}
                             </span>
@@ -1027,14 +846,20 @@ export function ChatView({
                       )}
                     </div>
                     {(isUnsentDraftBubble || group.ts > 0) && (
-                      <div className="flex items-center gap-1.5 px-1">
+                      <div
+                        className={cn(
+                          'flex items-center gap-1.5 px-1 transition-opacity',
+                          !isUnsentDraftBubble &&
+                            'opacity-0 group-hover/user:opacity-100 touch:opacity-100',
+                        )}
+                      >
                         {isUnsentDraftBubble && (
-                          <span className="bg-muted text-muted-foreground rounded px-1.5 py-0.5 text-[10px]">
+                          <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-chat-foreground-faint">
                             终端未发送
                           </span>
                         )}
                         {group.ts > 0 && (
-                          <span className="text-muted-foreground/75 text-[10.5px] tabular-nums">
+                          <span className="text-[10.5px] tabular-nums text-chat-foreground-faint">
                             {fmtTime(group.ts)}
                           </span>
                         )}
@@ -1045,10 +870,11 @@ export function ChatView({
               }
 
               const assistantItems = groupConsecutiveTools(group.events)
+              const isLastGroup = groupIdx === groups.length - 1
 
               return (
-                <div key={group.key} className="flex flex-col gap-2.5">
-                  {assistantItems.map((item) => {
+                <div key={group.key} className="flex min-w-0 flex-col gap-2">
+                  {assistantItems.map((item, itemIdx) => {
                     if (item.kind === 'tool_group') {
                       return (
                         <ToolCallGroup
@@ -1060,6 +886,9 @@ export function ChatView({
                       )
                     }
                     const ev = item.event
+                    const isFinalItemInStream =
+                      isLastGroup && itemIdx === assistantItems.length - 1 && !isBusy
+
                     switch (ev.type) {
                       case 'thinking':
                         return (
@@ -1072,24 +901,35 @@ export function ChatView({
                         )
 
                       case 'assistant_delta':
-                      case 'assistant_message':
+                      case 'assistant_message': {
+                        const showFooter = ev.type === 'assistant_message' && ev.text.trim().length > 0
                         return (
                           <div
                             key={ev.id}
-                            className="group/msg rounded-2xl border border-border/70 bg-card px-4 py-3"
+                            className="group/msg relative max-w-full select-text text-[14px] leading-[1.65] text-chat-foreground"
                           >
                             <MarkdownMessage content={ev.text} />
-                            <div className="mt-1.5 flex items-center justify-between gap-2">
-                              <span className="text-muted-foreground/70 text-[10.5px] tabular-nums">
-                                {fmtTime(ev.ts)}
-                                {ev.type === 'assistant_message' && ev.model ? ` · ${ev.model}` : ''}
-                              </span>
-                              {ev.type === 'assistant_message' && ev.text.trim() && (
+                            {showFooter && (
+                              <div
+                                className={cn(
+                                  'mt-1 flex items-center gap-1.5 select-none transition-opacity',
+                                  !isFinalItemInStream &&
+                                    'opacity-0 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 touch:opacity-100',
+                                )}
+                              >
                                 <CopyMessageButton text={ev.text} />
-                              )}
-                            </div>
+                                {(ev.ts > 0 || ev.model) && (
+                                  <span className="text-[11px] tabular-nums text-chat-foreground-faint">
+                                    {ev.ts > 0 ? fmtTime(ev.ts) : ''}
+                                    {ev.ts > 0 && ev.model ? ' · ' : ''}
+                                    {ev.model || ''}
+                                  </span>
+                                )}
+                              </div>
+                            )}
                           </div>
                         )
+                      }
 
                       case 'tool_start':
                         return (
@@ -1102,7 +942,6 @@ export function ChatView({
                         )
 
                       case 'tool_result': {
-                        // Orphan tool_result whose tool_start lies before the loaded history window
                         const syntheticStart: ToolStartEvent = {
                           v: 1,
                           id: `${ev.id}-start`,
@@ -1146,14 +985,14 @@ export function ChatView({
                         return (
                           <div
                             key={ev.id}
-                            className="bg-[var(--bad-bg)] text-[var(--bad)] flex items-start gap-2 rounded-xl border border-border px-3.5 py-2.5 text-xs"
+                            className="flex items-start gap-2.5 rounded-xl border border-destructive/25 bg-destructive/5 px-3.5 py-2.5 text-xs text-destructive"
                           >
                             <AlertTriangle className="mt-0.5 size-4 shrink-0" />
                             <div className="min-w-0 flex-1">
                               <div className="font-medium">
                                 {ev.code ? `错误 (${ev.code})` : '执行错误'}
                               </div>
-                              <div className="mt-0.5 whitespace-pre-wrap break-words opacity-95">
+                              <div className="mt-0.5 whitespace-pre-wrap break-words opacity-90">
                                 {ev.message}
                               </div>
                             </div>
@@ -1171,45 +1010,40 @@ export function ChatView({
             {/* Optimistic pending user message */}
             {session.pendingText && (
               <div className="flex flex-col items-end gap-1">
-                <div className="bg-secondary/70 text-foreground/85 max-w-[88%] rounded-2xl border border-dashed border-border px-3.5 py-2.5 text-[14px] leading-[1.6] whitespace-pre-wrap break-words sm:max-w-[78%]">
+                <div className="min-w-0 max-w-[82%] rounded-2xl border border-dashed border-chat-user-border bg-chat-user-surface/75 px-3.5 py-2.5 text-[14px] leading-[1.6] whitespace-pre-wrap break-words text-chat-foreground-strong opacity-85">
                   {session.pendingText}
                 </div>
-                <span className="text-muted-foreground inline-flex items-center gap-1 px-1 text-[10.5px]">
+                <span className="inline-flex items-center gap-1 px-1 text-[10.5px] text-chat-foreground-faint">
                   <Clock className="size-3" />
                   已发送，等待同步…
                 </span>
               </div>
             )}
 
-            {/* Live working spinner banner */}
+            {/* Calm Orca inline shimmer working activity line */}
             {(session.spinner || isBusy) && (
-              <div className="text-muted-foreground flex items-center gap-2 rounded-xl border border-border/60 bg-card/70 px-3 py-2 text-xs">
-                <span className="relative inline-block size-2 shrink-0 rounded-full bg-[var(--st-busy)] text-[var(--st-busy)] kore-pulse" />
-                {session.spinner ? (
-                  <span className="min-w-0 truncate">
-                    <span className="text-[var(--claude)] mr-1 font-medium">✻</span>
-                    <span className="text-foreground/90 font-medium">{session.spinner.verb}</span>
-                    {session.spinner.meta && (
-                      <span className="text-muted-foreground ml-1.5 font-mono text-[11px] tabular-nums">
-                        ({session.spinner.meta})
-                      </span>
-                    )}
+              <div className="flex items-center gap-2 py-1 text-xs text-chat-foreground-faint">
+                <span className="relative inline-block size-1.5 shrink-0 rounded-full bg-[var(--st-busy)] text-[var(--st-busy)] kore-pulse" />
+                <span className="shimmer min-w-0 truncate font-medium text-chat-foreground">
+                  ✻ {session.spinner ? session.spinner.verb : session.statusDetail || '正在生成…'}
+                </span>
+                {session.spinner?.meta && (
+                  <span className="shrink-0 font-mono text-[11px] tabular-nums text-chat-foreground-faint">
+                    ({session.spinner.meta})
                   </span>
-                ) : (
-                  <span>{session.statusDetail || '正在生成…'}</span>
                 )}
               </div>
             )}
           </div>
         </div>
 
-        {/* Scroll to bottom floating pill */}
+        {/* Floating scroll-to-bottom translucent pill */}
         {showScrollBtn && (
           <button
             type="button"
             onClick={scrollToBottom}
             aria-label="回到底部"
-            className="bg-card/95 text-foreground hover:bg-accent absolute bottom-3 left-1/2 z-10 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-border px-3 py-1.5 text-xs font-medium shadow-md backdrop-blur-xs transition-colors"
+            className="absolute bottom-3 left-1/2 z-10 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-border/80 bg-chat-composer-surface/90 px-3 py-1.5 text-xs font-medium text-chat-foreground shadow-sm backdrop-blur-md transition-colors hover:bg-accent"
           >
             <ArrowDown className="size-3.5" />
             <span>回到底部</span>
@@ -1217,134 +1051,7 @@ export function ChatView({
         )}
       </div>
 
-      {/* Live tmux interactive permission / AskUserQuestion card */}
-      {hasTmuxPrompt && session.promptScreen && (
-        <div className="border-t border-border bg-[var(--warn-bg)]/55 px-3 py-2.5">
-          <div className="mx-auto max-w-3xl">
-            <div className="flex items-start gap-2">
-              <ShieldAlert className="mt-0.5 size-4 shrink-0 text-[var(--warn)]" />
-              <div className="min-w-0 flex-1">
-                <div className="text-foreground text-[13px] font-semibold">
-                  {session.promptScreen.question ||
-                    (session.promptScreen.setup ? '终端需要交互确认' : '终端等待选择')}
-                </div>
-                {session.promptScreen.detail && (
-                  <pre className="bg-[var(--term-bg)] text-[#e6edf3] mt-1.5 max-h-40 overflow-auto rounded-md border border-border px-2.5 py-2 font-mono text-[11.5px] leading-[1.5] whitespace-pre-wrap break-words">
-                    {session.promptScreen.detail}
-                  </pre>
-                )}
-                <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-                  {session.promptScreen.opts?.map((opt, idx) => (
-                    <Button
-                      key={`${opt.n}:${opt.label}`}
-                      type="button"
-                      size="sm"
-                      variant={idx === 0 ? 'default' : 'outline'}
-                      disabled={!writable || promptSubmitting}
-                      onClick={() => handlePromptScreenOption('allow', opt.n)}
-                      className={cn(
-                        'h-7 gap-1.5 text-xs',
-                        idx === 0 && 'bg-[var(--claude)] text-white hover:bg-[var(--claude)]/90',
-                      )}
-                    >
-                      {promptSubmitting && <Loader2 className="size-3 animate-spin" />}
-                      <span className="font-mono opacity-80">{opt.n}</span>
-                      <span>{opt.label}</span>
-                    </Button>
-                  ))}
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={!writable || promptSubmitting}
-                    onClick={() => handlePromptScreenOption('deny', 'Escape')}
-                    className="h-7 font-mono text-xs"
-                  >
-                    Esc
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={onSwitchToTerminal}
-                    className="ml-auto h-7 gap-1 text-xs"
-                  >
-                    <Terminal className="size-3.5" />
-                    切到终端
-                  </Button>
-                </div>
-                {!writable && (
-                  <p className="text-muted-foreground mt-1.5 text-[11px]">
-                    当前会话为只读模式，无法直接操作终端选项。
-                  </p>
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Unsent terminal draft banner */}
-      {showTerminalDraft && (
-        <div className="border-t border-border bg-secondary/60 px-3 py-2">
-          <div className="mx-auto flex max-w-3xl flex-wrap items-center gap-2 text-xs">
-            <span className="text-muted-foreground min-w-0 flex-1 truncate">
-              <span>终端输入框有未发送内容: </span>
-              <span className="text-foreground font-mono" title={trimmedTerminalDraft}>
-                {terminalDraftPreview}
-              </span>
-            </span>
-            <div className="flex shrink-0 items-center gap-1.5">
-              <Button
-                type="button"
-                size="sm"
-                disabled={!writable || draftActionBusy !== null}
-                onClick={handleSendTerminalDraft}
-                className="h-7 gap-1 bg-[var(--claude)] px-2.5 text-[11.5px] text-white hover:bg-[var(--claude)]/90"
-              >
-                {draftActionBusy === 'send' ? (
-                  <Loader2 className="size-3 animate-spin" />
-                ) : (
-                  <SendHorizontal className="size-3" />
-                )}
-                直接发送
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={!writable || draftActionBusy !== null}
-                onClick={handlePullTerminalDraft}
-                className="h-7 gap-1 px-2.5 text-[11.5px]"
-              >
-                {draftActionBusy === 'pull' ? (
-                  <Loader2 className="size-3 animate-spin" />
-                ) : (
-                  <PencilLine className="size-3" />
-                )}
-                拿回编辑
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={!writable || draftActionBusy !== null}
-                onClick={handleClearTerminalDraft}
-                className="h-7 gap-1 px-2 text-[11.5px]"
-              >
-                {draftActionBusy === 'clear' ? (
-                  <Loader2 className="size-3 animate-spin" />
-                ) : (
-                  <Trash2 className="size-3" />
-                )}
-                清空
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Composer */}
+      {/* Orca-style docked floating composer */}
       <ChatComposer
         draft={session.draft}
         onDraftChange={(text) => setDraft(key, text)}
@@ -1353,8 +1060,37 @@ export function ChatView({
         onSwitchToTerminal={onSwitchToTerminal}
         writable={writable}
         busy={isBusy}
+        waiting={isWaiting}
         sending={session.sending}
         cancelling={cancelling}
+        provider={effectiveProvider}
+        providerLabel={providerLabel}
+        runtime={effectiveRuntime}
+        runtimeLabel={runtimeLabel}
+        permissionMode={session.permissionMode}
+        awayCmd={session.away?.cmd}
+        providerSessionId={effectiveProviderSessionId}
+        contextPct={session.contextPct}
+        usage={session.usage}
+        handoffing={handoffing}
+        onHandoff={handleHandoff}
+        showThinking={!!prefs.showThinking}
+        autoExpandTools={!!prefs.autoExpandTools}
+        onToggleShowThinking={(v) => setSessionPref(prefKey, { showThinking: v })}
+        onToggleAutoExpandTools={(v) => setSessionPref(prefKey, { autoExpandTools: v })}
+        loading={session.loading}
+        hasMore={session.hasMore}
+        loadingMore={session.loadingMore}
+        onRefresh={() => loadInitialHistory(true)}
+        onLoadOlder={loadOlder}
+        promptScreen={session.promptScreen}
+        promptSubmitting={promptSubmitting}
+        onPromptOption={handlePromptScreenOption}
+        terminalDraft={session.terminalDraft}
+        draftActionBusy={draftActionBusy}
+        onSendTerminalDraft={handleSendTerminalDraft}
+        onPullTerminalDraft={handlePullTerminalDraft}
+        onClearTerminalDraft={handleClearTerminalDraft}
       />
     </div>
   )
