@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowDown,
@@ -11,9 +11,13 @@ import {
   GitFork,
   Loader2,
   MessageSquare,
+  PencilLine,
   RotateCw,
+  SendHorizontal,
+  ShieldAlert,
   SlidersHorizontal,
   Terminal,
+  Trash2,
   Wrench,
 } from 'lucide-react'
 import { toast } from 'sonner'
@@ -28,11 +32,12 @@ import {
   patchChatSession,
   setDraft,
   setPendingText,
-  setScrollTop,
+  setScrollState,
   useChatSession,
 } from '@/lib/chat/store'
 import {
   cancelChatTurn,
+  fetchChatDelta,
   fetchChatHistory,
   handoffSession,
   respondChatPermission,
@@ -57,7 +62,7 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { MarkdownMessage } from './MarkdownMessage'
 import { ThinkingBlock } from './ThinkingBlock'
-import { ToolCallCard } from './ToolCallCard'
+import { ToolCallCard, ToolCallGroup } from './ToolCallCard'
 import { DiffCard } from './DiffCard'
 import { PermissionCard } from './PermissionCard'
 import { ChatComposer } from './ChatComposer'
@@ -70,6 +75,7 @@ export interface ChatViewProps {
   runtime?: string
   pane?: string
   active: boolean
+  visible?: boolean
   onSwitchToTerminal: () => void
   onHandoffComplete?: (newName: string) => void
 }
@@ -143,6 +149,35 @@ function groupEventsIntoTurns(events: ChatEvent[], toolStartIds: Set<string>): R
   return groups
 }
 
+type AssistantItem =
+  | { kind: 'event'; event: ChatEvent }
+  | { kind: 'tool_group'; key: string; tools: ToolStartEvent[] }
+
+function groupConsecutiveTools(events: ChatEvent[]): AssistantItem[] {
+  const items: AssistantItem[] = []
+  let run: ToolStartEvent[] = []
+
+  const flushTools = () => {
+    if (run.length === 1) {
+      items.push({ kind: 'event', event: run[0] })
+    } else if (run.length >= 2) {
+      items.push({ kind: 'tool_group', key: `tg:${run[0].id}`, tools: run })
+    }
+    run = []
+  }
+
+  for (const ev of events) {
+    if (ev.type === 'tool_start') {
+      run.push(ev)
+    } else {
+      flushTools()
+      items.push({ kind: 'event', event: ev })
+    }
+  }
+  flushTools()
+  return items
+}
+
 function CopyMessageButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false)
   const onCopy = async () => {
@@ -173,7 +208,8 @@ export function ChatView({
   provider: propProvider,
   runtime: propRuntime,
   pane,
-  active,
+  active: _active,
+  visible = true,
   onSwitchToTerminal,
   onHandoffComplete,
 }: ChatViewProps) {
@@ -184,12 +220,23 @@ export function ChatView({
   const { roster } = useRosterCtx()
 
   const scrollRef = useRef<HTMLDivElement>(null)
+  const contentRef = useRef<HTMLDivElement>(null)
   const stickBottomRef = useRef(true)
-  const restoredKeyRef = useRef<string | null>(null)
-  const [showScrollBtn, setShowScrollBtn] = useState(false)
+  const visibleRef = useRef(visible)
+  const prevVisibleRef = useRef(visible)
+  const prevLoadingRef = useRef(session.loading)
+  const snappedKeyRef = useRef<string | null>(null)
+
+  const showScrollBtn = !session.pinnedBottom
   const [cancelling, setCancelling] = useState(false)
   const [handoffing, setHandoffing] = useState(false)
   const [resolvingReqId, setResolvingReqId] = useState<string | null>(null)
+  const [draftActionBusy, setDraftActionBusy] = useState<'send' | 'pull' | 'clear' | null>(null)
+  const [promptSubmitting, setPromptSubmitting] = useState(false)
+
+  useLayoutEffect(() => {
+    visibleRef.current = visible
+  }, [visible])
 
   // Keep transport prefix aligned with live roster
   useEffect(() => {
@@ -215,15 +262,37 @@ export function ChatView({
     [key, nodeIp, name, pane],
   )
 
-  // Fetch initial history on mount / target change
+  // Fetch initial history only on first-ever load; cached sessions catch up via lightweight delta
   useEffect(() => {
-    restoredKeyRef.current = null
-    loadInitialHistory(false)
-  }, [loadInitialHistory])
+    snappedKeyRef.current = null
+    const cur = getChatSession(key)
+    stickBottomRef.current = cur.pinnedBottom
 
-  // Real-time delta subscription while view is active
+    if (cur.initialized && (cur.events.length > 0 || cur.endOffset > 0)) {
+      let cancelled = false
+      fetchChatDelta(nodeIp, name, {
+        offset: cur.endOffset,
+        inode: cur.inode,
+        after_seq: cur.lastSeq,
+        pane,
+      })
+        .then((delta) => {
+          if (!cancelled && delta.ok) commitDelta(key, delta)
+        })
+        .catch(() => {
+          /* live subscription will retry */
+        })
+      return () => {
+        cancelled = true
+      }
+    }
+    void loadInitialHistory(false)
+    return undefined
+  }, [key, nodeIp, name, pane, loadInitialHistory])
+
+  // Real-time delta subscription while ChatView is visible
   useEffect(() => {
-    if (!active) return
+    if (!visible) return
     const unsub = subscribeChat(
       key,
       {
@@ -236,7 +305,7 @@ export function ChatView({
             offset: s.endOffset,
             inode: s.inode,
             afterSeq: s.lastSeq,
-            busy: s.status === 'busy' || s.sending || !!s.pendingText,
+            busy: s.status === 'busy' || !!s.spinner || s.sending || !!s.pendingText,
           }
         },
       },
@@ -245,58 +314,137 @@ export function ChatView({
       },
     )
     return unsub
-  }, [active, key, nodeIp, name, pane])
+  }, [visible, key, nodeIp, name, pane])
 
-  // Restore saved scrollTop across Chat <-> Terminal view switches
+  // Keep pinned to bottom whenever inner content or scroll viewport resizes (Markdown tables, code blocks, streaming tokens, tool cards)
   useEffect(() => {
+    const contentEl = contentRef.current
+    const scrollEl = scrollRef.current
+    if (!contentEl && !scrollEl) return
+    const ro = new ResizeObserver(() => {
+      const el = scrollRef.current
+      if (!el || !visibleRef.current || !stickBottomRef.current || el.clientHeight === 0) return
+      el.scrollTop = el.scrollHeight
+    })
+    if (contentEl) ro.observe(contentEl)
+    if (scrollEl) ro.observe(scrollEl)
+    return () => ro.disconnect()
+  }, [key])
+
+  // Restore scroll position & catch up via lightweight delta when returning from Terminal view (visible: false -> true)
+  useEffect(() => {
+    const wasVisible = prevVisibleRef.current
+    prevVisibleRef.current = visible
+    if (!visible || wasVisible) return
+
+    const cur = getChatSession(key)
     const el = scrollRef.current
-    if (!el || session.loading) return
-    if (restoredKeyRef.current === key) return
-    restoredKeyRef.current = key
+    let rafId = 0
+    if (el) {
+      if (cur.pinnedBottom) {
+        stickBottomRef.current = true
+        rafId = requestAnimationFrame(() => {
+          const s = scrollRef.current
+          if (s && visibleRef.current && stickBottomRef.current) {
+            s.scrollTop = s.scrollHeight
+          }
+        })
+      } else if (cur.scrollTop !== null) {
+        stickBottomRef.current = false
+        el.scrollTop = cur.scrollTop
+      }
+    }
+
+    let cancelled = false
+    if (cur.initialized) {
+      fetchChatDelta(nodeIp, name, {
+        offset: cur.endOffset,
+        inode: cur.inode,
+        after_seq: cur.lastSeq,
+        pane,
+      })
+        .then((delta) => {
+          if (!cancelled && delta.ok) commitDelta(key, delta)
+        })
+        .catch(() => {
+          /* live subscription will retry */
+        })
+    }
+    return () => {
+      cancelled = true
+      if (rafId) cancelAnimationFrame(rafId)
+    }
+  }, [visible, key, nodeIp, name, pane])
+
+  // Snap cleanly to bottom on first load completion (double rAF so Markdown/layout paint settles) or restore cached scroll
+  useEffect(() => {
+    const wasLoading = prevLoadingRef.current
+    prevLoadingRef.current = session.loading
+    if (!visible || session.loading || !session.initialized) return
+
+    const finishedLoading = wasLoading && !session.loading
+    const firstSnapForKey = snappedKeyRef.current !== key
+    if (!finishedLoading && !firstSnapForKey) return
+    snappedKeyRef.current = key
+
+    const el = scrollRef.current
+    if (!el) return
+
+    if (session.pinnedBottom) {
+      stickBottomRef.current = true
+      let raf2 = 0
+      const raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => {
+          const s = scrollRef.current
+          if (s && visibleRef.current && stickBottomRef.current) {
+            s.scrollTop = s.scrollHeight
+          }
+        })
+      })
+      return () => {
+        cancelAnimationFrame(raf1)
+        if (raf2) cancelAnimationFrame(raf2)
+      }
+    }
 
     if (session.scrollTop !== null) {
+      stickBottomRef.current = false
       el.scrollTop = session.scrollTop
-      const dist = el.scrollHeight - el.scrollTop - el.clientHeight
-      stickBottomRef.current = dist < 72
-      setShowScrollBtn(dist >= 72)
-    } else {
-      el.scrollTop = el.scrollHeight
-      stickBottomRef.current = true
-      setShowScrollBtn(false)
     }
-  }, [key, session.loading, session.scrollTop])
+    return undefined
+  }, [key, visible, session.loading, session.initialized, session.pinnedBottom, session.scrollTop])
 
-  // Auto-scroll on incoming events when pinned near bottom
+  // Auto-scroll on incoming events or live spinner updates when pinned near bottom
   const lastEventSig = useMemo(() => {
     const len = session.events.length
-    if (len === 0) return `0:${session.pendingText || ''}`
+    const spinSig = session.spinner ? `${session.spinner.verb}:${session.spinner.meta || ''}` : ''
+    if (len === 0) return `0:${session.pendingText || ''}:${spinSig}`
     const last = session.events[len - 1]
     const textLen =
       'text' in last && typeof last.text === 'string' ? last.text.length : 0
-    return `${len}:${last.id}:${textLen}:${session.pendingText || ''}`
-  }, [session.events, session.pendingText])
+    return `${len}:${last.id}:${textLen}:${session.pendingText || ''}:${spinSig}`
+  }, [session.events, session.pendingText, session.spinner])
 
   useEffect(() => {
     const el = scrollRef.current
-    if (!el || !stickBottomRef.current) return
+    if (!el || !visible || !stickBottomRef.current) return
     el.scrollTop = el.scrollHeight
-  }, [lastEventSig])
+  }, [lastEventSig, visible])
 
   const handleScroll = () => {
     const el = scrollRef.current
-    if (!el) return
+    if (!el || !visible || session.loading || el.clientHeight === 0) return
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight
     const nearBottom = dist < 72
     stickBottomRef.current = nearBottom
-    setShowScrollBtn(!nearBottom)
-    setScrollTop(key, el.scrollTop)
+    setScrollState(key, el.scrollTop, nearBottom)
   }
 
   const scrollToBottom = () => {
     const el = scrollRef.current
     if (!el) return
     stickBottomRef.current = true
-    setShowScrollBtn(false)
+    setScrollState(key, el.scrollHeight, true)
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
   }
 
@@ -318,7 +466,8 @@ export function ChatView({
         const deltaH = el.scrollHeight - prevHeight
         if (deltaH > 0) {
           el.scrollTop = prevTop + deltaH
-          setScrollTop(key, el.scrollTop)
+          const dist = el.scrollHeight - el.scrollTop - el.clientHeight
+          setScrollState(key, el.scrollTop, dist < 72)
         }
       })
     } catch (err) {
@@ -334,6 +483,7 @@ export function ChatView({
     setPendingText(key, text)
     patchChatSession(key, { sending: true, error: null })
     stickBottomRef.current = true
+    setScrollState(key, scrollRef.current?.scrollHeight ?? null, true)
     try {
       await sendChatMessage(nodeIp, name, text, pane)
       patchChatSession(key, { sending: false, status: 'busy' })
@@ -345,6 +495,69 @@ export function ChatView({
       toast.error('发送失败', {
         description: err instanceof Error ? err.message : String(err),
       })
+    }
+  }
+
+  const handleSendTerminalDraft = async () => {
+    if (draftActionBusy || !writable) return
+    setDraftActionBusy('send')
+    try {
+      await respondChatPermission(nodeIp, name, 'tmux-draft', 'allow', 'send-draft')
+      patchChatSession(key, { terminalDraft: '', status: 'busy' })
+    } catch (err) {
+      toast.error('发送终端草稿失败', {
+        description: err instanceof Error ? err.message : String(err),
+      })
+    } finally {
+      setDraftActionBusy(null)
+    }
+  }
+
+  const handlePullTerminalDraft = async () => {
+    if (draftActionBusy || !writable) return
+    const text = session.terminalDraft
+    setDraftActionBusy('pull')
+    try {
+      const merged = session.draft.trim() ? `${session.draft}\n${text}` : text
+      setDraft(key, merged)
+      await respondChatPermission(nodeIp, name, 'tmux-draft', 'deny', 'clear-draft')
+      patchChatSession(key, { terminalDraft: '' })
+    } catch (err) {
+      toast.error('清空终端输入框失败', {
+        description: err instanceof Error ? err.message : String(err),
+      })
+    } finally {
+      setDraftActionBusy(null)
+    }
+  }
+
+  const handleClearTerminalDraft = async () => {
+    if (draftActionBusy || !writable) return
+    setDraftActionBusy('clear')
+    try {
+      await respondChatPermission(nodeIp, name, 'tmux-draft', 'deny', 'clear-draft')
+      patchChatSession(key, { terminalDraft: '' })
+    } catch (err) {
+      toast.error('清空终端草稿失败', {
+        description: err instanceof Error ? err.message : String(err),
+      })
+    } finally {
+      setDraftActionBusy(null)
+    }
+  }
+
+  const handlePromptScreenOption = async (decision: string, optionId: string) => {
+    if (promptSubmitting || !writable) return
+    setPromptSubmitting(true)
+    try {
+      await respondChatPermission(nodeIp, name, 'tmux-screen', decision, optionId)
+      patchChatSession(key, { promptScreen: null })
+    } catch (err) {
+      toast.error('终端交互响应失败', {
+        description: err instanceof Error ? err.message : String(err),
+      })
+    } finally {
+      setPromptSubmitting(false)
     }
   }
 
@@ -405,6 +618,11 @@ export function ChatView({
     }
   }
 
+  const rosterSession = useMemo(
+    () => roster?.sessions?.find((s) => s.node_ip === nodeIp && s.name === name),
+    [roster?.sessions, nodeIp, name],
+  )
+
   const effectiveProvider = (session.provider || propProvider || '').toLowerCase()
   const effectiveRuntime = (session.runtime || propRuntime || 'tmux').toLowerCase()
   const providerInfo = PROVIDER_META[effectiveProvider] ??
@@ -416,8 +634,48 @@ export function ChatView({
     writable &&
     (effectiveProvider === 'claude' || effectiveProvider === 'agy' || effectiveProvider === 'codex')
 
-  const isBusy = session.status === 'busy' || session.sending
-  const isWaiting = session.status === 'waiting'
+  const hasTmuxPrompt = Boolean(
+    session.promptScreen &&
+      ((session.promptScreen.opts && session.promptScreen.opts.length > 0) ||
+        session.promptScreen.setup),
+  )
+
+  const effectiveStatus = useMemo(() => {
+    if (session.sending) return 'busy'
+    if (hasTmuxPrompt) return 'waiting'
+    if (session.spinner) return 'busy'
+    if (session.status === 'idle') return 'idle'
+    if (session.status === 'waiting') return 'waiting'
+    if (session.status === 'busy') {
+      if (effectiveRuntime === 'tmux' && !session.pendingText && rosterSession?.state === 'idle') {
+        return 'idle'
+      }
+      return 'busy'
+    }
+    if (effectiveRuntime === 'tmux' && rosterSession?.state) {
+      if (rosterSession.state === 'waiting') return 'waiting'
+      if (rosterSession.state === 'busy') return 'busy'
+    }
+    return 'idle'
+  }, [
+    session.sending,
+    hasTmuxPrompt,
+    session.spinner,
+    session.status,
+    session.pendingText,
+    effectiveRuntime,
+    rosterSession?.state,
+  ])
+
+  const isBusy = effectiveStatus === 'busy'
+  const isWaiting = effectiveStatus === 'waiting'
+
+  const trimmedTerminalDraft = session.terminalDraft.trim()
+  const showTerminalDraft = trimmedTerminalDraft.length > 0 && !isBusy
+  const terminalDraftPreview = useMemo(() => {
+    const singleLine = trimmedTerminalDraft.replace(/\s+/g, ' ')
+    return singleLine.length > 72 ? `${singleLine.slice(0, 72)}…` : singleLine
+  }, [trimmedTerminalDraft])
 
   const toolStartIds = useMemo(() => {
     const ids = new Set<string>()
@@ -431,6 +689,13 @@ export function ChatView({
     () => groupEventsIntoTurns(session.events, toolStartIds),
     [session.events, toolStartIds],
   )
+
+  const lastUserGroupIdx = useMemo(() => {
+    for (let i = groups.length - 1; i >= 0; i--) {
+      if (groups[i].kind === 'user') return i
+    }
+    return -1
+  }, [groups])
 
   const totalTokens = session.usage.inputTokens + session.usage.outputTokens
   const isEmptyUnbound =
@@ -462,6 +727,35 @@ export function ChatView({
         {runtimeInfo && (
           <span className="bg-muted text-muted-foreground shrink-0 rounded-full px-2 py-0.5 text-[11px]">
             {runtimeInfo.label}
+          </span>
+        )}
+        {session.contextPct != null && (
+          <span
+            className={cn(
+              'shrink-0 rounded-full px-2 py-0.5 font-mono text-[11px] tabular-nums',
+              session.contextPct >= 85
+                ? 'bg-[var(--warn-bg)] text-[var(--warn)]'
+                : 'bg-muted text-muted-foreground',
+            )}
+            title={`上下文占用 ${session.contextPct}%`}
+          >
+            {session.contextPct}% ctx
+          </span>
+        )}
+        {session.permissionMode && (
+          <span
+            className="bg-muted text-muted-foreground hidden max-w-28 shrink-0 truncate rounded-full px-2 py-0.5 text-[11px] sm:inline-flex"
+            title={`权限模式: ${session.permissionMode}`}
+          >
+            {session.permissionMode}
+          </span>
+        )}
+        {session.away?.cmd && (
+          <span
+            className="bg-[var(--warn-bg)] text-[var(--warn)] hidden max-w-28 shrink-0 truncate rounded-full px-2 py-0.5 font-mono text-[11px] md:inline-flex"
+            title={`终端前台运行: ${session.away.cmd}`}
+          >
+            {session.away.cmd}
           </span>
         )}
 
@@ -580,7 +874,7 @@ export function ChatView({
           <Hint label="刷新对话">
             <button
               type="button"
-              onClick={() => loadInitialHistory(false)}
+              onClick={() => loadInitialHistory(true)}
               aria-label="刷新对话"
               className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-6 items-center justify-center rounded-md transition-colors"
             >
@@ -597,7 +891,7 @@ export function ChatView({
           onScroll={handleScroll}
           className="absolute inset-0 overflow-y-auto px-3 py-4 sm:px-5"
         >
-          <div className="mx-auto flex max-w-3xl flex-col gap-4">
+          <div ref={contentRef} className="mx-auto flex max-w-3xl flex-col gap-4">
             {/* Load older button at top of stream */}
             {session.hasMore && (
               <div className="flex justify-center">
@@ -704,11 +998,20 @@ export function ChatView({
               )}
 
             {/* Grouped turns */}
-            {groups.map((group) => {
+            {groups.map((group, groupIdx) => {
               if (group.kind === 'user') {
+                const isUnsentDraftBubble =
+                  showTerminalDraft &&
+                  groupIdx === lastUserGroupIdx &&
+                  group.text.trim() === trimmedTerminalDraft
                 return (
                   <div key={group.key} className="flex flex-col items-end gap-1">
-                    <div className="bg-secondary text-foreground max-w-[88%] rounded-2xl border border-border/60 px-3.5 py-2.5 text-[14px] leading-[1.6] whitespace-pre-wrap break-words sm:max-w-[78%]">
+                    <div
+                      className={cn(
+                        'bg-secondary text-foreground max-w-[88%] rounded-2xl border border-border/60 px-3.5 py-2.5 text-[14px] leading-[1.6] whitespace-pre-wrap break-words sm:max-w-[78%]',
+                        isUnsentDraftBubble && 'opacity-60 border-dashed',
+                      )}
+                    >
                       {group.text}
                       {group.attachments && group.attachments.length > 0 && (
                         <div className="mt-2 flex flex-wrap gap-1.5">
@@ -723,18 +1026,40 @@ export function ChatView({
                         </div>
                       )}
                     </div>
-                    {group.ts > 0 && (
-                      <span className="text-muted-foreground/75 px-1 text-[10.5px] tabular-nums">
-                        {fmtTime(group.ts)}
-                      </span>
+                    {(isUnsentDraftBubble || group.ts > 0) && (
+                      <div className="flex items-center gap-1.5 px-1">
+                        {isUnsentDraftBubble && (
+                          <span className="bg-muted text-muted-foreground rounded px-1.5 py-0.5 text-[10px]">
+                            终端未发送
+                          </span>
+                        )}
+                        {group.ts > 0 && (
+                          <span className="text-muted-foreground/75 text-[10.5px] tabular-nums">
+                            {fmtTime(group.ts)}
+                          </span>
+                        )}
+                      </div>
                     )}
                   </div>
                 )
               }
 
+              const assistantItems = groupConsecutiveTools(group.events)
+
               return (
                 <div key={group.key} className="flex flex-col gap-2.5">
-                  {group.events.map((ev) => {
+                  {assistantItems.map((item) => {
+                    if (item.kind === 'tool_group') {
+                      return (
+                        <ToolCallGroup
+                          key={item.key}
+                          tools={item.tools}
+                          toolResults={session.toolResults}
+                          defaultOpen={!!prefs.autoExpandTools}
+                        />
+                      )
+                    }
+                    const ev = item.event
                     switch (ev.type) {
                       case 'thinking':
                         return (
@@ -856,11 +1181,23 @@ export function ChatView({
               </div>
             )}
 
-            {/* Live streaming pulse when busy */}
-            {isBusy && (
-              <div className="text-muted-foreground flex items-center gap-2 px-1 py-1 text-xs">
-                <span className="relative inline-block size-2 rounded-full bg-[var(--st-busy)] text-[var(--st-busy)] kore-pulse" />
-                <span>{session.statusDetail || 'Agent 正在思考与执行…'}</span>
+            {/* Live working spinner banner */}
+            {(session.spinner || isBusy) && (
+              <div className="text-muted-foreground flex items-center gap-2 rounded-xl border border-border/60 bg-card/70 px-3 py-2 text-xs">
+                <span className="relative inline-block size-2 shrink-0 rounded-full bg-[var(--st-busy)] text-[var(--st-busy)] kore-pulse" />
+                {session.spinner ? (
+                  <span className="min-w-0 truncate">
+                    <span className="text-[var(--claude)] mr-1 font-medium">✻</span>
+                    <span className="text-foreground/90 font-medium">{session.spinner.verb}</span>
+                    {session.spinner.meta && (
+                      <span className="text-muted-foreground ml-1.5 font-mono text-[11px] tabular-nums">
+                        ({session.spinner.meta})
+                      </span>
+                    )}
+                  </span>
+                ) : (
+                  <span>{session.statusDetail || '正在生成…'}</span>
+                )}
               </div>
             )}
           </div>
@@ -879,6 +1216,133 @@ export function ChatView({
           </button>
         )}
       </div>
+
+      {/* Live tmux interactive permission / AskUserQuestion card */}
+      {hasTmuxPrompt && session.promptScreen && (
+        <div className="border-t border-border bg-[var(--warn-bg)]/55 px-3 py-2.5">
+          <div className="mx-auto max-w-3xl">
+            <div className="flex items-start gap-2">
+              <ShieldAlert className="mt-0.5 size-4 shrink-0 text-[var(--warn)]" />
+              <div className="min-w-0 flex-1">
+                <div className="text-foreground text-[13px] font-semibold">
+                  {session.promptScreen.question ||
+                    (session.promptScreen.setup ? '终端需要交互确认' : '终端等待选择')}
+                </div>
+                {session.promptScreen.detail && (
+                  <pre className="bg-[var(--term-bg)] text-[#e6edf3] mt-1.5 max-h-40 overflow-auto rounded-md border border-border px-2.5 py-2 font-mono text-[11.5px] leading-[1.5] whitespace-pre-wrap break-words">
+                    {session.promptScreen.detail}
+                  </pre>
+                )}
+                <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                  {session.promptScreen.opts?.map((opt, idx) => (
+                    <Button
+                      key={`${opt.n}:${opt.label}`}
+                      type="button"
+                      size="sm"
+                      variant={idx === 0 ? 'default' : 'outline'}
+                      disabled={!writable || promptSubmitting}
+                      onClick={() => handlePromptScreenOption('allow', opt.n)}
+                      className={cn(
+                        'h-7 gap-1.5 text-xs',
+                        idx === 0 && 'bg-[var(--claude)] text-white hover:bg-[var(--claude)]/90',
+                      )}
+                    >
+                      {promptSubmitting && <Loader2 className="size-3 animate-spin" />}
+                      <span className="font-mono opacity-80">{opt.n}</span>
+                      <span>{opt.label}</span>
+                    </Button>
+                  ))}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={!writable || promptSubmitting}
+                    onClick={() => handlePromptScreenOption('deny', 'Escape')}
+                    className="h-7 font-mono text-xs"
+                  >
+                    Esc
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={onSwitchToTerminal}
+                    className="ml-auto h-7 gap-1 text-xs"
+                  >
+                    <Terminal className="size-3.5" />
+                    切到终端
+                  </Button>
+                </div>
+                {!writable && (
+                  <p className="text-muted-foreground mt-1.5 text-[11px]">
+                    当前会话为只读模式，无法直接操作终端选项。
+                  </p>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Unsent terminal draft banner */}
+      {showTerminalDraft && (
+        <div className="border-t border-border bg-secondary/60 px-3 py-2">
+          <div className="mx-auto flex max-w-3xl flex-wrap items-center gap-2 text-xs">
+            <span className="text-muted-foreground min-w-0 flex-1 truncate">
+              <span>终端输入框有未发送内容: </span>
+              <span className="text-foreground font-mono" title={trimmedTerminalDraft}>
+                {terminalDraftPreview}
+              </span>
+            </span>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <Button
+                type="button"
+                size="sm"
+                disabled={!writable || draftActionBusy !== null}
+                onClick={handleSendTerminalDraft}
+                className="h-7 gap-1 bg-[var(--claude)] px-2.5 text-[11.5px] text-white hover:bg-[var(--claude)]/90"
+              >
+                {draftActionBusy === 'send' ? (
+                  <Loader2 className="size-3 animate-spin" />
+                ) : (
+                  <SendHorizontal className="size-3" />
+                )}
+                直接发送
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={!writable || draftActionBusy !== null}
+                onClick={handlePullTerminalDraft}
+                className="h-7 gap-1 px-2.5 text-[11.5px]"
+              >
+                {draftActionBusy === 'pull' ? (
+                  <Loader2 className="size-3 animate-spin" />
+                ) : (
+                  <PencilLine className="size-3" />
+                )}
+                拿回编辑
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={!writable || draftActionBusy !== null}
+                onClick={handleClearTerminalDraft}
+                className="h-7 gap-1 px-2 text-[11.5px]"
+              >
+                {draftActionBusy === 'clear' ? (
+                  <Loader2 className="size-3 animate-spin" />
+                ) : (
+                  <Trash2 className="size-3" />
+                )}
+                清空
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Composer */}
       <ChatComposer

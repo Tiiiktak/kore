@@ -24,32 +24,49 @@ export function WmWindow({ rect, active, mobile = false }: { rect: Rect; active:
   const { roster, refresh } = useRosterCtx()
   const [reloadKey, setReloadKey] = useState(0)
   const [switchOpen, setSwitchOpen] = useState(false)
-  if (!win) return null
-
-  const isTerm = win.type === 'term'
+  const isTerm = win?.type === 'term'
   const isEmpty = isTerm && !win.state.node_ip
-  const canRow = mobile || rect.w >= 2 * WM_MIN_W + 6
-  const canCol = mobile || rect.h >= 2 * WM_MIN_H + 6
+  const sessionKey = isTerm && !isEmpty ? `${win.state.node_ip}/${win.state.name}` : ''
 
   const session =
     isTerm && !isEmpty
       ? roster?.sessions?.find((s) => s.node_ip === win.state.node_ip && s.name === win.state.name)
       : undefined
-  const provider = session?.provider || (win.state.provider as string | undefined)
-  const runtime = session?.runtime || (win.state.runtime as string | undefined) || 'tmux'
+  const provider = session?.provider || (win?.state.provider as string | undefined)
+  const runtime = session?.runtime || (win?.state.runtime as string | undefined) || 'tmux'
   const isStructured = runtime === 'structured'
   const view: 'terminal' | 'chat' = isStructured
     ? 'chat'
-    : (win.state.view as 'terminal' | 'chat' | undefined) ||
+    : (win?.state.view as 'terminal' | 'chat' | undefined) ||
       (isTerm && !isEmpty ? getSessionPref(sessionPrefKey(win.state.node_ip, win.state.name)).view : undefined) ||
       session?.default_view ||
       'terminal'
 
+  // Lazy-mount ChatView on first visit and keep both Terminal & Chat mounted via CSS visibility
+  // so Terminal <-> Chat switching is 0ms instant with zero reconnect/reload. Reset only when
+  // the window targets a different node_ip/name session.
+  const [mountedChatKey, setMountedChatKey] = useState<string | null>(
+    !isStructured && view === 'chat' && sessionKey ? sessionKey : null,
+  )
+  if (!sessionKey || isStructured) {
+    if (mountedChatKey !== null) setMountedChatKey(null)
+  } else if (view === 'chat') {
+    if (mountedChatKey !== sessionKey) setMountedChatKey(sessionKey)
+  } else if (mountedChatKey !== null && mountedChatKey !== sessionKey) {
+    setMountedChatKey(null)
+  }
+  const chatMounted = !!sessionKey && mountedChatKey === sessionKey
+
+  if (!win) return null
+
+  const canRow = mobile || rect.w >= 2 * WM_MIN_W + 6
+  const canCol = mobile || rect.h >= 2 * WM_MIN_H + 6
+
   // tmux-style status bar (session name + window tabs + clock). Rendered INSIDE the terminal
   // subtree — above the mobile key row, not below it — so the key row stays pinned to the
-  // bottom edge / soft keyboard. Terminals only (hidden in chat view and for native-pty).
+  // bottom edge / soft keyboard. Kept mounted while ChatView overlays it so xterm never refits.
   const statusBar =
-    isTerm && !isEmpty && view !== 'chat' && runtime !== 'native-pty' ? (
+    isTerm && !isEmpty && !isStructured && runtime !== 'native-pty' ? (
       <TmuxStatusBar winId={rect.win} nodeIp={win.state.node_ip} name={win.state.name} label={winTitle(win)} window={win.state.window} />
     ) : null
 
@@ -144,7 +161,7 @@ export function WmWindow({ rect, active, mobile = false }: { rect: Rect; active:
       <div className="relative min-h-0 flex-1">
         {isEmpty ? (
           <Launcher winId={rect.win} />
-        ) : isTerm && view === 'chat' ? (
+        ) : isTerm && isStructured ? (
           <ChatView
             nodeIp={win.state.node_ip}
             name={win.state.name}
@@ -153,6 +170,7 @@ export function WmWindow({ rect, active, mobile = false }: { rect: Rect; active:
             runtime={runtime}
             pane={session?.pane_id}
             active={active}
+            visible={true}
             onSwitchToTerminal={() => wmStore.setWinView(rect.win, 'terminal')}
             onHandoffComplete={(newName) => {
               refresh()
@@ -165,33 +183,64 @@ export function WmWindow({ rect, active, mobile = false }: { rect: Rect; active:
               })
             }}
           />
-        ) : isTerm && win.state.window != null && win.state.pane == null ? (
-          // A window is selected without pinning one pane → mirror the whole window (all panes
-          // laid out by tmux geometry). reloadKey remounts via key.
-          <PaneGrid
-            key={reloadKey}
-            winId={rect.win}
-            nodeIp={win.state.node_ip}
-            name={win.state.name}
-            window={win.state.window}
-            writable={win.state.writable}
-            focused={active}
-            mobile={mobile}
-            statusBar={statusBar}
-          />
         ) : isTerm ? (
-          <TerminalView
-            nodeIp={win.state.node_ip}
-            name={win.state.name}
-            writable={win.state.writable}
-            winId={rect.win}
-            window={win.state.window}
-            pane={win.state.pane}
-            focused={active}
-            mobile={mobile}
-            reloadKey={reloadKey}
-            statusBar={statusBar}
-          />
+          <>
+            <div className={cn('absolute inset-0', view === 'chat' ? 'invisible pointer-events-none z-0' : 'visible z-10')}>
+              {win.state.window != null && win.state.pane == null ? (
+                // A window is selected without pinning one pane → mirror the whole window (all panes
+                // laid out by tmux geometry). reloadKey remounts via key.
+                <PaneGrid
+                  key={reloadKey}
+                  winId={rect.win}
+                  nodeIp={win.state.node_ip}
+                  name={win.state.name}
+                  window={win.state.window}
+                  writable={win.state.writable}
+                  focused={active && view === 'terminal'}
+                  mobile={mobile}
+                  statusBar={statusBar}
+                />
+              ) : (
+                <TerminalView
+                  nodeIp={win.state.node_ip}
+                  name={win.state.name}
+                  writable={win.state.writable}
+                  winId={rect.win}
+                  window={win.state.window}
+                  pane={win.state.pane}
+                  focused={active && view === 'terminal'}
+                  mobile={mobile}
+                  reloadKey={reloadKey}
+                  statusBar={statusBar}
+                />
+              )}
+            </div>
+            {(chatMounted || view === 'chat') && (
+              <div className={cn('absolute inset-0', view === 'chat' ? 'visible z-10' : 'invisible pointer-events-none z-0')}>
+                <ChatView
+                  nodeIp={win.state.node_ip}
+                  name={win.state.name}
+                  writable={session ? session.writable : !!win.state.writable}
+                  provider={provider}
+                  runtime={runtime}
+                  pane={session?.pane_id}
+                  active={active && view === 'chat'}
+                  visible={view === 'chat'}
+                  onSwitchToTerminal={() => wmStore.setWinView(rect.win, 'terminal')}
+                  onHandoffComplete={(newName) => {
+                    refresh()
+                    wmStore.openSession({
+                      node_ip: win.state.node_ip,
+                      name: newName,
+                      writable: true,
+                      node: win.state.node,
+                      view: 'chat',
+                    })
+                  }}
+                />
+              </div>
+            )}
+          </>
         ) : win.type === 'web' ? (
           <BrowserView winId={rect.win} url={win.state.url} />
         ) : (

@@ -434,6 +434,18 @@ def resolve_provider_transcript(
         except ValueError:
             return None
         if os.path.isfile(validated):
+            # Aligned with Orca's Antigravity transcript import: if a hook names
+            # compact `transcript.jsonl`, prefer the sibling `transcript_full.jsonl`
+            # when readable so tool outputs are not truncated.
+            if os.path.basename(validated) == "transcript.jsonl":
+                full_cand = os.path.join(os.path.dirname(validated), "transcript_full.jsonl")
+                if os.path.isfile(full_cand):
+                    try:
+                        return validate_transcript_path(
+                            full_cand, provider=norm, extra_roots=extra_roots
+                        )
+                    except ValueError:
+                        pass
             return validated
 
     if not _is_safe_session_id(session_id):

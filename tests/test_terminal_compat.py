@@ -171,3 +171,58 @@ def test_hook_metadata_records_transcript_and_isolates_multiple_panes(tmp_path, 
     assert set(sess_rec["panes"].keys()) == {"%10", "%11"}
     assert sess_rec["panes"]["%10"]["provider_session_id"] == "sid-pane-10"
     assert sess_rec["panes"]["%11"]["provider_session_id"] == "sid-pane-11"
+
+
+def test_tmux_probe_parsers_match_real_claude_ui():
+    import sys as _sys
+    src_dir = str(ROOT / "src")
+    if src_dir not in _sys.path:
+        _sys.path.insert(0, src_dir)
+    from kore.chat.tmux_probe import (
+        parse_draft,
+        parse_footer_meta,
+        parse_prompt_screen,
+        parse_spinner,
+    )
+
+    # 1. Idle screen with unsent Esc-returned draft `test` and 39% bypass footer
+    ansi_idle = (
+        "✻ Baked for 4m 18s · done Thursday 4:04 PM\n"
+        "──────────────────────────────────────────────────\n"
+        "❯\u00a0test\n"
+        "──────────────────────────────────────────────────\n"
+        "  Opus 5.5 [medium] · ━━━─────── 39% · project/ · master*\n"
+        "  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
+    )
+    assert parse_spinner(ansi_idle) is None
+    assert parse_draft(ansi_idle) == "test"
+    mode, ctx = parse_footer_meta(ansi_idle)
+    assert mode == "bypass" and ctx == 39
+
+    # 2. Dimmed placeholder inside ❯ box must be treated as empty draft, not user text
+    ansi_placeholder = (
+        "──────────────────────────────────────────────────\n"
+        "❯ \x1b[90mTry \"refactor main.py\"\x1b[0m\n"
+        "──────────────────────────────────────────────────\n"
+    )
+    assert parse_draft(ansi_placeholder) == ""
+
+    # 3. Live working spinner detected
+    spin_cap = "· Swirling… (2m 33s · ↓ 10.4k tokens · thought for 8s)\n"
+    sp = parse_spinner(spin_cap)
+    assert sp is not None and sp["verb"] == "Swirling…" and "10.4k" in sp["meta"]
+
+    # 4. Live permission box detected with numbered options
+    perm_cap = (
+        "────────────────────────────\n"
+        "Bash command: ls -la\n"
+        "Do you want to proceed?\n"
+        "❯ 1. Yes\n"
+        "  2. Yes, and don't ask again\n"
+        "  3. No, and tell Claude what to do\n"
+    )
+    scr = parse_prompt_screen(perm_cap)
+    assert scr is not None
+    assert scr["question"] == "Do you want to proceed?"
+    assert [o["n"] for o in scr["opts"]] == ["1", "2", "3"]
+

@@ -29,6 +29,7 @@ from kore.backends.base import (
 )
 from kore.backends.native_pty import NativePtyBackend, NativePtyClient, pty_runtime_dir
 from kore.chat.registry import detect_provider, read_chat_delta, read_chat_history
+from kore.chat.tmux_probe import inspect_tmux_pane, send_tmux_screen_action
 from kore.chat.runtime.acp import probe_agy_acp
 from kore.chat.runtime.manager import (
     OwnershipConflictError,
@@ -196,12 +197,19 @@ def chat_history(params: dict[str, Any]) -> dict[str, Any]:
 
     # 2. Terminal-backed transcript overlay (tmux or native-pty)
     bind = _resolve_transcript_binding(session, pane=pane, provider=provider, cwd=cwd)
+    is_pty = pty_has(session)
+    probe = (
+        {"status": bind["state"], "spinner": None, "terminal_draft": "",
+         "prompt_screen": None, "permission_mode": "", "context_pct": None, "away": None}
+        if is_pty
+        else inspect_tmux_pane(session, pane_id=bind["pane_id"], hook_state=bind["state"])
+    )
     tpath = bind["transcript_path"]
     if not tpath:
         return {
             "ok": True,
             "provider": bind["provider"],
-            "runtime": "native-pty" if pty_has(session) else "tmux",
+            "runtime": "native-pty" if is_pty else "tmux",
             "session_id": session,
             "provider_session_id": bind["provider_session_id"],
             "events": [],
@@ -210,7 +218,13 @@ def chat_history(params: dict[str, Any]) -> dict[str, Any]:
             "end_offset": 0,
             "inode": 0,
             "size": 0,
-            "status": bind["state"],
+            "status": probe["status"],
+            "spinner": probe["spinner"],
+            "terminal_draft": probe["terminal_draft"],
+            "prompt_screen": probe["prompt_screen"],
+            "permission_mode": probe["permission_mode"],
+            "context_pct": probe["context_pct"],
+            "away": probe["away"],
             "transcript_bound": False,
         }
 
@@ -225,10 +239,16 @@ def chat_history(params: dict[str, Any]) -> dict[str, Any]:
     except (ValueError, OSError) as exc:
         return {"ok": False, "error": f"transcript read failed: {exc}"}
 
-    res["runtime"] = "native-pty" if pty_has(session) else "tmux"
+    res["runtime"] = "native-pty" if is_pty else "tmux"
     res["session_id"] = session
     res["provider_session_id"] = bind["provider_session_id"]
-    res["status"] = bind["state"]
+    res["status"] = probe["status"]
+    res["spinner"] = probe["spinner"]
+    res["terminal_draft"] = probe["terminal_draft"]
+    res["prompt_screen"] = probe["prompt_screen"]
+    res["permission_mode"] = probe["permission_mode"]
+    res["context_pct"] = probe["context_pct"]
+    res["away"] = probe["away"]
     res["transcript_bound"] = True
     return res
 
@@ -263,18 +283,32 @@ def chat_delta(params: dict[str, Any]) -> dict[str, Any]:
         }
 
     bind = _resolve_transcript_binding(session, pane=pane, provider=provider, cwd=cwd)
+    is_pty = pty_has(session)
+    probe = (
+        {"status": bind["state"], "spinner": None, "terminal_draft": "",
+         "prompt_screen": None, "permission_mode": "", "context_pct": None, "away": None}
+        if is_pty
+        else inspect_tmux_pane(session, pane_id=bind["pane_id"], hook_state=bind["state"])
+    )
     tpath = bind["transcript_path"]
     if not tpath:
         return {
             "ok": True,
             "provider": bind["provider"],
-            "runtime": "native-pty" if pty_has(session) else "tmux",
+            "runtime": "native-pty" if is_pty else "tmux",
             "events": [],
             "offset": offset,
             "inode": inode,
             "size": 0,
             "compacted": False,
-            "status": bind["state"],
+            "status": probe["status"],
+            "spinner": probe["spinner"],
+            "terminal_draft": probe["terminal_draft"],
+            "prompt_screen": probe["prompt_screen"],
+            "permission_mode": probe["permission_mode"],
+            "context_pct": probe["context_pct"],
+            "away": probe["away"],
+            "transcript_bound": False,
         }
 
     try:
@@ -288,8 +322,15 @@ def chat_delta(params: dict[str, Any]) -> dict[str, Any]:
     except (ValueError, OSError) as exc:
         return {"ok": False, "error": f"transcript delta failed: {exc}"}
 
-    res["runtime"] = "native-pty" if pty_has(session) else "tmux"
-    res["status"] = bind["state"]
+    res["runtime"] = "native-pty" if is_pty else "tmux"
+    res["status"] = probe["status"]
+    res["spinner"] = probe["spinner"]
+    res["terminal_draft"] = probe["terminal_draft"]
+    res["prompt_screen"] = probe["prompt_screen"]
+    res["permission_mode"] = probe["permission_mode"]
+    res["context_pct"] = probe["context_pct"]
+    res["away"] = probe["away"]
+    res["transcript_bound"] = True
     return res
 
 
@@ -371,6 +412,9 @@ def chat_permission(params: dict[str, Any]) -> dict[str, Any]:
     request_id = str(params.get("request_id") or "").strip()
     decision = str(params.get("decision") or "deny").strip().lower()
     option_id = str(params.get("option_id") or "").strip()
+    pane = str(params.get("pane") or "").strip()
+    if request_id in ("tmux-screen", "tmux-draft") or _find_structured(session) is None:
+        return send_tmux_screen_action(session, option_id or decision, pane_id=pane)
     key = _structured_key(session)
     try:
         return get_structured_manager().respond_permission(

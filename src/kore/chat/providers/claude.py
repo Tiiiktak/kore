@@ -20,20 +20,68 @@ _NOISE_TYPES = frozenset({
     "atis-latch",
     "progress",
     "file-history-snapshot",
+    "mode",
+    "permission-mode",
+    "tools-used",
 })
 
 _SYSTEM_REMINDER_RE = re.compile(
     r"<system-reminder>.*?</system-reminder>",
     flags=re.DOTALL | re.IGNORECASE,
 )
+_CMD_NAME_RE = re.compile(r"<command-name>(/[^<]+)</command-name>")
+_CMD_ARGS_RE = re.compile(r"<command-args>(.*?)</command-args>", flags=re.DOTALL)
 
 
 def _strip_system_reminders(text: str) -> str:
-    """Remove <system-reminder>...</system-reminder> injections from user display text."""
+    """Remove <system-reminder> and local-command boilerplate from user display text."""
     if not text:
         return ""
-    cleaned = _SYSTEM_REMINDER_RE.sub("", text)
-    return cleaned.strip()
+    cleaned = _SYSTEM_REMINDER_RE.sub("", text).strip()
+    if not cleaned:
+        return ""
+    m = _CMD_NAME_RE.search(cleaned)
+    if m:
+        cmd_name = m.group(1).strip()
+        am = _CMD_ARGS_RE.search(cleaned)
+        cmd_args = (am.group(1).strip() if am else "")[:200]
+        return f"{cmd_name} {cmd_args}".strip()
+    if cleaned.startswith(("<local-command-caveat>", "<local-command-stdout>",
+                           "<command-message>", "Caveat: The messages below")):
+        return ""
+    if "<local-command-stdout>" in cleaned and len(cleaned) < 400:
+        return ""
+    return cleaned
+
+
+def _one_line(s: str, max_len: int = 100) -> str:
+    flat = re.sub(r"\s+", " ", s or "").strip()
+    return (flat[: max_len - 1] + "…") if len(flat) > max_len else flat
+
+
+def _tool_summary(name: str, tool_input: dict[str, Any]) -> str:
+    """Scannable one-line label for a tool call card (aligned with claude-chat/cccr)."""
+    pick = lambda k: str(tool_input.get(k) or "") if isinstance(tool_input.get(k), str) else ""
+    if name == "Bash":
+        return _one_line(pick("description") or pick("command"))
+    if name in ("Read", "Write", "Edit", "MultiEdit", "NotebookEdit"):
+        return _one_line(pick("file_path") or pick("path"))
+    if name == "Grep":
+        pat, pth = pick("pattern"), pick("path")
+        return _one_line(f"{pat}  in  {pth}" if pth else pat)
+    if name == "Glob":
+        return _one_line(pick("pattern"))
+    if name in ("Task", "Agent"):
+        return _one_line(pick("description") or pick("prompt"))
+    if name == "WebFetch":
+        return _one_line(pick("url"))
+    if name == "WebSearch":
+        return _one_line(pick("query"))
+    if name == "Skill":
+        return _one_line(pick("skill"))
+    if name == "TodoWrite":
+        return "update task list"
+    return _one_line(pick("description") or pick("path") or pick("command"), 80)
 
 
 def _extract_content_text(content: Any) -> str:
@@ -162,6 +210,8 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
     ) -> list[dict[str, Any]]:
         rtype = str(record.get("type") or "")
         if not rtype or rtype in _NOISE_TYPES:
+            return []
+        if record.get("isSidechain") is True:
             return []
 
         sid = session_id or str(record.get("sessionId") or "")
@@ -352,6 +402,7 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
                     tool_input = raw_input if isinstance(raw_input, dict) else {}
                     if tool_id and name:
                         self._tool_names[tool_id] = name
+                    summary = _tool_summary(name, tool_input)
                     events.append(
                         make_event(
                             "tool_start",
@@ -363,6 +414,7 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
                             tool_id=tool_id,
                             name=name,
                             input=tool_input,
+                            summary=summary or None,
                         )
                     )
                     fc_fields = _build_file_change_fields(name, tool_id, tool_input)

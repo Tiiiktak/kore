@@ -1841,6 +1841,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
             # Transcript-backed / remote path: adaptive isolated delta polling
             cur_off, cur_ino, cur_seq = offset, inode, after_seq
+            last_meta_sig = None
             while not stop.is_set():
                 try:
                     d = koreops.chat_delta(node_ip, name, offset=cur_off, inode=cur_ino,
@@ -1859,8 +1860,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 new_ino = int(d.get("inode") or cur_ino)
                 compacted = bool(d.get("compacted"))
                 status = str(d.get("status") or "idle")
-                if evs or compacted or new_off != cur_off or new_ino != cur_ino:
+                meta_sig = json.dumps([
+                    status, d.get("spinner"), d.get("terminal_draft"),
+                    d.get("prompt_screen"), d.get("permission_mode"),
+                    d.get("context_pct"), d.get("away"), d.get("transcript_bound"),
+                ], ensure_ascii=False, sort_keys=True)
+                if evs or compacted or new_off != cur_off or new_ino != cur_ino or meta_sig != last_meta_sig:
                     cur_off, cur_ino = new_off, new_ino
+                    last_meta_sig = meta_sig
                     if evs:
                         cur_seq = max(cur_seq, int(evs[-1].get("seq") or 0))
                     send_json({
@@ -1872,6 +1879,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         "size": d.get("size", 0),
                         "compacted": compacted,
                         "status": status,
+                        "spinner": d.get("spinner"),
+                        "terminal_draft": d.get("terminal_draft", ""),
+                        "prompt_screen": d.get("prompt_screen"),
+                        "permission_mode": d.get("permission_mode", ""),
+                        "context_pct": d.get("context_pct"),
+                        "away": d.get("away"),
+                        "transcript_bound": d.get("transcript_bound"),
                     })
                 if stop.wait(0.8 if status == "busy" else 2.0):
                     return

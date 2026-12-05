@@ -2007,6 +2007,9 @@ def _tmux_deliver_chat_text(br: Any, node_ip: str, full: str, text: str, pane: s
     """
     raw = text.encode("utf-8")
     tgt = pane if (pane and re.match(r"^%[0-9]{1,8}$", pane)) else full
+    # Exit tmux copy-mode first if the user scrolled up in Terminal view — otherwise tmux
+    # silently swallows paste-buffer and Enter until copy-mode is exited (learned from cccr).
+    br.sh(node_ip, f"[ \"$(tmux display-message -p -t {tgt} '#{{pane_in_mode}}' 2>/dev/null)\" = '1' ] && tmux copy-mode -q -t {tgt} || true", 10)
     buf_name = f"kore_chat_{os.getpid()}_{int(time.time() * 1000) % 100000}"
     chunk_raw = 24576  # 24 KiB raw -> ~32 KiB base64, safely under 128 KiB MAX_ARG_STRLEN
     if len(raw) <= 1024 and "\n" not in text and "\r" not in text:
@@ -3633,7 +3636,7 @@ def chat_permission(
     full = _validate_chat_node_session(pol, node_ip, name, write=True)
     if not request_id or len(request_id) > 128:
         raise KoreOpsError("refused: invalid request_id")
-    if decision not in ("allow", "deny", "approve", "reject"):
+    if decision not in ("allow", "deny", "approve", "reject", "pick", "key"):
         raise KoreOpsError(f"refused: invalid permission decision {decision!r}")
     res = _agent_call("chat", node_ip, name, {
         "op": "permission", "request_id": request_id, "decision": decision, "option_id": str(option_id or "")[:128],

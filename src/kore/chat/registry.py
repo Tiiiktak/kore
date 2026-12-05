@@ -117,6 +117,20 @@ def detect_provider(
     return "shell"
 
 
+_RENDERABLE_TYPES = frozenset({
+    "user_message",
+    "assistant_message",
+    "thinking",
+    "tool_start",
+    "file_change",
+    "permission_request",
+    "error",
+})
+
+_INITIAL_HISTORY_WINDOW = 256 * 1024
+_MAX_HISTORY_WINDOW = 16 * 1024 * 1024  # match cccr/claude-chat: widen past huge api-request-blobs
+
+
 def read_chat_history(
     provider: str,
     transcript_path: str,
@@ -127,30 +141,131 @@ def read_chat_history(
     max_bytes: int = DEFAULT_PAGE_MAX_BYTES,
     extra_roots: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Validate transcript path, read a reverse-paginated page, and convert to ChatEvent v1."""
+    """Validate transcript path, read a renderable-event-counted reverse page, and convert.
+
+    Directly mirrors `claude-chat/src/transcript.ts` (`historyPage`) and `cccr/server/chat.py`:
+    - Widens the reverse byte window geometrically (256 KiB -> 1 MiB -> 4 MiB -> 16 MiB)
+      so transcripts full of `api-request-blob` noise still return a full page of real
+      visible chat events.
+    - Tracks exact UTF-8 byte offsets per JSONL record and slices cleanly at `first_kept_offset`
+      so `limit` is honored accurately and `tool_start`/`tool_result` stay paired.
+    """
+    import json as _json  # noqa: PLC0415
+
     adapter = get_adapter(provider)
     real_path = validate_transcript_path(
         transcript_path,
         provider=adapter.provider,
         extra_roots=extra_roots,
     )
-    page = IncrementalJsonlReader.read_page(
-        real_path,
-        before_offset=before_offset,
-        limit=limit,
-        max_bytes=max_bytes,
-    )
-    events = adapter.parse_records(page.records, session_id=session_id)
-    return {
-        "ok": True,
-        "provider": adapter.provider,
-        "events": events,
-        "next_before_offset": page.next_before_offset,
-        "has_more": page.has_more,
-        "end_offset": page.end_offset,
-        "inode": page.inode,
-        "size": page.size,
-    }
+    try:
+        st = os.stat(real_path)
+    except FileNotFoundError:
+        return {
+            "ok": True,
+            "provider": adapter.provider,
+            "events": [],
+            "next_before_offset": None,
+            "has_more": False,
+            "end_offset": 0,
+            "inode": 0,
+            "size": 0,
+        }
+
+    file_size = st.st_size
+    inode = st.st_ino
+    end = file_size if before_offset is None else max(0, min(int(before_offset), file_size))
+    if end <= 0:
+        return {
+            "ok": True,
+            "provider": adapter.provider,
+            "events": [],
+            "next_before_offset": None,
+            "has_more": False,
+            "end_offset": 0,
+            "inode": inode,
+            "size": file_size,
+        }
+
+    want = max(1, int(limit))
+    window = max(_INITIAL_HISTORY_WINDOW, min(int(max_bytes), _MAX_HISTORY_WINDOW))
+    tail_end_offset = end
+
+    while True:
+        start = max(0, end - window)
+        with open(real_path, "rb") as fh:
+            fh.seek(start)
+            raw = fh.read(end - start)
+
+        # Split into (byte_offset, line_bytes) preserving exact byte offsets for UTF-8 safety.
+        parts = raw.split(b"\n")
+        line_entries: list[tuple[int, bytes]] = []
+        pos = start
+        for part in parts:
+            line_entries.append((pos, part))
+            pos += len(part) + 1
+
+        # Starting mid-file slices the leading record in half — drop it.
+        if start > 0 and line_entries:
+            line_entries.pop(0)
+
+        # If reading at EOF and the trailing line is half-written invalid JSON, hold
+        # `tail_end_offset` at its start so live delta picks it up once flushed.
+        tail_end_offset = end
+        if before_offset is None and line_entries:
+            last_off, last_bytes = line_entries[-1]
+            if last_bytes.strip():
+                try:
+                    parsed_last = _json.loads(last_bytes.decode("utf-8"))
+                    if not isinstance(parsed_last, dict):
+                        tail_end_offset = last_off
+                        line_entries.pop()
+                except (UnicodeDecodeError, ValueError):
+                    tail_end_offset = last_off
+                    line_entries.pop()
+
+        probe_adapter = get_adapter(provider)
+        parsed_records: list[tuple[int, dict[str, Any]]] = []
+        collected: list[tuple[int, dict[str, Any]]] = []
+        for off, line_bytes in line_entries:
+            if not line_bytes.strip():
+                continue
+            try:
+                rec = _json.loads(line_bytes.decode("utf-8", errors="replace"))
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            parsed_records.append((off, rec))
+            for ev in probe_adapter.parse_record(rec, session_id=session_id):
+                collected.append((off, ev))
+
+        renderable = [c for c in collected if c[1].get("type") in _RENDERABLE_TYPES]
+        exhausted = start == 0 or window >= _MAX_HISTORY_WINDOW
+        if len(renderable) >= want or exhausted:
+            if len(renderable) > want:
+                first_kept = renderable[-want][0]
+            elif collected:
+                first_kept = collected[0][0]
+            else:
+                first_kept = start
+
+            kept_records = [rec for off, rec in parsed_records if off >= first_kept]
+            fresh_adapter = get_adapter(provider)
+            events = fresh_adapter.parse_records(kept_records, session_id=session_id)
+            has_more = first_kept > 0
+            return {
+                "ok": True,
+                "provider": fresh_adapter.provider,
+                "events": events,
+                "next_before_offset": first_kept if has_more else None,
+                "has_more": has_more,
+                "end_offset": tail_end_offset,
+                "inode": inode,
+                "size": file_size,
+            }
+
+        window = min(window * 4, _MAX_HISTORY_WINDOW)
 
 
 def read_chat_delta(

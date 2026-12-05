@@ -124,12 +124,42 @@ export type ChatEvent =
 
 export type ChatEventType = ChatEvent['type']
 
+export interface ChatSpinnerInfo {
+  verb: string
+  meta?: string
+}
+
+export interface ChatPromptOption {
+  n: string
+  label: string
+}
+
+export interface ChatPromptScreen {
+  question: string
+  opts: ChatPromptOption[]
+  detail?: string
+  setup?: boolean
+}
+
+export interface ChatAwayInfo {
+  cmd: string
+  shell: boolean
+}
+
 export interface ChatHistoryResponse {
   ok: boolean
   provider?: string
   runtime?: string
   transcript_bound?: boolean
   provider_session_id?: string
+  status?: string
+  status_detail?: string
+  spinner?: ChatSpinnerInfo | null
+  terminal_draft?: string
+  prompt_screen?: ChatPromptScreen | null
+  context_pct?: number | null
+  permission_mode?: string
+  away?: ChatAwayInfo | null
   events: ChatEvent[]
   next_before_offset: number | null
   has_more: boolean
@@ -145,6 +175,14 @@ export interface ChatDeltaResponse {
   runtime?: string
   transcript_bound?: boolean
   provider_session_id?: string
+  status?: string
+  status_detail?: string
+  spinner?: ChatSpinnerInfo | null
+  terminal_draft?: string
+  prompt_screen?: ChatPromptScreen | null
+  context_pct?: number | null
+  permission_mode?: string
+  away?: ChatAwayInfo | null
   events: ChatEvent[]
   offset: number
   inode: number

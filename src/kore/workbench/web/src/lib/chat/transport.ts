@@ -224,7 +224,14 @@ export function subscribeChat(
           resp.compacted ||
           resp.offset !== cursor.offset ||
           resp.inode !== cursor.inode ||
-          typeof resp.transcript_bound === 'boolean'
+          typeof resp.transcript_bound === 'boolean' ||
+          typeof resp.status === 'string' ||
+          resp.spinner !== undefined ||
+          typeof resp.terminal_draft === 'string' ||
+          resp.prompt_screen !== undefined ||
+          resp.context_pct !== undefined ||
+          typeof resp.permission_mode === 'string' ||
+          resp.away !== undefined
         ) {
           onDelta(resp)
         }

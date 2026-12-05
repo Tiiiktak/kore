@@ -492,13 +492,29 @@ def session_state(node_ip: str, name: str, pane: str,
 
 def mark_busy(node_ip: str, name: str) -> None:
     """Optimistically flip a session to busy the instant we deliver input (cmux's
-    afterExplicitInput), so the dot reacts without waiting for the UserPromptSubmit hook.
-    `name` is norm_name-validated (alnum/_/-), so it is safe to interpolate into the path."""
+    afterExplicitInput), preserving any existing transcript_path/pane metadata in the
+    hook file so Chat View never loses its transcript binding mid-turn."""
     try:
         sh(node_ip,
-           _HOOK_STATE_DIR + 't=$(date +%s) && '
-           'printf \'{"state":"busy","since":%s,"event":"kore-input","ts":%s}\' "$t" "$t" '
-           f'> "$d/{name}.json"',
+           _HOOK_STATE_DIR + f'''python3 -I -c '
+import json, os, sys, time
+p = os.path.join(sys.argv[1], sys.argv[2] + ".json")
+os.makedirs(sys.argv[1], mode=0o700, exist_ok=True)
+rec = {{}}
+try:
+    with open(p) as f:
+        d = json.load(f)
+    if isinstance(d, dict):
+        rec = d
+except Exception:
+    pass
+now = round(time.time(), 3)
+rec.update({{"state": "busy", "since": now, "event": "kore-input", "ts": now}})
+tmp = p + ".tmp." + str(os.getpid())
+with open(tmp, "w") as f:
+    json.dump(rec, f)
+os.replace(tmp, p)
+' "$d" {shlex.quote(name)} 2>/dev/null || true''',
            15)
     except Exception:  # noqa: BLE001 - best-effort; the real hooks are authoritative
         pass

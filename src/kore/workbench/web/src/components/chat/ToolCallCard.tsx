@@ -40,7 +40,7 @@ function ToolIcon({ name, className }: { name: string; className?: string }) {
   return <Wrench className={className} />
 }
 
-function summarizeInput(input: unknown): string {
+function summarizeToolInput(input: unknown): string {
   if (typeof input === 'string') return input.trim().split('\n')[0].slice(0, 120)
   if (!input || typeof input !== 'object' || Array.isArray(input)) return ''
   const rec = input as Record<string, unknown>
@@ -149,7 +149,7 @@ export function ToolCallCard({
   const open = override && override.base === baseOpen ? override.open : baseOpen
 
   const summary = useMemo(
-    () => start.summary?.trim() || summarizeInput(start.input),
+    () => start.summary?.trim() || summarizeToolInput(start.input),
     [start.summary, start.input],
   )
   const inputText = useMemo(() => formatPayload(start.input), [start.input])
@@ -216,6 +216,95 @@ export function ToolCallCard({
               truncated={result.truncated}
             />
           )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+export function ToolCallGroup({
+  tools,
+  toolResults,
+  defaultOpen = false,
+  className,
+}: {
+  tools: ToolStartEvent[]
+  toolResults: Record<string, ToolResultEvent>
+  defaultOpen?: boolean
+  className?: string
+}) {
+  const runningTools = tools.filter((t) => !toolResults[t.tool_id])
+  const errorCount = tools.filter((t) => toolResults[t.tool_id]?.is_error).length
+  const hasRunning = runningTools.length > 0
+  const hasError = errorCount > 0
+
+  const baseOpen = defaultOpen || hasRunning || hasError
+  const [override, setOverride] = useState<{ base: boolean; open: boolean } | null>(null)
+  const open = override && override.base === baseOpen ? override.open : baseOpen
+
+  const latest = runningTools[runningTools.length - 1] ?? tools[tools.length - 1]
+  const latestSummary = useMemo(
+    () => (latest ? latest.summary?.trim() || summarizeToolInput(latest.input) : ''),
+    [latest],
+  )
+
+  return (
+    <div className={cn('overflow-hidden rounded-xl border border-border/80 bg-card/70', className)}>
+      <button
+        type="button"
+        onClick={() => setOverride({ base: baseOpen, open: !open })}
+        aria-expanded={open}
+        className="hover:bg-muted/40 flex w-full items-center gap-2 px-3 py-2 text-left transition-colors"
+      >
+        <span className="text-muted-foreground shrink-0">
+          {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+        </span>
+        <span className="text-foreground shrink-0 text-[12px] font-medium tabular-nums">
+          {tools.length} 个工具步骤
+        </span>
+        {latest && (
+          <span className="text-muted-foreground min-w-0 flex-1 truncate font-mono text-[11.5px]">
+            · {latest.name}
+            {latestSummary ? ` ${latestSummary}` : ''}
+          </span>
+        )}
+        <span
+          className={cn(
+            'ml-auto inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium',
+            hasRunning && 'bg-[var(--st-busy-bg)] text-[var(--st-busy)]',
+            !hasRunning && hasError && 'bg-[var(--bad-bg)] text-[var(--bad)]',
+            !hasRunning && !hasError && 'bg-[var(--ok-bg)] text-[var(--ok)]',
+          )}
+        >
+          {hasRunning ? (
+            <>
+              <Loader2 className="size-3 animate-spin" />
+              <span>运行中</span>
+            </>
+          ) : hasError ? (
+            <>
+              <AlertCircle className="size-3" />
+              <span>{errorCount} 失败</span>
+            </>
+          ) : (
+            <>
+              <CheckCircle2 className="size-3" />
+              <span>全部完成</span>
+            </>
+          )}
+        </span>
+      </button>
+
+      {open && (
+        <div className="flex flex-col gap-2 border-t border-border/70 bg-background/40 p-2">
+          {tools.map((tool) => (
+            <ToolCallCard
+              key={tool.id}
+              start={tool}
+              result={toolResults[tool.tool_id]}
+              defaultOpen={defaultOpen}
+            />
+          ))}
         </div>
       )}
     </div>

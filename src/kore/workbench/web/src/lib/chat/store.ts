@@ -1,8 +1,11 @@
 import { useSyncExternalStore } from 'react'
 import type {
+  ChatAwayInfo,
   ChatDeltaResponse,
   ChatEvent,
   ChatHistoryResponse,
+  ChatPromptScreen,
+  ChatSpinnerInfo,
   PermissionRequestEvent,
   ToolResultEvent,
 } from './events'
@@ -23,6 +26,7 @@ export interface ChatSessionState {
   usage: ChatUsageSummary
   status: string
   statusDetail: string
+  initialized: boolean
   loading: boolean
   loadingMore: boolean
   error: string | null
@@ -36,9 +40,17 @@ export interface ChatSessionState {
   inode: number
   lastSeq: number
   sending: boolean
+  // Live tmux/runtime telemetry
+  spinner: ChatSpinnerInfo | null
+  terminalDraft: string
+  promptScreen: ChatPromptScreen | null
+  contextPct: number | null
+  permissionMode: string
+  away: ChatAwayInfo | null
   // Preserved across Chat <-> Terminal view switches
   draft: string
   scrollTop: number | null
+  pinnedBottom: boolean
   pendingText: string | null
 }
 
@@ -57,6 +69,7 @@ const EMPTY_STATE: ChatSessionState = Object.freeze({
   usage: EMPTY_USAGE,
   status: 'idle',
   statusDetail: '',
+  initialized: false,
   loading: false,
   loadingMore: false,
   error: null,
@@ -70,8 +83,15 @@ const EMPTY_STATE: ChatSessionState = Object.freeze({
   inode: 0,
   lastSeq: 0,
   sending: false,
+  spinner: null,
+  terminalDraft: '',
+  promptScreen: null,
+  contextPct: null,
+  permissionMode: '',
+  away: null,
   draft: '',
   scrollTop: null,
+  pinnedBottom: true,
   pendingText: null,
 })
 
@@ -263,11 +283,44 @@ function matchesPendingUserMessage(events: ChatEvent[], pendingText: string | nu
   if (!pendingText) return false
   const trimmed = pendingText.trim()
   if (!trimmed) return true
-  for (let i = events.length - 1; i >= Math.max(0, events.length - 10); i--) {
+  for (let i = events.length - 1; i >= Math.max(0, events.length - 40); i--) {
     const ev = events[i]
     if (ev.type === 'user_message' && ev.text.trim() === trimmed) return true
   }
   return false
+}
+
+function sameSpinner(a: ChatSpinnerInfo | null, b: ChatSpinnerInfo | null): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.verb === b.verb && (a.meta || '') === (b.meta || '')
+}
+
+function samePromptScreen(a: ChatPromptScreen | null, b: ChatPromptScreen | null): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  if (
+    a.question !== b.question ||
+    (a.detail || '') !== (b.detail || '') ||
+    Boolean(a.setup) !== Boolean(b.setup) ||
+    a.opts.length !== b.opts.length
+  ) {
+    return false
+  }
+  for (let i = 0; i < a.opts.length; i++) {
+    if (a.opts[i].n !== b.opts[i].n || a.opts[i].label !== b.opts[i].label) return false
+  }
+  return true
+}
+
+function sameAway(a: ChatAwayInfo | null, b: ChatAwayInfo | null): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.cmd === b.cmd && a.shell === b.shell
+}
+
+function hasActivePrompt(screen: ChatPromptScreen | null): boolean {
+  return Boolean(screen && ((screen.opts && screen.opts.length > 0) || screen.setup))
 }
 
 // ---- Pure reducers / mergers -------------------------------------------------------------------
@@ -284,14 +337,37 @@ export function applyHistory(
       : events.length > 0 || resp.end_offset > 0 || resp.inode > 0
   const pendingText = matchesPendingUserMessage(events, prev.pendingText) ? null : prev.pendingText
 
+  const spinner = resp.spinner !== undefined ? resp.spinner : null
+  const terminalDraft = typeof resp.terminal_draft === 'string' ? resp.terminal_draft : ''
+  const promptScreen = resp.prompt_screen !== undefined ? resp.prompt_screen : null
+  const contextPct = resp.context_pct !== undefined ? resp.context_pct : null
+  const permissionMode = typeof resp.permission_mode === 'string' ? resp.permission_mode : ''
+  const away = resp.away !== undefined ? resp.away : null
+
+  const status =
+    typeof resp.status === 'string' && resp.status
+      ? resp.status
+      : hasActivePrompt(promptScreen)
+        ? 'waiting'
+        : spinner
+          ? 'busy'
+          : meta.status
+  const statusDetail =
+    typeof resp.status_detail === 'string'
+      ? resp.status_detail
+      : status === meta.status
+        ? meta.statusDetail
+        : ''
+
   return {
     ...prev,
     events,
     toolResults: meta.toolResults,
     usage: meta.usage,
-    status: meta.status,
-    statusDetail: meta.statusDetail,
+    status,
+    statusDetail,
     lastSeq: Math.max(prev.lastSeq, meta.lastSeq),
+    initialized: resp.ok === false ? prev.initialized : true,
     loading: false,
     loadingMore: false,
     error: resp.ok === false ? resp.error || '加载对话失败' : null,
@@ -303,6 +379,12 @@ export function applyHistory(
     nextBeforeOffset: resp.next_before_offset ?? null,
     endOffset: typeof resp.end_offset === 'number' ? resp.end_offset : prev.endOffset,
     inode: typeof resp.inode === 'number' ? resp.inode : prev.inode,
+    spinner,
+    terminalDraft,
+    promptScreen,
+    contextPct,
+    permissionMode,
+    away,
     pendingText,
   }
 }
@@ -356,20 +438,83 @@ export function applyDeltaEvents(
 
   const pendingText = matchesPendingUserMessage(events, prev.pendingText) ? null : prev.pendingText
 
+  const spinner = resp.spinner !== undefined ? resp.spinner : prev.spinner
+  const terminalDraft =
+    typeof resp.terminal_draft === 'string' ? resp.terminal_draft : prev.terminalDraft
+  const promptScreen =
+    resp.prompt_screen !== undefined ? resp.prompt_screen : prev.promptScreen
+  const contextPct = resp.context_pct !== undefined ? resp.context_pct : prev.contextPct
+  const permissionMode =
+    typeof resp.permission_mode === 'string' ? resp.permission_mode : prev.permissionMode
+  const away = resp.away !== undefined ? resp.away : prev.away
+
+  const status =
+    typeof resp.status === 'string' && resp.status
+      ? resp.status
+      : hasActivePrompt(promptScreen)
+        ? 'waiting'
+        : spinner
+          ? 'busy'
+          : meta.status
+  const statusDetail =
+    typeof resp.status_detail === 'string'
+      ? resp.status_detail
+      : status === meta.status
+        ? meta.statusDetail
+        : ''
+
+  const initialized = resp.ok === false ? prev.initialized : true
+  const provider = resp.provider ?? prev.provider
+  const runtime = resp.runtime ?? prev.runtime
+  const providerSessionId = resp.provider_session_id ?? prev.providerSessionId
+  const endOffset = typeof resp.offset === 'number' ? resp.offset : prev.endOffset
+  const inode = typeof resp.inode === 'number' ? resp.inode : prev.inode
+  const lastSeq = Math.max(prev.lastSeq, meta.lastSeq)
+
+  if (
+    events === prev.events &&
+    status === prev.status &&
+    statusDetail === prev.statusDetail &&
+    lastSeq === prev.lastSeq &&
+    initialized === prev.initialized &&
+    bound === prev.transcriptBound &&
+    provider === prev.provider &&
+    runtime === prev.runtime &&
+    providerSessionId === prev.providerSessionId &&
+    endOffset === prev.endOffset &&
+    inode === prev.inode &&
+    pendingText === prev.pendingText &&
+    terminalDraft === prev.terminalDraft &&
+    contextPct === prev.contextPct &&
+    permissionMode === prev.permissionMode &&
+    sameSpinner(spinner, prev.spinner) &&
+    samePromptScreen(promptScreen, prev.promptScreen) &&
+    sameAway(away, prev.away)
+  ) {
+    return prev
+  }
+
   return {
     ...prev,
     events,
     toolResults: meta.toolResults,
     usage: meta.usage,
-    status: meta.status,
-    statusDetail: meta.statusDetail,
-    lastSeq: Math.max(prev.lastSeq, meta.lastSeq),
+    status,
+    statusDetail,
+    lastSeq,
+    initialized,
     transcriptBound: bound,
-    provider: resp.provider ?? prev.provider,
-    runtime: resp.runtime ?? prev.runtime,
-    providerSessionId: resp.provider_session_id ?? prev.providerSessionId,
-    endOffset: typeof resp.offset === 'number' ? resp.offset : prev.endOffset,
-    inode: typeof resp.inode === 'number' ? resp.inode : prev.inode,
+    provider,
+    runtime,
+    providerSessionId,
+    endOffset,
+    inode,
+    spinner,
+    terminalDraft,
+    promptScreen,
+    contextPct,
+    permissionMode,
+    away,
     pendingText,
   }
 }
@@ -452,6 +597,18 @@ export function commitPermissionResolved(key: string, requestId: string, decisio
 
 export function setDraft(key: string, draft: string): void {
   updateSession(key, (prev) => (prev.draft === draft ? prev : { ...prev, draft }))
+}
+
+export function setScrollState(
+  key: string,
+  scrollTop: number | null,
+  pinnedBottom: boolean,
+): void {
+  updateSession(key, (prev) =>
+    prev.scrollTop === scrollTop && prev.pinnedBottom === pinnedBottom
+      ? prev
+      : { ...prev, scrollTop, pinnedBottom },
+  )
 }
 
 export function setScrollTop(key: string, scrollTop: number | null): void {
