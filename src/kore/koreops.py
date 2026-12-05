@@ -445,7 +445,7 @@ the parent reads only that line. Without this, one stray stdout line becomes a p
 and the panel goes blank for a reason that has nothing to do with the read."""
 
 _PROBE_KINDS = ("roster-registry", "roster-cluster", "alive", "read", "status", "unmanaged",
-                "fs")
+                "fs", "chat")
 """Reads only, and an explicit list rather than "any bridge attribute" — a child
 that can be told which function to call is a new hole, not a fix.
 
@@ -1392,6 +1392,13 @@ def _read_dispatch(kind: str, args: dict[str, Any], br: Any) -> Any:
     if kind == "fs":
         # File browser: one of the fixed ops in `_FS_SCRIPT`, run on the node.
         return _fs_run(br, str(args["node_ip"]), dict(args.get("req") or {}))
+    if kind == "chat":
+        # Chat read ops (history / delta / capabilities): run in the isolated read child so a
+        # wedged NFS/GPFS home mount behind ~/.claude or ~/.gemini can never stall server.py.
+        op = str(args.get("op") or "")
+        if op not in ("chat_history", "chat_delta", "chat_capabilities", "chat_sessions"):
+            raise KoreOpsError(f"refused: chat read op {op!r} not allowed")
+        return br.node_runtime_call(str(args["node_ip"]), op, dict(args.get("params") or {}), 25)
     raise KoreOpsError(f"refused: {kind!r} is not a probe kind")
 
 
@@ -1866,6 +1873,28 @@ def _input_apply(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dict[st
     # 「我有别的路看屏」，这一发就只剩 send-keys 本身。
     # 省掉的只有「看」，没有省掉任何一道闸：Bearer + POST + confirm、_validate 的码点字母
     # 表、600/min、per-session lock，上面每一行都照跑。ok 仍然是真的 —— rc≠0 就是没落下去。
+    # Native PTY route: bypass tmux send-keys and write raw UTF-8 bytes directly to the PTY daemon.
+    if window is None and pane is None:
+        try:
+            extra = br.node_runtime_call(node_ip, "pty_list", {}, timeout=5)
+            pty_names = {str(s.get("name") or "") for s in (extra.get("sessions") or [])}
+            if full in pty_names:
+                with br.session_lock(node_ip, full):
+                    wr = br.node_runtime_call(
+                        node_ip, "pty_write",
+                        {"session": full, "data_b64": base64.b64encode(raw).decode("ascii")},
+                        timeout=15,
+                    )
+                return {
+                    "ok": bool(wr.get("ok")),
+                    "echo": False,
+                    "screen_only": True,
+                    "error": str(wr.get("error") or ""),
+                    "sent_codepoints": len([c for c in hx.split(" ") if c]),
+                    "sent_bytes": len(raw),
+                }
+        except Exception:  # noqa: BLE001 - fall through to tmux
+            pass
     if not bool(p.get("echo", True)):
         with br.session_lock(node_ip, full):
             r = br.sh(node_ip, _send_bytes_cmd(full, raw, window, pane),
@@ -1923,6 +1952,23 @@ def _resize_apply(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dict[s
     # actually holds the shell, like _input_apply does.
     if not (0 < cols < 10000 and 0 < rows < 10000):
         return {"ok": False, "error": f"refused: resize {cols}x{rows} is not a geometry"}
+    if window is None and pane is None:
+        try:
+            extra = br.node_runtime_call(node_ip, "pty_list", {}, timeout=5)
+            pty_names = {str(s.get("name") or "") for s in (extra.get("sessions") or [])}
+            if full in pty_names:
+                with br.session_lock(node_ip, full):
+                    rr = br.node_runtime_call(
+                        node_ip, "pty_resize",
+                        {"session": full, "cols": cols, "rows": rows, "auto": auto,
+                         "owner": str(p.get("owner") or ""), "force": True},
+                        timeout=15,
+                    )
+                return {"ok": bool(rr.get("ok")), "cols": cols, "rows": rows,
+                        "asked": {"cols": cols, "rows": rows, "auto": auto},
+                        "error": str(rr.get("error") or "")}
+        except Exception:  # noqa: BLE001 - fall through to tmux
+            pass
     tgt = _tgt(full, window)
     pre = f"tmux resize-window -t {tgt} -x {cols:d} -y {rows:d} 2>/dev/null; "
     if auto:
@@ -1952,6 +1998,168 @@ def _manage_apply(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dict[s
                               cols=p.get("cols"), rows=p.get("rows"))
 
 
+def _tmux_deliver_chat_text(br: Any, node_ip: str, full: str, text: str, pane: str = "") -> dict[str, Any]:
+    """Deliver arbitrary (possibly multiline / long UTF-8) chat text into a tmux pane safely.
+
+    Chunks base64 payloads below 32 KiB per `sh -c` call (well under MAX_ARG_STRLEN 128 KiB),
+    loads into a session-unique tmux paste buffer, pastes with bracketed paste (`-p`),
+    deletes the buffer, and sends Enter.
+    """
+    raw = text.encode("utf-8")
+    tgt = pane if (pane and re.match(r"^%[0-9]{1,8}$", pane)) else full
+    buf_name = f"kore_chat_{os.getpid()}_{int(time.time() * 1000) % 100000}"
+    chunk_raw = 24576  # 24 KiB raw -> ~32 KiB base64, safely under 128 KiB MAX_ARG_STRLEN
+    if len(raw) <= 1024 and "\n" not in text and "\r" not in text:
+        # Fast path for single-line messages
+        r = br.sh(node_ip, f"{_send_bytes_cmd(tgt, raw)}; sleep 0.08; tmux send-keys -t {tgt} Enter", 25)
+        if int(r.get("rc") or 0) != 0:
+            return {"ok": False, "error": (r.get("stderr") or "tmux send-keys failed")[:200]}
+        br.mark_busy(node_ip, full)
+        return {"ok": True, "runtime": "tmux", "sent_bytes": len(raw)}
+
+    # Multiline or large payload: stream base64 chunks into a named tmux buffer
+    first = True
+    for i in range(0, len(raw), chunk_raw):
+        b64 = base64.b64encode(raw[i:i + chunk_raw]).decode("ascii")
+        flag = "" if first else "-a "
+        cmd = (
+            f"python3 -I -c 'import base64,subprocess,sys; "
+            f"p=subprocess.run([\"tmux\",\"load-buffer\",\"-b\",sys.argv[1],\"-\"], "
+            f"input=base64.b64decode(sys.argv[2])); sys.exit(p.returncode)' "
+            f"{buf_name} {b64}"
+        ) if first else (
+            f"python3 -I -c 'import base64,subprocess,sys; "
+            f"prev=subprocess.run([\"tmux\",\"show-buffer\",\"-b\",sys.argv[1]],capture_output=True).stdout; "
+            f"p=subprocess.run([\"tmux\",\"load-buffer\",\"-b\",sys.argv[1],\"-\"], "
+            f"input=prev+base64.b64decode(sys.argv[2])); sys.exit(p.returncode)' "
+            f"{buf_name} {b64}"
+        )
+        del flag
+        r = br.sh(node_ip, cmd, 25)
+        if int(r.get("rc") or 0) != 0:
+            br.sh(node_ip, f"tmux delete-buffer -b {buf_name} 2>/dev/null || true", 10)
+            return {"ok": False, "error": (r.get("stderr") or "tmux load-buffer failed")[:200]}
+        first = False
+    r = br.sh(
+        node_ip,
+        f"tmux paste-buffer -d -p -b {buf_name} -t {tgt} && sleep 0.12 && tmux send-keys -t {tgt} Enter",
+        25,
+    )
+    if int(r.get("rc") or 0) != 0:
+        return {"ok": False, "error": (r.get("stderr") or "tmux paste-buffer failed")[:200]}
+    br.mark_busy(node_ip, full)
+    return {"ok": True, "runtime": "tmux", "sent_bytes": len(raw)}
+
+
+def _chat_write_exec(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dict[str, Any]:
+    """Execute one validated chat write op inside the resident write agent."""
+    br.validate_ip(node_ip)
+    full = br.norm_name(name)
+    op = str(p.get("op") or "")
+    with br.session_lock(node_ip, full):
+        if op == "send":
+            text = str(p.get("text") or "")
+            pane = str(p.get("pane") or "")
+            # 1. Try structured runtime first
+            extra = br.node_runtime_call(node_ip, "list_extra_sessions", {}, timeout=10)
+            struct_names = {str(s.get("name") or "") for s in (extra.get("structured") or [])}
+            pty_names = {str(s.get("name") or "") for s in (extra.get("native_pty") or [])}
+            if full in struct_names or name in struct_names:
+                return br.node_runtime_call(node_ip, "chat_send", {"session": full, "text": text}, timeout=30)
+            if full in pty_names:
+                payload = text.encode("utf-8") + b"\r"
+                wr = br.node_runtime_call(
+                    node_ip, "pty_write",
+                    {"session": full, "data_b64": base64.b64encode(payload).decode("ascii")},
+                    timeout=20,
+                )
+                return {"ok": bool(wr.get("ok")), "runtime": "native-pty",
+                        "error": str(wr.get("error") or ""), "sent_bytes": len(payload)}
+            if not br.has_session(node_ip, full):
+                return {"ok": False, "error": f"session {full!r} not found on {node_ip}"}
+            return _tmux_deliver_chat_text(br, node_ip, full, text, pane=pane)
+
+        if op == "cancel":
+            extra = br.node_runtime_call(node_ip, "list_extra_sessions", {}, timeout=10)
+            struct_names = {str(s.get("name") or "") for s in (extra.get("structured") or [])}
+            pty_names = {str(s.get("name") or "") for s in (extra.get("native_pty") or [])}
+            if full in struct_names or name in struct_names:
+                return br.node_runtime_call(node_ip, "chat_cancel", {"session": full}, timeout=15)
+            if full in pty_names:
+                return br.node_runtime_call(
+                    node_ip, "pty_write",
+                    {"session": full, "data_b64": base64.b64encode(b"\x03").decode("ascii")},
+                    timeout=15,
+                )
+            if br.has_session(node_ip, full):
+                return br.kore_keys(node_ip, full, "C-c")
+            return {"ok": False, "error": f"session {full!r} not found on {node_ip}"}
+
+        if op == "permission":
+            return br.node_runtime_call(node_ip, "chat_permission", {
+                "session": full,
+                "request_id": str(p.get("request_id") or ""),
+                "decision": str(p.get("decision") or "deny"),
+                "option_id": str(p.get("option_id") or ""),
+            }, timeout=15)
+
+        if op == "handoff":
+            target_runtime = str(p.get("target_runtime") or "structured")
+            mode = str(p.get("mode") or "resume")
+            new_name = str(p.get("new_name") or "").strip()
+            if target_runtime == "structured":
+                target_full = br.norm_name(new_name) if new_name else br.norm_name(f"{name}-chat")
+                res = br.node_runtime_call(node_ip, "chat_handoff_to_structured", {
+                    "source_session": full,
+                    "new_name": target_full,
+                    "mode": mode,
+                }, timeout=30)
+                if not res.get("ok"):
+                    return res
+                srec = res.get("session") or {}
+                br.register(target_full, node_ip, str(srec.get("cwd") or "~"),
+                            str(srec.get("role") or ""),
+                            provider=str(srec.get("provider") or "agy"),
+                            runtime="structured", view="chat")
+                return {
+                    "ok": True,
+                    "name": target_full,
+                    "runtime": "structured",
+                    "provider": srec.get("provider", "agy"),
+                    "provider_session_id": srec.get("provider_session_id", ""),
+                }
+            if target_runtime in ("tmux", "native-pty"):
+                info = br.node_runtime_call(node_ip, "chat_handoff_to_terminal", {
+                    "source_session": full,
+                    "mode": mode,
+                }, timeout=20)
+                if not info.get("ok"):
+                    return info
+                target_full = br.norm_name(new_name) if new_name else br.norm_name(f"{name}-term")
+                started = br.kore_start(
+                    node_ip,
+                    target_full,
+                    str(info.get("cwd") or "~"),
+                    "",
+                    provider=str(info.get("provider") or "claude"),
+                    runtime=target_runtime,
+                    view="terminal",
+                    resume_id=str(info.get("provider_session_id") or ""),
+                )
+                if not started.get("ok"):
+                    return started
+                return {
+                    "ok": True,
+                    "name": target_full,
+                    "runtime": target_runtime,
+                    "provider": info.get("provider", "claude"),
+                    "provider_session_id": info.get("provider_session_id", ""),
+                }
+            return {"ok": False, "error": f"unsupported target_runtime {target_runtime!r}"}
+
+        return {"ok": False, "error": f"unknown chat write op {op!r}"}
+
+
 def _write_agent_child() -> int:
     """The resident child. Owns bridge, therefore owns `session_lock()`; one thread per
     request, so different panes stay concurrent while one pane stays serialized.
@@ -1973,7 +2181,13 @@ def _write_agent_child() -> int:
         answer({"rid": rid, "ack": True})    # receipt first: it is what makes retry safe
         try:
             if verb == "start":
-                res = br.kore_start(ip, name, str(p.get("cwd") or ""), str(p.get("role") or ""))
+                res = br.kore_start(
+                    ip, name, str(p.get("cwd") or ""), str(p.get("role") or ""),
+                    provider=str(p.get("provider") or "claude"),
+                    runtime=str(p.get("runtime") or "tmux"),
+                    view=str(p.get("view") or "terminal"),
+                    resume_id=str(p.get("resume_id") or ""),
+                )
             elif verb == "stop":
                 res = br.kore_stop(ip, name)
             elif verb == "adopt":
@@ -1995,6 +2209,8 @@ def _write_agent_child() -> int:
                 # parent already validated and stamped with prefix + deny_extra; this child
                 # only runs it on the node (inside the write agent, which owns the bridge).
                 res = _fs_write_exec(br, ip, p)
+            elif verb == "chat":
+                res = _chat_write_exec(br, ip, name, p)
             else:
                 # Explicit verbs, never getattr(br, verb): a child that can be told
                 # which function to call is a new hole, not a fix.
@@ -2339,7 +2555,20 @@ def _validate_params(pol: dict[str, Any], verb: str, params: dict[str, Any]) -> 
         role = str(params.get("role") or "")
         if not ROLE_RE.match(role):
             raise KoreOpsError("refused: role contains control characters")
-        clean = {"cwd": cwd, "role": role}
+        provider = str(params.get("provider") or "claude").strip().lower()
+        if provider not in ("claude", "agy", "codex", "shell"):
+            raise KoreOpsError(f"refused: unknown provider {provider!r}")
+        runtime = str(params.get("runtime") or "tmux").strip().lower()
+        if runtime not in ("tmux", "structured", "native-pty"):
+            raise KoreOpsError(f"refused: unknown runtime {runtime!r}")
+        view = str(params.get("view") or ("chat" if runtime == "structured" else "terminal")).strip().lower()
+        if view not in ("terminal", "chat"):
+            raise KoreOpsError(f"refused: unknown view {view!r}")
+        resume_id = str(params.get("resume_id") or "").strip()
+        if resume_id and not re.match(r"^[A-Za-z0-9_.:-]{1,128}$", resume_id):
+            raise KoreOpsError("refused: bad resume_id")
+        clean = {"cwd": cwd, "role": role, "provider": provider, "runtime": runtime,
+                 "view": view, "resume_id": resume_id}
     elif verb == "send":
         msg = params.get("message")
         if not isinstance(msg, str) or not msg.strip():
@@ -3258,6 +3487,195 @@ def manage_window(node_ip: str, name: str, *, action: str, window: int | None = 
             "node_ip": node_ip, "name": full_name(name)}
 
 
+# ------------------------------------------------------- unified Chat API (read + write)
+
+
+def _validate_chat_node_session(pol: dict[str, Any], node_ip: str, name: str, *, write: bool) -> str:
+    if not pol.get("enabled", True):
+        raise KoreOpsError("refused: kore operations are disabled in the allowlist")
+    if not IP_RE.match(node_ip or "") or not all(0 <= int(p) <= 255 for p in node_ip.split(".")):
+        raise KoreOpsError(f"refused: {node_ip!r} is not an IPv4 address")
+    if node_ip in (pol.get("deny_nodes") or []):
+        raise KoreOpsError(f"refused: {node_ip} is in deny_nodes")
+    if name:
+        if not NAME_RE.match(name):
+            raise KoreOpsError(f"refused: session name {name!r} must match {NAME_RE.pattern}")
+        full = full_name(name)
+        if write and full in (pol.get("protected_sessions") or []):
+            raise KoreOpsError(f"refused: {full!r} is in protected_sessions")
+    else:
+        full = ""
+    if write and not pol.get("verbs", {}).get("send", False):
+        raise KoreOpsError("refused: send verb is disabled in the allowlist")
+    allowed = pol.get("nodes") or []
+    if "*" in allowed:
+        live = alive_ips()
+        if node_ip not in live:
+            raise KoreOpsError(f"refused: {node_ip} is not a routable node")
+    elif node_ip not in allowed:
+        raise KoreOpsError(f"refused: {node_ip} is not in kore.nodes")
+    return full
+
+
+def chat_history(
+    node_ip: str,
+    name: str,
+    *,
+    limit: int = 80,
+    before_offset: int | None = None,
+    pane: str = "",
+) -> dict[str, Any]:
+    """Read paginated normalized ChatEvents for a session (isolated in read-agent)."""
+    pol = policy()
+    full = _validate_chat_node_session(pol, node_ip, name, write=False)
+    params: dict[str, Any] = {
+        "session": full,
+        "limit": max(1, min(500, int(limit or 80))),
+        "pane": str(pane or "")[:32],
+    }
+    if before_offset is not None:
+        params["before_offset"] = max(0, int(before_offset))
+    got = _read_call("chat", {"node_ip": node_ip, "op": "chat_history", "params": params})
+    if not got.get("ok"):
+        return {"ok": False, "error": str(got.get("error") or "chat history failed")}
+    data = got.get("data")
+    return data if isinstance(data, dict) else {"ok": False, "error": "invalid chat history response"}
+
+
+def chat_delta(
+    node_ip: str,
+    name: str,
+    *,
+    offset: int = 0,
+    inode: int = 0,
+    after_seq: int = 0,
+    pane: str = "",
+) -> dict[str, Any]:
+    """Read incremental normalized ChatEvents for a session (isolated in read-agent)."""
+    pol = policy()
+    full = _validate_chat_node_session(pol, node_ip, name, write=False)
+    params = {
+        "session": full,
+        "offset": max(0, int(offset or 0)),
+        "inode": max(0, int(inode or 0)),
+        "after_seq": max(0, int(after_seq or 0)),
+        "pane": str(pane or "")[:32],
+    }
+    got = _read_call("chat", {"node_ip": node_ip, "op": "chat_delta", "params": params})
+    if not got.get("ok"):
+        return {"ok": False, "error": str(got.get("error") or "chat delta failed")}
+    data = got.get("data")
+    return data if isinstance(data, dict) else {"ok": False, "error": "invalid chat delta response"}
+
+
+def chat_capabilities(node_ip: str) -> dict[str, Any]:
+    """Probe available structured/native runtimes on a node (cached 60s on node)."""
+    pol = policy()
+    _validate_chat_node_session(pol, node_ip, "", write=False)
+    got = _read_call("chat", {"node_ip": node_ip, "op": "chat_capabilities", "params": {}})
+    if not got.get("ok"):
+        return {"ok": False, "error": str(got.get("error") or "capabilities probe failed")}
+    data = got.get("data")
+    return data if isinstance(data, dict) else {"ok": False, "error": "invalid capabilities response"}
+
+
+def chat_send(
+    node_ip: str,
+    name: str,
+    text: str,
+    *,
+    pane: str = "",
+    who: str = "unknown",
+) -> dict[str, Any]:
+    """Send a chat prompt to a structured, native-pty, or tmux session via the write agent."""
+    pol = policy()
+    full = _validate_chat_node_session(pol, node_ip, name, write=True)
+    if not isinstance(text, str) or not text.strip():
+        raise KoreOpsError("refused: empty chat message")
+    nbytes = len(text.encode("utf-8"))
+    cap = max(int(pol.get("max_message_bytes", 16384)), 65536)
+    if nbytes > cap:
+        raise KoreOpsError(f"refused: chat message is {nbytes}B, limit is {cap}B")
+    ok, recent = _rate_ok(int(pol.get("max_per_minute", 20)))
+    if not ok:
+        raise KoreOpsError(f"refused: rate limit — {recent} writes in the last 60s")
+    res = _agent_call("chat", node_ip, name, {"op": "send", "text": text, "pane": str(pane or "")[:32]})
+    _audit_input({
+        "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "at_epoch": time.time(),
+        "verb": "chat-send", "who": who, "node_ip": node_ip, "name": full,
+        "bytes": nbytes, "ok": bool(res.get("ok")), "error": str(res.get("error") or "")[:200],
+    })
+    return {**res, "node_ip": node_ip, "name": full}
+
+
+def chat_cancel(node_ip: str, name: str, *, who: str = "unknown") -> dict[str, Any]:
+    pol = policy()
+    full = _validate_chat_node_session(pol, node_ip, name, write=True)
+    res = _agent_call("chat", node_ip, name, {"op": "cancel"})
+    _audit_input({
+        "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "at_epoch": time.time(),
+        "verb": "chat-cancel", "who": who, "node_ip": node_ip, "name": full,
+        "ok": bool(res.get("ok")), "error": str(res.get("error") or "")[:200],
+    })
+    return {**res, "node_ip": node_ip, "name": full}
+
+
+def chat_permission(
+    node_ip: str,
+    name: str,
+    request_id: str,
+    decision: str,
+    *,
+    option_id: str = "",
+    who: str = "unknown",
+) -> dict[str, Any]:
+    pol = policy()
+    full = _validate_chat_node_session(pol, node_ip, name, write=True)
+    if not request_id or len(request_id) > 128:
+        raise KoreOpsError("refused: invalid request_id")
+    if decision not in ("allow", "deny", "approve", "reject"):
+        raise KoreOpsError(f"refused: invalid permission decision {decision!r}")
+    res = _agent_call("chat", node_ip, name, {
+        "op": "permission", "request_id": request_id, "decision": decision, "option_id": str(option_id or "")[:128],
+    })
+    _audit_input({
+        "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "at_epoch": time.time(),
+        "verb": "chat-permission", "who": who, "node_ip": node_ip, "name": full,
+        "request_id": request_id, "decision": decision,
+        "ok": bool(res.get("ok")), "error": str(res.get("error") or "")[:200],
+    })
+    return {**res, "node_ip": node_ip, "name": full}
+
+
+def chat_handoff(
+    node_ip: str,
+    name: str,
+    target_runtime: str,
+    *,
+    mode: str = "resume",
+    new_name: str = "",
+    who: str = "unknown",
+) -> dict[str, Any]:
+    pol = policy()
+    full = _validate_chat_node_session(pol, node_ip, name, write=True)
+    if target_runtime not in ("structured", "tmux", "native-pty"):
+        raise KoreOpsError(f"refused: unknown target_runtime {target_runtime!r}")
+    if mode not in ("resume", "fork"):
+        raise KoreOpsError(f"refused: unknown handoff mode {mode!r}")
+    if new_name and not NAME_RE.match(new_name):
+        raise KoreOpsError(f"refused: new_name {new_name!r} must match {NAME_RE.pattern}")
+    res = _agent_call("chat", node_ip, name, {
+        "op": "handoff", "target_runtime": target_runtime, "mode": mode, "new_name": new_name,
+    })
+    _audit_input({
+        "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "at_epoch": time.time(),
+        "verb": "chat-handoff", "who": who, "node_ip": node_ip, "name": full,
+        "target_runtime": target_runtime, "mode": mode,
+        "ok": bool(res.get("ok")), "error": str(res.get("error") or "")[:200],
+    })
+    return res
+
+
 # ------------------------------------------------------- ROUND10 tap (byte stream)
 #
 # Why there is a second read path at all. The `read` verb hands back a *screen*: a
@@ -3397,12 +3815,25 @@ def _tap_http(br: Any, node_ip: str, sess: str, pol: dict[str, Any], window: int
 
 
 def _tap_local(br: Any, node_ip: str, sess: str, pol: dict[str, Any], window: int | None = None, pane: int | None = None) -> int:
-    """Self-node backend: run PaneTap in THIS process (kore-agent's authoritative copy),
-    re-emitting via `_tap_say` exactly as the HTTP relay does. No agent, no round trip."""
-    PaneTap = agent_mod().PaneTap
+    """Self-node backend: run PaneTap (tmux) or NativePtyTap (native-pty) in THIS process,
+    re-emitting via `_tap_say` verbatim as the HTTP relay does. No agent, no round trip."""
     wait = float(pol.get("tap_pull_wait_s", 2.0))
-    tap = PaneTap(sess, int(pol.get("tap_hist_lines", 400)),
-                  int(pol.get("tap_chunk_max_bytes", 262144)), window=window, pane=pane)
+    use_pty = False
+    if window is None and pane is None:
+        try:
+            use_pty = bool(br._load_node_runtime().pty_has(sess))
+        except Exception:  # noqa: BLE001
+            use_pty = False
+    if use_pty:
+        pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if pkg_parent not in sys.path:
+            sys.path.insert(0, pkg_parent)
+        from kore.backends.native_pty import NativePtyTap  # noqa: PLC0415
+        tap = NativePtyTap(sess, runtime_dir=os.environ.get("KORE_RUNTIME_DIR") or None)
+    else:
+        PaneTap = agent_mod().PaneTap
+        tap = PaneTap(sess, int(pol.get("tap_hist_lines", 400)),
+                      int(pol.get("tap_chunk_max_bytes", 262144)), window=window, pane=pane)
     try:
         res = tap.start()
         if not res.get("ok"):

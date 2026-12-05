@@ -4,6 +4,13 @@ import { apiGet, kPost } from '@/lib/api'
 import { useRosterCtx } from '@/lib/roster-context'
 import type { Session } from '@/lib/types'
 
+export interface SessionCreateOpts {
+  provider?: string
+  runtime?: string
+  view?: string
+  resume_id?: string
+}
+
 // The one new-session flow, shared by the overview's 新建 dialog and an empty window's launcher:
 // POST start, then watch for the session to appear in the roster. `start` only TYPES the launch
 // command into the new tmux session (no Enter), so the toast says so. Background failures (name
@@ -29,7 +36,13 @@ export function useSessionCreate(onAppeared?: (s: Session) => void) {
   }, [rows, pending])
 
   // Returns true once the launch request was accepted (so the caller can close its form).
-  const run = async (node_ip: string, name: string, cwd: string, role = ''): Promise<boolean> => {
+  const run = async (
+    node_ip: string,
+    name: string,
+    cwd: string,
+    role = '',
+    opts?: SessionCreateOpts,
+  ): Promise<boolean> => {
     const nm = name.trim()
     if (!nm || !node_ip) return false
     const full = prefix + nm
@@ -38,15 +51,25 @@ export function useSessionCreate(onAppeared?: (s: Session) => void) {
       toast.error('这个 session 名已存在', { description: full })
       return false
     }
+    const payload: Record<string, unknown> = { node_ip, name: nm, cwd: cwd.trim() || '~', role: role.trim() }
+    if (opts?.provider) payload.provider = opts.provider
+    if (opts?.runtime) payload.runtime = opts.runtime
+    if (opts?.view) payload.view = opts.view
+    if (opts?.resume_id) payload.resume_id = opts.resume_id
     let res: { id?: string }
     try {
-      res = await kPost<{ id?: string }>('start', { node_ip, name: nm, cwd: cwd.trim() || '~', role: role.trim() })
+      res = await kPost<{ id?: string }>('start', payload)
     } catch (e) {
       toast.error('新建失败', { description: (e as Error).message })
       return false
     }
     setPending({ node_ip, full, bare: nm })
-    toast('已新建 session', { description: `${full} · 启动命令已输入，在终端里按 Enter 启动` })
+    toast('已新建 session', {
+      description:
+        opts?.runtime === 'structured'
+          ? `${full} · 原生对话会话已创建`
+          : `${full} · 启动命令已输入，在终端里按 Enter 启动`,
+    })
     // Force a few re-scans so the session appears promptly, AND watch the job so a background
     // failure surfaces as an error instead of a silent timeout.
     ;[600, 1800, 3500, 6000, 9000].forEach((ms) => setTimeout(() => refresh(), ms))

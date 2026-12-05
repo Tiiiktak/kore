@@ -2,6 +2,7 @@
 // useSyncExternalStore. Mutating in place (like the old board) keeps window host identity
 // stable; React reconciles leaves by key and only repositions them. Persisted to localStorage.
 import { useSyncExternalStore } from 'react'
+import { getSessionPref, sessionPrefKey, setSessionPref } from '@/lib/session-prefs'
 import {
   findSplit,
   leafOf,
@@ -210,7 +211,16 @@ export const wmStore = {
 
   // Open a session from the overview: jump to the workspace already showing it, else a new
   // workspace. NEVER replaces an existing window (owner's locked model).
-  openSession(session: { node_ip: string; name: string; writable: boolean; label?: string; node?: string }) {
+  openSession(session: {
+    node_ip: string
+    name: string
+    writable: boolean
+    label?: string
+    node?: string
+    view?: 'terminal' | 'chat'
+    provider?: string
+    runtime?: string
+  }) {
     const key = session.node_ip + '/' + session.name
     for (let i = 0; i < state.workspaces.length; i++) {
       const wid = listWins(state.workspaces[i].root).find((id) => termKey(id) === key)
@@ -220,18 +230,34 @@ export const wmStore = {
         return
       }
     }
+    const savedView = getSessionPref(sessionPrefKey(session.node_ip, session.name)).view
+    const initialView: 'terminal' | 'chat' =
+      session.view ?? savedView ?? (session.runtime === 'structured' ? 'chat' : 'terminal')
+    const winState = {
+      ...session,
+      view: session.runtime === 'structured' ? 'chat' : initialView,
+    }
     const blank = blankWsIndex()
     if (blank >= 0) {
       const ws = state.workspaces[blank]
       const winId = (ws.root as any).win
-      state.wins[winId] = { id: winId, type: 'term', state: { ...session } }
+      state.wins[winId] = { id: winId, type: 'term', state: winState }
       ws.focused = winId
       this.switchWs(blank)
       return
     }
-    const root = leaf('term', { ...session })
+    const root = leaf('term', winState)
     state.workspaces.push({ id: uid('ws'), name: '工作区', root, focused: (root as any).win, zoom: null })
     this.switchWs(state.workspaces.length - 1)
+  },
+
+  setWinView(winId: string, view: 'terminal' | 'chat') {
+    const w = state.wins[winId]
+    if (!w || w.type !== 'term' || !w.state.node_ip) return
+    if (w.state.view === view) return
+    w.state = { ...w.state, view }
+    setSessionPref(sessionPrefKey(w.state.node_ip as string, w.state.name as string), { view })
+    emit()
   },
 
   // Returns an undo that puts the workspace (and its windows) back where it was — closing is

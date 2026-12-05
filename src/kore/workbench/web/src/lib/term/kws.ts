@@ -20,12 +20,30 @@ export interface KwsHandlers {
   pane?: number // optional tmux pane index within window (undefined = that window's active pane)
 }
 
+export interface KwsChatHandlers {
+  pane?: string
+  offset?: number
+  inode?: number
+  after_seq?: number
+  chat_event?: (m: any) => void
+  chat_delta?: (m: any) => void
+  chat_err?: (m: any) => void
+  chat_end?: () => void
+  _up?: () => void
+  _down?: () => void
+  node_ip?: string
+  name?: string
+}
+
+const CHAT_FRAMES = new Set(['chat_event', 'chat_delta', 'chat_err', 'chat_end'])
+
 function makeKws() {
   let ws: WebSocket | null = null
   let connected = false
   let backoff = 500
   let timer: ReturnType<typeof setTimeout> | null = null
   const subs = new Map<string, KwsHandlers>()
+  const chatSubs = new Map<string, KwsChatHandlers>()
 
   const wsUrl = () =>
     (location.protocol === 'https:' ? 'wss:' : 'ws:') +
@@ -53,6 +71,19 @@ function makeKws() {
         rawsend({ t: 'sub', id, node_ip: h.node_ip, name: h.name, window: h.window, pane: h.pane })
         h._up?.()
       }
+      for (const [id, h] of chatSubs) {
+        rawsend({
+          t: 'chat_sub',
+          id,
+          node_ip: h.node_ip,
+          name: h.name,
+          pane: h.pane,
+          offset: h.offset,
+          inode: h.inode,
+          after_seq: h.after_seq,
+        })
+        h._up?.()
+      }
     }
     sock.onmessage = (ev) => {
       let m: any
@@ -62,6 +93,18 @@ function makeKws() {
         return
       }
       if (!m || typeof m.id !== 'string') return
+      if (CHAT_FRAMES.has(m.t)) {
+        const ch = chatSubs.get(m.id)
+        const fn = ch && (ch as any)[m.t]
+        if (typeof fn === 'function') {
+          try {
+            fn(m)
+          } catch {
+            /* ignore handler throw */
+          }
+        }
+        return
+      }
       const h = subs.get(m.id)
       const fn = h && (h as any)[m.t]
       if (typeof fn === 'function') {
@@ -77,6 +120,7 @@ function makeKws() {
       ws = null
       connected = false
       for (const [, h] of subs) h._down?.()
+      for (const [, h] of chatSubs) h._down?.()
       schedule()
     }
     sock.onclose = dropped
@@ -84,12 +128,30 @@ function makeKws() {
   }
 
   function schedule() {
-    if (timer || !subs.size) return
+    if (timer || (!subs.size && !chatSubs.size)) return
     timer = setTimeout(() => {
       timer = null
       connect()
     }, backoff)
     backoff = Math.min(backoff * 2, 8000)
+  }
+
+  function closeIfIdle() {
+    if (subs.size || chatSubs.size) return
+    if (timer) {
+      clearTimeout(timer)
+      timer = null
+    }
+    if (ws) {
+      const sock = ws
+      ws = null
+      connected = false
+      try {
+        sock.close()
+      } catch {
+        /* ignore */
+      }
+    }
   }
 
   function rawsend(obj: unknown): boolean {
@@ -115,6 +177,26 @@ function makeKws() {
     },
     unsub(id: string) {
       if (subs.delete(id)) rawsend({ t: 'unsub', id })
+    },
+    subChat(id: string, nodeIp: string, name: string, handlers: KwsChatHandlers) {
+      handlers.node_ip = nodeIp
+      handlers.name = name
+      chatSubs.set(id, handlers)
+      connect()
+      rawsend({
+        t: 'chat_sub',
+        id,
+        node_ip: nodeIp,
+        name,
+        pane: handlers.pane,
+        offset: handlers.offset,
+        inode: handlers.inode,
+        after_seq: handlers.after_seq,
+      })
+    },
+    unsubChat(id: string) {
+      if (chatSubs.delete(id)) rawsend({ t: 'chat_unsub', id })
+      closeIfIdle()
     },
   }
 }

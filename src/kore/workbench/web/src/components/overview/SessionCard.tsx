@@ -19,6 +19,16 @@ import { cn } from '@/lib/utils'
 // (no hover there), and kept visible while their own menu is open.
 const REVEAL = 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 touch:opacity-100 data-[state=open]:opacity-100'
 
+function providerRuntimeBadge(s: Session): string {
+  const p = (s.provider || '').toLowerCase()
+  const r = (s.runtime || '').toLowerCase()
+  const pLabel =
+    p === 'agy' ? 'AGY' : p === 'claude' ? 'Claude' : p === 'codex' ? 'Codex' : p === 'shell' ? 'Shell' : s.provider || ''
+  const rLabel = r === 'structured' ? (p === 'agy' ? 'ACP' : 'Stream') : r === 'native-pty' ? 'PTY' : ''
+  if (pLabel && rLabel) return `${pLabel} · ${rLabel}`
+  return pLabel || rLabel
+}
+
 // A compact session card for the overview grid. Whole card opens the session; double-click the
 // name to rename; star pins; the ⋯ menu holds rename / star / 结束 session (popover confirm).
 export function SessionCard({
@@ -65,6 +75,7 @@ export function SessionCard({
   const wp = [s.windows && s.windows > 1 ? `${s.windows} 窗口` : '', s.panes && s.panes > 1 ? `${s.panes} 分屏` : '']
     .filter(Boolean)
     .join(' · ')
+  const badge = providerRuntimeBadge(s)
   const cwd = s.live_cwd || s.cwd || ''
 
   return (
@@ -163,8 +174,9 @@ export function SessionCard({
         <div className="text-muted-foreground/60 mt-2 flex-1 text-[12px]">—</div>
       )}
 
-      {(meta || lock || wp || cwd) && (
+      {(badge || meta || lock || wp || cwd) && (
         <div className="mt-1.5 flex items-center gap-1.5">
+          {badge && <span className="text-muted-foreground bg-muted shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium">{badge}</span>}
           {lock && <span className="text-brand bg-brand-bg shrink-0 rounded px-1.5 py-0.5 text-[10px]">{lock}</span>}
           {wp && <span className="text-muted-foreground bg-muted shrink-0 rounded px-1.5 py-0.5 text-[10px]">{wp}</span>}
           {meta && <span className="text-muted-foreground min-w-0 shrink truncate text-[11px]">{meta}</span>}

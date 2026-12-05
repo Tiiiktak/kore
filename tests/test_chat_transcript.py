@@ -1,0 +1,876 @@
+"""Unit tests for Kore chat transcript reader, path validator, adapters, and registry."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+
+import pytest
+
+SRC_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+from kore.chat.events import PROTOCOL_VERSION, stable_event_id, validate_event
+from kore.chat.providers import (
+    AgyTranscriptAdapter,
+    ClaudeTranscriptAdapter,
+    CodexTranscriptAdapter,
+)
+from kore.chat.registry import (
+    detect_provider,
+    get_adapter,
+    read_chat_delta,
+    read_chat_history,
+)
+from kore.chat.transcript import (
+    IncrementalJsonlReader,
+    resolve_provider_transcript,
+    validate_transcript_path,
+)
+
+
+def _write_jsonl(path, records):
+    with open(path, "w", encoding="utf-8") as fh:
+        for rec in records:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+# ------------------------------------------------------------------ path validation & resolution
+
+
+def test_validate_transcript_path_allows_valid_and_env_roots(tmp_path, monkeypatch):
+    root = tmp_path / "allowed"
+    sub = root / "proj-a"
+    sub.mkdir(parents=True)
+    f = sub / "sess-1.jsonl"
+    f.write_text("{}\n", encoding="utf-8")
+
+    # Via extra_roots
+    got = validate_transcript_path(str(f), provider="claude", extra_roots=[str(root)])
+    assert got == os.path.realpath(str(f))
+
+    # Via KORE_CHAT_TRANSCRIPT_ROOTS
+    monkeypatch.setenv("KORE_CHAT_TRANSCRIPT_ROOTS", str(root))
+    got_env = validate_transcript_path(str(f), provider="claude")
+    assert got_env == os.path.realpath(str(f))
+
+
+def test_validate_transcript_path_rejects_traversal_symlink_and_non_jsonl(tmp_path):
+    allowed = tmp_path / "allowed"
+    outside = tmp_path / "outside"
+    allowed.mkdir()
+    outside.mkdir()
+
+    secret_jsonl = outside / "secret.jsonl"
+    secret_jsonl.write_text('{"secret": true}\n', encoding="utf-8")
+
+    # 1. Path traversal escaping root
+    traversal = str(allowed / ".." / "outside" / "secret.jsonl")
+    with pytest.raises(ValueError):
+        validate_transcript_path(traversal, provider="claude", extra_roots=[str(allowed)])
+
+    # 2. Symlink inside root pointing outside root
+    link = allowed / "escape.jsonl"
+    link.symlink_to(secret_jsonl)
+    with pytest.raises(ValueError):
+        validate_transcript_path(str(link), provider="claude", extra_roots=[str(allowed)])
+
+    # 3. Symlink directory escaping root
+    dir_link = allowed / "linked_dir"
+    dir_link.symlink_to(outside)
+    with pytest.raises(ValueError):
+        validate_transcript_path(
+            str(dir_link / "secret.jsonl"),
+            provider="claude",
+            extra_roots=[str(allowed)],
+        )
+
+    # 4. Non-.jsonl extension inside root
+    txt = allowed / "notes.txt"
+    txt.write_text("hello\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        validate_transcript_path(str(txt), provider="claude", extra_roots=[str(allowed)])
+
+    # 5. Directory named *.jsonl
+    dir_jsonl = allowed / "fake.jsonl"
+    dir_jsonl.mkdir()
+    with pytest.raises(ValueError):
+        validate_transcript_path(str(dir_jsonl), provider="claude", extra_roots=[str(allowed)])
+
+    # 6. Empty / null byte
+    with pytest.raises(ValueError):
+        validate_transcript_path("", extra_roots=[str(allowed)])
+    with pytest.raises(ValueError):
+        validate_transcript_path(str(allowed / "a\x00.jsonl"), extra_roots=[str(allowed)])
+
+
+def test_resolve_provider_transcript_o1_and_bounded(tmp_path):
+    # AGY: prefers transcript_full.jsonl over transcript.jsonl
+    agy_root = tmp_path / "agy_brain"
+    logs_dir = agy_root / "conv-1234" / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True)
+    short_f = logs_dir / "transcript.jsonl"
+    full_f = logs_dir / "transcript_full.jsonl"
+    short_f.write_text("{}\n", encoding="utf-8")
+    assert resolve_provider_transcript(
+        "agy", session_id="conv-1234", extra_roots=[str(agy_root)]
+    ) == os.path.realpath(str(short_f))
+    full_f.write_text("{}\n", encoding="utf-8")
+    assert resolve_provider_transcript(
+        "agy", session_id="conv-1234", extra_roots=[str(agy_root)]
+    ) == os.path.realpath(str(full_f))
+
+    # Claude: derives project slug from cwd without globbing
+    claude_root = tmp_path / "claude_projects"
+    proj_dir = claude_root / "-work-demo-app"
+    proj_dir.mkdir(parents=True)
+    claude_f = proj_dir / "sess-abc.jsonl"
+    claude_f.write_text("{}\n", encoding="utf-8")
+    assert resolve_provider_transcript(
+        "claude",
+        session_id="sess-abc",
+        cwd="/work/demo_app",
+        extra_roots=[str(claude_root)],
+    ) == os.path.realpath(str(claude_f))
+
+    # Codex: bounded lookup inside sessions root
+    codex_root = tmp_path / "codex_sessions"
+    day_dir = codex_root / "2026" / "12" / "05"
+    day_dir.mkdir(parents=True)
+    codex_f = day_dir / "rollout-2026-12-05T07-00-00-codex-99.jsonl"
+    codex_f.write_text("{}\n", encoding="utf-8")
+    assert resolve_provider_transcript(
+        "codex",
+        session_id="codex-99",
+        extra_roots=[str(codex_root)],
+    ) == os.path.realpath(str(codex_f))
+
+    # Explicit transcript_path outside allowed roots fails closed -> None
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text("{}\n", encoding="utf-8")
+    assert resolve_provider_transcript(
+        "claude",
+        transcript_path=str(outside),
+        extra_roots=[str(claude_root)],
+    ) is None
+
+
+# ------------------------------------------------------------------ IncrementalJsonlReader
+
+
+def test_incremental_reader_utf8_multibyte_and_partial_lines(tmp_path):
+    p = tmp_path / "utf8.jsonl"
+    rec1 = {"id": 1, "text": "你好世界，这是中文分块测试🚀"}
+    rec2 = {"id": 2, "text": "第二行包含日本語と한국어和表情✨"}
+    line1 = (json.dumps(rec1, ensure_ascii=False) + "\n").encode("utf-8")
+    line2 = (json.dumps(rec2, ensure_ascii=False) + "\n").encode("utf-8")
+
+    # Write first half of line1 (intentionally cutting inside a 3-byte Chinese UTF-8 char)
+    split_at = line1.index("世".encode("utf-8")) + 1
+    p.write_bytes(line1[:split_at])
+
+    reader = IncrementalJsonlReader(str(p))
+    c1 = reader.read_new()
+    assert c1.records == []
+    assert c1.compacted is False
+    assert reader.committed_offset == 0
+
+    # Append remainder of line1 + malformed line + partial start of line2
+    malformed = b"{not valid json\n"
+    split2 = line2.index("日".encode("utf-8")) + 2
+    with open(p, "ab") as fh:
+        fh.write(line1[split_at:] + malformed + line2[:split2])
+
+    # Read with tiny max_bytes=5 to repeatedly split multi-byte UTF-8 across chunks!
+    collected = []
+    for _ in range(100):
+        chunk = reader.read_new(max_bytes=5)
+        collected.extend(chunk.records)
+        if chunk.offset == os.path.getsize(p):
+            break
+    assert collected == [rec1]
+
+    # Now finish writing line2
+    with open(p, "ab") as fh:
+        fh.write(line2[split2:])
+
+    for _ in range(100):
+        chunk = reader.read_new(max_bytes=7)
+        collected.extend(chunk.records)
+        if chunk.offset == os.path.getsize(p):
+            break
+    assert collected == [rec1, rec2]
+    assert reader.partial_buf == b""
+    assert reader.committed_offset == os.path.getsize(p)
+
+
+def test_incremental_reader_compaction_truncation_and_replacement(tmp_path):
+    p = tmp_path / "compact.jsonl"
+    _write_jsonl(p, [{"i": i, "pad": "x" * 40} for i in range(10)])
+
+    reader = IncrementalJsonlReader(str(p))
+    c1 = reader.read_new()
+    assert len(c1.records) == 10
+    assert c1.compacted is False
+    old_inode = c1.inode
+
+    # 1. Truncation / compaction in place (file shrinks)
+    _write_jsonl(p, [{"i": 100, "summary": "compacted"}])
+    c2 = reader.read_new()
+    assert c2.compacted is True
+    assert c2.records == [{"i": 100, "summary": "compacted"}]
+
+    # 2. Atomic file replacement (new inode, even with LARGER file size)
+    tmp_new = tmp_path / "compact.jsonl.new"
+    _write_jsonl(tmp_new, [{"i": j, "pad": "y" * 60} for j in range(15)])
+    os.replace(tmp_new, p)
+    assert os.stat(p).st_ino != old_inode or os.stat(p).st_size > c2.size
+
+    c3 = reader.read_new()
+    assert c3.compacted is True
+    assert len(c3.records) == 15
+    assert c3.records[0]["i"] == 0
+    assert c3.records[-1]["i"] == 14
+
+
+def test_reverse_pagination_large_multiturn_jsonl(tmp_path):
+    p = tmp_path / "large.jsonl"
+    total = 240
+    expected = [{"idx": i, "msg": f"回合-{i}-中文测试内容-" + ("a" * 80)} for i in range(total)]
+    _write_jsonl(p, expected)
+
+    # Walk backwards using small max_bytes to exercise multi-chunk reverse reading
+    pages = []
+    before = None
+    first_end_offset = None
+    while True:
+        page = IncrementalJsonlReader.read_page(
+            str(p),
+            before_offset=before,
+            limit=35,
+            max_bytes=4096,
+        )
+        if first_end_offset is None:
+            first_end_offset = page.end_offset
+        pages.append(page.records)
+        if not page.has_more:
+            assert page.next_before_offset is None
+            break
+        assert page.next_before_offset is not None
+        assert before is None or page.next_before_offset < before
+        before = page.next_before_offset
+
+    # Reassemble oldest -> newest
+    reassembled = []
+    for batch in reversed(pages):
+        reassembled.extend(batch)
+
+    assert len(reassembled) == total
+    assert reassembled == expected
+    assert first_end_offset == os.path.getsize(p)
+
+    # Ensure appending after tail page works seamlessly with IncrementalJsonlReader
+    extra = {"idx": total, "msg": "live-appended"}
+    with open(p, "ab") as fh:
+        fh.write((json.dumps(extra) + "\n").encode("utf-8"))
+    reader = IncrementalJsonlReader(str(p), offset=first_end_offset, inode=os.stat(p).st_ino)
+    delta = reader.read_new()
+    assert delta.compacted is False
+    assert delta.records == [extra]
+
+
+def test_read_page_handles_incomplete_trailing_line(tmp_path):
+    p = tmp_path / "trailing.jsonl"
+    complete = (json.dumps({"n": 1}) + "\n" + json.dumps({"n": 2}) + "\n").encode("utf-8")
+    partial = b'{"n": 3, "text": "incomp'
+    p.write_bytes(complete + partial)
+
+    page = IncrementalJsonlReader.read_page(str(p), limit=10)
+    assert page.records == [{"n": 1}, {"n": 2}]
+    assert page.end_offset == len(complete)
+
+
+# ------------------------------------------------------------------ Claude adapter
+
+
+def test_claude_transcript_adapter_full_flow():
+    records = [
+        # Noise records — all must be filtered
+        {"type": "queue-operation", "uuid": "n1", "timestamp": "2026-12-05T07:00:00Z"},
+        {"type": "attachment", "uuid": "n2"},
+        {"type": "api-request", "uuid": "n3"},
+        {"type": "api-request-shape", "uuid": "n4"},
+        {"type": "api-request-blob", "uuid": "n5"},
+        {"type": "last-prompt", "uuid": "n6"},
+        {"type": "cost-state", "uuid": "n7"},
+        {"type": "atis-latch", "uuid": "n8"},
+        {"type": "progress", "uuid": "n9"},
+        {"type": "file-history-snapshot", "uuid": "n10"},
+        # Synthetic meta injection — ignored
+        {
+            "type": "user",
+            "isMeta": True,
+            "uuid": "u-meta",
+            "message": {"role": "user", "content": "injected meta"},
+        },
+        # Pure system-reminder user block — stripped to empty -> ignored
+        {
+            "type": "user",
+            "uuid": "u-pure-rem",
+            "message": {"role": "user", "content": "<system-reminder>internal note</system-reminder>"},
+        },
+        # Real user message with embedded system-reminder
+        {
+            "type": "user",
+            "uuid": "u-1",
+            "sessionId": "claude-sess-1",
+            "timestamp": "2026-12-05T07:01:00Z",
+            "message": {
+                "role": "user",
+                "content": "<system-reminder>ignore me</system-reminder>\nFix bug in app.py",
+            },
+        },
+        # Assistant turn: thinking + text + Edit tool_use + Write tool_use + MultiEdit + usage
+        {
+            "type": "assistant",
+            "uuid": "a-1",
+            "sessionId": "claude-sess-1",
+            "timestamp": "2026-12-05T07:01:05Z",
+            "message": {
+                "id": "msg_01",
+                "model": "claude-sonnet-4-5",
+                "content": [
+                    {"type": "thinking", "thinking": "Let me inspect and patch app.py."},
+                    {"type": "text", "text": "I will update app.py and create helper.py."},
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_edit_1",
+                        "name": "Edit",
+                        "input": {
+                            "file_path": "/work/app.py",
+                            "old_string": "x = 1\n",
+                            "new_string": "x = 2\n",
+                        },
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_write_2",
+                        "name": "Write",
+                        "input": {
+                            "file_path": "/work/helper.py",
+                            "content": "def helper():\n    return 42\n",
+                        },
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_multi_3",
+                        "name": "MultiEdit",
+                        "input": {
+                            "file_path": "/work/config.py",
+                            "edits": [
+                                {"old_string": "DEBUG = True", "new_string": "DEBUG = False"},
+                            ],
+                        },
+                    },
+                ],
+                "usage": {
+                    "input_tokens": 1200,
+                    "output_tokens": 350,
+                    "cache_read_input_tokens": 800,
+                    "cache_creation_input_tokens": 100,
+                },
+            },
+        },
+        # Duplicate of a-1 — must be deduplicated cleanly
+        {
+            "type": "assistant",
+            "uuid": "a-1",
+            "sessionId": "claude-sess-1",
+            "timestamp": "2026-12-05T07:01:05Z",
+            "message": {
+                "id": "msg_01",
+                "model": "claude-sonnet-4-5",
+                "content": [
+                    {"type": "thinking", "thinking": "Let me inspect and patch app.py."},
+                    {"type": "text", "text": "I will update app.py and create helper.py."},
+                ],
+            },
+        },
+        # User record with tool_result blocks (pairing tool_id -> tool_name)
+        {
+            "type": "user",
+            "uuid": "u-2",
+            "sessionId": "claude-sess-1",
+            "timestamp": "2026-12-05T07:01:06Z",
+            "message": {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_edit_1",
+                        "content": [{"type": "text", "text": "Edited /work/app.py"}],
+                        "is_error": False,
+                    },
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_write_2",
+                        "content": "Permission denied",
+                        "is_error": True,
+                    },
+                ],
+            },
+        },
+        # API error assistant message
+        {
+            "type": "assistant",
+            "uuid": "a-err",
+            "isApiErrorMessage": True,
+            "timestamp": "2026-12-05T07:01:10Z",
+            "message": {"content": [{"type": "text", "text": "Rate limit exceeded"}]},
+        },
+        # System api_error record
+        {
+            "type": "system",
+            "subtype": "api_error",
+            "level": "error",
+            "uuid": "sys-err",
+            "timestamp": "2026-12-05T07:01:12Z",
+            "error": {"message": "529 overloaded"},
+        },
+    ]
+
+    adapter = ClaudeTranscriptAdapter()
+    events = adapter.parse_records(records)
+    assert all(validate_event(ev) for ev in events)
+    assert all(ev["v"] == PROTOCOL_VERSION and ev["provider"] == "claude" for ev in events)
+
+    types = [ev["type"] for ev in events]
+    assert types == [
+        "user_message",
+        "thinking",
+        "assistant_message",
+        "tool_start",
+        "file_change",
+        "tool_start",
+        "file_change",
+        "tool_start",
+        "file_change",
+        "usage",
+        "tool_result",
+        "tool_result",
+        "error",
+        "error",
+    ]
+
+    # Verify user message stripped system-reminder
+    assert events[0]["text"] == "Fix bug in app.py"
+    assert events[0]["id"] == stable_event_id("claude", "u-1", 0, "user_message")
+    assert events[0]["session_id"] == "claude-sess-1"
+
+    # Verify assistant message & model
+    assert events[2]["model"] == "claude-sonnet-4-5"
+
+    # Verify file_change events
+    edit_fc = events[4]
+    assert edit_fc["path"] == "/work/app.py"
+    assert edit_fc["action"] == "edit"
+    assert "-x = 1" in edit_fc["diff"] and "+x = 2" in edit_fc["diff"]
+
+    write_fc = events[6]
+    assert write_fc["path"] == "/work/helper.py"
+    assert write_fc["action"] == "write"
+    assert "return 42" in write_fc["content"]
+
+    multi_fc = events[8]
+    assert multi_fc["path"] == "/work/config.py"
+    assert "-DEBUG = True" in multi_fc["diff"]
+
+    # Verify usage
+    usage = events[9]
+    assert usage["input_tokens"] == 1200
+    assert usage["output_tokens"] == 350
+    assert usage["cache_read_tokens"] == 800
+
+    # Verify tool_result pairing with tracked tool names
+    tr1, tr2 = events[10], events[11]
+    assert tr1["tool_id"] == "toolu_edit_1"
+    assert tr1["name"] == "Edit"
+    assert tr1["output"] == "Edited /work/app.py"
+    assert tr1["is_error"] is False
+    assert tr2["tool_id"] == "toolu_write_2"
+    assert tr2["name"] == "Write"
+    assert tr2["is_error"] is True
+
+    # Verify error events
+    assert events[12]["message"] == "Rate limit exceeded"
+    assert events[13]["message"] == "529 overloaded"
+    assert events[13]["recoverable"] is True
+
+
+# ------------------------------------------------------------------ AGY adapter
+
+
+def test_agy_transcript_adapter_full_flow():
+    records = [
+        {
+            "step_index": 0,
+            "type": "SYSTEM_MESSAGE",
+            "content": "Internal bootstrap info",
+            "timestamp": "2026-12-05T07:00:00Z",
+        },
+        {
+            "step_index": 1,
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "timestamp": "2026-12-05T07:00:05Z",
+            "content": (
+                "<ADDITIONAL_METADATA>cwd=/work</ADDITIONAL_METADATA>\n"
+                "<USER_SETTINGS_CHANGE>theme=dark</USER_SETTINGS_CHANGE>\n"
+                "<USER_REQUEST>\nSummarize README.md and run tests\n</USER_REQUEST>"
+            ),
+        },
+        {
+            "step_index": 2,
+            "type": "PLANNER_RESPONSE",
+            "model": "gemini-2.5-pro",
+            "timestamp": "2026-12-05T07:00:10Z",
+            "thinking": "First read README.md, then run pytest.",
+            "tool_calls": [
+                {
+                    "name": "read_file",
+                    "args": {"Path": '"/work/README.md"', "StartLine": "1", "EndLine": "50"},
+                },
+                {
+                    "name": "run_command",
+                    "args": {"CommandLine": '"pytest -q"', "BypassSandbox": "false"},
+                },
+            ],
+            "input_tokens": 900,
+            "output_tokens": 120,
+            "cache_read_tokens": 400,
+        },
+        {
+            "step_index": 3,
+            "type": "GENERIC",
+            "source": "MODEL",
+            "timestamp": "2026-12-05T07:00:11Z",
+            "content": (
+                "Created At: 2026-12-05T07:00:10Z\n"
+                "Completed At: 2026-12-05T07:00:11Z\n\n"
+                "# Demo Project\nAll good."
+            ),
+            "truncated_fields": ["content"],
+        },
+        {
+            "step_index": 4,
+            "type": "GENERIC",
+            "source": "MODEL",
+            "timestamp": "2026-12-05T07:00:15Z",
+            "content": "Created At: 2026-12-05T07:00:12Z\nCompleted At: 2026-12-05T07:00:15Z\n5 passed in 0.2s",
+        },
+        {
+            "step_index": 5,
+            "type": "PLANNER_RESPONSE",
+            "model": "gemini-2.5-pro",
+            "timestamp": "2026-12-05T07:00:18Z",
+            "content": "README describes Demo Project and all 5 tests pass.",
+            "input_tokens": 1500,
+            "output_tokens": 80,
+        },
+    ]
+
+    adapter = AgyTranscriptAdapter()
+    events = adapter.parse_records(records, session_id="agy-conv-1")
+    assert all(validate_event(ev) for ev in events)
+    assert all(ev["provider"] == "agy" and ev["session_id"] == "agy-conv-1" for ev in events)
+
+    types = [ev["type"] for ev in events]
+    assert types == [
+        "user_message",
+        "thinking",
+        "tool_start",
+        "tool_start",
+        "usage",
+        "tool_result",
+        "tool_result",
+        "assistant_message",
+        "usage",
+        "turn_end",
+    ]
+
+    # User request body extracted cleanly without metadata tags
+    assert events[0]["text"] == "Summarize README.md and run tests"
+
+    # JSON-stringified tool args decoded
+    ts1, ts2 = events[2], events[3]
+    assert ts1["name"] == "read_file"
+    assert ts1["input"] == {"Path": "/work/README.md", "StartLine": 1, "EndLine": 50}
+    assert ts2["name"] == "run_command"
+    assert ts2["input"] == {"CommandLine": "pytest -q", "BypassSandbox": False}
+
+    # FIFO pairing of GENERIC tool results + header stripping + truncated flag
+    tr1, tr2 = events[5], events[6]
+    assert tr1["tool_id"] == ts1["tool_id"]
+    assert tr1["name"] == "read_file"
+    assert tr1["output"] == "# Demo Project\nAll good."
+    assert tr1["truncated"] is True
+
+    assert tr2["tool_id"] == ts2["tool_id"]
+    assert tr2["name"] == "run_command"
+    assert tr2["output"] == "5 passed in 0.2s"
+    assert tr2["truncated"] is False
+
+    # Final turn produces assistant_message + usage + turn_end
+    assert events[7]["text"] == "README describes Demo Project and all 5 tests pass."
+    assert events[7]["model"] == "gemini-2.5-pro"
+    assert events[9]["type"] == "turn_end"
+
+
+# ------------------------------------------------------------------ Codex adapter
+
+
+def test_codex_transcript_adapter_full_flow():
+    records = [
+        {
+            "timestamp": "2026-12-05T07:10:00Z",
+            "type": "session_meta",
+            "payload": {"id": "codex-sess-7", "cwd": "/work/repo"},
+        },
+        {
+            "timestamp": "2026-12-05T07:10:01Z",
+            "type": "turn_context",
+            "payload": {"model": "o4-mini"},
+        },
+        {
+            "timestamp": "2026-12-05T07:10:02Z",
+            "type": "response_item",
+            "payload": {
+                "id": "ri-1",
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Check git status"}],
+            },
+        },
+        {
+            "timestamp": "2026-12-05T07:10:03Z",
+            "type": "response_item",
+            "payload": {
+                "id": "ri-2",
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "Need to run git status in shell."}],
+            },
+        },
+        {
+            "timestamp": "2026-12-05T07:10:04Z",
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "call_id": "call_git_1",
+                "name": "shell",
+                "arguments": '{"command": ["git", "status"]}',
+            },
+        },
+        {
+            "timestamp": "2026-12-05T07:10:05Z",
+            "type": "response_item",
+            "payload": {
+                "type": "function_call_output",
+                "call_id": "call_git_1",
+                "output": '{"output": "fatal: not a git repo", "metadata": {"exit_code": 128}}',
+            },
+        },
+        {
+            "timestamp": "2026-12-05T07:10:06Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "last_token_usage": {
+                        "input_tokens": 500,
+                        "output_tokens": 90,
+                        "cached_input_tokens": 200,
+                    }
+                },
+            },
+        },
+        {
+            "timestamp": "2026-12-05T07:10:07Z",
+            "type": "response_item",
+            "payload": {
+                "id": "ri-3",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "This folder is not a git repository."}],
+            },
+        },
+        {
+            "timestamp": "2026-12-05T07:10:08Z",
+            "type": "event_msg",
+            "payload": {"type": "task_complete", "turn_id": "t-1"},
+        },
+        {
+            "timestamp": "2026-12-05T07:10:09Z",
+            "type": "event_msg",
+            "payload": {"type": "turn_aborted", "reason": "interrupted"},
+        },
+    ]
+
+    adapter = CodexTranscriptAdapter()
+    events = adapter.parse_records(records)
+    assert all(validate_event(ev) for ev in events)
+    assert all(ev["provider"] == "codex" and ev["session_id"] == "codex-sess-7" for ev in events)
+
+    types = [ev["type"] for ev in events]
+    assert types == [
+        "user_message",
+        "thinking",
+        "tool_start",
+        "tool_result",
+        "usage",
+        "assistant_message",
+        "turn_end",
+        "error",
+    ]
+
+    assert events[2]["tool_id"] == "call_git_1"
+    assert events[2]["input"] == {"command": ["git", "status"]}
+    assert events[3]["name"] == "shell"
+    assert events[3]["is_error"] is True
+    assert events[4]["cache_read_tokens"] == 200
+    assert events[5]["model"] == "o4-mini"
+    assert events[7]["message"] == "interrupted"
+
+
+# ------------------------------------------------------------------ registry & end-to-end
+
+
+def test_registry_get_adapter_and_detect_provider():
+    assert isinstance(get_adapter("claude"), ClaudeTranscriptAdapter)
+    assert isinstance(get_adapter("agy"), AgyTranscriptAdapter)
+    assert isinstance(get_adapter("codex"), CodexTranscriptAdapter)
+    with pytest.raises(ValueError):
+        get_adapter("unknown-agent")
+
+    assert detect_provider(command="/usr/local/bin/claude --resume") == "claude"
+    assert detect_provider(command="env TERM=xterm agy") == "agy"
+    assert detect_provider(command="npx @openai/codex --model o4-mini") == "codex"
+    assert detect_provider(command="bash -l", title="strategy meeting") == "shell"
+    assert detect_provider(title="Antigravity Workbench") == "agy"
+    assert detect_provider(
+        command="zsh",
+        hook_meta={"transcript_path": "/work/.claude/projects/demo/abc.jsonl"},
+    ) == "claude"
+    assert detect_provider(hook_meta={"provider": "codex"}) == "codex"
+
+
+def test_read_chat_history_and_delta_end_to_end(tmp_path):
+    root = tmp_path / "transcripts"
+    root.mkdir()
+    fp = root / "session.jsonl"
+
+    initial_records = [
+        {
+            "type": "user",
+            "uuid": f"u-{i}",
+            "timestamp": f"2026-12-05T07:20:{i:02d}Z",
+            "message": {"role": "user", "content": f"消息 {i}"},
+        }
+        for i in range(6)
+    ]
+    _write_jsonl(fp, initial_records)
+
+    # 1. History tail page
+    h1 = read_chat_history("claude", str(fp), session_id="s1", limit=4, extra_roots=[str(root)])
+    assert h1["ok"] is True
+    assert h1["provider"] == "claude"
+    assert [e["text"] for e in h1["events"]] == ["消息 2", "消息 3", "消息 4", "消息 5"]
+    assert h1["has_more"] is True
+
+    # 2. Load older page
+    h0 = read_chat_history(
+        "claude",
+        str(fp),
+        session_id="s1",
+        before_offset=h1["next_before_offset"],
+        limit=4,
+        extra_roots=[str(root)],
+    )
+    assert h0["ok"] is True
+    assert [e["text"] for e in h0["events"]] == ["消息 0", "消息 1"]
+    assert h0["has_more"] is False
+
+    # 3. Append a partial line (mid-UTF-8!) and poll delta — must hold offset at line boundary
+    new_rec = {
+        "type": "assistant",
+        "uuid": "a-new",
+        "timestamp": "2026-12-05T07:21:00Z",
+        "message": {"model": "claude-sonnet-4-5", "content": [{"type": "text", "text": "你好增量"}]},
+    }
+    raw_new = (json.dumps(new_rec, ensure_ascii=False) + "\n").encode("utf-8")
+    cut = raw_new.index("增".encode("utf-8")) + 1
+    with open(fp, "ab") as fh:
+        fh.write(raw_new[:cut])
+
+    d1 = read_chat_delta(
+        "claude",
+        str(fp),
+        session_id="s1",
+        offset=h1["end_offset"],
+        inode=h1["inode"],
+        extra_roots=[str(root)],
+    )
+    assert d1["ok"] is True
+    assert d1["events"] == []
+    assert d1["offset"] == h1["end_offset"]
+    assert d1["compacted"] is False
+
+    # 4. Finish flushing the line and poll delta again
+    with open(fp, "ab") as fh:
+        fh.write(raw_new[cut:])
+
+    d2 = read_chat_delta(
+        "claude",
+        str(fp),
+        session_id="s1",
+        offset=d1["offset"],
+        inode=d1["inode"],
+        extra_roots=[str(root)],
+    )
+    assert d2["ok"] is True
+    assert d2["compacted"] is False
+    assert len(d2["events"]) == 1
+    assert d2["events"][0]["type"] == "assistant_message"
+    assert d2["events"][0]["text"] == "你好增量"
+
+    # 5. Truncate/compact file and poll delta
+    _write_jsonl(
+        fp,
+        [
+            {
+                "type": "user",
+                "uuid": "u-compact",
+                "timestamp": "2026-12-05T07:22:00Z",
+                "message": {"role": "user", "content": "after compaction"},
+            }
+        ],
+    )
+    d3 = read_chat_delta(
+        "claude",
+        str(fp),
+        session_id="s1",
+        offset=d2["offset"],
+        inode=d2["inode"],
+        extra_roots=[str(root)],
+    )
+    assert d3["ok"] is True
+    assert d3["compacted"] is True
+    assert [e["text"] for e in d3["events"]] == ["after compaction"]
+
+    # 6. Path traversal fails closed in high-level helpers too
+    outside = tmp_path / "escape.jsonl"
+    outside.write_text("{}\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        read_chat_history("claude", str(outside), extra_roots=[str(root)])
+    with pytest.raises(ValueError):
+        read_chat_delta("claude", str(outside), extra_roots=[str(root)])

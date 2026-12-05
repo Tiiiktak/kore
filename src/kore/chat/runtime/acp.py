@@ -1,0 +1,1123 @@
+"""Pure-stdlib JSON-RPC 2.0 over stdio client for ACP v1 (e.g. ``agy acp --stdio``).
+
+Handles:
+- Capability negotiation (``initialize``)
+- Session lifecycle (``session/new``, ``session/load``, ``session/resume``,
+  ``session/fork``, ``session/list``, ``session/prompt``, ``session/cancel``,
+  ``session/close``)
+- Bidirectional permission prompts (server->client ``session/request_permission``
+  bridged via a ``threading.Event`` to ``respond_permission``)
+- Translation of ``session/update`` notifications into normalized Kore
+  ``ChatEvent`` v1 dicts.
+"""
+from __future__ import annotations
+
+import collections
+import dataclasses
+import json
+import os
+import shutil
+import signal
+import subprocess
+import threading
+import time
+from typing import Any, Callable
+
+from ..events import make_event
+
+
+class AcpError(RuntimeError):
+    """Base error raised by the ACP JSON-RPC client."""
+
+    def __init__(self, message: str, *, code: int | None = None, data: Any = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.data = data
+
+
+class AcpTimeoutError(AcpError):
+    """Raised when an ACP JSON-RPC call exceeds its timeout."""
+
+
+class AcpClosedError(AcpError):
+    """Raised when the ACP transport closes while a request is in flight."""
+
+
+@dataclasses.dataclass
+class _PendingRpc:
+    event: threading.Event
+    result: Any = None
+    error: dict[str, Any] | None = None
+    closed: bool = False
+
+
+@dataclasses.dataclass
+class _PendingPermission:
+    request_id: str
+    rpc_id: Any
+    session_id: str
+    tool_call: dict[str, Any]
+    options: list[dict[str, Any]]
+    event: threading.Event
+    outcome: dict[str, Any] | None = None
+
+
+def _extract_text(content: Any) -> str:
+    """Extract displayable text from ACP content blocks or strings."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict):
+        if isinstance(content.get("text"), str):
+            return content["text"]
+        if content.get("type") == "content" and "content" in content:
+            return _extract_text(content["content"])
+        if content.get("type") == "diff":
+            path = content.get("path", "")
+            return f"diff: {path}" if path else "diff"
+        if "resource" in content and isinstance(content["resource"], dict):
+            res = content["resource"]
+            return str(res.get("text") or res.get("uri") or "")
+        return ""
+    if isinstance(content, list):
+        parts = [_extract_text(item) for item in content]
+        return "".join(p for p in parts if p)
+    return str(content)
+
+
+def _format_tool_output(content: Any, raw_output: Any) -> Any:
+    """Produce a readable tool result output from ACP content / rawOutput."""
+    text = _extract_text(content)
+    if text:
+        return text
+    if raw_output is not None:
+        return raw_output
+    if content is not None:
+        return content
+    return ""
+
+
+def _resolve_permission_outcome(
+    options: list[dict[str, Any]],
+    *,
+    decision: str = "",
+    option_id: str = "",
+    outcome: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build an ACP ``RequestPermissionOutcome`` dict."""
+    if isinstance(outcome, dict) and outcome.get("outcome"):
+        return dict(outcome)
+    if option_id:
+        return {"outcome": "selected", "optionId": option_id}
+
+    norm = (decision or "").strip().lower()
+    if not norm or norm in ("cancel", "cancelled", "canceled", "abort"):
+        return {"outcome": "cancelled"}
+
+    # Exact optionId match first.
+    for opt in options:
+        oid = str(opt.get("optionId", ""))
+        if oid and oid.lower() == norm:
+            return {"outcome": "selected", "optionId": oid}
+
+    approve_words = {"approve", "approved", "allow", "allow_once", "allow_always", "yes", "ok", "accept"}
+    deny_words = {"deny", "denied", "reject", "reject_once", "reject_always", "no", "decline"}
+
+    if norm in approve_words:
+        want_always = "always" in norm
+        preferred_kinds = ("allow_always", "allow_once") if want_always else ("allow_once", "allow_always")
+        for kind in preferred_kinds:
+            for opt in options:
+                if str(opt.get("kind", "")).lower() == kind and opt.get("optionId"):
+                    return {"outcome": "selected", "optionId": str(opt["optionId"])}
+        for opt in options:
+            if str(opt.get("kind", "")).lower().startswith("allow") and opt.get("optionId"):
+                return {"outcome": "selected", "optionId": str(opt["optionId"])}
+        if options and options[0].get("optionId"):
+            return {"outcome": "selected", "optionId": str(options[0]["optionId"])}
+        return {"outcome": "cancelled"}
+
+    if norm in deny_words:
+        want_always = "always" in norm
+        preferred_kinds = ("reject_always", "reject_once") if want_always else ("reject_once", "reject_always")
+        for kind in preferred_kinds:
+            for opt in options:
+                if str(opt.get("kind", "")).lower() == kind and opt.get("optionId"):
+                    return {"outcome": "selected", "optionId": str(opt["optionId"])}
+        for opt in options:
+            if str(opt.get("kind", "")).lower().startswith("reject") and opt.get("optionId"):
+                return {"outcome": "selected", "optionId": str(opt["optionId"])}
+        return {"outcome": "cancelled"}
+
+    # Fallback: treat unknown non-empty decision string as an explicit optionId.
+    return {"outcome": "selected", "optionId": decision}
+
+
+def translate_acp_update(
+    params: dict[str, Any],
+    *,
+    provider: str = "antigravity",
+    session_id: str = "",
+    seq_fn: Callable[[], int] | None = None,
+) -> list[dict[str, Any]]:
+    """Translate an ACP ``session/update`` notification payload into ChatEvent v1 dicts."""
+    if not isinstance(params, dict):
+        return []
+
+    sid = session_id or str(params.get("sessionId") or "")
+    update = params.get("update") if isinstance(params.get("update"), dict) else params
+    kind = str(update.get("sessionUpdate") or update.get("type") or "")
+    if not kind:
+        return []
+
+    def _seq() -> int:
+        return seq_fn() if seq_fn is not None else 0
+
+    events: list[dict[str, Any]] = []
+
+    if kind == "agent_message_chunk":
+        text = _extract_text(update.get("content"))
+        if text or "content" in update:
+            events.append(
+                make_event(
+                    "assistant_delta",
+                    session_id=sid,
+                    seq=_seq(),
+                    provider=provider,
+                    text=text,
+                    delta=True,
+                )
+            )
+    elif kind == "agent_thought_chunk":
+        text = _extract_text(update.get("content"))
+        if text or "content" in update:
+            events.append(
+                make_event(
+                    "thinking",
+                    session_id=sid,
+                    seq=_seq(),
+                    provider=provider,
+                    text=text,
+                    delta=True,
+                )
+            )
+    elif kind == "user_message_chunk":
+        text = _extract_text(update.get("content"))
+        events.append(
+            make_event(
+                "user_message",
+                session_id=sid,
+                seq=_seq(),
+                provider=provider,
+                text=text,
+            )
+        )
+    elif kind == "tool_call":
+        tool_call_id = str(update.get("toolCallId") or "")
+        tool_name = str(update.get("title") or update.get("name") or update.get("kind") or "tool")
+        events.append(
+            make_event(
+                "tool_start",
+                session_id=sid,
+                seq=_seq(),
+                provider=provider,
+                tool_call_id=tool_call_id,
+                tool=tool_name,
+                kind=update.get("kind"),
+                status=update.get("status") or "pending",
+                input=update.get("rawInput"),
+                locations=update.get("locations"),
+            )
+        )
+    elif kind == "tool_call_update":
+        tool_call_id = str(update.get("toolCallId") or "")
+        tool_name = str(update.get("title") or update.get("name") or update.get("kind") or "")
+        status = str(update.get("status") or "")
+        has_output = ("content" in update and update.get("content") is not None) or (
+            "rawOutput" in update and update.get("rawOutput") is not None
+        )
+        terminal_statuses = {"completed", "failed", "error", "cancelled", "canceled"}
+        if status.lower() in terminal_statuses or has_output:
+            output = _format_tool_output(update.get("content"), update.get("rawOutput"))
+            events.append(
+                make_event(
+                    "tool_result",
+                    session_id=sid,
+                    seq=_seq(),
+                    provider=provider,
+                    tool_call_id=tool_call_id,
+                    tool=tool_name or None,
+                    status=status or "completed",
+                    output=output,
+                    is_error=status.lower() in ("failed", "error"),
+                    locations=update.get("locations"),
+                )
+            )
+            # Emit file_change if any diff content item is attached.
+            content_items = update.get("content")
+            if isinstance(content_items, list):
+                for item in content_items:
+                    if isinstance(item, dict) and item.get("type") == "diff" and item.get("path"):
+                        events.append(
+                            make_event(
+                                "file_change",
+                                session_id=sid,
+                                seq=_seq(),
+                                provider=provider,
+                                path=str(item["path"]),
+                                tool_call_id=tool_call_id,
+                                action="edit",
+                            )
+                        )
+        else:
+            events.append(
+                make_event(
+                    "tool_start",
+                    session_id=sid,
+                    seq=_seq(),
+                    provider=provider,
+                    tool_call_id=tool_call_id,
+                    tool=tool_name or "tool",
+                    kind=update.get("kind"),
+                    status=status or "in_progress",
+                    input=update.get("rawInput"),
+                    locations=update.get("locations"),
+                    update=True,
+                )
+            )
+    elif kind == "plan":
+        entries = update.get("entries")
+        summary = ""
+        if isinstance(entries, list) and entries:
+            summary = f"{len(entries)} plan item(s)"
+        events.append(
+            make_event(
+                "status",
+                session_id=sid,
+                seq=_seq(),
+                provider=provider,
+                state="plan",
+                detail=summary or "plan updated",
+                entries=entries if isinstance(entries, list) else [],
+            )
+        )
+    elif kind == "current_mode_update":
+        mode_id = str(update.get("currentModeId") or update.get("modeId") or "")
+        events.append(
+            make_event(
+                "status",
+                session_id=sid,
+                seq=_seq(),
+                provider=provider,
+                state="mode",
+                mode=mode_id,
+                detail=f"mode: {mode_id}" if mode_id else "mode updated",
+            )
+        )
+    elif kind == "usage_update":
+        usage_obj = update.get("usage") if isinstance(update.get("usage"), dict) else {}
+        cost_obj = update.get("cost") if isinstance(update.get("cost"), dict) else {}
+        cost_usd = cost_obj.get("amount") if "amount" in cost_obj else update.get("cost_usd")
+        input_tokens = usage_obj.get("inputTokens", update.get("inputTokens", update.get("input_tokens")))
+        output_tokens = usage_obj.get("outputTokens", update.get("outputTokens", update.get("output_tokens")))
+        total_tokens = usage_obj.get("totalTokens", update.get("totalTokens", update.get("total_tokens")))
+        events.append(
+            make_event(
+                "usage",
+                session_id=sid,
+                seq=_seq(),
+                provider=provider,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                total_tokens=total_tokens,
+                used=update.get("used"),
+                size=update.get("size"),
+                cost_usd=cost_usd,
+                usage=usage_obj or None,
+            )
+        )
+
+    return events
+
+
+def _build_prompt_blocks(text: str, attachments: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """Build ACP ``prompt`` content array from text and optional attachments."""
+    blocks: list[dict[str, Any]] = []
+    if text:
+        blocks.append({"type": "text", "text": text})
+    for att in attachments or []:
+        if not isinstance(att, dict):
+            continue
+        atype = att.get("type")
+        if atype in ("text", "image", "audio", "resource", "resource_link"):
+            blocks.append(dict(att))
+        elif "path" in att:
+            blocks.append(
+                {
+                    "type": "resource_link",
+                    "uri": f"file://{att['path']}",
+                    "name": os.path.basename(str(att["path"])),
+                    **({"mimeType": att["mimeType"]} if att.get("mimeType") else {}),
+                }
+            )
+        elif "text" in att:
+            blocks.append({"type": "text", "text": str(att["text"])})
+    if not blocks:
+        blocks.append({"type": "text", "text": ""})
+    return blocks
+
+
+class AcpClient:
+    """JSON-RPC 2.0 over stdio client for ACP v1 servers (such as ``agy acp --stdio``)."""
+
+    def __init__(
+        self,
+        command: list[str] | None = None,
+        *,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+        provider: str = "antigravity",
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+        on_notification: Callable[[str, dict[str, Any]], None] | None = None,
+        on_stderr: Callable[[str], None] | None = None,
+        default_permission_timeout: float = 300.0,
+    ) -> None:
+        self.command = list(command) if command else ["agy", "acp", "--stdio"]
+        self.cwd = cwd
+        self.env = dict(env) if env is not None else None
+        self.provider = provider
+        self._on_event = on_event
+        self._on_notification = on_notification
+        self._on_stderr = on_stderr
+        self.default_permission_timeout = float(default_permission_timeout)
+
+        self._proc: subprocess.Popen[str] | None = None
+        self._write_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._next_id = 1
+        self._seq = 0
+        self._closed = False
+
+        self._pending_rpcs: dict[Any, _PendingRpc] = {}
+        self._pending_permissions: dict[str, _PendingPermission] = {}
+        self._stderr_lines: collections.deque[str] = collections.deque(maxlen=200)
+
+        self._stdout_thread: threading.Thread | None = None
+        self._stderr_thread: threading.Thread | None = None
+
+        self.protocol_version: int | None = None
+        self.capabilities: dict[str, Any] = {}
+        self.agent_info: dict[str, Any] = {}
+        self.auth_methods: list[Any] = []
+
+    @property
+    def alive(self) -> bool:
+        proc = self._proc
+        return proc is not None and proc.poll() is None and not self._closed
+
+    @property
+    def pid(self) -> int | None:
+        return self._proc.pid if self._proc is not None else None
+
+    @property
+    def stderr_tail(self) -> list[str]:
+        return list(self._stderr_lines)
+
+    def _next_seq(self) -> int:
+        with self._state_lock:
+            self._seq += 1
+            return self._seq
+
+    def start(self) -> "AcpClient":
+        """Spawn the ACP child process and start background reader threads."""
+        with self._state_lock:
+            if self._proc is not None:
+                return self
+            if self._closed:
+                raise AcpClosedError("cannot start a closed AcpClient")
+            proc_env = os.environ.copy()
+            if self.env:
+                proc_env.update(self.env)
+            self._proc = subprocess.Popen(
+                self.command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=self.cwd,
+                env=proc_env,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                start_new_session=True,
+            )
+            self._stdout_thread = threading.Thread(
+                target=self._stdout_loop,
+                name=f"acp-stdout-{self._proc.pid}",
+                daemon=True,
+            )
+            self._stderr_thread = threading.Thread(
+                target=self._stderr_loop,
+                name=f"acp-stderr-{self._proc.pid}",
+                daemon=True,
+            )
+            self._stdout_thread.start()
+            self._stderr_thread.start()
+        return self
+
+    def _emit_event(self, ev: dict[str, Any]) -> None:
+        cb = self._on_event
+        if cb is not None:
+            try:
+                cb(ev)
+            except Exception:
+                pass
+
+    def _send_json(self, payload: dict[str, Any]) -> None:
+        proc = self._proc
+        if proc is None or proc.stdin is None or self._closed:
+            raise AcpClosedError("ACP transport is not open")
+        line = json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n"
+        with self._write_lock:
+            try:
+                proc.stdin.write(line)
+                proc.stdin.flush()
+            except (BrokenPipeError, OSError, ValueError) as exc:
+                raise AcpClosedError(f"failed writing to ACP stdin: {exc}") from exc
+
+    def _send_response(
+        self,
+        req_id: Any,
+        *,
+        result: Any = None,
+        error: dict[str, Any] | None = None,
+    ) -> None:
+        msg: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id}
+        if error is not None:
+            msg["error"] = error
+        else:
+            msg["result"] = result
+        self._send_json(msg)
+
+    def call(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float = 30.0,
+    ) -> Any:
+        """Send a JSON-RPC 2.0 request and block until the response arrives."""
+        if self._proc is None:
+            self.start()
+        with self._state_lock:
+            if self._closed:
+                raise AcpClosedError("ACP client is closed")
+            req_id = self._next_id
+            self._next_id += 1
+            pending = _PendingRpc(event=threading.Event())
+            self._pending_rpcs[req_id] = pending
+
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            payload["params"] = params
+
+        try:
+            self._send_json(payload)
+        except Exception:
+            with self._state_lock:
+                self._pending_rpcs.pop(req_id, None)
+            raise
+
+        if not pending.event.wait(timeout=timeout):
+            with self._state_lock:
+                self._pending_rpcs.pop(req_id, None)
+            raise AcpTimeoutError(f"ACP RPC {method!r} timed out after {timeout}s")
+
+        if pending.closed:
+            tail = " | ".join(list(self._stderr_lines)[-5:])
+            detail = f" ({tail})" if tail else ""
+            raise AcpClosedError(f"ACP transport closed during {method!r}{detail}")
+
+        if pending.error is not None:
+            err = pending.error
+            raise AcpError(
+                str(err.get("message") or f"ACP RPC error in {method}"),
+                code=err.get("code"),
+                data=err.get("data"),
+            )
+        return pending.result
+
+    def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+        """Send a JSON-RPC 2.0 notification (no response expected)."""
+        if self._proc is None:
+            self.start()
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            payload["params"] = params
+        self._send_json(payload)
+
+    def _fail_all_pending(self) -> None:
+        with self._state_lock:
+            rpcs = list(self._pending_rpcs.values())
+            self._pending_rpcs.clear()
+            perms = list(self._pending_permissions.values())
+            self._pending_permissions.clear()
+        for pending in rpcs:
+            pending.closed = True
+            pending.event.set()
+        for perm in perms:
+            if perm.outcome is None:
+                perm.outcome = {"outcome": "cancelled"}
+            perm.event.set()
+
+    def _stderr_loop(self) -> None:
+        proc = self._proc
+        if proc is None or proc.stderr is None:
+            return
+        try:
+            for raw in proc.stderr:
+                line = raw.rstrip("\r\n")
+                self._stderr_lines.append(line)
+                if self._on_stderr is not None:
+                    try:
+                        self._on_stderr(line)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    def _stdout_loop(self) -> None:
+        proc = self._proc
+        if proc is None or proc.stdout is None:
+            return
+        try:
+            for raw in proc.stdout:
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError:
+                    self._stderr_lines.append(f"[non-json stdout] {line[:200]}")
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                self._dispatch_message(msg)
+        except Exception:
+            pass
+        finally:
+            self._fail_all_pending()
+
+    def _dispatch_message(self, msg: dict[str, Any]) -> None:
+        has_id = "id" in msg and msg.get("id") is not None
+        has_method = isinstance(msg.get("method"), str)
+
+        if has_id and not has_method:
+            req_id = msg["id"]
+            with self._state_lock:
+                pending = self._pending_rpcs.pop(req_id, None)
+            if pending is not None:
+                if "error" in msg and msg["error"] is not None:
+                    pending.error = msg["error"] if isinstance(msg["error"], dict) else {"message": str(msg["error"])}
+                else:
+                    pending.result = msg.get("result")
+                pending.event.set()
+            return
+
+        if has_id and has_method:
+            # Server -> client request: handle in a dedicated thread so blocking
+            # (e.g. waiting for permission approval) never stalls stdout reading.
+            t = threading.Thread(
+                target=self._handle_server_request,
+                args=(msg["id"], msg["method"], msg.get("params") or {}),
+                daemon=True,
+            )
+            t.start()
+            return
+
+        if has_method and not has_id:
+            method = msg["method"]
+            params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+            if self._on_notification is not None:
+                try:
+                    self._on_notification(method, params)
+                except Exception:
+                    pass
+            if method == "session/update":
+                for ev in translate_acp_update(params, provider=self.provider, seq_fn=self._next_seq):
+                    self._emit_event(ev)
+
+    def _handle_server_request(self, rpc_id: Any, method: str, params: dict[str, Any]) -> None:
+        if method == "session/request_permission":
+            session_id = str(params.get("sessionId") or "")
+            tool_call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
+            raw_options = params.get("options")
+            options = [dict(o) for o in raw_options if isinstance(o, dict)] if isinstance(raw_options, list) else []
+            request_id = f"perm-{rpc_id}"
+
+            pending = _PendingPermission(
+                request_id=request_id,
+                rpc_id=rpc_id,
+                session_id=session_id,
+                tool_call=tool_call,
+                options=options,
+                event=threading.Event(),
+            )
+            with self._state_lock:
+                self._pending_permissions[request_id] = pending
+
+            ev = make_event(
+                "permission_request",
+                session_id=session_id,
+                seq=self._next_seq(),
+                provider=self.provider,
+                request_id=request_id,
+                tool_call_id=str(tool_call.get("toolCallId") or ""),
+                tool=str(tool_call.get("title") or tool_call.get("kind") or "tool"),
+                kind=tool_call.get("kind"),
+                input=tool_call.get("rawInput"),
+                options=options,
+                tool_call=tool_call,
+            )
+            self._emit_event(ev)
+
+            pending.event.wait(timeout=self.default_permission_timeout)
+            with self._state_lock:
+                self._pending_permissions.pop(request_id, None)
+
+            outcome = pending.outcome or {"outcome": "cancelled"}
+            if not self._closed:
+                try:
+                    self._send_response(rpc_id, result={"outcome": outcome})
+                except AcpClosedError:
+                    pass
+            return
+
+        # Unknown server->client RPC: return JSON-RPC Method Not Found cleanly.
+        if not self._closed:
+            try:
+                self._send_response(
+                    rpc_id,
+                    error={"code": -32601, "message": f"unsupported client method: {method}"},
+                )
+            except AcpClosedError:
+                pass
+
+    def pending_permissions(self) -> list[dict[str, Any]]:
+        """Return currently awaiting permission requests."""
+        with self._state_lock:
+            return [
+                {
+                    "request_id": p.request_id,
+                    "session_id": p.session_id,
+                    "tool_call": dict(p.tool_call),
+                    "options": [dict(o) for o in p.options],
+                }
+                for p in self._pending_permissions.values()
+            ]
+
+    def respond_permission(
+        self,
+        request_id: str,
+        decision: str = "",
+        *,
+        option_id: str = "",
+        outcome: dict[str, Any] | None = None,
+    ) -> bool:
+        """Resolve an awaiting ``session/request_permission`` and send JSON-RPC response."""
+        with self._state_lock:
+            pending = self._pending_permissions.get(request_id)
+            if pending is None:
+                # Also accept raw rpc_id string (without "perm-" prefix).
+                alt = self._pending_permissions.get(f"perm-{request_id}")
+                pending = alt
+        if pending is None:
+            return False
+        pending.outcome = _resolve_permission_outcome(
+            pending.options,
+            decision=decision,
+            option_id=option_id,
+            outcome=outcome,
+        )
+        pending.event.set()
+        return True
+
+    # -- ACP v1 standard methods ------------------------------------------------
+
+    def initialize(self, *, timeout: float = 15.0) -> dict[str, Any]:
+        """Negotiate ACP v1 protocol version and capabilities."""
+        if self._proc is None:
+            self.start()
+        result = self.call(
+            "initialize",
+            {
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": {"name": "kore", "version": "1.0"},
+            },
+            timeout=timeout,
+        )
+        if not isinstance(result, dict):
+            result = {}
+        self.protocol_version = result.get("protocolVersion")
+        self.capabilities = dict(result.get("agentCapabilities") or {})
+        self.agent_info = dict(result.get("agentInfo") or {})
+        auth = result.get("authMethods")
+        self.auth_methods = list(auth) if isinstance(auth, list) else []
+        return result
+
+    def session_new(
+        self,
+        cwd: str,
+        *,
+        additional_dirs: list[str] | None = None,
+        mcp_servers: list[dict[str, Any]] | None = None,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "cwd": cwd,
+            "mcpServers": list(mcp_servers) if mcp_servers else [],
+        }
+        if additional_dirs:
+            params["additionalDirectories"] = list(additional_dirs)
+        res = self.call("session/new", params, timeout=timeout)
+        return res if isinstance(res, dict) else {}
+
+    def session_load(
+        self,
+        session_id: str,
+        cwd: str,
+        *,
+        mcp_servers: list[dict[str, Any]] | None = None,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "sessionId": session_id,
+            "cwd": cwd,
+            "mcpServers": list(mcp_servers) if mcp_servers else [],
+        }
+        res = self.call("session/load", params, timeout=timeout)
+        return res if isinstance(res, dict) else {}
+
+    def session_resume(
+        self,
+        session_id: str,
+        cwd: str,
+        *,
+        mcp_servers: list[dict[str, Any]] | None = None,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "sessionId": session_id,
+            "cwd": cwd,
+            "mcpServers": list(mcp_servers) if mcp_servers else [],
+        }
+        res = self.call("session/resume", params, timeout=timeout)
+        return res if isinstance(res, dict) else {}
+
+    def session_fork(
+        self,
+        session_id: str,
+        cwd: str,
+        *,
+        mcp_servers: list[dict[str, Any]] | None = None,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "sessionId": session_id,
+            "cwd": cwd,
+            "mcpServers": list(mcp_servers) if mcp_servers else [],
+        }
+        res = self.call("session/fork", params, timeout=timeout)
+        return res if isinstance(res, dict) else {}
+
+    def session_list(self, cwd: str | None = None, *, timeout: float = 30.0) -> dict[str, Any]:
+        params: dict[str, Any] = {"cwd": cwd} if cwd else {}
+        res = self.call("session/list", params, timeout=timeout)
+        return res if isinstance(res, dict) else {}
+
+    def session_prompt(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        attachments: list[dict[str, Any]] | None = None,
+        timeout: float = 600.0,
+    ) -> dict[str, Any]:
+        params = {
+            "sessionId": session_id,
+            "prompt": _build_prompt_blocks(text, attachments),
+        }
+        res = self.call("session/prompt", params, timeout=timeout)
+        return res if isinstance(res, dict) else {}
+
+    def session_cancel(self, session_id: str) -> None:
+        """Send ``session/cancel`` notification and release pending permission waits."""
+        with self._state_lock:
+            to_cancel = [p for p in self._pending_permissions.values() if p.session_id == session_id]
+        for perm in to_cancel:
+            if perm.outcome is None:
+                perm.outcome = {"outcome": "cancelled"}
+            perm.event.set()
+        try:
+            self.notify("session/cancel", {"sessionId": session_id})
+        except AcpClosedError:
+            pass
+
+    def session_close(self, session_id: str, *, timeout: float = 5.0) -> None:
+        """Best-effort ``session/close`` RPC."""
+        try:
+            self.call("session/close", {"sessionId": session_id}, timeout=timeout)
+        except AcpError:
+            pass
+
+    def close(self) -> None:
+        """Cleanly terminate the ACP child process group and fail pending futures."""
+        with self._state_lock:
+            if self._closed:
+                return
+            self._closed = True
+            proc = self._proc
+
+        self._fail_all_pending()
+
+        if proc is None:
+            return
+
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except Exception:
+            pass
+
+        if proc.poll() is None:
+            try:
+                pgid = os.getpgid(proc.pid)
+                os.killpg(pgid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    pgid = os.getpgid(proc.pid)
+                    os.killpg(pgid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except Exception:
+                pass
+
+
+class AcpSession:
+    """High-level single-conversation session wrapper over :class:`AcpClient`."""
+
+    def __init__(
+        self,
+        cwd: str,
+        *,
+        command: list[str] | None = None,
+        provider: str = "antigravity",
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+        env: dict[str, str] | None = None,
+        init_timeout: float = 15.0,
+        default_permission_timeout: float = 300.0,
+    ) -> None:
+        self.cwd = cwd
+        self.provider = provider
+        self.init_timeout = init_timeout
+        self._user_on_event = on_event
+        self.session_id: str = ""
+        self.init_result: dict[str, Any] = {}
+        self.session_info: dict[str, Any] = {}
+        self._busy = False
+        self._lock = threading.Lock()
+        self.client = AcpClient(
+            command=command,
+            cwd=cwd,
+            env=env,
+            provider=provider,
+            on_event=self._handle_client_event,
+            default_permission_timeout=default_permission_timeout,
+        )
+
+    @property
+    def alive(self) -> bool:
+        return self.client.alive
+
+    @property
+    def busy(self) -> bool:
+        return self._busy
+
+    @property
+    def capabilities(self) -> dict[str, Any]:
+        return dict(self.client.capabilities)
+
+    def _handle_client_event(self, ev: dict[str, Any]) -> None:
+        if self._user_on_event is not None:
+            self._user_on_event(ev)
+
+    def start(
+        self,
+        *,
+        resume_id: str = "",
+        fork_from: str = "",
+        load_id: str = "",
+        additional_dirs: list[str] | None = None,
+        mcp_servers: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Initialize ACP transport and open/resume/fork/load the session."""
+        self.client.start()
+        self.init_result = self.client.initialize(timeout=self.init_timeout)
+
+        if fork_from:
+            res = self.client.session_fork(fork_from, self.cwd, mcp_servers=mcp_servers)
+            self.session_id = str(res.get("sessionId") or "")
+        elif resume_id:
+            res = self.client.session_resume(resume_id, self.cwd, mcp_servers=mcp_servers)
+            self.session_id = str(res.get("sessionId") or resume_id)
+        elif load_id:
+            res = self.client.session_load(load_id, self.cwd, mcp_servers=mcp_servers)
+            self.session_id = str(res.get("sessionId") or load_id)
+        else:
+            res = self.client.session_new(
+                self.cwd,
+                additional_dirs=additional_dirs,
+                mcp_servers=mcp_servers,
+            )
+            self.session_id = str(res.get("sessionId") or "")
+
+        self.session_info = res
+        return {
+            "session_id": self.session_id,
+            "capabilities": self.capabilities,
+            "agent_info": dict(self.client.agent_info),
+            "session_info": dict(res),
+        }
+
+    def prompt(
+        self,
+        text: str,
+        *,
+        attachments: list[dict[str, Any]] | None = None,
+        timeout: float = 600.0,
+    ) -> dict[str, Any]:
+        """Run a prompt turn and emit a normalized ``turn_end`` event when finished."""
+        if not self.session_id:
+            raise AcpError("AcpSession has not been started")
+        with self._lock:
+            self._busy = True
+        try:
+            res = self.client.session_prompt(
+                self.session_id,
+                text,
+                attachments=attachments,
+                timeout=timeout,
+            )
+            stop_reason = str(res.get("stopReason") or "end_turn")
+            if isinstance(res.get("usage"), dict):
+                usage = res["usage"]
+                self._handle_client_event(
+                    make_event(
+                        "usage",
+                        session_id=self.session_id,
+                        seq=self.client._next_seq(),
+                        provider=self.provider,
+                        input_tokens=usage.get("inputTokens", usage.get("input_tokens")),
+                        output_tokens=usage.get("outputTokens", usage.get("output_tokens")),
+                        total_tokens=usage.get("totalTokens", usage.get("total_tokens")),
+                        usage=usage,
+                    )
+                )
+            self._handle_client_event(
+                make_event(
+                    "turn_end",
+                    session_id=self.session_id,
+                    seq=self.client._next_seq(),
+                    provider=self.provider,
+                    stop_reason=stop_reason,
+                )
+            )
+            return res
+        finally:
+            with self._lock:
+                self._busy = False
+
+    def cancel(self) -> None:
+        if self.session_id:
+            self.client.session_cancel(self.session_id)
+
+    def respond_permission(
+        self,
+        request_id: str,
+        decision: str = "",
+        *,
+        option_id: str = "",
+        outcome: dict[str, Any] | None = None,
+    ) -> bool:
+        return self.client.respond_permission(
+            request_id,
+            decision,
+            option_id=option_id,
+            outcome=outcome,
+        )
+
+    def close(self) -> None:
+        if self.session_id and self.client.alive:
+            self.client.session_close(self.session_id, timeout=2.0)
+        self.client.close()
+
+
+def probe_agy_acp(binary: str = "agy", timeout: float = 10.0) -> dict[str, Any]:
+    """Quick capability probe for ``agy acp --stdio`` (or another ACP binary)."""
+    resolved = shutil.which(binary) if not os.path.isabs(binary) else (binary if os.path.isfile(binary) else None)
+    if not resolved:
+        return {
+            "available": False,
+            "version": "",
+            "agent": {},
+            "protocol_version": None,
+            "capabilities": {},
+            "error": f"binary not found: {binary}",
+        }
+
+    client = AcpClient([resolved, "acp", "--stdio"])
+    try:
+        client.start()
+        res = client.initialize(timeout=timeout)
+        info = res.get("agentInfo") if isinstance(res.get("agentInfo"), dict) else {}
+        return {
+            "available": True,
+            "version": str(info.get("version") or ""),
+            "agent": dict(info),
+            "protocol_version": res.get("protocolVersion"),
+            "capabilities": dict(res.get("agentCapabilities") or {}),
+            "auth_methods": list(res.get("authMethods") or []),
+            "error": "",
+        }
+    except Exception as exc:
+        return {
+            "available": False,
+            "version": "",
+            "agent": {},
+            "protocol_version": None,
+            "capabilities": {},
+            "error": str(exc),
+        }
+    finally:
+        client.close()

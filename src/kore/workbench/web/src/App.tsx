@@ -60,6 +60,9 @@ function Shell() {
       writable: p.session.writable,
       label: p.labels.sessions[p.session.node_ip + '/' + p.session.name]?.name,
       node: nodeNameOf(p.session.node_ip, p.nodes, p.labels),
+      view: p.session.default_view,
+      provider: p.session.provider,
+      runtime: p.session.runtime,
     })
 
   const content = (

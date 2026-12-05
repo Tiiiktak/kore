@@ -1,6 +1,7 @@
-// Terminal font + renderer prefs, same localStorage keys as the old board so they carry over.
+// Terminal font + renderer + mouse prefs, same localStorage keys as the old board so they carry over.
 const FONT_KEY = 'kore.pane.font'
 const RENDERER_KEY = 'kore.pane.renderer'
+const MOUSE_KEY = 'kore.pane.mouse'
 const FONT_MIN = 8
 const FONT_MAX = 24
 
@@ -54,4 +55,23 @@ export function wantsWebgl(): boolean {
   if (m === 'dom') return false
   if (m === 'webgl') return true
   return Number.isInteger(window.devicePixelRatio || 1)
+}
+
+export type MouseMode = 'select' | 'native'
+export function mouseModeGet(): MouseMode {
+  try {
+    const v = localStorage.getItem(MOUSE_KEY)
+    if (v === 'native' || v === 'select') return v
+  } catch {
+    /* ignore */
+  }
+  return 'select'
+}
+export function mouseModeSet(m: MouseMode): MouseMode {
+  try {
+    localStorage.setItem(MOUSE_KEY, m)
+  } catch {
+    /* ignore */
+  }
+  return m
 }

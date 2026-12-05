@@ -6,11 +6,12 @@
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebglAddon } from '@xterm/addon-webgl'
+import { Unicode11Addon } from '@xterm/addon-unicode11'
 import { kPost, TOKEN } from '@/lib/api'
 import { copyText } from '@/lib/clipboard'
 import { markActed } from '@/lib/seen'
 import { kws } from './kws'
-import { fontGet, wantsWebgl } from './settings'
+import { fontGet, mouseModeGet, wantsWebgl } from './settings'
 import { withBase } from '@/lib/base'
 
 const COLS_MIN = 20
@@ -33,17 +34,19 @@ export interface KoreTerminal {
   reload(): void
   setFont(px: number): void
   applyRenderer(): void
+  applyMouseMode(): void
   send(data: string): void
   setCtrl(on: boolean): void
   dispose(): void
 }
 
-// Live terminals, so a settings change (font / renderer) can broadcast to all of them.
+// Live terminals, so a settings change (font / renderer / mouse) can broadcast to all of them.
 const registry = new Set<KoreTerminal>()
 export function broadcastTerminalSettings() {
   for (const t of registry) {
     t.setFont(fontGet())
     t.applyRenderer()
+    t.applyMouseMode()
   }
 }
 
@@ -91,6 +94,10 @@ function harden(term: Terminal, copy: () => void) {
   })
   const MODES = new Set([1000, 1001, 1002, 1003, 1005, 1006, 1015, 1016])
   const swallow = (params: (number | number[])[]) => {
+    // In 'native' mouse mode, let fullscreen TUIs (vim, htop, Claude/AGY fullscreen)
+    // receive DEC mouse tracking events; in 'select' mode swallow them so browser
+    // copy-on-select keeps working effortlessly.
+    if (mouseModeGet() === 'native') return false
     let hit = false
     for (const p of params) {
       const n = Array.isArray(p) ? p[0] : p
@@ -159,6 +166,7 @@ export function createKoreTerminal(
   }
 
   const term = new Terminal({
+    allowProposedApi: true,
     convertEol: true,
     cursorBlink: false,
     cursorStyle: 'block',
@@ -195,6 +203,9 @@ export function createKoreTerminal(
     // the browser box would reflow the user's whole tmux layout. Display the pane as-is.
     if (s.pane != null) return
     if (!far || !s.writable) return
+    // Exclusive focus-aware resize ownership: unfocused windows or background browser tabs
+    // must not fight an active desktop/mobile viewer over the remote terminal's geometry.
+    if (!focused || (typeof document !== 'undefined' && document.hidden)) return
     const box = boxDims()
     if (!box) return
     const key = box.cols + 'x' + box.rows
@@ -507,6 +518,13 @@ export function createKoreTerminal(
   if (core?.coreService) core.coreService.isCursorInitialized = true
   fit = new FitAddon()
   term.loadAddon(fit)
+  try {
+    const unicode11 = new Unicode11Addon()
+    term.loadAddon(unicode11)
+    term.unicode.activeVersion = '11'
+  } catch {
+    /* keep default unicode table if addon fails */
+  }
   if (wantsWebgl()) {
     try {
       const gl = new WebglAddon()
@@ -599,6 +617,16 @@ export function createKoreTerminal(
           /* ignore */
         }
         webgl = null
+      }
+    },
+    applyMouseMode() {
+      // Switching back to 'select' clears any active DEC mouse tracking modes immediately.
+      if (mouseModeGet() === 'select') {
+        try {
+          term.write('\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l')
+        } catch {
+          /* ignore */
+        }
       }
     },
     dispose() {

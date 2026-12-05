@@ -175,6 +175,8 @@ class PaneTap:
         # which is what makes one non-overlapping pass unambiguous.
         self.octal = _re.compile(rb"\\([0-7]{3})")
         self.buf = bytearray()
+        self._capturing = False
+        self._attach_chunks: list[tuple[float, bytes]] = []
         self.lock = threading.Lock()
         self.ev = threading.Event()
         self.proc = None
@@ -197,20 +199,30 @@ class PaneTap:
             return 127, b"", f"{type(exc).__name__}: {exc}".encode()
 
     def _probe(self):
-        """Which pane is on screen, how big, where the cursor is — in one call, so
-        the five numbers cannot disagree with each other."""
+        """Which pane is on screen, how big, where the cursor is, and key terminal
+        modes — in one call, so the numbers cannot disagree with each other."""
         rc, out, _ = self._tmux(
             "display-message", "-p", "-t", self.tgt,
             "#{pane_id} #{pane_width} #{pane_height} #{cursor_x} #{cursor_y} "
-            "#{?alternate_on,1,0}")
+            "#{?alternate_on,1,0} #{?cursor_flag,1,0} "
+            "#{?mouse_any_flag,1,0} #{?mouse_sgr_flag,1,0}")
         if rc != 0:
             return None
         f = out.decode("utf8", "replace").split()
-        if len(f) != 6:
+        if len(f) < 6:
             return None
         try:
-            return {"pane": f[0], "cols": int(f[1]), "rows": int(f[2]),
-                    "cx": int(f[3]), "cy": int(f[4]), "alt": f[5] == "1"}
+            return {
+                "pane": f[0],
+                "cols": int(f[1]),
+                "rows": int(f[2]),
+                "cx": int(f[3]),
+                "cy": int(f[4]),
+                "alt": f[5] == "1",
+                "cvis": (f[6] != "0") if len(f) > 6 else True,
+                "mouse_any": (f[7] == "1") if len(f) > 7 else False,
+                "mouse_sgr": (f[8] == "1") if len(f) > 8 else False,
+            }
         except ValueError:
             return None
 
@@ -231,25 +243,34 @@ class PaneTap:
         would come back as new ones every time somebody dragged the window.
 
         Scrollback is skipped for the alternate screen (vim, claude-code's TUI) even
-        when asked: there is nothing meaningful to replay there, and the app repaints
-        itself.
+        when asked, AND we explicitly restore DECSET 1049 (alternate vs normal screen),
+        cursor visibility (DECTCEM 25), and mouse tracking modes so a browser attaching
+        mid-fullscreen interprets subsequent incremental escape sequences in the right
+        screen buffer.
         """
         pr = pr or self._probe()
         if pr is None:
             return b""
         out = bytearray()
         replayed = False
-        if hist and self.hist_lines > 0 and not pr["alt"]:
-            rc, old, _ = self._tmux("capture-pane", "-e", "-p", "-t", self.tgt,
-                                    "-S", f"-{self.hist_lines}", "-E", "-1")
-            if rc == 0 and old.strip():
-                lines = old.split(b"\n")
-                if lines and lines[-1] == b"":
-                    lines.pop()
-                out += b"\r\n".join(lines) + b"\x1b[0m\r\n"
-                replayed = True
-        if not replayed:
-            out += b"\x1b[H\x1b[2J"  # erase the viewport, keep the scrollback
+        if pr["alt"]:
+            # Explicitly enter alternate screen and home/clear viewport so incremental
+            # fullscreen TUI updates land in the alternate buffer, not normal scrollback.
+            out += b"\x1b[?1049h\x1b[H\x1b[2J"
+        else:
+            # Ensure we leave alternate screen if a previous paint or program used it.
+            out += b"\x1b[?1049l"
+            if hist and self.hist_lines > 0:
+                rc, old, _ = self._tmux("capture-pane", "-e", "-p", "-t", self.tgt,
+                                        "-S", f"-{self.hist_lines}", "-E", "-1")
+                if rc == 0 and old.strip():
+                    lines = old.split(b"\n")
+                    if lines and lines[-1] == b"":
+                        lines.pop()
+                    out += b"\r\n".join(lines) + b"\x1b[0m\r\n"
+                    replayed = True
+            if not replayed:
+                out += b"\x1b[H\x1b[2J"  # erase the viewport, keep the scrollback
         rc, screen, _ = self._tmux("capture-pane", "-e", "-p", "-t", self.tgt,
                                    "-S", "0", "-E", "-")
         lines = screen.split(b"\n") if rc == 0 else []
@@ -261,6 +282,11 @@ class PaneTap:
         lines = (lines + [b""] * pr["rows"])[:pr["rows"]]
         out += b"\r\n".join(lines) + b"\x1b[0m"
         out += b"\x1b[%d;%dH" % (pr["cy"] + 1, pr["cx"] + 1)
+        out += b"\x1b[?25h" if pr.get("cvis", True) else b"\x1b[?25l"
+        if pr.get("mouse_any"):
+            out += b"\x1b[?1000h\x1b[?1002h"
+            if pr.get("mouse_sgr"):
+                out += b"\x1b[?1006h"
         return bytes(out)
 
     def _line(self, line: bytes) -> None:
@@ -272,14 +298,18 @@ class PaneTap:
             if self.pane and pid.decode("ascii", "replace") != self.pane:
                 return  # another pane in that session is churning; not what we watch
             data = self.octal.sub(lambda m: bytes([int(m.group(1), 8)]), payload)
+            now_mono = time.monotonic()
             with self.lock:
-                self.buf += data
-                if len(self.buf) > self.max_bytes:
-                    # Never truncate a byte stream in the middle: half an escape
-                    # sequence corrupts the emulator for good. Drop the backlog and
-                    # let pull() repaint from a capture instead.
-                    self.dropped += len(self.buf)
-                    self.buf = bytearray()
+                if self._capturing:
+                    self._attach_chunks.append((now_mono, data))
+                else:
+                    self.buf += data
+                    if len(self.buf) > self.max_bytes:
+                        # Never truncate a byte stream in the middle: half an escape
+                        # sequence corrupts the emulator for good. Drop the backlog and
+                        # let pull() repaint from a capture instead.
+                        self.dropped += len(self.buf)
+                        self.buf = bytearray()
             self.ev.set()
         elif line.startswith((b"%layout-change", b"%window-pane-changed",
                               b"%session-window-changed", b"%window-add")):
@@ -346,16 +376,39 @@ class PaneTap:
                 stderr=subprocess.DEVNULL, bufsize=0)
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"起不来 tmux -C: {type(exc).__name__}: {exc}"}
+        with self.lock:
+            self._capturing = True
+            self._attach_chunks = []
         threading.Thread(target=self._pump, daemon=True).start()
         pr = self._probe() or pr
         self.pane, self.geom = pr["pane"], f"{pr['cols']}x{pr['rows']}"
+        t_before = time.monotonic()
         paint = self._paint(pr, hist=True)
+        t_after = time.monotonic()
+        # Snapshot/stream sync boundary: drop only chunks guaranteed to predate the
+        # capture. On alternate screen keep chunks from t_before onward so an
+        # incremental mode-switch or redraw arriving during capture is never dropped;
+        # on normal screen keep chunks strictly after t_after to avoid duplicate lines.
+        cutoff = t_before if pr["alt"] else t_after
         with self.lock:
-            self.buf = bytearray()
-            self.dropped = 0
-        self.ev.clear()
+            self._capturing = False
+            kept = bytearray()
+            for ts_c, chunk in self._attach_chunks:
+                if ts_c >= cutoff:
+                    kept += chunk
+            self._attach_chunks = []
+            if len(kept) > self.max_bytes:
+                self.buf = bytearray()
+                self.dropped = len(kept)
+            else:
+                self.buf = kept
+                self.dropped = 0
+        if self.buf or self.dropped:
+            self.ev.set()
+        else:
+            self.ev.clear()
         return {"ok": True, "pane": self.pane, "cols": pr["cols"], "rows": pr["rows"],
-                "paint": paint, "pid": self.proc.pid, "dead": self.dead}
+                "alt": pr["alt"], "paint": paint, "pid": self.proc.pid, "dead": self.dead}
 
     def pull(self, max_wait: float = 2.0):
         """Blocking read of the backlog: bytes come back the instant they exist, and
@@ -569,45 +622,132 @@ def classify_hook(event: str, payload: dict, prev: dict | None) -> tuple[str | N
     return None, ""
 
 
-def _resolve_tmux_session() -> str:
-    """The tmux session name of the pane this hook fired in, or "" if not in tmux."""
+def _resolve_tmux_context() -> tuple[str, str, int | None, int | None]:
+    """Return (session_name, pane_id, window_index, pane_index) for this hook's pane."""
     pane = os.environ.get("TMUX_PANE", "")
     if not pane or not os.environ.get("TMUX"):
-        return ""
+        return "", "", None, None
     import subprocess
     try:
-        r = subprocess.run(["tmux", "display-message", "-p", "-t", pane, "#S"],
-                           capture_output=True, text=True, timeout=5)
+        r = subprocess.run(
+            ["tmux", "display-message", "-p", "-t", pane,
+             "#{session_name}\t#{pane_id}\t#{window_index}\t#{pane_index}"],
+            capture_output=True, text=True, timeout=5)
         if r.returncode == 0:
-            return r.stdout.strip()
+            parts = r.stdout.rstrip("\r\n").split("\t")
+            sess = parts[0].strip() if len(parts) > 0 else ""
+            pid = parts[1].strip() if len(parts) > 1 else pane
+            widx = int(parts[2]) if len(parts) > 2 and parts[2].strip().isdigit() else None
+            pidx = int(parts[3]) if len(parts) > 3 and parts[3].strip().isdigit() else None
+            return sess, pid, widx, pidx
     except Exception:  # noqa: BLE001
         pass
-    return ""
+    return "", pane, None, None
 
 
-def _read_state(session: str) -> dict | None:
-    try:
-        with open(os.path.join(AGENT_STATE_DIR, session + ".json")) as f:
-            rec = json.load(f)
-        return rec if isinstance(rec, dict) else None
-    except Exception:  # noqa: BLE001
-        return None
+def _resolve_tmux_session() -> str:
+    """The tmux session name of the pane this hook fired in, or "" if not in tmux."""
+    sess, _, _, _ = _resolve_tmux_context()
+    return sess
 
 
-def write_state(session: str, state: str, event: str, detail: str) -> None:
+def _pane_state_filename(session: str, pane_id: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9_-]", "", pane_id.lstrip("%"))
+    return f"{session}__p{clean}.json" if clean else f"{session}.json"
+
+
+def _read_state(session: str, pane_id: str = "") -> dict | None:
+    candidates = []
+    if pane_id:
+        candidates.append(os.path.join(AGENT_STATE_DIR, _pane_state_filename(session, pane_id)))
+    candidates.append(os.path.join(AGENT_STATE_DIR, session + ".json"))
+    for p in candidates:
+        try:
+            with open(p) as f:
+                rec = json.load(f)
+            if isinstance(rec, dict):
+                return rec
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+def write_state(
+    session: str,
+    state: str,
+    event: str,
+    detail: str,
+    *,
+    pane_id: str = "",
+    window_index: int | None = None,
+    pane_index: int | None = None,
+    provider_session_id: str = "",
+    transcript_path: str = "",
+    cwd: str = "",
+    agent: str = "claude",
+) -> None:
     os.makedirs(AGENT_STATE_DIR, mode=0o700, exist_ok=True)
     path = os.path.join(AGENT_STATE_DIR, session + ".json")
     now = time.time()
+    prev_session = _read_state(session)
+    prev_pane = _read_state(session, pane_id) if pane_id else prev_session
+    prev = prev_pane or prev_session
+
     since = now
-    prev = _read_state(session)
     if prev and prev.get("state") == state and prev.get("since"):
         since = prev["since"]   # keep the start time while the state holds
-    rec = {"state": state, "since": round(since, 3), "event": event,
-           "detail": detail, "ts": round(now, 3)}
+
+    # Carry forward transcript binding for the same pane across hooks that omit it
+    # (e.g., Stop / Notification), while immediately updating on SessionStart / resume.
+    eff_sid = provider_session_id or (str(prev.get("provider_session_id") or "") if prev else "")
+    eff_tp = transcript_path or (str(prev.get("transcript_path") or "") if prev else "")
+    eff_cwd = cwd or (str(prev.get("cwd") or "") if prev else "")
+    eff_agent = agent or (str(prev.get("agent") or "claude") if prev else "claude")
+
+    pane_entry: dict = {
+        "state": state,
+        "since": round(since, 3),
+        "event": event,
+        "detail": detail,
+        "ts": round(now, 3),
+        "agent": eff_agent,
+    }
+    if pane_id:
+        pane_entry["pane_id"] = pane_id
+    if window_index is not None:
+        pane_entry["window_index"] = window_index
+    if pane_index is not None:
+        pane_entry["pane_index"] = pane_index
+    if eff_sid:
+        pane_entry["provider_session_id"] = eff_sid
+    if eff_tp:
+        pane_entry["transcript_path"] = eff_tp
+    if eff_cwd:
+        pane_entry["cwd"] = eff_cwd
+
+    # Maintain multi-pane map inside the session file so a single tmux session running
+    # multiple agents in split panes never cross-binds transcripts.
+    panes_map: dict = {}
+    if isinstance(prev_session, dict) and isinstance(prev_session.get("panes"), dict):
+        panes_map = dict(prev_session["panes"])
+    if pane_id:
+        panes_map[pane_id] = dict(pane_entry)
+
+    rec = dict(pane_entry)
+    if panes_map:
+        rec["panes"] = panes_map
+
     tmp = f"{path}.tmp.{os.getpid()}"
     with open(tmp, "w") as f:
         json.dump(rec, f)
     os.replace(tmp, path)
+
+    if pane_id:
+        ppath = os.path.join(AGENT_STATE_DIR, _pane_state_filename(session, pane_id))
+        ptmp = f"{ppath}.tmp.{os.getpid()}"
+        with open(ptmp, "w") as f:
+            json.dump(pane_entry, f)
+        os.replace(ptmp, ppath)
 
 
 def hook_main(event: str) -> int:
@@ -636,15 +776,31 @@ def _hook_work(event: str) -> None:
     except Exception:  # noqa: BLE001
         payload = {}
     try:
-        session = _resolve_tmux_session()
+        session, pane_id, window_index, pane_index = _resolve_tmux_context()
         # Only record kore-managed sessions; the hooks are global but the server only ever
         # reads prefixed names, so a plain claude session on this machine stays untouched.
         if not session or not session.startswith(TMUX_PREFIX):
             return
-        state, detail = classify_hook(event, payload, _read_state(session))
+        state, detail = classify_hook(event, payload, _read_state(session, pane_id))
         if state is None:
             return
-        write_state(session, state, event or str(payload.get("hook_event_name") or ""), detail)
+        provider_session_id = str(payload.get("session_id") or payload.get("sessionId") or "").strip()
+        transcript_path = str(payload.get("transcript_path") or payload.get("transcriptPath") or "").strip()
+        cwd = str(payload.get("cwd") or "").strip()
+        agent = str(payload.get("agent") or "claude").strip() or "claude"
+        write_state(
+            session,
+            state,
+            event or str(payload.get("hook_event_name") or ""),
+            detail,
+            pane_id=pane_id,
+            window_index=window_index,
+            pane_index=pane_index,
+            provider_session_id=provider_session_id,
+            transcript_path=transcript_path,
+            cwd=cwd,
+            agent=agent,
+        )
     except Exception:  # noqa: BLE001 - a hook must never surface an error to Claude
         pass
 
@@ -732,6 +888,15 @@ def _exec(cmd: str, timeout: int) -> dict:
         return {"stdout": "", "stderr": f"command timed out after {timeout}s", "rc": 124}
 
 
+def _load_node_runtime():
+    """Lazy loader for kore.node_runtime (works under `python3 -I` and run-by-path)."""
+    pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if pkg_parent not in sys.path:
+        sys.path.insert(0, pkg_parent)
+    from kore import node_runtime as _nr  # noqa: PLC0415
+    return _nr
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -783,10 +948,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._json(404, {"ok": False, "error": f"no endpoint {parts.path!r}"})
 
-    # -- POST: /exec --------------------------------------------------------------
+    # -- POST: /exec /runtime -----------------------------------------------------
     def do_POST(self):  # noqa: N802
         parts = urlsplit(self.path)
-        if parts.path != "/exec":
+        if parts.path not in ("/exec", "/runtime"):
             return self._json(404, {"ok": False, "error": f"no endpoint {parts.path!r}"})
         if not self._authed({}, allow_query=False):
             return self._deny()
@@ -799,6 +964,16 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(raw.decode("utf-8") or "{}")
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             return self._json(400, {"ok": False, "error": f"bad JSON: {exc}"})
+        if parts.path == "/runtime":
+            if not isinstance(body, dict) or not isinstance(body.get("op"), str):
+                return self._json(400, {"ok": False, "error": "body needs a string 'op'"})
+            params = body.get("params") if isinstance(body.get("params"), dict) else {}
+            try:
+                nr = _load_node_runtime()
+                self._json(200, nr.dispatch(body["op"], params))
+            except Exception as exc:  # noqa: BLE001
+                self._json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+            return
         if not isinstance(body, dict) or not isinstance(body.get("cmd"), str):
             return self._json(400, {"ok": False, "error": "body needs a string 'cmd'"})
         timeout = int(body.get("timeout") or 30)
@@ -824,7 +999,23 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Accel-Buffering", "no")  # no proxy may batch the frames
         self.end_headers()
 
-        tap = PaneTap(session, hist, max_bytes, window=window, pane=pane)
+        backend = (q.get("backend") or [""])[0].strip()
+        use_pty = backend == "native-pty"
+        if not use_pty and window is None and pane is None:
+            try:
+                nr = _load_node_runtime()
+                if nr.pty_has(session):
+                    use_pty = True
+            except Exception:  # noqa: BLE001
+                pass
+        if use_pty:
+            pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            if pkg_parent not in sys.path:
+                sys.path.insert(0, pkg_parent)
+            from kore.backends.native_pty import NativePtyTap  # noqa: PLC0415
+            tap = NativePtyTap(session, runtime_dir=RUNTIME_DIR)
+        else:
+            tap = PaneTap(session, hist, max_bytes, window=window, pane=pane)
         last_beat = time.time()
 
         def emit(kind: str, payload: str = "") -> bool:

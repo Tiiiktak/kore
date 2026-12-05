@@ -10,6 +10,9 @@ import type { Labels, Session } from '@/lib/types'
 import { normUrl } from '@/lib/wm/web'
 import { StatusDot } from '@/components/StatusDot'
 import { DirPicker } from '@/components/DirPicker'
+import { Segmented } from '@/components/Segmented'
+import { getSessionPref, sessionPrefKey } from '@/lib/session-prefs'
+import type { AgentProvider } from '@/lib/chat/events'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { ScrollArea } from '@/components/ui/scroll-area'
@@ -93,14 +96,22 @@ export function pickSession(winId: string, s: Session, labels: Labels, prefix: s
   const ws = wmStore.active()
   const there = ws && listWins(ws.root).find((id) => id !== winId && wmStore.termKey(id) === key)
   if (there) wmStore.focus(there)
-  else
+  else {
+    const view =
+      s.runtime === 'structured'
+        ? 'chat'
+        : s.default_view ?? getSessionPref(sessionPrefKey(s.node_ip, s.name)).view ?? 'terminal'
     wmStore.setWin(winId, 'term', {
       node_ip: s.node_ip,
       name: s.name,
       writable: s.writable,
       label: sessName(s, labels, prefix),
       node: nodeName(s.node_ip, nodes, labels),
+      provider: s.provider,
+      runtime: s.runtime,
+      view,
     })
+  }
 }
 
 // Arrow-key navigation over a filtered list: ↑/↓ move the highlight, Enter opens it. Reset to
@@ -134,12 +145,19 @@ export function useWindowSessionCreate(opts: {
 }) {
   const { winId, prefix, labels, nodes, onPicked } = opts
   return useSessionCreate((hit) => {
+    const view =
+      hit.runtime === 'structured'
+        ? 'chat'
+        : hit.default_view ?? getSessionPref(sessionPrefKey(hit.node_ip, hit.name)).view ?? 'terminal'
     wmStore.setWin(winId, 'term', {
       node_ip: hit.node_ip,
       name: hit.name,
       writable: hit.writable,
       label: sessName(hit, labels, prefix),
       node: nodeName(hit.node_ip, nodes, labels),
+      provider: hit.provider,
+      runtime: hit.runtime,
+      view,
     })
     onPicked()
   })
@@ -377,6 +395,7 @@ function CreateSession({
   const [creating, setCreating] = useState(false)
   const [newName, setNewName] = useState('')
   const [cwd, setCwd] = useState('~')
+  const [provider, setProvider] = useState<AgentProvider>('claude')
   const ips = useMemo(() => Object.keys(nodes).sort((a, b) => (nodeOrder(a, nodes) < nodeOrder(b, nodes) ? -1 : 1)), [nodes])
   const [ip, setIp] = useState(() => (ctx && nodes[ctx.node_ip] ? ctx.node_ip : ips.find((i) => nodes[i]?.self) || ips[0] || ''))
   const target = ctx ? ctx.node_ip : ip
@@ -388,7 +407,7 @@ function CreateSession({
   }, [creating, ctxCwd])
 
   const submit = async () => {
-    const ok = await create.run(target, newName, cwd)
+    const ok = await create.run(target, newName, cwd, '', { provider })
     if (ok) {
       setCreating(false)
       setNewName('')
@@ -413,6 +432,18 @@ function CreateSession({
   return (
     <div className="flex flex-col gap-2">
       {!ctx && ips.length > 0 && <NodeChips ips={ips} ip={ip} setIp={setIp} nodes={nodes} labels={labels} />}
+      <Segmented
+        size="xs"
+        ariaLabel="选择 Agent"
+        value={provider}
+        onChange={setProvider}
+        className="self-start"
+        options={[
+          { value: 'claude', label: 'Claude' },
+          { value: 'agy', label: 'AGY' },
+          { value: 'shell', label: 'Shell' },
+        ]}
+      />
       <div className="flex gap-2">
         <Input
           value={newName}

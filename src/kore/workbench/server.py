@@ -1042,6 +1042,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._json(200, r)
             except koreops.KoreOpsError as exc:
                 self._json(403, {"ok": False, "refused": str(exc)})
+        elif path in ("/api/kore/chat/history", "/api/kore/chat/delta", "/api/kore/chat/capabilities"):
+            # Unified Chat API reads — guarded by WB token (NEVER reachable from /api/share/),
+            # isolated in koreops' read-agent child so NFS home mounts never stall the board.
+            try:
+                if path == "/api/kore/chat/capabilities":
+                    r = koreops.chat_capabilities(one("node_ip"))
+                elif path == "/api/kore/chat/history":
+                    bo_raw = one("before_offset", "")
+                    bo = _qint(bo_raw, 0, 0, 10_000_000_000) if bo_raw != "" else None
+                    r = koreops.chat_history(
+                        one("node_ip"), one("name"),
+                        limit=_qint(one("limit"), 80, 1, 500),
+                        before_offset=bo,
+                        pane=one("pane", ""),
+                    )
+                else:
+                    r = koreops.chat_delta(
+                        one("node_ip"), one("name"),
+                        offset=_qint(one("offset"), 0, 0, 10_000_000_000),
+                        inode=_qint(one("inode"), 0, 0, 10_000_000_000_000),
+                        after_seq=_qint(one("after_seq"), 0, 0, 10_000_000_000),
+                        pane=one("pane", ""),
+                    )
+                self._json(200, r)
+            except koreops.KoreOpsError as exc:
+                self._json(403, {"ok": False, "refused": str(exc)})
         elif path in ("/api/kore/read", "/api/kore/status"):
             verb = path.rsplit("/", 1)[1]
             kw = {"lines": _qint(one("lines"), 120, 1, 5000),
@@ -1672,6 +1698,35 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if s:
                 s["stop"].set()                 # the sub thread tears down + releases
 
+        chat_subs: dict = {}
+
+        def start_chat_sub(sid, node_ip, name, pane="", offset=0, inode=0, after_seq=0) -> None:
+            if not (isinstance(sid, str) and sid and len(sid) <= 128):
+                send_json({"t": "chat_err", "id": sid, "error": "bad chat subscription id"})
+                return
+            if not (isinstance(node_ip, str) and isinstance(name, str)
+                    and _IP_RE.match(node_ip) and _WS_NAME_RE.match(name)):
+                send_json({"t": "chat_err", "id": sid, "error": "invalid node_ip or session name"})
+                return
+            with subs_mu:
+                if sid in chat_subs:
+                    return
+                stop = threading.Event()
+                chat_subs[sid] = {"stop": stop}
+            threading.Thread(
+                target=self._ws_chat_sub,
+                args=(sid, node_ip, name, str(pane or ""), int(offset or 0),
+                      int(inode or 0), int(after_seq or 0), stop, chat_subs, subs_mu, send_json),
+                daemon=True,
+                name=f"wb-wschat-{sid[:20]}",
+            ).start()
+
+        def stop_chat_sub(sid) -> None:
+            with subs_mu:
+                s = chat_subs.get(sid)
+            if s:
+                s["stop"].set()
+
         def pinger() -> None:
             while not shutdown.wait(_WS_PING_S):
                 if not ws_send(0x9, b""):        # ping; a dead socket trips teardown
@@ -1722,25 +1777,115 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             start_sub(m.get("id"), m.get("node_ip"), m.get("name"), m.get("window"), m.get("pane"))
                         elif m.get("t") == "unsub":
                             stop_sub(m.get("id"))
+                        elif m.get("t") == "chat_sub":
+                            start_chat_sub(
+                                m.get("id"), m.get("node_ip"), m.get("name"),
+                                m.get("pane") or "", m.get("offset") or 0,
+                                m.get("inode") or 0, m.get("after_seq") or 0,
+                            )
+                        elif m.get("t") == "chat_unsub":
+                            stop_chat_sub(m.get("id"))
                 msg_op, msg_buf = 0, bytearray()   # message complete; reset the assembler
         except OSError:
             pass
         finally:
             shutdown.set()
             with subs_mu:
-                live = list(subs.values())
+                live = list(subs.values()) + list(chat_subs.values())
             for s in live:
                 s["stop"].set()
             # Give the sub threads a moment to kill their children + release counters.
             for _ in range(120):
                 with subs_mu:
-                    if not subs:
+                    if not subs and not chat_subs:
                         break
                 time.sleep(0.1)
             try:
                 sock.close()
             except OSError:
                 pass
+
+    def _ws_chat_sub(self, sid, node_ip, name, pane, offset, inode, after_seq,
+                     stop, chat_subs, subs_mu, send_json) -> None:
+        """Stream incremental ChatEvents for one session over the multiplexed WS."""
+        unsub_fn = None
+        try:
+            # Fast push path for local structured sessions (ACP / Claude stream-json)
+            br = state_mod.bridge()
+            full = koreops.full_name(name)
+            if node_ip == br._local_node_ip():
+                try:
+                    nr = br._load_node_runtime()
+                    srec = nr._find_structured(full)
+                    if srec is not None:
+                        mgr = nr.get_structured_manager()
+                        skey = str(srec["name"])
+                        if after_seq >= 0:
+                            backlog = mgr.get_history(skey, after_seq=after_seq, limit=200)
+                            evs = backlog.get("events") or []
+                            if evs:
+                                send_json({"t": "chat_delta", "id": sid, "events": evs,
+                                           "offset": evs[-1]["seq"], "inode": 0,
+                                           "status": srec.get("state", "idle"),
+                                           "transcript_bound": True})
+                        def _push(ev):
+                            if not stop.is_set():
+                                send_json({"t": "chat_event", "id": sid, "event": ev,
+                                           "offset": ev.get("seq", 0), "inode": 0})
+                        unsub_fn = mgr.subscribe(skey, _push)
+                        while not stop.wait(1.0):
+                            pass
+                        return
+                except Exception:  # noqa: BLE001 - fall through to delta polling
+                    pass
+
+            # Transcript-backed / remote path: adaptive isolated delta polling
+            cur_off, cur_ino, cur_seq = offset, inode, after_seq
+            while not stop.is_set():
+                try:
+                    d = koreops.chat_delta(node_ip, name, offset=cur_off, inode=cur_ino,
+                                           after_seq=cur_seq, pane=pane)
+                except koreops.KoreOpsError as exc:
+                    send_json({"t": "chat_err", "id": sid, "error": str(exc)})
+                    return
+                if not d.get("ok"):
+                    send_json({"t": "chat_err", "id": sid,
+                               "error": str(d.get("error") or "chat delta error")})
+                    if stop.wait(3.0):
+                        return
+                    continue
+                evs = d.get("events") or []
+                new_off = int(d.get("offset") or cur_off)
+                new_ino = int(d.get("inode") or cur_ino)
+                compacted = bool(d.get("compacted"))
+                status = str(d.get("status") or "idle")
+                if evs or compacted or new_off != cur_off or new_ino != cur_ino:
+                    cur_off, cur_ino = new_off, new_ino
+                    if evs:
+                        cur_seq = max(cur_seq, int(evs[-1].get("seq") or 0))
+                    send_json({
+                        "t": "chat_delta",
+                        "id": sid,
+                        "events": evs,
+                        "offset": cur_off,
+                        "inode": cur_ino,
+                        "size": d.get("size", 0),
+                        "compacted": compacted,
+                        "status": status,
+                    })
+                if stop.wait(0.8 if status == "busy" else 2.0):
+                    return
+        except Exception as exc:  # noqa: BLE001
+            send_json({"t": "chat_err", "id": sid, "error": f"{type(exc).__name__}: {exc}"})
+        finally:
+            if unsub_fn is not None:
+                try:
+                    unsub_fn()
+                except Exception:  # noqa: BLE001
+                    pass
+            with subs_mu:
+                chat_subs.pop(sid, None)
+            send_json({"t": "chat_end", "id": sid})
 
     def _ws_kill_child(self, child) -> None:
         if child is None:
@@ -2041,6 +2186,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 # the command is server-built from a fixed template. See _node_action_endpoint.
                 self._node_action_endpoint(path, raw)
                 return
+            if path.startswith("/api/kore/chat/"):
+                # Unified Chat WRITES (send / cancel / permission / handoff). Bearer-only +
+                # matching confirm string, never accessible via ?token= or /api/share/.
+                self._chat_write_endpoint(path, raw)
+                return
             verb = path.rsplit("/", 1)[1] if path.startswith("/api/kore/") else ""
             if verb not in koreops.WRITE_VERBS:
                 self._json(404, {"ok": False, "error": f"no write endpoint {path!r}"})
@@ -2062,6 +2212,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             params = {k: v for k, v in body.items()
                       if k in ("cwd", "role", "message", "key", "wait", "timeout",
+                               "provider", "runtime", "view", "resume_id",
                                # ROUND8: the keystroke batch, as hex codepoints. Checked
                                # by koreops HEX_RE / max_input_codepoints, not here — this
                                # whitelist decides what MAY be named, never what is valid.
@@ -2388,6 +2539,59 @@ class Handler(http.server.BaseHTTPRequestHandler):
             inner = join if action == "restart" else f"{px}kore upgrade{ver} && {join}"
         payload = f'sleep 1; {inner} >> "$HOME/.kore/action.log" 2>&1'
         return f"setsid sh -c {shlex.quote(payload)} </dev/null >/dev/null 2>&1 &"
+
+    def _chat_write_endpoint(self, path: str, raw: bytes) -> None:
+        """POST /api/kore/chat/{send,cancel,permission,handoff}. Bearer already verified.
+
+        Uses the exact same confirm discipline as other writes:
+        `confirm == "chat-<action>:<node_ip>:<full_name>"`.
+        """
+        action = path[len("/api/kore/chat/"):]
+        if action not in ("send", "cancel", "permission", "handoff"):
+            self._json(404, {"ok": False, "error": f"no chat write endpoint {path!r}"})
+            return
+        try:
+            body = json.loads(raw.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self._json(400, {"ok": False, "error": f"bad JSON body: {exc}"})
+            return
+        if not isinstance(body, dict):
+            self._json(400, {"ok": False, "error": "body must be a JSON object"})
+            return
+        node_ip = str(body.get("node_ip") or "")
+        name = str(body.get("name") or "")
+        want = f"chat-{action}:{node_ip}:{koreops.full_name(name) if name else ''}"
+        if str(body.get("confirm") or "") != want:
+            self._json(400, {"ok": False, "error": f"confirm must equal {want!r}",
+                             "hint": "a write has to name its own target"})
+            return
+        try:
+            if action == "send":
+                res = koreops.chat_send(
+                    node_ip, name, str(body.get("text") or ""),
+                    pane=str(body.get("pane") or ""), who=self._who(),
+                )
+            elif action == "cancel":
+                res = koreops.chat_cancel(node_ip, name, who=self._who())
+            elif action == "permission":
+                res = koreops.chat_permission(
+                    node_ip, name,
+                    str(body.get("request_id") or ""),
+                    str(body.get("decision") or "deny"),
+                    option_id=str(body.get("option_id") or ""),
+                    who=self._who(),
+                )
+            else:
+                res = koreops.chat_handoff(
+                    node_ip, name,
+                    str(body.get("target_runtime") or "structured"),
+                    mode=str(body.get("mode") or "resume"),
+                    new_name=str(body.get("new_name") or ""),
+                    who=self._who(),
+                )
+            self._json(200 if res.get("ok") else 400, res)
+        except koreops.KoreOpsError as exc:
+            self._json(403, {"ok": False, "refused": str(exc)})
 
     def _node_action_endpoint(self, path: str, raw: bytes) -> None:
         """POST /api/kore/{node,server}/{restart,upgrade}. Bearer already checked by do_POST.

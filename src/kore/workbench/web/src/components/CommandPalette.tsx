@@ -7,6 +7,7 @@ import {
   Import,
   Keyboard,
   LayoutGrid,
+  MessageSquare,
   Monitor,
   Moon,
   Pencil,
@@ -28,6 +29,7 @@ import { STATE_LABEL, buildNodes, emptyLabels, nodeName, nodeOrder, sessKey, ses
 import { kPost } from '@/lib/api'
 import { effectiveState, markActed } from '@/lib/seen'
 import { setTheme } from '@/lib/theme'
+import { getSessionPref, sessionPrefKey } from '@/lib/session-prefs'
 import { setUi } from '@/lib/ui'
 import { wmStore } from '@/lib/wm/store'
 import { focusedTerm, tmuxManage } from '@/lib/wm/tmux'
@@ -99,6 +101,9 @@ export function CommandPalette() {
         writable: sess.writable,
         label: sessName(sess, labels, prefix),
         node: nodeName(sess.node_ip, nodes, labels),
+        view: sess.default_view,
+        provider: sess.provider,
+        runtime: sess.runtime,
       })
 
     // Cycle through the sessions in a state, starting after the one in focus — the core loop
@@ -133,7 +138,12 @@ export function CommandPalette() {
 
     // the session in the focused window
     const ft = stage ? focusedTerm() : null
-    const cur = ft && sessions.find((x) => x.node_ip === ft.node_ip && x.name === ft.name)
+    const focusedWin = stage && focused ? s.wins[focused] : null
+    const focusedTermWin = focusedWin && focusedWin.type === 'term' && focusedWin.state.node_ip ? focusedWin : null
+    const cur =
+      focusedTermWin &&
+      sessions.find((x) => x.node_ip === focusedTermWin.state.node_ip && x.name === focusedTermWin.state.name)
+    const focusedRuntime = cur?.runtime || (focusedTermWin?.state.runtime as string | undefined) || 'tmux'
     if (cur) {
       const nm = sessName(cur, labels, prefix)
       list.push(
@@ -167,6 +177,23 @@ export function CommandPalette() {
       )
     }
     if (focused && stage) {
+      if (focusedTermWin && focusedRuntime !== 'structured') {
+        const curView: 'terminal' | 'chat' =
+          (focusedTermWin.state.view as 'terminal' | 'chat' | undefined) ||
+          getSessionPref(sessionPrefKey(focusedTermWin.state.node_ip as string, focusedTermWin.state.name as string)).view ||
+          cur?.default_view ||
+          'terminal'
+        const nextView: 'terminal' | 'chat' = curView === 'chat' ? 'terminal' : 'chat'
+        list.push({
+          id: 'toggleview',
+          group: '当前窗口',
+          label: '切换对话 / 终端视图',
+          sub: nextView === 'chat' ? '切到会话' : '切到终端',
+          icon: nextView === 'chat' ? MessageSquare : TerminalSquare,
+          keywords: 'toggle view chat terminal duihua huihua zhongduan qiehuan',
+          run: () => wmStore.setWinView(focused, nextView),
+        })
+      }
       list.push(
         { id: 'splitrow', group: '当前窗口', label: '左右并排一个新窗口', icon: Columns2, keywords: 'split row side by side zuoyou bingpai fenping', run: () => wmStore.split(focused, 'row') },
         { id: 'splitcol', group: '当前窗口', label: '上下并排一个新窗口', icon: Rows2, keywords: 'split col stack shangxia bingpai fenping', run: () => wmStore.split(focused, 'col') },

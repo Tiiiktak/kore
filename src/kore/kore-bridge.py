@@ -174,6 +174,31 @@ def _sh_http(node_ip: str, cmd: str, timeout: int = 30) -> dict[str, Any]:
             "rc": int(r.get("rc", 0))}
 
 
+def _load_node_runtime():
+    pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if pkg_parent not in sys.path:
+        sys.path.insert(0, pkg_parent)
+    from kore import node_runtime as _nr  # noqa: PLC0415
+    return _nr
+
+
+def node_runtime_call(
+    node_ip: str,
+    op: str,
+    params: dict[str, Any] | None = None,
+    timeout: int = 30,
+) -> dict[str, Any]:
+    """Invoke a per-node runtime op (chat/structured/native-pty) locally or via HTTP /runtime."""
+    validate_ip(node_ip)
+    if node_ip == _local_node_ip():
+        return _load_node_runtime().dispatch(op, params or {})
+    url = resolve_agent_url(node_ip)
+    r = _agent_post(url, "/runtime", {"op": op, "params": params or {}}, timeout + 15)
+    if not isinstance(r, dict):
+        return {"ok": False, "error": f"agent {url} /runtime returned non-JSON-object"}
+    return r
+
+
 # ----------------------------------------------------------------- HTTP transport
 #
 # stdlib urllib only — the engine stays import-light and a client agent is reached over a
@@ -621,14 +646,30 @@ def save_registry(reg: dict[str, Any]) -> None:
         _reg_cache["data"], _reg_cache["sig"] = dict(reg), None
 
 
-def register(name: str, node_ip: str, cwd: str, role: str) -> None:
+def register(
+    name: str,
+    node_ip: str,
+    cwd: str,
+    role: str,
+    *,
+    provider: str = "",
+    runtime: str = "",
+    view: str = "",
+) -> None:
     reg = _read_registry_file()
-    reg[name] = {
+    entry: dict[str, Any] = {
         "node_ip": node_ip,
         "cwd": cwd,
         "role": role,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
+    if provider:
+        entry["provider"] = provider
+    if runtime:
+        entry["runtime"] = runtime
+    if view:
+        entry["default_view"] = view
+    reg[name] = entry
     save_registry(reg)
 
 
@@ -810,53 +851,141 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
             unreachable.append(ip)
             log(f"list: {ip} unreachable: {exc!r}")
             continue
-        if "NONE" in r["stdout"]:
-            continue
-        facts = jm.get(ip, {})
-        states = node_hook_states(ip)   # one round-trip; hook records for all this node's sessions
-        for line in r["stdout"].strip().splitlines():
-            parts = line.split("\t")
-            name = parts[0].strip()
-            if not name:
-                continue
-            windows = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
-            panes = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
-            command = parts[3] if len(parts) > 3 else ""
-            live_cwd = parts[4] if len(parts) > 4 else ""
-            title = "\t".join(parts[5:]) if len(parts) > 5 else ""
+        if "NONE" not in r["stdout"]:
+            facts = jm.get(ip, {})
+            states = node_hook_states(ip)   # one round-trip; hook records for all this node's sessions
+            for line in r["stdout"].strip().splitlines():
+                parts = line.split("\t")
+                name = parts[0].strip()
+                if not name:
+                    continue
+                windows = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+                panes = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+                command = parts[3] if len(parts) > 3 else ""
+                live_cwd = parts[4] if len(parts) > 4 else ""
+                title = "\t".join(parts[5:]) if len(parts) > 5 else ""
 
-            pane = ""
-            try:
-                pane = capture(ip, name, 40)
-            except Exception:  # noqa: BLE001
-                pass
-            entry = {
-                "name": name,
-                "node_ip": ip,
-                "job_name": facts.get("job_name", ""),
-                "gpus": facts.get("gpus", 0),
-                "role": (reg.get(name) or {}).get("role", ""),
-                "cwd": (reg.get(name) or {}).get("cwd", ""),
-                "state": session_state(ip, name, pane, states),
-                # live tmux facts for the overview cards (active pane of the active window)
-                "windows": windows,
-                "panes": panes,
-                "command": command,
-                "live_cwd": live_cwd,
-                "title": title,
-            }
-            # Surface the hook record's idle-stretch identity so the board can show a one-shot
-            # "刚干完，去看看" indicator that clears once the user opens the session. `since`
-            # marks when this idle/busy stretch began (stable across idle-prompt nudges).
-            rec = states.get(name)
-            if isinstance(rec, dict):
-                if rec.get("since") is not None:
-                    entry["state_since"] = rec["since"]
-                if rec.get("detail"):
-                    entry["state_detail"] = rec["detail"]
-            if with_summary:
-                entry["summary"] = summarize(ip, name)
-            sessions.append(entry)
+                pane = ""
+                try:
+                    pane = capture(ip, name, 40)
+                except Exception:  # noqa: BLE001
+                    pass
+                reg_rec = reg.get(name) or {}
+                rec = states.get(name)
+                hook_agent = str(rec.get("agent") or "") if isinstance(rec, dict) else ""
+                cmd_low = f"{command} {title}".lower()
+                detected_provider = (
+                    hook_agent
+                    or str(reg_rec.get("provider") or "")
+                    or ("agy" if "agy" in cmd_low or "antigravity" in cmd_low
+                        else "codex" if "codex" in cmd_low
+                        else "claude" if "claude" in cmd_low
+                        else "shell")
+                )
+                has_transcript = bool(isinstance(rec, dict) and rec.get("transcript_path"))
+                entry = {
+                    "name": name,
+                    "node_ip": ip,
+                    "job_name": facts.get("job_name", ""),
+                    "gpus": facts.get("gpus", 0),
+                    "role": reg_rec.get("role", ""),
+                    "cwd": reg_rec.get("cwd", ""),
+                    "state": session_state(ip, name, pane, states),
+                    # live tmux facts for the overview cards (active pane of the active window)
+                    "windows": windows,
+                    "panes": panes,
+                    "command": command,
+                    "live_cwd": live_cwd,
+                    "title": title,
+                    "provider": detected_provider,
+                    "runtime": "tmux",
+                    "default_view": str(reg_rec.get("default_view") or "terminal"),
+                    "has_transcript": has_transcript,
+                    "chat_capable": has_transcript or detected_provider in ("claude", "agy", "codex"),
+                }
+                # Surface the hook record's idle-stretch identity so the board can show a one-shot
+                # "刚干完，去看看" indicator that clears once the user opens the session. `since`
+                # marks when this idle/busy stretch began (stable across idle-prompt nudges).
+                if isinstance(rec, dict):
+                    if rec.get("since") is not None:
+                        entry["state_since"] = rec["since"]
+                    if rec.get("detail"):
+                        entry["state_detail"] = rec["detail"]
+                    if rec.get("provider_session_id"):
+                        entry["provider_session_id"] = str(rec["provider_session_id"])
+                    if rec.get("pane_id"):
+                        entry["pane_id"] = str(rec["pane_id"])
+                if with_summary:
+                    entry["summary"] = summarize(ip, name)
+                sessions.append(entry)
+
+        # Merge node-local Structured (ACP / Claude stream-json) and Native PTY sessions
+        try:
+            extra = node_runtime_call(ip, "list_extra_sessions", {}, timeout=10)
+        except Exception:  # noqa: BLE001 - older client agents without /runtime
+            extra = {}
+        if isinstance(extra, dict) and extra.get("ok"):
+            facts = jm.get(ip, {})
+            seen_names = {s["name"] for s in sessions if s["node_ip"] == ip}
+            for sr in extra.get("structured") or []:
+                sname = str(sr.get("name") or "").strip()
+                if not sname:
+                    continue
+                full = sname if sname.startswith(TMUX_PREFIX) else TMUX_PREFIX + sname
+                if full in seen_names:
+                    continue
+                seen_names.add(full)
+                reg_rec = reg.get(full) or {}
+                sessions.append({
+                    "name": full,
+                    "node_ip": ip,
+                    "job_name": facts.get("job_name", ""),
+                    "gpus": facts.get("gpus", 0),
+                    "role": str(sr.get("role") or reg_rec.get("role") or ""),
+                    "cwd": str(sr.get("cwd") or reg_rec.get("cwd") or ""),
+                    "state": str(sr.get("state") or "idle"),
+                    "windows": 1,
+                    "panes": 1,
+                    "command": f"{sr.get('provider', 'agy')} (structured)",
+                    "live_cwd": str(sr.get("cwd") or ""),
+                    "title": f"{sr.get('provider', 'agy')} chat",
+                    "provider": str(sr.get("provider") or "agy"),
+                    "runtime": "structured",
+                    "default_view": "chat",
+                    "provider_session_id": str(sr.get("provider_session_id") or ""),
+                    "has_transcript": True,
+                    "chat_capable": True,
+                })
+            for pr in extra.get("native_pty") or []:
+                pname = str(pr.get("name") or "").strip()
+                if not pname:
+                    continue
+                full = pname if pname.startswith(TMUX_PREFIX) else TMUX_PREFIX + pname
+                if full in seen_names:
+                    continue
+                seen_names.add(full)
+                reg_rec = reg.get(full) or {}
+                prov = str(pr.get("provider") or reg_rec.get("provider") or "shell")
+                pstatus = str(pr.get("status") or "running")
+                sessions.append({
+                    "name": full,
+                    "node_ip": ip,
+                    "job_name": facts.get("job_name", ""),
+                    "gpus": facts.get("gpus", 0),
+                    "role": str(pr.get("role") or reg_rec.get("role") or ""),
+                    "cwd": str(pr.get("cwd") or reg_rec.get("cwd") or ""),
+                    "state": "idle" if pstatus == "running" else "dead",
+                    "windows": 1,
+                    "panes": 1,
+                    "command": f"{prov} (pty)",
+                    "live_cwd": str(pr.get("cwd") or ""),
+                    "title": f"{prov} pty",
+                    "provider": prov,
+                    "runtime": "native-pty",
+                    "default_view": str(pr.get("default_view") or reg_rec.get("default_view") or "terminal"),
+                    "has_transcript": False,
+                    "chat_capable": prov in ("claude", "agy", "codex"),
+                })
 
     result: dict[str, Any] = {"ok": True, "session_count": len(sessions), "sessions": sessions}
     if unreachable:
@@ -960,38 +1089,112 @@ def tmux_manage(node_ip: str, name: str, action: str, window: int | None = None,
             "error": "" if rc == 0 else (r.get("stdout") or "").strip()[:200]}
 
 
-def kore_start(node_ip: str, name: str, cwd: str = "~", role: str = "", claude_path: str = "") -> dict[str, Any]:
+def kore_start(
+    node_ip: str,
+    name: str,
+    cwd: str = "~",
+    role: str = "",
+    claude_path: str = "",
+    *,
+    provider: str = "claude",
+    runtime: str = "tmux",
+    view: str = "terminal",
+    resume_id: str = "",
+) -> dict[str, Any]:
     validate_ip(node_ip)
     name = norm_name(name)
+    provider = (provider or "claude").strip().lower()
+    runtime = (runtime or "tmux").strip().lower()
+    view = (view or ("chat" if runtime == "structured" else "terminal")).strip().lower()
+    target = cwd if cwd == "~" or cwd.startswith("/") else f"~/{cwd}"
+
     with session_lock(node_ip, name):
+        if runtime == "structured":
+            res = node_runtime_call(node_ip, "chat_create", {
+                "name": name,
+                "provider": provider if provider in ("agy", "claude") else "agy",
+                "cwd": target,
+                "role": role,
+                "resume_id": resume_id,
+            }, timeout=30)
+            if not res.get("ok"):
+                return {"ok": False, "error": str(res.get("error") or "structured session create failed"), "name": name}
+            register(name, node_ip, cwd, role, provider=provider, runtime="structured", view="chat")
+            return {
+                "ok": True,
+                "name": name,
+                "node_ip": node_ip,
+                "cwd": cwd,
+                "role": role,
+                "provider": provider,
+                "runtime": "structured",
+                "default_view": "chat",
+                "state": "created",
+                "session": res.get("session"),
+            }
+
+        if runtime == "native-pty":
+            res = node_runtime_call(node_ip, "pty_create", {
+                "name": name,
+                "provider": provider,
+                "cwd": target,
+                "role": role,
+                "view": view,
+                "resume_id": resume_id,
+            }, timeout=30)
+            if not res.get("ok"):
+                return {"ok": False, "error": str(res.get("error") or "native-pty create failed"), "name": name}
+            register(name, node_ip, cwd, role, provider=provider, runtime="native-pty", view=view)
+            return {
+                "ok": True,
+                "name": name,
+                "node_ip": node_ip,
+                "cwd": cwd,
+                "role": role,
+                "provider": provider,
+                "runtime": "native-pty",
+                "default_view": view,
+                "state": "created",
+                "session": res.get("session"),
+            }
+
         if has_session(node_ip, name):
             return {"ok": False, "error": f"session {name!r} already exists on {node_ip}", "name": name}
 
-        target = cwd if cwd == "~" or cwd.startswith("/") else f"~/{cwd}"
-        claude = claude_path or "claude"
-        # IS_SANDBOX=1 is what lets Claude Code run as root with --dangerously-skip-permissions;
-        # worker nodes are expected to be isolated containers.
-        # cwd and claude_path come from a caller (an LLM over MCP, or the workbench)
-        # and both land in a remote shell, so quote them instead of interpolating:
-        # a cwd of `/tmp'; rm -rf /x #` used to break straight out of send-keys' quotes.
-        inner = (f"cd {quote_path(target)} && IS_SANDBOX=1 {shlex.quote(claude)} "
-                 f"--dangerously-skip-permissions")
-        # Only TYPE the launch command into the pane — do NOT press Enter, and do nothing
-        # else afterwards (no trust-folder auto-confirm, no readiness polling). The human runs
-        # it from the terminal when ready. (`echo OK` runs in the node's outer shell, not the
-        # pane, so it just confirms new-session + send-keys succeeded.)
-        cmd = (
-            f"tmux new-session -d -s {name} -c {quote_path(target)} && "
-            f"tmux send-keys -t {name} {shlex.quote(inner)} && echo OK"
-        )
+        inner = ""
+        if provider == "claude":
+            claude = claude_path or "claude"
+            # IS_SANDBOX=1 is what lets Claude Code run as root with --dangerously-skip-permissions;
+            # worker nodes are expected to be isolated containers.
+            inner = (f"cd {quote_path(target)} && IS_SANDBOX=1 {shlex.quote(claude)} "
+                     f"--dangerously-skip-permissions")
+            if resume_id:
+                inner += f" --resume {shlex.quote(resume_id)}"
+        elif provider == "agy":
+            inner = f"cd {quote_path(target)} && agy"
+            if resume_id:
+                inner += f" --resume {shlex.quote(resume_id)}"
+        elif provider == "codex":
+            inner = f"cd {quote_path(target)} && codex"
+        # For provider == "shell", leave a clean interactive shell in target cwd.
+
+        if inner:
+            # Only TYPE the launch command into the pane — do NOT press Enter.
+            cmd = (
+                f"tmux new-session -d -s {name} -c {quote_path(target)} && "
+                f"tmux send-keys -t {name} {shlex.quote(inner)} && echo OK"
+            )
+        else:
+            cmd = f"tmux new-session -d -s {name} -c {quote_path(target)} && echo OK"
         r = sh(node_ip, cmd, 30)
         if "OK" not in r["stdout"]:
             return {"ok": False, "error": (r["stderr"] or r["stdout"] or "tmux new-session failed").strip()}
 
-        register(name, node_ip, cwd, role)
+        register(name, node_ip, cwd, role, provider=provider, runtime="tmux", view=view)
         return {"ok": True, "name": name, "node_ip": node_ip, "cwd": cwd, "role": role,
+                "provider": provider, "runtime": "tmux", "default_view": view,
                 "state": "created",
-                "note": "启动命令已输入 tmux 会话但未回车；在终端里按 Enter 即可启动 Claude Code"}
+                "note": "启动命令已输入 tmux 会话但未回车；在终端里按 Enter 即可启动" if inner else "Shell 会话已创建"}
 
 
 def kore_send(node_ip: str, name: str, message: str, wait: bool = True, timeout: int = 600) -> dict[str, Any]:
@@ -1063,6 +1266,24 @@ def kore_status(node_ip: str, name: str) -> dict[str, Any]:
     validate_ip(node_ip)
     name = norm_name(name)
     if not has_session(node_ip, name):
+        try:
+            extra = node_runtime_call(node_ip, "list_extra_sessions", {}, timeout=10)
+            if isinstance(extra, dict) and extra.get("ok"):
+                for sr in extra.get("structured") or []:
+                    sn = str(sr.get("name") or "")
+                    if sn == name or (TMUX_PREFIX + sn) == name:
+                        return {"ok": True, "name": name, "tmux": False, "runtime": "structured",
+                                "provider": sr.get("provider", "agy"), "claude": sr.get("provider") == "claude",
+                                "state": str(sr.get("state") or "idle")}
+                for pr in extra.get("native_pty") or []:
+                    pn = str(pr.get("name") or "")
+                    if pn == name or (TMUX_PREFIX + pn) == name:
+                        st = "idle" if pr.get("status") == "running" else "dead"
+                        return {"ok": True, "name": name, "tmux": False, "runtime": "native-pty",
+                                "provider": pr.get("provider", "shell"), "claude": pr.get("provider") == "claude",
+                                "state": st}
+        except Exception:  # noqa: BLE001
+            pass
         return {"ok": True, "name": name, "tmux": False, "claude": False, "state": "dead"}
     r = sh(
         node_ip,
@@ -1139,11 +1360,22 @@ def kore_stop(node_ip: str, name: str) -> dict[str, Any]:
     validate_ip(node_ip)
     name = norm_name(name)
     with session_lock(node_ip, name):
-        r = sh(node_ip, f"tmux kill-session -t {name} 2>&1 && echo OK || echo FAIL", 20)
-        if "OK" in r["stdout"]:
+        if has_session(node_ip, name):
+            r = sh(node_ip, f"tmux kill-session -t {name} 2>&1 && echo OK || echo FAIL", 20)
+            if "OK" in r["stdout"]:
+                unregister(name)
+                return {"ok": True, "name": name, "action": "stopped"}
+            return {"ok": False, "error": (r["stdout"] or "kill-session failed").strip()}
+        # Try stopping structured or native-pty session if not in tmux
+        sr = node_runtime_call(node_ip, "chat_stop", {"session": name}, timeout=15)
+        if sr.get("ok"):
             unregister(name)
-            return {"ok": True, "name": name, "action": "stopped"}
-        return {"ok": False, "error": (r["stdout"] or "kill-session failed").strip()}
+            return {"ok": True, "name": name, "action": "stopped", "runtime": "structured"}
+        pr = node_runtime_call(node_ip, "pty_kill", {"session": name}, timeout=15)
+        if pr.get("ok"):
+            unregister(name)
+            return {"ok": True, "name": name, "action": "stopped", "runtime": "native-pty"}
+        return {"ok": False, "error": f"session {name!r} not found on {node_ip}"}
 
 
 def node_run(node_ip: str, command: str, timeout: int = 120) -> dict[str, Any]:

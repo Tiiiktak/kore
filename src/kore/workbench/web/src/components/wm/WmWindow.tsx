@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
-import { ChevronDown, Columns2, LayoutPanelLeft, RotateCw, Rows2, X } from 'lucide-react'
+import { ChevronDown, Columns2, LayoutPanelLeft, MessageSquare, RotateCw, Rows2, Terminal, X } from 'lucide-react'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { TerminalView } from '@/components/terminal/TerminalView'
+import { ChatView } from '@/components/chat/ChatView'
+import { Segmented } from '@/components/Segmented'
 import { BrowserView } from './BrowserView'
 import { FilesView } from './FilesView'
 import { Launcher } from './Launcher'
@@ -11,12 +13,15 @@ import { ShareMenu } from './ShareMenu'
 import { PaneGrid } from './PaneGrid'
 import { TmuxStatusBar } from './TmuxStatusBar'
 import { Hint } from '@/components/Hint'
+import { useRosterCtx } from '@/lib/roster-context'
+import { getSessionPref, sessionPrefKey } from '@/lib/session-prefs'
 import { wmStore, winSub, winTitle } from '@/lib/wm/store'
 import { WM_MIN_H, WM_MIN_W, type Rect } from '@/lib/wm/tree'
 import { cn } from '@/lib/utils'
 
 export function WmWindow({ rect, active, mobile = false }: { rect: Rect; active: boolean; mobile?: boolean }) {
   const win = wmStore.get().wins[rect.win]
+  const { roster, refresh } = useRosterCtx()
   const [reloadKey, setReloadKey] = useState(0)
   const [switchOpen, setSwitchOpen] = useState(false)
   if (!win) return null
@@ -26,11 +31,25 @@ export function WmWindow({ rect, active, mobile = false }: { rect: Rect; active:
   const canRow = mobile || rect.w >= 2 * WM_MIN_W + 6
   const canCol = mobile || rect.h >= 2 * WM_MIN_H + 6
 
+  const session =
+    isTerm && !isEmpty
+      ? roster?.sessions?.find((s) => s.node_ip === win.state.node_ip && s.name === win.state.name)
+      : undefined
+  const provider = session?.provider || (win.state.provider as string | undefined)
+  const runtime = session?.runtime || (win.state.runtime as string | undefined) || 'tmux'
+  const isStructured = runtime === 'structured'
+  const view: 'terminal' | 'chat' = isStructured
+    ? 'chat'
+    : (win.state.view as 'terminal' | 'chat' | undefined) ||
+      (isTerm && !isEmpty ? getSessionPref(sessionPrefKey(win.state.node_ip, win.state.name)).view : undefined) ||
+      session?.default_view ||
+      'terminal'
+
   // tmux-style status bar (session name + window tabs + clock). Rendered INSIDE the terminal
   // subtree — above the mobile key row, not below it — so the key row stays pinned to the
-  // bottom edge / soft keyboard. Terminals only.
+  // bottom edge / soft keyboard. Terminals only (hidden in chat view and for native-pty).
   const statusBar =
-    isTerm && !isEmpty ? (
+    isTerm && !isEmpty && view !== 'chat' && runtime !== 'native-pty' ? (
       <TmuxStatusBar winId={rect.win} nodeIp={win.state.node_ip} name={win.state.name} label={winTitle(win)} window={win.state.window} />
     ) : null
 
@@ -61,10 +80,46 @@ export function WmWindow({ rect, active, mobile = false }: { rect: Rect; active:
         </Popover>
 
         {isTerm && !isEmpty && (
+          isStructured ? (
+            <span className="bg-muted text-muted-foreground shrink-0 rounded-md px-1.5 py-0.5 text-[11px] font-medium">
+              原生对话
+            </span>
+          ) : (
+            <Segmented
+              size="xs"
+              ariaLabel="切换终端或会话视图"
+              value={view}
+              onChange={(nextView) => wmStore.setWinView(rect.win, nextView)}
+              options={[
+                {
+                  value: 'terminal',
+                  title: '终端视图',
+                  label: (
+                    <>
+                      <Terminal className="size-3" />
+                      <span className="hidden sm:inline">终端</span>
+                    </>
+                  ),
+                },
+                {
+                  value: 'chat',
+                  title: '会话视图',
+                  label: (
+                    <>
+                      <MessageSquare className="size-3" />
+                      <span className="hidden sm:inline">会话</span>
+                    </>
+                  ),
+                },
+              ]}
+            />
+          )
+        )}
+        {isTerm && !isEmpty && view !== 'chat' && runtime === 'tmux' && (
           <WindowSwitcher nodeIp={win.state.node_ip} name={win.state.name} winId={rect.win} current={win.state.window} currentPane={win.state.pane} />
         )}
         {isTerm && !isEmpty && <ShareMenu nodeIp={win.state.node_ip} name={win.state.name} />}
-        {isTerm && !isEmpty && (
+        {isTerm && !isEmpty && view !== 'chat' && (
           <Hint label="重连">
             <button
               onClick={() => setReloadKey((k) => k + 1)}
@@ -89,6 +144,27 @@ export function WmWindow({ rect, active, mobile = false }: { rect: Rect; active:
       <div className="relative min-h-0 flex-1">
         {isEmpty ? (
           <Launcher winId={rect.win} />
+        ) : isTerm && view === 'chat' ? (
+          <ChatView
+            nodeIp={win.state.node_ip}
+            name={win.state.name}
+            writable={session ? session.writable : !!win.state.writable}
+            provider={provider}
+            runtime={runtime}
+            pane={session?.pane_id}
+            active={active}
+            onSwitchToTerminal={() => wmStore.setWinView(rect.win, 'terminal')}
+            onHandoffComplete={(newName) => {
+              refresh()
+              wmStore.openSession({
+                node_ip: win.state.node_ip,
+                name: newName,
+                writable: true,
+                node: win.state.node,
+                view: 'chat',
+              })
+            }}
+          />
         ) : isTerm && win.state.window != null && win.state.pane == null ? (
           // A window is selected without pinning one pane → mirror the whole window (all panes
           // laid out by tmux geometry). reloadKey remounts via key.

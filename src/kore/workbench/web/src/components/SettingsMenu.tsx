@@ -3,7 +3,8 @@ import { ChevronRight, Monitor, Moon, Settings, Sun } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { applyTheme, getTheme, setTheme, type Theme } from '@/lib/theme'
-import { fontGet, fontSet, rendererGet, type Renderer } from '@/lib/term/settings'
+import { fontGet, fontSet, mouseModeGet, mouseModeSet, rendererGet, type MouseMode, type Renderer } from '@/lib/term/settings'
+import { Segmented } from '@/components/Segmented'
 import { canNotify, requestNotifyPermission, setNotifySettings, useNotifySettings } from '@/lib/notify'
 import { setMode, useTabGroups, type GroupMode } from '@/lib/tabgroups'
 import { broadcastTerminalSettings } from '@/lib/term/terminal'
@@ -201,6 +202,7 @@ export function SettingsMenu() {
   const [open, setOpen] = useState(false)
   const [theme, setThemeState] = useState<Theme>(getTheme)
   const [renderer, setRendererState] = useState<Renderer>(rendererGet)
+  const [mouseMode, setMouseModeState] = useState<MouseMode>(mouseModeGet)
   const [font, setFontState] = useState<number>(fontGet)
 
   useEffect(() => {
@@ -223,6 +225,11 @@ export function SettingsMenu() {
     setRendererState(v)
     broadcastTerminalSettings()
   }
+  const pickMouseMode = (v: MouseMode) => {
+    const next = mouseModeSet(v)
+    setMouseModeState(next)
+    broadcastTerminalSettings()
+  }
   const bumpFont = (d: number) => {
     const v = fontSet(font + d)
     setFontState(v)
@@ -234,7 +241,10 @@ export function SettingsMenu() {
       open={open}
       onOpenChange={(v) => {
         setOpen(v)
-        if (v) setThemeState(getTheme()) // the ⌘K palette can change it too
+        if (v) {
+          setThemeState(getTheme()) // the ⌘K palette can change it too
+          setMouseModeState(mouseModeGet())
+        }
       }}
     >
       <PopoverTrigger asChild>
@@ -252,6 +262,20 @@ export function SettingsMenu() {
               <Seg value={renderer} options={RENDERERS} onPick={pickRenderer} />
             </Row>
             <p className="text-muted-foreground text-[11px] leading-relaxed">WebGL 在非整数缩放下字缘会发虚；「自动」会在那时改用 DOM。</p>
+          </div>
+          <div className="flex flex-col gap-1">
+            <Row label="终端鼠标">
+              <Segmented
+                ariaLabel="终端鼠标模式"
+                value={mouseMode}
+                onChange={pickMouseMode}
+                options={[
+                  { value: 'select', label: '文本选择' },
+                  { value: 'native', label: '原生透传' },
+                ]}
+              />
+            </Row>
+            <p className="text-muted-foreground text-[11px] leading-relaxed">「文本选择」方便直接拖选复制；「原生透传」将点击和滚轮交给应用。</p>
           </div>
           <Row label="终端字号">
             <div className="flex items-center gap-1">

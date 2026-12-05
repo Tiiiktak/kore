@@ -19,6 +19,7 @@ export function focusedTerm(): FocusedTerm | null {
   if (!ws || !ws.focused) return null
   const w = wmStore.get().wins[ws.focused]
   if (!w || w.type !== 'term' || !w.state.node_ip) return null
+  if (w.state.view === 'chat' || w.state.runtime === 'structured') return null
   return { winId: ws.focused, node_ip: w.state.node_ip, name: w.state.name, window: w.state.window, pane: w.state.pane, writable: !!w.state.writable }
 }
 

@@ -1,0 +1,575 @@
+"""Per-node unified runtime dispatcher for Kore (Chat Transcripts, Structured Agents, Native PTY).
+
+Runs identically in-process on the server's own host AND behind `kore-agent.py`'s
+authenticated `/runtime` endpoint on remote client nodes — keeping local and remote
+behavior 100% identical with pure Python stdlib.
+
+NFS/GPFS safety:
+- All hot state (structured event ledgers, PTY sockets/logs, hook state) lives strictly
+  under host-local `KORE_RUNTIME_DIR` (default `/tmp/kore-<uid>`).
+- Transcript JSONL reads resolve explicit hook/provider paths (no recursive `$HOME`
+  globs) and fail closed on path traversal or symlink escape.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import shutil
+import tempfile
+import threading
+import time
+from typing import Any
+
+from kore.backends.base import (
+    SessionSpec,
+    build_provider_command,
+    normalize_session_name,
+)
+from kore.backends.native_pty import NativePtyBackend, NativePtyClient, pty_runtime_dir
+from kore.chat.registry import detect_provider, read_chat_delta, read_chat_history
+from kore.chat.runtime.acp import probe_agy_acp
+from kore.chat.runtime.manager import (
+    OwnershipConflictError,
+    SessionNotFoundError,
+    StructuredSessionManager,
+)
+from kore.chat.transcript import resolve_provider_transcript
+
+_MANAGER_LOCK = threading.Lock()
+_MANAGER: StructuredSessionManager | None = None
+_MANAGER_DIR: str = ""
+
+_CAP_LOCK = threading.Lock()
+_CAP_CACHE: dict[str, Any] = {"at": 0.0, "data": None}
+_CAP_TTL_S = 60.0
+
+_PANE_CLEAN_RE = re.compile(r"[^A-Za-z0-9_-]")
+
+
+def runtime_dir() -> str:
+    return os.environ.get("KORE_RUNTIME_DIR") or os.path.join(
+        tempfile.gettempdir(), f"kore-{os.getuid()}"
+    )
+
+
+def agent_state_dir() -> str:
+    return os.path.join(runtime_dir(), "agent-state")
+
+
+def get_structured_manager() -> StructuredSessionManager:
+    global _MANAGER, _MANAGER_DIR
+    rdir = runtime_dir()
+    with _MANAGER_LOCK:
+        if _MANAGER is None or _MANAGER_DIR != rdir:
+            _MANAGER = StructuredSessionManager(runtime_dir=os.path.join(rdir, "structured"))
+            _MANAGER_DIR = rdir
+        return _MANAGER
+
+
+def _pty_sock_exists() -> bool:
+    return os.path.exists(os.path.join(pty_runtime_dir(runtime_dir()), "daemon.sock"))
+
+
+def get_pty_backend() -> NativePtyBackend:
+    return NativePtyBackend(runtime_dir=runtime_dir())
+
+
+def _read_hook_binding(session: str, pane_id: str = "") -> dict[str, Any]:
+    """Read host-local hook metadata for a tmux session (and optional pane)."""
+    sdir = agent_state_dir()
+    candidates: list[str] = []
+    if pane_id:
+        clean = _PANE_CLEAN_RE.sub("", pane_id.lstrip("%"))
+        if clean:
+            candidates.append(os.path.join(sdir, f"{session}__p{clean}.json"))
+    candidates.append(os.path.join(sdir, f"{session}.json"))
+
+    for path in candidates:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                rec = json.load(fh)
+            if isinstance(rec, dict):
+                if pane_id and isinstance(rec.get("panes"), dict) and pane_id in rec["panes"]:
+                    sub = rec["panes"][pane_id]
+                    if isinstance(sub, dict):
+                        return sub
+                return rec
+        except (OSError, ValueError):
+            continue
+    return {}
+
+
+def _resolve_transcript_binding(
+    session: str,
+    *,
+    pane: str = "",
+    provider: str = "",
+    cwd: str = "",
+) -> dict[str, Any]:
+    hook = _read_hook_binding(session, pane)
+    eff_provider = (
+        provider
+        or str(hook.get("agent") or "")
+        or detect_provider(hook_meta=hook)
+    )
+    if eff_provider == "shell" and hook.get("transcript_path"):
+        eff_provider = "claude"
+    sid = str(hook.get("provider_session_id") or "")
+    tpath = str(hook.get("transcript_path") or "")
+    eff_cwd = cwd or str(hook.get("cwd") or "")
+    resolved = resolve_provider_transcript(
+        eff_provider,
+        session_id=sid,
+        transcript_path=tpath,
+        cwd=eff_cwd,
+    )
+    return {
+        "provider": eff_provider,
+        "provider_session_id": sid,
+        "transcript_path": resolved or "",
+        "cwd": eff_cwd,
+        "state": str(hook.get("state") or "idle"),
+        "pane_id": str(hook.get("pane_id") or pane or ""),
+    }
+
+
+def _find_structured(session: str) -> dict[str, Any] | None:
+    mgr = get_structured_manager()
+    rec = mgr.get_session(session)
+    if rec is not None:
+        return rec
+    prefix = os.environ.get("KORE_BRIDGE_PREFIX", "kore-")
+    if prefix and session.startswith(prefix):
+        rec = mgr.get_session(session[len(prefix):])
+        if rec is not None:
+            return rec
+    elif prefix:
+        rec = mgr.get_session(prefix + session)
+        if rec is not None:
+            return rec
+    return None
+
+
+def _structured_key(session: str) -> str:
+    rec = _find_structured(session)
+    return str(rec["name"]) if rec else session
+
+
+# ------------------------------------------------------------------ chat ops
+
+
+def chat_history(params: dict[str, Any]) -> dict[str, Any]:
+    session = str(params.get("session") or "").strip()
+    if not session:
+        return {"ok": False, "error": "session required"}
+    limit = max(1, min(500, int(params.get("limit") or 80)))
+    before_offset = params.get("before_offset")
+    before_int = int(before_offset) if before_offset is not None and str(before_offset) != "" else None
+    pane = str(params.get("pane") or "").strip()
+    provider = str(params.get("provider") or "").strip()
+    cwd = str(params.get("cwd") or "").strip()
+
+    # 1. Structured session (ACP / Claude stream-json) takes precedence
+    srec = _find_structured(session)
+    if srec is not None:
+        mgr = get_structured_manager()
+        hist = mgr.get_history(str(srec["name"]), after_seq=0, limit=limit)
+        events = list(hist.get("events") or [])
+        last_seq = events[-1]["seq"] if events else 0
+        return {
+            "ok": True,
+            "provider": srec.get("provider", "agy"),
+            "runtime": "structured",
+            "session_id": session,
+            "provider_session_id": srec.get("provider_session_id", ""),
+            "events": events,
+            "next_before_offset": None,
+            "has_more": False,
+            "end_offset": last_seq,
+            "inode": 0,
+            "size": len(events),
+            "status": srec.get("state", "idle"),
+            "transcript_bound": True,
+        }
+
+    # 2. Terminal-backed transcript overlay (tmux or native-pty)
+    bind = _resolve_transcript_binding(session, pane=pane, provider=provider, cwd=cwd)
+    tpath = bind["transcript_path"]
+    if not tpath:
+        return {
+            "ok": True,
+            "provider": bind["provider"],
+            "runtime": "native-pty" if pty_has(session) else "tmux",
+            "session_id": session,
+            "provider_session_id": bind["provider_session_id"],
+            "events": [],
+            "next_before_offset": None,
+            "has_more": False,
+            "end_offset": 0,
+            "inode": 0,
+            "size": 0,
+            "status": bind["state"],
+            "transcript_bound": False,
+        }
+
+    try:
+        res = read_chat_history(
+            bind["provider"],
+            tpath,
+            session_id=session,
+            before_offset=before_int,
+            limit=limit,
+        )
+    except (ValueError, OSError) as exc:
+        return {"ok": False, "error": f"transcript read failed: {exc}"}
+
+    res["runtime"] = "native-pty" if pty_has(session) else "tmux"
+    res["session_id"] = session
+    res["provider_session_id"] = bind["provider_session_id"]
+    res["status"] = bind["state"]
+    res["transcript_bound"] = True
+    return res
+
+
+def chat_delta(params: dict[str, Any]) -> dict[str, Any]:
+    session = str(params.get("session") or "").strip()
+    if not session:
+        return {"ok": False, "error": "session required"}
+    offset = max(0, int(params.get("offset") or 0))
+    inode = max(0, int(params.get("inode") or 0))
+    after_seq = max(0, int(params.get("after_seq") or 0))
+    pane = str(params.get("pane") or "").strip()
+    provider = str(params.get("provider") or "").strip()
+    cwd = str(params.get("cwd") or "").strip()
+
+    srec = _find_structured(session)
+    if srec is not None:
+        mgr = get_structured_manager()
+        hist = mgr.get_history(str(srec["name"]), after_seq=after_seq or offset, limit=200)
+        events = list(hist.get("events") or [])
+        last_seq = events[-1]["seq"] if events else (after_seq or offset)
+        return {
+            "ok": True,
+            "provider": srec.get("provider", "agy"),
+            "runtime": "structured",
+            "events": events,
+            "offset": last_seq,
+            "inode": 0,
+            "size": last_seq,
+            "compacted": False,
+            "status": srec.get("state", "idle"),
+        }
+
+    bind = _resolve_transcript_binding(session, pane=pane, provider=provider, cwd=cwd)
+    tpath = bind["transcript_path"]
+    if not tpath:
+        return {
+            "ok": True,
+            "provider": bind["provider"],
+            "runtime": "native-pty" if pty_has(session) else "tmux",
+            "events": [],
+            "offset": offset,
+            "inode": inode,
+            "size": 0,
+            "compacted": False,
+            "status": bind["state"],
+        }
+
+    try:
+        res = read_chat_delta(
+            bind["provider"],
+            tpath,
+            session_id=session,
+            offset=offset,
+            inode=inode,
+        )
+    except (ValueError, OSError) as exc:
+        return {"ok": False, "error": f"transcript delta failed: {exc}"}
+
+    res["runtime"] = "native-pty" if pty_has(session) else "tmux"
+    res["status"] = bind["state"]
+    return res
+
+
+def chat_capabilities(_params: dict[str, Any] | None = None) -> dict[str, Any]:
+    now = time.time()
+    with _CAP_LOCK:
+        if _CAP_CACHE["data"] is not None and now - _CAP_CACHE["at"] < _CAP_TTL_S:
+            return dict(_CAP_CACHE["data"])
+    agy_info = probe_agy_acp(timeout=6.0)
+    data = {
+        "ok": True,
+        "agy_acp": agy_info,
+        "claude_stream": {"available": bool(shutil.which("claude"))},
+        "codex_cli": {"available": bool(shutil.which("codex"))},
+        "native_pty": {"available": True},
+    }
+    with _CAP_LOCK:
+        _CAP_CACHE["at"] = now
+        _CAP_CACHE["data"] = data
+    return dict(data)
+
+
+def chat_sessions(_params: dict[str, Any] | None = None) -> dict[str, Any]:
+    try:
+        items = get_structured_manager().list_sessions()
+        return {"ok": True, "sessions": items}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc), "sessions": []}
+
+
+def chat_create(params: dict[str, Any]) -> dict[str, Any]:
+    name = str(params.get("name") or "").strip()
+    provider = str(params.get("provider") or "agy").strip().lower()
+    cwd = os.path.expanduser(str(params.get("cwd") or "~").strip())
+    role = str(params.get("role") or "").strip()
+    resume_id = str(params.get("resume_id") or "").strip()
+    fork_from = str(params.get("fork_from") or "").strip()
+    if not name:
+        return {"ok": False, "error": "name required"}
+    try:
+        rec = get_structured_manager().create_session(
+            name,
+            provider,
+            cwd,
+            role=role,
+            resume_id=resume_id,
+            fork_from=fork_from,
+        )
+        return {"ok": True, "session": rec}
+    except (ValueError, OwnershipConflictError, RuntimeError, OSError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def chat_send(params: dict[str, Any]) -> dict[str, Any]:
+    session = str(params.get("session") or "").strip()
+    text = str(params.get("text") or "")
+    attachments = params.get("attachments")
+    if not session or not text.strip():
+        return {"ok": False, "error": "session and text required"}
+    key = _structured_key(session)
+    try:
+        res = get_structured_manager().send_prompt(key, text, attachments=attachments)
+        return {"ok": True, "runtime": "structured", **res}
+    except (SessionNotFoundError, ValueError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def chat_cancel(params: dict[str, Any]) -> dict[str, Any]:
+    session = str(params.get("session") or "").strip()
+    key = _structured_key(session)
+    try:
+        return get_structured_manager().cancel_turn(key)
+    except (SessionNotFoundError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def chat_permission(params: dict[str, Any]) -> dict[str, Any]:
+    session = str(params.get("session") or "").strip()
+    request_id = str(params.get("request_id") or "").strip()
+    decision = str(params.get("decision") or "deny").strip().lower()
+    option_id = str(params.get("option_id") or "").strip()
+    key = _structured_key(session)
+    try:
+        return get_structured_manager().respond_permission(
+            key, request_id, decision, option_id=option_id
+        )
+    except (SessionNotFoundError, KeyError, ValueError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def chat_stop(params: dict[str, Any]) -> dict[str, Any]:
+    session = str(params.get("session") or "").strip()
+    key = _structured_key(session)
+    try:
+        return get_structured_manager().stop_session(key)
+    except SessionNotFoundError:
+        return {"ok": False, "error": f"structured session {session!r} not found"}
+
+
+def chat_handoff_to_structured(params: dict[str, Any]) -> dict[str, Any]:
+    source = str(params.get("source_session") or "").strip()
+    new_name = str(params.get("new_name") or "").strip()
+    provider = str(params.get("provider") or "").strip()
+    cwd = str(params.get("cwd") or "").strip()
+    mode = str(params.get("mode") or "resume").strip().lower()
+    pane = str(params.get("pane") or "").strip()
+    role = str(params.get("role") or "").strip()
+
+    bind = _resolve_transcript_binding(source, pane=pane, provider=provider, cwd=cwd)
+    eff_provider = provider or bind["provider"]
+    eff_sid = str(params.get("provider_session_id") or bind["provider_session_id"]).strip()
+    eff_cwd = os.path.expanduser(cwd or bind["cwd"] or "~")
+    if eff_provider not in ("agy", "claude"):
+        return {"ok": False, "error": f"structured handoff unsupported for provider {eff_provider!r}"}
+    if not eff_sid:
+        return {"ok": False, "error": "no provider_session_id bound to source session"}
+    target_name = new_name or f"{source}-chat"
+    try:
+        rec = get_structured_manager().handoff_from_terminal(
+            target_name,
+            eff_provider,
+            eff_cwd,
+            eff_sid,
+            mode="fork" if mode == "fork" else "resume",
+            role=role,
+        )
+        return {"ok": True, "session": rec}
+    except (ValueError, OwnershipConflictError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def chat_handoff_to_terminal(params: dict[str, Any]) -> dict[str, Any]:
+    source = str(params.get("source_session") or "").strip()
+    mode = str(params.get("mode") or "resume").strip().lower()
+    key = _structured_key(source)
+    try:
+        info = get_structured_manager().handoff_to_terminal_cmd(
+            key, mode="fork" if mode == "fork" else "resume"
+        )
+        return {"ok": True, **info}
+    except (SessionNotFoundError, ValueError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+# ------------------------------------------------------------------ native PTY ops
+
+
+def pty_list(_params: dict[str, Any] | None = None) -> dict[str, Any]:
+    if not _pty_sock_exists():
+        return {"ok": True, "sessions": []}
+    try:
+        client = NativePtyClient(runtime_dir=runtime_dir())
+        rows = client.list_sessions()
+        return {"ok": True, "sessions": rows}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": True, "sessions": [], "warning": str(exc)}
+
+
+def pty_has(session: str) -> bool:
+    if not _pty_sock_exists():
+        return False
+    try:
+        client = NativePtyClient(runtime_dir=runtime_dir())
+        info = client.info(session)
+        return bool(info)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def pty_create(params: dict[str, Any]) -> dict[str, Any]:
+    name = str(params.get("name") or "").strip()
+    if not name:
+        return {"ok": False, "error": "name required"}
+    prefix = os.environ.get("KORE_BRIDGE_PREFIX", "kore-")
+    full = normalize_session_name(name, prefix=prefix)
+    provider = str(params.get("provider") or "shell").strip().lower()
+    cwd = os.path.expanduser(str(params.get("cwd") or "~").strip())
+    role = str(params.get("role") or "").strip()
+    cols = max(20, min(400, int(params.get("cols") or 120)))
+    rows = max(5, min(200, int(params.get("rows") or 36)))
+    resume_id = str(params.get("resume_id") or "").strip()
+    cmd = params.get("command")
+    if not cmd:
+        cmd = build_provider_command(provider, resume_id=resume_id)
+    spec = SessionSpec(
+        name=full,
+        cwd=cwd,
+        role=role,
+        provider=provider,  # type: ignore[arg-type]
+        runtime="native-pty",
+        view=str(params.get("view") or "terminal"),  # type: ignore[arg-type]
+        cols=cols,
+        rows=rows,
+        command=list(cmd),
+        resume_id=resume_id,
+    )
+    try:
+        meta = get_pty_backend().create(spec)
+        return {"ok": True, "session": meta.to_dict()}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc)}
+
+
+def pty_write(params: dict[str, Any]) -> dict[str, Any]:
+    session = str(params.get("session") or "").strip()
+    data_b64 = str(params.get("data_b64") or "")
+    if not session:
+        return {"ok": False, "error": "session required"}
+    try:
+        raw = base64.b64decode(data_b64.encode("ascii"))
+        get_pty_backend().write(session, raw)
+        return {"ok": True, "sent_bytes": len(raw)}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc)}
+
+
+def pty_resize(params: dict[str, Any]) -> dict[str, Any]:
+    session = str(params.get("session") or "").strip()
+    cols = max(20, min(400, int(params.get("cols") or 120)))
+    rows = max(5, min(200, int(params.get("rows") or 36)))
+    owner = str(params.get("owner") or "")
+    force = bool(params.get("force", True))
+    auto = bool(params.get("auto", False))
+    try:
+        client = NativePtyClient(runtime_dir=runtime_dir())
+        if auto and owner:
+            client.release_resize(session, owner)
+            return {"ok": True, "cols": cols, "rows": rows, "auto": True}
+        res = client.resize(session, cols, rows, owner=owner, force=force)
+        return {"ok": bool(res.get("ok", True)), "cols": cols, "rows": rows, **res}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc)}
+
+
+def pty_kill(params: dict[str, Any]) -> dict[str, Any]:
+    session = str(params.get("session") or "").strip()
+    if not session:
+        return {"ok": False, "error": "session required"}
+    try:
+        get_pty_backend().kill(session)
+        return {"ok": True, "session": session}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc)}
+
+
+def list_all_extra_sessions(_params: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Return both structured and native-pty sessions on this node in one call."""
+    return {
+        "ok": True,
+        "structured": chat_sessions().get("sessions", []),
+        "native_pty": pty_list().get("sessions", []),
+    }
+
+
+# ------------------------------------------------------------------ explicit router
+
+
+_DISPATCH_TABLE = {
+    "chat_history": chat_history,
+    "chat_delta": chat_delta,
+    "chat_capabilities": chat_capabilities,
+    "chat_sessions": chat_sessions,
+    "chat_create": chat_create,
+    "chat_send": chat_send,
+    "chat_cancel": chat_cancel,
+    "chat_permission": chat_permission,
+    "chat_stop": chat_stop,
+    "chat_handoff_to_structured": chat_handoff_to_structured,
+    "chat_handoff_to_terminal": chat_handoff_to_terminal,
+    "pty_list": pty_list,
+    "pty_create": pty_create,
+    "pty_write": pty_write,
+    "pty_resize": pty_resize,
+    "pty_kill": pty_kill,
+    "list_extra_sessions": list_all_extra_sessions,
+}
+
+
+def dispatch(op: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    fn = _DISPATCH_TABLE.get(op)
+    if fn is None:
+        return {"ok": False, "error": f"unknown runtime op {op!r}"}
+    return fn(dict(params or {}))

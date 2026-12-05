@@ -23,6 +23,14 @@ export interface Session {
   command?: string // active pane's current command (e.g. "claude", "vim")
   title?: string // active pane title
   live_cwd?: string // active pane's current directory (fresh, unlike cwd)
+  // multi-agent / structured chat metadata
+  provider?: 'claude' | 'agy' | 'codex' | 'shell' | string
+  runtime?: 'tmux' | 'structured' | 'native-pty' | string
+  default_view?: 'terminal' | 'chat'
+  provider_session_id?: string
+  has_transcript?: boolean
+  chat_capable?: boolean
+  pane_id?: string
 }
 
 export interface NodeInfo {
