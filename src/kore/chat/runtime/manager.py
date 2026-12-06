@@ -473,6 +473,7 @@ class StructuredSessionManager:
             "role": role,
             "provider_session_id": resume_id or "",
             "state": "idle",
+            "owner_pid": os.getpid(),
             "created_at": now,
             "updated_at": now,
             "capabilities": {},
@@ -591,6 +592,22 @@ class StructuredSessionManager:
                     pass
             raise
 
+    @staticmethod
+    def _persisted_state(meta: dict[str, Any]) -> str:
+        """Resolve state for a session not in this process's ``_live`` table.
+
+        When another live process on the same host (e.g. ``write-agent`` while
+        ``read-agent`` inspects) owns the session, preserve its persisted live
+        state as long as ``owner_pid`` is alive.
+        """
+        st = str(meta.get("state") or "ended")
+        if st == "ended":
+            return "ended"
+        owner_pid = meta.get("owner_pid")
+        if isinstance(owner_pid, int) and owner_pid != os.getpid() and _pid_alive(owner_pid):
+            return st
+        return "ended"
+
     def list_sessions(self) -> list[dict[str, Any]]:
         """List all live and persisted structured sessions on this node."""
         by_name: dict[str, dict[str, Any]] = {}
@@ -603,7 +620,7 @@ class StructuredSessionManager:
                 if not meta or not meta.get("name"):
                     continue
                 m = dict(meta)
-                m["state"] = "ended"
+                m["state"] = self._persisted_state(m)
                 by_name[m["name"]] = m
         except OSError:
             pass
@@ -631,7 +648,7 @@ class StructuredSessionManager:
         persisted = self._load_meta_by_name(name)
         if persisted is not None:
             m = dict(persisted)
-            m["state"] = "ended"
+            m["state"] = self._persisted_state(m)
             return m
         return None
 
@@ -675,7 +692,7 @@ class StructuredSessionManager:
             if meta is None:
                 raise SessionNotFoundError(f"structured session not found: {name!r}")
             meta = dict(meta)
-            meta["state"] = "ended"
+            meta["state"] = self._persisted_state(meta)
             events_path = self._events_path(str(meta.get("id") or _safe_id(name)))
 
         events: list[dict[str, Any]] = []
