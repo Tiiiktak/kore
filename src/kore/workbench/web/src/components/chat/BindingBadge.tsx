@@ -78,10 +78,9 @@ export function BindingBadge({
   subagentCount = 0,
 }: BindingBadgeProps) {
   const [copied, setCopied] = useState(false)
-  const meta = SOURCE_META[bindingSource] || (providerSessionId ? SOURCE_META.hook_pane : SOURCE_META.unbound)
+  if (!bindingSource) return null
+  const meta = SOURCE_META[bindingSource] || SOURCE_META.unbound
   const shortSid = providerSessionId ? providerSessionId.slice(0, 8) : ''
-
-  if (!bindingSource && !providerSessionId) return null
 
   const verified = bindingVerified === true
   const onCopySid = async () => {
