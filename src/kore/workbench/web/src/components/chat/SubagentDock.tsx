@@ -107,7 +107,7 @@ export function SubagentDock({
                 >
                   <span
                     className={cn(
-                      'inline-block size-1.5 shrink-0 rounded-full',
+                      'relative inline-block size-1.5 shrink-0 rounded-full',
                       working
                         ? 'bg-[var(--st-busy)] text-[var(--st-busy)] kore-pulse'
                         : failed
@@ -152,7 +152,7 @@ export function SubagentDock({
                 key={bt.task_id || bt.id}
                 className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-xs text-chat-foreground-faint"
               >
-                <span className="inline-block size-1.5 shrink-0 rounded-full bg-[var(--st-busy)] text-[var(--st-busy)] kore-pulse" />
+                <span className="relative inline-block size-1.5 shrink-0 rounded-full bg-[var(--st-busy)] text-[var(--st-busy)] kore-pulse" />
                 <Terminal className="size-3 shrink-0" />
                 <span className="min-w-0 flex-1 truncate text-chat-foreground">
                   {bt.label || bt.command || bt.task_id}

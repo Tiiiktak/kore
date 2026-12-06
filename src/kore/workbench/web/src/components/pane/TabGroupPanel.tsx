@@ -370,6 +370,8 @@ function RetainedTabBody({
           const isStructured = runtime === 'structured'
           const writable = session ? session.writable : tab.writable
           const showChat = isStructured || tab.kind === 'chat'
+          const chatVisible = tabVisible && showChat
+          const termVisible = tabVisible && !showChat
           const modes = visitedModes[tab.id] || {}
           const mountChat = showChat || Boolean(modes.chat)
           const mountTerminal = !isStructured && (!showChat || Boolean(modes.terminal))
@@ -394,7 +396,7 @@ function RetainedTabBody({
                 <div
                   className={cn(
                     'absolute inset-0',
-                    showChat ? 'visible z-10' : 'invisible pointer-events-none z-0',
+                    chatVisible ? 'visible z-10' : 'invisible pointer-events-none z-0',
                   )}
                 >
                   <ChatView
@@ -405,7 +407,7 @@ function RetainedTabBody({
                     runtime={runtime}
                     pane={chatPane}
                     active={effectiveFocused && isActive && showChat}
-                    visible={tabVisible && showChat}
+                    visible={chatVisible}
                     onSwitchToTerminal={() => paneStore.setTabMode(tab.id, 'terminal')}
                     onHandoffComplete={(newName) => {
                       refresh()
@@ -427,7 +429,7 @@ function RetainedTabBody({
                 <div
                   className={cn(
                     'absolute inset-0',
-                    !showChat ? 'visible z-10' : 'invisible pointer-events-none z-0',
+                    termVisible ? 'visible z-10' : 'invisible pointer-events-none z-0',
                   )}
                 >
                   {termWindow != null && termPane == null ? (

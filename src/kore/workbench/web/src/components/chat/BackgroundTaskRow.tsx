@@ -60,7 +60,7 @@ export function BackgroundTaskRow({ event }: { event: BackgroundTaskEvent }) {
   const headerContent = (
     <>
       <span className="flex w-3.5 shrink-0 items-center justify-center">
-        <span className={cn('inline-block size-1.5 rounded-full', dotCls)} />
+        <span className={cn('relative inline-block size-1.5 rounded-full', dotCls)} />
       </span>
       <Terminal aria-hidden className="size-3 shrink-0 text-chat-foreground-faint" />
       <span

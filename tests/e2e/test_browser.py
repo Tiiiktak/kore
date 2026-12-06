@@ -211,6 +211,20 @@ def test_unified_session_tab_and_stable_chat_cursor(chrome):
                 }) + "\n")
             fh.write(json.dumps({
                 "type": "assistant",
+                "uuid": "a-bg",
+                "timestamp": "2026-01-01T23:59:59Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "toolu_bg_1",
+                        "name": "Bash",
+                        "input": {"command": "sleep 60", "run_in_background": True, "description": "bg watcher"},
+                    }],
+                },
+            }) + "\n")
+            fh.write(json.dumps({
+                "type": "assistant",
                 "uuid": "a-tail",
                 "timestamp": "2026-01-02T00:00:00Z",
                 "message": {"role": "assistant", "content": [{"type": "text", "text": "LATEST-TAIL-MARKER-999"}]},
@@ -245,10 +259,34 @@ def test_unified_session_tab_and_stable_chat_cursor(chrome):
         assert pg.get_by_text("LATEST-TAIL-MARKER-999").first.is_visible()
         assert all(off >= file_size for off in delta_offsets), f"delta offset regressed: {delta_offsets} vs {file_size}"
 
+        # Regression: every .kore-pulse element must establish its own containing block (never
+        # position:static) so ::after stays dot-sized and never flashes across the whole chat page.
+        pulse_check = pg.evaluate("""() => {
+            return Array.from(document.querySelectorAll('.kore-pulse')).map((el) => {
+                const cs = getComputedStyle(el);
+                const ps = getComputedStyle(el, '::after');
+                return {
+                    pos: cs.position,
+                    afterW: parseFloat(ps.width) || 0,
+                    afterH: parseFloat(ps.height) || 0,
+                };
+            });
+        }""")
+        assert len(pulse_check) >= 1, "expected at least one .kore-pulse dot for working background task"
+        for item in pulse_check:
+            assert item["pos"] != "static", f".kore-pulse escaped containing block: {item}"
+            assert item["afterW"] <= 20 and item["afterH"] <= 20, f"oversized pulse ring: {item}"
+
         # Switch to Terminal mode in-place -> tab count still unchanged & xterm visible
         switcher.get_by_role("button", name="终端").click()
         pg.locator(".xterm").first.wait_for(timeout=10000)
         assert pg.locator("[role='tab']").count() == tabs_before
+        # Hidden ChatView inside the same tab must actually be visibility:hidden (not visible)
+        hidden_chat_vis = pg.evaluate("""() => {
+            const el = document.querySelector('[data-chat-scroll-container]');
+            return el ? getComputedStyle(el).visibility : 'missing';
+        }""")
+        assert hidden_chat_vis in ("hidden", "missing"), f"hidden chat leaked visibility: {hidden_chat_vis}"
 
         # Switch back to Chat mode in-place -> still instant, same single tab
         switcher.get_by_role("button", name="对话").click()

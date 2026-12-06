@@ -234,9 +234,9 @@ export function SubagentSheet({
                 >
                   <span
                     className={cn(
-                      'inline-block size-1.5 rounded-full',
+                      'relative inline-block size-1.5 rounded-full',
                       sa.state === 'working'
-                        ? 'bg-[var(--st-busy)] kore-pulse'
+                        ? 'bg-[var(--st-busy)] text-[var(--st-busy)] kore-pulse'
                         : sa.state === 'failed'
                           ? 'bg-destructive'
                           : 'bg-[var(--ok)]',

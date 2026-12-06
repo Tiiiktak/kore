@@ -704,10 +704,15 @@
 }
 
 /* ---- Kore Status Animations & View Transitions ---- */
-/* busy status dot: one breathing ring (transform/opacity only — compositor cheap). */
+/* busy status dot: one breathing ring (transform/opacity only — compositor cheap).
+   Self-contained: .kore-pulse ALWAYS establishes its own containing block so ::after
+   can never escape to an ancestor container (e.g. the whole ChatView viewport). */
 @keyframes kore-pulse {
   0% { transform: scale(1); opacity: 0.7; }
   100% { transform: scale(2.4); opacity: 0; }
+}
+.kore-pulse {
+  position: relative;
 }
 .kore-pulse::after {
   content: '';
@@ -715,6 +720,7 @@
   inset: 0;
   border-radius: 9999px;
   border: 1.5px solid currentColor;
+  pointer-events: none;
   animation: kore-pulse 1.6s ease-out infinite;
 }
 /* needs-you: urgent on/off flash (急闪) on the dot itself */
