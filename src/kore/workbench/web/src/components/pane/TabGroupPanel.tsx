@@ -1,0 +1,575 @@
+import { type CSSProperties, useEffect, useMemo, useState } from 'react'
+import {
+  FolderOpen,
+  Globe,
+  Loader2,
+  MessageSquare,
+  Plus,
+  Terminal,
+} from 'lucide-react'
+import { ChatView } from '@/components/chat/ChatView'
+import { Overview, type OpenPayload } from '@/components/overview/Overview'
+import { StatusDot } from '@/components/StatusDot'
+import { TerminalView } from '@/components/terminal/TerminalView'
+import { BrowserView } from '@/components/wm/BrowserView'
+import { FilesView } from '@/components/wm/FilesView'
+import { PaneGrid } from '@/components/wm/PaneGrid'
+import { TmuxStatusBar } from '@/components/wm/TmuxStatusBar'
+import { apiGet } from '@/lib/api'
+import { buildNodes, emptyLabels, nodeName, nodeOrder, sessKey, sessName, type NodeView } from '@/lib/kore'
+import type { TabDragPayload } from '@/lib/pane/dnd'
+import { paneStore, tabTitle } from '@/lib/pane/store'
+import { PANE_GAP, PANE_MIN_H, PANE_MIN_W, type GroupRect } from '@/lib/pane/tree'
+import type { DropZone, PaneTab, TabGroup } from '@/lib/pane/types'
+import { useRosterCtx } from '@/lib/roster-context'
+import { effectiveState, useSeenVersion } from '@/lib/seen'
+import type { Session } from '@/lib/types'
+import { setUi } from '@/lib/ui'
+import { cn } from '@/lib/utils'
+import { TabGroupHeaderStrip } from './TabGroupHeaderStrip'
+
+export interface TabGroupPanelProps {
+  group: TabGroup
+  tabs: Record<string, PaneTab>
+  rect: GroupRect
+  isFocused: boolean
+  groupCount: number
+  zoomed: boolean
+  hidden: boolean
+  mobile?: boolean
+  dragActive?: boolean
+  dropZone?: DropZone | null
+  onGroupDragOver?: (groupId: string, e: React.DragEvent<HTMLDivElement>) => void
+  onGroupDrop?: (groupId: string, e: React.DragEvent<HTMLDivElement>) => void
+  onTabDragStart?: (payload: TabDragPayload) => void
+  onTabDragEnd?: () => void
+}
+
+function dropOverlayStyle(zone: DropZone): CSSProperties {
+  switch (zone) {
+    case 'left':
+      return { top: 4, left: 4, width: 'calc(50% - 6px)', height: 'calc(100% - 8px)' }
+    case 'right':
+      return { top: 4, left: 'calc(50% + 2px)', width: 'calc(50% - 6px)', height: 'calc(100% - 8px)' }
+    case 'top':
+      return { top: 4, left: 4, width: 'calc(100% - 8px)', height: 'calc(50% - 6px)' }
+    case 'bottom':
+      return { top: 'calc(50% + 2px)', left: 4, width: 'calc(100% - 8px)', height: 'calc(50% - 6px)' }
+    case 'center':
+      return { top: 4, left: 4, width: 'calc(100% - 8px)', height: 'calc(100% - 8px)' }
+  }
+}
+
+function SplitPaneLanding({ groupId }: { groupId: string }) {
+  useSeenVersion()
+  const { roster, fetchedAt } = useRosterCtx()
+  const [openingFiles, setOpeningFiles] = useState(false)
+
+  const prefix = roster?.prefix || 'kore-'
+  const labels = roster?.labels || emptyLabels
+  const nodes = useMemo<Record<string, NodeView>>(() => buildNodes(roster?.nodes || []), [roster])
+  const sessions = useMemo(() => {
+    const list = roster?.sessions || []
+    return [...list].sort((a, b) => {
+      const na = nodeOrder(a.node_ip, nodes)
+      const nb = nodeOrder(b.node_ip, nodes)
+      return na < nb ? -1 : na > nb ? 1 : 0
+    })
+  }, [roster, nodes])
+  const visible = paneStore.visibleSessionKeys()
+
+  const firstChatSession = sessions[0] || null
+  const firstTermSession = sessions.find((s) => s.runtime !== 'structured') || null
+
+  const openSession = (s: Session, kind?: 'chat' | 'terminal') => {
+    paneStore.openSession(
+      {
+        node_ip: s.node_ip,
+        name: s.name,
+        writable: s.writable,
+        label: sessName(s, labels, prefix),
+        node: nodeName(s.node_ip, nodes, labels),
+        provider: s.provider,
+        runtime: s.runtime,
+        kind: s.runtime === 'structured' ? 'chat' : kind,
+      },
+      { groupId },
+    )
+  }
+
+  const openDefaultFiles = async () => {
+    const selfIp = Object.values(nodes).find((n) => n.self)?.ip || Object.keys(nodes)[0] || ''
+    if (!selfIp) return
+    const targetNodeName = nodeName(selfIp, nodes, labels)
+    const fallbackCwd = firstChatSession?.node_ip === selfIp ? firstChatSession.live_cwd || firstChatSession.cwd : ''
+    if (fallbackCwd) {
+      paneStore.openFiles(
+        { node_ip: selfIp, root: fallbackCwd, path: fallbackCwd, nodeName: targetNodeName },
+        { groupId },
+      )
+      return
+    }
+    setOpeningFiles(true)
+    try {
+      const d = await apiGet<{ ok: boolean; roots?: Array<{ path: string }> }>(
+        '/api/kore/fs/roots?node_ip=' + encodeURIComponent(selfIp),
+      )
+      const path = d.ok && d.roots?.[0]?.path ? d.roots[0].path : ''
+      if (path) {
+        paneStore.openFiles(
+          { node_ip: selfIp, root: path, path, nodeName: targetNodeName },
+          { groupId },
+        )
+      }
+    } catch {
+      /* ignore */
+    } finally {
+      setOpeningFiles(false)
+    }
+  }
+
+  return (
+    <div className="bg-card absolute inset-0 flex flex-col items-center overflow-y-auto px-5 py-8">
+      <div className="min-h-2 shrink grow-0 basis-[10vh]" />
+      <div className="border-border/70 bg-background/50 flex w-[min(420px,100%)] shrink-0 flex-col gap-4 rounded-xl border p-5 shadow-xs">
+        <div className="flex items-center justify-between">
+          <div>
+            <div className="text-foreground text-[13.5px] font-medium">空工作面板</div>
+            <div className="text-muted-foreground mt-0.5 text-[11.5px]">
+              打开对话、终端、预览或文件，或从左侧拖拽 session 到此处
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={() =>
+              firstChatSession ? openSession(firstChatSession, 'chat') : setUi({ newSession: true })
+            }
+            className="bg-card hover:bg-accent/70 border-border/70 flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors"
+          >
+            <span className="bg-[var(--claude)]/12 text-[var(--claude)] flex size-7 shrink-0 items-center justify-center rounded-md">
+              <MessageSquare className="size-4" />
+            </span>
+            <span className="min-w-0">
+              <span className="block text-[12.5px] font-medium">对话</span>
+              <span className="text-muted-foreground block truncate text-[11px]">结构化会话</span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              firstTermSession ? openSession(firstTermSession, 'terminal') : setUi({ newSession: true })
+            }
+            className="bg-card hover:bg-accent/70 border-border/70 flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors"
+          >
+            <span className="bg-ok-bg text-ok flex size-7 shrink-0 items-center justify-center rounded-md">
+              <Terminal className="size-4" />
+            </span>
+            <span className="min-w-0">
+              <span className="block text-[12.5px] font-medium">终端</span>
+              <span className="text-muted-foreground block truncate text-[11px]">交互式 tmux</span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => paneStore.openBrowser('', { groupId })}
+            className="bg-card hover:bg-accent/70 border-border/70 flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors"
+          >
+            <span className="bg-info-bg text-info flex size-7 shrink-0 items-center justify-center rounded-md">
+              <Globe className="size-4" />
+            </span>
+            <span className="min-w-0">
+              <span className="block text-[12.5px] font-medium">浏览器</span>
+              <span className="text-muted-foreground block truncate text-[11px]">本地端口预览</span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            disabled={openingFiles}
+            onClick={openDefaultFiles}
+            className="bg-card hover:bg-accent/70 border-border/70 flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors disabled:opacity-60"
+          >
+            <span className="bg-brand-bg text-brand flex size-7 shrink-0 items-center justify-center rounded-md">
+              {openingFiles ? (
+                <Loader2 className="size-4 animate-spin" />
+              ) : (
+                <FolderOpen className="size-4" />
+              )}
+            </span>
+            <span className="min-w-0">
+              <span className="block text-[12.5px] font-medium">文件</span>
+              <span className="text-muted-foreground block truncate text-[11px]">浏览远程目录</span>
+            </span>
+          </button>
+        </div>
+
+        {sessions.length > 0 && (
+          <div className="flex flex-col gap-1">
+            <div className="text-muted-foreground px-1 text-[11px] font-medium">快速打开 Session</div>
+            <div className="scrollbar-sleek flex max-h-[200px] flex-col gap-0.5 overflow-y-auto">
+              {sessions.slice(0, 12).map((s) => {
+                const st = effectiveState(s, visible, fetchedAt)
+                const isStructured = s.runtime === 'structured'
+                return (
+                  <div
+                    key={sessKey(s)}
+                    className="hover:bg-accent/70 flex h-8 items-center gap-2 rounded-md px-2 transition-colors"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => openSession(s)}
+                      className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                    >
+                      <StatusDot state={st} />
+                      <span className="text-foreground min-w-0 truncate text-[12.5px]">
+                        {sessName(s, labels, prefix)}
+                      </span>
+                      <span className="text-muted-foreground shrink-0 text-[11px]">
+                        {nodeName(s.node_ip, nodes, labels)}
+                      </span>
+                    </button>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => openSession(s, 'chat')}
+                        className="text-muted-foreground hover:bg-card hover:text-foreground rounded px-1.5 py-0.5 text-[11px] transition-colors"
+                      >
+                        对话
+                      </button>
+                      {!isStructured && (
+                        <button
+                          type="button"
+                          onClick={() => openSession(s, 'terminal')}
+                          className="text-muted-foreground hover:bg-card hover:text-foreground rounded px-1.5 py-0.5 text-[11px] transition-colors"
+                        >
+                          终端
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+        )}
+
+        <button
+          type="button"
+          onClick={() => setUi({ newSession: true })}
+          className="border-border/80 hover:bg-accent/70 text-muted-foreground hover:text-foreground flex h-8 items-center justify-center gap-1.5 rounded-lg border border-dashed text-xs font-medium transition-colors"
+        >
+          <Plus className="size-3.5" />
+          新建 Session
+        </button>
+      </div>
+    </div>
+  )
+}
+
+function RetainedTabBody({
+  group,
+  tabs,
+  effectiveFocused,
+  hidden,
+  mobile,
+  reloadKeys,
+}: {
+  group: TabGroup
+  tabs: Record<string, PaneTab>
+  effectiveFocused: boolean
+  hidden: boolean
+  mobile: boolean
+  reloadKeys: Record<string, number>
+}) {
+  const { roster, refresh } = useRosterCtx()
+  const prefix = roster?.prefix || 'kore-'
+  const labels = roster?.labels || emptyLabels
+
+  const [visitedIds, setVisitedIds] = useState<string[]>(() =>
+    group.activeTabId ? [group.activeTabId] : [],
+  )
+
+  // Keep visited list synchronized: add active tab on visit, prune tabs removed from this group.
+  useEffect(() => {
+    setVisitedIds((prev) => {
+      const liveSet = new Set(group.tabIds)
+      const filtered = prev.filter((id) => liveSet.has(id))
+      if (group.activeTabId && liveSet.has(group.activeTabId) && !filtered.includes(group.activeTabId)) {
+        filtered.push(group.activeTabId)
+      }
+      if (filtered.length === prev.length && filtered.every((id, i) => id === prev[i])) {
+        return prev
+      }
+      return filtered
+    })
+  }, [group.tabIds, group.activeTabId])
+
+  if (group.tabIds.length === 0) {
+    return <SplitPaneLanding groupId={group.id} />
+  }
+
+  const mountedSet = new Set(visitedIds)
+  if (group.activeTabId) mountedSet.add(group.activeTabId)
+
+  const handleOverviewOpen = (p: OpenPayload) => {
+    paneStore.openSession(
+      {
+        node_ip: p.session.node_ip,
+        name: p.session.name,
+        writable: p.session.writable,
+        label: p.labels.sessions[p.session.node_ip + '/' + p.session.name]?.name,
+        node: nodeName(p.session.node_ip, p.nodes, p.labels),
+        provider: p.session.provider,
+        runtime: p.session.runtime,
+        kind: p.session.runtime === 'structured' ? 'chat' : p.session.default_view,
+      },
+      { groupId: group.id },
+    )
+  }
+
+  return (
+    <>
+      {group.tabIds.map((tabId) => {
+        if (!mountedSet.has(tabId)) return null
+        const tab = tabs[tabId]
+        if (!tab) return null
+        const isActive = group.activeTabId === tabId
+        const tabVisible = !hidden && isActive
+
+        let content: React.ReactNode = null
+        if (tab.kind === 'chat') {
+          const session = roster?.sessions?.find(
+            (s) => s.node_ip === tab.node_ip && s.name === tab.name,
+          )
+          const provider = session?.provider || tab.provider
+          const runtime = session?.runtime || tab.runtime
+          const writable = session ? session.writable : tab.writable
+          content = (
+            <ChatView
+              nodeIp={tab.node_ip}
+              name={tab.name}
+              writable={writable}
+              provider={provider}
+              runtime={runtime}
+              pane={session?.pane_id || tab.pane}
+              active={effectiveFocused && isActive}
+              visible={tabVisible}
+              onSwitchToTerminal={() =>
+                paneStore.openSession(
+                  {
+                    node_ip: tab.node_ip,
+                    name: tab.name,
+                    writable,
+                    label: tab.label,
+                    node: tab.node,
+                    provider,
+                    runtime,
+                    kind: 'terminal',
+                  },
+                  { groupId: group.id },
+                )
+              }
+              onHandoffComplete={(newName) => {
+                refresh()
+                paneStore.openSession(
+                  {
+                    node_ip: tab.node_ip,
+                    name: newName,
+                    writable: true,
+                    node: tab.node,
+                    kind: 'chat',
+                  },
+                  { groupId: group.id },
+                )
+              }}
+            />
+          )
+        } else if (tab.kind === 'terminal') {
+          const session = roster?.sessions?.find(
+            (s) => s.node_ip === tab.node_ip && s.name === tab.name,
+          )
+          const runtime = session?.runtime || tab.runtime || 'tmux'
+          const writable = session ? session.writable : tab.writable
+          const reloadKey = reloadKeys[tab.id] || 0
+          const statusBar =
+            runtime === 'tmux' ? (
+              <TmuxStatusBar
+                winId={tab.id}
+                nodeIp={tab.node_ip}
+                name={tab.name}
+                label={tabTitle(tab, labels, prefix)}
+                window={tab.window}
+              />
+            ) : null
+
+          content =
+            tab.window != null && tab.pane == null ? (
+              <PaneGrid
+                key={reloadKey}
+                winId={tab.id}
+                nodeIp={tab.node_ip}
+                name={tab.name}
+                window={tab.window}
+                writable={writable}
+                focused={effectiveFocused && isActive}
+                mobile={mobile}
+                statusBar={statusBar}
+              />
+            ) : (
+              <TerminalView
+                nodeIp={tab.node_ip}
+                name={tab.name}
+                writable={writable}
+                winId={tab.id}
+                window={tab.window}
+                pane={tab.pane}
+                focused={effectiveFocused && isActive}
+                mobile={mobile}
+                reloadKey={reloadKey}
+                statusBar={statusBar}
+              />
+            )
+        } else if (tab.kind === 'browser') {
+          content = (
+            <BrowserView
+              winId={tab.id}
+              url={tab.url}
+              onUrlChange={(u) => paneStore.updateTab(tab.id, { url: u })}
+            />
+          )
+        } else if (tab.kind === 'files') {
+          content = (
+            <FilesView
+              winId={tab.id}
+              nodeIp={tab.node_ip}
+              root={tab.root}
+              path={tab.path}
+              nodeName={tab.nodeName}
+              selectedFile={tab.selectedFile}
+              mobile={mobile}
+            />
+          )
+        } else {
+          content = (
+            <div className="bg-background absolute inset-0 overflow-hidden">
+              <Overview onOpen={handleOverviewOpen} />
+            </div>
+          )
+        }
+
+        return (
+          <div
+            key={tabId}
+            className={cn(
+              'absolute inset-0',
+              isActive ? 'visible z-10' : 'invisible pointer-events-none z-0',
+            )}
+          >
+            {content}
+          </div>
+        )
+      })}
+    </>
+  )
+}
+
+export function TabGroupPanel({
+  group,
+  tabs,
+  rect,
+  isFocused,
+  groupCount,
+  zoomed,
+  hidden,
+  mobile = false,
+  dragActive = false,
+  dropZone = null,
+  onGroupDragOver,
+  onGroupDrop,
+  onTabDragStart,
+  onTabDragEnd,
+}: TabGroupPanelProps) {
+  const [reloadKeys, setReloadKeys] = useState<Record<string, number>>({})
+
+  const singlePane = groupCount <= 1
+  const effectiveFocused = isFocused && !hidden
+  const activeTab = group.activeTabId ? tabs[group.activeTabId] ?? null : null
+  const canSplitRow = mobile || rect.w >= 2 * PANE_MIN_W + PANE_GAP
+  const canSplitCol = mobile || rect.h >= 2 * PANE_MIN_H + PANE_GAP
+
+  const surfaceClassName =
+    activeTab?.kind === 'chat'
+      ? 'bg-chat-canvas'
+      : activeTab?.kind === 'terminal'
+        ? 'bg-[var(--term-bg)]'
+        : 'bg-card'
+
+  const handleReloadTerminal = (tabId: string) => {
+    setReloadKeys((prev) => ({ ...prev, [tabId]: (prev[tabId] || 0) + 1 }))
+  }
+
+  return (
+    <div
+      data-pane-card=""
+      data-active-pane={effectiveFocused ? '' : undefined}
+      data-single-pane={singlePane ? '' : undefined}
+      data-pane-zoomed={zoomed ? '' : undefined}
+      style={{ left: rect.x, top: rect.y, width: rect.w, height: rect.h }}
+      onPointerDownCapture={() => !hidden && paneStore.focusGroup(group.id)}
+      onDragOver={(e) => onGroupDragOver?.(group.id, e)}
+      onDrop={(e) => onGroupDrop?.(group.id, e)}
+      className={cn(
+        'absolute flex min-h-0 min-w-0 flex-col overflow-hidden',
+        surfaceClassName,
+        mobile || singlePane ? 'rounded-none border-0' : 'pane-card rounded-[10px]',
+        hidden ? 'invisible pointer-events-none z-0' : 'z-10',
+      )}
+    >
+      <TabGroupHeaderStrip
+        group={group}
+        tabs={tabs}
+        isFocused={effectiveFocused}
+        groupCount={groupCount}
+        zoomed={zoomed}
+        mobile={mobile}
+        canSplitRow={canSplitRow}
+        canSplitCol={canSplitCol}
+        onReloadTerminal={handleReloadTerminal}
+        onTabDragStart={onTabDragStart}
+        onTabDragEnd={onTabDragEnd}
+      />
+
+      <div className="relative min-h-0 flex-1 overflow-hidden">
+        <RetainedTabBody
+          group={group}
+          tabs={tabs}
+          effectiveFocused={effectiveFocused}
+          hidden={hidden}
+          mobile={mobile}
+          reloadKeys={reloadKeys}
+        />
+
+        {/* Transparent drag shield during active Kore drags so xterm/iframes never swallow drops */}
+        {dragActive && !hidden && <div className="absolute inset-0 z-30" aria-hidden="true" />}
+
+        {/* Orca 5-zone translucent blue drop overlay */}
+        {dropZone && !hidden && (
+          <div
+            aria-hidden="true"
+            className="tab-drop-overlay"
+            style={dropOverlayStyle(dropZone)}
+          >
+            <span className="tab-drop-overlay__label">
+              {dropZone === 'center' ? '放入此面板' : '新建分屏'}
+            </span>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}

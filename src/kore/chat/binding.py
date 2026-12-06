@@ -1,0 +1,1456 @@
+"""Deterministic, process-grounded terminal-to-chat session binding (pure stdlib).
+
+Single source of truth for resolving which live AI conversation belongs to a given
+tmux session/pane without blind mtime collisions or stale hook leakage.
+
+Three-tier resolution hierarchy:
+  Tier 1 — Authoritative live process ground truth:
+    * Claude Code: O(1) `~/.claude/sessions/<pid>.json` across live pane descendants,
+      or explicit `--resume <id>` / `-r <id>` in a live Claude process's cmdline.
+    * Antigravity (`agy`): open conversation DB / brain transcript under `/proc/<pid>/fd`
+      or pane-consistent Antigravity brain transcript path (preferring `transcript_full.jsonl`).
+    * Codex: open `~/.codex/sessions/.../rollout-*.jsonl` under `/proc/<pid>/fd`.
+    * Plain shell (`bash`/`zsh`/`vim`, no AI descendant): immediately binds as `provider="shell"`
+      with empty transcript — never leaks a stale hook from an exited agent.
+  Tier 2 — Live-consistent hook metadata:
+    * Accepted ONLY when `state != "ended"`, `pane_id` matches the live pane (when both exist),
+      inferred hook provider matches the live process provider, and the transcript exists on disk.
+  Tier 3 — Screen-verified fallback (zero blind collisions):
+    * Claude only, strictly within `~/.claude/projects/<slug(live_cwd)>`, excluding `agent-*`
+      and transcripts claimed by other live sessions.
+    * 1 unclaimed candidate within 7 days -> binds as `source="single_cwd_candidate"`.
+    * Multiple unclaimed candidates -> requires a unique match against non-chrome distinctive
+      lines from the live pane screen (`source="screen_verified_cwd"`), otherwise stays `unbound`.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any, Sequence
+
+from .transcript import (
+    _claude_project_slugs,
+    _is_safe_session_id,
+    allowed_transcript_roots,
+    resolve_provider_transcript,
+    validate_transcript_path,
+)
+
+_PANE_ID_RE = re.compile(r"^%[0-9]{1,8}$")
+_SHELL_CMD_RE = re.compile(r"^-?(bash|zsh|sh|fish|dash|csh|tcsh|ksh|ash)$", re.IGNORECASE)
+_ANSI_RE = re.compile(r"\x1b\[[0-9;:?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[()][AB012]")
+_AGY_BRAIN_RE = re.compile(
+    r"(?:antigravity-cli/)?brain/([A-Za-z0-9._-]+)/",
+    re.IGNORECASE,
+)
+_AGY_CONV_DB_RE = re.compile(
+    r"antigravity-cli/conversations/([A-Za-z0-9._-]+)\.(?:db|sqlite|pb)(?:-(?:wal|shm))?$",
+    re.IGNORECASE,
+)
+_CODEX_ROLLOUT_ID_RE = re.compile(
+    r"rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-([A-Za-z0-9._-]+)\.jsonl$",
+    re.IGNORECASE,
+)
+_RULE_LINE_RE = re.compile(r"^[\s─━╭╰│╯╮┌┐└┘\-_=]{6,}$")
+_SPINNER_LINE_RE = re.compile(
+    r"^\s*[·✢✳✶✻✽*⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+[A-Z][^…]{1,48}…\s*(?:\(.*\))?\s*$"
+)
+_PAST_DURATION_RE = re.compile(r"^[A-Z][a-z-]+ed for \d+\s*[hms]\b|·\s*done\b")
+_LEADING_GLYPH_RE = re.compile(r"^[\s│|●❯>⎿•\-*·✢✳✶✻✽]+")
+_WS_RE = re.compile(r"\s+")
+
+_CLAUDE_DISCOVER_MAX_AGE_S = 7 * 86400.0
+_MAX_PROC_DESCENDANTS = 512
+_SCREEN_TAIL_READ_BYTES = 128 * 1024
+_SCREEN_MAX_CANDIDATES = 12
+
+_PROVIDER_ALIASES: dict[str, str] = {
+    "claude": "claude",
+    "claude-code": "claude",
+    "claude_code": "claude",
+    "agy": "agy",
+    "antigravity": "agy",
+    "codex": "codex",
+    "openai-codex": "codex",
+}
+
+_CLAUDE_NOISE_TYPES = frozenset({
+    "queue-operation",
+    "attachment",
+    "api-request",
+    "api-request-shape",
+    "api-request-blob",
+    "last-prompt",
+    "cost-state",
+    "atis-latch",
+    "progress",
+    "file-history-snapshot",
+    "mode",
+    "permission-mode",
+    "tools-used",
+})
+
+_SCREEN_CHROME_SUBSTRINGS = (
+    "bypass permissions",
+    "auto mode on",
+    "accept edits on",
+    "plan mode on",
+    "manual mode on",
+    "shift+tab",
+    "esc to interrupt",
+    "esc to cancel",
+    "new task?",
+    "/clear to save",
+    "? for shortcuts",
+    "← for agents",
+    "api usage billing",
+    "claude code v",
+    "welcome back",
+    "for getting started",
+    "enter to select",
+    "↑/↓ to navigate",
+    "ctrl+o to expand",
+    "⏵⏵",
+)
+
+_WRAPPER_BINS = frozenset({
+    "env",
+    "timeout",
+    "stdbuf",
+    "nohup",
+    "nice",
+    "ionice",
+    "caffeinate",
+    "exec",
+    "time",
+})
+
+_RUNTIME_BINS = frozenset({
+    "node",
+    "nodejs",
+    "npx",
+    "bun",
+    "deno",
+    "python",
+    "python3",
+})
+
+
+@dataclass(frozen=True)
+class PaneProcessSnapshot:
+    """Point-in-time snapshot of a live tmux pane and its descendant process tree."""
+
+    session: str
+    pane_id: str
+    pane_pid: int
+    command: str
+    live_cwd: str
+    title: str
+    descendant_pids: tuple[int, ...] = ()
+    descendant_commands: dict[int, list[str]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class SessionBinding:
+    """Deterministic binding between a terminal pane and an AI agent transcript."""
+
+    provider: str
+    provider_session_id: str
+    transcript_path: str
+    cwd: str
+    pane_id: str
+    source: str
+    verified: bool
+
+
+# ------------------------------------------------------------------ process inspection
+
+
+def _parse_proc_ppid(pid_dir: str) -> int | None:
+    """Read PPID for a single `/proc/<pid>` directory (fast `stat` with `status` fallback)."""
+    stat_path = os.path.join(pid_dir, "stat")
+    try:
+        with open(stat_path, "r", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read(512)
+        rparen = raw.rfind(")")
+        if rparen != -1:
+            fields = raw[rparen + 1:].split()
+            if len(fields) >= 2 and fields[1].lstrip("-").isdigit():
+                return int(fields[1])
+    except OSError:
+        pass
+
+    status_path = os.path.join(pid_dir, "status")
+    try:
+        with open(status_path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("PPid:"):
+                    val = line.split(":", 1)[1].strip()
+                    if val.lstrip("-").isdigit():
+                        return int(val)
+                    break
+    except OSError:
+        pass
+    return None
+
+
+def scan_proc_children(proc_root: str = "/proc") -> dict[int, list[int]] | None:
+    """Build a `{ppid: [child_pids...]}` map from `/proc` in one flat pass.
+
+    Returns `None` if `proc_root` is unavailable (non-Linux platforms).
+    """
+    if not proc_root or not os.path.isdir(proc_root):
+        return None
+    children: dict[int, list[int]] = {}
+    try:
+        with os.scandir(proc_root) as it:
+            for entry in it:
+                name = entry.name
+                if not name.isdigit():
+                    continue
+                pid = int(name)
+                ppid = _parse_proc_ppid(entry.path)
+                if ppid is not None:
+                    children.setdefault(ppid, []).append(pid)
+    except OSError:
+        return None
+    for kids in children.values():
+        kids.sort()
+    return children
+
+
+def read_proc_cmdline(pid: int, *, proc_root: str = "/proc") -> list[str]:
+    """Read argv tokens from `<proc_root>/<pid>/cmdline`."""
+    if pid <= 0 or not proc_root:
+        return []
+    path = os.path.join(proc_root, str(pid), "cmdline")
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(16384)
+    except OSError:
+        return []
+    if not raw:
+        return []
+    parts = [p.decode("utf-8", errors="replace") for p in raw.split(b"\x00")]
+    while parts and not parts[-1]:
+        parts.pop()
+    return [p for p in parts if p]
+
+
+def _collect_descendants_via_ps(root_pid: int) -> tuple[tuple[int, ...], dict[int, list[str]]]:
+    """Portable fallback using a single `ps -eo pid=,ppid=,args=` invocation."""
+    try:
+        r = subprocess.run(
+            ["ps", "-eo", "pid=,ppid=,args="],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+        )
+    except Exception:  # noqa: BLE001
+        return (root_pid,), {}
+    if r.returncode != 0 or not r.stdout:
+        return (root_pid,), {}
+
+    children: dict[int, list[int]] = {}
+    raw_args: dict[int, str] = {}
+    for line in r.stdout.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
+            continue
+        pid = int(parts[0])
+        ppid = int(parts[1])
+        args_str = parts[2] if len(parts) > 2 else ""
+        children.setdefault(ppid, []).append(pid)
+        raw_args[pid] = args_str
+
+    ordered: list[int] = []
+    seen: set[int] = set()
+    q: deque[int] = deque([root_pid])
+    while q and len(ordered) < _MAX_PROC_DESCENDANTS:
+        cur = q.popleft()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        ordered.append(cur)
+        for kid in sorted(children.get(cur, ())):
+            if kid not in seen:
+                q.append(kid)
+
+    cmds: dict[int, list[str]] = {}
+    for pid in ordered:
+        args_str = raw_args.get(pid, "")
+        if not args_str:
+            continue
+        try:
+            argv = shlex.split(args_str)
+        except ValueError:
+            argv = args_str.split()
+        if argv:
+            cmds[pid] = argv
+    return tuple(ordered), cmds
+
+
+def collect_descendant_processes(
+    root_pid: int,
+    *,
+    proc_root: str = "/proc",
+    children_map: dict[int, list[int]] | None = None,
+) -> tuple[tuple[int, ...], dict[int, list[str]]]:
+    """Return `(descendant_pids, descendant_commands)` rooted at `root_pid` (inclusive, BFS order).
+
+    Reads `/proc/<pid>/cmdline` ONLY for `root_pid` and its descendants.
+    """
+    if not isinstance(root_pid, int) or root_pid <= 0:
+        return (), {}
+
+    cmap = children_map if children_map is not None else scan_proc_children(proc_root)
+    if cmap is None:
+        return _collect_descendants_via_ps(root_pid)
+
+    ordered: list[int] = []
+    seen: set[int] = set()
+    q: deque[int] = deque([root_pid])
+    while q and len(ordered) < _MAX_PROC_DESCENDANTS:
+        cur = q.popleft()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        ordered.append(cur)
+        for kid in cmap.get(cur, ()):
+            if kid not in seen:
+                q.append(kid)
+
+    cmds: dict[int, list[str]] = {}
+    for pid in ordered:
+        argv = read_proc_cmdline(pid, proc_root=proc_root)
+        if argv:
+            cmds[pid] = argv
+    return tuple(ordered), cmds
+
+
+def build_pane_snapshot(
+    session: str,
+    pane_id: str,
+    pane_pid: int,
+    command: str,
+    live_cwd: str,
+    title: str,
+    *,
+    proc_root: str = "/proc",
+    children_map: dict[int, list[int]] | None = None,
+) -> PaneProcessSnapshot:
+    """Build a `PaneProcessSnapshot` from already-fetched tmux pane fields."""
+    desc_pids, desc_cmds = collect_descendant_processes(
+        pane_pid,
+        proc_root=proc_root,
+        children_map=children_map,
+    )
+    return PaneProcessSnapshot(
+        session=session,
+        pane_id=pane_id,
+        pane_pid=pane_pid,
+        command=command,
+        live_cwd=live_cwd,
+        title=title,
+        descendant_pids=desc_pids,
+        descendant_commands=desc_cmds,
+    )
+
+
+def _tmux_target(session: str, pane: str = "") -> str:
+    if pane and _PANE_ID_RE.match(pane.strip()):
+        return pane.strip()
+    return f"={session}:"
+
+
+def inspect_tmux_pane(
+    session: str,
+    pane: str = "",
+    *,
+    proc_root: str = "/proc",
+) -> PaneProcessSnapshot | None:
+    """Inspect a live local tmux pane in one `tmux display-message` call plus descendant walk."""
+    if not session and not pane:
+        return None
+    tgt = _tmux_target(session, pane)
+    fmt = "#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_title}"
+    try:
+        r = subprocess.run(
+            ["tmux", "display-message", "-p", "-t", tgt, fmt],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    if r.returncode != 0 or not r.stdout:
+        return None
+    parts = r.stdout.rstrip("\r\n").split("\t")
+    if len(parts) < 4:
+        return None
+    pane_id = parts[0].strip()
+    pane_pid = int(parts[1].strip()) if parts[1].strip().isdigit() else 0
+    command = parts[2].strip()
+    live_cwd = parts[3].strip()
+    title = "\t".join(parts[4:]) if len(parts) > 4 else ""
+    return build_pane_snapshot(
+        session=session,
+        pane_id=pane_id,
+        pane_pid=pane_pid,
+        command=command,
+        live_cwd=live_cwd,
+        title=title,
+        proc_root=proc_root,
+    )
+
+
+def capture_pane_screen(session: str, pane: str = "", *, lines: int = 60) -> str:
+    """Capture recent plain screen text from a live local tmux pane."""
+    if not session and not pane:
+        return ""
+    tgt = _tmux_target(session, pane)
+    try:
+        r = subprocess.run(
+            ["tmux", "capture-pane", "-p", "-t", tgt, "-S", f"-{max(10, int(lines))}"],
+            capture_output=True,
+            text=True,
+            timeout=4.0,
+        )
+    except Exception:  # noqa: BLE001
+        return ""
+    if r.returncode != 0:
+        return ""
+    return _ANSI_RE.sub("", r.stdout or "")
+
+
+# ------------------------------------------------------------------ provider detection
+
+
+def _normalize_provider(name: str) -> str:
+    key = (name or "").strip().lower()
+    return _PROVIDER_ALIASES.get(key, key)
+
+
+def _classify_argv(argv: Sequence[str]) -> str:
+    """Classify a single process argv as `'claude'`, `'agy'`, `'codex'`, or `''`."""
+    if not argv:
+        return ""
+    idx = 0
+    n = len(argv)
+    while idx < n:
+        tok = str(argv[idx] or "").strip()
+        if not tok:
+            idx += 1
+            continue
+        if "=" in tok and not tok.startswith("-"):
+            idx += 1
+            continue
+        base = os.path.basename(tok).lower()
+        if base in _WRAPPER_BINS:
+            idx += 1
+            while idx < n and str(argv[idx] or "").startswith("-"):
+                idx += 1
+            continue
+        break
+
+    if idx >= n:
+        return ""
+
+    cmd = str(argv[idx] or "").strip()
+    base = os.path.basename(cmd).lower()
+    low = cmd.replace("\\", "/").lower()
+
+    if base in ("claude", "claude-code", "@anthropic-ai/claude-code"):
+        return "claude"
+    if "/claude/versions/" in low or "/@anthropic-ai/claude-code/" in low:
+        return "claude"
+    if base in ("agy", "antigravity", "antigravity-cli"):
+        return "agy"
+    if "/antigravity-cli/" in low or "/antigravity/" in low:
+        return "agy"
+    if base in ("codex", "@openai/codex"):
+        return "codex"
+    if "/@openai/codex/" in low:
+        return "codex"
+
+    is_shell_interp = base in ("sh", "bash", "dash", "zsh", "ash", "ksh")
+    if base in _RUNTIME_BINS or is_shell_interp:
+        for arg in argv[idx + 1:]:
+            tok = str(arg or "").strip()
+            if not tok or tok == "--":
+                break
+            if tok.startswith("-"):
+                # Inline shell commands (`sh -c ...`, `bash -lc ...`) are not executable shims.
+                if is_shell_interp and "c" in tok.lstrip("-"):
+                    return ""
+                continue
+            ab = os.path.basename(tok).lower()
+            al = tok.replace("\\", "/").lower()
+            if (
+                ab in ("claude", "claude-code", "@anthropic-ai/claude-code")
+                or "@anthropic-ai/claude-code" in al
+                or "/claude-code/" in al
+                or al.endswith("/claude")
+            ):
+                return "claude"
+            if (
+                ab in ("agy", "antigravity", "antigravity-cli")
+                or "antigravity-cli" in al
+                or "/antigravity/" in al
+                or al.endswith("/agy")
+            ):
+                return "agy"
+            if (
+                ab in ("codex", "@openai/codex")
+                or "@openai/codex" in al
+                or al.endswith("/codex")
+            ):
+                return "codex"
+            # Stop after inspecting the main script/package argument.
+            break
+
+    return ""
+
+
+def extract_claude_resume_id(argv: Sequence[str]) -> str:
+    """Extract an explicit `--resume <id>` / `-r <id>` session ID from a Claude argv."""
+    if _classify_argv(argv) != "claude":
+        return ""
+    tokens = [str(t or "") for t in argv]
+    for i, tok in enumerate(tokens):
+        if tok in ("--resume", "-r") and i + 1 < len(tokens):
+            cand = tokens[i + 1].strip()
+            if not cand.startswith("-") and _is_safe_session_id(cand):
+                return cand
+        elif tok.startswith("--resume="):
+            cand = tok.split("=", 1)[1].strip()
+            if _is_safe_session_id(cand):
+                return cand
+    return ""
+
+
+def _infer_hook_provider(hook_meta: dict[str, Any]) -> str:
+    if not isinstance(hook_meta, dict) or not hook_meta:
+        return ""
+    tpath = str(hook_meta.get("transcript_path") or "").replace("\\", "/").lower()
+    if "antigravity-cli/brain/" in tpath or "/.system_generated/logs/transcript" in tpath:
+        return "agy"
+    if "/.claude/projects/" in tpath:
+        return "claude"
+    if "/.codex/sessions/" in tpath:
+        return "codex"
+    explicit = _normalize_provider(str(hook_meta.get("provider") or hook_meta.get("agent") or ""))
+    if explicit in ("claude", "agy", "codex"):
+        return explicit
+    if hook_meta.get("hook_event_name") or hook_meta.get("claude_session_id"):
+        return "claude"
+    return ""
+
+
+# ------------------------------------------------------------------ Tier 1 helpers
+
+
+def read_claude_pid_session(pid: int, claude_home: str = "") -> dict[str, Any] | None:
+    """O(1) direct read of `~/.claude/sessions/<pid>.json` for a live Claude process."""
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    base = (
+        os.path.expanduser(claude_home)
+        if claude_home
+        else os.path.join(os.path.expanduser("~"), ".claude")
+    )
+    path = os.path.join(base, "sessions", f"{pid}.json")
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    sid = str(data.get("sessionId") or data.get("session_id") or "").strip()
+    if not _is_safe_session_id(sid):
+        return None
+    raw_pid = data.get("pid")
+    eff_pid = int(raw_pid) if isinstance(raw_pid, int) and raw_pid > 0 else pid
+    return {
+        **data,
+        "sessionId": sid,
+        "cwd": str(data.get("cwd") or "").strip(),
+        "pid": eff_pid,
+    }
+
+
+def _claude_extra_roots(
+    extra_roots: list[str] | None = None,
+    claude_home: str = "",
+) -> list[str]:
+    roots = list(extra_roots or [])
+    if claude_home:
+        roots.append(os.path.join(os.path.expanduser(claude_home), "projects"))
+    return roots
+
+
+def find_claude_transcript_for_session_id(
+    session_id: str,
+    cwd: str,
+    extra_roots: list[str] | None = None,
+    *,
+    claude_home: str = "",
+) -> str:
+    """O(1) direct lookup of `~/.claude/projects/<slug(cwd)>/<session_id>.jsonl`."""
+    if not _is_safe_session_id(session_id) or not cwd or not isinstance(cwd, str):
+        return ""
+    eff_extra = _claude_extra_roots(extra_roots, claude_home)
+    slugs = _claude_project_slugs(cwd)
+    if not slugs:
+        return ""
+    roots = allowed_transcript_roots(provider="claude", extra_roots=eff_extra)
+    for root in roots:
+        for slug in slugs:
+            cand = os.path.join(root, slug, f"{session_id}.jsonl")
+            if os.path.isfile(cand):
+                try:
+                    return validate_transcript_path(
+                        cand,
+                        provider="claude",
+                        extra_roots=eff_extra,
+                    )
+                except ValueError:
+                    continue
+    return ""
+
+
+def extract_agy_conversation_id(path: str, extra_roots: list[str] | None = None) -> str:
+    """Extract Antigravity `<conv_id>` from a brain transcript or conversation DB path."""
+    if not path or not isinstance(path, str):
+        return ""
+    norm = path.replace("\\", "/")
+    m = _AGY_BRAIN_RE.search(norm)
+    if m and _is_safe_session_id(m.group(1)):
+        return m.group(1)
+    m = _AGY_CONV_DB_RE.search(norm)
+    if m and _is_safe_session_id(m.group(1)):
+        return m.group(1)
+    if extra_roots:
+        real_p = os.path.realpath(os.path.expanduser(path))
+        for root in extra_roots:
+            if not root:
+                continue
+            real_r = os.path.realpath(os.path.expanduser(root))
+            try:
+                rel = os.path.relpath(real_p, real_r)
+            except ValueError:
+                continue
+            if rel.startswith(".."):
+                continue
+            parts = rel.replace("\\", "/").split("/")
+            if len(parts) >= 2 and _is_safe_session_id(parts[0]):
+                return parts[0]
+    return ""
+
+
+def _iter_proc_fd_targets(pids: Sequence[int], proc_root: str = "/proc") -> list[str]:
+    targets: list[str] = []
+    if not proc_root or not os.path.isdir(proc_root):
+        return targets
+    for pid in pids:
+        if not isinstance(pid, int) or pid <= 0:
+            continue
+        fd_dir = os.path.join(proc_root, str(pid), "fd")
+        try:
+            with os.scandir(fd_dir) as it:
+                for entry in it:
+                    try:
+                        targets.append(os.readlink(entry.path))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return targets
+
+
+def _score_agy_candidate(conv_id: str, tpath: str, live_cwd: str = "") -> tuple[int, int, int, float]:
+    """Rank open Antigravity candidates: prefer root (non-subagent), matching workspace, non-empty, newest."""
+    try:
+        st = os.stat(tpath)
+        size = st.st_size
+        mtime = float(st.st_mtime)
+    except OSError:
+        return (0, 0, 0, 0.0)
+
+    head = ""
+    try:
+        with open(tpath, "r", encoding="utf-8", errors="replace") as fh:
+            head = fh.read(8192)
+    except OSError:
+        head = ""
+
+    head_low = head.lower()
+    is_subagent = (
+        "you are running as a subagent" in head_low
+        or '"is_subagent": true' in head_low
+        or '"is_subagent":true' in head_low
+    )
+    cwd_match = bool(live_cwd and live_cwd in head)
+    return (0 if is_subagent else 1, 1 if cwd_match else 0, 1 if size > 0 else 0, mtime)
+
+
+def detect_live_agy_conversation(
+    pids: Sequence[int],
+    hook_transcript_path: str = "",
+    extra_roots: list[str] | None = None,
+    *,
+    proc_root: str = "/proc",
+    live_cwd: str = "",
+) -> tuple[str, str]:
+    """Resolve the active Antigravity `(conversation_id, transcript_path)` for live `agy` PIDs.
+
+    Inspects `/proc/<pid>/fd` for open `.gemini/antigravity-cli/conversations/<conv_id>.db`
+    or `.gemini/antigravity-cli/brain/<conv_id>/...` files, and validates any Antigravity
+    `hook_transcript_path` (preferring `transcript_full.jsonl`).
+    """
+    hook_cid = ""
+    hook_resolved = ""
+    if hook_transcript_path and isinstance(hook_transcript_path, str):
+        ht_low = hook_transcript_path.replace("\\", "/").lower()
+        cand_cid = extract_agy_conversation_id(hook_transcript_path, extra_roots=extra_roots)
+        if ("antigravity-cli/brain/" in ht_low or (extra_roots and cand_cid)) and cand_cid:
+            resolved = resolve_provider_transcript(
+                "agy",
+                transcript_path=hook_transcript_path,
+                extra_roots=extra_roots,
+            )
+            if resolved and os.path.isfile(resolved):
+                hook_resolved = resolved
+                hook_cid = extract_agy_conversation_id(resolved, extra_roots=extra_roots) or cand_cid
+
+    open_cids: list[str] = []
+    seen_cids: set[str] = set()
+    direct_paths: dict[str, str] = {}
+    for target in _iter_proc_fd_targets(pids, proc_root=proc_root):
+        cid = extract_agy_conversation_id(target, extra_roots=extra_roots)
+        if not cid:
+            continue
+        if cid not in seen_cids:
+            seen_cids.add(cid)
+            open_cids.append(cid)
+        if target.lower().endswith(".jsonl"):
+            prev = direct_paths.get(cid, "")
+            if not prev or os.path.basename(target) == "transcript_full.jsonl":
+                direct_paths[cid] = target
+
+    fd_candidates: list[tuple[str, str]] = []
+    for cid in open_cids:
+        tp = resolve_provider_transcript("agy", session_id=cid, extra_roots=extra_roots)
+        if not tp and cid in direct_paths:
+            tp = resolve_provider_transcript(
+                "agy",
+                transcript_path=direct_paths[cid],
+                extra_roots=extra_roots,
+            )
+        if tp and os.path.isfile(tp):
+            fd_candidates.append((cid, tp))
+
+    # If a valid AGY hook path matches an open fd (or no open fds were visible), trust it.
+    if hook_cid and hook_resolved:
+        if not fd_candidates or any(cid == hook_cid for cid, _ in fd_candidates):
+            return hook_cid, hook_resolved
+
+    if fd_candidates:
+        best_cid, best_tp = max(
+            fd_candidates,
+            key=lambda item: _score_agy_candidate(item[0], item[1], live_cwd=live_cwd),
+        )
+        return best_cid, best_tp
+
+    if hook_cid and hook_resolved:
+        return hook_cid, hook_resolved
+
+    return "", ""
+
+
+def _extract_codex_session_id(tpath: str) -> str:
+    try:
+        with open(tpath, "r", encoding="utf-8", errors="replace") as fh:
+            first_line = fh.readline(8192).strip()
+        if first_line:
+            rec = json.loads(first_line)
+            if isinstance(rec, dict) and rec.get("type") == "session_meta":
+                payload = rec.get("payload")
+                if isinstance(payload, dict):
+                    sid = str(payload.get("id") or "").strip()
+                    if _is_safe_session_id(sid):
+                        return sid
+    except (OSError, ValueError):
+        pass
+    base = os.path.basename(tpath)
+    m = _CODEX_ROLLOUT_ID_RE.match(base)
+    if m and _is_safe_session_id(m.group(1)):
+        return m.group(1)
+    stem = base[:-6] if base.lower().endswith(".jsonl") else base
+    return stem if _is_safe_session_id(stem) else ""
+
+
+def detect_live_codex_transcript(
+    pids: Sequence[int],
+    extra_roots: list[str] | None = None,
+    *,
+    proc_root: str = "/proc",
+) -> tuple[str, str]:
+    """Inspect `/proc/<pid>/fd` for open `~/.codex/sessions/.../rollout-*.jsonl` files."""
+    candidates: list[tuple[float, str]] = []
+    seen: set[str] = set()
+    for target in _iter_proc_fd_targets(pids, proc_root=proc_root):
+        if not target.lower().endswith(".jsonl"):
+            continue
+        try:
+            validated = validate_transcript_path(target, provider="codex", extra_roots=extra_roots)
+        except ValueError:
+            continue
+        if validated in seen or not os.path.isfile(validated):
+            continue
+        seen.add(validated)
+        try:
+            mtime = float(os.stat(validated).st_mtime)
+        except OSError:
+            mtime = 0.0
+        candidates.append((mtime, validated))
+
+    if not candidates:
+        return "", ""
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    best_path = candidates[0][1]
+    return _extract_codex_session_id(best_path), best_path
+
+
+# ------------------------------------------------------------------ Tier 3 helpers
+
+
+def collect_claimed_transcripts(
+    agent_state_dir: str,
+    *,
+    exclude_session: str = "",
+    live_sessions: set[str] | None = None,
+) -> set[str]:
+    """Collect realpaths of transcripts already claimed by other live sessions in `agent-state/`."""
+    claimed: set[str] = set()
+    if not agent_state_dir or not os.path.isdir(agent_state_dir):
+        return claimed
+    try:
+        entries = list(os.scandir(agent_state_dir))
+    except OSError:
+        return claimed
+
+    for entry in entries:
+        if not entry.name.endswith(".json"):
+            continue
+        try:
+            if not entry.is_file(follow_symlinks=True):
+                continue
+        except OSError:
+            continue
+        stem = entry.name[:-5]
+        base_sess = stem.split("__p", 1)[0]
+        if exclude_session and (stem == exclude_session or base_sess == exclude_session):
+            continue
+        if live_sessions is not None and base_sess not in live_sessions:
+            continue
+        try:
+            with open(entry.path, "r", encoding="utf-8") as fh:
+                rec = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(rec, dict):
+            continue
+        if str(rec.get("state") or "").lower() == "ended":
+            continue
+        tp = rec.get("transcript_path")
+        if isinstance(tp, str) and tp.strip():
+            claimed.add(os.path.realpath(os.path.expanduser(tp.strip())))
+        panes = rec.get("panes")
+        if isinstance(panes, dict):
+            for sub in panes.values():
+                if isinstance(sub, dict) and str(sub.get("state") or "").lower() != "ended":
+                    stp = sub.get("transcript_path")
+                    if isinstance(stp, str) and stp.strip():
+                        claimed.add(os.path.realpath(os.path.expanduser(stp.strip())))
+    return claimed
+
+
+def _list_unclaimed_claude_candidates(
+    cwd: str,
+    *,
+    session_name: str = "",
+    agent_state_dir: str = "",
+    claimed_paths: set[str] | None = None,
+    extra_roots: list[str] | None = None,
+    claude_home: str = "",
+    live_sessions: set[str] | None = None,
+    max_age_s: float = _CLAUDE_DISCOVER_MAX_AGE_S,
+) -> list[tuple[float, str, str]]:
+    """List recent unclaimed Claude `.jsonl` files under `~/.claude/projects/<slug(cwd)>`."""
+    if not cwd or not isinstance(cwd, str):
+        return []
+    slugs = _claude_project_slugs(cwd)
+    if not slugs:
+        return []
+
+    claimed: set[str] = set()
+    if claimed_paths:
+        for p in claimed_paths:
+            if isinstance(p, str) and p.strip():
+                claimed.add(os.path.realpath(os.path.expanduser(p.strip())))
+    if agent_state_dir:
+        claimed.update(
+            collect_claimed_transcripts(
+                agent_state_dir,
+                exclude_session=session_name,
+                live_sessions=live_sessions,
+            )
+        )
+
+    eff_extra = _claude_extra_roots(extra_roots, claude_home)
+    roots = allowed_transcript_roots(provider="claude", extra_roots=eff_extra)
+    now = time.time()
+    seen_dirs: set[str] = set()
+    seen_files: set[str] = set()
+    candidates: list[tuple[float, str, str]] = []
+
+    for root in roots:
+        for slug in slugs:
+            proj_dir = os.path.join(root, slug)
+            if proj_dir in seen_dirs or not os.path.isdir(proj_dir):
+                continue
+            seen_dirs.add(proj_dir)
+            try:
+                with os.scandir(proj_dir) as it:
+                    for entry in it:
+                        name = entry.name
+                        if not name.endswith(".jsonl") or name.startswith("agent-"):
+                            continue
+                        try:
+                            if not entry.is_file(follow_symlinks=True):
+                                continue
+                            st = entry.stat(follow_symlinks=True)
+                        except OSError:
+                            continue
+                        try:
+                            validated = validate_transcript_path(
+                                entry.path,
+                                provider="claude",
+                                extra_roots=eff_extra,
+                            )
+                        except ValueError:
+                            continue
+                        if validated in claimed or validated in seen_files:
+                            continue
+                        mtime = float(st.st_mtime)
+                        if max_age_s > 0 and (now - mtime) > max_age_s:
+                            continue
+                        seen_files.add(validated)
+                        candidates.append((mtime, validated, name[:-6]))
+            except OSError:
+                continue
+
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    return candidates
+
+
+def extract_screen_fingerprints(screen_text: str) -> list[str]:
+    """Extract distinctive non-chrome conversation lines from captured tmux screen text."""
+    if not screen_text or not isinstance(screen_text, str):
+        return []
+    plain = _ANSI_RE.sub("", screen_text)
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw_line in plain.splitlines():
+        if not raw_line.strip():
+            continue
+        if _RULE_LINE_RE.match(raw_line) or _SPINNER_LINE_RE.match(raw_line):
+            continue
+        cleaned = _LEADING_GLYPH_RE.sub("", raw_line).strip()
+        cleaned = _WS_RE.sub(" ", cleaned)
+        if not cleaned:
+            continue
+        low = cleaned.lower()
+        if any(m in low for m in _SCREEN_CHROME_SUBSTRINGS):
+            continue
+        if _PAST_DURATION_RE.search(cleaned):
+            continue
+        has_cjk = any(ord(ch) > 0x2E7F for ch in cleaned)
+        min_len = 8 if has_cjk else 16
+        if len(cleaned) < min_len:
+            continue
+        if cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    return out[-20:]
+
+
+def _extract_claude_record_text(rec: dict[str, Any]) -> str:
+    rt = str(rec.get("type") or "")
+    if not rt or rt in _CLAUDE_NOISE_TYPES:
+        return ""
+    if rec.get("isSidechain") is True:
+        return ""
+    if rt == "user" and rec.get("isMeta") is True:
+        return ""
+    msg = rec.get("message")
+    if not isinstance(msg, dict):
+        return ""
+    content = msg.get("content")
+    parts: list[str] = []
+    if isinstance(content, str):
+        parts.append(content)
+    elif isinstance(content, list):
+        for blk in content:
+            if not isinstance(blk, dict):
+                continue
+            btype = blk.get("type")
+            if btype == "text" and isinstance(blk.get("text"), str):
+                parts.append(blk["text"])
+            elif btype == "tool_use":
+                inp = blk.get("input")
+                if isinstance(inp, dict):
+                    for k in ("command", "file_path", "pattern"):
+                        v = inp.get(k)
+                        if isinstance(v, str) and v:
+                            parts.append(v)
+    return "\n".join(parts)
+
+
+def _read_claude_tail_corpus(path: str, max_bytes: int = _SCREEN_TAIL_READ_BYTES) -> str:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ""
+    if st.st_size <= 0:
+        return ""
+    start = max(0, st.st_size - max_bytes)
+    try:
+        with open(path, "rb") as fh:
+            if start > 0:
+                fh.seek(start)
+            raw = fh.read(max_bytes)
+    except OSError:
+        return ""
+    lines = raw.split(b"\n")
+    if start > 0 and lines:
+        lines = lines[1:]
+    chunks: list[str] = []
+    for lb in lines:
+        if not lb.strip():
+            continue
+        try:
+            rec = json.loads(lb.decode("utf-8", errors="replace"))
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        txt = _extract_claude_record_text(rec)
+        if txt:
+            chunks.append(_WS_RE.sub(" ", txt))
+    return "\n".join(chunks)
+
+
+def _match_candidate_by_screen(
+    candidates: Sequence[tuple[float, str, str]],
+    screen_text: str,
+) -> tuple[str, str] | None:
+    """Match distinctive screen lines against candidate transcript tails.
+
+    Returns `(path, sid)` ONLY when a unique candidate matches; otherwise `None`.
+    """
+    fingerprints = extract_screen_fingerprints(screen_text)
+    if not fingerprints:
+        return None
+    scored: list[tuple[int, float, str, str]] = []
+    for mtime, path, sid in candidates[:_SCREEN_MAX_CANDIDATES]:
+        corpus = _read_claude_tail_corpus(path)
+        if not corpus:
+            continue
+        hits = sum(1 for fp in fingerprints if fp in corpus)
+        if hits > 0:
+            scored.append((hits, mtime, path, sid))
+    if not scored:
+        return None
+    if len(scored) == 1:
+        return scored[0][2], scored[0][3]
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    if scored[0][0] >= 2 and scored[0][0] >= scored[1][0] + 2:
+        return scored[0][2], scored[0][3]
+    return None
+
+
+# ------------------------------------------------------------------ 3-tier resolver
+
+
+def _ordered_snapshot_pids(snapshot: PaneProcessSnapshot) -> list[int]:
+    seen: set[int] = set()
+    ordered: list[int] = []
+    for pid in snapshot.descendant_pids:
+        if pid not in seen:
+            seen.add(pid)
+            ordered.append(pid)
+    for pid in snapshot.descendant_commands:
+        if pid not in seen:
+            seen.add(pid)
+            ordered.append(pid)
+    return ordered
+
+
+def _detect_live_agent(
+    snapshot: PaneProcessSnapshot,
+    *,
+    claude_home: str = "",
+) -> tuple[str, dict[int, dict[str, Any]]]:
+    """Classify the live AI agent running in *snapshot* from its process tree."""
+    pid_sessions: dict[int, dict[str, Any]] = {}
+    ordered_pids = _ordered_snapshot_pids(snapshot)
+
+    detected = ""
+    for pid in ordered_pids:
+        argv = snapshot.descendant_commands.get(pid)
+        if argv:
+            cls = _classify_argv(argv)
+            if cls:
+                detected = cls
+                break
+
+    # 2. Check Claude's authoritative `~/.claude/sessions/<pid>.json` for live PIDs
+    #    (also handles Claude native binaries whose argv0 is a version string).
+    if not detected or detected == "claude":
+        for pid in ordered_pids:
+            rec = read_claude_pid_session(pid, claude_home=claude_home)
+            if rec is not None:
+                pid_sessions[pid] = rec
+        if not detected and pid_sessions:
+            detected = "claude"
+
+    # 3. Fallback to `pane_current_command` when descendant cmdlines didn't name an agent.
+    if not detected and snapshot.command:
+        cmd_cls = _classify_argv([snapshot.command])
+        if cmd_cls:
+            detected = cmd_cls
+
+    return (detected or "shell"), pid_sessions
+
+
+def resolve_pane_binding(
+    session: str,
+    *,
+    pane: str = "",
+    snapshot: PaneProcessSnapshot | None = None,
+    hook_meta: dict[str, Any] | None = None,
+    agent_state_dir: str = "",
+    claimed_paths: set[str] | None = None,
+    screen_text: str = "",
+    extra_roots: list[str] | None = None,
+    claude_home: str = "",
+    live_sessions: set[str] | None = None,
+    proc_root: str = "/proc",
+    provider_hint: str = "",
+    cwd_hint: str = "",
+) -> SessionBinding:
+    """Resolve the live AI conversation bound to a tmux session/pane.
+
+    Enforces a strict 3-tier deterministic hierarchy:
+      Tier 1: Live process tree ground truth (`~/.claude/sessions/<pid>.json`,
+              `--resume`, `/proc/<pid>/fd`, or `proc_shell` when no AI is running).
+      Tier 2: Live-consistent hook metadata (not ended, pane match, provider match).
+      Tier 3: Strictly `live_cwd` Claude fallback (single candidate or screen-verified;
+              never blind mtime collision across multiple sessions).
+    """
+    hook = hook_meta if isinstance(hook_meta, dict) else {}
+    hook_state = str(hook.get("state") or "").strip().lower()
+    hook_pane = str(hook.get("pane_id") or "").strip()
+    hook_tpath = str(hook.get("transcript_path") or "").strip()
+    hook_sid = str(hook.get("provider_session_id") or "").strip()
+    hook_cwd = str(hook.get("cwd") or "").strip()
+    hook_provider = _infer_hook_provider(hook)
+
+    snap_pane_id = snapshot.pane_id.strip() if snapshot and snapshot.pane_id else ""
+    eff_pane_id = snap_pane_id or pane.strip() or hook_pane
+    live_cwd = snapshot.live_cwd.strip() if snapshot and snapshot.live_cwd else ""
+
+    # Determine whether hook_meta is structurally consistent with this live pane.
+    hook_pane_ok = (
+        bool(hook)
+        and hook_state != "ended"
+        and (not snap_pane_id or not hook_pane or hook_pane == snap_pane_id)
+    )
+
+    live_agent = ""
+    pid_sessions: dict[int, dict[str, Any]] = {}
+    if snapshot is not None:
+        live_agent, pid_sessions = _detect_live_agent(snapshot, claude_home=claude_home)
+        if live_agent == "shell":
+            return SessionBinding(
+                provider="shell",
+                provider_session_id="",
+                transcript_path="",
+                cwd=live_cwd or cwd_hint,
+                pane_id=snap_pane_id or pane.strip(),
+                source="proc_shell",
+                verified=True,
+            )
+
+    # ------------------------------------------------------------ Tier 1: Live Process
+    authoritative_claude_sid = ""
+    authoritative_claude_cwd = ""
+
+    if snapshot is not None:
+        ordered_pids = _ordered_snapshot_pids(snapshot)
+        if live_agent == "claude":
+            # 1a. Authoritative `~/.claude/sessions/<pid>.json` across live descendants.
+            for pid in ordered_pids:
+                rec = pid_sessions.get(pid)
+                if rec is None:
+                    continue
+                psid = str(rec.get("sessionId") or "").strip()
+                pcwd = str(rec.get("cwd") or "").strip()
+                if not psid:
+                    continue
+                if not authoritative_claude_sid:
+                    authoritative_claude_sid = psid
+                    authoritative_claude_cwd = pcwd or live_cwd
+                for try_cwd in (pcwd, live_cwd):
+                    if not try_cwd:
+                        continue
+                    tpath = find_claude_transcript_for_session_id(
+                        psid,
+                        try_cwd,
+                        extra_roots=extra_roots,
+                        claude_home=claude_home,
+                    )
+                    if tpath:
+                        return SessionBinding(
+                            provider="claude",
+                            provider_session_id=psid,
+                            transcript_path=tpath,
+                            cwd=pcwd or live_cwd,
+                            pane_id=eff_pane_id,
+                            source="proc_session_file",
+                            verified=True,
+                        )
+            # If the live PID session file gave us an exact sessionId whose transcript isn't
+            # flushed yet, check only a hook matching THAT exact sessionId — never bind an old one.
+            if authoritative_claude_sid:
+                if hook_pane_ok and hook_provider == "claude" and hook_tpath:
+                    try:
+                        eff_extra = _claude_extra_roots(extra_roots, claude_home)
+                        vp = validate_transcript_path(
+                            hook_tpath,
+                            provider="claude",
+                            extra_roots=eff_extra,
+                        )
+                        if (
+                            os.path.isfile(vp)
+                            and os.path.basename(vp) == f"{authoritative_claude_sid}.jsonl"
+                        ):
+                            return SessionBinding(
+                                provider="claude",
+                                provider_session_id=authoritative_claude_sid,
+                                transcript_path=vp,
+                                cwd=authoritative_claude_cwd or live_cwd,
+                                pane_id=eff_pane_id,
+                                source="proc_session_file",
+                                verified=True,
+                            )
+                    except ValueError:
+                        pass
+                return SessionBinding(
+                    provider="claude",
+                    provider_session_id=authoritative_claude_sid,
+                    transcript_path="",
+                    cwd=authoritative_claude_cwd or live_cwd,
+                    pane_id=eff_pane_id,
+                    source="proc_session_file",
+                    verified=True,
+                )
+
+            # 1b. Explicit `--resume <id>` / `-r <id>` in a live Claude descendant cmdline.
+            for pid in ordered_pids:
+                argv = snapshot.descendant_commands.get(pid)
+                if not argv:
+                    continue
+                resume_id = extract_claude_resume_id(argv)
+                if not resume_id:
+                    continue
+                tpath = find_claude_transcript_for_session_id(
+                    resume_id,
+                    live_cwd,
+                    extra_roots=extra_roots,
+                    claude_home=claude_home,
+                )
+                if tpath:
+                    return SessionBinding(
+                        provider="claude",
+                        provider_session_id=resume_id,
+                        transcript_path=tpath,
+                        cwd=live_cwd,
+                        pane_id=eff_pane_id,
+                        source="proc_cmdline",
+                        verified=True,
+                    )
+
+        elif live_agent == "agy":
+            # Only pass hook_tpath into AGY detector if hook is pane-consistent.
+            agy_hook_tpath = hook_tpath if (hook_pane_ok and hook_provider == "agy") else ""
+            conv_id, agy_path = detect_live_agy_conversation(
+                ordered_pids,
+                hook_transcript_path=agy_hook_tpath,
+                extra_roots=extra_roots,
+                proc_root=proc_root,
+                live_cwd=live_cwd,
+            )
+            if agy_path:
+                from_hook = bool(
+                    agy_hook_tpath
+                    and extract_agy_conversation_id(agy_hook_tpath, extra_roots=extra_roots) == conv_id
+                )
+                return SessionBinding(
+                    provider="agy",
+                    provider_session_id=conv_id,
+                    transcript_path=agy_path,
+                    cwd=live_cwd or cwd_hint,
+                    pane_id=eff_pane_id,
+                    source="hook_pane" if from_hook else "proc_fd",
+                    verified=True,
+                )
+
+        elif live_agent == "codex":
+            csid, cpath = detect_live_codex_transcript(
+                ordered_pids,
+                extra_roots=extra_roots,
+                proc_root=proc_root,
+            )
+            if cpath:
+                return SessionBinding(
+                    provider="codex",
+                    provider_session_id=csid,
+                    transcript_path=cpath,
+                    cwd=live_cwd or cwd_hint,
+                    pane_id=eff_pane_id,
+                    source="proc_fd",
+                    verified=True,
+                )
+
+    # Determine effective provider for Tier 2 & Tier 3.
+    if snapshot is not None:
+        eff_provider = live_agent
+    else:
+        norm_hint = _normalize_provider(provider_hint)
+        if hook_provider == "agy" or norm_hint == "agy":
+            eff_provider = "agy"
+        elif norm_hint in ("claude", "agy", "codex"):
+            eff_provider = norm_hint
+        elif hook_provider:
+            eff_provider = hook_provider
+        else:
+            eff_provider = "shell"
+
+    # ------------------------------------------------------------ Tier 2: Consistent Hook
+    if hook_pane_ok and eff_provider in ("claude", "agy", "codex"):
+        provider_matches = (not hook_provider) or (hook_provider == eff_provider)
+        if snapshot is not None:
+            # Strict rule when live process is known: hook MUST match live provider.
+            provider_matches = hook_provider == eff_provider
+        if provider_matches:
+            eff_extra = (
+                _claude_extra_roots(extra_roots, claude_home)
+                if eff_provider == "claude"
+                else extra_roots
+            )
+            resolved = ""
+            if hook_tpath:
+                resolved = (
+                    resolve_provider_transcript(
+                        eff_provider,
+                        transcript_path=hook_tpath,
+                        extra_roots=eff_extra,
+                    )
+                    or ""
+                )
+            if not resolved and hook_sid:
+                # For Claude, only check live_cwd when snapshot exists (never stale hook cwd).
+                lookup_cwd = live_cwd if snapshot is not None else (cwd_hint or hook_cwd)
+                resolved = (
+                    resolve_provider_transcript(
+                        eff_provider,
+                        session_id=hook_sid,
+                        cwd=lookup_cwd,
+                        extra_roots=eff_extra,
+                    )
+                    or ""
+                )
+            if resolved and os.path.isfile(resolved):
+                if eff_provider == "agy":
+                    real_sid = extract_agy_conversation_id(resolved, extra_roots=extra_roots)
+                elif eff_provider == "claude":
+                    stem = os.path.basename(resolved)[:-6]
+                    real_sid = stem if _is_safe_session_id(stem) else hook_sid
+                else:
+                    real_sid = hook_sid or _extract_codex_session_id(resolved)
+                return SessionBinding(
+                    provider=eff_provider,
+                    provider_session_id=real_sid,
+                    transcript_path=resolved,
+                    cwd=live_cwd or cwd_hint or hook_cwd,
+                    pane_id=eff_pane_id,
+                    source="hook_pane",
+                    verified=True,
+                )
+
+    # ------------------------------------------------------------ Tier 3: Screen-Verified Fallback
+    search_cwd = live_cwd if snapshot is not None else (cwd_hint or hook_cwd)
+    if eff_provider == "claude" and search_cwd:
+        candidates = _list_unclaimed_claude_candidates(
+            search_cwd,
+            session_name=session,
+            agent_state_dir=agent_state_dir,
+            claimed_paths=claimed_paths,
+            extra_roots=extra_roots,
+            claude_home=claude_home,
+            live_sessions=live_sessions,
+        )
+        if len(candidates) == 1:
+            _, best_path, best_sid = candidates[0]
+            return SessionBinding(
+                provider="claude",
+                provider_session_id=best_sid,
+                transcript_path=best_path,
+                cwd=search_cwd,
+                pane_id=eff_pane_id,
+                source="single_cwd_candidate",
+                verified=False,
+            )
+        if len(candidates) > 1 and screen_text:
+            matched = _match_candidate_by_screen(candidates, screen_text)
+            if matched is not None:
+                best_path, best_sid = matched
+                return SessionBinding(
+                    provider="claude",
+                    provider_session_id=best_sid,
+                    transcript_path=best_path,
+                    cwd=search_cwd,
+                    pane_id=eff_pane_id,
+                    source="screen_verified_cwd",
+                    verified=True,
+                )
+
+    return SessionBinding(
+        provider=eff_provider,
+        provider_session_id="",
+        transcript_path="",
+        cwd=search_cwd or live_cwd or cwd_hint,
+        pane_id=eff_pane_id,
+        source="unbound",
+        verified=False,
+    )

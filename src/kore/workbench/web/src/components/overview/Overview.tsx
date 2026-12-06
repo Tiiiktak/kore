@@ -21,7 +21,7 @@ import { RenameDialog } from './RenameDialog'
 import { useRosterCtx } from '@/lib/roster-context'
 import { useStars } from '@/hooks/useStars'
 import { effectiveState, markActed, useSeenVersion } from '@/lib/seen'
-import { useWmVersion, wmStore } from '@/lib/wm/store'
+import { paneStore, usePaneVersion } from '@/lib/pane/store'
 import { setUi, useUi } from '@/lib/ui'
 import {
   STATE_LABEL,
@@ -57,8 +57,8 @@ export function Overview({ onOpen }: { onOpen: (p: OpenPayload) => void }) {
   const { stars, toggle } = useStars()
   const ui = useUi()
   useSeenVersion()
-  useWmVersion()
-  const visible = wmStore.visibleSessionKeys()
+  usePaneVersion()
+  const visible = paneStore.visibleSessionKeys()
   const [filter, setFilter] = useState('') // '' = all machines, else node_ip
   const [stFilter, setStFilter] = useState<StFilter>('')
 

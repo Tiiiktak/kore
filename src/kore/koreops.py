@@ -1363,7 +1363,7 @@ _OLD_AGENT_RUNTIME_ERROR = (
 )
 
 _REMOTE_CHAT_PROBE_SCRIPT = r'''
-import base64, json, os, re, shutil, subprocess, sys, tempfile, time
+import base64, collections, json, os, re, shlex, shutil, subprocess, sys, tempfile, time
 
 def out(obj):
     sys.stdout.write("<<<KORE-CHAT>>>" + json.dumps(obj, ensure_ascii=True) + "\n")
@@ -1388,8 +1388,23 @@ SPIN_RE = re.compile(r"^\s*[·✢✳✶✻✽*⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+
 RE_WATCH = re.compile(r"❯\s*1\.|No, and tell Claude what to do|Do you want to proceed\?|Do you trust the files")
 OPT_RE = re.compile(r"^\s*(?:❯\s*)?(\d)\.\s+(.+?)\s*$")
 CTX_RE = re.compile(r"(?:^|·|\s)(\d{1,3})%(?:\s|·|$)")
-SHELL_RE = re.compile(r"^-?(bash|zsh|sh|fish|dash)$")
+SHELL_RE = re.compile(r"^-?(bash|zsh|sh|fish|dash|csh|tcsh|ksh|ash)$", re.I)
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+AGY_BRAIN_RE = re.compile(r"(?:antigravity-cli/)?brain/([A-Za-z0-9._-]+)/", re.I)
+AGY_CONV_DB_RE = re.compile(r"antigravity-cli/conversations/([A-Za-z0-9._-]+)\.(?:db|sqlite|pb)(?:-(?:wal|shm))?$", re.I)
+CODEX_ROLLOUT_RE = re.compile(r"rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-([A-Za-z0-9._-]+)\.jsonl$", re.I)
+RULE_LINE_RE = re.compile(r"^[\s─━╭╰│╯╮┌┐└┘\-_=]{6,}$")
+PAST_DUR_RE = re.compile(r"^[A-Z][a-z-]+ed for \d+\s*[hms]\b|·\s*done\b")
+LEAD_GLYPH_RE = re.compile(r"^[\s│|●❯>⎿•\-*·✢✳✶✻✽]+")
+WS_RE = re.compile(r"\s+")
+CHROME_SUBS = (
+    "bypass permissions","auto mode on","accept edits on","plan mode on","manual mode on",
+    "shift+tab","esc to interrupt","esc to cancel","new task?","/clear to save","? for shortcuts",
+    "← for agents","api usage billing","claude code v","welcome back","for getting started",
+    "enter to select","↑/↓ to navigate","ctrl+o to expand","⏵⏵",
+)
+WRAPPER_BINS = set(["env","timeout","stdbuf","nohup","nice","ionice","caffeinate","exec","time"])
+RUNTIME_BINS = set(["node","nodejs","npx","bun","deno","python","python3"])
 ALLOWED_KEYS = set(["1","2","3","4","5","6","7","8","9","Escape","Enter","Up","Down","Left","Right","Tab","BTab","C-c"])
 NOISE_TYPES = set([
     "queue-operation","attachment","api-request","api-request-shape","api-request-blob",
@@ -1518,27 +1533,29 @@ def parse_footer_meta(plain_cap):
                     break
     return mode, ctx_pct
 
-def inspect_pane(sess, pane_id, hook_state):
+def inspect_pane(sess, pane_id):
     tgt = target_of(sess, pane_id)
-    r = tmux_run(["display-message", "-p", "-t", tgt, "#{pane_current_command}\t#{pane_current_path}\t#{pane_title}\t#{pane_id}"], 3.0)
-    cmd = cwd = title = pid = ""
+    r = tmux_run(["display-message", "-p", "-t", tgt, "#{pane_current_command}\t#{pane_current_path}\t#{pane_id}\t#{pane_pid}\t#{pane_title}"], 3.0)
+    cmd = cwd = pid_str = title = ""
+    pane_pid = 0
     if r and r.returncode == 0 and r.stdout:
         parts = r.stdout.rstrip("\r\n").split("\t")
-        cmd = parts[0] if len(parts) > 0 else ""
-        cwd = parts[1] if len(parts) > 1 else ""
-        title = parts[2] if len(parts) > 2 else ""
-        pid = parts[3] if len(parts) > 3 else ""
+        cmd = parts[0].strip() if len(parts) > 0 else ""
+        cwd = parts[1].strip() if len(parts) > 1 else ""
+        pid_str = parts[2].strip() if len(parts) > 2 else ""
+        pane_pid = int(parts[3].strip()) if len(parts) > 3 and parts[3].strip().isdigit() else 0
+        title = "\t".join(parts[4:]) if len(parts) > 4 else ""
     if not cmd:
-        return {"live": False, "cmd": "", "cwd": "", "title": "", "pane_id": pid, "away": None,
-                "status": hook_state or "idle", "spinner": None, "terminal_draft": "",
-                "prompt_screen": None, "permission_mode": "", "context_pct": None}
-    if SHELL_RE.match(cmd):
-        return {"live": True, "cmd": cmd, "cwd": cwd, "title": title, "pane_id": pid,
-                "away": {"cmd": cmd, "shell": True}, "status": "idle", "spinner": None,
-                "terminal_draft": "", "prompt_screen": None, "permission_mode": "", "context_pct": None}
+        return ({"live": False, "cmd": "", "cwd": "", "title": "", "pane_id": pid_str, "pane_pid": 0, "away": None,
+                 "status": "idle", "spinner": None, "terminal_draft": "",
+                 "prompt_screen": None, "permission_mode": "", "context_pct": None}, "")
     cap = tmux_run(["capture-pane", "-p", "-e", "-t", tgt, "-S", "-60"], 4.0)
     ansi_cap = cap.stdout if cap and cap.returncode == 0 else ""
     plain_cap = SGR_RE.sub("", ansi_cap)
+    if SHELL_RE.match(cmd):
+        return ({"live": True, "cmd": cmd, "cwd": cwd, "title": title, "pane_id": pid_str, "pane_pid": pane_pid,
+                 "away": {"cmd": cmd, "shell": True}, "status": "idle", "spinner": None,
+                 "terminal_draft": "", "prompt_screen": None, "permission_mode": "", "context_pct": None}, plain_cap)
     spin = parse_spinner(plain_cap)
     scr = parse_prompt_screen(plain_cap)
     dr = parse_draft(ansi_cap)
@@ -1552,10 +1569,10 @@ def inspect_pane(sess, pane_id, hook_state):
     elif plain_cap and any("esc to interrupt" in ln for ln in plain_cap.splitlines()[-6:]):
         st = "busy"
     else:
-        st = hook_state if hook_state in ("busy", "waiting", "idle") else "idle"
-    return {"live": True, "cmd": cmd, "cwd": cwd, "title": title, "pane_id": pid,
-            "away": None, "status": st, "spinner": spin, "terminal_draft": dr or "",
-            "prompt_screen": scr, "permission_mode": mode, "context_pct": ctx_pct}
+        st = ""
+    return ({"live": True, "cmd": cmd, "cwd": cwd, "title": title, "pane_id": pid_str, "pane_pid": pane_pid,
+             "away": None, "status": st, "spinner": spin, "terminal_draft": dr or "",
+             "prompt_screen": scr, "permission_mode": mode, "context_pct": ctx_pct}, plain_cap)
 
 if OP == "chat_capabilities":
     msg = "该节点 kore-agent 版本较旧，升级后支持原生对话与 PTY"
@@ -1708,76 +1725,600 @@ def claimed_paths(exclude_sess):
                             claimed.add(os.path.realpath(os.path.expanduser(stp.strip())))
     return claimed
 
-hook = read_hook(SESSION, PANE)
-hook_state = str(hook.get("state") or "idle")
-probe = inspect_pane(SESSION, str(hook.get("pane_id") or PANE or ""), hook_state)
-
-tpath = str(hook.get("transcript_path") or "")
-tlow = tpath.replace("\\", "/").lower()
-cmd_base = os.path.basename((probe.get("cmd") or "").strip()).lower()
-explicit_prov = str(A.get("provider") or hook.get("provider") or hook.get("agent") or "").strip().lower()
-prov_aliases = {"claude": "claude", "claude-code": "claude", "claude_code": "claude",
-                "agy": "agy", "antigravity": "agy", "codex": "codex", "openai-codex": "codex"}
-
-if "antigravity-cli/brain/" in tlow or cmd_base in ("agy", "antigravity", "antigravity-cli"):
-    prov = "agy"
-elif explicit_prov in prov_aliases:
-    prov = prov_aliases[explicit_prov]
-elif "/.claude/projects/" in tlow:
-    prov = "claude"
-elif "/.codex/sessions/" in tlow:
-    prov = "codex"
-elif cmd_base in ("claude", "claude-code"):
-    prov = "claude"
-elif cmd_base == "codex":
-    prov = "codex"
-elif hook.get("hook_event_name") or hook.get("claude_session_id"):
-    prov = "claude"
-else:
-    txt = ((probe.get("cmd") or "") + " " + (probe.get("title") or "")).lower()
-    prov = "agy" if ("agy" in txt or "antigravity" in txt) else ("codex" if "codex" in txt else ("claude" if "claude" in txt else "shell"))
-
-sid = str(hook.get("provider_session_id") or "")
-eff_cwd = str(A.get("cwd") or probe.get("cwd") or hook.get("cwd") or "")
-
-resolved = validate_path(tpath, prov) if tpath else None
-if resolved and os.path.basename(resolved) == "transcript.jsonl":
-    fc = validate_path(os.path.join(os.path.dirname(resolved), "transcript_full.jsonl"), prov)
-    if fc:
-        resolved = fc
-
-if not resolved and prov == "agy" and sid and SAFE_ID_RE.match(sid) and ".." not in sid:
-    for root in allowed_roots("agy"):
-        for fn in ("transcript_full.jsonl", "transcript.jsonl"):
-            cand = validate_path(os.path.join(root, sid, ".system_generated", "logs", fn), "agy")
-            if cand:
-                resolved = cand
-                break
-        if resolved:
-            break
-
-if not resolved and prov == "claude" and eff_cwd:
-    slugs = claude_slugs(eff_cwd)
-    if sid and SAFE_ID_RE.match(sid) and ".." not in sid:
-        for root in allowed_roots("claude"):
-            for sl in slugs:
-                cand = validate_path(os.path.join(root, sl, sid + ".jsonl"), "claude")
-                if cand:
-                    resolved = cand
+def parse_proc_ppid(pid_dir):
+    try:
+        with open(os.path.join(pid_dir, "stat"), "r", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read(512)
+        rp = raw.rfind(")")
+        if rp != -1:
+            fs = raw[rp + 1:].split()
+            if len(fs) >= 2 and fs[1].lstrip("-").isdigit():
+                return int(fs[1])
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(pid_dir, "status"), "r", encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                if ln.startswith("PPid:"):
+                    v = ln.split(":", 1)[1].strip()
+                    if v.lstrip("-").isdigit():
+                        return int(v)
                     break
-            if resolved:
+    except OSError:
+        pass
+    return None
+
+def collect_descendants(root_pid):
+    if not isinstance(root_pid, int) or root_pid <= 0:
+        return [], {}
+    if os.path.isdir("/proc"):
+        children = {}
+        try:
+            with os.scandir("/proc") as it:
+                for e in it:
+                    if not e.name.isdigit():
+                        continue
+                    pp = parse_proc_ppid(e.path)
+                    if pp is not None:
+                        children.setdefault(pp, []).append(int(e.name))
+        except OSError:
+            children = None
+        if children is not None:
+            for ks in children.values():
+                ks.sort()
+            ordered, seen = [], set()
+            q = collections.deque([root_pid])
+            while q and len(ordered) < 512:
+                cur = q.popleft()
+                if cur in seen:
+                    continue
+                seen.add(cur)
+                ordered.append(cur)
+                for k in children.get(cur, ()):
+                    if k not in seen:
+                        q.append(k)
+            cmds = {}
+            for p in ordered:
+                try:
+                    with open("/proc/" + str(p) + "/cmdline", "rb") as fh:
+                        raw = fh.read(16384)
+                    if raw:
+                        toks = [x.decode("utf-8", "replace") for x in raw.split(b"\x00")]
+                        while toks and not toks[-1]:
+                            toks.pop()
+                        toks = [x for x in toks if x]
+                        if toks:
+                            cmds[p] = toks
+                except OSError:
+                    continue
+            return ordered, cmds
+    try:
+        pr = subprocess.run(["ps", "-eo", "pid=,ppid=,args="], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            universal_newlines=True, timeout=3.0)
+        if pr.returncode != 0 or not pr.stdout:
+            return [root_pid], {}
+        children, raw_a = {}, {}
+        for ln in pr.stdout.splitlines():
+            ps = ln.strip().split(None, 2)
+            if len(ps) >= 2 and ps[0].isdigit() and ps[1].isdigit():
+                children.setdefault(int(ps[1]), []).append(int(ps[0]))
+                raw_a[int(ps[0])] = ps[2] if len(ps) > 2 else ""
+        ordered, seen = [], set()
+        q = collections.deque([root_pid])
+        while q and len(ordered) < 512:
+            cur = q.popleft()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            ordered.append(cur)
+            for k in sorted(children.get(cur, ())):
+                if k not in seen:
+                    q.append(k)
+        cmds = {}
+        for p in ordered:
+            s = raw_a.get(p, "")
+            if s:
+                try:
+                    cmds[p] = shlex.split(s)
+                except ValueError:
+                    cmds[p] = s.split()
+        return ordered, cmds
+    except Exception:
+        return [root_pid], {}
+
+def classify_argv(argv):
+    if not argv:
+        return ""
+    idx, n = 0, len(argv)
+    while idx < n:
+        tok = str(argv[idx] or "").strip()
+        if not tok or ("=" in tok and not tok.startswith("-")):
+            idx += 1
+            continue
+        b = os.path.basename(tok).lower()
+        if b in WRAPPER_BINS:
+            idx += 1
+            while idx < n and str(argv[idx] or "").startswith("-"):
+                idx += 1
+            continue
+        break
+    if idx >= n:
+        return ""
+    cmd = str(argv[idx] or "").strip()
+    b = os.path.basename(cmd).lower()
+    low = cmd.replace("\\", "/").lower()
+    if b in ("claude", "claude-code", "@anthropic-ai/claude-code") or "/claude/versions/" in low or "/@anthropic-ai/claude-code/" in low:
+        return "claude"
+    if b in ("agy", "antigravity", "antigravity-cli") or "/antigravity-cli/" in low or "/antigravity/" in low:
+        return "agy"
+    if b in ("codex", "@openai/codex") or "/@openai/codex/" in low:
+        return "codex"
+    if b in RUNTIME_BINS:
+        for arg in argv[idx + 1:]:
+            tok = str(arg or "").strip()
+            if not tok or tok == "--":
                 break
-    if not resolved:
+            if tok.startswith("-"):
+                continue
+            ab = os.path.basename(tok).lower()
+            al = tok.replace("\\", "/").lower()
+            if ab in ("claude", "claude-code", "@anthropic-ai/claude-code") or "@anthropic-ai/claude-code" in al or "/claude-code/" in al or al.endswith("/claude"):
+                return "claude"
+            if ab in ("agy", "antigravity", "antigravity-cli") or "antigravity-cli" in al or "/antigravity/" in al or al.endswith("/agy"):
+                return "agy"
+            if ab in ("codex", "@openai/codex") or "@openai/codex" in al or al.endswith("/codex"):
+                return "codex"
+            break
+    return ""
+
+def extract_resume_id(argv):
+    if classify_argv(argv) != "claude":
+        return ""
+    toks = [str(t or "") for t in argv]
+    for i, t in enumerate(toks):
+        if t in ("--resume", "-r") and i + 1 < len(toks):
+            c = toks[i + 1].strip()
+            if not c.startswith("-") and SAFE_ID_RE.match(c) and ".." not in c:
+                return c
+        elif t.startswith("--resume="):
+            c = t.split("=", 1)[1].strip()
+            if SAFE_ID_RE.match(c) and ".." not in c:
+                return c
+    return ""
+
+def read_claude_pid_session(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    p = os.path.join(os.path.expanduser("~"), ".claude", "sessions", str(pid) + ".json")
+    try:
+        with open(p, "r", encoding="utf-8") as fh:
+            d = json.load(fh)
+    except Exception:
+        return None
+    if not isinstance(d, dict):
+        return None
+    sid_v = str(d.get("sessionId") or d.get("session_id") or "").strip()
+    if not sid_v or not SAFE_ID_RE.match(sid_v) or ".." in sid_v:
+        return None
+    return {"sessionId": sid_v, "cwd": str(d.get("cwd") or "").strip(), "pid": pid}
+
+def find_claude_by_sid(sid_v, cwd_v):
+    if not sid_v or not cwd_v or not SAFE_ID_RE.match(sid_v) or ".." in sid_v:
+        return None
+    for root in allowed_roots("claude"):
+        for sl in claude_slugs(cwd_v):
+            cand = validate_path(os.path.join(root, sl, sid_v + ".jsonl"), "claude")
+            if cand:
+                return cand
+    return None
+
+def extract_agy_cid(path):
+    if not path:
+        return ""
+    norm = path.replace("\\", "/")
+    m = AGY_BRAIN_RE.search(norm) or AGY_CONV_DB_RE.search(norm)
+    if m and SAFE_ID_RE.match(m.group(1)) and ".." not in m.group(1):
+        return m.group(1)
+    return ""
+
+def resolve_agy_path(path="", cid=""):
+    if path:
+        vp = validate_path(path, "agy")
+        if vp:
+            if os.path.basename(vp) == "transcript.jsonl":
+                fc = validate_path(os.path.join(os.path.dirname(vp), "transcript_full.jsonl"), "agy")
+                if fc:
+                    return fc
+            return vp
+    if cid and SAFE_ID_RE.match(cid) and ".." not in cid:
+        for root in allowed_roots("agy"):
+            for fn in ("transcript_full.jsonl", "transcript.jsonl"):
+                cand = validate_path(os.path.join(root, cid, ".system_generated", "logs", fn), "agy")
+                if cand:
+                    return cand
+    return None
+
+def iter_fd_targets(pids):
+    out_t = []
+    if not os.path.isdir("/proc"):
+        return out_t
+    for pid in pids:
+        fd_dir = "/proc/" + str(pid) + "/fd"
+        try:
+            with os.scandir(fd_dir) as it:
+                for e in it:
+                    try:
+                        out_t.append(os.readlink(e.path))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return out_t
+
+def score_agy_cand(cid, tp, live_cwd):
+    try:
+        st = os.stat(tp)
+        sz, mt = st.st_size, float(st.st_mtime)
+    except OSError:
+        return (0, 0, 0, 0.0)
+    head = ""
+    try:
+        with open(tp, "r", encoding="utf-8", errors="replace") as fh:
+            head = fh.read(8192)
+    except OSError:
+        pass
+    hl = head.lower()
+    is_sub = ("you are running as a subagent" in hl or '"is_subagent": true' in hl or '"is_subagent":true' in hl)
+    return (0 if is_sub else 1, 1 if (live_cwd and live_cwd in head) else 0, 1 if sz > 0 else 0, mt)
+
+def detect_live_agy(pids, hook_tp, live_cwd):
+    h_cid = extract_agy_cid(hook_tp) if hook_tp else ""
+    h_res = resolve_agy_path(path=hook_tp) if h_cid else None
+    if h_res:
+        h_cid = extract_agy_cid(h_res) or h_cid
+    open_cids, seen, direct = [], set(), {}
+    for tgt in iter_fd_targets(pids):
+        cid = extract_agy_cid(tgt)
+        if not cid:
+            continue
+        if cid not in seen:
+            seen.add(cid)
+            open_cids.append(cid)
+        if tgt.lower().endswith(".jsonl"):
+            if cid not in direct or os.path.basename(tgt) == "transcript_full.jsonl":
+                direct[cid] = tgt
+    fd_cands = []
+    for cid in open_cids:
+        tp = resolve_agy_path(cid=cid) or (resolve_agy_path(path=direct[cid]) if cid in direct else None)
+        if tp:
+            fd_cands.append((cid, tp))
+    if h_cid and h_res and (not fd_cands or any(c == h_cid for c, _ in fd_cands)):
+        return h_cid, h_res
+    if fd_cands:
+        return max(fd_cands, key=lambda x: score_agy_cand(x[0], x[1], live_cwd))
+    if h_cid and h_res:
+        return h_cid, h_res
+    return "", None
+
+def detect_live_codex(pids):
+    cands, seen = [], set()
+    for tgt in iter_fd_targets(pids):
+        if not tgt.lower().endswith(".jsonl"):
+            continue
+        vp = validate_path(tgt, "codex")
+        if vp and vp not in seen:
+            seen.add(vp)
+            try:
+                mt = float(os.stat(vp).st_mtime)
+            except OSError:
+                mt = 0.0
+            cands.append((mt, vp))
+    if not cands:
+        return "", None
+    cands.sort(key=lambda x: x[0], reverse=True)
+    bp = cands[0][1]
+    csid = ""
+    try:
+        with open(bp, "r", encoding="utf-8", errors="replace") as fh:
+            fl = fh.readline(8192).strip()
+        if fl:
+            obj = json.loads(fl)
+            if isinstance(obj, dict) and obj.get("type") == "session_meta" and isinstance(obj.get("payload"), dict):
+                v = str(obj["payload"].get("id") or "").strip()
+                if SAFE_ID_RE.match(v) and ".." not in v:
+                    csid = v
+    except Exception:
+        pass
+    if not csid:
+        bn = os.path.basename(bp)
+        m = CODEX_ROLLOUT_RE.match(bn)
+        csid = m.group(1) if m else bn[:-6]
+    return csid, bp
+
+def infer_hook_provider(hk):
+    if not isinstance(hk, dict) or not hk:
+        return ""
+    tp = str(hk.get("transcript_path") or "").replace("\\", "/").lower()
+    if "antigravity-cli/brain/" in tp or "/.system_generated/logs/transcript" in tp:
+        return "agy"
+    if "/.claude/projects/" in tp:
+        return "claude"
+    if "/.codex/sessions/" in tp:
+        return "codex"
+    al = {"claude":"claude","claude-code":"claude","claude_code":"claude","agy":"agy","antigravity":"agy","codex":"codex","openai-codex":"codex"}
+    ex = str(hk.get("provider") or hk.get("agent") or "").strip().lower()
+    if ex in al:
+        return al[ex]
+    if hk.get("hook_event_name") or hk.get("claude_session_id"):
+        return "claude"
+    return ""
+
+def screen_fingerprints(text):
+    if not text:
+        return []
+    plain = SGR_RE.sub("", text)
+    fps, seen = [], set()
+    for ln in plain.splitlines():
+        if not ln.strip() or RULE_LINE_RE.match(ln) or SPIN_RE.match(ln):
+            continue
+        cl = WS_RE.sub(" ", LEAD_GLYPH_RE.sub("", ln).strip())
+        if not cl:
+            continue
+        low = cl.lower()
+        if any(m in low for m in CHROME_SUBS) or PAST_DUR_RE.search(cl):
+            continue
+        has_cjk = any(ord(c) > 0x2E7F for c in cl)
+        if len(cl) < (8 if has_cjk else 16):
+            continue
+        if cl not in seen:
+            seen.add(cl)
+            fps.append(cl)
+    return fps[-20:]
+
+def tail_corpus(path):
+    try:
+        sz = os.stat(path).st_size
+    except OSError:
+        return ""
+    if sz <= 0:
+        return ""
+    start = max(0, sz - 128 * 1024)
+    try:
+        with open(path, "rb") as fh:
+            if start > 0:
+                fh.seek(start)
+            raw = fh.read(128 * 1024)
+    except OSError:
+        return ""
+    lines = raw.split(b"\n")
+    if start > 0 and lines:
+        lines = lines[1:]
+    chunks = []
+    for lb in lines:
+        if not lb.strip():
+            continue
+        try:
+            rec = json.loads(lb.decode("utf-8", "replace"))
+        except Exception:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        rt = str(rec.get("type") or "")
+        if not rt or rt in NOISE_TYPES or rec.get("isSidechain") is True or (rt == "user" and rec.get("isMeta") is True):
+            continue
+        msg = rec.get("message")
+        if not isinstance(msg, dict):
+            continue
+        c = msg.get("content")
+        pts = []
+        if isinstance(c, str):
+            pts.append(c)
+        elif isinstance(c, list):
+            for b in c:
+                if not isinstance(b, dict):
+                    continue
+                if b.get("type") == "text" and isinstance(b.get("text"), str):
+                    pts.append(b["text"])
+                elif b.get("type") == "tool_use" and isinstance(b.get("input"), dict):
+                    for k in ("command", "file_path", "pattern"):
+                        v = b["input"].get(k)
+                        if isinstance(v, str) and v:
+                            pts.append(v)
+        if pts:
+            chunks.append(WS_RE.sub(" ", "\n".join(pts)))
+    return "\n".join(chunks)
+
+def match_by_screen(cands, screen_text):
+    fps = screen_fingerprints(screen_text)
+    if not fps:
+        return None
+    scored = []
+    for mt, vp, csid in cands[:12]:
+        corp = tail_corpus(vp)
+        if not corp:
+            continue
+        hits = sum(1 for fp in fps if fp in corp)
+        if hits > 0:
+            scored.append((hits, mt, vp, csid))
+    if not scored:
+        return None
+    if len(scored) == 1:
+        return scored[0][2], scored[0][3]
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    if scored[0][0] >= 2 and scored[0][0] >= scored[1][0] + 2:
+        return scored[0][2], scored[0][3]
+    return None
+
+probe, screen_plain = inspect_pane(SESSION, PANE)
+live_pane_id = str(probe.get("pane_id") or "")
+hook = read_hook(SESSION, live_pane_id or PANE)
+hook_state = str(hook.get("state") or "idle").strip().lower()
+hook_pane = str(hook.get("pane_id") or "").strip()
+hook_tpath = str(hook.get("transcript_path") or "").strip()
+hook_sid = str(hook.get("provider_session_id") or "").strip()
+hook_prov = infer_hook_provider(hook)
+hook_ok = bool(hook) and hook_state != "ended" and (not live_pane_id or not hook_pane or hook_pane == live_pane_id)
+
+prov = "shell"
+sid = ""
+resolved = None
+auth_claude_sid = ""
+
+if probe.get("live"):
+    desc_pids, desc_cmds = collect_descendants(int(probe.get("pane_pid") or 0))
+    live_agent = ""
+    for p in desc_pids:
+        if p in desc_cmds:
+            c = classify_argv(desc_cmds[p])
+            if c:
+                live_agent = c
+                break
+    pid_sessions = {}
+    if not live_agent or live_agent == "claude":
+        for p in desc_pids:
+            ps = read_claude_pid_session(p)
+            if ps:
+                pid_sessions[p] = ps
+        if not live_agent and pid_sessions:
+            live_agent = "claude"
+    if not live_agent and probe.get("cmd"):
+        live_agent = classify_argv([probe["cmd"]])
+    live_agent = live_agent or "shell"
+    prov = live_agent
+    live_cwd = str(probe.get("cwd") or "")
+
+    if live_agent == "shell":
+        probe["status"] = "idle"
+        probe["away"] = {"cmd": probe.get("cmd") or "", "shell": True}
+    else:
+        if not probe.get("status"):
+            probe["status"] = hook_state if hook_state in ("busy", "waiting", "idle") else "idle"
+        # Tier 1: live process ground truth
+        if live_agent == "claude":
+            for p in desc_pids:
+                ps = pid_sessions.get(p)
+                if not ps:
+                    continue
+                if not auth_claude_sid:
+                    auth_claude_sid = ps["sessionId"]
+                for try_cwd in (ps.get("cwd") or "", live_cwd):
+                    if not try_cwd:
+                        continue
+                    cand = find_claude_by_sid(ps["sessionId"], try_cwd)
+                    if cand:
+                        resolved, sid = cand, ps["sessionId"]
+                        break
+                if resolved:
+                    break
+            if not resolved and auth_claude_sid:
+                sid = auth_claude_sid
+                if hook_ok and hook_prov == "claude" and hook_tpath:
+                    vp = validate_path(hook_tpath, "claude")
+                    if vp and os.path.basename(vp) == auth_claude_sid + ".jsonl":
+                        resolved = vp
+            if not resolved and not auth_claude_sid:
+                for p in desc_pids:
+                    rid = extract_resume_id(desc_cmds.get(p) or [])
+                    if rid:
+                        cand = find_claude_by_sid(rid, live_cwd)
+                        if cand:
+                            resolved, sid = cand, rid
+                            break
+        elif live_agent == "agy":
+            agy_ht = hook_tpath if (hook_ok and hook_prov == "agy") else ""
+            cid, ap = detect_live_agy(desc_pids, agy_ht, live_cwd)
+            if ap:
+                resolved, sid = ap, cid
+        elif live_agent == "codex":
+            csid, cp = detect_live_codex(desc_pids)
+            if cp:
+                resolved, sid = cp, csid
+
+        # Tier 2: live-consistent hook
+        if not resolved and not auth_claude_sid and hook_ok and hook_prov == live_agent:
+            if hook_tpath:
+                resolved = resolve_agy_path(path=hook_tpath) if live_agent == "agy" else validate_path(hook_tpath, live_agent)
+            if not resolved and hook_sid:
+                if live_agent == "agy":
+                    resolved = resolve_agy_path(cid=hook_sid)
+                elif live_agent == "claude" and live_cwd:
+                    resolved = find_claude_by_sid(hook_sid, live_cwd)
+            if resolved:
+                if live_agent == "agy":
+                    sid = extract_agy_cid(resolved)
+                elif live_agent == "claude":
+                    stem = os.path.basename(resolved)[:-6]
+                    sid = stem if SAFE_ID_RE.match(stem) else hook_sid
+                else:
+                    sid = hook_sid
+
+        # Tier 3: strictly live_cwd + screen-verified fallback (zero blind collisions)
+        if not resolved and not auth_claude_sid and live_agent == "claude" and live_cwd:
+            claimed = claimed_paths(SESSION)
+            now = time.time()
+            seen_d, seen_f, cands = set(), set(), []
+            for root in allowed_roots("claude"):
+                for sl in claude_slugs(live_cwd):
+                    pdir = os.path.join(root, sl)
+                    if pdir in seen_d or not os.path.isdir(pdir):
+                        continue
+                    seen_d.add(pdir)
+                    try:
+                        with os.scandir(pdir) as it:
+                            for e in it:
+                                if not e.name.endswith(".jsonl") or e.name.startswith("agent-"):
+                                    continue
+                                try:
+                                    if not e.is_file(follow_symlinks=True):
+                                        continue
+                                    st = e.stat(follow_symlinks=True)
+                                except OSError:
+                                    continue
+                                vp = validate_path(e.path, "claude")
+                                if vp and vp not in claimed and vp not in seen_f and (now - float(st.st_mtime)) <= 7 * 86400.0:
+                                    seen_f.add(vp)
+                                    cands.append((float(st.st_mtime), vp, e.name[:-6]))
+                    except OSError:
+                        continue
+            cands.sort(key=lambda x: x[0], reverse=True)
+            if len(cands) == 1:
+                resolved, sid = cands[0][1], cands[0][2]
+            elif len(cands) > 1 and screen_plain:
+                matched = match_by_screen(cands, screen_plain)
+                if matched:
+                    resolved, sid = matched
+else:
+    probe["status"] = hook_state if hook_state in ("busy", "waiting", "idle") else "idle"
+    prov_aliases = {"claude":"claude","claude-code":"claude","claude_code":"claude","agy":"agy","antigravity":"agy","codex":"codex","openai-codex":"codex"}
+    ex_p = str(A.get("provider") or "").strip().lower()
+    prov = "agy" if hook_prov == "agy" else (prov_aliases.get(ex_p) or hook_prov or "shell")
+    eff_cwd = str(A.get("cwd") or hook.get("cwd") or "")
+    if hook_ok and prov in ("claude", "agy", "codex") and (not hook_prov or hook_prov == prov):
+        if hook_tpath:
+            resolved = resolve_agy_path(path=hook_tpath) if prov == "agy" else validate_path(hook_tpath, prov)
+        if not resolved and hook_sid:
+            if prov == "agy":
+                resolved = resolve_agy_path(cid=hook_sid)
+            elif prov == "claude" and eff_cwd:
+                resolved = find_claude_by_sid(hook_sid, eff_cwd)
+        if resolved:
+            if prov == "agy":
+                sid = extract_agy_cid(resolved)
+            elif prov == "claude":
+                stem = os.path.basename(resolved)[:-6]
+                sid = stem if SAFE_ID_RE.match(stem) else hook_sid
+            else:
+                sid = hook_sid
+    if not resolved and prov == "claude" and eff_cwd:
         claimed = claimed_paths(SESSION)
         now = time.time()
-        seen_d = set()
+        seen_d, seen_f, cands = set(), set(), []
         for root in allowed_roots("claude"):
-            for sl in slugs:
+            for sl in claude_slugs(eff_cwd):
                 pdir = os.path.join(root, sl)
                 if pdir in seen_d or not os.path.isdir(pdir):
                     continue
                 seen_d.add(pdir)
-                cands = []
                 try:
                     with os.scandir(pdir) as it:
                         for e in it:
@@ -1790,21 +2331,13 @@ if not resolved and prov == "claude" and eff_cwd:
                             except OSError:
                                 continue
                             vp = validate_path(e.path, "claude")
-                            if vp and vp not in claimed:
+                            if vp and vp not in claimed and vp not in seen_f and (now - float(st.st_mtime)) <= 7 * 86400.0:
+                                seen_f.add(vp)
                                 cands.append((float(st.st_mtime), vp, e.name[:-6]))
                 except OSError:
                     continue
-                if cands:
-                    cands.sort(key=lambda x: x[0], reverse=True)
-                    if len(cands) == 1:
-                        resolved, sid = cands[0][1], sid or cands[0][2]
-                        break
-                    rec_c = [c for c in cands if (now - c[0]) <= 7 * 86400.0]
-                    if rec_c:
-                        resolved, sid = rec_c[0][1], sid or rec_c[0][2]
-                        break
-            if resolved:
-                break
+        if len(cands) == 1:
+            resolved, sid = cands[0][1], cands[0][2]
 
 if not resolved:
     out({
@@ -1850,61 +2383,90 @@ if OP == "chat_history":
             "probe": probe, "records": [], "next_before_offset": None, "has_more": False,
             "end_offset": 0, "inode": st.st_ino, "size": st.st_size,
         })
-    window = 256 * 1024
-    max_win = 16 * 1024 * 1024
+    chunk_bytes = 256 * 1024
+    max_scan = 16 * 1024 * 1024
     want_recs = max(limit * 2, limit + 24)
-    while True:
-        start = max(0, end - window)
-        with open(resolved, "rb") as fh:
-            fh.seek(start)
-            raw = fh.read(end - start)
-        parts = raw.split(b"\n")
-        entries = []
-        pos = start
-        for pt in parts:
-            entries.append((pos, pt))
-            pos += len(pt) + 1
-        if start > 0 and entries:
-            entries.pop(0)
-        tail_end = end
-        if before is None and entries:
-            lo, lb = entries[-1]
-            if lb.strip():
-                try:
-                    pl = json.loads(lb.decode("utf-8"))
-                    if not isinstance(pl, dict):
+    rev_recs = []
+    tail_end = end
+    earliest_complete = end
+    cursor = end
+    bytes_read = 0
+    carry = b""
+    first_chunk = True
+    reached = False
+    with open(resolved, "rb") as fh:
+        while cursor > 0 and bytes_read < max_scan and not reached:
+            step = min(cursor, chunk_bytes, max_scan - bytes_read)
+            new_cursor = cursor - step
+            fh.seek(new_cursor)
+            raw = fh.read(step)
+            if not raw:
+                break
+            bytes_read += len(raw)
+            buf = raw + carry
+            parts = buf.split(b"\n")
+            if new_cursor > 0:
+                carry = parts[0]
+                complete = parts[1:]
+                pos = new_cursor + len(parts[0]) + 1
+            else:
+                carry = b""
+                complete = parts
+                pos = 0
+            entries = []
+            cur_off = pos
+            for pt in complete:
+                entries.append((cur_off, pt))
+                cur_off += len(pt) + 1
+            if first_chunk and entries:
+                lo, lb = entries[-1]
+                if before is None and lb.strip():
+                    try:
+                        pl = json.loads(lb.decode("utf-8"))
+                        if not isinstance(pl, dict):
+                            tail_end = lo
+                            entries.pop()
+                    except Exception:
                         tail_end = lo
                         entries.pop()
+                first_chunk = False
+            elif first_chunk and new_cursor == 0:
+                first_chunk = False
+            if entries and entries[0][0] < end:
+                earliest_complete = entries[0][0]
+            for off, lb in reversed(entries):
+                if not lb.strip():
+                    continue
+                try:
+                    obj = json.loads(lb.decode("utf-8", "replace"))
                 except Exception:
-                    tail_end = lo
-                    entries.pop()
-        recs = []
-        for off, lb in entries:
-            if not lb.strip():
-                continue
-            try:
-                obj = json.loads(lb.decode("utf-8", "replace"))
-            except Exception:
-                continue
-            if not isinstance(obj, dict) or is_noise(obj):
-                continue
-            recs.append([off, obj])
-        if len(recs) >= want_recs or start == 0 or window >= max_win:
-            if len(recs) > want_recs:
-                recs = recs[-want_recs:]
-            out({
-                "ok": True,
-                "provider": prov,
-                "provider_session_id": sid,
-                "transcript_bound": True,
-                "probe": probe,
-                "records": recs,
-                "window_start": start,
-                "end_offset": tail_end,
-                "inode": st.st_ino,
-                "size": st.st_size,
-            })
-        window = min(window * 4, max_win)
+                    continue
+                if not isinstance(obj, dict) or is_noise(obj):
+                    continue
+                rev_recs.append([off, obj])
+                if len(rev_recs) >= want_recs:
+                    reached = True
+                    break
+            cursor = new_cursor
+    rev_recs.reverse()
+    if reached and rev_recs:
+        win_start = rev_recs[0][0]
+    elif cursor == 0:
+        win_start = 0
+    else:
+        win_start = earliest_complete if earliest_complete < end else cursor
+    out({
+        "ok": True,
+        "provider": prov,
+        "provider_session_id": sid,
+        "transcript_bound": True,
+        "probe": probe,
+        "records": rev_recs,
+        "window_start": win_start,
+        "end_offset": tail_end,
+        "inode": st.st_ino,
+        "size": st.st_size,
+    })
 
 # chat_delta
 offset = max(0, int(A.get("offset") or 0))

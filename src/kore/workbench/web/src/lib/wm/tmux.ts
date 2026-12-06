@@ -1,7 +1,7 @@
 // Shared helpers for driving tmux from the dashboard (approach A: dashboard action -> tmux
 // command). Used by the bottom status bar, the leader-key menu, and the command palette.
 import { kPost } from '@/lib/api'
-import { wmStore } from './store'
+import { paneStore } from '@/lib/pane/store'
 
 export interface FocusedTerm {
   winId: string
@@ -15,12 +15,17 @@ export interface FocusedTerm {
 // The terminal window currently focused in the active workspace, or null if the focus isn't a
 // live terminal. tmux actions target this.
 export function focusedTerm(): FocusedTerm | null {
-  const ws = wmStore.active()
-  if (!ws || !ws.focused) return null
-  const w = wmStore.get().wins[ws.focused]
-  if (!w || w.type !== 'term' || !w.state.node_ip) return null
-  if (w.state.view === 'chat' || w.state.runtime === 'structured') return null
-  return { winId: ws.focused, node_ip: w.state.node_ip, name: w.state.name, window: w.state.window, pane: w.state.pane, writable: !!w.state.writable }
+  const tab = paneStore.activeTab()
+  if (!tab || tab.kind !== 'terminal' || !tab.node_ip) return null
+  if (tab.runtime === 'structured') return null
+  return {
+    winId: tab.id,
+    node_ip: tab.node_ip,
+    name: tab.name,
+    window: tab.window,
+    pane: tab.pane,
+    writable: !!tab.writable,
+  }
 }
 
 // Run a tmux management action on the focused terminal's session. Returns false if there's no

@@ -1,0 +1,591 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  ChevronRight,
+  Columns2,
+  FolderOpen,
+  Import,
+  MessageSquare,
+  MoreHorizontal,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Search,
+  Server,
+  Terminal,
+  Trash2,
+  X,
+} from 'lucide-react'
+import { toast } from 'sonner'
+import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
+import { Hint } from '@/components/Hint'
+import { StatusDot } from '@/components/StatusDot'
+import { useSysinfo } from '@/hooks/useSysinfo'
+import { kFsRoots, kPost, type NodeMetrics } from '@/lib/api'
+import { buildNodes, emptyLabels, nodeName, nodeOrder, sessKey, sessName } from '@/lib/kore'
+import { KORE_SESSION_MIME, type SessionDragPayload } from '@/lib/pane/dnd'
+import { paneStore, usePaneState } from '@/lib/pane/store'
+import { useRosterCtx } from '@/lib/roster-context'
+import { effectiveState, markActed, useSeenVersion } from '@/lib/seen'
+import type { Session } from '@/lib/types'
+import { setUi } from '@/lib/ui'
+import { cn } from '@/lib/utils'
+
+const MIN_W = 200
+const MAX_W = 380
+
+function nodeHealthInfo(sys?: NodeMetrics): { level: 0 | 1 | 2; title: string } | null {
+  if (!sys) return null
+  const parts: string[] = []
+  let level: 0 | 1 | 2 = 0
+  const bump = (l: 0 | 1 | 2) => {
+    if (l > level) level = l
+  }
+  if (sys.load1 != null) {
+    const ratio = sys.cpus ? sys.load1 / sys.cpus : 0
+    bump(ratio >= 1.5 ? 2 : ratio >= 1 ? 1 : 0)
+    parts.push(`负载 ${sys.load1.toFixed(1)}${sys.cpus ? '/' + sys.cpus : ''}`)
+  }
+  if (sys.mem_total_kb) {
+    const pct = Math.round((100 * (sys.mem_total_kb - (sys.mem_avail_kb ?? 0))) / sys.mem_total_kb)
+    bump(pct >= 90 ? 2 : pct >= 75 ? 1 : 0)
+    parts.push(`内存 ${pct}%`)
+  }
+  if (sys.disk_total_kb) {
+    const pct = Math.round((100 * (sys.disk_used_kb ?? 0)) / sys.disk_total_kb)
+    bump(pct >= 90 ? 2 : pct >= 75 ? 1 : 0)
+    parts.push(`磁盘 ${pct}%`)
+  }
+  if (sys.gpus?.length) {
+    const avg = Math.round(sys.gpus.reduce((a, g) => a + g.util, 0) / sys.gpus.length)
+    bump(avg >= 90 ? 2 : avg >= 75 ? 1 : 0)
+    parts.push(`GPU ${avg}%×${sys.gpus.length}`)
+  }
+  if (!parts.length) return null
+  return { level, title: parts.join(' · ') }
+}
+
+function providerMicroLabel(provider?: string): { text: string; cls: string } {
+  const p = (provider || 'shell').toLowerCase()
+  if (p === 'claude') return { text: 'claude', cls: 'text-[var(--claude)]' }
+  if (p === 'agy' || p === 'antigravity') return { text: 'agy', cls: 'text-[var(--brand)]' }
+  if (p === 'codex') return { text: 'codex', cls: 'text-[var(--ok)]' }
+  if (p === 'shell') return { text: 'shell', cls: 'text-muted-foreground/65' }
+  return { text: p.slice(0, 8), cls: 'text-muted-foreground/75' }
+}
+
+export function OrcaSidebar({
+  mobile = false,
+  onAfterSelect,
+}: {
+  mobile?: boolean
+  onAfterSelect?: () => void
+}) {
+  const pane = usePaneState()
+  useSeenVersion()
+  const { roster, refreshing, refresh, fetchedAt } = useRosterCtx()
+  const sysinfo = useSysinfo()
+  const [filter, setFilter] = useState('')
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
+  const [draggingResize, setDraggingResize] = useState(false)
+  const [killTarget, setKillTarget] = useState<{ session: Session; displayName: string } | null>(null)
+  const [killing, setKilling] = useState(false)
+  const startXRef = useRef(0)
+  const startWRef = useRef(pane.leftWidth)
+
+  const prefix = roster?.prefix || 'kore-'
+  const labels = roster?.labels || emptyLabels
+  const nodes = useMemo(() => buildNodes(roster?.nodes || []), [roster])
+  const sessions = roster?.sessions || []
+  const visible = paneStore.visibleSessionKeys()
+  const activeTab = paneStore.activeTab()
+  const activeSessionKey =
+    activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')
+      ? `${activeTab.node_ip}/${activeTab.name}`
+      : ''
+
+  const grouped = useMemo(() => {
+    const q = filter.trim().toLowerCase()
+    const byNode = new Map<string, Session[]>()
+    for (const s of sessions) {
+      const displayName = sessName(s, labels, prefix)
+      const nLabel = nodeName(s.node_ip, nodes, labels)
+      if (q) {
+        const hay = `${displayName} ${s.name} ${s.provider || ''} ${nLabel} ${s.node_ip}`.toLowerCase()
+        if (!hay.includes(q)) continue
+      }
+      let arr = byNode.get(s.node_ip)
+      if (!arr) byNode.set(s.node_ip, (arr = []))
+      arr.push(s)
+    }
+    return [...byNode.keys()]
+      .sort((a, b) => (nodeOrder(a, nodes) < nodeOrder(b, nodes) ? -1 : 1))
+      .map((ip) => ({
+        ip,
+        label: nodeName(ip, nodes, labels),
+        self: !!nodes[ip]?.self,
+        color: nodes[ip]?.color || 'var(--muted-foreground)',
+        items: byNode.get(ip)!,
+      }))
+  }, [sessions, filter, labels, prefix, nodes])
+
+  const openSession = useCallback(
+    (s: Session, opts?: { kind?: 'chat' | 'terminal'; split?: 'right' | 'down' }) => {
+      const st = effectiveState(s, paneStore.visibleSessionKeys(), fetchedAt)
+      if (st === 'waiting') {
+        markActed(sessKey(s))
+        refresh()
+      }
+      const displayName = sessName(s, labels, prefix)
+      const nLabel = nodeName(s.node_ip, nodes, labels)
+      const kind: 'chat' | 'terminal' | undefined =
+        opts?.kind ??
+        (s.runtime === 'structured'
+          ? 'chat'
+          : s.default_view === 'chat'
+            ? 'chat'
+            : s.default_view === 'terminal'
+              ? 'terminal'
+              : undefined)
+      paneStore.setMainMode('workbench')
+      paneStore.openSession(
+        {
+          node_ip: s.node_ip,
+          name: s.name,
+          writable: s.writable,
+          label: displayName,
+          node: nLabel,
+          provider: s.provider,
+          runtime: s.runtime,
+          kind,
+        },
+        opts?.split ? { split: opts.split } : undefined,
+      )
+      onAfterSelect?.()
+    },
+    [fetchedAt, labels, nodes, onAfterSelect, prefix, refresh],
+  )
+
+  const openFilesForSession = useCallback(
+    (s: Session) => {
+      const nLabel = nodeName(s.node_ip, nodes, labels)
+      const directCwd = s.live_cwd || (s.cwd?.startsWith('/') ? s.cwd : '')
+      paneStore.setMainMode('workbench')
+      if (directCwd) {
+        paneStore.openFiles({ node_ip: s.node_ip, root: directCwd, path: directCwd, nodeName: nLabel })
+        onAfterSelect?.()
+        return
+      }
+      void kFsRoots(s.node_ip)
+        .then((res) => {
+          const first = res.ok && res.roots?.length ? res.roots[0].path : '/'
+          paneStore.openFiles({ node_ip: s.node_ip, root: first, path: first, nodeName: nLabel })
+        })
+        .catch(() => {
+          paneStore.openFiles({ node_ip: s.node_ip, root: '/', path: '/', nodeName: nLabel })
+        })
+      onAfterSelect?.()
+    },
+    [labels, nodes, onAfterSelect],
+  )
+
+  const confirmKill = async () => {
+    if (!killTarget || killing) return
+    setKilling(true)
+    try {
+      await kPost('stop', { node_ip: killTarget.session.node_ip, name: killTarget.session.name })
+      toast('已结束 session', { description: killTarget.displayName })
+      setKillTarget(null)
+      setTimeout(refresh, 1200)
+    } catch (e) {
+      toast.error('结束失败', { description: (e as Error).message })
+    } finally {
+      setKilling(false)
+    }
+  }
+
+  // Smooth horizontal drag resizer
+  useEffect(() => {
+    if (!draggingResize) return
+    const onMove = (e: PointerEvent) => {
+      const next = Math.max(MIN_W, Math.min(MAX_W, Math.round(startWRef.current + (e.clientX - startXRef.current))))
+      paneStore.setLeftWidth(next)
+    }
+    const onUp = () => setDraggingResize(false)
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onUp)
+    return () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onUp)
+    }
+  }, [draggingResize])
+
+  const nodeCount = Object.keys(nodes).length
+  const totalSessions = sessions.length
+
+  return (
+    <aside
+      aria-label="会话列表"
+      style={mobile ? undefined : { width: Math.max(MIN_W, Math.min(MAX_W, pane.leftWidth)) }}
+      className={cn(
+        'bg-[var(--worktree-sidebar)] border-[var(--worktree-sidebar-border)] relative flex shrink-0 flex-col border-r select-none',
+        mobile ? 'h-full w-full' : 'h-full',
+      )}
+    >
+      {/* Top header */}
+      <div className="flex h-10 shrink-0 items-center gap-1.5 px-2.5">
+        <span className="text-foreground text-[12.5px] font-semibold tracking-tight">Sessions</span>
+        <span className="bg-foreground/[0.07] text-muted-foreground rounded-full px-1.5 py-px text-[10.5px] leading-4 font-medium tabular-nums">
+          {totalSessions}
+        </span>
+        <div className="ml-auto flex items-center gap-0.5">
+          <Hint label="新建 session">
+            <button
+              type="button"
+              onClick={() => setUi({ newSession: true })}
+              aria-label="新建 session"
+              className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-6 items-center justify-center rounded-md transition-colors"
+            >
+              <Plus className="size-3.5" />
+            </button>
+          </Hint>
+          <Hint label="接管已有 tmux">
+            <button
+              type="button"
+              onClick={() => setUi({ adopt: true })}
+              aria-label="接管已有 tmux"
+              className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-6 items-center justify-center rounded-md transition-colors"
+            >
+              <Import className="size-3.5" />
+            </button>
+          </Hint>
+          <Hint label="刷新列表">
+            <button
+              type="button"
+              onClick={refresh}
+              disabled={refreshing}
+              aria-label="刷新列表"
+              className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-6 items-center justify-center rounded-md transition-colors disabled:opacity-50"
+            >
+              <RefreshCw className={cn('size-3.5', refreshing && 'animate-spin')} />
+            </button>
+          </Hint>
+        </div>
+      </div>
+
+      {/* Compact filter input */}
+      <div className="shrink-0 px-2.5 pb-2">
+        <div className="bg-background/60 border-[var(--worktree-sidebar-border)] focus-within:border-ring relative flex h-7 items-center rounded-md border px-2 transition-colors">
+          <Search className="text-muted-foreground/70 mr-1.5 size-3 shrink-0" />
+          <input
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            placeholder="筛选会话、Agent、机器…"
+            aria-label="筛选会话"
+            className="text-foreground placeholder:text-muted-foreground/70 min-w-0 flex-1 bg-transparent text-xs outline-none"
+          />
+          {filter && (
+            <button
+              type="button"
+              onClick={() => setFilter('')}
+              aria-label="清除筛选"
+              className="text-muted-foreground hover:text-foreground ml-1 flex size-4 items-center justify-center rounded"
+            >
+              <X className="size-3" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Machine-grouped live sessions */}
+      <div className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto px-1.5 pb-2">
+        {totalSessions === 0 ? (
+          <div className="flex flex-col items-center gap-2 px-3 py-8 text-center">
+            <div className="text-muted-foreground text-xs">暂无运行中的 session</div>
+            <div className="flex items-center gap-1.5">
+              <Button size="sm" className="h-7 text-xs" onClick={() => setUi({ newSession: true })}>
+                <Plus className="size-3.5" />
+                新建
+              </Button>
+              <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => setUi({ adopt: true })}>
+                接管
+              </Button>
+            </div>
+          </div>
+        ) : grouped.length === 0 ? (
+          <div className="text-muted-foreground px-3 py-6 text-center text-xs">没有匹配的 session</div>
+        ) : (
+          <div className="flex flex-col gap-2">
+            {grouped.map((group) => {
+              const isCollapsed = !!collapsed[group.ip] && !filter.trim()
+              const health = nodeHealthInfo(sysinfo[group.ip])
+              const healthColor = health ? ['var(--ok)', 'var(--warn)', 'var(--bad)'][health.level] : undefined
+
+              return (
+                <div key={group.ip} className="flex flex-col gap-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setCollapsed((prev) => ({ ...prev, [group.ip]: !prev[group.ip] }))}
+                    className="text-muted-foreground hover:text-foreground flex h-6 w-full items-center gap-1.5 rounded px-1.5 text-[11px] font-medium transition-colors"
+                  >
+                    <ChevronRight
+                      className={cn(
+                        'size-3 shrink-0 transition-transform duration-150',
+                        !isCollapsed && 'rotate-90',
+                      )}
+                    />
+                    <span
+                      className="size-1.5 shrink-0 rounded-full"
+                      style={{ background: group.color }}
+                      aria-hidden
+                    />
+                    <span className="min-w-0 truncate text-left">{group.label}</span>
+                    {group.self && (
+                      <span className="bg-foreground/[0.08] text-muted-foreground shrink-0 rounded px-1 py-px text-[9.5px] leading-3.5">
+                        self
+                      </span>
+                    )}
+                    <span className="ml-auto flex shrink-0 items-center gap-1.5">
+                      {health && (
+                        <span
+                          title={health.title}
+                          className="size-1.5 rounded-full"
+                          style={{ background: healthColor }}
+                          aria-label={health.title}
+                        />
+                      )}
+                      <span className="text-muted-foreground/70 tabular-nums">{group.items.length}</span>
+                    </span>
+                  </button>
+
+                  {!isCollapsed && (
+                    <div className="flex flex-col gap-0.5">
+                      {group.items.map((s) => {
+                        const key = sessKey(s)
+                        const st = effectiveState(s, visible, fetchedAt)
+                        const displayName = sessName(s, labels, prefix)
+                        const isActive = pane.mainMode === 'workbench' && activeSessionKey === key
+                        const isVisibleElsewhere = !isActive && visible.has(key)
+                        const pMeta = providerMicroLabel(s.provider)
+                        const preferredKind: 'chat' | 'terminal' =
+                          s.runtime === 'structured'
+                            ? 'chat'
+                            : s.default_view === 'chat'
+                              ? 'chat'
+                              : 'terminal'
+
+                        return (
+                          <div
+                            key={key}
+                            role="button"
+                            tabIndex={0}
+                            draggable={!mobile}
+                            onDragStart={(e) => {
+                              const payload: SessionDragPayload = {
+                                node_ip: s.node_ip,
+                                name: s.name,
+                                label: displayName,
+                                node: group.label,
+                                writable: s.writable,
+                                provider: s.provider,
+                                runtime: s.runtime,
+                                preferredKind,
+                              }
+                              e.dataTransfer.setData(KORE_SESSION_MIME, JSON.stringify(payload))
+                              e.dataTransfer.effectAllowed = 'copyMove'
+                            }}
+                            onClick={() => openSession(s)}
+                            onKeyDown={(e) => {
+                              if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                                e.preventDefault()
+                                openSession(s)
+                              }
+                            }}
+                            title={`${displayName} (${s.name}) · ${group.label} · 拖拽到面板边缘可分屏`}
+                            className={cn(
+                              'group relative flex min-h-10 cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-[12.5px] transition-colors',
+                              isActive
+                                ? 'bg-[var(--worktree-sidebar-accent)] text-foreground font-medium'
+                                : isVisibleElsewhere
+                                  ? 'text-foreground/85 hover:bg-[var(--worktree-sidebar-accent)]/70'
+                                  : 'text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)]/70 hover:text-foreground',
+                            )}
+                          >
+                            <StatusDot state={st} />
+                            <div className="flex min-w-0 flex-1 flex-col">
+                              <span className="truncate leading-tight">{displayName}</span>
+                              <span className="text-muted-foreground/70 truncate font-mono text-[10px] leading-tight">
+                                {s.name}
+                                {s.live_cwd ? ` · ${s.live_cwd.split('/').filter(Boolean).pop() || ''}` : ''}
+                              </span>
+                            </div>
+
+                            {/* Right-side micro provider label (hidden on hover when actions appear) */}
+                            <span
+                              className={cn(
+                                'shrink-0 font-mono text-[10px] tracking-tight opacity-80 group-hover:hidden group-focus-within:hidden touch:hidden',
+                                pMeta.cls,
+                              )}
+                            >
+                              {pMeta.text}
+                            </span>
+
+                            {/* Hover quick actions */}
+                            <div
+                              className="hidden shrink-0 items-center gap-0.5 group-hover:flex group-focus-within:flex touch:flex"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              {s.provider !== 'shell' && (
+                                <button
+                                  type="button"
+                                  title="打开对话标签"
+                                  aria-label="打开对话标签"
+                                  onClick={() => openSession(s, { kind: 'chat' })}
+                                  className="text-muted-foreground hover:bg-background/80 hover:text-foreground flex size-5 items-center justify-center rounded transition-colors"
+                                >
+                                  <MessageSquare className="size-3" />
+                                </button>
+                              )}
+                              {s.runtime !== 'structured' && (
+                                <button
+                                  type="button"
+                                  title="打开终端标签"
+                                  aria-label="打开终端标签"
+                                  onClick={() => openSession(s, { kind: 'terminal' })}
+                                  className="text-muted-foreground hover:bg-background/80 hover:text-foreground flex size-5 items-center justify-center rounded transition-colors"
+                                >
+                                  <Terminal className="size-3" />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                title="右侧分屏打开"
+                                aria-label="右侧分屏打开"
+                                onClick={() => openSession(s, { split: 'right' })}
+                                className="text-muted-foreground hover:bg-background/80 hover:text-foreground flex size-5 items-center justify-center rounded transition-colors"
+                              >
+                                <Columns2 className="size-3" />
+                              </button>
+                              <DropdownMenu modal={false}>
+                                <DropdownMenuTrigger asChild>
+                                  <button
+                                    type="button"
+                                    title="更多操作"
+                                    aria-label="更多操作"
+                                    className="text-muted-foreground hover:bg-background/80 hover:text-foreground data-[state=open]:bg-background/80 flex size-5 items-center justify-center rounded transition-colors"
+                                  >
+                                    <MoreHorizontal className="size-3.5" />
+                                  </button>
+                                </DropdownMenuTrigger>
+                                <DropdownMenuContent align="end" className="min-w-36">
+                                  <DropdownMenuItem
+                                    onSelect={() =>
+                                      setUi({
+                                        rename: {
+                                          kind: 'session',
+                                          key,
+                                          current: labels.sessions[key]?.name || '',
+                                          placeholder: s.name,
+                                        },
+                                      })
+                                    }
+                                  >
+                                    <Pencil /> 重命名
+                                  </DropdownMenuItem>
+                                  <DropdownMenuItem onSelect={() => openFilesForSession(s)}>
+                                    <FolderOpen /> 浏览文件
+                                  </DropdownMenuItem>
+                                  <DropdownMenuSeparator />
+                                  <DropdownMenuItem
+                                    variant="destructive"
+                                    onSelect={() => setKillTarget({ session: s, displayName })}
+                                  >
+                                    <Trash2 /> 结束 session
+                                  </DropdownMenuItem>
+                                </DropdownMenuContent>
+                              </DropdownMenu>
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Bottom footer */}
+      <div className="border-[var(--worktree-sidebar-border)] text-muted-foreground flex shrink-0 items-center justify-between border-t px-2.5 py-2 text-[11px]">
+        <span className="tabular-nums">
+          {nodeCount} 台机器 · {totalSessions} 会话
+        </span>
+        <button
+          type="button"
+          onClick={() => setUi({ addMachine: true })}
+          className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors"
+        >
+          <Server className="size-3" />
+          <span>+ 添加机器</span>
+        </button>
+      </div>
+
+      {/* Right-edge smooth 5px drag resizer (desktop only) */}
+      {!mobile && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整左侧栏宽度"
+          data-dragging={draggingResize ? 'true' : undefined}
+          onPointerDown={(e) => {
+            e.preventDefault()
+            startXRef.current = e.clientX
+            startWRef.current = pane.leftWidth
+            setDraggingResize(true)
+          }}
+          className="orca-sidebar-resizer -right-[2px]"
+        />
+      )}
+
+      {/* Kill session confirmation dialog */}
+      <Dialog open={!!killTarget} onOpenChange={(v) => !v && !killing && setKillTarget(null)}>
+        <DialogContent className="sm:max-w-[400px]">
+          <DialogHeader>
+            <DialogTitle>结束 {killTarget?.displayName}？</DialogTitle>
+            <DialogDescription>
+              {killTarget?.session.runtime === 'structured'
+                ? '关闭原生对话 session（终止当前会话进程），不可撤销。'
+                : 'kill 整个 session（含其中所有窗口和进程），不可撤销。'}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setKillTarget(null)} disabled={killing}>
+              取消
+            </Button>
+            <Button variant="destructive" onClick={() => void confirmKill()} disabled={killing}>
+              {killing ? '结束中…' : '结束 session'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </aside>
+  )
+}

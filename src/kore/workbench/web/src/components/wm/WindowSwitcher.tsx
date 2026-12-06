@@ -5,7 +5,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { ConfirmPopover } from '@/components/ConfirmPopover'
 import { apiGet, kPost } from '@/lib/api'
 import { useRosterCtx } from '@/lib/roster-context'
-import { wmStore } from '@/lib/wm/store'
+import { paneStore } from '@/lib/pane/store'
 import { cn } from '@/lib/utils'
 
 type TmuxWindow = { index: number; name: string; active: boolean; panes: number }
@@ -72,11 +72,11 @@ export function WindowSwitcher({
     }
   }
   const pickWindow = (w: number | undefined) => {
-    wmStore.setWindow(winId, w, undefined)
+    paneStore.updateTab(winId, { window: w, pane: undefined })
     setOpen(false)
   }
   const pickPane = (w: number, p: number) => {
-    wmStore.setWindow(winId, w, p)
+    paneStore.updateTab(winId, { window: w, pane: p })
     setOpen(false)
   }
 

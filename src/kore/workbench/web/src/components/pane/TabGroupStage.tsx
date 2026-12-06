@@ -1,0 +1,397 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { useIsMobile } from '@/hooks/useIsMobile'
+import { useKeyboardInset } from '@/hooks/useKeyboardInset'
+import { emptyLabels } from '@/lib/kore'
+import {
+  KORE_SESSION_MIME,
+  KORE_TAB_MIME,
+  computeDropZone,
+  isKoreDragEvent,
+  type SessionDragPayload,
+  type TabDragPayload,
+} from '@/lib/pane/dnd'
+import { paneStore, tabTitle, usePaneState } from '@/lib/pane/store'
+import {
+  PANE_GAP,
+  PANE_MIN_H,
+  PANE_MIN_W,
+  computeGroupRects,
+  listGroupIds,
+  regionOfSplit,
+  type GroupRect,
+  type GroupSash,
+} from '@/lib/pane/tree'
+import type { DropZone } from '@/lib/pane/types'
+import { useRosterCtx } from '@/lib/roster-context'
+import { getSessionPref, sessionPrefKey, setSessionPref } from '@/lib/session-prefs'
+import { cn } from '@/lib/utils'
+import { TabGroupPanel } from './TabGroupPanel'
+
+const MOBILE_GROUP_BAR_H = 34
+
+function PaneSash({ sash, box }: { sash: GroupSash; box: { w: number; h: number } }) {
+  const ref = useRef<HTMLDivElement>(null)
+  const horiz = sash.dir === 'row'
+
+  const onPointerDown = (e: React.PointerEvent) => {
+    if (e.button !== 0) return
+    e.preventDefault()
+    const el = ref.current
+    if (!el || !el.parentElement) return
+    el.setPointerCapture(e.pointerId)
+    el.dataset.on = '1'
+
+    let raf = 0
+    let lastX = 0
+    let lastY = 0
+
+    const apply = () => {
+      raf = 0
+      const st = paneStore.get()
+      const reg = regionOfSplit(st.root, box, sash.id, PANE_GAP)
+      if (!reg) return
+      const span = horiz ? reg.w : reg.h
+      if (span <= PANE_GAP) return
+      const start = horiz ? reg.x : reg.y
+      const pos = horiz ? lastX : lastY
+      const minPx = Math.min(horiz ? PANE_MIN_W : PANE_MIN_H, Math.max(80, (span - PANE_GAP) / 2))
+      let r = (pos - start) / span
+      r = Math.max(minPx / span, Math.min(1 - minPx / span, r))
+      if (Number.isFinite(r)) paneStore.setSplitRatio(sash.id, r)
+    }
+
+    const stageRect = el.parentElement.getBoundingClientRect()
+    const move = (ev: PointerEvent) => {
+      lastX = ev.clientX - stageRect.left
+      lastY = ev.clientY - stageRect.top
+      if (!raf) raf = requestAnimationFrame(apply)
+    }
+    const up = () => {
+      if (raf) cancelAnimationFrame(raf)
+      delete el.dataset.on
+      el.removeEventListener('pointermove', move)
+      el.removeEventListener('pointerup', up)
+      el.removeEventListener('pointercancel', up)
+      el.removeEventListener('lostpointercapture', up)
+    }
+    el.addEventListener('pointermove', move)
+    el.addEventListener('pointerup', up)
+    el.addEventListener('pointercancel', up)
+    el.addEventListener('lostpointercapture', up)
+  }
+
+  return (
+    <div
+      ref={ref}
+      onPointerDown={onPointerDown}
+      onDoubleClick={() => paneStore.setSplitRatio(sash.id, 0.5)}
+      title="拖拽调整分屏比例 · 双击均分"
+      className={cn(
+        'pane-divider absolute touch-none select-none',
+        horiz ? 'is-vertical' : 'is-horizontal',
+      )}
+      style={{ left: sash.x, top: sash.y, width: sash.w, height: sash.h }}
+      role="separator"
+      aria-orientation={horiz ? 'vertical' : 'horizontal'}
+    >
+      <span className="pane-divider__pill" aria-hidden="true" />
+    </div>
+  )
+}
+
+export function TabGroupStage() {
+  const state = usePaneState()
+  const { roster } = useRosterCtx()
+  const mobile = useIsMobile()
+  const kbInset = useKeyboardInset()
+
+  const stageRef = useRef<HTMLDivElement>(null)
+  const [box, setBox] = useState({ w: 0, h: 0 })
+  const [draggingTab, setDraggingTab] = useState<TabDragPayload | null>(null)
+  const [koreDragActive, setKoreDragActive] = useState(false)
+  const [dragTarget, setDragTarget] = useState<{ groupId: string; zone: DropZone } | null>(null)
+
+  useEffect(() => {
+    const el = stageRef.current
+    if (!el) return
+    const update = () => {
+      const r = el.getBoundingClientRect()
+      setBox((prev) => (prev.w === r.width && prev.h === r.height ? prev : { w: r.width, h: r.height }))
+    }
+    update()
+    const ro = new ResizeObserver(update)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
+
+  // Always clear drag overlays on dragend / drop anywhere (including Esc cancel).
+  useEffect(() => {
+    const clear = () => {
+      setDraggingTab(null)
+      setKoreDragActive(false)
+      setDragTarget(null)
+    }
+    window.addEventListener('dragend', clear)
+    window.addEventListener('drop', clear)
+    return () => {
+      window.removeEventListener('dragend', clear)
+      window.removeEventListener('drop', clear)
+    }
+  }, [])
+
+  const onTabDragStart = useCallback((payload: TabDragPayload) => {
+    setDraggingTab(payload)
+    setKoreDragActive(true)
+  }, [])
+
+  const onTabDragEnd = useCallback(() => {
+    setDraggingTab(null)
+    setKoreDragActive(false)
+    setDragTarget(null)
+  }, [])
+
+  const onGroupDragOver = useCallback(
+    (groupId: string, e: React.DragEvent<HTMLDivElement>) => {
+      const hasTab = draggingTab !== null || Array.from(e.dataTransfer.types || []).includes(KORE_TAB_MIME)
+      const hasSession = !hasTab && Array.from(e.dataTransfer.types || []).includes(KORE_SESSION_MIME)
+      if (!hasTab && !hasSession) return
+
+      const zone = computeDropZone(e.clientX, e.clientY, e.currentTarget.getBoundingClientRect())
+
+      if (hasTab && draggingTab && draggingTab.fromGroupId === groupId) {
+        const g = paneStore.get().groups[groupId]
+        if (!g || g.tabIds.length <= 1 || zone === 'center') {
+          setDragTarget((prev) => (prev ? null : prev))
+          return
+        }
+      }
+
+      e.preventDefault()
+      e.dataTransfer.dropEffect = hasTab ? 'move' : 'copy'
+      setKoreDragActive(true)
+      setDragTarget((prev) =>
+        prev && prev.groupId === groupId && prev.zone === zone ? prev : { groupId, zone },
+      )
+    },
+    [draggingTab],
+  )
+
+  const onGroupDrop = useCallback(
+    (groupId: string, e: React.DragEvent<HTMLDivElement>) => {
+      const types = Array.from(e.dataTransfer.types || [])
+      const hasTab = draggingTab !== null || types.includes(KORE_TAB_MIME)
+      const hasSession = !hasTab && types.includes(KORE_SESSION_MIME)
+      if (!hasTab && !hasSession) return
+
+      e.preventDefault()
+      const zone = computeDropZone(e.clientX, e.clientY, e.currentTarget.getBoundingClientRect())
+      const rawTab = types.includes(KORE_TAB_MIME) ? e.dataTransfer.getData(KORE_TAB_MIME) : ''
+      const rawSession = hasSession ? e.dataTransfer.getData(KORE_SESSION_MIME) : ''
+
+      const fallbackTab = draggingTab
+      setDraggingTab(null)
+      setKoreDragActive(false)
+      setDragTarget(null)
+
+      if (hasTab) {
+        let payload: TabDragPayload | null = null
+        if (rawTab) {
+          try {
+            payload = JSON.parse(rawTab) as TabDragPayload
+          } catch {
+            payload = null
+          }
+        }
+        if (!payload) payload = fallbackTab
+        if (payload?.tabId && payload?.fromGroupId) {
+          paneStore.moveTab(payload.tabId, payload.fromGroupId, groupId, zone)
+        }
+        return
+      }
+
+      if (hasSession && rawSession) {
+        try {
+          const payload = JSON.parse(rawSession) as SessionDragPayload
+          if (!payload?.node_ip || !payload?.name) return
+          const prefKey = sessionPrefKey(payload.node_ip, payload.name)
+          const isStructured = payload.runtime === 'structured'
+          const kind: 'chat' | 'terminal' = isStructured
+            ? 'chat'
+            : (payload.preferredKind ?? getSessionPref(prefKey).view ?? 'terminal')
+
+          if (!isStructured && payload.preferredKind) {
+            setSessionPref(prefKey, { view: payload.preferredKind })
+          }
+
+          if (zone === 'center') {
+            paneStore.openSession(
+              {
+                node_ip: payload.node_ip,
+                name: payload.name,
+                writable: payload.writable,
+                label: payload.label,
+                node: payload.node,
+                provider: payload.provider,
+                runtime: payload.runtime,
+                kind,
+              },
+              { groupId },
+            )
+          } else {
+            const split = zone === 'top' ? 'up' : zone === 'bottom' ? 'down' : zone
+            const spec =
+              kind === 'chat'
+                ? ({
+                    kind: 'chat',
+                    node_ip: payload.node_ip,
+                    name: payload.name,
+                    writable: payload.writable,
+                    label: payload.label,
+                    node: payload.node,
+                    provider: payload.provider,
+                    runtime: payload.runtime,
+                  } as const)
+                : ({
+                    kind: 'terminal',
+                    node_ip: payload.node_ip,
+                    name: payload.name,
+                    writable: payload.writable,
+                    label: payload.label,
+                    node: payload.node,
+                    provider: payload.provider,
+                    runtime: payload.runtime,
+                  } as const)
+            paneStore.openTab(spec, { groupId, split, dedupe: false })
+          }
+        } catch {
+          /* ignore malformed session drag payload */
+        }
+      }
+    },
+    [draggingTab],
+  )
+
+  const groupIds = listGroupIds(state.root)
+  const groupCount = groupIds.length
+  const singlePane = groupCount <= 1
+  const zoomedId = paneStore.zoomedGroupId()
+
+  if (mobile) {
+    const activeGid = state.groups[state.focusedGroupId] ? state.focusedGroupId : groupIds[0]
+    const activeGroup = activeGid ? state.groups[activeGid] : null
+    const prefix = roster?.prefix || 'kore-'
+    const labels = roster?.labels || emptyLabels
+
+    return (
+      <div
+        className="bg-[var(--app-canvas)] absolute inset-0 flex flex-col"
+        style={{ bottom: kbInset }}
+      >
+        <div ref={stageRef} className="relative min-h-0 flex-1">
+          {activeGroup && box.w > 0 && box.h > 0 && (
+            <TabGroupPanel
+              key={activeGroup.id}
+              group={activeGroup}
+              tabs={state.tabs}
+              rect={{ groupId: activeGroup.id, x: 0, y: 0, w: box.w, h: box.h }}
+              isFocused
+              groupCount={1}
+              zoomed={false}
+              hidden={false}
+              mobile
+            />
+          )}
+        </div>
+        {groupCount > 1 && (
+          <div
+            className="bg-card border-border/70 flex shrink-0 items-center gap-1 overflow-x-auto border-t px-2 [scrollbar-width:none]"
+            style={{ height: MOBILE_GROUP_BAR_H }}
+          >
+            {groupIds.map((gid, i) => {
+              const g = state.groups[gid]
+              if (!g) return null
+              const activeTab = g.activeTabId ? state.tabs[g.activeTabId] : null
+              const label = activeTab ? tabTitle(activeTab, labels, prefix) : `面板 ${i + 1}`
+              return (
+                <button
+                  key={gid}
+                  type="button"
+                  onClick={() => paneStore.focusGroup(gid)}
+                  className={cn(
+                    'flex h-6 shrink-0 items-center rounded-md px-2 text-xs transition-colors',
+                    gid === activeGid
+                      ? 'bg-accent text-foreground font-medium'
+                      : 'text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  {label}
+                </button>
+              )
+            })}
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  const ready = box.w > 0 && box.h > 0
+  const { rects, sashes } = ready
+    ? computeGroupRects(state.root, 0, 0, box.w, box.h, PANE_GAP)
+    : { rects: [] as GroupRect[], sashes: [] as GroupSash[] }
+
+  return (
+    <div
+      className={cn(
+        'bg-[var(--app-canvas)] absolute inset-0 overflow-hidden',
+        singlePane ? 'p-0' : 'p-1.5',
+      )}
+      onDragEnter={(e) => {
+        if (isKoreDragEvent(e.dataTransfer)) {
+          setKoreDragActive(true)
+        }
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setDragTarget(null)
+          if (!draggingTab) setKoreDragActive(false)
+        }
+      }}
+    >
+      <div ref={stageRef} className="relative size-full">
+        {rects.map((r) => {
+          const group = state.groups[r.groupId]
+          if (!group) return null
+          const isZoomed = zoomedId === r.groupId
+          const isHidden = zoomedId !== null && !isZoomed
+          const effectiveRect: GroupRect = isZoomed
+            ? { groupId: r.groupId, x: 0, y: 0, w: box.w, h: box.h }
+            : r
+
+          return (
+            <TabGroupPanel
+              key={r.groupId}
+              group={group}
+              tabs={state.tabs}
+              rect={effectiveRect}
+              isFocused={state.focusedGroupId === r.groupId}
+              groupCount={groupCount}
+              zoomed={isZoomed}
+              hidden={isHidden}
+              dragActive={koreDragActive}
+              dropZone={dragTarget?.groupId === r.groupId ? dragTarget.zone : null}
+              onGroupDragOver={onGroupDragOver}
+              onGroupDrop={onGroupDrop}
+              onTabDragStart={onTabDragStart}
+              onTabDragEnd={onTabDragEnd}
+            />
+          )
+        })}
+
+        {!zoomedId &&
+          sashes.map((s) => (
+            <PaneSash key={s.id} sash={s} box={box} />
+          ))}
+      </div>
+    </div>
+  )
+}

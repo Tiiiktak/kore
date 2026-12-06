@@ -1,0 +1,451 @@
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import {
+  FolderOpen,
+  Globe,
+  LayoutGrid,
+  Loader2,
+  MessageSquare,
+  Plus,
+  Search,
+  Terminal,
+} from 'lucide-react'
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import { StatusDot } from '@/components/StatusDot'
+import { Hint } from '@/components/Hint'
+import { apiGet } from '@/lib/api'
+import { buildNodes, emptyLabels, nodeName, nodeOrder, sessKey, sessName, type NodeView } from '@/lib/kore'
+import { paneStore } from '@/lib/pane/store'
+import type { PaneTab } from '@/lib/pane/types'
+import { useRosterCtx } from '@/lib/roster-context'
+import { effectiveState, useSeenVersion } from '@/lib/seen'
+import type { Session } from '@/lib/types'
+import { setUi } from '@/lib/ui'
+import { cn } from '@/lib/utils'
+
+const QUICK_PORTS = ['3000', '5173', '8000', '8080', '8427']
+
+export interface NewTabPopoverProps {
+  groupId: string
+  activeTab?: PaneTab | null
+  trigger?: ReactNode
+  align?: 'start' | 'center' | 'end'
+}
+
+export function NewTabPopover({
+  groupId,
+  activeTab = null,
+  trigger,
+  align = 'start',
+}: NewTabPopoverProps) {
+  useSeenVersion()
+  const { roster, fetchedAt } = useRosterCtx()
+  const [open, setOpen] = useState(false)
+  const [query, setQuery] = useState('')
+  const [browserMode, setBrowserMode] = useState(false)
+  const [urlInput, setUrlInput] = useState('')
+  const [openingFiles, setOpeningFiles] = useState(false)
+  const urlRef = useRef<HTMLInputElement>(null)
+  const searchRef = useRef<HTMLInputElement>(null)
+
+  const prefix = roster?.prefix || 'kore-'
+  const labels = roster?.labels || emptyLabels
+  const nodes = useMemo<Record<string, NodeView>>(() => buildNodes(roster?.nodes || []), [roster])
+  const sessions = useMemo(() => roster?.sessions || [], [roster])
+  const visible = paneStore.visibleSessionKeys()
+
+  // Resolve the context session (from active tab in this group, else first session)
+  const activeSession = useMemo<Session | null>(() => {
+    if (activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')) {
+      const hit = sessions.find(
+        (s) => s.node_ip === activeTab.node_ip && s.name === activeTab.name,
+      )
+      if (hit) return hit
+    }
+    return null
+  }, [activeTab, sessions])
+
+  const defaultTerminalSession = useMemo<Session | null>(() => {
+    if (activeSession && activeSession.runtime !== 'structured') return activeSession
+    return sessions.find((s) => s.runtime !== 'structured') || null
+  }, [activeSession, sessions])
+
+  const defaultChatSession = useMemo<Session | null>(() => {
+    return activeSession || sessions[0] || null
+  }, [activeSession, sessions])
+
+  useEffect(() => {
+    if (!open) {
+      setQuery('')
+      setBrowserMode(false)
+      setUrlInput('')
+      setOpeningFiles(false)
+    }
+  }, [open])
+
+  useEffect(() => {
+    if (browserMode) {
+      requestAnimationFrame(() => urlRef.current?.focus())
+    }
+  }, [browserMode])
+
+  const filteredSessions = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    const base = q
+      ? sessions.filter((s) => {
+          const hay = `${sessName(s, labels, prefix)} ${s.name} ${nodeName(s.node_ip, nodes, labels)} ${s.provider || ''}`.toLowerCase()
+          return hay.includes(q)
+        })
+      : sessions
+    const ctxIp = activeSession?.node_ip
+    return [...base].sort((a, b) => {
+      if (ctxIp) {
+        const sameDiff = Number(b.node_ip === ctxIp) - Number(a.node_ip === ctxIp)
+        if (sameDiff !== 0) return sameDiff
+      }
+      const na = nodeOrder(a.node_ip, nodes)
+      const nb = nodeOrder(b.node_ip, nodes)
+      return na < nb ? -1 : na > nb ? 1 : 0
+    })
+  }, [sessions, query, labels, prefix, nodes, activeSession])
+
+  const openSessionInGroup = (s: Session, kind?: 'chat' | 'terminal') => {
+    paneStore.openSession(
+      {
+        node_ip: s.node_ip,
+        name: s.name,
+        writable: s.writable,
+        label: sessName(s, labels, prefix),
+        node: nodeName(s.node_ip, nodes, labels),
+        provider: s.provider,
+        runtime: s.runtime,
+        kind: s.runtime === 'structured' ? 'chat' : kind,
+      },
+      { groupId },
+    )
+    setOpen(false)
+  }
+
+  const handleQuickChat = () => {
+    if (defaultChatSession) {
+      openSessionInGroup(defaultChatSession, 'chat')
+    } else {
+      setOpen(false)
+      setUi({ newSession: true })
+    }
+  }
+
+  const handleQuickTerminal = () => {
+    if (defaultTerminalSession) {
+      openSessionInGroup(defaultTerminalSession, 'terminal')
+    } else {
+      setOpen(false)
+      setUi({ newSession: true })
+    }
+  }
+
+  const handleOpenBrowser = (raw?: string) => {
+    const target = (raw ?? urlInput).trim()
+    paneStore.openBrowser(target, { groupId })
+    setOpen(false)
+  }
+
+  const handleQuickFiles = async () => {
+    const selfIp = Object.values(nodes).find((n) => n.self)?.ip || Object.keys(nodes)[0] || ''
+    const targetIp =
+      activeSession?.node_ip ||
+      (activeTab && activeTab.kind === 'files' ? activeTab.node_ip : '') ||
+      selfIp
+    if (!targetIp) {
+      setOpen(false)
+      return
+    }
+    const targetNodeName = nodeName(targetIp, nodes, labels)
+    const directCwd = activeSession?.live_cwd || activeSession?.cwd
+    if (directCwd) {
+      paneStore.openFiles(
+        { node_ip: targetIp, root: directCwd, path: directCwd, nodeName: targetNodeName },
+        { groupId },
+      )
+      setOpen(false)
+      return
+    }
+
+    setOpeningFiles(true)
+    try {
+      const d = await apiGet<{ ok: boolean; roots?: Array<{ label: string; path: string }> }>(
+        '/api/kore/fs/roots?node_ip=' + encodeURIComponent(targetIp),
+      )
+      const roots = d.ok && Array.isArray(d.roots) ? d.roots : []
+      let picked = roots[0]?.path || ''
+      if (activeSession) {
+        const bare = activeSession.name.startsWith(prefix)
+          ? activeSession.name.slice(prefix.length)
+          : activeSession.name
+        const matched = roots.find((r) => String(r.label || '').split(' · ')[0] === bare)
+        if (matched?.path) picked = matched.path
+      }
+      if (picked) {
+        paneStore.openFiles(
+          { node_ip: targetIp, root: picked, path: picked, nodeName: targetNodeName },
+          { groupId },
+        )
+      }
+    } catch {
+      /* ignore transient fetch failure */
+    } finally {
+      setOpeningFiles(false)
+      setOpen(false)
+    }
+  }
+
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      {trigger ? (
+        <PopoverTrigger asChild>{trigger}</PopoverTrigger>
+      ) : (
+        <Hint label="新建标签">
+          <PopoverTrigger asChild>
+            <button
+              type="button"
+              aria-label="新建标签"
+              className="text-muted-foreground hover:bg-muted/80 hover:text-foreground aria-expanded:bg-muted flex size-6 shrink-0 items-center justify-center rounded-md transition-colors"
+            >
+              <Plus className="size-3.5" />
+            </button>
+          </PopoverTrigger>
+        </Hint>
+      )}
+      <PopoverContent
+        align={align}
+        sideOffset={6}
+        className="w-[348px] p-2.5 shadow-lg"
+        onOpenAutoFocus={(e) => {
+          e.preventDefault()
+          searchRef.current?.focus()
+        }}
+      >
+        <div className="flex flex-col gap-2">
+          {/* 2x2 Quick-action tiles */}
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={handleQuickChat}
+              className="hover:bg-accent/80 border-border/60 bg-muted/35 flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors"
+            >
+              <span className="bg-[var(--claude)]/12 text-[var(--claude)] flex size-7 shrink-0 items-center justify-center rounded-md">
+                <MessageSquare className="size-3.5" />
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-[12px] font-medium">对话</span>
+                <span className="text-muted-foreground block truncate text-[10.5px]">
+                  {defaultChatSession ? sessName(defaultChatSession, labels, prefix) : '新建会话'}
+                </span>
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleQuickTerminal}
+              className="hover:bg-accent/80 border-border/60 bg-muted/35 flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors"
+            >
+              <span className="bg-ok-bg text-ok flex size-7 shrink-0 items-center justify-center rounded-md">
+                <Terminal className="size-3.5" />
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-[12px] font-medium">终端</span>
+                <span className="text-muted-foreground block truncate text-[10.5px]">
+                  {defaultTerminalSession ? sessName(defaultTerminalSession, labels, prefix) : '新建终端'}
+                </span>
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setBrowserMode((v) => !v)}
+              className={cn(
+                'hover:bg-accent/80 border-border/60 flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors',
+                browserMode ? 'bg-accent border-ring/50' : 'bg-muted/35',
+              )}
+            >
+              <span className="bg-info-bg text-info flex size-7 shrink-0 items-center justify-center rounded-md">
+                <Globe className="size-3.5" />
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-[12px] font-medium">浏览器</span>
+                <span className="text-muted-foreground block truncate text-[10.5px]">端口 / 内部页</span>
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={openingFiles}
+              onClick={handleQuickFiles}
+              className="hover:bg-accent/80 border-border/60 bg-muted/35 flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors disabled:opacity-60"
+            >
+              <span className="bg-brand-bg text-brand flex size-7 shrink-0 items-center justify-center rounded-md">
+                {openingFiles ? (
+                  <Loader2 className="size-3.5 animate-spin" />
+                ) : (
+                  <FolderOpen className="size-3.5" />
+                )}
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-[12px] font-medium">文件</span>
+                <span className="text-muted-foreground block truncate text-[10.5px]">
+                  {activeSession?.live_cwd
+                    ? activeSession.live_cwd.split('/').filter(Boolean).pop() || '/'
+                    : '工作目录'}
+                </span>
+              </span>
+            </button>
+          </div>
+
+          {/* Inline Browser URL/port input when expanded */}
+          {browserMode && (
+            <div className="bg-muted/40 border-border/60 flex flex-col gap-1.5 rounded-lg border p-2">
+              <div className="flex items-center gap-1.5">
+                <input
+                  ref={urlRef}
+                  value={urlInput}
+                  onChange={(e) => setUrlInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault()
+                      handleOpenBrowser()
+                    } else if (e.key === 'Escape') {
+                      setBrowserMode(false)
+                    }
+                  }}
+                  spellCheck={false}
+                  autoComplete="off"
+                  placeholder="5173、localhost:3000 或 http://..."
+                  className="bg-card text-foreground placeholder:text-muted-foreground h-7 min-w-0 flex-1 rounded-md border border-border px-2 text-xs outline-none focus:border-ring"
+                />
+                <button
+                  type="button"
+                  onClick={() => handleOpenBrowser()}
+                  className="bg-primary text-primary-foreground hover:bg-primary/90 h-7 shrink-0 rounded-md px-2.5 text-xs font-medium transition-colors"
+                >
+                  打开
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-1">
+                {QUICK_PORTS.map((port) => (
+                  <button
+                    key={port}
+                    type="button"
+                    onClick={() => handleOpenBrowser(port)}
+                    className="bg-card hover:bg-accent text-muted-foreground hover:text-foreground border-border/70 rounded border px-1.5 py-0.5 font-mono text-[10.5px] transition-colors"
+                  >
+                    :{port}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => handleOpenBrowser('')}
+                  className="text-muted-foreground hover:text-foreground ml-auto text-[10.5px] underline-offset-2 hover:underline"
+                >
+                  空白预览
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Searchable session list */}
+          <div className="relative">
+            <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2" />
+            <input
+              ref={searchRef}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="搜索 session 或机器…"
+              aria-label="搜索 session"
+              className="bg-muted/45 text-foreground placeholder:text-muted-foreground border-border/60 h-7 w-full rounded-md border pr-2.5 pl-7 text-xs outline-none focus:border-ring"
+            />
+          </div>
+
+          <div className="scrollbar-sleek flex max-h-[228px] flex-col gap-0.5 overflow-y-auto pr-0.5">
+            {filteredSessions.map((s) => {
+              const st = effectiveState(s, visible, fetchedAt)
+              const isStructured = s.runtime === 'structured'
+              return (
+                <div
+                  key={sessKey(s)}
+                  className="group/row hover:bg-accent/75 flex h-8 items-center gap-1.5 rounded-md px-1.5 transition-colors"
+                >
+                  <button
+                    type="button"
+                    onClick={() => openSessionInGroup(s)}
+                    className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                  >
+                    <StatusDot state={st} />
+                    <span className="text-foreground min-w-0 truncate text-[12.5px] font-medium">
+                      {sessName(s, labels, prefix)}
+                    </span>
+                    <span className="text-muted-foreground/80 shrink-0 text-[11px]">
+                      {nodeName(s.node_ip, nodes, labels)}
+                    </span>
+                  </button>
+                  <div className="flex shrink-0 items-center gap-0.5">
+                    <button
+                      type="button"
+                      onClick={() => openSessionInGroup(s, 'chat')}
+                      title="以对话标签打开"
+                      className="text-muted-foreground hover:bg-background hover:text-foreground border-transparent hover:border-border/70 flex h-5 items-center gap-1 rounded border px-1.5 text-[10.5px] transition-colors"
+                    >
+                      <MessageSquare className="size-3 text-[var(--claude)]" />
+                      <span>对话</span>
+                    </button>
+                    {!isStructured && (
+                      <button
+                        type="button"
+                        onClick={() => openSessionInGroup(s, 'terminal')}
+                        title="以终端标签打开"
+                        className="text-muted-foreground hover:bg-background hover:text-foreground border-transparent hover:border-border/70 flex h-5 items-center gap-1 rounded border px-1.5 text-[10.5px] transition-colors"
+                      >
+                        <Terminal className="size-3" />
+                        <span>终端</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )
+            })}
+            {filteredSessions.length === 0 && (
+              <div className="text-muted-foreground py-5 text-center text-xs">
+                {sessions.length ? '没有匹配的 session' : '暂无活跃 session'}
+              </div>
+            )}
+          </div>
+
+          {/* Footer actions */}
+          <div className="border-border/60 flex items-center gap-1.5 border-t pt-2">
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false)
+                setUi({ newSession: true })
+              }}
+              className="hover:bg-accent text-foreground flex flex-1 items-center justify-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium transition-colors"
+            >
+              <Plus className="size-3.5" />
+              新建 Session
+            </button>
+            <div className="bg-border/70 h-4 w-px" />
+            <button
+              type="button"
+              onClick={() => {
+                paneStore.openTab({ kind: 'overview' }, { groupId })
+                setOpen(false)
+              }}
+              className="hover:bg-accent text-muted-foreground hover:text-foreground flex flex-1 items-center justify-center gap-1 rounded-md px-2 py-1.5 text-xs transition-colors"
+            >
+              <LayoutGrid className="size-3.5" />
+              打开总览标签
+            </button>
+          </div>
+        </div>
+      </PopoverContent>
+    </Popover>
+  )
+}

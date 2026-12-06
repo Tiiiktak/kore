@@ -764,3 +764,45 @@
     -webkit-text-fill-color: currentColor !important;
   }
 }
+
+/* ---- Orca Rail, Tab-Bar & Sidebar Resizer Tokens ---- */
+:root {
+  --tab-bar: #ededf0;
+  --tab-active: #ffffff;
+  --tab-contrast-mix: 6%;
+  --sidebar-resizer-hover: rgba(130, 80, 223, 0.55);
+}
+
+.dark {
+  --tab-bar: #121215;
+  --tab-active: #1a1a1e;
+  --tab-contrast-mix: 8%;
+  --sidebar-resizer-hover: rgba(163, 113, 247, 0.6);
+}
+
+.orca-sidebar-resizer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 5px;
+  cursor: col-resize;
+  z-index: 20;
+  background: transparent;
+}
+
+.orca-sidebar-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 1.5px;
+  border-radius: 9999px;
+  background: transparent;
+  transition: background-color 140ms ease;
+}
+
+.orca-sidebar-resizer:hover::after,
+.orca-sidebar-resizer[data-dragging='true']::after {
+  background: var(--sidebar-resizer-hover);
+}

@@ -1,98 +1,276 @@
-import { useEffect, useLayoutEffect } from 'react'
-import { Chrome } from '@/components/Chrome'
+import { useEffect, useRef, useState } from 'react'
+import { Columns2, LayoutGrid, Menu, Plus, X } from 'lucide-react'
+import { AppRail } from '@/components/orca/AppRail'
+import { OrcaSidebar } from '@/components/orca/OrcaSidebar'
+import { OrcaRightSidebar } from '@/components/orca/OrcaRightSidebar'
+import { FloatingTerminalDrawer } from '@/components/orca/FloatingTerminalDrawer'
+import { TabGroupStage } from '@/components/pane/TabGroupStage'
 import { Overview, type OpenPayload } from '@/components/overview/Overview'
-import { WmStage } from '@/components/wm/WmStage'
+import { NewSessionDialog } from '@/components/overview/NewSessionDialog'
+import { AddMachineDialog } from '@/components/overview/AddMachineDialog'
+import { AdoptDialog } from '@/components/overview/AdoptDialog'
+import { RenameDialog } from '@/components/overview/RenameDialog'
+import { BrandMark } from '@/components/BrandMark'
 import { CommandPalette } from '@/components/CommandPalette'
-import { TmuxLeaderMenu } from '@/components/wm/TmuxLeaderMenu'
+import { SettingsMenu } from '@/components/SettingsMenu'
 import { SystemDialog } from '@/components/SystemDialog'
 import { RosterProvider, useRosterCtx } from '@/lib/roster-context'
-import { useWmVersion, wmStore } from '@/lib/wm/store'
-import { useTabSide } from '@/lib/layout'
-import { flipPlay } from '@/lib/wm/flip'
+import { paneStore, usePaneState, usePaneVersion } from '@/lib/pane/store'
 import { useIsMobile } from '@/hooks/useIsMobile'
 import { useNotifier } from '@/hooks/useNotifier'
-import { nodeName as nodeNameOf, sessKey } from '@/lib/kore'
-import { seenStore } from '@/lib/seen'
+import { buildNodes, emptyLabels, nodeName as nodeNameOf, nodeOrder, sessKey, sessName } from '@/lib/kore'
+import { effectiveState, seenStore, useSeenVersion } from '@/lib/seen'
+import { setUi, useUi } from '@/lib/ui'
+import { cn } from '@/lib/utils'
 
 function Shell() {
-  const wmVersion = useWmVersion()
-  const { roster } = useRosterCtx()
-  const side = useTabSide()
+  const paneVersion = usePaneVersion()
+  const pane = usePaneState()
+  useSeenVersion()
+  const ui = useUi()
+  const { roster, fetchedAt, refresh } = useRosterCtx()
   const mobile = useIsMobile()
-  useNotifier() // edge-triggered browser/sound alerts off the roster poll
-  const leftRail = side === 'left' && !mobile
-  const home = wmStore.get().view === 'home'
-  // The installed build string rides the normal roster poll (roster carries `version`), so it
-  // self-heals after an upgrade+restart — no page reload, no separate one-shot fetch.
-  const version = roster?.version
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
+  const bootstrappedRef = useRef(false)
 
-  // When the tab bar flips top↔left, slide the nav controls (overview, tabs, new-workspace,
-  // version, settings) from their old positions to their new ones. The shared background and
-  // the logo/toggle don't move; flipCapture() ran in the toggle's onClick just before this.
-  useLayoutEffect(() => {
-    flipPlay()
-  }, [side])
+  useNotifier()
 
-  // Keep workspace tabs in sync with reality: if a session was killed (gone from the roster on
-  // a reachable node), drop its window from every workspace.
+  // Global Orca workspace shortcuts: ⌘B (left sidebar), ⌘\ (right inspector), ⌘J (floating terminal)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return
+      const key = e.key.toLowerCase()
+      if (key === 'b') {
+        e.preventDefault()
+        paneStore.toggleLeft()
+      } else if (e.key === '\\') {
+        e.preventDefault()
+        paneStore.toggleRight()
+      } else if (key === 'j') {
+        e.preventDefault()
+        paneStore.toggleFloatingTerm()
+      }
+    }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [])
+
+  // Keep open session tabs in sync with reality: prune killed sessions on reachable nodes.
   useEffect(() => {
     if (!roster || roster.ok === false) return
     const alive = new Set((roster.sessions || []).map((s) => s.node_ip + '/' + s.name))
     const reachable = new Set((roster.nodes || []).map((n) => n.node_ip))
-    wmStore.pruneSessions(alive, reachable)
+    paneStore.pruneSessions(alive, reachable)
   }, [roster])
 
-  // Clear the one-shot "done" reminder for any session currently on screen: looking at a
-  // session acknowledges its latest finish. Runs on roster ticks and on focus/layout changes.
+  // Auto-bootstrap on first roster arrival when there are 0 open tabs so the user immediately
+  // lands in a live Orca multi-pane workbench.
+  useEffect(() => {
+    if (bootstrappedRef.current) return
+    if (!roster || roster.ok === false) return
+    const sessions = roster.sessions || []
+    if (sessions.length === 0) return
+    bootstrappedRef.current = true
+    if (Object.keys(paneStore.get().tabs).length > 0) return
+
+    const prefix = roster.prefix || 'kore-'
+    const labels = roster.labels || emptyLabels
+    const nodes = buildNodes(roster.nodes || [])
+    const sorted = [...sessions].sort((a, b) => {
+      const rank = (st: string) => (st === 'waiting' ? 0 : st === 'busy' ? 1 : 2)
+      const ra = rank(a.state)
+      const rb = rank(b.state)
+      if (ra !== rb) return ra - rb
+      const ka = nodeOrder(a.node_ip, nodes) + a.name
+      const kb = nodeOrder(b.node_ip, nodes) + b.name
+      return ka < kb ? -1 : ka > kb ? 1 : 0
+    })
+    const first = sorted[0]
+    paneStore.ensureDefaultSession(
+      first,
+      sessName(first, labels, prefix),
+      nodeNameOf(first.node_ip, nodes, labels),
+    )
+  }, [roster])
+
+  // Clear the one-shot "done" reminder for any session currently visible in a pane.
   useEffect(() => {
     if (!roster || roster.ok === false) return
-    const vis = wmStore.visibleSessionKeys()
+    const vis = paneStore.visibleSessionKeys()
     if (!vis.size) return
     for (const s of roster.sessions || []) {
       if (vis.has(sessKey(s))) seenStore.markSeen(sessKey(s), s.state_since)
     }
-  }, [roster, wmVersion])
+  }, [roster, paneVersion])
 
-  const openSession = (p: OpenPayload) =>
-    wmStore.openSession({
+  // Close mobile drawer when switching back to desktop breakpoint.
+  useEffect(() => {
+    if (!mobile) setMobileMenuOpen(false)
+  }, [mobile])
+
+  const openSession = (p: OpenPayload) => {
+    paneStore.setMainMode('workbench')
+    paneStore.openSession({
       node_ip: p.session.node_ip,
       name: p.session.name,
       writable: p.session.writable,
-      label: p.labels.sessions[p.session.node_ip + '/' + p.session.name]?.name,
+      label:
+        p.labels.sessions[p.session.node_ip + '/' + p.session.name]?.name ||
+        sessName(p.session, p.labels, p.prefix),
       node: nodeNameOf(p.session.node_ip, p.nodes, p.labels),
-      view: p.session.default_view,
       provider: p.session.provider,
       runtime: p.session.runtime,
+      kind:
+        p.session.runtime === 'structured'
+          ? 'chat'
+          : p.session.default_view === 'chat'
+            ? 'chat'
+            : p.session.default_view === 'terminal'
+              ? 'terminal'
+              : undefined,
     })
+  }
 
-  const content = (
-    <main
-      className={`absolute right-0 bottom-0 transition-[top,left] duration-300 ease-[cubic-bezier(0.4,0,0.2,1)] ${leftRail ? 'top-0 left-[228px]' : 'top-[46px] left-0'}`}
-    >
-      {/* Overview stays mounted (keeps polling); the stage overlays it when not home. The two
-          cross-fade on the home↔session switch instead of hard-cutting, and the stage eases in
-          (fade + slight rise) as it mounts. */}
-      <div
-        className={`absolute inset-0 transition-opacity duration-200 ease-out ${home ? 'opacity-100' : 'pointer-events-none opacity-0'}`}
-      >
-        <Overview onOpen={openSession} />
-      </div>
-      {!home && (
-        <div className="absolute inset-0 [animation:viewIn_.24s_ease-out]">
-          <WmStage />
-        </div>
+  const visible = paneStore.visibleSessionKeys()
+  const sessions = roster?.sessions || []
+  const needsYou = sessions.some((s) => effectiveState(s, visible, fetchedAt) === 'waiting')
+  const doneSomewhere = !needsYou && sessions.some((s) => effectiveState(s, visible, fetchedAt) === 'done')
+
+  // Overview mounts its own NewSession / AddMachine / Adopt / Rename dialogs internally; mount them
+  // here whenever Overview is not rendered so they work from Workbench without duplicate portals.
+  const globalDialogs = (
+    <>
+      {pane.mainMode !== 'overview' && (
+        <>
+          <NewSessionDialog open={ui.newSession} onOpenChange={(v) => setUi({ newSession: v })} roster={roster} />
+          <AddMachineDialog open={ui.addMachine} onOpenChange={(v) => setUi({ addMachine: v })} />
+          <AdoptDialog open={ui.adopt} onOpenChange={(v) => setUi({ adopt: v })} roster={roster} onAdopted={refresh} />
+          <RenameDialog target={ui.rename} onOpenChange={(v) => !v && setUi({ rename: null })} onSaved={refresh} />
+        </>
       )}
-    </main>
+      <CommandPalette />
+      <SystemDialog />
+      <FloatingTerminalDrawer />
+    </>
   )
+
+  if (mobile) {
+    return (
+      <>
+        <div className="bg-[var(--app-canvas)] flex h-dvh w-screen flex-col overflow-hidden">
+          {/* Clean mobile top bar */}
+          <header className="bg-[var(--worktree-sidebar)] border-[var(--worktree-sidebar-border)] flex h-11 shrink-0 items-center gap-1.5 border-b px-2">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              aria-label="打开会话菜单"
+              className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-8 items-center justify-center rounded-md transition-colors"
+            >
+              <Menu className="size-4" />
+            </button>
+            <BrandMark className="size-4 shrink-0 text-[var(--claude)]" />
+            <div className="bg-muted/80 ml-1 flex items-center gap-0.5 rounded-md p-0.5">
+              <button
+                type="button"
+                onClick={() => paneStore.setMainMode('workbench')}
+                aria-pressed={pane.mainMode === 'workbench'}
+                className={cn(
+                  'flex h-6 items-center gap-1 rounded-sm px-2 text-xs font-medium transition-colors',
+                  pane.mainMode === 'workbench'
+                    ? 'bg-background text-foreground shadow-2xs'
+                    : 'text-muted-foreground',
+                )}
+              >
+                <Columns2 className="size-3.5" />
+                <span>工作台</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => paneStore.setMainMode('overview')}
+                aria-pressed={pane.mainMode === 'overview'}
+                className={cn(
+                  'relative flex h-6 items-center gap-1 rounded-sm px-2 text-xs font-medium transition-colors',
+                  pane.mainMode === 'overview'
+                    ? 'bg-background text-foreground shadow-2xs'
+                    : 'text-muted-foreground',
+                )}
+              >
+                <LayoutGrid className="size-3.5" />
+                <span>总览</span>
+                {(needsYou || doneSomewhere) && (
+                  <span
+                    className={cn('size-1.5 rounded-full', needsYou && 'kore-blink')}
+                    style={{ background: needsYou ? 'var(--st-waiting)' : 'var(--st-done)' }}
+                    aria-hidden
+                  />
+                )}
+              </button>
+            </div>
+            <div className="ml-auto flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setUi({ newSession: true })}
+                aria-label="新建 session"
+                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-8 items-center justify-center rounded-md transition-colors"
+              >
+                <Plus className="size-4" />
+              </button>
+              <SettingsMenu />
+            </div>
+          </header>
+
+          {/* Full-bleed mobile stage or overview */}
+          <main className="relative min-h-0 flex-1 overflow-hidden">
+            {pane.mainMode === 'overview' ? (
+              <Overview onOpen={openSession} />
+            ) : (
+              <TabGroupStage />
+            )}
+          </main>
+
+          {/* Slide-over OrcaSidebar drawer */}
+          {mobileMenuOpen && (
+            <div
+              className="fixed inset-0 z-40 flex bg-black/45 backdrop-blur-[1px]"
+              onClick={() => setMobileMenuOpen(false)}
+            >
+              <div
+                className="relative flex h-full w-[min(300px,85vw)] shadow-2xl"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <OrcaSidebar mobile onAfterSelect={() => setMobileMenuOpen(false)} />
+                <button
+                  type="button"
+                  onClick={() => setMobileMenuOpen(false)}
+                  aria-label="关闭菜单"
+                  className="bg-card/90 text-foreground border-border absolute top-2 -right-10 flex size-8 items-center justify-center rounded-full border shadow-md"
+                >
+                  <X className="size-4" />
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+        {globalDialogs}
+      </>
+    )
+  }
+
   return (
     <>
-      <div className="bg-background relative h-dvh overflow-hidden">
-        <Chrome version={version} orientation={leftRail ? 'left' : 'top'} />
-        {content}
+      <div className="bg-[var(--app-canvas)] flex h-dvh w-screen overflow-hidden">
+        <AppRail />
+        {pane.leftOpen && <OrcaSidebar />}
+        <main className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
+          {pane.mainMode === 'overview' ? (
+            <Overview onOpen={openSession} />
+          ) : (
+            <TabGroupStage />
+          )}
+        </main>
+        {pane.rightOpen && <OrcaRightSidebar />}
       </div>
-      <CommandPalette />
-      <TmuxLeaderMenu />
-      <SystemDialog />
+      {globalDialogs}
     </>
   )
 }

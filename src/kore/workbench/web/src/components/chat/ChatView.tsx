@@ -61,6 +61,11 @@ export interface ChatViewProps {
   onHandoffComplete?: (newName: string) => void
 }
 
+const INITIAL_HISTORY_LIMIT = 30
+const LOAD_OLDER_LIMIT = 50
+const PROGRAMMATIC_SCROLL_GUARD_MS = 80
+const AUTO_LOAD_OLDER_THRESHOLD_PX = 120
+
 const PROVIDER_LABELS: Record<string, string> = {
   claude: 'Claude',
   agy: 'Antigravity',
@@ -211,13 +216,26 @@ export function ChatView({
   const prevVisibleRef = useRef(visible)
   const prevLoadingRef = useRef(session.loading)
   const snappedKeyRef = useRef<string | null>(null)
+  const snappedRef = useRef(false)
+  const programmaticScrollUntilRef = useRef(0)
+  const pendingPrependAnchorRef = useRef<{ prevHeight: number; prevTop: number } | null>(null)
 
-  const showScrollBtn = !session.pinnedBottom
+  const [snappedKey, setSnappedKey] = useState<string | null>(null)
+  const isSnapped = snappedKey === key
+
   const [cancelling, setCancelling] = useState(false)
   const [handoffing, setHandoffing] = useState(false)
   const [resolvingReqId, setResolvingReqId] = useState<string | null>(null)
   const [draftActionBusy, setDraftActionBusy] = useState<'send' | 'pull' | 'clear' | null>(null)
   const [promptSubmitting, setPromptSubmitting] = useState(false)
+
+  const writeScrollTop = useCallback(
+    (el: HTMLDivElement, top: number, guardMs = PROGRAMMATIC_SCROLL_GUARD_MS) => {
+      programmaticScrollUntilRef.current = performance.now() + guardMs
+      el.scrollTop = top
+    },
+    [],
+  )
 
   useLayoutEffect(() => {
     visibleRef.current = visible
@@ -235,7 +253,10 @@ export function ChatView({
         patchChatSession(key, { loading: true, error: null })
       }
       try {
-        const resp = await fetchChatHistory(nodeIp, name, { limit: 80, pane })
+        const resp = await fetchChatHistory(nodeIp, name, {
+          limit: INITIAL_HISTORY_LIMIT,
+          pane,
+        })
         commitHistory(key, resp)
       } catch (err) {
         patchChatSession(key, {
@@ -249,7 +270,7 @@ export function ChatView({
 
   // Fetch initial history only on first-ever load; cached sessions catch up via lightweight delta
   useEffect(() => {
-    snappedKeyRef.current = null
+    pendingPrependAnchorRef.current = null
     const cur = getChatSession(key)
     stickBottomRef.current = cur.pinnedBottom
 
@@ -308,38 +329,38 @@ export function ChatView({
     if (!contentEl && !scrollEl) return
     const ro = new ResizeObserver(() => {
       const el = scrollRef.current
-      if (!el || !visibleRef.current || !stickBottomRef.current || el.clientHeight === 0) return
-      el.scrollTop = el.scrollHeight
+      if (!el || !visibleRef.current || el.clientHeight === 0) return
+      if (!snappedRef.current) {
+        const cur = getChatSession(key)
+        if (cur.initialized && !cur.loading) {
+          if (cur.pinnedBottom || cur.scrollTop === null) {
+            stickBottomRef.current = true
+            writeScrollTop(el, el.scrollHeight)
+          } else {
+            stickBottomRef.current = false
+            writeScrollTop(el, cur.scrollTop)
+          }
+          snappedKeyRef.current = key
+          snappedRef.current = true
+          setSnappedKey(key)
+        }
+        return
+      }
+      if (!stickBottomRef.current) return
+      writeScrollTop(el, el.scrollHeight)
     })
     if (contentEl) ro.observe(contentEl)
     if (scrollEl) ro.observe(scrollEl)
     return () => ro.disconnect()
-  }, [key])
+  }, [key, writeScrollTop])
 
-  // Restore scroll position & catch up via lightweight delta when returning from Terminal view
+  // Catch up via lightweight delta when returning from Terminal view
   useEffect(() => {
     const wasVisible = prevVisibleRef.current
     prevVisibleRef.current = visible
     if (!visible || wasVisible) return
 
     const cur = getChatSession(key)
-    const el = scrollRef.current
-    let rafId = 0
-    if (el) {
-      if (cur.pinnedBottom) {
-        stickBottomRef.current = true
-        rafId = requestAnimationFrame(() => {
-          const s = scrollRef.current
-          if (s && visibleRef.current && stickBottomRef.current) {
-            s.scrollTop = s.scrollHeight
-          }
-        })
-      } else if (cur.scrollTop !== null) {
-        stickBottomRef.current = false
-        el.scrollTop = cur.scrollTop
-      }
-    }
-
     let cancelled = false
     if (cur.initialized) {
       fetchChatDelta(nodeIp, name, {
@@ -357,47 +378,70 @@ export function ChatView({
     }
     return () => {
       cancelled = true
-      if (rafId) cancelAnimationFrame(rafId)
     }
   }, [visible, key, nodeIp, name, pane])
 
-  // Snap cleanly to bottom on first load completion (double rAF so layout settles)
-  useEffect(() => {
+  // Synchronously snap to bottom (or saved position) BEFORE browser paint on initial load,
+  // session switch, or returning from Terminal view — eliminates any flash of old messages at top.
+  useLayoutEffect(() => {
     const wasLoading = prevLoadingRef.current
     prevLoadingRef.current = session.loading
-    if (!visible || session.loading || !session.initialized) return
+
+    if (!visible) {
+      snappedKeyRef.current = null
+      snappedRef.current = false
+      setSnappedKey((prev) => (prev === null ? prev : null))
+      return
+    }
+
+    if (session.loading || !session.initialized) {
+      if (snappedKeyRef.current !== key) {
+        snappedRef.current = false
+      }
+      return
+    }
 
     const finishedLoading = wasLoading && !session.loading
-    const firstSnapForKey = snappedKeyRef.current !== key
-    if (!finishedLoading && !firstSnapForKey) return
-    snappedKeyRef.current = key
+    const needsSnap = snappedKeyRef.current !== key || !snappedRef.current || finishedLoading
+    if (!needsSnap) return
 
     const el = scrollRef.current
     if (!el) return
+    if (el.clientHeight === 0 && session.events.length > 0) {
+      snappedRef.current = false
+      return
+    }
 
-    if (session.pinnedBottom) {
+    const cur = getChatSession(key)
+    if (cur.pinnedBottom || cur.scrollTop === null) {
       stickBottomRef.current = true
-      let raf2 = 0
-      const raf1 = requestAnimationFrame(() => {
-        raf2 = requestAnimationFrame(() => {
-          const s = scrollRef.current
-          if (s && visibleRef.current && stickBottomRef.current) {
-            s.scrollTop = s.scrollHeight
-          }
-        })
-      })
-      return () => {
-        cancelAnimationFrame(raf1)
-        if (raf2) cancelAnimationFrame(raf2)
-      }
-    }
-
-    if (session.scrollTop !== null) {
+      writeScrollTop(el, el.scrollHeight)
+    } else {
       stickBottomRef.current = false
-      el.scrollTop = session.scrollTop
+      writeScrollTop(el, cur.scrollTop)
     }
-    return undefined
-  }, [key, visible, session.loading, session.initialized, session.pinnedBottom, session.scrollTop])
+    snappedKeyRef.current = key
+    snappedRef.current = true
+    setSnappedKey(key)
+  }, [key, visible, session.loading, session.initialized, session.events.length, writeScrollTop])
+
+  // Preserve exact scroll anchor synchronously before paint when older messages prepend
+  useLayoutEffect(() => {
+    const anchor = pendingPrependAnchorRef.current
+    if (!anchor) return
+    pendingPrependAnchorRef.current = null
+    const el = scrollRef.current
+    if (!el) return
+    const deltaH = el.scrollHeight - anchor.prevHeight
+    if (deltaH > 0) {
+      const nextTop = anchor.prevTop + deltaH
+      writeScrollTop(el, nextTop)
+      const dist = el.scrollHeight - nextTop - el.clientHeight
+      const nearBottom = dist < 72
+      stickBottomRef.current = nearBottom
+      setScrollState(key, nextTop, nearBottom)
+    }
+  }, [key, session.events, writeScrollTop])
 
   // Auto-scroll on incoming events or live spinner updates when pinned near bottom
   const lastEventSig = useMemo(() => {
@@ -406,60 +450,70 @@ export function ChatView({
     if (len === 0) return `0:${session.pendingText || ''}:${spinSig}`
     const last = session.events[len - 1]
     const textLen = 'text' in last && typeof last.text === 'string' ? last.text.length : 0
-    return `${len}:${last.id}:${textLen}:${session.pendingText || ''}:${spinSig}`
+    return `${last.id}:${textLen}:${session.pendingText || ''}:${spinSig}`
   }, [session.events, session.pendingText, session.spinner])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = scrollRef.current
-    if (!el || !visible || !stickBottomRef.current) return
-    el.scrollTop = el.scrollHeight
-  }, [lastEventSig, visible])
+    if (!el || !visible || !snappedRef.current || !stickBottomRef.current) return
+    writeScrollTop(el, el.scrollHeight)
+  }, [lastEventSig, visible, writeScrollTop])
+
+  const loadOlder = useCallback(async () => {
+    const cur = getChatSession(key)
+    if (cur.loadingMore || !cur.hasMore || cur.nextBeforeOffset === null) return
+    patchChatSession(key, { loadingMore: true })
+    try {
+      const resp = await fetchChatHistory(nodeIp, name, {
+        limit: LOAD_OLDER_LIMIT,
+        before_offset: cur.nextBeforeOffset,
+        pane,
+      })
+      const liveEl = scrollRef.current
+      if (liveEl) {
+        pendingPrependAnchorRef.current = {
+          prevHeight: liveEl.scrollHeight,
+          prevTop: liveEl.scrollTop,
+        }
+      }
+      commitOlderHistory(key, resp)
+    } catch (err) {
+      pendingPrependAnchorRef.current = null
+      patchChatSession(key, { loadingMore: false })
+      toast.error('加载更早消息失败', {
+        description: err instanceof Error ? err.message : String(err),
+      })
+    }
+  }, [key, nodeIp, name, pane])
 
   const handleScroll = () => {
     const el = scrollRef.current
     if (!el || !visible || session.loading || el.clientHeight === 0) return
+    if (!snappedRef.current) return
+    if (performance.now() < programmaticScrollUntilRef.current) return
+
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight
     const nearBottom = dist < 72
     stickBottomRef.current = nearBottom
     setScrollState(key, el.scrollTop, nearBottom)
+
+    if (
+      el.scrollTop < AUTO_LOAD_OLDER_THRESHOLD_PX &&
+      !stickBottomRef.current &&
+      session.hasMore &&
+      !session.loadingMore
+    ) {
+      void loadOlder()
+    }
   }
 
   const scrollToBottom = () => {
     const el = scrollRef.current
     if (!el) return
     stickBottomRef.current = true
+    programmaticScrollUntilRef.current = performance.now() + 450
     setScrollState(key, el.scrollHeight, true)
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
-  }
-
-  const loadOlder = async () => {
-    if (session.loadingMore || !session.hasMore || session.nextBeforeOffset === null) return
-    const el = scrollRef.current
-    const prevHeight = el ? el.scrollHeight : 0
-    const prevTop = el ? el.scrollTop : 0
-    patchChatSession(key, { loadingMore: true })
-    try {
-      const resp = await fetchChatHistory(nodeIp, name, {
-        limit: 80,
-        before_offset: session.nextBeforeOffset,
-        pane,
-      })
-      commitOlderHistory(key, resp)
-      requestAnimationFrame(() => {
-        if (!el) return
-        const deltaH = el.scrollHeight - prevHeight
-        if (deltaH > 0) {
-          el.scrollTop = prevTop + deltaH
-          const dist = el.scrollHeight - el.scrollTop - el.clientHeight
-          setScrollState(key, el.scrollTop, dist < 72)
-        }
-      })
-    } catch (err) {
-      patchChatSession(key, { loadingMore: false })
-      toast.error('加载更早消息失败', {
-        description: err instanceof Error ? err.message : String(err),
-      })
-    }
   }
 
   const handleSend = async (text: string) => {
@@ -679,6 +733,8 @@ export function ChatView({
     (effectiveProvider === 'shell' || session.transcriptBound === false)
 
   const showUpgradeHint = Boolean(session.error && isRemoteUpgradeError(session.error))
+  const hideUntilSnapped = !isSnapped && groups.length > 0
+  const showScrollBtn = !session.pinnedBottom && !hideUntilSnapped
 
   return (
     <div className="bg-chat-canvas absolute inset-0 flex min-w-0 flex-col overflow-hidden">
@@ -687,7 +743,10 @@ export function ChatView({
         <div
           ref={scrollRef}
           onScroll={handleScroll}
-          className="scrollbar-sleek absolute inset-0 overflow-y-auto px-4 pt-5 pb-4 sm:px-6"
+          className={cn(
+            'scrollbar-sleek absolute inset-0 overflow-y-auto px-4 pt-5 pb-4 sm:px-6',
+            hideUntilSnapped && 'opacity-0',
+          )}
         >
           <div ref={contentRef} className="mx-auto flex w-full max-w-[46rem] flex-col gap-5">
             {/* Load older messages pill */}

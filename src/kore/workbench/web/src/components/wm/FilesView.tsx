@@ -196,6 +196,7 @@ const RowCtx = createContext<RowActions | null>(null)
 export function FilesView({
   nodeIp,
   root,
+  selectedFile,
   mobile = false,
 }: {
   winId: string
@@ -203,6 +204,7 @@ export function FilesView({
   root: string
   path: string
   nodeName?: string
+  selectedFile?: string
   mobile?: boolean
 }) {
   const base = noTrail(root)
@@ -330,13 +332,26 @@ export function FilesView({
     setPreviewing(true)
     try {
       if (isImage(n.name)) {
-        const parts = await fetchBytes(n.path)
+        let totalBytes = n.size
+        const parts = await fetchBytes(n.path, (_done, total) => {
+          if (total > 0) totalBytes = total
+        })
         const blob = new Blob(parts as BlobPart[], { type: IMG_MIME[extOf(n.name)] || 'application/octet-stream' })
         setImg(URL.createObjectURL(blob))
-        setPreview({ ok: true, binary: true, text: '', truncated: false, size: n.size, mtime: n.mtime })
+        if (!n.size && totalBytes > 0) {
+          setSel((prev) => (prev && prev.path === n.path ? { ...prev, size: totalBytes } : prev))
+        }
+        setPreview({ ok: true, binary: true, text: '', truncated: false, size: totalBytes, mtime: n.mtime })
       } else {
         const d = await apiGet<ReadResp>(q('read?path=' + encodeURIComponent(n.path) + (tail ? '&tail=2000' : '')))
         setPreview(d)
+        if (d.ok && (!n.size || !n.mtime) && (d.size || d.mtime)) {
+          setSel((prev) =>
+            prev && prev.path === n.path
+              ? { ...prev, size: d.size || prev.size, mtime: d.mtime || prev.mtime }
+              : prev,
+          )
+        }
       }
     } catch (x) {
       setPreview({ ok: false, error: (x as Error).message } as ReadResp)
@@ -344,6 +359,26 @@ export function FilesView({
       setPreviewing(false)
     }
   }
+
+  const openFileRef = useRef(openFile)
+  openFileRef.current = openFile
+
+  // Auto-open & preview `selectedFile` when provided (e.g., clicked from right file inspector).
+  useEffect(() => {
+    if (!selectedFile) return
+    const targetPath = noTrail(selectedFile)
+    const existing = treeRef.current?.get(targetPath)?.data
+    if (existing && existing.kind === 'dir') return
+    const node: FNode = existing ?? {
+      id: targetPath,
+      path: targetPath,
+      name: baseName(targetPath),
+      kind: 'file',
+      size: 0,
+      mtime: 0,
+    }
+    void openFileRef.current(node)
+  }, [selectedFile, nodeIp])
 
   const refresh = () => {
     loadingRef.current.clear()

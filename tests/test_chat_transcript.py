@@ -1097,3 +1097,174 @@ def test_koreops_remote_404_fallback_history_delta_send_cancel_handoff(tmp_path,
     )
     assert hoff_res["ok"] is False
     assert "升级并重启" in hoff_res["error"]
+
+
+def test_read_chat_history_multimegabyte_noisy_reverse_chunks_exact_pagination(tmp_path):
+    """Single-pass reverse chunk reader handles 3+ MiB noisy transcripts cleanly with exact pagination."""
+    from kore.chat.registry import _RENDERABLE_TYPES
+
+    root = tmp_path / "big_transcripts"
+    root.mkdir()
+    fp = root / "noisy-big.jsonl"
+
+    records: list[dict] = []
+    # Build 20 turns separated by huge api-request-blob noise (> 3.5 MiB total),
+    # including individual noise lines > 300 KiB that span multiple 256 KiB reverse chunks.
+    big_blob = "N" * (160 * 1024)
+    huge_blob = "H" * (320 * 1024)
+
+    for i in range(20):
+        records.append(
+            {
+                "type": "api-request-blob",
+                "uuid": f"noise-pre-{i}",
+                "blob": huge_blob if i % 4 == 0 else big_blob,
+            }
+        )
+        records.append(
+            {
+                "type": "user",
+                "uuid": f"u-{i}",
+                "timestamp": f"2026-12-06T07:{i:02d}:00Z",
+                "message": {"role": "user", "content": f"第 {i} 轮中文提问 🚀"},
+            }
+        )
+        if i % 3 == 0:
+            # Turn with tool_use + subsequent tool_result to verify pairing stays intact
+            records.append(
+                {
+                    "type": "assistant",
+                    "uuid": f"a-tool-{i}",
+                    "timestamp": f"2026-12-06T07:{i:02d}:01Z",
+                    "message": {
+                        "id": f"m-tool-{i}",
+                        "model": "claude-sonnet-4-5",
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "id": f"toolu_{i}",
+                                "name": "Bash",
+                                "input": {"command": f"echo turn-{i}"},
+                            }
+                        ],
+                    },
+                }
+            )
+            records.append(
+                {
+                    "type": "user",
+                    "uuid": f"u-tr-{i}",
+                    "timestamp": f"2026-12-06T07:{i:02d}:02Z",
+                    "message": {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": f"toolu_{i}",
+                                "content": f"turn-{i}",
+                                "is_error": False,
+                            }
+                        ],
+                    },
+                }
+            )
+        records.append(
+            {
+                "type": "assistant",
+                "uuid": f"a-{i}",
+                "timestamp": f"2026-12-06T07:{i:02d}:05Z",
+                "message": {
+                    "id": f"m-{i}",
+                    "model": "claude-sonnet-4-5",
+                    "content": [{"type": "text", "text": f"第 {i} 轮助手回复完成"}],
+                    "usage": {"input_tokens": 100 + i, "output_tokens": 50 + i},
+                },
+            }
+        )
+
+    _write_jsonl(fp, records)
+    total_size = os.path.getsize(fp)
+    assert total_size > 3 * 1024 * 1024
+
+    # Ground truth via forward full-file parse
+    full_events = ClaudeTranscriptAdapter().parse_records(records, session_id="big-sess")
+    expected_renderable = [ev for ev in full_events if ev["type"] in _RENDERABLE_TYPES]
+    assert len(expected_renderable) == 47  # 20 user + 20 assistant + 7 tool_start
+
+    # 1. Tail page returns the exact latest `limit` renderable events in chronological order
+    page_limit = 10
+    first_page = read_chat_history(
+        "claude",
+        str(fp),
+        session_id="big-sess",
+        limit=page_limit,
+        extra_roots=[str(root)],
+    )
+    assert first_page["ok"] is True
+    assert first_page["has_more"] is True
+    assert first_page["next_before_offset"] is not None
+    assert first_page["end_offset"] == total_size
+
+    first_renderable = [ev for ev in first_page["events"] if ev["type"] in _RENDERABLE_TYPES]
+    assert [ev["id"] for ev in first_renderable] == [
+        ev["id"] for ev in expected_renderable[-page_limit:]
+    ]
+
+    # 2. Paginate all the way back to byte 0 without duplicating or dropping a single event
+    pages = [first_page["events"]]
+    before = first_page["next_before_offset"]
+    while True:
+        pg = read_chat_history(
+            "claude",
+            str(fp),
+            session_id="big-sess",
+            before_offset=before,
+            limit=page_limit,
+            extra_roots=[str(root)],
+        )
+        assert pg["ok"] is True
+        # Every tool_result inside a page that also has its tool_start must preserve tool name
+        page_tool_ids = {ev["tool_id"] for ev in pg["events"] if ev["type"] == "tool_start"}
+        for ev in pg["events"]:
+            if ev["type"] == "tool_result" and ev["tool_id"] in page_tool_ids:
+                assert ev["name"] == "Bash"
+
+        pages.append(pg["events"])
+        if not pg["has_more"]:
+            assert pg["next_before_offset"] is None
+            break
+        assert pg["next_before_offset"] is not None
+        assert pg["next_before_offset"] < before
+        before = pg["next_before_offset"]
+
+    # Reassemble oldest -> newest and compare every event ID & payload against full parse
+    reassembled = []
+    for batch in reversed(pages):
+        reassembled.extend(batch)
+
+    reassembled_ids = [ev["id"] for ev in reassembled]
+    assert len(reassembled_ids) == len(set(reassembled_ids)), "duplicate events across pages"
+    assert reassembled_ids == [ev["id"] for ev in full_events]
+    assert [ev["text"] for ev in reassembled if ev["type"] == "user_message"] == [
+        f"第 {i} 轮中文提问 🚀" for i in range(20)
+    ]
+    assert [ev["text"] for ev in reassembled if ev["type"] == "assistant_message"] == [
+        f"第 {i} 轮助手回复完成" for i in range(20)
+    ]
+
+    # 3. Verify EOF incomplete trailing line protection still holds end_offset cleanly
+    partial = b'{"type":"user","uuid":"u-partial","message":{"content":"\xe4\xb8'
+    with open(fp, "ab") as fh:
+        fh.write(partial)
+    tail_with_partial = read_chat_history(
+        "claude",
+        str(fp),
+        session_id="big-sess",
+        limit=5,
+        extra_roots=[str(root)],
+    )
+    assert tail_with_partial["ok"] is True
+    assert tail_with_partial["end_offset"] == total_size
+    assert [ev["id"] for ev in tail_with_partial["events"] if ev["type"] in _RENDERABLE_TYPES] == [
+        ev["id"] for ev in expected_renderable[-5:]
+    ]

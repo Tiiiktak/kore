@@ -88,7 +88,8 @@ def test_chat_overlay_history_delta_compaction_ws_and_send():
                 },
             },
         ])
-        _bind_hook_state(b.env["KORE_RUNTIME_DIR"], full, sid, tpath)
+        pane_id = b.tmux("display-message", "-p", "-t", full, "#{pane_id}").stdout.strip() or "%0"
+        _bind_hook_state(b.env["KORE_RUNTIME_DIR"], full, sid, tpath, pane_id=pane_id)
 
         # 1. Roster exposes chat metadata without leaking raw transcript_path
         code, ros = b.get("/api/kore/roster?scan=cluster&force=1")
@@ -192,7 +193,8 @@ def test_share_token_cannot_access_private_chat_transcripts():
         tpath = _write_claude_transcript(b.env["HOME"], sid, [
             {"type": "user", "uuid": "u1", "message": {"role": "user", "content": "SECRET_TRANSCRIPT_BODY"}}
         ])
-        _bind_hook_state(b.env["KORE_RUNTIME_DIR"], full, sid, tpath)
+        pane_id = b.tmux("display-message", "-p", "-t", full, "#{pane_id}").stdout.strip() or "%0"
+        _bind_hook_state(b.env["KORE_RUNTIME_DIR"], full, sid, tpath, pane_id=pane_id)
 
         code, sh_res = b.post("/api/kore/shares", {
             "node_ip": SELF_IP, "name": "privchat", "scope": "chat", "ttl_s": 3600

@@ -29,7 +29,12 @@ from kore.backends.base import (
     normalize_session_name,
 )
 from kore.backends.native_pty import NativePtyBackend, NativePtyClient, pty_runtime_dir
-from kore.chat.registry import detect_provider, read_chat_delta, read_chat_history, resolve_session
+from kore.chat.binding import (
+    capture_pane_screen,
+    inspect_tmux_pane as inspect_pane_process,
+    resolve_pane_binding,
+)
+from kore.chat.registry import read_chat_delta, read_chat_history
 from kore.chat.tmux_probe import inspect_tmux_pane, send_tmux_screen_action
 from kore.chat.runtime.acp import probe_agy_acp
 from kore.chat.runtime.manager import (
@@ -102,25 +107,8 @@ def _read_hook_binding(session: str, pane_id: str = "") -> dict[str, Any]:
     return {}
 
 
-def _tmux_pane_meta(session: str, pane_id: str = "") -> tuple[str, str, str, set[str] | None]:
-    """Query live local tmux pane command, cwd, title, and live session names (O(1) local tmux)."""
-    tgt = pane_id if (pane_id and re.match(r"^%[0-9]{1,8}$", pane_id)) else f"={session}:"
-    cmd, cwd, title = "", "", ""
-    live: set[str] | None = None
-    try:
-        r = subprocess.run(
-            ["tmux", "display-message", "-p", "-t", tgt, "#{pane_current_command}\t#{pane_current_path}\t#{pane_title}"],
-            capture_output=True,
-            text=True,
-            timeout=3.0,
-        )
-        if r.returncode == 0 and r.stdout:
-            parts = r.stdout.rstrip("\r\n").split("\t")
-            cmd = parts[0] if len(parts) > 0 else ""
-            cwd = parts[1] if len(parts) > 1 else ""
-            title = "\t".join(parts[2:]) if len(parts) > 2 else ""
-    except Exception:  # noqa: BLE001
-        pass
+def _live_tmux_sessions() -> set[str] | None:
+    """Return live local tmux session names (O(1) single tmux call), or None if unavailable."""
     try:
         ls = subprocess.run(
             ["tmux", "list-sessions", "-F", "#{session_name}"],
@@ -129,10 +117,10 @@ def _tmux_pane_meta(session: str, pane_id: str = "") -> tuple[str, str, str, set
             timeout=3.0,
         )
         if ls.returncode == 0:
-            live = {ln.strip() for ln in ls.stdout.splitlines() if ln.strip()}
+            return {ln.strip() for ln in ls.stdout.splitlines() if ln.strip()}
     except Exception:  # noqa: BLE001
         pass
-    return cmd, cwd, title, live
+    return None
 
 
 def _resolve_transcript_binding(
@@ -141,23 +129,55 @@ def _resolve_transcript_binding(
     pane: str = "",
     provider: str = "",
     cwd: str = "",
+    screen_text: str = "",
 ) -> dict[str, Any]:
-    hook = _read_hook_binding(session, pane)
-    live_cmd, live_cwd, live_title, live_sessions = _tmux_pane_meta(
+    snap = inspect_pane_process(session, pane=pane)
+    eff_pane = (snap.pane_id if snap and snap.pane_id else "") or pane
+    hook = _read_hook_binding(session, eff_pane)
+    live_sessions = _live_tmux_sessions()
+    sdir = agent_state_dir()
+
+    binding = resolve_pane_binding(
         session,
-        pane_id=str(hook.get("pane_id") or pane or ""),
-    )
-    return resolve_session(
-        session,
-        provider=provider,
-        command=live_cmd,
-        title=live_title,
-        cwd=cwd or live_cwd,
-        pane_id=pane,
+        pane=eff_pane,
+        snapshot=snap,
         hook_meta=hook,
-        agent_state_dir=agent_state_dir(),
+        agent_state_dir=sdir,
+        screen_text=screen_text,
         live_sessions=live_sessions,
+        provider_hint=provider,
+        cwd_hint=cwd,
     )
+    if (
+        binding.source == "unbound"
+        and binding.provider == "claude"
+        and snap is not None
+        and not screen_text
+    ):
+        captured = capture_pane_screen(session, eff_pane)
+        if captured:
+            binding = resolve_pane_binding(
+                session,
+                pane=eff_pane,
+                snapshot=snap,
+                hook_meta=hook,
+                agent_state_dir=sdir,
+                screen_text=captured,
+                live_sessions=live_sessions,
+                provider_hint=provider,
+                cwd_hint=cwd,
+            )
+
+    return {
+        "provider": binding.provider,
+        "provider_session_id": binding.provider_session_id,
+        "transcript_path": binding.transcript_path,
+        "cwd": binding.cwd,
+        "state": "idle" if binding.provider == "shell" else str(hook.get("state") or "idle"),
+        "pane_id": binding.pane_id,
+        "source": binding.source,
+        "verified": binding.verified,
+    }
 
 
 def _find_structured(session: str) -> dict[str, Any] | None:

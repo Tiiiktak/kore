@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { apiGet } from '@/lib/api'
 import { useRosterCtx } from '@/lib/roster-context'
-import { wmStore } from '@/lib/wm/store'
+import { paneStore } from '@/lib/pane/store'
 import { cn } from '@/lib/utils'
 
 type TmuxWindow = { index: number; name: string; active: boolean; panes: number }
@@ -57,7 +57,7 @@ export function TmuxStatusBar({ winId, nodeIp, name, label, window: cur }: { win
             return (
               <button
                 key={w.index}
-                onClick={() => wmStore.setWindow(winId, w.index, undefined)}
+                onClick={() => paneStore.updateTab(winId, { window: w.index, pane: undefined })}
                 title={`窗口 ${w.index}: ${w.name}${w.panes > 1 ? ` · ${w.panes} 分屏` : ''}`}
                 className={cn(
                   'shrink-0 rounded px-1 tabular-nums transition-colors',

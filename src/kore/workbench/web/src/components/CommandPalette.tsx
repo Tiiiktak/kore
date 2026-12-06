@@ -3,45 +3,60 @@ import {
   BellRing,
   CircleCheck,
   Columns2,
+  FolderOpen,
   Globe,
   Import,
-  Keyboard,
   LayoutGrid,
+  Maximize2,
   MessageSquare,
   Monitor,
   Moon,
+  PanelLeft,
+  PanelRight,
   Pencil,
   Plus,
   Rows2,
-  SplitSquareHorizontal,
-  SquareSplitHorizontal,
-  SquareSplitVertical,
   Sun,
+  Terminal,
   TerminalSquare,
   Trash2,
-  X,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
+import { StatusDot } from '@/components/StatusDot'
 import { useRosterCtx } from '@/lib/roster-context'
 import { STATE_LABEL, buildNodes, emptyLabels, nodeName, nodeOrder, sessKey, sessName } from '@/lib/kore'
-import { kPost } from '@/lib/api'
+import { kFsRoots, kPost } from '@/lib/api'
 import { effectiveState, markActed } from '@/lib/seen'
 import { setTheme } from '@/lib/theme'
-import { getSessionPref, sessionPrefKey } from '@/lib/session-prefs'
 import { setUi } from '@/lib/ui'
-import { wmStore } from '@/lib/wm/store'
-import { focusedTerm, tmuxManage } from '@/lib/wm/tmux'
+import { paneStore, usePaneVersion } from '@/lib/pane/store'
+import type { Session } from '@/lib/types'
 import { cn } from '@/lib/utils'
+
+const OPEN_EVENT = 'kore:open-command-palette'
+
+export function openCommandPalette() {
+  window.dispatchEvent(new CustomEvent(OPEN_EVENT))
+}
+
+interface QuickAction {
+  title: string
+  icon: typeof Plus
+  run: () => void
+}
 
 interface Item {
   id: string
   group: string
   label: string
   sub?: string
-  icon: typeof Plus
+  icon?: typeof Plus
+  stateDot?: string
   keywords: string
+  confirmable?: boolean
+  quickActions?: QuickAction[]
   run: () => void
 }
 
@@ -53,8 +68,9 @@ interface Confirm {
   run: () => Promise<unknown>
 }
 
-// ⌘K / Ctrl+K palette, built on the plain shadcn Dialog + a filtered list (no cmdk dep).
+// ⌘K / Ctrl+K palette wired to paneStore (Orca multi-pane workbench).
 export function CommandPalette() {
+  usePaneVersion()
   const [open, setOpen] = useState(false)
   const [q, setQ] = useState('')
   const [sel, setSel] = useState(0)
@@ -65,14 +81,20 @@ export function CommandPalette() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'k') {
         e.preventDefault()
         setOpen((o) => !o)
       }
     }
+    const onOpenEvt = () => setOpen(true)
     document.addEventListener('keydown', onKey)
-    return () => document.removeEventListener('keydown', onKey)
+    window.addEventListener(OPEN_EVENT, onOpenEvt)
+    return () => {
+      document.removeEventListener('keydown', onKey)
+      window.removeEventListener(OPEN_EVENT, onOpenEvt)
+    }
   }, [])
+
   useEffect(() => {
     if (open) {
       setQ('')
@@ -80,6 +102,7 @@ export function CommandPalette() {
       setConfirm(null)
     }
   }, [open])
+
   useEffect(() => {
     const el = listRef.current?.querySelector('[data-sel="1"]') as HTMLElement | null
     el?.scrollIntoView({ block: 'nearest' })
@@ -90,62 +113,248 @@ export function CommandPalette() {
     const labels = roster?.labels || emptyLabels
     const nodes = buildNodes(roster?.nodes || [])
     const sessions = roster?.sessions || []
-    const s = wmStore.get()
-    const stage = s.view === 'stage'
-    const focused = s.workspaces[s.cur]?.focused
-    const visible = wmStore.visibleSessionKeys()
-    const open = (sess: (typeof sessions)[number]) =>
-      wmStore.openSession({
-        node_ip: sess.node_ip,
-        name: sess.name,
-        writable: sess.writable,
-        label: sessName(sess, labels, prefix),
-        node: nodeName(sess.node_ip, nodes, labels),
-        view: sess.default_view,
-        provider: sess.provider,
-        runtime: sess.runtime,
-      })
+    const paneState = paneStore.get()
+    const inWorkbench = paneState.mainMode === 'workbench'
+    const activeGroupId = paneStore.activeGroupId()
+    const activeTab = paneStore.activeTab()
+    const visible = paneStore.visibleSessionKeys()
 
-    // Cycle through the sessions in a state, starting after the one in focus — the core loop
-    // ("who needs me next?") as a single command.
+    const openSession = (
+      sess: Session,
+      opts?: { kind?: 'chat' | 'terminal'; split?: 'right' | 'down' },
+    ) => {
+      const st = effectiveState(sess, visible, fetchedAt)
+      if (st === 'waiting') {
+        markActed(sessKey(sess))
+        refresh()
+      }
+      const resolvedKind: 'chat' | 'terminal' | undefined =
+        opts?.kind ??
+        (sess.runtime === 'structured'
+          ? 'chat'
+          : sess.default_view === 'chat'
+            ? 'chat'
+            : sess.default_view === 'terminal'
+              ? 'terminal'
+              : undefined)
+      paneStore.setMainMode('workbench')
+      paneStore.openSession(
+        {
+          node_ip: sess.node_ip,
+          name: sess.name,
+          writable: sess.writable,
+          label: sessName(sess, labels, prefix),
+          node: nodeName(sess.node_ip, nodes, labels),
+          provider: sess.provider,
+          runtime: sess.runtime,
+          kind: resolvedKind,
+        },
+        opts?.split ? { split: opts.split } : undefined,
+      )
+    }
+
+    const openFilesBrowser = () => {
+      const activeNodeIp =
+        activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal' || activeTab.kind === 'files')
+          ? activeTab.node_ip
+          : (roster?.nodes || []).find((n) => n.self)?.node_ip || roster?.nodes?.[0]?.node_ip || ''
+      if (!activeNodeIp) {
+        toast.error('暂无可用机器')
+        return
+      }
+      const nLabel = nodeName(activeNodeIp, nodes, labels)
+      const activeSess =
+        activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')
+          ? sessions.find((x) => x.node_ip === activeTab.node_ip && x.name === activeTab.name)
+          : undefined
+      const directCwd = activeSess?.live_cwd || (activeSess?.cwd?.startsWith('/') ? activeSess.cwd : '')
+      paneStore.setMainMode('workbench')
+      if (directCwd) {
+        paneStore.openFiles({ node_ip: activeNodeIp, root: directCwd, path: directCwd, nodeName: nLabel })
+        return
+      }
+      void kFsRoots(activeNodeIp)
+        .then((res) => {
+          const first = res.ok && res.roots?.length ? res.roots[0].path : '/'
+          paneStore.openFiles({ node_ip: activeNodeIp, root: first, path: first, nodeName: nLabel })
+        })
+        .catch(() => {
+          paneStore.openFiles({ node_ip: activeNodeIp, root: '/', path: '/', nodeName: nLabel })
+        })
+    }
+
+    // Cycle through the sessions in a state, starting after the active one.
     const jumpNext = (want: 'waiting' | 'done') => {
       const list = sessions
         .filter((x) => effectiveState(x, visible, fetchedAt) === want)
         .sort((a, b) => (nodeOrder(a.node_ip, nodes) + a.name < nodeOrder(b.node_ip, nodes) + b.name ? -1 : 1))
-      const ft = focusedTerm()
-      const i = ft && stage ? list.findIndex((x) => sessKey(x) === ft.node_ip + '/' + ft.name) : -1
-      const next = list[(i + 1) % list.length]
-      if (want === 'waiting') {
-        markActed(sessKey(next))
-        refresh()
-      }
-      open(next)
+      if (!list.length) return
+      const curKey =
+        inWorkbench && activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')
+          ? `${activeTab.node_ip}/${activeTab.name}`
+          : ''
+      const idx = curKey ? list.findIndex((x) => sessKey(x) === curKey) : -1
+      const next = list[(idx + 1) % list.length]
+      openSession(next)
     }
+
     const nWaiting = sessions.filter((x) => effectiveState(x, visible, fetchedAt) === 'waiting').length
     const nDone = sessions.filter((x) => effectiveState(x, visible, fetchedAt) === 'done').length
 
     const list: Item[] = []
-    if (nWaiting)
-      list.push({ id: 'nextwait', group: '跳转', label: `下一个${STATE_LABEL.waiting}的 session`, sub: `${nWaiting} 个`, icon: BellRing, keywords: 'next waiting needs you xuyao', run: () => jumpNext('waiting') })
-    if (nDone)
-      list.push({ id: 'nextdone', group: '跳转', label: `下一个${STATE_LABEL.done}的 session`, sub: `${nDone} 个`, icon: CircleCheck, keywords: 'next done finished wancheng', run: () => jumpNext('done') })
+
+    if (nWaiting) {
+      list.push({
+        id: 'nextwait',
+        group: '跳转',
+        label: `下一个${STATE_LABEL.waiting}的 session`,
+        sub: `${nWaiting} 个`,
+        icon: BellRing,
+        keywords: 'next waiting needs you xuyao',
+        run: () => jumpNext('waiting'),
+      })
+    }
+    if (nDone) {
+      list.push({
+        id: 'nextdone',
+        group: '跳转',
+        label: `下一个${STATE_LABEL.done}的 session`,
+        sub: `${nDone} 个`,
+        icon: CircleCheck,
+        keywords: 'next done finished wancheng',
+        run: () => jumpNext('done'),
+      })
+    }
+
     list.push(
-      { id: 'home', group: '操作', label: '总览', icon: LayoutGrid, keywords: 'home overview zonglan', run: () => wmStore.setView('home') },
-      { id: 'newsess', group: '操作', label: '新建 session…', icon: Plus, keywords: 'new session xinjian', run: () => setUi({ newSession: true }) },
-      { id: 'adopt', group: '操作', label: '接管已有 tmux session…', icon: Import, keywords: 'adopt existing tmux jieguan', run: () => setUi({ adopt: true }) },
-      { id: 'newws', group: '操作', label: '新建工作区', icon: Plus, keywords: 'new workspace xinjian gongzuoqu', run: () => wmStore.newBlankWorkspace() },
+      {
+        id: 'newsess',
+        group: '快捷命令',
+        label: '新建 Session',
+        icon: Plus,
+        keywords: 'new session create xinjian',
+        run: () => setUi({ newSession: true }),
+      },
+      {
+        id: 'adopt',
+        group: '快捷命令',
+        label: '接管已有 tmux session…',
+        icon: Import,
+        keywords: 'adopt existing tmux jieguan',
+        run: () => setUi({ adopt: true }),
+      },
+      {
+        id: 'open-browser',
+        group: '快捷命令',
+        label: '打开浏览器标签',
+        icon: Globe,
+        keywords: 'browser preview web tab liulanqi yulan',
+        run: () => {
+          paneStore.setMainMode('workbench')
+          paneStore.openBrowser('')
+        },
+      },
+      {
+        id: 'open-files',
+        group: '快捷命令',
+        label: '打开文件浏览器',
+        icon: FolderOpen,
+        keywords: 'files explorer tree wenjian liulanqi',
+        run: openFilesBrowser,
+      },
+      {
+        id: 'mode-overview',
+        group: '快捷命令',
+        label: '集群总览',
+        icon: LayoutGrid,
+        keywords: 'overview home cluster zonglan jiqun',
+        run: () => paneStore.setMainMode('overview'),
+      },
+      {
+        id: 'mode-workbench',
+        group: '快捷命令',
+        label: '切换到工作台',
+        icon: Columns2,
+        keywords: 'workbench stage panes gongzuotai',
+        run: () => paneStore.setMainMode('workbench'),
+      },
+      {
+        id: 'toggle-left',
+        group: '视图与布局',
+        label: '切换左侧栏',
+        sub: '⌘B',
+        icon: PanelLeft,
+        keywords: 'sidebar left toggle zuocelan',
+        run: () => paneStore.toggleLeft(),
+      },
+      {
+        id: 'toggle-right',
+        group: '视图与布局',
+        label: '切换右侧检查器',
+        sub: '⌘\\',
+        icon: PanelRight,
+        keywords: 'inspector right sidebar files preview node youce jianchaqi',
+        run: () => paneStore.toggleRight(),
+      },
+      {
+        id: 'toggle-float-term',
+        group: '视图与布局',
+        label: '切换悬浮终端',
+        sub: '⌘J',
+        icon: Terminal,
+        keywords: 'floating terminal drawer quick term xuanfu zhongduan',
+        run: () => paneStore.toggleFloatingTerm(),
+      },
     )
 
-    // the session in the focused window
-    const ft = stage ? focusedTerm() : null
-    const focusedWin = stage && focused ? s.wins[focused] : null
-    const focusedTermWin = focusedWin && focusedWin.type === 'term' && focusedWin.state.node_ip ? focusedWin : null
-    const cur =
-      focusedTermWin &&
-      sessions.find((x) => x.node_ip === focusedTermWin.state.node_ip && x.name === focusedTermWin.state.name)
-    const focusedRuntime = cur?.runtime || (focusedTermWin?.state.runtime as string | undefined) || 'tmux'
-    if (cur) {
-      const nm = sessName(cur, labels, prefix)
+    if (inWorkbench && activeGroupId) {
+      list.push(
+        {
+          id: 'split-right',
+          group: '当前面板',
+          label: '向右分屏',
+          icon: Columns2,
+          keywords: 'split right row fenping zuoyou',
+          run: () => paneStore.splitGroup(activeGroupId, 'row'),
+        },
+        {
+          id: 'split-down',
+          group: '当前面板',
+          label: '向下分屏',
+          icon: Rows2,
+          keywords: 'split down col fenping shangxia',
+          run: () => paneStore.splitGroup(activeGroupId, 'col'),
+        },
+        {
+          id: 'toggle-zoom',
+          group: '当前面板',
+          label: paneStore.zoomedGroupId() === activeGroupId ? '还原分屏大小' : '最大化当前面板',
+          icon: Maximize2,
+          keywords: 'zoom maximize restore zuidahua huanyuan',
+          run: () => paneStore.toggleZoom(activeGroupId),
+        },
+      )
+    }
+
+    const activeSess =
+      inWorkbench && activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')
+        ? sessions.find((x) => x.node_ip === activeTab.node_ip && x.name === activeTab.name)
+        : undefined
+
+    if (activeSess && activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')) {
+      const nm = sessName(activeSess, labels, prefix)
+      const isStructured = activeSess.runtime === 'structured'
+      if (!isStructured) {
+        const nextKind: 'chat' | 'terminal' = activeTab.kind === 'chat' ? 'terminal' : 'chat'
+        list.push({
+          id: 'switch-tab-kind',
+          group: '当前 session',
+          label: nextKind === 'chat' ? `以对话视图打开：${nm}` : `以终端视图打开：${nm}`,
+          icon: nextKind === 'chat' ? MessageSquare : TerminalSquare,
+          keywords: 'switch chat terminal duihua zhongduan qiehuan',
+          run: () => openSession(activeSess, { kind: nextKind }),
+        })
+      }
       list.push(
         {
           id: 'rename',
@@ -154,7 +363,14 @@ export function CommandPalette() {
           icon: Pencil,
           keywords: 'rename label beizhu gaiming',
           run: () =>
-            setUi({ rename: { kind: 'session', key: sessKey(cur), current: labels.sessions[sessKey(cur)]?.name || '', placeholder: cur.name } }),
+            setUi({
+              rename: {
+                kind: 'session',
+                key: sessKey(activeSess),
+                current: labels.sessions[sessKey(activeSess)]?.name || '',
+                placeholder: activeSess.name,
+              },
+            }),
         },
         {
           id: 'kill',
@@ -162,13 +378,17 @@ export function CommandPalette() {
           label: `结束 session：${nm}…`,
           icon: Trash2,
           keywords: 'kill stop end session jieshu',
+          confirmable: true,
           run: () =>
             setConfirm({
               title: `结束 ${nm}？`,
-              desc: 'kill 整个 tmux session（含其中所有窗口和进程），不可撤销。',
+              desc:
+                activeSess.runtime === 'structured'
+                  ? '关闭原生对话 session（终止当前会话进程），不可撤销。'
+                  : 'kill 整个 session（含其中所有窗口和进程），不可撤销。',
               label: '结束 session',
               run: async () => {
-                await kPost('stop', { node_ip: cur.node_ip, name: cur.name })
+                await kPost('stop', { node_ip: activeSess.node_ip, name: activeSess.name })
                 toast('已结束 session', { description: nm })
                 setTimeout(refresh, 1200)
               },
@@ -176,80 +396,56 @@ export function CommandPalette() {
         },
       )
     }
-    if (focused && stage) {
-      if (focusedTermWin && focusedRuntime !== 'structured') {
-        const curView: 'terminal' | 'chat' =
-          (focusedTermWin.state.view as 'terminal' | 'chat' | undefined) ||
-          getSessionPref(sessionPrefKey(focusedTermWin.state.node_ip as string, focusedTermWin.state.name as string)).view ||
-          cur?.default_view ||
-          'terminal'
-        const nextView: 'terminal' | 'chat' = curView === 'chat' ? 'terminal' : 'chat'
-        list.push({
-          id: 'toggleview',
-          group: '当前窗口',
-          label: '切换对话 / 终端视图',
-          sub: nextView === 'chat' ? '切到会话' : '切到终端',
-          icon: nextView === 'chat' ? MessageSquare : TerminalSquare,
-          keywords: 'toggle view chat terminal duihua huihua zhongduan qiehuan',
-          run: () => wmStore.setWinView(focused, nextView),
-        })
-      }
-      list.push(
-        { id: 'splitrow', group: '当前窗口', label: '左右并排一个新窗口', icon: Columns2, keywords: 'split row side by side zuoyou bingpai fenping', run: () => wmStore.split(focused, 'row') },
-        { id: 'splitcol', group: '当前窗口', label: '上下并排一个新窗口', icon: Rows2, keywords: 'split col stack shangxia bingpai fenping', run: () => wmStore.split(focused, 'col') },
-        { id: 'web', group: '当前窗口', label: '改为浏览器窗口', icon: Globe, keywords: 'browser web liulanqi', run: () => wmStore.setWin(focused, 'web', {}) },
-        { id: 'reset', group: '当前窗口', label: '清空重选（终端 / 浏览器 / 文件）', icon: TerminalSquare, keywords: 'reset empty qingkong', run: () => wmStore.setWin(focused, 'term', {}) },
-      )
-    }
-    // tmux window/pane management — only when the focused window is a live terminal (the same
-    // actions as the ⌃⇧A leader menu, shown here with their shortcuts).
-    if (ft) {
-      list.push(
-        { id: 'tmleader', group: 'tmux', label: 'tmux 操作菜单', sub: '⌃⇧A', icon: Keyboard, keywords: 'tmux leader menu caidan', run: () => setUi({ leader: true }) },
-        { id: 'tmnew', group: 'tmux', label: '新建 tmux 窗口', sub: '⌃⇧A c', icon: Plus, keywords: 'tmux new window xinjian chuangkou', run: () => void tmuxManage({ action: 'new-window' }) },
-        { id: 'tmsplith', group: 'tmux', label: 'tmux 左右分屏', sub: '⌃⇧A s', icon: SquareSplitHorizontal, keywords: 'tmux split pane horizontal zuoyou fenping', run: () => void tmuxManage({ action: 'split-window', dir: 'h' }) },
-        { id: 'tmsplitv', group: 'tmux', label: 'tmux 上下分屏', sub: '⌃⇧A v', icon: SquareSplitVertical, keywords: 'tmux split pane vertical shangxia fenping', run: () => void tmuxManage({ action: 'split-window', dir: 'v' }) },
-        {
-          id: 'tmkill',
-          group: 'tmux',
-          label: '关闭 tmux 窗口…',
-          sub: '⌃⇧A &',
-          icon: X,
-          keywords: 'tmux kill window guanbi chuangkou',
-          run: () =>
-            setConfirm({
-              title: '关闭当前 tmux 窗口？',
-              desc: '关闭这个 tmux 窗口及其中的所有分屏和进程，不可撤销。',
-              label: '关闭窗口',
-              run: async () => {
-                if (!(await tmuxManage({ action: 'kill-window' }))) throw new Error('关闭窗口失败')
-              },
-            }),
-        },
-      )
-    }
-    s.workspaces.forEach((ws, i) => {
-      const names = wmStore.wsSummary(ws).names.map((n) => n.title).join(' | ') || '新窗口'
-      list.push({ id: 'ws' + ws.id, group: '工作区', label: names, icon: SplitSquareHorizontal, keywords: 'workspace ' + names, run: () => wmStore.switchWs(i) })
+
+    const sortedSessions = [...sessions].sort((a, b) => {
+      const na = nodeOrder(a.node_ip, nodes) + a.name
+      const nb = nodeOrder(b.node_ip, nodes) + b.name
+      return na < nb ? -1 : na > nb ? 1 : 0
     })
-    for (const sess of sessions) {
+
+    for (const sess of sortedSessions) {
       const nm = sessName(sess, labels, prefix)
       const nn = nodeName(sess.node_ip, nodes, labels)
+      const st = effectiveState(sess, visible, fetchedAt)
+      const quickActions: QuickAction[] = []
+      if (sess.provider !== 'shell') {
+        quickActions.push({
+          title: '对话标签打开',
+          icon: MessageSquare,
+          run: () => openSession(sess, { kind: 'chat' }),
+        })
+      }
+      if (sess.runtime !== 'structured') {
+        quickActions.push({
+          title: '终端标签打开',
+          icon: Terminal,
+          run: () => openSession(sess, { kind: 'terminal' }),
+        })
+      }
+      quickActions.push({
+        title: '右侧分屏打开',
+        icon: Columns2,
+        run: () => openSession(sess, { split: 'right' }),
+      })
+
       list.push({
-        id: 'sess' + sess.node_ip + '/' + sess.name,
-        group: '打开 session',
+        id: 'sess:' + sess.node_ip + '/' + sess.name,
+        group: '打开 Session',
         label: nm,
-        sub: nn,
-        icon: TerminalSquare,
-        keywords: (nm + ' ' + sess.name + ' ' + nn).toLowerCase(),
-        run: () => open(sess),
+        sub: [sess.provider && sess.provider !== 'shell' ? sess.provider : '', nn].filter(Boolean).join(' · '),
+        stateDot: st,
+        keywords: `${nm} ${sess.name} ${nn} ${sess.provider || ''} ${sess.node_ip}`.toLowerCase(),
+        quickActions,
+        run: () => openSession(sess),
       })
     }
+
     list.push(
       { id: 'thlight', group: '外观', label: '浅色主题', icon: Sun, keywords: 'theme light qianse zhuti', run: () => setTheme('light') },
       { id: 'thdark', group: '外观', label: '深色主题', icon: Moon, keywords: 'theme dark shense zhuti', run: () => setTheme('dark') },
       { id: 'thauto', group: '外观', label: '主题跟随系统', icon: Monitor, keywords: 'theme auto system gensui zhuti', run: () => setTheme('auto') },
     )
+
     return list
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [roster, open, fetchedAt])
@@ -260,14 +456,18 @@ export function CommandPalette() {
   }, [items, q])
 
   const selClamped = Math.min(sel, Math.max(0, filtered.length - 1))
+
   const runAt = (i: number) => {
     const it = filtered[i]
     if (!it) return
-    // confirm-type items keep the palette open and swap to the confirm view
-    if (it.id === 'kill' || it.id === 'tmkill') return it.run()
+    if (it.confirmable) {
+      it.run()
+      return
+    }
     setOpen(false)
     it.run()
   }
+
   const doConfirm = async () => {
     if (!confirm || busy) return
     setBusy(true)
@@ -281,7 +481,7 @@ export function CommandPalette() {
     }
   }
 
-  // group in render order while keeping a flat index for keyboard nav
+  // Group in render order while keeping a flat index for keyboard navigation.
   const groups: Array<{ name: string; items: Array<{ it: Item; idx: number }> }> = []
   filtered.forEach((it, idx) => {
     let g = groups.find((x) => x.name === it.group)
@@ -296,7 +496,7 @@ export function CommandPalette() {
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogContent
         showCloseButton={false}
-        className="top-[15%] max-w-[560px] translate-y-0 gap-0 overflow-hidden p-0"
+        className="top-[14%] max-w-[580px] translate-y-0 gap-0 overflow-hidden p-0"
         onEscapeKeyDown={(e) => {
           if (confirm) {
             e.preventDefault()
@@ -305,14 +505,14 @@ export function CommandPalette() {
         }}
       >
         <DialogTitle className="sr-only">命令面板</DialogTitle>
-        <DialogDescription className="sr-only">打开 session、新建窗口、切换工作区</DialogDescription>
+        <DialogDescription className="sr-only">搜索并打开 session、分屏、浏览器、文件或切换界面</DialogDescription>
         {confirm ? (
           <div
             className="flex flex-col gap-3 p-4"
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
                 e.preventDefault()
-                doConfirm()
+                void doConfirm()
               }
             }}
           >
@@ -322,7 +522,7 @@ export function CommandPalette() {
               <Button variant="ghost" size="sm" onClick={() => setConfirm(null)} disabled={busy}>
                 取消（Esc）
               </Button>
-              <Button variant="destructive" size="sm" onClick={doConfirm} disabled={busy} autoFocus>
+              <Button variant="destructive" size="sm" onClick={() => void doConfirm()} disabled={busy} autoFocus>
                 {busy ? '执行中…' : `${confirm.label}（Enter）`}
               </Button>
             </div>
@@ -348,31 +548,70 @@ export function CommandPalette() {
                   runAt(selClamped)
                 }
               }}
-              placeholder="输入命令或 session 名…"
+              placeholder="输入命令、session、机器名或操作…"
               className="placeholder:text-muted-foreground h-12 w-full border-b bg-transparent px-4 text-sm outline-none"
               aria-label="命令"
             />
-            <div ref={listRef} className="max-h-[52vh] overflow-auto p-1.5">
+            <div ref={listRef} className="scrollbar-sleek max-h-[54vh] overflow-auto p-1.5" role="listbox">
               {filtered.length === 0 && <div className="text-muted-foreground p-6 text-center text-sm">没有匹配项</div>}
               {groups.map((g) => (
                 <div key={g.name}>
-                  <div className="text-muted-foreground px-2 pt-2 pb-1 text-[12px] font-medium">{g.name}</div>
-                  {g.items.map(({ it, idx }) => (
-                    <button
-                      key={it.id}
-                      onMouseMove={() => setSel(idx)}
-                      data-sel={idx === selClamped ? '1' : undefined}
-                      onClick={() => runAt(idx)}
-                      className={cn(
-                        'flex h-9 w-full items-center gap-2.5 rounded-md px-2.5 text-left text-sm',
-                        idx === selClamped ? 'bg-accent text-accent-foreground' : 'text-foreground',
-                      )}
-                    >
-                      <it.icon className="text-muted-foreground size-4 shrink-0" />
-                      <span className="min-w-0 truncate">{it.label}</span>
-                      {it.sub && <span className="text-muted-foreground ml-auto shrink-0 text-xs">{it.sub}</span>}
-                    </button>
-                  ))}
+                  <div className="text-muted-foreground px-2 pt-2 pb-1 text-[11px] font-medium tracking-wide">
+                    {g.name}
+                  </div>
+                  {g.items.map(({ it, idx }) => {
+                    const selected = idx === selClamped
+                    const Icon = it.icon
+                    return (
+                      <div
+                        key={it.id}
+                        role="option"
+                        aria-selected={selected}
+                        onMouseMove={() => setSel(idx)}
+                        data-sel={selected ? '1' : undefined}
+                        onClick={() => runAt(idx)}
+                        className={cn(
+                          'group/item flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-left text-sm transition-colors',
+                          selected ? 'bg-accent text-accent-foreground' : 'text-foreground',
+                        )}
+                      >
+                        {it.stateDot ? (
+                          <StatusDot state={it.stateDot} />
+                        ) : Icon ? (
+                          <Icon className="text-muted-foreground size-4 shrink-0" />
+                        ) : null}
+                        <span className="min-w-0 flex-1 truncate">{it.label}</span>
+                        {it.quickActions && it.quickActions.length > 0 && (
+                          <div
+                            className={cn(
+                              'flex shrink-0 items-center gap-0.5 transition-opacity',
+                              selected ? 'opacity-100' : 'opacity-0 group-hover/item:opacity-100',
+                            )}
+                          >
+                            {it.quickActions.map((qa) => (
+                              <button
+                                key={qa.title}
+                                type="button"
+                                title={qa.title}
+                                aria-label={qa.title}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  setOpen(false)
+                                  qa.run()
+                                }}
+                                className="text-muted-foreground hover:bg-background/80 hover:text-foreground flex size-6 items-center justify-center rounded transition-colors"
+                              >
+                                <qa.icon className="size-3.5" />
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                        {it.sub && (
+                          <span className="text-muted-foreground shrink-0 font-mono text-[11px]">{it.sub}</span>
+                        )}
+                      </div>
+                    )
+                  })}
                 </div>
               ))}
             </div>

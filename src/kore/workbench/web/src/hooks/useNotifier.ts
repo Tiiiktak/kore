@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react'
 import { useRosterCtx } from '@/lib/roster-context'
 import { effectiveState } from '@/lib/seen'
-import { wmStore } from '@/lib/wm/store'
+import { paneStore } from '@/lib/pane/store'
 import { STATE_LABEL, buildNodes, emptyLabels, nodeName, sessKey, sessName } from '@/lib/kore'
 import { notify } from '@/lib/notify'
 
@@ -28,7 +28,7 @@ export function useNotifier(): void {
     const labels = roster.labels || emptyLabels
     const prefix = roster.prefix || 'kore-'
     const nodes = buildNodes(roster.nodes || [])
-    const visible = wmStore.visibleSessionKeys()
+    const visible = paneStore.visibleSessionKeys()
 
     for (const s of sessions) {
       const eff = effectiveState(s, visible, fetchedAt)
@@ -47,14 +47,18 @@ export function useNotifier(): void {
         key,
         title: eff === 'waiting' ? `${name} ${STATE_LABEL.waiting}` : `${name} ${STATE_LABEL.done}`,
         body: eff === 'waiting' ? `${node} · 等待你回复` : `${node} · 刚完成一轮`,
-        onClick: () =>
-          wmStore.openSession({
+        onClick: () => {
+          paneStore.setMainMode('workbench')
+          paneStore.openSession({
             node_ip: s.node_ip,
             name: s.name,
             writable: s.writable,
             label: labels.sessions[key]?.name,
             node,
-          }),
+            provider: s.provider,
+            runtime: s.runtime,
+          })
+        },
       })
     }
     seeded.current = true
