@@ -105,7 +105,7 @@ export function OrcaSidebar({
 }) {
   const pane = usePaneState()
   useSeenVersion()
-  const { roster, refreshing, refresh, fetchedAt } = useRosterCtx()
+  const { roster, loading, error, refreshing, refresh, fetchedAt } = useRosterCtx()
   const sysinfo = useSysinfo()
   const [filter, setFilter] = useState('')
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
@@ -119,7 +119,7 @@ export function OrcaSidebar({
   const prefix = roster?.prefix || 'kore-'
   const labels = roster?.labels || emptyLabels
   const nodes = useMemo(() => buildNodes(roster?.nodes || []), [roster])
-  const sessions = roster?.sessions || []
+  const sessions = useMemo(() => roster?.sessions ?? [], [roster?.sessions])
   const visible = paneStore.visibleSessionKeys()
   const activeTab = paneStore.activeTab()
   const activeSessionKey =
@@ -217,7 +217,7 @@ export function OrcaSidebar({
     setKilling(true)
     try {
       await kPost('stop', { node_ip: killTarget.session.node_ip, name: killTarget.session.name })
-      toast('已结束 session', { description: killTarget.displayName })
+      toast('已结束会话', { description: killTarget.displayName })
       setKillTarget(null)
       setTimeout(refresh, 1200)
     } catch (e) {
@@ -258,17 +258,17 @@ export function OrcaSidebar({
       )}
     >
       {/* Top header */}
-      <div className="flex h-10 shrink-0 items-center gap-1.5 px-2.5">
-        <span className="text-foreground text-[12.5px] font-semibold tracking-tight">Sessions</span>
+      <div className="border-border/60 flex h-[var(--chrome-header-h)] shrink-0 items-center gap-1.5 border-b px-2.5">
+        <span className="text-foreground text-[12.5px] font-semibold tracking-tight">会话</span>
         <span className="bg-foreground/[0.07] text-muted-foreground rounded-full px-1.5 py-px text-[10.5px] leading-4 font-medium tabular-nums">
           {totalSessions}
         </span>
         <div className="ml-auto flex items-center gap-0.5">
-          <Hint label="新建 session">
+          <Hint label="新建会话">
             <button
               type="button"
               onClick={() => setUi({ newSession: true })}
-              aria-label="新建 session"
+              aria-label="新建会话"
               className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-6 items-center justify-center rounded-md transition-colors"
             >
               <Plus className="size-3.5" />
@@ -298,8 +298,28 @@ export function OrcaSidebar({
         </div>
       </div>
 
+      {/* Error status strip */}
+      {error && (
+        <div
+          role="alert"
+          className="bg-[var(--bad-bg)] text-[var(--bad)] border-[var(--bad)]/20 flex shrink-0 items-center gap-2 border-b px-2.5 py-1.5 text-[11px]"
+        >
+          <span className="min-w-0 flex-1 truncate" title={error}>
+            {error}
+          </span>
+          <button
+            type="button"
+            onClick={refresh}
+            disabled={refreshing}
+            className="border-[var(--bad)]/30 hover:bg-[var(--bad)]/10 shrink-0 rounded border px-1.5 py-0.5 text-[10.5px] font-medium transition-colors disabled:opacity-50"
+          >
+            重试
+          </button>
+        </div>
+      )}
+
       {/* Compact filter input */}
-      <div className="shrink-0 px-2.5 pb-2">
+      <div className="shrink-0 px-2.5 py-2">
         <div className="bg-background/60 border-[var(--worktree-sidebar-border)] focus-within:border-ring relative flex h-7 items-center rounded-md border px-2 transition-colors">
           <Search className="text-muted-foreground/70 mr-1.5 size-3 shrink-0" />
           <input
@@ -324,9 +344,29 @@ export function OrcaSidebar({
 
       {/* Machine-grouped live sessions */}
       <div className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto px-1.5 pb-2">
-        {totalSessions === 0 ? (
+        {loading && !roster ? (
+          <div className="flex flex-col gap-1.5 px-1 pt-1" aria-busy="true" aria-label="正在加载会话列表">
+            {[
+              { title: 'w-28', sub: 'w-20' },
+              { title: 'w-24', sub: 'w-24' },
+              { title: 'w-32', sub: 'w-16' },
+              { title: 'w-20', sub: 'w-20' },
+            ].map((sk, idx) => (
+              <div
+                key={idx}
+                className="flex min-h-10 animate-pulse items-center gap-2 rounded-md px-2 py-1"
+              >
+                <span className="bg-foreground/10 size-2 shrink-0 rounded-full" />
+                <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+                  <span className={cn('bg-foreground/10 h-2.5 rounded', sk.title)} />
+                  <span className={cn('bg-foreground/[0.06] h-2 rounded', sk.sub)} />
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : totalSessions === 0 ? (
           <div className="flex flex-col items-center gap-2 px-3 py-8 text-center">
-            <div className="text-muted-foreground text-xs">暂无运行中的 session</div>
+            <div className="text-muted-foreground text-xs">暂无运行中的会话</div>
             <div className="flex items-center gap-1.5">
               <Button size="sm" className="h-7 text-xs" onClick={() => setUi({ newSession: true })}>
                 <Plus className="size-3.5" />
@@ -338,7 +378,7 @@ export function OrcaSidebar({
             </div>
           </div>
         ) : grouped.length === 0 ? (
-          <div className="text-muted-foreground px-3 py-6 text-center text-xs">没有匹配的 session</div>
+          <div className="text-muted-foreground px-3 py-6 text-center text-xs">没有匹配的会话</div>
         ) : (
           <div className="flex flex-col gap-2">
             {grouped.map((group) => {
@@ -472,8 +512,8 @@ export function OrcaSidebar({
                               {s.provider !== 'shell' && (
                                 <button
                                   type="button"
-                                  title="打开对话标签"
-                                  aria-label="打开对话标签"
+                                  title="对话视图"
+                                  aria-label="对话视图"
                                   onClick={() => openSession(s, { kind: 'chat' })}
                                   className="text-muted-foreground hover:bg-background/80 hover:text-foreground flex size-5 items-center justify-center rounded transition-colors"
                                 >
@@ -483,8 +523,8 @@ export function OrcaSidebar({
                               {s.runtime !== 'structured' && (
                                 <button
                                   type="button"
-                                  title="打开终端标签"
-                                  aria-label="打开终端标签"
+                                  title="终端视图"
+                                  aria-label="终端视图"
                                   onClick={() => openSession(s, { kind: 'terminal' })}
                                   className="text-muted-foreground hover:bg-background/80 hover:text-foreground flex size-5 items-center justify-center rounded transition-colors"
                                 >
@@ -540,7 +580,7 @@ export function OrcaSidebar({
                                     variant="destructive"
                                     onSelect={() => setKillTarget({ session: s, displayName })}
                                   >
-                                    <Trash2 /> 结束 session
+                                    <Trash2 /> 结束会话
                                   </DropdownMenuItem>
                                 </DropdownMenuContent>
                               </DropdownMenu>
@@ -603,7 +643,7 @@ export function OrcaSidebar({
               取消
             </Button>
             <Button variant="destructive" onClick={() => void confirmKill()} disabled={killing}>
-              {killing ? '结束中…' : '结束 session'}
+              {killing ? '结束中…' : '结束会话'}
             </Button>
           </DialogFooter>
         </DialogContent>

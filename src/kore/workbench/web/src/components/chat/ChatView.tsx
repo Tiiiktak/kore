@@ -754,6 +754,21 @@ export function ChatView({
     [session.events, toolStartIds],
   )
 
+  const assistantItemsByGroup = useMemo<Array<AssistantItem[] | null>>(() => {
+    const out: Array<AssistantItem[] | null> = []
+    let prevTaskList: TaskListEvent | undefined
+    for (const group of groups) {
+      if (group.kind !== 'assistant') {
+        out.push(null)
+      } else {
+        const grouped = groupConsecutiveItems(group.events, prevTaskList)
+        prevTaskList = grouped.lastTaskList
+        out.push(grouped.items)
+      }
+    }
+    return out
+  }, [groups])
+
   const lastUserGroupIdx = useMemo(() => {
     for (let i = groups.length - 1; i >= 0; i--) {
       if (groups[i].kind === 'user') return i
@@ -911,67 +926,63 @@ export function ChatView({
               )}
 
             {/* Grouped turns */}
-            {(() => {
-              let runningPrevTaskList: TaskListEvent | undefined
-              return groups.map((group, groupIdx) => {
-                if (group.kind === 'user') {
-                  const isUnsentDraftBubble =
-                    showTerminalDraft &&
-                    groupIdx === lastUserGroupIdx &&
-                    group.text.trim() === trimmedTerminalDraft
-                  return (
-                    <div key={group.key} className="group/user flex flex-col items-end gap-1">
-                      <div
-                        className={cn(
-                          'min-w-0 max-w-[82%] rounded-2xl border border-chat-user-border bg-chat-user-surface px-3.5 py-2.5 text-[14px] leading-[1.6] whitespace-pre-wrap break-words text-chat-foreground-strong',
-                          isUnsentDraftBubble && 'border-dashed opacity-60',
-                        )}
-                      >
-                        {group.text}
-                        {group.attachments && group.attachments.length > 0 && (
-                          <div className="mt-2 flex flex-wrap gap-1.5">
-                            {group.attachments.map((att, idx) => (
-                              <span
-                                key={idx}
-                                className="rounded-md border border-chat-inline-code-border bg-chat-inline-code-surface px-2 py-0.5 font-mono text-[11px] text-chat-foreground-faint"
-                              >
-                                {String(att.name || att.path || att.type || `附件 ${idx + 1}`)}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                      {(isUnsentDraftBubble || group.ts > 0) && (
-                        <div
-                          className={cn(
-                            'flex items-center gap-1.5 px-1 transition-opacity',
-                            !isUnsentDraftBubble &&
-                              'opacity-0 group-hover/user:opacity-100 touch:opacity-100',
-                          )}
-                        >
-                          {isUnsentDraftBubble && (
-                            <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-chat-foreground-faint">
-                              终端未发送
+            {groups.map((group, groupIdx) => {
+              if (group.kind === 'user') {
+                const isUnsentDraftBubble =
+                  showTerminalDraft &&
+                  groupIdx === lastUserGroupIdx &&
+                  group.text.trim() === trimmedTerminalDraft
+                return (
+                  <div key={group.key} className="group/user flex flex-col items-end gap-1">
+                    <div
+                      className={cn(
+                        'min-w-0 max-w-[82%] rounded-2xl border border-chat-user-border bg-chat-user-surface px-3.5 py-2.5 text-[14px] leading-[1.6] whitespace-pre-wrap break-words text-chat-foreground-strong',
+                        isUnsentDraftBubble && 'border-dashed opacity-60',
+                      )}
+                    >
+                      {group.text}
+                      {group.attachments && group.attachments.length > 0 && (
+                        <div className="mt-2 flex flex-wrap gap-1.5">
+                          {group.attachments.map((att, idx) => (
+                            <span
+                              key={idx}
+                              className="rounded-md border border-chat-inline-code-border bg-chat-inline-code-surface px-2 py-0.5 font-mono text-[11px] text-chat-foreground-faint"
+                            >
+                              {String(att.name || att.path || att.type || `附件 ${idx + 1}`)}
                             </span>
-                          )}
-                          {group.ts > 0 && (
-                            <span className="text-[10.5px] tabular-nums text-chat-foreground-faint">
-                              {fmtTime(group.ts)}
-                            </span>
-                          )}
+                          ))}
                         </div>
                       )}
                     </div>
-                  )
-                }
+                    {(isUnsentDraftBubble || group.ts > 0) && (
+                      <div
+                        className={cn(
+                          'flex items-center gap-1.5 px-1 transition-opacity',
+                          !isUnsentDraftBubble &&
+                            'opacity-0 group-hover/user:opacity-100 touch:opacity-100',
+                        )}
+                      >
+                        {isUnsentDraftBubble && (
+                          <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-chat-foreground-faint">
+                            终端未发送
+                          </span>
+                        )}
+                        {group.ts > 0 && (
+                          <span className="text-[10.5px] tabular-nums text-chat-foreground-faint">
+                            {fmtTime(group.ts)}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )
+              }
 
-                const grouped = groupConsecutiveItems(group.events, runningPrevTaskList)
-                runningPrevTaskList = grouped.lastTaskList
-                const assistantItems = grouped.items
-                const isLastGroup = groupIdx === groups.length - 1
+              const assistantItems = assistantItemsByGroup[groupIdx] ?? []
+              const isLastGroup = groupIdx === groups.length - 1
 
-                return (
-                  <div key={group.key} className="flex min-w-0 flex-col gap-2">
+              return (
+                <div key={group.key} className="flex min-w-0 flex-col gap-2">
                     {assistantItems.map((item, itemIdx) => {
                       if (item.kind === 'tool_group') {
                         return (
@@ -1129,10 +1140,9 @@ export function ChatView({
                           return null
                       }
                     })}
-                  </div>
-                )
-              })
-            })()}
+                </div>
+              )
+            })}
 
             {/* Optimistic pending user message */}
             {session.pendingText && (
@@ -1170,7 +1180,7 @@ export function ChatView({
             type="button"
             onClick={scrollToBottom}
             aria-label="回到底部"
-            className="absolute bottom-3 left-1/2 z-10 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-border/80 bg-chat-composer-surface/90 px-3 py-1.5 text-xs font-medium text-chat-foreground shadow-sm backdrop-blur-md transition-colors hover:bg-accent"
+            className="absolute bottom-3 left-1/2 z-20 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-border bg-chat-composer-surface/95 px-3.5 py-1.5 text-xs font-medium text-chat-foreground shadow-md backdrop-blur-md transition-colors hover:bg-accent"
           >
             <ArrowDown className="size-3.5" />
             <span>回到底部</span>

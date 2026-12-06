@@ -83,6 +83,7 @@ export function ContextUsageRing({ contextPct, usage, className }: ContextUsageR
     pct != null
       ? `上下文占用 ${pct}%`
       : `已使用 ${fmtTokens(allTokens)} tokens`
+  const microLabel = pct != null ? `${pct}%` : fmtTokens(allTokens)
 
   const rows: Array<{ label: string; value: string; muted?: boolean }> = []
   if (usage.inputTokens > 0) {
@@ -119,7 +120,7 @@ export function ContextUsageRing({ contextPct, usage, className }: ContextUsageR
             aria-label={label}
             aria-expanded={open}
             className={cn(
-              'flex size-7 items-center justify-center rounded-md text-chat-foreground-faint outline-none transition-colors hover:bg-accent hover:text-chat-foreground focus-visible:ring-2 focus-visible:ring-ring',
+              'inline-flex h-7 w-7 items-center justify-center rounded-md text-chat-foreground-faint outline-none transition-colors hover:bg-accent hover:text-chat-foreground focus-visible:ring-2 focus-visible:ring-ring @[460px]:w-auto @[460px]:gap-1.5 @[460px]:px-1.5',
               warn && 'text-[var(--warn)] hover:text-[var(--warn)]',
               critical && 'text-destructive hover:text-destructive',
             )}
@@ -134,7 +135,7 @@ export function ContextUsageRing({ contextPct, usage, className }: ContextUsageR
               height={RING_SIZE}
               viewBox={`0 0 ${RING_SIZE} ${RING_SIZE}`}
               aria-hidden="true"
-              className="-rotate-90"
+              className="shrink-0 -rotate-90"
             >
               <circle
                 cx={RING_SIZE / 2}
@@ -157,6 +158,15 @@ export function ContextUsageRing({ contextPct, usage, className }: ContextUsageR
                 strokeDashoffset={RING_CIRCUMFERENCE * (1 - filled / 100)}
               />
             </svg>
+            <span
+              aria-hidden="true"
+              className={cn(
+                'hidden font-mono text-[10.5px] leading-none tabular-nums @[460px]:inline',
+                !warn && !critical && 'text-chat-foreground-faint',
+              )}
+            >
+              {microLabel}
+            </span>
           </button>
         </PopoverTrigger>
 

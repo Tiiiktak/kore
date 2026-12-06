@@ -2,11 +2,10 @@ import { useEffect, useState } from 'react'
 import { ChevronRight, Monitor, Moon, Settings, Sun } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
-import { applyTheme, getTheme, setTheme, type Theme } from '@/lib/theme'
+import { getTheme, setTheme, subscribeTheme, type Theme } from '@/lib/theme'
 import { fontGet, fontSet, mouseModeGet, mouseModeSet, rendererGet, type MouseMode, type Renderer } from '@/lib/term/settings'
 import { Segmented } from '@/components/Segmented'
 import { canNotify, requestNotifyPermission, setNotifySettings, useNotifySettings } from '@/lib/notify'
-import { setMode, useTabGroups, type GroupMode } from '@/lib/tabgroups'
 import { broadcastTerminalSettings } from '@/lib/term/terminal'
 import { Hint } from '@/components/Hint'
 import { setUi } from '@/lib/ui'
@@ -25,43 +24,6 @@ const RENDERERS: { v: Renderer; label: string }[] = [
   { v: 'dom', label: 'DOM' },
   { v: 'webgl', label: 'WebGL' },
 ]
-const GROUP_MODES: { v: GroupMode; label: string }[] = [
-  { v: 'none', label: '无' },
-  { v: 'machine', label: '按机器' },
-  { v: 'custom', label: '自定义' },
-]
-
-function Seg<T extends string>({
-  value,
-  options,
-  onPick,
-}: {
-  value: T
-  options: { v: T; label?: string; icon?: typeof Sun }[]
-  onPick: (v: T) => void
-}) {
-  return (
-    <div className="bg-muted flex items-center gap-0.5 rounded-md p-0.5">
-      {options.map(({ v, label, icon: Icon }) => (
-        // icon-only options get a hover hint; text options already say what they are
-        <Hint key={v} label={Icon ? label : ''}>
-          <button
-            onClick={() => onPick(v)}
-            aria-pressed={value === v}
-            aria-label={label}
-            className={cn(
-              'flex items-center gap-1 rounded-sm px-2 py-1 text-xs transition-colors',
-              value === v ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground',
-            )}
-          >
-            {Icon && <Icon className="size-3.5" />}
-            {label && !Icon && label}
-          </button>
-        </Hint>
-      ))}
-    </div>
-  )
-}
 
 function Row({ label, children }: { label: string; children: React.ReactNode }) {
   return (
@@ -72,7 +34,7 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
   )
 }
 
-// iOS-style switch; knob is bg-background so it reads in both themes.
+// iOS-style switch with high-contrast track & knob in both Light and Dark themes.
 function Switch({ checked, onChange, disabled }: { checked: boolean; onChange: (v: boolean) => void; disabled?: boolean }) {
   return (
     <button
@@ -82,13 +44,16 @@ function Switch({ checked, onChange, disabled }: { checked: boolean; onChange: (
       disabled={disabled}
       onClick={() => onChange(!checked)}
       className={cn(
-        'relative h-5 w-9 shrink-0 rounded-full transition-colors',
+        'relative h-5 w-9 shrink-0 rounded-full border transition-colors',
         disabled ? 'cursor-not-allowed opacity-40' : '',
-        checked ? 'bg-[var(--claude)]' : 'bg-muted',
+        checked ? 'border-transparent bg-[var(--claude)]' : 'border-border bg-muted dark:bg-zinc-700/80',
       )}
     >
       <span
-        className={cn('bg-background absolute top-0.5 size-4 rounded-full shadow transition-all', checked ? 'left-[18px]' : 'left-0.5')}
+        className={cn(
+          'absolute top-px size-4 rounded-full shadow-xs transition-all',
+          checked ? 'left-[17px] bg-white' : 'left-px bg-white/85 dark:bg-zinc-300',
+        )}
       />
     </button>
   )
@@ -101,8 +66,10 @@ function EventPill({ on, onClick, children }: { on: boolean; onClick: () => void
       onClick={onClick}
       aria-pressed={on}
       className={cn(
-        'rounded-sm px-2 py-1 text-xs transition-colors',
-        on ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground',
+        'rounded-sm border px-2 py-1 text-xs font-medium transition-colors',
+        on
+          ? 'bg-[var(--segment-active)] border-[var(--segment-active-border)] text-foreground shadow-2xs'
+          : 'border-transparent text-muted-foreground hover:text-foreground',
       )}
     >
       {children}
@@ -137,17 +104,6 @@ function GpuMetricsRow({ open }: { open: boolean }) {
       </Row>
       <p className="text-muted-foreground text-[11px] leading-relaxed">在各机器上运行 nvidia-smi；驱动异常的机器上它会卡住。对所有设备生效。</p>
     </div>
-  )
-}
-
-// Workspace-tab grouping mode. Custom groups themselves are made/assigned from each tab's
-// right-click menu (WorkspaceTabs); this just picks how the strip is bucketed.
-function TabGroupRow() {
-  const tg = useTabGroups()
-  return (
-    <Row label="标签分组">
-      <Seg value={tg.mode} options={GROUP_MODES} onPick={setMode} />
-    </Row>
   )
 }
 
@@ -197,7 +153,7 @@ function NotifySection() {
 
 // Everyday display + notification prefs only. Version / upgrade / rollback / proxy are ops,
 // not preferences — they live in the 版本与升级 dialog (SystemDialog) behind the last row.
-export function SettingsMenu() {
+export function SettingsMenu({ placement = 'rail' }: { placement?: 'rail' | 'topbar' }) {
   const { roster } = useRosterCtx()
   const [open, setOpen] = useState(false)
   const [theme, setThemeState] = useState<Theme>(getTheme)
@@ -205,12 +161,7 @@ export function SettingsMenu() {
   const [mouseMode, setMouseModeState] = useState<MouseMode>(mouseModeGet)
   const [font, setFontState] = useState<number>(fontGet)
 
-  useEffect(() => {
-    const mq = matchMedia('(prefers-color-scheme: dark)')
-    const onChange = () => applyTheme()
-    mq.addEventListener('change', onChange)
-    return () => mq.removeEventListener('change', onChange)
-  }, [])
+  useEffect(() => subscribeTheme(() => setThemeState(getTheme())), [])
 
   const pickTheme = (v: Theme) => {
     setTheme(v)
@@ -247,21 +198,55 @@ export function SettingsMenu() {
         }
       }}
     >
-      <PopoverTrigger asChild>
-        <Button variant="ghost" size="icon" className="size-8" aria-label="设置">
-          <Settings />
-        </Button>
-      </PopoverTrigger>
-      <PopoverContent align="end" className="w-72">
+      <Hint label="设置" side={placement === 'rail' ? 'right' : 'bottom'}>
+        <PopoverTrigger asChild>
+          <Button
+            variant="ghost"
+            size="icon"
+            className={cn(
+              'size-8',
+              placement === 'rail' &&
+                'text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)]/75 hover:text-foreground rounded-lg',
+            )}
+            aria-label="设置"
+          >
+            <Settings className="size-[17px]" />
+          </Button>
+        </PopoverTrigger>
+      </Hint>
+      <PopoverContent
+        side={placement === 'rail' ? 'right' : 'bottom'}
+        align="end"
+        sideOffset={placement === 'rail' ? 10 : 8}
+        collisionPadding={12}
+        onOpenAutoFocus={(e) => e.preventDefault()}
+        className="w-72"
+      >
         <div className="flex flex-col gap-3.5">
           <Row label="外观">
-            <Seg value={theme} options={THEMES} onPick={pickTheme} />
+            <Segmented
+              ariaLabel="外观主题"
+              value={theme}
+              onChange={pickTheme}
+              options={THEMES.map(({ v, label, icon: Icon }) => ({
+                value: v,
+                label: <Icon className="size-3.5" />,
+                title: label,
+              }))}
+            />
           </Row>
           <div className="flex flex-col gap-1">
             <Row label="终端渲染器">
-              <Seg value={renderer} options={RENDERERS} onPick={pickRenderer} />
+              <Segmented
+                ariaLabel="终端渲染器"
+                value={renderer}
+                onChange={pickRenderer}
+                options={RENDERERS.map(({ v, label }) => ({ value: v, label }))}
+              />
             </Row>
-            <p className="text-muted-foreground text-[11px] leading-relaxed">WebGL 在非整数缩放下字缘会发虚；「自动」会在那时改用 DOM。</p>
+            <p className="text-muted-foreground text-[11px] leading-relaxed">
+              「自动」在 HiDPI / Retina（DPR ≠ 1）屏幕上优先使用 DOM，确保文字锐利不裁切；在 1x 屏幕上使用 WebGL 加速。
+            </p>
           </div>
           <div className="flex flex-col gap-1">
             <Row label="终端鼠标">
@@ -288,11 +273,11 @@ export function SettingsMenu() {
               </Button>
             </div>
           </Row>
-          <TabGroupRow />
           <GpuMetricsRow open={open} />
           <NotifySection />
           <div className="border-t pt-1.5">
             <button
+              type="button"
               onClick={() => {
                 setOpen(false)
                 setUi({ system: true })

@@ -46,8 +46,8 @@ export function TmuxStatusBar({ winId, nodeIp, name, label, window: cur }: { win
 
   const hhmm = `${String(clock.getHours()).padStart(2, '0')}:${String(clock.getMinutes()).padStart(2, '0')}`
   return (
-    <div className="bg-secondary text-muted-foreground flex h-5 shrink-0 items-center gap-1 overflow-hidden px-1.5 text-[11px] [scrollbar-width:none]">
-      <span className="shrink-0 font-medium" style={{ color: 'var(--brand)' }}>
+    <div className="flex h-6 shrink-0 items-center gap-1.5 overflow-hidden border-t border-white/[0.08] bg-[#141416] px-2 text-[11px] text-zinc-400 [scrollbar-width:none]">
+      <span className="shrink-0 font-medium text-[#a371f7]">
         {label}
       </span>
       {multi && (
@@ -60,8 +60,8 @@ export function TmuxStatusBar({ winId, nodeIp, name, label, window: cur }: { win
                 onClick={() => paneStore.updateTab(winId, { window: w.index, pane: undefined })}
                 title={`窗口 ${w.index}: ${w.name}${w.panes > 1 ? ` · ${w.panes} 分屏` : ''}`}
                 className={cn(
-                  'shrink-0 rounded px-1 tabular-nums transition-colors',
-                  sel ? 'bg-[var(--brand)] text-[var(--primary-foreground)]' : 'hover:bg-foreground/10 hover:text-foreground',
+                  'shrink-0 rounded px-1.5 py-0.5 leading-none tabular-nums transition-colors',
+                  sel ? 'bg-white/[0.12] font-medium text-zinc-100' : 'hover:bg-white/[0.08] hover:text-zinc-200',
                 )}
               >
                 {w.index}

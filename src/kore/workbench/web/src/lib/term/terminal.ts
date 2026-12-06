@@ -13,6 +13,7 @@ import { markActed } from '@/lib/seen'
 import { kws } from './kws'
 import { fontGet, mouseModeGet, wantsWebgl } from './settings'
 import { withBase } from '@/lib/base'
+import { getResolvedTheme, subscribeTheme } from '@/lib/theme'
 
 const COLS_MIN = 20
 const COLS_MAX = 400
@@ -64,24 +65,29 @@ interface Frame {
   prime?: boolean
 }
 
-// The one terminal/preview background, defined in index.css (--term-bg) so the xterm canvas, its
-// host and the file preview can't drift apart. Terminals stay dark regardless of app theme.
-function termBg(): string {
+// Single source of truth for terminal background: resolves --term-bg (with theme-matched
+// fallbacks matching index.css) dynamically so Light ↔ Dark toggles stay in sync.
+function resolveTermBg(resolved: 'light' | 'dark' = getResolvedTheme()): string {
+  const fallback = resolved === 'dark' ? '#161618' : '#1a1a1d'
   try {
-    return getComputedStyle(document.documentElement).getPropertyValue('--term-bg').trim() || '#212121'
+    return getComputedStyle(document.documentElement).getPropertyValue('--term-bg').trim() || fallback
   } catch {
-    return '#212121'
+    return fallback
   }
 }
 
-// Material-ish theme on that near-black bg.
-const THEME = {
-  background: termBg(), foreground: '#EEFFFF', cursor: '#FFCB6B', cursorAccent: '#000000',
+// Material-ish palette on that dark canvas.
+const BASE_THEME = {
+  foreground: '#EEFFFF', cursor: '#FFCB6B', cursorAccent: '#000000',
   selectionBackground: '#2f5d8a', selectionForeground: '#ffffff',
   black: '#000000', red: '#FF5370', green: '#C3E88D', yellow: '#FFCB6B', blue: '#82AAFF',
   magenta: '#C792EA', cyan: '#89DDFF', white: '#ffffff',
   brightBlack: '#4A4A4A', brightRed: '#FF5370', brightGreen: '#C3E88D', brightYellow: '#FFCB6B',
   brightBlue: '#82AAFF', brightMagenta: '#C792EA', brightCyan: '#89DDFF', brightWhite: '#ffffff',
+} as const
+
+function buildTermTheme() {
+  return { ...BASE_THEME, background: resolveTermBg(getResolvedTheme()) }
 }
 
 function harden(term: Terminal, copy: () => void) {
@@ -177,7 +183,12 @@ export function createKoreTerminal(
     fontFamily: 'Monaco, Menlo, "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace',
     fontWeight: 400,
     fontWeightBold: 600,
-    theme: THEME,
+    theme: buildTermTheme(),
+  })
+
+  const unsubTheme = subscribeTheme(() => {
+    if (disposed) return
+    term.options.theme = buildTermTheme()
   })
 
   function boxDims() {
@@ -632,6 +643,7 @@ export function createKoreTerminal(
     dispose() {
       disposed = true
       registry.delete(ctl)
+      unsubTheme()
       teardownTouch()
       unsub()
       if (borrowed) release()

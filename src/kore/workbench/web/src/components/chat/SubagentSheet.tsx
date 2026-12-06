@@ -176,11 +176,12 @@ export function SubagentSheet({
                 <span className="truncate text-[13px] font-semibold text-chat-foreground-strong">
                   {currentMeta?.label || currentMeta?.name || agentId}
                 </span>
-                {currentMeta?.agent_type && (
-                  <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-chat-foreground-faint">
-                    {currentMeta.agent_type}
-                  </span>
-                )}
+                {currentMeta?.agent_type &&
+                  currentMeta.agent_type !== (currentMeta.label || currentMeta.name) && (
+                    <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-chat-foreground-faint">
+                      {currentMeta.agent_type}
+                    </span>
+                  )}
                 {currentMeta?.model && (
                   <span className="hidden shrink-0 font-mono text-[10.5px] text-chat-foreground-faint sm:inline">
                     · {currentMeta.model}

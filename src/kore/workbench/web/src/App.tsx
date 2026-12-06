@@ -31,7 +31,14 @@ function Shell() {
   const { roster, fetchedAt, refresh } = useRosterCtx()
   const mobile = useIsMobile()
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
+  const [prevMobile, setPrevMobile] = useState(mobile)
   const bootstrappedRef = useRef(false)
+
+  // Close mobile drawer when switching back to desktop breakpoint (without cascading effect).
+  if (prevMobile !== mobile) {
+    setPrevMobile(mobile)
+    if (!mobile && mobileMenuOpen) setMobileMenuOpen(false)
+  }
 
   useNotifier()
 
@@ -42,10 +49,20 @@ function Shell() {
       const key = e.key.toLowerCase()
       if (key === 'b') {
         e.preventDefault()
-        paneStore.toggleLeft()
+        if (paneStore.get().mainMode === 'overview') {
+          paneStore.setMainMode('workbench')
+          paneStore.setLeftOpen(true)
+        } else {
+          paneStore.toggleLeft()
+        }
       } else if (e.key === '\\') {
         e.preventDefault()
-        paneStore.toggleRight()
+        if (paneStore.get().mainMode === 'overview') {
+          paneStore.setMainMode('workbench')
+          paneStore.setRightOpen(true)
+        } else {
+          paneStore.toggleRight()
+        }
       } else if (key === 'j') {
         e.preventDefault()
         paneStore.toggleFloatingTerm()
@@ -54,6 +71,21 @@ function Shell() {
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
   }, [])
+
+  // Narrow-desktop guard: on viewports under 1200px, auto-collapse the right inspector if both
+  // sidebars are open on initial load or when crossing below the 1200px threshold.
+  useEffect(() => {
+    if (mobile || typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia('(max-width: 1199px)')
+    const collapseIfCrowded = () => {
+      if (!mq.matches) return
+      const s = paneStore.get()
+      if (s.leftOpen && s.rightOpen) paneStore.setRightOpen(false)
+    }
+    collapseIfCrowded()
+    mq.addEventListener('change', collapseIfCrowded)
+    return () => mq.removeEventListener('change', collapseIfCrowded)
+  }, [mobile])
 
   // Keep open session tabs in sync with reality: prune killed sessions on reachable nodes.
   useEffect(() => {
@@ -103,11 +135,6 @@ function Shell() {
     }
   }, [roster, paneVersion])
 
-  // Close mobile drawer when switching back to desktop breakpoint.
-  useEffect(() => {
-    if (!mobile) setMobileMenuOpen(false)
-  }, [mobile])
-
   const openSession = (p: OpenPayload) => {
     paneStore.setMainMode('workbench')
     paneStore.openSession({
@@ -136,18 +163,13 @@ function Shell() {
   const needsYou = sessions.some((s) => effectiveState(s, visible, fetchedAt) === 'waiting')
   const doneSomewhere = !needsYou && sessions.some((s) => effectiveState(s, visible, fetchedAt) === 'done')
 
-  // Overview mounts its own NewSession / AddMachine / Adopt / Rename dialogs internally; mount them
-  // here whenever Overview is not rendered so they work from Workbench without duplicate portals.
+  // Single source of truth for all global dialogs across Workbench and Overview.
   const globalDialogs = (
     <>
-      {pane.mainMode !== 'overview' && (
-        <>
-          <NewSessionDialog open={ui.newSession} onOpenChange={(v) => setUi({ newSession: v })} roster={roster} />
-          <AddMachineDialog open={ui.addMachine} onOpenChange={(v) => setUi({ addMachine: v })} />
-          <AdoptDialog open={ui.adopt} onOpenChange={(v) => setUi({ adopt: v })} roster={roster} onAdopted={refresh} />
-          <RenameDialog target={ui.rename} onOpenChange={(v) => !v && setUi({ rename: null })} onSaved={refresh} />
-        </>
-      )}
+      <NewSessionDialog open={ui.newSession} onOpenChange={(v) => setUi({ newSession: v })} roster={roster} />
+      <AddMachineDialog open={ui.addMachine} onOpenChange={(v) => setUi({ addMachine: v })} />
+      <AdoptDialog open={ui.adopt} onOpenChange={(v) => setUi({ adopt: v })} roster={roster} onAdopted={refresh} />
+      <RenameDialog target={ui.rename} onOpenChange={(v) => !v && setUi({ rename: null })} onSaved={refresh} />
       <CommandPalette />
       <SystemDialog />
       <FloatingTerminalDrawer />
@@ -175,10 +197,10 @@ function Shell() {
                 onClick={() => paneStore.setMainMode('workbench')}
                 aria-pressed={pane.mainMode === 'workbench'}
                 className={cn(
-                  'flex h-6 items-center gap-1 rounded-sm px-2 text-xs font-medium transition-colors',
+                  'flex h-6 items-center gap-1 rounded-sm border px-2 text-xs font-medium transition-colors',
                   pane.mainMode === 'workbench'
-                    ? 'bg-background text-foreground shadow-2xs'
-                    : 'text-muted-foreground',
+                    ? 'bg-[var(--segment-active)] border-[var(--segment-active-border)] text-foreground shadow-2xs'
+                    : 'border-transparent text-muted-foreground',
                 )}
               >
                 <Columns2 className="size-3.5" />
@@ -189,10 +211,10 @@ function Shell() {
                 onClick={() => paneStore.setMainMode('overview')}
                 aria-pressed={pane.mainMode === 'overview'}
                 className={cn(
-                  'relative flex h-6 items-center gap-1 rounded-sm px-2 text-xs font-medium transition-colors',
+                  'relative flex h-6 items-center gap-1 rounded-sm border px-2 text-xs font-medium transition-colors',
                   pane.mainMode === 'overview'
-                    ? 'bg-background text-foreground shadow-2xs'
-                    : 'text-muted-foreground',
+                    ? 'bg-[var(--segment-active)] border-[var(--segment-active-border)] text-foreground shadow-2xs'
+                    : 'border-transparent text-muted-foreground',
                 )}
               >
                 <LayoutGrid className="size-3.5" />
@@ -210,12 +232,12 @@ function Shell() {
               <button
                 type="button"
                 onClick={() => setUi({ newSession: true })}
-                aria-label="新建 session"
+                aria-label="新建会话"
                 className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-8 items-center justify-center rounded-md transition-colors"
               >
                 <Plus className="size-4" />
               </button>
-              <SettingsMenu />
+              <SettingsMenu placement="topbar" />
             </div>
           </header>
 
@@ -260,7 +282,7 @@ function Shell() {
     <>
       <div className="bg-[var(--app-canvas)] flex h-dvh w-screen overflow-hidden">
         <AppRail />
-        {pane.leftOpen && <OrcaSidebar />}
+        {pane.mainMode === 'workbench' && pane.leftOpen && <OrcaSidebar />}
         <main className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
           {pane.mainMode === 'overview' ? (
             <Overview onOpen={openSession} />
@@ -268,7 +290,7 @@ function Shell() {
             <TabGroupStage />
           )}
         </main>
-        {pane.rightOpen && <OrcaRightSidebar />}
+        {pane.mainMode === 'workbench' && pane.rightOpen && <OrcaRightSidebar />}
       </div>
       {globalDialogs}
     </>

@@ -49,12 +49,14 @@ export function rendererGet(): Renderer {
   return 'auto'
 }
 
-// WebGL glyph atlas is blurry at non-integer devicePixelRatio (xterm #2662); auto picks DOM there.
-export function wantsWebgl(): boolean {
-  const m = rendererGet()
-  if (m === 'dom') return false
-  if (m === 'webgl') return true
-  return Number.isInteger(window.devicePixelRatio || 1)
+// @xterm/addon-webgl@0.19 with @xterm/xterm@6.0 mis-scales on HiDPI/Retina (dpr >= 2)
+// and blurs on fractional zoom (xterm #2662). Auto enables WebGL only on standard 1x displays
+// and picks the crisp DOM renderer whenever dpr !== 1.
+export function wantsWebgl(mode: Renderer = rendererGet()): boolean {
+  if (mode === 'dom') return false
+  if (mode === 'webgl') return true
+  const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
+  return dpr === 1
 }
 
 export type MouseMode = 'select' | 'native'

@@ -37,7 +37,7 @@ function providerRuntimeTag(s: Session): string {
 }
 
 // A compact session card for the overview grid. Whole card opens the session; double-click the
-// name to rename; star pins; the ⋯ menu holds rename / star / 结束 session (popover confirm).
+// name to rename; star pins; the ⋯ menu holds rename / star / 结束会话 (popover confirm).
 export function SessionCard({
   s,
   displayState,
@@ -65,7 +65,7 @@ export function SessionCard({
   const name = sessName(s, labels, prefix)
   const kill = async () => {
     await kPost('stop', { node_ip: s.node_ip, name: s.name })
-    toast('已结束 session', { description: name })
+    toast('已结束会话', { description: name })
     setTimeout(onChanged, 1200)
   }
   // always surface the original session name (prefix kept) when it differs from what we show
@@ -89,7 +89,7 @@ export function SessionCard({
       tabIndex={0}
       onClick={() => onOpen(s)}
       onKeyDown={(e) => e.target === e.currentTarget && e.key === 'Enter' && onOpen(s)}
-      className="group bg-card hover:border-foreground/20 hover:bg-accent/35 relative flex h-[128px] cursor-pointer flex-col rounded-xl border border-border/80 p-3 text-left transition-colors"
+      className="group bg-card hover:border-foreground/20 hover:bg-accent/35 relative flex h-[140px] cursor-pointer flex-col rounded-xl border border-border/80 p-3 text-left transition-colors"
     >
       <div className="flex items-center gap-2">
         <StatusDot state={st} />
@@ -123,7 +123,7 @@ export function SessionCard({
           onOpenChange={setConfirmKill}
           title={`结束 ${name}？`}
           desc={sessionStopConfirmText(s.runtime)}
-          confirmLabel="结束 session"
+          confirmLabel="结束会话"
           run={kill}
         >
           <span className="inline-flex shrink-0">
@@ -154,7 +154,7 @@ export function SessionCard({
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
                 <DropdownMenuItem variant="destructive" onSelect={() => requestAnimationFrame(() => setConfirmKill(true))}>
-                  <Trash2 /> 结束 session…
+                  <Trash2 /> 结束会话…
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
@@ -171,8 +171,10 @@ export function SessionCard({
       </div>
 
       {summary ? (
-        <div className="text-muted-foreground mt-2 line-clamp-3 flex-1 text-[12px] leading-relaxed break-words whitespace-pre-wrap">
-          {summary}
+        <div className="mt-2 min-h-0 flex-1">
+          <div className="text-muted-foreground line-clamp-3 text-[12px] leading-[1.48] break-words whitespace-pre-wrap">
+            {summary}
+          </div>
         </div>
       ) : (
         <div className="text-muted-foreground/50 mt-2 flex-1 text-[12px]">—</div>

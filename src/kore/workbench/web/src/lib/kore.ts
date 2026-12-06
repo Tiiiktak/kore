@@ -15,11 +15,11 @@ export const stateLabel = (st: string) => STATE_LABEL[st] || st || ''
 export function sessionStopConfirmText(runtime?: string): string {
   switch ((runtime || '').toLowerCase()) {
     case 'structured':
-      return '关闭原生对话 session（终止当前会话进程），不可撤销。'
+      return '关闭原生对话会话（终止当前会话进程），不可撤销。'
     case 'native-pty':
       return '终止 Native PTY 终端会话及进程，不可撤销。'
     default:
-      return 'kill 整个 tmux session（含其中所有窗口和进程），不可撤销。'
+      return '终止整个 tmux 会话（含其中所有窗口和进程），不可撤销。'
   }
 }
 

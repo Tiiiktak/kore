@@ -45,11 +45,11 @@ export function Segmented<T extends string | number>({
               if (!opt.disabled && !active) onChange(opt.value)
             }}
             className={cn(
-              'inline-flex items-center justify-center gap-1 rounded-sm font-medium transition-colors select-none',
+              'inline-flex items-center justify-center gap-1 rounded-sm border font-medium transition-colors select-none',
               size === 'xs' ? 'px-1.5 py-0.5 text-[11px] leading-4' : 'px-2 py-1 text-xs leading-4',
               active
-                ? 'bg-background text-foreground shadow-sm'
-                : 'text-muted-foreground hover:text-foreground',
+                ? 'bg-[var(--segment-active)] border-[var(--segment-active-border)] text-foreground shadow-2xs'
+                : 'border-transparent text-muted-foreground hover:text-foreground',
               opt.disabled && 'cursor-not-allowed opacity-45 hover:text-muted-foreground',
             )}
           >

@@ -16,6 +16,7 @@ import {
   Pencil,
   Plus,
   Rows2,
+  Search,
   Sun,
   Terminal,
   TerminalSquare,
@@ -207,10 +208,10 @@ export function CommandPalette() {
       list.push({
         id: 'nextwait',
         group: '跳转',
-        label: `下一个${STATE_LABEL.waiting}的 session`,
+        label: `下一个${STATE_LABEL.waiting}的会话`,
         sub: `${nWaiting} 个`,
         icon: BellRing,
-        keywords: 'next waiting needs you xuyao',
+        keywords: 'next waiting needs you xuyao huihua session',
         run: () => jumpNext('waiting'),
       })
     }
@@ -218,10 +219,10 @@ export function CommandPalette() {
       list.push({
         id: 'nextdone',
         group: '跳转',
-        label: `下一个${STATE_LABEL.done}的 session`,
+        label: `下一个${STATE_LABEL.done}的会话`,
         sub: `${nDone} 个`,
         icon: CircleCheck,
-        keywords: 'next done finished wancheng',
+        keywords: 'next done finished wancheng huihua session',
         run: () => jumpNext('done'),
       })
     }
@@ -230,17 +231,17 @@ export function CommandPalette() {
       {
         id: 'newsess',
         group: '快捷命令',
-        label: '新建 Session',
+        label: '新建会话',
         icon: Plus,
-        keywords: 'new session create xinjian',
+        keywords: 'new session create xinjian huihua',
         run: () => setUi({ newSession: true }),
       },
       {
         id: 'adopt',
         group: '快捷命令',
-        label: '接管已有 tmux session…',
+        label: '接管已有 tmux 会话…',
         icon: Import,
-        keywords: 'adopt existing tmux jieguan',
+        keywords: 'adopt existing tmux session jieguan huihua',
         run: () => setUi({ adopt: true }),
       },
       {
@@ -348,7 +349,7 @@ export function CommandPalette() {
         const nextKind: 'chat' | 'terminal' = activeTab.kind === 'chat' ? 'terminal' : 'chat'
         list.push({
           id: 'switch-tab-kind',
-          group: '当前 session',
+          group: '当前会话',
           label: nextKind === 'chat' ? `以对话视图打开：${nm}` : `以终端视图打开：${nm}`,
           icon: nextKind === 'chat' ? MessageSquare : TerminalSquare,
           keywords: 'switch chat terminal duihua zhongduan qiehuan',
@@ -358,7 +359,7 @@ export function CommandPalette() {
       list.push(
         {
           id: 'rename',
-          group: '当前 session',
+          group: '当前会话',
           label: `改备注名：${nm}`,
           icon: Pencil,
           keywords: 'rename label beizhu gaiming',
@@ -374,22 +375,22 @@ export function CommandPalette() {
         },
         {
           id: 'kill',
-          group: '当前 session',
-          label: `结束 session：${nm}…`,
+          group: '当前会话',
+          label: `结束会话：${nm}…`,
           icon: Trash2,
-          keywords: 'kill stop end session jieshu',
+          keywords: 'kill stop end session jieshu huihua',
           confirmable: true,
           run: () =>
             setConfirm({
               title: `结束 ${nm}？`,
               desc:
                 activeSess.runtime === 'structured'
-                  ? '关闭原生对话 session（终止当前会话进程），不可撤销。'
-                  : 'kill 整个 session（含其中所有窗口和进程），不可撤销。',
-              label: '结束 session',
+                  ? '关闭原生对话会话（终止当前会话进程），不可撤销。'
+                  : '结束整个会话（含其中所有窗口和进程），不可撤销。',
+              label: '结束会话',
               run: async () => {
                 await kPost('stop', { node_ip: activeSess.node_ip, name: activeSess.name })
-                toast('已结束 session', { description: nm })
+                toast('已结束会话', { description: nm })
                 setTimeout(refresh, 1200)
               },
             }),
@@ -430,7 +431,7 @@ export function CommandPalette() {
 
       list.push({
         id: 'sess:' + sess.node_ip + '/' + sess.name,
-        group: '打开 Session',
+        group: '打开会话',
         label: nm,
         sub: [sess.provider && sess.provider !== 'shell' ? sess.provider : '', nn].filter(Boolean).join(' · '),
         stateDot: st,
@@ -505,7 +506,7 @@ export function CommandPalette() {
         }}
       >
         <DialogTitle className="sr-only">命令面板</DialogTitle>
-        <DialogDescription className="sr-only">搜索并打开 session、分屏、浏览器、文件或切换界面</DialogDescription>
+        <DialogDescription className="sr-only">搜索并打开会话、分屏、浏览器、文件或切换界面</DialogDescription>
         {confirm ? (
           <div
             className="flex flex-col gap-3 p-4"
@@ -529,29 +530,32 @@ export function CommandPalette() {
           </div>
         ) : (
           <>
-            <input
-              autoFocus
-              value={q}
-              onChange={(e) => {
-                setQ(e.target.value)
-                setSel(0)
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'ArrowDown') {
-                  e.preventDefault()
-                  setSel((s) => (s + 1) % Math.max(1, filtered.length))
-                } else if (e.key === 'ArrowUp') {
-                  e.preventDefault()
-                  setSel((s) => (s - 1 + filtered.length) % Math.max(1, filtered.length))
-                } else if (e.key === 'Enter') {
-                  e.preventDefault()
-                  runAt(selClamped)
-                }
-              }}
-              placeholder="输入命令、session、机器名或操作…"
-              className="placeholder:text-muted-foreground h-12 w-full border-b bg-transparent px-4 text-sm outline-none"
-              aria-label="命令"
-            />
+            <div className="flex h-12 items-center gap-2.5 border-b px-3.5">
+              <Search className="size-4 shrink-0 text-muted-foreground" />
+              <input
+                autoFocus
+                value={q}
+                onChange={(e) => {
+                  setQ(e.target.value)
+                  setSel(0)
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault()
+                    setSel((s) => (s + 1) % Math.max(1, filtered.length))
+                  } else if (e.key === 'ArrowUp') {
+                    e.preventDefault()
+                    setSel((s) => (s - 1 + filtered.length) % Math.max(1, filtered.length))
+                  } else if (e.key === 'Enter') {
+                    e.preventDefault()
+                    runAt(selClamped)
+                  }
+                }}
+                placeholder="搜索会话、命令…"
+                className="placeholder:text-muted-foreground h-full min-w-0 flex-1 bg-transparent text-sm outline-none"
+                aria-label="命令"
+              />
+            </div>
             <div ref={listRef} className="scrollbar-sleek max-h-[54vh] overflow-auto p-1.5" role="listbox">
               {filtered.length === 0 && <div className="text-muted-foreground p-6 text-center text-sm">没有匹配项</div>}
               {groups.map((g) => (
@@ -614,6 +618,25 @@ export function CommandPalette() {
                   })}
                 </div>
               ))}
+            </div>
+            <div className="text-muted-foreground bg-muted/35 flex items-center justify-between border-t px-3.5 py-2 text-[11px]">
+              <div className="flex items-center gap-2.5">
+                <span className="inline-flex items-center gap-1">
+                  <kbd className="bg-background border-border rounded border px-1 py-0.5 font-mono text-[10px] leading-none">↑↓</kbd>
+                  <span>选择</span>
+                </span>
+                <span aria-hidden>·</span>
+                <span className="inline-flex items-center gap-1">
+                  <kbd className="bg-background border-border rounded border px-1 py-0.5 font-mono text-[10px] leading-none">↵</kbd>
+                  <span>执行</span>
+                </span>
+                <span aria-hidden>·</span>
+                <span className="inline-flex items-center gap-1">
+                  <kbd className="bg-background border-border rounded border px-1 py-0.5 font-mono text-[10px] leading-none">Esc</kbd>
+                  <span>关闭</span>
+                </span>
+              </div>
+              <span className="tabular-nums">{filtered.length} 项</span>
             </div>
           </>
         )}

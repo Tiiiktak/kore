@@ -136,7 +136,7 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
           <div>
             <div className="text-foreground text-[13.5px] font-medium">空工作面板</div>
             <div className="text-muted-foreground mt-0.5 text-[11.5px]">
-              打开对话、终端、预览或文件，或从左侧拖拽 session 到此处
+              打开对话、终端、预览或文件，或从左侧拖拽会话到此处
             </div>
           </div>
         </div>
@@ -210,7 +210,7 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
 
         {sessions.length > 0 && (
           <div className="flex flex-col gap-1">
-            <div className="text-muted-foreground px-1 text-[11px] font-medium">快速打开 Session</div>
+            <div className="text-muted-foreground px-1 text-[11px] font-medium">快速打开会话</div>
             <div className="scrollbar-sleek flex max-h-[200px] flex-col gap-0.5 overflow-y-auto">
               {sessions.slice(0, 12).map((s) => {
                 const st = effectiveState(s, visible, fetchedAt)
@@ -264,7 +264,7 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
           className="border-border/80 hover:bg-accent/70 text-muted-foreground hover:text-foreground flex h-8 items-center justify-center gap-1.5 rounded-lg border border-dashed text-xs font-medium transition-colors"
         >
           <Plus className="size-3.5" />
-          新建 Session
+          新建会话
         </button>
       </div>
     </div>

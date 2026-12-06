@@ -159,7 +159,7 @@ export function FloatingTerminalDrawer() {
               onClick={() => setUi({ newSession: true })}
             >
               <Plus className="size-3.5" />
-              新建 Session
+              新建会话
             </Button>
           </div>
         )}

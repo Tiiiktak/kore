@@ -14,15 +14,11 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { ConfirmPopover } from '@/components/ConfirmPopover'
 import { Hint } from '@/components/Hint'
 import { SessionCard } from './SessionCard'
-import { NewSessionDialog } from './NewSessionDialog'
-import { AddMachineDialog } from './AddMachineDialog'
-import { AdoptDialog } from './AdoptDialog'
-import { RenameDialog } from './RenameDialog'
 import { useRosterCtx } from '@/lib/roster-context'
 import { useStars } from '@/hooks/useStars'
 import { effectiveState, markActed, useSeenVersion } from '@/lib/seen'
 import { paneStore, usePaneVersion } from '@/lib/pane/store'
-import { setUi, useUi } from '@/lib/ui'
+import { setUi } from '@/lib/ui'
 import {
   STATE_LABEL,
   buildNodes,
@@ -55,7 +51,6 @@ export function Overview({ onOpen }: { onOpen: (p: OpenPayload) => void }) {
   const { roster, loading, error, refreshing, refresh, fetchedAt } = useRosterCtx()
   const sysinfo = useSysinfo()
   const { stars, toggle } = useStars()
-  const ui = useUi()
   useSeenVersion()
   usePaneVersion()
   const visible = paneStore.visibleSessionKeys()
@@ -130,7 +125,7 @@ export function Overview({ onOpen }: { onOpen: (p: OpenPayload) => void }) {
       <div className="flex w-full flex-col gap-3 p-4">
         {/* KPI strip — the headline numbers; each tile is also the state filter (click again = all) */}
         <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-          <KpiTile label="全部 session" value={all.length} active={!stFilter} onClick={() => setStFilter('')} />
+          <KpiTile label="全部会话" value={all.length} active={!stFilter} onClick={() => setStFilter('')} />
           {ST_TILES.map((t) => (
             <KpiTile
               key={t.st}
@@ -167,7 +162,7 @@ export function Overview({ onOpen }: { onOpen: (p: OpenPayload) => void }) {
 
         <div className="bg-card flex flex-col rounded-xl border">
           <div className="flex flex-wrap items-center gap-2 border-b px-4 py-3">
-            <h2 className="text-sm font-semibold">Sessions</h2>
+            <h2 className="text-sm font-semibold">会话</h2>
             {filtered && (
               <button
                 onClick={clearFilters}
@@ -241,10 +236,6 @@ export function Overview({ onOpen }: { onOpen: (p: OpenPayload) => void }) {
           </div>
         </div>
       </div>
-      <NewSessionDialog open={ui.newSession} onOpenChange={(v) => setUi({ newSession: v })} roster={roster} />
-      <AddMachineDialog open={ui.addMachine} onOpenChange={(v) => setUi({ addMachine: v })} />
-      <AdoptDialog open={ui.adopt} onOpenChange={(v) => setUi({ adopt: v })} roster={roster} onAdopted={refresh} />
-      <RenameDialog target={ui.rename} onOpenChange={(v) => !v && setUi({ rename: null })} onSaved={refresh} />
     </div>
   )
 }
@@ -255,7 +246,7 @@ function NewButton() {
     <div className="flex items-center">
       <Button size="sm" className="rounded-r-none" onClick={() => setUi({ newSession: true })}>
         <Plus />
-        新建 session
+        新建会话
       </Button>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
@@ -265,10 +256,10 @@ function NewButton() {
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
           <DropdownMenuItem onSelect={() => setUi({ newSession: true })}>
-            <Plus /> 新建 session
+            <Plus /> 新建会话
           </DropdownMenuItem>
           <DropdownMenuItem onSelect={() => setUi({ adopt: true })}>
-            <Import /> 接管已有 tmux session…
+            <Import /> 接管已有 tmux 会话…
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
@@ -281,7 +272,7 @@ function SkeletonCards() {
   return (
     <>
       {Array.from({ length: 6 }, (_, i) => (
-        <div key={i} className="bg-muted/60 h-[128px] animate-pulse rounded-lg" />
+        <div key={i} className="bg-muted/60 h-[140px] animate-pulse rounded-xl" />
       ))}
     </>
   )
@@ -293,15 +284,15 @@ function EmptyState() {
     <div className="col-span-full flex flex-col items-center gap-3 px-4 py-12 text-center">
       <TerminalSquare className="text-muted-foreground size-8" />
       <div className="flex flex-col gap-1">
-        <div className="text-sm font-medium">还没有 session</div>
-        <div className="text-muted-foreground text-xs">新建一个，或把机器上已有的 tmux session 纳入管理。</div>
+        <div className="text-sm font-medium">还没有会话</div>
+        <div className="text-muted-foreground text-xs">新建一个，或把机器上已有的 tmux 会话纳入管理。</div>
       </div>
       <div className="flex flex-wrap justify-center gap-2">
         <Button size="sm" onClick={() => setUi({ newSession: true })}>
-          <Plus /> 新建 session
+          <Plus /> 新建会话
         </Button>
         <Button variant="outline" size="sm" onClick={() => setUi({ adopt: true })}>
-          <Import /> 接管已有 session
+          <Import /> 接管已有会话
         </Button>
         <Button variant="outline" size="sm" onClick={() => setUi({ addMachine: true })}>
           <Server /> 添加机器
@@ -314,7 +305,7 @@ function EmptyState() {
 function NoMatch({ onClear }: { onClear: () => void }) {
   return (
     <div className="text-muted-foreground col-span-full flex flex-col items-center gap-2 p-8 text-sm">
-      没有符合筛选的 session
+      没有符合筛选的会话
       <Button variant="outline" size="sm" onClick={onClear}>
         清除筛选
       </Button>
@@ -579,7 +570,9 @@ function NodeAction({
 function NodeActions({ self, ip, agentStarted }: { self: boolean; ip: string; agentStarted?: number }) {
   const { refresh } = useRosterCtx()
   const refreshRef = useRef(refresh)
-  refreshRef.current = refresh
+  useEffect(() => {
+    refreshRef.current = refresh
+  }, [refresh])
   // 'watching' only when the node reports agent_started (new client) so a real bounce can be
   // confirmed; 'sent' is the honest fallback for an old client that never reports it (or a
   // watch that timed out) — we dispatched the command but can't prove the restart.
@@ -635,7 +628,7 @@ function NodeActions({ self, ip, agentStarted }: { self: boolean; ip: string; ag
         <NodeAction
           icon={RotateCw}
           title="重启 agent"
-          desc="重启这台机器的 kore agent。它会短暂掉线并自动重连；正在运行的 tmux / Claude session 不受影响。"
+          desc="重启这台机器的 kore agent。它会短暂掉线并自动重连；正在运行的 tmux / Claude 会话不受影响。"
           confirmLabel="重启"
           toastMsg="正在重启 agent"
           run={() => kNode('node', 'restart', { node_ip: ip })}
@@ -647,8 +640,8 @@ function NodeActions({ self, ip, agentStarted }: { self: boolean; ip: string; ag
         title={self ? '升级并重启 server' : '升级并重启该 client'}
         desc={
           self
-            ? '拉取最新 kore 代码并重启本机板子。看板会短暂断开并自动重连；tmux / Claude session 不受影响。'
-            : '在这台机器上拉取最新 kore 代码并重启其 agent。期间它短暂掉线自动重连；tmux / Claude session 不受影响。'
+            ? '拉取最新 kore 代码并重启本机板子。看板会短暂断开并自动重连；tmux / Claude 会话不受影响。'
+            : '在这台机器上拉取最新 kore 代码并重启其 agent。期间它短暂掉线自动重连；tmux / Claude 会话不受影响。'
         }
         confirmLabel="升级并重启"
         toastMsg={self ? '正在升级并重启 server' : '正在升级并重启该 client'}

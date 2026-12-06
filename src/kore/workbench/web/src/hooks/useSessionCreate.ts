@@ -24,7 +24,9 @@ export function useSessionCreate(onAppeared?: (s: Session) => void) {
   const rows = useMemo(() => roster?.sessions || [], [roster])
   const [pending, setPending] = useState<{ node_ip: string; full: string; bare: string } | null>(null)
   const appeared = useRef(onAppeared)
-  appeared.current = onAppeared
+  useEffect(() => {
+    appeared.current = onAppeared
+  }, [onAppeared])
 
   // start lands in the roster a moment later (cached scan, ~2.5s) — match it, then hand it over.
   useEffect(() => {
@@ -48,7 +50,7 @@ export function useSessionCreate(onAppeared?: (s: Session) => void) {
     const full = prefix + nm
     // Pre-check the most common failure — a name already taken on that machine.
     if (rows.some((s) => s.node_ip === node_ip && s.name === full)) {
-      toast.error('这个 session 名已存在', { description: full })
+      toast.error('这个会话名已存在', { description: full })
       return false
     }
     const payload: Record<string, unknown> = { node_ip, name: nm, cwd: cwd.trim() || '~', role: role.trim() }
@@ -64,7 +66,7 @@ export function useSessionCreate(onAppeared?: (s: Session) => void) {
       return false
     }
     setPending({ node_ip, full, bare: nm })
-    toast('已新建 session', {
+    toast('已新建会话', {
       description:
         opts?.runtime === 'structured'
           ? `${full} · 原生对话会话已创建`
@@ -96,7 +98,7 @@ export function useSessionCreate(onAppeared?: (s: Session) => void) {
     setTimeout(
       () =>
         setPending((p) =>
-          p && p.node_ip === node_ip && p.bare === nm ? (toast.error('session 没出现', { description: '可刷新，或回总览确认' }), null) : p,
+          p && p.node_ip === node_ip && p.bare === nm ? (toast.error('会话未出现', { description: '可刷新，或回总览确认' }), null) : p,
         ),
       14_000,
     )

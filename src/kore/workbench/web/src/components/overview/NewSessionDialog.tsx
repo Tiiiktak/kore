@@ -128,11 +128,12 @@ export function NewSessionDialog({
     }
   }
 
-  const acpBadge = caps?.agy_acp?.available
-    ? caps.agy_acp.version
-      ? `ACP ${caps.agy_acp.version}`
-      : 'ACP 就绪'
-    : null
+  const acpBadge =
+    provider === 'agy' && caps?.agy_acp?.available
+      ? caps.agy_acp.version
+        ? `ACP ${caps.agy_acp.version}`
+        : 'ACP 就绪'
+      : null
 
   const modeHint =
     effectiveMode === 'structured'
@@ -160,7 +161,7 @@ export function NewSessionDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-[468px]">
         <DialogHeader>
-          <DialogTitle>新建 session</DialogTitle>
+          <DialogTitle>新建会话</DialogTitle>
           <DialogDescription>{modeHint}</DialogDescription>
         </DialogHeader>
 
@@ -186,7 +187,7 @@ export function NewSessionDialog({
                         'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition-colors',
                         selected
                           ? 'border-foreground/30 bg-foreground text-background font-medium'
-                          : 'border-border bg-background text-muted-foreground hover:border-foreground/20 hover:text-foreground',
+                          : 'border-input bg-card dark:bg-background/60 text-muted-foreground hover:border-foreground/20 hover:text-foreground',
                       )}
                       title={`${label} (${ip})`}
                     >
@@ -210,7 +211,7 @@ export function NewSessionDialog({
 
           {/* Session name with inline prefix */}
           <Field label="名称">
-            <div className="border-input bg-background focus-within:border-ring focus-within:ring-ring/40 flex items-center rounded-md border px-2.5 transition-shadow focus-within:ring-2">
+            <div className="border-input bg-card dark:bg-background/60 focus-within:border-ring focus-within:ring-ring/50 flex h-9 items-center rounded-lg border px-2.5 transition-colors focus-within:ring-3">
               <span className="shrink-0 font-mono text-xs text-muted-foreground select-none">
                 {prefix}
               </span>
@@ -220,7 +221,7 @@ export function NewSessionDialog({
                 placeholder="worker1"
                 autoFocus
                 onKeyDown={(e) => e.key === 'Enter' && submit()}
-                className="h-9 min-w-0 flex-1 bg-transparent pl-0.5 text-sm text-foreground placeholder:text-muted-foreground outline-none"
+                className="h-full min-w-0 flex-1 bg-transparent pl-0.5 text-sm text-foreground placeholder:text-muted-foreground outline-none"
               />
             </div>
           </Field>
@@ -273,7 +274,9 @@ export function NewSessionDialog({
 
           {/* Working directory */}
           <Field label="工作目录">
-            <DirPicker nodeIp={node} value={cwd} onChange={setCwd} disabled={!node} />
+            <div className="[&>button]:h-9 [&>button]:border-input [&>button]:bg-card [&>button]:font-normal [&>button]:dark:bg-background/60 [&>button]:hover:bg-accent/50">
+              <DirPicker nodeIp={node} value={cwd} onChange={setCwd} disabled={!node} />
+            </div>
           </Field>
 
           {/* Compact role note */}
@@ -283,7 +286,7 @@ export function NewSessionDialog({
               onChange={(e) => setRole(e.target.value)}
               placeholder="用途或任务说明"
               onKeyDown={(e) => e.key === 'Enter' && submit()}
-              className="h-8.5 text-sm"
+              className="h-9 bg-card text-sm dark:bg-background/60"
             />
           </Field>
         </div>

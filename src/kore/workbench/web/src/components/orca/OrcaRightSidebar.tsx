@@ -172,7 +172,7 @@ export function OrcaRightSidebar() {
       />
 
       {/* Top 3-tab segmented strip */}
-      <div className="border-border/60 flex h-[36px] shrink-0 items-center gap-1 border-b px-2">
+      <div className="border-border/60 flex h-[var(--chrome-header-h)] shrink-0 items-center gap-1 border-b px-2">
         <div className="bg-muted/80 flex min-w-0 flex-1 items-center gap-0.5 rounded-md p-0.5">
           {TABS.map((t) => {
             const Icon = t.icon
@@ -184,10 +184,10 @@ export function OrcaRightSidebar() {
                 onClick={() => paneStore.setRightTab(t.id)}
                 aria-pressed={active}
                 className={cn(
-                  'flex h-6 flex-1 items-center justify-center gap-1 rounded-sm px-1.5 text-[11.5px] font-medium transition-colors',
+                  'flex h-6 flex-1 items-center justify-center gap-1 rounded-sm border px-1.5 text-[11.5px] font-medium transition-colors',
                   active
-                    ? 'bg-background text-foreground shadow-2xs'
-                    : 'text-muted-foreground hover:text-foreground',
+                    ? 'bg-[var(--segment-active)] border-[var(--segment-active-border)] text-foreground shadow-2xs'
+                    : 'border-transparent text-muted-foreground hover:text-foreground',
                 )}
               >
                 <Icon className="size-3 shrink-0" />
@@ -258,13 +258,22 @@ function FilesInspectorTab({
   activeSessionCwd?: string
   prefix: string
 }) {
-  const [roots, setRoots] = useState<FsRoot[]>([])
-  const [selectedRoot, setSelectedRoot] = useState('')
-  const [childrenMap, setChildrenMap] = useState<Record<string, FsEntry[]>>({})
-  const [expanded, setExpanded] = useState<Record<string, boolean>>({})
-  const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean>>({})
-  const [loadingRoots, setLoadingRoots] = useState(false)
-  const [error, setError] = useState('')
+  const [rootsState, setRootsState] = useState<{
+    key: string
+    roots: FsRoot[]
+    error: string
+  }>({ key: '', roots: [], error: '' })
+  const [selectedRootState, setSelectedRootState] = useState<{ nodeIp: string; path: string }>({
+    nodeIp: '',
+    path: '',
+  })
+  const [treeState, setTreeState] = useState<{
+    key: string
+    childrenMap: Record<string, FsEntry[]>
+    expanded: Record<string, boolean>
+    loadingDirs: Record<string, boolean>
+    error: string
+  }>({ key: '', childrenMap: {}, expanded: {}, loadingDirs: {}, error: '' })
   const [refreshTick, setRefreshTick] = useState(0)
 
   const bareSessionName = useMemo(() => {
@@ -274,79 +283,130 @@ function FilesInspectorTab({
       : activeSessionName
   }, [activeSessionName, prefix])
 
-  // Fetch roots whenever nodeIp or refreshTick changes
+  const rootsKey = nodeIp ? `${nodeIp}\0${bareSessionName}\0${activeSessionCwd || ''}\0${refreshTick}` : ''
+  const roots = nodeIp && rootsState.key.startsWith(`${nodeIp}\0`) ? rootsState.roots : []
+  const selectedRoot = nodeIp && selectedRootState.nodeIp === nodeIp ? selectedRootState.path : ''
+  const loadingRoots = Boolean(rootsKey && rootsState.key !== rootsKey)
+  const rootsError = rootsState.key === rootsKey ? rootsState.error : ''
+
+  // Fetch roots whenever nodeIp, active session context, or refreshTick changes
   useEffect(() => {
-    if (!nodeIp) {
-      setRoots([])
-      setSelectedRoot('')
-      return
-    }
+    if (!nodeIp || !rootsKey) return
     let alive = true
-    setLoadingRoots(true)
-    setError('')
     kFsRoots(nodeIp)
       .then((res) => {
         if (!alive) return
         if (!res.ok) throw new Error(res.error || '无法读取目录根')
         const list = res.roots || []
-        setRoots(list)
+        setRootsState({ key: rootsKey, roots: list, error: '' })
         // Prefer the active session's live cwd root
         const matched =
           list.find((r) => bareSessionName && String(r.label || '').split(' · ')[0] === bareSessionName) ||
           list.find((r) => activeSessionCwd && r.path === activeSessionCwd) ||
           list[0]
-        setSelectedRoot((prev) => {
-          if (matched) return matched.path
-          if (prev && list.some((r) => r.path === prev)) return prev
-          return list[0]?.path || ''
+        setSelectedRootState((prev) => {
+          const prevPath = prev.nodeIp === nodeIp ? prev.path : ''
+          if (matched) return { nodeIp, path: matched.path }
+          if (prevPath && list.some((r) => r.path === prevPath)) return { nodeIp, path: prevPath }
+          return { nodeIp, path: list[0]?.path || '' }
         })
       })
       .catch((e) => {
-        if (alive) setError((e as Error).message)
-      })
-      .finally(() => {
-        if (alive) setLoadingRoots(false)
+        if (alive) setRootsState({ key: rootsKey, roots: [], error: (e as Error).message })
       })
     return () => {
       alive = false
     }
-  }, [nodeIp, bareSessionName, activeSessionCwd, refreshTick])
+  }, [nodeIp, rootsKey, bareSessionName, activeSessionCwd])
 
-  const loadDir = useCallback(
+  const treeKey = nodeIp && selectedRoot ? `${nodeIp}\0${selectedRoot}\0${refreshTick}` : ''
+  const activeTree =
+    treeState.key === treeKey
+      ? treeState
+      : { key: treeKey, childrenMap: {}, expanded: {}, loadingDirs: {}, error: '' }
+  const { childrenMap, expanded, loadingDirs } = activeTree
+  const error = rootsError || activeTree.error
+
+  const loadSubdir = useCallback(
     async (dirPath: string) => {
-      if (!nodeIp || !dirPath) return
-      setLoadingDirs((prev) => ({ ...prev, [dirPath]: true }))
+      if (!nodeIp || !dirPath || !treeKey) return
+      setTreeState((prev) => {
+        const base =
+          prev.key === treeKey
+            ? prev
+            : { key: treeKey, childrenMap: {}, expanded: {}, loadingDirs: {}, error: '' }
+        return { ...base, loadingDirs: { ...base.loadingDirs, [dirPath]: true } }
+      })
       try {
         const res = await kFsList(nodeIp, dirPath)
         if (!res.ok) throw new Error(res.error || '读取目录失败')
-        setChildrenMap((prev) => ({ ...prev, [dirPath]: sortEntries(res.entries || []) }))
-        setError('')
+        const sorted = sortEntries(res.entries || [])
+        setTreeState((prev) => {
+          if (prev.key !== treeKey) return prev
+          return {
+            ...prev,
+            childrenMap: { ...prev.childrenMap, [dirPath]: sorted },
+            loadingDirs: { ...prev.loadingDirs, [dirPath]: false },
+            error: '',
+          }
+        })
       } catch (e) {
-        setError((e as Error).message)
-      } finally {
-        setLoadingDirs((prev) => ({ ...prev, [dirPath]: false }))
+        const msg = (e as Error).message
+        setTreeState((prev) => {
+          if (prev.key !== treeKey) return prev
+          return {
+            ...prev,
+            loadingDirs: { ...prev.loadingDirs, [dirPath]: false },
+            error: msg,
+          }
+        })
       }
     },
-    [nodeIp],
+    [nodeIp, treeKey],
   )
 
-  // Reset tree and load root listing when selectedRoot / nodeIp / refreshTick changes
+  // Load root listing whenever nodeIp, selectedRoot, or refreshTick changes
   useEffect(() => {
-    if (!nodeIp || !selectedRoot) {
-      setChildrenMap({})
-      setExpanded({})
-      return
+    if (!nodeIp || !selectedRoot || !treeKey) return
+    let alive = true
+    kFsList(nodeIp, selectedRoot)
+      .then((res) => {
+        if (!alive) return
+        if (!res.ok) throw new Error(res.error || '读取目录失败')
+        setTreeState({
+          key: treeKey,
+          childrenMap: { [selectedRoot]: sortEntries(res.entries || []) },
+          expanded: {},
+          loadingDirs: { [selectedRoot]: false },
+          error: '',
+        })
+      })
+      .catch((e) => {
+        if (!alive) return
+        setTreeState({
+          key: treeKey,
+          childrenMap: {},
+          expanded: {},
+          loadingDirs: { [selectedRoot]: false },
+          error: (e as Error).message,
+        })
+      })
+    return () => {
+      alive = false
     }
-    setChildrenMap({})
-    setExpanded({})
-    void loadDir(selectedRoot)
-  }, [nodeIp, selectedRoot, refreshTick, loadDir])
+  }, [nodeIp, selectedRoot, treeKey])
 
   const toggleDir = (dirPath: string) => {
     const nextOpen = !expanded[dirPath]
-    setExpanded((prev) => ({ ...prev, [dirPath]: nextOpen }))
+    setTreeState((prev) => {
+      const base =
+        prev.key === treeKey
+          ? prev
+          : { key: treeKey, childrenMap: {}, expanded: {}, loadingDirs: {}, error: '' }
+      return { ...base, expanded: { ...base.expanded, [dirPath]: nextOpen } }
+    })
     if (nextOpen && !childrenMap[dirPath]) {
-      void loadDir(dirPath)
+      void loadSubdir(dirPath)
     }
   }
 
@@ -366,7 +426,10 @@ function FilesInspectorTab({
   }
 
   const rootEntries = selectedRoot ? childrenMap[selectedRoot] : undefined
-  const isRootLoading = loadingRoots || (selectedRoot ? !!loadingDirs[selectedRoot] : false)
+  const isRootLoading =
+    loadingRoots ||
+    (Boolean(selectedRoot) &&
+      ((rootEntries === undefined && !activeTree.error) || !!loadingDirs[selectedRoot]))
 
   const renderTree = (dirPath: string, depth: number): ReactNode => {
     const items = childrenMap[dirPath]
@@ -457,7 +520,11 @@ function FilesInspectorTab({
       <div className="border-border/60 flex shrink-0 flex-col gap-1.5 border-b p-2">
         <div className="flex items-center gap-1">
           <div className="min-w-0 flex-1">
-            <Select value={selectedRoot} onValueChange={setSelectedRoot} disabled={!roots.length}>
+            <Select
+              value={selectedRoot}
+              onValueChange={(path) => setSelectedRootState({ nodeIp, path })}
+              disabled={!roots.length}
+            >
               <SelectTrigger className="h-7 w-full text-xs">
                 <SelectValue placeholder={loadingRoots ? '加载目录…' : '选择根目录'} />
               </SelectTrigger>

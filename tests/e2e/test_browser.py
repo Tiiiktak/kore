@@ -74,7 +74,7 @@ def test_new_session_dialog_dirpicker_browses_and_refuses_secrets(chrome):
         os.makedirs(os.path.join(work, "alpha"))
         os.makedirs(os.path.join(work, ".ssh"))
         pg, errs = open_page(chrome, b)
-        pg.get_by_role("button", name="新建 session").first.click()
+        pg.get_by_role("button", name="新建会话").first.click()
         pg.wait_for_timeout(800)
         # the picker talks to /fs/roots?cwd=1 — assert on the traffic, not on fragile labels
         urls = []
@@ -155,7 +155,7 @@ def test_sidebar_dropdown_menu_never_displaces_on_hover(chrome):
         before = menu.bounding_box()
         assert before is not None and before["x"] > 20 and before["y"] > 20, before
 
-        kill_item = menu.get_by_text("结束 session").first
+        kill_item = menu.get_by_text("结束会话").first
         kill_item.hover()
         pg.wait_for_timeout(250)
         after = menu.bounding_box()
@@ -166,11 +166,29 @@ def test_sidebar_dropdown_menu_never_displaces_on_hover(chrome):
 
         # Also check NewSessionDialog does not duplicate the local node label ("本机 本机")
         pg.keyboard.press("Escape")
-        pg.get_by_role("button", name="新建 session").first.click()
+        pg.get_by_role("button", name="新建会话").first.click()
         dialog = pg.locator("[role='dialog']").first
         dialog.wait_for(timeout=5000)
         dialog_txt = dialog.inner_text()
         assert "本机\n本机" not in dialog_txt and "本机 本机" not in dialog_txt, dialog_txt
+        pg.keyboard.press("Escape")
+
+        # SettingsMenu opens cleanly to the right of AppRail (never clipped at x=0) and omits dead 标签分组
+        pg.get_by_role("button", name="设置").first.click()
+        popover = pg.locator("[data-slot='popover-content']").first
+        popover.wait_for(timeout=5000)
+        pg.wait_for_timeout(150)
+        pbox = popover.bounding_box()
+        assert pbox is not None and pbox["x"] >= 40, f"SettingsMenu clipped at left edge: {pbox}"
+        assert "标签分组" not in popover.inner_text()
+        pg.keyboard.press("Escape")
+
+        # Switching to Overview hides redundant sidebars (only the 44px AppRail <aside> remains)
+        pg.get_by_role("button", name="集群总览").first.click()
+        pg.wait_for_timeout(200)
+        assert pg.locator("aside").count() == 1, "Overview should hide left/right sidebars leaving only AppRail"
+        rail_box = pg.locator("aside").first.bounding_box()
+        assert rail_box is not None and rail_box["width"] <= 52, f"expected only narrow AppRail: {rail_box}"
         assert [e for e in errs if "favicon" not in e] == []
         pg.close()
 

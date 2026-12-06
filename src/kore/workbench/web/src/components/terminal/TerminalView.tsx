@@ -5,6 +5,16 @@ import { MobileInput } from './MobileInput'
 import { useKeyboardInset } from '@/hooks/useKeyboardInset'
 import { BrandMark } from '@/components/BrandMark'
 
+// Bare backend session states are already surfaced via tab dots and sidebar badges; suppress
+// them from the terminal canvas overlay so they never clutter or cover prompts.
+const SUPPRESSED_TERM_STATES = new Set(['idle', 'busy', 'waiting', 'done'])
+
+function formatTermStatus(msg: string): string {
+  const text = msg.trim()
+  if (!text || SUPPRESSED_TERM_STATES.has(text.toLowerCase())) return ''
+  return text
+}
+
 // Mounts the imperative terminal engine into a ref'd host. Keyed by winId upstream so the host
 // survives re-renders (layout changes only reposition it). `focused` gates keyboard input;
 // fit is debounced so split/sash drags don't spam the backend with resize calls. On mobile a
@@ -43,8 +53,16 @@ export function TerminalView({
   useEffect(() => {
     const host = hostRef.current
     if (!host) return
+    setStatus('')
     setReady(false)
-    const engine = createKoreTerminal(host, { node_ip: nodeIp, name, writable, window: tmuxWindow, pane: tmuxPane }, setStatus, winId, setCtrlArmed, () => setReady(true))
+    const engine = createKoreTerminal(
+      host,
+      { node_ip: nodeIp, name, writable, window: tmuxWindow, pane: tmuxPane },
+      (msg) => setStatus(formatTermStatus(msg)),
+      winId,
+      setCtrlArmed,
+      () => setReady(true),
+    )
     engineRef.current = engine
     // On mobile, keep the window logically focused (so compose/key-row sends pass the input
     // gate) but don't DOM-focus xterm (that would aim the soft keyboard at the wrong surface).
@@ -100,7 +118,9 @@ export function TerminalView({
           </div>
         )}
         {status && (
-          <div className="pointer-events-none absolute bottom-1 left-2.5 z-[2] font-mono text-[10px] text-[#8a8a8a]">{status}</div>
+          <div className="pointer-events-none absolute right-3 bottom-2 z-[2] rounded-md border border-white/[0.08] bg-[#141416]/90 px-2 py-0.5 font-mono text-[10px] text-zinc-300 shadow-sm backdrop-blur-xs">
+            {status}
+          </div>
         )}
       </div>
       {/* status bar sits ABOVE the mobile key row (which floats on top of the soft keyboard) */}

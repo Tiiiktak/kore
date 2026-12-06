@@ -60,13 +60,31 @@ function RailButton({
 export function AppRail() {
   const pane = usePaneState()
   useSeenVersion()
-  const { roster, fetchedAt } = useRosterCtx()
+  const { roster, error, fetchedAt } = useRosterCtx()
   const visible = paneStore.visibleSessionKeys()
 
   const sessions = roster?.sessions || []
   const needsYou = sessions.some((s) => effectiveState(s, visible, fetchedAt) === 'waiting')
   const doneSomewhere = !needsYou && sessions.some((s) => effectiveState(s, visible, fetchedAt) === 'done')
   const version = roster?.version || ''
+  const hasDegradedNodes = Boolean(
+    roster?.stale || (roster?.unreachable_nodes && roster.unreachable_nodes.length > 0),
+  )
+  const healthDotCls = error
+    ? 'bg-[var(--bad)]'
+    : hasDegradedNodes
+      ? 'bg-[var(--warn)]'
+      : 'bg-[var(--ok)]'
+  const healthHint = error
+    ? `连接异常 · ${error}`
+    : hasDegradedNodes
+      ? `部分节点离线或数据过期${version ? ` · ${version}` : ''}`
+      : version
+        ? `版本与升级 · ${version}`
+        : '版本与升级'
+  const inOverview = pane.mainMode === 'overview'
+  const leftVisible = !inOverview && pane.leftOpen
+  const rightVisible = !inOverview && pane.rightOpen
 
   return (
     <aside
@@ -109,7 +127,7 @@ export function AppRail() {
               background: 'var(--st-waiting)',
               boxShadow: '0 0 0 2px var(--worktree-sidebar)',
             }}
-            aria-label="有 session 需要你回复"
+            aria-label="有会话需要你回复"
           />
         ) : doneSomewhere ? (
           <span
@@ -118,7 +136,7 @@ export function AppRail() {
               background: 'var(--st-done)',
               boxShadow: '0 0 0 2px var(--worktree-sidebar)',
             }}
-            aria-label="有 session 刚完成"
+            aria-label="有会话刚完成"
           />
         ) : null}
       </RailButton>
@@ -143,17 +161,31 @@ export function AppRail() {
       <div className="bg-[var(--worktree-sidebar-border)] mb-0.5 h-px w-5" />
 
       <RailButton
-        label={pane.leftOpen ? '隐藏左侧会话栏 (⌘B)' : '展开左侧会话栏 (⌘B)'}
-        active={pane.leftOpen}
-        onClick={() => paneStore.toggleLeft()}
+        label={leftVisible ? '隐藏左侧会话栏 (⌘B)' : '展开左侧会话栏 (⌘B)'}
+        active={leftVisible}
+        onClick={() => {
+          if (inOverview) {
+            paneStore.setMainMode('workbench')
+            paneStore.setLeftOpen(true)
+          } else {
+            paneStore.toggleLeft()
+          }
+        }}
       >
         <PanelLeft className="size-[17px]" />
       </RailButton>
 
       <RailButton
-        label={pane.rightOpen ? '隐藏右侧检查器 (⌘\\)' : '展开右侧检查器 (⌘\\)'}
-        active={pane.rightOpen}
-        onClick={() => paneStore.toggleRight()}
+        label={rightVisible ? '隐藏右侧检查器 (⌘\\)' : '展开右侧检查器 (⌘\\)'}
+        active={rightVisible}
+        onClick={() => {
+          if (inOverview) {
+            paneStore.setMainMode('workbench')
+            paneStore.setRightOpen(true)
+          } else {
+            paneStore.toggleRight()
+          }
+        }}
       >
         <PanelRight className="size-[17px]" />
       </RailButton>
@@ -166,19 +198,16 @@ export function AppRail() {
         <Terminal className="size-[17px]" />
       </RailButton>
 
-      <SettingsMenu />
+      <SettingsMenu placement="rail" />
 
-      <Hint label={version ? `版本与升级 · ${version}` : '版本与升级'} side="right">
+      <Hint label={healthHint} side="right">
         <button
           type="button"
           onClick={() => setUi({ system: true })}
-          aria-label="版本与升级"
+          aria-label={healthHint}
           className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex h-6 w-8 items-center justify-center rounded-md text-[10px] font-medium tabular-nums transition-colors"
         >
-          <span
-            className="size-1.5 rounded-full bg-[var(--ok)]"
-            aria-hidden
-          />
+          <span className={cn('size-1.5 rounded-full', healthDotCls)} aria-hidden />
         </button>
       </Hint>
     </aside>

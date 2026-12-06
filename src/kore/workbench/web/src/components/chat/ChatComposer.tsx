@@ -295,7 +295,7 @@ export function ChatComposer({
           <button
             type="button"
             aria-label="显示与刷新"
-            className="flex size-7 items-center justify-center rounded-md text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground"
+            className="flex size-7 shrink-0 items-center justify-center rounded-md text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground"
           >
             <SlidersHorizontal className="size-3.5" />
           </button>
@@ -348,7 +348,7 @@ export function ChatComposer({
       className={cn('bg-chat-canvas shrink-0 px-3 pt-1 sm:px-5', className)}
       style={{ paddingBottom: 'max(12px, env(safe-area-inset-bottom, 0px))' }}
     >
-      <div className="mx-auto flex w-full max-w-[46rem] flex-col gap-2">
+      <div className="@container mx-auto flex w-full max-w-[46rem] flex-col gap-2">
         {/* Docked Orca Subagents / Workers & Task Checklist strips */}
         {onOpenSubagent && (subagents.length > 0 || activeBackgroundTasks.length > 0) && (
           <SubagentDock
@@ -495,7 +495,7 @@ export function ChatComposer({
               <Lock className="size-3.5 shrink-0" />
               <span className="truncate">当前会话为只读模式</span>
               {pillText && (
-                <span className="hidden truncate text-[11px] opacity-75 sm:inline">· {pillText}</span>
+                <span className="hidden truncate text-[11px] opacity-75 @[420px]:inline">· {pillText}</span>
               )}
             </div>
             <div className="flex shrink-0 items-center gap-1">
@@ -596,21 +596,23 @@ export function ChatComposer({
                   )}
 
                   {/* Inspectable Main-Session Binding Provenance Badge */}
-                  <BindingBadge
-                    provider={provider}
-                    runtime={runtime}
-                    providerSessionId={providerSessionId}
-                    bindingSource={bindingSource}
-                    bindingVerified={bindingVerified}
-                    paneId={paneId}
-                    sessionTitle={sessionTitle}
-                    subagentCount={subagents.length}
-                  />
+                  <span className="hidden shrink-0 @[500px]:inline-flex">
+                    <BindingBadge
+                      provider={provider}
+                      runtime={runtime}
+                      providerSessionId={providerSessionId}
+                      bindingSource={bindingSource}
+                      bindingVerified={bindingVerified}
+                      paneId={paneId}
+                      sessionTitle={sessionTitle}
+                      subagentCount={subagents.length}
+                    />
+                  </span>
 
                   {/* Permission mode chip */}
                   {permissionMode && (
                     <span
-                      className="hidden max-w-28 truncate rounded-md bg-muted/70 px-1.5 py-0.5 text-[11px] text-chat-foreground-faint sm:inline-block"
+                      className="hidden max-w-28 shrink-0 truncate rounded-md bg-muted/70 px-1.5 py-0.5 text-[11px] text-chat-foreground-faint @[580px]:inline-block"
                       title={`权限模式: ${permissionMode}`}
                     >
                       {permissionMode}
@@ -620,7 +622,7 @@ export function ChatComposer({
                   {/* Foreground non-agent process indicator */}
                   {awayCmd && (
                     <span
-                      className="hidden max-w-24 truncate rounded-md bg-[var(--warn-bg)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--warn)] md:inline-block"
+                      className="hidden max-w-24 shrink-0 truncate rounded-md bg-[var(--warn-bg)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--warn)] @[640px]:inline-block"
                       title={`终端前台运行: ${awayCmd}`}
                     >
                       {awayCmd}
@@ -634,7 +636,7 @@ export function ChatComposer({
                         <button
                           type="button"
                           aria-label="斜杠命令"
-                          className="flex size-7 items-center justify-center rounded-md text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground"
+                          className="flex size-7 shrink-0 items-center justify-center rounded-md text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground"
                         >
                           <Slash className="size-3.5" />
                         </button>
@@ -691,7 +693,7 @@ export function ChatComposer({
                             disabled={handoffing}
                             aria-label="运行时交接"
                             className={cn(
-                              'flex size-7 items-center justify-center rounded-md text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground disabled:opacity-50',
+                              'flex size-7 shrink-0 items-center justify-center rounded-md text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground disabled:opacity-50',
                               !hasSessionId && 'opacity-55',
                             )}
                           >

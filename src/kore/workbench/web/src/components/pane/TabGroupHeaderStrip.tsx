@@ -226,7 +226,7 @@ export function TabGroupHeaderStrip({
 
   return (
     <div
-      className="border-border/60 bg-[var(--tab-bar,var(--card))] flex h-[36px] shrink-0 items-center gap-1 border-b px-1.5 select-none"
+      className="border-border/60 bg-[var(--tab-bar,var(--card))] flex h-[var(--chrome-header-h)] shrink-0 items-center gap-1 border-b px-1.5 select-none"
       onDragOver={(e) => {
         const types = Array.from(e.dataTransfer.types || [])
         if (types.includes(KORE_TAB_MIME) || types.includes(KORE_SESSION_MIME)) {
@@ -242,7 +242,11 @@ export function TabGroupHeaderStrip({
       onDrop={handleStripDrop}
     >
       {/* Scrollable pill tabs + inline `+` button */}
-      <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none]">
+      <div
+        role="tablist"
+        aria-label="标签页"
+        className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none]"
+      >
         {group.tabIds.map((tabId, idx) => {
           const tab = tabs[tabId]
           if (!tab) return null
@@ -397,8 +401,8 @@ export function TabGroupHeaderStrip({
               className={cn(
                 'inline-flex h-[18px] items-center gap-1 rounded-[4px] px-2 transition-colors',
                 activeTab.kind === 'chat'
-                  ? 'bg-background text-foreground font-medium shadow-2xs'
-                  : 'text-muted-foreground hover:text-foreground',
+                  ? 'bg-[var(--segment-active)] border border-[var(--segment-active-border)] text-foreground font-medium shadow-2xs'
+                  : 'border border-transparent text-muted-foreground hover:text-foreground',
               )}
             >
               <MessageSquare className="size-3 text-[var(--claude)]" />
@@ -411,8 +415,8 @@ export function TabGroupHeaderStrip({
               className={cn(
                 'inline-flex h-[18px] items-center gap-1 rounded-[4px] px-2 transition-colors',
                 activeTab.kind === 'terminal'
-                  ? 'bg-background text-foreground font-medium shadow-2xs'
-                  : 'text-muted-foreground hover:text-foreground',
+                  ? 'bg-[var(--segment-active)] border border-[var(--segment-active-border)] text-foreground font-medium shadow-2xs'
+                  : 'border border-transparent text-muted-foreground hover:text-foreground',
               )}
             >
               <Terminal className="size-3" />

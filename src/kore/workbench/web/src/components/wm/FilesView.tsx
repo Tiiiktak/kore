@@ -97,9 +97,9 @@ function fmtSize(n: number): string {
   } while (n >= 1024 && i < u.length - 1)
   return (n < 10 ? n.toFixed(1) : Math.round(n)) + ' ' + u[i]
 }
-function fmtAge(t: number): string {
+function fmtAge(t: number, nowSec: number): string {
   if (!t) return ''
-  const s = Math.max(0, Date.now() / 1000 - t)
+  const s = Math.max(0, nowSec - t)
   if (s < 60) return '刚刚'
   if (s < 3600) return Math.floor(s / 60) + ' 分钟前'
   if (s < 86400) return Math.floor(s / 3600) + ' 小时前'
@@ -133,13 +133,17 @@ function extOf(name: string): string {
   return i > 0 ? name.slice(i + 1).toLowerCase() : ''
 }
 const isImage = (name: string) => IMG_EXT.has(extOf(name))
-function iconFor(n: FNode, open: boolean) {
-  if (n.kind === 'dir') return open ? FolderOpen : Folder
-  const e = extOf(n.name)
-  if (IMG_EXT.has(e)) return ImageIcon
-  if (CODE_EXT.has(e)) return FileCode
-  if (TEXT_EXT.has(e)) return FileText
-  return FileIcon
+
+function NodeTypeIcon({ node, open }: { node: FNode; open: boolean }) {
+  const cls = cn('size-4 shrink-0', node.kind === 'dir' ? 'text-info' : 'text-muted-foreground')
+  if (node.kind === 'dir') {
+    return open ? <FolderOpen className={cls} /> : <Folder className={cls} />
+  }
+  const e = extOf(node.name)
+  if (IMG_EXT.has(e)) return <ImageIcon className={cls} />
+  if (CODE_EXT.has(e)) return <FileCode className={cls} />
+  if (TEXT_EXT.has(e)) return <FileText className={cls} />
+  return <FileIcon className={cls} />
 }
 function highlight(text: string, name: string): string | null {
   if (text.length > 120_000) return null // too big to highlight snappily — show plain
@@ -185,6 +189,7 @@ function setChildren(tree: FNode[], path: string, kids: FNode[]): FNode[] {
 // Row actions, provided down to the (stable, top-level) Row renderer via context so a
 // right-click menu can act without react-arborist having to thread callbacks through.
 interface RowActions {
+  nowSec: number
   openFile: (n: FNode) => void
   onRename: (n: FNode) => void
   onDelete: (n: FNode) => void
@@ -223,6 +228,7 @@ export function FilesView({
   const imgUrlRef = useRef<string | null>(null)
   const [box, setBox] = useState({ w: 0, h: 0 })
   const [dragOver, setDragOver] = useState(false)
+  const [nowSec, setNowSec] = useState(() => Date.now() / 1000)
 
   // Write dialogs / progress.
   const [renameFor, setRenameFor] = useState<FNode | null>(null)
@@ -251,6 +257,7 @@ export function FilesView({
       loadingRef.current.add(path)
       try {
         const d = await apiGet<ListResp>(q('list?path=' + encodeURIComponent(path)))
+        setNowSec(Date.now() / 1000)
         const kids = d.ok ? toNodes(d.entries, path) : []
         if (path === base) {
           setErr(d.ok ? '' : d.error || '读取失败')
@@ -287,8 +294,7 @@ export function FilesView({
     const el = leftRef.current
     if (!el) return
     const ro = new ResizeObserver(() => {
-      const r = el.getBoundingClientRect()
-      setBox({ w: r.width, h: r.height })
+      setBox({ w: el.clientWidth, h: el.clientHeight })
     })
     ro.observe(el)
     return () => ro.disconnect()
@@ -361,7 +367,9 @@ export function FilesView({
   }
 
   const openFileRef = useRef(openFile)
-  openFileRef.current = openFile
+  useEffect(() => {
+    openFileRef.current = openFile
+  })
 
   // Auto-open & preview `selectedFile` when provided (e.g., clicked from right file inspector).
   useEffect(() => {
@@ -545,6 +553,7 @@ export function FilesView({
   }
 
   const actions: RowActions = {
+    nowSec,
     openFile: (n) => openFile(n),
     onRename: (n) => {
       setRenameFor(n)
@@ -681,7 +690,17 @@ export function FilesView({
           </div>
 
           <div className={cn('bg-card flex min-w-0 flex-1 flex-col', mobile && !sel && 'hidden')}>
-            {!sel && <div className="text-muted-foreground p-8 text-center text-sm">选一个文件预览</div>}
+            {!sel && (
+              <div className="flex flex-1 flex-col items-center justify-center gap-2.5 p-8 text-center">
+                <div className="bg-muted/60 text-muted-foreground/75 flex size-11 items-center justify-center rounded-xl border border-border/60">
+                  <FileText className="size-5" />
+                </div>
+                <div className="flex flex-col gap-1">
+                  <div className="text-foreground/85 text-sm font-medium">选择一个文件以预览</div>
+                  <div className="text-muted-foreground text-xs">支持代码高亮、图片查看，以及拖拽文件到左侧上传</div>
+                </div>
+              </div>
+            )}
             {sel && (
               <>
                 <div className="flex h-9 shrink-0 items-center gap-2 px-3">
@@ -702,7 +721,7 @@ export function FilesView({
                     {sel.name}
                   </span>
                   <span className="text-muted-foreground mr-auto shrink-0 text-[11px] tabular-nums">
-                    {fmtSize(sel.size)} · {fmtAge(sel.mtime)}
+                    {fmtSize(sel.size)} · {fmtAge(sel.mtime, nowSec)}
                   </span>
                   <button
                     onClick={() => onDownload(sel)}
@@ -851,8 +870,7 @@ function Row({ node, style }: NodeRendererProps<FNode>) {
   const d = node.data
   const dir = d.kind === 'dir'
   const actions = useContext(RowCtx)
-  const Icon = iconFor(d, node.isOpen)
-  const fresh = !dir && d.mtime && Date.now() / 1000 - d.mtime < 300
+  const fresh = !dir && !!d.mtime && actions != null && actions.nowSec - d.mtime < 300
   return (
     <ContextMenu>
       <ContextMenuTrigger asChild>
@@ -860,7 +878,7 @@ function Row({ node, style }: NodeRendererProps<FNode>) {
           style={style}
           title={d.name + (d.target ? ' → ' + d.target : '')}
           className={cn(
-            'flex h-7 cursor-pointer items-center gap-1 rounded-md pr-2 text-[13px]',
+            'flex h-7 w-full min-w-0 cursor-pointer items-center gap-1 overflow-hidden rounded-md pr-2.5 text-[13px]',
             node.isSelected ? 'bg-accent text-foreground' : 'hover:bg-accent/60',
             d.broken && 'text-muted-foreground line-through',
           )}
@@ -868,13 +886,13 @@ function Row({ node, style }: NodeRendererProps<FNode>) {
           <span className="text-muted-foreground flex size-4 shrink-0 items-center justify-center">
             {dir && (node.isOpen ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />)}
           </span>
-          <Icon className={cn('size-4 shrink-0', dir ? 'text-info' : 'text-muted-foreground')} />
-          <span className={cn('min-w-0 flex-1 truncate', dir && 'font-medium')}>
+          <NodeTypeIcon node={d} open={node.isOpen} />
+          <span className={cn('min-w-0 flex-1 truncate pr-2', dir && 'font-medium')}>
             {d.name}
-            {fresh && (
-              <span className="ml-1.5 inline-block size-1.5 rounded-full align-middle" style={{ background: 'var(--brand)' }} />
-            )}
           </span>
+          {fresh && (
+            <span className="size-1.5 shrink-0 rounded-full" style={{ background: 'var(--brand)' }} />
+          )}
           {!dir && <span className="text-muted-foreground shrink-0 text-[11px] tabular-nums">{fmtSize(d.size)}</span>}
         </div>
       </ContextMenuTrigger>
