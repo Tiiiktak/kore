@@ -1146,6 +1146,10 @@ class AcpSession:
         return self.client.alive
 
     @property
+    def pid(self) -> int | None:
+        return self.client.pid
+
+    @property
     def busy(self) -> bool:
         return self._busy
 

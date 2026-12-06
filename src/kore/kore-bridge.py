@@ -1096,7 +1096,7 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
             seen_names = {s["name"] for s in sessions if s["node_ip"] == ip}
             for sr in extra.get("structured") or []:
                 sname = str(sr.get("name") or "").strip()
-                if not sname:
+                if not sname or str(sr.get("state") or "").strip().lower() == "ended":
                     continue
                 full = sname if sname.startswith(TMUX_PREFIX) else TMUX_PREFIX + sname
                 if full in seen_names:
@@ -1544,7 +1544,7 @@ def kore_stop(node_ip: str, name: str) -> dict[str, Any]:
                 return {"ok": True, "name": name, "action": "stopped"}
             return {"ok": False, "error": (r["stdout"] or "kill-session failed").strip()}
         # Try stopping structured or native-pty session if not in tmux
-        sr = node_runtime_call(node_ip, "chat_stop", {"session": name}, timeout=15)
+        sr = node_runtime_call(node_ip, "chat_stop", {"session": name, "remove": True}, timeout=15)
         if sr.get("ok"):
             unregister(name)
             return {"ok": True, "name": name, "action": "stopped", "runtime": "structured"}

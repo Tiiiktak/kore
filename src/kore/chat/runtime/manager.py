@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import tempfile
 import threading
 import time
@@ -570,6 +571,9 @@ class StructuredSessionManager:
                 if is_fork:
                     meta["provider_session_id"] = ""
 
+            # Record live child subprocess PID so cross-process stop can terminate orphans cleanly.
+            meta["child_pid"] = runtime.pid
+
             # Acquire ownership lock on the concrete provider_session_id if discovered.
             actual_psid = meta.get("provider_session_id") or ""
             if actual_psid and actual_psid != pre_lock_sid:
@@ -608,8 +612,8 @@ class StructuredSessionManager:
             return st
         return "ended"
 
-    def list_sessions(self) -> list[dict[str, Any]]:
-        """List all live and persisted structured sessions on this node."""
+    def list_sessions(self, *, include_ended: bool = True) -> list[dict[str, Any]]:
+        """List structured sessions on this node (`include_ended=False` returns active only)."""
         by_name: dict[str, dict[str, Any]] = {}
 
         try:
@@ -633,7 +637,10 @@ class StructuredSessionManager:
                         m["state"] = "ended"
                 by_name[name] = m
 
-        return sorted(by_name.values(), key=lambda x: float(x.get("updated_at") or 0.0), reverse=True)
+        items = list(by_name.values())
+        if not include_ended:
+            items = [m for m in items if str(m.get("state") or "ended").lower() != "ended"]
+        return sorted(items, key=lambda x: float(x.get("updated_at") or 0.0), reverse=True)
 
     def get_session(self, name: str) -> dict[str, Any] | None:
         """Return metadata for a live or persisted session, or ``None`` if absent."""
@@ -911,8 +918,26 @@ class StructuredSessionManager:
             "option_id": option_id,
         }
 
-    def stop_session(self, name: str) -> dict[str, Any]:
-        """Cleanly close a structured session, release its ownership lock, and persist state."""
+    @staticmethod
+    def _terminate_pid(pid: Any) -> None:
+        if not isinstance(pid, int) or pid <= 1 or pid == os.getpid():
+            return
+        if not _pid_alive(pid):
+            return
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+    def _remove_session_files(self, sid: str) -> None:
+        for path in (self._meta_path(sid), self._events_path(sid)):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    def stop_session(self, name: str, *, remove: bool = False) -> dict[str, Any]:
+        """Cleanly close a structured session, release its ownership lock, and persist/remove state."""
         with self._lock:
             rec = self._live.pop(name, None)
 
@@ -920,11 +945,25 @@ class StructuredSessionManager:
             persisted = self._load_meta_by_name(name)
             if persisted is None:
                 raise SessionNotFoundError(f"structured session not found: {name!r}")
+            sid = str(persisted.get("id") or _safe_id(name))
             psid = str(persisted.get("provider_session_id") or "")
             prov = str(persisted.get("provider") or "")
+            self._terminate_pid(persisted.get("child_pid"))
             if psid and prov:
                 self._release_owner_lock(name, prov, psid)
-            return {"ok": True, "name": name, "state": "ended"}
+            if remove:
+                self._remove_session_files(sid)
+            else:
+                updated = dict(persisted)
+                updated["state"] = "ended"
+                updated["owner_lock"] = None
+                updated["child_pid"] = None
+                updated["updated_at"] = round(time.time(), 3)
+                try:
+                    _atomic_write_json(self._meta_path(sid), updated)
+                except OSError:
+                    pass
+            return {"ok": True, "name": name, "state": "ended", "removed": bool(remove)}
 
         try:
             rec.runtime.close()
@@ -934,19 +973,24 @@ class StructuredSessionManager:
             with rec.lock:
                 rec.meta["state"] = "ended"
                 rec.meta["owner_lock"] = None
+                rec.meta["child_pid"] = None
                 rec.turn_done.set()
-                self._persist_meta(rec)
-            self._record_and_broadcast(
-                rec,
-                make_event(
-                    "status",
-                    session_id=name,
-                    provider=rec.provider,
-                    state="ended",
-                    detail="stopped",
-                ),
-            )
-        return {"ok": True, "name": name, "state": "ended"}
+                if not remove:
+                    self._persist_meta(rec)
+            if remove:
+                self._remove_session_files(rec.id)
+            else:
+                self._record_and_broadcast(
+                    rec,
+                    make_event(
+                        "status",
+                        session_id=name,
+                        provider=rec.provider,
+                        state="ended",
+                        detail="stopped",
+                    ),
+                )
+        return {"ok": True, "name": name, "state": "ended", "removed": bool(remove)}
 
     def close_all(self) -> None:
         """Stop all live structured sessions managed by this instance."""

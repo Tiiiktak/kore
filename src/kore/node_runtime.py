@@ -489,9 +489,10 @@ def chat_capabilities(_params: dict[str, Any] | None = None) -> dict[str, Any]:
     return dict(data)
 
 
-def chat_sessions(_params: dict[str, Any] | None = None) -> dict[str, Any]:
+def chat_sessions(params: dict[str, Any] | None = None) -> dict[str, Any]:
+    include_ended = bool((params or {}).get("include_ended", False))
     try:
-        items = get_structured_manager().list_sessions()
+        items = get_structured_manager().list_sessions(include_ended=include_ended)
         return {"ok": True, "sessions": items}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": str(exc), "sessions": []}
@@ -562,9 +563,10 @@ def chat_permission(params: dict[str, Any]) -> dict[str, Any]:
 
 def chat_stop(params: dict[str, Any]) -> dict[str, Any]:
     session = str(params.get("session") or "").strip()
+    remove = bool(params.get("remove", False))
     key = _structured_key(session)
     try:
-        return get_structured_manager().stop_session(key)
+        return get_structured_manager().stop_session(key, remove=remove)
     except SessionNotFoundError:
         return {"ok": False, "error": f"structured session {session!r} not found"}
 

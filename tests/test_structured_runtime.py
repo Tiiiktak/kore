@@ -1176,3 +1176,43 @@ for raw in sys.stdin:
         assert json.loads(res["result"]) == {}
     finally:
         sess.close()
+
+
+def test_stop_session_persists_ended_and_removes_cross_process(
+    tmp_path: Path, mock_acp_script: Path
+) -> None:
+    """Stopping a persisted structured session from a restarted manager must persist ended state,
+    exclude it from active listings, and remove runtime files when remove=True."""
+    rt_dir = tmp_path / "runtime" / "structured"
+    mgr1 = StructuredSessionManager(
+        str(rt_dir),
+        acp_cmd_factory=lambda: [sys.executable, str(mock_acp_script)],
+    )
+    try:
+        meta = mgr1.create_session("kore-test2", "antigravity", str(tmp_path))
+        assert meta["state"] == "idle"
+        assert isinstance(meta.get("child_pid"), int) and meta["child_pid"] > 0
+        # Simulate another live process owning the persisted session (e.g. write-agent vs read-agent)
+        meta_file = rt_dir / "kore-test2.meta.json"
+        raw_meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        raw_meta["owner_pid"] = os.getppid()
+        meta_file.write_text(json.dumps(raw_meta), encoding="utf-8")
+
+        mgr2 = StructuredSessionManager(str(rt_dir))
+        assert [s["name"] for s in mgr2.list_sessions(include_ended=False)] == ["kore-test2"]
+
+        res_end = mgr2.stop_session("kore-test2", remove=False)
+        assert res_end["ok"] is True and res_end["state"] == "ended"
+        assert mgr2.list_sessions(include_ended=False) == []
+        # Persisted metadata on disk is now explicitly marked ended
+        disk_meta = json.loads((rt_dir / "kore-test2.meta.json").read_text(encoding="utf-8"))
+        assert disk_meta["state"] == "ended"
+
+        # remove=True deletes runtime files cleanly
+        res_rm = mgr2.stop_session("kore-test2", remove=True)
+        assert res_rm["ok"] is True and res_rm["removed"] is True
+        assert not (rt_dir / "kore-test2.meta.json").exists()
+        assert not (rt_dir / "kore-test2.events.jsonl").exists()
+        assert mgr2.list_sessions(include_ended=True) == []
+    finally:
+        mgr1.close_all()
