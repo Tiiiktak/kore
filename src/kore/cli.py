@@ -156,6 +156,14 @@ def _apply_env_defaults() -> None:
     _setdefault_env("REGISTRY", os.path.join(STATE_HOME, "sessions.json"))
     _setdefault_env("BRIDGE_PREFIX", "kore-")      # the brand prefix
     # Intranet agents usually must NOT traverse an HTTP proxy (mirrors service.sh).
+    # Stash the caller's outbound proxy under KORE_ORIG_* so structured AI CLIs
+    # (agy acp / claude stream-json) spawned later can restore it for LLM API calls.
+    orig_http = os.environ.get("http_proxy") or os.environ.get("HTTP_PROXY") or ""
+    orig_https = os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY") or ""
+    if orig_http:
+        os.environ.setdefault("KORE_ORIG_HTTP_PROXY", orig_http)
+    if orig_https:
+        os.environ.setdefault("KORE_ORIG_HTTPS_PROXY", orig_https)
     for v in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
         os.environ.pop(v, None)
     os.environ.setdefault("NO_PROXY", "10.0.0.0/8,127.0.0.1,localhost")

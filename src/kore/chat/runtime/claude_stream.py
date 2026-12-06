@@ -539,6 +539,12 @@ class ClaudeStreamSession:
             proc_env = os.environ.copy()
             for _k in ("TMUX", "TMUX_PANE", "KORE_SESSION"):
                 proc_env.pop(_k, None)
+            if not proc_env.get("http_proxy") and proc_env.get("KORE_ORIG_HTTP_PROXY"):
+                proc_env["http_proxy"] = proc_env["KORE_ORIG_HTTP_PROXY"]
+                proc_env["HTTP_PROXY"] = proc_env["KORE_ORIG_HTTP_PROXY"]
+            if not proc_env.get("https_proxy") and proc_env.get("KORE_ORIG_HTTPS_PROXY"):
+                proc_env["https_proxy"] = proc_env["KORE_ORIG_HTTPS_PROXY"]
+                proc_env["HTTPS_PROXY"] = proc_env["KORE_ORIG_HTTPS_PROXY"]
             if self.env:
                 proc_env.update(self.env)
             self._proc = subprocess.Popen(
