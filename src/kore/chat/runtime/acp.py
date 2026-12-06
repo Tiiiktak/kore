@@ -27,7 +27,7 @@ from typing import Any, Callable
 
 from ..events import make_event
 from ..providers.agy import _normalize_agy_tool_input
-from ..providers.claude import _normalize_questions
+from ..providers.claude import _MAX_EVENT_TEXT_CHARS, _cap_text, _normalize_questions
 
 _QUOTA_ERROR_RE = re.compile(
     r"(?:RESOURCE_EXHAUSTED|quota|rate[_\s-]?limit|too many requests|code\s*429|\b429\b|usage[_\s-]?limit|credit balance|overloaded)",
@@ -565,7 +565,7 @@ def translate_acp_child_update(
             current_tool=current_tool,
             description=description,
             summary=summary,
-            result=result[:4000] if result else None,
+            result=_cap_text(result, _MAX_EVENT_TEXT_CHARS),
             has_transcript=bool(has_transcript),
         )
     ]

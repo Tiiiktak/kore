@@ -209,10 +209,139 @@ function UsageLimitCard({
   )
 }
 
+function summarizeNoticeDetail(detail: string): string {
+  const firstLine = detail
+    .split('\n')
+    .map((line) => line.trim())
+    .find((line) => line.length > 0)
+  if (!firstLine) return ''
+  return firstLine.replace(/\s+/g, ' ')
+}
+
+function CollapsibleNoticeCard({
+  event,
+  sizes,
+  showInlineContinue,
+  onContinue,
+}: {
+  event: NoticeEvent
+  sizes: string
+  showInlineContinue: boolean
+  onContinue?: () => void
+}) {
+  const detail = (event.detail || '').trim()
+  const preview = summarizeNoticeDetail(detail)
+  const [open, setOpen] = useState(false)
+  const [copied, setCopied] = useState(false)
+
+  const isError = event.tone === 'error'
+  const isWarn = event.tone === 'warn'
+
+  const cardCls = isError
+    ? 'border-destructive/30 bg-destructive/5'
+    : isWarn
+      ? 'border-[var(--warn)]/35 bg-[var(--warn-bg)]/45'
+      : 'border-chat-code-border bg-chat-composer-surface/65'
+
+  const accentCls = isError
+    ? 'text-destructive'
+    : isWarn
+      ? 'text-[var(--warn)]'
+      : 'text-chat-foreground-strong'
+
+  const iconCls = isError
+    ? 'text-destructive'
+    : isWarn
+      ? 'text-[var(--warn)]'
+      : 'text-chat-foreground-faint'
+
+  const onCopy = async () => {
+    const payload = detail || event.label || ''
+    if (!payload) return
+    const ok = await copyText(payload)
+    if (ok) {
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1400)
+    }
+  }
+
+  return (
+    <div
+      data-chat-notice-card=""
+      data-notice-kind={event.kind}
+      className={cn('min-w-0 overflow-hidden rounded-xl border transition-colors', cardCls)}
+    >
+      <div className="flex min-h-8.5 min-w-0 items-center gap-1.5 px-2.5 py-1.5">
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md text-left text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <span className={cn('inline-flex shrink-0 items-center', iconCls)}>
+            <NoticeIcon kind={event.kind} tone={event.tone} />
+          </span>
+          <span className={cn('max-w-[45%] shrink-0 truncate font-medium', accentCls)}>
+            {event.label}
+          </span>
+          {sizes && (
+            <span className="shrink-0 text-[11px] tabular-nums text-chat-foreground-faint">
+              {sizes}
+            </span>
+          )}
+          {preview && !open && (
+            <span className="min-w-0 flex-1 truncate text-[12px] text-chat-foreground-faint">
+              {preview}
+            </span>
+          )}
+          <ChevronRight
+            aria-hidden
+            className={cn(
+              'ml-auto size-3.5 shrink-0 text-chat-foreground-faint transition-transform',
+              open && 'rotate-90',
+            )}
+          />
+        </button>
+
+        {showInlineContinue && onContinue && (
+          <button
+            type="button"
+            onClick={onContinue}
+            className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-border bg-chat-composer-surface px-2 text-[11px] font-medium text-chat-foreground transition-colors hover:bg-accent"
+          >
+            <Play className="size-2.5 fill-current" />
+            继续
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={onCopy}
+          aria-label="复制通知内容"
+          title="复制通知内容"
+          className="flex size-6 shrink-0 items-center justify-center rounded-md text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground"
+        >
+          {copied ? (
+            <Check className="size-3 text-[var(--ok)]" />
+          ) : (
+            <Copy className="size-3" />
+          )}
+        </button>
+      </div>
+
+      {open && (
+        <div className="scrollbar-sleek max-h-80 overflow-y-auto border-t border-chat-code-border/60 bg-background/40 px-3 py-2.5 text-[12.5px] leading-[1.6] whitespace-pre-wrap break-words text-chat-foreground select-text">
+          {detail}
+        </div>
+      )}
+    </div>
+  )
+}
+
 /**
- * Calm lifecycle notice renderer: renders centered dividers for compaction, context clear,
- * retries, scheduled fires, plan mode, and interruptions, plus structured cards for
- * command outputs and usage/rate limits.
+ * Calm lifecycle notice renderer: renders centered dividers for short notices (compaction,
+ * context clear, plan mode, short interruptions), collapsible cards for long or multi-line
+ * notices, and structured cards for command outputs and usage/rate limits.
  */
 export function NoticeRow({
   event,
@@ -229,12 +358,27 @@ export function NoticeRow({
     return <UsageLimitCard event={event} onContinue={onContinue} />
   }
 
-  const isError = event.tone === 'error'
-  const isWarn = event.tone === 'warn'
   const sizes = formatCompactionSizes(event.tokens_before, event.tokens_after)
   const showInlineContinue = Boolean(
     event.kind === 'interrupted' && event.can_continue && onContinue,
   )
+  const trimmedDetail = (event.detail || '').trim()
+  const isLongDetail =
+    trimmedDetail.length > 0 && (trimmedDetail.length > 90 || trimmedDetail.includes('\n'))
+
+  if (isLongDetail) {
+    return (
+      <CollapsibleNoticeCard
+        event={event}
+        sizes={sizes}
+        showInlineContinue={showInlineContinue}
+        onContinue={onContinue}
+      />
+    )
+  }
+
+  const isError = event.tone === 'error'
+  const isWarn = event.tone === 'warn'
 
   const ruleCls = isError
     ? 'to-destructive/40'

@@ -10,7 +10,14 @@ from typing import Any
 
 from ..events import make_event, stable_event_id
 from . import TranscriptAdapter
-from .claude import _normalize_questions, _one_line
+from .claude import (
+    _MAX_EVENT_TEXT_CHARS,
+    _cap_text,
+    _format_unified_diff_from_hunks,
+    _normalize_questions,
+    _one_line,
+    _parse_int_opt,
+)
 
 _USER_REQUEST_RE = re.compile(
     r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>",
@@ -222,20 +229,66 @@ def _normalize_agy_tool_input(name: str, args: Any) -> dict[str, Any]:
     return out
 
 
-def _make_unified_diff(path: str, old_str: str, new_str: str) -> str:
+_UNIFIED_HUNK_HDR_RE = re.compile(
+    r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@"
+)
+
+
+def _diff_to_hunks(
+    old_str: str,
+    new_str: str,
+    *,
+    start_line: int | None = None,
+) -> list[dict[str, Any]]:
+    """Compute normalized unified diff hunk dicts for an old/new text pair."""
     old_lines = (old_str or "").splitlines(keepends=True)
     new_lines = (new_str or "").splitlines(keepends=True)
-    label = path or "file"
     diff_lines = list(
         difflib.unified_diff(
             old_lines,
             new_lines,
-            fromfile=f"a/{label}",
-            tofile=f"b/{label}",
+            fromfile="a/file",
+            tofile="b/file",
             lineterm="",
         )
     )
-    return "\n".join(line.rstrip("\n") for line in diff_lines)
+    if not diff_lines:
+        return []
+
+    offset = (start_line - 1) if isinstance(start_line, int) and start_line > 1 else 0
+    hunks: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+    for raw_line in diff_lines:
+        line = raw_line.rstrip("\r\n")
+        if cur is None and line.startswith(("--- ", "+++ ")):
+            continue
+        m = _UNIFIED_HUNK_HDR_RE.match(line)
+        if m:
+            old_start = int(m.group(1))
+            old_count = int(m.group(2)) if m.group(2) is not None else 1
+            new_start = int(m.group(3))
+            new_count = int(m.group(4)) if m.group(4) is not None else 1
+            if offset:
+                if old_start > 0:
+                    old_start += offset
+                if new_start > 0:
+                    new_start += offset
+            cur = {
+                "old_start": old_start,
+                "old_lines": old_count,
+                "new_start": new_start,
+                "new_lines": new_count,
+                "lines": [],
+            }
+            hunks.append(cur)
+        elif cur is not None:
+            cur["lines"].append(line)
+    return hunks
+
+
+def _make_unified_diff(path: str, old_str: str, new_str: str) -> str:
+    hunks = _diff_to_hunks(old_str, new_str)
+    return _format_unified_diff_from_hunks(path, hunks) if hunks else ""
 
 
 def _build_agy_file_change(
@@ -254,44 +307,55 @@ def _build_agy_file_change(
         content = str(norm_input.get("content") or "")
         overwrite = norm_input.get("Overwrite") is True or norm_input.get("overwrite") is True
         kind = "edit" if overwrite else "create"
-        return {
+        hunks = _diff_to_hunks("", content)
+        payload: dict[str, Any] = {
             "path": path,
             "kind": kind,
             "action": kind,
             "tool_id": tool_id,
-            "diff": _make_unified_diff(path, "", content),
+            "diff": _format_unified_diff_from_hunks(path, hunks) if hunks else "",
             "content": content,
         }
+        if hunks:
+            payload["hunks"] = hunks
+        return payload
 
     # edit_file / replace_file_content / multi_replace_file_content
     raw_edits = norm_input.get("edits")
     if isinstance(raw_edits, list) and raw_edits:
-        diff_parts: list[str] = []
+        hunks: list[dict[str, Any]] = []
         for entry in raw_edits:
             if not isinstance(entry, dict):
                 continue
             old_s = str(entry.get("old_string") or entry.get("Target") or entry.get("TargetContent") or "")
             new_s = str(entry.get("new_string") or entry.get("Replacement") or entry.get("ReplacementContent") or "")
-            d = _make_unified_diff(path, old_s, new_s)
-            if d:
-                diff_parts.append(d)
-        return {
+            start_line = _parse_int_opt(entry.get("StartLine", entry.get("start_line")))
+            hunks.extend(_diff_to_hunks(old_s, new_s, start_line=start_line))
+        payload = {
             "path": path,
             "kind": "edit",
             "action": "edit",
             "tool_id": tool_id,
-            "diff": "\n".join(diff_parts),
+            "diff": _format_unified_diff_from_hunks(path, hunks) if hunks else "",
         }
+        if hunks:
+            payload["hunks"] = hunks
+        return payload
 
     old_s = str(norm_input.get("old_string") or "")
     new_s = str(norm_input.get("new_string") or "")
-    return {
+    start_line = _parse_int_opt(norm_input.get("StartLine", norm_input.get("start_line")))
+    hunks = _diff_to_hunks(old_s, new_s, start_line=start_line)
+    payload = {
         "path": path,
         "kind": "edit",
         "action": "edit",
         "tool_id": tool_id,
-        "diff": _make_unified_diff(path, old_s, new_s),
+        "diff": _format_unified_diff_from_hunks(path, hunks) if hunks else "",
     }
+    if hunks:
+        payload["hunks"] = hunks
+    return payload
 
 
 def _agy_tool_summary(name: str, norm_input: dict[str, Any]) -> str:
@@ -460,7 +524,7 @@ def _parse_bg_task_notification(sender: str, body: str) -> dict[str, Any] | None
         "exit_code": exit_code,
         "duration_ms": duration_ms,
         "output_file": output_file or None,
-        "output": output_text[:4000] if output_text else None,
+        "output": _cap_text(output_text, _MAX_EVENT_TEXT_CHARS),
         "command_hint": command_hint,
     }
 
@@ -1212,7 +1276,7 @@ class AgyTranscriptAdapter(TranscriptAdapter):
                     state=meta["state"],
                     command=meta.get("command"),
                     output_file=meta.get("output_file"),
-                    output=(output[:4000] if output else None),
+                    output=_cap_text(output, _MAX_EVENT_TEXT_CHARS),
                 )
             ]
 
@@ -1363,7 +1427,7 @@ class AgyTranscriptAdapter(TranscriptAdapter):
                                 model=meta.get("model") if meta else None,
                                 state="failed",
                                 summary=_one_line(err_detail or body, 160),
-                                result=(err_detail or body)[:4000],
+                                result=_cap_text(err_detail or body, _MAX_EVENT_TEXT_CHARS),
                                 has_transcript=bool(_UUID_RE.match(sub_id)),
                             )
                         )
@@ -1407,7 +1471,7 @@ class AgyTranscriptAdapter(TranscriptAdapter):
                                     model=meta.get("model"),
                                     state="completed",
                                     summary=_one_line(last_resp or "子 Agent 已完成", 160),
-                                    result=last_resp[:4000] if last_resp else None,
+                                    result=_cap_text(last_resp, _MAX_EVENT_TEXT_CHARS),
                                     has_transcript=True,
                                 )
                             )
@@ -1498,7 +1562,7 @@ class AgyTranscriptAdapter(TranscriptAdapter):
                             state=sub_state,
                             description=meta.get("description"),
                             summary=summary,
-                            result=body[:4000] if body else None,
+                            result=_cap_text(body, _MAX_EVENT_TEXT_CHARS),
                             has_transcript=True,
                         )
                     )

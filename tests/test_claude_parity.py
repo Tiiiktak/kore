@@ -1,6 +1,7 @@
 """Unit tests for Claude Code transcript & stream-json P0 + P1 parity upgrades."""
 from __future__ import annotations
 
+import json
 import os
 import sys
 
@@ -808,7 +809,7 @@ def test_claude_images_synthetic_noise_system_and_usage_limit() -> None:
                 "content": [{"type": "text", "text": "Model refused to respond"}],
             },
         },
-        # system:turn_duration (skipped), away_summary, agents_killed
+        # system:turn_duration -> turn_end(duration_ms=4200), away_summary, agents_killed
         {"type": "system", "subtype": "turn_duration", "uuid": "sys-td", "durationMs": 4200},
         {
             "type": "system",
@@ -835,6 +836,7 @@ def test_claude_images_synthetic_noise_system_and_usage_limit() -> None:
         "user_message",  # oversized image only
         "notice",        # 429 rate_limit
         "notice",        # model_refusal_no_fallback
+        "turn_end",      # turn_duration
         "notice",        # away_summary
         "notice",        # agents_killed
     ]
@@ -863,11 +865,14 @@ def test_claude_images_synthetic_noise_system_and_usage_limit() -> None:
     assert ref["can_continue"] is True
     assert ref["tone"] == "warn"
 
-    away = events[4]
+    td = events[4]
+    assert td["duration_ms"] == 4200
+
+    away = events[5]
     assert away["kind"] == "away_summary"
     assert "Tests are green" in away["detail"]
 
-    ak = events[5]
+    ak = events[6]
     assert ak["kind"] == "system"
     assert "2" in ak["detail"]
 
@@ -1096,3 +1101,315 @@ def test_claude_stream_api_retry_child_tool_and_rate_limit() -> None:
     assert stop_evs[0]["type"] == "background_task"
     assert stop_evs[0]["task_id"] == "bg_stream_9"
     assert stop_evs[0]["state"] == "stopped"
+
+
+def test_claude_send_message_full_body_not_truncated_preview() -> None:
+    full_body = (
+        "Please audit all API handlers across auth, billing, and webhooks.\n"
+        + "Detail line with concrete verification requirements. " * 10
+    ).strip()
+    assert len(full_body) > 500
+    preview_50 = full_body[:49] + "…"
+
+    records = [
+        {
+            "type": "assistant",
+            "uuid": "a-sm-full",
+            "timestamp": "2026-12-06T11:00:00Z",
+            "message": {
+                "id": "m-sm-full",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "tu-sm-full",
+                        "name": "SendMessage",
+                        "input": {
+                            "recipient": "worker-1",
+                            "content": preview_50,
+                            "message": full_body,
+                        },
+                    },
+                ],
+            },
+        },
+        {
+            "type": "user",
+            "uuid": "u-sm-full-ack",
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "tu-sm-full", "content": "sent"}],
+            },
+        },
+    ]
+
+    adapter = ClaudeTranscriptAdapter()
+    events = adapter.parse_records(records, session_id="s-sm-full")
+    assert len(events) == 1
+    assert validate_event(events[0])
+    assert events[0]["type"] == "agent_message"
+    assert events[0]["direction"] == "outbound"
+    assert events[0]["target"] == "worker-1"
+    assert events[0]["text"] == full_body
+    assert len(events[0]["text"]) > 500
+
+    # Stream parity for SendMessage full body preference
+    st = _ClaudeStreamState()
+    stream_evs = translate_claude_message(records[0], session_id="s-sm-full", state=st)
+    assert len(stream_evs) == 1
+    assert stream_evs[0]["type"] == "agent_message"
+    assert stream_evs[0]["text"] == full_body
+
+
+def test_claude_scheduled_task_fire_and_agents_killed_preserve_multiline_detail() -> None:
+    long_prompt = "\n".join(
+        [
+            "Step 1: Verify all database migrations and schema integrity.",
+            "Step 2: Run smoke tests across every public endpoint and inspect latency percentiles.",
+            "Step 3: " + ("Check background worker queues and alert thresholds. " * 12).strip(),
+        ]
+    )
+    assert len(long_prompt) > 500
+    assert "\n" in long_prompt
+
+    long_kill_detail = "Terminated workers:\n" + "\n".join(
+        f"- worker-{i}: exceeded timeout while processing batch shard {i}" for i in range(1, 12)
+    )
+    assert len(long_kill_detail) > 500
+
+    records = [
+        {
+            "type": "system",
+            "subtype": "scheduled_task_fire",
+            "uuid": "sys-sched-long",
+            "timestamp": "2026-12-06T11:05:00Z",
+            "taskName": "deep-audit",
+            "prompt": long_prompt,
+        },
+        {
+            "type": "system",
+            "subtype": "agents_killed",
+            "uuid": "sys-ak-long",
+            "timestamp": "2026-12-06T11:06:00Z",
+            "content": long_kill_detail,
+        },
+    ]
+
+    adapter = ClaudeTranscriptAdapter()
+    events = adapter.parse_records(records, session_id="s-sched-long")
+    assert len(events) == 2
+    assert all(validate_event(ev) for ev in events)
+    assert events[0]["kind"] == "scheduled_run"
+    assert events[0]["detail"] == long_prompt
+    assert "\n" in events[0]["detail"]
+
+    assert events[1]["kind"] == "system"
+    assert events[1]["detail"] == long_kill_detail
+    assert "\n" in events[1]["detail"]
+
+
+def test_claude_teammate_protocol_json_messages_and_turn_duration() -> None:
+    idle_payload = json.dumps(
+        {
+            "type": "idle_notification",
+            "from": "land-2",
+            "timestamp": "2026-12-06T11:10:00Z",
+            "idleReason": "available",
+            "result": "Completed indexing 42 modules with zero warnings.",
+        }
+    )
+    idle_empty_payload = json.dumps(
+        {
+            "type": "idle_notification",
+            "from": "land-3",
+            "idleReason": "available",
+        }
+    )
+    shutdown_req_payload = json.dumps(
+        {"type": "shutdown_request", "reason": "All assigned tasks finished"}
+    )
+    shutdown_resp_payload = json.dumps(
+        {"type": "shutdown_response", "approve": True, "content": "Clean exit"}
+    )
+    plan_req_payload = json.dumps(
+        {
+            "type": "plan_approval_request",
+            "summary": "Refactor storage adapter",
+            "planContent": "1. Split reader\n2. Add caching",
+        }
+    )
+
+    records = [
+        {
+            "type": "user",
+            "uuid": "u-tm-idle",
+            "timestamp": "2026-12-06T11:10:01Z",
+            "message": {
+                "role": "user",
+                "content": (
+                    f'<teammate-message teammate_id="land-2" color="green">{idle_payload}</teammate-message>\n'
+                    f'<teammate-message teammate_id="land-3" color="blue">{idle_empty_payload}</teammate-message>'
+                ),
+            },
+        },
+        {
+            "type": "user",
+            "uuid": "u-tm-proto",
+            "timestamp": "2026-12-06T11:10:02Z",
+            "message": {
+                "role": "user",
+                "content": (
+                    f'<teammate-message teammate_id="lead-1">{shutdown_req_payload}</teammate-message>\n'
+                    f'<teammate-message teammate_id="land-2">{shutdown_resp_payload}</teammate-message>\n'
+                    f'<teammate-message teammate_id="planner-1">{plan_req_payload}</teammate-message>'
+                ),
+            },
+        },
+        {
+            "type": "system",
+            "subtype": "turn_duration",
+            "uuid": "sys-td-pos",
+            "timestamp": "2026-12-06T11:10:30Z",
+            "durationMs": 84200,
+        },
+        {
+            "type": "system",
+            "subtype": "turn_duration",
+            "uuid": "sys-td-zero",
+            "durationMs": 0,
+        },
+    ]
+
+    adapter = ClaudeTranscriptAdapter()
+    events = adapter.parse_records(records, session_id="s-proto")
+    assert all(validate_event(ev) for ev in events)
+    assert [ev["type"] for ev in events] == [
+        "agent_message",   # land-2 idle_notification
+        "subagent_update", # land-2 state="idle"
+        "agent_message",   # land-3 idle_notification fallback
+        "subagent_update", # land-3 state="idle"
+        "agent_message",   # shutdown_request
+        "agent_message",   # shutdown_response
+        "agent_message",   # plan_approval_request
+        "turn_end",        # durationMs=84200 (zero is skipped)
+    ]
+
+    m_idle = events[0]
+    assert m_idle["sender_id"] == "land-2"
+    assert m_idle["color"] == "green"
+    assert m_idle["text"] == "Completed indexing 42 modules with zero warnings."
+    assert not m_idle["text"].startswith("{")
+
+    su_idle = events[1]
+    assert su_idle["agent_id"] == "land-2"
+    assert su_idle["label"] == "land-2"
+    assert su_idle["state"] == "idle"
+    assert su_idle["color"] == "green"
+    assert "Completed indexing" in su_idle["summary"]
+
+    m_idle_empty = events[2]
+    assert m_idle_empty["text"] == "已进入空闲状态"
+    assert events[3]["state"] == "idle"
+    assert events[3]["agent_id"] == "land-3"
+
+    m_sreq = events[4]
+    assert "请求关闭" in m_sreq["text"]
+    assert "All assigned tasks finished" in m_sreq["text"]
+    assert not m_sreq["text"].startswith("{")
+
+    m_sresp = events[5]
+    assert "已确认关闭" in m_sresp["text"]
+    assert "Clean exit" in m_sresp["text"]
+    assert not m_sresp["text"].startswith("{")
+
+    m_plan = events[6]
+    assert "Refactor storage adapter" in m_plan["text"]
+    assert "1. Split reader" in m_plan["text"]
+    assert not m_plan["text"].startswith("{")
+
+    td = events[7]
+    assert td["type"] == "turn_end"
+    assert td["duration_ms"] == 84200
+
+    # Stream parity for idle_notification
+    stream_evs = translate_claude_message(records[0], session_id="s-proto")
+    assert [ev["type"] for ev in stream_evs] == [
+        "agent_message",
+        "subagent_update",
+        "agent_message",
+        "subagent_update",
+    ]
+    assert stream_evs[0]["text"] == "Completed indexing 42 modules with zero warnings."
+    assert stream_evs[1]["state"] == "idle"
+    assert stream_evs[1]["agent_id"] == "land-2"
+    assert stream_evs[1]["color"] == "green"
+
+
+def test_claude_event_text_cap_raised_to_32000() -> None:
+    long_report = "R" * 12000
+    huge_report = "H" * 40000
+    records = [
+        {
+            "type": "assistant",
+            "uuid": "a-sub-cap",
+            "message": {
+                "id": "m-sub-cap",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "tu-sub-cap",
+                        "name": "Agent",
+                        "input": {"description": "Long report worker"},
+                    }
+                ],
+            },
+        },
+        {
+            "type": "user",
+            "uuid": "u-sub-cap",
+            "message": {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "tu-sub-cap", "content": long_report}
+                ],
+            },
+        },
+        {
+            "type": "user",
+            "uuid": "u-tn-huge",
+            "message": {
+                "role": "user",
+                "content": (
+                    "<task-notification>"
+                    "<task-id>bg-huge-1</task-id>"
+                    "<status>completed</status>"
+                    "<summary>Huge log task</summary>"
+                    f"<result>{huge_report}</result>"
+                    "</task-notification>"
+                ),
+            },
+        },
+    ]
+
+    adapter = ClaudeTranscriptAdapter()
+    events = adapter.parse_records(records, session_id="s-cap")
+    sub_done = [ev for ev in events if ev["type"] == "subagent_update" and ev["state"] == "completed"][0]
+    assert len(sub_done["result"]) == 12000
+
+    bg_done = [ev for ev in events if ev["type"] == "background_task"][0]
+    assert len(bg_done["output"]) == 32000
+
+    # Stream parity for 32000 cap
+    st = _ClaudeStreamState()
+    stream_bg = translate_claude_message(
+        {
+            "type": "system",
+            "subtype": "task_notification",
+            "task_id": "bg-s-1",
+            "status": "completed",
+            "output": long_report,
+        },
+        session_id="s-cap",
+        state=st,
+    )
+    assert len(stream_bg) == 1
+    assert len(stream_bg[0]["output"]) == 12000

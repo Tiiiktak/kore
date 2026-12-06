@@ -1363,7 +1363,7 @@ _OLD_AGENT_RUNTIME_ERROR = (
 )
 
 _REMOTE_CHAT_PROBE_SCRIPT = r'''
-import base64, collections, json, os, re, shlex, shutil, subprocess, sys, tempfile, time
+import base64, calendar, collections, json, os, re, shlex, shutil, subprocess, sys, tempfile, time
 
 def out(obj):
     sys.stdout.write("<<<KORE-CHAT>>>" + json.dumps(obj, ensure_ascii=True) + "\n")
@@ -1392,6 +1392,10 @@ SHELL_RE = re.compile(r"^-?(bash|zsh|sh|fish|dash|csh|tcsh|ksh|ash)$", re.I)
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 AGY_BRAIN_RE = re.compile(r"(?:antigravity-cli/)?brain/([A-Za-z0-9._-]+)/", re.I)
 AGY_CONV_DB_RE = re.compile(r"antigravity-cli/conversations/([A-Za-z0-9._-]+)\.(?:db|sqlite|pb)(?:-(?:wal|shm))?$", re.I)
+AGY_CID_RE = re.compile(r'"conversationId"\s*:\s*"([A-Za-z0-9._-]{1,128})"')
+AGY_MSG_RE = re.compile(r"(?m)^\[Message\]\s+timestamp=(\S+)\s+sender=([A-Za-z0-9._-]{4,128})\s+priority=\S+\s+content=")
+AGY_IDLE_RE = re.compile(r"Subagent\s+([A-Za-z0-9._-]{8,128})\s+has gone idle\b", re.I)
+AGY_ERR_RE = re.compile(r'subagent\s+.+?\s+with id\s+"([A-Za-z0-9._-]{8,128})"\s+encountered an error', re.I)
 CODEX_ROLLOUT_RE = re.compile(r"rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-([A-Za-z0-9._-]+)\.jsonl$", re.I)
 RULE_LINE_RE = re.compile(r"^[\s─━╭╰│╯╮┌┐└┘\-_=]{6,}$")
 PAST_DUR_RE = re.compile(r"^[A-Z][a-z-]+ed for \d+\s*[hms]\b|·\s*done\b")
@@ -1607,11 +1611,20 @@ if OP == "chat_permission":
         out({"ok": bool(r and r.returncode == 0), "key": act})
     out({"ok": False, "error": "unsupported tmux screen action " + repr(act)})
 
-if OP not in ("chat_history", "chat_delta"):
+if OP not in ("chat_history", "chat_delta", "chat_subagent_history"):
     out({"ok": False, "error": "unsupported remote chat op " + repr(OP)})
 
 if not SESSION:
     out({"ok": False, "error": "session required"})
+
+def is_safe_id(v):
+    return (isinstance(v, str) and 1 <= len(v) <= 128 and v not in (".", "..")
+            and "/" not in v and "\\" not in v and ".." not in v and "\x00" not in v
+            and bool(SAFE_ID_RE.match(v)))
+
+AGENT_ID = str(A.get("agent_id") or "").strip()
+if OP == "chat_subagent_history" and not is_safe_id(AGENT_ID):
+    out({"ok": False, "error": "invalid subagent id " + repr(AGENT_ID), "agent_id": AGENT_ID})
 
 def state_dirs():
     rdir = os.environ.get("KORE_RUNTIME_DIR") or os.path.join(tempfile.gettempdir(), "kore-" + str(os.getuid()))
@@ -2339,50 +2352,414 @@ else:
         if len(cands) == 1:
             resolved, sid = cands[0][1], cands[0][2]
 
-if not resolved:
-    out({
-        "ok": True,
-        "provider": prov,
-        "provider_session_id": sid,
-        "transcript_bound": False,
-        "probe": probe,
-        "records": [],
-        "next_before_offset": None,
-        "has_more": False,
-        "end_offset": 0,
-        "offset": max(0, int(A.get("offset") or 0)),
-        "inode": max(0, int(A.get("inode") or 0)),
-        "size": 0,
-        "compacted": False,
-    })
+def parse_ts(v):
+    if isinstance(v, (int, float)):
+        return float(v) / 1000.0 if v > 1e12 else float(v)
+    if isinstance(v, str) and v.strip():
+        s = v.strip()
+        try:
+            fv = float(s)
+            return fv / 1000.0 if fv > 1e12 else fv
+        except ValueError:
+            pass
+        m = re.match(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?$", s)
+        if m:
+            try:
+                ts = float(calendar.timegm(time.strptime(m.group(1) + " " + m.group(2), "%Y-%m-%d %H:%M:%S")))
+                tz = m.group(3)
+                if tz and tz != "Z":
+                    sgn = 1 if tz[0] == "+" else -1
+                    tzs = tz[1:].replace(":", "")
+                    ts -= sgn * (int(tzs[:2]) * 3600 + int(tzs[2:4]) * 60)
+                return ts
+            except Exception:
+                pass
+    return 0.0
 
-def is_noise(rec):
+def one_line(s, n=160):
+    f = WS_RE.sub(" ", s or "").strip()
+    return f if len(f) <= n else f[:n - 1] + "\u2026"
+
+def read_json_dict(path, max_b=65536):
+    try:
+        st_m = os.stat(path)
+        if st_m.st_size <= 0 or st_m.st_size > max_b:
+            return {}
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            d = json.load(fh)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+def read_last_rec(path, tail_b=16384):
+    try:
+        sz = os.stat(path).st_size
+    except OSError:
+        return None
+    if sz <= 0:
+        return None
+    start = max(0, sz - tail_b)
+    try:
+        with open(path, "rb") as fh:
+            if start > 0:
+                fh.seek(start)
+            raw = fh.read(tail_b)
+    except OSError:
+        return None
+    lines = raw.split(b"\n")
+    if start > 0 and lines:
+        lines = lines[1:]
+    for lb in reversed(lines):
+        if not lb.strip():
+            continue
+        try:
+            obj = json.loads(lb.decode("utf-8", "replace"))
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            continue
+    return None
+
+def infer_claude_sub_state(tp, mt, now):
+    last = read_last_rec(tp)
+    if isinstance(last, dict):
+        rt = str(last.get("type") or "").strip().lower()
+        if rt == "result":
+            return "completed"
+        if rt == "assistant":
+            msg = last.get("message") if isinstance(last.get("message"), dict) else {}
+            sr = str(msg.get("stop_reason") or "").strip().lower()
+            if sr == "end_turn":
+                return "completed"
+            if sr != "tool_use":
+                c = msg.get("content")
+                if isinstance(c, list):
+                    if not any(isinstance(b, dict) and b.get("type") == "tool_use" for b in c):
+                        return "completed"
+                elif isinstance(c, str) and c.strip():
+                    return "completed"
+    return "working" if (now - mt) <= 15.0 else "idle"
+
+def list_claude_subagents(main_p, cap=64):
+    if not main_p or not main_p.lower().endswith(".jsonl"):
+        return []
+    sdir = os.path.join(main_p[:-6], "subagents")
+    if not os.path.isdir(sdir):
+        return []
+    raw_e, scanned, max_scan = [], 0, max(cap * 4, 256)
+    try:
+        with os.scandir(sdir) as it:
+            for e in it:
+                nm = e.name
+                if not nm.startswith("agent-") or not nm.endswith(".jsonl"):
+                    continue
+                scanned += 1
+                if scanned > max_scan:
+                    break
+                try:
+                    if not e.is_file(follow_symlinks=True):
+                        continue
+                    st_e = e.stat(follow_symlinks=True)
+                except OSError:
+                    continue
+                vp = validate_path(e.path, "claude")
+                if vp:
+                    raw_e.append((float(st_e.st_mtime), int(st_e.st_size), nm[:-6], vp))
+    except OSError:
+        return []
+    raw_e.sort(key=lambda x: (x[0], x[2]), reverse=True)
+    now, res_l = time.time(), []
+    for mt, sz, stem, vp in raw_e[:cap]:
+        aid = stem[6:]
+        if not is_safe_id(aid):
+            continue
+        mp = os.path.join(sdir, stem + ".meta.json")
+        meta = read_json_dict(mp) if os.path.isfile(mp) else {}
+        nm = str(meta.get("name") or "").strip()
+        at = str(meta.get("agentType") or meta.get("spawnedAgentType") or meta.get("agent_type") or "").strip()
+        desc = str(meta.get("description") or "").strip()
+        res_l.append({
+            "agent_id": aid,
+            "name": nm,
+            "label": nm or desc or at or aid,
+            "agent_type": at,
+            "description": desc,
+            "model": str(meta.get("model") or "").strip(),
+            "color": str(meta.get("color") or "").strip(),
+            "team_name": str(meta.get("teamName") or meta.get("team_name") or "").strip(),
+            "has_transcript": True,
+            "size": sz,
+            "updated_at": round(mt, 3),
+            "state": infer_claude_sub_state(vp, mt, now),
+        })
+    return res_l
+
+def dec_agy_arg(v):
+    if v is None:
+        return ""
+    if isinstance(v, str):
+        s = v.strip()
+        if not s:
+            return ""
+        try:
+            d = json.loads(s)
+            if isinstance(d, str):
+                return d.strip()
+        except Exception:
+            pass
+        return s
+    return str(v).strip()
+
+def dec_agy_list(v):
+    if isinstance(v, list):
+        return [str(x).strip() for x in v if str(x).strip()]
+    if isinstance(v, str) and v.strip():
+        try:
+            d = json.loads(v.strip())
+            if isinstance(d, list):
+                return [str(x).strip() for x in d if str(x).strip()]
+            if isinstance(d, str) and d.strip():
+                return [d.strip()]
+        except Exception:
+            return [v.strip()]
+    return []
+
+def resolve_agy_sub(main_p, cid):
+    if not is_safe_id(cid):
+        return None
+    if main_p:
+        cur = os.path.dirname(main_p)
+        if os.path.basename(cur) == "logs" and os.path.basename(os.path.dirname(cur)) == ".system_generated":
+            bdir = os.path.dirname(os.path.dirname(os.path.dirname(cur)))
+            for fn in ("transcript_full.jsonl", "transcript.jsonl"):
+                vp = validate_path(os.path.join(bdir, cid, ".system_generated", "logs", fn), "agy")
+                if vp:
+                    return vp
+    return resolve_agy_path(cid=cid)
+
+def list_agy_subagents(main_p, cap=64):
+    if not main_p:
+        return []
+    try:
+        sz = os.stat(main_p).st_size
+    except OSError:
+        return []
+    if sz <= 0:
+        return []
+    main_cid = extract_agy_cid(main_p)
+    start = max(0, sz - 2 * 1024 * 1024)
+    try:
+        with open(main_p, "rb") as fh:
+            if start > 0:
+                fh.seek(start)
+            raw = fh.read(2 * 1024 * 1024)
+    except OSError:
+        return []
+    lines = raw.split(b"\n")
+    if start > 0 and lines:
+        lines = lines[1:]
+    pending, disc, done_ts, failed_s, stopped_s = collections.deque(), {}, {}, set(), set()
+    for lb in lines:
+        sb = lb.strip()
+        if not sb or (b"invoke_subagent" not in sb and b"conversationId" not in sb and b"[Message]" not in sb and b"manage_subagents" not in sb):
+            continue
+        try:
+            rec = json.loads(sb.decode("utf-8", "replace"))
+        except Exception:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        rt = str(rec.get("type") or "").upper()
+        rts = parse_ts(rec.get("created_at") or rec.get("timestamp") or rec.get("ts"))
+        if rt == "PLANNER_RESPONSE":
+            tcs = rec.get("tool_calls")
+            if isinstance(tcs, list):
+                for tc in tcs:
+                    if not isinstance(tc, dict):
+                        continue
+                    tcn = str(tc.get("name") or "")
+                    ra = tc.get("args")
+                    if isinstance(ra, str):
+                        try:
+                            ra = json.loads(ra)
+                        except Exception:
+                            ra = {}
+                    args = ra if isinstance(ra, dict) else {}
+                    if tcn == "invoke_subagent":
+                        pending.append({
+                            "name": dec_agy_arg(args.get("Role") or args.get("role")),
+                            "agent_type": dec_agy_arg(args.get("TypeName") or args.get("type_name")),
+                            "model": dec_agy_arg(args.get("Model") or args.get("model")),
+                            "description": one_line(dec_agy_arg(args.get("Prompt") or args.get("prompt"))),
+                        })
+                    elif tcn == "manage_subagents":
+                        act = dec_agy_arg(args.get("Action") or args.get("action")).lower()
+                        if act == "kill":
+                            for c in dec_agy_list(args.get("ConversationIds") or args.get("conversation_ids")):
+                                if is_safe_id(c):
+                                    stopped_s.add(c)
+                        elif act == "kill_all":
+                            for c in list(disc.keys()):
+                                if c not in done_ts and c not in failed_s:
+                                    stopped_s.add(c)
+            continue
+        if rt == "SYSTEM_MESSAGE":
+            sc = str(rec.get("content") or "")
+            if "[Message]" in sc:
+                for m in AGY_MSG_RE.finditer(sc):
+                    snd = m.group(2)
+                    mts = parse_ts(m.group(1)) or rts
+                    if snd.lower() == "system" or "/task-" in snd or snd.startswith("task-"):
+                        continue
+                    if is_safe_id(snd) and (not main_cid or snd != main_cid) and mts >= done_ts.get(snd, 0.0):
+                        done_ts[snd] = mts
+                for em in AGY_ERR_RE.finditer(sc):
+                    if is_safe_id(em.group(1)):
+                        failed_s.add(em.group(1))
+                for im in AGY_IDLE_RE.finditer(sc):
+                    if is_safe_id(im.group(1)) and im.group(1) not in done_ts:
+                        done_ts[im.group(1)] = rts
+            continue
+        tpts = [rec[f] for f in ("content", "output") if isinstance(rec.get(f), str) and "conversationId" in rec[f]]
+        if not tpts:
+            continue
+        comb = "\n".join(tpts)
+        la, lb_i = comb.find("["), comb.rfind("]")
+        list_items = []
+        if la != -1 and lb_i > la and '"conversationId"' in comb[la:lb_i + 1]:
+            try:
+                pa = json.loads(comb[la:lb_i + 1])
+                if isinstance(pa, list):
+                    list_items = [x for x in pa if isinstance(x, dict)]
+            except Exception:
+                pass
+        if list_items:
+            for it in list_items:
+                c = str(it.get("conversationId") or "").strip()
+                if not is_safe_id(c) or (main_cid and c == main_cid):
+                    continue
+                sl = disc.setdefault(c, {})
+                if it.get("role") and not sl.get("name"):
+                    sl["name"] = str(it["role"]).strip()
+                if it.get("type") and not sl.get("agent_type"):
+                    sl["agent_type"] = str(it["type"]).strip()
+                if rts > float(sl.get("seen_ts") or 0.0):
+                    sl["seen_ts"] = rts
+            continue
+        cids = AGY_CID_RE.findall(comb)
+        is_cr = "created the following subagent" in comb.lower()
+        for c in cids:
+            if not is_safe_id(c) or (main_cid and c == main_cid):
+                continue
+            sl = disc.setdefault(c, {})
+            if (is_cr or len(cids) == 1) and pending:
+                inv = pending.popleft()
+                for k, v in inv.items():
+                    if v and not sl.get(k):
+                        sl[k] = v
+            if rts > float(sl.get("seen_ts") or 0.0):
+                sl["seen_ts"] = rts
+    now, res_l = time.time(), []
+    for cid, info in disc.items():
+        sub_p = resolve_agy_sub(main_p, cid)
+        has_t = bool(sub_p and os.path.isfile(sub_p))
+        sz_s, mt = 0, float(info.get("seen_ts") or 0.0)
+        if has_t:
+            try:
+                st_s = os.stat(sub_p)
+                sz_s, mt = int(st_s.st_size), float(st_s.st_mtime)
+            except OSError:
+                has_t = False
+        if cid in stopped_s:
+            st_v = "stopped"
+        elif cid in failed_s:
+            st_v = "failed"
+        elif has_t:
+            last = read_last_rec(sub_p)
+            if isinstance(last, dict) and str(last.get("type") or "").upper() == "PLANNER_RESPONSE" and not (isinstance(last.get("tool_calls"), list) and len(last["tool_calls"]) > 0):
+                st_v = "completed"
+            elif cid in done_ts and (done_ts[cid] <= 0.0 or done_ts[cid] >= mt - 2.0):
+                st_v = "completed"
+            elif (now - mt) <= 15.0:
+                st_v = "working"
+            else:
+                st_v = "idle"
+        elif cid in done_ts:
+            st_v = "completed"
+        else:
+            st_v = "idle"
+        nm = str(info.get("name") or "").strip()
+        at = str(info.get("agent_type") or "").strip()
+        res_l.append({
+            "agent_id": cid,
+            "name": nm,
+            "label": nm or at or cid,
+            "agent_type": at,
+            "description": str(info.get("description") or "").strip(),
+            "model": str(info.get("model") or "").strip(),
+            "color": "",
+            "team_name": "",
+            "has_transcript": has_t,
+            "size": sz_s,
+            "updated_at": round(mt, 3),
+            "state": st_v,
+        })
+    res_l.sort(key=lambda x: (x["updated_at"], x["agent_id"]), reverse=True)
+    return res_l[:cap]
+
+def list_subagents(p, mp, cap=64):
+    if not mp:
+        return []
+    if p == "claude":
+        return list_claude_subagents(mp, cap)
+    if p == "agy":
+        return list_agy_subagents(mp, cap)
+    return []
+
+def resolve_subagent_path(p, main_p, aid):
+    if not is_safe_id(aid):
+        return None
+    if p == "claude":
+        if not main_p or not main_p.lower().endswith(".jsonl"):
+            return None
+        sdir = os.path.join(main_p[:-6], "subagents")
+        names = [aid + ".jsonl", "agent-" + aid + ".jsonl"] if aid.startswith("agent-") else ["agent-" + aid + ".jsonl", aid + ".jsonl"]
+        for fn in names:
+            vp = validate_path(os.path.join(sdir, fn), "claude")
+            if vp:
+                return vp
+        return None
+    if p == "agy":
+        return resolve_agy_sub(main_p, aid)
+    return None
+
+def is_noise(rec, skip_sidechain=True):
     if prov != "claude":
         return False
     rt = str(rec.get("type") or "")
     if not rt or rt in NOISE_TYPES:
         return True
-    if rec.get("isSidechain") is True:
+    if skip_sidechain and rec.get("isSidechain") is True:
         return True
     if rt == "user" and rec.get("isMeta") is True:
         return True
     return False
 
-try:
-    st = os.stat(resolved)
-except OSError as exc:
-    out({"ok": False, "error": "transcript stat failed: " + str(exc)})
-
-if OP == "chat_history":
-    limit = max(1, min(500, int(A.get("limit") or 80)))
-    before = A.get("before_offset")
-    end = st.st_size if before is None else max(0, min(int(before), st.st_size))
+def read_tail_records(path, limit, before, skip_sidechain=True):
+    try:
+        st_f = os.stat(path)
+    except OSError as exc:
+        return {"ok": False, "error": "transcript stat failed: " + str(exc)}
+    end = st_f.st_size if before is None else max(0, min(int(before), st_f.st_size))
     if end <= 0:
-        out({
-            "ok": True, "provider": prov, "provider_session_id": sid, "transcript_bound": True,
-            "probe": probe, "records": [], "next_before_offset": None, "has_more": False,
-            "end_offset": 0, "inode": st.st_ino, "size": st.st_size,
-        })
+        return {
+            "ok": True,
+            "records": [],
+            "window_start": 0,
+            "end_offset": 0,
+            "inode": st_f.st_ino,
+            "size": st_f.st_size,
+        }
     chunk_bytes = 256 * 1024
     max_scan = 16 * 1024 * 1024
     want_recs = max(limit * 2, limit + 24)
@@ -2394,7 +2771,7 @@ if OP == "chat_history":
     carry = b""
     first_chunk = True
     reached = False
-    with open(resolved, "rb") as fh:
+    with open(path, "rb") as fh:
         while cursor > 0 and bytes_read < max_scan and not reached:
             step = min(cursor, chunk_bytes, max_scan - bytes_read)
             new_cursor = cursor - step
@@ -2441,7 +2818,7 @@ if OP == "chat_history":
                     obj = json.loads(lb.decode("utf-8", "replace"))
                 except Exception:
                     continue
-                if not isinstance(obj, dict) or is_noise(obj):
+                if not isinstance(obj, dict) or is_noise(obj, skip_sidechain=skip_sidechain):
                     continue
                 rev_recs.append([off, obj])
                 if len(rev_recs) >= want_recs:
@@ -2455,18 +2832,86 @@ if OP == "chat_history":
         win_start = 0
     else:
         win_start = earliest_complete if earliest_complete < end else cursor
+    return {
+        "ok": True,
+        "records": rev_recs,
+        "window_start": win_start,
+        "end_offset": tail_end,
+        "inode": st_f.st_ino,
+        "size": st_f.st_size,
+    }
+
+if OP == "chat_subagent_history":
+    sub_path = resolve_subagent_path(prov, resolved, AGENT_ID)
+    if not sub_path:
+        out({
+            "ok": False,
+            "error": "subagent transcript not found for " + repr(AGENT_ID),
+            "agent_id": AGENT_ID,
+            "provider": prov,
+        })
+    limit = max(1, min(500, int(A.get("limit") or 80)))
+    before = A.get("before_offset")
+    if before == "":
+        before = None
+    res_t = read_tail_records(sub_path, limit, before, skip_sidechain=False)
+    if not res_t.get("ok"):
+        out(res_t)
+    out({
+        "ok": True,
+        "provider": prov,
+        "agent_id": AGENT_ID,
+        "records": res_t["records"],
+        "window_start": res_t["window_start"],
+        "end_offset": res_t["end_offset"],
+        "inode": res_t["inode"],
+        "size": res_t["size"],
+    })
+
+if not resolved:
+    out({
+        "ok": True,
+        "provider": prov,
+        "provider_session_id": sid,
+        "transcript_bound": False,
+        "probe": probe,
+        "subagents": [],
+        "records": [],
+        "next_before_offset": None,
+        "has_more": False,
+        "end_offset": 0,
+        "offset": max(0, int(A.get("offset") or 0)),
+        "inode": max(0, int(A.get("inode") or 0)),
+        "size": 0,
+        "compacted": False,
+    })
+
+if OP == "chat_history":
+    limit = max(1, min(500, int(A.get("limit") or 80)))
+    before = A.get("before_offset")
+    if before == "":
+        before = None
+    res_t = read_tail_records(resolved, limit, before, skip_sidechain=True)
+    if not res_t.get("ok"):
+        out(res_t)
     out({
         "ok": True,
         "provider": prov,
         "provider_session_id": sid,
         "transcript_bound": True,
         "probe": probe,
-        "records": rev_recs,
-        "window_start": win_start,
-        "end_offset": tail_end,
-        "inode": st.st_ino,
-        "size": st.st_size,
+        "subagents": list_subagents(prov, resolved),
+        "records": res_t["records"],
+        "window_start": res_t["window_start"],
+        "end_offset": res_t["end_offset"],
+        "inode": res_t["inode"],
+        "size": res_t["size"],
     })
+
+try:
+    st = os.stat(resolved)
+except OSError as exc:
+    out({"ok": False, "error": "transcript stat failed: " + str(exc)})
 
 # chat_delta
 offset = max(0, int(A.get("offset") or 0))
@@ -2502,6 +2947,7 @@ out({
     "provider_session_id": sid,
     "transcript_bound": True,
     "probe": probe,
+    "subagents": list_subagents(prov, resolved),
     "records": recs,
     "offset": committed,
     "inode": st.st_ino,
@@ -2571,12 +3017,73 @@ def _remote_chat_probe_run(
     pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if pkg_parent not in sys.path:
         sys.path.insert(0, pkg_parent)
-    from kore.chat.registry import _RENDERABLE_TYPES, get_adapter  # noqa: PLC0415
+    from kore.chat.registry import _RENDERABLE_TYPES, _latest_context_tokens, get_adapter  # noqa: PLC0415
 
     session = str(params.get("session") or "")
     provider = str(got.get("provider") or "shell")
+
+    def _slice_tail_window(
+        prov_name: str,
+        raw_pairs: list[Any],
+        win_start: int,
+        *,
+        sess_id: str,
+        want: int,
+        allow_sidechain: bool = False,
+    ) -> tuple[str, list[dict[str, Any]], int | None, bool]:
+        try:
+            ad = get_adapter(prov_name, allow_sidechain=allow_sidechain)
+        except ValueError:
+            ad = get_adapter("claude", allow_sidechain=allow_sidechain)
+        parsed_records: list[tuple[int, dict[str, Any]]] = []
+        collected: list[tuple[int, dict[str, Any]]] = []
+        for item in raw_pairs:
+            if not (isinstance(item, list) and len(item) == 2 and isinstance(item[1], dict)):
+                continue
+            off = int(item[0])
+            rec = item[1]
+            parsed_records.append((off, rec))
+            for ev in ad.parse_record(rec, session_id=sess_id):
+                collected.append((off, ev))
+        renderable = [c for c in collected if c[1].get("type") in _RENDERABLE_TYPES]
+        if len(renderable) > want:
+            first_kept = renderable[-want][0]
+        else:
+            first_kept = win_start
+        kept_records = [rec for off, rec in parsed_records if off >= first_kept]
+        fresh_ad = get_adapter(ad.provider, allow_sidechain=allow_sidechain)
+        evs = fresh_ad.parse_records(kept_records, session_id=sess_id)
+        has_more = first_kept > 0
+        return fresh_ad.provider, evs, (first_kept if has_more else None), has_more
+
+    if op == "chat_subagent_history":
+        agent_id = str(got.get("agent_id") or params.get("agent_id") or "").strip()
+        want = max(1, min(500, int(params.get("limit") or 80)))
+        eff_prov, events, next_before, has_more = _slice_tail_window(
+            provider,
+            got.get("records") or [],
+            int(got.get("window_start") or 0),
+            sess_id=f"{session}:{agent_id}",
+            want=want,
+            allow_sidechain=True,
+        )
+        return {
+            "ok": True,
+            "provider": eff_prov,
+            "events": events,
+            "next_before_offset": next_before,
+            "has_more": has_more,
+            "end_offset": int(got.get("end_offset") or 0),
+            "inode": int(got.get("inode") or 0),
+            "size": int(got.get("size") or 0),
+            "agent_id": agent_id,
+            "session_id": session,
+            "context_tokens": _latest_context_tokens(events),
+        }
+
     probe = got.get("probe") if isinstance(got.get("probe"), dict) else {}
     bound = bool(got.get("transcript_bound"))
+    subagents = got.get("subagents") if isinstance(got.get("subagents"), list) else []
     base_meta = {
         "ok": True,
         "provider": provider,
@@ -2591,6 +3098,7 @@ def _remote_chat_probe_run(
         "context_pct": probe.get("context_pct"),
         "away": probe.get("away"),
         "transcript_bound": bound,
+        "subagents": subagents,
     }
 
     if not bound:
@@ -2613,45 +3121,32 @@ def _remote_chat_probe_run(
             "compacted": False,
         }
 
-    try:
-        adapter = get_adapter(provider)
-    except ValueError:
-        adapter = get_adapter("claude")
-
     if op == "chat_history":
         want = max(1, int(params.get("limit") or 80))
-        raw_pairs = got.get("records") or []
-        parsed_records: list[tuple[int, dict[str, Any]]] = []
-        collected: list[tuple[int, dict[str, Any]]] = []
-        for item in raw_pairs:
-            if not (isinstance(item, list) and len(item) == 2 and isinstance(item[1], dict)):
-                continue
-            off = int(item[0])
-            rec = item[1]
-            parsed_records.append((off, rec))
-            for ev in adapter.parse_record(rec, session_id=session):
-                collected.append((off, ev))
-        renderable = [c for c in collected if c[1].get("type") in _RENDERABLE_TYPES]
-        if len(renderable) > want:
-            first_kept = renderable[-want][0]
-        elif collected:
-            first_kept = collected[0][0]
-        else:
-            first_kept = int(got.get("window_start") or 0)
-        kept_records = [rec for off, rec in parsed_records if off >= first_kept]
-        fresh_adapter = get_adapter(adapter.provider)
-        events = fresh_adapter.parse_records(kept_records, session_id=session)
-        has_more = first_kept > 0
+        eff_prov, events, next_before, has_more = _slice_tail_window(
+            provider,
+            got.get("records") or [],
+            int(got.get("window_start") or 0),
+            sess_id=session,
+            want=want,
+            allow_sidechain=False,
+        )
         return {
             **base_meta,
-            "provider": fresh_adapter.provider,
+            "provider": eff_prov,
             "events": events,
-            "next_before_offset": first_kept if has_more else None,
+            "next_before_offset": next_before,
             "has_more": has_more,
             "end_offset": int(got.get("end_offset") or 0),
             "inode": int(got.get("inode") or 0),
             "size": int(got.get("size") or 0),
+            "context_tokens": _latest_context_tokens(events),
         }
+
+    try:
+        adapter = get_adapter(provider)
+    except ValueError:
+        adapter = get_adapter("claude")
 
     # chat_delta
     raw_recs = [rec for rec in (got.get("records") or []) if isinstance(rec, dict)]
@@ -2664,6 +3159,7 @@ def _remote_chat_probe_run(
         "inode": int(got.get("inode") or 0),
         "size": int(got.get("size") or 0),
         "compacted": bool(got.get("compacted")),
+        "context_tokens": _latest_context_tokens(events),
     }
 
 
@@ -2686,7 +3182,14 @@ def _runtime_call(
     if not _is_runtime_404(res):
         return res
 
-    if op in ("chat_history", "chat_delta", "chat_capabilities", "chat_sessions", "chat_permission"):
+    if op in (
+        "chat_history",
+        "chat_delta",
+        "chat_subagent_history",
+        "chat_capabilities",
+        "chat_sessions",
+        "chat_permission",
+    ):
         return _remote_chat_probe_run(br, node_ip, op, p, timeout=timeout)
     if op == "list_extra_sessions":
         return {"ok": True, "structured": [], "native_pty": [], "legacy_agent": True}

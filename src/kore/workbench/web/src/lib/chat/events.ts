@@ -134,6 +134,7 @@ export interface TurnEndEvent extends ChatEventBase {
   type: 'turn_end'
   stop_reason?: string
   message_id?: string
+  duration_ms?: number
 }
 
 export interface ErrorEvent extends ChatEventBase {

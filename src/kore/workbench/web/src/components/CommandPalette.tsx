@@ -6,6 +6,7 @@ import {
   FolderOpen,
   Globe,
   Import,
+  Keyboard,
   LayoutGrid,
   Maximize2,
   MessageSquare,
@@ -306,6 +307,15 @@ export function CommandPalette() {
         keywords: 'floating terminal drawer quick term xuanfu zhongduan',
         run: () => paneStore.toggleFloatingTerm(),
       },
+      {
+        id: 'shortcuts',
+        group: '视图与布局',
+        label: '快捷键说明',
+        sub: '⌘/',
+        icon: Keyboard,
+        keywords: 'shortcuts keyboard help keymap kuaijiejian bangzhu jianpan ?',
+        run: () => window.dispatchEvent(new CustomEvent('kore:open-shortcuts-dialog')),
+      },
     )
 
     if (inWorkbench && activeGroupId) {
@@ -351,6 +361,7 @@ export function CommandPalette() {
           id: 'switch-tab-kind',
           group: '当前会话',
           label: nextKind === 'chat' ? `以对话视图打开：${nm}` : `以终端视图打开：${nm}`,
+          sub: '⌘⇧M',
           icon: nextKind === 'chat' ? MessageSquare : TerminalSquare,
           keywords: 'switch chat terminal duihua zhongduan qiehuan',
           run: () => openSession(activeSess, { kind: nextKind }),

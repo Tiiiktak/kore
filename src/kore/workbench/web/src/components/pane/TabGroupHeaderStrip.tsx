@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import {
   Columns2,
   FileCode,
@@ -111,6 +111,51 @@ export function TabGroupHeaderStrip({
   useSeenVersion()
   const { roster, fetchedAt } = useRosterCtx()
   const [dropHint, setDropHint] = useState<{ index: number; side: 'before' | 'after' } | null>(null)
+  const tabRefs = useRef<Map<string, HTMLDivElement>>(new Map())
+
+  const validTabIds = group.tabIds.filter((id) => Boolean(tabs[id]))
+  const rovingTabId =
+    group.activeTabId && tabs[group.activeTabId] ? group.activeTabId : (validTabIds[0] ?? null)
+
+  const handleTablistKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return
+    if (
+      e.key !== 'ArrowLeft' &&
+      e.key !== 'ArrowRight' &&
+      e.key !== 'Home' &&
+      e.key !== 'End'
+    ) {
+      return
+    }
+    const target = e.target as HTMLElement | null
+    const tabEl = target?.closest<HTMLElement>('[role="tab"][data-tab-id]')
+    if (!tabEl || validTabIds.length === 0) return
+
+    const currentId = tabEl.dataset.tabId
+    const curIdx = currentId ? validTabIds.indexOf(currentId) : -1
+    if (curIdx < 0) return
+
+    let nextIdx = curIdx
+    if (e.key === 'ArrowRight') {
+      nextIdx = (curIdx + 1) % validTabIds.length
+    } else if (e.key === 'ArrowLeft') {
+      nextIdx = (curIdx - 1 + validTabIds.length) % validTabIds.length
+    } else if (e.key === 'Home') {
+      nextIdx = 0
+    } else if (e.key === 'End') {
+      nextIdx = validTabIds.length - 1
+    }
+
+    e.preventDefault()
+    const nextTabId = validTabIds[nextIdx]
+    if (!nextTabId) return
+    paneStore.activateTab(group.id, nextTabId)
+    const nextEl = tabRefs.current.get(nextTabId)
+    if (nextEl) {
+      nextEl.focus()
+      nextEl.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    }
+  }
 
   const prefix = roster?.prefix || 'kore-'
   const labels = roster?.labels || emptyLabels
@@ -245,12 +290,14 @@ export function TabGroupHeaderStrip({
       <div
         role="tablist"
         aria-label="标签页"
+        onKeyDown={handleTablistKeyDown}
         className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none]"
       >
         {group.tabIds.map((tabId, idx) => {
           const tab = tabs[tabId]
           if (!tab) return null
           const isActive = group.activeTabId === tabId
+          const isRovingTarget = tabId === rovingTabId
           const title = tabTitle(tab, labels, prefix)
           const st = sessionStateOf(tab)
           const showBefore = dropHint?.index === idx && dropHint.side === 'before'
@@ -260,9 +307,14 @@ export function TabGroupHeaderStrip({
             <ContextMenu key={tabId}>
               <ContextMenuTrigger asChild>
                 <div
+                  ref={(el) => {
+                    if (el) tabRefs.current.set(tabId, el)
+                    else tabRefs.current.delete(tabId)
+                  }}
                   role="tab"
+                  data-tab-id={tabId}
                   aria-selected={isActive}
-                  tabIndex={0}
+                  tabIndex={isRovingTarget ? 0 : -1}
                   draggable={!mobile}
                   onClick={() => paneStore.activateTab(group.id, tabId)}
                   onKeyDown={(e) => {
@@ -313,7 +365,7 @@ export function TabGroupHeaderStrip({
                   }}
                   title={title}
                   className={cn(
-                    'group/tab relative flex h-[26px] max-w-[190px] shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2 text-[12px] transition-colors select-none',
+                    'group/tab relative flex h-[26px] max-w-[190px] shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2 text-[12px] transition-colors select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                     isActive && isFocused
                       ? 'bg-[var(--tab-active,var(--accent))] text-foreground font-medium shadow-2xs'
                       : isActive
@@ -337,6 +389,7 @@ export function TabGroupHeaderStrip({
                   <span className="min-w-0 truncate">{title}</span>
                   <button
                     type="button"
+                    tabIndex={-1}
                     aria-label={`关闭 ${title}`}
                     onClick={(e) => {
                       e.stopPropagation()

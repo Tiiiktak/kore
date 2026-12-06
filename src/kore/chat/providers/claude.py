@@ -60,6 +60,8 @@ _RESET_AT_RE = re.compile(
 )
 
 _MAX_INLINE_IMAGE_B64 = 512 * 1024
+_MAX_EVENT_TEXT_CHARS = 32000
+_MAX_NOTICE_DETAIL_CHARS = 16384
 
 _INTERRUPTED_RE = re.compile(
     r"^\s*\[Request interrupted by user\b",
@@ -148,6 +150,48 @@ def _strip_system_reminders(text: str) -> str:
 def _one_line(s: str, max_len: int = 100) -> str:
     flat = re.sub(r"\s+", " ", s or "").strip()
     return (flat[: max_len - 1] + "…") if len(flat) > max_len else flat
+
+
+def _cap_text(text: str | None, max_chars: int = _MAX_EVENT_TEXT_CHARS) -> str | None:
+    """Return *text* preserving newlines, capped at *max_chars* (or None if empty)."""
+    if not text:
+        return None
+    return text if len(text) <= max_chars else text[:max_chars]
+
+
+def _extract_send_message_text(tool_input: dict[str, Any]) -> str:
+    """Extract the full outbound message body from a ``SendMessage`` tool input.
+
+    Transcripts may include both a full ``message`` string and a short truncated
+    preview in ``content`` (e.g. 50 chars ending with ``…``). Prefer ``message``
+    when non-empty and not visibly truncated; otherwise pick the longest
+    non-empty candidate among ``("message", "content", "text")``.
+    """
+    candidates: dict[str, str] = {}
+    for key in ("message", "content", "text"):
+        raw = tool_input.get(key)
+        if isinstance(raw, str):
+            val = raw.strip()
+        elif isinstance(raw, (dict, list)):
+            try:
+                val = json.dumps(raw, ensure_ascii=False).strip()
+            except (TypeError, ValueError):
+                val = str(raw).strip()
+        elif raw is not None and raw is not False:
+            val = str(raw).strip()
+        else:
+            val = ""
+        if val:
+            candidates[key] = val
+
+    if not candidates:
+        return ""
+
+    msg_val = candidates.get("message", "")
+    longest = max(candidates.values(), key=len)
+    if msg_val and not msg_val.endswith(("…", "...")):
+        return msg_val
+    return longest
 
 
 def _tool_summary(name: str, tool_input: dict[str, Any]) -> str:
@@ -442,6 +486,96 @@ def _parse_teammate_messages(text: str) -> list[dict[str, str]]:
             "body": body,
         })
     return items
+
+
+def _decode_teammate_protocol_body(body: str) -> dict[str, Any]:
+    """Decode structured JSON protocol payloads inside ``<teammate-message>``.
+
+    Returns a dict with:
+      - ``text``: display text for ``agent_message``
+      - ``summary``: optional concise summary override (or ``""``)
+      - ``subagent_state``: optional ``subagent_update`` state (e.g. ``"idle"``)
+      - ``protocol_type``: decoded protocol ``type`` name (or ``""``)
+    """
+    stripped = (body or "").strip()
+    if not (stripped.startswith("{") and stripped.endswith("}")):
+        return {"text": stripped, "summary": "", "subagent_state": None, "protocol_type": ""}
+
+    try:
+        obj = json.loads(stripped)
+    except (json.JSONDecodeError, ValueError):
+        return {"text": stripped, "summary": "", "subagent_state": None, "protocol_type": ""}
+
+    if not isinstance(obj, dict):
+        return {"text": stripped, "summary": "", "subagent_state": None, "protocol_type": ""}
+
+    ptype = str(obj.get("type") or "").strip()
+    if not ptype:
+        return {"text": stripped, "summary": "", "subagent_state": None, "protocol_type": ""}
+
+    def _pick(*keys: str) -> str:
+        for k in keys:
+            v = obj.get(k)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        return ""
+
+    if ptype == "idle_notification":
+        res = _pick("result", "message", "summary", "content")
+        explicit_summary = _pick("summary")
+        text = res or "已进入空闲状态"
+        summary = explicit_summary or _one_line(text, 160)
+        return {
+            "text": text,
+            "summary": summary,
+            "subagent_state": "idle",
+            "protocol_type": ptype,
+        }
+
+    if ptype == "shutdown_request":
+        reason = _pick("reason", "content", "message", "summary")
+        text = f"请求关闭: {reason}" if reason else "请求关闭"
+        return {
+            "text": text,
+            "summary": _one_line(text, 160),
+            "subagent_state": None,
+            "protocol_type": ptype,
+        }
+
+    if ptype == "shutdown_response":
+        approved = obj.get("approve")
+        if approved is None:
+            approved = obj.get("approved")
+        prefix = "拒绝关闭" if approved is False else "已确认关闭"
+        reason = _pick("reason", "content", "message", "summary")
+        text = f"{prefix}: {reason}" if reason else prefix
+        return {
+            "text": text,
+            "summary": _one_line(text, 160),
+            "subagent_state": None,
+            "protocol_type": ptype,
+        }
+
+    if ptype == "plan_approval_request":
+        plan_content = _pick("planContent", "plan_content", "plan", "content")
+        plan_summary = _pick("summary", "description", "title")
+        if plan_summary and plan_content and plan_summary != plan_content:
+            text = f"请求审批方案: {plan_summary}\n\n{plan_content}"
+        elif plan_content:
+            text = plan_content
+        elif plan_summary:
+            text = f"请求审批方案: {plan_summary}"
+        else:
+            text = "请求审批方案"
+        summary = _one_line(f"请求审批方案: {plan_summary}" if plan_summary else text, 160)
+        return {
+            "text": text,
+            "summary": summary,
+            "subagent_state": None,
+            "protocol_type": ptype,
+        }
+
+    return {"text": stripped, "summary": "", "subagent_state": None, "protocol_type": ""}
 
 
 def _extract_bash_input(text: str) -> str | None:
@@ -1090,7 +1224,7 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
                         state=state,
                         description=sub_meta.get("description") if sub_meta else None,
                         summary=summary or None,
-                        result=(result[:4000] if result else None),
+                        result=_cap_text(result),
                         tokens=tokens,
                         tool_uses=tool_uses,
                         duration_ms=duration_ms,
@@ -1123,7 +1257,7 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
                         state=state,
                         command=bg_meta.get("command") if bg_meta else None,
                         summary=summary or None,
-                        output=(result[:4000] if result else None),
+                        output=_cap_text(result),
                         output_file=output_file or None,
                         duration_ms=duration_ms,
                     )
@@ -1146,8 +1280,11 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
             teammate_items = _parse_teammate_messages(raw_text)
             out_events: list[dict[str, Any]] = []
             for m_idx, item in enumerate(teammate_items):
-                body = item["body"]
-                summary = item["summary"] or (_one_line(body, 160) if body else "")
+                decoded = _decode_teammate_protocol_body(item["body"])
+                body = decoded["text"]
+                summary = item["summary"] or decoded["summary"] or (_one_line(body, 160) if body else "")
+                teammate_id = item["teammate_id"]
+                color = item["color"] or None
                 out_events.append(
                     make_event(
                         "agent_message",
@@ -1156,15 +1293,31 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
                         event_id=stable_event_id("claude", rec_uuid, f"{idx}:{m_idx}", "agent_message"),
                         ts=ts,
                         provider=self.provider,
-                        sender_id=item["teammate_id"],
-                        sender_label=item["teammate_id"],
+                        sender_id=teammate_id,
+                        sender_label=teammate_id,
                         sender_kind="teammate",
                         direction="inbound",
-                        color=item["color"] or None,
+                        color=color,
                         summary=summary or None,
                         text=body,
                     )
                 )
+                if decoded["subagent_state"]:
+                    out_events.append(
+                        make_event(
+                            "subagent_update",
+                            session_id=sid,
+                            seq=self._next_seq(),
+                            event_id=stable_event_id("claude", rec_uuid, f"{idx}:{m_idx}", "subagent_update"),
+                            ts=ts,
+                            provider=self.provider,
+                            agent_id=teammate_id,
+                            label=teammate_id,
+                            state=decoded["subagent_state"],
+                            summary=summary or None,
+                            color=color,
+                        )
+                    )
             return out_events
 
         # 2. <task-notification> / system notification preamble
@@ -1366,7 +1519,7 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
                     model=meta.get("model"),
                     state="failed" if is_error else "completed",
                     description=meta.get("description"),
-                    result=(output[:4000] if output else None),
+                    result=_cap_text(output),
                     tokens=tokens,
                     duration_ms=duration_ms,
                     has_transcript=True if parsed_agent_id else None,
@@ -1400,7 +1553,7 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
                     label=meta["label"],
                     state="working" if still_bg else ("failed" if is_error else "completed"),
                     command=meta.get("command"),
-                    output=None if still_bg else (output[:4000] if output else None),
+                    output=None if still_bg else _cap_text(output),
                     output_file=output_file or None,
                 )
             ]
@@ -1787,12 +1940,7 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
                 or tool_input.get("target")
                 or ""
             ).strip()
-            msg_text = str(
-                tool_input.get("content")
-                or tool_input.get("message")
-                or tool_input.get("text")
-                or ""
-            ).strip()
+            msg_text = _extract_send_message_text(tool_input)
             summary = str(tool_input.get("summary") or "").strip() or (
                 _one_line(msg_text, 160) if msg_text else ""
             )
@@ -2375,12 +2523,33 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
                     provider=self.provider,
                     kind="scheduled_run",
                     label=_one_line(label, 120),
-                    detail=_one_line(detail, 240) if detail else None,
+                    detail=_cap_text(detail, _MAX_NOTICE_DETAIL_CHARS),
                     tone="info",
                 )
             ]
 
         if subtype == "turn_duration":
+            raw_dur = record.get("durationMs")
+            if raw_dur is None:
+                raw_dur = record.get("duration_ms")
+            dur_ms = _parse_int_opt(raw_dur)
+            if dur_ms is None and isinstance(raw_dur, str):
+                try:
+                    dur_ms = int(float(raw_dur.strip()))
+                except ValueError:
+                    dur_ms = None
+            if dur_ms is not None and dur_ms > 0:
+                return [
+                    make_event(
+                        "turn_end",
+                        session_id=sid,
+                        seq=self._next_seq(),
+                        event_id=stable_event_id("claude", rec_uuid, 0, "turn_end"),
+                        ts=ts,
+                        provider=self.provider,
+                        duration_ms=dur_ms,
+                    )
+                ]
             return []
 
         if subtype == "away_summary":
@@ -2423,7 +2592,7 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
                     provider=self.provider,
                     kind="system",
                     label="后台子 Agent 已终止",
-                    detail=_one_line(detail, 240) if detail else None,
+                    detail=_cap_text(detail, _MAX_NOTICE_DETAIL_CHARS),
                     tone="info",
                 )
             ]

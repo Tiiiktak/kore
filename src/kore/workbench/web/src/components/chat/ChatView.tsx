@@ -14,6 +14,7 @@ import {
 import { toast } from 'sonner'
 import type {
   ChatEvent,
+  FileChangeEvent,
   MediaAttachment,
   SubagentUpdateEvent,
   TaskListEvent,
@@ -62,6 +63,7 @@ import { NoticeRow } from './NoticeRow'
 import { AgentMessageRow } from './AgentMessageRow'
 import { PlanReviewCard } from './PlanReviewCard'
 import { MediaGallery } from './MediaGallery'
+import { TurnDiffRollup } from './TurnDiffRollup'
 
 export interface ChatViewProps {
   nodeIp: string
@@ -100,6 +102,18 @@ function fmtTime(ts: number): string {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
+function fmtDuration(ms?: number): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 500) return ''
+  const totalSec = Math.round(ms / 1000)
+  if (totalSec < 60) return `${totalSec}s`
+  const mins = Math.floor(totalSec / 60)
+  const secs = totalSec % 60
+  if (mins < 60) return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`
+  const hrs = Math.floor(mins / 60)
+  const remMins = mins % 60
+  return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`
+}
+
 function isRemoteUpgradeError(msg: string): boolean {
   const lower = msg.toLowerCase()
   return (
@@ -121,11 +135,17 @@ type RenderGroup =
       attachments?: Array<Record<string, unknown>>
       media?: MediaAttachment[]
     }
-  | { kind: 'assistant'; key: string; ts: number; events: ChatEvent[] }
+  | { kind: 'assistant'; key: string; ts: number; events: ChatEvent[]; durationMs?: number }
 
 function groupEventsIntoTurns(events: ChatEvent[], toolStartIds: Set<string>): RenderGroup[] {
   const groups: RenderGroup[] = []
-  let currentAssistant: { kind: 'assistant'; key: string; ts: number; events: ChatEvent[] } | null = null
+  let currentAssistant: {
+    kind: 'assistant'
+    key: string
+    ts: number
+    events: ChatEvent[]
+    durationMs?: number
+  } | null = null
 
   const flushAssistant = () => {
     if (currentAssistant && currentAssistant.events.length > 0) {
@@ -135,7 +155,18 @@ function groupEventsIntoTurns(events: ChatEvent[], toolStartIds: Set<string>): R
   }
 
   for (const ev of events) {
-    if (ev.type === 'usage' || ev.type === 'status' || ev.type === 'turn_end') {
+    if (ev.type === 'usage' || ev.type === 'status') {
+      continue
+    }
+    if (ev.type === 'turn_end') {
+      if (
+        currentAssistant &&
+        typeof ev.duration_ms === 'number' &&
+        Number.isFinite(ev.duration_ms) &&
+        ev.duration_ms > 0
+      ) {
+        currentAssistant.durationMs = (currentAssistant.durationMs ?? 0) + ev.duration_ms
+      }
       continue
     }
     if (ev.type === 'tool_result' && ev.tool_id && toolStartIds.has(ev.tool_id)) {
@@ -776,8 +807,20 @@ export function ChatView({
     [session.events, toolStartIds],
   )
 
-  const assistantItemsByGroup = useMemo<Array<AssistantItem[] | null>>(() => {
-    const out: Array<AssistantItem[] | null> = []
+  const assistantTurnsByGroup = useMemo<
+    Array<{
+      items: AssistantItem[]
+      fileChanges: FileChangeEvent[]
+      durationMs?: number
+      lastAssistantMsgItemIdx: number
+    } | null>
+  >(() => {
+    const out: Array<{
+      items: AssistantItem[]
+      fileChanges: FileChangeEvent[]
+      durationMs?: number
+      lastAssistantMsgItemIdx: number
+    } | null> = []
     let prevTaskList: TaskListEvent | undefined
     for (const group of groups) {
       if (group.kind !== 'assistant') {
@@ -785,7 +828,28 @@ export function ChatView({
       } else {
         const grouped = groupConsecutiveItems(group.events, prevTaskList)
         prevTaskList = grouped.lastTaskList
-        out.push(grouped.items)
+        const fileChanges: FileChangeEvent[] = []
+        for (const ev of group.events) {
+          if (ev.type === 'file_change') fileChanges.push(ev)
+        }
+        let lastAssistantMsgItemIdx = -1
+        for (let i = grouped.items.length - 1; i >= 0; i--) {
+          const it = grouped.items[i]
+          if (
+            it.kind === 'event' &&
+            it.event.type === 'assistant_message' &&
+            it.event.text.trim().length > 0
+          ) {
+            lastAssistantMsgItemIdx = i
+            break
+          }
+        }
+        out.push({
+          items: grouped.items,
+          fileChanges,
+          durationMs: group.durationMs,
+          lastAssistantMsgItemIdx,
+        })
       }
     }
     return out
@@ -945,13 +1009,21 @@ export function ChatView({
 
             {/* Grouped turns */}
             {groups.map((group, groupIdx) => {
+              const isOlderTurn = groupIdx < groups.length - 8
+              const virtCls = isOlderTurn
+                ? '[content-visibility:auto] [contain-intrinsic-size:auto_140px]'
+                : undefined
+
               if (group.kind === 'user') {
                 const isUnsentDraftBubble =
                   showTerminalDraft &&
                   groupIdx === lastUserGroupIdx &&
                   group.text.trim() === trimmedTerminalDraft
                 return (
-                  <div key={group.key} className="group/user flex flex-col items-end gap-1">
+                  <div
+                    key={group.key}
+                    className={cn('group/user flex flex-col items-end gap-1', virtCls)}
+                  >
                     <div
                       className={cn(
                         'min-w-0 max-w-[82%] rounded-2xl border border-chat-user-border bg-chat-user-surface px-3.5 py-2.5 text-[14px] leading-[1.6] whitespace-pre-wrap break-words text-chat-foreground-strong',
@@ -1002,11 +1074,15 @@ export function ChatView({
                 )
               }
 
-              const assistantItems = assistantItemsByGroup[groupIdx] ?? []
+              const turnData = assistantTurnsByGroup[groupIdx]
+              const assistantItems = turnData?.items ?? []
+              const turnFileChanges = turnData?.fileChanges ?? []
+              const turnDurationLabel = fmtDuration(turnData?.durationMs)
+              const lastAssistantMsgItemIdx = turnData?.lastAssistantMsgItemIdx ?? -1
               const isLastGroup = groupIdx === groups.length - 1
 
               return (
-                <div key={group.key} className="flex min-w-0 flex-col gap-2">
+                <div key={group.key} className={cn('flex min-w-0 flex-col gap-2', virtCls)}>
                     {assistantItems.map((item, itemIdx) => {
                       if (item.kind === 'tool_group') {
                         return (
@@ -1045,6 +1121,13 @@ export function ChatView({
                         case 'assistant_delta':
                         case 'assistant_message': {
                           const showFooter = ev.type === 'assistant_message' && ev.text.trim().length > 0
+                          const showTurnDuration =
+                            itemIdx === lastAssistantMsgItemIdx && turnDurationLabel.length > 0
+                          const metaParts = [
+                            ev.ts > 0 ? fmtTime(ev.ts) : '',
+                            ev.type === 'assistant_message' ? ev.model || '' : '',
+                            showTurnDuration ? `耗时 ${turnDurationLabel}` : '',
+                          ].filter(Boolean)
                           return (
                             <div
                               key={ev.id}
@@ -1060,11 +1143,9 @@ export function ChatView({
                                   )}
                                 >
                                   <CopyMessageButton text={ev.text} />
-                                  {(ev.ts > 0 || ev.model) && (
+                                  {metaParts.length > 0 && (
                                     <span className="text-[11px] tabular-nums text-chat-foreground-faint">
-                                      {ev.ts > 0 ? fmtTime(ev.ts) : ''}
-                                      {ev.ts > 0 && ev.model ? ' · ' : ''}
-                                      {ev.model || ''}
+                                      {metaParts.join(' · ')}
                                     </span>
                                   )}
                                 </div>
@@ -1205,6 +1286,12 @@ export function ChatView({
                           return null
                       }
                     })}
+                    {turnFileChanges.length >= 2 && <TurnDiffRollup changes={turnFileChanges} />}
+                    {turnDurationLabel && lastAssistantMsgItemIdx === -1 && (
+                      <div className="px-0.5 text-[11px] tabular-nums text-chat-foreground-faint select-none">
+                        耗时 {turnDurationLabel}
+                      </div>
+                    )}
                 </div>
               )
             })}

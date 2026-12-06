@@ -19,14 +19,18 @@ from typing import Any, Callable
 
 from ..events import make_event
 from ..providers.claude import (
+    _MAX_EVENT_TEXT_CHARS,
     _STRUCTURED_TOOLS,
     _SUBAGENT_SUMMARY_RE,
+    _cap_text,
     _classify_limit_or_refusal,
+    _decode_teammate_protocol_body,
     _extract_agent_id,
     _extract_bash_edit_diffs,
     _extract_bg_output_file,
     _extract_bg_task_id,
     _extract_compaction_tokens,
+    _extract_send_message_text,
     _format_unified_diff_from_hunks,
     _has_teammate_message,
     _is_async_agent_spawn_result,
@@ -193,7 +197,7 @@ def _translate_system_task_frame(
                 state=ev_state,
                 description=eff_desc,
                 summary=summary or None,
-                result=(result_text[:4000] if result_text else None),
+                result=_cap_text(result_text, _MAX_EVENT_TEXT_CHARS),
                 tokens=tokens,
                 tool_uses=tool_uses,
                 duration_ms=duration_ms,
@@ -243,7 +247,7 @@ def _translate_system_task_frame(
             state=ev_state,
             command=command,
             summary=summary or None,
-            output=(result_text[:4000] if result_text else None),
+            output=_cap_text(result_text, _MAX_EVENT_TEXT_CHARS),
             output_file=output_file or None,
             duration_ms=duration_ms,
         )
@@ -300,7 +304,7 @@ def _translate_stream_task_notifications(
                     state=ev_state,
                     description=sub_meta.get("description") if sub_meta else None,
                     summary=summary or None,
-                    result=(result[:4000] if result else None),
+                    result=_cap_text(result, _MAX_EVENT_TEXT_CHARS),
                     tokens=item["tokens"],
                     tool_uses=item.get("tool_uses"),
                     duration_ms=item["duration_ms"],
@@ -322,7 +326,7 @@ def _translate_stream_task_notifications(
                     state=ev_state,
                     command=bg_meta.get("command") if bg_meta else None,
                     summary=summary or None,
-                    output=(result[:4000] if result else None),
+                    output=_cap_text(result, _MAX_EVENT_TEXT_CHARS),
                     output_file=item["output_file"] or None,
                     duration_ms=item["duration_ms"],
                 )
@@ -410,23 +414,40 @@ def _translate_stream_teammate_messages(
     items = _parse_teammate_messages(text)
     events: list[dict[str, Any]] = []
     for item in items:
-        body = item["body"]
-        summary = item["summary"] or (_one_line(body, 160) if body else "")
+        decoded = _decode_teammate_protocol_body(item["body"])
+        body = decoded["text"]
+        summary = item["summary"] or decoded["summary"] or (_one_line(body, 160) if body else "")
+        teammate_id = item["teammate_id"]
+        color = item["color"] or None
         events.append(
             make_event(
                 "agent_message",
                 session_id=sid,
                 seq=seq_fn(),
                 provider=provider,
-                sender_id=item["teammate_id"],
-                sender_label=item["teammate_id"],
+                sender_id=teammate_id,
+                sender_label=teammate_id,
                 sender_kind="teammate",
                 direction="inbound",
-                color=item["color"] or None,
+                color=color,
                 summary=summary or None,
                 text=body,
             )
         )
+        if decoded["subagent_state"]:
+            events.append(
+                make_event(
+                    "subagent_update",
+                    session_id=sid,
+                    seq=seq_fn(),
+                    provider=provider,
+                    agent_id=teammate_id,
+                    label=teammate_id,
+                    state=decoded["subagent_state"],
+                    summary=summary or None,
+                    color=color,
+                )
+            )
     return events
 
 
@@ -726,12 +747,7 @@ def translate_claude_message(
                             or tool_input.get("target")
                             or ""
                         ).strip()
-                        msg_text = str(
-                            tool_input.get("content")
-                            or tool_input.get("message")
-                            or tool_input.get("text")
-                            or ""
-                        ).strip()
+                        msg_text = _extract_send_message_text(tool_input)
                         summary = str(tool_input.get("summary") or "").strip() or (
                             _one_line(msg_text, 160) if msg_text else ""
                         )
@@ -1116,7 +1132,7 @@ def translate_claude_message(
                                 model=meta.get("model"),
                                 state="working" if is_async else ("failed" if is_error else "completed"),
                                 description=meta.get("description"),
-                                result=None if is_async else (output_str[:4000] if output_str else None),
+                                result=None if is_async else _cap_text(output_str, _MAX_EVENT_TEXT_CHARS),
                                 has_transcript=bool(parsed_aid) if is_async else (True if parsed_aid else None),
                             )
                         )
@@ -1144,7 +1160,7 @@ def translate_claude_message(
                                 label=meta["label"],
                                 state="working" if still_bg else ("failed" if is_error else "completed"),
                                 command=meta.get("command"),
-                                output=None if still_bg else (output_str[:4000] if output_str else None),
+                                output=None if still_bg else _cap_text(output_str, _MAX_EVENT_TEXT_CHARS),
                                 output_file=out_file or None,
                             )
                         )

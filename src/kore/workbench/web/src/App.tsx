@@ -13,6 +13,7 @@ import { RenameDialog } from '@/components/overview/RenameDialog'
 import { BrandMark } from '@/components/BrandMark'
 import { CommandPalette } from '@/components/CommandPalette'
 import { SettingsMenu } from '@/components/SettingsMenu'
+import { ShortcutsDialog } from '@/components/ShortcutsDialog'
 import { SystemDialog } from '@/components/SystemDialog'
 import { RosterProvider, useRosterCtx } from '@/lib/roster-context'
 import { paneStore, usePaneState, usePaneVersion } from '@/lib/pane/store'
@@ -23,6 +24,18 @@ import { effectiveState, seenStore, useSeenVersion } from '@/lib/seen'
 import { setUi, useUi } from '@/lib/ui'
 import { cn } from '@/lib/utils'
 
+function isEditableOrTerminalTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false
+  if (
+    target.closest(
+      'input, textarea, select, [contenteditable=""], [contenteditable="true"], .xterm',
+    )
+  ) {
+    return true
+  }
+  return target instanceof HTMLElement && target.isContentEditable
+}
+
 function Shell() {
   const paneVersion = usePaneVersion()
   const pane = usePaneState()
@@ -31,8 +44,13 @@ function Shell() {
   const { roster, fetchedAt, refresh } = useRosterCtx()
   const mobile = useIsMobile()
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
+  const [shortcutsOpen, setShortcutsOpen] = useState(false)
   const [prevMobile, setPrevMobile] = useState(mobile)
   const bootstrappedRef = useRef(false)
+  const rosterRef = useRef(roster)
+  useEffect(() => {
+    rosterRef.current = roster
+  }, [roster])
 
   // Close mobile drawer when switching back to desktop breakpoint (without cascading effect).
   if (prevMobile !== mobile) {
@@ -42,11 +60,120 @@ function Shell() {
 
   useNotifier()
 
-  // Global workspace shortcuts: ⌘B (left sidebar), ⌘\ (right inspector), ⌘J (floating terminal)
+  // Global keyboard-first workspace shortcuts:
+  //   ⌘B (left sidebar), ⌘\ (right inspector), ⌘J (floating terminal),
+  //   ⌘/ / Ctrl+/ / ? (shortcuts modal), Alt+1..9 (tab switch), Alt+W (close tab),
+  //   ⌘⇧[ / ⌘⇧] (prev/next tab), ⌘⇧M (toggle Chat | Terminal mode in-place).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return
+      if (e.isComposing) return
+      const inEditable = isEditableOrTerminalTarget(e.target)
       const key = e.key.toLowerCase()
+
+      // Alt+1..9 and Alt+W are safe even while focused in inputs or xterm
+      if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+        const digitMatch = /^Digit([1-9])$/.exec(e.code)
+        const digit = digitMatch
+          ? Number.parseInt(digitMatch[1], 10)
+          : /^[1-9]$/.test(e.key)
+            ? Number.parseInt(e.key, 10)
+            : 0
+        if (digit >= 1 && digit <= 9) {
+          const s = paneStore.get()
+          const gid = paneStore.activeGroupId()
+          const g = s.groups[gid]
+          const targetTabId = g?.tabIds[digit - 1]
+          if (targetTabId) {
+            e.preventDefault()
+            paneStore.activateTab(gid, targetTabId)
+          }
+          return
+        }
+
+        if (e.code === 'KeyW' || key === 'w') {
+          const s = paneStore.get()
+          if (s.mainMode === 'workbench') {
+            const gid = paneStore.activeGroupId()
+            const g = s.groups[gid]
+            if (g?.activeTabId) {
+              e.preventDefault()
+              paneStore.closeTab(gid, g.activeTabId)
+            }
+          }
+          return
+        }
+        return
+      }
+
+      // Bare `?` opens shortcuts cheatsheet when not typing in an input or terminal
+      if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key === '?') {
+        if (!inEditable) {
+          e.preventDefault()
+          setShortcutsOpen((v) => !v)
+        }
+        return
+      }
+
+      const mod = e.metaKey || e.ctrlKey
+      if (!mod || e.altKey) return
+
+      // ⌘/ (safe everywhere) or Ctrl+/ (outside editable/xterm) -> toggle ShortcutsDialog
+      if (!e.shiftKey && (e.key === '/' || e.code === 'Slash')) {
+        if (e.metaKey || !inEditable) {
+          e.preventDefault()
+          setShortcutsOpen((v) => !v)
+        }
+        return
+      }
+
+      // ⌘⇧[ / ⌘⇧] (Meta safe everywhere; Ctrl+Shift guarded outside editable/xterm) -> prev / next tab
+      if (e.shiftKey) {
+        const isPrevBracket = e.code === 'BracketLeft' || e.key === '[' || e.key === '{'
+        const isNextBracket = e.code === 'BracketRight' || e.key === ']' || e.key === '}'
+        if (isPrevBracket || isNextBracket) {
+          if (e.metaKey || !inEditable) {
+            const s = paneStore.get()
+            if (s.mainMode === 'workbench') {
+              const gid = paneStore.activeGroupId()
+              const g = s.groups[gid]
+              if (g && g.tabIds.length > 1) {
+                const curIdx = g.activeTabId ? g.tabIds.indexOf(g.activeTabId) : 0
+                const baseIdx = curIdx >= 0 ? curIdx : 0
+                const nextIdx =
+                  (baseIdx + (isPrevBracket ? -1 : 1) + g.tabIds.length) % g.tabIds.length
+                e.preventDefault()
+                paneStore.activateTab(gid, g.tabIds[nextIdx])
+              }
+            }
+          }
+          return
+        }
+
+        // ⌘⇧M / Ctrl+Shift+M -> toggle Chat | Terminal mode in-place on active session tab
+        if (e.code === 'KeyM' || key === 'm') {
+          if (!inEditable) {
+            const s = paneStore.get()
+            if (s.mainMode === 'workbench') {
+              const tab = paneStore.activeTab()
+              if (tab && (tab.kind === 'chat' || tab.kind === 'terminal')) {
+                const liveSess = rosterRef.current?.sessions?.find(
+                  (x) => x.node_ip === tab.node_ip && x.name === tab.name,
+                )
+                const runtime = liveSess?.runtime || tab.runtime
+                const provider = liveSess?.provider || tab.provider
+                if (runtime !== 'structured' && provider !== 'shell') {
+                  e.preventDefault()
+                  paneStore.setTabMode(tab.id, tab.kind === 'chat' ? 'terminal' : 'chat')
+                }
+              }
+            }
+          }
+          return
+        }
+        return
+      }
+
+      // Existing workspace panel shortcuts: ⌘B, ⌘\, ⌘J
       if (key === 'b') {
         e.preventDefault()
         if (paneStore.get().mainMode === 'overview') {
@@ -68,8 +195,13 @@ function Shell() {
         paneStore.toggleFloatingTerm()
       }
     }
+    const onOpenShortcuts = () => setShortcutsOpen(true)
     document.addEventListener('keydown', onKey)
-    return () => document.removeEventListener('keydown', onKey)
+    window.addEventListener('kore:open-shortcuts-dialog', onOpenShortcuts)
+    return () => {
+      document.removeEventListener('keydown', onKey)
+      window.removeEventListener('kore:open-shortcuts-dialog', onOpenShortcuts)
+    }
   }, [])
 
   // Narrow-desktop guard: on viewports under 1200px, auto-collapse the right inspector if both
@@ -171,6 +303,7 @@ function Shell() {
       <AdoptDialog open={ui.adopt} onOpenChange={(v) => setUi({ adopt: v })} roster={roster} onAdopted={refresh} />
       <RenameDialog target={ui.rename} onOpenChange={(v) => !v && setUi({ rename: null })} onSaved={refresh} />
       <CommandPalette />
+      <ShortcutsDialog open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
       <SystemDialog />
       <FloatingTerminalDrawer />
     </>

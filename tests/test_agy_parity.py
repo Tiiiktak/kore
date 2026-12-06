@@ -1143,3 +1143,139 @@ def test_codex_child_rollout_subagent_discovery_and_resolution(tmp_path: Path):
     assert resolve_subagent_transcript(
         "codex", str(parent_file), "../escape", extra_roots=[str(sessions_root)]
     ) == ""
+
+
+def test_agy_multi_edit_dedups_diff_headers_and_populates_hunks():
+    records = [
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "timestamp": "2026-12-06T12:00:00Z",
+            "tool_calls": [
+                {
+                    "id": "tc-multi-dedup",
+                    "name": "edit_file",
+                    "args": {
+                        "Path": '"/repo/service.py"',
+                        "Edits": json.dumps([
+                            {
+                                "Target": "-- old header comment\nalpha = 1",
+                                "Replacement": "alpha = 10",
+                                "StartLine": 5,
+                            },
+                            {
+                                "Target": "beta = 2\ngamma = 3",
+                                "Replacement": "beta = 20\ngamma = 30\ndelta = 40",
+                                "StartLine": 25,
+                            },
+                        ]),
+                    },
+                }
+            ],
+        }
+    ]
+
+    adapter = AgyTranscriptAdapter()
+    events = adapter.parse_records(records, session_id="conv-multi-hunks")
+    assert all(validate_event(ev) for ev in events)
+    file_changes = [ev for ev in events if ev["type"] == "file_change"]
+    assert len(file_changes) == 1
+
+    fc = file_changes[0]
+    diff = fc["diff"]
+    diff_lines = diff.splitlines()
+    assert diff_lines[0] == "--- a//repo/service.py"
+    assert diff_lines[1] == "+++ b//repo/service.py"
+    # Exactly ONE --- a/... header and ONE +++ b/... header across both edits
+    assert sum(1 for ln in diff_lines if ln == "--- a//repo/service.py") == 1
+    assert sum(1 for ln in diff_lines if ln == "+++ b//repo/service.py") == 1
+    # Deleted line starting with "-- " is preserved inside the hunk (not stripped as a header)
+    assert "--- old header comment" in diff_lines
+    assert "+alpha = 10" in diff_lines
+    assert "+delta = 40" in diff_lines
+
+    hunks = fc.get("hunks")
+    assert isinstance(hunks, list) and len(hunks) == 2
+    assert hunks[0]["old_start"] == 5
+    assert hunks[0]["old_lines"] == 2
+    assert hunks[0]["new_start"] == 5
+    assert hunks[0]["new_lines"] == 1
+    assert "--- old header comment" in hunks[0]["lines"]
+    assert "+alpha = 10" in hunks[0]["lines"]
+
+    assert hunks[1]["old_start"] == 25
+    assert hunks[1]["old_lines"] == 2
+    assert hunks[1]["new_start"] == 25
+    assert hunks[1]["new_lines"] == 3
+    assert "+delta = 40" in hunks[1]["lines"]
+
+
+def test_agy_and_acp_long_outputs_preserved_up_to_32000():
+    out_10k = "L" * 10000
+    out_40k = "X" * 40000
+    records = [
+        {
+            "step_index": 1,
+            "type": "SYSTEM_MESSAGE",
+            "timestamp": "2026-12-06T12:10:00Z",
+            "content": (
+                '[Message] timestamp=2026-12-06T12:10:00Z '
+                'sender=conv-cap/task-10k priority=MESSAGE_PRIORITY_LOW '
+                'content=Task id "conv-cap/task-10k" finished with result:\n'
+                'Command exited with code 0.\n\n'
+                f'Command output:\n{out_10k}\n'
+                'Log: file:///tmp/task-10k.log'
+            ),
+        },
+        {
+            "step_index": 2,
+            "type": "SYSTEM_MESSAGE",
+            "timestamp": "2026-12-06T12:11:00Z",
+            "content": (
+                '[Message] timestamp=2026-12-06T12:11:00Z '
+                'sender=conv-cap/task-40k priority=MESSAGE_PRIORITY_LOW '
+                'content=Task id "conv-cap/task-40k" finished with result:\n'
+                'Command exited with code 0.\n\n'
+                f'Command output:\n{out_40k}\n'
+                'Log: file:///tmp/task-40k.log'
+            ),
+        },
+    ]
+
+    adapter = AgyTranscriptAdapter()
+    events = adapter.parse_records(records, session_id="conv-cap")
+    bg_events = [ev for ev in events if ev["type"] == "background_task"]
+    assert len(bg_events) == 2
+    assert len(bg_events[0]["output"]) == 10000
+    assert bg_events[0]["output"] == out_10k
+    assert len(bg_events[1]["output"]) == 32000
+
+    # ACP subagent_update result also preserves > 4000 chars up to 32000
+    acp_evs = translate_acp_child_update(
+        {
+            "sessionId": "acp-cap",
+            "child": {
+                "agentId": "sub-1",
+                "label": "Long worker",
+                "state": "completed",
+                "result": out_10k,
+            },
+        }
+    )
+    assert len(acp_evs) == 1
+    assert acp_evs[0]["type"] == "subagent_update"
+    assert len(acp_evs[0]["result"]) == 10000
+
+    acp_evs_capped = translate_acp_child_update(
+        {
+            "sessionId": "acp-cap",
+            "child": {
+                "agentId": "sub-2",
+                "label": "Huge worker",
+                "state": "completed",
+                "result": out_40k,
+            },
+        }
+    )
+    assert len(acp_evs_capped) == 1
+    assert len(acp_evs_capped[0]["result"]) == 32000
