@@ -26,6 +26,11 @@ EVENT_TYPES = frozenset({
     "status",
     "turn_end",
     "error",
+    "subagent_update",
+    "background_task",
+    "task_list",
+    "notice",
+    "question",
 })
 
 

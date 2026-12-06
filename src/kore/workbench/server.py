@@ -1042,7 +1042,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._json(200, r)
             except koreops.KoreOpsError as exc:
                 self._json(403, {"ok": False, "refused": str(exc)})
-        elif path in ("/api/kore/chat/history", "/api/kore/chat/delta", "/api/kore/chat/capabilities"):
+        elif path in ("/api/kore/chat/history", "/api/kore/chat/delta", "/api/kore/chat/subagent", "/api/kore/chat/capabilities"):
             # Unified Chat API reads — guarded by WB token (NEVER reachable from /api/share/),
             # isolated in koreops' read-agent child so NFS home mounts never stall the board.
             try:
@@ -1053,6 +1053,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     bo = _qint(bo_raw, 0, 0, 10_000_000_000) if bo_raw != "" else None
                     r = koreops.chat_history(
                         one("node_ip"), one("name"),
+                        limit=_qint(one("limit"), 80, 1, 500),
+                        before_offset=bo,
+                        pane=one("pane", ""),
+                    )
+                elif path == "/api/kore/chat/subagent":
+                    bo_raw = one("before_offset", "")
+                    bo = _qint(bo_raw, 0, 0, 10_000_000_000) if bo_raw != "" else None
+                    r = koreops.chat_subagent_history(
+                        one("node_ip"), one("name"), one("agent_id", ""),
                         limit=_qint(one("limit"), 80, 1, 500),
                         before_offset=bo,
                         pane=one("pane", ""),
@@ -1864,13 +1873,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     status, d.get("spinner"), d.get("terminal_draft"),
                     d.get("prompt_screen"), d.get("permission_mode"),
                     d.get("context_pct"), d.get("away"), d.get("transcript_bound"),
+                    d.get("provider_session_id"), d.get("binding_source"),
+                    d.get("binding_verified"), d.get("session_title"),
                 ], ensure_ascii=False, sort_keys=True)
                 if evs or compacted or new_off != cur_off or new_ino != cur_ino or meta_sig != last_meta_sig:
                     cur_off, cur_ino = new_off, new_ino
                     last_meta_sig = meta_sig
                     if evs:
                         cur_seq = max(cur_seq, int(evs[-1].get("seq") or 0))
-                    send_json({
+                    payload = {
                         "t": "chat_delta",
                         "id": sid,
                         "events": evs,
@@ -1886,7 +1897,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         "context_pct": d.get("context_pct"),
                         "away": d.get("away"),
                         "transcript_bound": d.get("transcript_bound"),
-                    })
+                        "provider_session_id": d.get("provider_session_id"),
+                        "binding_source": d.get("binding_source"),
+                        "binding_verified": d.get("binding_verified"),
+                        "pane_id": d.get("pane_id"),
+                        "session_title": d.get("session_title"),
+                    }
+                    if "subagents" in d:
+                        payload["subagents"] = d["subagents"]
+                    send_json(payload)
                 if stop.wait(0.8 if status == "busy" else 2.0):
                     return
         except Exception as exc:  # noqa: BLE001

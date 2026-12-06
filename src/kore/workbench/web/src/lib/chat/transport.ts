@@ -7,6 +7,7 @@ import type {
   ChatEvent,
   ChatHistoryResponse,
   SessionRuntime,
+  SubagentHistoryResponse,
 } from './events'
 
 let chatPrefix = 'kore-'
@@ -75,6 +76,22 @@ export async function fetchChatDelta(
   if (typeof opts.after_seq === 'number') qs.set('after_seq', String(opts.after_seq))
   if (opts.pane) qs.set('pane', opts.pane)
   return apiGet<ChatDeltaResponse>('/api/kore/chat/delta?' + qs.toString())
+}
+
+export async function fetchSubagentHistory(
+  nodeIp: string,
+  name: string,
+  agentId: string,
+  opts: { limit?: number; before_offset?: number; pane?: string } = {},
+): Promise<SubagentHistoryResponse> {
+  const qs = new URLSearchParams()
+  qs.set('node_ip', nodeIp)
+  qs.set('name', name)
+  qs.set('agent_id', agentId)
+  if (typeof opts.limit === 'number') qs.set('limit', String(opts.limit))
+  if (typeof opts.before_offset === 'number') qs.set('before_offset', String(opts.before_offset))
+  if (opts.pane) qs.set('pane', opts.pane)
+  return apiGet<SubagentHistoryResponse>('/api/kore/chat/subagent?' + qs.toString())
 }
 
 export async function sendChatMessage(
@@ -231,7 +248,9 @@ export function subscribeChat(
           resp.prompt_screen !== undefined ||
           resp.context_pct !== undefined ||
           typeof resp.permission_mode === 'string' ||
-          resp.away !== undefined
+          resp.away !== undefined ||
+          typeof resp.binding_source === 'string' ||
+          Array.isArray(resp.subagents)
         ) {
           onDelta(resp)
         }

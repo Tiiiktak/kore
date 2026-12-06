@@ -176,6 +176,7 @@ export function NewSessionDialog({
                 {ips.map((ip) => {
                   const selected = ip === node
                   const info = nodes[ip]
+                  const label = nodeName(ip, nodes, labels)
                   return (
                     <button
                       key={ip}
@@ -187,10 +188,10 @@ export function NewSessionDialog({
                           ? 'border-foreground/30 bg-foreground text-background font-medium'
                           : 'border-border bg-background text-muted-foreground hover:border-foreground/20 hover:text-foreground',
                       )}
-                      title={`${nodeName(ip, nodes, labels)} (${ip})`}
+                      title={`${label} (${ip})`}
                     >
-                      <span>{nodeName(ip, nodes, labels)}</span>
-                      {info?.self && (
+                      <span>{label}</span>
+                      {info?.self && label !== '本机' && (
                         <span
                           className={cn(
                             'rounded px-1 text-[10px]',

@@ -91,8 +91,21 @@ export function OrcaRightSidebar() {
   const { roster } = useRosterCtx()
   const sysinfo = useSysinfo()
   const [draggingResize, setDraggingResize] = useState(false)
+  const [visitedTabs, setVisitedTabs] = useState<Record<RightInspectorTab, boolean>>(() => ({
+    files: pane.rightTab === 'files',
+    preview: pane.rightTab === 'preview',
+    node: pane.rightTab === 'node',
+  }))
   const startXRef = useRef(0)
   const startWRef = useRef(pane.rightWidth)
+
+  if (!visitedTabs[pane.rightTab]) {
+    setVisitedTabs((prev) => (prev[pane.rightTab] ? prev : { ...prev, [pane.rightTab]: true }))
+  }
+
+  const filesMounted = visitedTabs.files || pane.rightTab === 'files'
+  const previewMounted = visitedTabs.preview || pane.rightTab === 'preview'
+  const nodeMounted = visitedTabs.node || pane.rightTab === 'node'
 
   const prefix = roster?.prefix || 'kore-'
   const labels = roster?.labels || emptyLabels
@@ -195,26 +208,34 @@ export function OrcaRightSidebar() {
         </Hint>
       </div>
 
-      {/* Active tab body */}
+      {/* Tab bodies: lazy-mount on first visit and keep alive via CSS hidden to prevent reload flash */}
       <div className="min-h-0 flex-1 overflow-hidden">
-        {pane.rightTab === 'files' && (
-          <FilesInspectorTab
-            nodeIp={activeNodeIp}
-            nodeLabel={activeNodeLabel}
-            activeSessionName={activeSession?.name}
-            activeSessionCwd={activeSession?.live_cwd || activeSession?.cwd}
-            prefix={prefix}
-          />
+        {filesMounted && (
+          <div className={cn('h-full', pane.rightTab !== 'files' && 'hidden')}>
+            <FilesInspectorTab
+              nodeIp={activeNodeIp}
+              nodeLabel={activeNodeLabel}
+              activeSessionName={activeSession?.name}
+              activeSessionCwd={activeSession?.live_cwd || activeSession?.cwd}
+              prefix={prefix}
+            />
+          </div>
         )}
-        {pane.rightTab === 'preview' && <PreviewInspectorTab />}
-        {pane.rightTab === 'node' && (
-          <NodeInspectorTab
-            activeNodeIp={activeNodeIp}
-            nodeIps={nodeIps}
-            nodes={nodes}
-            labels={labels}
-            sysinfo={sysinfo}
-          />
+        {previewMounted && (
+          <div className={cn('h-full', pane.rightTab !== 'preview' && 'hidden')}>
+            <PreviewInspectorTab />
+          </div>
+        )}
+        {nodeMounted && (
+          <div className={cn('h-full', pane.rightTab !== 'node' && 'hidden')}>
+            <NodeInspectorTab
+              activeNodeIp={activeNodeIp}
+              nodeIps={nodeIps}
+              nodes={nodes}
+              labels={labels}
+              sysinfo={sysinfo}
+            />
+          </div>
         )}
       </div>
     </aside>
@@ -419,7 +440,7 @@ function FilesInspectorTab({
                 if (isDir) openInFilesTab(fullPath, undefined, 'right')
                 else openInFilesTab(dirPath, fullPath, 'right')
               }}
-              className="text-muted-foreground hover:bg-background hover:text-foreground hidden size-5 shrink-0 items-center justify-center rounded group-hover/fs:flex touch:flex"
+              className="text-muted-foreground hover:bg-background hover:text-foreground pointer-events-none flex size-5 shrink-0 items-center justify-center rounded opacity-0 transition-opacity group-hover/fs:pointer-events-auto group-hover/fs:opacity-100 group-focus-within/fs:pointer-events-auto group-focus-within/fs:opacity-100 touch:pointer-events-auto touch:opacity-100"
             >
               <Columns2 className="size-3" />
             </button>
@@ -570,7 +591,8 @@ function PreviewInspectorTab() {
                 <span className="text-foreground font-mono text-xs font-semibold tabular-nums">:{p.port}</span>
                 <span className="text-muted-foreground text-[10px]">{p.label}</span>
               </div>
-              <div className="flex items-center gap-0.5">
+              <div className="relative flex size-6 shrink-0 items-center justify-center">
+                <ExternalLink className="text-muted-foreground/60 pointer-events-none size-3 transition-opacity group-hover/port:opacity-0 group-focus-within/port:opacity-0 touch:opacity-0" />
                 <button
                   type="button"
                   title={`右侧分屏打开 :${p.port}`}
@@ -579,11 +601,10 @@ function PreviewInspectorTab() {
                     e.stopPropagation()
                     launch(String(p.port), 'right')
                   }}
-                  className="text-muted-foreground hover:bg-background hover:text-foreground hidden size-6 items-center justify-center rounded group-hover/port:flex touch:flex"
+                  className="text-muted-foreground hover:bg-background hover:text-foreground pointer-events-none absolute inset-0 flex items-center justify-center rounded opacity-0 transition-opacity group-hover/port:pointer-events-auto group-hover/port:opacity-100 group-focus-within/port:pointer-events-auto group-focus-within/port:opacity-100 touch:pointer-events-auto touch:opacity-100"
                 >
                   <Columns2 className="size-3" />
                 </button>
-                <ExternalLink className="text-muted-foreground/60 size-3 group-hover/port:hidden" />
               </div>
             </div>
           ))}

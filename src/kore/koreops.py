@@ -2741,7 +2741,7 @@ def _read_dispatch(kind: str, args: dict[str, Any], br: Any) -> Any:
         # Chat read ops (history / delta / capabilities): run in the isolated read child so a
         # wedged NFS/GPFS home mount behind ~/.claude or ~/.gemini can never stall server.py.
         op = str(args.get("op") or "")
-        if op not in ("chat_history", "chat_delta", "chat_capabilities", "chat_sessions"):
+        if op not in ("chat_history", "chat_delta", "chat_subagent_history", "chat_capabilities", "chat_sessions"):
             raise KoreOpsError(f"refused: chat read op {op!r} not allowed")
         return _runtime_call(br, str(args["node_ip"]), op, dict(args.get("params") or {}), 25)
     raise KoreOpsError(f"refused: {kind!r} is not a probe kind")
@@ -4914,6 +4914,36 @@ def chat_delta(
         return {"ok": False, "error": str(got.get("error") or "chat delta failed")}
     data = got.get("data")
     return data if isinstance(data, dict) else {"ok": False, "error": "invalid chat delta response"}
+
+
+def chat_subagent_history(
+    node_ip: str,
+    name: str,
+    agent_id: str,
+    *,
+    limit: int = 80,
+    before_offset: int | None = None,
+    pane: str = "",
+) -> dict[str, Any]:
+    """Read paginated normalized ChatEvents for one subagent (isolated in read-agent)."""
+    pol = policy()
+    full = _validate_chat_node_session(pol, node_ip, name, write=False)
+    aid = str(agent_id or "").strip()
+    if not aid or not re.match(r"^[A-Za-z0-9._-]{1,128}$", aid) or aid in (".", ".."):
+        raise KoreOpsError(f"refused: invalid subagent id {aid!r}")
+    params: dict[str, Any] = {
+        "session": full,
+        "agent_id": aid,
+        "limit": max(1, min(500, int(limit or 80))),
+        "pane": str(pane or "")[:32],
+    }
+    if before_offset is not None:
+        params["before_offset"] = max(0, int(before_offset))
+    got = _read_call("chat", {"node_ip": node_ip, "op": "chat_subagent_history", "params": params})
+    if not got.get("ok"):
+        return {"ok": False, "error": str(got.get("error") or "subagent history failed")}
+    data = got.get("data")
+    return data if isinstance(data, dict) else {"ok": False, "error": "invalid subagent history response"}
 
 
 def chat_capabilities(node_ip: str) -> dict[str, Any]:

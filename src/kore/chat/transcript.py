@@ -118,6 +118,8 @@ def validate_transcript_path(
         raise ValueError("transcript path contains null byte")
 
     expanded = os.path.expanduser(path.strip())
+    if os.path.islink(expanded) and not os.path.exists(expanded):
+        raise ValueError(f"transcript path is a dangling symlink: {expanded!r}")
     real_path = os.path.realpath(expanded)
 
     if not real_path.lower().endswith(".jsonl"):

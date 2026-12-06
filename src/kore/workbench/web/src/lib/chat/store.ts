@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react'
 import type {
+  BackgroundTaskEvent,
   ChatAwayInfo,
   ChatDeltaResponse,
   ChatEvent,
@@ -7,6 +8,10 @@ import type {
   ChatPromptScreen,
   ChatSpinnerInfo,
   PermissionRequestEvent,
+  QuestionEvent,
+  SubagentSummary,
+  SubagentUpdateEvent,
+  TaskListEvent,
   ToolResultEvent,
 } from './events'
 
@@ -34,6 +39,13 @@ export interface ChatSessionState {
   provider: string
   runtime: string
   providerSessionId: string
+  bindingSource: string
+  bindingVerified: boolean | null
+  paneId: string
+  sessionTitle: string
+  subagents: SubagentSummary[]
+  latestTaskList: TaskListEvent | null
+  activeBackgroundTasks: BackgroundTaskEvent[]
   hasMore: boolean
   nextBeforeOffset: number | null
   endOffset: number
@@ -77,6 +89,13 @@ const EMPTY_STATE: ChatSessionState = Object.freeze({
   provider: '',
   runtime: '',
   providerSessionId: '',
+  bindingSource: '',
+  bindingVerified: null,
+  paneId: '',
+  sessionTitle: '',
+  subagents: [],
+  latestTaskList: null,
+  activeBackgroundTasks: [],
   hasMore: false,
   nextBeforeOffset: null,
   endOffset: 0,
@@ -104,6 +123,8 @@ export function createEmptyChatState(): ChatSessionState {
     ...EMPTY_STATE,
     events: [],
     toolResults: {},
+    subagents: [],
+    activeBackgroundTasks: [],
     usage: { ...EMPTY_USAGE },
   }
 }
@@ -207,10 +228,144 @@ export function normalizeAndMergeEvents(
       continue
     }
 
+    // Coalesce question answered receipts into the original question card in place
+    if (ev.type === 'question' && ev.tool_id) {
+      const idx = out.findIndex((item) => item.type === 'question' && item.tool_id === ev.tool_id)
+      if (idx >= 0) {
+        const old = out[idx] as QuestionEvent
+        out[idx] = {
+          ...old,
+          ...ev,
+          questions: ev.questions?.length ? ev.questions : old.questions,
+          answered: ev.answered ?? old.answered,
+          answer_text: ev.answer_text ?? old.answer_text,
+        }
+        continue
+      }
+      out.push(ev)
+      continue
+    }
+
+    // Coalesce background_task lifecycle updates (start -> completion) into one durable row
+    if (ev.type === 'background_task') {
+      const idx = out.findIndex((item) => {
+        if (item.type !== 'background_task') return false
+        if (ev.task_id && item.task_id === ev.task_id) return true
+        if (ev.tool_id && (item.tool_id === ev.tool_id || item.task_id === ev.tool_id)) return true
+        return false
+      })
+      if (idx >= 0) {
+        const old = out[idx] as BackgroundTaskEvent
+        out[idx] = {
+          ...old,
+          ...ev,
+          id: old.id,
+          ts: old.ts || ev.ts,
+          task_id: ev.task_id || old.task_id,
+          tool_id: ev.tool_id || old.tool_id,
+          kind: ev.kind || old.kind,
+          label: ev.label || old.label,
+          command: ev.command || old.command,
+          output: ev.output || old.output,
+          output_file: ev.output_file || old.output_file,
+          summary: ev.summary || old.summary,
+        }
+        continue
+      }
+      out.push(ev)
+      continue
+    }
+
+    // Coalesce subagent_update lifecycle updates (spawn -> agent_id bind -> completion) in place
+    if (ev.type === 'subagent_update') {
+      const idx = out.findIndex((item) => {
+        if (item.type !== 'subagent_update') return false
+        if (ev.agent_id && item.agent_id === ev.agent_id) return true
+        if (ev.tool_id && (item.tool_id === ev.tool_id || item.agent_id === ev.tool_id)) return true
+        return false
+      })
+      if (idx >= 0) {
+        const old = out[idx] as SubagentUpdateEvent
+        out[idx] = {
+          ...old,
+          ...ev,
+          id: old.id,
+          ts: old.ts || ev.ts,
+          agent_id: ev.agent_id || old.agent_id,
+          tool_id: ev.tool_id || old.tool_id,
+          label: ev.label || old.label,
+          agent_type: ev.agent_type || old.agent_type,
+          model: ev.model || old.model,
+          description: ev.description || old.description,
+          summary: ev.summary || old.summary,
+          result: ev.result || old.result,
+          has_transcript: ev.has_transcript ?? old.has_transcript,
+          color: ev.color || old.color,
+        }
+        continue
+      }
+      out.push(ev)
+      continue
+    }
+
     out.push(ev)
   }
 
   return out
+}
+
+function mergeSubagentRoster(
+  serverRoster: SubagentSummary[] | undefined,
+  prevRoster: SubagentSummary[],
+  events: ChatEvent[],
+): SubagentSummary[] {
+  const byId = new Map<string, SubagentSummary>()
+  const base = Array.isArray(serverRoster) ? serverRoster : prevRoster
+  for (const item of base) {
+    if (item && item.agent_id) byId.set(item.agent_id, { ...item })
+  }
+  for (const ev of events) {
+    if (ev.type !== 'subagent_update' || !ev.agent_id) continue
+    const prev = byId.get(ev.agent_id)
+    byId.set(ev.agent_id, {
+      agent_id: ev.agent_id,
+      name: prev?.name || ev.label,
+      label: ev.label || prev?.label || ev.agent_id,
+      agent_type: ev.agent_type || prev?.agent_type,
+      description: ev.description || prev?.description,
+      model: ev.model || prev?.model,
+      color: ev.color || prev?.color,
+      team_name: prev?.team_name,
+      state: ev.state || prev?.state || 'idle',
+      has_transcript: Boolean(ev.has_transcript || prev?.has_transcript),
+      updated_at: Math.max(ev.ts || 0, prev?.updated_at || 0) || undefined,
+      summary: ev.summary || prev?.summary,
+      tokens: ev.tokens ?? prev?.tokens,
+    })
+  }
+  return Array.from(byId.values()).sort((a, b) => {
+    const aw = a.state === 'working' ? 1 : 0
+    const bw = b.state === 'working' ? 1 : 0
+    if (aw !== bw) return bw - aw
+    return (b.updated_at || 0) - (a.updated_at || 0)
+  })
+}
+
+function sameSubagents(a: SubagentSummary[], b: SubagentSummary[]): boolean {
+  if (a === b) return true
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    if (
+      a[i].agent_id !== b[i].agent_id ||
+      a[i].state !== b[i].state ||
+      a[i].label !== b[i].label ||
+      a[i].has_transcript !== b[i].has_transcript ||
+      (a[i].updated_at || 0) !== (b[i].updated_at || 0)
+    ) {
+      return false
+    }
+  }
+  return true
 }
 
 function deriveMetadata(events: ChatEvent[], fallbackStatus: string, fallbackDetail: string) {
@@ -225,6 +380,8 @@ function deriveMetadata(events: ChatEvent[], fallbackStatus: string, fallbackDet
   let status = fallbackStatus
   let statusDetail = fallbackDetail
   let lastSeq = 0
+  let latestTaskList: TaskListEvent | null = null
+  const bgMap = new Map<string, BackgroundTaskEvent>()
 
   for (const ev of events) {
     if (typeof ev.seq === 'number' && ev.seq > lastSeq) lastSeq = ev.seq
@@ -235,7 +392,7 @@ function deriveMetadata(events: ChatEvent[], fallbackStatus: string, fallbackDet
       inputTokens += ev.input_tokens || 0
       outputTokens += ev.output_tokens || 0
       cacheReadTokens += ev.cache_read_tokens || 0
-      cacheWriteTokens += ev.cache_write_tokens || 0
+      cacheWriteTokens += (ev.cache_write_tokens ?? ev.cache_creation_tokens) || 0
       if (typeof ev.cost_usd === 'number' && Number.isFinite(ev.cost_usd)) {
         costUsd += ev.cost_usd
         hasCost = true
@@ -246,6 +403,10 @@ function deriveMetadata(events: ChatEvent[], fallbackStatus: string, fallbackDet
     } else if (ev.type === 'status') {
       status = ev.state || status
       statusDetail = ev.detail || ''
+    } else if (ev.type === 'task_list') {
+      latestTaskList = ev
+    } else if (ev.type === 'background_task') {
+      bgMap.set(ev.task_id || ev.id, ev)
     } else if (ev.type === 'permission_request') {
       if (!ev.resolved) {
         status = 'waiting'
@@ -262,6 +423,8 @@ function deriveMetadata(events: ChatEvent[], fallbackStatus: string, fallbackDet
     }
   }
 
+  const activeBackgroundTasks = Array.from(bgMap.values()).filter((t) => t.state === 'working')
+
   return {
     toolResults,
     usage: {
@@ -276,6 +439,8 @@ function deriveMetadata(events: ChatEvent[], fallbackStatus: string, fallbackDet
     status,
     statusDetail,
     lastSeq,
+    latestTaskList,
+    activeBackgroundTasks,
   }
 }
 
@@ -359,6 +524,8 @@ export function applyHistory(
         ? meta.statusDetail
         : ''
 
+  const subagents = mergeSubagentRoster(resp.subagents, prev.subagents, events)
+
   return {
     ...prev,
     events,
@@ -375,6 +542,14 @@ export function applyHistory(
     provider: resp.provider ?? prev.provider,
     runtime: resp.runtime ?? prev.runtime,
     providerSessionId: resp.provider_session_id ?? prev.providerSessionId,
+    bindingSource: resp.binding_source ?? prev.bindingSource,
+    bindingVerified:
+      typeof resp.binding_verified === 'boolean' ? resp.binding_verified : prev.bindingVerified,
+    paneId: resp.pane_id ?? prev.paneId,
+    sessionTitle: resp.session_title ?? prev.sessionTitle,
+    subagents,
+    latestTaskList: meta.latestTaskList,
+    activeBackgroundTasks: meta.activeBackgroundTasks,
     hasMore: !!resp.has_more,
     nextBeforeOffset: resp.next_before_offset ?? null,
     endOffset: typeof resp.end_offset === 'number' ? resp.end_offset : prev.endOffset,
@@ -395,11 +570,15 @@ export function prependOlderHistory(
 ): ChatSessionState {
   const events = normalizeAndMergeEvents(prev.events, resp.events || [], 'prepend')
   const meta = deriveMetadata(events, prev.status, prev.statusDetail)
+  const subagents = mergeSubagentRoster(undefined, prev.subagents, events)
   return {
     ...prev,
     events,
     toolResults: meta.toolResults,
     usage: meta.usage,
+    subagents,
+    latestTaskList: meta.latestTaskList ?? prev.latestTaskList,
+    activeBackgroundTasks: meta.activeBackgroundTasks,
     lastSeq: Math.max(prev.lastSeq, meta.lastSeq),
     loadingMore: false,
     error: resp.ok === false ? resp.error || '加载历史失败' : prev.error,
@@ -426,6 +605,8 @@ export function applyDeltaEvents(
           status: prev.status,
           statusDetail: prev.statusDetail,
           lastSeq: prev.lastSeq,
+          latestTaskList: prev.latestTaskList,
+          activeBackgroundTasks: prev.activeBackgroundTasks,
         }
       : deriveMetadata(events, prev.status, prev.statusDetail)
 
@@ -467,6 +648,15 @@ export function applyDeltaEvents(
   const provider = resp.provider ?? prev.provider
   const runtime = resp.runtime ?? prev.runtime
   const providerSessionId = resp.provider_session_id ?? prev.providerSessionId
+  const bindingSource = resp.binding_source ?? prev.bindingSource
+  const bindingVerified =
+    typeof resp.binding_verified === 'boolean' ? resp.binding_verified : prev.bindingVerified
+  const paneId = resp.pane_id ?? prev.paneId
+  const sessionTitle = resp.session_title ?? prev.sessionTitle
+  const subagents =
+    events !== prev.events || Array.isArray(resp.subagents)
+      ? mergeSubagentRoster(resp.subagents, prev.subagents, events)
+      : prev.subagents
   const endOffset = typeof resp.offset === 'number' ? resp.offset : prev.endOffset
   const inode = typeof resp.inode === 'number' ? resp.inode : prev.inode
   const lastSeq = Math.max(prev.lastSeq, meta.lastSeq)
@@ -481,6 +671,11 @@ export function applyDeltaEvents(
     provider === prev.provider &&
     runtime === prev.runtime &&
     providerSessionId === prev.providerSessionId &&
+    bindingSource === prev.bindingSource &&
+    bindingVerified === prev.bindingVerified &&
+    paneId === prev.paneId &&
+    sessionTitle === prev.sessionTitle &&
+    sameSubagents(subagents, prev.subagents) &&
     endOffset === prev.endOffset &&
     inode === prev.inode &&
     pendingText === prev.pendingText &&
@@ -507,6 +702,13 @@ export function applyDeltaEvents(
     provider,
     runtime,
     providerSessionId,
+    bindingSource,
+    bindingVerified,
+    paneId,
+    sessionTitle,
+    subagents,
+    latestTaskList: meta.latestTaskList,
+    activeBackgroundTasks: meta.activeBackgroundTasks,
     endOffset,
     inode,
     spinner,

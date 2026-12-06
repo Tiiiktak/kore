@@ -19,7 +19,12 @@ import {
   Trash2,
   Wrench,
 } from 'lucide-react'
-import type { ChatPromptScreen } from '@/lib/chat/events'
+import type {
+  BackgroundTaskEvent,
+  ChatPromptScreen,
+  SubagentSummary,
+  TaskListEvent,
+} from '@/lib/chat/events'
 import type { ChatUsageSummary } from '@/lib/chat/store'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
@@ -35,6 +40,9 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { ContextUsageRing } from './ContextUsageRing'
+import { BindingBadge } from './BindingBadge'
+import { TaskListCard } from './TaskListCard'
+import { SubagentDock } from './SubagentDock'
 
 const SLASH_COMMANDS: Array<{ cmd: string; desc: string; instant?: boolean }> = [
   { cmd: '/compact', desc: '压缩当前对话上下文', instant: true },
@@ -66,6 +74,15 @@ export interface ChatComposerProps {
   permissionMode?: string
   awayCmd?: string
   providerSessionId?: string
+  bindingSource?: string
+  bindingVerified?: boolean | null
+  paneId?: string
+  sessionTitle?: string
+  // Docked runtime strips (Orca parity)
+  subagents?: SubagentSummary[]
+  activeBackgroundTasks?: BackgroundTaskEvent[]
+  latestTaskList?: TaskListEvent | null
+  onOpenSubagent?: (agentId: string) => void
   // Usage ring
   contextPct?: number | null
   usage?: ChatUsageSummary
@@ -116,6 +133,14 @@ export function ChatComposer({
   permissionMode,
   awayCmd,
   providerSessionId = '',
+  bindingSource = '',
+  bindingVerified = null,
+  paneId = '',
+  sessionTitle = '',
+  subagents = [],
+  activeBackgroundTasks = [],
+  latestTaskList = null,
+  onOpenSubagent,
   contextPct = null,
   usage,
   handoffing = false,
@@ -324,6 +349,18 @@ export function ChatComposer({
       style={{ paddingBottom: 'max(12px, env(safe-area-inset-bottom, 0px))' }}
     >
       <div className="mx-auto flex w-full max-w-[46rem] flex-col gap-2">
+        {/* Docked Orca Subagents / Workers & Task Checklist strips */}
+        {onOpenSubagent && (subagents.length > 0 || activeBackgroundTasks.length > 0) && (
+          <SubagentDock
+            subagents={subagents}
+            activeBackgroundTasks={activeBackgroundTasks}
+            onOpenSubagent={onOpenSubagent}
+          />
+        )}
+        {latestTaskList && latestTaskList.tasks.length > 0 && (
+          <TaskListCard event={latestTaskList} presentation="composer" />
+        )}
+
         {/* Docked live tmux interactive prompt */}
         {hasTmuxPrompt && promptScreen && onPromptOption && (
           <div className="rounded-xl border border-[var(--warn)]/30 bg-[var(--warn-bg)]/50 px-3.5 py-2.5">
@@ -557,6 +594,18 @@ export function ChatComposer({
                       <span className="truncate">{pillText}</span>
                     </span>
                   )}
+
+                  {/* Inspectable Main-Session Binding Provenance Badge */}
+                  <BindingBadge
+                    provider={provider}
+                    runtime={runtime}
+                    providerSessionId={providerSessionId}
+                    bindingSource={bindingSource}
+                    bindingVerified={bindingVerified}
+                    paneId={paneId}
+                    sessionTitle={sessionTitle}
+                    subagentCount={subagents.length}
+                  />
 
                   {/* Permission mode chip */}
                   {permissionMode && (

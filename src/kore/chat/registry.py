@@ -46,12 +46,14 @@ _AGY_RE = re.compile(r"(?:^|[\s/\\_-])(?:agy|antigravity)(?:$|[\s._-])", re.IGNO
 _CODEX_RE = re.compile(r"(?:^|[\s/\\_-])codex(?:$|[\s._-])", re.IGNORECASE)
 
 
-def get_adapter(provider: str) -> TranscriptAdapter:
+def get_adapter(provider: str, *, allow_sidechain: bool = False) -> TranscriptAdapter:
     """Return a fresh TranscriptAdapter instance for *provider*."""
     key = (provider or "").strip().lower()
     cls = _PROVIDER_MAP.get(key)
     if cls is None:
         raise ValueError(f"unsupported chat provider: {provider!r}")
+    if cls is ClaudeTranscriptAdapter:
+        return cls(allow_sidechain=allow_sidechain)
     return cls()
 
 
@@ -252,7 +254,27 @@ _RENDERABLE_TYPES = frozenset({
     "file_change",
     "permission_request",
     "error",
+    "subagent_update",
+    "background_task",
+    "task_list",
+    "notice",
+    "question",
 })
+
+
+def _latest_context_tokens(events: list[dict[str, Any]]) -> int | None:
+    """Return latest usage turn's context token count (input + cache_read + cache_creation)."""
+    for ev in reversed(events):
+        if ev.get("type") != "usage":
+            continue
+        total = (
+            int(ev.get("input_tokens") or 0)
+            + int(ev.get("cache_read_tokens") or 0)
+            + int(ev.get("cache_creation_tokens") or 0)
+        )
+        if total > 0:
+            return total
+    return None
 
 _REVERSE_CHUNK_BYTES = 256 * 1024
 _INITIAL_HISTORY_WINDOW = _REVERSE_CHUNK_BYTES
@@ -268,6 +290,7 @@ def read_chat_history(
     limit: int = 80,
     max_bytes: int = DEFAULT_PAGE_MAX_BYTES,
     extra_roots: list[str] | None = None,
+    allow_sidechain: bool = False,
 ) -> dict[str, Any]:
     """Validate transcript path, read a renderable-event-counted reverse page, and convert.
 
@@ -281,7 +304,7 @@ def read_chat_history(
     """
     import json as _json  # noqa: PLC0415
 
-    adapter = get_adapter(provider)
+    adapter = get_adapter(provider, allow_sidechain=allow_sidechain)
     real_path = validate_transcript_path(
         transcript_path,
         provider=adapter.provider,
@@ -321,7 +344,7 @@ def read_chat_history(
     max_scan_bytes = max(_MAX_HISTORY_WINDOW, int(max_bytes))
     tail_end_offset = end
 
-    probe_adapter = get_adapter(provider)
+    probe_adapter = get_adapter(provider, allow_sidechain=allow_sidechain)
     rev_records: list[tuple[int, dict[str, Any]]] = []
     renderable_count = 0
     reached_limit = False
@@ -420,7 +443,7 @@ def read_chat_history(
 
     rev_records.reverse()
     kept_records = [rec for _, rec in rev_records]
-    fresh_adapter = get_adapter(provider)
+    fresh_adapter = get_adapter(provider, allow_sidechain=allow_sidechain)
     events = fresh_adapter.parse_records(kept_records, session_id=session_id)
     return {
         "ok": True,
@@ -431,6 +454,7 @@ def read_chat_history(
         "end_offset": tail_end_offset,
         "inode": inode,
         "size": file_size,
+        "context_tokens": _latest_context_tokens(events),
     }
 
 
@@ -443,9 +467,10 @@ def read_chat_delta(
     inode: int = 0,
     max_bytes: int = DEFAULT_MAX_READ_BYTES,
     extra_roots: list[str] | None = None,
+    allow_sidechain: bool = False,
 ) -> dict[str, Any]:
     """Validate transcript path, read newly appended records from (offset, inode), and convert."""
-    adapter = get_adapter(provider)
+    adapter = get_adapter(provider, allow_sidechain=allow_sidechain)
     real_path = validate_transcript_path(
         transcript_path,
         provider=adapter.provider,
@@ -462,4 +487,5 @@ def read_chat_delta(
         "inode": chunk.inode,
         "size": chunk.size,
         "compacted": chunk.compacted,
+        "context_tokens": _latest_context_tokens(events),
     }

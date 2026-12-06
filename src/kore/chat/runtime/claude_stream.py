@@ -19,8 +19,25 @@ from typing import Any, Callable
 
 from ..events import make_event
 from ..providers.claude import (
+    _STRUCTURED_TOOLS,
+    _SUBAGENT_SUMMARY_RE,
+    _extract_agent_id,
+    _extract_bg_output_file,
+    _extract_bg_task_id,
+    _extract_compaction_tokens,
+    _is_async_agent_spawn_result,
+    _is_sidechain_or_subagent_record,
+    _is_task_notification_text,
     _make_unified_diff,
+    _map_task_status,
+    _normalize_questions,
+    _normalize_todo_status,
+    _normalize_todos,
     _one_line,
+    _parse_agent_tool_use,
+    _parse_bg_tool_use,
+    _parse_int_opt,
+    _parse_task_notification_xml,
     _tool_summary,
 )
 
@@ -30,6 +47,274 @@ class ClaudeStreamError(RuntimeError):
 
 
 _FILE_WRITE_TOOLS = frozenset({"write", "edit", "multiedit", "notebookedit", "create", "str_replace_editor"})
+_SYSTEM_TASK_SUBTYPES = frozenset({"task_started", "task_updated", "task_progress", "task_notification"})
+_AGENT_TASK_TYPES = frozenset({"local_agent", "remote_agent", "in_process_teammate", "agent"})
+
+
+class _ClaudeStreamState:
+    """Per-session correlation state for Claude stream-json structured events."""
+
+    def __init__(self) -> None:
+        self.subagents: dict[str, dict[str, Any]] = {}
+        self.subagent_by_agent_id: dict[str, dict[str, Any]] = {}
+        self.bg_tasks: dict[str, dict[str, Any]] = {}
+        self.bg_task_by_task_id: dict[str, dict[str, Any]] = {}
+        self.questions: dict[str, list[dict[str, Any]]] = {}
+        self.suppressed_tool_results: set[str] = set()
+        self.tasks: dict[str, dict[str, Any]] = {}
+        self.task_seq: int = 0
+
+
+def _is_forked_command_task(msg: dict[str, Any]) -> bool:
+    desc = str(msg.get("description") or "").strip()
+    return (
+        msg.get("subtype") == "task_started"
+        and msg.get("task_type") == "local_agent"
+        and msg.get("is_backgrounded") is False
+        and msg.get("spawn_depth") == 1
+        and not msg.get("tool_use_id")
+        and desc.startswith("/")
+    )
+
+
+def _translate_system_task_frame(
+    msg: dict[str, Any],
+    *,
+    provider: str,
+    sid: str,
+    seq_fn: Callable[[], int],
+    state: _ClaudeStreamState | None = None,
+) -> list[dict[str, Any]]:
+    """Translate Claude stream-json system task_started/task_updated/task_notification frames."""
+    subtype = str(msg.get("subtype") or "")
+    if not _is_forked_command_task(msg) and (
+        msg.get("ambient") is True or msg.get("skip_transcript") is True
+    ):
+        return []
+
+    patch = msg.get("patch") if isinstance(msg.get("patch"), dict) else {}
+    task_id = str(msg.get("task_id") or "").strip()
+    tool_use_id = str(msg.get("tool_use_id") or patch.get("tool_use_id") or "").strip()
+    if not task_id and not tool_use_id:
+        return []
+
+    task_type = str(msg.get("task_type") or "").strip().lower()
+    agent_type = str(msg.get("agent_type") or msg.get("subagent_type") or "").strip()
+    name_field = str(msg.get("name") or "").strip()
+    description = str(msg.get("description") or patch.get("description") or "").strip()
+    summary = str(msg.get("summary") or "").strip()
+    result_text = str(msg.get("result") or msg.get("output") or "").strip()
+    output_file = str(msg.get("output_file") or "").strip()
+
+    usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
+    tokens = _parse_int_opt(usage.get("total_tokens"))
+    duration_ms = _parse_int_opt(usage.get("duration_ms"))
+    if duration_ms is None:
+        duration_ms = _parse_int_opt(msg.get("duration_ms"))
+
+    sub_meta = None
+    bg_meta = None
+    if state is not None:
+        sub_meta = (
+            (state.subagents.get(tool_use_id) if tool_use_id else None)
+            or (state.subagent_by_agent_id.get(task_id) if task_id else None)
+        )
+        bg_meta = (
+            (state.bg_tasks.get(tool_use_id) if tool_use_id else None)
+            or (state.bg_task_by_task_id.get(task_id) if task_id else None)
+        )
+
+    is_subagent = (
+        task_type in _AGENT_TASK_TYPES
+        or (not task_type and bool(agent_type))
+        or sub_meta is not None
+        or (bg_meta is None and bool(_SUBAGENT_SUMMARY_RE.search(summary)))
+    )
+
+    if subtype == "task_started":
+        ev_state = "working"
+    elif subtype in ("task_updated", "task_progress"):
+        ev_state = _map_task_status(msg.get("status") or patch.get("status"), default="working")
+    else:
+        ev_state = _map_task_status(msg.get("status"), default="completed")
+
+    if is_subagent:
+        resolved_id = task_id or (sub_meta["agent_id"] if sub_meta else "") or tool_use_id
+        resolved_tool_id = tool_use_id or (sub_meta["tool_id"] if sub_meta else "") or None
+        label = _one_line(
+            name_field
+            or (sub_meta["label"] if sub_meta else "")
+            or description
+            or summary
+            or agent_type
+            or resolved_id
+            or "Subagent",
+            100,
+        )
+        eff_agent_type = agent_type or (sub_meta.get("agent_type") if sub_meta else None) or None
+        eff_model = str(msg.get("model") or "") or (sub_meta.get("model") if sub_meta else None) or None
+        eff_desc = description or (sub_meta.get("description") if sub_meta else None) or None
+        if state is not None:
+            meta = sub_meta or {
+                "agent_id": resolved_id,
+                "tool_id": resolved_tool_id or "",
+                "label": label,
+                "agent_type": eff_agent_type,
+                "model": eff_model,
+                "description": eff_desc,
+            }
+            meta["agent_id"] = resolved_id
+            if resolved_tool_id:
+                state.subagents[resolved_tool_id] = meta
+            if resolved_id:
+                state.subagent_by_agent_id[resolved_id] = meta
+        return [
+            make_event(
+                "subagent_update",
+                session_id=sid,
+                seq=seq_fn(),
+                provider=provider,
+                agent_id=resolved_id,
+                tool_id=resolved_tool_id,
+                label=label,
+                agent_type=eff_agent_type,
+                model=eff_model,
+                state=ev_state,
+                description=eff_desc,
+                summary=summary or None,
+                result=(result_text[:4000] if result_text else None),
+                tokens=tokens,
+                duration_ms=duration_ms,
+                has_transcript=True,
+            )
+        ]
+
+    resolved_tid = task_id or (bg_meta["task_id"] if bg_meta else "") or tool_use_id
+    resolved_tool_id = tool_use_id or (bg_meta["tool_id"] if bg_meta else "") or None
+    if "monitor" in task_type:
+        kind = "monitor"
+    elif "workflow" in task_type:
+        kind = "workflow"
+    else:
+        kind = (bg_meta.get("kind") if bg_meta else None) or "shell"
+    label = _one_line(
+        summary
+        or description
+        or (bg_meta["label"] if bg_meta else "")
+        or resolved_tid,
+        120,
+    )
+    command = str(msg.get("command") or "") or (bg_meta.get("command") if bg_meta else None) or None
+    if state is not None:
+        meta = bg_meta or {
+            "task_id": resolved_tid,
+            "tool_id": resolved_tool_id or "",
+            "kind": kind,
+            "label": label,
+            "command": command,
+        }
+        meta["task_id"] = resolved_tid
+        if resolved_tool_id:
+            state.bg_tasks[resolved_tool_id] = meta
+        if resolved_tid:
+            state.bg_task_by_task_id[resolved_tid] = meta
+    return [
+        make_event(
+            "background_task",
+            session_id=sid,
+            seq=seq_fn(),
+            provider=provider,
+            task_id=resolved_tid,
+            tool_id=resolved_tool_id,
+            kind=kind,
+            label=label,
+            state=ev_state,
+            command=command,
+            summary=summary or None,
+            output=(result_text[:4000] if result_text else None),
+            output_file=output_file or None,
+            duration_ms=duration_ms,
+        )
+    ]
+
+
+def _translate_stream_task_notifications(
+    text: str,
+    *,
+    provider: str,
+    sid: str,
+    seq_fn: Callable[[], int],
+    state: _ClaudeStreamState | None = None,
+) -> list[dict[str, Any]]:
+    items = _parse_task_notification_xml(text)
+    if not items:
+        return []
+    events: list[dict[str, Any]] = []
+    for item in items:
+        task_id = item["task_id"]
+        tool_use_id = item["tool_use_id"]
+        summary = item["summary"]
+        result = item["result"]
+        ev_state = _map_task_status(item["status"], default="completed")
+        sub_meta = (
+            ((state.subagents.get(tool_use_id) if tool_use_id else None)
+             or (state.subagent_by_agent_id.get(task_id) if task_id else None))
+            if state is not None
+            else None
+        )
+        bg_meta = (
+            ((state.bg_tasks.get(tool_use_id) if tool_use_id else None)
+             or (state.bg_task_by_task_id.get(task_id) if task_id else None))
+            if state is not None
+            else None
+        )
+        is_subagent = sub_meta is not None or (
+            bg_meta is None and bool(_SUBAGENT_SUMMARY_RE.search(summary))
+        )
+        if is_subagent:
+            agent_id = task_id or (sub_meta["agent_id"] if sub_meta else "") or tool_use_id
+            label = (sub_meta["label"] if sub_meta else "") or _one_line(summary or agent_id, 100) or "Subagent"
+            events.append(
+                make_event(
+                    "subagent_update",
+                    session_id=sid,
+                    seq=seq_fn(),
+                    provider=provider,
+                    agent_id=agent_id,
+                    tool_id=tool_use_id or (sub_meta["tool_id"] if sub_meta else None) or None,
+                    label=label,
+                    agent_type=sub_meta.get("agent_type") if sub_meta else None,
+                    model=sub_meta.get("model") if sub_meta else None,
+                    state=ev_state,
+                    description=sub_meta.get("description") if sub_meta else None,
+                    summary=summary or None,
+                    result=(result[:4000] if result else None),
+                    tokens=item["tokens"],
+                    duration_ms=item["duration_ms"],
+                    has_transcript=True,
+                )
+            )
+        else:
+            resolved_tid = task_id or (bg_meta["task_id"] if bg_meta else "") or tool_use_id
+            events.append(
+                make_event(
+                    "background_task",
+                    session_id=sid,
+                    seq=seq_fn(),
+                    provider=provider,
+                    task_id=resolved_tid,
+                    tool_id=tool_use_id or (bg_meta["tool_id"] if bg_meta else None) or None,
+                    kind=(bg_meta.get("kind") if bg_meta else None) or "shell",
+                    label=_one_line(summary or (bg_meta["label"] if bg_meta else "") or resolved_tid, 120),
+                    state=ev_state,
+                    command=bg_meta.get("command") if bg_meta else None,
+                    summary=summary or None,
+                    output=(result[:4000] if result else None),
+                    output_file=item["output_file"] or None,
+                    duration_ms=item["duration_ms"],
+                )
+            )
+    return events
 
 
 def _extract_tool_result_text(content: Any) -> Any:
@@ -83,6 +368,7 @@ def translate_claude_message(
     provider: str = "claude",
     session_id: str = "",
     seq_fn: Callable[[], int] | None = None,
+    state: _ClaudeStreamState | None = None,
 ) -> list[dict[str, Any]]:
     """Translate a single Claude Code stream-json frame into ChatEvent v1 dicts."""
     if not isinstance(msg, dict):
@@ -100,6 +386,28 @@ def translate_claude_message(
         subtype = str(msg.get("subtype") or "system")
         if subtype in ("hook_started", "hook_response"):
             return events
+        if subtype == "compact_boundary":
+            if _is_sidechain_or_subagent_record(msg):
+                return events
+            pre_tok, post_tok = _extract_compaction_tokens(msg)
+            events.append(
+                make_event(
+                    "notice",
+                    session_id=sid,
+                    seq=_seq(),
+                    provider=provider,
+                    kind="compaction",
+                    label="上下文已压缩",
+                    tokens_before=pre_tok,
+                    tokens_after=post_tok,
+                    tone="info",
+                )
+            )
+            return events
+        if subtype in _SYSTEM_TASK_SUBTYPES:
+            return _translate_system_task_frame(
+                msg, provider=provider, sid=sid, seq_fn=_seq, state=state
+            )
         if subtype == "api_retry":
             attempt = msg.get("attempt", "?")
             max_retries = msg.get("max_retries", "?")
@@ -122,14 +430,14 @@ def translate_claude_message(
                 )
             )
             return events
-        state = "ready" if subtype == "init" else subtype
+        sys_state = "ready" if subtype == "init" else subtype
         events.append(
             make_event(
                 "status",
                 session_id=sid,
                 seq=_seq(),
                 provider=provider,
-                state=state,
+                state=sys_state,
                 detail=subtype,
                 model=msg.get("model"),
                 tools=msg.get("tools") if isinstance(msg.get("tools"), list) else None,
@@ -137,6 +445,10 @@ def translate_claude_message(
                 provider_session_id=msg.get("session_id"),
             )
         )
+        return events
+
+    # Isolate subagent / sidechain turns from the main conversation stream.
+    if msg_type in ("stream_event", "assistant", "user") and _is_sidechain_or_subagent_record(msg):
         return events
 
     if msg_type == "stream_event":
@@ -174,6 +486,8 @@ def translate_claude_message(
             if block.get("type") == "tool_use":
                 tool_call_id = str(block.get("id") or "")
                 tool_name = str(block.get("name") or "tool")
+                if tool_name in _STRUCTURED_TOOLS:
+                    return events
                 tool_input = block.get("input")
                 summary = _tool_summary(tool_name, tool_input) if isinstance(tool_input, dict) else ""
                 events.append(
@@ -242,8 +556,145 @@ def translate_claude_message(
                 elif btype == "tool_use":
                     tool_call_id = str(block.get("id") or "")
                     tool_name = str(block.get("name") or "tool")
-                    tool_input = block.get("input")
-                    summary = _tool_summary(tool_name, tool_input) if isinstance(tool_input, dict) else ""
+                    raw_input = block.get("input")
+                    tool_input = raw_input if isinstance(raw_input, dict) else {}
+
+                    if tool_name in ("Agent", "Task"):
+                        meta = _parse_agent_tool_use(tool_call_id, tool_input)
+                        if state is not None and tool_call_id:
+                            state.subagents[tool_call_id] = meta
+                        events.append(
+                            make_event(
+                                "subagent_update",
+                                session_id=sid,
+                                seq=_seq(),
+                                provider=provider,
+                                agent_id=meta["agent_id"],
+                                tool_id=tool_call_id or None,
+                                label=meta["label"],
+                                agent_type=meta["agent_type"],
+                                model=meta["model"],
+                                state="working",
+                                description=meta["description"],
+                            )
+                        )
+                        continue
+
+                    if (tool_name == "Bash" and tool_input.get("run_in_background") is True) or tool_name == "Monitor":
+                        meta = _parse_bg_tool_use(tool_name, tool_call_id, tool_input)
+                        if state is not None and tool_call_id:
+                            state.bg_tasks[tool_call_id] = meta
+                        events.append(
+                            make_event(
+                                "background_task",
+                                session_id=sid,
+                                seq=_seq(),
+                                provider=provider,
+                                task_id=meta["task_id"],
+                                tool_id=tool_call_id or None,
+                                kind=meta["kind"],
+                                label=meta["label"],
+                                state="working",
+                                command=meta["command"],
+                            )
+                        )
+                        continue
+
+                    if tool_name == "TodoWrite":
+                        if state is not None and tool_call_id:
+                            state.suppressed_tool_results.add(tool_call_id)
+                        events.append(
+                            make_event(
+                                "task_list",
+                                session_id=sid,
+                                seq=_seq(),
+                                provider=provider,
+                                tasks=_normalize_todos(tool_input.get("todos")),
+                            )
+                        )
+                        continue
+
+                    if tool_name in ("TaskCreate", "TaskUpdate"):
+                        if state is not None and tool_call_id:
+                            state.suppressed_tool_results.add(tool_call_id)
+                        if state is not None:
+                            if tool_name == "TaskCreate":
+                                state.task_seq += 1
+                                tid = str(tool_input.get("id") or tool_input.get("taskId") or state.task_seq)
+                                entry: dict[str, Any] = {
+                                    "id": tid,
+                                    "content": str(
+                                        tool_input.get("subject")
+                                        or tool_input.get("content")
+                                        or tool_input.get("description")
+                                        or f"Task #{tid}"
+                                    ).strip(),
+                                    "status": _normalize_todo_status(tool_input.get("status") or "pending"),
+                                }
+                                af = str(tool_input.get("activeForm") or tool_input.get("active_form") or "").strip()
+                                if af:
+                                    entry["active_form"] = af
+                                state.tasks[tid] = entry
+                            else:
+                                tid = str(tool_input.get("taskId") or tool_input.get("id") or "").strip()
+                                raw_st = str(tool_input.get("status") or "").strip().lower()
+                                if tid:
+                                    if raw_st == "deleted":
+                                        state.tasks.pop(tid, None)
+                                    else:
+                                        entry = state.tasks.get(tid) or {
+                                            "id": tid,
+                                            "content": str(tool_input.get("subject") or tool_input.get("content") or f"Task #{tid}").strip(),
+                                            "status": "pending",
+                                        }
+                                        new_c = str(tool_input.get("subject") or tool_input.get("content") or "").strip()
+                                        if new_c:
+                                            entry["content"] = new_c
+                                        if raw_st:
+                                            entry["status"] = _normalize_todo_status(raw_st)
+                                        af = str(tool_input.get("activeForm") or tool_input.get("active_form") or "").strip()
+                                        if af:
+                                            entry["active_form"] = af
+                                        state.tasks[tid] = entry
+                            task_snapshot = [dict(v) for v in state.tasks.values()]
+                        else:
+                            tid = str(tool_input.get("taskId") or tool_input.get("id") or "1")
+                            task_snapshot = [
+                                {
+                                    "id": tid,
+                                    "content": str(tool_input.get("subject") or tool_input.get("content") or f"Task #{tid}").strip(),
+                                    "status": _normalize_todo_status(tool_input.get("status") or "pending"),
+                                }
+                            ]
+                        events.append(
+                            make_event(
+                                "task_list",
+                                session_id=sid,
+                                seq=_seq(),
+                                provider=provider,
+                                tasks=task_snapshot,
+                            )
+                        )
+                        continue
+
+                    if tool_name == "AskUserQuestion":
+                        questions = _normalize_questions(tool_input.get("questions"))
+                        if state is not None and tool_call_id:
+                            state.questions[tool_call_id] = questions
+                        events.append(
+                            make_event(
+                                "question",
+                                session_id=sid,
+                                seq=_seq(),
+                                provider=provider,
+                                tool_id=tool_call_id,
+                                questions=questions,
+                                answered=False,
+                            )
+                        )
+                        continue
+
+                    summary = _tool_summary(tool_name, tool_input) if isinstance(raw_input, dict) else ""
                     events.append(
                         make_event(
                             "tool_start",
@@ -255,11 +706,11 @@ def translate_claude_message(
                             name=tool_name,
                             tool=tool_name,
                             summary=summary or None,
-                            input=tool_input,
+                            input=raw_input,
                             status="running",
                         )
                     )
-                    if tool_name.lower() in _FILE_WRITE_TOOLS and isinstance(tool_input, dict):
+                    if tool_name.lower() in _FILE_WRITE_TOOLS and isinstance(raw_input, dict):
                         file_path = tool_input.get("file_path") or tool_input.get("path") or tool_input.get("notebook_path")
                         if file_path:
                             fpath = str(file_path)
@@ -316,10 +767,113 @@ def translate_claude_message(
     if msg_type == "user":
         message = msg.get("message") if isinstance(msg.get("message"), dict) else {}
         content = message.get("content")
+        tool_use_result = msg.get("toolUseResult")
+        if isinstance(content, str):
+            if _is_task_notification_text(msg, content):
+                return _translate_stream_task_notifications(
+                    content, provider=provider, sid=sid, seq_fn=_seq, state=state
+                )
+            return events
         if isinstance(content, list):
             for block in content:
-                if isinstance(block, dict) and block.get("type") == "tool_result":
+                if isinstance(block, str):
+                    if _is_task_notification_text(msg, block):
+                        events.extend(
+                            _translate_stream_task_notifications(
+                                block, provider=provider, sid=sid, seq_fn=_seq, state=state
+                            )
+                        )
+                    continue
+                if not isinstance(block, dict):
+                    continue
+                btype = str(block.get("type") or "")
+                if btype == "text":
+                    raw_text = str(block.get("text") or "")
+                    if _is_task_notification_text(msg, raw_text):
+                        events.extend(
+                            _translate_stream_task_notifications(
+                                raw_text, provider=provider, sid=sid, seq_fn=_seq, state=state
+                            )
+                        )
+                    continue
+                if btype == "tool_result":
                     tool_use_id = str(block.get("tool_use_id") or "")
+                    output = _extract_tool_result_text(block.get("content"))
+                    output_str = output if isinstance(output, str) else str(output)
+                    is_error = bool(block.get("is_error", False))
+
+                    if state is not None and tool_use_id in state.subagents:
+                        meta = state.subagents[tool_use_id]
+                        parsed_aid = _extract_agent_id(output_str, tool_use_result)
+                        if parsed_aid:
+                            meta["agent_id"] = parsed_aid
+                            state.subagent_by_agent_id[parsed_aid] = meta
+                        is_async = (not is_error) and _is_async_agent_spawn_result(output_str, tool_use_result)
+                        events.append(
+                            make_event(
+                                "subagent_update",
+                                session_id=sid,
+                                seq=_seq(),
+                                provider=provider,
+                                agent_id=parsed_aid or meta["agent_id"] or tool_use_id,
+                                tool_id=tool_use_id,
+                                label=meta["label"],
+                                agent_type=meta.get("agent_type"),
+                                model=meta.get("model"),
+                                state="working" if is_async else ("failed" if is_error else "completed"),
+                                description=meta.get("description"),
+                                result=None if is_async else (output_str[:4000] if output_str else None),
+                                has_transcript=bool(parsed_aid) if is_async else (True if parsed_aid else None),
+                            )
+                        )
+                        continue
+
+                    if state is not None and tool_use_id in state.bg_tasks:
+                        meta = state.bg_tasks[tool_use_id]
+                        parsed_tid = _extract_bg_task_id(output_str, tool_use_result)
+                        out_file = _extract_bg_output_file(output_str, tool_use_result)
+                        if parsed_tid:
+                            meta["task_id"] = parsed_tid
+                            state.bg_task_by_task_id[parsed_tid] = meta
+                        still_bg = (not is_error) and (
+                            bool(parsed_tid) or "running in background" in output_str.lower()
+                        )
+                        events.append(
+                            make_event(
+                                "background_task",
+                                session_id=sid,
+                                seq=_seq(),
+                                provider=provider,
+                                task_id=parsed_tid or meta["task_id"] or tool_use_id,
+                                tool_id=tool_use_id,
+                                kind=meta["kind"],
+                                label=meta["label"],
+                                state="working" if still_bg else ("failed" if is_error else "completed"),
+                                command=meta.get("command"),
+                                output=None if still_bg else (output_str[:4000] if output_str else None),
+                                output_file=out_file or None,
+                            )
+                        )
+                        continue
+
+                    if state is not None and tool_use_id in state.questions:
+                        events.append(
+                            make_event(
+                                "question",
+                                session_id=sid,
+                                seq=_seq(),
+                                provider=provider,
+                                tool_id=tool_use_id,
+                                questions=state.questions[tool_use_id],
+                                answered=True,
+                                answer_text=output_str,
+                            )
+                        )
+                        continue
+
+                    if state is not None and tool_use_id in state.suppressed_tool_results and not is_error:
+                        continue
+
                     events.append(
                         make_event(
                             "tool_result",
@@ -328,9 +882,9 @@ def translate_claude_message(
                             provider=provider,
                             tool_id=tool_use_id,
                             tool_call_id=tool_use_id,
-                            output=_extract_tool_result_text(block.get("content")),
-                            is_error=bool(block.get("is_error", False)),
-                            status="failed" if block.get("is_error") else "completed",
+                            output=output,
+                            is_error=is_error,
+                            status="failed" if is_error else "completed",
                         )
                     )
         return events
@@ -484,6 +1038,7 @@ class ClaudeStreamSession:
         self.tools: list[str] = []
         self._pending_permissions: dict[str, dict[str, Any]] = {}
         self._stderr_lines: collections.deque[str] = collections.deque(maxlen=200)
+        self._translator_state = _ClaudeStreamState()
 
         self._stdout_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
@@ -774,6 +1329,7 @@ class ClaudeStreamSession:
             provider=self.provider,
             session_id=self.provider_session_id,
             seq_fn=self._next_seq,
+            state=self._translator_state,
         )
         for ev in events:
             self._emit_event(ev)

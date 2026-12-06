@@ -16,14 +16,22 @@ if SRC_DIR not in sys.path:
 from kore.chat.binding import (
     PaneProcessSnapshot,
     SessionBinding,
+    _is_agy_subagent_transcript,
     collect_descendant_processes,
     detect_live_agy_conversation,
     detect_live_codex_transcript,
     find_claude_transcript_for_session_id,
+    is_noninteractive_claude_argv,
+    is_subagent_transcript_path,
     read_claude_pid_session,
     resolve_pane_binding,
 )
 from kore.chat.registry import resolve_session
+from kore.chat.subagents import (
+    list_session_subagents,
+    resolve_subagent_transcript,
+)
+from kore.chat.transcript import validate_transcript_path
 
 
 def _write_jsonl(path: Path, records: list[dict]) -> None:
@@ -33,11 +41,18 @@ def _write_jsonl(path: Path, records: list[dict]) -> None:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
-def _write_claude_pid_session(claude_home: Path, pid: int, session_id: str, cwd: str) -> Path:
+def _write_claude_pid_session(
+    claude_home: Path,
+    pid: int,
+    session_id: str,
+    cwd: str,
+    **extra: object,
+) -> Path:
     p = claude_home / "sessions" / f"{pid}.json"
     p.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"pid": pid, "sessionId": session_id, "cwd": cwd, **extra}
     p.write_text(
-        json.dumps({"pid": pid, "sessionId": session_id, "cwd": cwd}),
+        json.dumps(payload),
         encoding="utf-8",
     )
     return p
@@ -669,3 +684,483 @@ def test_remote_chat_probe_script_compiles_cleanly():
     from kore import koreops
 
     compile(koreops._REMOTE_CHAT_PROBE_SCRIPT, "<_REMOTE_CHAT_PROBE_SCRIPT>", "exec")
+
+
+# ------------------------------------------------------------------ Main vs Subagent isolation
+
+
+def test_tier1_claude_main_interactive_beats_child_headless_subagent(tmp_path: Path):
+    assert is_noninteractive_claude_argv(["claude", "-p", "summarize"]) is True
+    assert is_noninteractive_claude_argv(["claude", "--print", "hi"]) is True
+    assert is_noninteractive_claude_argv(["claude", "--agent-id", "sub-1"]) is True
+    assert is_noninteractive_claude_argv(["claude", "--agent-id=sub-1"]) is True
+    assert is_noninteractive_claude_argv(["claude", "--output-format", "stream-json"]) is True
+    assert is_noninteractive_claude_argv(["claude", "--output-format=stream-json"]) is True
+    assert is_noninteractive_claude_argv(["claude", "--model", "opus"]) is False
+    assert is_noninteractive_claude_argv(["claude", "--", "-p"]) is False
+
+    claude_home = tmp_path / ".claude"
+    work_cwd = "/work/bench-exp"
+    proj_dir = claude_home / "projects" / "-work-bench-exp"
+
+    main_sid = "1111aaaa-1111-1111-1111-111111111111"
+    child_sid = "2222bbbb-2222-2222-2222-222222222222"
+    main_file = proj_dir / f"{main_sid}.jsonl"
+    child_file = proj_dir / f"{child_sid}.jsonl"
+    _write_jsonl(main_file, [{"type": "user", "uuid": "u-main", "message": {"content": "main"}}])
+    _write_jsonl(child_file, [{"type": "user", "uuid": "u-sub", "message": {"content": "subagent"}}])
+
+    # Make child transcript and session file newer than main to ensure ranking ignores mtime.
+    now = time.time()
+    os.utime(str(main_file), (now - 120, now - 120))
+    os.utime(str(child_file), (now, now))
+
+    main_pid = 77001
+    child_pid = 77002
+    main_sf = _write_claude_pid_session(
+        claude_home,
+        main_pid,
+        main_sid,
+        work_cwd,
+        kind="interactive",
+        entrypoint="cli",
+        tmux="kore-wqf2:@23.%23",
+        name="design-spec-bench-experiment",
+        status="idle",
+    )
+    child_sf = _write_claude_pid_session(
+        claude_home,
+        child_pid,
+        child_sid,
+        work_cwd,
+        kind="print",
+        entrypoint="cli",
+        tmux="kore-wqf2:@23.%23",
+    )
+    os.utime(str(main_sf), (now - 120, now - 120))
+    os.utime(str(child_sf), (now, now))
+
+    # Even if child appears earlier in descendant_pids, main interactive PID with matching tmux wins!
+    snap = PaneProcessSnapshot(
+        session="kore-wqf2",
+        pane_id="%23",
+        pane_pid=77000,
+        command="claude",
+        live_cwd=work_cwd,
+        title="Claude Code",
+        descendant_pids=(77000, child_pid, main_pid),
+        descendant_commands={
+            77000: ["bash"],
+            child_pid: ["claude", "-p", "run sub-task", "--output-format", "stream-json"],
+            main_pid: ["claude"],
+        },
+    )
+
+    binding = resolve_pane_binding("kore-wqf2", snapshot=snap, claude_home=str(claude_home))
+    assert binding.provider == "claude"
+    assert binding.provider_session_id == main_sid
+    assert binding.transcript_path == os.path.realpath(str(main_file))
+    assert binding.session_title == "design-spec-bench-experiment"
+    assert binding.source == "proc_session_file"
+    assert binding.verified is True
+
+    # Also test exact tmux pane match beating another interactive process from a different pane.
+    other_pid = 77003
+    _write_claude_pid_session(
+        claude_home,
+        other_pid,
+        child_sid,
+        work_cwd,
+        kind="interactive",
+        tmux="kore-wqf2:@23.%99",
+    )
+    snap2 = PaneProcessSnapshot(
+        session="kore-wqf2",
+        pane_id="%23",
+        pane_pid=77000,
+        command="claude",
+        live_cwd=work_cwd,
+        title="Claude Code",
+        descendant_pids=(77000, other_pid, main_pid),
+        descendant_commands={
+            77000: ["bash"],
+            other_pid: ["claude"],
+            main_pid: ["claude"],
+        },
+    )
+    binding2 = resolve_pane_binding("kore-wqf2", snapshot=snap2, claude_home=str(claude_home))
+    assert binding2.provider_session_id == main_sid
+    assert binding2.session_title == "design-spec-bench-experiment"
+
+
+def test_subagent_transcript_paths_rejected_in_tier1_tier2_and_tier3(tmp_path: Path):
+    assert is_subagent_transcript_path("/a/.claude/projects/-w/sid/subagents/agent-1.jsonl") is True
+    assert is_subagent_transcript_path("/a/.claude/projects/-w/sid/subagents/custom.jsonl") is True
+    assert is_subagent_transcript_path("/a/.claude/projects/-w/agent-abc.jsonl") is True
+    assert is_subagent_transcript_path("/a/.claude/projects/-work-subagents-repo/1111.jsonl") is False
+    assert is_subagent_transcript_path("/a/.claude/projects/-w/11111111-2222.jsonl") is False
+
+    claude_home = tmp_path / ".claude"
+    work_cwd = "/work/iso-proj"
+    proj_dir = claude_home / "projects" / "-work-iso-proj"
+    main_sid = "aaaa0000-0000-0000-0000-000000000001"
+    sub_file = proj_dir / main_sid / "subagents" / "agent-sub123.jsonl"
+    top_agent_file = proj_dir / "agent-sub999.jsonl"
+    _write_jsonl(sub_file, [{"type": "user", "uuid": "us1", "message": {"content": "sub"}}])
+    _write_jsonl(top_agent_file, [{"type": "user", "uuid": "us2", "message": {"content": "top-agent"}}])
+
+    snap = PaneProcessSnapshot(
+        session="kore-iso",
+        pane_id="%15",
+        pane_pid=82000,
+        command="claude",
+        live_cwd=work_cwd,
+        title="Claude",
+        descendant_pids=(82000, 82001),
+        descendant_commands={82000: ["bash"], 82001: ["claude"]},
+    )
+
+    # Tier 2 hook pointing to `/subagents/agent-*.jsonl` MUST be rejected (never bound!)
+    subagent_hook = {
+        "state": "idle",
+        "agent": "claude",
+        "pane_id": "%15",
+        "provider_session_id": main_sid,
+        "transcript_path": str(sub_file),
+        "cwd": work_cwd,
+    }
+    b_t2 = resolve_pane_binding(
+        "kore-iso",
+        snapshot=snap,
+        hook_meta=subagent_hook,
+        claude_home=str(claude_home),
+    )
+    assert b_t2.transcript_path == ""
+    assert b_t2.source == "unbound"
+
+    # Tier 3 also ignores `agent-*.jsonl` in project dir -> stays unbound
+    b_t3 = resolve_pane_binding(
+        "kore-iso",
+        snapshot=snap,
+        claude_home=str(claude_home),
+    )
+    assert b_t3.transcript_path == ""
+    assert b_t3.source == "unbound"
+
+
+def test_agy_detect_never_returns_subagent_as_main_session(tmp_path: Path):
+    agy_base = tmp_path / ".gemini" / "antigravity-cli"
+    brain_root = agy_base / "brain"
+    conv_dir = agy_base / "conversations"
+    conv_dir.mkdir(parents=True)
+
+    sub_a = "sub-aaaa-1111-2222-3333"
+    sub_b = "sub-bbbb-1111-2222-3333"
+    sub_c = "sub-cccc-1111-2222-3333"
+    sub_d = "sub-dddd-1111-2222-3333"
+
+    fa = brain_root / sub_a / ".system_generated" / "logs" / "transcript_full.jsonl"
+    fb = brain_root / sub_b / ".system_generated" / "logs" / "transcript_full.jsonl"
+    fc = brain_root / sub_c / ".system_generated" / "logs" / "transcript_full.jsonl"
+    fd = brain_root / sub_d / ".system_generated" / "logs" / "transcript_full.jsonl"
+
+    _write_jsonl(fa, [{"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "You are running as a subagent"}])
+    _write_jsonl(fb, [{"step_index": 0, "type": "USER_INPUT", "is_subagent": True, "content": "task"}])
+    _write_jsonl(fc, [{"step_index": 0, "type": "USER_INPUT", "parent_conversation_id": "root-1", "content": "task"}])
+    _write_jsonl(
+        fd,
+        [
+            {
+                "step_index": 0,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-06T08:00:00Z sender=root-1 content=work",
+            }
+        ],
+    )
+
+    for f in (fa, fb, fc, fd):
+        assert _is_agy_subagent_transcript(str(f)) is True
+
+    proc_root = tmp_path / "fakeproc"
+    dbs = []
+    for cid in (sub_a, sub_b, sub_c, sub_d):
+        db = conv_dir / f"{cid}.db"
+        db.write_bytes(b"sqlite")
+        dbs.append(db)
+
+    _make_fake_proc(proc_root, 88000, 1, "bash", ["bash"])
+    _make_fake_proc(proc_root, 88001, 88000, "agy", ["agy"], fds=dbs)
+
+    # Even with all 4 subagent DBs open and hook pointing at a subagent -> MUST return ("", "")!
+    cid, tp = detect_live_agy_conversation(
+        [88001],
+        hook_transcript_path=str(fa),
+        extra_roots=[str(brain_root)],
+        proc_root=str(proc_root),
+        live_cwd="/work/kore",
+    )
+    assert cid == ""
+    assert tp == ""
+
+    # End-to-end resolve_pane_binding also rejects subagent hook in Tier 1 and Tier 2.
+    snap = PaneProcessSnapshot(
+        session="kore-agy-sub",
+        pane_id="%31",
+        pane_pid=88000,
+        command="agy",
+        live_cwd="/work/kore",
+        title="Antigravity",
+        descendant_pids=(88000, 88001),
+        descendant_commands={88000: ["bash"], 88001: ["agy"]},
+    )
+    sub_hook = {
+        "state": "idle",
+        "agent": "agy",
+        "pane_id": "%31",
+        "provider_session_id": sub_a,
+        "transcript_path": str(fa),
+    }
+    b = resolve_pane_binding(
+        "kore-agy-sub",
+        snapshot=snap,
+        hook_meta=sub_hook,
+        extra_roots=[str(brain_root)],
+        proc_root=str(proc_root),
+    )
+    assert b.provider == "agy"
+    assert b.provider_session_id == ""
+    assert b.transcript_path == ""
+    assert b.source == "unbound"
+    assert b.verified is False
+
+
+# ------------------------------------------------------------------ Subagent discovery & resolution
+
+
+def test_claude_subagents_list_and_resolve_with_meta_and_security(tmp_path: Path):
+    proj_root = tmp_path / ".claude" / "projects"
+    proj_dir = proj_root / "-work-subdemo"
+    main_sid = "12345678-1234-1234-1234-1234567890ab"
+    main_file = proj_dir / f"{main_sid}.jsonl"
+    _write_jsonl(main_file, [{"type": "user", "uuid": "u0", "message": {"content": "start"}}])
+
+    sub_dir = proj_dir / main_sid / "subagents"
+    sub_dir.mkdir(parents=True)
+
+    # 1. Working subagent (recent mtime, last record is tool_use)
+    s1_jsonl = sub_dir / "agent-a1b2c3.jsonl"
+    _write_jsonl(
+        s1_jsonl,
+        [
+            {"type": "user", "uuid": "u1", "message": {"content": "audit"}},
+            {
+                "type": "assistant",
+                "uuid": "a1",
+                "message": {
+                    "stop_reason": "tool_use",
+                    "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "a.py"}}],
+                },
+            },
+        ],
+    )
+    (sub_dir / "agent-a1b2c3.meta.json").write_text(
+        json.dumps({
+            "agentType": "Explore",
+            "description": "Audit binding isolation",
+            "name": "binding-auditor",
+            "model": "claude-opus-4-6",
+            "color": "cyan",
+            "teamName": "kore-core",
+        }),
+        encoding="utf-8",
+    )
+
+    # 2. Completed subagent (final assistant text turn)
+    s2_jsonl = sub_dir / "agent-d4e5f6.jsonl"
+    _write_jsonl(
+        s2_jsonl,
+        [
+            {"type": "user", "uuid": "u2", "message": {"content": "summarize"}},
+            {
+                "type": "assistant",
+                "uuid": "a2",
+                "message": {
+                    "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": "All checks passed."}],
+                },
+            },
+        ],
+    )
+    (sub_dir / "agent-d4e5f6.meta.json").write_text(
+        json.dumps({
+            "spawnedAgentType": "general-purpose",
+            "description": "Write summary report",
+        }),
+        encoding="utf-8",
+    )
+
+    # 3. Idle subagent (old mtime, non-final last line, no meta.json)
+    s3_jsonl = sub_dir / "agent-old999.jsonl"
+    _write_jsonl(s3_jsonl, [{"type": "user", "uuid": "u3", "message": {"content": "waiting"}}])
+
+    # 4. Symlink escaping allowed root (MUST be ignored & rejected)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "secret.jsonl"
+    secret.write_text('{"secret": true}\n', encoding="utf-8")
+    escape_link = sub_dir / "agent-escape.jsonl"
+    escape_link.symlink_to(secret)
+
+    now = time.time()
+    os.utime(str(s1_jsonl), (now, now))
+    os.utime(str(s2_jsonl), (now - 30, now - 30))
+    os.utime(str(s3_jsonl), (now - 120, now - 120))
+
+    # validate_transcript_path admits real subagent transcript, rejects symlink escape
+    assert validate_transcript_path(
+        str(s1_jsonl), provider="claude", extra_roots=[str(proj_root)]
+    ) == os.path.realpath(str(s1_jsonl))
+    with pytest.raises(ValueError):
+        validate_transcript_path(str(escape_link), provider="claude", extra_roots=[str(proj_root)])
+
+    items = list_session_subagents("claude", str(main_file), extra_roots=[str(proj_root)])
+    assert [it["agent_id"] for it in items] == ["a1b2c3", "d4e5f6", "old999"]
+
+    first = items[0]
+    assert first["name"] == "binding-auditor"
+    assert first["label"] == "binding-auditor"
+    assert first["agent_type"] == "Explore"
+    assert first["description"] == "Audit binding isolation"
+    assert first["model"] == "claude-opus-4-6"
+    assert first["color"] == "cyan"
+    assert first["team_name"] == "kore-core"
+    assert first["has_transcript"] is True
+    assert first["state"] == "working"
+
+    second = items[1]
+    assert second["label"] == "Write summary report"
+    assert second["agent_type"] == "general-purpose"
+    assert second["state"] == "completed"
+
+    third = items[2]
+    assert third["label"] == "old999"
+    assert third["state"] == "idle"
+
+    # resolve_subagent_transcript accepts bare ID or `agent-` prefixed ID
+    assert resolve_subagent_transcript(
+        "claude", str(main_file), "a1b2c3", extra_roots=[str(proj_root)]
+    ) == os.path.realpath(str(s1_jsonl))
+    assert resolve_subagent_transcript(
+        "claude", str(main_file), "agent-a1b2c3", extra_roots=[str(proj_root)]
+    ) == os.path.realpath(str(s1_jsonl))
+
+    # Path traversal, control chars, symlink escape, and unknown IDs are rejected
+    for bad_id in ("../secret", "a/b", "a\\b", "bad\x00id", "..", ".", "escape", "nonexistent"):
+        assert resolve_subagent_transcript(
+            "claude", str(main_file), bad_id, extra_roots=[str(proj_root)]
+        ) == ""
+
+    # Codex and shell always return empty
+    assert list_session_subagents("codex", str(main_file), extra_roots=[str(proj_root)]) == []
+    assert list_session_subagents("shell", str(main_file), extra_roots=[str(proj_root)]) == []
+    assert resolve_subagent_transcript("codex", str(main_file), "a1b2c3") == ""
+
+
+def test_agy_subagents_list_and_resolve(tmp_path: Path):
+    brain_root = tmp_path / ".gemini" / "antigravity-cli" / "brain"
+    main_cid = "main-0000-1111-2222-3333"
+    sub1_cid = "sub1-aaaa-bbbb-cccc-dddd"
+    sub2_cid = "sub2-eeee-ffff-0000-1111"
+
+    main_file = brain_root / main_cid / ".system_generated" / "logs" / "transcript_full.jsonl"
+    _write_jsonl(
+        main_file,
+        [
+            {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>Build feature</USER_REQUEST>"},
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-06T08:00:01Z",
+                "tool_calls": [
+                    {
+                        "name": "invoke_subagent",
+                        "args": {
+                            "Role": '"Binding Architect"',
+                            "TypeName": '"self"',
+                            "Model": '"inherit"',
+                            "Prompt": '"Harden binding.py"',
+                        },
+                    },
+                    {
+                        "name": "invoke_subagent",
+                        "args": {
+                            "Role": '"Codebase Researcher"',
+                            "TypeName": '"research"',
+                            "Prompt": '"Inspect docs"',
+                        },
+                    },
+                ],
+            },
+            {
+                "step_index": 2,
+                "type": "GENERIC",
+                "created_at": "2026-12-06T08:00:02Z",
+                "content": (
+                    "Created At: 2026-12-06T16:00:02+08:00\n"
+                    "Created the following subagent:\n"
+                    f'{{"conversationId": "{sub1_cid}"}}'
+                ),
+            },
+            {
+                "step_index": 3,
+                "type": "GENERIC",
+                "created_at": "2026-12-06T08:00:03Z",
+                "content": (
+                    "Created At: 2026-12-06T16:00:03+08:00\n"
+                    "Created the following subagent:\n"
+                    f'{{"conversationId": "{sub2_cid}"}}'
+                ),
+            },
+        ],
+    )
+
+    # Create sub1 transcript (both compact and full -> resolves transcript_full.jsonl, completed)
+    sub1_logs = brain_root / sub1_cid / ".system_generated" / "logs"
+    sub1_short = sub1_logs / "transcript.jsonl"
+    sub1_full = sub1_logs / "transcript_full.jsonl"
+    _write_jsonl(sub1_short, [{"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "You are running as a subagent"}])
+    _write_jsonl(
+        sub1_full,
+        [
+            {"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "You are running as a subagent"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Done."},
+        ],
+    )
+    now = time.time()
+    os.utime(str(sub1_full), (now - 5, now - 5))
+
+    items = list_session_subagents("agy", str(main_file), extra_roots=[str(brain_root)])
+    assert len(items) == 2
+    by_id = {it["agent_id"]: it for it in items}
+    assert set(by_id.keys()) == {sub1_cid, sub2_cid}
+
+    assert by_id[sub1_cid]["label"] == "Binding Architect"
+    assert by_id[sub1_cid]["agent_type"] == "self"
+    assert by_id[sub1_cid]["has_transcript"] is True
+    assert by_id[sub1_cid]["state"] == "completed"
+
+    assert by_id[sub2_cid]["label"] == "Codebase Researcher"
+    assert by_id[sub2_cid]["agent_type"] == "research"
+    assert by_id[sub2_cid]["has_transcript"] is False
+    assert by_id[sub2_cid]["state"] == "idle"
+
+    assert resolve_subagent_transcript(
+        "agy", str(main_file), sub1_cid, extra_roots=[str(brain_root)]
+    ) == os.path.realpath(str(sub1_full))
+    assert resolve_subagent_transcript(
+        "agy", str(main_file), sub2_cid, extra_roots=[str(brain_root)]
+    ) == ""
+    assert resolve_subagent_transcript(
+        "agy", str(main_file), "../escape", extra_roots=[str(brain_root)]
+    ) == ""

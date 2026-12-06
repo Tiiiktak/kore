@@ -35,6 +35,7 @@ from kore.chat.binding import (
     resolve_pane_binding,
 )
 from kore.chat.registry import read_chat_delta, read_chat_history
+from kore.chat.subagents import list_session_subagents, resolve_subagent_transcript
 from kore.chat.tmux_probe import inspect_tmux_pane, send_tmux_screen_action
 from kore.chat.runtime.acp import probe_agy_acp
 from kore.chat.runtime.manager import (
@@ -177,6 +178,7 @@ def _resolve_transcript_binding(
         "pane_id": binding.pane_id,
         "source": binding.source,
         "verified": binding.verified,
+        "session_title": binding.session_title,
     }
 
 
@@ -229,6 +231,11 @@ def chat_history(params: dict[str, Any]) -> dict[str, Any]:
             "runtime": "structured",
             "session_id": session,
             "provider_session_id": srec.get("provider_session_id", ""),
+            "binding_source": "structured",
+            "binding_verified": True,
+            "pane_id": "",
+            "session_title": str(srec.get("title") or ""),
+            "subagents": [],
             "events": events,
             "next_before_offset": None,
             "has_more": False,
@@ -257,6 +264,11 @@ def chat_history(params: dict[str, Any]) -> dict[str, Any]:
             "runtime": "native-pty" if is_pty else "tmux",
             "session_id": session,
             "provider_session_id": bind["provider_session_id"],
+            "binding_source": bind["source"],
+            "binding_verified": bind["verified"],
+            "pane_id": bind["pane_id"],
+            "session_title": bind["session_title"],
+            "subagents": [],
             "events": [],
             "next_before_offset": None,
             "has_more": False,
@@ -287,6 +299,12 @@ def chat_history(params: dict[str, Any]) -> dict[str, Any]:
     res["runtime"] = "native-pty" if is_pty else "tmux"
     res["session_id"] = session
     res["provider_session_id"] = bind["provider_session_id"]
+    res["binding_source"] = bind["source"]
+    res["binding_verified"] = bind["verified"]
+    res["pane_id"] = bind["pane_id"]
+    res["session_title"] = bind["session_title"]
+    if before_int is None:
+        res["subagents"] = list_session_subagents(bind["provider"], tpath)
     res["status"] = probe["status"]
     res["spinner"] = probe["spinner"]
     res["terminal_draft"] = probe["terminal_draft"]
@@ -319,6 +337,11 @@ def chat_delta(params: dict[str, Any]) -> dict[str, Any]:
             "ok": True,
             "provider": srec.get("provider", "agy"),
             "runtime": "structured",
+            "provider_session_id": srec.get("provider_session_id", ""),
+            "binding_source": "structured",
+            "binding_verified": True,
+            "pane_id": "",
+            "session_title": str(srec.get("title") or ""),
             "events": events,
             "offset": last_seq,
             "inode": 0,
@@ -343,6 +366,11 @@ def chat_delta(params: dict[str, Any]) -> dict[str, Any]:
             "ok": True,
             "provider": bind["provider"],
             "runtime": "native-pty" if is_pty else "tmux",
+            "provider_session_id": bind["provider_session_id"],
+            "binding_source": bind["source"],
+            "binding_verified": bind["verified"],
+            "pane_id": bind["pane_id"],
+            "session_title": bind["session_title"],
             "events": [],
             "offset": offset,
             "inode": inode,
@@ -370,6 +398,13 @@ def chat_delta(params: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "error": f"transcript delta failed: {exc}"}
 
     res["runtime"] = "native-pty" if is_pty else "tmux"
+    res["provider_session_id"] = bind["provider_session_id"]
+    res["binding_source"] = bind["source"]
+    res["binding_verified"] = bind["verified"]
+    res["pane_id"] = bind["pane_id"]
+    res["session_title"] = bind["session_title"]
+    if res.get("events"):
+        res["subagents"] = list_session_subagents(bind["provider"], tpath)
     res["status"] = probe["status"]
     res["spinner"] = probe["spinner"]
     res["terminal_draft"] = probe["terminal_draft"]
@@ -378,6 +413,60 @@ def chat_delta(params: dict[str, Any]) -> dict[str, Any]:
     res["context_pct"] = probe["context_pct"]
     res["away"] = probe["away"]
     res["transcript_bound"] = True
+    return res
+
+
+def chat_subagent_history(params: dict[str, Any]) -> dict[str, Any]:
+    """Read tail-first ChatEvents for a single subagent owned by *session*."""
+    session = str(params.get("session") or "").strip()
+    agent_id = str(params.get("agent_id") or "").strip()
+    if not session or not agent_id:
+        return {"ok": False, "error": "session and agent_id required"}
+    limit = max(1, min(500, int(params.get("limit") or 80)))
+    before_offset = params.get("before_offset")
+    before_int = int(before_offset) if before_offset is not None and str(before_offset) != "" else None
+    pane = str(params.get("pane") or "").strip()
+    provider = str(params.get("provider") or "").strip()
+    cwd = str(params.get("cwd") or "").strip()
+
+    srec = _find_structured(session)
+    if srec is not None:
+        eff_provider = str(srec.get("provider") or "agy")
+        main_tpath = ""
+        sid = str(srec.get("provider_session_id") or "").strip()
+        scwd = str(srec.get("cwd") or "").strip()
+        if eff_provider == "claude" and sid and scwd:
+            from kore.chat.binding import find_claude_transcript_for_session_id  # noqa: PLC0415
+            main_tpath = find_claude_transcript_for_session_id(sid, scwd)
+        sub_path = resolve_subagent_transcript(eff_provider, main_tpath, agent_id)
+    else:
+        bind = _resolve_transcript_binding(session, pane=pane, provider=provider, cwd=cwd)
+        eff_provider = bind["provider"]
+        main_tpath = bind["transcript_path"]
+        sub_path = resolve_subagent_transcript(eff_provider, main_tpath, agent_id)
+
+    if not sub_path:
+        return {
+            "ok": False,
+            "error": f"subagent transcript not found for {agent_id!r}",
+            "agent_id": agent_id,
+            "provider": eff_provider,
+        }
+
+    try:
+        res = read_chat_history(
+            eff_provider,
+            sub_path,
+            session_id=f"{session}:{agent_id}",
+            before_offset=before_int,
+            limit=limit,
+            allow_sidechain=True,
+        )
+    except (ValueError, OSError) as exc:
+        return {"ok": False, "error": f"subagent transcript read failed: {exc}"}
+
+    res["agent_id"] = agent_id
+    res["session_id"] = session
     return res
 
 
@@ -641,6 +730,7 @@ def list_all_extra_sessions(_params: dict[str, Any] | None = None) -> dict[str, 
 _DISPATCH_TABLE = {
     "chat_history": chat_history,
     "chat_delta": chat_delta,
+    "chat_subagent_history": chat_subagent_history,
     "chat_capabilities": chat_capabilities,
     "chat_sessions": chat_sessions,
     "chat_create": chat_create,

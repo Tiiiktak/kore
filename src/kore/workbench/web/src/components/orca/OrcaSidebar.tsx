@@ -36,7 +36,15 @@ import { Hint } from '@/components/Hint'
 import { StatusDot } from '@/components/StatusDot'
 import { useSysinfo } from '@/hooks/useSysinfo'
 import { kFsRoots, kPost, type NodeMetrics } from '@/lib/api'
-import { buildNodes, emptyLabels, nodeName, nodeOrder, sessKey, sessName } from '@/lib/kore'
+import {
+  buildNodes,
+  emptyLabels,
+  nodeName,
+  nodeOrder,
+  sessKey,
+  sessName,
+  sessionStopConfirmText,
+} from '@/lib/kore'
 import { KORE_SESSION_MIME, type SessionDragPayload } from '@/lib/pane/dnd'
 import { paneStore, usePaneState } from '@/lib/pane/store'
 import { useRosterCtx } from '@/lib/roster-context'
@@ -101,6 +109,7 @@ export function OrcaSidebar({
   const sysinfo = useSysinfo()
   const [filter, setFilter] = useState('')
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
+  const [openMenuKey, setOpenMenuKey] = useState<string | null>(null)
   const [draggingResize, setDraggingResize] = useState(false)
   const [killTarget, setKillTarget] = useState<{ session: Session; displayName: string } | null>(null)
   const [killing, setKilling] = useState(false)
@@ -341,7 +350,10 @@ export function OrcaSidebar({
                 <div key={group.ip} className="flex flex-col gap-0.5">
                   <button
                     type="button"
-                    onClick={() => setCollapsed((prev) => ({ ...prev, [group.ip]: !prev[group.ip] }))}
+                    onClick={() => {
+                      setOpenMenuKey(null)
+                      setCollapsed((prev) => ({ ...prev, [group.ip]: !prev[group.ip] }))
+                    }}
                     className="text-muted-foreground hover:text-foreground flex h-6 w-full items-center gap-1.5 rounded px-1.5 text-[11px] font-medium transition-colors"
                   >
                     <ChevronRight
@@ -382,6 +394,7 @@ export function OrcaSidebar({
                         const displayName = sessName(s, labels, prefix)
                         const isActive = pane.mainMode === 'workbench' && activeSessionKey === key
                         const isVisibleElsewhere = !isActive && visible.has(key)
+                        const menuOpen = openMenuKey === key
                         const pMeta = providerMicroLabel(s.provider)
                         const preferredKind: 'chat' | 'terminal' =
                           s.runtime === 'structured'
@@ -418,13 +431,16 @@ export function OrcaSidebar({
                               }
                             }}
                             title={`${displayName} (${s.name}) · ${group.label} · 拖拽到面板边缘可分屏`}
+                            data-menu-open={menuOpen ? 'true' : undefined}
                             className={cn(
                               'group relative flex min-h-10 cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-[12.5px] transition-colors',
                               isActive
                                 ? 'bg-[var(--worktree-sidebar-accent)] text-foreground font-medium'
-                                : isVisibleElsewhere
-                                  ? 'text-foreground/85 hover:bg-[var(--worktree-sidebar-accent)]/70'
-                                  : 'text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)]/70 hover:text-foreground',
+                                : menuOpen
+                                  ? 'bg-[var(--worktree-sidebar-accent)]/70 text-foreground'
+                                  : isVisibleElsewhere
+                                    ? 'text-foreground/85 hover:bg-[var(--worktree-sidebar-accent)]/70'
+                                    : 'text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)]/70 hover:text-foreground',
                             )}
                           >
                             <StatusDot state={st} />
@@ -436,19 +452,21 @@ export function OrcaSidebar({
                               </span>
                             </div>
 
-                            {/* Right-side micro provider label (hidden on hover when actions appear) */}
+                            {/* Right-side micro provider label (fades out on hover/open without layout shift) */}
                             <span
+                              data-menu-open={menuOpen ? 'true' : undefined}
                               className={cn(
-                                'shrink-0 font-mono text-[10px] tracking-tight opacity-80 group-hover:hidden group-focus-within:hidden touch:hidden',
+                                'shrink-0 font-mono text-[10px] tracking-tight opacity-80 transition-opacity duration-100 group-hover:opacity-0 group-focus-within:opacity-0 data-[menu-open=true]:opacity-0 touch:opacity-0',
                                 pMeta.cls,
                               )}
                             >
                               {pMeta.text}
                             </span>
 
-                            {/* Hover quick actions */}
+                            {/* Right-edge quick actions overlay (never display:none so Radix trigger anchor stays stable) */}
                             <div
-                              className="hidden shrink-0 items-center gap-0.5 group-hover:flex group-focus-within:flex touch:flex"
+                              data-menu-open={menuOpen ? 'true' : undefined}
+                              className="pointer-events-none absolute inset-y-0 right-0 flex items-center gap-0.5 rounded-r-md bg-gradient-to-l from-[var(--worktree-sidebar-accent)] via-[var(--worktree-sidebar-accent)]/95 to-transparent pl-3 pr-1.5 opacity-0 transition-opacity duration-100 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 data-[menu-open=true]:pointer-events-auto data-[menu-open=true]:opacity-100 touch:pointer-events-auto touch:opacity-100"
                               onClick={(e) => e.stopPropagation()}
                             >
                               {s.provider !== 'shell' && (
@@ -482,7 +500,13 @@ export function OrcaSidebar({
                               >
                                 <Columns2 className="size-3" />
                               </button>
-                              <DropdownMenu modal={false}>
+                              <DropdownMenu
+                                modal={false}
+                                open={menuOpen}
+                                onOpenChange={(v) =>
+                                  setOpenMenuKey(v ? key : openMenuKey === key ? null : openMenuKey)
+                                }
+                              >
                                 <DropdownMenuTrigger asChild>
                                   <button
                                     type="button"
@@ -571,9 +595,7 @@ export function OrcaSidebar({
           <DialogHeader>
             <DialogTitle>结束 {killTarget?.displayName}？</DialogTitle>
             <DialogDescription>
-              {killTarget?.session.runtime === 'structured'
-                ? '关闭原生对话 session（终止当前会话进程），不可撤销。'
-                : 'kill 整个 session（含其中所有窗口和进程），不可撤销。'}
+              {sessionStopConfirmText(killTarget?.session.runtime)}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>

@@ -12,6 +12,17 @@ export const STATE_LABEL: Record<string, string> = {
 }
 export const stateLabel = (st: string) => STATE_LABEL[st] || st || ''
 
+export function sessionStopConfirmText(runtime?: string): string {
+  switch ((runtime || '').toLowerCase()) {
+    case 'structured':
+      return '关闭原生对话 session（终止当前会话进程），不可撤销。'
+    case 'native-pty':
+      return '终止 Native PTY 终端会话及进程，不可撤销。'
+    default:
+      return 'kill 整个 tmux session（含其中所有窗口和进程），不可撤销。'
+  }
+}
+
 // Compare two kore version strings ("v0.5.3" / "0.5.3"). Returns true iff a < b numerically.
 // A non-semver string (dev build, "?", missing) is treated as not-older so it never nags.
 export function versionLt(a?: string, b?: string): boolean {

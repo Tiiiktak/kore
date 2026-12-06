@@ -11,7 +11,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
-import { sessKey, sessName, stateLabel } from '@/lib/kore'
+import { sessKey, sessName, sessionStopConfirmText, stateLabel } from '@/lib/kore'
 import type { Labels, Session } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
@@ -34,13 +34,6 @@ function providerRuntimeTag(s: Session): string {
           : ''
   if (pLabel && rLabel) return `${pLabel} · ${rLabel}`
   return pLabel || rLabel
-}
-
-function stopConfirmDesc(s: Session): string {
-  const r = (s.runtime || '').toLowerCase()
-  if (r === 'structured') return '关闭原生对话 session（终止当前会话进程），不可撤销。'
-  if (r === 'native-pty') return '终止 Native PTY session（含其中进程），不可撤销。'
-  return 'kill 整个 tmux session（含其中所有窗口和进程），不可撤销。'
 }
 
 // A compact session card for the overview grid. Whole card opens the session; double-click the
@@ -129,7 +122,7 @@ export function SessionCard({
           open={confirmKill}
           onOpenChange={setConfirmKill}
           title={`结束 ${name}？`}
-          desc={stopConfirmDesc(s)}
+          desc={sessionStopConfirmText(s.runtime)}
           confirmLabel="结束 session"
           run={kill}
         >

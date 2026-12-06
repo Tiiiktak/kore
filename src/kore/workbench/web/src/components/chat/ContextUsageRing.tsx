@@ -68,20 +68,21 @@ export interface ContextUsageRingProps {
 }
 
 export function ContextUsageRing({ contextPct, usage, className }: ContextUsageRingProps) {
-  const totalTokens = usage.inputTokens + usage.outputTokens
+  const contextTokens = usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens
+  const allTokens = contextTokens + usage.outputTokens
   const { open, setOpen, setOpenAfterHover } = useContextCardOpen()
 
-  if (contextPct == null && totalTokens <= 0) return null
+  if (contextPct == null && allTokens <= 0) return null
 
   const pct = contextPct != null ? Math.max(0, Math.min(100, Math.round(contextPct))) : null
-  const filled = pct != null ? pct : Math.min(100, Math.max(10, Math.round((totalTokens / 200_000) * 100)))
+  const filled = pct != null ? pct : Math.min(100, Math.max(10, Math.round((allTokens / 200_000) * 100)))
   const critical = pct != null && pct >= 85
   const warn = pct != null && pct >= 70 && pct < 85
 
   const label =
     pct != null
       ? `上下文占用 ${pct}%`
-      : `已使用 ${fmtTokens(totalTokens)} tokens`
+      : `已使用 ${fmtTokens(allTokens)} tokens`
 
   const rows: Array<{ label: string; value: string; muted?: boolean }> = []
   if (usage.inputTokens > 0) {
@@ -96,6 +97,8 @@ export function ContextUsageRing({ contextPct, usage, className }: ContextUsageR
   if (usage.cacheWriteTokens > 0) {
     rows.push({ label: '缓存写入', value: usage.cacheWriteTokens.toLocaleString(), muted: true })
   }
+  const hasCache = usage.cacheReadTokens > 0 || usage.cacheWriteTokens > 0
+  const showContextSubtotal = hasCache && contextTokens > 0 && contextTokens !== allTokens
 
   return (
     <div
@@ -112,6 +115,7 @@ export function ContextUsageRing({ contextPct, usage, className }: ContextUsageR
         <PopoverTrigger asChild>
           <button
             type="button"
+            data-native-chat-context-usage=""
             aria-label={label}
             aria-expanded={open}
             className={cn(
@@ -175,7 +179,7 @@ export function ContextUsageRing({ contextPct, usage, className }: ContextUsageR
                 critical ? 'font-medium text-destructive' : 'text-muted-foreground',
               )}
             >
-              {pct != null ? `${pct}%` : fmtTokens(totalTokens)}
+              {pct != null ? `${pct}%` : fmtTokens(allTokens)}
             </span>
           </div>
 
@@ -210,6 +214,27 @@ export function ContextUsageRing({ contextPct, usage, className }: ContextUsageR
                   </span>
                 </li>
               ))}
+              {showContextSubtotal && (
+                <li className="flex items-baseline justify-between gap-3 border-t border-border/60 pt-1.5">
+                  <span className="min-w-0 truncate text-foreground/90">当前上下文</span>
+                  <span className="shrink-0 font-mono tabular-nums text-foreground/90">
+                    {contextTokens.toLocaleString()}
+                  </span>
+                </li>
+              )}
+              {allTokens > 0 && (
+                <li
+                  className={cn(
+                    'flex items-baseline justify-between gap-3',
+                    !showContextSubtotal && 'border-t border-border/60 pt-1.5',
+                  )}
+                >
+                  <span className="min-w-0 truncate font-medium text-foreground">总计</span>
+                  <span className="shrink-0 font-mono font-medium tabular-nums text-foreground">
+                    {allTokens.toLocaleString()}
+                  </span>
+                </li>
+              )}
             </ul>
           )}
 

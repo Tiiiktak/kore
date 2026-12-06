@@ -85,6 +85,7 @@ export interface UsageEvent extends ChatEventBase {
   output_tokens: number
   cache_read_tokens?: number
   cache_write_tokens?: number
+  cache_creation_tokens?: number
   model?: string
   cost_usd?: number
 }
@@ -108,6 +109,94 @@ export interface ErrorEvent extends ChatEventBase {
   recoverable?: boolean
 }
 
+export type SubagentState = 'working' | 'completed' | 'failed' | 'stopped' | 'idle'
+
+export interface SubagentUpdateEvent extends ChatEventBase {
+  type: 'subagent_update'
+  agent_id: string
+  tool_id?: string
+  label: string
+  agent_type?: string
+  model?: string
+  state: SubagentState | string
+  description?: string
+  summary?: string
+  result?: string
+  tokens?: number
+  duration_ms?: number
+  has_transcript?: boolean
+  color?: string
+}
+
+export type BackgroundTaskKind = 'shell' | 'agent' | 'monitor' | 'workflow'
+export type BackgroundTaskState = 'working' | 'completed' | 'failed' | 'stopped'
+
+export interface BackgroundTaskEvent extends ChatEventBase {
+  type: 'background_task'
+  task_id: string
+  tool_id?: string
+  kind: BackgroundTaskKind | string
+  label: string
+  state: BackgroundTaskState | string
+  command?: string
+  summary?: string
+  output?: string
+  output_file?: string
+  exit_code?: number
+  duration_ms?: number
+}
+
+export interface TaskListItem {
+  id?: string
+  content: string
+  active_form?: string
+  status: 'pending' | 'in_progress' | 'completed'
+}
+
+export interface TaskListEvent extends ChatEventBase {
+  type: 'task_list'
+  tasks: TaskListItem[]
+  explanation?: string
+}
+
+export type NoticeKind =
+  | 'compaction'
+  | 'context_clear'
+  | 'api_retry'
+  | 'interrupted'
+  | 'stop_hook'
+  | 'system'
+
+export interface NoticeEvent extends ChatEventBase {
+  type: 'notice'
+  kind: NoticeKind | string
+  label: string
+  detail?: string
+  tokens_before?: number
+  tokens_after?: number
+  tone?: 'info' | 'warn' | 'error'
+}
+
+export interface QuestionOption {
+  label: string
+  description?: string
+}
+
+export interface QuestionSpec {
+  header?: string
+  question: string
+  multi_select?: boolean
+  options: QuestionOption[]
+}
+
+export interface QuestionEvent extends ChatEventBase {
+  type: 'question'
+  tool_id: string
+  questions: QuestionSpec[]
+  answered?: boolean
+  answer_text?: string
+}
+
 export type ChatEvent =
   | UserMessageEvent
   | AssistantDeltaEvent
@@ -121,8 +210,29 @@ export type ChatEvent =
   | StatusEvent
   | TurnEndEvent
   | ErrorEvent
+  | SubagentUpdateEvent
+  | BackgroundTaskEvent
+  | TaskListEvent
+  | NoticeEvent
+  | QuestionEvent
 
 export type ChatEventType = ChatEvent['type']
+
+export interface SubagentSummary {
+  agent_id: string
+  name?: string
+  label: string
+  agent_type?: string
+  description?: string
+  model?: string
+  color?: string
+  team_name?: string
+  state: SubagentState | string
+  has_transcript: boolean
+  updated_at?: number
+  summary?: string
+  tokens?: number
+}
 
 export interface ChatSpinnerInfo {
   verb: string
@@ -152,6 +262,12 @@ export interface ChatHistoryResponse {
   runtime?: string
   transcript_bound?: boolean
   provider_session_id?: string
+  binding_source?: string
+  binding_verified?: boolean
+  pane_id?: string
+  session_title?: string
+  context_tokens?: number
+  subagents?: SubagentSummary[]
   status?: string
   status_detail?: string
   spinner?: ChatSpinnerInfo | null
@@ -175,6 +291,12 @@ export interface ChatDeltaResponse {
   runtime?: string
   transcript_bound?: boolean
   provider_session_id?: string
+  binding_source?: string
+  binding_verified?: boolean
+  pane_id?: string
+  session_title?: string
+  context_tokens?: number
+  subagents?: SubagentSummary[]
   status?: string
   status_detail?: string
   spinner?: ChatSpinnerInfo | null
@@ -188,6 +310,20 @@ export interface ChatDeltaResponse {
   inode: number
   size?: number
   compacted?: boolean
+  error?: string
+}
+
+export interface SubagentHistoryResponse {
+  ok: boolean
+  provider?: string
+  agent_id?: string
+  session_id?: string
+  events: ChatEvent[]
+  next_before_offset: number | null
+  has_more: boolean
+  end_offset: number
+  inode: number
+  size?: number
   error?: string
 }
 

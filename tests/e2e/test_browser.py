@@ -134,3 +134,42 @@ def test_dashboard_works_behind_a_subpath_proxy(chrome):
             pg.close()
         finally:
             srv.shutdown()
+
+
+def test_sidebar_dropdown_menu_never_displaces_on_hover(chrome):
+    """Regression: moving the mouse onto a portaled sidebar dropdown menu must never collapse
+    its trigger anchor or teleport the floating menu to (0, 4)."""
+    with board() as b:
+        b.new_session("menu1", cmd="cat")
+        pg, errs = open_page(chrome, b)
+        row = pg.locator("aside").get_by_text(PREFIX + "menu1").first
+        row.wait_for(timeout=15000)
+        row.hover()
+        more_btn = pg.locator("aside button[aria-label='更多操作']").first
+        more_btn.wait_for(timeout=5000)
+        more_btn.click()
+
+        menu = pg.locator("[role='menu']").first
+        menu.wait_for(timeout=5000)
+        pg.wait_for_timeout(250)  # let Radix zoom-in-95 enter transition settle
+        before = menu.bounding_box()
+        assert before is not None and before["x"] > 20 and before["y"] > 20, before
+
+        kill_item = menu.get_by_text("结束 session").first
+        kill_item.hover()
+        pg.wait_for_timeout(250)
+        after = menu.bounding_box()
+        assert after is not None, "menu vanished on hover"
+        assert abs(after["x"] - before["x"]) < 1 and abs(after["y"] - before["y"]) < 1, (
+            f"floating menu displaced on hover: before={before} after={after}"
+        )
+
+        # Also check NewSessionDialog does not duplicate the local node label ("本机 本机")
+        pg.keyboard.press("Escape")
+        pg.get_by_role("button", name="新建 session").first.click()
+        dialog = pg.locator("[role='dialog']").first
+        dialog.wait_for(timeout=5000)
+        dialog_txt = dialog.inner_text()
+        assert "本机\n本机" not in dialog_txt and "本机 本机" not in dialog_txt, dialog_txt
+        assert [e for e in errs if "favicon" not in e] == []
+        pg.close()

@@ -1268,3 +1268,753 @@ def test_read_chat_history_multimegabyte_noisy_reverse_chunks_exact_pagination(t
     assert [ev["id"] for ev in tail_with_partial["events"] if ev["type"] in _RENDERABLE_TYPES] == [
         ev["id"] for ev in expected_renderable[-5:]
     ]
+
+
+
+# ------------------------------------------------------------------ Orca-aligned structured events & isolation
+
+
+def test_claude_task_notifications_and_system_preamble_never_emit_user_message():
+    records = [
+        # 1. Pure [SYSTEM NOTIFICATION - NOT USER INPUT] preamble without XML -> suppressed completely
+        {
+            "type": "user",
+            "uuid": "u-preamble",
+            "timestamp": "2026-12-06T08:00:00Z",
+            "message": {
+                "role": "user",
+                "content": "[SYSTEM NOTIFICATION - NOT USER INPUT]\nBackground tasks are running.",
+            },
+        },
+        # 2. Background Bash spawn + tool_result with background task ID
+        {
+            "type": "assistant",
+            "uuid": "a-bg-bash",
+            "timestamp": "2026-12-06T08:00:01Z",
+            "message": {
+                "id": "m-bg-bash",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_bg_1",
+                        "name": "Bash",
+                        "input": {
+                            "command": "pytest -q tests/",
+                            "description": "Run test suite in background",
+                            "run_in_background": True,
+                        },
+                    }
+                ],
+            },
+        },
+        {
+            "type": "user",
+            "uuid": "u-bg-res",
+            "timestamp": "2026-12-06T08:00:02Z",
+            "message": {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_bg_1",
+                        "content": "Command running in background with ID: bg_shell_42. Output is being written to: /tmp/bg_42.log",
+                        "is_error": False,
+                    }
+                ],
+            },
+        },
+        # 3. <task-notification> for that background shell (with origin.kind == "task-notification")
+        {
+            "type": "user",
+            "uuid": "u-tn-bg",
+            "origin": {"kind": "task-notification"},
+            "timestamp": "2026-12-06T08:00:10Z",
+            "message": {
+                "role": "user",
+                "content": (
+                    "[SYSTEM NOTIFICATION - NOT USER INPUT]\n"
+                    "<task-notification>\n"
+                    "<task-id>bg_shell_42</task-id>\n"
+                    "<tool-use-id>toolu_bg_1</tool-use-id>\n"
+                    "<output-file>/tmp/bg_42.log</output-file>\n"
+                    "<status>completed</status>\n"
+                    "<summary>Background command \"Run test suite\" completed (exit code 0)</summary>\n"
+                    "<result>42 passed in 1.3s</result>\n"
+                    "<usage><duration_ms>1300</duration_ms></usage>\n"
+                    "</task-notification>"
+                ),
+            },
+        },
+        # 4. Standalone <task-notification> mentioning "Agent ..." -> subagent_update
+        {
+            "type": "user",
+            "uuid": "u-tn-agent",
+            "origin": {"kind": "task-notification"},
+            "timestamp": "2026-12-06T08:00:20Z",
+            "message": {
+                "role": "user",
+                "content": (
+                    "<task-notification>\n"
+                    "<task-id>a-researcher-7</task-id>\n"
+                    "<status>failed</status>\n"
+                    "<summary>Agent \"researcher\" failed with error</summary>\n"
+                    "<result>timeout fetching schema</result>\n"
+                    "<usage><total_tokens>12345</total_tokens><duration_ms>8900</duration_ms></usage>\n"
+                    "</task-notification>"
+                ),
+            },
+        },
+        # 5. Killed background shell notification
+        {
+            "type": "user",
+            "uuid": "u-tn-killed",
+            "timestamp": "2026-12-06T08:00:25Z",
+            "message": {
+                "role": "user",
+                "content": (
+                    "<task-notification>\n"
+                    "<task-id>shell_kill_9</task-id>\n"
+                    "<status>killed</status>\n"
+                    "<summary>Long watcher stopped</summary>\n"
+                    "</task-notification>"
+                ),
+            },
+        },
+    ]
+
+    adapter = ClaudeTranscriptAdapter()
+    events = adapter.parse_records(records, session_id="s-tn")
+    assert all(validate_event(ev) for ev in events)
+    # CRITICAL: zero user_message events from any task-notification or system preamble!
+    assert [ev for ev in events if ev["type"] == "user_message"] == []
+
+    assert [ev["type"] for ev in events] == [
+        "background_task",  # Bash(run_in_background=True) start
+        "background_task",  # tool_result linking bg_shell_42
+        "background_task",  # <task-notification> completion
+        "subagent_update",  # Agent summary notification
+        "background_task",  # killed notification
+    ]
+
+    bg_start, bg_linked, bg_done, sub_fail, bg_killed = events
+    assert bg_start["task_id"] == "toolu_bg_1"
+    assert bg_start["kind"] == "shell"
+    assert bg_start["state"] == "working"
+    assert bg_start["command"] == "pytest -q tests/"
+
+    assert bg_linked["task_id"] == "bg_shell_42"
+    assert bg_linked["tool_id"] == "toolu_bg_1"
+    assert bg_linked["state"] == "working"
+    assert bg_linked["output_file"] == "/tmp/bg_42.log"
+
+    assert bg_done["task_id"] == "bg_shell_42"
+    assert bg_done["state"] == "completed"
+    assert bg_done["output"] == "42 passed in 1.3s"
+    assert bg_done["output_file"] == "/tmp/bg_42.log"
+    assert bg_done["duration_ms"] == 1300
+
+    assert sub_fail["agent_id"] == "a-researcher-7"
+    assert sub_fail["state"] == "failed"
+    assert sub_fail["tokens"] == 12345
+    assert sub_fail["duration_ms"] == 8900
+    assert sub_fail["has_transcript"] is True
+    assert sub_fail["result"] == "timeout fetching schema"
+
+    assert bg_killed["task_id"] == "shell_kill_9"
+    assert bg_killed["state"] == "stopped"
+
+
+def test_claude_isolation_sidechain_parent_synthetic_compact_and_queued_prompts():
+    records = [
+        # Sidechain record -> excluded
+        {
+            "type": "assistant",
+            "isSidechain": True,
+            "uuid": "sc-1",
+            "message": {"content": [{"type": "text", "text": "sidechain leak"}]},
+        },
+        # parent_tool_use_id -> excluded
+        {
+            "type": "assistant",
+            "parent_tool_use_id": "toolu_agent_1",
+            "uuid": "pt-1",
+            "message": {"content": [{"type": "text", "text": "subagent prose leak"}]},
+        },
+        # parentToolUseID (camelCase) -> excluded
+        {
+            "type": "user",
+            "parentToolUseID": "toolu_agent_1",
+            "uuid": "pt-2",
+            "message": {"role": "user", "content": "subagent prompt leak"},
+        },
+        # isSynthetic pure text -> excluded
+        {
+            "type": "user",
+            "isSynthetic": True,
+            "uuid": "syn-1",
+            "message": {"role": "user", "content": "synthetic injection"},
+        },
+        # isCompactSummary pure text -> excluded
+        {
+            "type": "user",
+            "isCompactSummary": True,
+            "uuid": "cs-1",
+            "message": {"role": "user", "content": "This session is being continued from a previous conversation..."},
+        },
+        # isSynthetic carrying a genuine tool_result -> tool_result kept, text dropped
+        {
+            "type": "user",
+            "isSynthetic": True,
+            "uuid": "syn-tr",
+            "timestamp": "2026-12-06T08:05:00Z",
+            "message": {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "injected text must be dropped"},
+                    {"type": "tool_result", "tool_use_id": "toolu_ok", "content": "real tool out"},
+                ],
+            },
+        },
+        # Human queued_command attachment -> decoded as user_message
+        {
+            "type": "attachment",
+            "uuid": "att-human",
+            "timestamp": "2026-12-06T08:05:05Z",
+            "attachment": {
+                "type": "queued_command",
+                "commandMode": "prompt",
+                "origin": {"kind": "human"},
+                "prompt": "Also check edge cases please",
+            },
+        },
+        # Legacy queued_command attachment (no origin) -> decoded as user_message
+        {
+            "type": "attachment",
+            "uuid": "att-legacy",
+            "timestamp": "2026-12-06T08:05:06Z",
+            "attachment": {
+                "type": "queued_command",
+                "commandMode": "prompt",
+                "prompt": "Legacy queued prompt",
+            },
+        },
+        # Non-human queued_command attachment (origin.kind == task-notification) -> excluded
+        {
+            "type": "attachment",
+            "uuid": "att-nonhuman",
+            "attachment": {
+                "type": "queued_command",
+                "commandMode": "prompt",
+                "origin": {"kind": "task-notification"},
+                "prompt": "internal queue item",
+            },
+        },
+    ]
+
+    adapter = ClaudeTranscriptAdapter()
+    events = adapter.parse_records(records, session_id="s-iso")
+    assert all(validate_event(ev) for ev in events)
+    assert [(ev["type"], ev.get("text") or ev.get("output")) for ev in events] == [
+        ("tool_result", "real tool out"),
+        ("user_message", "Also check edge cases please"),
+        ("user_message", "Legacy queued prompt"),
+    ]
+
+
+def test_claude_agent_spawn_todos_tasks_question_compaction_and_interrupted():
+    records = [
+        # 1. Agent spawn + async Spawned successfully tool_result + completion notification
+        {
+            "type": "assistant",
+            "uuid": "a-agent",
+            "timestamp": "2026-12-06T08:10:00Z",
+            "message": {
+                "id": "m-agent",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_agent_99",
+                        "name": "Agent",
+                        "input": {
+                            "name": "extract-pipeline",
+                            "description": "Extract data pipeline",
+                            "subagent_type": "general-purpose",
+                            "model": "sonnet",
+                        },
+                    }
+                ],
+            },
+        },
+        {
+            "type": "user",
+            "uuid": "u-agent-spawn",
+            "timestamp": "2026-12-06T08:10:01Z",
+            "message": {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_agent_99",
+                        "content": (
+                            "Spawned successfully. (This tool result is internal metadata.)\n"
+                            "agent_id: aextract-pipeline-1234\n"
+                            "name: extract-pipeline"
+                        ),
+                    }
+                ],
+            },
+        },
+        {
+            "type": "user",
+            "uuid": "u-agent-done",
+            "origin": {"kind": "task-notification"},
+            "timestamp": "2026-12-06T08:10:30Z",
+            "message": {
+                "role": "user",
+                "content": (
+                    "<task-notification>\n"
+                    "<task-id>aextract-pipeline-1234</task-id>\n"
+                    "<tool-use-id>toolu_agent_99</tool-use-id>\n"
+                    "<status>completed</status>\n"
+                    "<summary>Pipeline extracted 12 stages</summary>\n"
+                    "<result>All 12 stages exported cleanly.</result>\n"
+                    "<usage><total_tokens>4500</total_tokens><duration_ms>29000</duration_ms></usage>\n"
+                    "</task-notification>"
+                ),
+            },
+        },
+        # 2. TodoWrite -> task_list (trivial tool_result suppressed)
+        {
+            "type": "assistant",
+            "uuid": "a-todo",
+            "timestamp": "2026-12-06T08:11:00Z",
+            "message": {
+                "id": "m-todo",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_todo_1",
+                        "name": "TodoWrite",
+                        "input": {
+                            "todos": [
+                                {"id": "1", "content": "Read spec", "status": "completed"},
+                                {"id": "2", "content": "Implement decoder", "activeForm": "Implementing decoder", "status": "in_progress"},
+                            ]
+                        },
+                    }
+                ],
+            },
+        },
+        {
+            "type": "user",
+            "uuid": "u-todo-ack",
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_todo_1", "content": "Todos updated"}],
+            },
+        },
+        # 3. TaskCreate + TaskUpdate -> stateful task_list
+        {
+            "type": "assistant",
+            "uuid": "a-tc",
+            "timestamp": "2026-12-06T08:11:10Z",
+            "message": {
+                "id": "m-tc",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_tc_1",
+                        "name": "TaskCreate",
+                        "input": {"subject": "Audit events", "activeForm": "Auditing events"},
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_tu_1",
+                        "name": "TaskUpdate",
+                        "input": {"taskId": "1", "status": "completed"},
+                    },
+                ],
+            },
+        },
+        # 4. AskUserQuestion + answer tool_result -> question(answered=False) then question(answered=True)
+        {
+            "type": "assistant",
+            "uuid": "a-ask",
+            "timestamp": "2026-12-06T08:12:00Z",
+            "message": {
+                "id": "m-ask",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_ask_1",
+                        "name": "AskUserQuestion",
+                        "input": {
+                            "questions": [
+                                {
+                                    "header": "Deployment",
+                                    "question": "Which port should we bind?",
+                                    "multiSelect": False,
+                                    "options": [
+                                        {"label": "8427", "description": "Default Kore port"},
+                                        {"label": "8500", "description": "Staging port"},
+                                    ],
+                                }
+                            ]
+                        },
+                    }
+                ],
+            },
+        },
+        {
+            "type": "user",
+            "uuid": "u-ask-ans",
+            "timestamp": "2026-12-06T08:12:10Z",
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_ask_1", "content": "8427"}],
+            },
+        },
+        # 5. system compact_boundary -> notice(kind="compaction")
+        {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "uuid": "sys-compact",
+            "timestamp": "2026-12-06T08:13:00Z",
+            "compactMetadata": {"preTokens": 180000, "postTokens": 24000},
+        },
+        # 6. system api_retry -> notice(kind="api_retry")
+        {
+            "type": "system",
+            "subtype": "api_retry",
+            "uuid": "sys-retry",
+            "timestamp": "2026-12-06T08:13:05Z",
+            "attempt": 1,
+            "max_retries": 3,
+            "error_status": 529,
+        },
+        # 7. Interrupted user marker -> notice(kind="interrupted") instead of user_message
+        {
+            "type": "user",
+            "uuid": "u-int",
+            "timestamp": "2026-12-06T08:14:00Z",
+            "message": {"role": "user", "content": "[Request interrupted by user for tool use]"},
+        },
+    ]
+
+    adapter = ClaudeTranscriptAdapter()
+    events = adapter.parse_records(records, session_id="s-struct")
+    assert all(validate_event(ev) for ev in events)
+    assert [ev["type"] for ev in events] == [
+        "subagent_update",  # Agent start
+        "subagent_update",  # Async spawn with agent_id & has_transcript=True
+        "subagent_update",  # Completion notification
+        "task_list",        # TodoWrite
+        "task_list",        # TaskCreate
+        "task_list",        # TaskUpdate
+        "question",         # AskUserQuestion
+        "question",         # Answer
+        "notice",           # compact_boundary
+        "notice",           # api_retry
+        "notice",           # interrupted
+    ]
+
+    sub_start, sub_spawn, sub_done = events[0], events[1], events[2]
+    assert sub_start["agent_id"] == "toolu_agent_99"
+    assert sub_start["label"] == "extract-pipeline"
+    assert sub_start["agent_type"] == "general-purpose"
+    assert sub_start["model"] == "sonnet"
+    assert sub_start["state"] == "working"
+
+    assert sub_spawn["agent_id"] == "aextract-pipeline-1234"
+    assert sub_spawn["tool_id"] == "toolu_agent_99"
+    assert sub_spawn["state"] == "working"
+    assert sub_spawn["has_transcript"] is True
+    assert "result" not in sub_spawn  # raw internal spawn metadata suppressed
+
+    assert sub_done["agent_id"] == "aextract-pipeline-1234"
+    assert sub_done["state"] == "completed"
+    assert sub_done["tokens"] == 4500
+    assert sub_done["duration_ms"] == 29000
+    assert sub_done["summary"] == "Pipeline extracted 12 stages"
+    assert sub_done["result"] == "All 12 stages exported cleanly."
+
+    todo_ev, tc_ev, tu_ev = events[3], events[4], events[5]
+    assert len(todo_ev["tasks"]) == 2
+    assert todo_ev["tasks"][1]["active_form"] == "Implementing decoder"
+    assert tc_ev["tasks"] == [{"id": "1", "content": "Audit events", "status": "pending", "active_form": "Auditing events"}]
+    assert tu_ev["tasks"] == [{"id": "1", "content": "Audit events", "status": "completed", "active_form": "Auditing events"}]
+
+    q_open, q_ans = events[6], events[7]
+    assert q_open["tool_id"] == "toolu_ask_1"
+    assert q_open["answered"] is False
+    assert q_open["questions"][0]["header"] == "Deployment"
+    assert len(q_open["questions"][0]["options"]) == 2
+    assert q_ans["answered"] is True
+    assert q_ans["answer_text"] == "8427"
+
+    n_compact, n_retry, n_int = events[8], events[9], events[10]
+    assert n_compact["kind"] == "compaction"
+    assert n_compact["label"] == "上下文已压缩"
+    assert n_compact["tokens_before"] == 180000
+    assert n_compact["tokens_after"] == 24000
+
+    assert n_retry["kind"] == "api_retry"
+    assert n_retry["tone"] == "warn"
+    assert "529" in n_retry["detail"]
+
+    assert n_int["kind"] == "interrupted"
+    assert n_int["label"] == "已中断当前轮次"
+
+
+def test_agy_structured_tools_and_context_summary():
+    records = [
+        # 1. Compacted context summary -> notice(kind="compaction"), NOT user_message
+        {
+            "step_index": 1,
+            "type": "USER_INPUT",
+            "timestamp": "2026-12-06T08:20:00Z",
+            "content": "<CONTEXT_SUMMARY>\nHuge compacted history...\n</CONTEXT_SUMMARY>",
+        },
+        # 2. Planner calls invoke_subagent, update_steps, ask_question, run_command(IsDaemon=true)
+        {
+            "step_index": 2,
+            "type": "PLANNER_RESPONSE",
+            "model": "gemini-2.5-pro",
+            "timestamp": "2026-12-06T08:20:05Z",
+            "tool_calls": [
+                {
+                    "id": "tc-sub-1",
+                    "name": "invoke_subagent",
+                    "args": {
+                        "TypeName": '"research"',
+                        "Role": '"Codebase Researcher"',
+                        "Model": '"flash"',
+                        "Prompt": '"Inspect the chat event decoders and summarize."',
+                    },
+                },
+                {
+                    "id": "tc-steps-1",
+                    "name": "update_steps",
+                    "args": {
+                        "steps": json.dumps([
+                            {"title": "Inspect decoders", "status": "done"},
+                            {"title": "Implement parser", "status": "in_progress"},
+                            {"title": "Run tests", "status": "pending"},
+                        ])
+                    },
+                },
+                {
+                    "id": "tc-ask-1",
+                    "name": "ask_question",
+                    "args": {
+                        "questions": json.dumps([
+                            {
+                                "question": "Proceed with deployment?",
+                                "is_multi_select": False,
+                                "options": ["(Recommended) Yes", "No"],
+                            }
+                        ])
+                    },
+                },
+                {
+                    "id": "tc-daemon-1",
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": '"uvicorn app:app --port 8427"',
+                        "IsDaemon": "true",
+                        "toolSummary": '"Dev server startup"',
+                    },
+                },
+            ],
+        },
+        # 3. FIFO GENERIC results for the 4 calls above
+        {
+            "step_index": 3,
+            "type": "GENERIC",
+            "source": "MODEL",
+            "timestamp": "2026-12-06T08:20:06Z",
+            "content": '{"conversationId": "sub-conv-abcd1234", "status": "launched"}',
+        },
+        {
+            "step_index": 4,
+            "type": "GENERIC",
+            "source": "MODEL",
+            "timestamp": "2026-12-06T08:20:07Z",
+            "content": "Steps updated.",
+        },
+        {
+            "step_index": 5,
+            "type": "GENERIC",
+            "source": "MODEL",
+            "timestamp": "2026-12-06T08:20:08Z",
+            "content": "(Recommended) Yes",
+        },
+        {
+            "step_index": 6,
+            "type": "GENERIC",
+            "source": "MODEL",
+            "timestamp": "2026-12-06T08:20:09Z",
+            "content": "Tool is running as a background task with task id: conv-1/task-99",
+        },
+    ]
+
+    adapter = AgyTranscriptAdapter()
+    events = adapter.parse_records(records, session_id="agy-struct-1")
+    assert all(validate_event(ev) for ev in events)
+    assert [ev for ev in events if ev["type"] == "user_message"] == []
+
+    assert [ev["type"] for ev in events] == [
+        "notice",           # <CONTEXT_SUMMARY>
+        "subagent_update",  # invoke_subagent call
+        "task_list",        # update_steps call
+        "question",         # ask_question call
+        "background_task",  # run_command(IsDaemon=true) call
+        "subagent_update",  # invoke_subagent result with conversationId
+        # update_steps ack suppressed
+        "question",         # ask_question answer
+        "background_task",  # daemon task result
+    ]
+
+    assert events[0]["kind"] == "compaction"
+    assert events[0]["label"] == "上下文已压缩"
+
+    sub_call, sub_res = events[1], events[5]
+    assert sub_call["agent_id"] == "tc-sub-1"
+    assert sub_call["label"] == "Codebase Researcher"
+    assert sub_call["agent_type"] == "research"
+    assert sub_call["model"] == "flash"
+    assert sub_res["agent_id"] == "sub-conv-abcd1234"
+    assert sub_res["tool_id"] == "tc-sub-1"
+    assert sub_res["has_transcript"] is True
+    assert sub_res["state"] == "working"
+
+    assert events[2]["tasks"] == [
+        {"content": "Inspect decoders", "status": "completed"},
+        {"content": "Implement parser", "status": "in_progress"},
+        {"content": "Run tests", "status": "pending"},
+    ]
+
+    assert events[3]["answered"] is False
+    assert events[3]["questions"][0]["options"][0]["label"] == "(Recommended) Yes"
+    assert events[6]["answered"] is True
+    assert events[6]["answer_text"] == "(Recommended) Yes"
+
+    assert events[4]["kind"] == "shell"
+    assert events[4]["label"] == "Dev server startup"
+    assert events[7]["task_id"] == "conv-1/task-99"
+    assert events[7]["state"] == "working"
+
+
+def test_claude_stream_isolation_and_structured_events(tmp_path):
+    from kore.chat.runtime.claude_stream import _ClaudeStreamState, translate_claude_message
+
+    st = _ClaudeStreamState()
+
+    # Subagent/sidechain stream frames are strictly ignored on main stream
+    assert translate_claude_message(
+        {
+            "type": "stream_event",
+            "parent_tool_use_id": "toolu_sub_1",
+            "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "sub prose"}},
+        },
+        state=st,
+    ) == []
+    assert translate_claude_message(
+        {"type": "assistant", "isSidechain": True, "message": {"content": [{"type": "text", "text": "sidechain"}]}},
+        state=st,
+    ) == []
+
+    # compact_boundary -> notice
+    compact_evs = translate_claude_message(
+        {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "compact_metadata": {"pre_tokens": 120000, "post_tokens": 18000},
+        },
+        state=st,
+    )
+    assert len(compact_evs) == 1
+    assert compact_evs[0]["type"] == "notice"
+    assert compact_evs[0]["kind"] == "compaction"
+    assert compact_evs[0]["tokens_before"] == 120000
+    assert compact_evs[0]["tokens_after"] == 18000
+
+    # task_started + task_notification -> subagent_update
+    ts_evs = translate_claude_message(
+        {
+            "type": "system",
+            "subtype": "task_started",
+            "task_id": "agent-xyz",
+            "tool_use_id": "toolu_ag_1",
+            "task_type": "local_agent",
+            "description": "Analyze logs",
+        },
+        state=st,
+    )
+    assert ts_evs[0]["type"] == "subagent_update"
+    assert ts_evs[0]["agent_id"] == "agent-xyz"
+    assert ts_evs[0]["state"] == "working"
+
+    tn_evs = translate_claude_message(
+        {
+            "type": "system",
+            "subtype": "task_notification",
+            "task_id": "agent-xyz",
+            "status": "completed",
+            "summary": "Logs analyzed",
+            "usage": {"total_tokens": 900, "duration_ms": 1200},
+        },
+        state=st,
+    )
+    assert tn_evs[0]["type"] == "subagent_update"
+    assert tn_evs[0]["state"] == "completed"
+    assert tn_evs[0]["tokens"] == 900
+
+    # TodoWrite + AskUserQuestion + Agent tool_use in assistant frame
+    asst_evs = translate_claude_message(
+        {
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {"type": "tool_use", "id": "tu-td", "name": "TodoWrite", "input": {"todos": [{"content": "Ship", "status": "in_progress"}]}},
+                    {"type": "tool_use", "id": "tu-q", "name": "AskUserQuestion", "input": {"questions": [{"question": "Continue?", "options": [{"label": "Yes"}]}]}},
+                ]
+            },
+        },
+        state=st,
+    )
+    assert [e["type"] for e in asst_evs] == ["task_list", "question"]
+
+    # Registry exposes context_tokens and counts new renderable types
+    root = tmp_path / "reg_ctx"
+    root.mkdir()
+    fp = root / "s.jsonl"
+    _write_jsonl(
+        fp,
+        [
+            {
+                "type": "system",
+                "subtype": "compact_boundary",
+                "uuid": "c1",
+                "compactMetadata": {"preTokens": 90000, "postTokens": 15000},
+            },
+            {
+                "type": "assistant",
+                "uuid": "a1",
+                "message": {
+                    "id": "m1",
+                    "content": [{"type": "text", "text": "Ready"}],
+                    "usage": {
+                        "input_tokens": 2000,
+                        "output_tokens": 100,
+                        "cache_read_input_tokens": 10000,
+                        "cache_creation_input_tokens": 500,
+                    },
+                },
+            },
+        ],
+    )
+    hist = read_chat_history("claude", str(fp), limit=10, extra_roots=[str(root)])
+    assert hist["ok"] is True
+    assert hist["context_tokens"] == 12500
+    assert any(ev["type"] == "notice" and ev["kind"] == "compaction" for ev in hist["events"])

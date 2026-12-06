@@ -167,6 +167,7 @@ class SessionBinding:
     pane_id: str
     source: str
     verified: bool
+    session_title: str = ""
 
 
 # ------------------------------------------------------------------ process inspection
@@ -518,6 +519,52 @@ def _classify_argv(argv: Sequence[str]) -> str:
     return ""
 
 
+def is_subagent_transcript_path(path: str) -> bool:
+    """Return True if *path* points to a Claude subagent transcript."""
+    if not path or not isinstance(path, str):
+        return False
+    norm = path.replace("\\", "/")
+    parts = [p for p in norm.split("/") if p]
+    if any(p.lower() == "subagents" for p in parts[:-1]):
+        return True
+    base = parts[-1].lower() if parts else ""
+    return base.startswith("agent-") and base.endswith(".jsonl")
+
+
+def is_noninteractive_claude_argv(argv: Sequence[str]) -> bool:
+    """Return True if *argv* launches a headless/subagent Claude subprocess."""
+    if not argv:
+        return False
+    tokens = [str(t or "").strip() for t in argv]
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok == "--":
+            break
+        if tok in ("-p", "--print", "--agent-id") or tok.startswith("--agent-id="):
+            return True
+        if tok == "--output-format" and i + 1 < n:
+            if tokens[i + 1].lower() == "stream-json":
+                return True
+        elif tok.startswith("--output-format="):
+            if tok.split("=", 1)[1].strip().lower() == "stream-json":
+                return True
+        i += 1
+    return False
+
+
+def _tmux_field_matches_pane(rec_tmux: str, snap_pane_id: str) -> bool:
+    """Return True if a Claude PID session's `tmux` field matches *snap_pane_id*."""
+    if not rec_tmux or not snap_pane_id:
+        return False
+    rt = rec_tmux.strip()
+    sp = snap_pane_id.strip()
+    if not rt or not sp:
+        return False
+    return rt == sp or rt.endswith(f".{sp}")
+
+
 def extract_claude_resume_id(argv: Sequence[str]) -> str:
     """Extract an explicit `--resume <id>` / `-r <id>` session ID from a Claude argv."""
     if _classify_argv(argv) != "claude":
@@ -614,15 +661,19 @@ def find_claude_transcript_for_session_id(
     for root in roots:
         for slug in slugs:
             cand = os.path.join(root, slug, f"{session_id}.jsonl")
+            if is_subagent_transcript_path(cand):
+                continue
             if os.path.isfile(cand):
                 try:
-                    return validate_transcript_path(
+                    validated = validate_transcript_path(
                         cand,
                         provider="claude",
                         extra_roots=eff_extra,
                     )
                 except ValueError:
                     continue
+                if not is_subagent_transcript_path(validated):
+                    return validated
     return ""
 
 
@@ -675,6 +726,40 @@ def _iter_proc_fd_targets(pids: Sequence[int], proc_root: str = "/proc") -> list
     return targets
 
 
+def _is_agy_subagent_transcript(tpath: str) -> bool:
+    """Return True if *tpath* is an Antigravity subagent transcript (never bind as main)."""
+    if not tpath or not isinstance(tpath, str):
+        return False
+    try:
+        with open(tpath, "r", encoding="utf-8", errors="replace") as fh:
+            head = fh.read(8192)
+    except OSError:
+        return False
+    if not head:
+        return False
+    head_low = head.lower()
+    if (
+        "you are running as a subagent" in head_low
+        or '"is_subagent": true' in head_low
+        or '"is_subagent":true' in head_low
+        or "parent_conversation_id" in head_low
+    ):
+        return True
+    # Live Antigravity subagent transcripts start at step 0 with a SYSTEM_MESSAGE
+    # carrying `[Message] ... sender=<parent_conv_id>` rather than a USER_INPUT.
+    first_line = head.split("\n", 1)[0].strip()
+    if first_line:
+        try:
+            rec = json.loads(first_line)
+        except ValueError:
+            rec = None
+        if isinstance(rec, dict) and str(rec.get("type") or "").upper() == "SYSTEM_MESSAGE":
+            content = str(rec.get("content") or "")
+            if "[Message]" in content and "sender=" in content:
+                return True
+    return False
+
+
 def _score_agy_candidate(conv_id: str, tpath: str, live_cwd: str = "") -> tuple[int, int, int, float]:
     """Rank open Antigravity candidates: prefer root (non-subagent), matching workspace, non-empty, newest."""
     try:
@@ -684,19 +769,14 @@ def _score_agy_candidate(conv_id: str, tpath: str, live_cwd: str = "") -> tuple[
     except OSError:
         return (0, 0, 0, 0.0)
 
+    is_subagent = _is_agy_subagent_transcript(tpath)
     head = ""
-    try:
-        with open(tpath, "r", encoding="utf-8", errors="replace") as fh:
-            head = fh.read(8192)
-    except OSError:
-        head = ""
-
-    head_low = head.lower()
-    is_subagent = (
-        "you are running as a subagent" in head_low
-        or '"is_subagent": true' in head_low
-        or '"is_subagent":true' in head_low
-    )
+    if live_cwd:
+        try:
+            with open(tpath, "r", encoding="utf-8", errors="replace") as fh:
+                head = fh.read(8192)
+        except OSError:
+            head = ""
     cwd_match = bool(live_cwd and live_cwd in head)
     return (0 if is_subagent else 1, 1 if cwd_match else 0, 1 if size > 0 else 0, mtime)
 
@@ -713,7 +793,8 @@ def detect_live_agy_conversation(
 
     Inspects `/proc/<pid>/fd` for open `.gemini/antigravity-cli/conversations/<conv_id>.db`
     or `.gemini/antigravity-cli/brain/<conv_id>/...` files, and validates any Antigravity
-    `hook_transcript_path` (preferring `transcript_full.jsonl`).
+    `hook_transcript_path` (preferring `transcript_full.jsonl`). Subagent transcripts are
+    strictly excluded and NEVER returned as the main session binding.
     """
     hook_cid = ""
     hook_resolved = ""
@@ -726,7 +807,7 @@ def detect_live_agy_conversation(
                 transcript_path=hook_transcript_path,
                 extra_roots=extra_roots,
             )
-            if resolved and os.path.isfile(resolved):
+            if resolved and os.path.isfile(resolved) and not _is_agy_subagent_transcript(resolved):
                 hook_resolved = resolved
                 hook_cid = extract_agy_conversation_id(resolved, extra_roots=extra_roots) or cand_cid
 
@@ -754,10 +835,10 @@ def detect_live_agy_conversation(
                 transcript_path=direct_paths[cid],
                 extra_roots=extra_roots,
             )
-        if tp and os.path.isfile(tp):
+        if tp and os.path.isfile(tp) and not _is_agy_subagent_transcript(tp):
             fd_candidates.append((cid, tp))
 
-    # If a valid AGY hook path matches an open fd (or no open fds were visible), trust it.
+    # If a valid non-subagent AGY hook path matches an open fd (or no open fds were visible), trust it.
     if hook_cid and hook_resolved:
         if not fd_candidates or any(cid == hook_cid for cid, _ in fd_candidates):
             return hook_cid, hook_resolved
@@ -934,6 +1015,8 @@ def _list_unclaimed_claude_candidates(
                         name = entry.name
                         if not name.endswith(".jsonl") or name.startswith("agent-"):
                             continue
+                        if is_subagent_transcript_path(entry.path):
+                            continue
                         try:
                             if not entry.is_file(follow_symlinks=True):
                                 continue
@@ -947,6 +1030,8 @@ def _list_unclaimed_claude_candidates(
                                 extra_roots=eff_extra,
                             )
                         except ValueError:
+                            continue
+                        if is_subagent_transcript_path(validated):
                             continue
                         if validated in claimed or validated in seen_files:
                             continue
@@ -1142,6 +1227,86 @@ def _detect_live_agent(
     return (detected or "shell"), pid_sessions
 
 
+def _select_best_claude_pid_session(
+    ordered_pids: Sequence[int],
+    pid_sessions: dict[int, dict[str, Any]],
+    descendant_commands: dict[int, list[str]],
+    *,
+    snap_pane_id: str,
+    live_cwd: str,
+    extra_roots: list[str] | None,
+    claude_home: str,
+) -> tuple[dict[str, Any], str] | None:
+    """Deterministically score and rank live Claude PID session files.
+
+    Priority (highest wins):
+      1. Exact tmux pane match (`rec.get("tmux")` ends with `.{snap_pane_id}`)
+      2. Interactive session (`kind == "interactive"` and NOT `is_noninteractive_claude_argv`)
+      3. Shallower process depth (earlier in BFS `ordered_pids` = parent-most main agent)
+      4. Non-empty main (non-subagent) transcript file on disk
+    """
+    scored: list[tuple[tuple[int, int, int, int, int], dict[str, Any], str]] = []
+    for depth_idx, pid in enumerate(ordered_pids):
+        rec = pid_sessions.get(pid)
+        if rec is None:
+            continue
+        psid = str(rec.get("sessionId") or "").strip()
+        if not psid:
+            continue
+        pcwd = str(rec.get("cwd") or "").strip()
+        rec_tmux = str(rec.get("tmux") or "").strip()
+        rec_kind = str(rec.get("kind") or "").strip().lower()
+        argv = descendant_commands.get(pid, ())
+
+        tmux_match = 1 if _tmux_field_matches_pane(rec_tmux, snap_pane_id) else 0
+        noninteractive = is_noninteractive_claude_argv(argv)
+        if noninteractive:
+            interactive_score = 0
+        elif rec_kind == "interactive":
+            interactive_score = 2
+        elif not rec_kind:
+            interactive_score = 1
+        else:
+            interactive_score = 0
+
+        tpath = ""
+        for try_cwd in (pcwd, live_cwd):
+            if not try_cwd:
+                continue
+            cand = find_claude_transcript_for_session_id(
+                psid,
+                try_cwd,
+                extra_roots=extra_roots,
+                claude_home=claude_home,
+            )
+            if cand and not is_subagent_transcript_path(cand):
+                tpath = cand
+                break
+
+        has_transcript = 1 if tpath else 0
+        nonempty_transcript = 0
+        if tpath:
+            try:
+                nonempty_transcript = 1 if os.stat(tpath).st_size > 0 else 0
+            except OSError:
+                nonempty_transcript = 0
+
+        rank = (
+            tmux_match,
+            interactive_score,
+            -depth_idx,
+            nonempty_transcript,
+            has_transcript,
+        )
+        scored.append((rank, rec, tpath))
+
+    if not scored:
+        return None
+    scored.sort(key=lambda item: item[0], reverse=True)
+    _, best_rec, best_tpath = scored[0]
+    return best_rec, best_tpath
+
+
 def resolve_pane_binding(
     session: str,
     *,
@@ -1202,47 +1367,44 @@ def resolve_pane_binding(
             )
 
     # ------------------------------------------------------------ Tier 1: Live Process
-    authoritative_claude_sid = ""
-    authoritative_claude_cwd = ""
-
     if snapshot is not None:
         ordered_pids = _ordered_snapshot_pids(snapshot)
         if live_agent == "claude":
-            # 1a. Authoritative `~/.claude/sessions/<pid>.json` across live descendants.
-            for pid in ordered_pids:
-                rec = pid_sessions.get(pid)
-                if rec is None:
-                    continue
-                psid = str(rec.get("sessionId") or "").strip()
-                pcwd = str(rec.get("cwd") or "").strip()
-                if not psid:
-                    continue
-                if not authoritative_claude_sid:
-                    authoritative_claude_sid = psid
-                    authoritative_claude_cwd = pcwd or live_cwd
-                for try_cwd in (pcwd, live_cwd):
-                    if not try_cwd:
-                        continue
-                    tpath = find_claude_transcript_for_session_id(
-                        psid,
-                        try_cwd,
-                        extra_roots=extra_roots,
-                        claude_home=claude_home,
+            # 1a. Authoritative `~/.claude/sessions/<pid>.json` across live descendants,
+            #     deterministically ranked so the main interactive agent beats subagents.
+            selected = _select_best_claude_pid_session(
+                ordered_pids,
+                pid_sessions,
+                snapshot.descendant_commands,
+                snap_pane_id=snap_pane_id,
+                live_cwd=live_cwd,
+                extra_roots=extra_roots,
+                claude_home=claude_home,
+            )
+            if selected is not None:
+                best_rec, best_tpath = selected
+                psid = str(best_rec.get("sessionId") or "").strip()
+                pcwd = str(best_rec.get("cwd") or "").strip()
+                session_title = str(best_rec.get("name") or "").strip()
+                if best_tpath and not is_subagent_transcript_path(best_tpath):
+                    return SessionBinding(
+                        provider="claude",
+                        provider_session_id=psid,
+                        transcript_path=best_tpath,
+                        cwd=pcwd or live_cwd,
+                        pane_id=eff_pane_id,
+                        source="proc_session_file",
+                        verified=True,
+                        session_title=session_title,
                     )
-                    if tpath:
-                        return SessionBinding(
-                            provider="claude",
-                            provider_session_id=psid,
-                            transcript_path=tpath,
-                            cwd=pcwd or live_cwd,
-                            pane_id=eff_pane_id,
-                            source="proc_session_file",
-                            verified=True,
-                        )
-            # If the live PID session file gave us an exact sessionId whose transcript isn't
-            # flushed yet, check only a hook matching THAT exact sessionId — never bind an old one.
-            if authoritative_claude_sid:
-                if hook_pane_ok and hook_provider == "claude" and hook_tpath:
+                # If the live PID session file gave us an exact sessionId whose transcript isn't
+                # flushed yet, check only a non-subagent hook matching THAT exact sessionId.
+                if (
+                    hook_pane_ok
+                    and hook_provider == "claude"
+                    and hook_tpath
+                    and not is_subagent_transcript_path(hook_tpath)
+                ):
                     try:
                         eff_extra = _claude_extra_roots(extra_roots, claude_home)
                         vp = validate_transcript_path(
@@ -1252,33 +1414,36 @@ def resolve_pane_binding(
                         )
                         if (
                             os.path.isfile(vp)
-                            and os.path.basename(vp) == f"{authoritative_claude_sid}.jsonl"
+                            and not is_subagent_transcript_path(vp)
+                            and os.path.basename(vp) == f"{psid}.jsonl"
                         ):
                             return SessionBinding(
                                 provider="claude",
-                                provider_session_id=authoritative_claude_sid,
+                                provider_session_id=psid,
                                 transcript_path=vp,
-                                cwd=authoritative_claude_cwd or live_cwd,
+                                cwd=pcwd or live_cwd,
                                 pane_id=eff_pane_id,
                                 source="proc_session_file",
                                 verified=True,
+                                session_title=session_title,
                             )
                     except ValueError:
                         pass
                 return SessionBinding(
                     provider="claude",
-                    provider_session_id=authoritative_claude_sid,
+                    provider_session_id=psid,
                     transcript_path="",
-                    cwd=authoritative_claude_cwd or live_cwd,
+                    cwd=pcwd or live_cwd,
                     pane_id=eff_pane_id,
                     source="proc_session_file",
                     verified=True,
+                    session_title=session_title,
                 )
 
-            # 1b. Explicit `--resume <id>` / `-r <id>` in a live Claude descendant cmdline.
+            # 1b. Explicit `--resume <id>` / `-r <id>` in a live interactive Claude descendant.
             for pid in ordered_pids:
                 argv = snapshot.descendant_commands.get(pid)
-                if not argv:
+                if not argv or is_noninteractive_claude_argv(argv):
                     continue
                 resume_id = extract_claude_resume_id(argv)
                 if not resume_id:
@@ -1289,7 +1454,7 @@ def resolve_pane_binding(
                     extra_roots=extra_roots,
                     claude_home=claude_home,
                 )
-                if tpath:
+                if tpath and not is_subagent_transcript_path(tpath):
                     return SessionBinding(
                         provider="claude",
                         provider_session_id=resume_id,
@@ -1369,7 +1534,9 @@ def resolve_pane_binding(
                 else extra_roots
             )
             resolved = ""
-            if hook_tpath:
+            if hook_tpath and not (
+                eff_provider == "claude" and is_subagent_transcript_path(hook_tpath)
+            ):
                 resolved = (
                     resolve_provider_transcript(
                         eff_provider,
@@ -1378,7 +1545,9 @@ def resolve_pane_binding(
                     )
                     or ""
                 )
-            if not resolved and hook_sid:
+            if not resolved and hook_sid and not (
+                eff_provider == "claude" and hook_tpath and is_subagent_transcript_path(hook_tpath)
+            ):
                 # For Claude, only check live_cwd when snapshot exists (never stale hook cwd).
                 lookup_cwd = live_cwd if snapshot is not None else (cwd_hint or hook_cwd)
                 resolved = (
@@ -1390,6 +1559,10 @@ def resolve_pane_binding(
                     )
                     or ""
                 )
+            if resolved and eff_provider == "claude" and is_subagent_transcript_path(resolved):
+                resolved = ""
+            if resolved and eff_provider == "agy" and _is_agy_subagent_transcript(resolved):
+                resolved = ""
             if resolved and os.path.isfile(resolved):
                 if eff_provider == "agy":
                     real_sid = extract_agy_conversation_id(resolved, extra_roots=extra_roots)

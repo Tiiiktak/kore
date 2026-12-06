@@ -12,7 +12,7 @@ import {
   Terminal,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import type { ChatEvent, ToolStartEvent } from '@/lib/chat/events'
+import type { ChatEvent, SubagentUpdateEvent, TaskListEvent, ToolStartEvent } from '@/lib/chat/events'
 import {
   chatKey,
   commitDelta,
@@ -47,6 +47,12 @@ import { ToolCallCard, ToolCallGroup } from './ToolCallCard'
 import { DiffCard } from './DiffCard'
 import { PermissionCard } from './PermissionCard'
 import { ChatComposer } from './ChatComposer'
+import { SubagentRunCard } from './SubagentRunCard'
+import { SubagentSheet } from './SubagentSheet'
+import { BackgroundTaskRow } from './BackgroundTaskRow'
+import { TaskListCard } from './TaskListCard'
+import { QuestionCard } from './QuestionCard'
+import { NoticeRow } from './NoticeRow'
 
 export interface ChatViewProps {
   nodeIp: string
@@ -141,32 +147,56 @@ function groupEventsIntoTurns(events: ChatEvent[], toolStartIds: Set<string>): R
 }
 
 type AssistantItem =
-  | { kind: 'event'; event: ChatEvent }
+  | { kind: 'event'; event: ChatEvent; prevTaskList?: TaskListEvent }
   | { kind: 'tool_group'; key: string; tools: ToolStartEvent[] }
+  | { kind: 'subagent_group'; key: string; agents: SubagentUpdateEvent[] }
 
-function groupConsecutiveTools(events: ChatEvent[]): AssistantItem[] {
+function groupConsecutiveItems(
+  events: ChatEvent[],
+  initialTaskList?: TaskListEvent,
+): { items: AssistantItem[]; lastTaskList?: TaskListEvent } {
   const items: AssistantItem[] = []
-  let run: ToolStartEvent[] = []
+  let toolRun: ToolStartEvent[] = []
+  let subagentRun: SubagentUpdateEvent[] = []
+  let prevTaskList = initialTaskList
 
   const flushTools = () => {
-    if (run.length === 1) {
-      items.push({ kind: 'event', event: run[0] })
-    } else if (run.length >= 2) {
-      items.push({ kind: 'tool_group', key: `tg:${run[0].id}`, tools: run })
+    if (toolRun.length === 1) {
+      items.push({ kind: 'event', event: toolRun[0] })
+    } else if (toolRun.length >= 2) {
+      items.push({ kind: 'tool_group', key: `tg:${toolRun[0].id}`, tools: toolRun })
     }
-    run = []
+    toolRun = []
+  }
+
+  const flushSubagents = () => {
+    if (subagentRun.length > 0) {
+      items.push({ kind: 'subagent_group', key: `sg:${subagentRun[0].id}`, agents: subagentRun })
+    }
+    subagentRun = []
   }
 
   for (const ev of events) {
     if (ev.type === 'tool_start') {
-      run.push(ev)
+      flushSubagents()
+      toolRun.push(ev)
+    } else if (ev.type === 'subagent_update') {
+      flushTools()
+      subagentRun.push(ev)
     } else {
       flushTools()
-      items.push({ kind: 'event', event: ev })
+      flushSubagents()
+      if (ev.type === 'task_list') {
+        items.push({ kind: 'event', event: ev, prevTaskList })
+        prevTaskList = ev
+      } else {
+        items.push({ kind: 'event', event: ev })
+      }
     }
   }
   flushTools()
-  return items
+  flushSubagents()
+  return { items, lastTaskList: prevTaskList }
 }
 
 function CopyMessageButton({ text }: { text: string }) {
@@ -228,6 +258,11 @@ export function ChatView({
   const [resolvingReqId, setResolvingReqId] = useState<string | null>(null)
   const [draftActionBusy, setDraftActionBusy] = useState<'send' | 'pull' | 'clear' | null>(null)
   const [promptSubmitting, setPromptSubmitting] = useState(false)
+  const [activeSubagentId, setActiveSubagentId] = useState<string | null>(null)
+
+  useEffect(() => {
+    setActiveSubagentId(null)
+  }, [key])
 
   const writeScrollTop = useCallback(
     (el: HTMLDivElement, top: number, guardMs = PROGRAMMATIC_SCROLL_GUARD_MS) => {
@@ -876,195 +911,228 @@ export function ChatView({
               )}
 
             {/* Grouped turns */}
-            {groups.map((group, groupIdx) => {
-              if (group.kind === 'user') {
-                const isUnsentDraftBubble =
-                  showTerminalDraft &&
-                  groupIdx === lastUserGroupIdx &&
-                  group.text.trim() === trimmedTerminalDraft
-                return (
-                  <div key={group.key} className="group/user flex flex-col items-end gap-1">
-                    <div
-                      className={cn(
-                        'min-w-0 max-w-[82%] rounded-2xl border border-chat-user-border bg-chat-user-surface px-3.5 py-2.5 text-[14px] leading-[1.6] whitespace-pre-wrap break-words text-chat-foreground-strong',
-                        isUnsentDraftBubble && 'border-dashed opacity-60',
-                      )}
-                    >
-                      {group.text}
-                      {group.attachments && group.attachments.length > 0 && (
-                        <div className="mt-2 flex flex-wrap gap-1.5">
-                          {group.attachments.map((att, idx) => (
-                            <span
-                              key={idx}
-                              className="rounded-md border border-chat-inline-code-border bg-chat-inline-code-surface px-2 py-0.5 font-mono text-[11px] text-chat-foreground-faint"
-                            >
-                              {String(att.name || att.path || att.type || `附件 ${idx + 1}`)}
+            {(() => {
+              let runningPrevTaskList: TaskListEvent | undefined
+              return groups.map((group, groupIdx) => {
+                if (group.kind === 'user') {
+                  const isUnsentDraftBubble =
+                    showTerminalDraft &&
+                    groupIdx === lastUserGroupIdx &&
+                    group.text.trim() === trimmedTerminalDraft
+                  return (
+                    <div key={group.key} className="group/user flex flex-col items-end gap-1">
+                      <div
+                        className={cn(
+                          'min-w-0 max-w-[82%] rounded-2xl border border-chat-user-border bg-chat-user-surface px-3.5 py-2.5 text-[14px] leading-[1.6] whitespace-pre-wrap break-words text-chat-foreground-strong',
+                          isUnsentDraftBubble && 'border-dashed opacity-60',
+                        )}
+                      >
+                        {group.text}
+                        {group.attachments && group.attachments.length > 0 && (
+                          <div className="mt-2 flex flex-wrap gap-1.5">
+                            {group.attachments.map((att, idx) => (
+                              <span
+                                key={idx}
+                                className="rounded-md border border-chat-inline-code-border bg-chat-inline-code-surface px-2 py-0.5 font-mono text-[11px] text-chat-foreground-faint"
+                              >
+                                {String(att.name || att.path || att.type || `附件 ${idx + 1}`)}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                      {(isUnsentDraftBubble || group.ts > 0) && (
+                        <div
+                          className={cn(
+                            'flex items-center gap-1.5 px-1 transition-opacity',
+                            !isUnsentDraftBubble &&
+                              'opacity-0 group-hover/user:opacity-100 touch:opacity-100',
+                          )}
+                        >
+                          {isUnsentDraftBubble && (
+                            <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-chat-foreground-faint">
+                              终端未发送
                             </span>
-                          ))}
+                          )}
+                          {group.ts > 0 && (
+                            <span className="text-[10.5px] tabular-nums text-chat-foreground-faint">
+                              {fmtTime(group.ts)}
+                            </span>
+                          )}
                         </div>
                       )}
                     </div>
-                    {(isUnsentDraftBubble || group.ts > 0) && (
-                      <div
-                        className={cn(
-                          'flex items-center gap-1.5 px-1 transition-opacity',
-                          !isUnsentDraftBubble &&
-                            'opacity-0 group-hover/user:opacity-100 touch:opacity-100',
-                        )}
-                      >
-                        {isUnsentDraftBubble && (
-                          <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-chat-foreground-faint">
-                            终端未发送
-                          </span>
-                        )}
-                        {group.ts > 0 && (
-                          <span className="text-[10.5px] tabular-nums text-chat-foreground-faint">
-                            {fmtTime(group.ts)}
-                          </span>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )
-              }
+                  )
+                }
 
-              const assistantItems = groupConsecutiveTools(group.events)
-              const isLastGroup = groupIdx === groups.length - 1
+                const grouped = groupConsecutiveItems(group.events, runningPrevTaskList)
+                runningPrevTaskList = grouped.lastTaskList
+                const assistantItems = grouped.items
+                const isLastGroup = groupIdx === groups.length - 1
 
-              return (
-                <div key={group.key} className="flex min-w-0 flex-col gap-2">
-                  {assistantItems.map((item, itemIdx) => {
-                    if (item.kind === 'tool_group') {
-                      return (
-                        <ToolCallGroup
-                          key={item.key}
-                          tools={item.tools}
-                          toolResults={session.toolResults}
-                          defaultOpen={!!prefs.autoExpandTools}
-                        />
-                      )
-                    }
-                    const ev = item.event
-                    const isFinalItemInStream =
-                      isLastGroup && itemIdx === assistantItems.length - 1 && !isBusy
-
-                    switch (ev.type) {
-                      case 'thinking':
+                return (
+                  <div key={group.key} className="flex min-w-0 flex-col gap-2">
+                    {assistantItems.map((item, itemIdx) => {
+                      if (item.kind === 'tool_group') {
                         return (
-                          <ThinkingBlock
-                            key={ev.id}
-                            text={ev.text}
-                            defaultOpen={!!prefs.showThinking}
-                            streaming={!!ev.delta && isBusy}
-                          />
-                        )
-
-                      case 'assistant_delta':
-                      case 'assistant_message': {
-                        const showFooter = ev.type === 'assistant_message' && ev.text.trim().length > 0
-                        return (
-                          <div
-                            key={ev.id}
-                            className="group/msg relative max-w-full select-text text-[14px] leading-[1.65] text-chat-foreground"
-                          >
-                            <MarkdownMessage content={ev.text} />
-                            {showFooter && (
-                              <div
-                                className={cn(
-                                  'mt-1 flex items-center gap-1.5 select-none transition-opacity',
-                                  !isFinalItemInStream &&
-                                    'opacity-0 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 touch:opacity-100',
-                                )}
-                              >
-                                <CopyMessageButton text={ev.text} />
-                                {(ev.ts > 0 || ev.model) && (
-                                  <span className="text-[11px] tabular-nums text-chat-foreground-faint">
-                                    {ev.ts > 0 ? fmtTime(ev.ts) : ''}
-                                    {ev.ts > 0 && ev.model ? ' · ' : ''}
-                                    {ev.model || ''}
-                                  </span>
-                                )}
-                              </div>
-                            )}
-                          </div>
-                        )
-                      }
-
-                      case 'tool_start':
-                        return (
-                          <ToolCallCard
-                            key={ev.id}
-                            start={ev}
-                            result={session.toolResults[ev.tool_id]}
+                          <ToolCallGroup
+                            key={item.key}
+                            tools={item.tools}
+                            toolResults={session.toolResults}
                             defaultOpen={!!prefs.autoExpandTools}
                           />
                         )
+                      }
+                      if (item.kind === 'subagent_group') {
+                        return (
+                          <SubagentRunCard
+                            key={item.key}
+                            agents={item.agents}
+                            onOpenSubagent={(aid) => setActiveSubagentId(aid)}
+                          />
+                        )
+                      }
+                      const ev = item.event
+                      const isFinalItemInStream =
+                        isLastGroup && itemIdx === assistantItems.length - 1 && !isBusy
 
-                      case 'tool_result': {
-                        const syntheticStart: ToolStartEvent = {
-                          v: 1,
-                          id: `${ev.id}-start`,
-                          seq: ev.seq,
-                          ts: ev.ts,
-                          session_id: ev.session_id,
-                          provider: ev.provider,
-                          type: 'tool_start',
-                          tool_id: ev.tool_id,
-                          name: ev.name || 'tool',
-                          input: undefined,
+                      switch (ev.type) {
+                        case 'thinking':
+                          return (
+                            <ThinkingBlock
+                              key={ev.id}
+                              text={ev.text}
+                              defaultOpen={!!prefs.showThinking}
+                              streaming={!!ev.delta && isBusy}
+                            />
+                          )
+
+                        case 'assistant_delta':
+                        case 'assistant_message': {
+                          const showFooter = ev.type === 'assistant_message' && ev.text.trim().length > 0
+                          return (
+                            <div
+                              key={ev.id}
+                              className="group/msg relative max-w-full select-text text-[14px] leading-[1.65] text-chat-foreground"
+                            >
+                              <MarkdownMessage content={ev.text} />
+                              {showFooter && (
+                                <div
+                                  className={cn(
+                                    'mt-1 flex items-center gap-1.5 select-none transition-opacity',
+                                    !isFinalItemInStream &&
+                                      'opacity-0 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 touch:opacity-100',
+                                  )}
+                                >
+                                  <CopyMessageButton text={ev.text} />
+                                  {(ev.ts > 0 || ev.model) && (
+                                    <span className="text-[11px] tabular-nums text-chat-foreground-faint">
+                                      {ev.ts > 0 ? fmtTime(ev.ts) : ''}
+                                      {ev.ts > 0 && ev.model ? ' · ' : ''}
+                                      {ev.model || ''}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          )
                         }
-                        return (
-                          <ToolCallCard
-                            key={ev.id}
-                            start={syntheticStart}
-                            result={ev}
-                            defaultOpen={!!prefs.autoExpandTools}
-                          />
-                        )
-                      }
 
-                      case 'file_change':
-                        return <DiffCard key={ev.id} event={ev} />
+                        case 'tool_start':
+                          return (
+                            <ToolCallCard
+                              key={ev.id}
+                              start={ev}
+                              result={session.toolResults[ev.tool_id]}
+                              defaultOpen={!!prefs.autoExpandTools}
+                            />
+                          )
 
-                      case 'permission_request':
-                        return (
-                          <PermissionCard
-                            key={ev.id}
-                            event={ev}
-                            writable={writable}
-                            submitting={resolvingReqId === ev.request_id}
-                            onRespond={(decision, optionId) =>
-                              handlePermission(ev.request_id, decision, optionId)
-                            }
-                            onSwitchToTerminal={onSwitchToTerminal}
-                          />
-                        )
+                        case 'tool_result': {
+                          const syntheticStart: ToolStartEvent = {
+                            v: 1,
+                            id: `${ev.id}-start`,
+                            seq: ev.seq,
+                            ts: ev.ts,
+                            session_id: ev.session_id,
+                            provider: ev.provider,
+                            type: 'tool_start',
+                            tool_id: ev.tool_id,
+                            name: ev.name || 'tool',
+                            input: undefined,
+                          }
+                          return (
+                            <ToolCallCard
+                              key={ev.id}
+                              start={syntheticStart}
+                              result={ev}
+                              defaultOpen={!!prefs.autoExpandTools}
+                            />
+                          )
+                        }
 
-                      case 'error':
-                        return (
-                          <div
-                            key={ev.id}
-                            className="flex items-start gap-2.5 rounded-xl border border-destructive/25 bg-destructive/5 px-3.5 py-2.5 text-xs text-destructive"
-                          >
-                            <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-                            <div className="min-w-0 flex-1">
-                              <div className="font-medium">
-                                {ev.code ? `错误 (${ev.code})` : '执行错误'}
-                              </div>
-                              <div className="mt-0.5 whitespace-pre-wrap break-words opacity-90">
-                                {ev.message}
+                        case 'file_change':
+                          return <DiffCard key={ev.id} event={ev} />
+
+                        case 'background_task':
+                          return <BackgroundTaskRow key={ev.id} event={ev} />
+
+                        case 'task_list':
+                          return (
+                            <TaskListCard
+                              key={ev.id}
+                              event={ev}
+                              previous={item.prevTaskList}
+                              presentation="inline"
+                            />
+                          )
+
+                        case 'notice':
+                          return <NoticeRow key={ev.id} event={ev} />
+
+                        case 'question':
+                          return <QuestionCard key={ev.id} event={ev} />
+
+                        case 'permission_request':
+                          return (
+                            <PermissionCard
+                              key={ev.id}
+                              event={ev}
+                              writable={writable}
+                              submitting={resolvingReqId === ev.request_id}
+                              onRespond={(decision, optionId) =>
+                                handlePermission(ev.request_id, decision, optionId)
+                              }
+                              onSwitchToTerminal={onSwitchToTerminal}
+                            />
+                          )
+
+                        case 'error':
+                          return (
+                            <div
+                              key={ev.id}
+                              className="flex items-start gap-2.5 rounded-xl border border-destructive/25 bg-destructive/5 px-3.5 py-2.5 text-xs text-destructive"
+                            >
+                              <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+                              <div className="min-w-0 flex-1">
+                                <div className="font-medium">
+                                  {ev.code ? `错误 (${ev.code})` : '执行错误'}
+                                </div>
+                                <div className="mt-0.5 whitespace-pre-wrap break-words opacity-90">
+                                  {ev.message}
+                                </div>
                               </div>
                             </div>
-                          </div>
-                        )
+                          )
 
-                      default:
-                        return null
-                    }
-                  })}
-                </div>
-              )
-            })}
+                        default:
+                          return null
+                      }
+                    })}
+                  </div>
+                )
+              })
+            })()}
 
             {/* Optimistic pending user message */}
             {session.pendingText && (
@@ -1129,6 +1197,14 @@ export function ChatView({
         permissionMode={session.permissionMode}
         awayCmd={session.away?.cmd}
         providerSessionId={effectiveProviderSessionId}
+        bindingSource={session.bindingSource}
+        bindingVerified={session.bindingVerified}
+        paneId={session.paneId}
+        sessionTitle={session.sessionTitle}
+        subagents={session.subagents}
+        activeBackgroundTasks={session.activeBackgroundTasks}
+        latestTaskList={session.latestTaskList}
+        onOpenSubagent={(aid) => setActiveSubagentId(aid)}
         contextPct={session.contextPct}
         usage={session.usage}
         handoffing={handoffing}
@@ -1151,6 +1227,19 @@ export function ChatView({
         onPullTerminalDraft={handlePullTerminalDraft}
         onClearTerminalDraft={handleClearTerminalDraft}
       />
+
+      {/* Orca-style slide-over Subagent Inspection Sheet */}
+      {activeSubagentId && (
+        <SubagentSheet
+          nodeIp={nodeIp}
+          sessionName={name}
+          pane={pane}
+          agentId={activeSubagentId}
+          subagents={session.subagents}
+          onSelectAgent={(aid) => setActiveSubagentId(aid)}
+          onClose={() => setActiveSubagentId(null)}
+        />
+      )}
     </div>
   )
 }
