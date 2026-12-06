@@ -25,6 +25,7 @@ export interface KwsChatHandlers {
   offset?: number
   inode?: number
   after_seq?: number
+  getCursor?: () => { offset: number; inode: number; after_seq: number }
   chat_event?: (m: any) => void
   chat_delta?: (m: any) => void
   chat_err?: (m: any) => void
@@ -72,15 +73,16 @@ function makeKws() {
         h._up?.()
       }
       for (const [id, h] of chatSubs) {
+        const cur = h.getCursor?.()
         rawsend({
           t: 'chat_sub',
           id,
           node_ip: h.node_ip,
           name: h.name,
           pane: h.pane,
-          offset: h.offset,
-          inode: h.inode,
-          after_seq: h.after_seq,
+          offset: cur?.offset ?? h.offset ?? 0,
+          inode: cur?.inode ?? h.inode ?? 0,
+          after_seq: cur?.after_seq ?? h.after_seq ?? 0,
         })
         h._up?.()
       }
@@ -183,15 +185,16 @@ function makeKws() {
       handlers.name = name
       chatSubs.set(id, handlers)
       connect()
+      const cur = handlers.getCursor?.()
       rawsend({
         t: 'chat_sub',
         id,
         node_ip: nodeIp,
         name,
         pane: handlers.pane,
-        offset: handlers.offset,
-        inode: handlers.inode,
-        after_seq: handlers.after_seq,
+        offset: cur?.offset ?? handlers.offset ?? 0,
+        inode: cur?.inode ?? handlers.inode ?? 0,
+        after_seq: cur?.after_seq ?? handlers.after_seq ?? 0,
       })
     },
     unsubChat(id: string) {

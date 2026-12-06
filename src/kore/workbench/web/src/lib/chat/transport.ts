@@ -184,6 +184,10 @@ interface KwsChatHandlers {
   _up?: () => void
   _down?: () => void
   pane?: string
+  offset?: number
+  inode?: number
+  after_seq?: number
+  getCursor?: () => { offset: number; inode: number; after_seq: number }
 }
 
 interface KwsWithChat {
@@ -267,8 +271,16 @@ export function subscribeChat(
 
   if (typeof kwsExt.subChat === 'function') {
     wsActive = kwsExt.connected()
+    const initCursor = params.getCursor()
     kwsExt.subChat(subId, params.nodeIp, params.name, {
       pane: params.pane,
+      offset: initCursor.offset,
+      inode: initCursor.inode,
+      after_seq: initCursor.afterSeq,
+      getCursor: () => {
+        const c = params.getCursor()
+        return { offset: c.offset, inode: c.inode, after_seq: c.afterSeq }
+      },
       chat_event: (msg) => {
         if (stopped) return
         const events = msg.events ?? (msg.event ? [msg.event] : [])

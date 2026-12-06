@@ -591,7 +591,16 @@ export function applyDeltaEvents(
   prev: ChatSessionState,
   resp: Pick<ChatDeltaResponse, 'events'> & Partial<ChatDeltaResponse>,
 ): ChatSessionState {
-  const incoming = resp.events || []
+  // Monotonic cursor guard: on the same file inode without compaction, ignore any stale/out-of-order
+  // delta frame whose byte offset regresses behind our already-loaded tail.
+  const isRegressiveFrame =
+    !resp.compacted &&
+    prev.inode > 0 &&
+    typeof resp.inode === 'number' &&
+    resp.inode === prev.inode &&
+    typeof resp.offset === 'number' &&
+    resp.offset < prev.endOffset
+  const incoming = isRegressiveFrame ? [] : resp.events || []
   const baseEvents = resp.compacted ? [] : prev.events
   const events =
     incoming.length > 0 || resp.compacted
@@ -657,7 +666,11 @@ export function applyDeltaEvents(
     events !== prev.events || Array.isArray(resp.subagents)
       ? mergeSubagentRoster(resp.subagents, prev.subagents, events)
       : prev.subagents
-  const endOffset = typeof resp.offset === 'number' ? resp.offset : prev.endOffset
+  const endOffset = isRegressiveFrame
+    ? prev.endOffset
+    : typeof resp.offset === 'number'
+      ? resp.offset
+      : prev.endOffset
   const inode = typeof resp.inode === 'number' ? resp.inode : prev.inode
   const lastSeq = Math.max(prev.lastSeq, meta.lastSeq)
 

@@ -126,7 +126,17 @@ export function TabGroupHeaderStrip({
     (activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')
       ? activeTab.runtime
       : undefined)
+  const activeProvider =
+    activeSession?.provider ||
+    (activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')
+      ? activeTab.provider
+      : undefined)
   const isStructured = activeRuntime === 'structured'
+  const canToggleSessionMode =
+    !!activeTab &&
+    (activeTab.kind === 'chat' || activeTab.kind === 'terminal') &&
+    !isStructured &&
+    activeProvider !== 'shell'
 
   const sessionStateOf = (tab: PaneTab): string | undefined => {
     if (tab.kind !== 'chat' && tab.kind !== 'terminal') return undefined
@@ -371,47 +381,62 @@ export function TabGroupHeaderStrip({
       </div>
 
       {/* Right-side compact pane actions */}
-      <div className="flex shrink-0 items-center gap-0.5">
-        {activeTab?.kind === 'chat' && !isStructured && (
-          <>
-            <Hint label="切换到/打开终端标签">
-              <button
-                type="button"
-                onClick={() => openSiblingMode('terminal')}
-                aria-label="切换到/打开终端标签"
-                className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-6 items-center justify-center rounded-md transition-colors"
-              >
-                <Terminal className="size-3.5" />
-              </button>
-            </Hint>
-            {!mobile && (
-              <Hint label="并排打开终端">
-                <button
-                  type="button"
-                  disabled={!canSplitRow}
-                  onClick={() => openSiblingMode('terminal', 'right')}
-                  aria-label="并排打开终端"
-                  className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-6 items-center justify-center rounded-md transition-colors disabled:pointer-events-none disabled:opacity-40"
-                >
-                  <Columns2 className="size-3.5" />
-                </button>
-              </Hint>
-            )}
-          </>
+      <div className="flex shrink-0 items-center gap-1">
+        {/* Unified in-place Chat | Terminal switcher (same session space, never opens a duplicate tab) */}
+        {canToggleSessionMode && activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal') && (
+          <div
+            role="group"
+            aria-label="切换对话或终端视图"
+            data-session-mode-switch=""
+            className="bg-muted/70 border-border/60 inline-flex h-[24px] items-center rounded-md border p-0.5 text-[11px]"
+          >
+            <button
+              type="button"
+              aria-pressed={activeTab.kind === 'chat'}
+              onClick={() => paneStore.setTabMode(activeTab.id, 'chat')}
+              className={cn(
+                'inline-flex h-[18px] items-center gap-1 rounded-[4px] px-2 transition-colors',
+                activeTab.kind === 'chat'
+                  ? 'bg-background text-foreground font-medium shadow-2xs'
+                  : 'text-muted-foreground hover:text-foreground',
+              )}
+            >
+              <MessageSquare className="size-3 text-[var(--claude)]" />
+              <span>对话</span>
+            </button>
+            <button
+              type="button"
+              aria-pressed={activeTab.kind === 'terminal'}
+              onClick={() => paneStore.setTabMode(activeTab.id, 'terminal')}
+              className={cn(
+                'inline-flex h-[18px] items-center gap-1 rounded-[4px] px-2 transition-colors',
+                activeTab.kind === 'terminal'
+                  ? 'bg-background text-foreground font-medium shadow-2xs'
+                  : 'text-muted-foreground hover:text-foreground',
+              )}
+            >
+              <Terminal className="size-3" />
+              <span>终端</span>
+            </button>
+          </div>
+        )}
+
+        {activeTab?.kind === 'chat' && !isStructured && !mobile && (
+          <Hint label="右侧并排打开终端">
+            <button
+              type="button"
+              disabled={!canSplitRow}
+              onClick={() => openSiblingMode('terminal', 'right')}
+              aria-label="右侧并排打开终端"
+              className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-6 items-center justify-center rounded-md transition-colors disabled:pointer-events-none disabled:opacity-40"
+            >
+              <Columns2 className="size-3.5" />
+            </button>
+          </Hint>
         )}
 
         {activeTab?.kind === 'terminal' && (
           <>
-            <Hint label="打开对话标签">
-              <button
-                type="button"
-                onClick={() => openSiblingMode('chat')}
-                aria-label="打开对话标签"
-                className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-6 items-center justify-center rounded-md transition-colors"
-              >
-                <MessageSquare className="size-3.5 text-[var(--claude)]" />
-              </button>
-            </Hint>
             <ShareMenu nodeIp={activeTab.node_ip} name={activeTab.name} />
             <Hint label="重连终端">
               <button

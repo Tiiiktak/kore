@@ -331,9 +331,9 @@ export function ChatView({
     return undefined
   }, [key, nodeIp, name, pane, loadInitialHistory])
 
-  // Real-time delta subscription while ChatView is visible
+  // Real-time delta subscription while ChatView is visible AND initial tail cursor is established
   useEffect(() => {
-    if (!visible) return
+    if (!visible || !session.initialized) return
     const unsub = subscribeChat(
       key,
       {
@@ -355,7 +355,7 @@ export function ChatView({
       },
     )
     return unsub
-  }, [visible, key, nodeIp, name, pane])
+  }, [visible, session.initialized, key, nodeIp, name, pane])
 
   // Keep pinned to bottom whenever inner content or scroll viewport resizes
   useEffect(() => {

@@ -173,3 +173,86 @@ def test_sidebar_dropdown_menu_never_displaces_on_hover(chrome):
         assert "本机\n本机" not in dialog_txt and "本机 本机" not in dialog_txt, dialog_txt
         assert [e for e in errs if "favicon" not in e] == []
         pg.close()
+
+
+def test_unified_session_tab_and_stable_chat_cursor(chrome):
+    """Regression:
+    1. Switching Chat <-> Terminal for a session toggles in-place inside ONE tab
+       (never spawns a duplicate tab in the strip).
+    2. After ChatView loads a large transcript's tail, waiting >2.5s across WS
+       chat_sub ticks must NEVER regress the cursor back to byte 0 or append
+       old head messages beneath the tail."""
+    import json  # noqa: PLC0415
+
+    with board() as b:
+        work = os.path.join(b.tmp, "work")
+        b.new_session("uni1", cwd=work, cmd="claude")
+
+        # Seed a Claude transcript large enough to prove tail-first + cursor stability
+        proj_slug = work.replace("/", "-").replace("_", "-")
+        proj_dir = os.path.join(b.tmp, "home", ".claude", "projects", proj_slug)
+        os.makedirs(proj_dir, exist_ok=True)
+        sid = "11111111-2222-4333-8444-555555555555"
+        transcript = os.path.join(proj_dir, f"{sid}.jsonl")
+        with open(transcript, "w", encoding="utf-8") as fh:
+            for i in range(60):
+                text = f"OLD-HEAD-MSG-{i:03d}" if i == 0 else f"filler turn {i} " + ("x" * 200)
+                fh.write(json.dumps({
+                    "type": "user",
+                    "uuid": f"u-{i}",
+                    "timestamp": f"2026-01-01T00:00:{i % 60:02d}Z",
+                    "message": {"role": "user", "content": text},
+                }) + "\n")
+                fh.write(json.dumps({
+                    "type": "assistant",
+                    "uuid": f"a-{i}",
+                    "timestamp": f"2026-01-01T00:01:{i % 60:02d}Z",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": f"reply {i}"}]},
+                }) + "\n")
+            fh.write(json.dumps({
+                "type": "assistant",
+                "uuid": "a-tail",
+                "timestamp": "2026-01-02T00:00:00Z",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "LATEST-TAIL-MARKER-999"}]},
+            }) + "\n")
+        file_size = os.path.getsize(transcript)
+
+        pg, errs = open_page(chrome, b)
+        delta_offsets: list[int] = []
+        pg.on(
+            "request",
+            lambda r: delta_offsets.append(int(r.url.split("offset=")[1].split("&")[0]))
+            if "/api/kore/chat/delta" in r.url and "offset=" in r.url
+            else None,
+        )
+
+        # Open session from sidebar -> single unified tab
+        pg.locator("aside").get_by_text(PREFIX + "uni1").first.wait_for(timeout=15000)
+        pg.locator("aside").get_by_text(PREFIX + "uni1").first.click()
+
+        switcher = pg.locator("[data-session-mode-switch]").first
+        switcher.wait_for(timeout=15000)
+        tabs_before = pg.locator("[role='tab']").count()
+
+        # Switch to Chat mode in-place -> tab count must NOT increase
+        switcher.get_by_role("button", name="对话").click()
+        pg.get_by_text("LATEST-TAIL-MARKER-999").first.wait_for(timeout=15000)
+        assert pg.locator("[role='tab']").count() == tabs_before
+
+        # Wait >2.5s so WS chat_sub runs multiple poll cycles; old byte-0 messages must never append
+        pg.wait_for_timeout(2600)
+        assert pg.locator("text=OLD-HEAD-MSG-000").count() == 0, "stale byte-0 replay appended to chat!"
+        assert pg.get_by_text("LATEST-TAIL-MARKER-999").first.is_visible()
+        assert all(off >= file_size for off in delta_offsets), f"delta offset regressed: {delta_offsets} vs {file_size}"
+
+        # Switch to Terminal mode in-place -> tab count still unchanged & xterm visible
+        switcher.get_by_role("button", name="终端").click()
+        pg.locator(".xterm").first.wait_for(timeout=10000)
+        assert pg.locator("[role='tab']").count() == tabs_before
+
+        # Switch back to Chat mode in-place -> still instant, same single tab
+        switcher.get_by_role("button", name="对话").click()
+        pg.get_by_text("LATEST-TAIL-MARKER-999").first.wait_for(timeout=10000)
+        assert pg.locator("[role='tab']").count() == tabs_before
+        assert [e for e in errs if "favicon" not in e] == []
+        pg.close()

@@ -194,18 +194,38 @@ function restoreState(): PaneState {
     for (const gid of seenGroups) {
       const rg = rawGroups[gid] as Record<string, unknown> | undefined
       const rawTabIds = Array.isArray(rg?.tabIds) ? rg.tabIds : []
+      const rawActiveId = typeof rg?.activeTabId === 'string' ? rg.activeTabId : null
       const tabIds: string[] = []
+      const seenSessionInGroup = new Map<string, string>()
       for (const tid of rawTabIds) {
         if (typeof tid !== 'string' || claimedTabs.has(tid)) continue
         const clean = sanitizeTab(rawTabs[tid])
         if (!clean) continue
+        // Migrate legacy duplicate chat+terminal tabs for the same session in one group into one unified tab
+        if (clean.kind === 'chat' || clean.kind === 'terminal') {
+          const sk = `${clean.node_ip}/${clean.name}`
+          const prevId = seenSessionInGroup.get(sk)
+          if (prevId) {
+            if (tid === rawActiveId) {
+              // Keep the active mode on the surviving single tab
+              const idx = tabIds.indexOf(prevId)
+              delete tabs[prevId]
+              tabs[tid] = clean
+              if (idx >= 0) tabIds[idx] = tid
+              seenSessionInGroup.set(sk, tid)
+              claimedTabs.add(tid)
+            }
+            continue
+          }
+          seenSessionInGroup.set(sk, tid)
+        }
         claimedTabs.add(tid)
         tabs[tid] = clean
         tabIds.push(tid)
       }
       const activeTabId =
-        typeof rg?.activeTabId === 'string' && tabIds.includes(rg.activeTabId)
-          ? rg.activeTabId
+        rawActiveId && tabIds.includes(rawActiveId)
+          ? rawActiveId
           : (tabIds[0] ?? null)
       groups[gid] = { id: gid, tabIds, activeTabId }
     }
@@ -296,15 +316,18 @@ function normalizeZoom(root: PaneSplitNode, zoomed: string | null): string | nul
 }
 
 function matchesTab(existing: PaneTab, spec: NewPaneTab): boolean {
+  if (
+    (spec.kind === 'chat' || spec.kind === 'terminal') &&
+    (existing.kind === 'chat' || existing.kind === 'terminal')
+  ) {
+    // One unified tab per session: Chat and Terminal switch in-place within the same tab
+    return existing.node_ip === spec.node_ip && existing.name === spec.name
+  }
   if (existing.kind !== spec.kind) return false
   switch (spec.kind) {
     case 'chat':
     case 'terminal':
-      return (
-        (existing.kind === 'chat' || existing.kind === 'terminal') &&
-        existing.node_ip === spec.node_ip &&
-        existing.name === spec.name
-      )
+      return false
     case 'overview':
       return true
     case 'browser':
@@ -467,31 +490,32 @@ export const paneStore = {
         let nextTabs = state.tabs
         if (
           prevTab &&
-          prevTab.kind === 'chat' &&
-          tabSpec.kind === 'chat'
+          (prevTab.kind === 'chat' || prevTab.kind === 'terminal') &&
+          (tabSpec.kind === 'chat' || tabSpec.kind === 'terminal')
         ) {
-          const merged: PaneTab = {
-            ...prevTab,
+          const base = {
+            id: prevTab.id,
+            node_ip: prevTab.node_ip,
+            name: prevTab.name,
             writable: tabSpec.writable,
             label: tabSpec.label ?? prevTab.label,
             node: tabSpec.node ?? prevTab.node,
             provider: tabSpec.provider ?? prevTab.provider,
             runtime: tabSpec.runtime ?? prevTab.runtime,
           }
-          nextTabs = { ...state.tabs, [hit.tabId]: merged }
-        } else if (
-          prevTab &&
-          prevTab.kind === 'terminal' &&
-          tabSpec.kind === 'terminal'
-        ) {
-          const merged: PaneTab = {
-            ...prevTab,
-            writable: tabSpec.writable,
-            label: tabSpec.label ?? prevTab.label,
-            node: tabSpec.node ?? prevTab.node,
-            provider: tabSpec.provider ?? prevTab.provider,
-            runtime: tabSpec.runtime ?? prevTab.runtime,
-          }
+          const merged: PaneTab =
+            tabSpec.kind === 'chat'
+              ? {
+                  ...base,
+                  kind: 'chat',
+                  pane: prevTab.kind === 'chat' ? prevTab.pane : undefined,
+                }
+              : {
+                  ...base,
+                  kind: 'terminal',
+                  window: prevTab.kind === 'terminal' ? prevTab.window : undefined,
+                  pane: prevTab.kind === 'terminal' ? prevTab.pane : undefined,
+                }
           nextTabs = { ...state.tabs, [hit.tabId]: merged }
         }
         commit({
@@ -549,6 +573,45 @@ export const paneStore = {
     return tab.id
   },
 
+  setTabMode(tabId: string, kind: 'chat' | 'terminal'): void {
+    const prev = state.tabs[tabId]
+    if (!prev || (prev.kind !== 'chat' && prev.kind !== 'terminal')) return
+    const isStructured = prev.runtime === 'structured'
+    const nextKind: 'chat' | 'terminal' = isStructured ? 'chat' : kind
+    if (!isStructured) {
+      setSessionPref(sessionPrefKey(prev.node_ip, prev.name), { view: nextKind })
+    }
+    if (prev.kind === nextKind) return
+    const nextTab: PaneTab =
+      nextKind === 'chat'
+        ? {
+            id: prev.id,
+            kind: 'chat',
+            node_ip: prev.node_ip,
+            name: prev.name,
+            writable: prev.writable,
+            label: prev.label,
+            node: prev.node,
+            provider: prev.provider,
+            runtime: prev.runtime,
+          }
+        : {
+            id: prev.id,
+            kind: 'terminal',
+            node_ip: prev.node_ip,
+            name: prev.name,
+            writable: prev.writable,
+            label: prev.label,
+            node: prev.node,
+            provider: prev.provider,
+            runtime: prev.runtime,
+          }
+    commit({
+      ...state,
+      tabs: { ...state.tabs, [tabId]: nextTab },
+    })
+  },
+
   openSession(
     session: {
       node_ip: string
@@ -564,9 +627,32 @@ export const paneStore = {
   ): string {
     const prefKey = sessionPrefKey(session.node_ip, session.name)
     const isStructured = session.runtime === 'structured'
+
+    // If not explicitly splitting, keep one unified tab per session (preserve its current mode when kind is omitted)
+    let existingKind: 'chat' | 'terminal' | undefined
+    if (!opts?.split) {
+      const targetGroupId = resolveGroupId(state, opts?.groupId)
+      const hit = findDedupeHit(
+        state,
+        {
+          kind: 'terminal',
+          node_ip: session.node_ip,
+          name: session.name,
+          writable: session.writable,
+        },
+        targetGroupId,
+      )
+      if (hit) {
+        const prev = state.tabs[hit.tabId]
+        if (prev && (prev.kind === 'chat' || prev.kind === 'terminal')) {
+          existingKind = prev.kind
+        }
+      }
+    }
+
     const kind: 'chat' | 'terminal' = isStructured
       ? 'chat'
-      : (session.kind ?? getSessionPref(prefKey).view ?? 'terminal')
+      : (session.kind ?? existingKind ?? getSessionPref(prefKey).view ?? 'terminal')
 
     if (!isStructured) {
       setSessionPref(prefKey, { view: kind })

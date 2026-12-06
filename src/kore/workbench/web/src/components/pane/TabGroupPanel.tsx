@@ -293,8 +293,9 @@ function RetainedTabBody({
   const [visitedIds, setVisitedIds] = useState<string[]>(() =>
     group.activeTabId ? [group.activeTabId] : [],
   )
+  const [visitedModes, setVisitedModes] = useState<Record<string, { chat?: boolean; terminal?: boolean }>>({})
 
-  // Keep visited list synchronized: add active tab on visit, prune tabs removed from this group.
+  // Keep visited list & per-tab visited chat/terminal modes synchronized for instant in-place toggling.
   useEffect(() => {
     setVisitedIds((prev) => {
       const liveSet = new Set(group.tabIds)
@@ -307,7 +308,25 @@ function RetainedTabBody({
       }
       return filtered
     })
-  }, [group.tabIds, group.activeTabId])
+    setVisitedModes((prev) => {
+      const active = group.activeTabId ? tabs[group.activeTabId] : null
+      const liveSet = new Set(group.tabIds)
+      let changed = false
+      const next: Record<string, { chat?: boolean; terminal?: boolean }> = {}
+      for (const [id, m] of Object.entries(prev)) {
+        if (liveSet.has(id)) next[id] = m
+        else changed = true
+      }
+      if (active && (active.kind === 'chat' || active.kind === 'terminal')) {
+        const cur = next[active.id] || {}
+        if (!cur[active.kind]) {
+          next[active.id] = { ...cur, [active.kind]: true }
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
+  }, [group.tabIds, group.activeTabId, tabs])
 
   if (group.tabIds.length === 0) {
     return <SplitPaneLanding groupId={group.id} />
@@ -342,60 +361,22 @@ function RetainedTabBody({
         const tabVisible = !hidden && isActive
 
         let content: React.ReactNode = null
-        if (tab.kind === 'chat') {
+        if (tab.kind === 'chat' || tab.kind === 'terminal') {
           const session = roster?.sessions?.find(
             (s) => s.node_ip === tab.node_ip && s.name === tab.name,
           )
           const provider = session?.provider || tab.provider
-          const runtime = session?.runtime || tab.runtime
-          const writable = session ? session.writable : tab.writable
-          content = (
-            <ChatView
-              nodeIp={tab.node_ip}
-              name={tab.name}
-              writable={writable}
-              provider={provider}
-              runtime={runtime}
-              pane={session?.pane_id || tab.pane}
-              active={effectiveFocused && isActive}
-              visible={tabVisible}
-              onSwitchToTerminal={() =>
-                paneStore.openSession(
-                  {
-                    node_ip: tab.node_ip,
-                    name: tab.name,
-                    writable,
-                    label: tab.label,
-                    node: tab.node,
-                    provider,
-                    runtime,
-                    kind: 'terminal',
-                  },
-                  { groupId: group.id },
-                )
-              }
-              onHandoffComplete={(newName) => {
-                refresh()
-                paneStore.openSession(
-                  {
-                    node_ip: tab.node_ip,
-                    name: newName,
-                    writable: true,
-                    node: tab.node,
-                    kind: 'chat',
-                  },
-                  { groupId: group.id },
-                )
-              }}
-            />
-          )
-        } else if (tab.kind === 'terminal') {
-          const session = roster?.sessions?.find(
-            (s) => s.node_ip === tab.node_ip && s.name === tab.name,
-          )
           const runtime = session?.runtime || tab.runtime || 'tmux'
+          const isStructured = runtime === 'structured'
           const writable = session ? session.writable : tab.writable
+          const showChat = isStructured || tab.kind === 'chat'
+          const modes = visitedModes[tab.id] || {}
+          const mountChat = showChat || Boolean(modes.chat)
+          const mountTerminal = !isStructured && (!showChat || Boolean(modes.terminal))
           const reloadKey = reloadKeys[tab.id] || 0
+          const termWindow = tab.kind === 'terminal' ? tab.window : undefined
+          const termPane = tab.kind === 'terminal' ? tab.pane : undefined
+          const chatPane = session?.pane_id || (tab.kind === 'chat' ? tab.pane : undefined)
           const statusBar =
             runtime === 'tmux' ? (
               <TmuxStatusBar
@@ -403,37 +384,82 @@ function RetainedTabBody({
                 nodeIp={tab.node_ip}
                 name={tab.name}
                 label={tabTitle(tab, labels, prefix)}
-                window={tab.window}
+                window={termWindow}
               />
             ) : null
 
-          content =
-            tab.window != null && tab.pane == null ? (
-              <PaneGrid
-                key={reloadKey}
-                winId={tab.id}
-                nodeIp={tab.node_ip}
-                name={tab.name}
-                window={tab.window}
-                writable={writable}
-                focused={effectiveFocused && isActive}
-                mobile={mobile}
-                statusBar={statusBar}
-              />
-            ) : (
-              <TerminalView
-                nodeIp={tab.node_ip}
-                name={tab.name}
-                writable={writable}
-                winId={tab.id}
-                window={tab.window}
-                pane={tab.pane}
-                focused={effectiveFocused && isActive}
-                mobile={mobile}
-                reloadKey={reloadKey}
-                statusBar={statusBar}
-              />
-            )
+          content = (
+            <>
+              {mountChat && (
+                <div
+                  className={cn(
+                    'absolute inset-0',
+                    showChat ? 'visible z-10' : 'invisible pointer-events-none z-0',
+                  )}
+                >
+                  <ChatView
+                    nodeIp={tab.node_ip}
+                    name={tab.name}
+                    writable={writable}
+                    provider={provider}
+                    runtime={runtime}
+                    pane={chatPane}
+                    active={effectiveFocused && isActive && showChat}
+                    visible={tabVisible && showChat}
+                    onSwitchToTerminal={() => paneStore.setTabMode(tab.id, 'terminal')}
+                    onHandoffComplete={(newName) => {
+                      refresh()
+                      paneStore.openSession(
+                        {
+                          node_ip: tab.node_ip,
+                          name: newName,
+                          writable: true,
+                          node: tab.node,
+                          kind: 'chat',
+                        },
+                        { groupId: group.id },
+                      )
+                    }}
+                  />
+                </div>
+              )}
+              {mountTerminal && (
+                <div
+                  className={cn(
+                    'absolute inset-0',
+                    !showChat ? 'visible z-10' : 'invisible pointer-events-none z-0',
+                  )}
+                >
+                  {termWindow != null && termPane == null ? (
+                    <PaneGrid
+                      key={reloadKey}
+                      winId={tab.id}
+                      nodeIp={tab.node_ip}
+                      name={tab.name}
+                      window={termWindow}
+                      writable={writable}
+                      focused={effectiveFocused && isActive && !showChat}
+                      mobile={mobile}
+                      statusBar={statusBar}
+                    />
+                  ) : (
+                    <TerminalView
+                      nodeIp={tab.node_ip}
+                      name={tab.name}
+                      writable={writable}
+                      winId={tab.id}
+                      window={termWindow}
+                      pane={termPane}
+                      focused={effectiveFocused && isActive && !showChat}
+                      mobile={mobile}
+                      reloadKey={reloadKey}
+                      statusBar={statusBar}
+                    />
+                  )}
+                </div>
+              )}
+            </>
+          )
         } else if (tab.kind === 'browser') {
           content = (
             <BrowserView
