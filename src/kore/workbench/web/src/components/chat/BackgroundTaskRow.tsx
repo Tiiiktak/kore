@@ -32,7 +32,7 @@ function lastNonEmptyLine(text?: string): string {
 }
 
 /**
- * Orca-style durable background task row (`Bash(run_in_background)`, `Monitor`,
+ * Durable background task row (`Bash(run_in_background)`, `Monitor`,
  * `<task-notification>`). Keeps background shell/monitor output quiet and expandable
  * instead of polluting the main stream with raw XML user bubbles.
  */

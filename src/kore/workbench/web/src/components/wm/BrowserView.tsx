@@ -5,7 +5,7 @@ import { wmStore } from '@/lib/wm/store'
 
 const PRESET_PORTS = ['3000', '5173', '8000', '8080', '8198', '8427']
 
-// Browser window: Orca-style sleek address bar + sandboxed iframe fed by the board's reverse proxy,
+// Browser window: sleek address bar + sandboxed iframe fed by the board's reverse proxy,
 // with a centered Quick Preview launcher when no URL has been entered yet.
 export function BrowserView({
   winId,

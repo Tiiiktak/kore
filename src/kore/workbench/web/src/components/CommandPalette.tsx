@@ -69,7 +69,7 @@ interface Confirm {
   run: () => Promise<unknown>
 }
 
-// ⌘K / Ctrl+K palette wired to paneStore (Orca multi-pane workbench).
+// ⌘K / Ctrl+K palette wired to paneStore (multi-pane workbench).
 export function CommandPalette() {
   usePaneVersion()
   const [open, setOpen] = useState(false)

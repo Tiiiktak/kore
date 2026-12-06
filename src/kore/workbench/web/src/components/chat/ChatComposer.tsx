@@ -78,7 +78,7 @@ export interface ChatComposerProps {
   bindingVerified?: boolean | null
   paneId?: string
   sessionTitle?: string
-  // Docked runtime strips (Orca parity)
+  // Docked runtime strips
   subagents?: SubagentSummary[]
   activeBackgroundTasks?: BackgroundTaskEvent[]
   latestTaskList?: TaskListEvent | null
@@ -349,7 +349,7 @@ export function ChatComposer({
       style={{ paddingBottom: 'max(12px, env(safe-area-inset-bottom, 0px))' }}
     >
       <div className="@container mx-auto flex w-full max-w-[46rem] flex-col gap-2">
-        {/* Docked Orca Subagents / Workers & Task Checklist strips */}
+        {/* Docked Subagents / Workers & Task Checklist strips */}
         {onOpenSubagent && (subagents.length > 0 || activeBackgroundTasks.length > 0) && (
           <SubagentDock
             subagents={subagents}

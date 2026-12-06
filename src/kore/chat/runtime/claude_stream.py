@@ -21,15 +21,21 @@ from ..events import make_event
 from ..providers.claude import (
     _STRUCTURED_TOOLS,
     _SUBAGENT_SUMMARY_RE,
+    _classify_limit_or_refusal,
     _extract_agent_id,
+    _extract_bash_edit_diffs,
     _extract_bg_output_file,
     _extract_bg_task_id,
     _extract_compaction_tokens,
+    _format_unified_diff_from_hunks,
+    _has_teammate_message,
     _is_async_agent_spawn_result,
+    _is_auto_backgrounded_bash,
     _is_sidechain_or_subagent_record,
     _is_task_notification_text,
     _make_unified_diff,
     _map_task_status,
+    _normalize_patch_hunks,
     _normalize_questions,
     _normalize_todo_status,
     _normalize_todos,
@@ -38,6 +44,7 @@ from ..providers.claude import (
     _parse_bg_tool_use,
     _parse_int_opt,
     _parse_task_notification_xml,
+    _parse_teammate_messages,
     _tool_summary,
 )
 
@@ -55,11 +62,14 @@ class _ClaudeStreamState:
     """Per-session correlation state for Claude stream-json structured events."""
 
     def __init__(self) -> None:
+        self.tool_names: dict[str, str] = {}
+        self.tool_inputs: dict[str, dict[str, Any]] = {}
         self.subagents: dict[str, dict[str, Any]] = {}
         self.subagent_by_agent_id: dict[str, dict[str, Any]] = {}
         self.bg_tasks: dict[str, dict[str, Any]] = {}
         self.bg_task_by_task_id: dict[str, dict[str, Any]] = {}
         self.questions: dict[str, list[dict[str, Any]]] = {}
+        self.plan_reviews: dict[str, dict[str, Any]] = {}
         self.suppressed_tool_results: set[str] = set()
         self.tasks: dict[str, dict[str, Any]] = {}
         self.task_seq: int = 0
@@ -107,7 +117,8 @@ def _translate_system_task_frame(
     output_file = str(msg.get("output_file") or "").strip()
 
     usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
-    tokens = _parse_int_opt(usage.get("total_tokens"))
+    tokens = _parse_int_opt(usage.get("total_tokens")) or _parse_int_opt(usage.get("subagent_tokens"))
+    tool_uses = _parse_int_opt(usage.get("tool_uses"))
     duration_ms = _parse_int_opt(usage.get("duration_ms"))
     if duration_ms is None:
         duration_ms = _parse_int_opt(msg.get("duration_ms"))
@@ -184,6 +195,7 @@ def _translate_system_task_frame(
                 summary=summary or None,
                 result=(result_text[:4000] if result_text else None),
                 tokens=tokens,
+                tool_uses=tool_uses,
                 duration_ms=duration_ms,
                 has_transcript=True,
             )
@@ -290,6 +302,7 @@ def _translate_stream_task_notifications(
                     summary=summary or None,
                     result=(result[:4000] if result else None),
                     tokens=item["tokens"],
+                    tool_uses=item.get("tool_uses"),
                     duration_ms=item["duration_ms"],
                     has_transcript=True,
                 )
@@ -304,7 +317,7 @@ def _translate_stream_task_notifications(
                     provider=provider,
                     task_id=resolved_tid,
                     tool_id=tool_use_id or (bg_meta["tool_id"] if bg_meta else None) or None,
-                    kind=(bg_meta.get("kind") if bg_meta else None) or "shell",
+                    kind=(bg_meta.get("kind") if bg_meta else None) or ("monitor" if item.get("event") else "shell"),
                     label=_one_line(summary or (bg_meta["label"] if bg_meta else "") or resolved_tid, 120),
                     state=ev_state,
                     command=bg_meta.get("command") if bg_meta else None,
@@ -314,6 +327,106 @@ def _translate_stream_task_notifications(
                     duration_ms=item["duration_ms"],
                 )
             )
+    return events
+
+
+def _translate_child_tool_activity(
+    msg: dict[str, Any],
+    *,
+    provider: str,
+    sid: str,
+    seq_fn: Callable[[], int],
+    state: _ClaudeStreamState | None = None,
+) -> list[dict[str, Any]]:
+    """Surface lightweight `current_tool` updates for subagent child tool_use frames."""
+    parent_id = str(msg.get("parent_tool_use_id") or msg.get("parentToolUseID") or "").strip()
+    if not parent_id:
+        return []
+
+    msg_type = str(msg.get("type") or "")
+    tool_calls: list[tuple[str, dict[str, Any] | None]] = []
+
+    if msg_type == "stream_event":
+        inner = msg.get("event") if isinstance(msg.get("event"), dict) else msg
+        if str(inner.get("type") or "") == "content_block_start":
+            block = inner.get("content_block") if isinstance(inner.get("content_block"), dict) else {}
+            if block.get("type") == "tool_use":
+                tname = str(block.get("name") or "").strip()
+                tinput = block.get("input") if isinstance(block.get("input"), dict) else None
+                if tname:
+                    tool_calls.append((tname, tinput))
+    elif msg_type == "assistant":
+        message = msg.get("message") if isinstance(msg.get("message"), dict) else {}
+        content = message.get("content")
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    tname = str(block.get("name") or "").strip()
+                    tinput = block.get("input") if isinstance(block.get("input"), dict) else None
+                    if tname:
+                        tool_calls.append((tname, tinput))
+
+    if not tool_calls:
+        return []
+
+    sub_meta = (
+        (state.subagents.get(parent_id) or state.subagent_by_agent_id.get(parent_id))
+        if state is not None
+        else None
+    )
+    resolved_agent_id = (sub_meta["agent_id"] if sub_meta else "") or parent_id
+    label = (sub_meta["label"] if sub_meta else "") or parent_id
+
+    events: list[dict[str, Any]] = []
+    for tname, tinput in tool_calls:
+        tsummary = _tool_summary(tname, tinput) if isinstance(tinput, dict) and tinput else ""
+        events.append(
+            make_event(
+                "subagent_update",
+                session_id=sid,
+                seq=seq_fn(),
+                provider=provider,
+                agent_id=resolved_agent_id,
+                tool_id=parent_id,
+                label=label,
+                agent_type=sub_meta.get("agent_type") if sub_meta else None,
+                model=sub_meta.get("model") if sub_meta else None,
+                state="working",
+                description=sub_meta.get("description") if sub_meta else None,
+                current_tool=tname,
+                current_tool_summary=tsummary or None,
+            )
+        )
+    return events
+
+
+def _translate_stream_teammate_messages(
+    text: str,
+    *,
+    provider: str,
+    sid: str,
+    seq_fn: Callable[[], int],
+) -> list[dict[str, Any]]:
+    items = _parse_teammate_messages(text)
+    events: list[dict[str, Any]] = []
+    for item in items:
+        body = item["body"]
+        summary = item["summary"] or (_one_line(body, 160) if body else "")
+        events.append(
+            make_event(
+                "agent_message",
+                session_id=sid,
+                seq=seq_fn(),
+                provider=provider,
+                sender_id=item["teammate_id"],
+                sender_label=item["teammate_id"],
+                sender_kind="teammate",
+                direction="inbound",
+                color=item["color"] or None,
+                summary=summary or None,
+                text=body,
+            )
+        )
     return events
 
 
@@ -421,14 +534,34 @@ def translate_claude_message(
             )
             events.append(
                 make_event(
-                    "status",
+                    "notice",
                     session_id=sid,
                     seq=_seq(),
                     provider=provider,
-                    state="busy",
+                    kind="api_retry",
+                    label="API 重试中",
                     detail=detail,
+                    tone="warn",
+                    state="busy",
                 )
             )
+            return events
+        if subtype in ("rate_limit_event", "rate_limit", "usage_limit", "usage_limit_reached"):
+            rli = msg.get("rate_limit_info") if isinstance(msg.get("rate_limit_info"), dict) else {}
+            if str(rli.get("status") or "").strip().lower() == "allowed":
+                return events
+            err_text = str(msg.get("message") or msg.get("detail") or msg.get("error") or "")
+            notice_fields = _classify_limit_or_refusal(msg, err_text)
+            if notice_fields is not None:
+                events.append(
+                    make_event(
+                        "notice",
+                        session_id=sid,
+                        seq=_seq(),
+                        provider=provider,
+                        **notice_fields,
+                    )
+                )
             return events
         sys_state = "ready" if subtype == "init" else subtype
         events.append(
@@ -447,9 +580,30 @@ def translate_claude_message(
         )
         return events
 
-    # Isolate subagent / sidechain turns from the main conversation stream.
-    if msg_type in ("stream_event", "assistant", "user") and _is_sidechain_or_subagent_record(msg):
+    if msg_type in ("rate_limit_event", "usage_limit", "usage_limit_reached"):
+        rli = msg.get("rate_limit_info") if isinstance(msg.get("rate_limit_info"), dict) else {}
+        if str(rli.get("status") or "").strip().lower() == "allowed":
+            return events
+        err_text = str(msg.get("message") or msg.get("detail") or msg.get("error") or "")
+        notice_fields = _classify_limit_or_refusal(msg, err_text)
+        if notice_fields is not None:
+            events.append(
+                make_event(
+                    "notice",
+                    session_id=sid,
+                    seq=_seq(),
+                    provider=provider,
+                    **notice_fields,
+                )
+            )
         return events
+
+    # Isolate subagent / sidechain turns from the main conversation stream,
+    # while surfacing lightweight current_tool updates for child tool_use frames.
+    if msg_type in ("stream_event", "assistant", "user") and _is_sidechain_or_subagent_record(msg):
+        return _translate_child_tool_activity(
+            msg, provider=provider, sid=sid, seq_fn=_seq, state=state
+        )
 
     if msg_type == "stream_event":
         inner = msg.get("event") if isinstance(msg.get("event"), dict) else msg
@@ -558,6 +712,129 @@ def translate_claude_message(
                     tool_name = str(block.get("name") or "tool")
                     raw_input = block.get("input")
                     tool_input = raw_input if isinstance(raw_input, dict) else {}
+                    if state is not None and tool_call_id:
+                        state.tool_names[tool_call_id] = tool_name
+                        if tool_input:
+                            state.tool_inputs[tool_call_id] = tool_input
+
+                    if tool_name == "SendMessage":
+                        if state is not None and tool_call_id:
+                            state.suppressed_tool_results.add(tool_call_id)
+                        recipient = str(
+                            tool_input.get("recipient")
+                            or tool_input.get("to")
+                            or tool_input.get("target")
+                            or ""
+                        ).strip()
+                        msg_text = str(
+                            tool_input.get("content")
+                            or tool_input.get("message")
+                            or tool_input.get("text")
+                            or ""
+                        ).strip()
+                        summary = str(tool_input.get("summary") or "").strip() or (
+                            _one_line(msg_text, 160) if msg_text else ""
+                        )
+                        events.append(
+                            make_event(
+                                "agent_message",
+                                session_id=sid,
+                                seq=_seq(),
+                                provider=provider,
+                                tool_id=tool_call_id or None,
+                                direction="outbound",
+                                sender_kind="parent",
+                                sender_label="主 Agent",
+                                target=recipient or None,
+                                summary=summary or None,
+                                text=msg_text,
+                            )
+                        )
+                        continue
+
+                    if tool_name == "EnterPlanMode":
+                        if state is not None and tool_call_id:
+                            state.suppressed_tool_results.add(tool_call_id)
+                        events.append(
+                            make_event(
+                                "notice",
+                                session_id=sid,
+                                seq=_seq(),
+                                provider=provider,
+                                kind="plan_mode",
+                                label="已进入规划模式",
+                                tone="info",
+                            )
+                        )
+                        continue
+
+                    if tool_name == "ExitPlanMode":
+                        plan_text = str(
+                            tool_input.get("plan")
+                            or tool_input.get("planText")
+                            or tool_input.get("content")
+                            or ""
+                        ).strip()
+                        plan_path = str(
+                            tool_input.get("planFilePath")
+                            or tool_input.get("plan_path")
+                            or tool_input.get("file_path")
+                            or ""
+                        ).strip()
+                        title = str(tool_input.get("title") or "").strip() or "执行计划"
+                        if state is not None and tool_call_id:
+                            state.plan_reviews[tool_call_id] = {
+                                "title": title,
+                                "plan_path": plan_path or None,
+                                "plan_text": plan_text or None,
+                            }
+                        events.append(
+                            make_event(
+                                "plan_review",
+                                session_id=sid,
+                                seq=_seq(),
+                                provider=provider,
+                                tool_id=tool_call_id or None,
+                                title=title,
+                                plan_path=plan_path or None,
+                                plan_text=plan_text or None,
+                                status="presented",
+                            )
+                        )
+                        continue
+
+                    if tool_name == "TaskStop":
+                        if state is not None and tool_call_id:
+                            state.suppressed_tool_results.add(tool_call_id)
+                        target_id = str(
+                            tool_input.get("task_id")
+                            or tool_input.get("taskId")
+                            or tool_input.get("shell_id")
+                            or tool_input.get("id")
+                            or ""
+                        ).strip()
+                        bg_meta = (
+                            (state.bg_task_by_task_id.get(target_id) or state.bg_tasks.get(target_id))
+                            if (state is not None and target_id)
+                            else None
+                        )
+                        resolved_tid = target_id or (bg_meta["task_id"] if bg_meta else tool_call_id)
+                        events.append(
+                            make_event(
+                                "background_task",
+                                session_id=sid,
+                                seq=_seq(),
+                                provider=provider,
+                                task_id=resolved_tid,
+                                tool_id=(bg_meta.get("tool_id") if bg_meta else None) or tool_call_id or None,
+                                kind=(bg_meta.get("kind") if bg_meta else None) or "shell",
+                                label=(bg_meta.get("label") if bg_meta else None)
+                                or _one_line(resolved_tid or "Background task", 120),
+                                state="stopped",
+                                command=bg_meta.get("command") if bg_meta else None,
+                            )
+                        )
+                        continue
 
                     if tool_name in ("Agent", "Task"):
                         meta = _parse_agent_tool_use(tool_call_id, tool_input)
@@ -769,6 +1046,10 @@ def translate_claude_message(
         content = message.get("content")
         tool_use_result = msg.get("toolUseResult")
         if isinstance(content, str):
+            if _has_teammate_message(content):
+                return _translate_stream_teammate_messages(
+                    content, provider=provider, sid=sid, seq_fn=_seq
+                )
             if _is_task_notification_text(msg, content):
                 return _translate_stream_task_notifications(
                     content, provider=provider, sid=sid, seq_fn=_seq, state=state
@@ -777,7 +1058,13 @@ def translate_claude_message(
         if isinstance(content, list):
             for block in content:
                 if isinstance(block, str):
-                    if _is_task_notification_text(msg, block):
+                    if _has_teammate_message(block):
+                        events.extend(
+                            _translate_stream_teammate_messages(
+                                block, provider=provider, sid=sid, seq_fn=_seq
+                            )
+                        )
+                    elif _is_task_notification_text(msg, block):
                         events.extend(
                             _translate_stream_task_notifications(
                                 block, provider=provider, sid=sid, seq_fn=_seq, state=state
@@ -789,7 +1076,13 @@ def translate_claude_message(
                 btype = str(block.get("type") or "")
                 if btype == "text":
                     raw_text = str(block.get("text") or "")
-                    if _is_task_notification_text(msg, raw_text):
+                    if _has_teammate_message(raw_text):
+                        events.extend(
+                            _translate_stream_teammate_messages(
+                                raw_text, provider=provider, sid=sid, seq_fn=_seq
+                            )
+                        )
+                    elif _is_task_notification_text(msg, raw_text):
                         events.extend(
                             _translate_stream_task_notifications(
                                 raw_text, provider=provider, sid=sid, seq_fn=_seq, state=state
@@ -798,6 +1091,7 @@ def translate_claude_message(
                     continue
                 if btype == "tool_result":
                     tool_use_id = str(block.get("tool_use_id") or "")
+                    tool_name = state.tool_names.get(tool_use_id, "") if state is not None else ""
                     output = _extract_tool_result_text(block.get("content"))
                     output_str = output if isinstance(output, str) else str(output)
                     is_error = bool(block.get("is_error", False))
@@ -856,6 +1150,35 @@ def translate_claude_message(
                         )
                         continue
 
+                    if (not is_error) and _is_auto_backgrounded_bash(tool_name, output_str, tool_use_result):
+                        prev_input = (state.tool_inputs.get(tool_use_id) or {}) if state is not None else {}
+                        meta = _parse_bg_tool_use("Bash", tool_use_id, prev_input)
+                        parsed_tid = _extract_bg_task_id(output_str, tool_use_result)
+                        out_file = _extract_bg_output_file(output_str, tool_use_result)
+                        resolved_tid = parsed_tid or tool_use_id
+                        meta["task_id"] = resolved_tid
+                        if state is not None:
+                            if tool_use_id:
+                                state.bg_tasks[tool_use_id] = meta
+                            if resolved_tid:
+                                state.bg_task_by_task_id[resolved_tid] = meta
+                        events.append(
+                            make_event(
+                                "background_task",
+                                session_id=sid,
+                                seq=_seq(),
+                                provider=provider,
+                                task_id=resolved_tid,
+                                tool_id=tool_use_id or None,
+                                kind="shell",
+                                label=meta["label"],
+                                state="working",
+                                command=meta.get("command"),
+                                output_file=out_file or None,
+                            )
+                        )
+                        continue
+
                     if state is not None and tool_use_id in state.questions:
                         events.append(
                             make_event(
@@ -871,8 +1194,70 @@ def translate_claude_message(
                         )
                         continue
 
+                    if state is not None and tool_use_id in state.plan_reviews:
+                        meta = state.plan_reviews[tool_use_id]
+                        events.append(
+                            make_event(
+                                "plan_review",
+                                session_id=sid,
+                                seq=_seq(),
+                                provider=provider,
+                                tool_id=tool_use_id,
+                                title=meta.get("title") or "执行计划",
+                                plan_path=meta.get("plan_path"),
+                                plan_text=meta.get("plan_text"),
+                                status="rejected" if is_error else "approved",
+                                feedback=output_str.strip() if output_str.strip() else None,
+                            )
+                        )
+                        continue
+
                     if state is not None and tool_use_id in state.suppressed_tool_results and not is_error:
                         continue
+
+                    if isinstance(tool_use_result, dict):
+                        hunks = _normalize_patch_hunks(tool_use_result.get("structuredPatch"))
+                        if hunks:
+                            prev_input = (state.tool_inputs.get(tool_use_id) or {}) if state is not None else {}
+                            fpath = str(
+                                tool_use_result.get("filePath")
+                                or tool_use_result.get("file_path")
+                                or prev_input.get("file_path")
+                                or prev_input.get("path")
+                                or ""
+                            )
+                            action = "write" if tool_name == "Write" else "edit"
+                            events.append(
+                                make_event(
+                                    "file_change",
+                                    session_id=sid,
+                                    seq=_seq(),
+                                    provider=provider,
+                                    path=fpath,
+                                    action=action,
+                                    kind="create" if action == "write" else "edit",
+                                    tool=tool_name or None,
+                                    tool_id=tool_use_id,
+                                    tool_call_id=tool_use_id,
+                                    diff=_format_unified_diff_from_hunks(fpath, hunks),
+                                    hunks=hunks,
+                                )
+                            )
+                        bash_diff = tool_use_result.get("bashEditDiff")
+                        if bash_diff:
+                            for diff_item in _extract_bash_edit_diffs(bash_diff):
+                                events.append(
+                                    make_event(
+                                        "file_change",
+                                        session_id=sid,
+                                        seq=_seq(),
+                                        provider=provider,
+                                        tool_id=tool_use_id,
+                                        tool_call_id=tool_use_id,
+                                        kind="edit",
+                                        **diff_item,
+                                    )
+                                )
 
                     events.append(
                         make_event(

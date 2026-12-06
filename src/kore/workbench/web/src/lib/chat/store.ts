@@ -8,12 +8,19 @@ import type {
   ChatPromptScreen,
   ChatSpinnerInfo,
   PermissionRequestEvent,
+  PlanReviewEvent,
   QuestionEvent,
   SubagentSummary,
   SubagentUpdateEvent,
   TaskListEvent,
   ToolResultEvent,
 } from './events'
+
+export interface EnrichedSubagentSummary extends SubagentSummary {
+  parent_agent_id?: string
+  current_tool?: string
+  tool_uses?: number
+}
 
 export interface ChatUsageSummary {
   inputTokens: number
@@ -43,7 +50,7 @@ export interface ChatSessionState {
   bindingVerified: boolean | null
   paneId: string
   sessionTitle: string
-  subagents: SubagentSummary[]
+  subagents: EnrichedSubagentSummary[]
   latestTaskList: TaskListEvent | null
   activeBackgroundTasks: BackgroundTaskEvent[]
   hasMore: boolean
@@ -209,7 +216,7 @@ export function normalizeAndMergeEvents(
       continue
     }
 
-    // Newer permission_request with same request_id updates resolved/decision in place
+    // Newer permission_request with same request_id updates resolved/decision/feedback in place
     if (ev.type === 'permission_request') {
       const idx = out.findIndex(
         (item) => item.type === 'permission_request' && item.request_id === ev.request_id,
@@ -221,6 +228,40 @@ export function normalizeAndMergeEvents(
           ...ev,
           resolved: ev.resolved ?? old.resolved,
           decision: ev.decision ?? old.decision,
+          feedback: ev.feedback ?? old.feedback,
+          subject: ev.subject ?? old.subject,
+          plan_path: ev.plan_path ?? old.plan_path,
+          plan_text: ev.plan_text ?? old.plan_text,
+        }
+        continue
+      }
+      out.push(ev)
+      continue
+    }
+
+    // Deduplicate/update plan_review events by request_id or tool_id when approval updates arrive
+    if (ev.type === 'plan_review' && (ev.request_id || ev.tool_id)) {
+      const idx = out.findIndex((item) => {
+        if (item.type !== 'plan_review') return false
+        if (ev.request_id && item.request_id === ev.request_id) return true
+        if (ev.tool_id && item.tool_id === ev.tool_id) return true
+        return false
+      })
+      if (idx >= 0) {
+        const old = out[idx] as PlanReviewEvent
+        out[idx] = {
+          ...old,
+          ...ev,
+          id: old.id,
+          ts: old.ts || ev.ts,
+          request_id: ev.request_id || old.request_id,
+          tool_id: ev.tool_id || old.tool_id,
+          title: ev.title || old.title,
+          plan_path: ev.plan_path || old.plan_path,
+          plan_text: ev.plan_text || old.plan_text,
+          status: ev.status ?? old.status,
+          feedback: ev.feedback ?? old.feedback,
+          options: ev.options?.length ? ev.options : old.options,
         }
         continue
       }
@@ -286,19 +327,28 @@ export function normalizeAndMergeEvents(
       })
       if (idx >= 0) {
         const old = out[idx] as SubagentUpdateEvent
+        const nextState = ev.state || old.state
+        const isTerminal =
+          nextState === 'completed' || nextState === 'failed' || nextState === 'stopped'
         out[idx] = {
           ...old,
           ...ev,
           id: old.id,
           ts: old.ts || ev.ts,
           agent_id: ev.agent_id || old.agent_id,
+          parent_agent_id: ev.parent_agent_id || old.parent_agent_id,
           tool_id: ev.tool_id || old.tool_id,
           label: ev.label || old.label,
           agent_type: ev.agent_type || old.agent_type,
           model: ev.model || old.model,
+          state: nextState,
           description: ev.description || old.description,
           summary: ev.summary || old.summary,
           result: ev.result || old.result,
+          tokens: ev.tokens ?? old.tokens,
+          tool_uses: ev.tool_uses ?? old.tool_uses,
+          duration_ms: ev.duration_ms ?? old.duration_ms,
+          current_tool: isTerminal ? undefined : (ev.current_tool ?? old.current_tool),
           has_transcript: ev.has_transcript ?? old.has_transcript,
           color: ev.color || old.color,
         }
@@ -316,19 +366,36 @@ export function normalizeAndMergeEvents(
 
 function mergeSubagentRoster(
   serverRoster: SubagentSummary[] | undefined,
-  prevRoster: SubagentSummary[],
+  prevRoster: EnrichedSubagentSummary[],
   events: ChatEvent[],
-): SubagentSummary[] {
-  const byId = new Map<string, SubagentSummary>()
+): EnrichedSubagentSummary[] {
+  const byId = new Map<string, EnrichedSubagentSummary>()
   const base = Array.isArray(serverRoster) ? serverRoster : prevRoster
   for (const item of base) {
-    if (item && item.agent_id) byId.set(item.agent_id, { ...item })
+    if (item && item.agent_id) {
+      const prev = prevRoster.find((p) => p.agent_id === item.agent_id)
+      const ext = item as EnrichedSubagentSummary
+      byId.set(item.agent_id, {
+        ...prev,
+        ...ext,
+        parent_agent_id: ext.parent_agent_id || prev?.parent_agent_id,
+        current_tool:
+          item.state === 'completed' || item.state === 'failed' || item.state === 'stopped'
+            ? undefined
+            : (ext.current_tool ?? prev?.current_tool),
+        tool_uses: ext.tool_uses ?? prev?.tool_uses,
+      })
+    }
   }
   for (const ev of events) {
     if (ev.type !== 'subagent_update' || !ev.agent_id) continue
     const prev = byId.get(ev.agent_id)
+    const nextState = ev.state || prev?.state || 'idle'
+    const isTerminal =
+      nextState === 'completed' || nextState === 'failed' || nextState === 'stopped'
     byId.set(ev.agent_id, {
       agent_id: ev.agent_id,
+      parent_agent_id: ev.parent_agent_id || prev?.parent_agent_id,
       name: prev?.name || ev.label,
       label: ev.label || prev?.label || ev.agent_id,
       agent_type: ev.agent_type || prev?.agent_type,
@@ -336,11 +403,13 @@ function mergeSubagentRoster(
       model: ev.model || prev?.model,
       color: ev.color || prev?.color,
       team_name: prev?.team_name,
-      state: ev.state || prev?.state || 'idle',
+      state: nextState,
       has_transcript: Boolean(ev.has_transcript || prev?.has_transcript),
       updated_at: Math.max(ev.ts || 0, prev?.updated_at || 0) || undefined,
       summary: ev.summary || prev?.summary,
       tokens: ev.tokens ?? prev?.tokens,
+      tool_uses: ev.tool_uses ?? prev?.tool_uses,
+      current_tool: isTerminal ? undefined : (ev.current_tool ?? prev?.current_tool),
     })
   }
   return Array.from(byId.values()).sort((a, b) => {
@@ -351,7 +420,7 @@ function mergeSubagentRoster(
   })
 }
 
-function sameSubagents(a: SubagentSummary[], b: SubagentSummary[]): boolean {
+function sameSubagents(a: EnrichedSubagentSummary[], b: EnrichedSubagentSummary[]): boolean {
   if (a === b) return true
   if (a.length !== b.length) return false
   for (let i = 0; i < a.length; i++) {
@@ -360,6 +429,11 @@ function sameSubagents(a: SubagentSummary[], b: SubagentSummary[]): boolean {
       a[i].state !== b[i].state ||
       a[i].label !== b[i].label ||
       a[i].has_transcript !== b[i].has_transcript ||
+      (a[i].current_tool || '') !== (b[i].current_tool || '') ||
+      (a[i].tool_uses || 0) !== (b[i].tool_uses || 0) ||
+      (a[i].parent_agent_id || '') !== (b[i].parent_agent_id || '') ||
+      (a[i].summary || '') !== (b[i].summary || '') ||
+      (a[i].tokens || 0) !== (b[i].tokens || 0) ||
       (a[i].updated_at || 0) !== (b[i].updated_at || 0)
     ) {
       return false
@@ -411,6 +485,11 @@ function deriveMetadata(events: ChatEvent[], fallbackStatus: string, fallbackDet
       if (!ev.resolved) {
         status = 'waiting'
         statusDetail = ev.tool_name ? `等待授权: ${ev.tool_name}` : '等待授权'
+      }
+    } else if (ev.type === 'plan_review') {
+      if (ev.status === 'pending') {
+        status = 'waiting'
+        statusDetail = ev.title ? `等待审批计划: ${ev.title}` : '等待审批计划'
       }
     } else if (ev.type === 'assistant_delta' || ev.type === 'tool_start') {
       if (status !== 'waiting') {
@@ -738,17 +817,40 @@ export function markPermissionResolved(
   prev: ChatSessionState,
   requestId: string,
   decision: string,
+  feedback?: string,
 ): ChatSessionState {
   let changed = false
+  const lowerDecision = decision.toLowerCase()
+  const isDeny =
+    lowerDecision.includes('deny') ||
+    lowerDecision.includes('reject') ||
+    lowerDecision.includes('cancel')
   const events = prev.events.map((ev) => {
     if (ev.type === 'permission_request' && ev.request_id === requestId) {
       changed = true
-      return { ...ev, resolved: true, decision }
+      return {
+        ...ev,
+        resolved: true,
+        decision,
+        feedback: feedback ?? ev.feedback,
+      }
+    }
+    if (ev.type === 'plan_review' && ev.request_id === requestId) {
+      changed = true
+      return {
+        ...ev,
+        status: isDeny ? 'rejected' : 'approved',
+        feedback: feedback ?? ev.feedback,
+      }
     }
     return ev
   })
   if (!changed) return prev
-  const stillWaiting = events.some((ev) => ev.type === 'permission_request' && !ev.resolved)
+  const stillWaiting = events.some(
+    (ev) =>
+      (ev.type === 'permission_request' && !ev.resolved) ||
+      (ev.type === 'plan_review' && ev.status === 'pending'),
+  )
   return {
     ...prev,
     events,
@@ -806,8 +908,13 @@ export function commitDelta(
   updateSession(key, (prev) => applyDeltaEvents(prev, resp))
 }
 
-export function commitPermissionResolved(key: string, requestId: string, decision: string): void {
-  updateSession(key, (prev) => markPermissionResolved(prev, requestId, decision))
+export function commitPermissionResolved(
+  key: string,
+  requestId: string,
+  decision: string,
+  feedback?: string,
+): void {
+  updateSession(key, (prev) => markPermissionResolved(prev, requestId, decision, feedback))
 }
 
 export function setDraft(key: string, draft: string): void {

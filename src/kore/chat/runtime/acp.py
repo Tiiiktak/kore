@@ -26,6 +26,21 @@ import time
 from typing import Any, Callable
 
 from ..events import make_event
+from ..providers.agy import _normalize_agy_tool_input
+from ..providers.claude import _normalize_questions
+
+_QUOTA_ERROR_RE = re.compile(
+    r"(?:RESOURCE_EXHAUSTED|quota|rate[_\s-]?limit|too many requests|code\s*429|\b429\b|usage[_\s-]?limit|credit balance|overloaded)",
+    flags=re.IGNORECASE,
+)
+_RETRY_AFTER_RE = re.compile(
+    r"(?:retry[_\s-]*after|try again in|wait)\s*:?\s*(\d+(?:\.\d+)?)\s*(s|sec|secs|seconds|m|min|mins|minutes)?\b",
+    flags=re.IGNORECASE,
+)
+_RESET_AT_RE = re.compile(
+    r"(?:resets?\s+at|reset_at)\s*:?\s*([0-9T:.\-+Z ]{8,32})",
+    flags=re.IGNORECASE,
+)
 
 
 class AcpError(RuntimeError):
@@ -222,22 +237,49 @@ def _resolve_permission_outcome(
     decision: str = "",
     option_id: str = "",
     outcome: dict[str, Any] | None = None,
+    feedback: str = "",
 ) -> dict[str, Any]:
     """Build an ACP ``RequestPermissionOutcome`` dict."""
+    fb = (feedback or "").strip()
+
+    def _with_feedback(res: dict[str, Any]) -> dict[str, Any]:
+        if fb and "feedback" not in res:
+            res = dict(res)
+            res["feedback"] = fb
+        return res
+
     if isinstance(outcome, dict) and outcome.get("outcome"):
-        return dict(outcome)
+        return _with_feedback(dict(outcome))
     if option_id:
-        return {"outcome": "selected", "optionId": option_id}
+        return _with_feedback({"outcome": "selected", "optionId": option_id})
 
     norm = (decision or "").strip().lower()
-    if not norm or norm in ("cancel", "cancelled", "canceled", "abort"):
+    if not norm:
+        if fb:
+            for opt in options:
+                oid = str(opt.get("optionId", ""))
+                kind = str(opt.get("kind", "")).lower()
+                label = str(opt.get("label") or opt.get("name") or "").lower()
+                if oid and (kind in ("custom", "other", "free_text", "interaction_other") or "other" in label):
+                    return _with_feedback({"outcome": "selected", "optionId": oid})
+            return _with_feedback({"outcome": "selected", "optionId": "custom"})
         return {"outcome": "cancelled"}
+
+    if norm in ("cancel", "cancelled", "canceled", "abort"):
+        return _with_feedback({"outcome": "cancelled"})
 
     # Exact optionId match first.
     for opt in options:
         oid = str(opt.get("optionId", ""))
         if oid and oid.lower() == norm:
-            return {"outcome": "selected", "optionId": oid}
+            return _with_feedback({"outcome": "selected", "optionId": oid})
+
+    # Exact option label/name match (supports answering interaction questions by label).
+    for opt in options:
+        oid = str(opt.get("optionId", ""))
+        label = str(opt.get("label") or opt.get("name") or "").strip().lower()
+        if oid and label and label == norm:
+            return _with_feedback({"outcome": "selected", "optionId": oid})
 
     approve_words = {"approve", "approved", "allow", "allow_once", "allow_always", "yes", "ok", "accept"}
     deny_words = {"deny", "denied", "reject", "reject_once", "reject_always", "no", "decline"}
@@ -248,13 +290,13 @@ def _resolve_permission_outcome(
         for kind in preferred_kinds:
             for opt in options:
                 if str(opt.get("kind", "")).lower() == kind and opt.get("optionId"):
-                    return {"outcome": "selected", "optionId": str(opt["optionId"])}
+                    return _with_feedback({"outcome": "selected", "optionId": str(opt["optionId"])})
         for opt in options:
             if str(opt.get("kind", "")).lower().startswith("allow") and opt.get("optionId"):
-                return {"outcome": "selected", "optionId": str(opt["optionId"])}
+                return _with_feedback({"outcome": "selected", "optionId": str(opt["optionId"])})
         if options and options[0].get("optionId"):
-            return {"outcome": "selected", "optionId": str(options[0]["optionId"])}
-        return {"outcome": "cancelled"}
+            return _with_feedback({"outcome": "selected", "optionId": str(options[0]["optionId"])})
+        return _with_feedback({"outcome": "cancelled"})
 
     if norm in deny_words:
         want_always = "always" in norm
@@ -262,14 +304,271 @@ def _resolve_permission_outcome(
         for kind in preferred_kinds:
             for opt in options:
                 if str(opt.get("kind", "")).lower() == kind and opt.get("optionId"):
-                    return {"outcome": "selected", "optionId": str(opt["optionId"])}
+                    return _with_feedback({"outcome": "selected", "optionId": str(opt["optionId"])})
         for opt in options:
             if str(opt.get("kind", "")).lower().startswith("reject") and opt.get("optionId"):
-                return {"outcome": "selected", "optionId": str(opt["optionId"])}
-        return {"outcome": "cancelled"}
+                return _with_feedback({"outcome": "selected", "optionId": str(opt["optionId"])})
+        return _with_feedback({"outcome": "cancelled"})
 
     # Fallback: treat unknown non-empty decision string as an explicit optionId.
-    return {"outcome": "selected", "optionId": decision}
+    return _with_feedback({"outcome": "selected", "optionId": decision})
+
+
+def _normalize_plan_entries(entries: Any) -> list[dict[str, Any]]:
+    """Normalize ACP `plan` entries into ChatEvent v1 `task_list` tasks."""
+    if not isinstance(entries, list):
+        return []
+    tasks: list[dict[str, Any]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        content = str(
+            entry.get("content")
+            or entry.get("title")
+            or entry.get("step")
+            or entry.get("description")
+            or ""
+        ).strip()
+        if not content:
+            continue
+        raw_st = str(entry.get("status") or "").strip().lower()
+        if raw_st in ("done", "completed", "finished"):
+            status = "completed"
+        elif raw_st in ("in_progress", "running", "active", "working"):
+            status = "in_progress"
+        else:
+            status = "pending"
+        item: dict[str, Any] = {"content": content, "status": status}
+        entry_id = entry.get("id")
+        if entry_id is not None and str(entry_id).strip():
+            item["id"] = str(entry_id).strip()
+        active_form = entry.get("active_form") or entry.get("activeForm")
+        if isinstance(active_form, str) and active_form.strip():
+            item["active_form"] = active_form.strip()
+        tasks.append(item)
+    return tasks
+
+
+def _normalize_acp_tool_input(tool_name: str, raw_input: Any) -> Any:
+    if isinstance(raw_input, dict):
+        return _normalize_agy_tool_input(tool_name, raw_input)
+    return raw_input
+
+
+def _normalize_child_state(raw_state: Any) -> str:
+    st = str(raw_state or "").strip().lower()
+    if st in ("completed", "done", "finished", "succeeded", "success"):
+        return "completed"
+    if st in ("failed", "error", "errored"):
+        return "failed"
+    if st in ("stopped", "cancelled", "canceled", "killed", "aborted"):
+        return "stopped"
+    if st in ("idle", "waiting"):
+        return "idle"
+    return "working"
+
+
+def classify_acp_error(err: Any, *, code: int | None = None) -> dict[str, Any] | None:
+    """Classify quota/rate-limit ACP errors into canonical `notice(kind='usage_limit')` fields."""
+    msg = str(err or "").strip()
+    is_limit = code in (429, -32029) or bool(_QUOTA_ERROR_RE.search(msg))
+    if not is_limit:
+        return None
+    retry_after_s: int | None = None
+    rm = _RETRY_AFTER_RE.search(msg)
+    if rm:
+        try:
+            val = float(rm.group(1))
+            unit = (rm.group(2) or "s").lower()
+            if unit.startswith("m"):
+                val *= 60.0
+            retry_after_s = int(round(val))
+        except ValueError:
+            retry_after_s = None
+    reset_at: str | None = None
+    rsm = _RESET_AT_RE.search(msg)
+    if rsm:
+        reset_at = rsm.group(1).strip()
+    return {
+        "kind": "usage_limit",
+        "label": "配额或频率受限",
+        "detail": _one_line(msg, 240) if msg else None,
+        "retry_after_s": retry_after_s,
+        "reset_at": reset_at,
+        "can_continue": True,
+        "tone": "warn",
+    }
+
+
+def _is_interaction_question_request(
+    tool_call: dict[str, Any],
+    options: list[dict[str, Any]],
+) -> bool:
+    """Return True if a `session/request_permission` represents an interactive question prompt."""
+    tc_id = str(tool_call.get("toolCallId") or "").strip().lower()
+    kind = str(tool_call.get("kind") or "").strip().lower()
+    title = str(tool_call.get("title") or tool_call.get("name") or "").strip().lower()
+    raw_input = tool_call.get("rawInput") if isinstance(tool_call.get("rawInput"), dict) else {}
+
+    if title in ("ask_question", "askuserquestion"):
+        return True
+    if isinstance(raw_input.get("questions"), list) and raw_input["questions"]:
+        return True
+    if any(str(opt.get("kind") or "").strip().lower().startswith("interaction_") for opt in options):
+        return True
+    if tc_id.startswith("interaction_") or kind.startswith("interaction_"):
+        # Standard allow/reject tool permissions should remain permission_request unless options are question choices.
+        perm_kinds = {"allow_once", "allow_always", "reject_once", "reject_always"}
+        has_only_perm_kinds = bool(options) and all(
+            str(opt.get("kind") or "").strip().lower() in perm_kinds for opt in options
+        )
+        if not has_only_perm_kinds or "question" in kind or "question" in tc_id:
+            return True
+    return False
+
+
+def _build_questions_from_permission(
+    tool_call: dict[str, Any],
+    options: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Build normalized QuestionSpec list from an interaction_* ACP permission request."""
+    raw_input = tool_call.get("rawInput") if isinstance(tool_call.get("rawInput"), dict) else {}
+    if isinstance(raw_input.get("questions"), list) and raw_input["questions"]:
+        normalized = _normalize_questions(raw_input["questions"])
+        if normalized:
+            return normalized
+
+    q_text = str(
+        raw_input.get("question")
+        or raw_input.get("prompt")
+        or tool_call.get("title")
+        or _format_permission_description(tool_call)
+        or "请选择一个选项"
+    ).strip()
+    header = str(raw_input.get("header") or "").strip()
+    multi = bool(
+        raw_input.get("is_multi_select")
+        or raw_input.get("multi_select")
+        or raw_input.get("multiSelect")
+    )
+    q_opts: list[dict[str, Any]] = []
+    for opt in options:
+        lbl = str(opt.get("label") or opt.get("name") or opt.get("optionId") or "").strip()
+        if not lbl:
+            continue
+        item: dict[str, Any] = {"label": lbl}
+        desc = opt.get("description")
+        if isinstance(desc, str) and desc.strip():
+            item["description"] = desc.strip()
+        q_opts.append(item)
+
+    spec: dict[str, Any] = {
+        "question": q_text,
+        "multi_select": multi,
+        "options": q_opts,
+    }
+    if header:
+        spec["header"] = header
+    return [spec]
+
+
+def translate_acp_child_update(
+    params: dict[str, Any],
+    *,
+    provider: str = "antigravity",
+    session_id: str = "",
+    seq_fn: Callable[[], int] | None = None,
+) -> list[dict[str, Any]]:
+    """Translate an `antigravity/session/child_update` notification into ChatEvent v1 `subagent_update`."""
+    if not isinstance(params, dict):
+        return []
+    nested = (
+        params.get("child")
+        if isinstance(params.get("child"), dict)
+        else (params.get("update") if isinstance(params.get("update"), dict) else {})
+    )
+    src = {**params, **nested}
+
+    parent_sid = (
+        session_id
+        or str(src.get("sessionId") or src.get("parentSessionId") or src.get("parent_session_id") or "")
+    )
+    parent_agent_id = str(
+        src.get("parentAgentId")
+        or src.get("parent_agent_id")
+        or src.get("parentSessionId")
+        or src.get("parent_session_id")
+        or parent_sid
+        or ""
+    )
+    child_id = str(
+        src.get("childSessionId")
+        or src.get("child_session_id")
+        or src.get("agentId")
+        or src.get("agent_id")
+        or src.get("conversationId")
+        or src.get("conversation_id")
+        or src.get("id")
+        or ""
+    ).strip()
+    if not child_id:
+        return []
+
+    label = _one_line(
+        str(
+            src.get("label")
+            or src.get("role")
+            or src.get("Role")
+            or src.get("name")
+            or src.get("title")
+            or child_id[:8]
+        ),
+        100,
+    )
+    agent_type = str(
+        src.get("agentType")
+        or src.get("agent_type")
+        or src.get("typeName")
+        or src.get("TypeName")
+        or src.get("type")
+        or ""
+    ).strip() or None
+    model = str(src.get("model") or src.get("Model") or "").strip() or None
+    state = _normalize_child_state(src.get("state") or src.get("status"))
+    current_tool = str(
+        src.get("currentTool")
+        or src.get("current_tool")
+        or src.get("toolName")
+        or src.get("tool")
+        or ""
+    ).strip() or None
+    description = str(src.get("description") or "").strip() or None
+    summary = str(src.get("summary") or "").strip() or None
+    result = str(src.get("result") or "").strip() or None
+    tool_id = str(src.get("toolId") or src.get("tool_id") or src.get("toolCallId") or "").strip() or None
+    has_transcript = src.get("has_transcript", src.get("hasTranscript", True))
+
+    seq = seq_fn() if seq_fn is not None else 0
+    return [
+        make_event(
+            "subagent_update",
+            session_id=parent_sid,
+            seq=seq,
+            provider=provider,
+            agent_id=child_id,
+            parent_agent_id=parent_agent_id or None,
+            tool_id=tool_id,
+            label=label,
+            agent_type=agent_type,
+            model=model,
+            state=state,
+            current_tool=current_tool,
+            description=description,
+            summary=summary,
+            result=result[:4000] if result else None,
+            has_transcript=bool(has_transcript),
+        )
+    ]
 
 
 def translate_acp_update(
@@ -335,8 +634,8 @@ def translate_acp_update(
         tool_call_id = str(update.get("toolCallId") or "")
         title = str(update.get("title") or "")
         tool_name = str(title or update.get("name") or update.get("kind") or "tool")
-        raw_input = update.get("rawInput")
-        summary = _summarize_acp_tool(title, raw_input)
+        norm_input = _normalize_acp_tool_input(tool_name, update.get("rawInput"))
+        summary = _summarize_acp_tool(title, norm_input)
         events.append(
             make_event(
                 "tool_start",
@@ -350,7 +649,7 @@ def translate_acp_update(
                 summary=summary or None,
                 kind=update.get("kind"),
                 status=update.get("status") or "pending",
-                input=raw_input,
+                input=norm_input,
                 locations=update.get("locations"),
             )
         )
@@ -417,8 +716,8 @@ def translate_acp_update(
                             )
                         )
         else:
-            raw_input = update.get("rawInput")
-            summary = _summarize_acp_tool(title, raw_input)
+            norm_input = _normalize_acp_tool_input(tool_name or "tool", update.get("rawInput"))
+            summary = _summarize_acp_tool(title, norm_input)
             events.append(
                 make_event(
                     "tool_start",
@@ -432,27 +731,50 @@ def translate_acp_update(
                     summary=summary or None,
                     kind=update.get("kind"),
                     status=status or "in_progress",
-                    input=raw_input,
+                    input=norm_input,
                     locations=update.get("locations"),
                     update=True,
                 )
             )
     elif kind == "plan":
-        entries = update.get("entries")
-        summary = ""
-        if isinstance(entries, list) and entries:
-            summary = f"{len(entries)} plan item(s)"
+        tasks = _normalize_plan_entries(update.get("entries"))
+        explanation = str(update.get("explanation") or update.get("title") or "").strip() or None
         events.append(
             make_event(
-                "status",
+                "task_list",
                 session_id=sid,
                 seq=_seq(),
                 provider=provider,
-                state="plan",
-                detail=summary or "plan updated",
-                entries=entries if isinstance(entries, list) else [],
+                tasks=tasks,
+                explanation=explanation,
             )
         )
+    elif kind == "error":
+        err_msg = str(update.get("message") or _extract_text(update.get("content")) or "ACP error")
+        err_code = update.get("code")
+        notice_fields = classify_acp_error(err_msg, code=err_code if isinstance(err_code, int) else None)
+        if notice_fields is not None:
+            events.append(
+                make_event(
+                    "notice",
+                    session_id=sid,
+                    seq=_seq(),
+                    provider=provider,
+                    **notice_fields,
+                )
+            )
+        else:
+            events.append(
+                make_event(
+                    "error",
+                    session_id=sid,
+                    seq=_seq(),
+                    provider=provider,
+                    message=err_msg,
+                    code=str(err_code) if err_code is not None else None,
+                    recoverable=bool(update.get("recoverable", True)),
+                )
+            )
     elif kind == "current_mode_update":
         mode_id = str(update.get("currentModeId") or update.get("modeId") or "")
         events.append(
@@ -826,6 +1148,9 @@ class AcpClient:
             if method == "session/update":
                 for ev in translate_acp_update(params, provider=self.provider, seq_fn=self._next_seq):
                     self._emit_event(ev)
+            elif method == "antigravity/session/child_update":
+                for ev in translate_acp_child_update(params, provider=self.provider, seq_fn=self._next_seq):
+                    self._emit_event(ev)
 
     def _handle_server_request(self, rpc_id: Any, method: str, params: dict[str, Any]) -> None:
         if method == "session/request_permission":
@@ -849,22 +1174,37 @@ class AcpClient:
             with self._state_lock:
                 self._pending_permissions[request_id] = pending
 
-            ev = make_event(
-                "permission_request",
-                session_id=session_id,
-                seq=self._next_seq(),
-                provider=self.provider,
-                request_id=request_id,
-                tool_id=tool_call_id,
-                tool_call_id=tool_call_id,
-                tool_name=tool_name,
-                tool=tool_name,
-                description=description,
-                kind=tool_call.get("kind"),
-                input=tool_call.get("rawInput"),
-                options=options,
-                tool_call=tool_call,
-            )
+            if _is_interaction_question_request(tool_call, options):
+                questions = _build_questions_from_permission(tool_call, options)
+                ev = make_event(
+                    "question",
+                    session_id=session_id,
+                    seq=self._next_seq(),
+                    provider=self.provider,
+                    tool_id=tool_call_id or request_id,
+                    request_id=request_id,
+                    questions=questions,
+                    options=options,
+                    answered=False,
+                )
+            else:
+                norm_input = _normalize_acp_tool_input(tool_name, tool_call.get("rawInput"))
+                ev = make_event(
+                    "permission_request",
+                    session_id=session_id,
+                    seq=self._next_seq(),
+                    provider=self.provider,
+                    request_id=request_id,
+                    tool_id=tool_call_id,
+                    tool_call_id=tool_call_id,
+                    tool_name=tool_name,
+                    tool=tool_name,
+                    description=description,
+                    kind=tool_call.get("kind"),
+                    input=norm_input,
+                    options=options,
+                    tool_call=tool_call,
+                )
             self._emit_event(ev)
 
             pending.event.wait(timeout=self.default_permission_timeout)
@@ -909,6 +1249,7 @@ class AcpClient:
         *,
         option_id: str = "",
         outcome: dict[str, Any] | None = None,
+        feedback: str = "",
     ) -> bool:
         """Resolve an awaiting ``session/request_permission`` and send JSON-RPC response."""
         with self._state_lock:
@@ -924,6 +1265,7 @@ class AcpClient:
             decision=decision,
             option_id=option_id,
             outcome=outcome,
+            feedback=feedback,
         )
         pending.event.set()
         return True
@@ -1212,13 +1554,42 @@ class AcpSession:
         with self._lock:
             self._busy = True
         try:
-            res = self.client.session_prompt(
-                self.session_id,
-                text,
-                attachments=attachments,
-                timeout=timeout,
-            )
+            try:
+                res = self.client.session_prompt(
+                    self.session_id,
+                    text,
+                    attachments=attachments,
+                    timeout=timeout,
+                )
+            except AcpError as exc:
+                notice_fields = classify_acp_error(exc, code=exc.code)
+                if notice_fields is not None:
+                    self._handle_client_event(
+                        make_event(
+                            "notice",
+                            session_id=self.session_id,
+                            seq=self.client._next_seq(),
+                            provider=self.provider,
+                            **notice_fields,
+                        )
+                    )
+                raise
             stop_reason = str(res.get("stopReason") or "end_turn")
+            if stop_reason.lower() in ("quota_exceeded", "rate_limited", "usage_limit", "resource_exhausted"):
+                notice_fields = classify_acp_error(
+                    str(res.get("error") or res.get("message") or stop_reason),
+                    code=429,
+                )
+                if notice_fields is not None:
+                    self._handle_client_event(
+                        make_event(
+                            "notice",
+                            session_id=self.session_id,
+                            seq=self.client._next_seq(),
+                            provider=self.provider,
+                            **notice_fields,
+                        )
+                    )
             if isinstance(res.get("usage"), dict):
                 usage = res["usage"]
                 in_tok = _normalize_int_token(usage.get("inputTokens", usage.get("input_tokens")))
@@ -1273,12 +1644,14 @@ class AcpSession:
         *,
         option_id: str = "",
         outcome: dict[str, Any] | None = None,
+        feedback: str = "",
     ) -> bool:
         return self.client.respond_permission(
             request_id,
             decision,
             option_id=option_id,
             outcome=outcome,
+            feedback=feedback,
         )
 
     def close(self) -> None:

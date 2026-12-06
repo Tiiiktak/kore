@@ -397,7 +397,7 @@ export const wmStore = {
     return true
   },
 
-  // Orca-style pane maximize/restore within the active workspace.
+  // Pane maximize/restore within the active workspace.
   toggleZoom(winId: string) {
     const ws = active()
     if (!ws) return

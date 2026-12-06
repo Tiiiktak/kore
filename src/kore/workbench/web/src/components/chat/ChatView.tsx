@@ -12,7 +12,13 @@ import {
   Terminal,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import type { ChatEvent, SubagentUpdateEvent, TaskListEvent, ToolStartEvent } from '@/lib/chat/events'
+import type {
+  ChatEvent,
+  MediaAttachment,
+  SubagentUpdateEvent,
+  TaskListEvent,
+  ToolStartEvent,
+} from '@/lib/chat/events'
 import {
   chatKey,
   commitDelta,
@@ -53,6 +59,9 @@ import { BackgroundTaskRow } from './BackgroundTaskRow'
 import { TaskListCard } from './TaskListCard'
 import { QuestionCard } from './QuestionCard'
 import { NoticeRow } from './NoticeRow'
+import { AgentMessageRow } from './AgentMessageRow'
+import { PlanReviewCard } from './PlanReviewCard'
+import { MediaGallery } from './MediaGallery'
 
 export interface ChatViewProps {
   nodeIp: string
@@ -104,7 +113,14 @@ function isRemoteUpgradeError(msg: string): boolean {
 }
 
 type RenderGroup =
-  | { kind: 'user'; key: string; ts: number; text: string; attachments?: Array<Record<string, unknown>> }
+  | {
+      kind: 'user'
+      key: string
+      ts: number
+      text: string
+      attachments?: Array<Record<string, unknown>>
+      media?: MediaAttachment[]
+    }
   | { kind: 'assistant'; key: string; ts: number; events: ChatEvent[] }
 
 function groupEventsIntoTurns(events: ChatEvent[], toolStartIds: Set<string>): RenderGroup[] {
@@ -133,6 +149,7 @@ function groupEventsIntoTurns(events: ChatEvent[], toolStartIds: Set<string>): R
         ts: ev.ts,
         text: ev.text,
         attachments: ev.attachments,
+        media: ev.media,
       })
       continue
     }
@@ -250,19 +267,19 @@ export function ChatView({
   const programmaticScrollUntilRef = useRef(0)
   const pendingPrependAnchorRef = useRef<{ prevHeight: number; prevTop: number } | null>(null)
 
-  const [snappedKey, setSnappedKey] = useState<string | null>(null)
-  const isSnapped = snappedKey === key
-
   const [cancelling, setCancelling] = useState(false)
   const [handoffing, setHandoffing] = useState(false)
   const [resolvingReqId, setResolvingReqId] = useState<string | null>(null)
   const [draftActionBusy, setDraftActionBusy] = useState<'send' | 'pull' | 'clear' | null>(null)
   const [promptSubmitting, setPromptSubmitting] = useState(false)
-  const [activeSubagentId, setActiveSubagentId] = useState<string | null>(null)
-
-  useEffect(() => {
-    setActiveSubagentId(null)
-  }, [key])
+  const [activeSubagent, setActiveSubagent] = useState<{ key: string; agentId: string } | null>(
+    null,
+  )
+  const activeSubagentId = activeSubagent?.key === key ? activeSubagent.agentId : null
+  const setActiveSubagentId = useCallback(
+    (aid: string | null) => setActiveSubagent(aid ? { key, agentId: aid } : null),
+    [key],
+  )
 
   const writeScrollTop = useCallback(
     (el: HTMLDivElement, top: number, guardMs = PROGRAMMATIC_SCROLL_GUARD_MS) => {
@@ -377,7 +394,7 @@ export function ChatView({
           }
           snappedKeyRef.current = key
           snappedRef.current = true
-          setSnappedKey(key)
+          el.style.opacity = ''
         }
         return
       }
@@ -425,7 +442,6 @@ export function ChatView({
     if (!visible) {
       snappedKeyRef.current = null
       snappedRef.current = false
-      setSnappedKey((prev) => (prev === null ? prev : null))
       return
     }
 
@@ -444,6 +460,7 @@ export function ChatView({
     if (!el) return
     if (el.clientHeight === 0 && session.events.length > 0) {
       snappedRef.current = false
+      el.style.opacity = '0'
       return
     }
 
@@ -457,7 +474,7 @@ export function ChatView({
     }
     snappedKeyRef.current = key
     snappedRef.current = true
-    setSnappedKey(key)
+    el.style.opacity = ''
   }, [key, visible, session.loading, session.initialized, session.events.length, writeScrollTop])
 
   // Preserve exact scroll anchor synchronously before paint when older messages prepend
@@ -648,11 +665,16 @@ export function ChatView({
     }
   }
 
-  const handlePermission = async (requestId: string, decision: string, optionId?: string) => {
+  const handlePermission = async (
+    requestId: string,
+    decision: string,
+    optionId?: string,
+    feedback?: string,
+  ) => {
     setResolvingReqId(requestId)
     try {
-      await respondChatPermission(nodeIp, name, requestId, decision, optionId)
-      commitPermissionResolved(key, requestId, decision)
+      await respondChatPermission(nodeIp, name, requestId, decision, optionId, feedback)
+      commitPermissionResolved(key, requestId, decision, feedback)
     } catch (err) {
       toast.error('权限响应失败', {
         description: err instanceof Error ? err.message : String(err),
@@ -783,8 +805,7 @@ export function ChatView({
     (effectiveProvider === 'shell' || session.transcriptBound === false)
 
   const showUpgradeHint = Boolean(session.error && isRemoteUpgradeError(session.error))
-  const hideUntilSnapped = !isSnapped && groups.length > 0
-  const showScrollBtn = !session.pinnedBottom && !hideUntilSnapped
+  const showScrollBtn = !session.pinnedBottom && visible && session.initialized && !session.loading
 
   return (
     <div className="bg-chat-canvas absolute inset-0 flex min-w-0 flex-col overflow-hidden">
@@ -793,10 +814,7 @@ export function ChatView({
         <div
           ref={scrollRef}
           onScroll={handleScroll}
-          className={cn(
-            'scrollbar-sleek absolute inset-0 overflow-y-auto px-4 pt-5 pb-4 sm:px-6',
-            hideUntilSnapped && 'opacity-0',
-          )}
+          className="scrollbar-sleek absolute inset-0 overflow-y-auto px-4 pt-5 pb-4 sm:px-6"
         >
           <div ref={contentRef} className="mx-auto flex w-full max-w-[46rem] flex-col gap-5">
             {/* Load older messages pill */}
@@ -941,6 +959,12 @@ export function ChatView({
                       )}
                     >
                       {group.text}
+                      {group.media && group.media.length > 0 && (
+                        <MediaGallery
+                          media={group.media}
+                          className={group.text ? 'mt-2' : undefined}
+                        />
+                      )}
                       {group.attachments && group.attachments.length > 0 && (
                         <div className="mt-2 flex flex-wrap gap-1.5">
                           {group.attachments.map((att, idx) => (
@@ -1083,7 +1107,7 @@ export function ChatView({
                         }
 
                         case 'file_change':
-                          return <DiffCard key={ev.id} event={ev} />
+                          return <DiffCard key={ev.id} event={ev} hunks={ev.hunks} />
 
                         case 'background_task':
                           return <BackgroundTaskRow key={ev.id} event={ev} />
@@ -1098,11 +1122,52 @@ export function ChatView({
                             />
                           )
 
+                        case 'agent_message':
+                          return (
+                            <AgentMessageRow
+                              key={ev.id}
+                              event={ev}
+                              onOpenSubagent={(aid) => setActiveSubagentId(aid)}
+                            />
+                          )
+
+                        case 'plan_review':
+                          return (
+                            <PlanReviewCard
+                              key={ev.id}
+                              event={ev}
+                              writable={writable}
+                              submitting={Boolean(ev.request_id && resolvingReqId === ev.request_id)}
+                              onRespond={(reqId, decision, optionId, feedback) =>
+                                handlePermission(reqId, decision, optionId, feedback)
+                              }
+                            />
+                          )
+
                         case 'notice':
-                          return <NoticeRow key={ev.id} event={ev} />
+                          return (
+                            <NoticeRow
+                              key={ev.id}
+                              event={ev}
+                              onContinue={
+                                writable && !isBusy ? () => void handleSend('continue') : undefined
+                              }
+                            />
+                          )
 
                         case 'question':
-                          return <QuestionCard key={ev.id} event={ev} />
+                          return (
+                            <QuestionCard
+                              key={ev.id}
+                              event={ev}
+                              submitting={session.sending}
+                              onAnswer={
+                                writable && !ev.answered
+                                  ? (answerText) => void handleSend(answerText)
+                                  : undefined
+                              }
+                            />
+                          )
 
                         case 'permission_request':
                           return (
@@ -1111,8 +1176,8 @@ export function ChatView({
                               event={ev}
                               writable={writable}
                               submitting={resolvingReqId === ev.request_id}
-                              onRespond={(decision, optionId) =>
-                                handlePermission(ev.request_id, decision, optionId)
+                              onRespond={(decision, optionId, feedback) =>
+                                handlePermission(ev.request_id, decision, optionId, feedback)
                               }
                               onSwitchToTerminal={onSwitchToTerminal}
                             />
@@ -1157,7 +1222,7 @@ export function ChatView({
               </div>
             )}
 
-            {/* Calm Orca inline shimmer working activity line */}
+            {/* Calm inline shimmer working activity line */}
             {(session.spinner || isBusy) && (
               <div className="flex items-center gap-2 py-1 text-xs text-chat-foreground-faint">
                 <span className="relative inline-block size-1.5 shrink-0 rounded-full bg-[var(--st-busy)] text-[var(--st-busy)] kore-pulse" />
@@ -1188,7 +1253,7 @@ export function ChatView({
         )}
       </div>
 
-      {/* Orca-style docked floating composer */}
+      {/* Docked floating composer */}
       <ChatComposer
         draft={session.draft}
         onDraftChange={(text) => setDraft(key, text)}
@@ -1238,7 +1303,7 @@ export function ChatView({
         onClearTerminalDraft={handleClearTerminalDraft}
       />
 
-      {/* Orca-style slide-over Subagent Inspection Sheet */}
+      {/* Slide-over Subagent Inspection Sheet */}
       {activeSubagentId && (
         <SubagentSheet
           nodeIp={nodeIp}

@@ -1,7 +1,21 @@
-import { useState } from 'react'
-import { Bot, ChevronRight, ExternalLink, Loader2, Terminal } from 'lucide-react'
+import { useMemo, useState } from 'react'
+import {
+  Bot,
+  ChevronRight,
+  CornerDownRight,
+  ExternalLink,
+  Loader2,
+  Square,
+  Terminal,
+} from 'lucide-react'
 import type { BackgroundTaskEvent, SubagentSummary } from '@/lib/chat/events'
 import { cn } from '@/lib/utils'
+
+export type SubagentDockItem = SubagentSummary & {
+  parent_agent_id?: string
+  current_tool?: string
+  tool_uses?: number
+}
 
 function stateLabel(state: string): string {
   switch (state) {
@@ -18,23 +32,60 @@ function stateLabel(state: string): string {
   }
 }
 
+function orderWithParents(items: SubagentDockItem[]): Array<{ item: SubagentDockItem; nested: boolean }> {
+  const byId = new Map<string, SubagentDockItem>()
+  for (const sa of items) byId.set(sa.agent_id, sa)
+
+  const childrenMap = new Map<string, SubagentDockItem[]>()
+  const roots: SubagentDockItem[] = []
+  for (const sa of items) {
+    const pid = sa.parent_agent_id
+    if (pid && pid !== sa.agent_id && byId.has(pid)) {
+      const list = childrenMap.get(pid) ?? []
+      list.push(sa)
+      childrenMap.set(pid, list)
+    } else {
+      roots.push(sa)
+    }
+  }
+
+  const out: Array<{ item: SubagentDockItem; nested: boolean }> = []
+  const visited = new Set<string>()
+  const visit = (sa: SubagentDockItem, nested: boolean) => {
+    if (visited.has(sa.agent_id)) return
+    visited.add(sa.agent_id)
+    out.push({ item: sa, nested: nested || Boolean(sa.parent_agent_id) })
+    const kids = childrenMap.get(sa.agent_id)
+    if (kids) {
+      for (const k of kids) visit(k, true)
+    }
+  }
+  for (const r of roots) visit(r, false)
+  for (const sa of items) {
+    if (!visited.has(sa.agent_id)) visit(sa, Boolean(sa.parent_agent_id))
+  }
+  return out
+}
+
 export interface SubagentDockProps {
-  subagents: SubagentSummary[]
+  subagents: SubagentDockItem[]
   activeBackgroundTasks?: BackgroundTaskEvent[]
   onOpenSubagent: (agentId: string) => void
+  onStopSubagent?: (agentId: string) => void
 }
 
 /**
- * Orca-style docked Workers/Subagents strip above the ChatComposer.
- * Surfaces all subagents discovered for the current main session (even if they spawned
- * earlier in a multi-MB transcript like kore-wqf2) plus any active background tasks.
+ * Docked Workers/Subagents strip above the ChatComposer.
+ * Surfaces all subagents discovered for the current main session plus any active background tasks.
  */
 export function SubagentDock({
   subagents,
   activeBackgroundTasks = [],
   onOpenSubagent,
+  onStopSubagent,
 }: SubagentDockProps) {
   const [open, setOpen] = useState(false)
+  const orderedSubagents = useMemo(() => orderWithParents(subagents), [subagents])
   const totalSubagents = subagents.length
   const totalBg = activeBackgroundTasks.length
   if (totalSubagents === 0 && totalBg === 0) return null
@@ -89,61 +140,103 @@ export function SubagentDock({
       {open && (
         <div className="scrollbar-sleek max-h-48 overflow-y-auto border-t border-border/60 p-1.5">
           <div className="flex flex-col gap-0.5">
-            {subagents.map((sa) => {
+            {orderedSubagents.map(({ item: sa, nested }) => {
               const working = sa.state === 'working'
               const failed = sa.state === 'failed'
+              const canStop = Boolean(working && onStopSubagent)
+              const liveSubtitle =
+                working && sa.current_tool
+                  ? `正在执行 ${sa.current_tool}…`
+                  : sa.description || ''
+              const hasToolsCount =
+                typeof sa.tool_uses === 'number' && Number.isFinite(sa.tool_uses) && sa.tool_uses > 0
+
               return (
-                <button
+                <div
                   key={sa.agent_id}
-                  type="button"
-                  disabled={!sa.has_transcript}
-                  onClick={() => sa.has_transcript && onOpenSubagent(sa.agent_id)}
                   className={cn(
-                    'flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors',
-                    sa.has_transcript
-                      ? 'cursor-pointer hover:bg-accent/70'
-                      : 'cursor-default opacity-70',
+                    'flex items-center gap-1 rounded-lg transition-colors',
+                    nested && 'ml-4 border-l border-border/60 pl-1.5',
+                    sa.has_transcript ? 'hover:bg-accent/70' : 'opacity-70',
                   )}
                 >
-                  <span
+                  <button
+                    type="button"
+                    disabled={!sa.has_transcript}
+                    onClick={() => sa.has_transcript && onOpenSubagent(sa.agent_id)}
                     className={cn(
-                      'relative inline-block size-1.5 shrink-0 rounded-full',
-                      working
-                        ? 'bg-[var(--st-busy)] text-[var(--st-busy)] kore-pulse'
-                        : failed
-                          ? 'bg-destructive'
-                          : 'bg-[var(--ok)]',
+                      'flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs',
+                      sa.has_transcript ? 'cursor-pointer' : 'cursor-default',
                     )}
-                  />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className="truncate font-medium text-chat-foreground">
-                        {sa.label || sa.name || sa.agent_id}
-                      </span>
-                      {sa.agent_type && sa.agent_type !== sa.label && (
-                        <span className="shrink-0 rounded bg-muted px-1 py-0.5 font-mono text-[10px] text-chat-foreground-faint">
-                          {sa.agent_type}
-                        </span>
+                  >
+                    {nested && (
+                      <CornerDownRight
+                        aria-hidden
+                        className="size-3 shrink-0 text-chat-foreground-faint/70"
+                      />
+                    )}
+                    <span
+                      className={cn(
+                        'relative inline-block size-1.5 shrink-0 rounded-full',
+                        working
+                          ? 'bg-[var(--st-busy)] text-[var(--st-busy)] kore-pulse'
+                          : failed
+                            ? 'bg-destructive'
+                            : 'bg-[var(--ok)]',
                       )}
-                      {sa.model && (
-                        <span className="hidden shrink-0 font-mono text-[10px] text-chat-foreground-faint md:inline">
-                          {sa.model}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate font-medium text-chat-foreground">
+                          {sa.label || sa.name || sa.agent_id}
                         </span>
+                        {sa.agent_type && sa.agent_type !== sa.label && (
+                          <span className="shrink-0 rounded bg-muted px-1 py-0.5 font-mono text-[10px] text-chat-foreground-faint">
+                            {sa.agent_type}
+                          </span>
+                        )}
+                        {hasToolsCount && (
+                          <span className="shrink-0 font-mono text-[10px] tabular-nums text-chat-foreground-faint">
+                            {sa.tool_uses} 工具
+                          </span>
+                        )}
+                        {sa.model && (
+                          <span className="hidden shrink-0 font-mono text-[10px] text-chat-foreground-faint md:inline">
+                            {sa.model}
+                          </span>
+                        )}
+                      </div>
+                      {liveSubtitle && (
+                        <div
+                          className={cn(
+                            'truncate text-[11px] text-chat-foreground-faint',
+                            working && sa.current_tool && 'font-mono',
+                          )}
+                        >
+                          {liveSubtitle}
+                        </div>
                       )}
                     </div>
-                    {sa.description && (
-                      <div className="truncate text-[11px] text-chat-foreground-faint">
-                        {sa.description}
-                      </div>
+                    <span className="shrink-0 text-[11px] tabular-nums text-chat-foreground-faint">
+                      {stateLabel(sa.state)}
+                    </span>
+                    {sa.has_transcript && (
+                      <ExternalLink className="size-3 shrink-0 text-chat-foreground-faint" />
                     )}
-                  </div>
-                  <span className="shrink-0 text-[11px] tabular-nums text-chat-foreground-faint">
-                    {stateLabel(sa.state)}
-                  </span>
-                  {sa.has_transcript && (
-                    <ExternalLink className="size-3 shrink-0 text-chat-foreground-faint" />
+                  </button>
+
+                  {canStop && (
+                    <button
+                      type="button"
+                      onClick={() => onStopSubagent?.(sa.agent_id)}
+                      title="停止子 Agent"
+                      aria-label={`停止子 Agent ${sa.label || sa.agent_id}`}
+                      className="mr-1.5 flex size-6 shrink-0 items-center justify-center rounded-md text-chat-foreground-faint transition-colors hover:bg-destructive/10 hover:text-destructive"
+                    >
+                      <Square className="size-2.5 fill-current" />
+                    </button>
                   )}
-                </button>
+                </div>
               )
             })}
 

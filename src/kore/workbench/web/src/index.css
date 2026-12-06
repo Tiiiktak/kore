@@ -16,7 +16,7 @@
 /* touch screens have no hover: anything revealed on hover must be shown outright there */
 @custom-variant touch (@media (hover: none));
 
-/* Text shimmer custom properties (ported from Orca text-shimmer.css) */
+/* Text shimmer custom properties */
 @property --shimmer-angle {
   syntax: '<angle>';
   inherits: true;
@@ -31,7 +31,7 @@
   inherits: false;
 }
 
-/* Kore + Orca design tokens exposed as Tailwind v4 utilities. */
+/* Kore design tokens exposed as Tailwind v4 utilities. */
 @theme inline {
     --font-sans: 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC',
       'Microsoft YaHei', 'Noto Sans CJK SC', Roboto, Helvetica, Arial, sans-serif;
@@ -61,14 +61,14 @@
     --color-st-done-bg: var(--st-done-bg);
     --color-st-dead-bg: var(--st-dead-bg);
 
-    /* Orca recessed app canvas & sidebar surfaces */
+    /* Recessed app canvas & sidebar surfaces */
     --color-app-canvas: var(--app-canvas);
     --color-worktree-sidebar: var(--worktree-sidebar);
     --color-worktree-sidebar-foreground: var(--worktree-sidebar-foreground);
     --color-worktree-sidebar-accent: var(--worktree-sidebar-accent);
     --color-worktree-sidebar-border: var(--worktree-sidebar-border);
 
-    /* Orca color-mix chat tokens */
+    /* Color-mix chat tokens */
     --color-chat-canvas: var(--chat-canvas);
     --color-chat-pane: var(--chat-pane);
     --color-chat-sheet: var(--chat-sheet);
@@ -144,7 +144,7 @@
 :root {
     color-scheme: light;
     --radius: 0.5rem;
-    /* Orca recessed neutral canvas vs elevated crisp white cards */
+    /* Recessed neutral canvas vs elevated crisp white cards */
     --app-canvas: #f3f3f4;
     --background: #f3f3f4;
     --foreground: #141416;
@@ -170,7 +170,7 @@
     --segment-active: #ffffff;
     --segment-active-border: rgba(0, 0, 0, 0.08);
 
-    /* Orca multi-pane layout & divider metrics */
+    /* Multi-pane layout & divider metrics */
     --pane-card-gap: 6px;
     --divider-grab-reach: 7px;
     --pane-card-border: rgb(24 24 27 / 0.11);
@@ -178,7 +178,7 @@
     --split-divider: #868690;
     --split-divider-hover: #71717a;
 
-    /* Orca chat mix percentages (light) */
+    /* Chat mix percentages (light) */
     --chat-canvas-mix: 0%;
     --chat-sheet-mix: 0%;
     --chat-foreground-mix: 88%;
@@ -241,7 +241,7 @@
     --chart-4: #9a6700;
     --chart-5: #bf3989;
 
-    /* Orca recessed left rail */
+    /* Recessed left rail */
     --worktree-sidebar: #f6f6f7;
     --worktree-sidebar-foreground: #141416;
     --worktree-sidebar-accent: #e8e8ec;
@@ -259,7 +259,7 @@
 
 .dark {
     color-scheme: dark;
-    /* Orca crisp neutral obsidian hierarchy */
+    /* Crisp neutral obsidian hierarchy */
     --app-canvas: #0e0e10;
     --background: #0e0e10;
     --foreground: #f0f0f2;
@@ -285,13 +285,13 @@
     --segment-active: #2c2c32;
     --segment-active-border: rgba(255, 255, 255, 0.1);
 
-    /* Orca multi-pane borders & divider tones (dark) */
+    /* Multi-pane borders & divider tones (dark) */
     --pane-card-border: rgb(255 255 255 / 0.08);
     --pane-card-border-active: rgb(255 255 255 / 0.24);
     --split-divider: #71717a;
     --split-divider-hover: #a1a1aa;
 
-    /* Orca chat mix percentages (dark) */
+    /* Chat mix percentages (dark) */
     --chat-canvas-mix: 2%;
     --chat-sheet-mix: 3%;
     --chat-foreground-mix: 88%;
@@ -351,7 +351,7 @@
     --chart-4: #d29922;
     --chart-5: #bf3989;
 
-    /* Orca recessed left rail (dark) */
+    /* Recessed left rail (dark) */
     --worktree-sidebar: #131316;
     --worktree-sidebar-foreground: #f0f0f2;
     --worktree-sidebar-accent: #222226;
@@ -367,7 +367,7 @@
     --sidebar-ring: #71717a;
 }
 
-/* Re-evaluate Orca color-mix chat tokens in both light and dark themes.
+/* Re-evaluate color-mix chat tokens in both light and dark themes.
    Anchored on --card so chat panes sit crisply on elevated floating cards above --app-canvas. */
 :root,
 .dark {
@@ -499,7 +499,7 @@
   }
 }
 
-/* ---- Orca Shimmer Utilities (text-shimmer.css) ---- */
+/* ---- Text Shimmer Utilities ---- */
 @utility shimmer {
   --_spread: var(--shimmer-spread, calc(3ch + 40px));
   --_base: currentColor;
@@ -569,7 +569,7 @@
   --shimmer-angle: calc(--value(integer) * 1deg);
 }
 
-/* ---- Orca Sleek Scrollbar (scrollbar-sleek.css) ---- */
+/* ---- Sleek Scrollbar ---- */
 .scrollbar-sleek {
   scrollbar-width: thin;
   scrollbar-color: color-mix(in srgb, var(--muted-foreground, #737373) 34%, transparent) transparent;
@@ -605,7 +605,7 @@
   scrollbar-color: color-mix(in srgb, var(--muted-foreground, #737373) 48%, transparent) transparent;
 }
 
-/* ---- Orca Floating Pane Cards, Dividers & Drag-to-Split Overlay ---- */
+/* ---- Floating Pane Cards, Dividers & Drag-to-Split Overlay ---- */
 .pane-card {
   border: 1px solid var(--pane-card-border);
   border-radius: var(--radius-md);
@@ -792,7 +792,7 @@
   }
 }
 
-/* ---- Orca Rail, Tab-Bar & Sidebar Resizer Tokens ---- */
+/* ---- Shell Rail, Tab-Bar & Sidebar Resizer Tokens ---- */
 :root {
   --tab-bar: #ededf0;
   --tab-active: #ffffff;
@@ -807,7 +807,7 @@
   --sidebar-resizer-hover: rgba(163, 113, 247, 0.6);
 }
 
-.orca-sidebar-resizer {
+.shell-sidebar-resizer {
   position: absolute;
   top: 0;
   bottom: 0;
@@ -817,7 +817,7 @@
   background: transparent;
 }
 
-.orca-sidebar-resizer::after {
+.shell-sidebar-resizer::after {
   content: '';
   position: absolute;
   top: 0;
@@ -829,7 +829,7 @@
   transition: background-color 140ms ease;
 }
 
-.orca-sidebar-resizer:hover::after,
-.orca-sidebar-resizer[data-dragging='true']::after {
+.shell-sidebar-resizer:hover::after,
+.shell-sidebar-resizer[data-dragging='true']::after {
   background: var(--sidebar-resizer-hover);
 }

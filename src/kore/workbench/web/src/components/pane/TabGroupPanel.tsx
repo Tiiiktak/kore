@@ -585,7 +585,7 @@ export function TabGroupPanel({
         {/* Transparent drag shield during active Kore drags so xterm/iframes never swallow drops */}
         {dragActive && !hidden && <div className="absolute inset-0 z-30" aria-hidden="true" />}
 
-        {/* Orca 5-zone translucent blue drop overlay */}
+        {/* 5-zone translucent blue drop overlay */}
         {dropZone && !hidden && (
           <div
             aria-hidden="true"

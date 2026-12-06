@@ -602,12 +602,21 @@ def test_agy_transcript_adapter_full_flow():
     # User request body extracted cleanly without metadata tags
     assert events[0]["text"] == "Summarize README.md and run tests"
 
-    # JSON-stringified tool args decoded
+    # JSON-stringified tool args decoded + normalized canonical keys
     ts1, ts2 = events[2], events[3]
     assert ts1["name"] == "read_file"
-    assert ts1["input"] == {"Path": "/work/README.md", "StartLine": 1, "EndLine": 50}
+    assert ts1["input"] == {
+        "Path": "/work/README.md",
+        "StartLine": 1,
+        "EndLine": 50,
+        "file_path": "/work/README.md",
+    }
     assert ts2["name"] == "run_command"
-    assert ts2["input"] == {"CommandLine": "pytest -q", "BypassSandbox": False}
+    assert ts2["input"] == {
+        "CommandLine": "pytest -q",
+        "BypassSandbox": False,
+        "command": "pytest -q",
+    }
 
     # FIFO pairing of GENERIC tool results + header stripping + truncated flag
     tr1, tr2 = events[5], events[6]
@@ -730,7 +739,7 @@ def test_codex_transcript_adapter_full_flow():
         "usage",
         "assistant_message",
         "turn_end",
-        "error",
+        "notice",
     ]
 
     assert events[2]["tool_id"] == "call_git_1"
@@ -739,7 +748,8 @@ def test_codex_transcript_adapter_full_flow():
     assert events[3]["is_error"] is True
     assert events[4]["cache_read_tokens"] == 200
     assert events[5]["model"] == "o4-mini"
-    assert events[7]["message"] == "interrupted"
+    assert events[7]["kind"] == "interrupted"
+    assert events[7]["detail"] == "interrupted"
 
 
 # ------------------------------------------------------------------ registry & end-to-end
@@ -1271,7 +1281,7 @@ def test_read_chat_history_multimegabyte_noisy_reverse_chunks_exact_pagination(t
 
 
 
-# ------------------------------------------------------------------ Orca-aligned structured events & isolation
+# ------------------------------------------------------------------ Structured events & subagent isolation
 
 
 def test_claude_task_notifications_and_system_preamble_never_emit_user_message():

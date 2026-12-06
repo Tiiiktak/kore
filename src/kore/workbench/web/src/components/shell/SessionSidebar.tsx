@@ -96,7 +96,7 @@ function providerMicroLabel(provider?: string): { text: string; cls: string } {
   return { text: p.slice(0, 8), cls: 'text-muted-foreground/75' }
 }
 
-export function OrcaSidebar({
+export function SessionSidebar({
   mobile = false,
   onAfterSelect,
 }: {
@@ -625,7 +625,7 @@ export function OrcaSidebar({
             startWRef.current = pane.leftWidth
             setDraggingResize(true)
           }}
-          className="orca-sidebar-resizer -right-[2px]"
+          className="shell-sidebar-resizer -right-[2px]"
         />
       )}
 

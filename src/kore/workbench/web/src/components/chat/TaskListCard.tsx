@@ -99,7 +99,7 @@ function TaskRow({ task, prefix }: { task: TaskListItem; prefix?: string }) {
 }
 
 /**
- * Orca-style TaskList display (`TodoWrite` / `TaskCreate` / `TaskUpdate` / `update_steps`).
+ * Structured TaskList display (`TodoWrite` / `TaskCreate` / `TaskUpdate` / `update_steps`).
  * - `inline`: shows diffed updates (when previous list exists) + expandable full checklist.
  * - `composer`: compact collapsible strip docked above the composer showing `completed/total`.
  */

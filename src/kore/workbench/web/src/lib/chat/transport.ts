@@ -122,6 +122,7 @@ export async function respondChatPermission(
   requestId: string,
   decision: string,
   optionId?: string,
+  feedback?: string,
 ): Promise<ChatActionResponse> {
   const body: {
     node_ip: string
@@ -129,6 +130,7 @@ export async function respondChatPermission(
     request_id: string
     decision: string
     option_id?: string
+    feedback?: string
   } = {
     node_ip: nodeIp,
     name,
@@ -136,6 +138,7 @@ export async function respondChatPermission(
     decision,
   }
   if (optionId) body.option_id = optionId
+  if (feedback && feedback.trim()) body.feedback = feedback.trim()
   return chatPost<ChatActionResponse>('/api/kore/chat/permission', 'chat-permission', body)
 }
 

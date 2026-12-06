@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { AlertTriangle, Bot, ChevronUp, Loader2, RotateCw, X } from 'lucide-react'
+import { AlertTriangle, Bot, ChevronUp, Loader2, RotateCw, Square, X } from 'lucide-react'
 import type { ChatEvent, SubagentSummary, ToolResultEvent, ToolStartEvent } from '@/lib/chat/events'
 import { fetchSubagentHistory } from '@/lib/chat/transport'
 import { cn } from '@/lib/utils'
@@ -12,21 +12,31 @@ import { BackgroundTaskRow } from './BackgroundTaskRow'
 import { TaskListCard } from './TaskListCard'
 import { NoticeRow } from './NoticeRow'
 import { QuestionCard } from './QuestionCard'
+import { AgentMessageRow } from './AgentMessageRow'
+import { PlanReviewCard } from './PlanReviewCard'
+import { MediaGallery } from './MediaGallery'
+
+export type SubagentSheetItem = SubagentSummary & {
+  parent_agent_id?: string
+  current_tool?: string
+  tool_uses?: number
+}
 
 export interface SubagentSheetProps {
   nodeIp: string
   sessionName: string
   pane?: string
   agentId: string
-  subagents: SubagentSummary[]
+  subagents: SubagentSheetItem[]
   onSelectAgent: (agentId: string) => void
+  onStopSubagent?: (agentId: string) => void
   onClose: () => void
 }
 
 /**
- * Orca-style slide-over Subagent inspection sheet anchored inside the ChatView pane.
+ * Slide-over subagent inspection sheet anchored inside the ChatView pane.
  * Loads and renders a subagent's own isolated JSONL transcript via `/api/kore/chat/subagent`
- * without ever mixing subagent turns into the main agent's conversation stream.
+ * without mixing subagent turns into the main agent's conversation stream.
  */
 export function SubagentSheet({
   nodeIp,
@@ -35,10 +45,12 @@ export function SubagentSheet({
   agentId,
   subagents,
   onSelectAgent,
+  onStopSubagent,
   onClose,
 }: SubagentSheetProps) {
   const [events, setEvents] = useState<ChatEvent[]>([])
-  const [loading, setLoading] = useState(true)
+  const [refreshNonce, setRefreshNonce] = useState(0)
+  const [loadedSig, setLoadedSig] = useState('')
   const [loadingMore, setLoadingMore] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [hasMore, setHasMore] = useState(false)
@@ -46,40 +58,51 @@ export function SubagentSheet({
   const scrollRef = useRef<HTMLDivElement>(null)
   const sheetRef = useRef<HTMLDivElement>(null)
 
+  const currentSig = `${nodeIp}|${sessionName}|${pane || ''}|${agentId}|${refreshNonce}`
+  const loading = loadedSig !== currentSig
+
   const currentMeta = useMemo(
     () => subagents.find((s) => s.agent_id === agentId),
     [subagents, agentId],
   )
 
-  const loadInitial = useCallback(async () => {
-    setLoading(true)
+  const triggerReload = useCallback(() => {
     setError(null)
-    try {
-      const resp = await fetchSubagentHistory(nodeIp, sessionName, agentId, {
-        limit: 50,
-        pane,
-      })
-      if (!resp.ok) {
-        setError(resp.error || '无法读取子 Agent 会话记录')
-        setEvents([])
-        setHasMore(false)
-        setNextBeforeOffset(null)
-      } else {
-        setEvents(resp.events || [])
-        setHasMore(Boolean(resp.has_more))
-        setNextBeforeOffset(resp.next_before_offset ?? null)
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-      setEvents([])
-    } finally {
-      setLoading(false)
-    }
-  }, [nodeIp, sessionName, agentId, pane])
+    setRefreshNonce((n) => n + 1)
+  }, [])
 
   useEffect(() => {
-    void loadInitial()
-  }, [loadInitial])
+    let cancelled = false
+    fetchSubagentHistory(nodeIp, sessionName, agentId, {
+      limit: 50,
+      pane,
+    })
+      .then((resp) => {
+        if (cancelled) return
+        if (!resp.ok) {
+          setError(resp.error || '无法读取子 Agent 会话记录')
+          setEvents([])
+          setHasMore(false)
+          setNextBeforeOffset(null)
+        } else {
+          setError(null)
+          setEvents(resp.events || [])
+          setHasMore(Boolean(resp.has_more))
+          setNextBeforeOffset(resp.next_before_offset ?? null)
+        }
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return
+        setError(err instanceof Error ? err.message : String(err))
+        setEvents([])
+      })
+      .finally(() => {
+        if (!cancelled) setLoadedSig(currentSig)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [nodeIp, sessionName, agentId, pane, currentSig])
 
   useEffect(() => {
     sheetRef.current?.focus({ preventScroll: true })
@@ -140,6 +163,13 @@ export function SubagentSheet({
     [subagents],
   )
 
+  const isWorking = currentMeta?.state === 'working'
+  const canStop = Boolean(isWorking && onStopSubagent)
+  const hasToolUses =
+    typeof currentMeta?.tool_uses === 'number' &&
+    Number.isFinite(currentMeta.tool_uses) &&
+    currentMeta.tool_uses > 0
+
   return (
     <>
       {/* Backdrop scrim */}
@@ -149,7 +179,7 @@ export function SubagentSheet({
         className="absolute inset-0 z-30 bg-black/35 backdrop-blur-[1px]"
       />
 
-      {/* Slide-up sheet (82% of chat pane, min 320px) */}
+      {/* Slide-up sheet (84% of chat pane, min 320px) */}
       <div
         ref={sheetRef}
         role="dialog"
@@ -182,6 +212,11 @@ export function SubagentSheet({
                       {currentMeta.agent_type}
                     </span>
                   )}
+                {hasToolUses && (
+                  <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-chat-foreground-faint">
+                    · {currentMeta?.tool_uses} 次工具
+                  </span>
+                )}
                 {currentMeta?.model && (
                   <span className="hidden shrink-0 font-mono text-[10.5px] text-chat-foreground-faint sm:inline">
                     · {currentMeta.model}
@@ -189,15 +224,28 @@ export function SubagentSheet({
                 )}
               </div>
               <div className="truncate font-mono text-[10.5px] text-chat-foreground-faint">
-                子 Agent 独立会话 · {agentId}
+                {isWorking && currentMeta?.current_tool
+                  ? `正在执行 ${currentMeta.current_tool}… · ${agentId}`
+                  : `子 Agent 独立会话 · ${agentId}`}
               </div>
             </div>
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
+            {canStop && (
+              <button
+                type="button"
+                onClick={() => onStopSubagent?.(agentId)}
+                aria-label="停止子 Agent"
+                title="停止子 Agent"
+                className="flex size-7 items-center justify-center rounded-md text-chat-foreground-faint transition-colors hover:bg-destructive/10 hover:text-destructive"
+              >
+                <Square className="size-3 fill-current" />
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => void loadInitial()}
+              onClick={triggerReload}
               aria-label="刷新子会话"
               title="刷新子会话"
               className="flex size-7 items-center justify-center rounded-md text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground"
@@ -295,7 +343,7 @@ export function SubagentSheet({
                     type="button"
                     size="sm"
                     variant="outline"
-                    onClick={() => void loadInitial()}
+                    onClick={triggerReload}
                     className="mt-2 h-7 text-xs"
                   >
                     重试
@@ -321,6 +369,9 @@ export function SubagentSheet({
                     <div key={ev.id} className="flex justify-end">
                       <div className="max-w-[85%] rounded-2xl border border-chat-user-border bg-chat-user-surface px-3.5 py-2 text-[13px] leading-relaxed whitespace-pre-wrap break-words text-chat-foreground-strong">
                         {ev.text}
+                        {ev.media && ev.media.length > 0 && (
+                          <MediaGallery media={ev.media} className="mt-2" />
+                        )}
                       </div>
                     </div>
                   )
@@ -368,7 +419,7 @@ export function SubagentSheet({
                   )
                 }
                 case 'file_change':
-                  return <DiffCard key={ev.id} event={ev} />
+                  return <DiffCard key={ev.id} event={ev} hunks={ev.hunks} />
                 case 'background_task':
                   return <BackgroundTaskRow key={ev.id} event={ev} />
                 case 'task_list':
@@ -377,6 +428,16 @@ export function SubagentSheet({
                   return <NoticeRow key={ev.id} event={ev} />
                 case 'question':
                   return <QuestionCard key={ev.id} event={ev} />
+                case 'agent_message':
+                  return (
+                    <AgentMessageRow
+                      key={ev.id}
+                      event={ev}
+                      onOpenSubagent={(aid) => onSelectAgent(aid)}
+                    />
+                  )
+                case 'plan_review':
+                  return <PlanReviewCard key={ev.id} event={ev} />
                 case 'error':
                   return (
                     <div

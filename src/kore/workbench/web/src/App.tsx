@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import { Columns2, LayoutGrid, Menu, Plus, X } from 'lucide-react'
-import { AppRail } from '@/components/orca/AppRail'
-import { OrcaSidebar } from '@/components/orca/OrcaSidebar'
-import { OrcaRightSidebar } from '@/components/orca/OrcaRightSidebar'
-import { FloatingTerminalDrawer } from '@/components/orca/FloatingTerminalDrawer'
+import { AppRail } from '@/components/shell/AppRail'
+import { SessionSidebar } from '@/components/shell/SessionSidebar'
+import { InspectorSidebar } from '@/components/shell/InspectorSidebar'
+import { FloatingTerminalDrawer } from '@/components/shell/FloatingTerminalDrawer'
 import { TabGroupStage } from '@/components/pane/TabGroupStage'
 import { Overview, type OpenPayload } from '@/components/overview/Overview'
 import { NewSessionDialog } from '@/components/overview/NewSessionDialog'
@@ -42,7 +42,7 @@ function Shell() {
 
   useNotifier()
 
-  // Global Orca workspace shortcuts: ⌘B (left sidebar), ⌘\ (right inspector), ⌘J (floating terminal)
+  // Global workspace shortcuts: ⌘B (left sidebar), ⌘\ (right inspector), ⌘J (floating terminal)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return
@@ -96,7 +96,7 @@ function Shell() {
   }, [roster])
 
   // Auto-bootstrap on first roster arrival when there are 0 open tabs so the user immediately
-  // lands in a live Orca multi-pane workbench.
+  // lands in a live multi-pane workbench.
   useEffect(() => {
     if (bootstrappedRef.current) return
     if (!roster || roster.ok === false) return
@@ -250,7 +250,7 @@ function Shell() {
             )}
           </main>
 
-          {/* Slide-over OrcaSidebar drawer */}
+          {/* Slide-over SessionSidebar drawer */}
           {mobileMenuOpen && (
             <div
               className="fixed inset-0 z-40 flex bg-black/45 backdrop-blur-[1px]"
@@ -260,7 +260,7 @@ function Shell() {
                 className="relative flex h-full w-[min(300px,85vw)] shadow-2xl"
                 onClick={(e) => e.stopPropagation()}
               >
-                <OrcaSidebar mobile onAfterSelect={() => setMobileMenuOpen(false)} />
+                <SessionSidebar mobile onAfterSelect={() => setMobileMenuOpen(false)} />
                 <button
                   type="button"
                   onClick={() => setMobileMenuOpen(false)}
@@ -282,7 +282,7 @@ function Shell() {
     <>
       <div className="bg-[var(--app-canvas)] flex h-dvh w-screen overflow-hidden">
         <AppRail />
-        {pane.mainMode === 'workbench' && pane.leftOpen && <OrcaSidebar />}
+        {pane.mainMode === 'workbench' && pane.leftOpen && <SessionSidebar />}
         <main className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
           {pane.mainMode === 'overview' ? (
             <Overview onOpen={openSession} />
@@ -290,7 +290,7 @@ function Shell() {
             <TabGroupStage />
           )}
         </main>
-        {pane.mainMode === 'workbench' && pane.rightOpen && <OrcaRightSidebar />}
+        {pane.mainMode === 'workbench' && pane.rightOpen && <InspectorSidebar />}
       </div>
       {globalDialogs}
     </>

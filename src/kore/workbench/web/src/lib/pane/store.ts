@@ -24,7 +24,7 @@ import type {
   TabGroup,
 } from './types'
 
-const STORAGE_KEY = 'kore.orca.v1'
+const STORAGE_KEY = 'kore.workbench.v1'
 
 const DEFAULT_LEFT_WIDTH = 252
 const DEFAULT_RIGHT_WIDTH = 296

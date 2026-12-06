@@ -86,7 +86,7 @@ const TABS: Array<{ id: RightInspectorTab; label: string; icon: typeof Folder }>
   { id: 'node', label: '节点', icon: Server },
 ]
 
-export function OrcaRightSidebar() {
+export function InspectorSidebar() {
   const pane = usePaneState()
   const { roster } = useRosterCtx()
   const sysinfo = useSysinfo()
@@ -168,7 +168,7 @@ export function OrcaRightSidebar() {
           startWRef.current = pane.rightWidth
           setDraggingResize(true)
         }}
-        className="orca-sidebar-resizer -left-[2px]"
+        className="shell-sidebar-resizer -left-[2px]"
       />
 
       {/* Top 3-tab segmented strip */}

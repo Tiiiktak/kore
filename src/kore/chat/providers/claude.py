@@ -19,17 +19,47 @@ _NOISE_TYPES = frozenset({
     "atis-latch",
     "progress",
     "file-history-snapshot",
+    "file-history-delta",
     "mode",
     "permission-mode",
     "tools-used",
+    "ai-title",
 })
 
 _SYSTEM_REMINDER_RE = re.compile(
     r"<system-reminder>.*?</system-reminder>",
     flags=re.DOTALL | re.IGNORECASE,
 )
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _CMD_NAME_RE = re.compile(r"<command-name>(/[^<]+)</command-name>")
 _CMD_ARGS_RE = re.compile(r"<command-args>(.*?)</command-args>", flags=re.DOTALL)
+_BASH_INPUT_RE = re.compile(r"<bash-input>(.*?)</bash-input>", flags=re.DOTALL | re.IGNORECASE)
+_BASH_STDOUT_RE = re.compile(r"<bash-stdout>(.*?)</bash-stdout>", flags=re.DOTALL | re.IGNORECASE)
+_BASH_STDERR_RE = re.compile(r"<bash-stderr>(.*?)</bash-stderr>", flags=re.DOTALL | re.IGNORECASE)
+_LOCAL_CMD_STDOUT_RE = re.compile(
+    r"<local-command-stdout>(.*?)</local-command-stdout>",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+_LOCAL_CMD_STDERR_RE = re.compile(
+    r"<local-command-stderr>(.*?)</local-command-stderr>",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+_LOCAL_CMD_CAVEAT_RE = re.compile(
+    r"<local-command-caveat>.*?</local-command-caveat>",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+_TEAMMATE_MSG_RE = re.compile(
+    r"<teammate-message\b([^>]*)>(.*?)</teammate-message>",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+_XML_ATTR_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*(?:"([^"]*)"|\'([^\']*)\')')
+_IMAGE_SOURCE_RE = re.compile(r"\[Image:\s*source:\s*([^\]]+)\]", flags=re.IGNORECASE)
+_RESET_AT_RE = re.compile(
+    r"\bresets?\s+(?:at\s+)?([A-Za-z0-9:,\s()/_+-]{3,60}?)(?:\.|\n|$)",
+    flags=re.IGNORECASE,
+)
+
+_MAX_INLINE_IMAGE_B64 = 512 * 1024
 
 _INTERRUPTED_RE = re.compile(
     r"^\s*\[Request interrupted by user\b",
@@ -75,14 +105,25 @@ _STRUCTURED_TOOLS = frozenset({
     "TaskCreate",
     "TaskUpdate",
     "AskUserQuestion",
+    "SendMessage",
+    "EnterPlanMode",
+    "ExitPlanMode",
+    "TaskStop",
 })
+
+
+def _strip_ansi(text: str) -> str:
+    if not text:
+        return ""
+    return _ANSI_ESCAPE_RE.sub("", text)
 
 
 def _strip_system_reminders(text: str) -> str:
     """Remove <system-reminder> and local-command boilerplate from user display text."""
     if not text:
         return ""
-    cleaned = _SYSTEM_REMINDER_RE.sub("", text).strip()
+    cleaned = _SYSTEM_REMINDER_RE.sub("", text)
+    cleaned = _LOCAL_CMD_CAVEAT_RE.sub("", cleaned).strip()
     if not cleaned:
         return ""
     m = _CMD_NAME_RE.search(cleaned)
@@ -94,6 +135,7 @@ def _strip_system_reminders(text: str) -> str:
     if cleaned.startswith((
         "<local-command-caveat>",
         "<local-command-stdout>",
+        "<local-command-stderr>",
         "<command-message>",
         "Caveat: The messages below",
     )):
@@ -238,7 +280,7 @@ def _record_key(record: dict[str, Any]) -> str:
     return f"{rtype}:{ts}:{json.dumps(record, sort_keys=True, ensure_ascii=False)[:256]}"
 
 
-# ------------------------------------------------------------------ Shared Orca-aligned helpers
+# ------------------------------------------------------------------ Shared Claude transcript helpers
 
 
 def _is_sidechain_or_subagent_record(record: dict[str, Any]) -> bool:
@@ -253,7 +295,7 @@ def _is_sidechain_or_subagent_record(record: dict[str, Any]) -> bool:
 
 
 def _is_injected_user_record(record: dict[str, Any]) -> bool:
-    """Return True if a user record is synthetic/meta/compact-summary (Orca parity)."""
+    """Return True if a user record is synthetic, meta, or a compaction summary."""
     return (
         record.get("isMeta") is True
         or record.get("isSynthetic") is True
@@ -283,7 +325,7 @@ def _is_task_notification_text(record: dict[str, Any], text: str = "") -> bool:
 
 
 def _unwrap_queued_prompt_attachment(record: dict[str, Any]) -> dict[str, Any] | None:
-    """Decode human-authored queued_command prompt attachments as user records (Orca parity)."""
+    """Decode human-authored queued_command prompt attachments as user records."""
     if record.get("type") != "attachment":
         return None
     att = record.get("attachment")
@@ -329,11 +371,24 @@ def _parse_task_notification_xml(text: str) -> list[dict[str, Any]]:
     for match in _TASK_NOTIF_BLOCK_RE.finditer(text or ""):
         body = match.group(1)
         usage_body = _extract_xml_tag(body, "usage")
+        subagent_tokens = (
+            _parse_int_opt(_extract_xml_tag(usage_body, "subagent_tokens"))
+            or _parse_int_opt(_extract_xml_tag(usage_body, "subagent-tokens"))
+            or _parse_int_opt(_extract_xml_tag(body, "subagent_tokens"))
+            or _parse_int_opt(_extract_xml_tag(body, "subagent-tokens"))
+        )
         tokens = (
             _parse_int_opt(_extract_xml_tag(usage_body, "total_tokens"))
             or _parse_int_opt(_extract_xml_tag(usage_body, "total-tokens"))
             or _parse_int_opt(_extract_xml_tag(body, "total_tokens"))
             or _parse_int_opt(_extract_xml_tag(body, "total-tokens"))
+            or subagent_tokens
+        )
+        tool_uses = (
+            _parse_int_opt(_extract_xml_tag(usage_body, "tool_uses"))
+            or _parse_int_opt(_extract_xml_tag(usage_body, "tool-uses"))
+            or _parse_int_opt(_extract_xml_tag(body, "tool_uses"))
+            or _parse_int_opt(_extract_xml_tag(body, "tool-uses"))
         )
         duration_ms = (
             _parse_int_opt(_extract_xml_tag(usage_body, "duration_ms"))
@@ -341,17 +396,338 @@ def _parse_task_notification_xml(text: str) -> list[dict[str, Any]]:
             or _parse_int_opt(_extract_xml_tag(body, "duration_ms"))
             or _parse_int_opt(_extract_xml_tag(body, "duration-ms"))
         )
+        raw_result = _extract_xml_tag(body, "result")
+        raw_event = _extract_xml_tag(body, "event")
         items.append({
             "task_id": _extract_xml_tag(body, "task-id") or _extract_xml_tag(body, "task_id"),
             "tool_use_id": _extract_xml_tag(body, "tool-use-id") or _extract_xml_tag(body, "tool_use_id"),
             "output_file": _extract_xml_tag(body, "output-file") or _extract_xml_tag(body, "output_file"),
             "status": _extract_xml_tag(body, "status"),
             "summary": _extract_xml_tag(body, "summary"),
-            "result": _extract_xml_tag(body, "result"),
+            "result": raw_result or raw_event,
+            "event": raw_event,
             "tokens": tokens,
+            "subagent_tokens": subagent_tokens,
+            "tool_uses": tool_uses,
             "duration_ms": duration_ms,
         })
     return items
+
+
+def _has_teammate_message(text: str) -> bool:
+    return bool(text and "<teammate-message" in text.lower())
+
+
+def _parse_teammate_messages(text: str) -> list[dict[str, str]]:
+    """Extract all `<teammate-message ...>BODY</teammate-message>` blocks from *text*."""
+    items: list[dict[str, str]] = []
+    for match in _TEAMMATE_MSG_RE.finditer(text or ""):
+        raw_attrs = match.group(1) or ""
+        attrs: dict[str, str] = {}
+        for am in _XML_ATTR_RE.finditer(raw_attrs):
+            k = am.group(1).strip().lower()
+            v = am.group(2) if am.group(2) is not None else (am.group(3) or "")
+            attrs[k] = v.strip()
+        teammate_id = (
+            attrs.get("teammate_id")
+            or attrs.get("teammate-id")
+            or attrs.get("id")
+            or "teammate"
+        )
+        body = (match.group(2) or "").strip()
+        items.append({
+            "teammate_id": teammate_id,
+            "color": attrs.get("color", ""),
+            "summary": attrs.get("summary", ""),
+            "body": body,
+        })
+    return items
+
+
+def _extract_bash_input(text: str) -> str | None:
+    """If *text* wraps an inline `!cmd` via `<bash-input>`, return normalized `!cmd`."""
+    if not text or "<bash-input>" not in text.lower():
+        return None
+    m = _BASH_INPUT_RE.search(text)
+    if not m:
+        return None
+    cmd = m.group(1).strip()
+    if not cmd:
+        return ""
+    return cmd if cmd.startswith("!") else f"!{cmd}"
+
+
+def _parse_local_command_output(text: str) -> dict[str, Any] | None:
+    """Parse `<bash-stdout>/<bash-stderr>` or `<local-command-stdout>/<local-command-stderr>`.
+
+    Returns a dict with ``cmd_name``, ``stdout``, ``stderr`` when local command XML tags
+    are detected, or ``None`` if *text* is not a local command output envelope.
+    """
+    if not text:
+        return None
+    cleaned = _LOCAL_CMD_CAVEAT_RE.sub("", text).strip()
+    low = cleaned.lower()
+    has_out_tags = any(
+        tag in low
+        for tag in (
+            "<bash-stdout>",
+            "<bash-stderr>",
+            "<local-command-stdout>",
+            "<local-command-stderr>",
+        )
+    )
+    if not has_out_tags:
+        return None
+
+    cmd_match = _CMD_NAME_RE.search(cleaned)
+    cmd_name = cmd_match.group(1).strip() if cmd_match else ""
+
+    stdout_parts: list[str] = []
+    stderr_parts: list[str] = []
+    for rx in (_BASH_STDOUT_RE, _LOCAL_CMD_STDOUT_RE):
+        for m in rx.finditer(cleaned):
+            val = _strip_ansi(m.group(1)).strip()
+            if val:
+                stdout_parts.append(val)
+    for rx in (_BASH_STDERR_RE, _LOCAL_CMD_STDERR_RE):
+        for m in rx.finditer(cleaned):
+            val = _strip_ansi(m.group(1)).strip()
+            if val:
+                stderr_parts.append(val)
+
+    return {
+        "cmd_name": cmd_name,
+        "stdout": "\n".join(stdout_parts).strip(),
+        "stderr": "\n".join(stderr_parts).strip(),
+    }
+
+
+def _extract_image_media(block: dict[str, Any]) -> dict[str, Any] | None:
+    """Convert an Anthropic image content block into a bounded ChatEvent media descriptor."""
+    if not isinstance(block, dict) or block.get("type") != "image":
+        return None
+    src = block.get("source") if isinstance(block.get("source"), dict) else {}
+    src_type = str(src.get("type") or "").strip().lower()
+    mime = str(src.get("media_type") or block.get("media_type") or "image/png").strip()
+    path = str(block.get("path") or block.get("file_path") or src.get("path") or "").strip()
+    label = str(block.get("label") or block.get("filename") or "").strip()
+
+    if src_type == "base64":
+        data = str(src.get("data") or "").strip()
+        if not data:
+            return None
+        entry: dict[str, Any] = {
+            "mime_type": mime,
+            "label": label or (path.rsplit("/", 1)[-1] if path else f"image ({mime})"),
+        }
+        if path:
+            entry["path"] = path
+        if len(data) <= _MAX_INLINE_IMAGE_B64:
+            entry["data_url"] = f"data:{mime};base64,{data}"
+        else:
+            entry["omitted"] = True
+            entry["size_bytes"] = (len(data) * 3) // 4
+        return entry
+
+    if src_type == "url":
+        url = str(src.get("url") or "").strip()
+        if not url:
+            return None
+        entry = {
+            "mime_type": mime or "image/*",
+            "url": url,
+            "label": label or url,
+        }
+        if path:
+            entry["path"] = path
+        return entry
+
+    if path:
+        return {
+            "mime_type": mime or "image/*",
+            "path": path,
+            "label": label or path.rsplit("/", 1)[-1],
+        }
+    return None
+
+
+def _normalize_patch_hunks(raw_hunks: Any) -> list[dict[str, Any]]:
+    """Normalize Claude `structuredPatch` / `bashEditDiff` hunk dicts into snake_case hunks."""
+    if not isinstance(raw_hunks, list):
+        return []
+    hunks: list[dict[str, Any]] = []
+    for h in raw_hunks:
+        if not isinstance(h, dict):
+            continue
+        old_start = _parse_int_opt(h.get("oldStart", h.get("old_start")))
+        new_start = _parse_int_opt(h.get("newStart", h.get("new_start")))
+        if old_start is None or new_start is None:
+            continue
+        raw_lines = h.get("lines")
+        lines = [str(ln) for ln in raw_lines] if isinstance(raw_lines, list) else []
+        old_lines = _parse_int_opt(h.get("oldLines", h.get("old_lines")))
+        new_lines = _parse_int_opt(h.get("newLines", h.get("new_lines")))
+        if old_lines is None:
+            old_lines = sum(1 for ln in lines if not ln.startswith("+"))
+        if new_lines is None:
+            new_lines = sum(1 for ln in lines if not ln.startswith("-"))
+        hunks.append({
+            "old_start": old_start,
+            "old_lines": old_lines,
+            "new_start": new_start,
+            "new_lines": new_lines,
+            "lines": lines,
+        })
+    return hunks
+
+
+def _format_unified_diff_from_hunks(path: str, hunks: list[dict[str, Any]]) -> str:
+    """Build a standard line-numbered unified diff string from normalized hunks."""
+    if not hunks:
+        return ""
+    label = path or "file"
+    out = [f"--- a/{label}", f"+++ b/{label}"]
+    for h in hunks:
+        out.append(f"@@ -{h['old_start']},{h['old_lines']} +{h['new_start']},{h['new_lines']} @@")
+        out.extend(h["lines"])
+    return "\n".join(out)
+
+
+def _extract_bash_edit_diffs(bash_edit_diff: Any) -> list[dict[str, Any]]:
+    """Extract normalized file-change payloads from `toolUseResult.bashEditDiff`."""
+    entries: list[Any] = []
+    if isinstance(bash_edit_diff, dict):
+        if isinstance(bash_edit_diff.get("files"), list):
+            entries = bash_edit_diff["files"]
+        elif any(k in bash_edit_diff for k in ("filePath", "file_path", "path", "hunks", "diff")):
+            entries = [bash_edit_diff]
+    elif isinstance(bash_edit_diff, list):
+        entries = bash_edit_diff
+
+    out: list[dict[str, Any]] = []
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        fpath = str(item.get("filePath") or item.get("file_path") or item.get("path") or "").strip()
+        hunks = _normalize_patch_hunks(item.get("hunks") or item.get("structuredPatch"))
+        diff = _format_unified_diff_from_hunks(fpath, hunks) if hunks else str(item.get("diff") or "")
+        if not fpath and not diff and not hunks:
+            continue
+        payload: dict[str, Any] = {
+            "path": fpath,
+            "action": "edit",
+            "diff": diff,
+        }
+        if hunks:
+            payload["hunks"] = hunks
+        out.append(payload)
+    return out
+
+
+def _is_auto_backgrounded_bash(
+    tool_name: str,
+    output: str,
+    tool_use_result: Any = None,
+) -> bool:
+    """Return True if a foreground Bash tool call was auto-promoted to a background task."""
+    if tool_name and tool_name != "Bash":
+        return False
+    if isinstance(tool_use_result, dict):
+        bg_id = tool_use_result.get("backgroundTaskId")
+        if isinstance(bg_id, str) and bg_id.strip():
+            return True
+        if tool_use_result.get("isAsync") is True and (tool_name == "Bash" or not tool_name):
+            return True
+    low = (output or "").lower()
+    return "command running in background with id:" in low
+
+
+def _extract_reset_at(record: dict[str, Any], text: str = "") -> str | None:
+    """Extract rate/usage limit reset timestamp or human-readable window if present."""
+    containers: list[dict[str, Any]] = [record]
+    for nested_key in ("rate_limit_info", "rateLimitInfo", "error"):
+        nested = record.get(nested_key)
+        if isinstance(nested, dict):
+            containers.append(nested)
+    for box in containers:
+        for k in ("reset_at", "resetAt", "resets_at", "resetsAt"):
+            val = box.get(k)
+            if val is not None and str(val).strip():
+                return str(val).strip()
+    if text:
+        m = _RESET_AT_RE.search(text)
+        if m:
+            return m.group(1).strip()
+    return None
+
+
+def _classify_limit_or_refusal(
+    record: dict[str, Any],
+    err_text: str = "",
+) -> dict[str, Any] | None:
+    """Classify usage-limit / rate-limit / 429 / model-refusal frames into notice fields.
+
+    Returns kwargs suitable for ``make_event("notice", ...)`` when the frame represents a
+    structured usage/rate limit or model refusal, or ``None`` for ordinary API errors.
+    """
+    raw_err = record.get("error")
+    err_code = ""
+    if isinstance(raw_err, str):
+        err_code = raw_err.strip().lower()
+    elif isinstance(raw_err, dict):
+        err_code = str(raw_err.get("type") or raw_err.get("code") or "").strip().lower()
+
+    subtype = str(record.get("subtype") or "").strip().lower()
+    msg_type = str(record.get("type") or "").strip().lower()
+    api_status = _parse_int_opt(record.get("apiErrorStatus", record.get("error_status")))
+    rli = record.get("rate_limit_info") if isinstance(record.get("rate_limit_info"), dict) else {}
+    rli_status = str(rli.get("status") or "").strip().lower()
+    msg_obj = record.get("message") if isinstance(record.get("message"), dict) else {}
+    stop_reason = str(msg_obj.get("stop_reason") or "").strip().lower()
+    low_text = (err_text or "").lower()
+
+    is_usage_limit = (
+        err_code in ("rate_limit", "rate_limit_error", "usage_limit", "usage_limit_reached")
+        or subtype in ("rate_limit", "rate_limit_event", "usage_limit", "usage_limit_reached")
+        or msg_type in ("rate_limit_event", "usage_limit", "usage_limit_reached")
+        or api_status == 429
+        or rli_status in ("rejected", "allowed_warning", "rate_limited")
+        or "usage_limit_reached" in low_text
+        or "you've hit your limit" in low_text
+        or "(429)" in low_text
+        or "status 429" in low_text
+        or "error: 429" in low_text
+    )
+    if is_usage_limit:
+        reset_at = _extract_reset_at(record, err_text)
+        detail = err_text.strip()
+        if not detail:
+            rli_type = str(rli.get("rateLimitType") or rli.get("rate_limit_type") or "").strip()
+            detail = f"{rli_status or 'rate_limit'}" + (f" ({rli_type})" if rli_type else "")
+        return {
+            "kind": "usage_limit",
+            "label": "已触发配额/速率限制",
+            "detail": _one_line(detail, 240) if detail else None,
+            "reset_at": reset_at,
+            "can_continue": True,
+            "tone": "warn",
+        }
+
+    is_refusal = (
+        err_code in ("model_refusal_no_fallback", "model_refusal", "refusal")
+        or stop_reason == "refusal"
+        or "model_refusal_no_fallback" in low_text
+    )
+    if is_refusal:
+        return {
+            "kind": "usage_limit",
+            "label": "模型拒绝本次响应",
+            "detail": _one_line(err_text or err_code or "model_refusal_no_fallback", 240),
+            "can_continue": True,
+            "tone": "warn",
+        }
+
+    return None
 
 
 def _map_task_status(raw_status: Any, *, default: str = "completed") -> str:
@@ -560,28 +936,36 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
         super().__init__()
         self._allow_sidechain = bool(allow_sidechain)
         self._tool_names: dict[str, str] = {}
+        self._tool_inputs: dict[str, dict[str, Any]] = {}
         self._subagents: dict[str, dict[str, Any]] = {}
         self._subagent_by_agent_id: dict[str, dict[str, Any]] = {}
         self._bg_tasks: dict[str, dict[str, Any]] = {}
         self._bg_task_by_task_id: dict[str, dict[str, Any]] = {}
         self._questions: dict[str, list[dict[str, Any]]] = {}
+        self._plan_reviews: dict[str, dict[str, Any]] = {}
         self._suppressed_tool_results: set[str] = set()
         self._tasks: dict[str, dict[str, Any]] = {}
         self._task_seq: int = 0
         self._task_create_tool_map: dict[str, str] = {}
+        self._last_local_command: str = ""
+        self._pending_image_paths: list[str] = []
 
     def reset(self) -> None:
         super().reset()
         self._tool_names.clear()
+        self._tool_inputs.clear()
         self._subagents.clear()
         self._subagent_by_agent_id.clear()
         self._bg_tasks.clear()
         self._bg_task_by_task_id.clear()
         self._questions.clear()
+        self._plan_reviews.clear()
         self._suppressed_tool_results.clear()
         self._tasks.clear()
         self._task_seq = 0
         self._task_create_tool_map.clear()
+        self._last_local_command = ""
+        self._pending_image_paths.clear()
 
     def _snapshot_tasks(self) -> list[dict[str, Any]]:
         return [dict(v) for v in self._tasks.values()]
@@ -616,6 +1000,24 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
             return self._parse_assistant(record, sid=sid, ts=ts, rec_uuid=rec_uuid)
         if rtype == "system":
             return self._parse_system(record, sid=sid, ts=ts, rec_uuid=rec_uuid)
+        if rtype in ("rate_limit_event", "usage_limit", "usage_limit_reached"):
+            rli = record.get("rate_limit_info") if isinstance(record.get("rate_limit_info"), dict) else {}
+            if str(rli.get("status") or "").strip().lower() == "allowed":
+                return []
+            err_text = str(record.get("message") or record.get("detail") or record.get("error") or "")
+            notice_fields = _classify_limit_or_refusal(record, err_text)
+            if notice_fields is not None:
+                return [
+                    make_event(
+                        "notice",
+                        session_id=sid,
+                        seq=self._next_seq(),
+                        event_id=stable_event_id("claude", rec_uuid, 0, "notice"),
+                        ts=ts,
+                        provider=self.provider,
+                        **notice_fields,
+                    )
+                ]
         return []
 
     def _parse_task_notification(
@@ -639,9 +1041,11 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
             tool_use_id = item["tool_use_id"]
             summary = item["summary"]
             result = item["result"]
+            raw_event = item.get("event") or ""
             output_file = item["output_file"]
             state = _map_task_status(item["status"], default="completed")
             tokens = item["tokens"]
+            tool_uses = item.get("tool_uses")
             duration_ms = item["duration_ms"]
 
             sub_meta = (
@@ -688,6 +1092,7 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
                         summary=summary or None,
                         result=(result[:4000] if result else None),
                         tokens=tokens,
+                        tool_uses=tool_uses,
                         duration_ms=duration_ms,
                         has_transcript=True,
                     )
@@ -695,7 +1100,10 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
             else:
                 resolved_task_id = task_id or (bg_meta["task_id"] if bg_meta else "") or tool_use_id
                 resolved_tool_id = tool_use_id or (bg_meta["tool_id"] if bg_meta else "") or None
-                kind = (bg_meta.get("kind") if bg_meta else None) or "shell"
+                kind = (
+                    (bg_meta.get("kind") if bg_meta else None)
+                    or ("monitor" if raw_event else "shell")
+                )
                 label = _one_line(
                     summary or (bg_meta["label"] if bg_meta else "") or resolved_task_id,
                     120,
@@ -731,11 +1139,86 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
         ts: Any,
         rec_uuid: str,
         idx: int,
+        media: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
+        # 1. Agent Teams inbound <teammate-message> -> agent_message (never leaks into user_message)
+        if _has_teammate_message(raw_text):
+            teammate_items = _parse_teammate_messages(raw_text)
+            out_events: list[dict[str, Any]] = []
+            for m_idx, item in enumerate(teammate_items):
+                body = item["body"]
+                summary = item["summary"] or (_one_line(body, 160) if body else "")
+                out_events.append(
+                    make_event(
+                        "agent_message",
+                        session_id=sid,
+                        seq=self._next_seq(),
+                        event_id=stable_event_id("claude", rec_uuid, f"{idx}:{m_idx}", "agent_message"),
+                        ts=ts,
+                        provider=self.provider,
+                        sender_id=item["teammate_id"],
+                        sender_label=item["teammate_id"],
+                        sender_kind="teammate",
+                        direction="inbound",
+                        color=item["color"] or None,
+                        summary=summary or None,
+                        text=body,
+                    )
+                )
+            return out_events
+
+        # 2. <task-notification> / system notification preamble
         if _is_task_notification_text(record, raw_text):
             return self._parse_task_notification(
                 raw_text, sid=sid, ts=ts, rec_uuid=rec_uuid, block_idx=idx
             )
+
+        # 3. Inline !bash input wrapper -> !cmd user_message
+        bash_cmd = _extract_bash_input(raw_text)
+        if bash_cmd is not None:
+            if not bash_cmd:
+                return []
+            self._last_local_command = _one_line(bash_cmd, 80)
+            return [
+                make_event(
+                    "user_message",
+                    session_id=sid,
+                    seq=self._next_seq(),
+                    event_id=stable_event_id("claude", rec_uuid, idx, "user_message"),
+                    ts=ts,
+                    provider=self.provider,
+                    text=bash_cmd,
+                    media=media or None,
+                )
+            ]
+
+        # 4. Local slash command / inline !bash stdout/stderr output -> notice(kind="command_output")
+        local_out = _parse_local_command_output(raw_text)
+        if local_out is not None:
+            cmd_name = local_out["cmd_name"] or self._last_local_command
+            stdout = local_out["stdout"]
+            stderr = local_out["stderr"]
+            if not stdout and not stderr:
+                return []
+            if stdout and stderr:
+                detail = f"{stdout}\n[stderr]\n{stderr}"
+            else:
+                detail = stderr or stdout
+            return [
+                make_event(
+                    "notice",
+                    session_id=sid,
+                    seq=self._next_seq(),
+                    event_id=stable_event_id("claude", rec_uuid, idx, "notice"),
+                    ts=ts,
+                    provider=self.provider,
+                    kind="command_output",
+                    label=cmd_name or "本地命令输出",
+                    command=cmd_name or None,
+                    detail=detail,
+                    tone="error" if stderr else "info",
+                )
+            ]
 
         stripped = raw_text.strip()
         if record.get("interruptedMessageId") or _INTERRUPTED_RE.match(stripped):
@@ -754,8 +1237,25 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
                 )
             ]
 
+        cmd_match = _CMD_NAME_RE.search(raw_text)
+        if cmd_match:
+            self._last_local_command = cmd_match.group(1).strip()
+
         cleaned = _strip_system_reminders(raw_text)
         if not cleaned:
+            if media:
+                return [
+                    make_event(
+                        "user_message",
+                        session_id=sid,
+                        seq=self._next_seq(),
+                        event_id=stable_event_id("claude", rec_uuid, idx, "user_message"),
+                        ts=ts,
+                        provider=self.provider,
+                        text="",
+                        media=media,
+                    )
+                ]
             return []
         if _INTERRUPTED_RE.match(cleaned):
             return [
@@ -782,6 +1282,7 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
                 ts=ts,
                 provider=self.provider,
                 text=cleaned,
+                media=media or None,
             )
         ]
 
@@ -904,6 +1405,36 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
                 )
             ]
 
+        # 2b. Auto-backgrounded foreground Bash via toolUseResult.backgroundTaskId / isAsync
+        if (not is_error) and _is_auto_backgrounded_bash(tool_name, output, tool_use_result):
+            prev_input = self._tool_inputs.get(tool_id) or {}
+            meta = _parse_bg_tool_use("Bash", tool_id, prev_input)
+            parsed_task_id = _extract_bg_task_id(output, tool_use_result)
+            output_file = _extract_bg_output_file(output, tool_use_result)
+            resolved_task_id = parsed_task_id or tool_id
+            meta["task_id"] = resolved_task_id
+            if tool_id:
+                self._bg_tasks[tool_id] = meta
+            if resolved_task_id:
+                self._bg_task_by_task_id[resolved_task_id] = meta
+            return [
+                make_event(
+                    "background_task",
+                    session_id=sid,
+                    seq=self._next_seq(),
+                    event_id=stable_event_id("claude", rec_uuid, idx, "background_task"),
+                    ts=ts,
+                    provider=self.provider,
+                    task_id=resolved_task_id,
+                    tool_id=tool_id or None,
+                    kind="shell",
+                    label=meta["label"],
+                    state="working",
+                    command=meta.get("command"),
+                    output_file=output_file or None,
+                )
+            ]
+
         # 3. AskUserQuestion answer
         if tool_id in self._questions or tool_name == "AskUserQuestion":
             questions = self._questions.get(tool_id, [])
@@ -922,7 +1453,43 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
                 )
             ]
 
-        # 4. TodoWrite / TaskCreate / TaskUpdate trivial acks
+        # 3b. ExitPlanMode approval / rejection
+        if tool_id in self._plan_reviews or tool_name == "ExitPlanMode":
+            meta = self._plan_reviews.get(tool_id) or {}
+            plan_path = meta.get("plan_path")
+            plan_text = meta.get("plan_text")
+            if isinstance(tool_use_result, dict):
+                plan_path = plan_path or (
+                    str(
+                        tool_use_result.get("filePath")
+                        or tool_use_result.get("planFilePath")
+                        or tool_use_result.get("plan_path")
+                        or ""
+                    ).strip()
+                    or None
+                )
+                plan_text = plan_text or (
+                    str(tool_use_result.get("plan") or tool_use_result.get("planText") or "").strip()
+                    or None
+                )
+            return [
+                make_event(
+                    "plan_review",
+                    session_id=sid,
+                    seq=self._next_seq(),
+                    event_id=stable_event_id("claude", rec_uuid, idx, "plan_review"),
+                    ts=ts,
+                    provider=self.provider,
+                    tool_id=tool_id or None,
+                    title=meta.get("title") or "执行计划",
+                    plan_path=plan_path,
+                    plan_text=plan_text,
+                    status="rejected" if is_error else "approved",
+                    feedback=output.strip() if output and output.strip() else None,
+                )
+            ]
+
+        # 4. TodoWrite / TaskCreate / TaskUpdate / SendMessage / EnterPlanMode / TaskStop acks
         if tool_id in self._suppressed_tool_results:
             if tool_id in self._task_create_tool_map and output:
                 m = _TASK_CREATE_ID_RE.search(output)
@@ -936,8 +1503,60 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
             if not is_error:
                 return []
 
-        # 5. Default tool_result
-        return [
+        # 5. Default tool_result (+ real line-numbered diffs from structuredPatch / bashEditDiff)
+        events: list[dict[str, Any]] = []
+        if isinstance(tool_use_result, dict):
+            raw_patch = tool_use_result.get("structuredPatch")
+            hunks = _normalize_patch_hunks(raw_patch)
+            if hunks:
+                prev_input = self._tool_inputs.get(tool_id) or {}
+                fpath = str(
+                    tool_use_result.get("filePath")
+                    or tool_use_result.get("file_path")
+                    or prev_input.get("file_path")
+                    or prev_input.get("path")
+                    or ""
+                )
+                action = (
+                    "write"
+                    if (tool_name == "Write" or str(tool_use_result.get("type") or "").lower() == "create")
+                    else "edit"
+                )
+                events.append(
+                    make_event(
+                        "file_change",
+                        session_id=sid,
+                        seq=self._next_seq(),
+                        event_id=stable_event_id("claude", rec_uuid, f"{idx}:patch", "file_change"),
+                        ts=ts,
+                        provider=self.provider,
+                        path=fpath,
+                        action=action,
+                        tool_id=tool_id or None,
+                        diff=_format_unified_diff_from_hunks(fpath, hunks),
+                        hunks=hunks,
+                    )
+                )
+
+            bash_diff = tool_use_result.get("bashEditDiff")
+            if bash_diff:
+                for d_idx, diff_item in enumerate(_extract_bash_edit_diffs(bash_diff)):
+                    events.append(
+                        make_event(
+                            "file_change",
+                            session_id=sid,
+                            seq=self._next_seq(),
+                            event_id=stable_event_id(
+                                "claude", rec_uuid, f"{idx}:bashdiff:{d_idx}", "file_change"
+                            ),
+                            ts=ts,
+                            provider=self.provider,
+                            tool_id=tool_id or None,
+                            **diff_item,
+                        )
+                    )
+
+        events.append(
             make_event(
                 "tool_result",
                 session_id=sid,
@@ -950,7 +1569,8 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
                 output=output,
                 is_error=is_error,
             )
-        ]
+        )
+        return events
 
     def _parse_user(
         self,
@@ -983,6 +1603,10 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
                             tone="warn",
                         )
                     ]
+                for img_m in _IMAGE_SOURCE_RE.finditer(content):
+                    img_path = img_m.group(1).strip()
+                    if img_path:
+                        self._pending_image_paths.append(img_path)
                 return []
             return self._emit_user_text(
                 content, record=record, sid=sid, ts=ts, rec_uuid=rec_uuid, idx=0
@@ -1005,6 +1629,33 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
                 ]
             return events
 
+        # Pre-collect image attachments in non-injected user messages so they attach to user_message
+        pending_media: list[dict[str, Any]] = []
+        if not injected:
+            inline_image_paths: list[str] = []
+            for block in content:
+                if isinstance(block, dict):
+                    if block.get("type") == "image":
+                        media_item = _extract_image_media(block)
+                        if media_item is not None:
+                            pending_media.append(media_item)
+                    elif block.get("type") == "text":
+                        for img_m in _IMAGE_SOURCE_RE.finditer(str(block.get("text") or "")):
+                            p = img_m.group(1).strip()
+                            if p:
+                                inline_image_paths.append(p)
+            avail_paths = self._pending_image_paths + inline_image_paths
+            if pending_media and avail_paths:
+                path_iter = iter(avail_paths)
+                for m_item in pending_media:
+                    if not m_item.get("path"):
+                        next_path = next(path_iter, None)
+                        if next_path:
+                            m_item["path"] = next_path
+                            if m_item.get("label", "").startswith("image ("):
+                                m_item["label"] = next_path.rsplit("/", 1)[-1]
+                self._pending_image_paths.clear()
+
         for idx, block in enumerate(content):
             if isinstance(block, str):
                 if injected:
@@ -1024,12 +1675,24 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
                                 tone="warn",
                             )
                         )
+                    else:
+                        for img_m in _IMAGE_SOURCE_RE.finditer(block):
+                            img_path = img_m.group(1).strip()
+                            if img_path:
+                                self._pending_image_paths.append(img_path)
                     continue
-                events.extend(
-                    self._emit_user_text(
-                        block, record=record, sid=sid, ts=ts, rec_uuid=rec_uuid, idx=idx
-                    )
+                emitted = self._emit_user_text(
+                    block,
+                    record=record,
+                    sid=sid,
+                    ts=ts,
+                    rec_uuid=rec_uuid,
+                    idx=idx,
+                    media=pending_media or None,
                 )
+                if any(ev.get("type") == "user_message" for ev in emitted):
+                    pending_media = []
+                events.extend(emitted)
                 continue
 
             if not isinstance(block, dict):
@@ -1061,12 +1724,38 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
                                 tone="warn",
                             )
                         )
+                    else:
+                        for img_m in _IMAGE_SOURCE_RE.finditer(raw_text):
+                            img_path = img_m.group(1).strip()
+                            if img_path:
+                                self._pending_image_paths.append(img_path)
                     continue
-                events.extend(
-                    self._emit_user_text(
-                        raw_text, record=record, sid=sid, ts=ts, rec_uuid=rec_uuid, idx=idx
-                    )
+                emitted = self._emit_user_text(
+                    raw_text,
+                    record=record,
+                    sid=sid,
+                    ts=ts,
+                    rec_uuid=rec_uuid,
+                    idx=idx,
+                    media=pending_media or None,
                 )
+                if any(ev.get("type") == "user_message" for ev in emitted):
+                    pending_media = []
+                events.extend(emitted)
+
+        if pending_media:
+            events.append(
+                make_event(
+                    "user_message",
+                    session_id=sid,
+                    seq=self._next_seq(),
+                    event_id=stable_event_id("claude", rec_uuid, "media", "user_message"),
+                    ts=ts,
+                    provider=self.provider,
+                    text="",
+                    media=pending_media,
+                )
+            )
 
         return events
 
@@ -1085,6 +1774,160 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
         tool_input = raw_input if isinstance(raw_input, dict) else {}
         if tool_id and name:
             self._tool_names[tool_id] = name
+        if tool_id and tool_input:
+            self._tool_inputs[tool_id] = tool_input
+
+        # 0. SendMessage (Agent Teams outbound) -> agent_message
+        if name == "SendMessage":
+            if tool_id:
+                self._suppressed_tool_results.add(tool_id)
+            recipient = str(
+                tool_input.get("recipient")
+                or tool_input.get("to")
+                or tool_input.get("target")
+                or ""
+            ).strip()
+            msg_text = str(
+                tool_input.get("content")
+                or tool_input.get("message")
+                or tool_input.get("text")
+                or ""
+            ).strip()
+            summary = str(tool_input.get("summary") or "").strip() or (
+                _one_line(msg_text, 160) if msg_text else ""
+            )
+            return [
+                make_event(
+                    "agent_message",
+                    session_id=sid,
+                    seq=self._next_seq(),
+                    event_id=stable_event_id("claude", rec_uuid, idx, "agent_message"),
+                    ts=ts,
+                    provider=self.provider,
+                    tool_id=tool_id or None,
+                    direction="outbound",
+                    sender_kind="parent",
+                    sender_label="主 Agent",
+                    target=recipient or None,
+                    summary=summary or None,
+                    text=msg_text,
+                )
+            ]
+
+        # 0b. EnterPlanMode -> notice(kind="plan_mode")
+        if name == "EnterPlanMode":
+            if tool_id:
+                self._suppressed_tool_results.add(tool_id)
+            return [
+                make_event(
+                    "notice",
+                    session_id=sid,
+                    seq=self._next_seq(),
+                    event_id=stable_event_id("claude", rec_uuid, idx, "notice"),
+                    ts=ts,
+                    provider=self.provider,
+                    kind="plan_mode",
+                    label="已进入规划模式",
+                    tone="info",
+                )
+            ]
+
+        # 0c. ExitPlanMode -> plan_review(status="presented")
+        if name == "ExitPlanMode":
+            plan_text = str(
+                tool_input.get("plan")
+                or tool_input.get("planText")
+                or tool_input.get("content")
+                or ""
+            ).strip()
+            plan_path = str(
+                tool_input.get("planFilePath")
+                or tool_input.get("plan_path")
+                or tool_input.get("file_path")
+                or ""
+            ).strip()
+            title = str(tool_input.get("title") or "").strip() or "执行计划"
+            if tool_id:
+                self._plan_reviews[tool_id] = {
+                    "title": title,
+                    "plan_path": plan_path or None,
+                    "plan_text": plan_text or None,
+                }
+            return [
+                make_event(
+                    "plan_review",
+                    session_id=sid,
+                    seq=self._next_seq(),
+                    event_id=stable_event_id("claude", rec_uuid, idx, "plan_review"),
+                    ts=ts,
+                    provider=self.provider,
+                    tool_id=tool_id or None,
+                    title=title,
+                    plan_path=plan_path or None,
+                    plan_text=plan_text or None,
+                    status="presented",
+                )
+            ]
+
+        # 0d. TaskStop -> transition tracked background_task / subagent to stopped
+        if name == "TaskStop":
+            if tool_id:
+                self._suppressed_tool_results.add(tool_id)
+            target_id = str(
+                tool_input.get("task_id")
+                or tool_input.get("taskId")
+                or tool_input.get("shell_id")
+                or tool_input.get("id")
+                or ""
+            ).strip()
+            bg_meta = (
+                (self._bg_task_by_task_id.get(target_id) if target_id else None)
+                or (self._bg_tasks.get(target_id) if target_id else None)
+            )
+            sub_meta = (
+                None
+                if bg_meta is not None
+                else (
+                    (self._subagent_by_agent_id.get(target_id) if target_id else None)
+                    or (self._subagents.get(target_id) if target_id else None)
+                )
+            )
+            if sub_meta is not None:
+                return [
+                    make_event(
+                        "subagent_update",
+                        session_id=sid,
+                        seq=self._next_seq(),
+                        event_id=stable_event_id("claude", rec_uuid, idx, "subagent_update"),
+                        ts=ts,
+                        provider=self.provider,
+                        agent_id=target_id or sub_meta["agent_id"],
+                        tool_id=sub_meta.get("tool_id") or tool_id or None,
+                        label=sub_meta["label"],
+                        agent_type=sub_meta.get("agent_type"),
+                        model=sub_meta.get("model"),
+                        state="stopped",
+                        description=sub_meta.get("description"),
+                    )
+                ]
+            resolved_tid = target_id or (bg_meta["task_id"] if bg_meta else tool_id)
+            return [
+                make_event(
+                    "background_task",
+                    session_id=sid,
+                    seq=self._next_seq(),
+                    event_id=stable_event_id("claude", rec_uuid, idx, "background_task"),
+                    ts=ts,
+                    provider=self.provider,
+                    task_id=resolved_tid,
+                    tool_id=(bg_meta.get("tool_id") if bg_meta else None) or tool_id or None,
+                    kind=(bg_meta.get("kind") if bg_meta else None) or "shell",
+                    label=(bg_meta.get("label") if bg_meta else None)
+                    or _one_line(resolved_tid or "Background task", 120),
+                    state="stopped",
+                    command=bg_meta.get("command") if bg_meta else None,
+                )
+            ]
 
         # 1. Agent / Task -> subagent_update
         if name in ("Agent", "Task"):
@@ -1285,7 +2128,26 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
         if record.get("isApiErrorMessage"):
             err_text = _extract_content_text(msg.get("content")).strip()
             if not err_text:
-                err_text = str(record.get("error") or "API error")
+                err_val = record.get("error")
+                if isinstance(err_val, dict):
+                    err_text = str(err_val.get("message") or err_val.get("type") or "API error")
+                else:
+                    err_text = str(err_val or "API error")
+            notice_fields = _classify_limit_or_refusal(record, err_text)
+            if notice_fields is not None:
+                events.append(
+                    make_event(
+                        "notice",
+                        session_id=sid,
+                        seq=self._next_seq(),
+                        event_id=stable_event_id("claude", rec_uuid, 0, "notice"),
+                        ts=ts,
+                        provider=self.provider,
+                        **notice_fields,
+                    )
+                )
+                return events
+            api_status = _parse_int_opt(record.get("apiErrorStatus"))
             events.append(
                 make_event(
                     "error",
@@ -1295,10 +2157,17 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
                     ts=ts,
                     provider=self.provider,
                     message=err_text,
+                    status_code=api_status,
                     recoverable=True,
                 )
             )
             return events
+
+        # Strip synthetic assistant repair frames (e.g. "No response requested.")
+        if model == "<synthetic>":
+            syn_text = _extract_content_text(msg.get("content")).strip()
+            if not syn_text or syn_text.lower() == "no response requested.":
+                return []
 
         content = msg.get("content")
         if isinstance(content, str) and content.strip():
@@ -1426,6 +2295,158 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
                 )
             ]
 
+        if subtype == "local_command":
+            raw_content = str(record.get("content") or record.get("message") or "")
+            cleaned = _LOCAL_CMD_CAVEAT_RE.sub("", raw_content).strip()
+            if not cleaned:
+                return []
+            cmd_match = _CMD_NAME_RE.search(cleaned)
+            if cmd_match:
+                self._last_local_command = cmd_match.group(1).strip()
+            local_out = _parse_local_command_output(cleaned)
+            if local_out is not None:
+                cmd_name = local_out["cmd_name"] or self._last_local_command
+                stdout = local_out["stdout"]
+                stderr = local_out["stderr"]
+                if not stdout and not stderr:
+                    return []
+                detail = f"{stdout}\n[stderr]\n{stderr}" if (stdout and stderr) else (stderr or stdout)
+                return [
+                    make_event(
+                        "notice",
+                        session_id=sid,
+                        seq=self._next_seq(),
+                        event_id=stable_event_id("claude", rec_uuid, 0, "notice"),
+                        ts=ts,
+                        provider=self.provider,
+                        kind="command_output",
+                        label=cmd_name or "本地命令输出",
+                        command=cmd_name or None,
+                        detail=detail,
+                        tone="error" if stderr else "info",
+                    )
+                ]
+            if cmd_match:
+                # Command invocation header only without stdout/stderr -> already tracked command name.
+                return []
+            plain = _strip_ansi(cleaned).strip()
+            if not plain:
+                return []
+            return [
+                make_event(
+                    "notice",
+                    session_id=sid,
+                    seq=self._next_seq(),
+                    event_id=stable_event_id("claude", rec_uuid, 0, "notice"),
+                    ts=ts,
+                    provider=self.provider,
+                    kind="command_output",
+                    label=self._last_local_command or "本地命令输出",
+                    command=self._last_local_command or None,
+                    detail=plain,
+                    tone="error" if level == "error" else "info",
+                )
+            ]
+
+        if subtype == "scheduled_task_fire":
+            task_label = str(
+                record.get("taskName")
+                or record.get("task_name")
+                or record.get("label")
+                or record.get("taskId")
+                or record.get("task_id")
+                or ""
+            ).strip()
+            detail = str(
+                record.get("prompt")
+                or record.get("content")
+                or record.get("message")
+                or record.get("description")
+                or ""
+            ).strip()
+            label = f"定时任务触发: {task_label}" if task_label else "定时任务触发"
+            return [
+                make_event(
+                    "notice",
+                    session_id=sid,
+                    seq=self._next_seq(),
+                    event_id=stable_event_id("claude", rec_uuid, 0, "notice"),
+                    ts=ts,
+                    provider=self.provider,
+                    kind="scheduled_run",
+                    label=_one_line(label, 120),
+                    detail=_one_line(detail, 240) if detail else None,
+                    tone="info",
+                )
+            ]
+
+        if subtype == "turn_duration":
+            return []
+
+        if subtype == "away_summary":
+            detail = str(record.get("content") or record.get("summary") or "").strip()
+            if not detail:
+                return []
+            return [
+                make_event(
+                    "notice",
+                    session_id=sid,
+                    seq=self._next_seq(),
+                    event_id=stable_event_id("claude", rec_uuid, 0, "notice"),
+                    ts=ts,
+                    provider=self.provider,
+                    kind="away_summary",
+                    label="会话摘要",
+                    detail=detail,
+                    tone="info",
+                )
+            ]
+
+        if subtype == "agents_killed":
+            detail = str(
+                record.get("content")
+                or record.get("message")
+                or record.get("reason")
+                or ""
+            ).strip()
+            if not detail:
+                killed_ids = record.get("agentIds") or record.get("agent_ids")
+                if isinstance(killed_ids, list) and killed_ids:
+                    detail = f"已终止 {len(killed_ids)} 个后台子 Agent"
+            return [
+                make_event(
+                    "notice",
+                    session_id=sid,
+                    seq=self._next_seq(),
+                    event_id=stable_event_id("claude", rec_uuid, 0, "notice"),
+                    ts=ts,
+                    provider=self.provider,
+                    kind="system",
+                    label="后台子 Agent 已终止",
+                    detail=_one_line(detail, 240) if detail else None,
+                    tone="info",
+                )
+            ]
+
+        if subtype in ("rate_limit", "rate_limit_event", "usage_limit", "usage_limit_reached"):
+            rli = record.get("rate_limit_info") if isinstance(record.get("rate_limit_info"), dict) else {}
+            if str(rli.get("status") or "").strip().lower() == "allowed":
+                return []
+            err_text = str(record.get("content") or record.get("message") or record.get("error") or "")
+            notice_fields = _classify_limit_or_refusal(record, err_text)
+            if notice_fields is not None:
+                return [
+                    make_event(
+                        "notice",
+                        session_id=sid,
+                        seq=self._next_seq(),
+                        event_id=stable_event_id("claude", rec_uuid, 0, "notice"),
+                        ts=ts,
+                        provider=self.provider,
+                        **notice_fields,
+                    )
+                ]
+
         if subtype != "api_error" and level != "error":
             return []
 
@@ -1436,6 +2457,20 @@ class ClaudeTranscriptAdapter(TranscriptAdapter):
             msg = str(err_val)
         else:
             msg = str(record.get("content") or record.get("message") or subtype or "system error")
+
+        notice_fields = _classify_limit_or_refusal(record, msg)
+        if notice_fields is not None:
+            return [
+                make_event(
+                    "notice",
+                    session_id=sid,
+                    seq=self._next_seq(),
+                    event_id=stable_event_id("claude", rec_uuid, 0, "notice"),
+                    ts=ts,
+                    provider=self.provider,
+                    **notice_fields,
+                )
+            ]
 
         return [
             make_event(

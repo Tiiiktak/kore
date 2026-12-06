@@ -31,6 +31,8 @@ EVENT_TYPES = frozenset({
     "task_list",
     "notice",
     "question",
+    "agent_message",
+    "plan_review",
 })
 
 

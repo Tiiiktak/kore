@@ -13,10 +13,33 @@ export interface ChatEventBase {
   provider?: string
 }
 
+export interface MediaAttachment {
+  mime_type: string
+  uri?: string
+  data_url?: string
+  path?: string
+  label?: string
+}
+
+export interface WebResultLink {
+  title: string
+  url: string
+  snippet?: string
+}
+
+export interface StructuredDiffHunk {
+  old_start: number
+  old_lines: number
+  new_start: number
+  new_lines: number
+  lines: string[]
+}
+
 export interface UserMessageEvent extends ChatEventBase {
   type: 'user_message'
   text: string
   attachments?: Array<Record<string, unknown>>
+  media?: MediaAttachment[]
 }
 
 export interface AssistantDeltaEvent extends ChatEventBase {
@@ -45,6 +68,7 @@ export interface ToolStartEvent extends ChatEventBase {
   name: string
   input: unknown
   summary?: string
+  mcp_server?: string
 }
 
 export interface ToolResultEvent extends ChatEventBase {
@@ -54,6 +78,10 @@ export interface ToolResultEvent extends ChatEventBase {
   output: unknown
   is_error?: boolean
   truncated?: boolean
+  duration_ms?: number
+  exit_code?: number
+  media?: MediaAttachment[]
+  web_results?: WebResultLink[]
 }
 
 export interface PermissionOption {
@@ -70,6 +98,10 @@ export interface PermissionRequestEvent extends ChatEventBase {
   options: Array<PermissionOption>
   resolved?: boolean
   decision?: string
+  feedback?: string
+  subject?: 'tool' | 'plan'
+  plan_path?: string
+  plan_text?: string
 }
 
 export interface FileChangeEvent extends ChatEventBase {
@@ -77,6 +109,8 @@ export interface FileChangeEvent extends ChatEventBase {
   path: string
   diff: string
   kind?: 'create' | 'edit' | 'delete'
+  hunks?: StructuredDiffHunk[]
+  tool_id?: string
 }
 
 export interface UsageEvent extends ChatEventBase {
@@ -114,6 +148,7 @@ export type SubagentState = 'working' | 'completed' | 'failed' | 'stopped' | 'id
 export interface SubagentUpdateEvent extends ChatEventBase {
   type: 'subagent_update'
   agent_id: string
+  parent_agent_id?: string
   tool_id?: string
   label: string
   agent_type?: string
@@ -123,7 +158,9 @@ export interface SubagentUpdateEvent extends ChatEventBase {
   summary?: string
   result?: string
   tokens?: number
+  tool_uses?: number
   duration_ms?: number
+  current_tool?: string
   has_transcript?: boolean
   color?: string
 }
@@ -165,6 +202,10 @@ export type NoticeKind =
   | 'api_retry'
   | 'interrupted'
   | 'stop_hook'
+  | 'command_output'
+  | 'scheduled_run'
+  | 'usage_limit'
+  | 'plan_mode'
   | 'system'
 
 export interface NoticeEvent extends ChatEventBase {
@@ -172,8 +213,12 @@ export interface NoticeEvent extends ChatEventBase {
   kind: NoticeKind | string
   label: string
   detail?: string
+  command?: string
   tokens_before?: number
   tokens_after?: number
+  reset_at?: string
+  retry_after_s?: number
+  can_continue?: boolean
   tone?: 'info' | 'warn' | 'error'
 }
 
@@ -192,9 +237,38 @@ export interface QuestionSpec {
 export interface QuestionEvent extends ChatEventBase {
   type: 'question'
   tool_id: string
+  request_id?: string
   questions: QuestionSpec[]
   answered?: boolean
   answer_text?: string
+}
+
+export type AgentMessageSenderKind = 'subagent' | 'teammate' | 'parent' | 'system'
+
+export interface AgentMessageEvent extends ChatEventBase {
+  type: 'agent_message'
+  sender_id?: string
+  sender_label: string
+  sender_kind: AgentMessageSenderKind | string
+  target?: string
+  direction?: 'inbound' | 'outbound'
+  color?: string
+  summary?: string
+  text: string
+  priority?: string
+  has_transcript?: boolean
+}
+
+export interface PlanReviewEvent extends ChatEventBase {
+  type: 'plan_review'
+  tool_id?: string
+  request_id?: string
+  title?: string
+  plan_path?: string
+  plan_text: string
+  status?: 'pending' | 'approved' | 'rejected' | 'presented' | string
+  feedback?: string
+  options?: PermissionOption[]
 }
 
 export type ChatEvent =
@@ -215,6 +289,8 @@ export type ChatEvent =
   | TaskListEvent
   | NoticeEvent
   | QuestionEvent
+  | AgentMessageEvent
+  | PlanReviewEvent
 
 export type ChatEventType = ChatEvent['type']
 

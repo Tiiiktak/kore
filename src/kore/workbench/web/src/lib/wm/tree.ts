@@ -26,7 +26,7 @@ export interface Workspace {
   group?: string // custom-group id (lib/tabgroups); undefined = ungrouped
 }
 
-// Orca-style floating pane cards breathe over --app-canvas with a 6px gap that doubles as the
+// Floating pane cards breathe over --app-canvas with a 6px gap that doubles as the
 // split divider track (matching --pane-card-gap: 6px).
 export const WM_GAP = 6
 export const WM_MIN_W = 240
