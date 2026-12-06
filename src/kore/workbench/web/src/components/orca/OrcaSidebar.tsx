@@ -456,7 +456,7 @@ export function OrcaSidebar({
                             <span
                               data-menu-open={menuOpen ? 'true' : undefined}
                               className={cn(
-                                'shrink-0 font-mono text-[10px] tracking-tight opacity-80 transition-opacity duration-100 group-hover:opacity-0 group-focus-within:opacity-0 data-[menu-open=true]:opacity-0 touch:opacity-0',
+                                'pointer-events-none shrink-0 font-mono text-[10px] tracking-tight opacity-80 transition-opacity duration-100 group-hover:opacity-0 group-focus-within:opacity-0 data-[menu-open=true]:opacity-0 touch:opacity-0',
                                 pMeta.cls,
                               )}
                             >
@@ -466,7 +466,7 @@ export function OrcaSidebar({
                             {/* Right-edge quick actions overlay (never display:none so Radix trigger anchor stays stable) */}
                             <div
                               data-menu-open={menuOpen ? 'true' : undefined}
-                              className="pointer-events-none absolute inset-y-0 right-0 flex items-center gap-0.5 rounded-r-md bg-gradient-to-l from-[var(--worktree-sidebar-accent)] via-[var(--worktree-sidebar-accent)]/95 to-transparent pl-3 pr-1.5 opacity-0 transition-opacity duration-100 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 data-[menu-open=true]:pointer-events-auto data-[menu-open=true]:opacity-100 touch:pointer-events-auto touch:opacity-100"
+                              className="pointer-events-none absolute inset-y-0 right-0 z-10 flex items-center gap-0.5 rounded-r-md bg-gradient-to-l from-[var(--worktree-sidebar-accent)] via-[var(--worktree-sidebar-accent)]/95 to-transparent pl-3 pr-1.5 opacity-0 transition-opacity duration-100 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 data-[menu-open=true]:pointer-events-auto data-[menu-open=true]:opacity-100 touch:pointer-events-auto touch:opacity-100"
                               onClick={(e) => e.stopPropagation()}
                             >
                               {s.provider !== 'shell' && (
