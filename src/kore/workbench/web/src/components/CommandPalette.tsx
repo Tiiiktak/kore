@@ -13,7 +13,6 @@ import {
   Monitor,
   Moon,
   PanelLeft,
-  PanelRight,
   Pencil,
   Plus,
   Rows2,
@@ -246,9 +245,25 @@ export function CommandPalette() {
         run: () => setUi({ adopt: true }),
       },
       {
+        id: 'split-right',
+        group: '视图与窗口',
+        label: '向右分屏',
+        icon: Columns2,
+        keywords: 'split right row pane fenping zuoyou',
+        run: () => paneStore.splitGroup(activeGroupId, 'row'),
+      },
+      {
+        id: 'split-down',
+        group: '视图与窗口',
+        label: '向下分屏',
+        icon: Rows2,
+        keywords: 'split down col pane fenping shangxia',
+        run: () => paneStore.splitGroup(activeGroupId, 'col'),
+      },
+      {
         id: 'open-browser',
-        group: '快捷命令',
-        label: '打开浏览器标签',
+        group: '视图与窗口',
+        label: '新建浏览器标签',
         icon: Globe,
         keywords: 'browser preview web tab liulanqi yulan',
         run: () => {
@@ -258,15 +273,31 @@ export function CommandPalette() {
       },
       {
         id: 'open-files',
-        group: '快捷命令',
-        label: '打开文件浏览器',
+        group: '视图与窗口',
+        label: '新建文件浏览器标签',
         icon: FolderOpen,
         keywords: 'files explorer tree wenjian liulanqi',
         run: openFilesBrowser,
       },
       {
+        id: 'toggle-left',
+        group: '视图与窗口',
+        label: '切换左侧会话栏',
+        sub: '⌘B',
+        icon: PanelLeft,
+        keywords: 'sidebar left toggle zuocelan huihualan',
+        run: () => {
+          if (paneStore.get().mainMode === 'overview') {
+            paneStore.setMainMode('workbench')
+            paneStore.setLeftOpen(true)
+          } else {
+            paneStore.toggleLeft()
+          }
+        },
+      },
+      {
         id: 'mode-overview',
-        group: '快捷命令',
+        group: '视图与窗口',
         label: '集群总览',
         icon: LayoutGrid,
         keywords: 'overview home cluster zonglan jiqun',
@@ -274,42 +305,15 @@ export function CommandPalette() {
       },
       {
         id: 'mode-workbench',
-        group: '快捷命令',
-        label: '切换到工作台',
+        group: '视图与窗口',
+        label: '工作台',
         icon: Columns2,
         keywords: 'workbench stage panes gongzuotai',
         run: () => paneStore.setMainMode('workbench'),
       },
       {
-        id: 'toggle-left',
-        group: '视图与布局',
-        label: '切换左侧栏',
-        sub: '⌘B',
-        icon: PanelLeft,
-        keywords: 'sidebar left toggle zuocelan',
-        run: () => paneStore.toggleLeft(),
-      },
-      {
-        id: 'toggle-right',
-        group: '视图与布局',
-        label: '切换右侧检查器',
-        sub: '⌘\\',
-        icon: PanelRight,
-        keywords: 'inspector right sidebar files preview node youce jianchaqi',
-        run: () => paneStore.toggleRight(),
-      },
-      {
-        id: 'toggle-float-term',
-        group: '视图与布局',
-        label: '切换悬浮终端',
-        sub: '⌘J',
-        icon: Terminal,
-        keywords: 'floating terminal drawer quick term xuanfu zhongduan',
-        run: () => paneStore.toggleFloatingTerm(),
-      },
-      {
         id: 'shortcuts',
-        group: '视图与布局',
+        group: '视图与窗口',
         label: '快捷键说明',
         sub: '⌘/',
         icon: Keyboard,
@@ -319,32 +323,14 @@ export function CommandPalette() {
     )
 
     if (inWorkbench && activeGroupId) {
-      list.push(
-        {
-          id: 'split-right',
-          group: '当前面板',
-          label: '向右分屏',
-          icon: Columns2,
-          keywords: 'split right row fenping zuoyou',
-          run: () => paneStore.splitGroup(activeGroupId, 'row'),
-        },
-        {
-          id: 'split-down',
-          group: '当前面板',
-          label: '向下分屏',
-          icon: Rows2,
-          keywords: 'split down col fenping shangxia',
-          run: () => paneStore.splitGroup(activeGroupId, 'col'),
-        },
-        {
-          id: 'toggle-zoom',
-          group: '当前面板',
-          label: paneStore.zoomedGroupId() === activeGroupId ? '还原分屏大小' : '最大化当前面板',
-          icon: Maximize2,
-          keywords: 'zoom maximize restore zuidahua huanyuan',
-          run: () => paneStore.toggleZoom(activeGroupId),
-        },
-      )
+      list.push({
+        id: 'toggle-zoom',
+        group: '视图与窗口',
+        label: paneStore.zoomedGroupId() === activeGroupId ? '还原分屏大小' : '最大化当前面板',
+        icon: Maximize2,
+        keywords: 'zoom maximize restore zuidahua huanyuan',
+        run: () => paneStore.toggleZoom(activeGroupId),
+      })
     }
 
     const activeSess =

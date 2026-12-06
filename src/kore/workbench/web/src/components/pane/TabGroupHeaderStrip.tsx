@@ -51,6 +51,7 @@ export interface TabGroupHeaderStripProps {
   groupCount: number
   zoomed: boolean
   mobile?: boolean
+  reserveLeftSpacer?: boolean
   canSplitRow?: boolean
   canSplitCol?: boolean
   onReloadTerminal?: (tabId: string) => void
@@ -102,6 +103,7 @@ export function TabGroupHeaderStrip({
   groupCount,
   zoomed,
   mobile = false,
+  reserveLeftSpacer = false,
   canSplitRow = true,
   canSplitCol = true,
   onReloadTerminal,
@@ -271,7 +273,10 @@ export function TabGroupHeaderStrip({
 
   return (
     <div
-      className="border-border/60 bg-[var(--tab-bar,var(--card))] flex h-[var(--chrome-header-h)] shrink-0 items-center gap-1 border-b px-1.5 select-none"
+      className={cn(
+        'border-border/60 bg-[var(--tab-bar,var(--card))] flex h-[var(--chrome-header-h)] shrink-0 items-center gap-1 border-b pr-1.5 transition-[padding-left] duration-150 select-none',
+        reserveLeftSpacer ? 'pl-[84px]' : 'pl-1.5',
+      )}
       onDragOver={(e) => {
         const types = Array.from(e.dataTransfer.types || [])
         if (types.includes(KORE_TAB_MIME) || types.includes(KORE_SESSION_MIME)) {
@@ -365,12 +370,15 @@ export function TabGroupHeaderStrip({
                   }}
                   title={title}
                   className={cn(
-                    'group/tab relative flex h-[26px] max-w-[190px] shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2 text-[12px] transition-colors select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                    isActive && isFocused
-                      ? 'bg-[var(--tab-active,var(--accent))] text-foreground font-medium shadow-2xs'
-                      : isActive
-                        ? 'bg-muted/70 text-foreground/85'
-                        : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
+                    'group/tab relative flex h-[26px] max-w-[190px] shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2 text-[12px] transition-[color,background-color,opacity] duration-150 select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                    isActive
+                      ? cn(
+                          'bg-[var(--tab-active,var(--accent))] text-foreground font-medium',
+                          isFocused
+                            ? 'shadow-2xs'
+                            : 'shadow-none group-data-[unfocused-split-group]/pane:opacity-65 group-data-[unfocused-split-group]/pane:hover:opacity-100 group-data-[unfocused-split-group]/pane:focus-visible:opacity-100',
+                        )
+                      : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
                   )}
                 >
                   {showBefore && (
@@ -438,7 +446,7 @@ export function TabGroupHeaderStrip({
       </div>
 
       {/* Right-side compact pane actions */}
-      <div className="flex shrink-0 items-center gap-1">
+      <div className="flex shrink-0 items-center gap-1 transition-opacity duration-150 group-data-[unfocused-split-group]/pane:opacity-55 group-data-[unfocused-split-group]/pane:hover:opacity-100 group-data-[unfocused-split-group]/pane:focus-within:opacity-100">
         {/* Unified in-place Chat | Terminal switcher (same session space, never opens a duplicate tab) */}
         {canToggleSessionMode && activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal') && (
           <div

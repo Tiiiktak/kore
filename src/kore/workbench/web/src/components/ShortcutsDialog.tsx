@@ -57,8 +57,6 @@ export function ShortcutsDialog({
         { label: '命令面板', keys: [[mod, 'K']] },
         { label: '快捷键说明', keys: [[mod, '/'], ['?']] },
         { label: '切换左侧会话栏', keys: [[mod, 'B']] },
-        { label: '切换右侧检查器', keys: [[mod, '\\']] },
-        { label: '切换悬浮终端', keys: [[mod, 'J']] },
       ],
     },
     {

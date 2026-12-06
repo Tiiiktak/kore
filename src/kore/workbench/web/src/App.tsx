@@ -1,9 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { Columns2, LayoutGrid, Menu, Plus, X } from 'lucide-react'
-import { AppRail } from '@/components/shell/AppRail'
+import { Columns2, Keyboard, LayoutGrid, Menu, PanelLeft, Plus, Search, X } from 'lucide-react'
 import { SessionSidebar } from '@/components/shell/SessionSidebar'
-import { InspectorSidebar } from '@/components/shell/InspectorSidebar'
-import { FloatingTerminalDrawer } from '@/components/shell/FloatingTerminalDrawer'
 import { TabGroupStage } from '@/components/pane/TabGroupStage'
 import { Overview, type OpenPayload } from '@/components/overview/Overview'
 import { NewSessionDialog } from '@/components/overview/NewSessionDialog'
@@ -11,7 +8,8 @@ import { AddMachineDialog } from '@/components/overview/AddMachineDialog'
 import { AdoptDialog } from '@/components/overview/AdoptDialog'
 import { RenameDialog } from '@/components/overview/RenameDialog'
 import { BrandMark } from '@/components/BrandMark'
-import { CommandPalette } from '@/components/CommandPalette'
+import { CommandPalette, openCommandPalette } from '@/components/CommandPalette'
+import { Hint } from '@/components/Hint'
 import { SettingsMenu } from '@/components/SettingsMenu'
 import { ShortcutsDialog } from '@/components/ShortcutsDialog'
 import { SystemDialog } from '@/components/SystemDialog'
@@ -41,7 +39,7 @@ function Shell() {
   const pane = usePaneState()
   useSeenVersion()
   const ui = useUi()
-  const { roster, fetchedAt, refresh } = useRosterCtx()
+  const { roster, error, fetchedAt, refresh } = useRosterCtx()
   const mobile = useIsMobile()
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
@@ -61,8 +59,8 @@ function Shell() {
   useNotifier()
 
   // Global keyboard-first workspace shortcuts:
-  //   ⌘B (left sidebar), ⌘\ (right inspector), ⌘J (floating terminal),
-  //   ⌘/ / Ctrl+/ / ? (shortcuts modal), Alt+1..9 (tab switch), Alt+W (close tab),
+  //   ⌘B (left sidebar), ⌘/ / Ctrl+/ / ? (shortcuts modal),
+  //   Alt+1..9 (tab switch), Alt+W (close tab),
   //   ⌘⇧[ / ⌘⇧] (prev/next tab), ⌘⇧M (toggle Chat | Terminal mode in-place).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -173,7 +171,7 @@ function Shell() {
         return
       }
 
-      // Existing workspace panel shortcuts: ⌘B, ⌘\, ⌘J
+      // Workspace sidebar shortcut: ⌘B
       if (key === 'b') {
         e.preventDefault()
         if (paneStore.get().mainMode === 'overview') {
@@ -182,17 +180,6 @@ function Shell() {
         } else {
           paneStore.toggleLeft()
         }
-      } else if (e.key === '\\') {
-        e.preventDefault()
-        if (paneStore.get().mainMode === 'overview') {
-          paneStore.setMainMode('workbench')
-          paneStore.setRightOpen(true)
-        } else {
-          paneStore.toggleRight()
-        }
-      } else if (key === 'j') {
-        e.preventDefault()
-        paneStore.toggleFloatingTerm()
       }
     }
     const onOpenShortcuts = () => setShortcutsOpen(true)
@@ -203,21 +190,6 @@ function Shell() {
       window.removeEventListener('kore:open-shortcuts-dialog', onOpenShortcuts)
     }
   }, [])
-
-  // Narrow-desktop guard: on viewports under 1200px, auto-collapse the right inspector if both
-  // sidebars are open on initial load or when crossing below the 1200px threshold.
-  useEffect(() => {
-    if (mobile || typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
-    const mq = window.matchMedia('(max-width: 1199px)')
-    const collapseIfCrowded = () => {
-      if (!mq.matches) return
-      const s = paneStore.get()
-      if (s.leftOpen && s.rightOpen) paneStore.setRightOpen(false)
-    }
-    collapseIfCrowded()
-    mq.addEventListener('change', collapseIfCrowded)
-    return () => mq.removeEventListener('change', collapseIfCrowded)
-  }, [mobile])
 
   // Keep open session tabs in sync with reality: prune killed sessions on reachable nodes.
   useEffect(() => {
@@ -294,6 +266,23 @@ function Shell() {
   const sessions = roster?.sessions || []
   const needsYou = sessions.some((s) => effectiveState(s, visible, fetchedAt) === 'waiting')
   const doneSomewhere = !needsYou && sessions.some((s) => effectiveState(s, visible, fetchedAt) === 'done')
+  const version = roster?.version || ''
+  const versionLabel = version ? (version.startsWith('v') ? version : `v${version}`) : '状态'
+  const hasDegradedNodes = Boolean(
+    roster?.stale || (roster?.unreachable_nodes && roster.unreachable_nodes.length > 0),
+  )
+  const healthDotCls = error
+    ? 'bg-[var(--bad)]'
+    : hasDegradedNodes
+      ? 'bg-[var(--warn)]'
+      : 'bg-[var(--ok)]'
+  const healthHint = error
+    ? `连接异常 · ${error}`
+    : hasDegradedNodes
+      ? `部分节点离线或数据过期${version ? ` · ${versionLabel}` : ''}`
+      : version
+        ? `版本与集群状态 · ${versionLabel}`
+        : '版本与集群状态'
 
   // Single source of truth for all global dialogs across Workbench and Overview.
   const globalDialogs = (
@@ -305,7 +294,6 @@ function Shell() {
       <CommandPalette />
       <ShortcutsDialog open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
       <SystemDialog />
-      <FloatingTerminalDrawer />
     </>
   )
 
@@ -393,7 +381,11 @@ function Shell() {
                 className="relative flex h-full w-[min(300px,85vw)] shadow-2xl"
                 onClick={(e) => e.stopPropagation()}
               >
-                <SessionSidebar mobile onAfterSelect={() => setMobileMenuOpen(false)} />
+                <SessionSidebar
+                  mobile
+                  onAfterSelect={() => setMobileMenuOpen(false)}
+                  onOpenShortcuts={() => setShortcutsOpen(true)}
+                />
                 <button
                   type="button"
                   onClick={() => setMobileMenuOpen(false)}
@@ -411,19 +403,129 @@ function Shell() {
     )
   }
 
+  if (pane.mainMode === 'overview') {
+    return (
+      <>
+        <div className="bg-[var(--app-canvas)] flex h-dvh w-screen flex-col overflow-hidden">
+          <header className="border-border/60 bg-[var(--worktree-sidebar)] flex h-[var(--chrome-header-h)] shrink-0 items-center justify-between border-b px-3 select-none">
+            <div className="flex items-center gap-2">
+              <BrandMark animate="hover" className="size-4 shrink-0 text-[var(--claude)]" />
+              <div
+                role="group"
+                aria-label="视图模式"
+                className="bg-muted/80 flex items-center gap-0.5 rounded-md p-0.5"
+              >
+                <button
+                  type="button"
+                  onClick={() => paneStore.setMainMode('workbench')}
+                  aria-pressed={false}
+                  className="text-muted-foreground hover:text-foreground flex h-5.5 items-center gap-1 rounded-sm border border-transparent px-2 text-[11.5px] font-medium transition-colors"
+                >
+                  <Columns2 className="size-3" />
+                  <span>工作台</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => paneStore.setMainMode('overview')}
+                  aria-pressed={true}
+                  className="bg-[var(--segment-active)] border-[var(--segment-active-border)] text-foreground relative flex h-5.5 items-center gap-1 rounded-sm border px-2 text-[11.5px] font-medium shadow-2xs transition-colors"
+                >
+                  <LayoutGrid className="size-3" />
+                  <span>总览</span>
+                  {(needsYou || doneSomewhere) && (
+                    <span
+                      className={cn('size-1.5 rounded-full', needsYou && 'kore-blink')}
+                      style={{ background: needsYou ? 'var(--st-waiting)' : 'var(--st-done)' }}
+                      aria-hidden
+                    />
+                  )}
+                </button>
+              </div>
+            </div>
+            <div className="flex items-center gap-1">
+              <Hint label="命令面板 (⌘K)" side="bottom">
+                <button
+                  type="button"
+                  onClick={openCommandPalette}
+                  aria-label="打开命令面板"
+                  className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground border-border/60 bg-background/50 inline-flex h-7 items-center gap-1.5 rounded-md border px-2 text-[11px] transition-colors"
+                >
+                  <Search className="size-3" />
+                  <span className="font-mono text-[10.5px]">⌘K</span>
+                </button>
+              </Hint>
+              <Hint label="快捷键说明 (⌘/)" side="bottom">
+                <button
+                  type="button"
+                  onClick={() => setShortcutsOpen(true)}
+                  aria-label="快捷键说明"
+                  className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 items-center justify-center rounded-md transition-colors"
+                >
+                  <Keyboard className="size-3.5" />
+                </button>
+              </Hint>
+              <SettingsMenu placement="topbar" />
+              <Hint label={healthHint} side="bottom">
+                <button
+                  type="button"
+                  onClick={() => setUi({ system: true })}
+                  aria-label={healthHint}
+                  className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[11px] font-medium tabular-nums transition-colors"
+                >
+                  <span className={cn('size-1.5 shrink-0 rounded-full', healthDotCls)} aria-hidden />
+                  <span>{versionLabel}</span>
+                </button>
+              </Hint>
+            </div>
+          </header>
+          <main className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
+            <Overview onOpen={openSession} />
+          </main>
+        </div>
+        {globalDialogs}
+      </>
+    )
+  }
+
   return (
     <>
       <div className="bg-[var(--app-canvas)] flex h-dvh w-screen overflow-hidden">
-        <AppRail />
-        {pane.mainMode === 'workbench' && pane.leftOpen && <SessionSidebar />}
+        {pane.leftOpen ? (
+          <SessionSidebar onOpenShortcuts={() => setShortcutsOpen(true)} />
+        ) : (
+          <div className="fixed top-[5px] left-2 z-20 flex h-7 items-center gap-1">
+            <Hint label="展开左侧会话栏 (⌘B)" side="bottom">
+              <button
+                type="button"
+                onClick={() => paneStore.setLeftOpen(true)}
+                aria-label="展开左侧会话栏"
+                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 items-center justify-center rounded-md transition-colors"
+              >
+                <PanelLeft className="size-4" />
+              </button>
+            </Hint>
+            <Hint label="集群总览" side="bottom">
+              <button
+                type="button"
+                onClick={() => paneStore.setMainMode('overview')}
+                aria-label="集群总览"
+                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground relative flex size-7 items-center justify-center rounded-md transition-colors"
+              >
+                <LayoutGrid className="size-4" />
+                {(needsYou || doneSomewhere) && (
+                  <span
+                    className={cn('absolute top-1 right-1 size-1.5 rounded-full', needsYou && 'kore-blink')}
+                    style={{ background: needsYou ? 'var(--st-waiting)' : 'var(--st-done)' }}
+                    aria-label={needsYou ? '有会话需要你回复' : '有会话刚完成'}
+                  />
+                )}
+              </button>
+            </Hint>
+          </div>
+        )}
         <main className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
-          {pane.mainMode === 'overview' ? (
-            <Overview onOpen={openSession} />
-          ) : (
-            <TabGroupStage />
-          )}
+          <TabGroupStage />
         </main>
-        {pane.mainMode === 'workbench' && pane.rightOpen && <InspectorSidebar />}
       </div>
       {globalDialogs}
     </>

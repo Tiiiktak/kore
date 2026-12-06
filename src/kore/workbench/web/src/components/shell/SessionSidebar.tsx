@@ -4,11 +4,12 @@ import {
   Columns2,
   FolderOpen,
   Import,
+  Keyboard,
   MessageSquare,
   MoreHorizontal,
+  PanelLeftClose,
   Pencil,
   Plus,
-  RefreshCw,
   Search,
   Server,
   Terminal,
@@ -32,7 +33,10 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
+import { BrandMark } from '@/components/BrandMark'
+import { openCommandPalette } from '@/components/CommandPalette'
 import { Hint } from '@/components/Hint'
+import { SettingsMenu } from '@/components/SettingsMenu'
 import { StatusDot } from '@/components/StatusDot'
 import { useSysinfo } from '@/hooks/useSysinfo'
 import { kFsRoots, kPost, type NodeMetrics } from '@/lib/api'
@@ -99,9 +103,11 @@ function providerMicroLabel(provider?: string): { text: string; cls: string } {
 export function SessionSidebar({
   mobile = false,
   onAfterSelect,
+  onOpenShortcuts,
 }: {
   mobile?: boolean
   onAfterSelect?: () => void
+  onOpenShortcuts?: () => void
 }) {
   const pane = usePaneState()
   useSeenVersion()
@@ -245,8 +251,26 @@ export function SessionSidebar({
     }
   }, [draggingResize])
 
-  const nodeCount = Object.keys(nodes).length
   const totalSessions = sessions.length
+  const needsYou = sessions.some((s) => effectiveState(s, visible, fetchedAt) === 'waiting')
+  const doneSomewhere = !needsYou && sessions.some((s) => effectiveState(s, visible, fetchedAt) === 'done')
+  const version = roster?.version || ''
+  const versionLabel = version ? (version.startsWith('v') ? version : `v${version}`) : '状态'
+  const hasDegradedNodes = Boolean(
+    roster?.stale || (roster?.unreachable_nodes && roster.unreachable_nodes.length > 0),
+  )
+  const healthDotCls = error
+    ? 'bg-[var(--bad)]'
+    : hasDegradedNodes
+      ? 'bg-[var(--warn)]'
+      : 'bg-[var(--ok)]'
+  const healthHint = error
+    ? `连接异常 · ${error}`
+    : hasDegradedNodes
+      ? `部分节点离线或数据过期${version ? ` · ${versionLabel}` : ''}`
+      : version
+        ? `版本与集群状态 · ${versionLabel}`
+        : '版本与集群状态'
 
   return (
     <aside
@@ -259,12 +283,54 @@ export function SessionSidebar({
     >
       {/* Top header */}
       <div className="border-border/60 flex h-[var(--chrome-header-h)] shrink-0 items-center gap-1.5 border-b px-2.5">
-        <span className="text-foreground text-[12.5px] font-semibold tracking-tight">会话</span>
-        <span className="bg-foreground/[0.07] text-muted-foreground rounded-full px-1.5 py-px text-[10.5px] leading-4 font-medium tabular-nums">
-          {totalSessions}
-        </span>
-        <div className="ml-auto flex items-center gap-0.5">
-          <Hint label="新建会话">
+        <BrandMark animate="hover" className="size-4 shrink-0 text-[var(--claude)]" />
+        <div
+          role="group"
+          aria-label="视图模式"
+          className="bg-muted/80 flex shrink-0 items-center gap-0.5 rounded-md p-0.5"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              paneStore.setMainMode('workbench')
+              if (mobile) onAfterSelect?.()
+            }}
+            aria-pressed={pane.mainMode === 'workbench'}
+            className={cn(
+              'flex h-5.5 items-center rounded-sm border px-1.5 text-[11px] font-medium transition-colors',
+              pane.mainMode === 'workbench'
+                ? 'bg-[var(--segment-active)] border-[var(--segment-active-border)] text-foreground shadow-2xs'
+                : 'border-transparent text-muted-foreground hover:text-foreground',
+            )}
+          >
+            工作台
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              paneStore.setMainMode('overview')
+              if (mobile) onAfterSelect?.()
+            }}
+            aria-pressed={pane.mainMode === 'overview'}
+            className={cn(
+              'relative flex h-5.5 items-center gap-1 rounded-sm border px-1.5 text-[11px] font-medium transition-colors',
+              pane.mainMode === 'overview'
+                ? 'bg-[var(--segment-active)] border-[var(--segment-active-border)] text-foreground shadow-2xs'
+                : 'border-transparent text-muted-foreground hover:text-foreground',
+            )}
+          >
+            <span>总览</span>
+            {(needsYou || doneSomewhere) && (
+              <span
+                className={cn('size-1.5 shrink-0 rounded-full', needsYou && 'kore-blink')}
+                style={{ background: needsYou ? 'var(--st-waiting)' : 'var(--st-done)' }}
+                aria-label={needsYou ? '有会话需要你回复' : '有会话刚完成'}
+              />
+            )}
+          </button>
+        </div>
+        <div className="ml-auto flex shrink-0 items-center gap-0.5">
+          <Hint label="新建会话" side="bottom">
             <button
               type="button"
               onClick={() => setUi({ newSession: true })}
@@ -274,27 +340,28 @@ export function SessionSidebar({
               <Plus className="size-3.5" />
             </button>
           </Hint>
-          <Hint label="接管已有 tmux">
+          <Hint label="接管已有 tmux 会话" side="bottom">
             <button
               type="button"
               onClick={() => setUi({ adopt: true })}
-              aria-label="接管已有 tmux"
+              aria-label="接管已有 tmux 会话"
               className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-6 items-center justify-center rounded-md transition-colors"
             >
               <Import className="size-3.5" />
             </button>
           </Hint>
-          <Hint label="刷新列表">
-            <button
-              type="button"
-              onClick={refresh}
-              disabled={refreshing}
-              aria-label="刷新列表"
-              className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-6 items-center justify-center rounded-md transition-colors disabled:opacity-50"
-            >
-              <RefreshCw className={cn('size-3.5', refreshing && 'animate-spin')} />
-            </button>
-          </Hint>
+          {!mobile && (
+            <Hint label="折叠左侧栏 (⌘B)" side="bottom">
+              <button
+                type="button"
+                onClick={() => paneStore.setLeftOpen(false)}
+                aria-label="折叠左侧栏"
+                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-6 items-center justify-center rounded-md transition-colors"
+              >
+                <PanelLeftClose className="size-3.5" />
+              </button>
+            </Hint>
+          )}
         </div>
       </div>
 
@@ -318,14 +385,21 @@ export function SessionSidebar({
         </div>
       )}
 
-      {/* Compact filter input */}
+      {/* Search & quick command bar */}
       <div className="shrink-0 px-2.5 py-2">
-        <div className="bg-background/60 border-[var(--worktree-sidebar-border)] focus-within:border-ring relative flex h-7 items-center rounded-md border px-2 transition-colors">
-          <Search className="text-muted-foreground/70 mr-1.5 size-3 shrink-0" />
+        <div className="bg-background/60 border-[var(--worktree-sidebar-border)] focus-within:border-ring relative flex h-7 items-center gap-1 rounded-md border px-2 transition-colors">
+          <Search className="text-muted-foreground/70 size-3 shrink-0" />
           <input
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
-            placeholder="筛选会话、Agent、机器…"
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' && filter) {
+                e.preventDefault()
+                e.stopPropagation()
+                setFilter('')
+              }
+            }}
+            placeholder="筛选会话、机器…"
             aria-label="筛选会话"
             className="text-foreground placeholder:text-muted-foreground/70 min-w-0 flex-1 bg-transparent text-xs outline-none"
           />
@@ -334,11 +408,21 @@ export function SessionSidebar({
               type="button"
               onClick={() => setFilter('')}
               aria-label="清除筛选"
-              className="text-muted-foreground hover:text-foreground ml-1 flex size-4 items-center justify-center rounded"
+              className="text-muted-foreground hover:text-foreground flex size-4 shrink-0 items-center justify-center rounded"
             >
               <X className="size-3" />
             </button>
           )}
+          <Hint label="命令面板 (⌘K)" side="bottom">
+            <button
+              type="button"
+              onClick={openCommandPalette}
+              aria-label="打开命令面板"
+              className="bg-muted/80 border-border/80 text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground inline-flex h-[18px] shrink-0 items-center rounded border px-1 font-mono text-[10px] leading-none transition-colors"
+            >
+              ⌘K
+            </button>
+          </Hint>
         </div>
       </div>
 
@@ -597,15 +681,41 @@ export function SessionSidebar({
         )}
       </div>
 
-      {/* Bottom footer */}
-      <div className="border-[var(--worktree-sidebar-border)] text-muted-foreground flex shrink-0 items-center justify-between border-t px-2.5 py-2 text-[11px]">
-        <span className="tabular-nums">
-          {nodeCount} 台机器 · {totalSessions} 会话
-        </span>
+      {/* Minimal bottom-left footer */}
+      <div className="border-border/60 text-muted-foreground flex shrink-0 items-center justify-between gap-1 border-t px-2 py-1.5 text-[11px]">
+        <div className="flex min-w-0 items-center gap-0.5">
+          <SettingsMenu placement="footer" />
+          {onOpenShortcuts && (
+            <Hint label="快捷键说明 (⌘/)" side="top">
+              <button
+                type="button"
+                onClick={() => {
+                  if (mobile) onAfterSelect?.()
+                  onOpenShortcuts()
+                }}
+                aria-label="快捷键说明"
+                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 shrink-0 items-center justify-center rounded-md transition-colors"
+              >
+                <Keyboard className="size-3.5" />
+              </button>
+            </Hint>
+          )}
+          <Hint label={healthHint} side="top">
+            <button
+              type="button"
+              onClick={() => setUi({ system: true })}
+              aria-label={healthHint}
+              className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground inline-flex h-7 min-w-0 items-center gap-1.5 rounded-md px-1.5 text-[10.5px] font-medium tabular-nums transition-colors"
+            >
+              <span className={cn('size-1.5 shrink-0 rounded-full', healthDotCls)} aria-hidden />
+              <span className="truncate">{versionLabel}</span>
+            </button>
+          </Hint>
+        </div>
         <button
           type="button"
           onClick={() => setUi({ addMachine: true })}
-          className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors"
+          className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] transition-colors"
         >
           <Server className="size-3" />
           <span>+ 添加机器</span>

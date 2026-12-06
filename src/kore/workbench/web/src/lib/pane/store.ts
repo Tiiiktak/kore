@@ -12,26 +12,24 @@ import {
   updateSplitRatio,
 } from './tree'
 import type {
+  ChatPaneTab,
   DropZone,
   MainShellMode,
   NewPaneTab,
   PaneSplitNode,
   PaneState,
   PaneTab,
-  RightInspectorTab,
   SplitDir,
   SplitPlace,
   TabGroup,
+  TerminalPaneTab,
 } from './types'
 
 const STORAGE_KEY = 'kore.workbench.v1'
 
 const DEFAULT_LEFT_WIDTH = 252
-const DEFAULT_RIGHT_WIDTH = 296
 const MIN_LEFT_WIDTH = 180
 const MAX_LEFT_WIDTH = 480
-const MIN_RIGHT_WIDTH = 220
-const MAX_RIGHT_WIDTH = 560
 
 let seq = 2
 let version = 0
@@ -71,10 +69,6 @@ function createInitialState(): PaneState {
     mainMode: 'workbench',
     leftOpen: true,
     leftWidth: DEFAULT_LEFT_WIDTH,
-    rightOpen: false,
-    rightWidth: DEFAULT_RIGHT_WIDTH,
-    rightTab: 'files',
-    floatingTermOpen: false,
   }
 }
 
@@ -237,8 +231,6 @@ function restoreState(): PaneState {
         : groupList[0]
 
     const mainMode: MainShellMode = d.mainMode === 'overview' ? 'overview' : 'workbench'
-    const rightTab: RightInspectorTab =
-      d.rightTab === 'preview' || d.rightTab === 'node' ? d.rightTab : 'files'
 
     let maxNum = 1
     const bump = (id: string) => {
@@ -265,13 +257,6 @@ function restoreState(): PaneState {
         typeof d.leftWidth === 'number' && Number.isFinite(d.leftWidth)
           ? clamp(d.leftWidth, MIN_LEFT_WIDTH, MAX_LEFT_WIDTH)
           : DEFAULT_LEFT_WIDTH,
-      rightOpen: typeof d.rightOpen === 'boolean' ? d.rightOpen : false,
-      rightWidth:
-        typeof d.rightWidth === 'number' && Number.isFinite(d.rightWidth)
-          ? clamp(d.rightWidth, MIN_RIGHT_WIDTH, MAX_RIGHT_WIDTH)
-          : DEFAULT_RIGHT_WIDTH,
-      rightTab,
-      floatingTermOpen: typeof d.floatingTermOpen === 'boolean' ? d.floatingTermOpen : false,
     }
   } catch {
     return fallback
@@ -343,10 +328,13 @@ function matchesTab(existing: PaneTab, spec: NewPaneTab): boolean {
   }
 }
 
+type DedupeScope = 'group' | 'all'
+
 function findDedupeHit(
   s: PaneState,
   spec: NewPaneTab,
   targetGroupId: string,
+  scope: DedupeScope,
 ): { groupId: string; tabId: string } | null {
   // Check target group first
   const tg = s.groups[targetGroupId]
@@ -356,10 +344,13 @@ function findDedupeHit(
       if (t && matchesTab(t, spec)) return { groupId: targetGroupId, tabId: tid }
     }
   }
+  // Explicit group-targeted operations NEVER reach into sibling split panes
+  if (scope === 'group') return null
+
   // For browser and files, only dedupe inside the same group so users can open side-by-side copies
   if (spec.kind === 'browser' || spec.kind === 'files') return null
 
-  // For chat, terminal, overview: dedupe across all groups
+  // For untargeted global navigation (chat, terminal, overview): dedupe across all groups
   for (const gid of listGroupIds(s.root)) {
     if (gid === targetGroupId) continue
     const g = s.groups[gid]
@@ -370,6 +361,31 @@ function findDedupeHit(
     }
   }
   return null
+}
+
+function hasSessionInOtherGroup(
+  s: PaneState,
+  node_ip: string,
+  name: string,
+  excludeGroupId: string,
+): boolean {
+  for (const gid of listGroupIds(s.root)) {
+    if (gid === excludeGroupId) continue
+    const g = s.groups[gid]
+    if (!g) continue
+    for (const tid of g.tabIds) {
+      const t = s.tabs[tid]
+      if (
+        t &&
+        (t.kind === 'chat' || t.kind === 'terminal') &&
+        t.node_ip === node_ip &&
+        t.name === name
+      ) {
+        return true
+      }
+    }
+  }
+  return false
 }
 
 function splitSpecToDirPlace(split: 'right' | 'down' | 'left' | 'up'): { dir: SplitDir; place: SplitPlace } {
@@ -452,6 +468,43 @@ export const paneStore = {
     return state.tabs[g.activeTabId] ?? null
   },
 
+  contextSessionTab(excludeGroupId?: string): ChatPaneTab | TerminalPaneTab | null {
+    const orderedIds = listGroupIds(state.root)
+    const candidates: string[] = []
+    const push = (gid: string | undefined) => {
+      if (gid && gid !== excludeGroupId && state.groups[gid] && !candidates.includes(gid)) {
+        candidates.push(gid)
+      }
+    }
+    push(state.focusedGroupId)
+    if (excludeGroupId) {
+      const idx = orderedIds.indexOf(excludeGroupId)
+      if (idx > 0) push(orderedIds[idx - 1])
+    }
+    for (const gid of orderedIds) push(gid)
+
+    // Pass 1: active session tab in a candidate group
+    for (const gid of candidates) {
+      const g = state.groups[gid]
+      const active = g?.activeTabId ? state.tabs[g.activeTabId] : null
+      if (active && (active.kind === 'chat' || active.kind === 'terminal')) {
+        return active
+      }
+    }
+    // Pass 2: any open session tab in a candidate group
+    for (const gid of candidates) {
+      const g = state.groups[gid]
+      if (!g) continue
+      for (let i = g.tabIds.length - 1; i >= 0; i--) {
+        const t = state.tabs[g.tabIds[i]]
+        if (t && (t.kind === 'chat' || t.kind === 'terminal')) {
+          return t
+        }
+      }
+    }
+    return null
+  },
+
   focusGroup(groupId: string): void {
     if (!state.groups[groupId] || !hasGroup(state.root, groupId)) return
     if (state.focusedGroupId === groupId) return
@@ -480,9 +533,10 @@ export const paneStore = {
   ): string {
     const targetGroupId = resolveGroupId(state, opts?.groupId)
     const dedupe = opts?.dedupe ?? true
+    const scope: DedupeScope = opts?.groupId ? 'group' : 'all'
 
     if (!opts?.split && dedupe) {
-      const hit = findDedupeHit(state, tabSpec, targetGroupId)
+      const hit = findDedupeHit(state, tabSpec, targetGroupId, scope)
       if (hit) {
         const g = state.groups[hit.groupId]
         // Merge updated metadata (like writable/label/node/provider/runtime) if session tab
@@ -627,11 +681,13 @@ export const paneStore = {
   ): string {
     const prefKey = sessionPrefKey(session.node_ip, session.name)
     const isStructured = session.runtime === 'structured'
+    const targetGroupId = resolveGroupId(state, opts?.groupId)
+    const scope: DedupeScope = opts?.groupId ? 'group' : 'all'
 
-    // If not explicitly splitting, keep one unified tab per session (preserve its current mode when kind is omitted)
+    // If not explicitly splitting, keep one unified tab per session within the target scope
+    // (preserving its current mode when kind is omitted).
     let existingKind: 'chat' | 'terminal' | undefined
     if (!opts?.split) {
-      const targetGroupId = resolveGroupId(state, opts?.groupId)
       const hit = findDedupeHit(
         state,
         {
@@ -641,6 +697,7 @@ export const paneStore = {
           writable: session.writable,
         },
         targetGroupId,
+        scope,
       )
       if (hit) {
         const prev = state.tabs[hit.tabId]
@@ -654,8 +711,19 @@ export const paneStore = {
       ? 'chat'
       : (session.kind ?? existingKind ?? getSessionPref(prefKey).view ?? 'terminal')
 
-    if (!isStructured) {
-      setSessionPref(prefKey, { view: kind })
+    // Only persist global session view preference when opening without a sibling copy of this
+    // session in another pane group (so opening a side-by-side terminal in a split never clobbers
+    // the user's preferred view for the session).
+    if (!isStructured && !opts?.split) {
+      const hasSiblingCopy = hasSessionInOtherGroup(
+        state,
+        session.node_ip,
+        session.name,
+        targetGroupId,
+      )
+      if (!hasSiblingCopy) {
+        setSessionPref(prefKey, { view: kind })
+      }
     }
 
     const spec: NewPaneTab =
@@ -1123,36 +1191,6 @@ export const paneStore = {
     const next = clamp(w, MIN_LEFT_WIDTH, MAX_LEFT_WIDTH)
     if (state.leftWidth === next) return
     commit({ ...state, leftWidth: next })
-  },
-
-  setRightOpen(open: boolean): void {
-    if (state.rightOpen === open) return
-    commit({ ...state, rightOpen: open })
-  },
-
-  toggleRight(): void {
-    commit({ ...state, rightOpen: !state.rightOpen })
-  },
-
-  setRightWidth(w: number): void {
-    if (!Number.isFinite(w)) return
-    const next = clamp(w, MIN_RIGHT_WIDTH, MAX_RIGHT_WIDTH)
-    if (state.rightWidth === next) return
-    commit({ ...state, rightWidth: next })
-  },
-
-  setRightTab(tab: RightInspectorTab): void {
-    if (state.rightTab === tab) return
-    commit({ ...state, rightTab: tab })
-  },
-
-  setFloatingTermOpen(open: boolean): void {
-    if (state.floatingTermOpen === open) return
-    commit({ ...state, floatingTermOpen: open })
-  },
-
-  toggleFloatingTerm(): void {
-    commit({ ...state, floatingTermOpen: !state.floatingTermOpen })
   },
 }
 

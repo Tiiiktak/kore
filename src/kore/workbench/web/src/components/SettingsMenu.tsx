@@ -153,7 +153,7 @@ function NotifySection() {
 
 // Everyday display + notification prefs only. Version / upgrade / rollback / proxy are ops,
 // not preferences — they live in the 版本与升级 dialog (SystemDialog) behind the last row.
-export function SettingsMenu({ placement = 'rail' }: { placement?: 'rail' | 'topbar' }) {
+export function SettingsMenu({ placement = 'footer' }: { placement?: 'footer' | 'topbar' }) {
   const { roster } = useRosterCtx()
   const [open, setOpen] = useState(false)
   const [theme, setThemeState] = useState<Theme>(getTheme)
@@ -198,26 +198,25 @@ export function SettingsMenu({ placement = 'rail' }: { placement?: 'rail' | 'top
         }
       }}
     >
-      <Hint label="设置" side={placement === 'rail' ? 'right' : 'bottom'}>
+      <Hint label="设置" side={placement === 'footer' ? 'top' : 'bottom'}>
         <PopoverTrigger asChild>
           <Button
             variant="ghost"
             size="icon"
             className={cn(
-              'size-8',
-              placement === 'rail' &&
-                'text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)]/75 hover:text-foreground rounded-lg',
+              'text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground rounded-md',
+              placement === 'footer' ? 'size-7' : 'size-7',
             )}
             aria-label="设置"
           >
-            <Settings className="size-[17px]" />
+            <Settings className={placement === 'footer' ? 'size-3.5' : 'size-4'} />
           </Button>
         </PopoverTrigger>
       </Hint>
       <PopoverContent
-        side={placement === 'rail' ? 'right' : 'bottom'}
-        align="end"
-        sideOffset={placement === 'rail' ? 10 : 8}
+        side={placement === 'footer' ? 'top' : 'bottom'}
+        align={placement === 'footer' ? 'start' : 'end'}
+        sideOffset={8}
         collisionPadding={12}
         onOpenAutoFocus={(e) => e.preventDefault()}
         className="w-72"

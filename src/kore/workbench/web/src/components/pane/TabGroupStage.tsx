@@ -23,7 +23,7 @@ import {
 } from '@/lib/pane/tree'
 import type { DropZone } from '@/lib/pane/types'
 import { useRosterCtx } from '@/lib/roster-context'
-import { getSessionPref, sessionPrefKey, setSessionPref } from '@/lib/session-prefs'
+import { getSessionPref, sessionPrefKey } from '@/lib/session-prefs'
 import { cn } from '@/lib/utils'
 import { TabGroupPanel } from './TabGroupPanel'
 
@@ -219,10 +219,6 @@ export function TabGroupStage() {
             ? 'chat'
             : (payload.preferredKind ?? getSessionPref(prefKey).view ?? 'terminal')
 
-          if (!isStructured && payload.preferredKind) {
-            setSessionPref(prefKey, { view: payload.preferredKind })
-          }
-
           if (zone === 'center') {
             paneStore.openSession(
               {
@@ -339,6 +335,18 @@ export function TabGroupStage() {
     ? computeGroupRects(state.root, 0, 0, box.w, box.h, PANE_GAP)
     : { rects: [] as GroupRect[], sashes: [] as GroupSash[] }
 
+  let topLeftGroupId: string | null = zoomedId
+  if (!topLeftGroupId) {
+    let best: GroupRect | null = null
+    for (const r of rects) {
+      if (!state.groups[r.groupId]) continue
+      if (!best || r.y < best.y || (r.y === best.y && r.x < best.x)) {
+        best = r
+      }
+    }
+    topLeftGroupId = best?.groupId ?? null
+  }
+
   return (
     <div
       className={cn(
@@ -377,6 +385,7 @@ export function TabGroupStage() {
               groupCount={groupCount}
               zoomed={isZoomed}
               hidden={isHidden}
+              reserveLeftSpacer={!mobile && !state.leftOpen && r.groupId === topLeftGroupId}
               dragActive={koreDragActive}
               dropZone={dragTarget?.groupId === r.groupId ? dragTarget.zone : null}
               onGroupDragOver={onGroupDragOver}

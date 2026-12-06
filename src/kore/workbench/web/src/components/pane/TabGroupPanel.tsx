@@ -37,6 +37,7 @@ export interface TabGroupPanelProps {
   zoomed: boolean
   hidden: boolean
   mobile?: boolean
+  reserveLeftSpacer?: boolean
   dragActive?: boolean
   dropZone?: DropZone | null
   onGroupDragOver?: (groupId: string, e: React.DragEvent<HTMLDivElement>) => void
@@ -77,9 +78,18 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
     })
   }, [roster, nodes])
   const visible = paneStore.visibleSessionKeys()
+  const contextTab = paneStore.contextSessionTab(groupId)
+  const contextSession = contextTab
+    ? sessions.find((s) => s.node_ip === contextTab.node_ip && s.name === contextTab.name) || null
+    : null
 
-  const firstChatSession = sessions[0] || null
-  const firstTermSession = sessions.find((s) => s.runtime !== 'structured') || null
+  const targetChatSession = contextSession || sessions[0] || null
+  const targetTermSession =
+    (contextSession && contextSession.runtime !== 'structured' ? contextSession : null) ||
+    sessions.find((s) => s.runtime !== 'structured') ||
+    null
+  const targetChatName = targetChatSession ? sessName(targetChatSession, labels, prefix) : null
+  const targetTermName = targetTermSession ? sessName(targetTermSession, labels, prefix) : null
 
   const openSession = (s: Session, kind?: 'chat' | 'terminal') => {
     paneStore.openSession(
@@ -99,12 +109,16 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
 
   const openDefaultFiles = async () => {
     const selfIp = Object.values(nodes).find((n) => n.self)?.ip || Object.keys(nodes)[0] || ''
-    if (!selfIp) return
-    const targetNodeName = nodeName(selfIp, nodes, labels)
-    const fallbackCwd = firstChatSession?.node_ip === selfIp ? firstChatSession.live_cwd || firstChatSession.cwd : ''
+    const targetIp = targetChatSession?.node_ip || selfIp
+    if (!targetIp) return
+    const targetNodeName = nodeName(targetIp, nodes, labels)
+    const fallbackCwd =
+      targetChatSession?.node_ip === targetIp
+        ? targetChatSession.live_cwd || targetChatSession.cwd
+        : ''
     if (fallbackCwd) {
       paneStore.openFiles(
-        { node_ip: selfIp, root: fallbackCwd, path: fallbackCwd, nodeName: targetNodeName },
+        { node_ip: targetIp, root: fallbackCwd, path: fallbackCwd, nodeName: targetNodeName },
         { groupId },
       )
       return
@@ -112,12 +126,12 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
     setOpeningFiles(true)
     try {
       const d = await apiGet<{ ok: boolean; roots?: Array<{ path: string }> }>(
-        '/api/kore/fs/roots?node_ip=' + encodeURIComponent(selfIp),
+        '/api/kore/fs/roots?node_ip=' + encodeURIComponent(targetIp),
       )
       const path = d.ok && d.roots?.[0]?.path ? d.roots[0].path : ''
       if (path) {
         paneStore.openFiles(
-          { node_ip: selfIp, root: path, path, nodeName: targetNodeName },
+          { node_ip: targetIp, root: path, path, nodeName: targetNodeName },
           { groupId },
         )
       }
@@ -145,7 +159,7 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
           <button
             type="button"
             onClick={() =>
-              firstChatSession ? openSession(firstChatSession, 'chat') : setUi({ newSession: true })
+              targetChatSession ? openSession(targetChatSession, 'chat') : setUi({ newSession: true })
             }
             className="bg-card hover:bg-accent/70 border-border/70 flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors"
           >
@@ -154,14 +168,16 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
             </span>
             <span className="min-w-0">
               <span className="block text-[12.5px] font-medium">对话</span>
-              <span className="text-muted-foreground block truncate text-[11px]">结构化会话</span>
+              <span className="text-muted-foreground block truncate text-[11px]">
+                {targetChatName ? `对话 · ${targetChatName}` : '结构化会话'}
+              </span>
             </span>
           </button>
 
           <button
             type="button"
             onClick={() =>
-              firstTermSession ? openSession(firstTermSession, 'terminal') : setUi({ newSession: true })
+              targetTermSession ? openSession(targetTermSession, 'terminal') : setUi({ newSession: true })
             }
             className="bg-card hover:bg-accent/70 border-border/70 flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors"
           >
@@ -170,7 +186,9 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
             </span>
             <span className="min-w-0">
               <span className="block text-[12.5px] font-medium">终端</span>
-              <span className="text-muted-foreground block truncate text-[11px]">交互式 tmux</span>
+              <span className="text-muted-foreground block truncate text-[11px]">
+                {targetTermName ? `终端 · ${targetTermName}` : '交互式 tmux'}
+              </span>
             </span>
           </button>
 
@@ -515,6 +533,7 @@ export function TabGroupPanel({
   zoomed,
   hidden,
   mobile = false,
+  reserveLeftSpacer = false,
   dragActive = false,
   dropZone = null,
   onGroupDragOver,
@@ -547,14 +566,23 @@ export function TabGroupPanel({
       data-active-pane={effectiveFocused ? '' : undefined}
       data-single-pane={singlePane ? '' : undefined}
       data-pane-zoomed={zoomed ? '' : undefined}
+      data-unfocused-split-group={groupCount > 1 && !isFocused ? 'true' : undefined}
       style={{ left: rect.x, top: rect.y, width: rect.w, height: rect.h }}
       onPointerDownCapture={() => !hidden && paneStore.focusGroup(group.id)}
+      onFocusCapture={() => !hidden && paneStore.focusGroup(group.id)}
       onDragOver={(e) => onGroupDragOver?.(group.id, e)}
       onDrop={(e) => onGroupDrop?.(group.id, e)}
       className={cn(
-        'absolute flex min-h-0 min-w-0 flex-col overflow-hidden',
+        'group/pane absolute flex min-h-0 min-w-0 flex-col overflow-hidden',
         surfaceClassName,
-        mobile || singlePane ? 'rounded-none border-0' : 'pane-card rounded-[10px]',
+        mobile || singlePane
+          ? 'rounded-none border-0'
+          : cn(
+              'rounded-[10px] border transition-[border-color,box-shadow,opacity] duration-150',
+              isFocused
+                ? 'border-foreground/20 ring-1 ring-foreground/10 shadow-2xs dark:border-white/20 dark:ring-white/10'
+                : 'border-border/70',
+            ),
         hidden ? 'invisible pointer-events-none z-0' : 'z-10',
       )}
     >
@@ -565,6 +593,7 @@ export function TabGroupPanel({
         groupCount={groupCount}
         zoomed={zoomed}
         mobile={mobile}
+        reserveLeftSpacer={reserveLeftSpacer}
         canSplitRow={canSplitRow}
         canSplitCol={canSplitCol}
         onReloadTerminal={handleReloadTerminal}

@@ -77,7 +77,6 @@ export type PaneSplitNode =
   | { type: 'group'; groupId: string }
   | { type: 'split'; id: string; dir: SplitDir; ratio: number; a: PaneSplitNode; b: PaneSplitNode }
 
-export type RightInspectorTab = 'files' | 'preview' | 'node'
 export type MainShellMode = 'workbench' | 'overview'
 
 export interface PaneState {
@@ -90,8 +89,4 @@ export interface PaneState {
   mainMode: MainShellMode
   leftOpen: boolean
   leftWidth: number
-  rightOpen: boolean
-  rightWidth: number
-  rightTab: RightInspectorTab
-  floatingTermOpen: boolean
 }

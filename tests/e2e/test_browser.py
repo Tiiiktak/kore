@@ -173,22 +173,20 @@ def test_sidebar_dropdown_menu_never_displaces_on_hover(chrome):
         assert "本机\n本机" not in dialog_txt and "本机 本机" not in dialog_txt, dialog_txt
         pg.keyboard.press("Escape")
 
-        # SettingsMenu opens cleanly to the right of AppRail (never clipped at x=0) and omits dead 标签分组
+        # SettingsMenu opens cleanly inside viewport from bottom-left footer and omits dead 标签分组
         pg.get_by_role("button", name="设置").first.click()
         popover = pg.locator("[data-slot='popover-content']").first
         popover.wait_for(timeout=5000)
         pg.wait_for_timeout(150)
         pbox = popover.bounding_box()
-        assert pbox is not None and pbox["x"] >= 40, f"SettingsMenu clipped at left edge: {pbox}"
+        assert pbox is not None and pbox["x"] >= 4 and pbox["y"] >= 4, f"SettingsMenu clipped: {pbox}"
         assert "标签分组" not in popover.inner_text()
         pg.keyboard.press("Escape")
 
-        # Switching to Overview hides redundant sidebars (only the 44px AppRail <aside> remains)
-        pg.get_by_role("button", name="集群总览").first.click()
+        # Switching to Overview hides all sidebars (zero <aside> columns)
+        pg.get_by_role("button", name="总览").first.click()
         pg.wait_for_timeout(200)
-        assert pg.locator("aside").count() == 1, "Overview should hide left/right sidebars leaving only AppRail"
-        rail_box = pg.locator("aside").first.bounding_box()
-        assert rail_box is not None and rail_box["width"] <= 52, f"expected only narrow AppRail: {rail_box}"
+        assert pg.locator("aside").count() == 0, "Overview should hide all sidebars"
         assert [e for e in errs if "favicon" not in e] == []
         pg.close()
 
@@ -310,5 +308,17 @@ def test_unified_session_tab_and_stable_chat_cursor(chrome):
         switcher.get_by_role("button", name="对话").click()
         pg.get_by_text("LATEST-TAIL-MARKER-999").first.wait_for(timeout=10000)
         assert pg.locator("[role='tab']").count() == tabs_before
+
+        # Regression: opening Terminal inside a newly split RIGHT pane must open in the RIGHT pane
+        # and NEVER hijack or mutate the LEFT pane's Chat tab!
+        pg.get_by_role("button", name="分屏", exact=True).first.click()
+        pg.get_by_text("向右分屏").first.click()
+        pg.get_by_text("空工作面板").first.wait_for(timeout=5000)
+        # Click the context-aware Terminal quick card inside the right empty pane landing
+        pg.locator("button:has-text('终端 ·')").first.click()
+        pg.locator(".xterm:visible").first.wait_for(timeout=10000)
+        assert pg.get_by_text("LATEST-TAIL-MARKER-999").first.is_visible(), (
+            "opening terminal in right split pane hijacked the left Chat pane!"
+        )
         assert [e for e in errs if "favicon" not in e] == []
         pg.close()
