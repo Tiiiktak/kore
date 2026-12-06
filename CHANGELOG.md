@@ -6,6 +6,49 @@ All notable changes to **kore** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-06
+
+### Added
+- **Multi-tab pane workbench.** Rebuilt the workspace around a dynamic split-pane tab engine with
+  an icon rail, machine-grouped session sidebar, right-side inspector (Files / Preview / Node),
+  floating terminal drawer, and drag-to-split layout across Chat, Terminal, Browser, and Files tabs.
+- **Unified in-place Chat & Terminal view.** Each session opens as a single tab with an in-place
+  `对话 | 终端` segmented switcher that retains both views warm without duplicating tabs or dropping
+  terminal connections; side-by-side split remains one click away.
+- **Structured Agent Chat runtime & Native PTY daemon.** Added a normalized `ChatEvent` protocol
+  supporting both tmux-hosted sessions (Claude Code, Antigravity) and structured runtimes (ACP /
+  stream-json) with reverse tail-first history pagination, live WebSocket incremental streaming,
+  and a host-local native PTY daemon for direct sessions.
+- **Process-authoritative session binding & subagent isolation.** Main sessions bind directly via
+  live pane PID and hook provenance (`BindingBadge`) while excluding sidechain subagent logs from
+  the main conversation stream; subagents appear in a dedicated `SubagentDock` with an isolated
+  slide-up `SubagentSheet` viewer, alongside `TaskListCard`, `BackgroundTaskRow`, `QuestionCard`,
+  `NoticeRow`, and `ContextUsageRing`.
+
+### Changed
+- **Production UI/UX/UE overhaul.** Bundled Geist Variable (Latin subset), unified 38px chrome
+  headers and elevated light/dark segmented pill tokens, aligned `TmuxStatusBar` into a dark
+  terminal bar, synced Toast and xterm themes dynamically with the theme store, auto-collapsed
+  redundant sidebars in Overview and narrow (`< 1200px`) desktop viewports, added sidebar cold-load
+  skeletons and offline retry banners, and removed 22 obsolete legacy window-manager files.
+- **Tail-first chat loading.** Switching to Chat mode loads the newest messages immediately from
+  the tail of the transcript and paginates older turns on demand, keeping large multi-MB sessions
+  responsive.
+
+### Fixed
+- **HiDPI / Retina (`DPR ≠ 1`) terminal clipping.** `auto` renderer mode now uses the crisp DOM
+  renderer when `devicePixelRatio !== 1` (preventing 2× WebGL glyph scaling and right-edge
+  clipping on Retina displays and mobile devices) while keeping WebGL on 1× displays.
+- **WebSocket chat cursor stability.** `chat_sub` now waits for initial tail history and sends live
+  `{offset, inode, after_seq}` cursors (with same-inode monotonic guards in the store), preventing
+  stale byte-0 replay beneath recent messages.
+- **Structured session lifecycle.** Stopping a structured session cleanly terminates its child
+  process across process boundaries, persists its ended state, and removes it from active rosters.
+- **Visual & overlay regressions.** Self-contained `.kore-pulse` rings (`position: relative`) so
+  working status dots never escape to the viewport, fixed inactive-tab `visibility` leakage,
+  prevented portaled sidebar dropdowns from displacing on hover, fixed `SessionCard` 3rd-line
+  clipping, and positioned `SettingsMenu` cleanly beside the left rail.
+
 ## [0.6.2] — 2026-12-01
 
 ### Fixed
