@@ -302,23 +302,23 @@ function Shell() {
       <>
         <div className="bg-[var(--app-canvas)] flex h-dvh w-screen flex-col overflow-hidden">
           {/* Clean mobile top bar */}
-          <header className="bg-[var(--worktree-sidebar)] border-[var(--worktree-sidebar-border)] flex h-11 shrink-0 items-center gap-1.5 border-b px-2">
+          <header className="bg-[var(--worktree-sidebar)] border-[var(--worktree-sidebar-border)] flex h-12 shrink-0 items-center gap-2 border-b px-2.5">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
               aria-label="打开会话菜单"
-              className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-8 items-center justify-center rounded-md transition-colors"
+              className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-9 items-center justify-center rounded-lg transition-colors"
             >
-              <Menu className="size-4" />
+              <Menu className="size-4.5" />
             </button>
-            <BrandMark className="size-4 shrink-0 text-[var(--claude)]" />
-            <div className="bg-muted/80 ml-1 flex items-center gap-0.5 rounded-md p-0.5">
+            <BrandMark className="size-4.5 shrink-0 text-[var(--claude)]" />
+            <div className="bg-muted/80 ml-1 flex items-center gap-0.5 rounded-lg p-0.5">
               <button
                 type="button"
                 onClick={() => paneStore.setMainMode('workbench')}
                 aria-pressed={pane.mainMode === 'workbench'}
                 className={cn(
-                  'flex h-6 items-center gap-1 rounded-sm border px-2 text-xs font-medium transition-colors',
+                  'flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[13px] font-medium transition-colors',
                   pane.mainMode === 'workbench'
                     ? 'bg-[var(--segment-active)] border-[var(--segment-active-border)] text-foreground shadow-2xs'
                     : 'border-transparent text-muted-foreground',
@@ -332,7 +332,7 @@ function Shell() {
                 onClick={() => paneStore.setMainMode('overview')}
                 aria-pressed={pane.mainMode === 'overview'}
                 className={cn(
-                  'relative flex h-6 items-center gap-1 rounded-sm border px-2 text-xs font-medium transition-colors',
+                  'relative flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[13px] font-medium transition-colors',
                   pane.mainMode === 'overview'
                     ? 'bg-[var(--segment-active)] border-[var(--segment-active-border)] text-foreground shadow-2xs'
                     : 'border-transparent text-muted-foreground',
@@ -342,7 +342,7 @@ function Shell() {
                 <span>总览</span>
                 {(needsYou || doneSomewhere) && (
                   <span
-                    className={cn('size-1.5 rounded-full', needsYou && 'kore-blink')}
+                    className={cn('size-2 rounded-full', needsYou && 'kore-blink')}
                     style={{ background: needsYou ? 'var(--st-waiting)' : 'var(--st-done)' }}
                     aria-hidden
                   />
@@ -354,9 +354,9 @@ function Shell() {
                 type="button"
                 onClick={() => setUi({ newSession: true })}
                 aria-label="新建会话"
-                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-8 items-center justify-center rounded-md transition-colors"
+                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-9 items-center justify-center rounded-lg transition-colors"
               >
-                <Plus className="size-4" />
+                <Plus className="size-4.5" />
               </button>
               <SettingsMenu placement="topbar" />
             </div>
@@ -407,34 +407,34 @@ function Shell() {
     return (
       <>
         <div className="bg-[var(--app-canvas)] flex h-dvh w-screen flex-col overflow-hidden">
-          <header className="border-border/60 bg-[var(--worktree-sidebar)] flex h-[var(--chrome-header-h)] shrink-0 items-center justify-between border-b px-3 select-none">
-            <div className="flex items-center gap-2">
-              <BrandMark animate="hover" className="size-4 shrink-0 text-[var(--claude)]" />
+          <header className="border-border/60 bg-[var(--worktree-sidebar)] flex h-[var(--chrome-header-h)] shrink-0 items-center justify-between border-b px-3.5 select-none">
+            <div className="flex items-center gap-2.5">
+              <BrandMark animate="hover" className="size-4.5 shrink-0 text-[var(--claude)]" />
               <div
                 role="group"
                 aria-label="视图模式"
-                className="bg-muted/80 flex items-center gap-0.5 rounded-md p-0.5"
+                className="bg-muted/80 flex items-center gap-0.5 rounded-lg p-0.5"
               >
                 <button
                   type="button"
                   onClick={() => paneStore.setMainMode('workbench')}
                   aria-pressed={false}
-                  className="text-muted-foreground hover:text-foreground flex h-5.5 items-center gap-1 rounded-sm border border-transparent px-2 text-[11.5px] font-medium transition-colors"
+                  className="text-muted-foreground hover:text-foreground flex h-7 items-center gap-1.5 rounded-md border border-transparent px-2.5 text-[13px] font-medium transition-colors"
                 >
-                  <Columns2 className="size-3" />
+                  <Columns2 className="size-3.5" />
                   <span>工作台</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => paneStore.setMainMode('overview')}
                   aria-pressed={true}
-                  className="bg-[var(--segment-active)] border-[var(--segment-active-border)] text-foreground relative flex h-5.5 items-center gap-1 rounded-sm border px-2 text-[11.5px] font-medium shadow-2xs transition-colors"
+                  className="bg-[var(--segment-active)] border-[var(--segment-active-border)] text-foreground relative flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[13px] font-medium shadow-2xs transition-colors"
                 >
-                  <LayoutGrid className="size-3" />
+                  <LayoutGrid className="size-3.5" />
                   <span>总览</span>
                   {(needsYou || doneSomewhere) && (
                     <span
-                      className={cn('size-1.5 rounded-full', needsYou && 'kore-blink')}
+                      className={cn('size-2 rounded-full', needsYou && 'kore-blink')}
                       style={{ background: needsYou ? 'var(--st-waiting)' : 'var(--st-done)' }}
                       aria-hidden
                     />
@@ -442,16 +442,16 @@ function Shell() {
                 </button>
               </div>
             </div>
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-1.5">
               <Hint label="命令面板 (⌘K)" side="bottom">
                 <button
                   type="button"
                   onClick={openCommandPalette}
                   aria-label="打开命令面板"
-                  className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground border-border/60 bg-background/50 inline-flex h-7 items-center gap-1.5 rounded-md border px-2 text-[11px] transition-colors"
+                  className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground border-border/60 bg-background/50 inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs transition-colors"
                 >
-                  <Search className="size-3" />
-                  <span className="font-mono text-[10.5px]">⌘K</span>
+                  <Search className="size-3.5" />
+                  <span className="font-mono text-xs">⌘K</span>
                 </button>
               </Hint>
               <Hint label="快捷键说明 (⌘/)" side="bottom">
@@ -459,9 +459,9 @@ function Shell() {
                   type="button"
                   onClick={() => setShortcutsOpen(true)}
                   aria-label="快捷键说明"
-                  className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 items-center justify-center rounded-md transition-colors"
+                  className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-8 items-center justify-center rounded-lg transition-colors"
                 >
-                  <Keyboard className="size-3.5" />
+                  <Keyboard className="size-4" />
                 </button>
               </Hint>
               <SettingsMenu placement="topbar" />
@@ -470,9 +470,9 @@ function Shell() {
                   type="button"
                   onClick={() => setUi({ system: true })}
                   aria-label={healthHint}
-                  className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[11px] font-medium tabular-nums transition-colors"
+                  className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground inline-flex h-8 items-center gap-2 rounded-lg px-2.5 text-[13px] font-medium tabular-nums transition-colors"
                 >
-                  <span className={cn('size-1.5 shrink-0 rounded-full', healthDotCls)} aria-hidden />
+                  <span className={cn('size-2 shrink-0 rounded-full', healthDotCls)} aria-hidden />
                   <span>{versionLabel}</span>
                 </button>
               </Hint>
@@ -493,15 +493,15 @@ function Shell() {
         {pane.leftOpen ? (
           <SessionSidebar onOpenShortcuts={() => setShortcutsOpen(true)} />
         ) : (
-          <div className="fixed top-[5px] left-2 z-20 flex h-7 items-center gap-1">
+          <div className="fixed top-[6px] left-2.5 z-20 flex h-8 items-center gap-1">
             <Hint label="展开左侧会话栏 (⌘B)" side="bottom">
               <button
                 type="button"
                 onClick={() => paneStore.setLeftOpen(true)}
                 aria-label="展开左侧会话栏"
-                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 items-center justify-center rounded-md transition-colors"
+                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-8 items-center justify-center rounded-lg transition-colors"
               >
-                <PanelLeft className="size-4" />
+                <PanelLeft className="size-4.5" />
               </button>
             </Hint>
             <Hint label="集群总览" side="bottom">
@@ -509,12 +509,12 @@ function Shell() {
                 type="button"
                 onClick={() => paneStore.setMainMode('overview')}
                 aria-label="集群总览"
-                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground relative flex size-7 items-center justify-center rounded-md transition-colors"
+                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground relative flex size-8 items-center justify-center rounded-lg transition-colors"
               >
-                <LayoutGrid className="size-4" />
+                <LayoutGrid className="size-4.5" />
                 {(needsYou || doneSomewhere) && (
                   <span
-                    className={cn('absolute top-1 right-1 size-1.5 rounded-full', needsYou && 'kore-blink')}
+                    className={cn('absolute top-1.5 right-1.5 size-2 rounded-full', needsYou && 'kore-blink')}
                     style={{ background: needsYou ? 'var(--st-waiting)' : 'var(--st-done)' }}
                     aria-label={needsYou ? '有会话需要你回复' : '有会话刚完成'}
                   />

@@ -114,10 +114,10 @@ export function SubagentDock({
         type="button"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-chat-foreground-faint transition-colors hover:bg-accent/60 hover:text-chat-foreground"
+        className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left text-[13px] text-chat-foreground-faint transition-colors hover:bg-accent/60 hover:text-chat-foreground"
       >
         <span className="relative flex size-4 shrink-0 items-center justify-center">
-          <Bot aria-hidden className="size-3.5" />
+          <Bot aria-hidden className="size-4" />
           {hasWorking && (
             <Loader2
               aria-hidden
@@ -128,12 +128,12 @@ export function SubagentDock({
         <span className="min-w-0 flex-1 truncate font-medium text-chat-foreground">
           {headerParts.join(' · ')}
         </span>
-        <span className="hidden text-[11px] text-chat-foreground-faint sm:inline">
+        <span className="hidden text-xs text-chat-foreground-faint sm:inline">
           点击查看独立子会话
         </span>
         <ChevronRight
           aria-hidden
-          className={cn('size-3.5 shrink-0 transition-transform', open && 'rotate-90')}
+          className={cn('size-4 shrink-0 transition-transform', open && 'rotate-90')}
         />
       </button>
 
@@ -187,21 +187,21 @@ export function SubagentDock({
                     />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
-                        <span className="truncate font-medium text-chat-foreground">
+                        <span className="truncate text-[13px] font-medium text-chat-foreground">
                           {sa.label || sa.name || sa.agent_id}
                         </span>
                         {sa.agent_type && sa.agent_type !== sa.label && (
-                          <span className="shrink-0 rounded bg-muted px-1 py-0.5 font-mono text-[10px] text-chat-foreground-faint">
+                          <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-chat-foreground-faint">
                             {sa.agent_type}
                           </span>
                         )}
                         {hasToolsCount && (
-                          <span className="shrink-0 font-mono text-[10px] tabular-nums text-chat-foreground-faint">
+                          <span className="shrink-0 font-mono text-[11px] tabular-nums text-chat-foreground-faint">
                             {sa.tool_uses} 工具
                           </span>
                         )}
                         {sa.model && (
-                          <span className="hidden shrink-0 font-mono text-[10px] text-chat-foreground-faint md:inline">
+                          <span className="hidden shrink-0 font-mono text-[11px] text-chat-foreground-faint md:inline">
                             {sa.model}
                           </span>
                         )}
@@ -209,7 +209,7 @@ export function SubagentDock({
                       {liveSubtitle && (
                         <div
                           className={cn(
-                            'truncate text-[11px] text-chat-foreground-faint',
+                            'truncate text-xs text-chat-foreground-faint',
                             working && sa.current_tool && 'font-mono',
                           )}
                         >
@@ -217,11 +217,11 @@ export function SubagentDock({
                         </div>
                       )}
                     </div>
-                    <span className="shrink-0 text-[11px] tabular-nums text-chat-foreground-faint">
+                    <span className="shrink-0 text-xs tabular-nums text-chat-foreground-faint">
                       {stateLabel(sa.state)}
                     </span>
                     {sa.has_transcript && (
-                      <ExternalLink className="size-3 shrink-0 text-chat-foreground-faint" />
+                      <ExternalLink className="size-3.5 shrink-0 text-chat-foreground-faint" />
                     )}
                   </button>
 

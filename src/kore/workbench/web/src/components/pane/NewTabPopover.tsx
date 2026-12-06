@@ -208,9 +208,9 @@ export function NewTabPopover({
             <button
               type="button"
               aria-label="新建标签"
-              className="text-muted-foreground hover:bg-muted/80 hover:text-foreground aria-expanded:bg-muted flex size-6 shrink-0 items-center justify-center rounded-md transition-colors"
+              className="text-muted-foreground hover:bg-muted/80 hover:text-foreground aria-expanded:bg-muted flex size-7 shrink-0 items-center justify-center rounded-lg transition-colors"
             >
-              <Plus className="size-3.5" />
+              <Plus className="size-4" />
             </button>
           </PopoverTrigger>
         </Hint>
@@ -218,7 +218,7 @@ export function NewTabPopover({
       <PopoverContent
         align={align}
         sideOffset={6}
-        className="w-[348px] p-2.5 shadow-lg"
+        className="w-[376px] p-3 shadow-lg"
         onOpenAutoFocus={(e) => {
           e.preventDefault()
           searchRef.current?.focus()
@@ -230,14 +230,14 @@ export function NewTabPopover({
             <button
               type="button"
               onClick={handleQuickChat}
-              className="hover:bg-accent/80 border-border/60 bg-muted/35 flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors"
+              className="hover:bg-accent/80 border-border/60 bg-muted/35 flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors"
             >
-              <span className="bg-[var(--claude)]/12 text-[var(--claude)] flex size-7 shrink-0 items-center justify-center rounded-md">
-                <MessageSquare className="size-3.5" />
+              <span className="bg-[var(--claude)]/12 text-[var(--claude)] flex size-8 shrink-0 items-center justify-center rounded-lg">
+                <MessageSquare className="size-4" />
               </span>
               <span className="min-w-0 flex-1">
-                <span className="block truncate text-[12px] font-medium">对话</span>
-                <span className="text-muted-foreground block truncate text-[10.5px]">
+                <span className="block truncate text-[13.5px] font-medium">对话</span>
+                <span className="text-muted-foreground block truncate text-xs">
                   {defaultChatSession ? sessName(defaultChatSession, labels, prefix) : '新建会话'}
                 </span>
               </span>
@@ -246,14 +246,14 @@ export function NewTabPopover({
             <button
               type="button"
               onClick={handleQuickTerminal}
-              className="hover:bg-accent/80 border-border/60 bg-muted/35 flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors"
+              className="hover:bg-accent/80 border-border/60 bg-muted/35 flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors"
             >
-              <span className="bg-ok-bg text-ok flex size-7 shrink-0 items-center justify-center rounded-md">
-                <Terminal className="size-3.5" />
+              <span className="bg-ok-bg text-ok flex size-8 shrink-0 items-center justify-center rounded-lg">
+                <Terminal className="size-4" />
               </span>
               <span className="min-w-0 flex-1">
-                <span className="block truncate text-[12px] font-medium">终端</span>
-                <span className="text-muted-foreground block truncate text-[10.5px]">
+                <span className="block truncate text-[13.5px] font-medium">终端</span>
+                <span className="text-muted-foreground block truncate text-xs">
                   {defaultTerminalSession ? sessName(defaultTerminalSession, labels, prefix) : '新建终端'}
                 </span>
               </span>
@@ -263,16 +263,16 @@ export function NewTabPopover({
               type="button"
               onClick={() => setBrowserMode((v) => !v)}
               className={cn(
-                'hover:bg-accent/80 border-border/60 flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors',
+                'hover:bg-accent/80 border-border/60 flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors',
                 browserMode ? 'bg-accent border-ring/50' : 'bg-muted/35',
               )}
             >
-              <span className="bg-info-bg text-info flex size-7 shrink-0 items-center justify-center rounded-md">
-                <Globe className="size-3.5" />
+              <span className="bg-info-bg text-info flex size-8 shrink-0 items-center justify-center rounded-lg">
+                <Globe className="size-4" />
               </span>
               <span className="min-w-0 flex-1">
-                <span className="block truncate text-[12px] font-medium">浏览器</span>
-                <span className="text-muted-foreground block truncate text-[10.5px]">端口 / 内部页</span>
+                <span className="block truncate text-[13.5px] font-medium">浏览器</span>
+                <span className="text-muted-foreground block truncate text-xs">端口 / 内部页</span>
               </span>
             </button>
 
@@ -280,18 +280,18 @@ export function NewTabPopover({
               type="button"
               disabled={openingFiles}
               onClick={handleQuickFiles}
-              className="hover:bg-accent/80 border-border/60 bg-muted/35 flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors disabled:opacity-60"
+              className="hover:bg-accent/80 border-border/60 bg-muted/35 flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors disabled:opacity-60"
             >
-              <span className="bg-brand-bg text-brand flex size-7 shrink-0 items-center justify-center rounded-md">
+              <span className="bg-brand-bg text-brand flex size-8 shrink-0 items-center justify-center rounded-lg">
                 {openingFiles ? (
-                  <Loader2 className="size-3.5 animate-spin" />
+                  <Loader2 className="size-4 animate-spin" />
                 ) : (
-                  <FolderOpen className="size-3.5" />
+                  <FolderOpen className="size-4" />
                 )}
               </span>
               <span className="min-w-0 flex-1">
-                <span className="block truncate text-[12px] font-medium">文件</span>
-                <span className="text-muted-foreground block truncate text-[10.5px]">
+                <span className="block truncate text-[13.5px] font-medium">文件</span>
+                <span className="text-muted-foreground block truncate text-xs">
                   {activeSession?.live_cwd
                     ? activeSession.live_cwd.split('/').filter(Boolean).pop() || '/'
                     : '工作目录'}
@@ -353,47 +353,47 @@ export function NewTabPopover({
 
           {/* Searchable session list */}
           <div className="relative">
-            <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2" />
+            <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2" />
             <input
               ref={searchRef}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="搜索 session 或机器…"
               aria-label="搜索 session"
-              className="bg-muted/45 text-foreground placeholder:text-muted-foreground border-border/60 h-7 w-full rounded-md border pr-2.5 pl-7 text-xs outline-none focus:border-ring"
+              className="bg-muted/45 text-foreground placeholder:text-muted-foreground border-border/60 h-8.5 w-full rounded-lg border pr-3 pl-8 text-[13px] outline-none focus:border-ring"
             />
           </div>
 
-          <div className="scrollbar-sleek flex max-h-[228px] flex-col gap-0.5 overflow-y-auto pr-0.5">
+          <div className="scrollbar-sleek flex max-h-[240px] flex-col gap-0.5 overflow-y-auto pr-0.5">
             {filteredSessions.map((s) => {
               const st = effectiveState(s, visible, fetchedAt)
               const isStructured = s.runtime === 'structured'
               return (
                 <div
                   key={sessKey(s)}
-                  className="group/row hover:bg-accent/75 flex h-8 items-center gap-1.5 rounded-md px-1.5 transition-colors"
+                  className="group/row hover:bg-accent/75 flex h-9 items-center gap-2 rounded-lg px-2 transition-colors"
                 >
                   <button
                     type="button"
                     onClick={() => openSessionInGroup(s)}
-                    className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                    className="flex min-w-0 flex-1 items-center gap-2 text-left"
                   >
                     <StatusDot state={st} />
-                    <span className="text-foreground min-w-0 truncate text-[12.5px] font-medium">
+                    <span className="text-foreground min-w-0 truncate text-[13.5px] font-medium">
                       {sessName(s, labels, prefix)}
                     </span>
-                    <span className="text-muted-foreground/80 shrink-0 text-[11px]">
+                    <span className="text-muted-foreground/80 shrink-0 text-xs">
                       {nodeName(s.node_ip, nodes, labels)}
                     </span>
                   </button>
-                  <div className="flex shrink-0 items-center gap-0.5">
+                  <div className="flex shrink-0 items-center gap-1">
                     <button
                       type="button"
                       onClick={() => openSessionInGroup(s, 'chat')}
                       title="以对话标签打开"
-                      className="text-muted-foreground hover:bg-background hover:text-foreground border-transparent hover:border-border/70 flex h-5 items-center gap-1 rounded border px-1.5 text-[10.5px] transition-colors"
+                      className="text-muted-foreground hover:bg-background hover:text-foreground border-transparent hover:border-border/70 flex h-6 items-center gap-1 rounded-md border px-2 text-xs transition-colors"
                     >
-                      <MessageSquare className="size-3 text-[var(--claude)]" />
+                      <MessageSquare className="size-3.5 text-[var(--claude)]" />
                       <span>对话</span>
                     </button>
                     {!isStructured && (
@@ -401,9 +401,9 @@ export function NewTabPopover({
                         type="button"
                         onClick={() => openSessionInGroup(s, 'terminal')}
                         title="以终端标签打开"
-                        className="text-muted-foreground hover:bg-background hover:text-foreground border-transparent hover:border-border/70 flex h-5 items-center gap-1 rounded border px-1.5 text-[10.5px] transition-colors"
+                        className="text-muted-foreground hover:bg-background hover:text-foreground border-transparent hover:border-border/70 flex h-6 items-center gap-1 rounded-md border px-2 text-xs transition-colors"
                       >
-                        <Terminal className="size-3" />
+                        <Terminal className="size-3.5" />
                         <span>终端</span>
                       </button>
                     )}

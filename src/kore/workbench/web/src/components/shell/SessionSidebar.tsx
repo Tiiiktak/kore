@@ -57,8 +57,8 @@ import type { Session } from '@/lib/types'
 import { setUi } from '@/lib/ui'
 import { cn } from '@/lib/utils'
 
-const MIN_W = 200
-const MAX_W = 380
+const MIN_W = 220
+const MAX_W = 420
 
 function nodeHealthInfo(sys?: NodeMetrics): { level: 0 | 1 | 2; title: string } | null {
   if (!sys) return null
@@ -282,12 +282,12 @@ export function SessionSidebar({
       )}
     >
       {/* Top header */}
-      <div className="border-border/60 flex h-[var(--chrome-header-h)] shrink-0 items-center gap-1.5 border-b px-2.5">
-        <BrandMark animate="hover" className="size-4 shrink-0 text-[var(--claude)]" />
+      <div className="border-border/60 flex h-[var(--chrome-header-h)] shrink-0 items-center gap-2 border-b px-3">
+        <BrandMark animate="hover" className="size-4.5 shrink-0 text-[var(--claude)]" />
         <div
           role="group"
           aria-label="视图模式"
-          className="bg-muted/80 flex shrink-0 items-center gap-0.5 rounded-md p-0.5"
+          className="bg-muted/80 flex shrink-0 items-center gap-0.5 rounded-lg p-0.5"
         >
           <button
             type="button"
@@ -297,7 +297,7 @@ export function SessionSidebar({
             }}
             aria-pressed={pane.mainMode === 'workbench'}
             className={cn(
-              'flex h-5.5 items-center rounded-sm border px-1.5 text-[11px] font-medium transition-colors',
+              'flex h-7 items-center rounded-md border px-2 text-[13px] font-medium transition-colors',
               pane.mainMode === 'workbench'
                 ? 'bg-[var(--segment-active)] border-[var(--segment-active-border)] text-foreground shadow-2xs'
                 : 'border-transparent text-muted-foreground hover:text-foreground',
@@ -313,7 +313,7 @@ export function SessionSidebar({
             }}
             aria-pressed={pane.mainMode === 'overview'}
             className={cn(
-              'relative flex h-5.5 items-center gap-1 rounded-sm border px-1.5 text-[11px] font-medium transition-colors',
+              'relative flex h-7 items-center gap-1.5 rounded-md border px-2 text-[13px] font-medium transition-colors',
               pane.mainMode === 'overview'
                 ? 'bg-[var(--segment-active)] border-[var(--segment-active-border)] text-foreground shadow-2xs'
                 : 'border-transparent text-muted-foreground hover:text-foreground',
@@ -322,7 +322,7 @@ export function SessionSidebar({
             <span>总览</span>
             {(needsYou || doneSomewhere) && (
               <span
-                className={cn('size-1.5 shrink-0 rounded-full', needsYou && 'kore-blink')}
+                className={cn('size-2 shrink-0 rounded-full', needsYou && 'kore-blink')}
                 style={{ background: needsYou ? 'var(--st-waiting)' : 'var(--st-done)' }}
                 aria-label={needsYou ? '有会话需要你回复' : '有会话刚完成'}
               />
@@ -335,9 +335,9 @@ export function SessionSidebar({
               type="button"
               onClick={() => setUi({ newSession: true })}
               aria-label="新建会话"
-              className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-6 items-center justify-center rounded-md transition-colors"
+              className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors"
             >
-              <Plus className="size-3.5" />
+              <Plus className="size-4" />
             </button>
           </Hint>
           <Hint label="接管已有 tmux 会话" side="bottom">
@@ -345,9 +345,9 @@ export function SessionSidebar({
               type="button"
               onClick={() => setUi({ adopt: true })}
               aria-label="接管已有 tmux 会话"
-              className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-6 items-center justify-center rounded-md transition-colors"
+              className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors"
             >
-              <Import className="size-3.5" />
+              <Import className="size-4" />
             </button>
           </Hint>
           {!mobile && (
@@ -356,9 +356,9 @@ export function SessionSidebar({
                 type="button"
                 onClick={() => paneStore.setLeftOpen(false)}
                 aria-label="折叠左侧栏"
-                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-6 items-center justify-center rounded-md transition-colors"
+                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors"
               >
-                <PanelLeftClose className="size-3.5" />
+                <PanelLeftClose className="size-4" />
               </button>
             </Hint>
           )}
@@ -369,7 +369,7 @@ export function SessionSidebar({
       {error && (
         <div
           role="alert"
-          className="bg-[var(--bad-bg)] text-[var(--bad)] border-[var(--bad)]/20 flex shrink-0 items-center gap-2 border-b px-2.5 py-1.5 text-[11px]"
+          className="bg-[var(--bad-bg)] text-[var(--bad)] border-[var(--bad)]/20 flex shrink-0 items-center gap-2 border-b px-3 py-2 text-xs"
         >
           <span className="min-w-0 flex-1 truncate" title={error}>
             {error}
@@ -378,7 +378,7 @@ export function SessionSidebar({
             type="button"
             onClick={refresh}
             disabled={refreshing}
-            className="border-[var(--bad)]/30 hover:bg-[var(--bad)]/10 shrink-0 rounded border px-1.5 py-0.5 text-[10.5px] font-medium transition-colors disabled:opacity-50"
+            className="border-[var(--bad)]/30 hover:bg-[var(--bad)]/10 shrink-0 rounded border px-2 py-0.5 text-xs font-medium transition-colors disabled:opacity-50"
           >
             重试
           </button>
@@ -386,9 +386,9 @@ export function SessionSidebar({
       )}
 
       {/* Search & quick command bar */}
-      <div className="shrink-0 px-2.5 py-2">
-        <div className="bg-background/60 border-[var(--worktree-sidebar-border)] focus-within:border-ring relative flex h-7 items-center gap-1 rounded-md border px-2 transition-colors">
-          <Search className="text-muted-foreground/70 size-3 shrink-0" />
+      <div className="shrink-0 px-2.5 pt-2.5 pb-2">
+        <div className="bg-background/75 border-[var(--worktree-sidebar-border)] focus-within:border-ring relative flex h-9 items-center gap-2 rounded-lg border px-2.5 transition-colors">
+          <Search className="text-muted-foreground/75 size-4 shrink-0" />
           <input
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
@@ -401,16 +401,16 @@ export function SessionSidebar({
             }}
             placeholder="筛选会话、机器…"
             aria-label="筛选会话"
-            className="text-foreground placeholder:text-muted-foreground/70 min-w-0 flex-1 bg-transparent text-xs outline-none"
+            className="text-foreground placeholder:text-muted-foreground/75 min-w-0 flex-1 bg-transparent text-[13.5px] outline-none"
           />
           {filter && (
             <button
               type="button"
               onClick={() => setFilter('')}
               aria-label="清除筛选"
-              className="text-muted-foreground hover:text-foreground flex size-4 shrink-0 items-center justify-center rounded"
+              className="text-muted-foreground hover:text-foreground flex size-5 shrink-0 items-center justify-center rounded"
             >
-              <X className="size-3" />
+              <X className="size-3.5" />
             </button>
           )}
           <Hint label="命令面板 (⌘K)" side="bottom">
@@ -418,7 +418,7 @@ export function SessionSidebar({
               type="button"
               onClick={openCommandPalette}
               aria-label="打开命令面板"
-              className="bg-muted/80 border-border/80 text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground inline-flex h-[18px] shrink-0 items-center rounded border px-1 font-mono text-[10px] leading-none transition-colors"
+              className="bg-muted/80 border-border/80 text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground inline-flex h-5.5 shrink-0 items-center rounded border px-1.5 font-mono text-[11px] leading-none transition-colors"
             >
               ⌘K
             </button>
@@ -427,7 +427,7 @@ export function SessionSidebar({
       </div>
 
       {/* Machine-grouped live sessions */}
-      <div className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto px-1.5 pb-2">
+      <div className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto px-2 pb-2">
         {loading && !roster ? (
           <div className="flex flex-col gap-1.5 px-1 pt-1" aria-busy="true" aria-label="正在加载会话列表">
             {[
@@ -464,7 +464,7 @@ export function SessionSidebar({
         ) : grouped.length === 0 ? (
           <div className="text-muted-foreground px-3 py-6 text-center text-xs">没有匹配的会话</div>
         ) : (
-          <div className="flex flex-col gap-2">
+          <div className="flex flex-col gap-3">
             {grouped.map((group) => {
               const isCollapsed = !!collapsed[group.ip] && !filter.trim()
               const health = nodeHealthInfo(sysinfo[group.ip])
@@ -478,22 +478,22 @@ export function SessionSidebar({
                       setOpenMenuKey(null)
                       setCollapsed((prev) => ({ ...prev, [group.ip]: !prev[group.ip] }))
                     }}
-                    className="text-muted-foreground hover:text-foreground flex h-6 w-full items-center gap-1.5 rounded px-1.5 text-[11px] font-medium transition-colors"
+                    className="text-muted-foreground hover:text-foreground flex h-7 w-full items-center gap-1.5 rounded-md px-2 text-[12.5px] font-medium transition-colors"
                   >
                     <ChevronRight
                       className={cn(
-                        'size-3 shrink-0 transition-transform duration-150',
+                        'size-3.5 shrink-0 transition-transform duration-150',
                         !isCollapsed && 'rotate-90',
                       )}
                     />
                     <span
-                      className="size-1.5 shrink-0 rounded-full"
+                      className="size-2 shrink-0 rounded-full"
                       style={{ background: group.color }}
                       aria-hidden
                     />
                     <span className="min-w-0 truncate text-left">{group.label}</span>
                     {group.self && (
-                      <span className="bg-foreground/[0.08] text-muted-foreground shrink-0 rounded px-1 py-px text-[9.5px] leading-3.5">
+                      <span className="bg-foreground/[0.08] text-muted-foreground shrink-0 rounded px-1.5 py-0.5 text-[11px] leading-none">
                         self
                       </span>
                     )}
@@ -501,12 +501,12 @@ export function SessionSidebar({
                       {health && (
                         <span
                           title={health.title}
-                          className="size-1.5 rounded-full"
+                          className="size-2 rounded-full"
                           style={{ background: healthColor }}
                           aria-label={health.title}
                         />
                       )}
-                      <span className="text-muted-foreground/70 tabular-nums">{group.items.length}</span>
+                      <span className="text-muted-foreground/75 text-xs tabular-nums">{group.items.length}</span>
                     </span>
                   </button>
 
@@ -557,20 +557,20 @@ export function SessionSidebar({
                             title={`${displayName} (${s.name}) · ${group.label} · 拖拽到面板边缘可分屏`}
                             data-menu-open={menuOpen ? 'true' : undefined}
                             className={cn(
-                              'group relative flex min-h-10 cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-[12.5px] transition-colors',
+                              'group relative flex min-h-[48px] cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-sm transition-colors',
                               isActive
                                 ? 'bg-[var(--worktree-sidebar-accent)] text-foreground font-medium'
                                 : menuOpen
                                   ? 'bg-[var(--worktree-sidebar-accent)]/70 text-foreground'
                                   : isVisibleElsewhere
-                                    ? 'text-foreground/85 hover:bg-[var(--worktree-sidebar-accent)]/70'
-                                    : 'text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)]/70 hover:text-foreground',
+                                    ? 'text-foreground/90 hover:bg-[var(--worktree-sidebar-accent)]/70'
+                                    : 'text-foreground/80 hover:bg-[var(--worktree-sidebar-accent)]/70 hover:text-foreground',
                             )}
                           >
                             <StatusDot state={st} />
-                            <div className="flex min-w-0 flex-1 flex-col">
-                              <span className="truncate leading-tight">{displayName}</span>
-                              <span className="text-muted-foreground/70 truncate font-mono text-[10px] leading-tight">
+                            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                              <span className="truncate leading-5">{displayName}</span>
+                              <span className="text-muted-foreground/80 truncate font-mono text-xs leading-4">
                                 {s.name}
                                 {s.live_cwd ? ` · ${s.live_cwd.split('/').filter(Boolean).pop() || ''}` : ''}
                               </span>
@@ -580,7 +580,7 @@ export function SessionSidebar({
                             <span
                               data-menu-open={menuOpen ? 'true' : undefined}
                               className={cn(
-                                'pointer-events-none shrink-0 font-mono text-[10px] tracking-tight opacity-80 transition-opacity duration-100 group-hover:opacity-0 group-focus-within:opacity-0 data-[menu-open=true]:opacity-0 touch:opacity-0',
+                                'pointer-events-none shrink-0 font-mono text-xs tracking-tight opacity-85 transition-opacity duration-100 group-hover:opacity-0 group-focus-within:opacity-0 data-[menu-open=true]:opacity-0 touch:opacity-0',
                                 pMeta.cls,
                               )}
                             >
@@ -590,7 +590,7 @@ export function SessionSidebar({
                             {/* Right-edge quick actions overlay (never display:none so Radix trigger anchor stays stable) */}
                             <div
                               data-menu-open={menuOpen ? 'true' : undefined}
-                              className="pointer-events-none absolute inset-y-0 right-0 z-10 flex items-center gap-0.5 rounded-r-md bg-gradient-to-l from-[var(--worktree-sidebar-accent)] via-[var(--worktree-sidebar-accent)]/95 to-transparent pl-3 pr-1.5 opacity-0 transition-opacity duration-100 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 data-[menu-open=true]:pointer-events-auto data-[menu-open=true]:opacity-100 touch:pointer-events-auto touch:opacity-100"
+                              className="pointer-events-none absolute inset-y-0 right-0 z-10 flex items-center gap-0.5 rounded-r-lg bg-gradient-to-l from-[var(--worktree-sidebar-accent)] via-[var(--worktree-sidebar-accent)]/95 to-transparent pl-4 pr-1.5 opacity-0 transition-opacity duration-100 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 data-[menu-open=true]:pointer-events-auto data-[menu-open=true]:opacity-100 touch:pointer-events-auto touch:opacity-100"
                               onClick={(e) => e.stopPropagation()}
                             >
                               {s.provider !== 'shell' && (
@@ -599,9 +599,9 @@ export function SessionSidebar({
                                   title="对话视图"
                                   aria-label="对话视图"
                                   onClick={() => openSession(s, { kind: 'chat' })}
-                                  className="text-muted-foreground hover:bg-background/80 hover:text-foreground flex size-5 items-center justify-center rounded transition-colors"
+                                  className="text-muted-foreground hover:bg-background/80 hover:text-foreground flex size-6 items-center justify-center rounded-md transition-colors"
                                 >
-                                  <MessageSquare className="size-3" />
+                                  <MessageSquare className="size-3.5" />
                                 </button>
                               )}
                               {s.runtime !== 'structured' && (
@@ -610,9 +610,9 @@ export function SessionSidebar({
                                   title="终端视图"
                                   aria-label="终端视图"
                                   onClick={() => openSession(s, { kind: 'terminal' })}
-                                  className="text-muted-foreground hover:bg-background/80 hover:text-foreground flex size-5 items-center justify-center rounded transition-colors"
+                                  className="text-muted-foreground hover:bg-background/80 hover:text-foreground flex size-6 items-center justify-center rounded-md transition-colors"
                                 >
-                                  <Terminal className="size-3" />
+                                  <Terminal className="size-3.5" />
                                 </button>
                               )}
                               <button
@@ -620,9 +620,9 @@ export function SessionSidebar({
                                 title="右侧分屏打开"
                                 aria-label="右侧分屏打开"
                                 onClick={() => openSession(s, { split: 'right' })}
-                                className="text-muted-foreground hover:bg-background/80 hover:text-foreground flex size-5 items-center justify-center rounded transition-colors"
+                                className="text-muted-foreground hover:bg-background/80 hover:text-foreground flex size-6 items-center justify-center rounded-md transition-colors"
                               >
-                                <Columns2 className="size-3" />
+                                <Columns2 className="size-3.5" />
                               </button>
                               <DropdownMenu
                                 modal={false}
@@ -636,9 +636,9 @@ export function SessionSidebar({
                                     type="button"
                                     title="更多操作"
                                     aria-label="更多操作"
-                                    className="text-muted-foreground hover:bg-background/80 hover:text-foreground data-[state=open]:bg-background/80 flex size-5 items-center justify-center rounded transition-colors"
+                                    className="text-muted-foreground hover:bg-background/80 hover:text-foreground data-[state=open]:bg-background/80 flex size-6 items-center justify-center rounded-md transition-colors"
                                   >
-                                    <MoreHorizontal className="size-3.5" />
+                                    <MoreHorizontal className="size-4" />
                                   </button>
                                 </DropdownMenuTrigger>
                                 <DropdownMenuContent align="end" className="min-w-36">
@@ -681,9 +681,9 @@ export function SessionSidebar({
         )}
       </div>
 
-      {/* Minimal bottom-left footer */}
-      <div className="border-border/60 text-muted-foreground flex shrink-0 items-center justify-between gap-1 border-t px-2 py-1.5 text-[11px]">
-        <div className="flex min-w-0 items-center gap-0.5">
+      {/* Calm two-row bottom-left footer matching clean desktop workbench proportions */}
+      <div className="border-border/60 text-muted-foreground flex shrink-0 flex-col gap-1.5 border-t px-2.5 pt-2 pb-2.5">
+        <div className="flex items-center gap-1">
           <SettingsMenu placement="footer" />
           {onOpenShortcuts && (
             <Hint label="快捷键说明 (⌘/)" side="top">
@@ -694,32 +694,35 @@ export function SessionSidebar({
                   onOpenShortcuts()
                 }}
                 aria-label="快捷键说明"
-                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 shrink-0 items-center justify-center rounded-md transition-colors"
+                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-9 shrink-0 items-center justify-center rounded-lg transition-colors"
               >
-                <Keyboard className="size-3.5" />
+                <Keyboard className="size-4" />
               </button>
             </Hint>
           )}
+        </div>
+        <div className="border-border/80 bg-card/70 flex h-9 items-center overflow-hidden rounded-lg border">
           <Hint label={healthHint} side="top">
             <button
               type="button"
               onClick={() => setUi({ system: true })}
               aria-label={healthHint}
-              className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground inline-flex h-7 min-w-0 items-center gap-1.5 rounded-md px-1.5 text-[10.5px] font-medium tabular-nums transition-colors"
+              className="text-foreground/85 hover:bg-[var(--worktree-sidebar-accent)]/70 hover:text-foreground inline-flex h-full min-w-0 flex-1 items-center gap-2 px-3 text-[13px] font-medium tabular-nums transition-colors"
             >
-              <span className={cn('size-1.5 shrink-0 rounded-full', healthDotCls)} aria-hidden />
+              <span className={cn('size-2 shrink-0 rounded-full', healthDotCls)} aria-hidden />
               <span className="truncate">{versionLabel}</span>
             </button>
           </Hint>
+          <div className="bg-border/70 h-4 w-px shrink-0" />
+          <button
+            type="button"
+            onClick={() => setUi({ addMachine: true })}
+            className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)]/70 hover:text-foreground inline-flex h-full shrink-0 items-center gap-1.5 px-3 text-[13px] transition-colors"
+          >
+            <Server className="size-3.5" />
+            <span>添加机器</span>
+          </button>
         </div>
-        <button
-          type="button"
-          onClick={() => setUi({ addMachine: true })}
-          className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] transition-colors"
-        >
-          <Server className="size-3" />
-          <span>+ 添加机器</span>
-        </button>
       </div>
 
       {/* Right-edge smooth 5px drag resizer (desktop only) */}

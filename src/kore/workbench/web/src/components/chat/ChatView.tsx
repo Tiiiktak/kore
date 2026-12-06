@@ -1042,7 +1042,7 @@ export function ChatView({
                           {group.attachments.map((att, idx) => (
                             <span
                               key={idx}
-                              className="rounded-md border border-chat-inline-code-border bg-chat-inline-code-surface px-2 py-0.5 font-mono text-[11px] text-chat-foreground-faint"
+                              className="rounded-md border border-chat-inline-code-border bg-chat-inline-code-surface px-2 py-0.5 font-mono text-xs text-chat-foreground-faint"
                             >
                               {String(att.name || att.path || att.type || `附件 ${idx + 1}`)}
                             </span>
@@ -1059,12 +1059,12 @@ export function ChatView({
                         )}
                       >
                         {isUnsentDraftBubble && (
-                          <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-chat-foreground-faint">
+                          <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-chat-foreground-faint">
                             终端未发送
                           </span>
                         )}
                         {group.ts > 0 && (
-                          <span className="text-[10.5px] tabular-nums text-chat-foreground-faint">
+                          <span className="text-xs tabular-nums text-chat-foreground-faint">
                             {fmtTime(group.ts)}
                           </span>
                         )}
@@ -1144,7 +1144,7 @@ export function ChatView({
                                 >
                                   <CopyMessageButton text={ev.text} />
                                   {metaParts.length > 0 && (
-                                    <span className="text-[11px] tabular-nums text-chat-foreground-faint">
+                                    <span className="text-xs tabular-nums text-chat-foreground-faint">
                                       {metaParts.join(' · ')}
                                     </span>
                                   )}
@@ -1288,7 +1288,7 @@ export function ChatView({
                     })}
                     {turnFileChanges.length >= 2 && <TurnDiffRollup changes={turnFileChanges} />}
                     {turnDurationLabel && lastAssistantMsgItemIdx === -1 && (
-                      <div className="px-0.5 text-[11px] tabular-nums text-chat-foreground-faint select-none">
+                      <div className="px-0.5 text-xs tabular-nums text-chat-foreground-faint select-none">
                         耗时 {turnDurationLabel}
                       </div>
                     )}
@@ -1302,8 +1302,8 @@ export function ChatView({
                 <div className="min-w-0 max-w-[82%] rounded-2xl border border-dashed border-chat-user-border bg-chat-user-surface/75 px-3.5 py-2.5 text-[14px] leading-[1.6] whitespace-pre-wrap break-words text-chat-foreground-strong opacity-85">
                   {session.pendingText}
                 </div>
-                <span className="inline-flex items-center gap-1 px-1 text-[10.5px] text-chat-foreground-faint">
-                  <Clock className="size-3" />
+                <span className="inline-flex items-center gap-1 px-1 text-xs text-chat-foreground-faint">
+                  <Clock className="size-3.5" />
                   已发送，等待同步…
                 </span>
               </div>

@@ -100,14 +100,14 @@ export function BindingBadge({
           data-chat-binding-badge=""
           aria-label={`会话绑定来源：${meta.label}`}
           className={cn(
-            'hidden h-6 max-w-[175px] items-center gap-1 rounded-md px-1.5 font-mono text-[10.5px] transition-colors hover:bg-accent hover:text-chat-foreground sm:inline-flex',
+            'hidden h-7 max-w-[190px] items-center gap-1.5 rounded-lg px-2 font-mono text-xs transition-colors hover:bg-accent hover:text-chat-foreground sm:inline-flex',
             verified ? 'text-chat-foreground-faint' : 'text-[var(--warn)]',
           )}
         >
           {verified ? (
-            <ShieldCheck aria-hidden className="size-3 shrink-0 text-[var(--ok)]" />
+            <ShieldCheck aria-hidden className="size-3.5 shrink-0 text-[var(--ok)]" />
           ) : (
-            <ShieldQuestion aria-hidden className="size-3 shrink-0" />
+            <ShieldQuestion aria-hidden className="size-3.5 shrink-0" />
           )}
           <span className="truncate">{meta.short}</span>
           {shortSid && <span className="shrink-0 opacity-70">· {shortSid}</span>}

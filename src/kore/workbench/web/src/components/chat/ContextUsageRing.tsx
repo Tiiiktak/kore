@@ -3,8 +3,8 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import type { ChatUsageSummary } from '@/lib/chat/store'
 import { cn } from '@/lib/utils'
 
-const RING_SIZE = 16
-const RING_STROKE = 2
+const RING_SIZE = 18
+const RING_STROKE = 2.2
 const RING_RADIUS = (RING_SIZE - RING_STROKE) / 2
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS
 const HOVER_OPEN_DELAY_MS = 150
@@ -120,7 +120,7 @@ export function ContextUsageRing({ contextPct, usage, className }: ContextUsageR
             aria-label={label}
             aria-expanded={open}
             className={cn(
-              'inline-flex h-7 w-7 items-center justify-center rounded-md text-chat-foreground-faint outline-none transition-colors hover:bg-accent hover:text-chat-foreground focus-visible:ring-2 focus-visible:ring-ring @[460px]:w-auto @[460px]:gap-1.5 @[460px]:px-1.5',
+              'inline-flex h-8 w-8 items-center justify-center rounded-lg text-chat-foreground-faint outline-none transition-colors hover:bg-accent hover:text-chat-foreground focus-visible:ring-2 focus-visible:ring-ring @[460px]:w-auto @[460px]:gap-1.5 @[460px]:px-2',
               warn && 'text-[var(--warn)] hover:text-[var(--warn)]',
               critical && 'text-destructive hover:text-destructive',
             )}
@@ -161,7 +161,7 @@ export function ContextUsageRing({ contextPct, usage, className }: ContextUsageR
             <span
               aria-hidden="true"
               className={cn(
-                'hidden font-mono text-[10.5px] leading-none tabular-nums @[460px]:inline',
+                'hidden font-mono text-xs leading-none tabular-nums @[460px]:inline',
                 !warn && !critical && 'text-chat-foreground-faint',
               )}
             >

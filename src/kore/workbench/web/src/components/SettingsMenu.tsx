@@ -102,7 +102,7 @@ function GpuMetricsRow({ open }: { open: boolean }) {
       <Row label="GPU 指标">
         <Switch checked={!!on} disabled={on === null} onChange={flip} />
       </Row>
-      <p className="text-muted-foreground text-[11px] leading-relaxed">在各机器上运行 nvidia-smi；驱动异常的机器上它会卡住。对所有设备生效。</p>
+      <p className="text-muted-foreground text-xs leading-relaxed">在各机器上运行 nvidia-smi；驱动异常的机器上它会卡住。对所有设备生效。</p>
     </div>
   )
 }
@@ -130,7 +130,7 @@ function NotifySection() {
         <Switch checked={s.browser && supported} disabled={!supported} onChange={toggleBrowser} />
       </Row>
       {!supported && (
-        <p className="text-muted-foreground text-[11px] leading-relaxed">
+        <p className="text-muted-foreground text-xs leading-relaxed">
           浏览器通知需安全上下文：从 <kbd className="bg-muted rounded px-1">127.0.0.1</kbd>/localhost 或 HTTPS 打开才可用。
         </p>
       )}
@@ -198,21 +198,31 @@ export function SettingsMenu({ placement = 'footer' }: { placement?: 'footer' | 
         }
       }}
     >
-      <Hint label="设置" side={placement === 'footer' ? 'top' : 'bottom'}>
+      {placement === 'footer' ? (
         <PopoverTrigger asChild>
-          <Button
-            variant="ghost"
-            size="icon"
-            className={cn(
-              'text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground rounded-md',
-              placement === 'footer' ? 'size-7' : 'size-7',
-            )}
+          <button
+            type="button"
             aria-label="设置"
+            className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground inline-flex h-9 min-w-0 flex-1 items-center gap-2 rounded-lg px-2.5 text-sm font-normal transition-colors"
           >
-            <Settings className={placement === 'footer' ? 'size-3.5' : 'size-4'} />
-          </Button>
+            <Settings className="size-4 shrink-0" />
+            <span className="truncate">设置</span>
+          </button>
         </PopoverTrigger>
-      </Hint>
+      ) : (
+        <Hint label="设置" side="bottom">
+          <PopoverTrigger asChild>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground size-8 rounded-lg"
+              aria-label="设置"
+            >
+              <Settings className="size-4" />
+            </Button>
+          </PopoverTrigger>
+        </Hint>
+      )}
       <PopoverContent
         side={placement === 'footer' ? 'top' : 'bottom'}
         align={placement === 'footer' ? 'start' : 'end'}
@@ -243,7 +253,7 @@ export function SettingsMenu({ placement = 'footer' }: { placement?: 'footer' | 
                 options={RENDERERS.map(({ v, label }) => ({ value: v, label }))}
               />
             </Row>
-            <p className="text-muted-foreground text-[11px] leading-relaxed">
+            <p className="text-muted-foreground text-xs leading-relaxed">
               「自动」在 HiDPI / Retina（DPR ≠ 1）屏幕上优先使用 DOM，确保文字锐利不裁切；在 1x 屏幕上使用 WebGL 加速。
             </p>
           </div>
@@ -259,7 +269,7 @@ export function SettingsMenu({ placement = 'footer' }: { placement?: 'footer' | 
                 ]}
               />
             </Row>
-            <p className="text-muted-foreground text-[11px] leading-relaxed">「文本选择」方便直接拖选复制；「原生透传」将点击和滚轮交给应用。</p>
+            <p className="text-muted-foreground text-xs leading-relaxed">「文本选择」方便直接拖选复制；「原生透传」将点击和滚轮交给应用。</p>
           </div>
           <Row label="终端字号">
             <div className="flex items-center gap-1">

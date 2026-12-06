@@ -70,29 +70,29 @@ function TabIcon({
     case 'chat':
       return (
         <span className="relative flex shrink-0 items-center">
-          <MessageSquare className="size-3.5 text-[var(--claude)]" />
+          <MessageSquare className="size-4 text-[var(--claude)]" />
           {sessionState && (sessionState === 'busy' || sessionState === 'waiting' || sessionState === 'done') && (
-            <StatusDot state={sessionState} className="ml-1 size-1.5" />
+            <StatusDot state={sessionState} className="ml-1.5 size-2" />
           )}
         </span>
       )
     case 'terminal':
       return (
-        <span className="flex shrink-0 items-center gap-1">
-          <Terminal className="size-3.5 text-muted-foreground" />
-          {sessionState && <StatusDot state={sessionState} className="size-1.5" />}
+        <span className="flex shrink-0 items-center gap-1.5">
+          <Terminal className="size-4 text-muted-foreground" />
+          {sessionState && <StatusDot state={sessionState} className="size-2" />}
         </span>
       )
     case 'browser':
-      return <Globe className="size-3.5 shrink-0 text-[var(--info)]" />
+      return <Globe className="size-4 shrink-0 text-[var(--info)]" />
     case 'files':
       return tab.selectedFile ? (
-        <FileCode className="size-3.5 shrink-0 text-[var(--info)]" />
+        <FileCode className="size-4 shrink-0 text-[var(--info)]" />
       ) : (
-        <Folder className="size-3.5 shrink-0 text-[var(--info)]" />
+        <Folder className="size-4 shrink-0 text-[var(--info)]" />
       )
     case 'overview':
-      return <LayoutGrid className="size-3.5 shrink-0 text-[var(--brand)]" />
+      return <LayoutGrid className="size-4 shrink-0 text-[var(--brand)]" />
   }
 }
 
@@ -274,8 +274,8 @@ export function TabGroupHeaderStrip({
   return (
     <div
       className={cn(
-        'border-border/60 bg-[var(--tab-bar,var(--card))] flex h-[var(--chrome-header-h)] shrink-0 items-center gap-1 border-b pr-1.5 transition-[padding-left] duration-150 select-none',
-        reserveLeftSpacer ? 'pl-[84px]' : 'pl-1.5',
+        'border-border/60 bg-[var(--tab-bar,var(--card))] flex h-[var(--chrome-header-h)] shrink-0 items-center gap-1.5 border-b pr-2 transition-[padding-left] duration-150 select-none',
+        reserveLeftSpacer ? 'pl-[92px]' : 'pl-2',
       )}
       onDragOver={(e) => {
         const types = Array.from(e.dataTransfer.types || [])
@@ -370,7 +370,7 @@ export function TabGroupHeaderStrip({
                   }}
                   title={title}
                   className={cn(
-                    'group/tab relative flex h-[26px] max-w-[190px] shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2 text-[12px] transition-[color,background-color,opacity] duration-150 select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                    'group/tab relative flex h-[30px] max-w-[210px] shrink-0 cursor-pointer items-center gap-2 rounded-lg px-2.5 text-[13.5px] transition-[color,background-color,opacity] duration-150 select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                     isActive
                       ? cn(
                           'bg-[var(--tab-active,var(--accent))] text-foreground font-medium',
@@ -404,13 +404,13 @@ export function TabGroupHeaderStrip({
                       paneStore.closeTab(group.id, tabId)
                     }}
                     className={cn(
-                      'hover:bg-foreground/15 -mr-0.5 flex size-4 shrink-0 items-center justify-center rounded-sm transition-opacity',
+                      'hover:bg-foreground/15 -mr-0.5 flex size-5 shrink-0 items-center justify-center rounded-sm transition-opacity',
                       isActive
                         ? 'opacity-65 hover:opacity-100'
                         : 'opacity-0 group-hover/tab:opacity-70 hover:!opacity-100 touch:opacity-70',
                     )}
                   >
-                    <X className="size-3" />
+                    <X className="size-3.5" />
                   </button>
                 </div>
               </ContextMenuTrigger>
@@ -453,20 +453,20 @@ export function TabGroupHeaderStrip({
             role="group"
             aria-label="切换对话或终端视图"
             data-session-mode-switch=""
-            className="bg-muted/70 border-border/60 inline-flex h-[24px] items-center rounded-md border p-0.5 text-[11px]"
+            className="bg-muted/70 border-border/60 inline-flex h-[30px] items-center rounded-lg border p-0.5 text-[13px]"
           >
             <button
               type="button"
               aria-pressed={activeTab.kind === 'chat'}
               onClick={() => paneStore.setTabMode(activeTab.id, 'chat')}
               className={cn(
-                'inline-flex h-[18px] items-center gap-1 rounded-[4px] px-2 transition-colors',
+                'inline-flex h-6 items-center gap-1.5 rounded-md px-2.5 transition-colors',
                 activeTab.kind === 'chat'
                   ? 'bg-[var(--segment-active)] border border-[var(--segment-active-border)] text-foreground font-medium shadow-2xs'
                   : 'border border-transparent text-muted-foreground hover:text-foreground',
               )}
             >
-              <MessageSquare className="size-3 text-[var(--claude)]" />
+              <MessageSquare className="size-3.5 text-[var(--claude)]" />
               <span>对话</span>
             </button>
             <button
@@ -474,13 +474,13 @@ export function TabGroupHeaderStrip({
               aria-pressed={activeTab.kind === 'terminal'}
               onClick={() => paneStore.setTabMode(activeTab.id, 'terminal')}
               className={cn(
-                'inline-flex h-[18px] items-center gap-1 rounded-[4px] px-2 transition-colors',
+                'inline-flex h-6 items-center gap-1.5 rounded-md px-2.5 transition-colors',
                 activeTab.kind === 'terminal'
                   ? 'bg-[var(--segment-active)] border border-[var(--segment-active-border)] text-foreground font-medium shadow-2xs'
                   : 'border border-transparent text-muted-foreground hover:text-foreground',
               )}
             >
-              <Terminal className="size-3" />
+              <Terminal className="size-3.5" />
               <span>终端</span>
             </button>
           </div>
@@ -493,9 +493,9 @@ export function TabGroupHeaderStrip({
               disabled={!canSplitRow}
               onClick={() => openSiblingMode('terminal', 'right')}
               aria-label="右侧并排打开终端"
-              className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-6 items-center justify-center rounded-md transition-colors disabled:pointer-events-none disabled:opacity-40"
+              className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors disabled:pointer-events-none disabled:opacity-40"
             >
-              <Columns2 className="size-3.5" />
+              <Columns2 className="size-4" />
             </button>
           </Hint>
         )}
@@ -508,9 +508,9 @@ export function TabGroupHeaderStrip({
                 type="button"
                 onClick={() => onReloadTerminal?.(activeTab.id)}
                 aria-label="重连终端"
-                className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-6 items-center justify-center rounded-md transition-colors"
+                className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors"
               >
-                <RotateCw className="size-3.5" />
+                <RotateCw className="size-4" />
               </button>
             </Hint>
           </>
@@ -523,24 +523,24 @@ export function TabGroupHeaderStrip({
                 <button
                   type="button"
                   aria-label="分屏"
-                  className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground aria-expanded:bg-foreground/[0.08] flex size-6 items-center justify-center rounded-md transition-colors"
+                  className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground aria-expanded:bg-foreground/[0.08] flex size-7 items-center justify-center rounded-lg transition-colors"
                 >
-                  <LayoutPanelLeft className="size-3.5" />
+                  <LayoutPanelLeft className="size-4" />
                 </button>
               </DropdownMenuTrigger>
             </Hint>
-            <DropdownMenuContent align="end" className="w-36">
+            <DropdownMenuContent align="end" className="w-40">
               <DropdownMenuItem
                 disabled={!canSplitRow}
                 onSelect={() => paneStore.splitGroup(group.id, 'row')}
               >
-                <Columns2 className="size-3.5" /> 向右分屏
+                <Columns2 className="size-4" /> 向右分屏
               </DropdownMenuItem>
               <DropdownMenuItem
                 disabled={!canSplitCol}
                 onSelect={() => paneStore.splitGroup(group.id, 'col')}
               >
-                <Rows2 className="size-3.5" /> 向下分屏
+                <Rows2 className="size-4" /> 向下分屏
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
@@ -554,13 +554,13 @@ export function TabGroupHeaderStrip({
                 onClick={() => paneStore.toggleZoom(group.id)}
                 aria-label={zoomed ? '还原分屏' : '最大化面板'}
                 className={cn(
-                  'flex size-6 items-center justify-center rounded-md transition-colors',
+                  'flex size-7 items-center justify-center rounded-lg transition-colors',
                   zoomed
                     ? 'bg-accent text-foreground'
                     : 'text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground',
                 )}
               >
-                {zoomed ? <Minimize2 className="size-3.5" /> : <Maximize2 className="size-3.5" />}
+                {zoomed ? <Minimize2 className="size-4" /> : <Maximize2 className="size-4" />}
               </button>
             </Hint>
             <Hint label="关闭面板">
@@ -568,9 +568,9 @@ export function TabGroupHeaderStrip({
                 type="button"
                 onClick={() => paneStore.closeGroup(group.id)}
                 aria-label="关闭面板"
-                className="text-muted-foreground hover:bg-[var(--bad-bg)] hover:text-[var(--bad)] flex size-6 items-center justify-center rounded-md transition-colors"
+                className="text-muted-foreground hover:bg-[var(--bad-bg)] hover:text-[var(--bad)] flex size-7 items-center justify-center rounded-lg transition-colors"
               >
-                <X className="size-3.5" />
+                <X className="size-4" />
               </button>
             </Hint>
           </>

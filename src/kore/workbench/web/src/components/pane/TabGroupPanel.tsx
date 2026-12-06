@@ -145,17 +145,17 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
   return (
     <div className="bg-card absolute inset-0 flex flex-col items-center overflow-y-auto px-5 py-8">
       <div className="min-h-2 shrink grow-0 basis-[10vh]" />
-      <div className="border-border/70 bg-background/50 flex w-[min(420px,100%)] shrink-0 flex-col gap-4 rounded-xl border p-5 shadow-xs">
+      <div className="border-border/70 bg-background/50 flex w-[min(460px,100%)] shrink-0 flex-col gap-4 rounded-xl border p-5 shadow-xs">
         <div className="flex items-center justify-between">
           <div>
-            <div className="text-foreground text-[13.5px] font-medium">空工作面板</div>
-            <div className="text-muted-foreground mt-0.5 text-[11.5px]">
+            <div className="text-foreground text-[15px] font-medium">空工作面板</div>
+            <div className="text-muted-foreground mt-0.5 text-[13px]">
               打开对话、终端、预览或文件，或从左侧拖拽会话到此处
             </div>
           </div>
         </div>
 
-        <div className="grid grid-cols-2 gap-2">
+        <div className="grid grid-cols-2 gap-2.5">
           <button
             type="button"
             onClick={() =>
@@ -163,12 +163,12 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
             }
             className="bg-card hover:bg-accent/70 border-border/70 flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors"
           >
-            <span className="bg-[var(--claude)]/12 text-[var(--claude)] flex size-7 shrink-0 items-center justify-center rounded-md">
+            <span className="bg-[var(--claude)]/12 text-[var(--claude)] flex size-8 shrink-0 items-center justify-center rounded-lg">
               <MessageSquare className="size-4" />
             </span>
             <span className="min-w-0">
-              <span className="block text-[12.5px] font-medium">对话</span>
-              <span className="text-muted-foreground block truncate text-[11px]">
+              <span className="block text-sm font-medium">对话</span>
+              <span className="text-muted-foreground block truncate text-xs">
                 {targetChatName ? `对话 · ${targetChatName}` : '结构化会话'}
               </span>
             </span>
@@ -181,12 +181,12 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
             }
             className="bg-card hover:bg-accent/70 border-border/70 flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors"
           >
-            <span className="bg-ok-bg text-ok flex size-7 shrink-0 items-center justify-center rounded-md">
+            <span className="bg-ok-bg text-ok flex size-8 shrink-0 items-center justify-center rounded-lg">
               <Terminal className="size-4" />
             </span>
             <span className="min-w-0">
-              <span className="block text-[12.5px] font-medium">终端</span>
-              <span className="text-muted-foreground block truncate text-[11px]">
+              <span className="block text-sm font-medium">终端</span>
+              <span className="text-muted-foreground block truncate text-xs">
                 {targetTermName ? `终端 · ${targetTermName}` : '交互式 tmux'}
               </span>
             </span>
@@ -197,12 +197,12 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
             onClick={() => paneStore.openBrowser('', { groupId })}
             className="bg-card hover:bg-accent/70 border-border/70 flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors"
           >
-            <span className="bg-info-bg text-info flex size-7 shrink-0 items-center justify-center rounded-md">
+            <span className="bg-info-bg text-info flex size-8 shrink-0 items-center justify-center rounded-lg">
               <Globe className="size-4" />
             </span>
             <span className="min-w-0">
-              <span className="block text-[12.5px] font-medium">浏览器</span>
-              <span className="text-muted-foreground block truncate text-[11px]">本地端口预览</span>
+              <span className="block text-sm font-medium">浏览器</span>
+              <span className="text-muted-foreground block truncate text-xs">本地端口预览</span>
             </span>
           </button>
 
@@ -212,7 +212,7 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
             onClick={openDefaultFiles}
             className="bg-card hover:bg-accent/70 border-border/70 flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors disabled:opacity-60"
           >
-            <span className="bg-brand-bg text-brand flex size-7 shrink-0 items-center justify-center rounded-md">
+            <span className="bg-brand-bg text-brand flex size-8 shrink-0 items-center justify-center rounded-lg">
               {openingFiles ? (
                 <Loader2 className="size-4 animate-spin" />
               ) : (
@@ -220,23 +220,23 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
               )}
             </span>
             <span className="min-w-0">
-              <span className="block text-[12.5px] font-medium">文件</span>
-              <span className="text-muted-foreground block truncate text-[11px]">浏览远程目录</span>
+              <span className="block text-sm font-medium">文件</span>
+              <span className="text-muted-foreground block truncate text-xs">浏览远程目录</span>
             </span>
           </button>
         </div>
 
         {sessions.length > 0 && (
-          <div className="flex flex-col gap-1">
-            <div className="text-muted-foreground px-1 text-[11px] font-medium">快速打开会话</div>
-            <div className="scrollbar-sleek flex max-h-[200px] flex-col gap-0.5 overflow-y-auto">
+          <div className="flex flex-col gap-1.5">
+            <div className="text-muted-foreground px-1 text-xs font-medium">快速打开会话</div>
+            <div className="scrollbar-sleek flex max-h-[220px] flex-col gap-0.5 overflow-y-auto">
               {sessions.slice(0, 12).map((s) => {
                 const st = effectiveState(s, visible, fetchedAt)
                 const isStructured = s.runtime === 'structured'
                 return (
                   <div
                     key={sessKey(s)}
-                    className="hover:bg-accent/70 flex h-8 items-center gap-2 rounded-md px-2 transition-colors"
+                    className="hover:bg-accent/70 flex h-9 items-center gap-2 rounded-lg px-2 transition-colors"
                   >
                     <button
                       type="button"
@@ -244,10 +244,10 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
                       className="flex min-w-0 flex-1 items-center gap-2 text-left"
                     >
                       <StatusDot state={st} />
-                      <span className="text-foreground min-w-0 truncate text-[12.5px]">
+                      <span className="text-foreground min-w-0 truncate text-sm">
                         {sessName(s, labels, prefix)}
                       </span>
-                      <span className="text-muted-foreground shrink-0 text-[11px]">
+                      <span className="text-muted-foreground shrink-0 text-xs">
                         {nodeName(s.node_ip, nodes, labels)}
                       </span>
                     </button>
@@ -255,7 +255,7 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
                       <button
                         type="button"
                         onClick={() => openSession(s, 'chat')}
-                        className="text-muted-foreground hover:bg-card hover:text-foreground rounded px-1.5 py-0.5 text-[11px] transition-colors"
+                        className="text-muted-foreground hover:bg-card hover:text-foreground rounded-md px-2 py-1 text-xs transition-colors"
                       >
                         对话
                       </button>
@@ -263,7 +263,7 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
                         <button
                           type="button"
                           onClick={() => openSession(s, 'terminal')}
-                          className="text-muted-foreground hover:bg-card hover:text-foreground rounded px-1.5 py-0.5 text-[11px] transition-colors"
+                          className="text-muted-foreground hover:bg-card hover:text-foreground rounded-md px-2 py-1 text-xs transition-colors"
                         >
                           终端
                         </button>
@@ -279,9 +279,9 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
         <button
           type="button"
           onClick={() => setUi({ newSession: true })}
-          className="border-border/80 hover:bg-accent/70 text-muted-foreground hover:text-foreground flex h-8 items-center justify-center gap-1.5 rounded-lg border border-dashed text-xs font-medium transition-colors"
+          className="border-border/80 hover:bg-accent/70 text-muted-foreground hover:text-foreground flex h-9 items-center justify-center gap-1.5 rounded-lg border border-dashed text-[13px] font-medium transition-colors"
         >
-          <Plus className="size-3.5" />
+          <Plus className="size-4" />
           新建会话
         </button>
       </div>

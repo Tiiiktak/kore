@@ -95,11 +95,11 @@ function CodeBlock({ code, lang }: { code: string; lang: string }) {
 
   return (
     <div className="group/code relative my-3 min-w-0 max-w-full overflow-hidden rounded-xl border border-chat-code-border bg-chat-code-surface">
-      <div className="flex h-8 items-center justify-between gap-2 border-b border-chat-code-border/70 px-3">
-        <span className="truncate font-sans text-[11.5px] text-chat-foreground-faint">
+      <div className="flex h-9 items-center justify-between gap-2 border-b border-chat-code-border/70 px-3.5">
+        <span className="truncate font-sans text-xs text-chat-foreground-faint">
           {lang || 'code'}
         </span>
-        <div className="flex shrink-0 items-center gap-0.5">
+        <div className="flex shrink-0 items-center gap-1">
           <button
             type="button"
             onClick={() => setWrapped((v) => !v)}
@@ -107,7 +107,7 @@ function CodeBlock({ code, lang }: { code: string; lang: string }) {
             aria-pressed={wrapped}
             title={wrapped ? '关闭自动换行' : '自动换行'}
             className={cn(
-              'flex size-6 items-center justify-center rounded-md text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground',
+              'flex size-7 items-center justify-center rounded-md text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground',
               wrapped && 'bg-accent text-chat-foreground',
             )}
           >
@@ -118,9 +118,9 @@ function CodeBlock({ code, lang }: { code: string; lang: string }) {
             onClick={onCopy}
             aria-label="复制代码"
             title="复制代码"
-            className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground"
+            className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-xs text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground"
           >
-            {copied ? <Check className="size-3 text-[var(--ok)]" /> : <Copy className="size-3" />}
+            {copied ? <Check className="size-3.5 text-[var(--ok)]" /> : <Copy className="size-3.5" />}
             <span>{copied ? '已复制' : '复制'}</span>
           </button>
         </div>
@@ -129,7 +129,7 @@ function CodeBlock({ code, lang }: { code: string; lang: string }) {
       <div className={cn('scrollbar-sleek', wrapped ? 'overflow-x-hidden' : 'overflow-x-auto')}>
         <pre
           className={cn(
-            'm-0 bg-transparent px-3.5 py-2.5 font-mono text-[12.5px] leading-[1.6] text-chat-foreground',
+            'm-0 bg-transparent px-4 py-3 font-mono text-[13px] leading-[1.6] text-chat-foreground',
             wrapped ? 'whitespace-pre-wrap [overflow-wrap:anywhere]' : 'whitespace-pre',
             CODE_SYNTAX_CLASSES,
           )}
@@ -220,28 +220,28 @@ const markdownComponents: Components = {
   },
   h1({ children }) {
     return (
-      <h1 className="mt-5 mb-2 text-[17px] font-semibold tracking-tight text-chat-foreground-strong first:mt-0">
+      <h1 className="mt-5 mb-2.5 text-[19px] font-semibold tracking-tight text-chat-foreground-strong first:mt-0">
         {children}
       </h1>
     )
   },
   h2({ children }) {
     return (
-      <h2 className="mt-4 mb-2 text-[15.5px] font-semibold tracking-tight text-chat-foreground-strong first:mt-0">
+      <h2 className="mt-4.5 mb-2 text-[17px] font-semibold tracking-tight text-chat-foreground-strong first:mt-0">
         {children}
       </h2>
     )
   },
   h3({ children }) {
     return (
-      <h3 className="mt-3.5 mb-1.5 text-[14.5px] font-semibold text-chat-foreground-strong first:mt-0">
+      <h3 className="mt-4 mb-1.5 text-[15.5px] font-semibold text-chat-foreground-strong first:mt-0">
         {children}
       </h3>
     )
   },
   h4({ children }) {
     return (
-      <h4 className="mt-3 mb-1 text-[14px] font-semibold text-chat-foreground-strong first:mt-0">
+      <h4 className="mt-3 mb-1 text-[14.5px] font-semibold text-chat-foreground-strong first:mt-0">
         {children}
       </h4>
     )

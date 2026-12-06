@@ -166,7 +166,7 @@
     --ring: #a1a1aa;
 
     /* Shell geometry & elevated active pill tokens */
-    --chrome-header-h: 38px;
+    --chrome-header-h: 44px;
     --segment-active: #ffffff;
     --segment-active-border: rgba(0, 0, 0, 0.08);
 
@@ -195,7 +195,7 @@
     --chat-composer-mix: 0%;
     --chat-composer-base: var(--chat-canvas);
     --chat-composer-border-mix: 12%;
-    --chat-content-max-width: 46rem;
+    --chat-content-max-width: 48rem;
 
     /* Diff & callout bases (light) */
     --callout-note: #0969da;
@@ -281,7 +281,7 @@
     --ring: #71717a;
 
     /* Shell geometry & elevated active pill tokens (dark) */
-    --chrome-header-h: 38px;
+    --chrome-header-h: 44px;
     --segment-active: #2c2c32;
     --segment-active-border: rgba(255, 255, 255, 0.1);
 
@@ -308,7 +308,7 @@
     --chat-composer-mix: 4%;
     --chat-composer-base: transparent;
     --chat-composer-border-mix: 10%;
-    --chat-content-max-width: 46rem;
+    --chat-content-max-width: 48rem;
 
     /* Diff & callout bases (dark) */
     --callout-note: #4493f8;
@@ -486,7 +486,7 @@
   }
   html {
     @apply font-sans;
-    font-size: 15px;                 /* old-board density: scales the whole rem system down */
+    font-size: 16px;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     text-rendering: optimizeLegibility;

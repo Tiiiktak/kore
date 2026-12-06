@@ -27,9 +27,9 @@ import type {
 
 const STORAGE_KEY = 'kore.workbench.v1'
 
-const DEFAULT_LEFT_WIDTH = 252
-const MIN_LEFT_WIDTH = 180
-const MAX_LEFT_WIDTH = 480
+const DEFAULT_LEFT_WIDTH = 264
+const MIN_LEFT_WIDTH = 220
+const MAX_LEFT_WIDTH = 440
 
 let seq = 2
 let version = 0

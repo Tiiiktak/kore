@@ -490,7 +490,7 @@ export function ToolCallCard({
         <CategoryIcon
           category={presentation.category}
           className={cn(
-            'size-3.5 shrink-0',
+            'size-4 shrink-0',
             isError ? 'text-destructive/80' : 'text-chat-foreground-faint',
           )}
         />
@@ -502,7 +502,7 @@ export function ToolCallCard({
         {start.mcp_server && (
           <span
             title={`MCP 服务器: ${start.mcp_server}`}
-            className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10.5px] text-chat-foreground-faint"
+            className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[11.5px] text-chat-foreground-faint"
           >
             {start.mcp_server}
           </span>
@@ -510,7 +510,7 @@ export function ToolCallCard({
 
         {target.display && (
           <span
-            className="min-w-0 flex-1 truncate font-mono text-[12.5px] text-chat-foreground transition-colors group-hover/tool-line:text-chat-foreground-strong"
+            className="min-w-0 flex-1 truncate font-mono text-[13px] text-chat-foreground transition-colors group-hover/tool-line:text-chat-foreground-strong"
             title={target.full}
           >
             {target.display}
@@ -519,23 +519,23 @@ export function ToolCallCard({
 
         <span className="ml-auto flex shrink-0 items-center gap-1.5 pl-1">
           {nonZeroExit !== null && (
-            <span className="rounded bg-destructive/12 px-1.5 py-0.5 font-mono text-[10.5px] font-medium tabular-nums text-destructive">
+            <span className="rounded bg-destructive/12 px-1.5 py-0.5 font-mono text-[11.5px] font-medium tabular-nums text-destructive">
               exit {nonZeroExit}
             </span>
           )}
 
           {durationText && (
-            <span className="font-mono text-[11px] tabular-nums text-chat-foreground-faint">
+            <span className="font-mono text-xs tabular-nums text-chat-foreground-faint">
               {durationText}
             </span>
           )}
 
           {isRunning ? (
-            <Loader2 className="size-3 animate-spin text-chat-foreground-faint" />
+            <Loader2 className="size-3.5 animate-spin text-chat-foreground-faint" />
           ) : isError ? (
-            <AlertCircle className="size-3.5 text-destructive/85" />
+            <AlertCircle className="size-4 text-destructive/85" />
           ) : (
-            <Check className="size-3 text-chat-foreground-faint/75" />
+            <Check className="size-3.5 text-chat-foreground-faint/75" />
           )}
 
           {hasDetail && (

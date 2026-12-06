@@ -172,7 +172,7 @@ export function ChatComposer({
     const el = taRef.current
     if (!el) return
     el.style.height = 'auto'
-    el.style.height = `${Math.min(MAX_TEXTAREA_HEIGHT, Math.max(40, el.scrollHeight))}px`
+    el.style.height = `${Math.min(MAX_TEXTAREA_HEIGHT, Math.max(46, el.scrollHeight))}px`
   }, [draft])
 
   // Inline slash completion when typing `/` at start of draft (single token, no newline)
@@ -295,9 +295,9 @@ export function ChatComposer({
           <button
             type="button"
             aria-label="显示与刷新"
-            className="flex size-7 shrink-0 items-center justify-center rounded-md text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground"
+            className="flex size-8 shrink-0 items-center justify-center rounded-lg text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground"
           >
-            <SlidersHorizontal className="size-3.5" />
+            <SlidersHorizontal className="size-4" />
           </button>
         </DropdownMenuTrigger>
       </Hint>
@@ -490,12 +490,12 @@ export function ChatComposer({
 
         {/* Floating composer card (or read-only bar) */}
         {!writable ? (
-          <div className="flex items-center justify-between gap-2 rounded-2xl border border-chat-composer-border bg-chat-composer-surface px-3.5 py-2 text-xs text-chat-foreground-faint shadow-xs">
+          <div className="flex items-center justify-between gap-2 rounded-2xl border border-chat-composer-border bg-chat-composer-surface px-4 py-2.5 text-[13px] text-chat-foreground-faint shadow-xs">
             <div className="flex min-w-0 items-center gap-2">
-              <Lock className="size-3.5 shrink-0" />
+              <Lock className="size-4 shrink-0" />
               <span className="truncate">当前会话为只读模式</span>
               {pillText && (
-                <span className="hidden truncate text-[11px] opacity-75 @[420px]:inline">· {pillText}</span>
+                <span className="hidden truncate text-xs opacity-75 @[420px]:inline">· {pillText}</span>
               )}
             </div>
             <div className="flex shrink-0 items-center gap-1">
@@ -505,9 +505,9 @@ export function ChatComposer({
                 <button
                   type="button"
                   onClick={onSwitchToTerminal}
-                  className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs font-medium text-chat-foreground transition-colors hover:bg-accent"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium text-chat-foreground transition-colors hover:bg-accent"
                 >
-                  <Terminal className="size-3.5" />
+                  <Terminal className="size-4" />
                   <span>查看终端</span>
                 </button>
               )}
@@ -571,21 +571,21 @@ export function ChatComposer({
                 enterKeyHint="send"
                 placeholder={effectivePlaceholder}
                 aria-label="对话输入框"
-                className="scrollbar-sleek block max-h-40 min-h-[42px] w-full resize-none bg-transparent px-3.5 pt-3 pb-1.5 text-[15px] leading-relaxed text-chat-foreground-strong placeholder:text-chat-foreground-faint outline-none sm:text-[14px]"
+                className="scrollbar-sleek block max-h-40 min-h-[46px] w-full resize-none bg-transparent px-4 pt-3.5 pb-1.5 text-[15px] leading-relaxed text-chat-foreground-strong placeholder:text-chat-foreground-faint outline-none sm:text-[14.5px]"
               />
 
               {/* Bottom toolbar inside composer */}
-              <div className="flex items-center justify-between gap-2 px-2 pb-2 pt-0.5">
-                <div className="flex min-w-0 items-center gap-0.5">
+              <div className="flex items-center justify-between gap-2 px-2.5 pb-2.5 pt-1">
+                <div className="flex min-w-0 items-center gap-1">
                   {/* Provider & runtime subtle status pill */}
                   {pillText && (
                     <span
-                      className="inline-flex h-7 max-w-[160px] items-center gap-1.5 rounded-md px-2 text-[11.5px] text-chat-foreground-faint select-none"
+                      className="inline-flex h-8 max-w-[180px] items-center gap-2 rounded-lg px-2 text-[12.5px] text-chat-foreground-faint select-none"
                       title={pillText}
                     >
                       <span
                         className={cn(
-                          'relative inline-block size-1.5 shrink-0 rounded-full',
+                          'relative inline-block size-2 shrink-0 rounded-full',
                           busy && 'bg-[var(--st-busy)] text-[var(--st-busy)] kore-pulse',
                           !busy && waiting && 'bg-[var(--st-waiting)] kore-blink',
                           !busy && !waiting && 'bg-[var(--st-idle)]/70',
@@ -612,7 +612,7 @@ export function ChatComposer({
                   {/* Permission mode chip */}
                   {permissionMode && (
                     <span
-                      className="hidden max-w-28 shrink-0 truncate rounded-md bg-muted/70 px-1.5 py-0.5 text-[11px] text-chat-foreground-faint @[580px]:inline-block"
+                      className="hidden max-w-32 shrink-0 truncate rounded-md bg-muted/70 px-2 py-0.5 text-xs text-chat-foreground-faint @[580px]:inline-block"
                       title={`权限模式: ${permissionMode}`}
                     >
                       {permissionMode}
@@ -622,7 +622,7 @@ export function ChatComposer({
                   {/* Foreground non-agent process indicator */}
                   {awayCmd && (
                     <span
-                      className="hidden max-w-24 shrink-0 truncate rounded-md bg-[var(--warn-bg)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--warn)] @[640px]:inline-block"
+                      className="hidden max-w-28 shrink-0 truncate rounded-md bg-[var(--warn-bg)] px-2 py-0.5 font-mono text-xs text-[var(--warn)] @[640px]:inline-block"
                       title={`终端前台运行: ${awayCmd}`}
                     >
                       {awayCmd}
@@ -636,9 +636,9 @@ export function ChatComposer({
                         <button
                           type="button"
                           aria-label="斜杠命令"
-                          className="flex size-7 shrink-0 items-center justify-center rounded-md text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground"
+                          className="flex size-8 shrink-0 items-center justify-center rounded-lg text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground"
                         >
-                          <Slash className="size-3.5" />
+                          <Slash className="size-4" />
                         </button>
                       </PopoverTrigger>
                     </Hint>
@@ -693,14 +693,14 @@ export function ChatComposer({
                             disabled={handoffing}
                             aria-label="运行时交接"
                             className={cn(
-                              'flex size-7 shrink-0 items-center justify-center rounded-md text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground disabled:opacity-50',
+                              'flex size-8 shrink-0 items-center justify-center rounded-lg text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground disabled:opacity-50',
                               !hasSessionId && 'opacity-55',
                             )}
                           >
                             {handoffing ? (
-                              <Loader2 className="size-3.5 animate-spin" />
+                              <Loader2 className="size-4 animate-spin" />
                             ) : (
-                              <ArrowRightLeft className="size-3.5" />
+                              <ArrowRightLeft className="size-4" />
                             )}
                           </button>
                         </DropdownMenuTrigger>
@@ -759,12 +759,12 @@ export function ChatComposer({
                         onClick={onCancel}
                         disabled={cancelling}
                         aria-label="停止当前轮次"
-                        className="flex size-7 items-center justify-center rounded-full bg-foreground text-background transition-all hover:opacity-85 active:scale-[0.96] disabled:opacity-50"
+                        className="flex size-8 items-center justify-center rounded-full bg-foreground text-background transition-all hover:opacity-85 active:scale-[0.96] disabled:opacity-50"
                       >
                         {cancelling ? (
-                          <Loader2 className="size-3.5 animate-spin" />
+                          <Loader2 className="size-4 animate-spin" />
                         ) : (
-                          <Square className="size-2.5 fill-current" />
+                          <Square className="size-3 fill-current" />
                         )}
                       </button>
                     </Hint>
@@ -777,12 +777,12 @@ export function ChatComposer({
                             onClick={onCancel}
                             disabled={cancelling}
                             aria-label="停止当前轮次"
-                            className="flex size-7 items-center justify-center rounded-full border border-border text-chat-foreground transition-colors hover:bg-accent disabled:opacity-50"
+                            className="flex size-8 items-center justify-center rounded-full border border-border text-chat-foreground transition-colors hover:bg-accent disabled:opacity-50"
                           >
                             {cancelling ? (
-                              <Loader2 className="size-3 animate-spin" />
+                              <Loader2 className="size-3.5 animate-spin" />
                             ) : (
-                              <Square className="size-2.5 fill-current" />
+                              <Square className="size-3 fill-current" />
                             )}
                           </button>
                         </Hint>
@@ -793,12 +793,12 @@ export function ChatComposer({
                         disabled={!canSend}
                         aria-label="发送消息"
                         title="发送 (Enter)"
-                        className="flex size-7 items-center justify-center rounded-full bg-foreground text-background transition-all hover:opacity-90 active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-25"
+                        className="flex size-8 items-center justify-center rounded-full bg-foreground text-background transition-all hover:opacity-90 active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-25"
                       >
                         {sending ? (
-                          <Loader2 className="size-3.5 animate-spin" />
+                          <Loader2 className="size-4 animate-spin" />
                         ) : (
-                          <ArrowUp className="size-4" strokeWidth={2.25} />
+                          <ArrowUp className="size-4.5" strokeWidth={2.25} />
                         )}
                       </button>
                     </>
