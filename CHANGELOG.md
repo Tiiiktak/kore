@@ -6,6 +6,48 @@ All notable changes to **kore** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.1] — 2026-12-06
+
+### Added
+- **Full multi-harness Chat parity (Antigravity, Claude Code, Codex).** Extended `ChatEvent v1`
+  with first-class `agent_message` (subagent/teammate inter-agent communication) and `plan_review`
+  events, plus structured line-numbered diff `hunks`, `duration_ms`, `exit_code`, `media`,
+  `web_results`, `mcp_server`, and live subagent `current_tool` progress.
+  - **Antigravity**: parses `SYSTEM_MESSAGE` subagent completions and `task-*` background task
+    wakeups, auto-backgrounded `run_command` tasks, `CHECKPOINT` / `<CONTEXT_SUMMARY>` compaction
+    notices, normalized PascalCase tool keys and unified diffs for `edit_file`/`write_file`,
+    `send_message` / `manage_task` / `manage_subagents` lifecycle updates, `GENERIC.media`, Swarm
+    `members.json` discovery, and ACP `child_update` / `plan` / `interaction_*` dialect support.
+  - **Claude Code**: parses `<teammate-message>` (including structured JSON protocol payloads such
+    as `idle_notification`) and `SendMessage`, promotes `toolUseResult.backgroundTaskId` commands
+    to tracked background tasks, prefers real line-numbered `structuredPatch` and `bashEditDiff`
+    hunks, supports `EnterPlanMode`/`ExitPlanMode` plan reviews, `<bash-input>` and local slash
+    command outputs, `scheduled_task_fire`, `TaskStop`, `turn_duration`, image attachments, and
+    live stream child tool activity.
+  - **Codex**: adds `update_plan` task lists, `*** Begin Patch` / `patch_apply_end` / `FileChange`
+    diffs, `spawn_agent`/`send_message`/`SubAgentActivity`/`CollabAgentToolCall` subagents and
+    child rollout discovery, `item_completed` decoding with turn-scoped deduplication, shell JSON
+    output unwrapping, `view_image` media, `mcp_tool_call_end`, and `<skill>` noise stripping.
+- **Native Codex structured runtime.** Added a pure-stdlib `codex app-server` JSON-RPC 2.0 runtime
+  (`codex_app_server.py`) integrated into `StructuredSessionManager` with streaming deltas, diffs,
+  approvals, user-input questions, and turn interruption.
+- **Chat UX & keyboard-first navigation.** Added `AgentMessageRow`, `PlanReviewCard`,
+  `MediaGallery`, per-turn `TurnDiffRollup`, turn elapsed timing, `content-visibility: auto`
+  virtualization for long histories, a keyboard shortcuts cheatsheet (`⌘/` / `?`), workspace/tab
+  shortcuts (`Alt+1–9`, `Alt+W`, `⌘⇧[`/`]`, `⌘⇧M`), and WAI-ARIA arrow-key tablist roving focus.
+
+### Fixed
+- **Remote subagent history HTTP 404 on older client agents.** Added `chat_subagent_history` and
+  bounded subagent discovery to the remote 404 compatibility fallback probe in `koreops.py`, with
+  `allow_sidechain=True` and strict path validation.
+- **Message truncation across harnesses.** Fixed Claude `SendMessage` selecting the 50-char
+  `content` preview over the full `message` body, removed 240-char chopping on
+  `scheduled_task_fire`/`agents_killed` details, upgraded `NoticeRow` so long/multi-line notices
+  expand cleanly on click, raised result/output caps to 32 KiB, and deduplicated repeated file
+  headers in multi-edit Antigravity diffs.
+- **Codex `turn_aborted` classification.** Emits a quiet `interrupted` notice instead of a red
+  error banner.
+
 ## [0.7.0] — 2026-12-06
 
 ### Added
