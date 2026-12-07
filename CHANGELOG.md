@@ -6,6 +6,30 @@ All notable changes to **kore** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.2] — 2026-12-07
+
+### Changed
+- **Unified single-sidebar shell & minimal bottom-left footer.** Removed the redundant far-left
+  icon rail (`AppRail`), cramped right-side monitor/inspector sidebar (`InspectorSidebar`), and
+  floating bottom terminal drawer (`FloatingTerminalDrawer`), consolidating workspace navigation
+  into a single collapsible `SessionSidebar` with an integrated `工作台 | 总览` header switcher,
+  inline `⌘K` search, and a two-row bottom-left footer (`SettingsMenu` + shortcuts, and a bordered
+  cluster health/version + `+ 添加机器` bar).
+- **Harmonized 16px typography & proportional scale.** Restored standard `16px` root font-size
+  (`1rem = 16px`), aligned header chrome (`44px`), tabs and segmented controls (`30px`,
+  `13–13.5px`), sidebar rows (`48–50px`, `14px`/`12px`), chat column width (`768px`), and the
+  chat composer (`736px`, `14.5px` input, `32px` controls) with crisp `16px` icon sizing across
+  the workbench.
+- **Clearer split-pane focus & collapsed-sidebar spacing.** Added focus border/ring emphasis and
+  unfocused header dimming (`data-unfocused-split-group`) for multi-pane splits, plus a dynamic
+  top-left safe spacer in `TabGroupHeaderStrip` when the left sidebar is collapsed.
+
+### Fixed
+- **Split-pane cross-group tab hijacking.** Scoped `paneStore` deduplication (`DedupeScope`:
+  `'group' | 'all'`) so actions explicitly targeting a split pane (such as opening `终端 · <name>`
+  from the right split landing page or per-pane `+` popover) always open inside that target pane
+  and never mutate or hijack a sibling split pane's active Chat tab.
+
 ## [0.7.1] — 2026-12-06
 
 ### Added
