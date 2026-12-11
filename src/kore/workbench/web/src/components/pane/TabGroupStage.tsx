@@ -281,7 +281,6 @@ export function TabGroupStage({
 
   const groupIds = listGroupIds(state.root)
   const groupCount = groupIds.length
-  const singlePane = groupCount <= 1
   const zoomedId = paneStore.zoomedGroupId()
 
   if (mobile) {
@@ -364,8 +363,8 @@ export function TabGroupStage({
   return (
     <div
       className={cn(
-        'bg-[var(--app-canvas)] absolute inset-0 overflow-hidden',
-        singlePane ? 'p-0' : 'p-1.5',
+        'bg-[var(--app-canvas)] absolute inset-0 overflow-hidden pr-2 pb-2',
+        !state.leftOpen && 'pl-2',
       )}
       onDragEnter={(e) => {
         if (isKoreDragEvent(e.dataTransfer)) {

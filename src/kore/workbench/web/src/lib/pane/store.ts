@@ -41,6 +41,9 @@ let seq = 2
 let version = 0
 let defaultSessionSeeded = false
 const listeners = new Set<() => void>()
+// Short-lived protection for freshly spawned sessions so an in-flight stale roster response
+// doesn't immediately prune the tab before the next cluster scan includes it.
+const protectedSessions = new Map<string, number>()
 
 function uid(prefix: string): string {
   return prefix + seq++
@@ -1097,11 +1100,20 @@ export const paneStore = {
     return normalizeZoom(state.root, state.zoomedGroupId)
   },
 
+  protectSession(nodeIp: string, fullName: string, ttlMs = 20_000): void {
+    protectedSessions.set(`${nodeIp}/${fullName}`, Date.now() + ttlMs)
+  },
+
   pruneSessions(aliveKeys: Set<string>, reachableIps: Set<string>): void {
+    const now = Date.now()
+    for (const [k, exp] of protectedSessions) {
+      if (aliveKeys.has(k) || exp <= now) protectedSessions.delete(k)
+    }
     const deadTabIds = new Set<string>()
     for (const tab of Object.values(state.tabs)) {
       if (tab.kind !== 'chat' && tab.kind !== 'terminal') continue
       const key = `${tab.node_ip}/${tab.name}`
+      if (protectedSessions.has(key)) continue
       if (reachableIps.has(tab.node_ip) && !aliveKeys.has(key)) {
         deadTabIds.add(tab.id)
       }

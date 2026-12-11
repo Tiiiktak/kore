@@ -8,6 +8,7 @@ import {
   Globe,
   LayoutGrid,
   LayoutPanelLeft,
+  Loader2,
   Maximize2,
   Menu,
   MessageSquare,
@@ -45,6 +46,7 @@ import {
 } from '@/lib/pane/dnd'
 import { paneStore, tabTitle } from '@/lib/pane/store'
 import type { PaneTab, TabGroup } from '@/lib/pane/types'
+import { useQuickTerminal } from '@/hooks/useQuickTerminal'
 import { emptyLabels } from '@/lib/kore'
 import { useRosterCtx } from '@/lib/roster-context'
 import { effectiveState, useSeenVersion } from '@/lib/seen'
@@ -124,6 +126,7 @@ export function TabGroupHeaderStrip({
 }: TabGroupHeaderStripProps) {
   useSeenVersion()
   const { roster, fetchedAt } = useRosterCtx()
+  const quickTerm = useQuickTerminal()
   const [dropHint, setDropHint] = useState<{ index: number; side: 'before' | 'after' } | null>(null)
   const tabRefs = useRef<Map<string, HTMLDivElement>>(new Map())
 
@@ -266,21 +269,14 @@ export function TabGroupHeaderStrip({
     handleTabDrop(e, Math.max(0, group.tabIds.length - 1), 'after')
   }
 
-  const openSiblingMode = (kind: 'chat' | 'terminal', split?: 'right' | 'down') => {
-    if (!activeTab || (activeTab.kind !== 'chat' && activeTab.kind !== 'terminal')) return
-    paneStore.openSession(
-      {
-        node_ip: activeTab.node_ip,
-        name: activeTab.name,
-        writable: activeSession ? activeSession.writable : activeTab.writable,
-        label: activeTab.label,
-        node: activeTab.node,
-        provider: activeSession?.provider || activeTab.provider,
-        runtime: activeRuntime,
-        kind,
-      },
-      { groupId: group.id, split },
-    )
+  const openNewSplitTerminal = (split: 'right' | 'down') => {
+    void quickTerm.spawn({
+      groupId: group.id,
+      split,
+      contextSession: activeSession,
+      nodeIp: activeTab?.kind === 'files' ? activeTab.node_ip : undefined,
+      cwd: activeTab?.kind === 'files' ? activeTab.path : undefined,
+    })
   }
 
   const headerBgCls =
@@ -456,9 +452,8 @@ export function TabGroupHeaderStrip({
   return (
     <div
       className={cn(
-        'border-border/50 flex h-[var(--chrome-header-h)] shrink-0 items-center gap-1.5 border-b pr-2.5 transition-[padding-left] duration-150 select-none',
-        headerBgCls,
-        reserveLeftSpacer ? 'pl-[92px]' : 'pl-2.5',
+        'flex h-[var(--chrome-header-h)] shrink-0 items-center gap-1.5 bg-transparent pr-1 transition-[padding-left] duration-150 select-none',
+        reserveLeftSpacer ? 'pl-[84px]' : 'pl-1',
       )}
       onDragOver={(e) => {
         const types = Array.from(e.dataTransfer.types || [])
@@ -490,6 +485,14 @@ export function TabGroupHeaderStrip({
           const st = sessionStateOf(tab)
           const showBefore = dropHint?.index === idx && dropHint.side === 'before'
           const showAfter = dropHint?.index === idx && dropHint.side === 'after'
+
+          const isSingleTab = validTabIds.length === 1
+          const tabNode =
+            tab.kind === 'chat' || tab.kind === 'terminal'
+              ? tab.node || ''
+              : tab.kind === 'files'
+                ? tab.nodeName || ''
+                : ''
 
           return (
             <ContextMenu key={tabId}>
@@ -551,15 +554,17 @@ export function TabGroupHeaderStrip({
                       e.clientX < rect.left + rect.width / 2 ? 'before' : 'after'
                     handleTabDrop(e, idx, side)
                   }}
-                  title={title}
+                  title={tabNode ? `${tabNode} / ${title}` : title}
                   className={cn(
-                    'group/tab relative flex h-[30px] max-w-[220px] shrink-0 cursor-pointer items-center gap-2 rounded-lg px-2.5 text-[13px] transition-[color,background-color,opacity] duration-150 select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                    'group/tab relative flex h-[28px] shrink-0 cursor-pointer items-center gap-1.5 rounded-[8px] px-2 text-[13px] transition-[color,background-color,opacity] duration-150 select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                    isSingleTab ? 'max-w-[360px]' : 'max-w-[220px]',
                     isActive
                       ? cn(
-                          'bg-[var(--tab-active,var(--accent))] text-foreground font-medium',
-                          isFocused
-                            ? 'ring-1 ring-border/75 shadow-2xs'
-                            : 'shadow-none group-data-[unfocused-split-group]/pane:opacity-65 group-data-[unfocused-split-group]/pane:hover:opacity-100 group-data-[unfocused-split-group]/pane:focus-visible:opacity-100',
+                          isSingleTab
+                            ? 'text-foreground/90 hover:bg-foreground/[0.045] font-medium'
+                            : 'bg-[var(--tab-active,var(--onyx-selected))] text-foreground font-medium',
+                          !isFocused &&
+                            'group-data-[unfocused-split-group]/pane:opacity-65 group-data-[unfocused-split-group]/pane:hover:opacity-100 group-data-[unfocused-split-group]/pane:focus-visible:opacity-100',
                         )
                       : 'text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground',
                   )}
@@ -577,6 +582,12 @@ export function TabGroupHeaderStrip({
                     />
                   )}
                   <TabIcon tab={tab} sessionState={st} />
+                  {isSingleTab && tabNode && (
+                    <span className="text-muted-foreground/70 hidden shrink-0 items-center gap-1.5 font-normal sm:inline-flex">
+                      <span className="max-w-[110px] truncate">{tabNode}</span>
+                      <span className="opacity-45">/</span>
+                    </span>
+                  )}
                   <span className="min-w-0 truncate">{title}</span>
                   <button
                     type="button"
@@ -588,8 +599,8 @@ export function TabGroupHeaderStrip({
                     }}
                     className={cn(
                       'hover:bg-foreground/15 -mr-0.5 flex size-4.5 shrink-0 items-center justify-center rounded-sm transition-opacity',
-                      isActive
-                        ? 'opacity-55 hover:opacity-100'
+                      isActive && !isSingleTab
+                        ? 'opacity-50 hover:opacity-100'
                         : 'opacity-0 group-hover/tab:opacity-70 hover:!opacity-100 touch:opacity-70',
                     )}
                   >
@@ -636,17 +647,17 @@ export function TabGroupHeaderStrip({
             role="group"
             aria-label="切换对话或终端视图"
             data-session-mode-switch=""
-            className="bg-muted/70 border-border/60 inline-flex h-[30px] items-center rounded-lg border p-0.5 text-[13px]"
+            className="agy-onyx-well inline-flex h-[28px] items-center rounded-[8px] p-0.5 text-[12.5px]"
           >
             <button
               type="button"
               aria-pressed={activeTab.kind === 'chat'}
               onClick={() => paneStore.setTabMode(activeTab.id, 'chat')}
               className={cn(
-                'inline-flex h-6 items-center gap-1.5 rounded-md px-2.5 transition-colors',
+                'inline-flex h-[22px] items-center gap-1.5 rounded-[6px] px-2 transition-colors',
                 activeTab.kind === 'chat'
-                  ? 'bg-[var(--segment-active)] border border-[var(--segment-active-border)] text-foreground font-medium shadow-2xs'
-                  : 'border border-transparent text-muted-foreground hover:text-foreground',
+                  ? 'agy-onyx-key text-foreground font-medium'
+                  : 'text-muted-foreground hover:text-foreground',
               )}
             >
               <MessageSquare className="size-3.5 text-[var(--claude)]" />
@@ -657,10 +668,10 @@ export function TabGroupHeaderStrip({
               aria-pressed={activeTab.kind === 'terminal'}
               onClick={() => paneStore.setTabMode(activeTab.id, 'terminal')}
               className={cn(
-                'inline-flex h-6 items-center gap-1.5 rounded-md px-2.5 transition-colors',
+                'inline-flex h-[22px] items-center gap-1.5 rounded-[6px] px-2 transition-colors',
                 activeTab.kind === 'terminal'
-                  ? 'bg-[var(--segment-active)] border border-[var(--segment-active-border)] text-foreground font-medium shadow-2xs'
-                  : 'border border-transparent text-muted-foreground hover:text-foreground',
+                  ? 'agy-onyx-key text-foreground font-medium'
+                  : 'text-muted-foreground hover:text-foreground',
               )}
             >
               <Terminal className="size-3.5" />
@@ -699,14 +710,24 @@ export function TabGroupHeaderStrip({
               </DropdownMenuTrigger>
             </Hint>
             <DropdownMenuContent align="end" className="w-44">
-              {activeTab?.kind === 'chat' && !isStructured && (
-                <DropdownMenuItem
-                  disabled={!canSplitRow}
-                  onSelect={() => openSiblingMode('terminal', 'right')}
-                >
-                  <Terminal className="size-4" /> 右侧并排终端
-                </DropdownMenuItem>
-              )}
+              <DropdownMenuItem
+                disabled={!canSplitRow || quickTerm.busy}
+                onSelect={() => openNewSplitTerminal('right')}
+              >
+                {quickTerm.busy ? (
+                  <Loader2 className="size-4 animate-spin" />
+                ) : (
+                  <Terminal className="size-4" />
+                )}{' '}
+                右侧新开终端
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                disabled={!canSplitCol || quickTerm.busy}
+                onSelect={() => openNewSplitTerminal('down')}
+              >
+                <Terminal className="size-4" /> 下方新开终端
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
               <DropdownMenuItem
                 disabled={!canSplitRow}
                 onSelect={() => paneStore.splitGroup(group.id, 'row')}

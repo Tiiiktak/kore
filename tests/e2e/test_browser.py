@@ -317,16 +317,20 @@ def test_unified_session_tab_and_stable_chat_cursor(chrome):
             "clicking session in sidebar snapped away from remembered Chat view"
         )
 
-        # Regression: opening Terminal inside a newly split RIGHT pane must open in the RIGHT pane
-        # and NEVER hijack or mutate the LEFT pane's Chat tab!
+        # Regression: clicking Terminal inside a newly split RIGHT pane spawns a BRAND-NEW
+        # independent shell terminal (term-1) in the RIGHT pane — NOT the current session's
+        # terminal — and NEVER hijacks or mutates the LEFT pane's Chat tab!
         pg.get_by_role("button", name="分屏", exact=True).first.click()
         pg.get_by_text("向右分屏").first.click()
         pg.get_by_text("空工作面板").first.wait_for(timeout=5000)
-        # Click the context-aware Terminal quick card inside the right empty pane landing
-        pg.locator("button:has-text('终端 ·')").first.click()
-        pg.locator(".xterm:visible").first.wait_for(timeout=10000)
+        # Click the Terminal quick card inside the right empty pane landing
+        pg.locator("button:has-text('新开 Shell')").first.click()
+        pg.locator(".xterm:visible").first.wait_for(timeout=15000)
+        # The newly opened tab in the right pane must be a fresh shell session (term-1), not uni1
+        tab_texts = [t.strip() for t in pg.locator("[role='tab']").all_inner_texts()]
+        assert any("term-1" in t for t in tab_texts), f"expected new term-1 tab, got {tab_texts}"
         assert pg.get_by_text("LATEST-TAIL-MARKER-999").first.is_visible(), (
-            "opening terminal in right split pane hijacked the left Chat pane!"
+            "opening new terminal in right split pane hijacked the left Chat pane!"
         )
         assert [e for e in errs if "favicon" not in e] == []
         pg.close()

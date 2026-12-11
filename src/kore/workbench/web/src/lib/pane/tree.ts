@@ -1,6 +1,6 @@
 import type { PaneSplitNode, SplitDir, SplitPlace } from './types'
 
-export const PANE_GAP = 6
+export const PANE_GAP = 8
 export const PANE_MIN_W = 260
 export const PANE_MIN_H = 180
 

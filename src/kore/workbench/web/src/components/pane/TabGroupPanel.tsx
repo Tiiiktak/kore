@@ -15,6 +15,7 @@ import { BrowserView } from '@/components/wm/BrowserView'
 import { FilesView } from '@/components/wm/FilesView'
 import { PaneGrid } from '@/components/wm/PaneGrid'
 import { TmuxStatusBar } from '@/components/wm/TmuxStatusBar'
+import { useQuickTerminal } from '@/hooks/useQuickTerminal'
 import { apiGet } from '@/lib/api'
 import { buildNodes, emptyLabels, nodeName, nodeOrder, sessKey, sessName, type NodeView } from '@/lib/kore'
 import type { TabDragPayload } from '@/lib/pane/dnd'
@@ -67,6 +68,7 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
   useSeenVersion()
   const { roster, fetchedAt } = useRosterCtx()
   const [openingFiles, setOpeningFiles] = useState(false)
+  const quickTerm = useQuickTerminal()
 
   const prefix = roster?.prefix || 'kore-'
   const labels = roster?.labels || emptyLabels
@@ -86,12 +88,8 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
     : null
 
   const targetChatSession = contextSession || sessions[0] || null
-  const targetTermSession =
-    (contextSession && contextSession.runtime !== 'structured' ? contextSession : null) ||
-    sessions.find((s) => s.runtime !== 'structured') ||
-    null
   const targetChatName = targetChatSession ? sessName(targetChatSession, labels, prefix) : null
-  const targetTermName = targetTermSession ? sessName(targetTermSession, labels, prefix) : null
+  const termTarget = quickTerm.resolveTarget({ contextSession })
 
   const openSession = (s: Session, kind?: 'chat' | 'terminal') => {
     paneStore.openSession(
@@ -178,18 +176,25 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
 
           <button
             type="button"
-            onClick={() =>
-              targetTermSession ? openSession(targetTermSession, 'terminal') : setUi({ newSession: true })
-            }
-            className="bg-card hover:bg-accent/70 border-border/70 flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors"
+            disabled={quickTerm.busy}
+            onClick={() => void quickTerm.spawn({ groupId, contextSession })}
+            className="bg-card hover:bg-accent/70 border-border/70 flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors disabled:opacity-60"
           >
             <span className="bg-ok-bg text-ok flex size-8 shrink-0 items-center justify-center rounded-lg">
-              <Terminal className="size-4" />
+              {quickTerm.busy ? (
+                <Loader2 className="size-4 animate-spin" />
+              ) : (
+                <Terminal className="size-4" />
+              )}
             </span>
             <span className="min-w-0">
               <span className="block text-sm font-medium">终端</span>
               <span className="text-muted-foreground block truncate text-xs">
-                {targetTermName ? `终端 · ${targetTermName}` : '交互式 tmux'}
+                {quickTerm.busy
+                  ? '正在启动新终端…'
+                  : termTarget.nodeIp
+                    ? `新开 Shell · ${termTarget.cwdBase}`
+                    : '新开独立终端'}
               </span>
             </span>
           </button>
@@ -579,15 +584,7 @@ export function TabGroupPanel({
       onDrop={(e) => onGroupDrop?.(group.id, e)}
       className={cn(
         'group/pane absolute flex min-h-0 min-w-0 flex-col overflow-hidden',
-        surfaceClassName,
-        mobile || singlePane
-          ? 'rounded-none border-0'
-          : cn(
-              'rounded-[10px] border transition-[border-color,box-shadow,opacity] duration-150',
-              isFocused
-                ? 'border-foreground/20 ring-1 ring-foreground/10 shadow-2xs dark:border-white/20 dark:ring-white/10'
-                : 'border-border/70',
-            ),
+        mobile ? cn(surfaceClassName, 'rounded-none border-0') : 'bg-transparent',
         hidden ? 'invisible pointer-events-none z-0' : 'z-10',
       )}
     >
@@ -608,7 +605,14 @@ export function TabGroupPanel({
         onTabDragEnd={onTabDragEnd}
       />
 
-      <div className="relative min-h-0 flex-1 overflow-hidden">
+      <div
+        data-focused={!mobile && groupCount > 1 && effectiveFocused ? 'true' : undefined}
+        className={cn(
+          'relative min-h-0 flex-1 overflow-hidden',
+          surfaceClassName,
+          !mobile && 'agy-inset-card rounded-[12px]',
+        )}
+      >
         <RetainedTabBody
           group={group}
           tabs={tabs}

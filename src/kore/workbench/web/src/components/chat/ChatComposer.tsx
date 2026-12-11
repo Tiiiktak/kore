@@ -555,8 +555,9 @@ export function ChatComposer({
               </div>
             )}
 
-            <div className="rounded-[24px] border border-chat-composer-border bg-chat-composer-surface shadow-[0_2px_16px_-4px_rgba(0,0,0,0.08)] dark:shadow-[0_6px_28px_-6px_rgba(0,0,0,0.65)] transition-[border-color,box-shadow] duration-150 focus-within:border-foreground/25 dark:focus-within:border-white/20">
-              <textarea
+            <div className="agy-composer-frame">
+              <div className="agy-composer-card flex flex-col">
+                <textarea
                 ref={taRef}
                 rows={1}
                 value={draft}
@@ -807,6 +808,7 @@ export function ChatComposer({
                     </>
                   )}
                 </div>
+              </div>
               </div>
             </div>
           </div>

@@ -144,9 +144,9 @@
 :root {
     color-scheme: light;
     --radius: 0.5rem;
-    /* Crisp light canvas & hairline neutral elevation */
-    --app-canvas: #f7f7f8;
-    --background: #f7f7f8;
+    /* Antigravity Onyx Light: calm matte outer shell + crisp white inset session cards */
+    --app-canvas: #f3f4f6;
+    --background: #f3f4f6;
     --foreground: #111113;
     --card: #ffffff;
     --card-foreground: #111113;
@@ -154,27 +154,32 @@
     --popover-foreground: #111113;
     --primary: #111113;
     --primary-foreground: #fafafa;
-    --secondary: #f0f0f2;
+    --secondary: #eceef1;
     --secondary-foreground: #171717;
-    --muted: #f0f0f2;
+    --muted: #eceef1;
     --muted-foreground: #686870;
-    --accent: #ebebef;
+    --accent: #e6e8ec;
     --accent-foreground: #111113;
     --destructive: #cf222e;
-    --border: rgba(0, 0, 0, 0.08);
-    --input: rgba(0, 0, 0, 0.12);
+    --border: rgba(10, 10, 12, 0.08);
+    --input: rgba(10, 10, 12, 0.12);
     --ring: #a1a1aa;
 
-    /* Shell geometry & elevated active pill tokens */
-    --chrome-header-h: 46px;
+    /* Shell geometry & Onyx surface tokens (light) */
+    --chrome-header-h: 40px;
+    --pane-edge: rgba(10, 10, 12, 0.09);
+    --pane-edge-focused: rgba(10, 10, 12, 0.18);
+    --onyx-selected: rgba(10, 10, 12, 0.065);
+    --onyx-well: rgba(10, 10, 12, 0.055);
+    --onyx-key: #ffffff;
     --segment-active: #ffffff;
-    --segment-active-border: rgba(0, 0, 0, 0.08);
+    --segment-active-border: rgba(10, 10, 12, 0.08);
 
     /* Multi-pane layout & divider metrics */
-    --pane-card-gap: 6px;
-    --divider-grab-reach: 7px;
-    --pane-card-border: rgb(24 24 27 / 0.1);
-    --pane-card-border-active: rgb(24 24 27 / 0.24);
+    --pane-card-gap: 8px;
+    --divider-grab-reach: 8px;
+    --pane-card-border: rgba(10, 10, 12, 0.09);
+    --pane-card-border-active: rgba(10, 10, 12, 0.18);
     --split-divider: #868690;
     --split-divider-hover: #71717a;
 
@@ -235,7 +240,7 @@
     --brand-bg: #f2ecfd;
 
     /* terminals and code previews stay dark in both themes */
-    --term-bg: #1a1a1d;
+    --term-bg: #141418;
 
     --chart-1: #8250df;
     --chart-2: #0969da;
@@ -243,53 +248,58 @@
     --chart-4: #9a6700;
     --chart-5: #bf3989;
 
-    /* Recessed left rail */
-    --worktree-sidebar: #f6f6f7;
+    /* Seamless matte left rail matching outer --app-canvas */
+    --worktree-sidebar: #f3f4f6;
     --worktree-sidebar-foreground: #141416;
-    --worktree-sidebar-accent: #e8e8ec;
-    --worktree-sidebar-border: #e4e4e7;
+    --worktree-sidebar-accent: #e6e8ec;
+    --worktree-sidebar-border: rgba(10, 10, 12, 0.07);
 
-    --sidebar: #f6f6f7;
+    --sidebar: #f3f4f6;
     --sidebar-foreground: #141416;
     --sidebar-primary: #171717;
     --sidebar-primary-foreground: #ffffff;
-    --sidebar-accent: #e8e8ec;
+    --sidebar-accent: #e6e8ec;
     --sidebar-accent-foreground: #141416;
-    --sidebar-border: #e4e4e7;
+    --sidebar-border: rgba(10, 10, 12, 0.07);
     --sidebar-ring: #a1a1aa;
 }
 
 .dark {
     color-scheme: dark;
-    /* T3-inspired OLED obsidian hierarchy: true deep canvas + crisp hairline borders */
-    --app-canvas: #050506;
-    --background: #050506;
-    --foreground: #f2f3f6;
-    --card: #09090b;
-    --card-foreground: #f2f3f6;
-    --popover: #111114;
+    /* Antigravity Onyx Dark: matte #111114 shell/sidebar + deep #070708 rounded session containers */
+    --app-canvas: #111114;
+    --background: #111114;
+    --foreground: #e8e9ed;
+    --card: #070708;
+    --card-foreground: #e8e9ed;
+    --popover: #16161b;
     --popover-foreground: #f2f3f6;
     --primary: #f4f4f6;
     --primary-foreground: #09090b;
-    --secondary: #151518;
-    --secondary-foreground: #f2f3f6;
-    --muted: #141417;
+    --secondary: #1b1b20;
+    --secondary-foreground: #e8e9ed;
+    --muted: #17171c;
     --muted-foreground: #8f939e;
-    --accent: #1b1b20;
+    --accent: #1f1f24;
     --accent-foreground: #f7f8fb;
     --destructive: #f85149;
-    --border: rgb(255 255 255 / 0.08);
-    --input: rgb(255 255 255 / 0.14);
+    --border: rgb(255 255 255 / 0.065);
+    --input: rgb(255 255 255 / 0.13);
     --ring: #71717a;
 
-    /* Shell geometry & elevated active pill tokens (dark) */
-    --chrome-header-h: 46px;
-    --segment-active: #1c1c21;
-    --segment-active-border: rgba(255, 255, 255, 0.11);
+    /* Shell geometry & Onyx surface tokens (dark) */
+    --chrome-header-h: 40px;
+    --pane-edge: rgb(255 255 255 / 0.085);
+    --pane-edge-focused: rgb(255 255 255 / 0.15);
+    --onyx-selected: #1f1f24;
+    --onyx-well: #16161b;
+    --onyx-key: #24252a;
+    --segment-active: #24252a;
+    --segment-active-border: rgba(255, 255, 255, 0.1);
 
     /* Multi-pane borders & divider tones (dark) */
-    --pane-card-border: rgb(255 255 255 / 0.08);
-    --pane-card-border-active: rgb(255 255 255 / 0.22);
+    --pane-card-border: rgb(255 255 255 / 0.085);
+    --pane-card-border-active: rgb(255 255 255 / 0.16);
     --split-divider: #52525b;
     --split-divider-hover: #a1a1aa;
 
@@ -347,7 +357,7 @@
     --brand: #a371f7;
     --brand-bg: #1e1830;
 
-    --term-bg: #08080a;
+    --term-bg: #070708;
 
     --chart-1: #a371f7;
     --chart-2: #58a6ff;
@@ -355,19 +365,19 @@
     --chart-4: #d29922;
     --chart-5: #bf3989;
 
-    /* Pure black left sidebar rail (T3 Code obsidian contrast) */
-    --worktree-sidebar: #000000;
-    --worktree-sidebar-foreground: #f2f3f6;
-    --worktree-sidebar-accent: #16161a;
-    --worktree-sidebar-border: rgb(255 255 255 / 0.08);
+    /* Seamless matte Antigravity Onyx sidebar matching outer --app-canvas (#111114) */
+    --worktree-sidebar: #111114;
+    --worktree-sidebar-foreground: #e8e9ed;
+    --worktree-sidebar-accent: #1f1f24;
+    --worktree-sidebar-border: rgb(255 255 255 / 0.06);
 
-    --sidebar: #000000;
-    --sidebar-foreground: #f2f3f6;
+    --sidebar: #111114;
+    --sidebar-foreground: #e8e9ed;
     --sidebar-primary: #f4f4f6;
     --sidebar-primary-foreground: #09090b;
-    --sidebar-accent: #16161a;
+    --sidebar-accent: #1f1f24;
     --sidebar-accent-foreground: #f2f3f6;
-    --sidebar-border: rgb(255 255 255 / 0.08);
+    --sidebar-border: rgb(255 255 255 / 0.06);
     --sidebar-ring: #71717a;
 }
 
@@ -841,19 +851,113 @@
   }
 }
 
-/* ---- Shell Rail, Tab-Bar & Sidebar Resizer Tokens ---- */
+/* ---- Shell Rail, Tab-Bar, Onyx Inset Cards & Composer Surface ---- */
 :root {
-  --tab-bar: #ffffff;
-  --tab-active: #f2f2f4;
+  --tab-bar: transparent;
+  --tab-active: rgba(10, 10, 12, 0.065);
   --tab-contrast-mix: 6%;
-  --sidebar-resizer-hover: rgba(130, 80, 223, 0.55);
+  --sidebar-resizer-hover: rgba(130, 80, 223, 0.5);
 }
 
 .dark {
-  --tab-bar: #09090b;
-  --tab-active: #16161a;
+  --tab-bar: transparent;
+  --tab-active: #1f1f24;
   --tab-contrast-mix: 8%;
   --sidebar-resizer-hover: rgba(255, 255, 255, 0.22);
+}
+
+/* Antigravity inset rounded session container: crisp inner hairline overlay via ::after so
+   terminal canvases and scrolled content never bleed over the rounded rim. */
+.agy-inset-card {
+  position: relative;
+}
+.agy-inset-card::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 25;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--pane-edge);
+  pointer-events: none;
+  transition: box-shadow 150ms ease;
+}
+.agy-inset-card[data-focused='true']::after {
+  box-shadow: inset 0 0 0 1px var(--pane-edge-focused);
+}
+
+/* Antigravity Onyx segmented control (对话 | 终端) */
+.agy-onyx-well {
+  background-color: var(--onyx-well);
+  border: 1px solid rgba(10, 10, 12, 0.06);
+  box-shadow: inset 0 1px 2px rgba(10, 10, 12, 0.025);
+}
+.dark .agy-onyx-well {
+  background-color: var(--onyx-well);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.28);
+}
+.agy-onyx-key {
+  background-color: var(--onyx-key);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 0 0 0.5px rgba(10, 10, 12, 0.07),
+    0 1px 2px rgba(10, 10, 12, 0.05);
+}
+.dark .agy-onyx-key {
+  background-color: var(--onyx-key);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.11),
+    0 0 0 0.5px rgba(0, 0, 0, 0.65),
+    0 1px 2px rgba(0, 0, 0, 0.28);
+}
+
+/* Antigravity Onyx double-bevel floating composer frame */
+.agy-composer-frame {
+  border-radius: 21px;
+  padding: 1px;
+  background-color: #f4f5f7;
+  box-shadow:
+    0 0 0 3px var(--card),
+    0 0 0 4px rgba(10, 10, 12, 0.06),
+    0 12px 28px -10px rgba(10, 10, 12, 0.06),
+    0 2px 6px -1px rgba(10, 10, 12, 0.03);
+  transition: box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.dark .agy-composer-frame {
+  background-color: #0d0d11;
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.275),
+    0 0 0 3px var(--card),
+    0 0 0 4px rgba(255, 255, 255, 0.065),
+    0 18px 40px -12px rgba(0, 0, 0, 0.45),
+    0 2px 8px -2px rgba(0, 0, 0, 0.28);
+}
+.agy-composer-frame:focus-within {
+  box-shadow:
+    0 0 0 3px var(--card),
+    0 0 0 4px rgba(10, 10, 12, 0.13),
+    0 14px 32px -10px rgba(10, 10, 12, 0.09);
+}
+.dark .agy-composer-frame:focus-within {
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.275),
+    0 0 0 3px var(--card),
+    0 0 0 4px rgba(255, 255, 255, 0.12),
+    0 18px 44px -10px rgba(0, 0, 0, 0.62);
+}
+.agy-composer-card {
+  border-radius: 20px;
+  background-color: #ffffff;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 0 0 1px rgba(10, 10, 12, 0.06);
+}
+.dark .agy-composer-card {
+  background-color: #15151a;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 0 0 1px rgba(255, 255, 255, 0.075),
+    0 3px 10px -2px rgba(0, 0, 0, 0.28);
 }
 
 .shell-sidebar-resizer {

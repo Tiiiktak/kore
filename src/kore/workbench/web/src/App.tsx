@@ -354,7 +354,7 @@ function Shell() {
         {pane.leftOpen ? (
           <SessionSidebar onOpenShortcuts={() => setShortcutsOpen(true)} />
         ) : (
-          <div className="fixed top-[7px] left-2.5 z-20 flex h-8 items-center gap-1">
+          <div className="fixed top-[4px] left-2.5 z-20 flex h-8 items-center gap-1">
             <Hint label="展开左侧栏 (⌘B)" side="bottom">
               <button
                 type="button"
@@ -391,13 +391,13 @@ function Shell() {
             <>
               <header
                 className={cn(
-                  'border-border/50 bg-[var(--tab-bar,var(--card))] flex h-[var(--chrome-header-h)] shrink-0 items-center justify-between border-b pr-3.5 select-none',
-                  pane.leftOpen ? 'pl-4' : 'pl-[52px]',
+                  'flex h-[var(--chrome-header-h)] shrink-0 items-center justify-between bg-transparent pr-3 select-none',
+                  pane.leftOpen ? 'pl-2' : 'pl-[84px]',
                 )}
               >
                 <div className="flex items-center gap-2">
                   <BrandMark className="size-4 shrink-0 text-[var(--claude)]" />
-                  <span className="text-foreground text-[14px] font-medium">集群总览</span>
+                  <span className="text-foreground text-[13.5px] font-medium">集群总览</span>
                 </div>
                 <div className="flex items-center gap-1.5">
                   <Hint label="命令面板 (⌘K)" side="bottom">
@@ -405,7 +405,7 @@ function Shell() {
                       type="button"
                       onClick={openCommandPalette}
                       aria-label="打开命令面板"
-                      className="text-muted-foreground hover:bg-accent hover:text-foreground border-border/60 inline-flex h-7.5 items-center gap-1.5 rounded-lg border px-2.5 text-xs transition-colors"
+                      className="text-muted-foreground hover:bg-accent hover:text-foreground border-border/60 inline-flex h-7 items-center gap-1.5 rounded-lg border px-2 text-xs transition-colors"
                     >
                       <Search className="size-3.5" />
                       <span className="font-mono text-[11px]">⌘K</span>
@@ -416,7 +416,7 @@ function Shell() {
                       type="button"
                       onClick={() => setUi({ system: true })}
                       aria-label={healthHint}
-                      className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-7.5 items-center gap-1.5 rounded-lg px-2 font-mono text-xs tabular-nums transition-colors"
+                      className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-7 items-center gap-1.5 rounded-lg px-2 font-mono text-xs tabular-nums transition-colors"
                     >
                       <span className={cn('size-2 shrink-0 rounded-full', healthDotCls)} aria-hidden />
                       <span>{versionLabel}</span>
@@ -424,7 +424,12 @@ function Shell() {
                   </Hint>
                 </div>
               </header>
-              <div className="relative min-h-0 flex-1 overflow-hidden">
+              <div
+                className={cn(
+                  'agy-inset-card bg-card relative mr-2 mb-2 min-h-0 flex-1 overflow-hidden rounded-[12px]',
+                  !pane.leftOpen && 'ml-2',
+                )}
+              >
                 <Overview onOpen={openSession} />
               </div>
             </>

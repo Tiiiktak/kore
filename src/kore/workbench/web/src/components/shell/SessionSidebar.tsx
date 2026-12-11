@@ -267,12 +267,12 @@ export function SessionSidebar({
       aria-label="会话列表"
       style={mobile ? undefined : { width: Math.max(MIN_W, Math.min(MAX_W, pane.leftWidth)) }}
       className={cn(
-        'bg-[var(--worktree-sidebar)] border-[var(--worktree-sidebar-border)] relative flex shrink-0 flex-col border-r select-none',
-        mobile ? 'h-full w-full' : 'h-full',
+        'bg-[var(--worktree-sidebar)] relative flex shrink-0 flex-col select-none',
+        mobile ? 'border-[var(--worktree-sidebar-border)] h-full w-full border-r' : 'h-full',
       )}
     >
-      {/* Top brand bar — T3-style calm wordmark + collapse only */}
-      <div className="border-border/40 flex h-[var(--chrome-header-h)] shrink-0 items-center justify-between border-b px-3">
+      {/* Top brand bar — seamless 40px Antigravity header */}
+      <div className="flex h-[var(--chrome-header-h)] shrink-0 items-center justify-between px-3">
         <div className="flex items-center gap-2">
           <BrandMark animate="hover" className="size-4 shrink-0 text-[var(--claude)]" />
           <span className="text-foreground font-mono text-[14px] font-semibold tracking-tight">kore</span>
@@ -311,8 +311,8 @@ export function SessionSidebar({
         </div>
       )}
 
-      {/* T3-style primary actions, search & Overview nav */}
-      <div className="flex shrink-0 flex-col gap-1.5 px-2.5 pt-2.5 pb-2">
+      {/* Antigravity-style primary actions, search & Overview nav */}
+      <div className="flex shrink-0 flex-col gap-1.5 px-2 pt-1 pb-2">
         <div className="flex items-center gap-1.5">
           <button
             type="button"
@@ -321,7 +321,7 @@ export function SessionSidebar({
               setUi({ newSession: true })
             }}
             aria-label="新建会话"
-            className="bg-foreground/[0.06] hover:bg-foreground/[0.1] text-foreground border-border/50 flex h-8.5 flex-1 items-center gap-2 rounded-lg border px-2.5 text-[13px] font-medium transition-colors"
+            className="bg-white/90 hover:bg-white dark:bg-white/[0.047] dark:hover:bg-white/[0.08] text-foreground border-black/[0.08] dark:border-white/[0.06] flex h-8 flex-1 items-center gap-2 rounded-[8px] border px-2.5 text-[13px] font-medium shadow-2xs dark:shadow-none transition-colors"
           >
             <Plus className="size-3.5 shrink-0" />
             <span>新建会话</span>
@@ -334,7 +334,7 @@ export function SessionSidebar({
                 setUi({ adopt: true })
               }}
               aria-label="接管已有 tmux 会话"
-              className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground border-border/50 flex size-8.5 shrink-0 items-center justify-center rounded-lg border transition-colors"
+              className="text-muted-foreground hover:bg-[var(--onyx-selected)] hover:text-foreground border-black/[0.08] dark:border-white/[0.06] bg-white/70 dark:bg-white/[0.03] flex size-8 shrink-0 items-center justify-center rounded-[8px] border transition-colors"
             >
               <Import className="size-3.5" />
             </button>
@@ -387,10 +387,10 @@ export function SessionSidebar({
           }}
           aria-pressed={pane.mainMode === 'overview'}
           className={cn(
-            'flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-[13px] transition-colors',
+            'flex h-8 w-full items-center gap-2 rounded-[8px] px-2.5 text-[13px] transition-colors',
             pane.mainMode === 'overview'
-              ? 'bg-[var(--worktree-sidebar-accent)] text-foreground font-medium dark:bg-white/[0.08] dark:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.06)] shadow-2xs'
-              : 'text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)]/70 hover:text-foreground',
+              ? 'bg-[var(--onyx-selected)] text-foreground font-medium'
+              : 'text-muted-foreground hover:bg-[var(--onyx-selected)]/65 hover:text-foreground',
           )}
         >
           <LayoutGrid className="size-3.5 shrink-0" />
@@ -535,14 +535,14 @@ export function SessionSidebar({
                             title={`${displayName} (${s.name}) · ${group.label} · 拖拽到面板边缘可分屏`}
                             data-menu-open={menuOpen ? 'true' : undefined}
                             className={cn(
-                              'group relative flex min-h-[40px] cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13.5px] transition-colors',
+                              'group relative flex min-h-[40px] cursor-pointer items-center gap-2.5 rounded-[8px] px-2.5 py-1.5 text-[13.5px] transition-colors',
                               isActive
-                                ? 'bg-[var(--worktree-sidebar-accent)] text-foreground font-medium dark:bg-white/[0.08] dark:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.06)] shadow-2xs'
+                                ? 'bg-[var(--onyx-selected)] text-foreground font-medium'
                                 : menuOpen
-                                  ? 'bg-[var(--worktree-sidebar-accent)]/75 text-foreground'
+                                  ? 'bg-[var(--onyx-selected)]/75 text-foreground'
                                   : isVisibleElsewhere
-                                    ? 'text-foreground/90 hover:bg-[var(--worktree-sidebar-accent)]/70'
-                                    : 'text-foreground/75 hover:bg-[var(--worktree-sidebar-accent)]/70 hover:text-foreground',
+                                    ? 'text-foreground/90 hover:bg-[var(--onyx-selected)]/65'
+                                    : 'text-foreground/75 hover:bg-[var(--onyx-selected)]/65 hover:text-foreground',
                             )}
                           >
                             <StatusDot state={st} />
@@ -638,8 +638,8 @@ export function SessionSidebar({
         )}
       </div>
 
-      {/* Streamlined single-row T3-style bottom utility bar */}
-      <div className="safe-bottom border-border/40 text-muted-foreground flex shrink-0 items-center gap-1 border-t px-2 pt-2">
+      {/* Streamlined single-row Antigravity-style bottom utility bar */}
+      <div className="safe-bottom text-muted-foreground flex shrink-0 items-center gap-1 px-2 pt-1.5">
         <SettingsMenu placement="footer" />
         {onOpenShortcuts && (
           <Hint label="快捷键说明 (⌘/)" side="top">
