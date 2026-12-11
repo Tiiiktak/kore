@@ -282,9 +282,7 @@ export function TabGroupHeaderStrip({
   const headerBgCls =
     activeTab?.kind === 'chat'
       ? 'bg-chat-canvas'
-      : activeTab?.kind === 'terminal'
-        ? 'bg-[var(--term-bg)]'
-        : 'bg-[var(--tab-bar,var(--card))]'
+      : 'bg-[var(--tab-bar,var(--card))]'
 
   const isSingleSeamlessDesktop = !mobile && groupCount === 1 && validTabIds.length === 1
 

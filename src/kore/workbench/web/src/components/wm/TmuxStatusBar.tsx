@@ -46,7 +46,7 @@ export function TmuxStatusBar({ winId, nodeIp, name, label, window: cur }: { win
 
   const hhmm = `${String(clock.getHours()).padStart(2, '0')}:${String(clock.getMinutes()).padStart(2, '0')}`
   return (
-    <div className="flex h-6 shrink-0 items-center gap-1.5 overflow-hidden border-t border-white/[0.08] bg-[#141416] px-2 text-[11px] text-zinc-400 [scrollbar-width:none]">
+    <div className="flex h-6 shrink-0 items-center gap-1.5 overflow-hidden border-t border-white/[0.08] bg-[#141416] dark:bg-[#08080a] px-2 text-[11px] text-zinc-400 [scrollbar-width:none]">
       <span className="shrink-0 font-medium text-[#a371f7]">
         {label}
       </span>

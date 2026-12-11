@@ -68,7 +68,7 @@ interface Frame {
 // Single source of truth for terminal background: resolves --term-bg (with theme-matched
 // fallbacks matching index.css) dynamically so Light ↔ Dark toggles stay in sync.
 function resolveTermBg(resolved: 'light' | 'dark' = getResolvedTheme()): string {
-  const fallback = resolved === 'dark' ? '#161618' : '#1a1a1d'
+  const fallback = resolved === 'dark' ? '#08080a' : '#1a1a1d'
   try {
     return getComputedStyle(document.documentElement).getPropertyValue('--term-bg').trim() || fallback
   } catch {
