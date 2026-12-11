@@ -29,7 +29,10 @@ export function Segmented<T extends string | number>({
     <div
       role="group"
       aria-label={ariaLabel}
-      className={cn('bg-muted inline-flex items-center gap-0.5 rounded-md p-0.5', className)}
+      className={cn(
+        'inline-flex items-center gap-0.5 rounded-full bg-foreground/[0.055] p-[2px] ring-1 ring-foreground/[0.06]',
+        className,
+      )}
     >
       {options.map((opt) => {
         const active = opt.value === value
@@ -45,12 +48,14 @@ export function Segmented<T extends string | number>({
               if (!opt.disabled && !active) onChange(opt.value)
             }}
             className={cn(
-              'inline-flex items-center justify-center gap-1 rounded-sm border font-medium transition-colors select-none',
-              size === 'xs' ? 'px-1.5 py-0.5 text-[11px] leading-4' : 'px-2 py-1 text-xs leading-4',
+              'inline-flex items-center justify-center gap-1 rounded-full font-medium transition-all duration-150 select-none',
+              size === 'xs'
+                ? 'h-[22px] px-2.5 text-[11px] leading-none'
+                : 'h-[26px] px-3 text-[12px] leading-none',
               active
-                ? 'bg-[var(--segment-active)] border-[var(--segment-active-border)] text-foreground shadow-2xs'
-                : 'border-transparent text-muted-foreground hover:text-foreground',
-              opt.disabled && 'cursor-not-allowed opacity-45 hover:text-muted-foreground',
+                ? 'bg-background text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.14)] dark:bg-white/[0.12] dark:text-zinc-50 dark:shadow-[0_1px_3px_rgba(0,0,0,0.35)]'
+                : 'text-muted-foreground/75 hover:text-foreground',
+              opt.disabled && 'cursor-not-allowed opacity-40 hover:text-muted-foreground/75',
             )}
           >
             {opt.label}

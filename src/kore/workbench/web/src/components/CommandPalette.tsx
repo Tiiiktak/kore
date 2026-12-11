@@ -25,7 +25,7 @@ import {
 import { toast } from 'sonner'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
-import { StatusDot } from '@/components/StatusDot'
+import { isSignalState, StatusDot } from '@/components/StatusDot'
 import { useRosterCtx } from '@/lib/roster-context'
 import { STATE_LABEL, buildNodes, emptyLabels, nodeName, nodeOrder, sessKey, sessName } from '@/lib/kore'
 import { kFsRoots, kPost } from '@/lib/api'
@@ -424,7 +424,8 @@ export function CommandPalette() {
         group: '打开会话',
         label: nm,
         sub: [sess.provider && sess.provider !== 'shell' ? sess.provider : '', nn].filter(Boolean).join(' · '),
-        stateDot: st,
+        icon: sess.provider === 'shell' ? Terminal : MessageSquare,
+        stateDot: isSignalState(st) ? st : undefined,
         keywords: `${nm} ${sess.name} ${nn} ${sess.provider || ''} ${sess.node_ip}`.toLowerCase(),
         quickActions,
         run: () => openSession(sess),
@@ -565,7 +566,7 @@ export function CommandPalette() {
                         data-sel={selected ? '1' : undefined}
                         onClick={() => runAt(idx)}
                         className={cn(
-                          'group/item flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-left text-sm transition-colors',
+                          'group/item flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-2.5 text-left text-[13px] transition-colors',
                           selected ? 'bg-accent text-accent-foreground' : 'text-foreground',
                         )}
                       >
@@ -593,7 +594,7 @@ export function CommandPalette() {
                                   setOpen(false)
                                   qa.run()
                                 }}
-                                className="text-muted-foreground hover:bg-background/80 hover:text-foreground flex size-6 items-center justify-center rounded transition-colors"
+                                className="text-muted-foreground hover:bg-background/80 hover:text-foreground flex size-6 items-center justify-center rounded-full transition-colors"
                               >
                                 <qa.icon className="size-3.5" />
                               </button>
@@ -609,20 +610,20 @@ export function CommandPalette() {
                 </div>
               ))}
             </div>
-            <div className="text-muted-foreground bg-muted/35 flex items-center justify-between border-t px-3.5 py-2 text-[11px]">
+            <div className="text-muted-foreground flex items-center justify-between border-t border-border/60 bg-foreground/[0.02] px-3.5 py-2 text-[11px] dark:border-white/[0.07] dark:bg-white/[0.02]">
               <div className="flex items-center gap-2.5">
                 <span className="inline-flex items-center gap-1">
-                  <kbd className="bg-background border-border rounded border px-1 py-0.5 font-mono text-[10px] leading-none">↑↓</kbd>
+                  <kbd className="rounded-md border border-border/75 bg-foreground/[0.05] px-1.5 py-0.5 font-mono text-[10px] leading-none dark:border-white/[0.1] dark:bg-white/[0.08]">↑↓</kbd>
                   <span>选择</span>
                 </span>
                 <span aria-hidden>·</span>
                 <span className="inline-flex items-center gap-1">
-                  <kbd className="bg-background border-border rounded border px-1 py-0.5 font-mono text-[10px] leading-none">↵</kbd>
+                  <kbd className="rounded-md border border-border/75 bg-foreground/[0.05] px-1.5 py-0.5 font-mono text-[10px] leading-none dark:border-white/[0.1] dark:bg-white/[0.08]">↵</kbd>
                   <span>执行</span>
                 </span>
                 <span aria-hidden>·</span>
                 <span className="inline-flex items-center gap-1">
-                  <kbd className="bg-background border-border rounded border px-1 py-0.5 font-mono text-[10px] leading-none">Esc</kbd>
+                  <kbd className="rounded-md border border-border/75 bg-foreground/[0.05] px-1.5 py-0.5 font-mono text-[10px] leading-none dark:border-white/[0.1] dark:bg-white/[0.08]">Esc</kbd>
                   <span>关闭</span>
                 </span>
               </div>

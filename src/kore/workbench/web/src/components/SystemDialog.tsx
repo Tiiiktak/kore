@@ -1,26 +1,28 @@
 import { useEffect, useState } from 'react'
-import { ChevronRight, Download, RefreshCw } from 'lucide-react'
+import { AlertCircle, CheckCircle2, ChevronRight, Download, RefreshCw, Sparkles } from 'lucide-react'
 import { toast } from 'sonner'
+import { BrandMark } from '@/components/BrandMark'
+import { ConfirmPopover } from '@/components/ConfirmPopover'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
-import { ConfirmPopover } from '@/components/ConfirmPopover'
+import { Input } from '@/components/ui/input'
 import { kConfigGet, kConfigSet, kLatest, kNode, type LatestResp } from '@/lib/api'
 import { useRosterCtx } from '@/lib/roster-context'
 import { setUi, useUi } from '@/lib/ui'
 import { cn } from '@/lib/utils'
 
 // 版本与升级: this board's build, check-latest / upgrade, and the rarely-touched 高级 knobs.
-// Opened from the settings popover's last row and from the version label in the nav.
+// Opened from the settings panel's system tab and from the version label in the sidebar.
 export function SystemDialog() {
   const { system } = useUi()
   return (
     <Dialog open={system} onOpenChange={(v) => setUi({ system: v })}>
-      <DialogContent className="sm:max-w-[420px]">
+      <DialogContent className="sm:max-w-[440px]">
         <DialogHeader>
           <DialogTitle>版本与升级</DialogTitle>
-          <DialogDescription>升级会重启本机板子；tmux / Claude session 不受影响。</DialogDescription>
+          <DialogDescription>升级会重启本机看板服务，所有会话进程与终端不受影响。</DialogDescription>
         </DialogHeader>
-        <div className="flex flex-col gap-3">
+        <div className="flex flex-col gap-3.5">
           <VersionSection />
           <AdvancedSection />
         </div>
@@ -29,24 +31,14 @@ export function SystemDialog() {
   )
 }
 
-function Row({ label, children }: { label: string; children: React.ReactNode }) {
-  return (
-    <div className="flex items-center justify-between gap-4">
-      <span className="text-sm font-medium">{label}</span>
-      {children}
-    </div>
-  )
-}
-
 const SEMVER = /^v?\d+\.\d+\.\d+$/
 
-// Installed build + check-latest / upgrade for THIS board. `current` rides the roster poll
-// (self-heals after the restart); the check hits /api/kore/latest (server-cached). Upgrade runs
-// `kore upgrade && kore server --restart`; the board briefly drops and reconnects, then the
-// version updates itself. Rollback (install a specific tag) lives in 高级 below.
 function VersionSection() {
   const { roster } = useRosterCtx()
   const current = roster?.version
+  const totalNodes = (roster?.nodes || []).length
+  const offlineNodes = (roster?.unreachable_nodes || []).length
+  const onlineNodes = Math.max(0, totalNodes - offlineNodes)
   const [latest, setLatest] = useState<LatestResp | null>(null)
   const [checking, setChecking] = useState(false)
 
@@ -66,51 +58,71 @@ function VersionSection() {
   }
 
   return (
-    <div className="flex flex-col gap-2">
-      <Row label="当前版本">
-        <div className="flex items-center gap-1.5">
-          <span className="text-muted-foreground text-xs tabular-nums">{current || '—'}</span>
-          <Button variant="outline" size="sm" className="h-7" onClick={check} disabled={checking}>
-            <RefreshCw className={cn('size-3.5', checking && 'animate-spin')} />
-            检查更新
-          </Button>
+    <div className="flex flex-col gap-2.5">
+      {/* Hero version card */}
+      <div className="flex items-center justify-between gap-3 rounded-2xl border border-border/65 bg-foreground/[0.025] p-3.5 dark:border-white/[0.08] dark:bg-white/[0.035]">
+        <div className="flex min-w-0 items-center gap-3">
+          <div className="flex size-10 shrink-0 items-center justify-center rounded-xl border border-border/60 bg-background/80 shadow-2xs dark:border-white/[0.08] dark:bg-black/40">
+            <BrandMark className="size-5 text-foreground" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <span className="text-[13.5px] font-semibold tracking-tight text-foreground">Kore</span>
+              <span className="rounded-full border border-border/60 bg-foreground/[0.06] px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums text-foreground/90 dark:border-white/[0.08] dark:bg-white/[0.08]">
+                {current ? `v${current.replace(/^v/, '')}` : '—'}
+              </span>
+            </div>
+            <div className="mt-0.5 text-[11.5px] text-muted-foreground">
+              {totalNodes > 0 ? `${onlineNodes}/${totalNodes} 台机器在线` : '本机工作台服务'}
+            </div>
+          </div>
         </div>
-      </Row>
+        <Button variant="outline" size="sm" onClick={check} disabled={checking} className="shrink-0">
+          <RefreshCw className={cn('size-3.5', checking && 'animate-spin')} />
+          {checking ? '检查中…' : '检查更新'}
+        </Button>
+      </div>
+
+      {/* Latest status banner */}
       {latest &&
         (latest.ok ? (
           latest.outdated ? (
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs">
-                新版本 <span className="font-semibold text-[var(--claude)]">{latest.latest}</span> 可用
-              </span>
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--claude)]/30 bg-[var(--claude)]/[0.07] px-3.5 py-2.5">
+              <div className="flex min-w-0 items-center gap-2 text-xs">
+                <Sparkles className="size-3.5 shrink-0 text-[var(--claude)]" />
+                <span className="truncate">
+                  新版本 <span className="font-mono font-semibold text-[var(--claude)]">{latest.latest}</span> 可用
+                </span>
+              </div>
               <ConfirmPopover
                 title={`升级到 ${latest.latest} 并重启？`}
-                desc="拉取新版本并重启本机板子。看板会短暂断开并自动重连；tmux / Claude session 不受影响。"
+                desc="拉取新版本并重启本机看板。页面会短暂断开并自动重连，会话进程不受影响。"
                 confirmLabel="升级并重启"
                 destructive={false}
                 run={upgrade}
               >
-                <Button size="sm" className="h-7">
+                <Button size="sm" className="shrink-0">
                   <Download className="size-3.5" />
                   升级并重启
                 </Button>
               </ConfirmPopover>
             </div>
           ) : (
-            <p className="text-muted-foreground text-xs">已是最新（{latest.latest}）</p>
+            <div className="flex items-center gap-2 rounded-xl border border-border/55 bg-foreground/[0.02] px-3 py-2 text-xs text-muted-foreground dark:border-white/[0.06]">
+              <CheckCircle2 className="size-3.5 shrink-0 text-[var(--ok)]" />
+              <span>当前已是最新版本（{latest.latest}）</span>
+            </div>
           )
         ) : (
-          <p className="text-xs text-[var(--bad)]">检查失败：{latest.error}</p>
+          <div className="flex items-center gap-2 rounded-xl border border-[var(--bad)]/25 bg-[var(--bad)]/[0.06] px-3 py-2 text-xs text-[var(--bad)]">
+            <AlertCircle className="size-3.5 shrink-0" />
+            <span className="min-w-0 truncate">检查失败：{latest.error}</span>
+          </div>
         ))}
     </div>
   )
 }
 
-// Rarely-touched knobs, folded behind a 高级 disclosure so the menu stays short:
-//   • 指定版本回滚 — install any tag (type an older one to roll back).
-//   • 升级代理     — the proxy the board uses to reach github.com for 检查更新 / 升级 (intranet
-//     nodes usually can't hit GitHub directly). Saved to ~/.kore/config.json (0600, local,
-//     uncommitted, never logged; may carry credentials). Empty = direct.
 function AdvancedSection() {
   const [open, setOpen] = useState(false)
   const [pin, setPin] = useState('')
@@ -142,51 +154,52 @@ function AdvancedSection() {
   }
 
   return (
-    <div className="flex flex-col gap-2 border-t pt-2">
+    <div className="rounded-2xl border border-border/55 bg-foreground/[0.015] dark:border-white/[0.07] dark:bg-white/[0.02]">
       <button
+        type="button"
         onClick={() => setOpen((v) => !v)}
-        className="text-muted-foreground hover:text-foreground flex items-center gap-1 text-xs font-medium"
+        className="flex w-full items-center justify-between px-3.5 py-2.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
       >
-        <ChevronRight className={cn('size-3.5 transition-transform', open && 'rotate-90')} />
-        高级
+        <span>高级选项</span>
+        <ChevronRight className={cn('size-3.5 transition-transform duration-150', open && 'rotate-90')} />
       </button>
       {open && (
-        <div className="flex flex-col gap-3 pl-1">
+        <div className="flex flex-col gap-3 border-t border-border/50 px-3.5 py-3 dark:border-white/[0.06]">
           <div className="flex flex-col gap-1.5">
-            <span className="text-muted-foreground text-[11px]">指定版本回滚 / 安装</span>
-            <div className="flex items-center gap-1.5">
-              <input
+            <span className="text-[11.5px] font-medium text-muted-foreground">指定版本安装 / 回滚</span>
+            <div className="flex items-center gap-2">
+              <Input
                 value={pin}
                 onChange={(e) => setPin(e.target.value)}
-                placeholder="如 v0.5.2"
+                placeholder="如 v0.7.1"
                 spellCheck={false}
-                className="bg-muted focus:ring-ring min-w-0 flex-1 rounded-md px-2 py-1 font-mono text-xs outline-none focus:ring-1"
+                className="h-8 flex-1 font-mono text-xs"
               />
               <ConfirmPopover
                 title={`安装 ${pin.trim()} 并重启？`}
-                desc="安装这个版本（可以是更旧的，即回滚）并重启本机板子。看板会短暂断开并自动重连。"
+                desc="安装指定版本（可填写旧版本以回滚）并重启本机看板，页面会自动重连。"
                 confirmLabel="安装并重启"
                 run={install}
               >
-                <Button variant="outline" size="sm" className="h-7 shrink-0" disabled={!SEMVER.test(pin.trim())}>
+                <Button variant="outline" size="sm" className="shrink-0" disabled={!SEMVER.test(pin.trim())}>
                   安装
                 </Button>
               </ConfirmPopover>
             </div>
           </div>
           <div className="flex flex-col gap-1.5">
-            <span className="text-muted-foreground text-[11px]">升级代理（访问 GitHub，留空 = 直连）</span>
-            <div className="flex items-center gap-1.5">
-              <input
+            <span className="text-[11.5px] font-medium text-muted-foreground">升级代理（访问 GitHub，留空为直连）</span>
+            <div className="flex items-center gap-2">
+              <Input
                 value={proxy}
                 onChange={(e) => setProxy(e.target.value)}
                 placeholder="http://user:pass@host:port"
                 spellCheck={false}
                 autoComplete="off"
-                className="bg-muted focus:ring-ring min-w-0 flex-1 rounded-md px-2 py-1 font-mono text-xs outline-none focus:ring-1"
+                className="h-8 flex-1 font-mono text-xs"
               />
-              <Button variant="outline" size="sm" className="h-7 shrink-0" onClick={saveProxy} disabled={savingProxy}>
-                保存
+              <Button variant="outline" size="sm" className="shrink-0" onClick={saveProxy} disabled={savingProxy}>
+                {savingProxy ? '保存中…' : '保存'}
               </Button>
             </div>
           </div>

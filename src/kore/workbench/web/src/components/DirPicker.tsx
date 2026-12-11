@@ -124,24 +124,29 @@ export function DirPicker({
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
-        <Button variant="outline" size="default" className="w-full justify-start font-mono" disabled={disabled}>
-          <Folder className="text-muted-foreground" />
+        <button
+          type="button"
+          disabled={disabled}
+          className="border-border/75 dark:border-white/[0.1] bg-foreground/[0.03] dark:bg-white/[0.035] hover:bg-foreground/[0.055] dark:hover:bg-white/[0.06] focus-visible:border-foreground/30 focus-visible:ring-foreground/[0.08] flex h-9 w-full items-center justify-start gap-2 rounded-[11px] border px-3 font-mono text-xs text-foreground transition-all outline-none focus-visible:ring-3 disabled:pointer-events-none disabled:opacity-50"
+        >
+          <Folder className="size-3.5 shrink-0 text-muted-foreground" />
           <span className="min-w-0 flex-1 truncate text-left [direction:rtl]">{value || '选择目录'}</span>
-        </Button>
+        </button>
       </PopoverTrigger>
       <PopoverContent align="start" className="w-[var(--radix-popover-trigger-width)] min-w-72 gap-2">
         {/* Breadcrumb: 根 returns to the roots list; each segment jumps to that level. */}
         <div className="text-muted-foreground flex flex-wrap items-center gap-0.5 text-xs">
           <button
+            type="button"
             onClick={() => setBrowsePath('')}
-            className={cn('hover:text-foreground flex items-center gap-1 rounded px-1 py-0.5', !browsePath && 'text-foreground')}
+            className={cn('hover:bg-foreground/[0.06] hover:text-foreground flex items-center gap-1 rounded-full px-2 py-0.5 transition-colors', !browsePath && 'bg-foreground/[0.06] font-medium text-foreground')}
           >
             <Home className="size-3" /> 根
           </button>
           {crumbs.map((c) => (
             <span key={c.path} className="flex items-center gap-0.5">
               <ChevronRight className="size-3 opacity-50" />
-              <button onClick={() => setBrowsePath(c.path)} className="hover:text-foreground max-w-28 truncate rounded px-1 py-0.5">
+              <button type="button" onClick={() => setBrowsePath(c.path)} className="hover:bg-foreground/[0.06] hover:text-foreground max-w-28 truncate rounded-full px-2 py-0.5 transition-colors">
                 {c.name}
               </button>
             </span>
@@ -158,8 +163,9 @@ export function DirPicker({
             roots.map((r) => (
               <button
                 key={r.path}
+                type="button"
                 onClick={() => setBrowsePath(r.path)}
-                className="hover:bg-accent flex items-center gap-2 rounded-md px-2 py-1 text-left text-[13px]"
+                className="hover:bg-accent flex items-center gap-2 rounded-[9px] px-2.5 py-1.5 text-left text-[12.5px] transition-colors"
               >
                 <Folder className="text-info size-4 shrink-0" />
                 <span className="min-w-0 truncate">{r.label}</span>
@@ -175,8 +181,9 @@ export function DirPicker({
             entries.map((e) => (
               <button
                 key={e.name}
+                type="button"
                 onClick={() => setBrowsePath((browsePath === '/' ? '' : browsePath) + '/' + e.name)}
-                className="hover:bg-accent flex items-center gap-2 rounded-md px-2 py-1 text-left text-[13px]"
+                className="hover:bg-accent flex items-center gap-2 rounded-[9px] px-2.5 py-1.5 text-left text-[12.5px] transition-colors"
               >
                 <Folder className="text-info size-4 shrink-0" />
                 <span className="min-w-0 flex-1 truncate font-mono">{e.name}</span>
@@ -189,7 +196,7 @@ export function DirPicker({
         </div>
 
         {/* Fallback: type or paste a path; Enter / blur commits. */}
-        <div className="flex gap-2 border-t pt-2">
+        <div className="flex items-center gap-2 border-t border-border/60 pt-2.5">
           <Input
             value={manual}
             onChange={(e) => setManual(e.target.value)}
@@ -200,11 +207,11 @@ export function DirPicker({
                 loadManual(true)
               }
             }}
-            placeholder="手输 / 粘贴路径后回车（绝对路径会加载内容）"
+            placeholder="手输 / 粘贴路径后回车"
             className="h-8 font-mono text-xs"
           />
-          <Button size="default" onClick={useThis} disabled={!browsePath}>
-            选用此目录
+          <Button size="sm" onClick={useThis} disabled={!browsePath} className="shrink-0">
+            选用
           </Button>
         </div>
       </PopoverContent>

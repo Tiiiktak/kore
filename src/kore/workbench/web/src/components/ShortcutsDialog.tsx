@@ -24,7 +24,7 @@ function isMacPlatform(): boolean {
 
 function KeyCap({ children }: { children: string }) {
   return (
-    <kbd className="inline-flex h-5 min-w-5 items-center justify-center rounded border border-border bg-muted/70 px-1.5 font-mono text-[10.5px] font-medium leading-none text-foreground shadow-[0_1px_0_0_var(--border)]">
+    <kbd className="inline-flex h-5.5 min-w-5.5 items-center justify-center rounded-md border border-border/75 bg-foreground/[0.05] px-1.5 font-mono text-[10.5px] font-medium leading-none text-foreground/90 dark:border-white/[0.1] dark:bg-white/[0.08]">
       {children}
     </kbd>
   )
@@ -60,13 +60,12 @@ export function ShortcutsDialog({
       ],
     },
     {
-      title: '标签与会话',
+      title: '工作区与面板',
       rows: [
-        { label: '切换到第 1–9 个标签', keys: [['Alt', '1–9']] },
-        { label: '上一个 / 下一个标签', keys: [[mod, shift, '['], [mod, shift, ']']] },
-        { label: '关闭当前标签', keys: [['Alt', 'W']] },
+        { label: '切换到第 1–9 个工作区', keys: [['Alt', '1–9']] },
+        { label: '上一个 / 下一个工作区', keys: [[mod, shift, '['], [mod, shift, ']']] },
+        { label: '关闭当前面板', keys: [['Alt', 'W']] },
         { label: '切换对话 / 终端视图', keys: [[mod, shift, 'M']] },
-        { label: '标签栏键盘漫游', keys: [['←'], ['→'], ['Home'], ['End']] },
       ],
     },
     {
@@ -125,7 +124,7 @@ export function ShortcutsDialog({
           ))}
         </div>
 
-        <div className="flex items-center justify-between border-t bg-muted/35 px-5 py-2.5 text-[11px] text-muted-foreground">
+        <div className="flex items-center justify-between border-t border-border/60 bg-foreground/[0.02] px-5 py-2.5 text-[11px] text-muted-foreground dark:border-white/[0.07] dark:bg-white/[0.02]">
           <span>在非输入区域按 ? 或 {mod}/ 可随时呼出</span>
           <span className="inline-flex items-center gap-1">
             <KeyCap>Esc</KeyCap>

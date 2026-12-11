@@ -78,14 +78,14 @@ export function ConfirmPopover({
         onClick={(e) => e.stopPropagation()}
         onInteractOutside={(e) => Date.now() - openedAt.current < 300 && e.preventDefault()}
       >
-        <div className="flex flex-col gap-2">
-          <div className="text-sm font-medium">{title}</div>
+        <div className="flex flex-col gap-2.5">
+          <div className="text-[13.5px] font-semibold tracking-tight">{title}</div>
           <p className="text-muted-foreground text-xs leading-relaxed">{desc}</p>
-          <div className="flex justify-end gap-1.5">
-            <Button variant="ghost" size="sm" className="h-7" onClick={() => setOpen(false)} disabled={busy}>
+          <div className="flex justify-end gap-1.5 pt-0.5">
+            <Button variant="ghost" size="sm" onClick={() => setOpen(false)} disabled={busy}>
               取消
             </Button>
-            <Button variant={destructive ? 'destructive' : 'default'} size="sm" className="h-7" onClick={go} disabled={busy} autoFocus>
+            <Button variant={destructive ? 'destructive' : 'default'} size="sm" onClick={go} disabled={busy} autoFocus>
               {busy ? '执行中…' : confirmLabel}
             </Button>
           </div>

@@ -8,6 +8,7 @@ import {
   Globe,
   Import,
   Keyboard,
+  Layers,
   LayoutGrid,
   Loader2,
   MessageSquare,
@@ -44,7 +45,7 @@ import { BrandMark } from '@/components/BrandMark'
 import { openCommandPalette } from '@/components/CommandPalette'
 import { Hint } from '@/components/Hint'
 import { SettingsMenu } from '@/components/SettingsMenu'
-import { StatusDot } from '@/components/StatusDot'
+import { isSignalState, StatusDot } from '@/components/StatusDot'
 import { useQuickTerminal } from '@/hooks/useQuickTerminal'
 import { useSysinfo } from '@/hooks/useSysinfo'
 import { kFsRoots, kPost, type NodeMetrics } from '@/lib/api'
@@ -446,14 +447,14 @@ export function SessionSidebar({
     ? 'bg-[var(--bad)]'
     : hasDegradedNodes
       ? 'bg-[var(--warn)]'
-      : 'bg-[var(--ok)]'
+      : ''
   const healthHint = error
     ? `连接异常 · ${error}`
     : hasDegradedNodes
       ? `部分节点离线或数据过期${version ? ` · ${versionLabel}` : ''}`
       : version
-        ? `版本与集群状态 · ${versionLabel}`
-        : '版本与集群状态'
+        ? `版本与升级 · ${versionLabel}`
+        : '版本与升级'
 
   const renderPaneChip = (tab: PaneTab, isPrimary: boolean) => {
     const title = tabTitle(tab, labels, prefix)
@@ -580,11 +581,48 @@ export function SessionSidebar({
               : 'text-foreground/78 hover:bg-[var(--onyx-selected)]/65 hover:text-foreground',
         )}
       >
-        <span className="mt-[5px] shrink-0">
-          {aggState ? (
-            <StatusDot state={aggState} />
+        <span className="mt-[4px] flex size-3.5 shrink-0 items-center justify-center">
+          {isSignalState(aggState) ? (
+            <StatusDot state={aggState!} />
+          ) : isMultiPane ? (
+            <Layers
+              className={cn(
+                'size-3.5 transition-colors',
+                isActive ? 'text-foreground/80' : 'text-muted-foreground/55',
+              )}
+            />
+          ) : primaryTab?.kind === 'chat' ? (
+            <MessageSquare
+              className={cn(
+                'size-3.5 transition-colors',
+                isActive ? 'text-foreground/80' : 'text-muted-foreground/55',
+              )}
+            />
+          ) : primaryTab?.kind === 'files' ? (
+            <Folder
+              className={cn(
+                'size-3.5 transition-colors',
+                isActive ? 'text-foreground/80' : 'text-muted-foreground/55',
+              )}
+            />
+          ) : primaryTab?.kind === 'browser' ? (
+            <Globe
+              className={cn(
+                'size-3.5 transition-colors',
+                isActive ? 'text-foreground/80' : 'text-muted-foreground/55',
+              )}
+            />
           ) : (
-            <Terminal className="size-3 text-muted-foreground/70" />
+            <Terminal
+              className={cn(
+                'size-3.5 transition-colors',
+                primaryTab?.kind === 'terminal' && primaryTab.ephemeral
+                  ? 'text-emerald-500/80 dark:text-emerald-400/80'
+                  : isActive
+                    ? 'text-foreground/80'
+                    : 'text-muted-foreground/55',
+              )}
+            />
           )}
         </span>
 
@@ -614,28 +652,17 @@ export function SessionSidebar({
           )}
         </div>
 
-        {/* Quiet right indicator: pane count when grouped, else view icon + provider */}
+        {/* Quiet right indicator: pane count when grouped, else subtle provider micro-label */}
         <span
           data-menu-open={menuOpen ? 'true' : undefined}
-          className="text-muted-foreground/60 pointer-events-none mt-0.5 flex shrink-0 items-center gap-1 font-mono text-[10.5px] tracking-tight transition-opacity duration-100 group-hover:opacity-0 group-focus-within:opacity-0 data-[menu-open=true]:opacity-0 touch:opacity-0"
+          className="text-muted-foreground/55 pointer-events-none mt-0.5 flex shrink-0 items-center gap-1 font-mono text-[10.5px] tracking-tight transition-opacity duration-100 group-hover:opacity-0 group-focus-within:opacity-0 data-[menu-open=true]:opacity-0 touch:opacity-0"
         >
           {isMultiPane ? (
-            <span className="rounded bg-foreground/[0.06] px-1 py-0.5 text-[10px]">
+            <span className="rounded-full bg-foreground/[0.06] px-1.5 py-0.5 text-[10px]">
               {panes.length}分屏
             </span>
           ) : (
-            <>
-              {primaryTab?.kind === 'chat' && <MessageSquare className="size-3 text-[var(--claude)]" />}
-              {primaryTab?.kind === 'terminal' && (
-                <Terminal
-                  className={cn(
-                    'size-3',
-                    primaryTab.ephemeral ? 'text-emerald-400' : 'text-muted-foreground/80',
-                  )}
-                />
-              )}
-              <span>{singleProv}</span>
-            </>
+            <span>{singleProv}</span>
           )}
         </span>
 
@@ -774,8 +801,8 @@ export function SessionSidebar({
 
       {/* Compact single-row Search + New Session + Adopt bar, followed by Overview & Grouping */}
       <div className="flex shrink-0 flex-col gap-1.5 px-2 pt-1 pb-2">
-        <div className="flex items-center gap-1">
-          <div className="bg-foreground/[0.04] hover:bg-foreground/[0.06] focus-within:bg-foreground/[0.065] focus-within:border-border/80 relative flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-[8px] border border-transparent px-2 transition-colors">
+        <div className="flex items-center gap-1.5">
+          <div className="bg-foreground/[0.04] hover:bg-foreground/[0.06] focus-within:bg-foreground/[0.065] focus-within:border-border/80 relative flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-full border border-transparent px-2.5 transition-colors">
             <Search className="text-muted-foreground/60 size-3.5 shrink-0" />
             <input
               value={filter}
@@ -796,7 +823,7 @@ export function SessionSidebar({
                 type="button"
                 onClick={() => setFilter('')}
                 aria-label="清除筛选"
-                className="text-muted-foreground hover:text-foreground flex size-4 shrink-0 items-center justify-center rounded"
+                className="text-muted-foreground hover:text-foreground flex size-4 shrink-0 items-center justify-center rounded-full"
               >
                 <X className="size-3" />
               </button>
@@ -806,7 +833,7 @@ export function SessionSidebar({
                   type="button"
                   onClick={openCommandPalette}
                   aria-label="打开命令面板"
-                  className="bg-foreground/[0.05] text-muted-foreground/70 hover:bg-foreground/[0.1] hover:text-foreground inline-flex h-[18px] shrink-0 items-center rounded px-1 font-mono text-[10px] leading-none transition-colors"
+                  className="bg-foreground/[0.06] text-muted-foreground/75 hover:bg-foreground/[0.12] hover:text-foreground inline-flex h-[18px] shrink-0 items-center rounded-full px-1.5 font-mono text-[10px] leading-none transition-colors"
                 >
                   ⌘K
                 </button>
@@ -822,7 +849,7 @@ export function SessionSidebar({
                 openNewSessionDialog()
               }}
               aria-label="新建会话"
-              className="bg-white/90 hover:bg-white dark:bg-white/[0.06] dark:hover:bg-white/[0.11] text-foreground border-black/[0.08] dark:border-white/[0.07] flex size-8 shrink-0 items-center justify-center rounded-[8px] border shadow-2xs dark:shadow-none transition-colors"
+              className="bg-white/90 hover:bg-white dark:bg-white/[0.07] dark:hover:bg-white/[0.13] text-foreground border-black/[0.08] dark:border-white/[0.08] flex size-8 shrink-0 items-center justify-center rounded-full border shadow-2xs dark:shadow-none transition-colors"
             >
               <Plus className="size-3.5" />
             </button>
@@ -836,7 +863,7 @@ export function SessionSidebar({
                 setUi({ adopt: true })
               }}
               aria-label="接管已有 tmux 会话"
-              className="text-muted-foreground hover:bg-[var(--onyx-selected)] hover:text-foreground border-black/[0.08] dark:border-white/[0.06] bg-white/70 dark:bg-white/[0.03] flex size-8 shrink-0 items-center justify-center rounded-[8px] border transition-colors"
+              className="text-muted-foreground hover:bg-[var(--onyx-selected)] hover:text-foreground border-black/[0.08] dark:border-white/[0.07] bg-white/70 dark:bg-white/[0.03] flex size-8 shrink-0 items-center justify-center rounded-full border transition-colors"
             >
               <Import className="size-3.5" />
             </button>
@@ -878,17 +905,17 @@ export function SessionSidebar({
           <div
             role="group"
             aria-label="侧栏分组方式"
-            className="agy-onyx-well inline-flex h-6.5 items-center rounded-[7px] p-0.5 text-[11.5px]"
+            className="inline-flex h-[26px] items-center rounded-full bg-foreground/[0.055] p-[2px] text-[11.5px] ring-1 ring-foreground/[0.06] dark:bg-white/[0.055] dark:ring-white/[0.07]"
           >
             <button
               type="button"
               aria-pressed={projState.groupMode === 'project'}
               onClick={() => projectsStore.setGroupMode('project')}
               className={cn(
-                'inline-flex h-5 items-center rounded-[5px] px-2 transition-colors',
+                'inline-flex h-[22px] items-center rounded-full px-2.5 transition-all duration-150',
                 projState.groupMode === 'project'
-                  ? 'agy-onyx-key text-foreground font-medium'
-                  : 'text-muted-foreground hover:text-foreground',
+                  ? 'bg-background text-foreground font-medium shadow-[0_1px_2px_rgba(0,0,0,0.12)] dark:bg-white/[0.13] dark:text-zinc-50 dark:shadow-[0_1px_3px_rgba(0,0,0,0.35)]'
+                  : 'text-muted-foreground/80 hover:text-foreground',
               )}
             >
               按项目
@@ -898,10 +925,10 @@ export function SessionSidebar({
               aria-pressed={projState.groupMode === 'node'}
               onClick={() => projectsStore.setGroupMode('node')}
               className={cn(
-                'inline-flex h-5 items-center rounded-[5px] px-2 transition-colors',
+                'inline-flex h-[22px] items-center rounded-full px-2.5 transition-all duration-150',
                 projState.groupMode === 'node'
-                  ? 'agy-onyx-key text-foreground font-medium'
-                  : 'text-muted-foreground hover:text-foreground',
+                  ? 'bg-background text-foreground font-medium shadow-[0_1px_2px_rgba(0,0,0,0.12)] dark:bg-white/[0.13] dark:text-zinc-50 dark:shadow-[0_1px_3px_rgba(0,0,0,0.35)]'
+                  : 'text-muted-foreground/80 hover:text-foreground',
               )}
             >
               按机器
@@ -958,7 +985,7 @@ export function SessionSidebar({
                 type="button"
                 aria-label="添加项目"
                 onClick={() => setAddProjOpen(true)}
-                className="text-muted-foreground hover:bg-[var(--onyx-selected)] hover:text-foreground flex size-6.5 items-center justify-center rounded-[7px] transition-colors"
+                className="text-muted-foreground hover:bg-[var(--onyx-selected)] hover:text-foreground flex size-6.5 items-center justify-center rounded-full transition-colors"
               >
                 <FolderPlus className="size-3.5" />
               </button>
@@ -1238,11 +1265,15 @@ export function SessionSidebar({
                           !isCollapsed && 'rotate-90',
                         )}
                       />
-                      <span
-                        className="size-1.5 shrink-0 rounded-full"
-                        style={{ background: group.color }}
-                        aria-hidden
-                      />
+                      {nodeIps.length > 1 ? (
+                        <span
+                          className="size-1.5 shrink-0 rounded-full"
+                          style={{ background: group.color }}
+                          aria-hidden
+                        />
+                      ) : (
+                        <Server className="size-3 shrink-0 opacity-65" />
+                      )}
                       <span className="min-w-0 truncate text-left">{group.label}</span>
                       <span className="ml-auto flex shrink-0 items-center gap-1.5">
                         {health && health.level > 0 && (
@@ -1311,9 +1342,9 @@ export function SessionSidebar({
             type="button"
             onClick={() => setUi({ system: true })}
             aria-label={healthHint}
-            className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground ml-auto inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2 font-mono text-xs tabular-nums transition-colors"
+            className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground ml-auto inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 font-mono text-[11.5px] tabular-nums transition-colors"
           >
-            <span className={cn('size-2 shrink-0 rounded-full', healthDotCls)} aria-hidden />
+            {healthDotCls && <span className={cn('size-1.5 shrink-0 rounded-full', healthDotCls)} aria-hidden />}
             <span>{versionLabel}</span>
           </button>
         </Hint>
@@ -1350,7 +1381,7 @@ export function SessionSidebar({
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
-            <Button variant="outline" disabled={killing} onClick={() => setKillTarget(null)}>
+            <Button variant="ghost" disabled={killing} onClick={() => setKillTarget(null)}>
               取消
             </Button>
             <Button variant="destructive" disabled={killing} onClick={confirmKill}>

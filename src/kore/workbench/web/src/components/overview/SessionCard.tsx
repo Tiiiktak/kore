@@ -1,8 +1,8 @@
 import { useState } from 'react'
-import { Ellipsis, Pencil, Star, Trash2 } from 'lucide-react'
+import { Ellipsis, MessageSquare, Pencil, Star, Terminal, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { kPost } from '@/lib/api'
-import { STATE_TAG, StatusDot } from '@/components/StatusDot'
+import { isSignalState, STATE_TAG, StatusDot } from '@/components/StatusDot'
 import { ConfirmPopover } from '@/components/ConfirmPopover'
 import {
   DropdownMenu,
@@ -89,10 +89,16 @@ export function SessionCard({
       tabIndex={0}
       onClick={() => onOpen(s)}
       onKeyDown={(e) => e.target === e.currentTarget && e.key === 'Enter' && onOpen(s)}
-      className="group bg-card hover:border-foreground/20 hover:bg-accent/35 relative flex h-[140px] cursor-pointer flex-col rounded-xl border border-border/80 p-3 text-left transition-colors"
+      className="group bg-card hover:border-foreground/20 hover:bg-accent/35 relative flex h-[140px] cursor-pointer flex-col rounded-[14px] border border-border/75 p-3.5 text-left transition-colors"
     >
       <div className="flex items-center gap-2">
-        <StatusDot state={st} />
+        {isSignalState(st) ? (
+          <StatusDot state={st} />
+        ) : s.provider === 'shell' ? (
+          <Terminal className="size-3.5 shrink-0 text-muted-foreground/65" />
+        ) : (
+          <MessageSquare className="size-3.5 shrink-0 text-muted-foreground/65" />
+        )}
         <span
           onDoubleClick={(e) => {
             e.stopPropagation()
@@ -111,7 +117,7 @@ export function SessionCard({
             onToggleStar(id)
           }}
           className={cn(
-            'flex size-6 shrink-0 items-center justify-center rounded transition-opacity',
+            'flex size-6 shrink-0 items-center justify-center rounded-full transition-opacity',
             starred ? 'text-warn opacity-100' : cn('text-muted-foreground hover:bg-muted hover:text-foreground', REVEAL),
           )}
         >
@@ -133,7 +139,7 @@ export function SessionCard({
                   aria-label="更多操作"
                   onClick={(e) => e.stopPropagation()}
                   className={cn(
-                    'text-muted-foreground hover:bg-muted hover:text-foreground data-[state=open]:bg-muted flex size-6 items-center justify-center rounded transition-opacity',
+                    'text-muted-foreground hover:bg-muted hover:text-foreground data-[state=open]:bg-muted flex size-6 items-center justify-center rounded-full transition-opacity',
                     confirmKill ? 'opacity-100' : REVEAL,
                   )}
                 >
@@ -162,7 +168,7 @@ export function SessionCard({
         </ConfirmPopover>
         <span
           className={cn(
-            'text-muted-foreground bg-muted shrink-0 rounded px-1.5 py-0.5 text-[11px] whitespace-nowrap',
+            'text-muted-foreground bg-foreground/[0.05] shrink-0 rounded-full px-2 py-0.5 text-[11px] whitespace-nowrap',
             STATE_TAG[st],
           )}
         >

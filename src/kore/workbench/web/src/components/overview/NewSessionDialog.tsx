@@ -192,7 +192,7 @@ export function NewSessionDialog({
           {/* Machine chips */}
           <Field label="机器">
             {ips.length === 0 ? (
-              <div className="rounded-lg border border-dashed border-border px-3 py-2 text-xs text-muted-foreground">
+              <div className="rounded-xl border border-dashed border-border/70 px-3 py-2 text-xs text-muted-foreground">
                 暂无可用机器
               </div>
             ) : (
@@ -207,10 +207,10 @@ export function NewSessionDialog({
                       type="button"
                       onClick={() => setNode(ip)}
                       className={cn(
-                        'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition-colors',
+                        'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs transition-all',
                         selected
-                          ? 'border-foreground/30 bg-foreground text-background font-medium'
-                          : 'border-input bg-card dark:bg-background/60 text-muted-foreground hover:border-foreground/20 hover:text-foreground',
+                          ? 'border-transparent bg-foreground font-medium text-background shadow-xs'
+                          : 'border-border/65 bg-foreground/[0.03] text-muted-foreground hover:border-foreground/20 hover:bg-foreground/[0.06] hover:text-foreground dark:border-white/[0.08] dark:bg-white/[0.035]',
                       )}
                       title={`${label} (${ip})`}
                     >
@@ -218,8 +218,8 @@ export function NewSessionDialog({
                       {info?.self && label !== '本机' && (
                         <span
                           className={cn(
-                            'rounded px-1 text-[10px]',
-                            selected ? 'bg-background/20 text-background' : 'bg-muted text-muted-foreground',
+                            'rounded-full px-1.5 text-[10px]',
+                            selected ? 'bg-background/20 text-background' : 'bg-foreground/[0.06] text-muted-foreground',
                           )}
                         >
                           本机
@@ -234,7 +234,7 @@ export function NewSessionDialog({
 
           {/* Session name with inline prefix */}
           <Field label="名称">
-            <div className="border-input bg-card dark:bg-background/60 focus-within:border-ring focus-within:ring-ring/50 flex h-9 items-center rounded-lg border px-2.5 transition-colors focus-within:ring-3">
+            <div className="border-border/75 dark:border-white/[0.1] bg-foreground/[0.03] dark:bg-white/[0.035] focus-within:border-foreground/30 focus-within:bg-background dark:focus-within:bg-white/[0.05] focus-within:ring-foreground/[0.08] flex h-9 items-center rounded-[11px] border px-3 transition-all focus-within:ring-3">
               <span className="shrink-0 font-mono text-xs text-muted-foreground select-none">
                 {prefix}
               </span>
@@ -244,7 +244,7 @@ export function NewSessionDialog({
                 placeholder="worker1"
                 autoFocus
                 onKeyDown={(e) => e.key === 'Enter' && submit()}
-                className="h-full min-w-0 flex-1 bg-transparent pl-0.5 text-sm text-foreground placeholder:text-muted-foreground outline-none"
+                className="h-full min-w-0 flex-1 bg-transparent pl-0.5 text-sm text-foreground placeholder:text-muted-foreground/75 outline-none"
               />
             </div>
           </Field>
@@ -278,10 +278,10 @@ export function NewSessionDialog({
                     aria-checked={selected}
                     onClick={() => handleProfileChange(p.id)}
                     className={cn(
-                      'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition-colors',
+                      'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs transition-all',
                       selected
-                        ? 'border-foreground/30 bg-foreground text-background font-medium'
-                        : 'border-input bg-card dark:bg-background/60 text-muted-foreground hover:border-foreground/20 hover:text-foreground',
+                        ? 'border-transparent bg-foreground font-medium text-background shadow-xs'
+                        : 'border-border/65 bg-foreground/[0.03] text-muted-foreground hover:border-foreground/20 hover:bg-foreground/[0.06] hover:text-foreground dark:border-white/[0.08] dark:bg-white/[0.035]',
                     )}
                     title={`${p.name} (${p.driver}${p.binary ? ` · ${p.binary}` : ''})`}
                   >
@@ -289,10 +289,10 @@ export function NewSessionDialog({
                     {p.name.toLowerCase() !== p.driver && (
                       <span
                         className={cn(
-                          'rounded px-1 font-mono text-[10px]',
+                          'rounded-full px-1.5 font-mono text-[10px]',
                           selected
                             ? 'bg-background/20 text-background'
-                            : 'bg-muted text-muted-foreground',
+                            : 'bg-foreground/[0.06] text-muted-foreground',
                         )}
                       >
                         {p.driver}
@@ -309,7 +309,7 @@ export function NewSessionDialog({
             label="模式"
             extra={
               acpBadge ? (
-                <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                <span className="rounded-full bg-foreground/[0.06] px-2 py-0.5 font-mono text-[10px] text-muted-foreground">
                   {acpBadge}
                 </span>
               ) : null
@@ -343,9 +343,7 @@ export function NewSessionDialog({
 
           {/* Working directory */}
           <Field label="工作目录">
-            <div className="[&>button]:h-9 [&>button]:border-input [&>button]:bg-card [&>button]:font-normal [&>button]:dark:bg-background/60 [&>button]:hover:bg-accent/50">
-              <DirPicker nodeIp={node} value={cwd} onChange={setCwd} disabled={!node} />
-            </div>
+            <DirPicker nodeIp={node} value={cwd} onChange={setCwd} disabled={!node} />
           </Field>
 
           {/* Compact role note */}
@@ -355,13 +353,12 @@ export function NewSessionDialog({
               onChange={(e) => setRole(e.target.value)}
               placeholder="用途或任务说明"
               onKeyDown={(e) => e.key === 'Enter' && submit()}
-              className="h-9 bg-card text-sm dark:bg-background/60"
             />
           </Field>
         </div>
 
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)}>
+          <Button variant="ghost" onClick={() => onOpenChange(false)}>
             取消
           </Button>
           <Button onClick={submit} disabled={busy || !name.trim() || !node}>
@@ -385,7 +382,7 @@ function Field({
   return (
     <div className="flex flex-col gap-1.5">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-xs font-medium text-muted-foreground">{label}</span>
+        <span className="text-[11.5px] font-medium text-muted-foreground">{label}</span>
         {extra}
       </div>
       {children}

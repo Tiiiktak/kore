@@ -17,17 +17,17 @@ export function CopyLine({ label, text }: { label: string; text: string }) {
   }
   return (
     <div className="min-w-0">
-      <div className="text-muted-foreground mb-1.5 text-xs">{label}</div>
-      <div className="bg-secondary flex min-w-0 items-start gap-2 rounded-md p-1 pl-3">
-        <code className="min-w-0 flex-1 py-1.5 font-mono text-xs leading-relaxed break-all whitespace-pre-wrap select-all">
+      <div className="text-muted-foreground mb-1.5 text-[11.5px] font-medium">{label}</div>
+      <div className="bg-foreground/[0.035] dark:bg-white/[0.04] border-border/65 dark:border-white/[0.08] flex min-w-0 items-start gap-2 rounded-xl border p-1.5 pl-3">
+        <code className="min-w-0 flex-1 py-1 font-mono text-[11.5px] leading-relaxed break-all whitespace-pre-wrap select-all">
           {text}
         </code>
         <button
           onClick={copy}
           aria-label="复制"
-          className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-7 shrink-0 items-center justify-center rounded"
+          className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 shrink-0 items-center justify-center rounded-full transition-colors"
         >
-          {copied ? <Check className="size-4 text-[var(--ok)]" /> : <Copy className="size-4" />}
+          {copied ? <Check className="size-3.5 text-[var(--ok)]" /> : <Copy className="size-3.5" />}
         </button>
       </div>
     </div>

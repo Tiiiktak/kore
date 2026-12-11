@@ -25,6 +25,12 @@ export const STATE_TAG: Record<string, string> = {
   dead: 'text-st-dead bg-st-dead-bg',
 }
 
+// Active states that deserve a glowing/blinking visual signal in compact chrome
+// (sidebar rows, pane headers). Resting states (`idle`, `tmux_only`) stay clean without gray dots.
+export function isSignalState(state?: string | null): boolean {
+  return state === 'busy' || state === 'waiting' || state === 'done' || state === 'dead'
+}
+
 export function StatusDot({ state, className }: { state: string; className?: string }) {
   const m = MAP[state] || MAP.idle
   return (

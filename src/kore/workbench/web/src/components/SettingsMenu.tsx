@@ -132,10 +132,10 @@ function EventPill({
       onClick={onClick}
       aria-pressed={on}
       className={cn(
-        'rounded-md border px-2.5 py-1 text-xs font-medium transition-colors',
+        'rounded-full px-2.5 py-1 text-xs font-medium transition-all',
         on
-          ? 'bg-[var(--segment-active)] border-[var(--segment-active-border)] text-foreground shadow-2xs'
-          : 'border-transparent text-muted-foreground hover:text-foreground',
+          ? 'bg-background text-foreground shadow-xs ring-1 ring-black/[0.06] dark:bg-white/[0.13] dark:text-foreground dark:ring-white/[0.1]'
+          : 'text-muted-foreground hover:text-foreground',
       )}
     >
       {children}
@@ -263,7 +263,7 @@ function NotifySettingsSection() {
         <Switch checked={s.sound} onChange={(v) => setNotifySettings({ sound: v })} />
       </SettingRow>
       <SettingRow label="通知事件" desc="选择哪些会话状态会触发提醒。">
-        <div className="bg-muted/80 flex items-center gap-0.5 rounded-lg p-0.5">
+        <div className="bg-foreground/[0.055] dark:bg-white/[0.055] ring-foreground/[0.06] dark:ring-white/[0.07] flex items-center gap-0.5 rounded-full p-[2px] ring-1">
           <EventPill
             on={s.events.waiting}
             onClick={() => setNotifySettings({ events: { waiting: !s.events.waiting } })}
@@ -380,7 +380,7 @@ export function SettingsMenu({ placement = 'footer' }: { placement?: 'footer' | 
           <Button
             variant="outline"
             size="icon"
-            className="size-7.5 rounded-lg"
+            className="size-7.5 rounded-full"
             onClick={() => bumpFont(-1)}
             aria-label="字号减小"
           >
@@ -390,7 +390,7 @@ export function SettingsMenu({ placement = 'footer' }: { placement?: 'footer' | 
           <Button
             variant="outline"
             size="icon"
-            className="size-7.5 rounded-lg"
+            className="size-7.5 rounded-full"
             onClick={() => bumpFont(1)}
             aria-label="字号增大"
           >
@@ -465,7 +465,7 @@ export function SettingsMenu({ placement = 'footer' }: { placement?: 'footer' | 
         <Dialog open={open} onOpenChange={setOpen}>
           <DialogContent
             showCloseButton={false}
-            className="gap-0 overflow-hidden rounded-2xl border-border/80 bg-popover p-0 shadow-2xl sm:max-w-[740px]"
+            className="gap-0 overflow-hidden rounded-[20px] p-0 sm:max-w-[740px]"
           >
             <DialogTitle className="sr-only">设置</DialogTitle>
             <DialogDescription className="sr-only">
@@ -484,7 +484,7 @@ export function SettingsMenu({ placement = 'footer' }: { placement?: 'footer' | 
                         type="button"
                         onClick={() => setTab(id)}
                         className={cn(
-                          'flex h-8.5 items-center gap-2.5 rounded-lg px-2.5 text-[13px] transition-colors',
+                          'flex h-8.5 items-center gap-2.5 rounded-[10px] px-2.5 text-[13px] transition-colors',
                           active
                             ? 'bg-foreground/[0.08] font-medium text-foreground'
                             : 'text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground',
@@ -511,7 +511,7 @@ export function SettingsMenu({ placement = 'footer' }: { placement?: 'footer' | 
                     type="button"
                     onClick={() => setOpen(false)}
                     aria-label="关闭设置"
-                    className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors"
+                    className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors"
                   >
                     <X className="size-4" />
                   </button>

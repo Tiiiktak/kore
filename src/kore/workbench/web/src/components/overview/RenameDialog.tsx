@@ -50,8 +50,8 @@ export function RenameDialog({
     <Dialog open={!!target} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-[400px]">
         <DialogHeader>
-          <DialogTitle>{target?.kind === 'node' ? '机器备注名' : 'session 备注名'}</DialogTitle>
-          <DialogDescription>只改显示名（本看板本地），不动真实名字 {target?.placeholder}。</DialogDescription>
+          <DialogTitle>{target?.kind === 'node' ? '机器备注名' : '会话备注名'}</DialogTitle>
+          <DialogDescription>仅修改看板中的显示名，不影响底层名称 {target?.placeholder}。</DialogDescription>
         </DialogHeader>
         <Input
           value={name}
@@ -62,7 +62,7 @@ export function RenameDialog({
           onKeyDown={(e) => e.key === 'Enter' && save()}
         />
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)}>
+          <Button variant="ghost" onClick={() => onOpenChange(false)}>
             取消
           </Button>
           <Button onClick={save} disabled={busy}>

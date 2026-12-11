@@ -61,7 +61,7 @@ export function AddProjectDialog({
 
         <div className="flex flex-col gap-3.5 py-1">
           <div className="flex flex-col gap-1.5">
-            <label className="text-muted-foreground text-xs font-medium">机器</label>
+            <label className="text-muted-foreground text-[11.5px] font-medium">机器</label>
             <div className="scrollbar-sleek flex max-h-24 flex-wrap gap-1.5 overflow-y-auto">
               {ips.map((ip) => {
                 const selected = ip === node
@@ -72,10 +72,10 @@ export function AddProjectDialog({
                     type="button"
                     onClick={() => setNode(ip)}
                     className={cn(
-                      'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition-colors',
+                      'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs transition-all',
                       selected
-                        ? 'border-foreground/30 bg-foreground text-background font-medium'
-                        : 'border-input bg-card dark:bg-background/60 text-muted-foreground hover:border-foreground/20 hover:text-foreground',
+                        ? 'border-transparent bg-foreground font-medium text-background shadow-xs'
+                        : 'border-border/65 bg-foreground/[0.03] text-muted-foreground hover:border-foreground/20 hover:bg-foreground/[0.06] hover:text-foreground dark:border-white/[0.08] dark:bg-white/[0.035]',
                     )}
                   >
                     <span>{label}</span>
@@ -86,12 +86,12 @@ export function AddProjectDialog({
           </div>
 
           <div className="flex flex-col gap-1.5">
-            <label className="text-muted-foreground text-xs font-medium">项目目录</label>
+            <label className="text-muted-foreground text-[11.5px] font-medium">项目目录</label>
             <DirPicker nodeIp={node} value={cwd} onChange={setCwd} />
           </div>
 
           <div className="flex flex-col gap-1.5">
-            <label className="text-muted-foreground text-xs font-medium">显示别名（可选）</label>
+            <label className="text-muted-foreground text-[11.5px] font-medium">显示别名（可选）</label>
             <Input
               value={alias}
               onChange={(e) => setAlias(e.target.value)}
@@ -107,7 +107,7 @@ export function AddProjectDialog({
         </div>
 
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)}>
+          <Button variant="ghost" onClick={() => onOpenChange(false)}>
             取消
           </Button>
           <Button onClick={submit} disabled={!node || !cwd.trim()}>

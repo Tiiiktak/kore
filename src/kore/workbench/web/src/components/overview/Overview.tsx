@@ -611,16 +611,16 @@ export function Overview({ onOpen }: { onOpen: (p: OpenPayload) => void }) {
       <div className="mx-auto flex w-full max-w-[1280px] flex-col gap-3.5 px-5 py-4">
         {/* Compact inline status & machine filter bar */}
         <div className="flex flex-wrap items-center gap-2">
-          <div className="bg-muted/60 border-border/60 inline-flex items-center gap-0.5 rounded-xl border p-0.5">
+          <div className="inline-flex items-center gap-0.5 rounded-full bg-foreground/[0.055] p-[2px] ring-1 ring-foreground/[0.06] dark:bg-white/[0.055] dark:ring-white/[0.07]">
             <button
               type="button"
               onClick={() => setStFilter('')}
               aria-pressed={!stFilter}
               className={cn(
-                'inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors',
+                'inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-all duration-150',
                 !stFilter
-                  ? 'bg-[var(--segment-active)] border border-[var(--segment-active-border)] text-foreground shadow-2xs'
-                  : 'border border-transparent text-muted-foreground hover:text-foreground',
+                  ? 'bg-background text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.12)] dark:bg-white/[0.13] dark:text-zinc-50'
+                  : 'text-muted-foreground hover:text-foreground',
               )}
             >
               <span>全部</span>
@@ -636,10 +636,10 @@ export function Overview({ onOpen }: { onOpen: (p: OpenPayload) => void }) {
                   onClick={() => setStFilter(active ? '' : t.st)}
                   aria-pressed={active}
                   className={cn(
-                    'inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors',
+                    'inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-all duration-150',
                     active
-                      ? 'bg-[var(--segment-active)] border border-[var(--segment-active-border)] text-foreground shadow-2xs'
-                      : 'border border-transparent text-muted-foreground hover:text-foreground',
+                      ? 'bg-background text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.12)] dark:bg-white/[0.13] dark:text-zinc-50'
+                      : 'text-muted-foreground hover:text-foreground',
                   )}
                 >
                   <span>{t.label}</span>

@@ -27,7 +27,7 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { Hint } from '@/components/Hint'
 import { SettingsMenu } from '@/components/SettingsMenu'
-import { StatusDot } from '@/components/StatusDot'
+import { isSignalState, StatusDot } from '@/components/StatusDot'
 import { ShareMenu } from '@/components/wm/ShareMenu'
 import { useQuickTerminal } from '@/hooks/useQuickTerminal'
 import { kPtyPromote } from '@/lib/api'
@@ -135,13 +135,13 @@ function PaneLeadIcon({
     if (isEphemeral) {
       return <Terminal className="size-3.5 shrink-0 text-emerald-500 dark:text-emerald-400" />
     }
-    if (sessionState) {
-      return <StatusDot state={sessionState} className="size-2 shrink-0" />
+    if (isSignalState(sessionState)) {
+      return <StatusDot state={sessionState!} className="size-2 shrink-0" />
     }
     return tab.kind === 'chat' ? (
-      <MessageSquare className="size-3.5 shrink-0 text-muted-foreground" />
+      <MessageSquare className="size-3.5 shrink-0 text-muted-foreground/70" />
     ) : (
-      <Terminal className="size-3.5 shrink-0 text-muted-foreground" />
+      <Terminal className="size-3.5 shrink-0 text-muted-foreground/70" />
     )
   }
   switch (tab.kind) {
@@ -334,7 +334,7 @@ export function TabGroupHeaderStrip({
         </button>
 
         <div className="flex min-w-0 flex-1 items-center gap-2 px-1">
-          {activeSt && <StatusDot state={activeSt} className="size-2 shrink-0" />}
+          {isSignalState(activeSt) && <StatusDot state={activeSt!} className="size-2 shrink-0" />}
           <span className="text-foreground min-w-0 truncate text-[15.5px] font-medium">
             {activeTitle}
           </span>
@@ -459,7 +459,7 @@ export function TabGroupHeaderStrip({
                   className="text-muted-foreground/75 hidden shrink-0 items-center gap-1.5 sm:inline-flex"
                   title={`${activeNode}${activeNodeIp ? ` (${activeNodeIp})` : ''}`}
                 >
-                  {activeNodeColor && (
+                  {Object.keys(nodes).length > 1 && activeNodeColor && (
                     <span
                       className="size-1.5 shrink-0 rounded-full opacity-80"
                       style={{ background: activeNodeColor }}
@@ -592,7 +592,7 @@ export function TabGroupHeaderStrip({
                 type="button"
                 onClick={() => onReloadTerminal?.(activeTab.id)}
                 aria-label="重连终端"
-                className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors"
+                className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors"
               >
                 <RotateCw className="size-3.5" />
               </button>
@@ -615,7 +615,7 @@ export function TabGroupHeaderStrip({
                 if (e.shiftKey) openNewSplitTerminal('down')
                 else paneStore.splitGroup(group.id, 'col')
               }}
-              className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors disabled:pointer-events-none disabled:opacity-35"
+              className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors disabled:pointer-events-none disabled:opacity-35"
             >
               <SplitDownSvg className="size-[16px]" />
             </button>
@@ -630,7 +630,7 @@ export function TabGroupHeaderStrip({
                 if (e.shiftKey) openNewSplitTerminal('right')
                 else paneStore.splitGroup(group.id, 'row')
               }}
-              className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors disabled:pointer-events-none disabled:opacity-35"
+              className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors disabled:pointer-events-none disabled:opacity-35"
             >
               <SplitRightSvg className="size-[16px]" />
             </button>
@@ -644,7 +644,7 @@ export function TabGroupHeaderStrip({
                   onClick={() => paneStore.toggleZoom(group.id)}
                   aria-label={zoomed ? '还原分屏' : '最大化面板'}
                   className={cn(
-                    'flex size-7 items-center justify-center rounded-lg transition-colors',
+                    'flex size-7 items-center justify-center rounded-full transition-colors',
                     zoomed
                       ? 'bg-foreground/[0.1] text-foreground'
                       : 'text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground',
@@ -662,7 +662,7 @@ export function TabGroupHeaderStrip({
                   type="button"
                   onClick={() => paneStore.closeGroup(group.id)}
                   aria-label="关闭面板"
-                  className="text-muted-foreground hover:bg-[var(--bad-bg)] hover:text-[var(--bad)] flex size-7 items-center justify-center rounded-lg transition-colors"
+                  className="text-muted-foreground hover:bg-[var(--bad-bg)] hover:text-[var(--bad)] flex size-7 items-center justify-center rounded-full transition-colors"
                 >
                   <X className="size-3.5" />
                 </button>
