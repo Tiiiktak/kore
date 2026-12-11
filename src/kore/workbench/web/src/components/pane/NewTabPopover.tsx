@@ -20,7 +20,7 @@ import type { PaneTab } from '@/lib/pane/types'
 import { useRosterCtx } from '@/lib/roster-context'
 import { effectiveState, useSeenVersion } from '@/lib/seen'
 import type { Session } from '@/lib/types'
-import { setUi } from '@/lib/ui'
+import { openLaunch } from '@/lib/ui'
 import { cn } from '@/lib/utils'
 
 const QUICK_PORTS = ['3000', '5173', '8000', '8080', '8427']
@@ -133,7 +133,7 @@ export function NewTabPopover({
       openSessionInGroup(defaultChatSession, 'chat')
     } else {
       setOpen(false)
-      setUi({ newSession: true })
+      openLaunch('new')
     }
   }
 
@@ -437,7 +437,7 @@ export function NewTabPopover({
               type="button"
               onClick={() => {
                 setOpen(false)
-                setUi({ newSession: true })
+                openLaunch('new')
               }}
               className="hover:bg-accent text-foreground flex flex-1 items-center justify-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium transition-colors"
             >

@@ -37,7 +37,7 @@ import { useRosterCtx } from '@/lib/roster-context'
 import { useStars } from '@/hooks/useStars'
 import { effectiveState, markActed, useSeenVersion } from '@/lib/seen'
 import { paneStore, usePaneVersion } from '@/lib/pane/store'
-import { setUi } from '@/lib/ui'
+import { openLaunch, setUi } from '@/lib/ui'
 import {
   STATE_LABEL,
   buildNodes,
@@ -272,7 +272,7 @@ export function Overview({ onOpen }: { onOpen: (p: OpenPayload) => void }) {
                 </DropdownMenuItem>
               ))}
               <DropdownMenuSeparator />
-              <DropdownMenuItem onSelect={() => setUi({ addMachine: true })}>
+              <DropdownMenuItem onSelect={() => openLaunch('machine')}>
                 <Server className="size-3.5" />
                 <span>添加机器…</span>
               </DropdownMenuItem>
@@ -308,7 +308,7 @@ export function Overview({ onOpen }: { onOpen: (p: OpenPayload) => void }) {
             </button>
             <button
               type="button"
-              onClick={() => setUi({ newSession: true })}
+              onClick={() => openLaunch('new')}
               aria-label="新建会话"
               className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 items-center justify-center rounded-xl transition-colors"
             >
@@ -464,7 +464,7 @@ export function Overview({ onOpen }: { onOpen: (p: OpenPayload) => void }) {
               <div className="flex items-center gap-1">
                 <button
                   type="button"
-                  onClick={() => setUi({ adopt: true })}
+                  onClick={() => openLaunch('adopt')}
                   aria-label="接管已有 tmux 会话"
                   className="text-muted-foreground hover:text-foreground flex size-7 items-center justify-center rounded-lg"
                 >
@@ -472,7 +472,7 @@ export function Overview({ onOpen }: { onOpen: (p: OpenPayload) => void }) {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setUi({ addMachine: true })}
+                  onClick={() => openLaunch('machine')}
                   aria-label="添加机器"
                   className="text-muted-foreground hover:text-foreground flex size-7 items-center justify-center rounded-lg"
                 >
@@ -525,7 +525,7 @@ export function Overview({ onOpen }: { onOpen: (p: OpenPayload) => void }) {
                           </button>
                           <button
                             type="button"
-                            onClick={() => setUi({ newSession: true })}
+                            onClick={() => openLaunch('new', { node_ip: g.ip })}
                             aria-label={`在 ${nLabel} 新建会话`}
                             className="text-muted-foreground hover:text-foreground flex size-7 items-center justify-center rounded-lg"
                           >
@@ -665,7 +665,7 @@ export function Overview({ onOpen }: { onOpen: (p: OpenPayload) => void }) {
             ))}
             <button
               type="button"
-              onClick={() => setUi({ addMachine: true })}
+              onClick={() => openLaunch('machine')}
               className="text-muted-foreground hover:text-foreground hover:bg-accent flex items-center gap-1 rounded-full px-2.5 py-1 text-xs transition-colors"
             >
               <Plus className="size-3.5" />
@@ -751,30 +751,13 @@ export function Overview({ onOpen }: { onOpen: (p: OpenPayload) => void }) {
   )
 }
 
-// The primary action, with the less common "adopt an existing tmux session" folded under it.
+// Primary creation entry — opens the unified LaunchDialog (新建会话 / 接管会话 / 添加机器).
 function NewButton() {
   return (
-    <div className="flex items-center">
-      <Button size="sm" className="rounded-r-none" onClick={() => setUi({ newSession: true })}>
-        <Plus />
-        新建会话
-      </Button>
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button size="sm" className="border-primary-foreground/20 rounded-l-none border-l px-1.5" aria-label="更多新建方式">
-            <ChevronDown />
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end">
-          <DropdownMenuItem onSelect={() => setUi({ newSession: true })}>
-            <Plus /> 新建会话
-          </DropdownMenuItem>
-          <DropdownMenuItem onSelect={() => setUi({ adopt: true })}>
-            <Import /> 接管已有 tmux 会话…
-          </DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>
-    </div>
+    <Button size="sm" onClick={() => openLaunch('new')}>
+      <Plus />
+      新建会话
+    </Button>
   )
 }
 
@@ -799,13 +782,13 @@ function EmptyState() {
         <div className="text-muted-foreground text-xs">新建一个，或把机器上已有的 tmux 会话纳入管理。</div>
       </div>
       <div className="flex flex-wrap justify-center gap-2">
-        <Button size="sm" onClick={() => setUi({ newSession: true })}>
+        <Button size="sm" onClick={() => openLaunch('new')}>
           <Plus /> 新建会话
         </Button>
-        <Button variant="outline" size="sm" onClick={() => setUi({ adopt: true })}>
+        <Button variant="outline" size="sm" onClick={() => openLaunch('adopt')}>
           <Import /> 接管已有会话
         </Button>
-        <Button variant="outline" size="sm" onClick={() => setUi({ addMachine: true })}>
+        <Button variant="outline" size="sm" onClick={() => openLaunch('machine')}>
           <Server /> 添加机器
         </Button>
       </div>

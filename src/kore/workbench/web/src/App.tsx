@@ -3,9 +3,7 @@ import { LayoutGrid, PanelLeft, Search, X } from 'lucide-react'
 import { SessionSidebar } from '@/components/shell/SessionSidebar'
 import { TabGroupStage } from '@/components/pane/TabGroupStage'
 import { Overview, type OpenPayload } from '@/components/overview/Overview'
-import { NewSessionDialog } from '@/components/overview/NewSessionDialog'
-import { AddMachineDialog } from '@/components/overview/AddMachineDialog'
-import { AdoptDialog } from '@/components/overview/AdoptDialog'
+import { LaunchDialog } from '@/components/overview/LaunchDialog'
 import { RenameDialog } from '@/components/overview/RenameDialog'
 import { BrandMark } from '@/components/BrandMark'
 import { CommandPalette, openCommandPalette } from '@/components/CommandPalette'
@@ -248,14 +246,7 @@ function Shell() {
   // Single source of truth for all global dialogs across Workbench and Overview.
   const globalDialogs = (
     <>
-      <NewSessionDialog
-        open={ui.newSession}
-        onOpenChange={(v) => setUi(v ? { newSession: true } : { newSession: false, newSessionPrefill: null })}
-        roster={roster}
-        prefill={ui.newSessionPrefill}
-      />
-      <AddMachineDialog open={ui.addMachine} onOpenChange={(v) => setUi({ addMachine: v })} />
-      <AdoptDialog open={ui.adopt} onOpenChange={(v) => setUi({ adopt: v })} roster={roster} onAdopted={refresh} />
+      <LaunchDialog roster={roster} onAdopted={refresh} />
       <RenameDialog target={ui.rename} onOpenChange={(v) => !v && setUi({ rename: null })} onSaved={refresh} />
       <CommandPalette />
       <ShortcutsDialog open={shortcutsOpen} onOpenChange={setShortcutsOpen} />

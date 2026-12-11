@@ -15,12 +15,12 @@ export interface NewSessionPrefill {
   provider?: 'claude' | 'agy' | 'codex' | 'shell'
 }
 export type SettingsTab = 'appearance' | 'agents' | 'terminal' | 'notifications' | 'system'
+export type LaunchTab = 'new' | 'adopt' | 'machine'
 
 interface UiState {
-  newSession: boolean
-  newSessionPrefill: NewSessionPrefill | null
-  adopt: boolean
-  addMachine: boolean
+  launchOpen: boolean
+  launchTab: LaunchTab
+  launchPrefill: NewSessionPrefill | null
   settingsOpen: boolean
   settingsTab: SettingsTab
   leader: boolean
@@ -28,10 +28,9 @@ interface UiState {
 }
 
 let state: UiState = {
-  newSession: false,
-  newSessionPrefill: null,
-  adopt: false,
-  addMachine: false,
+  launchOpen: false,
+  launchTab: 'new',
+  launchPrefill: null,
   settingsOpen: false,
   settingsTab: 'appearance',
   leader: false,
@@ -44,8 +43,16 @@ export function setUi(patch: Partial<UiState>) {
   for (const l of listeners) l()
 }
 
+export function openLaunch(tab: LaunchTab = 'new', prefill?: NewSessionPrefill | null) {
+  setUi({
+    launchOpen: true,
+    launchTab: tab,
+    launchPrefill: tab === 'new' ? (prefill ?? null) : null,
+  })
+}
+
 export function openNewSessionDialog(prefill?: NewSessionPrefill | null) {
-  setUi({ newSession: true, newSessionPrefill: prefill ?? null })
+  openLaunch('new', prefill)
 }
 
 export function openSettings(tab?: SettingsTab) {

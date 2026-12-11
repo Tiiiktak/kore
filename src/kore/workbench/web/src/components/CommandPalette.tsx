@@ -17,6 +17,7 @@ import {
   Plus,
   Rows2,
   Search,
+  Server,
   Sun,
   Terminal,
   TerminalSquare,
@@ -31,7 +32,7 @@ import { STATE_LABEL, buildNodes, emptyLabels, nodeName, nodeOrder, sessKey, ses
 import { kFsRoots, kPost } from '@/lib/api'
 import { effectiveState, markActed } from '@/lib/seen'
 import { setTheme } from '@/lib/theme'
-import { setUi } from '@/lib/ui'
+import { openLaunch, setUi } from '@/lib/ui'
 import { paneStore, usePaneVersion } from '@/lib/pane/store'
 import type { Session } from '@/lib/types'
 import { cn } from '@/lib/utils'
@@ -227,7 +228,7 @@ export function CommandPalette() {
         label: '新建会话',
         icon: Plus,
         keywords: 'new session create xinjian huihua',
-        run: () => setUi({ newSession: true }),
+        run: () => openLaunch('new'),
       },
       {
         id: 'adopt',
@@ -235,7 +236,15 @@ export function CommandPalette() {
         label: '接管已有 tmux 会话…',
         icon: Import,
         keywords: 'adopt existing tmux session jieguan huihua',
-        run: () => setUi({ adopt: true }),
+        run: () => openLaunch('adopt'),
+      },
+      {
+        id: 'addmachine',
+        group: '快捷命令',
+        label: '添加机器…',
+        icon: Server,
+        keywords: 'add machine node client tianjia jiqi',
+        run: () => openLaunch('machine'),
       },
       {
         id: 'split-right',

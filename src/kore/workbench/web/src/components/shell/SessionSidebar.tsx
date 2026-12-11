@@ -6,7 +6,6 @@ import {
   FolderOpen,
   FolderPlus,
   Globe,
-  Import,
   Keyboard,
   Layers,
   LayoutGrid,
@@ -841,7 +840,7 @@ export function SessionSidebar({
             )}
           </div>
 
-          <Hint label="新建会话" side="bottom">
+          <Hint label="新建 / 接入" side="bottom">
             <button
               type="button"
               onClick={() => {
@@ -852,20 +851,6 @@ export function SessionSidebar({
               className="bg-white/90 hover:bg-white dark:bg-white/[0.07] dark:hover:bg-white/[0.13] text-foreground border-black/[0.08] dark:border-white/[0.08] flex size-8 shrink-0 items-center justify-center rounded-full border shadow-2xs dark:shadow-none transition-colors"
             >
               <Plus className="size-3.5" />
-            </button>
-          </Hint>
-
-          <Hint label="接管会话" side="bottom">
-            <button
-              type="button"
-              onClick={() => {
-                if (mobile) onAfterSelect?.()
-                setUi({ adopt: true })
-              }}
-              aria-label="接管已有 tmux 会话"
-              className="text-muted-foreground hover:bg-[var(--onyx-selected)] hover:text-foreground border-black/[0.08] dark:border-white/[0.07] bg-white/70 dark:bg-white/[0.03] flex size-8 shrink-0 items-center justify-center rounded-full border transition-colors"
-            >
-              <Import className="size-3.5" />
             </button>
           </Hint>
         </div>
@@ -1327,16 +1312,6 @@ export function SessionSidebar({
             </button>
           </Hint>
         )}
-        <Hint label="添加机器" side="top">
-          <button
-            type="button"
-            onClick={() => setUi({ addMachine: true })}
-            aria-label="添加机器"
-            className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-8 shrink-0 items-center justify-center rounded-lg transition-colors"
-          >
-            <Server className="size-3.5" />
-          </button>
-        </Hint>
         <Hint label={healthHint} side="top">
           <button
             type="button"

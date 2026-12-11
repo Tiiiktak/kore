@@ -25,7 +25,7 @@ import type { DropZone, PaneTab, TabGroup } from '@/lib/pane/types'
 import { useRosterCtx } from '@/lib/roster-context'
 import { effectiveState, useSeenVersion } from '@/lib/seen'
 import type { Session } from '@/lib/types'
-import { setUi } from '@/lib/ui'
+import { openLaunch } from '@/lib/ui'
 import { cn } from '@/lib/utils'
 import { TabGroupHeaderStrip } from './TabGroupHeaderStrip'
 
@@ -160,7 +160,7 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
           <button
             type="button"
             onClick={() =>
-              targetChatSession ? openSession(targetChatSession, 'chat') : setUi({ newSession: true })
+              targetChatSession ? openSession(targetChatSession, 'chat') : openLaunch('new')
             }
             className="bg-card hover:bg-accent/70 border-border/65 dark:border-white/[0.08] flex items-center gap-2.5 rounded-2xl border px-3 py-2.5 text-left transition-colors"
           >
@@ -292,7 +292,7 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
 
         <button
           type="button"
-          onClick={() => setUi({ newSession: true })}
+          onClick={() => openLaunch('new')}
           className="border-border/80 hover:bg-accent/70 text-muted-foreground hover:text-foreground flex h-9 items-center justify-center gap-1.5 rounded-full border border-dashed text-[13px] font-medium transition-colors"
         >
           <Plus className="size-4" />
