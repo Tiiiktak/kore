@@ -1342,6 +1342,8 @@ export function ChatView({
 
       {/* Docked floating composer */}
       <ChatComposer
+        nodeIp={nodeIp}
+        cwd={rosterSession?.live_cwd || rosterSession?.cwd || ''}
         draft={session.draft}
         onDraftChange={(text) => setDraft(key, text)}
         onSend={handleSend}

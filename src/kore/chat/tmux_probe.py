@@ -196,9 +196,11 @@ def parse_footer_meta(plain_cap: str) -> tuple[str, int | None]:
         mode = "normal"
 
     ctx_pct: int | None = None
+    # Only extract Claude's bottom status bar % when it's actually Claude's footer
+    # (never grab stray percentages like pytest `[100%]` or progress bars from AGY output).
     for ln in reversed(tail.splitlines()):
-        # Match Claude's context bar line (contains bar glyph or model name + XX%)
-        if any(ch in ln for ch in ("━", "─", "█", "▓", "·", "context")):
+        low = ln.lower()
+        if "context" in low or (any(ch in ln for ch in ("━", "█", "▓")) and "│" not in ln and "[" not in ln):
             m = _CTX_RE.search(ln)
             if m:
                 val = int(m.group(1))

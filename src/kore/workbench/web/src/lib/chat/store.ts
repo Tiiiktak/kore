@@ -27,6 +27,9 @@ export interface ChatUsageSummary {
   outputTokens: number
   cacheReadTokens: number
   cacheWriteTokens: number
+  latestContextTokens: number
+  contextWindow: number
+  latestContextPct: number | null
   costUsd: number
   hasCost: boolean
   model?: string
@@ -78,6 +81,9 @@ const EMPTY_USAGE: ChatUsageSummary = Object.freeze({
   outputTokens: 0,
   cacheReadTokens: 0,
   cacheWriteTokens: 0,
+  latestContextTokens: 0,
+  contextWindow: 0,
+  latestContextPct: null,
   costUsd: 0,
   hasCost: false,
 })
@@ -442,12 +448,24 @@ function sameSubagents(a: EnrichedSubagentSummary[], b: EnrichedSubagentSummary[
   return true
 }
 
+function inferContextWindow(model?: string, provider?: string): number {
+  const m = (model || '').toLowerCase()
+  const p = (provider || '').toLowerCase()
+  if (m.includes('gemini') || (!m && p === 'agy')) return 1_000_000
+  if (m.includes('gpt-5') || m.includes('gpt-6') || m.includes('codex')) return 400_000
+  if (m.includes('claude')) return 200_000
+  return p === 'agy' ? 1_000_000 : 200_000
+}
+
 function deriveMetadata(events: ChatEvent[], fallbackStatus: string, fallbackDetail: string) {
   const toolResults: Record<string, ToolResultEvent> = {}
   let inputTokens = 0
   let outputTokens = 0
   let cacheReadTokens = 0
   let cacheWriteTokens = 0
+  let latestContextTokens = 0
+  let contextWindow = 0
+  let latestContextPct: number | null = null
   let costUsd = 0
   let hasCost = false
   let model: string | undefined
@@ -463,15 +481,38 @@ function deriveMetadata(events: ChatEvent[], fallbackStatus: string, fallbackDet
     if (ev.type === 'tool_result' && ev.tool_id) {
       toolResults[ev.tool_id] = ev
     } else if (ev.type === 'usage') {
-      inputTokens += ev.input_tokens || 0
-      outputTokens += ev.output_tokens || 0
-      cacheReadTokens += ev.cache_read_tokens || 0
-      cacheWriteTokens += (ev.cache_write_tokens ?? ev.cache_creation_tokens) || 0
+      const evIn = ev.input_tokens || 0
+      const evOut = ev.output_tokens || 0
+      const evCr = ev.cache_read_tokens || 0
+      const evCw = (ev.cache_write_tokens ?? ev.cache_creation_tokens) || 0
+      inputTokens += evIn
+      outputTokens += evOut
+      cacheReadTokens += evCr
+      cacheWriteTokens += evCw
+      if (ev.model) model = ev.model
+      // Track latest single-turn context occupancy (not cumulative across turns!)
+      const turnCtx =
+        typeof ev.context_tokens === 'number' && ev.context_tokens > 0
+          ? ev.context_tokens
+          : evIn + evCr + evCw
+      if (turnCtx > 0) {
+        latestContextTokens = turnCtx
+        const win =
+          typeof ev.context_window === 'number' && ev.context_window > 0
+            ? ev.context_window
+            : inferContextWindow(ev.model || model, ev.provider)
+        contextWindow = win
+        latestContextPct =
+          typeof ev.context_pct === 'number' && Number.isFinite(ev.context_pct)
+            ? Math.max(0, Math.min(100, Math.round(ev.context_pct)))
+            : Math.max(0, Math.min(100, Math.round((turnCtx / win) * 100)))
+      } else if (typeof ev.context_pct === 'number' && Number.isFinite(ev.context_pct)) {
+        latestContextPct = Math.max(0, Math.min(100, Math.round(ev.context_pct)))
+      }
       if (typeof ev.cost_usd === 'number' && Number.isFinite(ev.cost_usd)) {
         costUsd += ev.cost_usd
         hasCost = true
       }
-      if (ev.model) model = ev.model
     } else if (ev.type === 'assistant_message' && ev.model) {
       model = ev.model
     } else if (ev.type === 'status') {
@@ -511,6 +552,9 @@ function deriveMetadata(events: ChatEvent[], fallbackStatus: string, fallbackDet
       outputTokens,
       cacheReadTokens,
       cacheWriteTokens,
+      latestContextTokens,
+      contextWindow,
+      latestContextPct,
       costUsd,
       hasCost,
       model,

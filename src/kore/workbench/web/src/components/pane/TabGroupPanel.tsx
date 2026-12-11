@@ -561,11 +561,11 @@ export function TabGroupPanel({
   const canSplitCol = mobile || rect.h >= 2 * PANE_MIN_H + PANE_GAP
 
   const surfaceClassName =
-    activeTab?.kind === 'chat'
-      ? 'bg-chat-canvas'
-      : activeTab?.kind === 'terminal'
-        ? 'bg-[var(--term-bg)]'
-        : 'bg-card'
+    activeTab?.kind === 'terminal'
+      ? 'bg-[var(--term-bg)]'
+      : activeTab?.kind === 'overview'
+        ? 'bg-card'
+        : 'bg-chat-canvas'
 
   const handleReloadTerminal = (tabId: string) => {
     setReloadKeys((prev) => ({ ...prev, [tabId]: (prev[tabId] || 0) + 1 }))
@@ -599,6 +599,7 @@ export function TabGroupPanel({
         onOpenMobileMenu={onOpenMobileMenu}
         mobileHasAlert={mobileHasAlert}
         reserveLeftSpacer={reserveLeftSpacer}
+        compact={!mobile && !zoomed && rect.y > 0}
         canSplitRow={canSplitRow}
         canSplitCol={canSplitCol}
         onReloadTerminal={handleReloadTerminal}

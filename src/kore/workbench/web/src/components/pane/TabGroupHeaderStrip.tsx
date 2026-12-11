@@ -56,6 +56,7 @@ export interface TabGroupHeaderStripProps {
   onOpenMobileMenu?: () => void
   mobileHasAlert?: 'waiting' | 'done' | null
   reserveLeftSpacer?: boolean
+  compact?: boolean
   canSplitRow?: boolean
   canSplitCol?: boolean
   onReloadTerminal?: (tabId: string) => void
@@ -167,6 +168,7 @@ export function TabGroupHeaderStrip({
   onOpenMobileMenu,
   mobileHasAlert = null,
   reserveLeftSpacer = false,
+  compact = false,
   canSplitRow = true,
   canSplitCol = true,
   onReloadTerminal,
@@ -410,12 +412,13 @@ export function TabGroupHeaderStrip({
   const hasLeftControls =
     isEphemeral || canToggleSessionMode || activeTab?.kind === 'terminal'
 
-  // Desktop: Unified single-row 40px T3/Antigravity pane header
+  // Desktop: Unified single-row T3/Antigravity pane header (40px top row, compact 30px on lower vertical splits)
   return (
     <div
       data-pane-header=""
       className={cn(
-        'flex h-[var(--chrome-header-h)] shrink-0 items-center justify-between gap-2 bg-transparent pr-1 transition-[padding-left] duration-150 select-none',
+        'flex shrink-0 items-center justify-between gap-2 bg-transparent pr-1 transition-[padding-left] duration-150 select-none',
+        compact ? 'h-[30px]' : 'h-[var(--chrome-header-h)]',
         reserveLeftSpacer ? 'pl-[84px]' : 'pl-1.5',
       )}
       onDragOver={(e) => {

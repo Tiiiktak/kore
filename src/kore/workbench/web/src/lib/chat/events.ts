@@ -120,6 +120,9 @@ export interface UsageEvent extends ChatEventBase {
   cache_read_tokens?: number
   cache_write_tokens?: number
   cache_creation_tokens?: number
+  context_tokens?: number
+  context_window?: number
+  context_pct?: number | null
   model?: string
   cost_usd?: number
 }

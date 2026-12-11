@@ -117,6 +117,80 @@ WVIEW_HEADERS = {
     "Access-Control-Allow-Origin": "*"}
 
 
+def _list_local_listening_ports() -> list[dict]:
+    """Read-only discovery of TCP ports currently listening on the board host (Linux /proc).
+
+    Stdlib only, no subprocesses. Returns sorted list of {port, host, process} for dev-server
+    quick-launch in BrowserView. Silently returns [] on non-Linux or restricted procfs."""
+    entries: dict[int, dict] = {}
+    inodes: dict[str, list[int]] = {}
+    for proc_file, is_v6 in (("/proc/net/tcp", False), ("/proc/net/tcp6", True)):
+        try:
+            with open(proc_file, encoding="ascii", errors="ignore") as fh:
+                lines = fh.readlines()[1:]
+        except OSError:
+            continue
+        for ln in lines:
+            parts = ln.split()
+            if len(parts) < 10 or parts[3] != "0A":  # 0A == TCP_LISTEN
+                continue
+            local = parts[1]
+            try:
+                addr_hex, port_hex = local.split(":", 1)
+                port = int(port_hex, 16)
+            except ValueError:
+                continue
+            if port <= 0 or (port < 1024 and port not in (80, 443)):
+                continue
+            if is_v6:
+                is_loop = addr_hex.endswith("00000001") or addr_hex == "00000000000000000000000001000000"
+                host = "localhost" if is_loop else "0.0.0.0"
+            else:
+                host = "localhost" if addr_hex.endswith("7F") else "0.0.0.0"
+            inode = parts[9]
+            if port not in entries or entries[port]["host"] == "localhost":
+                entries[port] = {"port": port, "host": host, "process": ""}
+            if inode and inode != "0":
+                inodes.setdefault(inode, []).append(port)
+
+    if inodes:
+        try:
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                fd_dir = f"/proc/{pid}/fd"
+                try:
+                    fds = os.listdir(fd_dir)
+                except OSError:
+                    continue
+                matched_ports: list[int] = []
+                for fd in fds:
+                    try:
+                        target = os.readlink(f"{fd_dir}/{fd}")
+                    except OSError:
+                        continue
+                    if target.startswith("socket:[") and target.endswith("]"):
+                        ino = target[8:-1]
+                        if ino in inodes:
+                            matched_ports.extend(inodes[ino])
+                if not matched_ports:
+                    continue
+                proc_name = ""
+                try:
+                    with open(f"/proc/{pid}/comm", encoding="utf-8", errors="ignore") as cf:
+                        proc_name = cf.read().strip()
+                except OSError:
+                    pass
+                if proc_name:
+                    for p in matched_ports:
+                        if p in entries and not entries[p]["process"]:
+                            entries[p]["process"] = proc_name
+        except OSError:
+            pass
+
+    return [entries[p] for p in sorted(entries)]
+
+
 def _wview_ticket(exp: int | None = None) -> str:
     """A wview-ONLY credential: proves "the board issued this" and expires. A proxied page
     can read its own URL, so the ticket must not be the board token (which drives panes)."""
@@ -1001,6 +1075,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # every GET; see _wview_ticket for why it is not the board token.
             t = _wview_ticket()
             self._json(200, {"ok": True, "ticket": t, "exp": int(t.split(".")[1])})
+        elif path == "/api/kore/ports":
+            self._json(200, {"ok": True, "ports": _list_local_listening_ports()})
         elif path == "/api/kore/policy":
             self._json(200, {"ok": True, "policy": koreops.policy()})
         elif path == "/api/kore/roster":

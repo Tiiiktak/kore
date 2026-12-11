@@ -1,6 +1,7 @@
 import type { PaneSplitNode, SplitDir, SplitPlace } from './types'
 
 export const PANE_GAP = 8
+export const PANE_COL_GAP = 4
 export const PANE_MIN_W = 260
 export const PANE_MIN_H = 180
 
@@ -28,6 +29,7 @@ export function computeGroupRects(
   w: number,
   h: number,
   gap: number = PANE_GAP,
+  colGap: number = PANE_COL_GAP,
 ): { rects: GroupRect[]; sashes: GroupSash[] } {
   const rects: GroupRect[] = []
   const sashes: GroupSash[] = []
@@ -44,19 +46,20 @@ export function computeGroupRects(
       return
     }
     const horiz = node.dir === 'row'
+    const g = horiz ? gap : colGap
     const total = horiz ? nw : nh
-    const avail = Math.max(0, total - gap)
+    const avail = Math.max(0, total - g)
     const ratio = node.ratio > 0.05 && node.ratio < 0.95 ? node.ratio : 0.5
     const a = Math.round(avail * ratio)
     const b = Math.max(0, avail - a)
     if (horiz) {
       walk(node.a, nx, ny, a, nh)
-      walk(node.b, nx + a + gap, ny, b, nh)
-      sashes.push({ id: node.id, dir: 'row', x: nx + a, y: ny, w: gap, h: Math.max(0, nh) })
+      walk(node.b, nx + a + g, ny, b, nh)
+      sashes.push({ id: node.id, dir: 'row', x: nx + a, y: ny, w: g, h: Math.max(0, nh) })
     } else {
       walk(node.a, nx, ny, nw, a)
-      walk(node.b, nx, ny + a + gap, nw, b)
-      sashes.push({ id: node.id, dir: 'col', x: nx, y: ny + a, w: Math.max(0, nw), h: gap })
+      walk(node.b, nx, ny + a + g, nw, b)
+      sashes.push({ id: node.id, dir: 'col', x: nx, y: ny + a, w: Math.max(0, nw), h: g })
     }
   }
 
@@ -103,23 +106,25 @@ export function regionOfSplit(
   box: { w: number; h: number },
   splitId: string,
   gap: number = PANE_GAP,
+  colGap: number = PANE_COL_GAP,
 ): { x: number; y: number; w: number; h: number } | null {
   let found: { x: number; y: number; w: number; h: number } | null = null
   const walk = (n: PaneSplitNode, x: number, y: number, w: number, h: number) => {
     if (n.type !== 'split') return
     if (n.id === splitId) found = { x, y, w, h }
     const horiz = n.dir === 'row'
+    const g = horiz ? gap : colGap
     const total = horiz ? w : h
-    const avail = Math.max(0, total - gap)
+    const avail = Math.max(0, total - g)
     const ratio = n.ratio > 0.05 && n.ratio < 0.95 ? n.ratio : 0.5
     const a = Math.round(avail * ratio)
     const b = Math.max(0, avail - a)
     if (horiz) {
       walk(n.a, x, y, a, h)
-      walk(n.b, x + a + gap, y, b, h)
+      walk(n.b, x + a + g, y, b, h)
     } else {
       walk(n.a, x, y, w, a)
-      walk(n.b, x, y + a + gap, w, b)
+      walk(n.b, x, y + a + g, w, b)
     }
   }
   walk(root, 0, 0, box.w, box.h)

@@ -1118,6 +1118,19 @@ class AgyTranscriptAdapter(TranscriptAdapter):
         out_tok = int(record.get("output_tokens") or 0)
         cache_tok = int(record.get("cache_read_tokens") or 0)
         if (in_tok + out_tok + cache_tok) > 0:
+            ctx_tokens = in_tok + cache_tok
+            raw_win = record.get("context_window") or record.get("model_context_window")
+            if isinstance(raw_win, (int, float)) and raw_win > 0:
+                ctx_window = int(raw_win)
+            else:
+                ml = model.lower()
+                if "gemini" in ml or not ml:
+                    ctx_window = 1_000_000
+                elif "claude" in ml:
+                    ctx_window = 200_000
+                else:
+                    ctx_window = 1_000_000
+            ctx_pct = max(0, min(100, round(ctx_tokens * 100 / ctx_window))) if ctx_tokens > 0 else None
             events.append(
                 make_event(
                     "usage",
@@ -1129,6 +1142,9 @@ class AgyTranscriptAdapter(TranscriptAdapter):
                     input_tokens=in_tok,
                     output_tokens=out_tok,
                     cache_read_tokens=cache_tok,
+                    context_tokens=ctx_tokens,
+                    context_window=ctx_window,
+                    context_pct=ctx_pct,
                     model=model or None,
                 )
             )

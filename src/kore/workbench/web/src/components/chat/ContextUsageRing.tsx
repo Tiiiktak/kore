@@ -68,38 +68,49 @@ export interface ContextUsageRingProps {
 }
 
 export function ContextUsageRing({ contextPct, usage, className }: ContextUsageRingProps) {
-  const contextTokens = usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens
-  const allTokens = contextTokens + usage.outputTokens
+  const cumulativeContextTokens = usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens
+  const allTokens = cumulativeContextTokens + usage.outputTokens
+  const latestCtx = usage.latestContextTokens
+  const ctxWin = usage.contextWindow
   const { open, setOpen, setOpenAfterHover } = useContextCardOpen()
 
-  if (contextPct == null && allTokens <= 0) return null
+  // Prefer single-turn live context % (from server/transcript) over cumulative sum.
+  // Never divide cumulative multi-turn tokens by a hardcoded 200k window!
+  const effectivePct =
+    contextPct != null
+      ? Math.max(0, Math.min(100, Math.round(contextPct)))
+      : usage.latestContextPct != null
+        ? Math.max(0, Math.min(100, Math.round(usage.latestContextPct)))
+        : latestCtx > 0 && ctxWin > 0
+          ? Math.max(0, Math.min(100, Math.round((latestCtx / ctxWin) * 100)))
+          : null
 
-  const pct = contextPct != null ? Math.max(0, Math.min(100, Math.round(contextPct))) : null
-  const filled = pct != null ? pct : Math.min(100, Math.max(10, Math.round((allTokens / 200_000) * 100)))
+  if (effectivePct == null && allTokens <= 0) return null
+
+  const pct = effectivePct
+  const filled = pct != null ? pct : Math.min(100, Math.max(8, Math.round((latestCtx / (ctxWin || 200_000)) * 100)))
   const critical = pct != null && pct >= 85
   const warn = pct != null && pct >= 70 && pct < 85
 
   const label =
     pct != null
-      ? `上下文占用 ${pct}%`
+      ? `上下文占用 ${pct}%${latestCtx > 0 && ctxWin > 0 ? ` (${fmtTokens(latestCtx)} / ${fmtTokens(ctxWin)})` : ''}`
       : `已使用 ${fmtTokens(allTokens)} tokens`
   const microLabel = pct != null ? `${pct}%` : fmtTokens(allTokens)
 
   const rows: Array<{ label: string; value: string; muted?: boolean }> = []
   if (usage.inputTokens > 0) {
-    rows.push({ label: '输入 Token', value: usage.inputTokens.toLocaleString() })
+    rows.push({ label: '累计输入', value: usage.inputTokens.toLocaleString() })
   }
   if (usage.outputTokens > 0) {
-    rows.push({ label: '输出 Token', value: usage.outputTokens.toLocaleString() })
+    rows.push({ label: '累计输出', value: usage.outputTokens.toLocaleString() })
   }
   if (usage.cacheReadTokens > 0) {
-    rows.push({ label: '缓存读取', value: usage.cacheReadTokens.toLocaleString(), muted: true })
+    rows.push({ label: '累计缓存读取', value: usage.cacheReadTokens.toLocaleString(), muted: true })
   }
   if (usage.cacheWriteTokens > 0) {
-    rows.push({ label: '缓存写入', value: usage.cacheWriteTokens.toLocaleString(), muted: true })
+    rows.push({ label: '累计缓存写入', value: usage.cacheWriteTokens.toLocaleString(), muted: true })
   }
-  const hasCache = usage.cacheReadTokens > 0 || usage.cacheWriteTokens > 0
-  const showContextSubtotal = hasCache && contextTokens > 0 && contextTokens !== allTokens
 
   return (
     <div
@@ -212,8 +223,18 @@ export function ContextUsageRing({ contextPct, usage, className }: ContextUsageR
             </div>
           )}
 
+          {latestCtx > 0 && (
+            <div className="mt-2 flex items-baseline justify-between gap-2 text-[11.5px]">
+              <span className="text-muted-foreground">当前轮上下文</span>
+              <span className="font-mono tabular-nums text-foreground/90">
+                {fmtTokens(latestCtx)}
+                {ctxWin > 0 ? ` / ${fmtTokens(ctxWin)}` : ''}
+              </span>
+            </div>
+          )}
+
           {rows.length > 0 && (
-            <ul className="mt-3 space-y-1.5 text-xs">
+            <ul className="mt-3 space-y-1.5 border-t border-border/60 pt-2.5 text-xs">
               {rows.map((row) => (
                 <li key={row.label} className="flex items-baseline justify-between gap-3">
                   <span className={cn('min-w-0 truncate', row.muted ? 'text-muted-foreground' : 'text-foreground/90')}>
@@ -224,22 +245,9 @@ export function ContextUsageRing({ contextPct, usage, className }: ContextUsageR
                   </span>
                 </li>
               ))}
-              {showContextSubtotal && (
-                <li className="flex items-baseline justify-between gap-3 border-t border-border/60 pt-1.5">
-                  <span className="min-w-0 truncate text-foreground/90">当前上下文</span>
-                  <span className="shrink-0 font-mono tabular-nums text-foreground/90">
-                    {contextTokens.toLocaleString()}
-                  </span>
-                </li>
-              )}
               {allTokens > 0 && (
-                <li
-                  className={cn(
-                    'flex items-baseline justify-between gap-3',
-                    !showContextSubtotal && 'border-t border-border/60 pt-1.5',
-                  )}
-                >
-                  <span className="min-w-0 truncate font-medium text-foreground">总计</span>
+                <li className="flex items-baseline justify-between gap-3 border-t border-border/60 pt-1.5">
+                  <span className="min-w-0 truncate font-medium text-foreground">已加载轮次总计</span>
                   <span className="shrink-0 font-mono font-medium tabular-nums text-foreground">
                     {allTokens.toLocaleString()}
                   </span>
