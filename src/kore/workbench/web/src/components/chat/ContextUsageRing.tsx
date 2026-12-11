@@ -64,10 +64,18 @@ function useContextCardOpen(): {
 export interface ContextUsageRingProps {
   contextPct: number | null
   usage: ChatUsageSummary
+  side?: 'top' | 'bottom'
+  align?: 'start' | 'end'
   className?: string
 }
 
-export function ContextUsageRing({ contextPct, usage, className }: ContextUsageRingProps) {
+export function ContextUsageRing({
+  contextPct,
+  usage,
+  side = 'bottom',
+  align = 'end',
+  className,
+}: ContextUsageRingProps) {
   const cumulativeContextTokens = usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens
   const allTokens = cumulativeContextTokens + usage.outputTokens
   const latestCtx = usage.latestContextTokens
@@ -131,7 +139,7 @@ export function ContextUsageRing({ contextPct, usage, className }: ContextUsageR
             aria-label={label}
             aria-expanded={open}
             className={cn(
-              'inline-flex h-8 w-8 items-center justify-center rounded-lg text-chat-foreground-faint outline-none transition-colors hover:bg-accent hover:text-chat-foreground focus-visible:ring-2 focus-visible:ring-ring @[460px]:w-auto @[460px]:gap-1.5 @[460px]:px-2',
+              'inline-flex h-7 items-center justify-center gap-1.5 rounded-full px-2 text-chat-foreground-faint outline-none transition-colors hover:bg-foreground/[0.07] hover:text-chat-foreground focus-visible:ring-2 focus-visible:ring-ring',
               warn && 'text-[var(--warn)] hover:text-[var(--warn)]',
               critical && 'text-destructive hover:text-destructive',
             )}
@@ -172,7 +180,7 @@ export function ContextUsageRing({ contextPct, usage, className }: ContextUsageR
             <span
               aria-hidden="true"
               className={cn(
-                'hidden font-mono text-xs leading-none tabular-nums @[460px]:inline',
+                'font-mono text-[11.5px] leading-none tabular-nums',
                 !warn && !critical && 'text-chat-foreground-faint',
               )}
             >
@@ -183,8 +191,8 @@ export function ContextUsageRing({ contextPct, usage, className }: ContextUsageR
 
         <PopoverContent
           aria-label={label}
-          side="top"
-          align="end"
+          side={side}
+          align={align}
           sideOffset={8}
           className="w-64 p-3.5"
           onOpenAutoFocus={(event) => event.preventDefault()}

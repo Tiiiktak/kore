@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react'
 import {
   Bell,
   Bot,
-  ChevronRight,
   Monitor,
   Moon,
   Palette,
@@ -14,6 +13,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { AgentProfilesSettings } from '@/components/AgentProfilesSettings'
+import { SystemUpgradeSection } from '@/components/SystemDialog'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Hint } from '@/components/Hint'
@@ -38,10 +38,8 @@ import {
 } from '@/lib/term/settings'
 import { broadcastTerminalSettings } from '@/lib/term/terminal'
 import { getTheme, setTheme, subscribeTheme, type Theme } from '@/lib/theme'
-import { setUi } from '@/lib/ui'
+import { openSettings, setUi, useUi, type SettingsTab } from '@/lib/ui'
 import { cn } from '@/lib/utils'
-
-type SettingsTab = 'appearance' | 'agents' | 'terminal' | 'notifications' | 'system'
 
 const TABS: Array<{ id: SettingsTab; label: string; icon: typeof Palette }> = [
   { id: 'appearance', label: '外观', icon: Palette },
@@ -283,10 +281,37 @@ function NotifySettingsSection() {
 }
 
 export function SettingsMenu({ placement = 'footer' }: { placement?: 'footer' | 'topbar' }) {
+  return placement === 'footer' ? (
+    <button
+      type="button"
+      aria-label="设置"
+      onClick={() => openSettings()}
+      className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2 text-[13px] font-normal transition-colors"
+    >
+      <Settings className="size-4 shrink-0" />
+      <span>设置</span>
+    </button>
+  ) : (
+    <Hint label="设置" side="bottom">
+      <Button
+        variant="ghost"
+        size="icon"
+        onClick={() => openSettings()}
+        className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground size-8 rounded-lg"
+        aria-label="设置"
+      >
+        <Settings className="size-4" />
+      </Button>
+    </Hint>
+  )
+}
+
+export function SettingsDialog() {
   const { roster } = useRosterCtx()
   const mobile = useIsMobile()
-  const [open, setOpen] = useState(false)
-  const [tab, setTab] = useState<SettingsTab>('appearance')
+  const { settingsOpen: open, settingsTab: tab } = useUi()
+  const setOpen = (v: boolean) => setUi({ settingsOpen: v })
+  const setTab = (next: SettingsTab) => setUi({ settingsTab: next })
   const [theme, setThemeState] = useState<Theme>(getTheme)
   const [renderer, setRendererState] = useState<Renderer>(rendererGet)
   const [mouseMode, setMouseModeState] = useState<MouseMode>(mouseModeGet)
@@ -294,23 +319,24 @@ export function SettingsMenu({ placement = 'footer' }: { placement?: 'footer' | 
 
   useEffect(() => subscribeTheme(() => setThemeState(getTheme())), [])
 
-  // Close mobile bottom sheet on Escape
+  // Sync terminal/theme prefs whenever opened
   useEffect(() => {
-    if (!open || !mobile) return
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false)
-    }
-    document.addEventListener('keydown', onKey)
-    return () => document.removeEventListener('keydown', onKey)
-  }, [open, mobile])
-
-  const openModal = () => {
+    if (!open) return
     setThemeState(getTheme())
     setMouseModeState(mouseModeGet())
     setRendererState(rendererGet())
     setFontState(fontGet())
-    setOpen(true)
-  }
+  }, [open])
+
+  // Close mobile bottom sheet on Escape
+  useEffect(() => {
+    if (!open || !mobile) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setUi({ settingsOpen: false })
+    }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [open, mobile])
 
   const pickTheme = (v: Theme) => {
     setTheme(v)
@@ -402,33 +428,15 @@ export function SettingsMenu({ placement = 'footer' }: { placement?: 'footer' | 
   )
 
   const systemSection = (
-    <div className="divide-y divide-border/60">
-      <GpuMetricsSetting open={open} />
-      <div className="pt-3">
-        <button
-          type="button"
-          onClick={() => {
-            setOpen(false)
-            setUi({ system: true })
-          }}
-          className="border-border/70 bg-card/60 hover:bg-accent/60 flex w-full items-center justify-between rounded-xl border px-3.5 py-2.5 text-left transition-colors"
-        >
-          <div>
-            <div className="text-[13.5px] font-medium text-foreground">版本与集群诊断</div>
-            <div className="mt-0.5 text-xs text-muted-foreground">
-              查看节点连接状态、升级或回滚版本
-            </div>
-          </div>
-          <span className="text-muted-foreground flex items-center gap-1 font-mono text-xs tabular-nums">
-            {roster?.version ? `v${roster.version.replace(/^v/, '')}` : '—'}
-            <ChevronRight className="size-4" />
-          </span>
-        </button>
+    <div className="flex flex-col gap-4">
+      <SystemUpgradeSection />
+      <div className="border-t border-border/60 pt-3">
+        <GpuMetricsSetting open={open} />
       </div>
       {!mobile && (
-        <div className="pt-3 text-xs text-muted-foreground">
-          快捷提示：按 <kbd className="bg-muted rounded px-1.5 py-0.5 font-mono">⌘K</kbd> 打开命令面板，按{' '}
-          <kbd className="bg-muted rounded px-1.5 py-0.5 font-mono">⌘/</kbd> 查看全部快捷键。
+        <div className="border-t border-border/60 pt-3 text-xs text-muted-foreground">
+          快捷提示：按 <kbd className="rounded-md border border-border/70 bg-foreground/[0.05] px-1.5 py-0.5 font-mono text-[10.5px]">⌘K</kbd> 打开命令面板，按{' '}
+          <kbd className="rounded-md border border-border/70 bg-foreground/[0.05] px-1.5 py-0.5 font-mono text-[10.5px]">⌘/</kbd> 查看全部快捷键。
         </div>
       )}
     </div>
@@ -436,30 +444,6 @@ export function SettingsMenu({ placement = 'footer' }: { placement?: 'footer' | 
 
   return (
     <>
-      {placement === 'footer' ? (
-        <button
-          type="button"
-          aria-label="设置"
-          onClick={openModal}
-          className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2 text-[13px] font-normal transition-colors"
-        >
-          <Settings className="size-4 shrink-0" />
-          <span>设置</span>
-        </button>
-      ) : (
-        <Hint label="设置" side="bottom">
-          <Button
-            variant="ghost"
-            size="icon"
-            onClick={openModal}
-            className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground size-8 rounded-lg"
-            aria-label="设置"
-          >
-            <Settings className="size-4" />
-          </Button>
-        </Hint>
-      )}
-
       {/* Desktop: Centered spacious two-column Settings Dialog */}
       {!mobile && (
         <Dialog open={open} onOpenChange={setOpen}>

@@ -61,6 +61,8 @@ export interface BindingBadgeProps {
   paneId?: string
   sessionTitle?: string
   subagentCount?: number
+  side?: 'top' | 'bottom'
+  align?: 'start' | 'end'
   trigger?: ReactNode
 }
 
@@ -77,6 +79,8 @@ export function BindingBadge({
   paneId = '',
   sessionTitle = '',
   subagentCount = 0,
+  side = 'bottom',
+  align = 'start',
   trigger,
 }: BindingBadgeProps) {
   const [copied, setCopied] = useState(false)
@@ -119,7 +123,7 @@ export function BindingBadge({
           </button>
         )}
       </PopoverTrigger>
-      <PopoverContent side="top" align="start" sideOffset={8} className="w-72 p-3 text-xs">
+      <PopoverContent side={side} align={align} sideOffset={8} className="w-72 p-3 text-xs">
         <div className="flex items-center justify-between gap-2">
           <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
             <Link2 className="size-3.5 text-muted-foreground" />

@@ -1,8 +1,8 @@
 import { useSyncExternalStore } from 'react'
 
-// App-level dialog flags. The dialogs render once (Overview / App), but several surfaces open them
-// — the overview buttons, the ⌘K palette, the nav version label — so their open state lives here
-// rather than in one component's useState.
+// App-level dialog flags. The dialogs render once (App), while several surfaces open them
+// — overview buttons, the ⌘K palette, sidebar footer, nav version pill — so their open state
+// lives here rather than in one component's useState.
 export interface RenameTarget {
   kind: 'node' | 'session'
   key: string
@@ -14,12 +14,15 @@ export interface NewSessionPrefill {
   cwd?: string
   provider?: 'claude' | 'agy' | 'codex' | 'shell'
 }
+export type SettingsTab = 'appearance' | 'agents' | 'terminal' | 'notifications' | 'system'
+
 interface UiState {
   newSession: boolean
   newSessionPrefill: NewSessionPrefill | null
   adopt: boolean
   addMachine: boolean
-  system: boolean
+  settingsOpen: boolean
+  settingsTab: SettingsTab
   leader: boolean
   rename: RenameTarget | null
 }
@@ -29,7 +32,8 @@ let state: UiState = {
   newSessionPrefill: null,
   adopt: false,
   addMachine: false,
-  system: false,
+  settingsOpen: false,
+  settingsTab: 'appearance',
   leader: false,
   rename: null,
 }
@@ -42,6 +46,10 @@ export function setUi(patch: Partial<UiState>) {
 
 export function openNewSessionDialog(prefill?: NewSessionPrefill | null) {
   setUi({ newSession: true, newSessionPrefill: prefill ?? null })
+}
+
+export function openSettings(tab?: SettingsTab) {
+  setUi(tab ? { settingsOpen: true, settingsTab: tab } : { settingsOpen: true })
 }
 
 export function useUi(): UiState {

@@ -4,34 +4,25 @@ import { toast } from 'sonner'
 import { BrandMark } from '@/components/BrandMark'
 import { ConfirmPopover } from '@/components/ConfirmPopover'
 import { Button } from '@/components/ui/button'
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { kConfigGet, kConfigSet, kLatest, kNode, type LatestResp } from '@/lib/api'
 import { useRosterCtx } from '@/lib/roster-context'
-import { setUi, useUi } from '@/lib/ui'
 import { cn } from '@/lib/utils'
 
-// 版本与升级: this board's build, check-latest / upgrade, and the rarely-touched 高级 knobs.
-// Opened from the settings panel's system tab and from the version label in the sidebar.
-export function SystemDialog() {
-  const { system } = useUi()
+const SEMVER = /^v?\d+\.\d+\.\d+$/
+
+/**
+ * Version, upgrade check, rollback, and upgrade proxy controls.
+ * Embedded directly inside Settings → 系统 (no redundant standalone modal).
+ */
+export function SystemUpgradeSection() {
   return (
-    <Dialog open={system} onOpenChange={(v) => setUi({ system: v })}>
-      <DialogContent className="sm:max-w-[440px]">
-        <DialogHeader>
-          <DialogTitle>版本与升级</DialogTitle>
-          <DialogDescription>升级会重启本机看板服务，所有会话进程与终端不受影响。</DialogDescription>
-        </DialogHeader>
-        <div className="flex flex-col gap-3.5">
-          <VersionSection />
-          <AdvancedSection />
-        </div>
-      </DialogContent>
-    </Dialog>
+    <div className="flex flex-col gap-3">
+      <VersionSection />
+      <AdvancedSection />
+    </div>
   )
 }
-
-const SEMVER = /^v?\d+\.\d+\.\d+$/
 
 function VersionSection() {
   const { roster } = useRosterCtx()
@@ -73,7 +64,7 @@ function VersionSection() {
               </span>
             </div>
             <div className="mt-0.5 text-[11.5px] text-muted-foreground">
-              {totalNodes > 0 ? `${onlineNodes}/${totalNodes} 台机器在线` : '本机工作台服务'}
+              {totalNodes > 0 ? `${onlineNodes}/${totalNodes} 台机器在线` : '本机工作台服务'} · 升级不影响会话进程
             </div>
           </div>
         </div>
@@ -160,7 +151,7 @@ function AdvancedSection() {
         onClick={() => setOpen((v) => !v)}
         className="flex w-full items-center justify-between px-3.5 py-2.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
       >
-        <span>高级选项</span>
+        <span>版本回滚与升级代理</span>
         <ChevronRight className={cn('size-3.5 transition-transform duration-150', open && 'rotate-90')} />
       </button>
       {open && (

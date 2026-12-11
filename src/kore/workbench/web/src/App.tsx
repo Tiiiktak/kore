@@ -11,14 +11,14 @@ import { BrandMark } from '@/components/BrandMark'
 import { CommandPalette, openCommandPalette } from '@/components/CommandPalette'
 import { Hint } from '@/components/Hint'
 import { ShortcutsDialog } from '@/components/ShortcutsDialog'
-import { SystemDialog } from '@/components/SystemDialog'
+import { SettingsDialog } from '@/components/SettingsMenu'
 import { RosterProvider, useRosterCtx } from '@/lib/roster-context'
 import { paneStore, usePaneState, usePaneVersion } from '@/lib/pane/store'
 import { useIsMobile } from '@/hooks/useIsMobile'
 import { useNotifier } from '@/hooks/useNotifier'
 import { buildNodes, emptyLabels, nodeName as nodeNameOf, sessKey, sessName } from '@/lib/kore'
 import { effectiveState, seenStore, useSeenVersion } from '@/lib/seen'
-import { setUi, useUi } from '@/lib/ui'
+import { openSettings, setUi, useUi } from '@/lib/ui'
 import { cn } from '@/lib/utils'
 
 function isEditableOrTerminalTarget(target: EventTarget | null): boolean {
@@ -236,7 +236,7 @@ function Shell() {
     ? 'bg-[var(--bad)]'
     : hasDegradedNodes
       ? 'bg-[var(--warn)]'
-      : 'bg-[var(--ok)]'
+      : ''
   const healthHint = error
     ? `连接异常 · ${error}`
     : hasDegradedNodes
@@ -259,7 +259,7 @@ function Shell() {
       <RenameDialog target={ui.rename} onOpenChange={(v) => !v && setUi({ rename: null })} onSaved={refresh} />
       <CommandPalette />
       <ShortcutsDialog open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
-      <SystemDialog />
+      <SettingsDialog />
     </>
   )
 
@@ -373,12 +373,12 @@ function Shell() {
                   <span className="text-foreground text-[13.5px] font-medium">集群总览</span>
                 </div>
                 <div className="flex items-center gap-1.5">
-                  <Hint label="命令面板 (⌘K)" side="bottom">
+                  <Hint label="命令面板" shortcut="⌘K" side="bottom">
                     <button
                       type="button"
                       onClick={openCommandPalette}
                       aria-label="打开命令面板"
-                      className="text-muted-foreground hover:bg-accent hover:text-foreground border-border/60 inline-flex h-7 items-center gap-1.5 rounded-lg border px-2 text-xs transition-colors"
+                      className="text-muted-foreground hover:bg-accent hover:text-foreground border-border/60 inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs transition-colors"
                     >
                       <Search className="size-3.5" />
                       <span className="font-mono text-[11px]">⌘K</span>
@@ -387,11 +387,11 @@ function Shell() {
                   <Hint label={healthHint} side="bottom">
                     <button
                       type="button"
-                      onClick={() => setUi({ system: true })}
+                      onClick={() => openSettings('system')}
                       aria-label={healthHint}
-                      className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-7 items-center gap-1.5 rounded-lg px-2 font-mono text-xs tabular-nums transition-colors"
+                      className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 font-mono text-[11.5px] tabular-nums transition-colors"
                     >
-                      <span className={cn('size-2 shrink-0 rounded-full', healthDotCls)} aria-hidden />
+                      {healthDotCls && <span className={cn('size-1.5 shrink-0 rounded-full', healthDotCls)} aria-hidden />}
                       <span>{versionLabel}</span>
                     </button>
                   </Hint>

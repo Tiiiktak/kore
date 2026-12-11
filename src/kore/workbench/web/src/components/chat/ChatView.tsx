@@ -2,14 +2,21 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import {
   AlertTriangle,
   ArrowDown,
+  Brain,
   Check,
   ChevronUp,
   Clock,
   Copy,
+  GitFork,
+  Link2,
   Loader2,
   MessageSquare,
   RotateCw,
+  ShieldCheck,
+  ShieldQuestion,
+  SlidersHorizontal,
   Terminal,
+  Wrench,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import type {
@@ -48,6 +55,18 @@ import { useRosterCtx } from '@/lib/roster-context'
 import { copyText } from '@/lib/clipboard'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
+import {
+  DropdownMenu,
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
+import { Hint } from '@/components/Hint'
+import { BindingBadge } from './BindingBadge'
+import { ContextUsageRing } from './ContextUsageRing'
 import { MarkdownMessage } from './MarkdownMessage'
 import { ThinkingBlock } from './ThinkingBlock'
 import { ToolCallCard, ToolCallGroup } from './ToolCallCard'
@@ -873,14 +892,185 @@ export function ChatView({
   const showUpgradeHint = Boolean(session.error && isRemoteUpgradeError(session.error))
   const showScrollBtn = !session.pinnedBottom && visible && session.initialized && !session.loading
 
+  const pillText = [providerLabel, runtimeLabel].filter(Boolean).join(' · ')
+  const structuredSupported = effectiveProvider === 'claude' || effectiveProvider === 'agy'
+  const canShowHandoff = writable && (structuredSupported || effectiveProvider === 'codex')
+  const hasSessionId = Boolean(effectiveProviderSessionId)
+  const canResumeStructured = structuredSupported && effectiveRuntime !== 'structured' && hasSessionId
+  const canForkStructured = structuredSupported && hasSessionId
+  const canHandoffToTmux = effectiveRuntime === 'structured' && hasSessionId
+  const hasUsageMetric = Boolean(
+    session.contextPct != null ||
+      session.usage.latestContextPct != null ||
+      session.usage.inputTokens +
+        session.usage.outputTokens +
+        session.usage.cacheReadTokens +
+        session.usage.cacheWriteTokens >
+        0,
+  )
+
   return (
     <div className="bg-chat-canvas absolute inset-0 flex min-w-0 flex-col overflow-hidden">
-      {/* Message stream — fills entire pane cleanly (no double header) */}
+      {/* Message stream — fills entire pane cleanly with floating top-corner HUD */}
       <div className="relative min-h-0 flex-1">
+        {/* Floating Top-Corner HUD: Session provenance (left) + Context telemetry & view/session menu (right) */}
+        <div className="pointer-events-none absolute top-2.5 right-3 left-3 z-20 flex items-center justify-between gap-2 select-none">
+          {/* Top-left: Session binding provenance & foreground process warning */}
+          <div className="pointer-events-auto flex min-w-0 items-center gap-1.5">
+            {pillText && (
+              <BindingBadge
+                provider={effectiveProvider}
+                runtime={effectiveRuntime}
+                providerSessionId={effectiveProviderSessionId}
+                bindingSource={session.bindingSource}
+                bindingVerified={session.bindingVerified}
+                paneId={session.paneId}
+                sessionTitle={session.sessionTitle}
+                subagentCount={session.subagents.length}
+                side="bottom"
+                align="start"
+                trigger={
+                  <button
+                    type="button"
+                    data-chat-binding-badge=""
+                    className="inline-flex h-7 max-w-[190px] items-center gap-1.5 rounded-full border border-border/55 bg-chat-canvas/85 px-2.5 text-[11.5px] text-chat-foreground-faint shadow-2xs backdrop-blur-md transition-colors hover:bg-accent/80 hover:text-chat-foreground dark:border-white/[0.08] dark:bg-[#111115]/80"
+                    title={session.bindingSource ? `${pillText} · 查看会话绑定详情` : pillText}
+                  >
+                    {isBusy ? (
+                      <span className="relative inline-block size-1.5 shrink-0 rounded-full bg-[var(--st-busy)] text-[var(--st-busy)] kore-pulse" />
+                    ) : isWaiting ? (
+                      <span className="relative inline-block size-1.5 shrink-0 rounded-full bg-[var(--st-waiting)] kore-blink" />
+                    ) : session.bindingVerified === true ? (
+                      <ShieldCheck className="size-3 shrink-0 text-[var(--ok)]/85" />
+                    ) : session.bindingVerified === false ? (
+                      <ShieldQuestion className="size-3 shrink-0 text-[var(--warn)]" />
+                    ) : (
+                      <Link2 className="size-3 shrink-0 opacity-60" />
+                    )}
+                    <span className="truncate font-medium">{pillText}</span>
+                  </button>
+                }
+              />
+            )}
+
+            {session.away?.cmd && (
+              <span
+                className="inline-flex h-7 max-w-[150px] items-center gap-1 rounded-full border border-[var(--warn)]/30 bg-[var(--warn-bg)]/85 px-2.5 font-mono text-[11px] text-[var(--warn)] shadow-2xs backdrop-blur-md"
+                title={`终端前台运行: ${session.away.cmd}`}
+              >
+                <Terminal className="size-3 shrink-0" />
+                <span className="truncate">{session.away.cmd}</span>
+              </span>
+            )}
+          </div>
+
+          {/* Top-right: Unified frosted telemetry + view/handoff options capsule */}
+          <div className="pointer-events-auto flex shrink-0 items-center gap-0.5 rounded-full border border-border/55 bg-chat-canvas/85 p-0.5 shadow-2xs backdrop-blur-md dark:border-white/[0.08] dark:bg-[#111115]/80">
+            {hasUsageMetric && (
+              <ContextUsageRing
+                contextPct={session.contextPct}
+                usage={session.usage}
+                side="bottom"
+                align="end"
+              />
+            )}
+
+            <DropdownMenu>
+              <Hint label="对话选项" side="bottom">
+                <DropdownMenuTrigger asChild>
+                  <button
+                    type="button"
+                    aria-label="对话选项"
+                    className="flex size-7 shrink-0 items-center justify-center rounded-full text-chat-foreground-faint transition-colors hover:bg-foreground/[0.07] hover:text-chat-foreground"
+                  >
+                    {handoffing ? (
+                      <Loader2 className="size-3.5 animate-spin" />
+                    ) : (
+                      <SlidersHorizontal className="size-3.5" />
+                    )}
+                  </button>
+                </DropdownMenuTrigger>
+              </Hint>
+              <DropdownMenuContent side="bottom" align="end" sideOffset={8} className="w-52">
+                <DropdownMenuLabel>视图显示</DropdownMenuLabel>
+                <DropdownMenuCheckboxItem
+                  checked={!!prefs.showThinking}
+                  onCheckedChange={(v) => setSessionPref(prefKey, { showThinking: !!v })}
+                >
+                  <Brain className="size-3.5" />
+                  <span>默认展开思考</span>
+                </DropdownMenuCheckboxItem>
+                <DropdownMenuCheckboxItem
+                  checked={!!prefs.autoExpandTools}
+                  onCheckedChange={(v) => setSessionPref(prefKey, { autoExpandTools: !!v })}
+                >
+                  <Wrench className="size-3.5" />
+                  <span>自动展开工具</span>
+                </DropdownMenuCheckboxItem>
+
+                {canShowHandoff && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuLabel>运行时交接</DropdownMenuLabel>
+                    {!hasSessionId && (
+                      <p className="px-2.5 pb-1 text-[11px] leading-snug text-muted-foreground">
+                        完成首轮对话并绑定会话后即可交接
+                      </p>
+                    )}
+                    {effectiveRuntime !== 'structured' && (
+                      <DropdownMenuItem
+                        disabled={handoffing || !canResumeStructured}
+                        onSelect={() => void handleHandoff('structured', 'resume')}
+                      >
+                        <MessageSquare className="size-3.5" />
+                        <span>继续为原生对话</span>
+                      </DropdownMenuItem>
+                    )}
+                    {structuredSupported && (
+                      <DropdownMenuItem
+                        disabled={handoffing || !canForkStructured}
+                        onSelect={() => void handleHandoff('structured', 'fork')}
+                      >
+                        <GitFork className="size-3.5" />
+                        <span>Fork 原生对话</span>
+                      </DropdownMenuItem>
+                    )}
+                    {effectiveRuntime === 'structured' && (
+                      <DropdownMenuItem
+                        disabled={handoffing || !canHandoffToTmux}
+                        onSelect={() => void handleHandoff('tmux', 'resume')}
+                      >
+                        <Terminal className="size-3.5" />
+                        <span>交接到终端</span>
+                      </DropdownMenuItem>
+                    )}
+                  </>
+                )}
+
+                <DropdownMenuSeparator />
+                {session.hasMore && (
+                  <DropdownMenuItem disabled={session.loadingMore} onSelect={() => void loadOlder()}>
+                    {session.loadingMore ? (
+                      <Loader2 className="size-3.5 animate-spin" />
+                    ) : (
+                      <ChevronUp className="size-3.5" />
+                    )}
+                    <span>加载更早消息</span>
+                  </DropdownMenuItem>
+                )}
+                <DropdownMenuItem onSelect={() => void loadInitialHistory(true)}>
+                  <RotateCw className={cn('size-3.5', session.loading && 'animate-spin')} />
+                  <span>刷新对话</span>
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+        </div>
+
         <div
           ref={scrollRef}
           onScroll={handleScroll}
-          className="scrollbar-sleek chat-scroll-fade absolute inset-0 overflow-y-auto px-4 pt-6 pb-6 sm:px-8"
+          className="scrollbar-sleek chat-scroll-fade absolute inset-0 overflow-y-auto px-4 pt-12 pb-6 sm:px-8"
         >
           <div ref={contentRef} className="mx-auto flex w-full max-w-[46rem] flex-col gap-5">
             {/* Load older messages pill */}
@@ -1373,32 +1563,12 @@ export function ChatView({
         cancelling={cancelling}
         provider={effectiveProvider}
         providerLabel={providerLabel}
-        runtime={effectiveRuntime}
-        runtimeLabel={runtimeLabel}
+        model={session.usage.model}
         permissionMode={session.permissionMode}
-        awayCmd={session.away?.cmd}
-        providerSessionId={effectiveProviderSessionId}
-        bindingSource={session.bindingSource}
-        bindingVerified={session.bindingVerified}
-        paneId={session.paneId}
-        sessionTitle={session.sessionTitle}
         subagents={session.subagents}
         activeBackgroundTasks={session.activeBackgroundTasks}
         latestTaskList={session.latestTaskList}
         onOpenSubagent={(aid) => setActiveSubagentId(aid)}
-        contextPct={session.contextPct}
-        usage={session.usage}
-        handoffing={handoffing}
-        onHandoff={handleHandoff}
-        showThinking={!!prefs.showThinking}
-        autoExpandTools={!!prefs.autoExpandTools}
-        onToggleShowThinking={(v) => setSessionPref(prefKey, { showThinking: v })}
-        onToggleAutoExpandTools={(v) => setSessionPref(prefKey, { autoExpandTools: v })}
-        loading={session.loading}
-        hasMore={session.hasMore}
-        loadingMore={session.loadingMore}
-        onRefresh={() => loadInitialHistory(true)}
-        onLoadOlder={loadOlder}
         promptScreen={session.promptScreen}
         promptSubmitting={promptSubmitting}
         onPromptOption={handlePromptScreenOption}

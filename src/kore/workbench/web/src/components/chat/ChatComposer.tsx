@@ -1,29 +1,33 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent } from 'react'
 import {
-  ArrowRightLeft,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type DragEvent,
+  type KeyboardEvent,
+} from 'react'
+import {
   ArrowUp,
-  AtSign,
-  Brain,
+  ChevronDown,
   ChevronRight,
-  ChevronUp,
   File as FileIcon,
   Folder,
-  GitFork,
   Image as ImageIcon,
+  ImagePlus,
   Loader2,
   Lock,
-  MessageSquare,
   Paperclip,
   PencilLine,
   Plus,
-  RotateCw,
   SendHorizontal,
+  Shield,
   ShieldAlert,
-  SlidersHorizontal,
+  Sparkles,
   Square,
   Terminal,
   Trash2,
-  Wrench,
   X,
 } from 'lucide-react'
 import { toast } from 'sonner'
@@ -34,22 +38,10 @@ import type {
   SubagentSummary,
   TaskListEvent,
 } from '@/lib/chat/events'
-import type { ChatUsageSummary } from '@/lib/chat/store'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Hint } from '@/components/Hint'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
-import {
-  DropdownMenu,
-  DropdownMenuCheckboxItem,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from '@/components/ui/dropdown-menu'
-import { ContextUsageRing } from './ContextUsageRing'
-import { BindingBadge } from './BindingBadge'
 import { TaskListCard } from './TaskListCard'
 import { SubagentDock } from './SubagentDock'
 
@@ -102,6 +94,7 @@ interface FsListEntry {
 }
 
 const UPLOAD_CHUNK = 49152
+const MAX_TEXTAREA_HEIGHT = 160
 
 function base64FromBytes(u8: Uint8Array): string {
   let s = ''
@@ -123,6 +116,39 @@ function sanitizeUploadName(raw: string): string {
   return cleaned.slice(0, 80) || 'file'
 }
 
+function fmtPermissionMode(raw?: string): string {
+  if (!raw) return ''
+  const low = raw.toLowerCase()
+  if (low === 'plan') return '规划模式'
+  if (low === 'acceptedits' || low === 'accept_edits') return '自动编辑'
+  if (low === 'bypasspermissions' || low === 'bypass_permissions' || low === 'yolo') return '全自动'
+  return raw
+}
+
+/** Razor-sharp slash-command glyph matching Kore Soft Onyx stroke weight */
+function SlashCommandSvg({ className }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" className={className} aria-hidden="true">
+      <rect
+        x="2"
+        y="2"
+        width="12"
+        height="12"
+        rx="3.25"
+        stroke="currentColor"
+        strokeWidth="1.25"
+        strokeOpacity="0.82"
+      />
+      <path
+        d="M9.75 4.75L6.25 11.25"
+        stroke="currentColor"
+        strokeWidth="1.45"
+        strokeLinecap="round"
+      />
+    </svg>
+  )
+}
+
 export interface ChatComposerProps {
   nodeIp?: string
   cwd?: string
@@ -138,39 +164,16 @@ export interface ChatComposerProps {
   cancelling?: boolean
   placeholder?: string
   className?: string
-  // Session & runtime metadata for bottom toolbar
+  // Compose-time context metadata (model & execution mode)
   provider?: string
   providerLabel?: string
-  runtime?: string
-  runtimeLabel?: string
+  model?: string
   permissionMode?: string
-  awayCmd?: string
-  providerSessionId?: string
-  bindingSource?: string
-  bindingVerified?: boolean | null
-  paneId?: string
-  sessionTitle?: string
   // Docked runtime strips
   subagents?: SubagentSummary[]
   activeBackgroundTasks?: BackgroundTaskEvent[]
   latestTaskList?: TaskListEvent | null
   onOpenSubagent?: (agentId: string) => void
-  // Usage ring
-  contextPct?: number | null
-  usage?: ChatUsageSummary
-  // Handoff
-  handoffing?: boolean
-  onHandoff?: (targetRuntime: 'structured' | 'tmux', mode: 'resume' | 'fork') => void
-  // Display preferences & refresh
-  showThinking?: boolean
-  autoExpandTools?: boolean
-  onToggleShowThinking?: (v: boolean) => void
-  onToggleAutoExpandTools?: (v: boolean) => void
-  loading?: boolean
-  hasMore?: boolean
-  loadingMore?: boolean
-  onRefresh?: () => void
-  onLoadOlder?: () => void
   // Docked promptScreen (tmux interactive options)
   promptScreen?: ChatPromptScreen | null
   promptSubmitting?: boolean
@@ -182,8 +185,6 @@ export interface ChatComposerProps {
   onPullTerminalDraft?: () => void
   onClearTerminalDraft?: () => void
 }
-
-const MAX_TEXTAREA_HEIGHT = 160
 
 export function ChatComposer({
   nodeIp = '',
@@ -202,32 +203,12 @@ export function ChatComposer({
   className,
   provider = '',
   providerLabel,
-  runtime = 'tmux',
-  runtimeLabel,
+  model,
   permissionMode,
-  awayCmd,
-  providerSessionId = '',
-  bindingSource = '',
-  bindingVerified = null,
-  paneId = '',
-  sessionTitle = '',
   subagents = [],
   activeBackgroundTasks = [],
   latestTaskList = null,
   onOpenSubagent,
-  contextPct = null,
-  usage,
-  handoffing = false,
-  onHandoff,
-  showThinking = false,
-  autoExpandTools = false,
-  onToggleShowThinking,
-  onToggleAutoExpandTools,
-  loading = false,
-  hasMore = false,
-  loadingMore = false,
-  onRefresh,
-  onLoadOlder,
   promptScreen,
   promptSubmitting = false,
   onPromptOption,
@@ -247,8 +228,8 @@ export function ChatComposer({
   const [attachments, setAttachments] = useState<PendingAttachment[]>([])
   const [dragActive, setDragActive] = useState(false)
 
-  // `@` Project file mention popover
-  const [filePickerOpen, setFilePickerOpen] = useState(false)
+  // Unified `+` Add Context popover (local upload + `@` project file mention)
+  const [addMenuOpen, setAddMenuOpen] = useState(false)
   const [filePickerDir, setFilePickerDir] = useState('')
   const [filePickerQuery, setFilePickerQuery] = useState('')
   const [filePickerEntries, setFilePickerEntries] = useState<FsListEntry[]>([])
@@ -273,7 +254,8 @@ export function ChatComposer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  const canAttach = Boolean(writable && TOKEN && nodeIp && cwd && cwd.startsWith('/'))
+  const hasProjectCwd = Boolean(nodeIp && cwd && cwd.startsWith('/'))
+  const canAttach = Boolean(writable && TOKEN && hasProjectCwd)
 
   const uploadAttachedFiles = useCallback(
     async (files: File[]) => {
@@ -292,14 +274,25 @@ export function ChatComposer({
 
       for (const file of files) {
         const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
-        const isImg = file.type.startsWith('image/') || /\.(png|jpe?g|gif|webp|svg|bmp|avif)$/i.test(file.name)
+        const isImg =
+          file.type.startsWith('image/') ||
+          /\.(png|jpe?g|gif|webp|svg|bmp|avif)$/i.test(file.name)
         const previewUrl = isImg ? URL.createObjectURL(file) : undefined
-        const safeName = `${Date.now().toString(36)}-${sanitizeUploadName(file.name || (isImg ? 'pasted.png' : 'attachment'))}`
+        const safeName = `${Date.now().toString(36)}-${sanitizeUploadName(
+          file.name || (isImg ? 'pasted.png' : 'attachment'),
+        )}`
         const remotePath = `${uploadDir}/${safeName}`
 
         setAttachments((prev) => [
           ...prev,
-          { id, name: file.name || safeName, size: file.size, isImage: isImg, previewUrl, uploading: true },
+          {
+            id,
+            name: file.name || safeName,
+            size: file.size,
+            isImage: isImg,
+            previewUrl,
+            uploading: true,
+          },
         ])
 
         try {
@@ -363,11 +356,11 @@ export function ChatComposer({
   )
 
   useEffect(() => {
-    if (!filePickerOpen || !cwd) return
+    if (!addMenuOpen || !hasProjectCwd) return
     const dir = filePickerDir || cwd
     if (!filePickerDir) setFilePickerDir(cwd)
     void loadPickerDir(dir)
-  }, [filePickerOpen, filePickerDir, cwd, loadPickerDir])
+  }, [addMenuOpen, filePickerDir, cwd, hasProjectCwd, loadPickerDir])
 
   const insertFileMention = (fullPath: string) => {
     const cleanCwd = cwd.replace(/\/+$/, '')
@@ -378,7 +371,7 @@ export function ChatComposer({
     const prefixSpace = draft.length > 0 && !/\s$/.test(draft) ? ' ' : ''
     const next = `${draft}${prefixSpace}@${rel} `
     onDraftChange(next)
-    setFilePickerOpen(false)
+    setAddMenuOpen(false)
     setFilePickerQuery('')
     requestAnimationFrame(() => {
       const el = taRef.current
@@ -434,7 +427,7 @@ export function ChatComposer({
     const el = taRef.current
     if (!el) return
     el.style.height = 'auto'
-    el.style.height = `${Math.min(MAX_TEXTAREA_HEIGHT, Math.max(46, el.scrollHeight))}px`
+    el.style.height = `${Math.min(MAX_TEXTAREA_HEIGHT, Math.max(44, el.scrollHeight))}px`
   }, [draft])
 
   // Inline slash completion when typing `/` at start of draft (single token, no newline)
@@ -537,18 +530,11 @@ export function ChatComposer({
 
   const effectivePlaceholder = useMemo(() => {
     if (placeholder) return placeholder
-    if (busy) return '运行中… 可输入补充消息，或点击停止'
-    if (waiting) return '等待交互确认…'
-    if (providerLabel) return `向 ${providerLabel} 发送消息… 输入 / 查看命令`
+    if (busy) return '运行中… 可输入补充消息，或点击右侧停止'
+    if (waiting) return '等待确认…'
+    if (providerLabel) return `向 ${providerLabel} 发送消息…`
     return '输入消息… Enter 发送，Shift+Enter 换行'
   }, [placeholder, busy, waiting, providerLabel])
-
-  const structuredSupported = provider === 'claude' || provider === 'agy'
-  const canShowHandoff = writable && !!onHandoff && (structuredSupported || provider === 'codex')
-  const hasSessionId = Boolean(providerSessionId)
-  const canResumeStructured = structuredSupported && runtime !== 'structured' && hasSessionId
-  const canForkStructured = structuredSupported && hasSessionId
-  const canHandoffToTmux = runtime === 'structured' && hasSessionId
 
   const hasTmuxPrompt = Boolean(
     promptScreen && ((promptScreen.opts && promptScreen.opts.length > 0) || promptScreen.setup),
@@ -561,64 +547,10 @@ export function ChatComposer({
     return singleLine.length > 64 ? `${singleLine.slice(0, 64)}…` : singleLine
   }, [trimmedTerminalDraft])
 
-  const pillText = [providerLabel, runtimeLabel].filter(Boolean).join(' · ')
   const canSend =
     (draft.trim().length > 0 || readyAttachments.length > 0) && !sending && !uploadingAny
-
-  const displayOptionsMenu = (
-    <DropdownMenu>
-      <Hint label="显示与刷新">
-        <DropdownMenuTrigger asChild>
-          <button
-            type="button"
-            aria-label="显示与刷新"
-            className="flex size-8 shrink-0 items-center justify-center rounded-lg text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground"
-          >
-            <SlidersHorizontal className="size-4" />
-          </button>
-        </DropdownMenuTrigger>
-      </Hint>
-      <DropdownMenuContent side="top" align="start" sideOffset={6} className="w-44">
-        <DropdownMenuLabel>显示选项</DropdownMenuLabel>
-        <DropdownMenuSeparator />
-        {onToggleShowThinking && (
-          <DropdownMenuCheckboxItem
-            checked={showThinking}
-            onCheckedChange={(v) => onToggleShowThinking(!!v)}
-          >
-            <Brain className="size-3.5" />
-            <span>默认展开思考</span>
-          </DropdownMenuCheckboxItem>
-        )}
-        {onToggleAutoExpandTools && (
-          <DropdownMenuCheckboxItem
-            checked={autoExpandTools}
-            onCheckedChange={(v) => onToggleAutoExpandTools(!!v)}
-          >
-            <Wrench className="size-3.5" />
-            <span>自动展开工具</span>
-          </DropdownMenuCheckboxItem>
-        )}
-        {(onRefresh || (hasMore && onLoadOlder)) && <DropdownMenuSeparator />}
-        {hasMore && onLoadOlder && (
-          <DropdownMenuItem disabled={loadingMore} onSelect={onLoadOlder}>
-            {loadingMore ? (
-              <Loader2 className="size-3.5 animate-spin" />
-            ) : (
-              <ChevronUp className="size-3.5" />
-            )}
-            <span>加载更早消息</span>
-          </DropdownMenuItem>
-        )}
-        {onRefresh && (
-          <DropdownMenuItem onSelect={onRefresh}>
-            <RotateCw className={cn('size-3.5', loading && 'animate-spin')} />
-            <span>刷新对话</span>
-          </DropdownMenuItem>
-        )}
-      </DropdownMenuContent>
-    </DropdownMenu>
-  )
+  const permLabel = fmtPermissionMode(permissionMode)
+  const hasContextChips = Boolean(model || permLabel)
 
   return (
     <div
@@ -643,7 +575,7 @@ export function ChatComposer({
 
         {/* Docked live tmux interactive prompt */}
         {hasTmuxPrompt && promptScreen && onPromptOption && (
-          <div className="rounded-xl border border-[var(--warn)]/30 bg-[var(--warn-bg)]/50 px-3.5 py-2.5">
+          <div className="rounded-2xl border border-[var(--warn)]/30 bg-[var(--warn-bg)]/50 px-3.5 py-2.5">
             <div className="flex items-start gap-2">
               <ShieldAlert className="mt-0.5 size-4 shrink-0 text-[var(--warn)]" />
               <div className="min-w-0 flex-1">
@@ -652,7 +584,7 @@ export function ChatComposer({
                     (promptScreen.setup ? '终端需要交互确认' : '终端等待选择')}
                 </div>
                 {promptScreen.detail && (
-                  <pre className="scrollbar-sleek mt-1.5 max-h-36 overflow-auto rounded-lg border border-chat-code-border bg-chat-code-surface px-2.5 py-2 font-mono text-[11.5px] leading-[1.5] whitespace-pre-wrap break-words text-chat-foreground">
+                  <pre className="scrollbar-sleek mt-1.5 max-h-36 overflow-auto rounded-xl border border-chat-code-border bg-chat-code-surface px-2.5 py-2 font-mono text-[11.5px] leading-[1.5] whitespace-pre-wrap break-words text-chat-foreground">
                     {promptScreen.detail}
                   </pre>
                 )}
@@ -666,7 +598,7 @@ export function ChatComposer({
                       disabled={!writable || promptSubmitting}
                       onClick={() => onPromptOption('allow', opt.n)}
                       className={cn(
-                        'h-7 gap-1.5 rounded-lg text-xs',
+                        'h-7 gap-1.5 text-xs',
                         idx === 0 && 'bg-foreground text-background hover:bg-foreground/90',
                       )}
                     >
@@ -681,7 +613,7 @@ export function ChatComposer({
                     variant="outline"
                     disabled={!writable || promptSubmitting}
                     onClick={() => onPromptOption('deny', 'Escape')}
-                    className="h-7 rounded-lg font-mono text-xs"
+                    className="h-7 font-mono text-xs"
                   >
                     Esc
                   </Button>
@@ -691,7 +623,7 @@ export function ChatComposer({
                       size="sm"
                       variant="ghost"
                       onClick={onSwitchToTerminal}
-                      className="ml-auto h-7 gap-1 rounded-lg px-2 text-xs text-chat-foreground-faint hover:text-chat-foreground"
+                      className="ml-auto h-7 gap-1 px-2 text-xs text-chat-foreground-faint hover:text-chat-foreground"
                     >
                       <Terminal className="size-3.5" />
                       切到终端
@@ -710,7 +642,7 @@ export function ChatComposer({
 
         {/* Docked single-row terminal draft pill strip */}
         {showTerminalDraft && (
-          <div className="flex items-center gap-2 rounded-xl border border-chat-composer-border bg-chat-composer-surface/85 px-3 py-1.5 text-xs">
+          <div className="flex items-center gap-2 rounded-2xl border border-chat-composer-border bg-chat-composer-surface/85 px-3.5 py-1.5 text-xs">
             <span className="min-w-0 flex-1 truncate text-chat-foreground-faint">
               <span>终端未发送: </span>
               <span className="font-mono text-chat-foreground" title={trimmedTerminalDraft}>
@@ -723,7 +655,7 @@ export function ChatComposer({
                   type="button"
                   disabled={!writable || draftActionBusy !== null}
                   onClick={onSendTerminalDraft}
-                  className="inline-flex h-6 items-center gap-1 rounded-md bg-foreground px-2 text-[11px] font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-45"
+                  className="inline-flex h-6 items-center gap-1 rounded-full bg-foreground px-2.5 text-[11px] font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-45"
                 >
                   {draftActionBusy === 'send' ? (
                     <Loader2 className="size-3 animate-spin" />
@@ -738,7 +670,7 @@ export function ChatComposer({
                   type="button"
                   disabled={!writable || draftActionBusy !== null}
                   onClick={onPullTerminalDraft}
-                  className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground disabled:opacity-45"
+                  className="inline-flex h-6 items-center gap-1 rounded-full px-2 text-[11px] text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground disabled:opacity-45"
                 >
                   {draftActionBusy === 'pull' ? (
                     <Loader2 className="size-3 animate-spin" />
@@ -755,7 +687,7 @@ export function ChatComposer({
                   onClick={onClearTerminalDraft}
                   aria-label="清空终端草稿"
                   title="清空终端草稿"
-                  className="flex size-6 items-center justify-center rounded-md text-chat-foreground-faint transition-colors hover:bg-accent hover:text-destructive disabled:opacity-45"
+                  className="flex size-6 items-center justify-center rounded-full text-chat-foreground-faint transition-colors hover:bg-accent hover:text-destructive disabled:opacity-45"
                 >
                   {draftActionBusy === 'clear' ? (
                     <Loader2 className="size-3 animate-spin" />
@@ -768,41 +700,34 @@ export function ChatComposer({
           </div>
         )}
 
-        {/* Floating composer card (or read-only bar) */}
+        {/* Floating composer card (or sleek read-only bar) */}
         {!writable ? (
-          <div className="flex items-center justify-between gap-2 rounded-2xl border border-chat-composer-border bg-chat-composer-surface px-4 py-2.5 text-[13px] text-chat-foreground-faint shadow-xs">
+          <div className="flex items-center justify-between gap-2 rounded-full border border-chat-composer-border bg-chat-composer-surface px-4 py-2 text-[13px] text-chat-foreground-faint shadow-xs">
             <div className="flex min-w-0 items-center gap-2">
-              <Lock className="size-4 shrink-0" />
+              <Lock className="size-3.5 shrink-0 opacity-75" />
               <span className="truncate">当前会话为只读模式</span>
-              {pillText && (
-                <span className="hidden truncate text-xs opacity-75 @[420px]:inline">· {pillText}</span>
-              )}
             </div>
-            <div className="flex shrink-0 items-center gap-1">
-              {usage && <ContextUsageRing contextPct={contextPct} usage={usage} />}
-              {displayOptionsMenu}
-              {onSwitchToTerminal && (
-                <button
-                  type="button"
-                  onClick={onSwitchToTerminal}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium text-chat-foreground transition-colors hover:bg-accent"
-                >
-                  <Terminal className="size-4" />
-                  <span>查看终端</span>
-                </button>
-              )}
-            </div>
+            {onSwitchToTerminal && (
+              <button
+                type="button"
+                onClick={onSwitchToTerminal}
+                className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-3 text-xs font-medium text-chat-foreground transition-colors hover:bg-accent"
+              >
+                <Terminal className="size-3.5" />
+                <span>查看终端</span>
+              </button>
+            )}
           </div>
         ) : (
           <div className="relative">
             {/* Inline `/` autocomplete menu */}
             {inlineSlashOpen && (
-              <div className="absolute right-0 bottom-full left-0 z-20 mb-1.5 overflow-hidden rounded-xl border border-border bg-popover p-1 shadow-md">
+              <div className="absolute right-0 bottom-full left-0 z-20 mb-2 overflow-hidden rounded-[14px] border border-border/80 bg-popover/96 p-1.5 shadow-[0_14px_38px_-12px_rgba(0,0,0,0.45)] backdrop-blur-md dark:border-white/[0.1]">
                 {filteredSlashCommands.map((item, idx) => (
                   <div
                     key={item.cmd}
                     className={cn(
-                      'flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs transition-colors',
+                      'flex items-center justify-between gap-2 rounded-[9px] px-2.5 py-1.5 text-xs transition-colors',
                       idx === clampedSlashIdx
                         ? 'bg-accent text-accent-foreground'
                         : 'text-popover-foreground hover:bg-accent/60',
@@ -822,7 +747,7 @@ export function ChatComposer({
                         type="button"
                         onMouseDown={(e) => e.preventDefault()}
                         onClick={() => applySlashCommand(item.cmd, true)}
-                        className="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-background hover:text-foreground"
+                        className="shrink-0 rounded-full px-2 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-background hover:text-foreground"
                       >
                         运行
                       </button>
@@ -841,7 +766,7 @@ export function ChatComposer({
               onDrop={handleDrop}
             >
               {dragActive && (
-                <div className="pointer-events-none absolute inset-1 z-20 flex items-center justify-center gap-2 rounded-[14px] border border-dashed border-[var(--brand)] bg-background/85 text-xs font-medium text-foreground backdrop-blur-xs">
+                <div className="pointer-events-none absolute inset-1 z-20 flex items-center justify-center gap-2 rounded-[18px] border border-dashed border-[var(--brand)] bg-background/85 text-xs font-medium text-foreground backdrop-blur-xs">
                   <Paperclip className="size-4 text-[var(--brand)]" />
                   <span>松开添加文件或图片到对话</span>
                 </div>
@@ -849,15 +774,15 @@ export function ChatComposer({
               <div className="agy-composer-card flex flex-col">
                 {/* Attached files / media preview strip */}
                 {attachments.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1.5 px-3 pt-2.5">
+                  <div className="flex flex-wrap items-center gap-1.5 px-3.5 pt-3">
                     {attachments.map((att) => (
                       <div
                         key={att.id}
                         className={cn(
-                          'flex max-w-[220px] items-center gap-1.5 rounded-lg border px-2 py-1 text-[11.5px]',
+                          'flex max-w-[220px] items-center gap-2 rounded-xl border px-2 py-1.5 text-[11.5px]',
                           att.error
                             ? 'border-destructive/40 bg-destructive/5 text-destructive'
-                            : 'border-border/70 bg-foreground/[0.04] text-foreground',
+                            : 'border-border/70 bg-foreground/[0.035] text-foreground dark:border-white/[0.08] dark:bg-white/[0.04]',
                         )}
                         title={att.error || att.remotePath || att.name}
                       >
@@ -865,7 +790,7 @@ export function ChatComposer({
                           <img
                             src={att.previewUrl}
                             alt={att.name}
-                            className="size-7 shrink-0 rounded object-cover"
+                            className="size-7 shrink-0 rounded-lg object-cover"
                           />
                         ) : att.isImage ? (
                           <ImageIcon className="size-3.5 shrink-0 text-rose-400" />
@@ -889,7 +814,7 @@ export function ChatComposer({
                             type="button"
                             onClick={() => removeAttachment(att.id)}
                             aria-label={`移除 ${att.name}`}
-                            className="text-muted-foreground hover:text-foreground flex size-4 shrink-0 items-center justify-center rounded"
+                            className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-5 shrink-0 items-center justify-center rounded-full transition-colors"
                           >
                             <X className="size-3" />
                           </button>
@@ -900,387 +825,303 @@ export function ChatComposer({
                 )}
 
                 <textarea
-                ref={taRef}
-                rows={1}
-                value={draft}
-                onChange={(e) => {
-                  onDraftChange(e.target.value)
-                  setSlashIndex(0)
-                }}
-                onKeyDown={handleKeyDown}
-                onPaste={handlePaste}
-                onCompositionStart={() => {
-                  composingRef.current = true
-                }}
-                onCompositionEnd={() => {
-                  composingRef.current = false
-                }}
-                enterKeyHint="send"
-                placeholder={effectivePlaceholder}
-                aria-label="对话输入框"
-                className="scrollbar-sleek block max-h-40 min-h-[48px] w-full resize-none bg-transparent px-4 pt-3.5 pb-1.5 text-[16px] leading-relaxed text-chat-foreground-strong placeholder:text-chat-foreground-faint/80 outline-none sm:text-[14.5px]"
-              />
-              <input
-                ref={fileInputRef}
-                type="file"
-                multiple
-                hidden
-                onChange={(e) => {
-                  const files = Array.from(e.target.files || [])
-                  e.target.value = ''
-                  if (files.length) void uploadAttachedFiles(files)
-                }}
-              />
+                  ref={taRef}
+                  rows={1}
+                  value={draft}
+                  onChange={(e) => {
+                    onDraftChange(e.target.value)
+                    setSlashIndex(0)
+                  }}
+                  onKeyDown={handleKeyDown}
+                  onPaste={handlePaste}
+                  onCompositionStart={() => {
+                    composingRef.current = true
+                  }}
+                  onCompositionEnd={() => {
+                    composingRef.current = false
+                  }}
+                  enterKeyHint="send"
+                  placeholder={effectivePlaceholder}
+                  aria-label="对话输入框"
+                  className="scrollbar-sleek block max-h-40 min-h-[46px] w-full resize-none bg-transparent px-4 pt-3.5 pb-1 text-[16px] leading-relaxed text-chat-foreground-strong placeholder:text-chat-foreground-faint/75 outline-none sm:text-[14.5px]"
+                />
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  hidden
+                  onChange={(e) => {
+                    const files = Array.from(e.target.files || [])
+                    e.target.value = ''
+                    if (files.length) void uploadAttachedFiles(files)
+                  }}
+                />
 
-              {/* Bottom toolbar inside composer */}
-              <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
-                <div className="flex min-w-0 items-center gap-1">
-                  {/* Quiet Provider & runtime pill — clicking opens BindingBadge provenance popover */}
-                  {pillText && (
-                    <BindingBadge
-                      provider={provider}
-                      runtime={runtime}
-                      providerSessionId={providerSessionId}
-                      bindingSource={bindingSource}
-                      bindingVerified={bindingVerified}
-                      paneId={paneId}
-                      sessionTitle={sessionTitle}
-                      subagentCount={subagents.length}
-                      trigger={
-                        <button
-                          type="button"
-                          data-chat-binding-badge=""
-                          className="inline-flex h-8 max-w-[180px] items-center gap-2 rounded-lg px-2 text-[12.5px] text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground select-none"
-                          title={bindingSource ? `${pillText} · 点击查看会话绑定详情` : pillText}
-                        >
-                          <span
-                            className={cn(
-                              'relative inline-block size-2 shrink-0 rounded-full',
-                              busy && 'bg-[var(--st-busy)] text-[var(--st-busy)] kore-pulse',
-                              !busy && waiting && 'bg-[var(--st-waiting)] kore-blink',
-                              !busy && !waiting && 'bg-[var(--st-idle)]/70',
-                            )}
-                          />
-                          <span className="truncate">{pillText}</span>
-                        </button>
-                      }
-                    />
-                  )}
-
-                  {/* Live active model micro-pill (clicking opens quick model/control command) */}
-                  {usage?.model && (
-                    <Hint label="切换模型">
-                      <button
-                        type="button"
-                        onClick={() => applySlashCommand('/model', false)}
-                        className="hidden max-w-[160px] shrink-0 truncate rounded-md bg-foreground/[0.045] px-2 py-0.5 font-mono text-[11px] text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground @[520px]:inline-block"
+                {/* Minimal modern composer toolbar: [+] [/] | Model · Mode .......... [↑ / ■] */}
+                <div className="flex items-center justify-between gap-2 px-2.5 pb-2.5 pt-1">
+                  <div className="flex min-w-0 items-center gap-1">
+                    {/* Unified `+` Add Context button (Upload file/media + @ Project file mention) */}
+                    {(canAttach || hasProjectCwd) && (
+                      <Popover
+                        open={addMenuOpen}
+                        onOpenChange={(open) => {
+                          setAddMenuOpen(open)
+                          if (open && hasProjectCwd) {
+                            setFilePickerDir(cwd)
+                            setFilePickerQuery('')
+                          }
+                        }}
                       >
-                        {usage.model}
-                      </button>
-                    </Hint>
-                  )}
-
-                  {/* Permission mode chip */}
-                  {permissionMode && (
-                    <span
-                      className="hidden max-w-32 shrink-0 truncate rounded-md bg-muted/70 px-2 py-0.5 text-xs text-chat-foreground-faint @[580px]:inline-block"
-                      title={`权限模式: ${permissionMode}`}
-                    >
-                      {permissionMode}
-                    </span>
-                  )}
-
-                  {/* Foreground non-agent process indicator */}
-                  {awayCmd && (
-                    <span
-                      className="hidden max-w-28 shrink-0 truncate rounded-md bg-[var(--warn-bg)] px-2 py-0.5 font-mono text-xs text-[var(--warn)] @[640px]:inline-block"
-                      title={`终端前台运行: ${awayCmd}`}
-                    >
-                      {awayCmd}
-                    </span>
-                  )}
-
-                  {/* Upload local file / image / media */}
-                  {canAttach && (
-                    <Hint label="添加附件">
-                      <button
-                        type="button"
-                        onClick={() => fileInputRef.current?.click()}
-                        aria-label="添加文件或媒体"
-                        className="flex size-8 shrink-0 items-center justify-center rounded-lg text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground"
-                      >
-                        <Paperclip className="size-4" />
-                      </button>
-                    </Hint>
-                  )}
-
-                  {/* `@` Project file mention picker */}
-                  {nodeIp && cwd && cwd.startsWith('/') && (
-                    <Popover
-                      open={filePickerOpen}
-                      onOpenChange={(open) => {
-                        setFilePickerOpen(open)
-                        if (open) {
-                          setFilePickerDir(cwd)
-                          setFilePickerQuery('')
-                        }
-                      }}
-                    >
-                      <Hint label="引用文件" shortcut="@">
-                        <PopoverTrigger asChild>
-                          <button
-                            type="button"
-                            aria-label="引用项目文件"
-                            className="flex size-8 shrink-0 items-center justify-center rounded-lg text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground"
-                          >
-                            <AtSign className="size-4" />
-                          </button>
-                        </PopoverTrigger>
-                      </Hint>
-                      <PopoverContent side="top" align="start" sideOffset={8} className="w-72 p-1.5">
-                        <div className="flex items-center gap-1 border-b border-border/60 px-1.5 pb-1.5">
-                          <input
-                            value={filePickerQuery}
-                            onChange={(e) => setFilePickerQuery(e.target.value)}
-                            placeholder="搜索当前目录文件…"
-                            autoFocus
-                            className="min-w-0 flex-1 bg-transparent px-1 text-xs text-foreground placeholder:text-muted-foreground outline-none"
-                          />
-                          {filePickerDir && filePickerDir !== cwd && (
+                        <Hint label="添加附件或文件">
+                          <PopoverTrigger asChild>
+                            <button
+                              type="button"
+                              aria-label="添加附件或引用文件"
+                              className="flex size-8 shrink-0 items-center justify-center rounded-full text-chat-foreground-faint transition-colors hover:bg-foreground/[0.07] hover:text-chat-foreground"
+                            >
+                              <Plus className="size-[17px]" strokeWidth={1.9} />
+                            </button>
+                          </PopoverTrigger>
+                        </Hint>
+                        <PopoverContent side="top" align="start" sideOffset={10} className="w-72 p-1.5">
+                          {canAttach && (
                             <button
                               type="button"
                               onClick={() => {
-                                const parent = filePickerDir.slice(0, filePickerDir.lastIndexOf('/'))
-                                setFilePickerDir(parent.length >= cwd.length ? parent : cwd)
+                                setAddMenuOpen(false)
+                                fileInputRef.current?.click()
                               }}
-                              className="rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground"
+                              className="flex w-full items-center gap-2.5 rounded-[10px] px-2.5 py-2 text-left text-[12.5px] font-medium text-foreground transition-colors hover:bg-accent"
                             >
-                              上级
+                              <span className="flex size-6 shrink-0 items-center justify-center rounded-full bg-foreground/[0.06] text-foreground/85">
+                                <ImagePlus className="size-3.5" />
+                              </span>
+                              <span className="min-w-0 flex-1">上传图片或文件</span>
+                              <span className="shrink-0 font-mono text-[10px] text-muted-foreground/75">
+                                ⌘V / 拖拽
+                              </span>
                             </button>
                           )}
-                        </div>
-                        <div className="scrollbar-sleek mt-1 max-h-56 overflow-y-auto">
-                          {filePickerLoading ? (
-                            <div className="flex items-center justify-center gap-1.5 py-6 text-xs text-muted-foreground">
-                              <Loader2 className="size-3.5 animate-spin" />
-                              <span>读取中…</span>
-                            </div>
-                          ) : filteredPickerEntries.length === 0 ? (
-                            <div className="py-6 text-center text-xs text-muted-foreground">
-                              无匹配文件
-                            </div>
-                          ) : (
-                            filteredPickerEntries.slice(0, 60).map((entry) => {
-                              const full =
-                                (filePickerDir || cwd).replace(/\/+$/, '') + '/' + entry.name
-                              return (
-                                <button
-                                  key={entry.name}
-                                  type="button"
-                                  onClick={() => {
-                                    if (entry.kind === 'dir') {
-                                      setFilePickerDir(full)
-                                      setFilePickerQuery('')
-                                    } else {
-                                      insertFileMention(full)
-                                    }
-                                  }}
-                                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent"
-                                >
-                                  {entry.kind === 'dir' ? (
-                                    <Folder className="size-3.5 shrink-0 text-sky-400" />
-                                  ) : (
-                                    <FileIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                                  )}
-                                  <span className="min-w-0 flex-1 truncate font-mono">
-                                    {entry.name}
-                                  </span>
-                                  {entry.kind === 'dir' && (
-                                    <ChevronRight className="size-3 shrink-0 text-muted-foreground/60" />
-                                  )}
-                                </button>
-                              )
-                            })
+
+                          {hasProjectCwd && (
+                            <>
+                              {canAttach && (
+                                <div className="my-1.5 h-px bg-border/60 dark:bg-white/[0.08]" />
+                              )}
+                              <div className="flex items-center gap-1.5 px-2 pt-0.5 pb-1">
+                                <input
+                                  value={filePickerQuery}
+                                  onChange={(e) => setFilePickerQuery(e.target.value)}
+                                  placeholder="引用项目文件 (@)…"
+                                  className="h-7 min-w-0 flex-1 rounded-lg bg-foreground/[0.04] px-2 text-xs text-foreground placeholder:text-muted-foreground/75 outline-none dark:bg-white/[0.05]"
+                                />
+                                {filePickerDir && filePickerDir !== cwd && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const parent = filePickerDir.slice(
+                                        0,
+                                        filePickerDir.lastIndexOf('/'),
+                                      )
+                                      setFilePickerDir(parent.length >= cwd.length ? parent : cwd)
+                                    }}
+                                    className="shrink-0 rounded-full px-2 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                                  >
+                                    上级
+                                  </button>
+                                )}
+                              </div>
+                              <div className="scrollbar-sleek max-h-52 overflow-y-auto px-0.5 pb-0.5">
+                                {filePickerLoading ? (
+                                  <div className="flex items-center justify-center gap-1.5 py-5 text-xs text-muted-foreground">
+                                    <Loader2 className="size-3.5 animate-spin" />
+                                    <span>读取中…</span>
+                                  </div>
+                                ) : filteredPickerEntries.length === 0 ? (
+                                  <div className="py-5 text-center text-xs text-muted-foreground">
+                                    无匹配文件
+                                  </div>
+                                ) : (
+                                  filteredPickerEntries.slice(0, 60).map((entry) => {
+                                    const full =
+                                      (filePickerDir || cwd).replace(/\/+$/, '') + '/' + entry.name
+                                    return (
+                                      <button
+                                        key={entry.name}
+                                        type="button"
+                                        onClick={() => {
+                                          if (entry.kind === 'dir') {
+                                            setFilePickerDir(full)
+                                            setFilePickerQuery('')
+                                          } else {
+                                            insertFileMention(full)
+                                          }
+                                        }}
+                                        className="flex w-full items-center gap-2 rounded-[9px] px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent"
+                                      >
+                                        {entry.kind === 'dir' ? (
+                                          <Folder className="size-3.5 shrink-0 text-sky-400" />
+                                        ) : (
+                                          <FileIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                                        )}
+                                        <span className="min-w-0 flex-1 truncate font-mono">
+                                          {entry.name}
+                                        </span>
+                                        {entry.kind === 'dir' && (
+                                          <ChevronRight className="size-3 shrink-0 text-muted-foreground/60" />
+                                        )}
+                                      </button>
+                                    )
+                                  })
+                                )}
+                              </div>
+                            </>
                           )}
+                        </PopoverContent>
+                      </Popover>
+                    )}
+
+                    {/* Semantically accurate `/` Slash Command button */}
+                    <Popover open={slashPopoverOpen} onOpenChange={setSlashPopoverOpen}>
+                      <Hint label="快捷命令" shortcut="/">
+                        <PopoverTrigger asChild>
+                          <button
+                            type="button"
+                            aria-label="斜杠命令"
+                            className="flex size-8 shrink-0 items-center justify-center rounded-full text-chat-foreground-faint transition-colors hover:bg-foreground/[0.07] hover:text-chat-foreground"
+                          >
+                            <SlashCommandSvg className="size-[16px]" />
+                          </button>
+                        </PopoverTrigger>
+                      </Hint>
+                      <PopoverContent side="top" align="start" sideOffset={10} className="w-64 p-1.5">
+                        <div className="px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
+                          {provider === 'agy'
+                            ? 'AGY 快捷命令'
+                            : provider === 'codex'
+                              ? 'Codex / DUCX 快捷命令'
+                              : '快捷命令'}
+                        </div>
+                        <div className="flex flex-col gap-0.5">
+                          {slashCommands.map((item) => (
+                            <div
+                              key={item.cmd}
+                              className="flex items-center justify-between gap-2 rounded-[9px] px-2.5 py-1.5 text-xs transition-colors hover:bg-accent"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => applySlashCommand(item.cmd, false)}
+                                className="flex min-w-0 flex-1 flex-col text-left"
+                              >
+                                <span className="font-mono font-medium text-foreground">
+                                  {item.cmd}
+                                </span>
+                                <span className="truncate text-[11px] text-muted-foreground">
+                                  {item.desc}
+                                </span>
+                              </button>
+                              {item.instant && (
+                                <button
+                                  type="button"
+                                  onClick={() => applySlashCommand(item.cmd, true)}
+                                  className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-background hover:text-foreground"
+                                >
+                                  运行
+                                </button>
+                              )}
+                            </div>
+                          ))}
                         </div>
                       </PopoverContent>
                     </Popover>
-                  )}
 
-                  {/* Slash command menu */}
-                  <Popover open={slashPopoverOpen} onOpenChange={setSlashPopoverOpen}>
-                    <Hint label="快捷命令" shortcut="/">
-                      <PopoverTrigger asChild>
-                        <button
-                          type="button"
-                          aria-label="斜杠命令"
-                          className="flex size-8 shrink-0 items-center justify-center rounded-full text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground"
-                        >
-                          <Plus className="size-4" />
-                        </button>
-                      </PopoverTrigger>
-                    </Hint>
-                    <PopoverContent side="top" align="start" sideOffset={8} className="w-64 p-1.5">
-                      <div className="px-2 py-1 text-[11px] font-medium text-muted-foreground">
-                        {provider === 'agy'
-                          ? 'AGY 快捷命令'
-                          : provider === 'codex'
-                            ? 'Codex / DUCX 快捷命令'
-                            : '快捷命令'}
-                      </div>
-                      <div className="flex flex-col gap-0.5">
-                        {slashCommands.map((item) => (
-                          <div
-                            key={item.cmd}
-                            className="flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-xs transition-colors hover:bg-accent"
-                          >
+                    {/* Active Model & Execution Mode pills (only what governs the next message) */}
+                    {hasContextChips && (
+                      <>
+                        <span className="mx-0.5 h-3.5 w-px shrink-0 bg-border/60" aria-hidden />
+
+                        {model && (
+                          <Hint label="切换模型">
                             <button
                               type="button"
-                              onClick={() => applySlashCommand(item.cmd, false)}
-                              className="flex min-w-0 flex-1 flex-col text-left"
+                              onClick={() => applySlashCommand('/model', false)}
+                              className="inline-flex h-7 max-w-[180px] shrink-0 items-center gap-1 rounded-full px-2.5 font-mono text-[11.5px] text-chat-foreground-faint transition-colors hover:bg-foreground/[0.06] hover:text-chat-foreground"
                             >
-                              <span className="font-mono font-medium text-foreground">{item.cmd}</span>
-                              <span className="truncate text-[11px] text-muted-foreground">
-                                {item.desc}
-                              </span>
+                              <Sparkles className="size-3 shrink-0 opacity-65" />
+                              <span className="truncate">{model}</span>
+                              <ChevronDown className="size-3 shrink-0 opacity-50" />
                             </button>
-                            {item.instant && (
-                              <button
-                                type="button"
-                                onClick={() => applySlashCommand(item.cmd, true)}
-                                className="shrink-0 rounded-md px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-background hover:text-foreground"
-                              >
-                                运行
-                              </button>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    </PopoverContent>
-                  </Popover>
+                          </Hint>
+                        )}
 
-                  {/* Compact Handoff dropdown */}
-                  {canShowHandoff && (
-                    <DropdownMenu>
-                      <Hint label="运行时交接">
-                        <DropdownMenuTrigger asChild>
-                          <button
-                            type="button"
-                            disabled={handoffing}
-                            aria-label="运行时交接"
-                            className={cn(
-                              'flex size-8 shrink-0 items-center justify-center rounded-lg text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground disabled:opacity-50',
-                              !hasSessionId && 'opacity-55',
-                            )}
+                        {permLabel && (
+                          <span
+                            className="hidden h-7 max-w-32 shrink-0 items-center gap-1 truncate rounded-full bg-foreground/[0.045] px-2.5 text-[11px] font-medium text-chat-foreground-faint @[460px]:inline-flex dark:bg-white/[0.055]"
+                            title={`权限模式: ${permissionMode}`}
                           >
-                            {handoffing ? (
-                              <Loader2 className="size-4 animate-spin" />
-                            ) : (
-                              <ArrowRightLeft className="size-4" />
-                            )}
-                          </button>
-                        </DropdownMenuTrigger>
+                            <Shield className="size-3 shrink-0 opacity-65" />
+                            <span className="truncate">{permLabel}</span>
+                          </span>
+                        )}
+                      </>
+                    )}
+                  </div>
+
+                  {/* Right: ONLY primary Send / Stop circular action */}
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {busy && onCancel && !canSend ? (
+                      <Hint label="停止生成">
+                        <button
+                          type="button"
+                          onClick={onCancel}
+                          disabled={cancelling}
+                          aria-label="停止当前轮次"
+                          className="flex size-8 items-center justify-center rounded-full bg-foreground text-background transition-all hover:opacity-85 active:scale-[0.96] disabled:opacity-50"
+                        >
+                          {cancelling ? (
+                            <Loader2 className="size-4 animate-spin" />
+                          ) : (
+                            <Square className="size-3 fill-current" />
+                          )}
+                        </button>
                       </Hint>
-                      <DropdownMenuContent side="top" align="start" sideOffset={6} className="w-56">
-                        <DropdownMenuLabel>运行时交接</DropdownMenuLabel>
-                        {!hasSessionId && (
-                          <p className="px-2 pb-1.5 text-[11px] leading-snug text-muted-foreground">
-                            当前会话尚未绑定 provider_session_id，完成一轮对话后即可交接。
-                          </p>
+                    ) : (
+                      <>
+                        {busy && onCancel && (
+                          <Hint label="停止生成">
+                            <button
+                              type="button"
+                              onClick={onCancel}
+                              disabled={cancelling}
+                              aria-label="停止当前轮次"
+                              className="flex size-8 items-center justify-center rounded-full border border-border/80 text-chat-foreground transition-colors hover:bg-accent disabled:opacity-50"
+                            >
+                              {cancelling ? (
+                                <Loader2 className="size-3.5 animate-spin" />
+                              ) : (
+                                <Square className="size-3 fill-current" />
+                              )}
+                            </button>
+                          </Hint>
                         )}
-                        <DropdownMenuSeparator />
-                        {runtime !== 'structured' && (
-                          <DropdownMenuItem
-                            disabled={!canResumeStructured}
-                            onSelect={() => onHandoff?.('structured', 'resume')}
-                          >
-                            <MessageSquare className="size-3.5" />
-                            <span>继续为原生对话</span>
-                          </DropdownMenuItem>
-                        )}
-                        {structuredSupported && (
-                          <DropdownMenuItem
-                            disabled={!canForkStructured}
-                            onSelect={() => onHandoff?.('structured', 'fork')}
-                          >
-                            <GitFork className="size-3.5" />
-                            <span>Fork 原生对话</span>
-                          </DropdownMenuItem>
-                        )}
-                        {runtime === 'structured' && (
-                          <DropdownMenuItem
-                            disabled={!canHandoffToTmux}
-                            onSelect={() => onHandoff?.('tmux', 'resume')}
-                          >
-                            <Terminal className="size-3.5" />
-                            <span>交接到终端</span>
-                          </DropdownMenuItem>
-                        )}
-                      </DropdownMenuContent>
-                    </DropdownMenu>
-                  )}
-
-                  {/* Display preferences & refresh */}
-                  {displayOptionsMenu}
+                        <button
+                          type="button"
+                          onClick={submit}
+                          disabled={!canSend}
+                          aria-label="发送消息"
+                          title="发送 (Enter)"
+                          className="flex size-8 items-center justify-center rounded-full bg-foreground text-background transition-all hover:opacity-90 active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-25"
+                        >
+                          {sending ? (
+                            <Loader2 className="size-4 animate-spin" />
+                          ) : (
+                            <ArrowUp className="size-4.5" strokeWidth={2.25} />
+                          )}
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
-
-                {/* Right controls: ContextUsageRing + primary circular Send/Stop */}
-                <div className="flex shrink-0 items-center gap-1.5">
-                  {usage && <ContextUsageRing contextPct={contextPct} usage={usage} />}
-
-                  {busy && onCancel && !canSend ? (
-                    <Hint label="停止当前轮次">
-                      <button
-                        type="button"
-                        onClick={onCancel}
-                        disabled={cancelling}
-                        aria-label="停止当前轮次"
-                        className="flex size-8 items-center justify-center rounded-full bg-foreground text-background transition-all hover:opacity-85 active:scale-[0.96] disabled:opacity-50"
-                      >
-                        {cancelling ? (
-                          <Loader2 className="size-4 animate-spin" />
-                        ) : (
-                          <Square className="size-3 fill-current" />
-                        )}
-                      </button>
-                    </Hint>
-                  ) : (
-                    <>
-                      {busy && onCancel && (
-                        <Hint label="停止当前轮次">
-                          <button
-                            type="button"
-                            onClick={onCancel}
-                            disabled={cancelling}
-                            aria-label="停止当前轮次"
-                            className="flex size-8 items-center justify-center rounded-full border border-border text-chat-foreground transition-colors hover:bg-accent disabled:opacity-50"
-                          >
-                            {cancelling ? (
-                              <Loader2 className="size-3.5 animate-spin" />
-                            ) : (
-                              <Square className="size-3 fill-current" />
-                            )}
-                          </button>
-                        </Hint>
-                      )}
-                      <button
-                        type="button"
-                        onClick={submit}
-                        disabled={!canSend}
-                        aria-label="发送消息"
-                        title="发送 (Enter)"
-                        className="flex size-8 items-center justify-center rounded-full bg-foreground text-background transition-all hover:opacity-90 active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-25"
-                      >
-                        {sending ? (
-                          <Loader2 className="size-4 animate-spin" />
-                        ) : (
-                          <ArrowUp className="size-4.5" strokeWidth={2.25} />
-                        )}
-                      </button>
-                    </>
-                  )}
-                </div>
-              </div>
               </div>
             </div>
           </div>

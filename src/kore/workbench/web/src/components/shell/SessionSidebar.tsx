@@ -76,7 +76,7 @@ import {
 import { useRosterCtx } from '@/lib/roster-context'
 import { effectiveState, markActed, useSeenVersion } from '@/lib/seen'
 import type { Session } from '@/lib/types'
-import { openNewSessionDialog, setUi } from '@/lib/ui'
+import { openNewSessionDialog, openSettings, setUi } from '@/lib/ui'
 import { cn } from '@/lib/utils'
 import { AddProjectDialog } from './AddProjectDialog'
 
@@ -1340,7 +1340,7 @@ export function SessionSidebar({
         <Hint label={healthHint} side="top">
           <button
             type="button"
-            onClick={() => setUi({ system: true })}
+            onClick={() => openSettings('system')}
             aria-label={healthHint}
             className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground ml-auto inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 font-mono text-[11.5px] tabular-nums transition-colors"
           >
