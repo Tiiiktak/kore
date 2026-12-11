@@ -102,6 +102,7 @@ export function BrowserView({
   const [copied, setCopied] = useState(false)
 
   const [livePorts, setLivePorts] = useState<LivePort[]>([])
+  const [portFilter, setPortFilter] = useState('')
   const [portsLoading, setPortsLoading] = useState(false)
   const [bookmarks, setBookmarks] = useState<Bookmark[]>(() => loadJson<Bookmark[]>(BOOKMARKS_KEY, []))
   const [recents, setRecents] = useState<string[]>(() => loadJson<string[]>(RECENTS_KEY, []))
@@ -545,7 +546,7 @@ export function BrowserView({
 
             {/* Live detected ports on this host */}
             <div className="flex flex-col gap-2">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="text-muted-foreground flex items-center gap-1.5 text-[11.5px] font-medium">
                   <Radio className="size-3 text-emerald-500" />
                   <span>本机活跃监听服务</span>
@@ -553,24 +554,42 @@ export function BrowserView({
                     <span className="text-muted-foreground/60 font-mono">({livePorts.length})</span>
                   )}
                 </span>
-                <button
-                  type="button"
-                  onClick={() => void fetchPorts()}
-                  disabled={portsLoading}
-                  className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1 text-[11px] transition-colors"
-                >
-                  {portsLoading ? (
-                    <Loader2 className="size-3 animate-spin" />
-                  ) : (
-                    <RotateCw className="size-3" />
+                <div className="flex items-center gap-2">
+                  {livePorts.length > 6 && (
+                    <input
+                      value={portFilter}
+                      onChange={(e) => setPortFilter(e.target.value)}
+                      placeholder="筛选端口或进程…"
+                      aria-label="筛选端口或进程"
+                      className="bg-foreground/[0.04] text-foreground placeholder:text-muted-foreground/55 border-border/50 h-6 w-32 rounded-md border px-2 font-mono text-[11px] outline-none focus:border-ring"
+                    />
                   )}
-                  <span>重新探测</span>
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => void fetchPorts()}
+                    disabled={portsLoading}
+                    className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1 text-[11px] transition-colors"
+                  >
+                    {portsLoading ? (
+                      <Loader2 className="size-3 animate-spin" />
+                    ) : (
+                      <RotateCw className="size-3" />
+                    )}
+                    <span>重新探测</span>
+                  </button>
+                </div>
               </div>
 
               {livePorts.length > 0 ? (
                 <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-                  {livePorts.slice(0, 12).map((p) => (
+                  {livePorts
+                    .filter((p) => {
+                      const q = portFilter.trim().toLowerCase()
+                      if (!q) return true
+                      return String(p.port).includes(q) || (p.process || '').toLowerCase().includes(q)
+                    })
+                    .slice(0, 12)
+                    .map((p) => (
                     <button
                       key={p.port}
                       type="button"

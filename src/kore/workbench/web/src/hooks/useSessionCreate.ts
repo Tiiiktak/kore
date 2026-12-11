@@ -9,6 +9,9 @@ export interface SessionCreateOpts {
   runtime?: string
   view?: string
   resume_id?: string
+  binary?: string
+  extra_args?: string[]
+  env?: Record<string, string>
 }
 
 // The one new-session flow, shared by the overview's 新建 dialog and an empty window's launcher:
@@ -58,6 +61,9 @@ export function useSessionCreate(onAppeared?: (s: Session) => void) {
     if (opts?.runtime) payload.runtime = opts.runtime
     if (opts?.view) payload.view = opts.view
     if (opts?.resume_id) payload.resume_id = opts.resume_id
+    if (opts?.binary) payload.binary = opts.binary
+    if (opts?.extra_args && opts.extra_args.length > 0) payload.extra_args = opts.extra_args
+    if (opts?.env && Object.keys(opts.env).length > 0) payload.env = opts.env
     let res: { id?: string }
     try {
       res = await kPost<{ id?: string }>('start', payload)

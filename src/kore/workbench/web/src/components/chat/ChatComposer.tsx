@@ -63,6 +63,16 @@ const CLAUDE_SLASH_COMMANDS: Array<{ cmd: string; desc: string; instant?: boolea
   { cmd: '/help', desc: '查看可用斜杠命令', instant: true },
 ]
 
+const CODEX_SLASH_COMMANDS: Array<{ cmd: string; desc: string; instant?: boolean }> = [
+  { cmd: '/model', desc: '切换模型或思考深度', instant: false },
+  { cmd: '/compact', desc: '压缩当前对话上下文', instant: true },
+  { cmd: '/status', desc: '查看会话、模型与配额状态', instant: true },
+  { cmd: '/diff', desc: '查看当前工作区 Git 改动', instant: true },
+  { cmd: '/approvals', desc: '查看或调整审批策略', instant: false },
+  { cmd: '/new', desc: '开启新对话轮次', instant: true },
+  { cmd: '/help', desc: '查看可用斜杠命令', instant: true },
+]
+
 const AGY_SLASH_COMMANDS: Array<{ cmd: string; desc: string; instant?: boolean }> = [
   { cmd: '/plan', desc: '先制定详细步骤方案再执行', instant: false },
   { cmd: '/compact', desc: '压缩当前对话上下文', instant: true },
@@ -245,7 +255,12 @@ export function ChatComposer({
   const [filePickerLoading, setFilePickerLoading] = useState(false)
 
   const slashCommands = useMemo(
-    () => (provider === 'agy' ? AGY_SLASH_COMMANDS : CLAUDE_SLASH_COMMANDS),
+    () =>
+      provider === 'agy'
+        ? AGY_SLASH_COMMANDS
+        : provider === 'codex'
+          ? CODEX_SLASH_COMMANDS
+          : CLAUDE_SLASH_COMMANDS,
     [provider],
   )
 
@@ -952,6 +967,19 @@ export function ChatComposer({
                     />
                   )}
 
+                  {/* Live active model micro-pill (clicking opens quick model/control command) */}
+                  {usage?.model && (
+                    <Hint label={`当前模型: ${usage.model}（点击发送 /model 切换）`}>
+                      <button
+                        type="button"
+                        onClick={() => applySlashCommand('/model', false)}
+                        className="hidden max-w-[160px] shrink-0 truncate rounded-md bg-foreground/[0.045] px-2 py-0.5 font-mono text-[11px] text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground @[520px]:inline-block"
+                      >
+                        {usage.model}
+                      </button>
+                    </Hint>
+                  )}
+
                   {/* Permission mode chip */}
                   {permissionMode && (
                     <span
@@ -1094,7 +1122,11 @@ export function ChatComposer({
                     </Hint>
                     <PopoverContent side="top" align="start" sideOffset={8} className="w-64 p-1.5">
                       <div className="px-2 py-1 text-[11px] font-medium text-muted-foreground">
-                        {provider === 'agy' ? 'AGY 快捷命令' : '快捷命令'}
+                        {provider === 'agy'
+                          ? 'AGY 快捷命令'
+                          : provider === 'codex'
+                            ? 'Codex / DUCX 快捷命令'
+                            : '快捷命令'}
                       </div>
                       <div className="flex flex-col gap-0.5">
                         {slashCommands.map((item) => (

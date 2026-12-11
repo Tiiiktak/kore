@@ -12,6 +12,7 @@ import { Input } from '@/components/ui/input'
 import { Segmented } from '@/components/Segmented'
 import { useSessionCreate } from '@/hooks/useSessionCreate'
 import { DirPicker } from '@/components/DirPicker'
+import { useAgentProfiles, type AgentProfile } from '@/lib/agents'
 import { apiGet } from '@/lib/api'
 import { buildNodes, emptyLabels, nodeName, nodeOrder } from '@/lib/kore'
 import type { AgentProvider, SessionRuntime, SessionView } from '@/lib/chat/events'
@@ -29,12 +30,11 @@ interface ChatCapabilities {
 
 type LaunchMode = 'tmux-terminal' | 'tmux-chat' | 'structured' | 'native-pty'
 
-const PROVIDER_OPTIONS: Array<{ value: AgentProvider; label: string }> = [
-  { value: 'claude', label: 'Claude' },
-  { value: 'agy', label: 'AGY' },
-  { value: 'codex', label: 'Codex' },
-  { value: 'shell', label: 'Shell' },
-]
+function profileToLaunchMode(p: AgentProfile): LaunchMode {
+  if (p.default_runtime === 'structured') return 'structured'
+  if (p.default_runtime === 'native-pty') return 'native-pty'
+  return p.default_view === 'chat' ? 'tmux-chat' : 'tmux-terminal'
+}
 
 function modeToRuntimeView(mode: LaunchMode): { runtime: SessionRuntime; view: SessionView } {
   switch (mode) {
@@ -68,26 +68,43 @@ export function NewSessionDialog({
     [nodes],
   )
 
+  const allProfiles = useAgentProfiles()
+  const enabledProfiles = useMemo(() => {
+    const list = allProfiles.filter((p) => p.enabled)
+    return list.length > 0 ? list : allProfiles
+  }, [allProfiles])
+
   const [node, setNode] = useState('')
   const [name, setName] = useState('')
   const [cwd, setCwd] = useState('~')
   const [role, setRole] = useState('')
-  const [provider, setProvider] = useState<AgentProvider>('claude')
+  const [profileId, setProfileId] = useState<string>('claude')
   const [mode, setMode] = useState<LaunchMode>('tmux-chat')
   const [capsState, setCapsState] = useState<{ node: string; data: ChatCapabilities } | null>(null)
   const [busy, setBusy] = useState(false)
   const create = useSessionCreate()
 
+  const activeProfile = useMemo(
+    () => enabledProfiles.find((p) => p.id === profileId) || enabledProfiles[0],
+    [enabledProfiles, profileId],
+  )
+  const provider: AgentProvider = activeProfile?.driver || 'claude'
+
   useEffect(() => {
     if (!open) return
     const nextProv: AgentProvider = prefill?.provider || 'claude'
+    const matched =
+      enabledProfiles.find((p) => p.id === nextProv) ||
+      enabledProfiles.find((p) => p.driver === nextProv) ||
+      enabledProfiles[0]
     setNode(prefill?.node_ip || '')
     setName('')
     setCwd(prefill?.cwd || '~')
     setRole('')
-    setProvider(nextProv)
-    setMode(nextProv === 'shell' ? 'native-pty' : 'tmux-chat')
+    setProfileId(matched?.id || 'claude')
+    setMode(matched ? profileToLaunchMode(matched) : nextProv === 'shell' ? 'native-pty' : 'tmux-chat')
     setCapsState(null)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, prefill])
 
   useEffect(() => {
@@ -110,7 +127,7 @@ export function NewSessionDialog({
   }, [open, node])
 
   const caps = capsState?.node === node ? capsState.data : null
-  const structuredAllowed = provider === 'claude' || provider === 'agy'
+  const structuredAllowed = provider === 'claude' || provider === 'agy' || provider === 'codex'
   const tmuxChatAllowed = provider !== 'shell'
 
   const effectiveMode: LaunchMode = useMemo(() => {
@@ -123,15 +140,10 @@ export function NewSessionDialog({
     return mode
   }, [mode, structuredAllowed, tmuxChatAllowed])
 
-  const handleProviderChange = (next: AgentProvider) => {
-    setProvider(next)
-    if (next === 'shell' && (mode === 'structured' || mode === 'tmux-chat')) {
-      setMode('native-pty')
-    } else if (next === 'codex' && mode === 'structured') {
-      setMode('tmux-chat')
-    } else if (next !== 'shell' && mode === 'native-pty') {
-      setMode('tmux-chat')
-    }
+  const handleProfileChange = (nextId: string) => {
+    setProfileId(nextId)
+    const p = enabledProfiles.find((x) => x.id === nextId)
+    if (p) setMode(profileToLaunchMode(p))
   }
 
   const acpBadge =
@@ -139,7 +151,9 @@ export function NewSessionDialog({
       ? caps.agy_acp.version
         ? `ACP ${caps.agy_acp.version}`
         : 'ACP 就绪'
-      : null
+      : provider === 'codex' && caps?.codex_cli?.available
+        ? 'App-Server 就绪'
+        : null
 
   const modeHint =
     effectiveMode === 'structured'
@@ -158,6 +172,9 @@ export function NewSessionDialog({
       provider,
       runtime,
       view,
+      binary: activeProfile?.binary || undefined,
+      extra_args: activeProfile?.args?.length ? activeProfile.args : undefined,
+      env: activeProfile?.env && Object.keys(activeProfile.env).length > 0 ? activeProfile.env : undefined,
     })
     setBusy(false)
     if (ok) onOpenChange(false)
@@ -232,15 +249,59 @@ export function NewSessionDialog({
             </div>
           </Field>
 
-          {/* Agent selector */}
-          <Field label="Agent">
-            <Segmented
-              ariaLabel="选择 Agent"
-              value={provider}
-              onChange={handleProviderChange}
-              options={PROVIDER_OPTIONS}
-              className="self-start"
-            />
+          {/* Agent Profile selector (T3-style multi-instance) */}
+          <Field
+            label="Agent"
+            extra={
+              activeProfile &&
+              (activeProfile.binary || Object.keys(activeProfile.env || {}).length > 0) ? (
+                <span
+                  className="max-w-[240px] truncate font-mono text-[10.5px] text-muted-foreground"
+                  title={`${activeProfile.binary || activeProfile.driver}${Object.keys(activeProfile.env || {}).length ? ` · ${Object.keys(activeProfile.env).length} env` : ''}`}
+                >
+                  {activeProfile.binary || activeProfile.driver}
+                  {Object.keys(activeProfile.env || {}).length > 0
+                    ? ` · ${Object.keys(activeProfile.env).length} env`
+                    : ''}
+                </span>
+              ) : null
+            }
+          >
+            <div className="flex flex-wrap gap-1.5" role="radiogroup" aria-label="选择 Agent">
+              {enabledProfiles.map((p) => {
+                const selected = p.id === activeProfile?.id
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    onClick={() => handleProfileChange(p.id)}
+                    className={cn(
+                      'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition-colors',
+                      selected
+                        ? 'border-foreground/30 bg-foreground text-background font-medium'
+                        : 'border-input bg-card dark:bg-background/60 text-muted-foreground hover:border-foreground/20 hover:text-foreground',
+                    )}
+                    title={`${p.name} (${p.driver}${p.binary ? ` · ${p.binary}` : ''})`}
+                  >
+                    <span>{p.name}</span>
+                    {p.name.toLowerCase() !== p.driver && (
+                      <span
+                        className={cn(
+                          'rounded px-1 font-mono text-[10px]',
+                          selected
+                            ? 'bg-background/20 text-background'
+                            : 'bg-muted text-muted-foreground',
+                        )}
+                      >
+                        {p.driver}
+                      </span>
+                    )}
+                  </button>
+                )
+              })}
+            </div>
           </Field>
 
           {/* Unified Mode selector (runtime + default view) */}
@@ -271,7 +332,9 @@ export function NewSessionDialog({
                   value: 'structured',
                   label: '原生对话',
                   disabled: !structuredAllowed,
-                  title: structuredAllowed ? '无终端原生结构化对话' : '仅 Claude 和 AGY 支持原生对话',
+                  title: structuredAllowed
+                    ? '无终端原生结构化对话（Claude / AGY / Codex）'
+                    : 'Shell 仅支持终端模式',
                 },
                 { value: 'native-pty', label: 'Native PTY', title: 'Native PTY 后端 · 终端视图' },
               ]}

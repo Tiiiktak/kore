@@ -495,6 +495,9 @@ class StructuredSessionManager:
         additional_dirs: list[str] | None = None,
         model: str = "",
         approval_policy: str = "",
+        binary: str = "",
+        extra_args: list[str] | None = None,
+        env: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Create and start a structured session (``antigravity``/``agy``, ``claude``, or ``codex``)."""
         if not name or not name.strip():
@@ -542,23 +545,32 @@ class StructuredSessionManager:
             if rec_holder:
                 self._record_and_broadcast(rec_holder[0], ev)
 
+        merged_env: dict[str, str] | None = None
+        if isinstance(env, dict) and env:
+            merged_env = {**os.environ, **{str(k): str(v) for k, v in env.items()}}
+        extra = [str(a) for a in (extra_args or []) if str(a)]
+
         runtime: AcpSession | ClaudeStreamSession | CodexAppServerSession
         try:
             if canon == "antigravity":
-                cmd = list(command) if command is not None else (
-                    _invoke_cmd_factory(
+                if command is not None:
+                    cmd = list(command)
+                elif binary or extra:
+                    cmd = [binary or "agy", "acp", "--stdio", *extra]
+                elif self._acp_cmd_factory is not None:
+                    cmd = _invoke_cmd_factory(
                         self._acp_cmd_factory,
                         cwd=abs_cwd,
                         name=name,
                         resume_id=resume_id,
                         fork_from=fork_from,
                     )
-                    if self._acp_cmd_factory is not None
-                    else ["agy", "acp", "--stdio"]
-                )
+                else:
+                    cmd = ["agy", "acp", "--stdio"]
                 runtime = AcpSession(
                     abs_cwd,
                     command=cmd,
+                    env=merged_env,
                     provider=canon,
                     on_event=_on_runtime_event,
                     init_timeout=self._acp_init_timeout,
@@ -584,8 +596,12 @@ class StructuredSessionManager:
                 meta["capabilities"] = started.get("capabilities") or {}
             elif canon == "codex":
                 eff_approval = approval_policy or permission_mode
-                cmd = list(command) if command is not None else (
-                    _invoke_cmd_factory(
+                if command is not None:
+                    cmd = list(command)
+                elif extra:
+                    cmd = [binary or "codex", "app-server", *extra]
+                elif self._codex_cmd_factory is not None:
+                    cmd = _invoke_cmd_factory(
                         self._codex_cmd_factory,
                         cwd=abs_cwd,
                         name=name,
@@ -594,12 +610,13 @@ class StructuredSessionManager:
                         model=model,
                         approval_policy=eff_approval,
                     )
-                    if self._codex_cmd_factory is not None
-                    else None
-                )
+                else:
+                    cmd = None
                 runtime = CodexAppServerSession(
                     abs_cwd,
                     command=cmd,
+                    codex_bin=binary or "codex",
+                    env=merged_env,
                     model=model,
                     approval_policy=eff_approval,
                     provider=canon,
@@ -642,7 +659,9 @@ class StructuredSessionManager:
                 )
                 runtime = ClaudeStreamSession(
                     abs_cwd,
+                    binary=binary or "claude",
                     command=cmd,
+                    env=merged_env,
                     resume_id=target_resume,
                     fork_session=is_fork,
                     permission_mode=permission_mode,

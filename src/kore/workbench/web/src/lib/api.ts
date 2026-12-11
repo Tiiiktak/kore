@@ -201,11 +201,14 @@ export interface SysinfoResp {
 export const kSysinfo = (force = false): Promise<SysinfoResp> =>
   apiGet<SysinfoResp>('/api/kore/sysinfo' + (force ? '?force=1' : ''))
 
-// ---- platform config (the upgrade proxy, editable from the dashboard) ------------------
+// ---- platform config (the upgrade proxy + Agent profiles, editable from the dashboard) -
+import type { AgentProfile } from '@/lib/agents'
+
 export interface KoreConfig {
   upgrade_proxy: string
   no_proxy: string
   sysinfo_gpu: string // "1" = overview metrics also query nvidia-smi
+  agent_profiles?: AgentProfile[]
 }
 
 export const kConfigGet = (): Promise<{ ok: boolean; config: KoreConfig }> =>

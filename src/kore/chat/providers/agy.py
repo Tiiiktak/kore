@@ -986,6 +986,93 @@ class AgyTranscriptAdapter(TranscriptAdapter):
                     )
                 return events
 
+        # 6b. AGY native swarm tool (add / kill / title) -> subagent_update / notice
+        if name == "swarm":
+            action = str(parsed_args.get("action") or "").strip().lower()
+            wname = str(parsed_args.get("name") or "").strip()
+            if action == "add" and wname:
+                brief = str(parsed_args.get("brief") or "").strip()
+                model_arg = str(parsed_args.get("model") or "").strip()
+                tasks_arg = parsed_args.get("tasks")
+                count_n = parsed_args.get("n")
+                names: list[str] = []
+                if isinstance(tasks_arg, list) and len(tasks_arg) > 0:
+                    names = [f"{wname}-{i + 1}" for i in range(len(tasks_arg))]
+                elif isinstance(count_n, int) and count_n > 1:
+                    names = [f"{wname}-{i + 1}" for i in range(min(count_n, 16))]
+                else:
+                    names = [wname]
+                events: list[dict[str, Any]] = []
+                for w_idx, member in enumerate(names):
+                    aid = f"swarm:{member}"
+                    meta = {
+                        "agent_id": aid,
+                        "tool_id": tool_id,
+                        "label": member,
+                        "agent_type": "swarm",
+                        "model": model_arg or None,
+                        "description": brief[:200] if brief else None,
+                        "state": "working",
+                    }
+                    self._subagents[aid] = meta
+                    events.append(
+                        make_event(
+                            "subagent_update",
+                            session_id=sid,
+                            seq=self._next_seq(),
+                            event_id=stable_event_id("agy", skey, idx, f"swarm_add_{w_idx}"),
+                            ts=ts,
+                            provider=self.provider,
+                            agent_id=aid,
+                            tool_id=tool_id,
+                            label=member,
+                            agent_type="swarm",
+                            model=model_arg or None,
+                            state="working",
+                            description=brief[:200] if brief else None,
+                        )
+                    )
+                return events
+            if action == "kill" and wname:
+                self._suppressed_tool_results.add(tool_id)
+                aid = f"swarm:{wname}"
+                meta = self._subagents.get(aid) or {"agent_id": aid, "label": wname, "agent_type": "swarm"}
+                meta["state"] = "stopped"
+                return [
+                    make_event(
+                        "subagent_update",
+                        session_id=sid,
+                        seq=self._next_seq(),
+                        event_id=stable_event_id("agy", skey, idx, "swarm_kill"),
+                        ts=ts,
+                        provider=self.provider,
+                        agent_id=aid,
+                        tool_id=tool_id,
+                        label=wname,
+                        agent_type="swarm",
+                        model=meta.get("model"),
+                        state="stopped",
+                        summary="Swarm 成员已结束",
+                    )
+                ]
+            if action == "title":
+                title_str = str(parsed_args.get("title") or "").strip()
+                if title_str:
+                    self._suppressed_tool_results.add(tool_id)
+                    return [
+                        make_event(
+                            "notice",
+                            session_id=sid,
+                            seq=self._next_seq(),
+                            event_id=stable_event_id("agy", skey, idx, "swarm_title"),
+                            ts=ts,
+                            provider=self.provider,
+                            kind="info",
+                            label=f"Swarm 群组：{title_str}",
+                            tone="info",
+                        )
+                    ]
+
         # 7. run_command(IsDaemon=True) -> background_task; also track regular run_command / schedule for auto-bg
         if name == "run_command":
             command = str(norm_input.get("command") or "").strip()
@@ -1053,6 +1140,12 @@ class AgyTranscriptAdapter(TranscriptAdapter):
 
         fc_fields = _build_agy_file_change(name, tool_id, norm_input)
         if fc_fields is not None:
+            art_meta = parsed_args.get("ArtifactMetadata")
+            if isinstance(art_meta, dict):
+                fc_fields["is_artifact"] = True
+                art_sum = str(art_meta.get("Summary") or "").strip()
+                if art_sum:
+                    fc_fields["artifact_summary"] = _one_line(art_sum, 180)
             out_events.append(
                 make_event(
                     "file_change",

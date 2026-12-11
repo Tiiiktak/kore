@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { Check, ChevronRight, Copy, FileMinus2, FilePen, FilePlus2 } from 'lucide-react'
+import { Check, ChevronRight, Copy, ExternalLink, FileMinus2, FilePen, FilePlus2, Sparkles } from 'lucide-react'
 import type { FileChangeEvent, StructuredDiffHunk } from '@/lib/chat/events'
 import { copyText } from '@/lib/clipboard'
 import { cn } from '@/lib/utils'
@@ -213,11 +213,13 @@ export function DiffCard({
   event,
   hunks: propHunks,
   defaultOpen = true,
+  onOpenFile,
   className,
 }: {
   event: FileChangeEvent
   hunks?: StructuredDiffHunk[]
   defaultOpen?: boolean
+  onOpenFile?: (path: string) => void
   className?: string
 }) {
   const [open, setOpen] = useState(defaultOpen)
@@ -269,12 +271,19 @@ export function DiffCard({
           )}
         >
           <KindIcon kind={kind} />
-          <span className="shrink-0 text-chat-foreground-faint transition-colors group-hover/diff:text-chat-foreground">
-            {KIND_VERB[kind] ?? KIND_VERB.edit}
-          </span>
+          {event.is_artifact ? (
+            <span className="inline-flex shrink-0 items-center gap-1 rounded bg-violet-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-violet-400">
+              <Sparkles className="size-2.5" />
+              产物
+            </span>
+          ) : (
+            <span className="shrink-0 text-chat-foreground-faint transition-colors group-hover/diff:text-chat-foreground">
+              {KIND_VERB[kind] ?? KIND_VERB.edit}
+            </span>
+          )}
           <span
             className="min-w-0 truncate font-mono text-[12.5px] text-chat-foreground transition-colors group-hover/diff:text-chat-foreground-strong"
-            title={event.path}
+            title={event.artifact_summary ? `${event.path}\n${event.artifact_summary}` : event.path}
           >
             {shortPathLabel(event.path)}
           </span>
@@ -289,7 +298,19 @@ export function DiffCard({
               )}
             </span>
           )}
-          {hasBody && (
+          {onOpenFile && event.path && (
+          <button
+            type="button"
+            onClick={() => onOpenFile(event.path)}
+            aria-label={`在右侧打开 ${shortPathLabel(event.path)}`}
+            title="在右侧文件浏览器打开"
+            className="flex size-6 shrink-0 items-center justify-center rounded-md text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground"
+          >
+            <ExternalLink className="size-3.5" />
+          </button>
+        )}
+
+        {hasBody && (
             <ChevronRight
               aria-hidden
               className={cn(
@@ -299,6 +320,18 @@ export function DiffCard({
             />
           )}
         </button>
+
+        {onOpenFile && event.path && (
+          <button
+            type="button"
+            onClick={() => onOpenFile(event.path)}
+            aria-label={`在右侧打开 ${shortPathLabel(event.path)}`}
+            title="在右侧文件浏览器打开"
+            className="flex size-6 shrink-0 items-center justify-center rounded-md text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground"
+          >
+            <ExternalLink className="size-3.5" />
+          </button>
+        )}
 
         {hasBody && (
           <button

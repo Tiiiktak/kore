@@ -188,7 +188,32 @@ def _list_local_listening_ports() -> list[dict]:
         except OSError:
             pass
 
-    return [entries[p] for p in sorted(entries)]
+    _WEB_PROCS = (
+        "node", "python", "uvicorn", "gunicorn", "vite", "next", "bun", "deno",
+        "nginx", "caddy", "httpd", "go", "kore", "t3", "code", "ruby", "java",
+    )
+
+    def _port_rank(item: dict) -> tuple[int, int]:
+        port = item["port"]
+        proc = (item.get("process") or "").lower()
+        is_web_proc = any(w in proc for w in _WEB_PROCS)
+        is_dev_port = (
+            port in (80, 443, 3000, 3001, 4173, 5173, 5174, 8000, 8080, 8198, 8427, 8888)
+            or (3000 <= port <= 3999)
+            or (5170 <= port <= 5185)
+            or (8000 <= port <= 8999)
+        )
+        if is_web_proc and is_dev_port:
+            return (0, port)
+        if is_dev_port:
+            return (1, port)
+        if is_web_proc:
+            return (2, port)
+        if proc:
+            return (3, port)
+        return (4, port)
+
+    return sorted(entries.values(), key=_port_rank)
 
 
 def _wview_ticket(exp: int | None = None) -> str:
@@ -297,14 +322,76 @@ def _config_load() -> dict:
     return dict(_config_cache)
 
 
+def _sanitize_agent_profiles(raw: object) -> list[dict]:
+    """Validate & normalize T3-style user-configured agent profiles."""
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    seen: set[str] = set()
+    for item in raw[:32]:
+        if not isinstance(item, dict):
+            continue
+        pid = re.sub(r"[^A-Za-z0-9_-]", "", str(item.get("id") or "").strip())[:48]
+        if not pid or pid in seen:
+            continue
+        seen.add(pid)
+        driver = str(item.get("driver") or "claude").strip().lower()
+        if driver not in ("claude", "agy", "codex", "shell"):
+            driver = "claude"
+        name = str(item.get("name") or pid).strip()[:48] or pid
+        binary = str(item.get("binary") or "").strip()[:256]
+        if any(c in binary for c in "\x00\r\n;|&$`<>"):
+            binary = ""
+        raw_args = item.get("args")
+        args: list[str] = []
+        if isinstance(raw_args, list):
+            for a in raw_args[:32]:
+                s = str(a).strip()[:256]
+                if s and not any(c in s for c in "\x00\r\n"):
+                    args.append(s)
+        raw_env = item.get("env")
+        env: dict[str, str] = {}
+        if isinstance(raw_env, dict):
+            for k, v in list(raw_env.items())[:32]:
+                ks = str(k).strip()
+                vs = str(v)
+                if re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$", ks) and len(vs) <= 1024 and not any(
+                    c in vs for c in "\x00\r\n"
+                ):
+                    env[ks] = vs
+        rt = str(item.get("default_runtime") or ("native-pty" if driver == "shell" else "tmux")).strip().lower()
+        if rt not in ("tmux", "structured", "native-pty"):
+            rt = "native-pty" if driver == "shell" else "tmux"
+        vw = str(item.get("default_view") or ("terminal" if rt == "native-pty" or driver == "shell" else "chat")).strip().lower()
+        if vw not in ("chat", "terminal"):
+            vw = "terminal" if driver == "shell" else "chat"
+        out.append({
+            "id": pid,
+            "name": name,
+            "driver": driver,
+            "binary": binary,
+            "args": args,
+            "env": env,
+            "default_runtime": rt,
+            "default_view": vw,
+            "enabled": bool(item.get("enabled", True)),
+            "builtin": bool(item.get("builtin", False)),
+        })
+    return out
+
+
 def _config_read() -> dict:
     try:
         with open(CONFIG_FILE, encoding="utf-8") as f:
             d = json.load(f)
     except (OSError, ValueError):
         d = {}
-    return {k: str(d.get(k) or "") for k in _CONFIG_KEYS} if isinstance(d, dict) else \
-        {k: "" for k in _CONFIG_KEYS}
+    if not isinstance(d, dict):
+        d = {}
+    out = {k: str(d.get(k) or "") for k in _CONFIG_KEYS}
+    if "agent_profiles" in d and isinstance(d["agent_profiles"], list):
+        out["agent_profiles"] = _sanitize_agent_profiles(d["agent_profiles"])
+    return out
 
 
 def _config_set(updates: dict) -> dict:
@@ -314,6 +401,8 @@ def _config_set(updates: dict) -> dict:
         for k in _CONFIG_KEYS:
             if k in updates:
                 cfg[k] = str(updates[k] or "").strip()
+        if "agent_profiles" in updates:
+            cfg["agent_profiles"] = _sanitize_agent_profiles(updates["agent_profiles"])
         os.makedirs(_STATE_HOME, exist_ok=True)
         tmp = f"{CONFIG_FILE}.tmp.{os.getpid()}"
         with open(tmp, "w", encoding="utf-8") as f:

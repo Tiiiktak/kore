@@ -76,6 +76,7 @@ export interface ChatViewProps {
   visible?: boolean
   onSwitchToTerminal: () => void
   onHandoffComplete?: (newName: string) => void
+  onOpenFile?: (path: string) => void
 }
 
 const INITIAL_HISTORY_LIMIT = 30
@@ -280,6 +281,7 @@ export function ChatView({
   visible = true,
   onSwitchToTerminal,
   onHandoffComplete,
+  onOpenFile,
 }: ChatViewProps) {
   const key = chatKey(nodeIp, name)
   const prefKey = sessionPrefKey(nodeIp, name)
@@ -1188,10 +1190,23 @@ export function ChatView({
                         }
 
                         case 'file_change':
-                          return <DiffCard key={ev.id} event={ev} hunks={ev.hunks} />
+                          return (
+                            <DiffCard
+                              key={ev.id}
+                              event={ev}
+                              hunks={ev.hunks}
+                              onOpenFile={onOpenFile}
+                            />
+                          )
 
                         case 'background_task':
-                          return <BackgroundTaskRow key={ev.id} event={ev} />
+                          return (
+                            <BackgroundTaskRow
+                              key={ev.id}
+                              event={ev}
+                              onOpenFile={onOpenFile}
+                            />
+                          )
 
                         case 'task_list':
                           return (
@@ -1286,7 +1301,9 @@ export function ChatView({
                           return null
                       }
                     })}
-                    {turnFileChanges.length >= 2 && <TurnDiffRollup changes={turnFileChanges} />}
+                    {turnFileChanges.length >= 2 && (
+                      <TurnDiffRollup changes={turnFileChanges} onOpenFile={onOpenFile} />
+                    )}
                     {turnDurationLabel && lastAssistantMsgItemIdx === -1 && (
                       <div className="px-0.5 text-xs tabular-nums text-chat-foreground-faint select-none">
                         耗时 {turnDurationLabel}

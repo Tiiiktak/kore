@@ -2387,8 +2387,9 @@ class CodexTranscriptAdapter(TranscriptAdapter):
 
         if etype == "token_count":
             info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
+            last_usage = info.get("last_token_usage") if isinstance(info.get("last_token_usage"), dict) else None
             usage = (
-                info.get("last_token_usage")
+                last_usage
                 or info.get("total_token_usage")
                 or payload.get("usage")
                 or payload
@@ -2404,6 +2405,16 @@ class CodexTranscriptAdapter(TranscriptAdapter):
             )
             if (in_tok + out_tok + cache_tok) <= 0:
                 return []
+            # In OpenAI/Codex format, input_tokens already includes cached_input_tokens
+            # (or total_tokens = input_tokens + output_tokens).
+            ctx_tokens = int(usage.get("total_tokens") or 0) or (in_tok + out_tok)
+            raw_win = (
+                info.get("model_context_window")
+                or info.get("modelContextWindow")
+                or payload.get("model_context_window")
+            )
+            ctx_window = int(raw_win) if isinstance(raw_win, (int, float)) and raw_win > 0 else 400_000
+            ctx_pct = max(0, min(100, round(ctx_tokens * 100 / ctx_window))) if ctx_tokens > 0 else None
             return [
                 make_event(
                     "usage",
@@ -2415,6 +2426,9 @@ class CodexTranscriptAdapter(TranscriptAdapter):
                     input_tokens=in_tok,
                     output_tokens=out_tok,
                     cache_read_tokens=cache_tok,
+                    context_tokens=ctx_tokens,
+                    context_window=ctx_window,
+                    context_pct=ctx_pct,
                     model=self._model or None,
                 )
             ]

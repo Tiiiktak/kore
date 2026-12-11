@@ -1034,7 +1034,7 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
                                 (hook_prov if hook_ok else "")
                                 or str(reg_rec.get("provider") or "")
                                 or ("agy" if "agy" in cmd_low or "antigravity" in cmd_low
-                                    else "codex" if "codex" in cmd_low
+                                    else "codex" if ("codex" in cmd_low or "ducx" in cmd_low)
                                     else "claude" if "claude" in cmd_low
                                     else "shell")
                             )
@@ -1291,6 +1291,9 @@ def kore_start(
     view: str = "terminal",
     resume_id: str = "",
     ephemeral: bool = False,
+    binary: str = "",
+    extra_args: list[str] | None = None,
+    env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     validate_ip(node_ip)
     name = norm_name(name)
@@ -1298,16 +1301,22 @@ def kore_start(
     runtime = (runtime or "tmux").strip().lower()
     view = (view or ("chat" if runtime == "structured" else "terminal")).strip().lower()
     target = cwd if cwd == "~" or cwd.startswith("/") else f"~/{cwd}"
+    clean_binary = str(binary or "").strip()
+    clean_args = [str(a) for a in (extra_args or []) if str(a)]
+    clean_env = {str(k): str(v) for k, v in (env or {}).items() if str(k)}
 
     with session_lock(node_ip, name):
         if runtime == "structured":
             try:
                 res = node_runtime_call(node_ip, "chat_create", {
                     "name": name,
-                    "provider": provider if provider in ("agy", "claude") else "agy",
+                    "provider": provider if provider in ("agy", "claude", "codex") else "agy",
                     "cwd": target,
                     "role": role,
                     "resume_id": resume_id,
+                    "binary": clean_binary,
+                    "extra_args": clean_args,
+                    "env": clean_env,
                 }, timeout=30)
             except Exception as exc:  # noqa: BLE001
                 if _is_http_404(exc):
@@ -1339,6 +1348,9 @@ def kore_start(
                     "view": view,
                     "resume_id": resume_id,
                     "ephemeral": bool(ephemeral),
+                    "binary": clean_binary,
+                    "extra_args": clean_args,
+                    "env": clean_env,
                 }, timeout=30)
             except Exception as exc:  # noqa: BLE001
                 if _is_http_404(exc):
@@ -1377,22 +1389,42 @@ def kore_start(
         if has_session(node_ip, name):
             return {"ok": False, "error": f"session {name!r} already exists on {node_ip}", "name": name}
 
-        inner = ""
+        env_pairs: dict[str, str] = {}
         if provider == "claude":
-            claude = claude_path or "claude"
             # IS_SANDBOX=1 is what lets Claude Code run as root with --dangerously-skip-permissions;
             # worker nodes are expected to be isolated containers.
-            inner = (f"cd {quote_path(target)} && IS_SANDBOX=1 {shlex.quote(claude)} "
-                     f"--dangerously-skip-permissions")
+            env_pairs["IS_SANDBOX"] = "1"
+        env_pairs.update(clean_env)
+        env_prefix = "".join(f"{k}={shlex.quote(v)} " for k, v in env_pairs.items())
+        args_suffix = (" " + " ".join(shlex.quote(a) for a in clean_args)) if clean_args else ""
+
+        inner = ""
+        if provider == "claude":
+            bin_cmd = clean_binary or claude_path or "claude"
+            inner = (
+                f"cd {quote_path(target)} && {env_prefix}{shlex.quote(bin_cmd)} "
+                f"--dangerously-skip-permissions"
+            )
             if resume_id:
                 inner += f" --resume {shlex.quote(resume_id)}"
+            inner += args_suffix
         elif provider == "agy":
-            inner = f"cd {quote_path(target)} && agy"
+            bin_cmd = clean_binary or "agy"
+            inner = f"cd {quote_path(target)} && {env_prefix}{shlex.quote(bin_cmd)}"
             if resume_id:
                 inner += f" --resume {shlex.quote(resume_id)}"
+            inner += args_suffix
         elif provider == "codex":
-            inner = f"cd {quote_path(target)} && codex"
-        # For provider == "shell", leave a clean interactive shell in target cwd.
+            bin_cmd = clean_binary or "codex"
+            inner = f"cd {quote_path(target)} && {env_prefix}{shlex.quote(bin_cmd)}{args_suffix}"
+        elif clean_binary or clean_env:
+            # Custom shell / CLI command with optional env vars
+            if clean_binary:
+                inner = f"cd {quote_path(target)} && {env_prefix}{shlex.quote(clean_binary)}{args_suffix}"
+            else:
+                inner = f"cd {quote_path(target)} && " + " ".join(
+                    f"export {k}={shlex.quote(v)};" for k, v in env_pairs.items()
+                )
 
         if inner:
             # Only TYPE the launch command into the pane — do NOT press Enter.

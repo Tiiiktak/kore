@@ -111,6 +111,8 @@ export interface FileChangeEvent extends ChatEventBase {
   kind?: 'create' | 'edit' | 'delete'
   hunks?: StructuredDiffHunk[]
   tool_id?: string
+  is_artifact?: boolean
+  artifact_summary?: string
 }
 
 export interface UsageEvent extends ChatEventBase {

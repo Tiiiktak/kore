@@ -4049,6 +4049,9 @@ def _write_agent_child() -> int:
                     view=str(p.get("view") or "terminal"),
                     resume_id=str(p.get("resume_id") or ""),
                     ephemeral=bool(p.get("ephemeral", False)),
+                    binary=str(p.get("binary") or ""),
+                    extra_args=p.get("extra_args") if isinstance(p.get("extra_args"), list) else None,
+                    env=p.get("env") if isinstance(p.get("env"), dict) else None,
                 )
             elif verb == "stop":
                 res = br.kore_stop(ip, name)
@@ -4440,9 +4443,37 @@ def _validate_params(pol: dict[str, Any], verb: str, params: dict[str, Any]) -> 
         resume_id = str(params.get("resume_id") or "").strip()
         if resume_id and not re.match(r"^[A-Za-z0-9_.:-]{1,128}$", resume_id):
             raise KoreOpsError("refused: bad resume_id")
+        binary = str(params.get("binary") or "").strip()
+        if binary and (len(binary) > 256 or any(c in binary for c in "\x00\r\n;|&$`<>")):
+            raise KoreOpsError("refused: binary contains invalid characters")
+        raw_args = params.get("extra_args")
+        extra_args: list[str] = []
+        if raw_args is not None:
+            if not isinstance(raw_args, list) or len(raw_args) > 32:
+                raise KoreOpsError("refused: extra_args must be a list of <= 32 strings")
+            for a in raw_args:
+                s = str(a)
+                if len(s) > 256 or any(c in s for c in "\x00\r\n"):
+                    raise KoreOpsError("refused: extra_args item contains invalid characters")
+                if s:
+                    extra_args.append(s)
+        raw_env = params.get("env")
+        env_clean: dict[str, str] = {}
+        if raw_env is not None:
+            if not isinstance(raw_env, dict) or len(raw_env) > 32:
+                raise KoreOpsError("refused: env must be a dict of <= 32 entries")
+            for k, v in raw_env.items():
+                ks = str(k).strip()
+                vs = str(v)
+                if not re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$", ks):
+                    raise KoreOpsError(f"refused: invalid env var name {ks!r}")
+                if len(vs) > 1024 or any(c in vs for c in "\x00\r\n"):
+                    raise KoreOpsError(f"refused: invalid env value for {ks!r}")
+                env_clean[ks] = vs
         clean = {"cwd": cwd, "role": role, "provider": provider, "runtime": runtime,
                  "view": view, "resume_id": resume_id,
-                 "ephemeral": bool(params.get("ephemeral", False))}
+                 "ephemeral": bool(params.get("ephemeral", False)),
+                 "binary": binary, "extra_args": extra_args, "env": env_clean}
     elif verb == "send":
         msg = params.get("message")
         if not isinstance(msg, str) or not msg.strip():

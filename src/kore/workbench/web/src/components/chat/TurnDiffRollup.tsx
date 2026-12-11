@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { ChevronRight, FileDiff, FileMinus2, FilePen, FilePlus2 } from 'lucide-react'
+import { ChevronRight, ExternalLink, FileDiff, FileMinus2, FilePen, FilePlus2 } from 'lucide-react'
 import type { FileChangeEvent, StructuredDiffHunk } from '@/lib/chat/events'
 import { cn } from '@/lib/utils'
 import { DiffLinesView, type DiffLine } from './DiffCard'
@@ -143,6 +143,7 @@ function KindIcon({ kind }: { kind: 'create' | 'edit' | 'delete' }) {
 export interface TurnDiffRollupProps {
   changes: FileChangeEvent[]
   defaultOpen?: boolean
+  onOpenFile?: (path: string) => void
   className?: string
 }
 
@@ -154,6 +155,7 @@ export interface TurnDiffRollupProps {
 export function TurnDiffRollup({
   changes,
   defaultOpen = false,
+  onOpenFile,
   className,
 }: TurnDiffRollupProps) {
   const [open, setOpen] = useState(defaultOpen)
@@ -264,56 +266,69 @@ export function TurnDiffRollup({
             const isFileOpen = Boolean(expandedPaths[file.path])
             return (
               <div key={file.path} className="min-w-0">
-                <button
-                  type="button"
-                  disabled={!hasDiff}
-                  aria-expanded={hasDiff ? isFileOpen : undefined}
-                  onClick={() => hasDiff && toggleFile(file.path)}
-                  title={file.path}
-                  className={cn(
-                    'flex min-h-8 w-full items-center gap-2 px-3 py-1.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                    hasDiff ? 'cursor-pointer hover:bg-accent/35' : 'cursor-default',
-                  )}
-                >
-                  <KindIcon kind={file.kind} />
-                  <span className="shrink-0 font-mono text-[12px] font-medium text-chat-foreground-strong">
-                    {file.basename}
-                  </span>
-                  {file.dir && (
-                    <span className="min-w-0 truncate font-mono text-[11px] text-chat-foreground-faint">
-                      {file.dir}
+                <div className="flex min-h-8 items-center">
+                  <button
+                    type="button"
+                    disabled={!hasDiff}
+                    aria-expanded={hasDiff ? isFileOpen : undefined}
+                    onClick={() => hasDiff && toggleFile(file.path)}
+                    title={file.path}
+                    className={cn(
+                      'flex min-h-8 min-w-0 flex-1 items-center gap-2 px-3 py-1.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                      hasDiff ? 'cursor-pointer hover:bg-accent/35' : 'cursor-default',
+                    )}
+                  >
+                    <KindIcon kind={file.kind} />
+                    <span className="shrink-0 font-mono text-[12px] font-medium text-chat-foreground-strong">
+                      {file.basename}
                     </span>
-                  )}
-                  {file.editCount > 1 && (
-                    <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-chat-foreground-faint">
-                      ×{file.editCount}
-                    </span>
-                  )}
-                  <span className="ml-auto flex shrink-0 items-center gap-2">
-                    {(file.added > 0 || file.removed > 0) && (
-                      <span className="font-mono text-[11px] tabular-nums">
-                        {file.added > 0 && (
-                          <span className="text-chat-diff-added">+{file.added}</span>
-                        )}
-                        {file.added > 0 && file.removed > 0 && (
-                          <span className="mx-1 text-chat-foreground-faint">/</span>
-                        )}
-                        {file.removed > 0 && (
-                          <span className="text-chat-diff-removed">-{file.removed}</span>
-                        )}
+                    {file.dir && (
+                      <span className="min-w-0 truncate font-mono text-[11px] text-chat-foreground-faint">
+                        {file.dir}
                       </span>
                     )}
-                    {hasDiff && (
-                      <ChevronRight
-                        aria-hidden
-                        className={cn(
-                          'size-3.5 shrink-0 text-chat-foreground-faint transition-transform',
-                          isFileOpen && 'rotate-90',
-                        )}
-                      />
+                    {file.editCount > 1 && (
+                      <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-chat-foreground-faint">
+                        ×{file.editCount}
+                      </span>
                     )}
-                  </span>
-                </button>
+                    <span className="ml-auto flex shrink-0 items-center gap-2">
+                      {(file.added > 0 || file.removed > 0) && (
+                        <span className="font-mono text-[11px] tabular-nums">
+                          {file.added > 0 && (
+                            <span className="text-chat-diff-added">+{file.added}</span>
+                          )}
+                          {file.added > 0 && file.removed > 0 && (
+                            <span className="mx-1 text-chat-foreground-faint">/</span>
+                          )}
+                          {file.removed > 0 && (
+                            <span className="text-chat-diff-removed">-{file.removed}</span>
+                          )}
+                        </span>
+                      )}
+                      {hasDiff && (
+                        <ChevronRight
+                          aria-hidden
+                          className={cn(
+                            'size-3.5 shrink-0 text-chat-foreground-faint transition-transform',
+                            isFileOpen && 'rotate-90',
+                          )}
+                        />
+                      )}
+                    </span>
+                  </button>
+                  {onOpenFile && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenFile(file.path)}
+                      aria-label={`在右侧打开 ${file.basename}`}
+                      title="在右侧文件浏览器打开"
+                      className="mr-2 flex size-6 shrink-0 items-center justify-center rounded-md text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground"
+                    >
+                      <ExternalLink className="size-3" />
+                    </button>
+                  )}
+                </div>
 
                 {isFileOpen && hasDiff && (
                   <div className="bg-background/40 px-2.5 pt-1 pb-2.5">

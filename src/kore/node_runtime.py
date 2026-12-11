@@ -505,6 +505,9 @@ def chat_create(params: dict[str, Any]) -> dict[str, Any]:
     role = str(params.get("role") or "").strip()
     resume_id = str(params.get("resume_id") or "").strip()
     fork_from = str(params.get("fork_from") or "").strip()
+    binary = str(params.get("binary") or "").strip()
+    extra_args = params.get("extra_args") if isinstance(params.get("extra_args"), list) else None
+    env = params.get("env") if isinstance(params.get("env"), dict) else None
     if not name:
         return {"ok": False, "error": "name required"}
     try:
@@ -515,6 +518,9 @@ def chat_create(params: dict[str, Any]) -> dict[str, Any]:
             role=role,
             resume_id=resume_id,
             fork_from=fork_from,
+            binary=binary,
+            extra_args=extra_args,
+            env=env,
         )
         return {"ok": True, "session": rec}
     except (ValueError, OwnershipConflictError, RuntimeError, OSError) as exc:
@@ -584,7 +590,7 @@ def chat_handoff_to_structured(params: dict[str, Any]) -> dict[str, Any]:
     eff_provider = provider or bind["provider"]
     eff_sid = str(params.get("provider_session_id") or bind["provider_session_id"]).strip()
     eff_cwd = os.path.expanduser(cwd or bind["cwd"] or "~")
-    if eff_provider not in ("agy", "claude"):
+    if eff_provider not in ("agy", "claude", "codex"):
         return {"ok": False, "error": f"structured handoff unsupported for provider {eff_provider!r}"}
     if not eff_sid:
         return {"ok": False, "error": "no provider_session_id bound to source session"}
@@ -654,9 +660,17 @@ def pty_create(params: dict[str, Any]) -> dict[str, Any]:
     rows = max(5, min(200, int(params.get("rows") or 36)))
     resume_id = str(params.get("resume_id") or "").strip()
     ephemeral = bool(params.get("ephemeral", False))
+    binary = str(params.get("binary") or "").strip()
+    extra_args = params.get("extra_args") if isinstance(params.get("extra_args"), list) else None
+    env = params.get("env") if isinstance(params.get("env"), dict) else None
     cmd = params.get("command")
     if not cmd:
-        cmd = build_provider_command(provider, resume_id=resume_id)
+        cmd = build_provider_command(
+            provider,
+            resume_id=resume_id,
+            extra_args=extra_args,
+            binary=binary,
+        )
     spec = SessionSpec(
         name=full,
         cwd=cwd,
@@ -667,6 +681,7 @@ def pty_create(params: dict[str, Any]) -> dict[str, Any]:
         cols=cols,
         rows=rows,
         command=list(cmd),
+        env={str(k): str(v) for k, v in env.items()} if env else None,
         resume_id=resume_id,
         ephemeral=ephemeral,
     )

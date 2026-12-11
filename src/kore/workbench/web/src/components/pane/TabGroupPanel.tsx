@@ -449,6 +449,27 @@ function RetainedTabBody({
                         { groupId: group.id },
                       )
                     }}
+                    onOpenFile={(rawPath) => {
+                      const cwdBase = (session?.live_cwd || session?.cwd || tab.cwd || '').replace(/\/+$/, '')
+                      const absPath = rawPath.startsWith('/')
+                        ? rawPath
+                        : cwdBase
+                          ? `${cwdBase}/${rawPath.replace(/^\.\//, '')}`
+                          : rawPath
+                      const parentDir = absPath.slice(0, absPath.lastIndexOf('/')) || '/'
+                      const rootDir =
+                        cwdBase && absPath.startsWith(cwdBase + '/') ? cwdBase : parentDir
+                      paneStore.openFiles(
+                        {
+                          node_ip: tab.node_ip,
+                          root: rootDir,
+                          path: rootDir,
+                          nodeName: tab.node,
+                          selectedFile: absPath,
+                        },
+                        { groupId: group.id, split: 'right' },
+                      )
+                    }}
                   />
                 </div>
               )}

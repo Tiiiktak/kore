@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { ChevronRight, Terminal } from 'lucide-react'
+import { ChevronRight, ExternalLink, Terminal } from 'lucide-react'
 import type { BackgroundTaskEvent } from '@/lib/chat/events'
 import { cn } from '@/lib/utils'
 
@@ -36,7 +36,13 @@ function lastNonEmptyLine(text?: string): string {
  * `<task-notification>`). Keeps background shell/monitor output quiet and expandable
  * instead of polluting the main stream with raw XML user bubbles.
  */
-export function BackgroundTaskRow({ event }: { event: BackgroundTaskEvent }) {
+export function BackgroundTaskRow({
+  event,
+  onOpenFile,
+}: {
+  event: BackgroundTaskEvent
+  onOpenFile?: (path: string) => void
+}) {
   const [open, setOpen] = useState(false)
   const working = event.state === 'working'
   const failed = event.state === 'failed'
@@ -136,8 +142,20 @@ export function BackgroundTaskRow({ event }: { event: BackgroundTaskEvent }) {
               </pre>
             )}
             {event.output_file && (
-              <div className="border-t border-chat-code-border/70 px-2.5 py-1 text-[10.5px] text-chat-foreground-faint">
-                输出日志：{event.output_file}
+              <div className="flex items-center justify-between gap-2 border-t border-chat-code-border/70 px-2.5 py-1 text-[10.5px] text-chat-foreground-faint">
+                <span className="min-w-0 truncate" title={event.output_file}>
+                  输出日志：{event.output_file}
+                </span>
+                {onOpenFile && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenFile(event.output_file!)}
+                    className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-medium text-chat-foreground hover:bg-accent"
+                  >
+                    <ExternalLink className="size-2.5" />
+                    <span>打开日志</span>
+                  </button>
+                )}
               </div>
             )}
           </div>

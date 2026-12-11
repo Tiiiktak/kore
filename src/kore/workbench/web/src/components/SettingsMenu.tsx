@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import {
   Bell,
+  Bot,
   ChevronRight,
   Monitor,
   Moon,
@@ -12,6 +13,7 @@ import {
   X,
 } from 'lucide-react'
 import { toast } from 'sonner'
+import { AgentProfilesSettings } from '@/components/AgentProfilesSettings'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Hint } from '@/components/Hint'
@@ -39,10 +41,11 @@ import { getTheme, setTheme, subscribeTheme, type Theme } from '@/lib/theme'
 import { setUi } from '@/lib/ui'
 import { cn } from '@/lib/utils'
 
-type SettingsTab = 'appearance' | 'terminal' | 'notifications' | 'system'
+type SettingsTab = 'appearance' | 'agents' | 'terminal' | 'notifications' | 'system'
 
 const TABS: Array<{ id: SettingsTab; label: string; icon: typeof Palette }> = [
   { id: 'appearance', label: '外观', icon: Palette },
+  { id: 'agents', label: 'Agent 配置', icon: Bot },
   { id: 'terminal', label: '终端', icon: Terminal },
   { id: 'notifications', label: '通知', icon: Bell },
   { id: 'system', label: '系统', icon: Server },
@@ -462,13 +465,13 @@ export function SettingsMenu({ placement = 'footer' }: { placement?: 'footer' | 
         <Dialog open={open} onOpenChange={setOpen}>
           <DialogContent
             showCloseButton={false}
-            className="gap-0 overflow-hidden rounded-2xl border-border/80 bg-popover p-0 shadow-2xl sm:max-w-[660px]"
+            className="gap-0 overflow-hidden rounded-2xl border-border/80 bg-popover p-0 shadow-2xl sm:max-w-[740px]"
           >
             <DialogTitle className="sr-only">设置</DialogTitle>
             <DialogDescription className="sr-only">
-              配置 Kore 外观主题、终端显示、通知提醒与集群系统选项
+              配置 Kore 外观主题、多 Agent 实例、终端显示、通知提醒与集群系统选项
             </DialogDescription>
-            <div className="flex h-[460px] min-h-0">
+            <div className="flex h-[520px] min-h-0">
               {/* Left settings navigation rail */}
               <div className="bg-muted/35 border-border/60 flex w-44 shrink-0 flex-col border-r p-3">
                 <div className="mb-2 px-2.5 pt-1 text-[13px] font-semibold text-foreground">设置</div>
@@ -515,6 +518,7 @@ export function SettingsMenu({ placement = 'footer' }: { placement?: 'footer' | 
                 </div>
                 <div className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto p-5">
                   {tab === 'appearance' && appearanceSection}
+                  {tab === 'agents' && <AgentProfilesSettings />}
                   {tab === 'terminal' && terminalSection}
                   {tab === 'notifications' && <NotifySettingsSection />}
                   {tab === 'system' && systemSection}
@@ -561,6 +565,12 @@ export function SettingsMenu({ placement = 'footer' }: { placement?: 'footer' | 
                   外观
                 </div>
                 {appearanceSection}
+              </section>
+              <section>
+                <div className="mb-2.5 text-xs font-medium tracking-wide text-muted-foreground">
+                  Agent 配置
+                </div>
+                <AgentProfilesSettings />
               </section>
               <section>
                 <div className="mb-2 text-xs font-medium tracking-wide text-muted-foreground">
