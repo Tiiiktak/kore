@@ -323,7 +323,7 @@ export function BrowserView({
               <ArrowRight className="size-3.5" />
             </button>
           </Hint>
-          <Hint label={url ? '刷新页面' : '刷新端口探测'} side="bottom">
+          <Hint label={url ? '刷新' : '刷新端口'} side="bottom">
             <button
               type="button"
               onClick={reload}
@@ -334,7 +334,7 @@ export function BrowserView({
             </button>
           </Hint>
           {url && (
-            <Hint label="返回启动台（活跃端口 & 收藏）" side="bottom">
+            <Hint label="启动台" side="bottom">
               <button
                 type="button"
                 onClick={goHome}
@@ -350,11 +350,7 @@ export function BrowserView({
         {/* Omnibox address bar */}
         <div className="bg-foreground/[0.04] hover:bg-foreground/[0.055] focus-within:bg-background/90 focus-within:ring-ring/50 flex h-7 min-w-0 flex-1 items-center gap-1 rounded-full px-1.5 ring-1 ring-border/55 transition-colors focus-within:ring-2">
           <Hint
-            label={
-              mode === 'proxy'
-                ? '当前：Kore 沙箱反代（穿透内网/单端口可用，点击切直连）'
-                : '当前：浏览器直连模式（点击切回 Kore 反代）'
-            }
+            label={mode === 'proxy' ? '代理模式 · 点击切直连' : '直连模式 · 点击切代理'}
             side="bottom"
           >
             <button
@@ -395,7 +391,7 @@ export function BrowserView({
 
           {url && (
             <div className="flex shrink-0 items-center gap-0.5 pr-0.5">
-              <Hint label={isBookmarked ? '取消收藏' : '收藏到启动台'} side="bottom">
+              <Hint label={isBookmarked ? '取消收藏' : '收藏'} side="bottom">
                 <button
                   type="button"
                   onClick={toggleBookmark}
@@ -439,9 +435,9 @@ export function BrowserView({
               >
                 {(
                   [
-                    { id: 'desktop', label: '桌面自适应', Icon: Monitor },
-                    { id: 'tablet', label: '平板 768×1024', Icon: Tablet },
-                    { id: 'mobile', label: '手机 390×844', Icon: Smartphone },
+                    { id: 'desktop', label: '桌面', Icon: Monitor },
+                    { id: 'tablet', label: '平板', Icon: Tablet },
+                    { id: 'mobile', label: '手机', Icon: Smartphone },
                   ] as const
                 ).map(({ id, label, Icon }) => (
                   <Hint key={id} label={label} side="bottom">
@@ -464,7 +460,7 @@ export function BrowserView({
               </div>
 
               {viewport !== 'desktop' && (
-                <Hint label="横竖屏旋转" side="bottom">
+                <Hint label="旋转屏幕" side="bottom">
                   <button
                     type="button"
                     onClick={() => setLandscape((v) => !v)}
@@ -478,7 +474,7 @@ export function BrowserView({
             </>
           )}
 
-          <Hint label="在新标签页打开" side="bottom">
+          <Hint label="新标签打开" side="bottom">
             <button
               type="button"
               onClick={() => url && window.open(url, '_blank', 'noopener')}

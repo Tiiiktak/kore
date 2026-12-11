@@ -969,7 +969,7 @@ export function ChatComposer({
 
                   {/* Live active model micro-pill (clicking opens quick model/control command) */}
                   {usage?.model && (
-                    <Hint label={`当前模型: ${usage.model}（点击发送 /model 切换）`}>
+                    <Hint label="切换模型">
                       <button
                         type="button"
                         onClick={() => applySlashCommand('/model', false)}
@@ -1002,7 +1002,7 @@ export function ChatComposer({
 
                   {/* Upload local file / image / media */}
                   {canAttach && (
-                    <Hint label="添加图片、媒体或文件（支持拖拽或粘贴截图）">
+                    <Hint label="添加附件">
                       <button
                         type="button"
                         onClick={() => fileInputRef.current?.click()}
@@ -1026,7 +1026,7 @@ export function ChatComposer({
                         }
                       }}
                     >
-                      <Hint label="引用项目文件 (@)">
+                      <Hint label="引用文件" shortcut="@">
                         <PopoverTrigger asChild>
                           <button
                             type="button"
@@ -1109,7 +1109,7 @@ export function ChatComposer({
 
                   {/* Slash command menu */}
                   <Popover open={slashPopoverOpen} onOpenChange={setSlashPopoverOpen}>
-                    <Hint label="斜杠命令">
+                    <Hint label="快捷命令" shortcut="/">
                       <PopoverTrigger asChild>
                         <button
                           type="button"
@@ -1162,13 +1162,7 @@ export function ChatComposer({
                   {/* Compact Handoff dropdown */}
                   {canShowHandoff && (
                     <DropdownMenu>
-                      <Hint
-                        label={
-                          hasSessionId
-                            ? '运行时交接'
-                            : '需绑定 provider_session_id 后才可交接'
-                        }
-                      >
+                      <Hint label="运行时交接">
                         <DropdownMenuTrigger asChild>
                           <button
                             type="button"

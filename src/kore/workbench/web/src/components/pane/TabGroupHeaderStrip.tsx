@@ -477,10 +477,7 @@ export function TabGroupHeaderStrip({
             {/* Project folder breadcrumb (click to open files on right) */}
             {activeProjName && isSessionTab && (
               <>
-                <Hint
-                  label={activeCwd ? `${activeCwd}（点击右侧浏览文件）` : activeProjName}
-                  side="bottom"
-                >
+                <Hint label="浏览项目文件" side="bottom">
                   <button
                     type="button"
                     onClick={(e) => {
@@ -530,7 +527,7 @@ export function TabGroupHeaderStrip({
       {/* Right: Sleek view toggle + terminal controls + T3-style visual SVG split buttons */}
       <div className="flex shrink-0 items-center gap-1 transition-opacity duration-150 group-data-[unfocused-split-group]/pane:opacity-60 group-data-[unfocused-split-group]/pane:hover:opacity-100 group-data-[unfocused-split-group]/pane:focus-within:opacity-100">
         {isEphemeral && (
-          <Hint label="固定为持久终端（关闭面板后继续在后台保留）" side="bottom">
+          <Hint label="固定为持久终端" side="bottom">
             <button
               type="button"
               disabled={promoting}
@@ -609,7 +606,7 @@ export function TabGroupHeaderStrip({
 
         {/* T3-style direct visual SVG split buttons */}
         <div className="flex items-center gap-0.5" data-pane-layout-controls="">
-          <Hint label="向下分屏（Shift+点击直接下方新开终端）" side="bottom">
+          <Hint label="向下分屏" side="bottom">
             <button
               type="button"
               disabled={!canSplitCol || quickTerm.busy}
@@ -624,7 +621,7 @@ export function TabGroupHeaderStrip({
             </button>
           </Hint>
 
-          <Hint label="向右分屏（Shift+点击直接右侧新开终端）" side="bottom">
+          <Hint label="向右分屏" side="bottom">
             <button
               type="button"
               disabled={!canSplitRow || quickTerm.busy}

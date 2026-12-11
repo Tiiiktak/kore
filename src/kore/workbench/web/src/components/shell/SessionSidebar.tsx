@@ -739,7 +739,7 @@ export function SessionSidebar({
           <span className="text-foreground font-mono text-[14px] font-semibold tracking-tight">kore</span>
         </div>
         {!mobile && (
-          <Hint label="折叠左侧栏 (⌘B)" side="bottom">
+          <Hint label="折叠侧栏" shortcut="⌘B" side="bottom">
             <button
               type="button"
               onClick={() => paneStore.setLeftOpen(false)}
@@ -801,7 +801,7 @@ export function SessionSidebar({
                 <X className="size-3" />
               </button>
             ) : (
-              <Hint label="命令面板 (⌘K)" side="bottom">
+              <Hint label="命令面板" shortcut="⌘K" side="bottom">
                 <button
                   type="button"
                   onClick={openCommandPalette}
@@ -828,7 +828,7 @@ export function SessionSidebar({
             </button>
           </Hint>
 
-          <Hint label="接管已有 tmux 会话" side="bottom">
+          <Hint label="接管会话" side="bottom">
             <button
               type="button"
               onClick={() => {
@@ -953,7 +953,7 @@ export function SessionSidebar({
               </DropdownMenu>
             )}
 
-            <Hint label="添加项目文件夹" side="bottom">
+            <Hint label="添加项目" side="bottom">
               <button
                 type="button"
                 aria-label="添加项目"
@@ -1087,7 +1087,7 @@ export function SessionSidebar({
                           data-menu-open={projMenuOpen ? 'true' : undefined}
                           className="absolute top-1/2 right-1 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-[var(--worktree-sidebar)]/95 pl-1 opacity-0 transition-opacity duration-100 group-hover/proj:opacity-100 group-focus-within/proj:opacity-100 data-[menu-open=true]:opacity-100 touch:opacity-100"
                         >
-                          <Hint label={`在 ${proj.name} 新建 Agent`} side="top">
+                          <Hint label="新建 Agent" side="top">
                             <button
                               type="button"
                               aria-label={`在 ${proj.name} 新建 Agent`}
@@ -1105,7 +1105,7 @@ export function SessionSidebar({
                               <Plus className="size-3.5" />
                             </button>
                           </Hint>
-                          <Hint label={`在 ${proj.name} 新开独立终端`} side="top">
+                          <Hint label="新开终端" side="top">
                             <button
                               type="button"
                               disabled={quickTerm.busy}
@@ -1282,7 +1282,7 @@ export function SessionSidebar({
       <div className="safe-bottom text-muted-foreground flex shrink-0 items-center gap-1 px-2 pt-1.5">
         <SettingsMenu placement="footer" />
         {onOpenShortcuts && (
-          <Hint label="快捷键说明 (⌘/)" side="top">
+          <Hint label="快捷键" shortcut="⌘/" side="top">
             <button
               type="button"
               onClick={() => {

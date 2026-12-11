@@ -892,7 +892,7 @@ export function FilesView({
                   )}
                 </div>
 
-                <Hint label={showHidden ? '隐藏点文件' : '显示隐藏文件 (.env/.git)'} side="bottom">
+                <Hint label={showHidden ? '隐藏点文件' : '显示隐藏文件'} side="bottom">
                   <button
                     type="button"
                     onClick={() => setShowHidden((v) => !v)}
@@ -933,7 +933,7 @@ export function FilesView({
                   </button>
                 </Hint>
 
-                <Hint label="上传文件到当前目录" side="bottom">
+                <Hint label="上传文件" side="bottom">
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
@@ -945,7 +945,7 @@ export function FilesView({
                   </button>
                 </Hint>
 
-                <Hint label="刷新目录" side="bottom">
+                <Hint label="刷新" side="bottom">
                   <button
                     type="button"
                     onClick={refresh}
@@ -1212,7 +1212,7 @@ export function FilesView({
                     </>
                   ) : (
                     canEdit && (
-                      <Hint label="在线编辑（支持 ⌘S 保存）" side="bottom">
+                      <Hint label="编辑" shortcut="⌘S" side="bottom">
                         <button
                           type="button"
                           onClick={() => {
@@ -1251,7 +1251,7 @@ export function FilesView({
 
                   {/* Copy content */}
                   {isTextPreview && !editing && (
-                    <Hint label="复制文件内容" side="bottom">
+                    <Hint label="复制内容" side="bottom">
                       <button
                         type="button"
                         onClick={() => {
@@ -1275,7 +1275,7 @@ export function FilesView({
                   )}
 
                   {/* Copy path */}
-                  <Hint label="复制完整路径" side="bottom">
+                  <Hint label="复制路径" side="bottom">
                     <button
                       type="button"
                       onClick={() => onCopyPath(sel.path)}
@@ -1287,7 +1287,7 @@ export function FilesView({
                   </Hint>
 
                   {/* Download */}
-                  <Hint label="下载文件" side="bottom">
+                  <Hint label="下载" side="bottom">
                     <button
                       type="button"
                       onClick={() => void onDownload(sel)}

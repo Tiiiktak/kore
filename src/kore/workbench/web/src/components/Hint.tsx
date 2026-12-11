@@ -1,17 +1,15 @@
 import type { ReactElement, ReactNode } from 'react'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 
-// Thin wrapper to give an icon button (or any element) an instant, styled hover tooltip.
-// Wrap a single element: <Hint label="刷新"><button>…</button></Hint>. Keep the child's own
-// aria-label for screen readers — the tooltip is the visual hint. Renders the child untouched
-// when there's no label, so it's safe to pass a conditional string.
 export function Hint({
   label,
+  shortcut,
   side = 'top',
   align = 'center',
   children,
 }: {
   label: ReactNode
+  shortcut?: string
   side?: 'top' | 'right' | 'bottom' | 'left'
   align?: 'start' | 'center' | 'end'
   children: ReactElement
@@ -21,7 +19,12 @@ export function Hint({
     <Tooltip>
       <TooltipTrigger asChild>{children}</TooltipTrigger>
       <TooltipContent side={side} align={align}>
-        {label}
+        <span>{label}</span>
+        {shortcut && (
+          <kbd className="rounded bg-foreground/[0.08] px-1 py-0.5 font-mono text-[10px] leading-none text-muted-foreground">
+            {shortcut}
+          </kbd>
+        )}
       </TooltipContent>
     </Tooltip>
   )
