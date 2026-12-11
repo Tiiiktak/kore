@@ -83,6 +83,8 @@ export interface QuickTerminalOpts {
   cwd?: string
   /** Defaults to true (ephemeral scratch terminal: zero tmux, hidden from sidebar, auto-killed on close). */
   ephemeral?: boolean
+  /** When true, spawns the terminal as its own Workspace under the project instead of inside the active workspace. */
+  asNewWorkspace?: boolean
 }
 
 /**
@@ -173,25 +175,30 @@ export function useQuickTerminal() {
 
         paneStore.setMainMode('workbench')
         paneStore.protectSession(target.nodeIp, fullName, 20_000)
-        paneStore.openTab(
-          {
-            kind: 'terminal',
+        const tabSpec = {
+          kind: 'terminal' as const,
+          node_ip: target.nodeIp,
+          name: fullName,
+          writable: true,
+          label: bareName,
+          node: target.nodeLabel,
+          provider: 'shell',
+          runtime: effectiveRuntime,
+          ephemeral: effectiveEphemeral || undefined,
+          cwd: waited.cwd || actualCwd,
+        }
+        if (opts.asNewWorkspace) {
+          paneStore.createWorkspaceWithTab(tabSpec, {
             node_ip: target.nodeIp,
-            name: fullName,
-            writable: true,
-            label: bareName,
-            node: target.nodeLabel,
-            provider: 'shell',
-            runtime: effectiveRuntime,
-            ephemeral: effectiveEphemeral || undefined,
             cwd: waited.cwd || actualCwd,
-          },
-          {
+          })
+        } else {
+          paneStore.openTab(tabSpec, {
             groupId: opts.groupId,
             split: opts.split,
             dedupe: false,
-          },
-        )
+          })
+        }
         refresh()
         setTimeout(() => refresh(), 1200)
         return true

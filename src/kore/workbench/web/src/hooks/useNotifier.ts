@@ -57,6 +57,7 @@ export function useNotifier(): void {
             node,
             provider: s.provider,
             runtime: s.runtime,
+            cwd: s.live_cwd || s.cwd,
           })
         },
       })

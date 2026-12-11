@@ -82,12 +82,40 @@ export type PaneSplitNode =
 
 export type MainShellMode = 'workbench' | 'overview'
 
-export interface PaneState {
+export interface WorkspaceLayout {
   root: PaneSplitNode
   groups: Record<string, TabGroup>
   tabs: Record<string, PaneTab>
   focusedGroupId: string
   zoomedGroupId: string | null
+}
+
+export interface Workspace {
+  id: string
+  title?: string
+  node_ip: string
+  cwd: string
+  pinned?: boolean
+  layout: WorkspaceLayout
+  createdAt: number
+  updatedAt: number
+}
+
+export interface PaneState {
+  // Active workspace projection (kept in sync with workspaces[activeWorkspaceId].layout)
+  root: PaneSplitNode
+  groups: Record<string, TabGroup>
+  tabs: Record<string, PaneTab>
+  focusedGroupId: string
+  zoomedGroupId: string | null
+
+  // Multi-workspace registry
+  workspaces: Record<string, Workspace>
+  workspaceOrder: string[]
+  activeWorkspaceId: string
+  /** Session keys (`node_ip/name`) explicitly removed from sidebar workspaces (still visible in Overview). */
+  dismissedSessions: string[]
+
   // Shell chrome state (persisted)
   mainMode: MainShellMode
   leftOpen: boolean

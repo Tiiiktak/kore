@@ -16,7 +16,7 @@ import { RosterProvider, useRosterCtx } from '@/lib/roster-context'
 import { paneStore, usePaneState, usePaneVersion } from '@/lib/pane/store'
 import { useIsMobile } from '@/hooks/useIsMobile'
 import { useNotifier } from '@/hooks/useNotifier'
-import { buildNodes, emptyLabels, nodeName as nodeNameOf, nodeOrder, sessKey, sessName } from '@/lib/kore'
+import { buildNodes, emptyLabels, nodeName as nodeNameOf, sessKey, sessName } from '@/lib/kore'
 import { effectiveState, seenStore, useSeenVersion } from '@/lib/seen'
 import { setUi, useUi } from '@/lib/ui'
 import { cn } from '@/lib/utils'
@@ -43,7 +43,6 @@ function Shell() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
   const [prevMobile, setPrevMobile] = useState(mobile)
-  const bootstrappedRef = useRef(false)
   const rosterRef = useRef(roster)
   useEffect(() => {
     rosterRef.current = roster
@@ -77,12 +76,10 @@ function Shell() {
             : 0
         if (digit >= 1 && digit <= 9) {
           const s = paneStore.get()
-          const gid = paneStore.activeGroupId()
-          const g = s.groups[gid]
-          const targetTabId = g?.tabIds[digit - 1]
-          if (targetTabId) {
+          const targetWsId = s.workspaceOrder[digit - 1]
+          if (targetWsId && s.workspaces[targetWsId]) {
             e.preventDefault()
-            paneStore.activateTab(gid, targetTabId)
+            paneStore.activateWorkspace(targetWsId)
           }
           return
         }
@@ -130,17 +127,14 @@ function Shell() {
         if (isPrevBracket || isNextBracket) {
           if (e.metaKey || !inEditable) {
             const s = paneStore.get()
-            if (s.mainMode === 'workbench') {
-              const gid = paneStore.activeGroupId()
-              const g = s.groups[gid]
-              if (g && g.tabIds.length > 1) {
-                const curIdx = g.activeTabId ? g.tabIds.indexOf(g.activeTabId) : 0
-                const baseIdx = curIdx >= 0 ? curIdx : 0
-                const nextIdx =
-                  (baseIdx + (isPrevBracket ? -1 : 1) + g.tabIds.length) % g.tabIds.length
-                e.preventDefault()
-                paneStore.activateTab(gid, g.tabIds[nextIdx])
-              }
+            if (s.mainMode === 'workbench' && s.workspaceOrder.length > 1) {
+              const curIdx = s.workspaceOrder.indexOf(s.activeWorkspaceId)
+              const baseIdx = curIdx >= 0 ? curIdx : 0
+              const nextIdx =
+                (baseIdx + (isPrevBracket ? -1 : 1) + s.workspaceOrder.length) %
+                s.workspaceOrder.length
+              e.preventDefault()
+              paneStore.activateWorkspace(s.workspaceOrder[nextIdx])
             }
           }
           return
@@ -190,42 +184,15 @@ function Shell() {
     }
   }, [])
 
-  // Keep open session tabs in sync with reality: prune killed sessions on reachable nodes.
+  // Keep all workspaces in sync with live cluster reality: prune killed sessions across every
+  // workspace, refresh live cwd/labels, and auto-seed workspaces for active persistent sessions.
   useEffect(() => {
     if (!roster || roster.ok === false) return
-    const alive = new Set((roster.sessions || []).map((s) => s.node_ip + '/' + s.name))
-    const reachable = new Set((roster.nodes || []).map((n) => n.node_ip))
-    paneStore.pruneSessions(alive, reachable)
-  }, [roster])
-
-  // Auto-bootstrap on first roster arrival when there are 0 open tabs so the user immediately
-  // lands in a live multi-pane workbench.
-  useEffect(() => {
-    if (bootstrappedRef.current) return
-    if (!roster || roster.ok === false) return
-    const sessions = (roster.sessions || []).filter((s) => !s.ephemeral)
-    if (sessions.length === 0) return
-    bootstrappedRef.current = true
-    if (Object.keys(paneStore.get().tabs).length > 0) return
-
     const prefix = roster.prefix || 'kore-'
     const labels = roster.labels || emptyLabels
     const nodes = buildNodes(roster.nodes || [])
-    const sorted = [...sessions].sort((a, b) => {
-      const rank = (st: string) => (st === 'waiting' ? 0 : st === 'busy' ? 1 : 2)
-      const ra = rank(a.state)
-      const rb = rank(b.state)
-      if (ra !== rb) return ra - rb
-      const ka = nodeOrder(a.node_ip, nodes) + a.name
-      const kb = nodeOrder(b.node_ip, nodes) + b.name
-      return ka < kb ? -1 : ka > kb ? 1 : 0
-    })
-    const first = sorted[0]
-    paneStore.ensureDefaultSession(
-      first,
-      sessName(first, labels, prefix),
-      nodeNameOf(first.node_ip, nodes, labels),
-    )
+    const reachable = new Set((roster.nodes || []).map((n) => n.node_ip))
+    paneStore.syncRoster(roster.sessions || [], reachable, labels, prefix, nodes)
   }, [roster])
 
   // Clear the one-shot "done" reminder for any session currently visible in a pane.
@@ -250,6 +217,7 @@ function Shell() {
       node: nodeNameOf(p.session.node_ip, p.nodes, p.labels),
       provider: p.session.provider,
       runtime: p.session.runtime,
+      cwd: p.session.live_cwd || p.session.cwd,
       kind: p.session.runtime === 'structured' ? 'chat' : undefined,
       defaultKind: p.session.default_view,
     })

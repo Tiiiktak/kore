@@ -139,6 +139,7 @@ export function CommandPalette() {
           node: nodeName(sess.node_ip, nodes, labels),
           provider: sess.provider,
           runtime: sess.runtime,
+          cwd: sess.live_cwd || sess.cwd,
           kind: opts?.kind,
           defaultKind: sess.default_view,
         },

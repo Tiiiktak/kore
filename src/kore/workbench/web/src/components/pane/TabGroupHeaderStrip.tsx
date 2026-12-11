@@ -1,7 +1,5 @@
-import { useRef, useState } from 'react'
 import {
   ArrowLeft,
-  ChevronDown,
   Columns2,
   FileCode,
   Folder,
@@ -20,13 +18,6 @@ import {
   Terminal,
   X,
 } from 'lucide-react'
-import {
-  ContextMenu,
-  ContextMenuContent,
-  ContextMenuItem,
-  ContextMenuSeparator,
-  ContextMenuTrigger,
-} from '@/components/ui/context-menu'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -49,9 +40,8 @@ import { useQuickTerminal } from '@/hooks/useQuickTerminal'
 import { emptyLabels } from '@/lib/kore'
 import { useRosterCtx } from '@/lib/roster-context'
 import { effectiveState, useSeenVersion } from '@/lib/seen'
-import { setUi } from '@/lib/ui'
+import { openNewSessionDialog } from '@/lib/ui'
 import { cn } from '@/lib/utils'
-import { NewTabPopover } from './NewTabPopover'
 
 export interface TabGroupHeaderStripProps {
   group: TabGroup
@@ -70,7 +60,7 @@ export interface TabGroupHeaderStripProps {
   onTabDragEnd?: () => void
 }
 
-function TabIcon({
+function PaneIcon({
   tab,
   sessionState,
 }: {
@@ -82,16 +72,17 @@ function TabIcon({
       return (
         <span className="relative flex shrink-0 items-center">
           <MessageSquare className="size-4 text-[var(--claude)]" />
-          {sessionState && (sessionState === 'busy' || sessionState === 'waiting' || sessionState === 'done') && (
-            <StatusDot state={sessionState} className="ml-1.5 size-2" />
-          )}
+          {sessionState &&
+            (sessionState === 'busy' || sessionState === 'waiting' || sessionState === 'done') && (
+              <StatusDot state={sessionState} className="ml-1.5 size-2" />
+            )}
         </span>
       )
     case 'terminal':
       return (
         <span className="flex shrink-0 items-center gap-1.5">
           <Terminal className="size-4 text-muted-foreground" />
-          {sessionState && <StatusDot state={sessionState} className="size-2" />}
+          {sessionState && !tab.ephemeral && <StatusDot state={sessionState} className="size-2" />}
         </span>
       )
     case 'browser':
@@ -126,52 +117,6 @@ export function TabGroupHeaderStrip({
   useSeenVersion()
   const { roster, fetchedAt } = useRosterCtx()
   const quickTerm = useQuickTerminal()
-  const [dropHint, setDropHint] = useState<{ index: number; side: 'before' | 'after' } | null>(null)
-  const tabRefs = useRef<Map<string, HTMLDivElement>>(new Map())
-
-  const validTabIds = group.tabIds.filter((id) => Boolean(tabs[id]))
-  const rovingTabId =
-    group.activeTabId && tabs[group.activeTabId] ? group.activeTabId : (validTabIds[0] ?? null)
-
-  const handleTablistKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return
-    if (
-      e.key !== 'ArrowLeft' &&
-      e.key !== 'ArrowRight' &&
-      e.key !== 'Home' &&
-      e.key !== 'End'
-    ) {
-      return
-    }
-    const target = e.target as HTMLElement | null
-    const tabEl = target?.closest<HTMLElement>('[role="tab"][data-tab-id]')
-    if (!tabEl || validTabIds.length === 0) return
-
-    const currentId = tabEl.dataset.tabId
-    const curIdx = currentId ? validTabIds.indexOf(currentId) : -1
-    if (curIdx < 0) return
-
-    let nextIdx = curIdx
-    if (e.key === 'ArrowRight') {
-      nextIdx = (curIdx + 1) % validTabIds.length
-    } else if (e.key === 'ArrowLeft') {
-      nextIdx = (curIdx - 1 + validTabIds.length) % validTabIds.length
-    } else if (e.key === 'Home') {
-      nextIdx = 0
-    } else if (e.key === 'End') {
-      nextIdx = validTabIds.length - 1
-    }
-
-    e.preventDefault()
-    const nextTabId = validTabIds[nextIdx]
-    if (!nextTabId) return
-    paneStore.activateTab(group.id, nextTabId)
-    const nextEl = tabRefs.current.get(nextTabId)
-    if (nextEl) {
-      nextEl.focus()
-      nextEl.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-    }
-  }
 
   const prefix = roster?.prefix || 'kore-'
   const labels = roster?.labels || emptyLabels
@@ -197,7 +142,8 @@ export function TabGroupHeaderStrip({
     !!activeTab &&
     (activeTab.kind === 'chat' || activeTab.kind === 'terminal') &&
     !isStructured &&
-    activeProvider !== 'shell'
+    activeProvider !== 'shell' &&
+    !(activeTab.kind === 'terminal' && activeTab.ephemeral)
 
   const sessionStateOf = (tab: PaneTab): string | undefined => {
     if (tab.kind !== 'chat' && tab.kind !== 'terminal') return undefined
@@ -205,34 +151,23 @@ export function TabGroupHeaderStrip({
     return s ? effectiveState(s, visible, fetchedAt) : undefined
   }
 
-  const handleTabDrop = (e: React.DragEvent, targetIndex: number, side: 'before' | 'after') => {
+  const handleHeaderDrop = (e: React.DragEvent) => {
     const types = Array.from(e.dataTransfer.types || [])
     const hasTab = types.includes(KORE_TAB_MIME)
     const hasSession = !hasTab && types.includes(KORE_SESSION_MIME)
     if (!hasTab && !hasSession) return
-
     e.preventDefault()
     e.stopPropagation()
-    setDropHint(null)
-
-    const insertIdx = side === 'before' ? targetIndex : targetIndex + 1
 
     if (hasTab) {
       const raw = e.dataTransfer.getData(KORE_TAB_MIME)
       if (!raw) return
       try {
         const payload = JSON.parse(raw) as TabDragPayload
-        if (!payload?.tabId || !payload?.fromGroupId) return
-        if (payload.fromGroupId === group.id) {
-          const fromIdx = group.tabIds.indexOf(payload.tabId)
-          if (fromIdx < 0) return
-          const toIdx = insertIdx > fromIdx ? insertIdx - 1 : insertIdx
-          paneStore.reorderTab(group.id, payload.tabId, toIdx)
-        } else {
-          paneStore.moveTab(payload.tabId, payload.fromGroupId, group.id, 'center', insertIdx)
-        }
+        if (!payload?.tabId || !payload?.fromGroupId || payload.fromGroupId === group.id) return
+        paneStore.moveTab(payload.tabId, payload.fromGroupId, group.id, 'center')
       } catch {
-        /* ignore malformed payload */
+        /* ignore */
       }
       return
     }
@@ -257,15 +192,9 @@ export function TabGroupHeaderStrip({
           { groupId: group.id },
         )
       } catch {
-        /* ignore malformed payload */
+        /* ignore */
       }
     }
-  }
-
-  const handleStripDrop = (e: React.DragEvent) => {
-    const types = Array.from(e.dataTransfer.types || [])
-    if (!types.includes(KORE_TAB_MIME) && !types.includes(KORE_SESSION_MIME)) return
-    handleTabDrop(e, Math.max(0, group.tabIds.length - 1), 'after')
   }
 
   const openNewSplitTerminal = (split: 'right' | 'down') => {
@@ -278,23 +207,27 @@ export function TabGroupHeaderStrip({
     })
   }
 
-  const headerBgCls =
-    activeTab?.kind === 'chat'
-      ? 'bg-chat-canvas'
-      : 'bg-[var(--tab-bar,var(--card))]'
+  const activeTitle = activeTab ? tabTitle(activeTab, labels, prefix) : '空工作面板'
+  const activeSt = activeTab ? sessionStateOf(activeTab) : undefined
+  const activeNode =
+    activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')
+      ? activeTab.node || ''
+      : activeTab && activeTab.kind === 'files'
+        ? activeTab.nodeName || ''
+        : ''
 
   if (mobile) {
-    const activeTitle = activeTab ? tabTitle(activeTab, labels, prefix) : '工作台'
-    const activeSt = activeTab ? sessionStateOf(activeTab) : undefined
+    const mobileHeaderBgCls =
+      activeTab?.kind === 'chat' ? 'bg-chat-canvas' : 'bg-[var(--tab-bar,var(--card))]'
 
     return (
       <header
+        data-pane-header=""
         className={cn(
           'safe-top border-border/40 flex min-h-[52px] shrink-0 items-center gap-1.5 border-b px-2 select-none',
-          headerBgCls,
+          mobileHeaderBgCls,
         )}
       >
-        {/* Antigravity ref: Back arrow straight to Mobile Overview */}
         <button
           type="button"
           onClick={() => paneStore.setMainMode('overview')}
@@ -316,69 +249,13 @@ export function TabGroupHeaderStrip({
           )}
         </button>
 
-        {/* Clean session title (dropdown switcher when multiple tabs exist) */}
-        <div role="tablist" aria-label="标签页" className="flex min-w-0 flex-1 items-center">
-          {validTabIds.length > 1 ? (
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <button
-                  type="button"
-                  className="hover:bg-accent/60 flex h-8 min-w-0 max-w-full items-center gap-1.5 rounded-lg px-1.5 text-left transition-colors"
-                >
-                  {activeSt && <StatusDot state={activeSt} className="size-2 shrink-0" />}
-                  <span className="text-foreground min-w-0 truncate text-[15.5px] font-medium">
-                    {activeTitle}
-                  </span>
-                  <span className="bg-muted text-muted-foreground shrink-0 rounded px-1 font-mono text-[10px] tabular-nums">
-                    {validTabIds.length}
-                  </span>
-                  <ChevronDown className="text-muted-foreground size-3.5 shrink-0" />
-                </button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="start" className="w-60">
-                {validTabIds.map((tid) => {
-                  const t = tabs[tid]
-                  if (!t) return null
-                  const tTitle = tabTitle(t, labels, prefix)
-                  const isAct = group.activeTabId === tid
-                  const tSt = sessionStateOf(t)
-                  return (
-                    <DropdownMenuItem
-                      key={tid}
-                      onSelect={() => paneStore.activateTab(group.id, tid)}
-                      className={cn('flex items-center justify-between gap-2', isAct && 'bg-accent font-medium')}
-                    >
-                      <span className="flex min-w-0 items-center gap-2">
-                        <TabIcon tab={t} sessionState={tSt} />
-                        <span className="truncate">{tTitle}</span>
-                      </span>
-                      <span
-                        role="button"
-                        aria-label={`关闭 ${tTitle}`}
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          paneStore.closeTab(group.id, tid)
-                        }}
-                        className="text-muted-foreground hover:text-foreground flex size-5 shrink-0 items-center justify-center rounded"
-                      >
-                        <X className="size-3.5" />
-                      </span>
-                    </DropdownMenuItem>
-                  )
-                })}
-              </DropdownMenuContent>
-            </DropdownMenu>
-          ) : (
-            <div className="flex min-w-0 items-center gap-2 px-1">
-              {activeSt && <StatusDot state={activeSt} className="size-2 shrink-0" />}
-              <span className="text-foreground min-w-0 truncate text-[15.5px] font-medium">
-                {activeTitle}
-              </span>
-            </div>
-          )}
+        <div className="flex min-w-0 flex-1 items-center gap-2 px-1">
+          {activeSt && <StatusDot state={activeSt} className="size-2 shrink-0" />}
+          <span className="text-foreground min-w-0 truncate text-[15.5px] font-medium">
+            {activeTitle}
+          </span>
         </div>
 
-        {/* Antigravity ref right icon trio: [⋮ More] [Chat/Terminal toggle] [⚙ Settings Sheet] */}
         <div className="flex shrink-0 items-center gap-0.5">
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
@@ -392,9 +269,9 @@ export function TabGroupHeaderStrip({
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-48">
               <DropdownMenuItem onSelect={() => onOpenMobileMenu?.()}>
-                <Menu className="size-4" /> 打开侧边会话栏
+                <Menu className="size-4" /> 打开工作区侧栏
               </DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => setUi({ newSession: true })}>
+              <DropdownMenuItem onSelect={() => openNewSessionDialog()}>
                 <Plus className="size-4" /> 新建会话
               </DropdownMenuItem>
               {activeTab?.kind === 'terminal' && (
@@ -408,8 +285,8 @@ export function TabGroupHeaderStrip({
               {activeTab && (
                 <>
                   <DropdownMenuSeparator />
-                  <DropdownMenuItem onSelect={() => paneStore.closeTab(group.id, activeTab.id)}>
-                    <X className="size-4" /> 关闭当前标签
+                  <DropdownMenuItem onSelect={() => paneStore.closeGroup(group.id)}>
+                    <X className="size-4" /> 关闭当前面板
                   </DropdownMenuItem>
                 </>
               )}
@@ -448,11 +325,13 @@ export function TabGroupHeaderStrip({
     )
   }
 
+  // Desktop: Minimalist tabless 40px Antigravity pane header (breadcrumb on left, split/layout on right)
   return (
     <div
+      data-pane-header=""
       className={cn(
-        'flex h-[var(--chrome-header-h)] shrink-0 items-center gap-1.5 bg-transparent pr-1 transition-[padding-left] duration-150 select-none',
-        reserveLeftSpacer ? 'pl-[84px]' : 'pl-1',
+        'flex h-[var(--chrome-header-h)] shrink-0 items-center justify-between gap-2 bg-transparent pr-1 transition-[padding-left] duration-150 select-none',
+        reserveLeftSpacer ? 'pl-[84px]' : 'pl-1.5',
       )}
       onDragOver={(e) => {
         const types = Array.from(e.dataTransfer.types || [])
@@ -461,235 +340,92 @@ export function TabGroupHeaderStrip({
           e.dataTransfer.dropEffect = types.includes(KORE_TAB_MIME) ? 'move' : 'copy'
         }
       }}
-      onDragLeave={(e) => {
-        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-          setDropHint(null)
-        }
-      }}
-      onDrop={handleStripDrop}
+      onDrop={handleHeaderDrop}
     >
-      {/* Scrollable pill tabs + inline `+` button */}
+      {/* Left: clean draggable pane breadcrumb (no browser tab strip!) */}
       <div
-        role="tablist"
-        aria-label="标签页"
-        onKeyDown={handleTablistKeyDown}
-        className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none]"
+        draggable={Boolean(activeTab) && groupCount > 1}
+        onDragStart={(e) => {
+          if (!activeTab) return
+          const payload: TabDragPayload = { tabId: activeTab.id, fromGroupId: group.id }
+          e.dataTransfer.setData(KORE_TAB_MIME, JSON.stringify(payload))
+          e.dataTransfer.effectAllowed = 'move'
+          onTabDragStart?.(payload)
+        }}
+        onDragEnd={() => onTabDragEnd?.()}
+        title={activeNode ? `${activeNode} / ${activeTitle}` : activeTitle}
+        className={cn(
+          'flex min-w-0 items-center gap-2 rounded-lg px-1.5 py-1 text-[13px] transition-opacity duration-150',
+          activeTab && groupCount > 1 && 'cursor-grab active:cursor-grabbing',
+          !isFocused &&
+            'group-data-[unfocused-split-group]/pane:opacity-65 group-data-[unfocused-split-group]/pane:hover:opacity-100',
+        )}
       >
-        {group.tabIds.map((tabId, idx) => {
-          const tab = tabs[tabId]
-          if (!tab) return null
-          const isActive = group.activeTabId === tabId
-          const isRovingTarget = tabId === rovingTabId
-          const title = tabTitle(tab, labels, prefix)
-          const st = sessionStateOf(tab)
-          const showBefore = dropHint?.index === idx && dropHint.side === 'before'
-          const showAfter = dropHint?.index === idx && dropHint.side === 'after'
-
-          const isSingleTab = validTabIds.length === 1
-          const tabNode =
-            tab.kind === 'chat' || tab.kind === 'terminal'
-              ? tab.node || ''
-              : tab.kind === 'files'
-                ? tab.nodeName || ''
-                : ''
-
-          return (
-            <ContextMenu key={tabId}>
-              <ContextMenuTrigger asChild>
-                <div
-                  ref={(el) => {
-                    if (el) tabRefs.current.set(tabId, el)
-                    else tabRefs.current.delete(tabId)
-                  }}
-                  role="tab"
-                  data-tab-id={tabId}
-                  aria-selected={isActive}
-                  tabIndex={isRovingTarget ? 0 : -1}
-                  draggable={!mobile}
-                  onClick={() => paneStore.activateTab(group.id, tabId)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault()
-                      paneStore.activateTab(group.id, tabId)
-                    }
-                  }}
-                  onMouseDown={(e) => {
-                    // Prevent autoscroll on middle-click
-                    if (e.button === 1) e.preventDefault()
-                  }}
-                  onAuxClick={(e) => {
-                    if (e.button === 1) {
-                      e.preventDefault()
-                      e.stopPropagation()
-                      paneStore.closeTab(group.id, tabId)
-                    }
-                  }}
-                  onDragStart={(e) => {
-                    const payload: TabDragPayload = { tabId, fromGroupId: group.id }
-                    e.dataTransfer.setData(KORE_TAB_MIME, JSON.stringify(payload))
-                    e.dataTransfer.effectAllowed = 'move'
-                    onTabDragStart?.(payload)
-                  }}
-                  onDragEnd={() => {
-                    setDropHint(null)
-                    onTabDragEnd?.()
-                  }}
-                  onDragOver={(e) => {
-                    const types = Array.from(e.dataTransfer.types || [])
-                    if (!types.includes(KORE_TAB_MIME) && !types.includes(KORE_SESSION_MIME)) return
-                    e.preventDefault()
-                    e.stopPropagation()
-                    e.dataTransfer.dropEffect = types.includes(KORE_TAB_MIME) ? 'move' : 'copy'
-                    const rect = e.currentTarget.getBoundingClientRect()
-                    const side: 'before' | 'after' =
-                      e.clientX < rect.left + rect.width / 2 ? 'before' : 'after'
-                    setDropHint((prev) =>
-                      prev && prev.index === idx && prev.side === side ? prev : { index: idx, side },
-                    )
-                  }}
-                  onDrop={(e) => {
-                    const rect = e.currentTarget.getBoundingClientRect()
-                    const side: 'before' | 'after' =
-                      e.clientX < rect.left + rect.width / 2 ? 'before' : 'after'
-                    handleTabDrop(e, idx, side)
-                  }}
-                  title={tabNode ? `${tabNode} / ${title}` : title}
-                  className={cn(
-                    'group/tab relative flex h-[28px] shrink-0 cursor-pointer items-center gap-1.5 rounded-[8px] px-2 text-[13px] transition-[color,background-color,opacity] duration-150 select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                    isSingleTab ? 'max-w-[360px]' : 'max-w-[220px]',
-                    isActive
-                      ? cn(
-                          isSingleTab
-                            ? 'text-foreground/90 hover:bg-foreground/[0.045] font-medium'
-                            : 'bg-[var(--tab-active,var(--onyx-selected))] text-foreground font-medium',
-                          !isFocused &&
-                            'group-data-[unfocused-split-group]/pane:opacity-65 group-data-[unfocused-split-group]/pane:hover:opacity-100 group-data-[unfocused-split-group]/pane:focus-visible:opacity-100',
-                        )
-                      : 'text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground',
-                  )}
-                >
-                  {showBefore && (
-                    <span
-                      aria-hidden="true"
-                      className="pointer-events-none absolute top-1 bottom-1 -left-0.5 w-[2px] rounded-full bg-[var(--info)]"
-                    />
-                  )}
-                  {showAfter && (
-                    <span
-                      aria-hidden="true"
-                      className="pointer-events-none absolute top-1 -right-0.5 bottom-1 w-[2px] rounded-full bg-[var(--info)]"
-                    />
-                  )}
-                  <TabIcon tab={tab} sessionState={st} />
-                  {isSingleTab && tabNode && (
-                    <span className="text-muted-foreground/70 hidden shrink-0 items-center gap-1.5 font-normal sm:inline-flex">
-                      <span className="max-w-[110px] truncate">{tabNode}</span>
-                      <span className="opacity-45">/</span>
-                    </span>
-                  )}
-                  <span className="min-w-0 truncate">{title}</span>
-                  <button
-                    type="button"
-                    tabIndex={-1}
-                    aria-label={`关闭 ${title}`}
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      paneStore.closeTab(group.id, tabId)
-                    }}
-                    className={cn(
-                      'hover:bg-foreground/15 -mr-0.5 flex size-4.5 shrink-0 items-center justify-center rounded-sm transition-opacity',
-                      isActive && !isSingleTab
-                        ? 'opacity-50 hover:opacity-100'
-                        : 'opacity-0 group-hover/tab:opacity-70 hover:!opacity-100 touch:opacity-70',
-                    )}
-                  >
-                    <X className="size-3.5" />
-                  </button>
-                </div>
-              </ContextMenuTrigger>
-              <ContextMenuContent className="w-44">
-                <ContextMenuItem onSelect={() => paneStore.closeTab(group.id, tabId)}>
-                  <X className="size-3.5" /> 关闭标签
-                </ContextMenuItem>
-                <ContextMenuItem
-                  disabled={group.tabIds.length <= 1}
-                  onSelect={() => paneStore.closeOtherTabs(group.id, tabId)}
-                >
-                  关闭其他标签
-                </ContextMenuItem>
-                <ContextMenuSeparator />
-                <ContextMenuItem
-                  disabled={group.tabIds.length <= 1}
-                  onSelect={() => paneStore.moveTab(tabId, group.id, group.id, 'right')}
-                >
-                  <Columns2 className="size-3.5" /> 向右分屏移动
-                </ContextMenuItem>
-                <ContextMenuItem
-                  disabled={group.tabIds.length <= 1}
-                  onSelect={() => paneStore.moveTab(tabId, group.id, group.id, 'bottom')}
-                >
-                  <Rows2 className="size-3.5" /> 向下分屏移动
-                </ContextMenuItem>
-              </ContextMenuContent>
-            </ContextMenu>
-          )
-        })}
-
-        <NewTabPopover groupId={group.id} activeTab={activeTab} />
+        {activeTab ? (
+          <>
+            <PaneIcon tab={activeTab} sessionState={activeSt} />
+            {activeNode && (
+              <span className="text-muted-foreground/70 hidden shrink-0 items-center gap-1.5 font-normal sm:inline-flex">
+                <span className="max-w-[110px] truncate">{activeNode}</span>
+                <span className="opacity-45">/</span>
+              </span>
+            )}
+            <span className="text-foreground/92 min-w-0 truncate font-medium">{activeTitle}</span>
+          </>
+        ) : (
+          <span className="text-muted-foreground/75 text-[12.5px]">空工作面板</span>
+        )}
       </div>
 
-      {/* Right-side compact pane window controls (Chat <-> Terminal switcher now lives cleanly
-          inside SessionContextBar inside the rounded session card — zero tab-strip crowding!) */}
-      <div className="flex shrink-0 items-center gap-1 transition-opacity duration-150 group-data-[unfocused-split-group]/pane:opacity-55 group-data-[unfocused-split-group]/pane:hover:opacity-100 group-data-[unfocused-split-group]/pane:focus-within:opacity-100">
-        {!mobile && (
-          <DropdownMenu>
-            <Hint label="分屏">
-              <DropdownMenuTrigger asChild>
-                <button
-                  type="button"
-                  aria-label="分屏"
-                  className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground aria-expanded:bg-foreground/[0.08] flex size-7 items-center justify-center rounded-lg transition-colors"
-                >
-                  <LayoutPanelLeft className="size-4" />
-                </button>
-              </DropdownMenuTrigger>
-            </Hint>
-            <DropdownMenuContent align="end" className="w-44">
-              <DropdownMenuItem
-                disabled={!canSplitRow || quickTerm.busy}
-                onSelect={() => openNewSplitTerminal('right')}
+      {/* Right: Pure workspace layout actions (Split / Zoom / Close pane) */}
+      <div className="flex shrink-0 items-center gap-0.5 transition-opacity duration-150 group-data-[unfocused-split-group]/pane:opacity-55 group-data-[unfocused-split-group]/pane:hover:opacity-100 group-data-[unfocused-split-group]/pane:focus-within:opacity-100">
+        <DropdownMenu>
+          <Hint label="分屏">
+            <DropdownMenuTrigger asChild>
+              <button
+                type="button"
+                aria-label="分屏"
+                className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground aria-expanded:bg-foreground/[0.08] flex size-7 items-center justify-center rounded-lg transition-colors"
               >
-                {quickTerm.busy ? (
-                  <Loader2 className="size-4 animate-spin" />
-                ) : (
-                  <Terminal className="size-4" />
-                )}{' '}
-                右侧新开终端
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                disabled={!canSplitCol || quickTerm.busy}
-                onSelect={() => openNewSplitTerminal('down')}
-              >
-                <Terminal className="size-4" /> 下方新开终端
-              </DropdownMenuItem>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem
-                disabled={!canSplitRow}
-                onSelect={() => paneStore.splitGroup(group.id, 'row')}
-              >
-                <Columns2 className="size-4" /> 向右分屏
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                disabled={!canSplitCol}
-                onSelect={() => paneStore.splitGroup(group.id, 'col')}
-              >
-                <Rows2 className="size-4" /> 向下分屏
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        )}
+                <LayoutPanelLeft className="size-4" />
+              </button>
+            </DropdownMenuTrigger>
+          </Hint>
+          <DropdownMenuContent align="end" className="w-44">
+            <DropdownMenuItem
+              disabled={!canSplitRow || quickTerm.busy}
+              onSelect={() => openNewSplitTerminal('right')}
+            >
+              {quickTerm.busy ? (
+                <Loader2 className="size-4 animate-spin" />
+              ) : (
+                <Terminal className="size-4" />
+              )}{' '}
+              右侧新开终端
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              disabled={!canSplitCol || quickTerm.busy}
+              onSelect={() => openNewSplitTerminal('down')}
+            >
+              <Terminal className="size-4" /> 下方新开终端
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem
+              disabled={!canSplitRow}
+              onSelect={() => paneStore.splitGroup(group.id, 'row')}
+            >
+              <Columns2 className="size-4" /> 向右分屏
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              disabled={!canSplitCol}
+              onSelect={() => paneStore.splitGroup(group.id, 'col')}
+            >
+              <Rows2 className="size-4" /> 向下分屏
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
 
-        {!mobile && groupCount > 1 && (
+        {groupCount > 1 && (
           <>
             <Hint label={zoomed ? '还原分屏' : '最大化面板'}>
               <button
@@ -706,7 +442,7 @@ export function TabGroupHeaderStrip({
                 {zoomed ? <Minimize2 className="size-4" /> : <Maximize2 className="size-4" />}
               </button>
             </Hint>
-            <Hint label="关闭面板">
+            <Hint label="关闭分屏">
               <button
                 type="button"
                 onClick={() => paneStore.closeGroup(group.id)}

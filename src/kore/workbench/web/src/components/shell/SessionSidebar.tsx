@@ -5,6 +5,7 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  Globe,
   Import,
   Keyboard,
   LayoutGrid,
@@ -45,7 +46,6 @@ import { Hint } from '@/components/Hint'
 import { SettingsMenu } from '@/components/SettingsMenu'
 import { StatusDot } from '@/components/StatusDot'
 import { useQuickTerminal } from '@/hooks/useQuickTerminal'
-import { useStars } from '@/hooks/useStars'
 import { useSysinfo } from '@/hooks/useSysinfo'
 import { kFsRoots, kPost, type NodeMetrics } from '@/lib/api'
 import {
@@ -57,14 +57,20 @@ import {
   sessName,
   sessionStopConfirmText,
 } from '@/lib/kore'
-import { KORE_SESSION_MIME, type SessionDragPayload } from '@/lib/pane/dnd'
-import { paneStore, usePaneState } from '@/lib/pane/store'
 import {
-  buildProjectGroups,
+  paneStore,
+  tabTitle,
+  usePaneState,
+  workspaceOrderedTabs,
+  workspaceTitle,
+} from '@/lib/pane/store'
+import type { PaneTab, Workspace } from '@/lib/pane/types'
+import {
+  normalizeProjectPath,
   projectBaseName,
+  projectKey,
   projectsStore,
   useProjectsState,
-  type ProjectGroup,
 } from '@/lib/projects'
 import { useRosterCtx } from '@/lib/roster-context'
 import { effectiveState, markActed, useSeenVersion } from '@/lib/seen'
@@ -113,6 +119,33 @@ function providerMicroLabel(provider?: string): string {
   return p.slice(0, 8)
 }
 
+function stateRank(st?: string): number {
+  switch (st) {
+    case 'waiting':
+      return 0
+    case 'busy':
+      return 1
+    case 'done':
+      return 2
+    case 'dead':
+      return 4
+    default:
+      return 3
+  }
+}
+
+interface WorkspaceProjectGroup {
+  key: string
+  node_ip: string
+  nodeLabel: string
+  nodeColor?: string
+  cwd: string
+  name: string
+  pinned: boolean
+  saved: boolean
+  workspaces: Workspace[]
+}
+
 export function SessionSidebar({
   mobile = false,
   onAfterSelect,
@@ -124,7 +157,6 @@ export function SessionSidebar({
 }) {
   const pane = usePaneState()
   const projState = useProjectsState()
-  const { stars, toggle: toggleStar } = useStars()
   useSeenVersion()
   const { roster, loading, error, refreshing, refresh, fetchedAt } = useRosterCtx()
   const sysinfo = useSysinfo()
@@ -145,161 +177,227 @@ export function SessionSidebar({
     () => Object.keys(nodes).sort((a, b) => (nodeOrder(a, nodes) < nodeOrder(b, nodes) ? -1 : 1)),
     [nodes],
   )
-  // Exclude ephemeral scratch terminals so they never clutter the persistent sidebar
-  const sessions = useMemo(
-    () => (roster?.sessions ?? []).filter((s) => !s.ephemeral),
-    [roster?.sessions],
+  const allSessions = useMemo(() => roster?.sessions ?? [], [roster?.sessions])
+  const persistentSessions = useMemo(
+    () => allSessions.filter((s) => !s.ephemeral),
+    [allSessions],
   )
+  const sessionByKey = useMemo(() => {
+    const map = new Map<string, Session>()
+    for (const s of allSessions) map.set(sessKey(s), s)
+    return map
+  }, [allSessions])
 
   const visible = paneStore.visibleSessionKeys()
-  const activeTab = paneStore.activeTab()
-  const activeSessionKey =
-    activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')
-      ? `${activeTab.node_ip}/${activeTab.name}`
-      : ''
-
-  // Track which open mode ('chat' | 'terminal') each session currently has in open tabs
-  const openViewBySession = useMemo(() => {
-    const map = new Map<string, 'chat' | 'terminal'>()
-    for (const tab of Object.values(pane.tabs)) {
-      if (tab.kind === 'chat' || tab.kind === 'terminal') {
-        map.set(`${tab.node_ip}/${tab.name}`, tab.kind)
-      }
-    }
-    return map
-  }, [pane.tabs])
 
   const effectiveNodeFilter =
     projState.nodeFilter && nodes[projState.nodeFilter] ? projState.nodeFilter : ''
 
-  const filteredSessions = useMemo(() => {
-    const q = filter.trim().toLowerCase()
-    return sessions.filter((s) => {
-      if (effectiveNodeFilter && s.node_ip !== effectiveNodeFilter) return false
-      if (!q) return true
-      const displayName = sessName(s, labels, prefix)
-      const nLabel = nodeName(s.node_ip, nodes, labels)
-      const pName = projectBaseName(s.live_cwd || s.cwd)
-      const hay = `${displayName} ${s.name} ${s.provider || ''} ${nLabel} ${s.node_ip} ${pName} ${s.live_cwd || s.cwd || ''}`.toLowerCase()
-      return hay.includes(q)
-    })
-  }, [sessions, effectiveNodeFilter, filter, labels, prefix, nodes])
+  // Active non-empty workspaces in stable user order
+  const allWorkspaces = useMemo(() => {
+    const out: Workspace[] = []
+    for (const wid of pane.workspaceOrder) {
+      const ws = pane.workspaces[wid]
+      if (!ws) continue
+      const tabs = workspaceOrderedTabs(ws)
+      if (tabs.length === 0 && !ws.title && !ws.pinned) continue
+      out.push(ws)
+    }
+    return out
+  }, [pane.workspaceOrder, pane.workspaces])
 
-  const pinnedSessions = useMemo(
-    () => filteredSessions.filter((s) => stars.has(sessKey(s))),
-    [filteredSessions, stars],
+  const workspaceMatchesFilter = useCallback(
+    (ws: Workspace, q: string): boolean => {
+      if (effectiveNodeFilter && ws.node_ip !== effectiveNodeFilter) return false
+      if (!q) return true
+      const title = workspaceTitle(ws, labels, prefix)
+      const nLabel = nodeName(ws.node_ip, nodes, labels)
+      const pName = projectBaseName(ws.cwd)
+      const tabParts = workspaceOrderedTabs(ws).map((t) => {
+        if (t.kind === 'chat' || t.kind === 'terminal') {
+          return `${tabTitle(t, labels, prefix)} ${t.name} ${t.provider || ''}`
+        }
+        return tabTitle(t, labels, prefix)
+      })
+      const hay = `${title} ${nLabel} ${ws.node_ip} ${pName} ${ws.cwd} ${tabParts.join(' ')}`.toLowerCase()
+      return hay.includes(q)
+    },
+    [effectiveNodeFilter, labels, prefix, nodes],
   )
 
-  const projectGroups = useMemo(() => {
+  const filteredWorkspaces = useMemo(() => {
     const q = filter.trim().toLowerCase()
-    const all = buildProjectGroups(
-      filteredSessions,
-      nodes,
-      labels,
-      projState.savedProjects,
-      projState.pinnedProjects,
-    )
-    return all.filter((g) => {
-      if (effectiveNodeFilter && g.node_ip !== effectiveNodeFilter) return false
+    return allWorkspaces.filter((ws) => workspaceMatchesFilter(ws, q))
+  }, [allWorkspaces, filter, workspaceMatchesFilter])
+
+  const pinnedWorkspaces = useMemo(
+    () => filteredWorkspaces.filter((ws) => ws.pinned),
+    [filteredWorkspaces],
+  )
+
+  const projectGroups = useMemo<WorkspaceProjectGroup[]>(() => {
+    const q = filter.trim().toLowerCase()
+    const pinnedProjSet = new Set(projState.pinnedProjects)
+    const savedByKey = new Map(projState.savedProjects.map((p) => [p.key, p]))
+    const byKey = new Map<string, WorkspaceProjectGroup>()
+
+    const ensure = (node_ip: string, rawCwd?: string): WorkspaceProjectGroup => {
+      const cwd = normalizeProjectPath(rawCwd)
+      const key = projectKey(node_ip, cwd)
+      let g = byKey.get(key)
+      if (!g) {
+        const sp = savedByKey.get(key)
+        g = {
+          key,
+          node_ip,
+          nodeLabel: node_ip ? nodeName(node_ip, nodes, labels) : '本机',
+          nodeColor: nodes[node_ip]?.color,
+          cwd,
+          name: sp?.alias || projectBaseName(cwd),
+          pinned: pinnedProjSet.has(key),
+          saved: Boolean(sp),
+          workspaces: [],
+        }
+        byKey.set(key, g)
+      }
+      return g
+    }
+
+    for (const sp of projState.savedProjects) {
+      if (effectiveNodeFilter && sp.node_ip !== effectiveNodeFilter) continue
+      if (Object.keys(nodes).length === 0 || nodes[sp.node_ip]) {
+        ensure(sp.node_ip, sp.cwd)
+      }
+    }
+
+    for (const ws of filteredWorkspaces) {
+      ensure(ws.node_ip, ws.cwd).workspaces.push(ws)
+    }
+
+    const list = Array.from(byKey.values()).filter((g) => {
       if (!q) return true
-      if (g.items.length > 0) return true
+      if (g.workspaces.length > 0) return true
       return `${g.name} ${g.cwd} ${g.nodeLabel}`.toLowerCase().includes(q)
     })
+
+    list.sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
+      const na = nodeOrder(a.node_ip, nodes)
+      const nb = nodeOrder(b.node_ip, nodes)
+      if (na !== nb) return na < nb ? -1 : 1
+      return a.name.localeCompare(b.name)
+    })
+    return list
   }, [
-    filteredSessions,
-    nodes,
-    labels,
+    filteredWorkspaces,
     projState.savedProjects,
     projState.pinnedProjects,
     effectiveNodeFilter,
     filter,
+    nodes,
+    labels,
   ])
 
   const nodeGroups = useMemo(() => {
-    const byNode = new Map<string, Session[]>()
-    for (const s of filteredSessions) {
-      let arr = byNode.get(s.node_ip)
-      if (!arr) byNode.set(s.node_ip, (arr = []))
-      arr.push(s)
+    const byNode = new Map<string, Workspace[]>()
+    for (const ws of filteredWorkspaces) {
+      const ip = ws.node_ip || 'local'
+      let arr = byNode.get(ip)
+      if (!arr) byNode.set(ip, (arr = []))
+      arr.push(ws)
     }
     return [...byNode.keys()]
       .sort((a, b) => (nodeOrder(a, nodes) < nodeOrder(b, nodes) ? -1 : 1))
       .map((ip) => ({
         ip,
-        label: nodeName(ip, nodes, labels),
-        self: !!nodes[ip]?.self,
+        label: ip === 'local' ? '未分组' : nodeName(ip, nodes, labels),
         color: nodes[ip]?.color || 'var(--muted-foreground)',
-        items: byNode.get(ip)!,
+        workspaces: byNode.get(ip)!,
       }))
-  }, [filteredSessions, nodes, labels])
+  }, [filteredWorkspaces, nodes, labels])
 
-  const openSession = useCallback(
-    (s: Session, opts?: { kind?: 'chat' | 'terminal'; split?: 'right' | 'down' }) => {
-      const st = effectiveState(s, paneStore.visibleSessionKeys(), fetchedAt)
-      if (st === 'waiting') {
-        markActed(sessKey(s))
-        refresh()
+  const selectWorkspace = useCallback(
+    (ws: Workspace) => {
+      // Mark any waiting sessions inside this workspace as acted when entering
+      for (const tab of workspaceOrderedTabs(ws)) {
+        if (tab.kind === 'chat' || tab.kind === 'terminal') {
+          const s = sessionByKey.get(`${tab.node_ip}/${tab.name}`)
+          if (s && effectiveState(s, visible, fetchedAt) === 'waiting') {
+            markActed(sessKey(s))
+            refresh()
+          }
+        }
       }
-      const displayName = sessName(s, labels, prefix)
-      const nLabel = nodeName(s.node_ip, nodes, labels)
-      paneStore.setMainMode('workbench')
-      paneStore.openSession(
-        {
-          node_ip: s.node_ip,
-          name: s.name,
-          writable: s.writable,
-          label: displayName,
-          node: nLabel,
-          provider: s.provider,
-          runtime: s.runtime,
-          kind: opts?.kind,
-          defaultKind: s.default_view,
-        },
-        opts?.split ? { split: opts.split } : undefined,
-      )
+      paneStore.activateWorkspace(ws.id)
       onAfterSelect?.()
     },
-    [fetchedAt, labels, nodes, onAfterSelect, prefix, refresh],
+    [fetchedAt, onAfterSelect, refresh, sessionByKey, visible],
   )
 
   const openFilesAt = useCallback(
-    (nodeIp: string, rawPath?: string) => {
+    (nodeIp: string, rawPath?: string, splitRight = false) => {
       const nLabel = nodeName(nodeIp, nodes, labels)
       const directCwd = rawPath && rawPath.startsWith('/') ? rawPath : ''
       paneStore.setMainMode('workbench')
       if (directCwd) {
-        paneStore.openFiles({ node_ip: nodeIp, root: directCwd, path: directCwd, nodeName: nLabel })
+        paneStore.openFiles(
+          { node_ip: nodeIp, root: directCwd, path: directCwd, nodeName: nLabel },
+          splitRight ? { split: 'right' } : undefined,
+        )
         onAfterSelect?.()
         return
       }
       void kFsRoots(nodeIp)
         .then((res) => {
           const first = res.ok && res.roots?.length ? res.roots[0].path : '/'
-          paneStore.openFiles({ node_ip: nodeIp, root: first, path: first, nodeName: nLabel })
+          paneStore.openFiles(
+            { node_ip: nodeIp, root: first, path: first, nodeName: nLabel },
+            splitRight ? { split: 'right' } : undefined,
+          )
         })
         .catch(() => {
-          paneStore.openFiles({ node_ip: nodeIp, root: '/', path: '/', nodeName: nLabel })
+          paneStore.openFiles(
+            { node_ip: nodeIp, root: '/', path: '/', nodeName: nLabel },
+            splitRight ? { split: 'right' } : undefined,
+          )
         })
       onAfterSelect?.()
     },
     [labels, nodes, onAfterSelect],
   )
 
-  const spawnProjectTerminal = useCallback(
-    (proj: ProjectGroup) => {
-      const hasOpenTabs = Object.keys(paneStore.get().tabs).length > 0
+  const spawnProjectTerminalWorkspace = useCallback(
+    (proj: WorkspaceProjectGroup) => {
       void quickTerm
         .spawn({
           nodeIp: proj.node_ip,
           cwd: proj.cwd,
-          split: !mobile && hasOpenTabs && paneStore.get().mainMode === 'workbench' ? 'right' : undefined,
           ephemeral: true,
+          asNewWorkspace: true,
         })
         .then((ok) => {
           if (ok && mobile) onAfterSelect?.()
         })
     },
     [mobile, onAfterSelect, quickTerm],
+  )
+
+  const addSplitTerminalToWorkspace = useCallback(
+    (ws: Workspace) => {
+      paneStore.activateWorkspace(ws.id)
+      const panes = workspaceOrderedTabs(ws)
+      const primary = panes.find((t) => t.kind === 'chat' || t.kind === 'terminal')
+      const liveSess = primary ? sessionByKey.get(`${primary.node_ip}/${primary.name}`) : null
+      void quickTerm.spawn({
+        split: 'right',
+        contextSession: liveSess,
+        nodeIp: ws.node_ip || undefined,
+        cwd: ws.cwd || undefined,
+        ephemeral: true,
+      })
+      if (mobile) onAfterSelect?.()
+    },
+    [mobile, onAfterSelect, quickTerm, sessionByKey],
   )
 
   const confirmKill = async () => {
@@ -335,9 +433,10 @@ export function SessionSidebar({
     }
   }, [draggingResize])
 
-  const totalSessions = sessions.length
-  const needsYou = sessions.some((s) => effectiveState(s, visible, fetchedAt) === 'waiting')
-  const doneSomewhere = !needsYou && sessions.some((s) => effectiveState(s, visible, fetchedAt) === 'done')
+  const totalSessions = persistentSessions.length
+  const needsYou = persistentSessions.some((s) => effectiveState(s, visible, fetchedAt) === 'waiting')
+  const doneSomewhere =
+    !needsYou && persistentSessions.some((s) => effectiveState(s, visible, fetchedAt) === 'done')
   const version = roster?.version || ''
   const versionLabel = version ? (version.startsWith('v') ? version : `v${version}`) : '状态'
   const hasDegradedNodes = Boolean(
@@ -356,80 +455,142 @@ export function SessionSidebar({
         ? `版本与集群状态 · ${versionLabel}`
         : '版本与集群状态'
 
-  const renderSessionRow = (
-    s: Session,
+  const renderPaneChip = (tab: PaneTab, isPrimary: boolean) => {
+    const title = tabTitle(tab, labels, prefix)
+    if (tab.kind === 'chat') {
+      return (
+        <span
+          key={tab.id}
+          className="inline-flex max-w-[110px] items-center gap-1 rounded bg-[var(--claude)]/10 px-1.5 py-0.5 text-[10.5px] text-[var(--claude)]"
+        >
+          <MessageSquare className="size-2.5 shrink-0" />
+          <span className="truncate">{isPrimary ? '对话' : title}</span>
+        </span>
+      )
+    }
+    if (tab.kind === 'terminal') {
+      return (
+        <span
+          key={tab.id}
+          className={cn(
+            'inline-flex max-w-[110px] items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px]',
+            tab.ephemeral
+              ? 'bg-emerald-500/12 text-emerald-500 dark:text-emerald-400'
+              : 'bg-foreground/[0.06] text-muted-foreground',
+          )}
+        >
+          <Terminal className="size-2.5 shrink-0" />
+          <span className="truncate">{tab.ephemeral ? title : isPrimary ? '终端' : title}</span>
+        </span>
+      )
+    }
+    if (tab.kind === 'files') {
+      return (
+        <span
+          key={tab.id}
+          className="bg-info-bg/70 text-info inline-flex max-w-[96px] items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px]"
+        >
+          <Folder className="size-2.5 shrink-0" />
+          <span className="truncate">{title}</span>
+        </span>
+      )
+    }
+    if (tab.kind === 'browser') {
+      return (
+        <span
+          key={tab.id}
+          className="bg-info-bg/70 text-info inline-flex max-w-[96px] items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px]"
+        >
+          <Globe className="size-2.5 shrink-0" />
+          <span className="truncate">{title}</span>
+        </span>
+      )
+    }
+    return null
+  }
+
+  const renderWorkspaceRow = (
+    ws: Workspace,
     opts: { scopeId: string; showProjectMeta?: boolean; showNodeMeta?: boolean; indent?: boolean },
   ) => {
-    const key = sessKey(s)
-    const menuId = `${opts.scopeId}:${key}`
-    const st = effectiveState(s, visible, fetchedAt)
-    const displayName = sessName(s, labels, prefix)
-    const nLabel = nodeName(s.node_ip, nodes, labels)
-    const nColor = nodes[s.node_ip]?.color
-    const isActive = pane.mainMode === 'workbench' && activeSessionKey === key
-    const isVisibleElsewhere = !isActive && visible.has(key)
+    const panes = workspaceOrderedTabs(ws)
+    const primaryTab =
+      panes.find((t) => t.kind === 'chat') ||
+      panes.find((t) => t.kind === 'terminal' && !t.ephemeral) ||
+      panes[0]
+    const primarySession =
+      primaryTab && (primaryTab.kind === 'chat' || primaryTab.kind === 'terminal')
+        ? sessionByKey.get(`${primaryTab.node_ip}/${primaryTab.name}`)
+        : undefined
+    const title = workspaceTitle(ws, labels, prefix)
+    const isActive = pane.mainMode === 'workbench' && pane.activeWorkspaceId === ws.id
+    const menuId = `${opts.scopeId}:${ws.id}`
     const menuOpen = openMenuKey === menuId
-    const isPinned = stars.has(key)
-    const pTag = providerMicroLabel(s.provider)
-    const openView = openViewBySession.get(key)
-    const cwdBase = projectBaseName(s.live_cwd || s.cwd)
+    const isMultiPane = panes.length > 1
+
+    // Aggregate highest-priority live state across all sessions in this workspace
+    let aggState: string | undefined
+    for (const t of panes) {
+      if (t.kind !== 'chat' && t.kind !== 'terminal') continue
+      const s = sessionByKey.get(`${t.node_ip}/${t.name}`)
+      if (!s) continue
+      const st = effectiveState(s, visible, fetchedAt)
+      if (!aggState || stateRank(st) < stateRank(aggState)) aggState = st
+    }
+
+    const nLabel = ws.node_ip ? nodeName(ws.node_ip, nodes, labels) : ''
+    const nColor = ws.node_ip ? nodes[ws.node_ip]?.color : undefined
+    const projName = projectBaseName(ws.cwd)
+    const singleProv =
+      !isMultiPane && primaryTab && (primaryTab.kind === 'chat' || primaryTab.kind === 'terminal')
+        ? providerMicroLabel(primarySession?.provider || primaryTab.provider)
+        : ''
+
+    // Subtitle for single-pane workspaces (keeps session name visible for instant ID + E2E)
     const subParts: string[] = []
-    if (opts.showProjectMeta && cwdBase && cwdBase !== displayName) subParts.push(cwdBase)
-    if (opts.showNodeMeta && nodeIps.length > 1) subParts.push(nLabel)
-    subParts.push(s.name)
-    const subLine = subParts.join(' · ')
-    const preferredKind: 'chat' | 'terminal' =
-      s.runtime === 'structured'
-        ? 'chat'
-        : s.default_view === 'chat'
-          ? 'chat'
-          : 'terminal'
+    if (opts.showProjectMeta && projName && projName !== title) subParts.push(projName)
+    if (opts.showNodeMeta && nodeIps.length > 1 && nLabel) subParts.push(nLabel)
+    if (!isMultiPane && primaryTab && (primaryTab.kind === 'chat' || primaryTab.kind === 'terminal')) {
+      subParts.push(primaryTab.name)
+    }
 
     return (
       <div
         key={menuId}
         role="button"
         tabIndex={0}
-        draggable={!mobile}
-        onDragStart={(e) => {
-          const payload: SessionDragPayload = {
-            node_ip: s.node_ip,
-            name: s.name,
-            label: displayName,
-            node: nLabel,
-            writable: s.writable,
-            provider: s.provider,
-            runtime: s.runtime,
-            preferredKind,
-          }
-          e.dataTransfer.setData(KORE_SESSION_MIME, JSON.stringify(payload))
-          e.dataTransfer.effectAllowed = 'copyMove'
-        }}
-        onClick={() => openSession(s)}
+        data-workspace-row={ws.id}
+        data-active-workspace={isActive ? 'true' : undefined}
+        data-menu-open={menuOpen ? 'true' : undefined}
+        onClick={() => selectWorkspace(ws)}
         onKeyDown={(e) => {
           if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
             e.preventDefault()
-            openSession(s)
+            selectWorkspace(ws)
           }
         }}
-        title={`${displayName} (${s.name}) · ${nLabel} · ${s.live_cwd || s.cwd || '~'} · 拖拽到面板边缘可分屏`}
-        data-menu-open={menuOpen ? 'true' : undefined}
+        title={`${title} · ${nLabel || '本机'} · ${ws.cwd}${isMultiPane ? ` · ${panes.length} 分屏组合` : ''}`}
         className={cn(
-          'group relative flex min-h-[38px] cursor-pointer items-center gap-2 rounded-[8px] py-1.5 pr-2 text-[13px] transition-colors',
+          'group relative flex min-h-[38px] cursor-pointer items-start gap-2 rounded-[8px] py-1.5 pr-2 text-[13px] transition-colors',
           opts.indent ? 'pl-5' : 'pl-2.5',
           isActive
             ? 'bg-[var(--onyx-selected)] text-foreground font-medium'
             : menuOpen
               ? 'bg-[var(--onyx-selected)]/75 text-foreground'
-              : isVisibleElsewhere
-                ? 'text-foreground/90 hover:bg-[var(--onyx-selected)]/65'
-                : 'text-foreground/78 hover:bg-[var(--onyx-selected)]/65 hover:text-foreground',
+              : 'text-foreground/78 hover:bg-[var(--onyx-selected)]/65 hover:text-foreground',
         )}
       >
-        <StatusDot state={st} />
-        <div className="flex min-w-0 flex-1 flex-col">
+        <span className="mt-[5px] shrink-0">
+          {aggState ? (
+            <StatusDot state={aggState} />
+          ) : (
+            <Terminal className="size-3 text-muted-foreground/70" />
+          )}
+        </span>
+
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
           <div className="flex items-center gap-1.5">
-            <span className="min-w-0 truncate leading-4.5">{displayName}</span>
+            <span className="min-w-0 truncate leading-4.5">{title}</span>
             {opts.showNodeMeta && nodeIps.length > 1 && nColor && (
               <span
                 className="size-1.5 shrink-0 rounded-full opacity-75"
@@ -439,22 +600,46 @@ export function SessionSidebar({
               />
             )}
           </div>
-          <span className="text-muted-foreground/65 truncate font-mono text-[10.5px] leading-3.5">
-            {subLine}
-          </span>
+
+          {isMultiPane ? (
+            <div className="flex flex-wrap items-center gap-1 pr-4">
+              {panes.map((t, idx) => renderPaneChip(t, idx === 0))}
+            </div>
+          ) : (
+            subParts.length > 0 && (
+              <span className="text-muted-foreground/65 truncate font-mono text-[10.5px] leading-3.5">
+                {subParts.join(' · ')}
+              </span>
+            )
+          )}
         </div>
 
-        {/* Quiet status/view + provider badge (fades smoothly to `...` on hover) */}
+        {/* Quiet right indicator: pane count when grouped, else view icon + provider */}
         <span
           data-menu-open={menuOpen ? 'true' : undefined}
-          className="text-muted-foreground/60 pointer-events-none flex shrink-0 items-center gap-1 font-mono text-[10.5px] tracking-tight transition-opacity duration-100 group-hover:opacity-0 group-focus-within:opacity-0 data-[menu-open=true]:opacity-0 touch:opacity-0"
+          className="text-muted-foreground/60 pointer-events-none mt-0.5 flex shrink-0 items-center gap-1 font-mono text-[10.5px] tracking-tight transition-opacity duration-100 group-hover:opacity-0 group-focus-within:opacity-0 data-[menu-open=true]:opacity-0 touch:opacity-0"
         >
-          {openView === 'chat' && <MessageSquare className="size-3 text-[var(--claude)]" />}
-          {openView === 'terminal' && <Terminal className="size-3 text-muted-foreground/80" />}
-          <span>{pTag}</span>
+          {isMultiPane ? (
+            <span className="rounded bg-foreground/[0.06] px-1 py-0.5 text-[10px]">
+              {panes.length}分屏
+            </span>
+          ) : (
+            <>
+              {primaryTab?.kind === 'chat' && <MessageSquare className="size-3 text-[var(--claude)]" />}
+              {primaryTab?.kind === 'terminal' && (
+                <Terminal
+                  className={cn(
+                    'size-3',
+                    primaryTab.ephemeral ? 'text-emerald-400' : 'text-muted-foreground/80',
+                  )}
+                />
+              )}
+              <span>{singleProv}</span>
+            </>
+          )}
         </span>
 
-        {/* Single calm `...` action menu (always mounted so Radix anchor stays rock-solid) */}
+        {/* Workspace context menu (always mounted so Radix anchor stays rock-solid) */}
         <DropdownMenu
           open={menuOpen}
           onOpenChange={(open) => setOpenMenuKey(open ? menuId : null)}
@@ -466,7 +651,7 @@ export function SessionSidebar({
               data-menu-open={menuOpen ? 'true' : undefined}
               onClick={(e) => e.stopPropagation()}
               onPointerDown={(e) => e.stopPropagation()}
-              className="text-muted-foreground hover:bg-foreground/10 hover:text-foreground absolute top-1/2 right-1.5 flex size-6 -translate-y-1/2 items-center justify-center rounded-md opacity-0 transition-opacity duration-100 group-hover:opacity-100 group-focus-within:opacity-100 data-[menu-open=true]:opacity-100 touch:opacity-100"
+              className="text-muted-foreground hover:bg-foreground/10 hover:text-foreground absolute top-1.5 right-1.5 flex size-6 items-center justify-center rounded-md opacity-0 transition-opacity duration-100 group-hover:opacity-100 group-focus-within:opacity-100 data-[menu-open=true]:opacity-100 touch:opacity-100"
             >
               <MoreHorizontal className="size-3.5" />
             </button>
@@ -474,54 +659,64 @@ export function SessionSidebar({
           <DropdownMenuContent
             align="end"
             sideOffset={4}
-            className="w-44"
+            className="w-48"
             onClick={(e) => e.stopPropagation()}
           >
-            <DropdownMenuItem onSelect={() => toggleStar(key)}>
-              {isPinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
-              {isPinned ? '取消置顶' : '置顶会话'}
+            <DropdownMenuItem onSelect={() => paneStore.togglePinWorkspace(ws.id)}>
+              {ws.pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
+              {ws.pinned ? '取消置顶工作区' : '置顶工作区'}
             </DropdownMenuItem>
-            <DropdownMenuSeparator />
-            {s.provider !== 'shell' && (
-              <DropdownMenuItem onSelect={() => openSession(s, { kind: 'chat' })}>
-                <MessageSquare className="size-3.5" /> 在对话中打开
-              </DropdownMenuItem>
-            )}
-            {s.runtime !== 'structured' && (
-              <DropdownMenuItem onSelect={() => openSession(s, { kind: 'terminal' })}>
-                <Terminal className="size-3.5" /> 在终端中打开
-              </DropdownMenuItem>
-            )}
             {!mobile && (
-              <DropdownMenuItem onSelect={() => openSession(s, { split: 'right' })}>
-                <Columns2 className="size-3.5" /> 右侧分屏打开
+              <DropdownMenuItem onSelect={() => addSplitTerminalToWorkspace(ws)}>
+                <Columns2 className="size-3.5" /> 右侧新开终端
               </DropdownMenuItem>
             )}
+            {ws.node_ip && (
+              <DropdownMenuItem
+                onSelect={() => {
+                  paneStore.activateWorkspace(ws.id)
+                  openFilesAt(ws.node_ip, ws.cwd, !mobile)
+                }}
+              >
+                <FolderOpen className="size-3.5" /> 浏览项目文件
+              </DropdownMenuItem>
+            )}
+            {primarySession && (
+              <>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  onSelect={() =>
+                    setUi({
+                      rename: {
+                        kind: 'session',
+                        key: sessKey(primarySession),
+                        current: labels.sessions[sessKey(primarySession)]?.name || '',
+                        placeholder: primarySession.name,
+                      },
+                    })
+                  }
+                >
+                  <Pencil className="size-3.5" /> 重命名
+                </DropdownMenuItem>
+              </>
+            )}
             <DropdownMenuSeparator />
-            <DropdownMenuItem
-              onSelect={() =>
-                setUi({
-                  rename: {
-                    kind: 'session',
-                    key,
-                    current: labels.sessions[key]?.name || '',
-                    placeholder: s.name,
-                  },
-                })
-              }
-            >
-              <Pencil className="size-3.5" /> 重命名
+            <DropdownMenuItem onSelect={() => paneStore.closeWorkspace(ws.id)}>
+              <X className="size-3.5" /> 从侧栏移除工作区
             </DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => openFilesAt(s.node_ip, s.live_cwd || s.cwd)}>
-              <FolderOpen className="size-3.5" /> 浏览文件
-            </DropdownMenuItem>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem
-              variant="destructive"
-              onSelect={() => setKillTarget({ session: s, displayName })}
-            >
-              <Trash2 className="size-3.5" /> 结束会话
-            </DropdownMenuItem>
+            {primarySession && (
+              <DropdownMenuItem
+                variant="destructive"
+                onSelect={() =>
+                  setKillTarget({
+                    session: primarySession,
+                    displayName: sessName(primarySession, labels, prefix),
+                  })
+                }
+              >
+                <Trash2 className="size-3.5" /> 结束会话
+              </DropdownMenuItem>
+            )}
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
@@ -530,7 +725,7 @@ export function SessionSidebar({
 
   return (
     <aside
-      aria-label="会话列表"
+      aria-label="工作区与项目列表"
       style={mobile ? undefined : { width: Math.max(MIN_W, Math.min(MAX_W, pane.leftWidth)) }}
       className={cn(
         'bg-[var(--worktree-sidebar)] relative flex shrink-0 flex-col select-none',
@@ -619,8 +814,8 @@ export function SessionSidebar({
                 setFilter('')
               }
             }}
-            placeholder="搜索项目或会话…"
-            aria-label="筛选会话"
+            placeholder="搜索项目或工作区…"
+            aria-label="筛选工作区"
             className="text-foreground placeholder:text-muted-foreground/60 min-w-0 flex-1 bg-transparent text-[16px] sm:text-[13px] outline-none"
           />
           {filter && (
@@ -738,7 +933,7 @@ export function SessionSidebar({
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end" className="w-40">
                   <DropdownMenuItem onSelect={() => projectsStore.setNodeFilter('')}>
-                    全部机器 ({totalSessions})
+                    全部机器 ({allWorkspaces.length})
                   </DropdownMenuItem>
                   <DropdownMenuSeparator />
                   {nodeIps.map((ip) => (
@@ -769,15 +964,14 @@ export function SessionSidebar({
         </div>
       </div>
 
-      {/* Scrollable Pinned + Projects / Machines list */}
+      {/* Scrollable Pinned Workspaces + Projects / Machines Workspaces list */}
       <div className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto px-2 pb-2">
         {loading && !roster ? (
-          <div className="flex flex-col gap-1.5 px-1 pt-1" aria-busy="true" aria-label="正在加载会话列表">
+          <div className="flex flex-col gap-1.5 px-1 pt-1" aria-busy="true" aria-label="正在加载工作区列表">
             {[
               { title: 'w-28', sub: 'w-20' },
               { title: 'w-24', sub: 'w-24' },
               { title: 'w-32', sub: 'w-16' },
-              { title: 'w-20', sub: 'w-20' },
             ].map((sk, idx) => (
               <div
                 key={idx}
@@ -791,34 +985,39 @@ export function SessionSidebar({
               </div>
             ))}
           </div>
-        ) : totalSessions === 0 && projState.savedProjects.length === 0 ? (
+        ) : allWorkspaces.length === 0 && projState.savedProjects.length === 0 ? (
           <div className="flex flex-col items-center gap-2 px-3 py-8 text-center">
-            <div className="text-muted-foreground text-xs">暂无运行中的会话</div>
+            <div className="text-muted-foreground text-xs">暂无活跃工作区</div>
             <div className="flex items-center gap-1.5">
               <Button size="sm" className="h-7 text-xs" onClick={() => openNewSessionDialog()}>
                 <Plus className="size-3.5" />
                 新建
               </Button>
-              <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => setAddProjOpen(true)}>
-                添加项目
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 text-xs"
+                onClick={() => paneStore.setMainMode('overview')}
+              >
+                去总览
               </Button>
             </div>
           </div>
         ) : (
           <div className="flex flex-col gap-3">
-            {/* Pinned Sessions section (Antigravity Pinned Conversations style) */}
-            {pinnedSessions.length > 0 && (
+            {/* Pinned Workspaces */}
+            {pinnedWorkspaces.length > 0 && (
               <div className="flex flex-col gap-0.5">
                 <div className="text-muted-foreground/75 flex h-6 items-center gap-1.5 px-2 text-[11px] font-medium tracking-wide">
                   <Pin className="size-3 shrink-0 opacity-75" />
-                  <span>置顶</span>
+                  <span>置顶工作区</span>
                   <span className="text-muted-foreground/50 ml-auto font-mono text-[10.5px] tabular-nums">
-                    {pinnedSessions.length}
+                    {pinnedWorkspaces.length}
                   </span>
                 </div>
                 <div className="flex flex-col gap-0.5">
-                  {pinnedSessions.map((s) =>
-                    renderSessionRow(s, {
+                  {pinnedWorkspaces.map((ws) =>
+                    renderWorkspaceRow(ws, {
                       scopeId: 'pin',
                       showProjectMeta: true,
                       showNodeMeta: true,
@@ -828,10 +1027,10 @@ export function SessionSidebar({
               </div>
             )}
 
-            {/* Main list: By Project (default, T3/Antigravity) OR By Machine */}
+            {/* Main list: Projects -> Workspaces (default) OR Machines -> Workspaces */}
             {projState.groupMode === 'project' ? (
               projectGroups.length === 0 ? (
-                <div className="text-muted-foreground px-3 py-6 text-center text-xs">没有匹配的项目或会话</div>
+                <div className="text-muted-foreground px-3 py-6 text-center text-xs">没有匹配的项目或工作区</div>
               ) : (
                 projectGroups.map((proj) => {
                   const isCollapsed = !!projState.collapsed[proj.key] && !filter.trim()
@@ -876,12 +1075,11 @@ export function SessionSidebar({
                           )}
                         </button>
 
-                        {/* Session count (fades out on hover to reveal quick actions) */}
                         <span className="text-muted-foreground/55 pointer-events-none shrink-0 pr-1 font-mono text-[10.5px] tabular-nums transition-opacity duration-100 group-hover/proj:opacity-0 group-focus-within/proj:opacity-0 data-[menu-open=true]:opacity-0 touch:opacity-0">
-                          {proj.items.length}
+                          {proj.workspaces.length}
                         </span>
 
-                        {/* Project inline quick actions: [+ New Agent] [>_ New Terminal] [···] */}
+                        {/* Project inline quick actions: [+ New Agent] [>_ New Terminal Workspace] [···] */}
                         <div
                           data-menu-open={projMenuOpen ? 'true' : undefined}
                           className="absolute top-1/2 right-1 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-[var(--worktree-sidebar)]/95 pl-1 opacity-0 transition-opacity duration-100 group-hover/proj:opacity-100 group-focus-within/proj:opacity-100 data-[menu-open=true]:opacity-100 touch:opacity-100"
@@ -904,14 +1102,14 @@ export function SessionSidebar({
                               <Plus className="size-3.5" />
                             </button>
                           </Hint>
-                          <Hint label={`在 ${proj.name} 新开终端`} side="top">
+                          <Hint label={`在 ${proj.name} 新开独立终端`} side="top">
                             <button
                               type="button"
                               disabled={quickTerm.busy}
                               aria-label={`在 ${proj.name} 新开终端`}
                               onClick={(e) => {
                                 e.stopPropagation()
-                                spawnProjectTerminal(proj)
+                                spawnProjectTerminalWorkspace(proj)
                               }}
                               className="text-muted-foreground hover:bg-foreground/10 hover:text-foreground flex size-5.5 items-center justify-center rounded-md transition-colors disabled:opacity-50"
                             >
@@ -949,8 +1147,8 @@ export function SessionSidebar({
                               >
                                 <Plus className="size-3.5" /> 新建 Agent
                               </DropdownMenuItem>
-                              <DropdownMenuItem onSelect={() => spawnProjectTerminal(proj)}>
-                                <Terminal className="size-3.5" /> 新开独立终端
+                              <DropdownMenuItem onSelect={() => spawnProjectTerminalWorkspace(proj)}>
+                                <Terminal className="size-3.5" /> 新开终端工作区
                               </DropdownMenuItem>
                               <DropdownMenuItem onSelect={() => openFilesAt(proj.node_ip, proj.cwd)}>
                                 <FolderOpen className="size-3.5" /> 浏览项目文件
@@ -968,7 +1166,7 @@ export function SessionSidebar({
                                 )}
                                 {proj.pinned ? '取消置顶项目' : '置顶项目'}
                               </DropdownMenuItem>
-                              {proj.saved && proj.items.length === 0 && (
+                              {proj.saved && proj.workspaces.length === 0 && (
                                 <DropdownMenuItem
                                   variant="destructive"
                                   onSelect={() => projectsStore.removeProject(proj.key)}
@@ -983,20 +1181,20 @@ export function SessionSidebar({
 
                       {!isCollapsed && (
                         <div className="flex flex-col gap-0.5">
-                          {proj.items.length === 0 ? (
+                          {proj.workspaces.length === 0 ? (
                             <div className="text-muted-foreground/50 flex items-center justify-between py-1 pr-2 pl-6 text-[11.5px]">
-                              <span>暂无会话</span>
+                              <span>暂无工作区</span>
                               <button
                                 type="button"
-                                onClick={() => spawnProjectTerminal(proj)}
+                                onClick={() => spawnProjectTerminalWorkspace(proj)}
                                 className="hover:text-foreground text-[11px] transition-colors"
                               >
                                 + 终端
                               </button>
                             </div>
                           ) : (
-                            proj.items.map((s) =>
-                              renderSessionRow(s, {
+                            proj.workspaces.map((ws) =>
+                              renderWorkspaceRow(ws, {
                                 scopeId: proj.key,
                                 showProjectMeta: false,
                                 showNodeMeta: false,
@@ -1011,13 +1209,15 @@ export function SessionSidebar({
                 })
               )
             ) : nodeGroups.length === 0 ? (
-              <div className="text-muted-foreground px-3 py-6 text-center text-xs">没有匹配的会话</div>
+              <div className="text-muted-foreground px-3 py-6 text-center text-xs">没有匹配的工作区</div>
             ) : (
               nodeGroups.map((group) => {
                 const cKey = `node:${group.ip}`
                 const isCollapsed = !!projState.collapsed[cKey] && !filter.trim()
                 const health = nodeHealthInfo(sysinfo[group.ip])
-                const healthColor = health ? ['var(--ok)', 'var(--warn)', 'var(--bad)'][health.level] : undefined
+                const healthColor = health
+                  ? ['var(--ok)', 'var(--warn)', 'var(--bad)'][health.level]
+                  : undefined
 
                 return (
                   <div key={group.ip} className="flex flex-col gap-0.5">
@@ -1051,15 +1251,15 @@ export function SessionSidebar({
                           />
                         )}
                         <span className="text-muted-foreground/55 font-mono text-[11px] tabular-nums">
-                          {group.items.length}
+                          {group.workspaces.length}
                         </span>
                       </span>
                     </button>
 
                     {!isCollapsed && (
                       <div className="flex flex-col gap-0.5">
-                        {group.items.map((s) =>
-                          renderSessionRow(s, {
+                        {group.workspaces.map((ws) =>
+                          renderWorkspaceRow(ws, {
                             scopeId: cKey,
                             showProjectMeta: true,
                             showNodeMeta: false,

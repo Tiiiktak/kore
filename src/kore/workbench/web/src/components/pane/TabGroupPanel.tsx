@@ -102,6 +102,7 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
         node: nodeName(s.node_ip, nodes, labels),
         provider: s.provider,
         runtime: s.runtime,
+        cwd: s.live_cwd || s.cwd,
         kind: s.runtime === 'structured' ? 'chat' : kind,
       },
       { groupId },

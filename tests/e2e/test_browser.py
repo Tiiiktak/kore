@@ -193,16 +193,23 @@ def test_sidebar_dropdown_menu_never_displaces_on_hover(chrome):
 
 def test_unified_session_tab_and_stable_chat_cursor(chrome):
     """Regression:
-    1. Switching Chat <-> Terminal for a session toggles in-place inside ONE tab
-       (never spawns a duplicate tab in the strip).
+    1. Top browser-style tab strip is removed ([role='tab'] count == 0); each pane has a
+       minimalist [data-pane-header] and switches Chat <-> Terminal in-place.
     2. After ChatView loads a large transcript's tail, waiting >2.5s across WS
        chat_sub ticks must NEVER regress the cursor back to byte 0 or append
-       old head messages beneath the tail."""
+       old head messages beneath the tail.
+    3. Splitting right and spawning an ephemeral Native PTY (term-1) auto-groups it
+       into the active Workspace row in the sidebar (2分屏), and switching to another
+       Workspace in the sidebar atomically swaps the ENTIRE right-hand stage (and
+       switching back restores the full Left Chat + Right Terminal split intact)."""
     import json  # noqa: PLC0415
 
     with board() as b:
         work = os.path.join(b.tmp, "work")
+        work2 = os.path.join(b.tmp, "work2")
+        os.makedirs(work2, exist_ok=True)
         b.new_session("uni1", cwd=work, cmd="claude")
+        b.new_session("uni2", cwd=work2, cmd="cat")
 
         # Seed a Claude transcript large enough to prove tail-first + cursor stability
         proj_slug = work.replace("/", "-").replace("_", "-")
@@ -256,18 +263,23 @@ def test_unified_session_tab_and_stable_chat_cursor(chrome):
             else None,
         )
 
-        # Open session from sidebar -> single unified tab
-        pg.locator("aside").get_by_text(PREFIX + "uni1").first.wait_for(timeout=15000)
-        pg.locator("aside").get_by_text(PREFIX + "uni1").first.click()
+        # Open uni1 workspace from sidebar -> tabless pane header (zero [role='tab'])
+        uni1_ws = pg.locator("aside [data-workspace-row]").filter(has_text="uni1").first
+        uni2_ws = pg.locator("aside [data-workspace-row]").filter(has_text="uni2").first
+        uni1_ws.wait_for(timeout=15000)
+        uni2_ws.wait_for(timeout=15000)
+        uni1_ws.click()
 
         switcher = pg.locator("[data-session-mode-switch]").first
         switcher.wait_for(timeout=15000)
-        tabs_before = pg.locator("[role='tab']").count()
+        assert pg.locator("[role='tab']").count() == 0, "top browser tab strip must be removed"
+        assert pg.locator("[data-pane-header]").count() == 1
+        assert pg.locator("[data-pane-card]").count() == 1
 
-        # Switch to Chat mode in-place -> tab count must NOT increase
+        # Switch to Chat mode in-place -> pane count stays 1
         switcher.get_by_role("button", name="对话").click()
         pg.get_by_text("LATEST-TAIL-MARKER-999").first.wait_for(timeout=15000)
-        assert pg.locator("[role='tab']").count() == tabs_before
+        assert pg.locator("[data-pane-card]").count() == 1
 
         # Wait >2.5s so WS chat_sub runs multiple poll cycles; old byte-0 messages must never append
         pg.wait_for_timeout(2600)
@@ -293,50 +305,74 @@ def test_unified_session_tab_and_stable_chat_cursor(chrome):
             assert item["pos"] != "static", f".kore-pulse escaped containing block: {item}"
             assert item["afterW"] <= 20 and item["afterH"] <= 20, f"oversized pulse ring: {item}"
 
-        # Switch to Terminal mode in-place -> tab count still unchanged & xterm visible
+        # Switch to Terminal mode in-place -> pane count still 1 & xterm visible
         switcher.get_by_role("button", name="终端").click()
         pg.locator(".xterm").first.wait_for(timeout=10000)
-        assert pg.locator("[role='tab']").count() == tabs_before
-        # Hidden ChatView inside the same tab must actually be visibility:hidden (not visible)
+        assert pg.locator("[data-pane-card]").count() == 1
+        # Hidden ChatView inside the same pane must actually be visibility:hidden (not visible)
         hidden_chat_vis = pg.evaluate("""() => {
             const el = document.querySelector('[data-chat-scroll-container]');
             return el ? getComputedStyle(el).visibility : 'missing';
         }""")
         assert hidden_chat_vis in ("hidden", "missing"), f"hidden chat leaked visibility: {hidden_chat_vis}"
 
-        # Switch back to Chat mode in-place -> still instant, same single tab
+        # Switch back to Chat mode in-place -> still instant, same single pane
         switcher.get_by_role("button", name="对话").click()
         pg.get_by_text("LATEST-TAIL-MARKER-999").first.wait_for(timeout=10000)
-        assert pg.locator("[role='tab']").count() == tabs_before
+        assert pg.locator("[data-pane-card]").count() == 1
 
-        # Regression: clicking the session in the sidebar must remember its last Chat view
+        # Regression: clicking the workspace in the sidebar must remember its last Chat view
         # (never snap back to Terminal via server default_view)
-        pg.locator("aside").get_by_text(PREFIX + "uni1").first.click()
+        uni1_ws.click()
         pg.wait_for_timeout(300)
         assert pg.get_by_text("LATEST-TAIL-MARKER-999").first.is_visible(), (
-            "clicking session in sidebar snapped away from remembered Chat view"
+            "clicking workspace in sidebar snapped away from remembered Chat view"
         )
 
-        # Regression: clicking Terminal inside a newly split RIGHT pane spawns a BRAND-NEW
-        # ephemeral Native PTY shell (term-1) in the RIGHT pane — NOT the current session's
-        # terminal — does NOT pollute the left sidebar, can be promoted via 固定到侧栏,
-        # and NEVER hijacks or mutates the LEFT pane's Chat tab!
+        ws_count_before = pg.locator("aside [data-workspace-row]").count()
+
+        # Regression: splitting right & clicking 新开 Shell spawns a BRAND-NEW ephemeral Native
+        # PTY (term-1) on the right, auto-groups it into uni1's Workspace row in the sidebar
+        # (2分屏 + term-1 chip, NO extra top-level workspace row), and keeps left Chat intact.
         pg.get_by_role("button", name="分屏", exact=True).first.click()
         pg.get_by_text("向右分屏").first.click()
         pg.get_by_text("空工作面板").first.wait_for(timeout=5000)
-        # Click the Terminal quick card inside the right empty pane landing
         pg.locator("button:has-text('新开 Shell')").first.click()
         pg.locator(".xterm:visible").first.wait_for(timeout=15000)
-        # The newly opened tab in the right pane must be a fresh ephemeral shell (term-1)
-        tab_texts = [t.strip() for t in pg.locator("[role='tab']").all_inner_texts()]
-        assert any("term-1" in t for t in tab_texts), f"expected new term-1 tab, got {tab_texts}"
+
+        assert pg.locator("[data-pane-card]").count() == 2
+        header_texts = [t.strip() for t in pg.locator("[data-pane-header]").all_inner_texts()]
+        assert any("term-1" in t for t in header_texts), f"expected term-1 pane header, got {header_texts}"
         assert pg.get_by_text("临时终端").first.is_visible(), "expected ephemeral terminal badge in SessionContextBar"
-        assert pg.locator("aside").get_by_text("term-1").count() == 0, "ephemeral scratch terminal must not pollute sidebar"
         assert pg.get_by_text("LATEST-TAIL-MARKER-999").first.is_visible(), (
             "opening new terminal in right split pane hijacked the left Chat pane!"
         )
-        # Promoting the ephemeral terminal pins it to the sidebar as a persistent session
+
+        # Auto-grouped inside uni1's workspace row in sidebar (same total workspace count!)
+        assert pg.locator("aside [data-workspace-row]").count() == ws_count_before, (
+            "ephemeral split terminal should be grouped into active workspace, not spawn a separate row"
+        )
+        uni1_row_txt = uni1_ws.inner_text()
+        assert "2分屏" in uni1_row_txt and "term-1" in uni1_row_txt, (
+            f"expected uni1 workspace row to auto-group term-1 (2分屏), got: {uni1_row_txt!r}"
+        )
+
+        # Atomic workspace switching: clicking uni2 swaps the ENTIRE right stage
+        uni2_ws.click()
+        pg.wait_for_timeout(300)
+        assert pg.locator("[data-pane-card]").count() == 1, "switching to uni2 must replace entire right stage"
+        assert pg.get_by_text("LATEST-TAIL-MARKER-999").count() == 0
+        assert pg.get_by_text("临时终端").count() == 0
+
+        # Switching back to uni1 atomically restores BOTH left Chat AND right term-1 split!
+        uni1_ws.click()
+        pg.get_by_text("LATEST-TAIL-MARKER-999").first.wait_for(timeout=10000)
+        pg.locator(".xterm:visible").first.wait_for(timeout=10000)
+        assert pg.locator("[data-pane-card]").count() == 2, "switching back to uni1 must restore 2-pane split"
+        assert pg.get_by_text("临时终端").first.is_visible()
+
+        # Promoting the ephemeral terminal turns it into a persistent session (badge disappears)
         pg.get_by_role("button", name="固定到侧栏").first.click()
-        pg.locator("aside").get_by_text("term-1").first.wait_for(timeout=10000)
+        pg.get_by_text("临时终端").wait_for(state="hidden", timeout=10000)
         assert [e for e in errs if "favicon" not in e] == []
         pg.close()
