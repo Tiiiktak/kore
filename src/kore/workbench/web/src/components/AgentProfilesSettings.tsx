@@ -196,7 +196,7 @@ export function AgentProfilesSettings() {
         <div className="flex shrink-0 items-center gap-1.5">
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button size="sm" className="h-8 gap-1.5 rounded-lg text-xs" disabled={saving}>
+              <Button size="sm" className="h-8 gap-1.5 text-xs" disabled={saving}>
                 <Plus className="size-3.5" />
                 <span>添加 Agent</span>
               </Button>
@@ -270,10 +270,10 @@ export function AgentProfilesSettings() {
                         </span>
                       )}
                     </div>
-                    <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] text-muted-foreground/75">
-                      <span>{p.binary || (p.driver === 'shell' ? '$SHELL' : p.driver)}</span>
+                    <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] text-muted-foreground/75">
+                      <span className="max-w-full break-all">{p.binary || (p.driver === 'shell' ? '$SHELL' : p.driver)}</span>
                       <span>·</span>
-                      <span>{MODE_LABELS[modeKey]}</span>
+                      <span className="break-words">{MODE_LABELS[modeKey]}</span>
                       {envCount > 0 && (
                         <>
                           <span>·</span>
@@ -309,9 +309,9 @@ export function AgentProfilesSettings() {
 
               {/* Expanded Editor */}
               {isOpen && (
-                <div className="border-t border-border/55 bg-background/40 px-3.5 py-3 flex flex-col gap-3">
+                <div className="flex min-w-0 flex-col gap-3 border-t border-border/55 bg-background/40 px-3.5 py-3">
                   <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                    <label className="flex flex-col gap-1">
+                    <label className="flex min-w-0 flex-col gap-1">
                       <span className="text-[11px] font-medium text-muted-foreground">显示名称</span>
                       <Input
                         value={p.name}
@@ -321,7 +321,7 @@ export function AgentProfilesSettings() {
                       />
                     </label>
 
-                    <label className="flex flex-col gap-1">
+                    <label className="flex min-w-0 flex-col gap-1">
                       <span className="text-[11px] font-medium text-muted-foreground">
                         协议驱动（决定对话解析与原生连接）
                       </span>
@@ -340,7 +340,7 @@ export function AgentProfilesSettings() {
                             ...applyModeKey(nextMode),
                           })
                         }}
-                        className="border-input bg-card text-foreground h-8 rounded-md border px-2 text-xs outline-none"
+                        className="border-border/75 dark:border-white/[0.1] bg-foreground/[0.03] dark:bg-white/[0.035] text-foreground h-8 w-full min-w-0 rounded-[11px] border px-2.5 text-xs outline-none"
                       >
                         {(['claude', 'agy', 'codex', 'shell'] as const).map((drv) => (
                           <option key={drv} value={drv}>
@@ -350,7 +350,7 @@ export function AgentProfilesSettings() {
                       </select>
                     </label>
 
-                    <label className="flex flex-col gap-1">
+                    <label className="flex min-w-0 flex-col gap-1">
                       <span className="text-[11px] font-medium text-muted-foreground">
                         可执行文件路径 / 命令（Binary）
                       </span>
@@ -370,14 +370,14 @@ export function AgentProfilesSettings() {
                       />
                     </label>
 
-                    <label className="flex flex-col gap-1">
+                    <label className="flex min-w-0 flex-col gap-1">
                       <span className="text-[11px] font-medium text-muted-foreground">默认运行模式</span>
                       <select
                         value={modeKey}
                         onChange={(e) =>
                           updateProfileField(p.id, applyModeKey(e.target.value as ModeKey))
                         }
-                        className="border-input bg-card text-foreground h-8 rounded-md border px-2 text-xs outline-none"
+                        className="border-border/75 dark:border-white/[0.1] bg-foreground/[0.03] dark:bg-white/[0.035] text-foreground h-8 w-full min-w-0 rounded-[11px] border px-2.5 text-xs outline-none"
                       >
                         {p.driver !== 'shell' && (
                           <>
@@ -435,7 +435,7 @@ export function AgentProfilesSettings() {
                     ) : (
                       <div className="flex flex-col gap-1.5">
                         {d.envRows.map((row, rIdx) => (
-                          <div key={rIdx} className="flex items-center gap-1.5">
+                          <div key={rIdx} className="flex min-w-0 items-center gap-1.5">
                             <Input
                               value={row.k}
                               onChange={(e) => {
@@ -444,8 +444,8 @@ export function AgentProfilesSettings() {
                                 )
                                 setDrafts((prev) => ({ ...prev, [p.id]: { ...d, envRows: nextRows } }))
                               }}
-                              placeholder="KEY（如 CODEX_HOME）"
-                              className="h-7.5 w-40 shrink-0 font-mono text-[11.5px]"
+                              placeholder="KEY"
+                              className="h-7.5 w-32 shrink-0 font-mono text-[11.5px] sm:w-36"
                             />
                             <span className="text-muted-foreground font-mono text-xs">=</span>
                             <Input

@@ -78,9 +78,9 @@ export function ConfirmPopover({
         onClick={(e) => e.stopPropagation()}
         onInteractOutside={(e) => Date.now() - openedAt.current < 300 && e.preventDefault()}
       >
-        <div className="flex flex-col gap-2.5">
-          <div className="text-[13.5px] font-semibold tracking-tight">{title}</div>
-          <p className="text-muted-foreground text-xs leading-relaxed">{desc}</p>
+        <div className="flex min-w-0 flex-col gap-2.5">
+          <div className="min-w-0 text-[13.5px] font-semibold tracking-tight break-words [overflow-wrap:anywhere]">{title}</div>
+          <p className="text-muted-foreground min-w-0 text-xs leading-relaxed break-words [overflow-wrap:anywhere]">{desc}</p>
           <div className="flex justify-end gap-1.5 pt-0.5">
             <Button variant="ghost" size="sm" onClick={() => setOpen(false)} disabled={busy}>
               取消

@@ -198,7 +198,7 @@ function MachinePills({
   onAddMachine: () => void
 }) {
   return (
-    <div className="scrollbar-sleek flex max-h-24 flex-wrap items-center gap-1.5 overflow-y-auto">
+    <div className="scrollbar-sleek flex max-h-24 min-w-0 flex-wrap items-center gap-1.5 overflow-y-auto">
       {ips.map((ip) => {
         const selected = ip === node
         const info = nodes[ip]
@@ -209,18 +209,18 @@ function MachinePills({
             type="button"
             onClick={() => onSelect(ip)}
             className={cn(
-              'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs transition-all',
+              'inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-full border px-3 py-1 text-xs transition-all',
               selected
                 ? 'border-transparent bg-foreground font-medium text-background shadow-xs'
                 : 'border-border/65 bg-foreground/[0.03] text-muted-foreground hover:border-foreground/20 hover:bg-foreground/[0.06] hover:text-foreground dark:border-white/[0.08] dark:bg-white/[0.035]',
             )}
             title={`${label} (${ip})`}
           >
-            <span>{label}</span>
+            <span className="min-w-0 truncate">{label}</span>
             {info?.self && label !== '本机' && (
               <span
                 className={cn(
-                  'rounded-full px-1.5 text-[10px]',
+                  'shrink-0 rounded-full px-1.5 text-[10px]',
                   selected ? 'bg-background/20 text-background' : 'bg-foreground/[0.06] text-muted-foreground',
                 )}
               >
@@ -374,8 +374,8 @@ function NewSessionTab({
   }
 
   return (
-    <div className="flex flex-col gap-3.5">
-      <p className="-mt-1 text-xs leading-relaxed text-muted-foreground">{modeHint}</p>
+    <div className="flex min-w-0 flex-col gap-3.5">
+      <p className="-mt-1 text-xs leading-relaxed break-words text-muted-foreground">{modeHint}</p>
 
       <Field label="机器">
         <MachinePills
@@ -410,7 +410,7 @@ function NewSessionTab({
           activeProfile &&
           (activeProfile.binary || Object.keys(activeProfile.env || {}).length > 0) ? (
             <span
-              className="max-w-[240px] truncate font-mono text-[10.5px] text-muted-foreground"
+              className="min-w-0 flex-1 truncate text-right font-mono text-[10.5px] text-muted-foreground"
               title={`${activeProfile.binary || activeProfile.driver}${Object.keys(activeProfile.env || {}).length ? ` · ${Object.keys(activeProfile.env).length} env` : ''}`}
             >
               {activeProfile.binary || activeProfile.driver}
@@ -432,18 +432,18 @@ function NewSessionTab({
                 aria-checked={selected}
                 onClick={() => handleProfileChange(p.id)}
                 className={cn(
-                  'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs transition-all',
+                  'inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-full border px-3 py-1 text-xs transition-all',
                   selected
                     ? 'border-transparent bg-foreground font-medium text-background shadow-xs'
                     : 'border-border/65 bg-foreground/[0.03] text-muted-foreground hover:border-foreground/20 hover:bg-foreground/[0.06] hover:text-foreground dark:border-white/[0.08] dark:bg-white/[0.035]',
                 )}
                 title={`${p.name} (${p.driver}${p.binary ? ` · ${p.binary}` : ''})`}
               >
-                <span>{p.name}</span>
+                <span className="min-w-0 truncate">{p.name}</span>
                 {p.name.toLowerCase() !== p.driver && (
                   <span
                     className={cn(
-                      'rounded-full px-1.5 font-mono text-[10px]',
+                      'shrink-0 rounded-full px-1.5 font-mono text-[10px]',
                       selected
                         ? 'bg-background/20 text-background'
                         : 'bg-foreground/[0.06] text-muted-foreground',
@@ -585,8 +585,8 @@ function AdoptSessionTab({
   }
 
   return (
-    <div className="flex flex-col gap-3.5">
-      <p className="-mt-1 text-xs leading-relaxed text-muted-foreground">
+    <div className="flex min-w-0 flex-col gap-3.5">
+      <p className="-mt-1 text-xs leading-relaxed break-words text-muted-foreground">
         将机器上未带 {prefix} 前缀的 tmux 会话纳入管理，仅重命名会话，不影响内部进程。
       </p>
 
@@ -608,7 +608,7 @@ function AdoptSessionTab({
           </div>
         )}
         {err && (
-          <div className="rounded-xl border border-[var(--bad)]/25 bg-[var(--bad)]/[0.05] px-3.5 py-4 text-center text-xs text-[var(--bad)]">
+          <div className="rounded-xl border border-[var(--bad)]/25 bg-[var(--bad)]/[0.05] px-3.5 py-4 text-center text-xs break-words [overflow-wrap:anywhere] text-[var(--bad)]">
             {err}
           </div>
         )}
@@ -620,7 +620,7 @@ function AdoptSessionTab({
         {list.map((u) => (
           <div
             key={u.name}
-            className="flex items-center gap-3 rounded-xl border border-border/55 bg-foreground/[0.02] px-3.5 py-2.5 transition-colors hover:bg-foreground/[0.045] dark:border-white/[0.07] dark:bg-white/[0.025]"
+            className="flex min-w-0 items-center gap-3 overflow-hidden rounded-xl border border-border/55 bg-foreground/[0.02] px-3.5 py-2.5 transition-colors hover:bg-foreground/[0.045] dark:border-white/[0.07] dark:bg-white/[0.025]"
           >
             <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-foreground/[0.05] text-muted-foreground dark:bg-white/[0.06]">
               <Terminal className="size-3.5" />
@@ -674,7 +674,7 @@ function AddMachineTab({ open }: { open: boolean }) {
       </p>
 
       {err && (
-        <div className="rounded-xl border border-[var(--bad)]/25 bg-[var(--bad)]/[0.05] px-3.5 py-3 text-xs text-[var(--bad)]">
+        <div className="rounded-xl border border-[var(--bad)]/25 bg-[var(--bad)]/[0.05] px-3.5 py-3 text-xs break-words [overflow-wrap:anywhere] text-[var(--bad)]">
           {err}
         </div>
       )}
@@ -715,14 +715,16 @@ function AddMachineTab({ open }: { open: boolean }) {
                 {info.clients.map((c) => (
                   <div
                     key={c.node_ip}
-                    className="flex min-w-0 items-center gap-2.5 rounded-xl border border-border/55 bg-foreground/[0.02] px-3 py-2 text-xs dark:border-white/[0.07] dark:bg-white/[0.025]"
+                    className="flex min-w-0 items-center gap-2.5 overflow-hidden rounded-xl border border-border/55 bg-foreground/[0.02] px-3 py-2 text-xs dark:border-white/[0.07] dark:bg-white/[0.025]"
                   >
                     <span
                       className="size-1.5 shrink-0 rounded-full"
                       style={{ background: c.online ? 'var(--ok)' : 'var(--muted-foreground)' }}
                     />
-                    <span className="shrink-0 font-medium text-foreground">{c.hostname || c.node_ip}</span>
-                    <span className="text-muted-foreground min-w-0 truncate font-mono text-[11px]">{c.node_ip}</span>
+                    <span className="min-w-0 max-w-[45%] truncate font-medium text-foreground" title={c.hostname || c.node_ip}>
+                      {c.hostname || c.node_ip}
+                    </span>
+                    <span className="text-muted-foreground min-w-0 flex-1 truncate font-mono text-[11px]">{c.node_ip}</span>
                     <span className="text-muted-foreground ml-auto shrink-0 whitespace-nowrap text-[11px]">
                       {c.online ? `${c.sessions} 个会话` : `${c.last_seen_s}s 前离线`}
                     </span>
@@ -747,9 +749,9 @@ function Field({
   children: React.ReactNode
 }) {
   return (
-    <div className="flex flex-col gap-1.5">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-[11.5px] font-medium text-muted-foreground">{label}</span>
+    <div className="flex min-w-0 flex-col gap-1.5">
+      <div className="flex min-w-0 items-center justify-between gap-2">
+        <span className="shrink-0 text-[11.5px] font-medium text-muted-foreground">{label}</span>
         {extra}
       </div>
       {children}

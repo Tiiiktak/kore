@@ -105,9 +105,9 @@ function VersionSection() {
             </div>
           )
         ) : (
-          <div className="flex items-center gap-2 rounded-xl border border-[var(--bad)]/25 bg-[var(--bad)]/[0.06] px-3 py-2 text-xs text-[var(--bad)]">
-            <AlertCircle className="size-3.5 shrink-0" />
-            <span className="min-w-0 truncate">检查失败：{latest.error}</span>
+          <div className="flex min-w-0 items-start gap-2 rounded-xl border border-[var(--bad)]/25 bg-[var(--bad)]/[0.06] px-3 py-2 text-xs text-[var(--bad)]">
+            <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
+            <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">检查失败：{latest.error}</span>
           </div>
         ))}
     </div>

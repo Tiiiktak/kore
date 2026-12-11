@@ -517,8 +517,8 @@ export function CommandPalette() {
               }
             }}
           >
-            <div className="text-sm font-medium">{confirm.title}</div>
-            <p className="text-muted-foreground text-xs leading-relaxed">{confirm.desc}</p>
+            <div className="min-w-0 text-sm font-medium break-words [overflow-wrap:anywhere]">{confirm.title}</div>
+            <p className="text-muted-foreground min-w-0 text-xs leading-relaxed break-words [overflow-wrap:anywhere]">{confirm.desc}</p>
             <div className="flex justify-end gap-1.5">
               <Button variant="ghost" size="sm" onClick={() => setConfirm(null)} disabled={busy}>
                 取消（Esc）
@@ -611,7 +611,7 @@ export function CommandPalette() {
                           </div>
                         )}
                         {it.sub && (
-                          <span className="text-muted-foreground shrink-0 font-mono text-[11px]">{it.sub}</span>
+                          <span className="text-muted-foreground max-w-[40%] shrink-0 truncate font-mono text-[11px]">{it.sub}</span>
                         )}
                       </div>
                     )

@@ -57,7 +57,7 @@ function DialogContent({
       <DialogPrimitive.Content
         data-slot="dialog-content"
         className={cn(
-          "fixed top-1/2 left-1/2 z-50 grid w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 gap-4 rounded-[20px] border border-border/80 bg-popover p-5 text-sm text-popover-foreground shadow-[0_24px_64px_rgba(0,0,0,0.32)] duration-150 outline-none sm:max-w-md dark:border-white/[0.09] dark:shadow-[0_24px_72px_rgba(0,0,0,0.65)] data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
+          "scrollbar-sleek fixed top-1/2 left-1/2 z-50 grid max-h-[min(88dvh,780px)] w-full max-w-[calc(100%-2rem)] min-w-0 -translate-x-1/2 -translate-y-1/2 grid-cols-1 gap-4 overflow-x-hidden overflow-y-auto rounded-[20px] border border-border/80 bg-popover p-5 text-sm text-popover-foreground shadow-[0_24px_64px_rgba(0,0,0,0.32)] duration-150 outline-none [&>*]:min-w-0 sm:max-w-md dark:border-white/[0.09] dark:shadow-[0_24px_72px_rgba(0,0,0,0.65)] data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
           className
         )}
         {...props}
@@ -81,7 +81,7 @@ function DialogHeader({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
       data-slot="dialog-header"
-      className={cn("flex flex-col gap-1.5 pr-7", className)}
+      className={cn("flex min-w-0 flex-col gap-1.5 pr-8", className)}
       {...props}
     />
   )
@@ -122,7 +122,7 @@ function DialogTitle({
     <DialogPrimitive.Title
       data-slot="dialog-title"
       className={cn(
-        "font-heading text-[15.5px] leading-snug font-semibold tracking-tight text-foreground",
+        "font-heading min-w-0 text-[15.5px] leading-snug font-semibold tracking-tight break-words [overflow-wrap:anywhere] text-foreground",
         className
       )}
       {...props}
@@ -138,7 +138,7 @@ function DialogDescription({
     <DialogPrimitive.Description
       data-slot="dialog-description"
       className={cn(
-        "text-[12.5px] leading-relaxed text-muted-foreground *:[a]:underline *:[a]:underline-offset-3 *:[a]:hover:text-foreground",
+        "min-w-0 text-[12.5px] leading-relaxed break-words [overflow-wrap:anywhere] text-muted-foreground *:[a]:underline *:[a]:underline-offset-3 *:[a]:hover:text-foreground",
         className
       )}
       {...props}

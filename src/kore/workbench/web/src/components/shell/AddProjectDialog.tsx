@@ -59,10 +59,10 @@ export function AddProjectDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <div className="flex flex-col gap-3.5 py-1">
-          <div className="flex flex-col gap-1.5">
+        <div className="flex min-w-0 flex-col gap-3.5 py-1">
+          <div className="flex min-w-0 flex-col gap-1.5">
             <label className="text-muted-foreground text-[11.5px] font-medium">机器</label>
-            <div className="scrollbar-sleek flex max-h-24 flex-wrap gap-1.5 overflow-y-auto">
+            <div className="scrollbar-sleek flex max-h-24 min-w-0 flex-wrap gap-1.5 overflow-y-auto">
               {ips.map((ip) => {
                 const selected = ip === node
                 const label = nodeName(ip, nodes, labels)
@@ -72,25 +72,25 @@ export function AddProjectDialog({
                     type="button"
                     onClick={() => setNode(ip)}
                     className={cn(
-                      'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs transition-all',
+                      'inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-full border px-3 py-1 text-xs transition-all',
                       selected
                         ? 'border-transparent bg-foreground font-medium text-background shadow-xs'
                         : 'border-border/65 bg-foreground/[0.03] text-muted-foreground hover:border-foreground/20 hover:bg-foreground/[0.06] hover:text-foreground dark:border-white/[0.08] dark:bg-white/[0.035]',
                     )}
                   >
-                    <span>{label}</span>
+                    <span className="min-w-0 truncate">{label}</span>
                   </button>
                 )
               })}
             </div>
           </div>
 
-          <div className="flex flex-col gap-1.5">
+          <div className="flex min-w-0 flex-col gap-1.5">
             <label className="text-muted-foreground text-[11.5px] font-medium">项目目录</label>
             <DirPicker nodeIp={node} value={cwd} onChange={setCwd} />
           </div>
 
-          <div className="flex flex-col gap-1.5">
+          <div className="flex min-w-0 flex-col gap-1.5">
             <label className="text-muted-foreground text-[11.5px] font-medium">显示别名（可选）</label>
             <Input
               value={alias}

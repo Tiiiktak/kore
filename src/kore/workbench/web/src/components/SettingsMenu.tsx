@@ -500,7 +500,7 @@ export function SettingsDialog() {
                     <X className="size-4" />
                   </button>
                 </div>
-                <div className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto p-5">
+                <div className="scrollbar-sleek min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto p-5">
                   {tab === 'appearance' && appearanceSection}
                   {tab === 'agents' && <AgentProfilesSettings />}
                   {tab === 'terminal' && terminalSection}

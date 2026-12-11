@@ -1499,7 +1499,7 @@ export function FilesView({
         <DialogContent className="sm:max-w-[400px]">
           <DialogHeader>
             <DialogTitle>重命名</DialogTitle>
-            <DialogDescription className="truncate font-mono text-[11px]">
+            <DialogDescription className="line-clamp-2 break-all font-mono text-[11px]" title={renameFor?.path}>
               {renameFor?.path}
             </DialogDescription>
           </DialogHeader>
@@ -1510,7 +1510,7 @@ export function FilesView({
             onKeyDown={(e) => e.key === 'Enter' && void doRename()}
           />
           <DialogFooter>
-            <Button variant="outline" onClick={() => setRenameFor(null)}>
+            <Button variant="ghost" onClick={() => setRenameFor(null)}>
               取消
             </Button>
             <Button onClick={() => void doRename()} disabled={busy}>
@@ -1525,7 +1525,7 @@ export function FilesView({
         <DialogContent className="sm:max-w-[400px]">
           <DialogHeader>
             <DialogTitle>新建文件夹</DialogTitle>
-            <DialogDescription className="truncate font-mono text-[11px]">
+            <DialogDescription className="line-clamp-2 break-all font-mono text-[11px]" title={newFolderIn || undefined}>
               在 {newFolderIn} 下
             </DialogDescription>
           </DialogHeader>
@@ -1537,7 +1537,7 @@ export function FilesView({
             onKeyDown={(e) => e.key === 'Enter' && void doNewFolder()}
           />
           <DialogFooter>
-            <Button variant="outline" onClick={() => setNewFolderIn(null)}>
+            <Button variant="ghost" onClick={() => setNewFolderIn(null)}>
               取消
             </Button>
             <Button onClick={() => void doNewFolder()} disabled={busy}>
@@ -1552,7 +1552,7 @@ export function FilesView({
         <DialogContent className="sm:max-w-[400px]">
           <DialogHeader>
             <DialogTitle>新建文件</DialogTitle>
-            <DialogDescription className="truncate font-mono text-[11px]">
+            <DialogDescription className="line-clamp-2 break-all font-mono text-[11px]" title={newFileIn || undefined}>
               在 {newFileIn} 下
             </DialogDescription>
           </DialogHeader>
@@ -1564,7 +1564,7 @@ export function FilesView({
             onKeyDown={(e) => e.key === 'Enter' && void doNewFile()}
           />
           <DialogFooter>
-            <Button variant="outline" onClick={() => setNewFileIn(null)}>
+            <Button variant="ghost" onClick={() => setNewFileIn(null)}>
               取消
             </Button>
             <Button onClick={() => void doNewFile()} disabled={busy}>
@@ -1579,11 +1579,11 @@ export function FilesView({
         <DialogContent className="sm:max-w-[420px]">
           <DialogHeader>
             <DialogTitle>删除{delFor?.kind === 'dir' ? '文件夹' : '文件'}？</DialogTitle>
-            <DialogDescription className="truncate font-mono text-[11px]">
+            <DialogDescription className="line-clamp-2 break-all font-mono text-[11px]" title={delFor?.path}>
               {delFor?.path}
             </DialogDescription>
           </DialogHeader>
-          <div className="bg-destructive/10 text-destructive rounded-md px-3 py-2 text-xs">
+          <div className="bg-destructive/10 text-destructive rounded-xl px-3.5 py-2.5 text-xs break-words">
             硬删除，不进回收站，无法恢复。
             {delFor?.kind === 'dir' &&
               (delCount === null
@@ -1593,7 +1593,7 @@ export function FilesView({
                   : ' 空文件夹。')}
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setDelFor(null)}>
+            <Button variant="ghost" onClick={() => setDelFor(null)}>
               取消
             </Button>
             <Button variant="destructive" onClick={() => void doDelete()} disabled={busy}>

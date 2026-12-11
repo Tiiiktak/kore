@@ -16,10 +16,10 @@ export function CopyLine({ label, text }: { label: string; text: string }) {
     }
   }
   return (
-    <div className="min-w-0">
-      <div className="text-muted-foreground mb-1.5 text-[11.5px] font-medium">{label}</div>
-      <div className="bg-foreground/[0.035] dark:bg-white/[0.04] border-border/65 dark:border-white/[0.08] flex min-w-0 items-start gap-2 rounded-xl border p-1.5 pl-3">
-        <code className="min-w-0 flex-1 py-1 font-mono text-[11.5px] leading-relaxed break-all whitespace-pre-wrap select-all">
+    <div className="min-w-0 w-full">
+      <div className="text-muted-foreground mb-1.5 text-[11.5px] font-medium break-words">{label}</div>
+      <div className="bg-foreground/[0.035] dark:bg-white/[0.04] border-border/65 dark:border-white/[0.08] flex w-full min-w-0 items-start gap-2 overflow-hidden rounded-xl border p-1.5 pl-3">
+        <code className="min-w-0 flex-1 py-1 font-mono text-[11.5px] leading-relaxed break-all [overflow-wrap:anywhere] whitespace-pre-wrap select-all">
           {text}
         </code>
         <button

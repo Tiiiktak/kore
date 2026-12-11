@@ -127,13 +127,14 @@ export function DirPicker({
         <button
           type="button"
           disabled={disabled}
-          className="border-border/75 dark:border-white/[0.1] bg-foreground/[0.03] dark:bg-white/[0.035] hover:bg-foreground/[0.055] dark:hover:bg-white/[0.06] focus-visible:border-foreground/30 focus-visible:ring-foreground/[0.08] flex h-9 w-full items-center justify-start gap-2 rounded-[11px] border px-3 font-mono text-xs text-foreground transition-all outline-none focus-visible:ring-3 disabled:pointer-events-none disabled:opacity-50"
+          title={value || '选择目录'}
+          className="border-border/75 dark:border-white/[0.1] bg-foreground/[0.03] dark:bg-white/[0.035] hover:bg-foreground/[0.055] dark:hover:bg-white/[0.06] focus-visible:border-foreground/30 focus-visible:ring-foreground/[0.08] flex h-9 w-full max-w-full min-w-0 items-center justify-start gap-2 overflow-hidden rounded-[11px] border px-3 font-mono text-xs text-foreground transition-all outline-none focus-visible:ring-3 disabled:pointer-events-none disabled:opacity-50"
         >
           <Folder className="size-3.5 shrink-0 text-muted-foreground" />
           <span className="min-w-0 flex-1 truncate text-left [direction:rtl]">{value || '选择目录'}</span>
         </button>
       </PopoverTrigger>
-      <PopoverContent align="start" className="w-[var(--radix-popover-trigger-width)] min-w-72 gap-2">
+      <PopoverContent align="start" className="w-[var(--radix-popover-trigger-width)] min-w-0 max-w-[calc(100vw-2rem)] gap-2">
         {/* Breadcrumb: 根 returns to the roots list; each segment jumps to that level. */}
         <div className="text-muted-foreground flex flex-wrap items-center gap-0.5 text-xs">
           <button
@@ -165,11 +166,11 @@ export function DirPicker({
                 key={r.path}
                 type="button"
                 onClick={() => setBrowsePath(r.path)}
-                className="hover:bg-accent flex items-center gap-2 rounded-[9px] px-2.5 py-1.5 text-left text-[12.5px] transition-colors"
+                className="hover:bg-accent flex w-full min-w-0 items-center gap-2 overflow-hidden rounded-[9px] px-2.5 py-1.5 text-left text-[12.5px] transition-colors"
               >
                 <Folder className="text-info size-4 shrink-0" />
-                <span className="min-w-0 truncate">{r.label}</span>
-                <span className="text-muted-foreground ml-auto max-w-[55%] truncate font-mono text-[11px] [direction:rtl]">{r.path}</span>
+                <span className="min-w-0 shrink-0 max-w-[40%] truncate">{r.label}</span>
+                <span className="text-muted-foreground ml-auto min-w-0 flex-1 truncate text-right font-mono text-[11px] [direction:rtl]">{r.path}</span>
               </button>
             ))}
           {!loading && !err && browsePath === '' && !roots.length && (
