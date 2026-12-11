@@ -37,7 +37,6 @@ import {
 import { Hint } from '@/components/Hint'
 import { SettingsMenu } from '@/components/SettingsMenu'
 import { StatusDot } from '@/components/StatusDot'
-import { ShareMenu } from '@/components/wm/ShareMenu'
 import {
   KORE_SESSION_MIME,
   KORE_TAB_MIME,
@@ -639,63 +638,9 @@ export function TabGroupHeaderStrip({
         <NewTabPopover groupId={group.id} activeTab={activeTab} />
       </div>
 
-      {/* Right-side compact pane actions */}
+      {/* Right-side compact pane window controls (Chat <-> Terminal switcher now lives cleanly
+          inside SessionContextBar inside the rounded session card — zero tab-strip crowding!) */}
       <div className="flex shrink-0 items-center gap-1 transition-opacity duration-150 group-data-[unfocused-split-group]/pane:opacity-55 group-data-[unfocused-split-group]/pane:hover:opacity-100 group-data-[unfocused-split-group]/pane:focus-within:opacity-100">
-        {/* Unified in-place Chat | Terminal switcher (same session space, never opens a duplicate tab) */}
-        {canToggleSessionMode && activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal') && (
-          <div
-            role="group"
-            aria-label="切换对话或终端视图"
-            data-session-mode-switch=""
-            className="agy-onyx-well inline-flex h-[28px] items-center rounded-[8px] p-0.5 text-[12.5px]"
-          >
-            <button
-              type="button"
-              aria-pressed={activeTab.kind === 'chat'}
-              onClick={() => paneStore.setTabMode(activeTab.id, 'chat')}
-              className={cn(
-                'inline-flex h-[22px] items-center gap-1.5 rounded-[6px] px-2 transition-colors',
-                activeTab.kind === 'chat'
-                  ? 'agy-onyx-key text-foreground font-medium'
-                  : 'text-muted-foreground hover:text-foreground',
-              )}
-            >
-              <MessageSquare className="size-3.5 text-[var(--claude)]" />
-              <span>对话</span>
-            </button>
-            <button
-              type="button"
-              aria-pressed={activeTab.kind === 'terminal'}
-              onClick={() => paneStore.setTabMode(activeTab.id, 'terminal')}
-              className={cn(
-                'inline-flex h-[22px] items-center gap-1.5 rounded-[6px] px-2 transition-colors',
-                activeTab.kind === 'terminal'
-                  ? 'agy-onyx-key text-foreground font-medium'
-                  : 'text-muted-foreground hover:text-foreground',
-              )}
-            >
-              <Terminal className="size-3.5" />
-              <span>终端</span>
-            </button>
-          </div>
-        )}
-
-        {activeTab?.kind === 'terminal' && (
-          <>
-            <ShareMenu nodeIp={activeTab.node_ip} name={activeTab.name} />
-            <Hint label="重连终端">
-              <button
-                type="button"
-                onClick={() => onReloadTerminal?.(activeTab.id)}
-                aria-label="重连终端"
-                className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors"
-              >
-                <RotateCw className="size-3.5" />
-              </button>
-            </Hint>
-          </>
-        )}
-
         {!mobile && (
           <DropdownMenu>
             <Hint label="分屏">

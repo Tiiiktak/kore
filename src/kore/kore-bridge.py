@@ -1123,18 +1123,31 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
                     "has_transcript": True,
                     "chat_capable": True,
                 })
+            pty_names_on_node: set[str] = set()
             for pr in extra.get("native_pty") or []:
                 pname = str(pr.get("name") or "").strip()
                 if not pname:
                     continue
                 full = pname if pname.startswith(TMUX_PREFIX) else TMUX_PREFIX + pname
+                pty_names_on_node.add(full)
                 if full in seen_names:
                     continue
                 seen_names.add(full)
                 reg_rec = reg.get(full) or {}
                 prov = str(pr.get("provider") or reg_rec.get("provider") or "shell")
                 pstatus = str(pr.get("status") or "running")
-                sessions.append({
+                is_ephemeral = bool(pr.get("ephemeral", False))
+                resolved_cwd = str(pr.get("resolved_cwd") or pr.get("cwd") or reg_rec.get("cwd") or "")
+                summary_text = ""
+                if with_summary and not is_ephemeral and pstatus == "running":
+                    try:
+                        rd = node_runtime_call(ip, "pty_read", {"session": full, "lines": 20, "ansi": False}, timeout=3)
+                        if isinstance(rd, dict) and rd.get("ok"):
+                            tail_lines = [ln.strip() for ln in str(rd.get("text") or "").splitlines() if ln.strip()]
+                            summary_text = "\n".join(tail_lines[-4:])[:360]
+                    except Exception:  # noqa: BLE001
+                        pass
+                row_obj: dict[str, Any] = {
                     "name": full,
                     "node_ip": ip,
                     "job_name": facts.get("job_name", ""),
@@ -1145,14 +1158,24 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
                     "windows": 1,
                     "panes": 1,
                     "command": f"{prov} (pty)",
-                    "live_cwd": str(pr.get("cwd") or ""),
+                    "live_cwd": resolved_cwd,
                     "title": f"{prov} pty",
                     "provider": prov,
                     "runtime": "native-pty",
                     "default_view": str(pr.get("default_view") or reg_rec.get("default_view") or "terminal"),
                     "has_transcript": False,
                     "chat_capable": prov in ("claude", "agy", "codex"),
-                })
+                    "ephemeral": is_ephemeral,
+                }
+                if summary_text:
+                    row_obj["summary"] = summary_text
+                sessions.append(row_obj)
+            if pty_names_on_node:
+                try:
+                    from kore.backends.router import default_router  # noqa: PLC0415
+                    default_router.cache.seed_node(ip, pty_names_on_node)
+                except Exception:  # noqa: BLE001
+                    pass
 
     result: dict[str, Any] = {"ok": True, "session_count": len(sessions), "sessions": sessions}
     if unreachable:
@@ -1267,6 +1290,7 @@ def kore_start(
     runtime: str = "tmux",
     view: str = "terminal",
     resume_id: str = "",
+    ephemeral: bool = False,
 ) -> dict[str, Any]:
     validate_ip(node_ip)
     name = norm_name(name)
@@ -1314,26 +1338,41 @@ def kore_start(
                     "role": role,
                     "view": view,
                     "resume_id": resume_id,
+                    "ephemeral": bool(ephemeral),
                 }, timeout=30)
             except Exception as exc:  # noqa: BLE001
                 if _is_http_404(exc):
-                    return {"ok": False, "error": _OLD_AGENT_RUNTIME_ERROR, "name": name}
-                raise
-            if not res.get("ok"):
-                return {"ok": False, "error": str(res.get("error") or "native-pty create failed"), "name": name}
-            register(name, node_ip, cwd, role, provider=provider, runtime="native-pty", view=view)
-            return {
-                "ok": True,
-                "name": name,
-                "node_ip": node_ip,
-                "cwd": cwd,
-                "role": role,
-                "provider": provider,
-                "runtime": "native-pty",
-                "default_view": view,
-                "state": "created",
-                "session": res.get("session"),
-            }
+                    if provider == "shell":
+                        # Graceful fallback for legacy remote kore-agent nodes without /runtime
+                        runtime = "tmux"
+                        res = None
+                    else:
+                        return {"ok": False, "error": _OLD_AGENT_RUNTIME_ERROR, "name": name}
+                else:
+                    raise
+            if runtime == "native-pty":
+                if not res or not res.get("ok"):
+                    return {"ok": False, "error": str((res or {}).get("error") or "native-pty create failed"), "name": name}
+                if not ephemeral:
+                    register(name, node_ip, cwd, role, provider=provider, runtime="native-pty", view=view)
+                try:
+                    from kore.backends.router import default_router  # noqa: PLC0415
+                    default_router.remember(node_ip, name, "native-pty")
+                except Exception:  # noqa: BLE001
+                    pass
+                return {
+                    "ok": True,
+                    "name": name,
+                    "node_ip": node_ip,
+                    "cwd": cwd,
+                    "role": role,
+                    "provider": provider,
+                    "runtime": "native-pty",
+                    "default_view": view,
+                    "ephemeral": bool(ephemeral),
+                    "state": "created",
+                    "session": res.get("session"),
+                }
 
         if has_session(node_ip, name):
             return {"ok": False, "error": f"session {name!r} already exists on {node_ip}", "name": name}
@@ -1421,6 +1460,15 @@ def kore_send(node_ip: str, name: str, message: str, wait: bool = True, timeout:
 def kore_read(node_ip: str, name: str, lines: int = 120) -> dict[str, Any]:
     validate_ip(node_ip)
     name = norm_name(name)
+    try:
+        from kore.backends.router import default_router  # noqa: PLC0415
+        pty_res = default_router.read_pty(sys.modules[__name__], node_ip, name, lines=lines, ansi=False)
+        if pty_res is not None:
+            st = "idle" if pty_res.get("status") == "running" else "dead"
+            return {"ok": True, "name": name, "runtime": "native-pty", "state": st,
+                    "output": str(pty_res.get("text") or "")}
+    except Exception:  # noqa: BLE001
+        pass
     if not has_session(node_ip, name):
         return {"ok": False, "error": f"session {name!r} not found on {node_ip}"}
     pane = capture(node_ip, name, lines)

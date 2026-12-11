@@ -33,6 +33,7 @@ from .native_pty import (
     pty_runtime_dir,
     run_daemon,
 )
+from .router import BackendRouter, RuntimeRouteCache, default_router
 from .tmux import TmuxBackend
 
 __all__ = [
@@ -43,12 +44,14 @@ __all__ = [
     "SESSION_RUNTIMES",
     "SESSION_VIEWS",
     "AgentProvider",
+    "BackendRouter",
     "EventRing",
     "NativePtyBackend",
     "NativePtyClient",
     "NativePtyTap",
     "PtyDaemon",
     "PtyStream",
+    "RuntimeRouteCache",
     "SessionBackend",
     "SessionMeta",
     "SessionRuntime",
@@ -58,6 +61,7 @@ __all__ = [
     "build_provider_command",
     "build_provider_shell_cmd",
     "default_prefix",
+    "default_router",
     "normalize_session_name",
     "provider_env_overrides",
     "pty_runtime_dir",

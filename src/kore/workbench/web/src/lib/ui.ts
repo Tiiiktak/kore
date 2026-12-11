@@ -9,8 +9,14 @@ export interface RenameTarget {
   current: string
   placeholder: string
 }
+export interface NewSessionPrefill {
+  node_ip?: string
+  cwd?: string
+  provider?: 'claude' | 'agy' | 'codex' | 'shell'
+}
 interface UiState {
   newSession: boolean
+  newSessionPrefill: NewSessionPrefill | null
   adopt: boolean
   addMachine: boolean
   system: boolean
@@ -18,12 +24,24 @@ interface UiState {
   rename: RenameTarget | null
 }
 
-let state: UiState = { newSession: false, adopt: false, addMachine: false, system: false, leader: false, rename: null }
+let state: UiState = {
+  newSession: false,
+  newSessionPrefill: null,
+  adopt: false,
+  addMachine: false,
+  system: false,
+  leader: false,
+  rename: null,
+}
 const listeners = new Set<() => void>()
 
 export function setUi(patch: Partial<UiState>) {
   state = { ...state, ...patch }
   for (const l of listeners) l()
+}
+
+export function openNewSessionDialog(prefill?: NewSessionPrefill | null) {
+  setUi({ newSession: true, newSessionPrefill: prefill ?? null })
 }
 
 export function useUi(): UiState {

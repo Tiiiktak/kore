@@ -141,7 +141,7 @@ export function Overview({ onOpen }: { onOpen: (p: OpenPayload) => void }) {
   const prefix = roster?.prefix || 'kore-'
   const labels = roster?.labels || emptyLabels
   const nodes = useMemo<Record<string, NodeView>>(() => buildNodes(roster?.nodes || []), [roster])
-  const all = roster?.sessions || []
+  const all = useMemo(() => (roster?.sessions || []).filter((s) => !s.ephemeral), [roster])
   // the state each card actually shows (acted-on waiting → busy, unseen idle → done); counts and
   // the state filter use it too, so a tile never disagrees with the dots below it
   const shownState = (s: Session) => effectiveState(s, visible, fetchedAt)

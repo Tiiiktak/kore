@@ -745,6 +745,33 @@ def _term_read(br: Any, node_ip: str, name: str, lines: int,
     br.validate_ip(node_ip)
     full = br.norm_name(name)
     pol = policy()
+    if window is None and pane is None:
+        try:
+            from kore.backends.router import default_router  # noqa: PLC0415
+            pty_res = default_router.read_pty(
+                br, node_ip, full, lines=max(1, min(2000, lines)),
+                ansi=True, max_bytes=int(pol.get("term_max_bytes", 262144)),
+            )
+            if pty_res is not None:
+                text = str(pty_res.get("text") or "")
+                cols = int(pty_res.get("cols") or 120)
+                rows = int(pty_res.get("rows") or 36)
+                return {
+                    "ok": True,
+                    "name": full,
+                    "node_ip": node_ip,
+                    "runtime": "native-pty",
+                    "state": "idle" if pty_res.get("status") == "running" else "dead",
+                    "output": text,
+                    "cols": cols,
+                    "rows": rows,
+                    "cx": 0,
+                    "cy": max(0, min(rows - 1, text.count("\n"))),
+                    "cvis": True,
+                    "screen_only": screen_only,
+                }
+        except Exception:  # noqa: BLE001 - fall through to tmux
+            pass
     r = br.sh(node_ip, _term_cmd(full, max(1, min(2000, lines)), screen_only, window=window, pane=pane),
               int(pol.get("term_capture_timeout_s", 20)))
     return _term_parse(br, node_ip, full, r.get("stdout") or "", r.get("stderr") or "",
@@ -3721,26 +3748,15 @@ def _input_apply(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dict[st
     # 「我有别的路看屏」，这一发就只剩 send-keys 本身。
     # 省掉的只有「看」，没有省掉任何一道闸：Bearer + POST + confirm、_validate 的码点字母
     # 表、600/min、per-session lock，上面每一行都照跑。ok 仍然是真的 —— rc≠0 就是没落下去。
-    # Native PTY route: bypass tmux send-keys and write raw UTF-8 bytes directly to the PTY daemon.
+    # Native PTY route via cached BackendRouter: zero redundant pty_list calls per keystroke.
     if window is None and pane is None:
         try:
-            extra = br.node_runtime_call(node_ip, "pty_list", {}, timeout=5)
-            pty_names = {str(s.get("name") or "") for s in (extra.get("sessions") or [])}
-            if full in pty_names:
-                with br.session_lock(node_ip, full):
-                    wr = br.node_runtime_call(
-                        node_ip, "pty_write",
-                        {"session": full, "data_b64": base64.b64encode(raw).decode("ascii")},
-                        timeout=15,
-                    )
-                return {
-                    "ok": bool(wr.get("ok")),
-                    "echo": False,
-                    "screen_only": True,
-                    "error": str(wr.get("error") or ""),
-                    "sent_codepoints": len([c for c in hx.split(" ") if c]),
-                    "sent_bytes": len(raw),
-                }
+            from kore.backends.router import default_router  # noqa: PLC0415
+            routed = default_router.write_pty_input(
+                br, node_ip, full, raw, len([c for c in hx.split(" ") if c]),
+            )
+            if routed is not None:
+                return routed
         except Exception:  # noqa: BLE001 - fall through to tmux
             pass
     if not bool(p.get("echo", True)):
@@ -3802,19 +3818,13 @@ def _resize_apply(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dict[s
         return {"ok": False, "error": f"refused: resize {cols}x{rows} is not a geometry"}
     if window is None and pane is None:
         try:
-            extra = br.node_runtime_call(node_ip, "pty_list", {}, timeout=5)
-            pty_names = {str(s.get("name") or "") for s in (extra.get("sessions") or [])}
-            if full in pty_names:
-                with br.session_lock(node_ip, full):
-                    rr = br.node_runtime_call(
-                        node_ip, "pty_resize",
-                        {"session": full, "cols": cols, "rows": rows, "auto": auto,
-                         "owner": str(p.get("owner") or ""), "force": True},
-                        timeout=15,
-                    )
-                return {"ok": bool(rr.get("ok")), "cols": cols, "rows": rows,
-                        "asked": {"cols": cols, "rows": rows, "auto": auto},
-                        "error": str(rr.get("error") or "")}
+            from kore.backends.router import default_router  # noqa: PLC0415
+            routed = default_router.resize_pty(
+                br, node_ip, full, cols, rows,
+                auto=auto, owner=str(p.get("owner") or ""),
+            )
+            if routed is not None:
+                return routed
         except Exception:  # noqa: BLE001 - fall through to tmux
             pass
     tgt = _tgt(full, window)
@@ -4038,9 +4048,21 @@ def _write_agent_child() -> int:
                     runtime=str(p.get("runtime") or "tmux"),
                     view=str(p.get("view") or "terminal"),
                     resume_id=str(p.get("resume_id") or ""),
+                    ephemeral=bool(p.get("ephemeral", False)),
                 )
             elif verb == "stop":
                 res = br.kore_stop(ip, name)
+                try:
+                    from kore.backends.router import default_router  # noqa: PLC0415
+                    default_router.forget(ip, br.norm_name(name))
+                except Exception:  # noqa: BLE001
+                    pass
+            elif verb == "pty":
+                from kore.backends.router import default_router  # noqa: PLC0415
+                if str(p.get("op") or "") == "promote":
+                    res = default_router.promote_pty(br, ip, br.norm_name(name))
+                else:
+                    res = {"ok": False, "error": f"refused: unknown pty op {p.get('op')!r}"}
             elif verb == "adopt":
                 # `name` is the session's CURRENT, unprefixed name; it becomes <prefix><name>.
                 res = br.kore_adopt(ip, name)
@@ -4419,7 +4441,8 @@ def _validate_params(pol: dict[str, Any], verb: str, params: dict[str, Any]) -> 
         if resume_id and not re.match(r"^[A-Za-z0-9_.:-]{1,128}$", resume_id):
             raise KoreOpsError("refused: bad resume_id")
         clean = {"cwd": cwd, "role": role, "provider": provider, "runtime": runtime,
-                 "view": view, "resume_id": resume_id}
+                 "view": view, "resume_id": resume_id,
+                 "ephemeral": bool(params.get("ephemeral", False))}
     elif verb == "send":
         msg = params.get("message")
         if not isinstance(msg, str) or not msg.strip():
@@ -5458,6 +5481,19 @@ def chat_capabilities(node_ip: str) -> dict[str, Any]:
         return {"ok": False, "error": str(got.get("error") or "capabilities probe failed")}
     data = got.get("data")
     return data if isinstance(data, dict) else {"ok": False, "error": "invalid capabilities response"}
+
+
+def pty_promote(node_ip: str, name: str, *, who: str = "unknown") -> dict[str, Any]:
+    """Promote an ephemeral native-pty scratch terminal into a persistent sidebar session."""
+    pol = policy()
+    full = _validate_chat_node_session(pol, node_ip, name, write=True)
+    res = _agent_call("pty", node_ip, name, {"op": "promote"})
+    _audit_input({
+        "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "at_epoch": time.time(),
+        "verb": "pty-promote", "who": who, "node_ip": node_ip, "name": full,
+        "ok": bool(res.get("ok")), "error": str(res.get("error") or "")[:200],
+    })
+    return {**res, "node_ip": node_ip, "name": full}
 
 
 def chat_send(

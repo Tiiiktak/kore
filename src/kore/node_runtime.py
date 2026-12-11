@@ -653,6 +653,7 @@ def pty_create(params: dict[str, Any]) -> dict[str, Any]:
     cols = max(20, min(400, int(params.get("cols") or 120)))
     rows = max(5, min(200, int(params.get("rows") or 36)))
     resume_id = str(params.get("resume_id") or "").strip()
+    ephemeral = bool(params.get("ephemeral", False))
     cmd = params.get("command")
     if not cmd:
         cmd = build_provider_command(provider, resume_id=resume_id)
@@ -667,6 +668,7 @@ def pty_create(params: dict[str, Any]) -> dict[str, Any]:
         rows=rows,
         command=list(cmd),
         resume_id=resume_id,
+        ephemeral=ephemeral,
     )
     try:
         meta = get_pty_backend().create(spec)
@@ -717,6 +719,33 @@ def pty_kill(params: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "error": str(exc)}
 
 
+def pty_read(params: dict[str, Any]) -> dict[str, Any]:
+    session = str(params.get("session") or "").strip()
+    if not session:
+        return {"ok": False, "error": "session required"}
+    if not _pty_sock_exists():
+        return {"ok": False, "error": f"session {session!r} not found"}
+    lines = max(1, min(5000, int(params.get("lines") or 120)))
+    ansi = bool(params.get("ansi", False))
+    max_bytes = max(4096, min(2 * 1024 * 1024, int(params.get("max_bytes") or 262144)))
+    try:
+        return get_pty_backend().read_tail(session, lines=lines, ansi=ansi, max_bytes=max_bytes)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc)}
+
+
+def pty_promote(params: dict[str, Any]) -> dict[str, Any]:
+    session = str(params.get("session") or "").strip()
+    if not session:
+        return {"ok": False, "error": "session required"}
+    if not _pty_sock_exists():
+        return {"ok": False, "error": f"session {session!r} not found"}
+    try:
+        return get_pty_backend().promote(session)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc)}
+
+
 def list_all_extra_sessions(_params: dict[str, Any] | None = None) -> dict[str, Any]:
     """Return both structured and native-pty sessions on this node in one call."""
     return {
@@ -746,6 +775,8 @@ _DISPATCH_TABLE = {
     "pty_create": pty_create,
     "pty_write": pty_write,
     "pty_resize": pty_resize,
+    "pty_read": pty_read,
+    "pty_promote": pty_promote,
     "pty_kill": pty_kill,
     "list_extra_sessions": list_all_extra_sessions,
 }

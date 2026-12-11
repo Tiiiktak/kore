@@ -318,19 +318,25 @@ def test_unified_session_tab_and_stable_chat_cursor(chrome):
         )
 
         # Regression: clicking Terminal inside a newly split RIGHT pane spawns a BRAND-NEW
-        # independent shell terminal (term-1) in the RIGHT pane — NOT the current session's
-        # terminal — and NEVER hijacks or mutates the LEFT pane's Chat tab!
+        # ephemeral Native PTY shell (term-1) in the RIGHT pane — NOT the current session's
+        # terminal — does NOT pollute the left sidebar, can be promoted via 固定到侧栏,
+        # and NEVER hijacks or mutates the LEFT pane's Chat tab!
         pg.get_by_role("button", name="分屏", exact=True).first.click()
         pg.get_by_text("向右分屏").first.click()
         pg.get_by_text("空工作面板").first.wait_for(timeout=5000)
         # Click the Terminal quick card inside the right empty pane landing
         pg.locator("button:has-text('新开 Shell')").first.click()
         pg.locator(".xterm:visible").first.wait_for(timeout=15000)
-        # The newly opened tab in the right pane must be a fresh shell session (term-1), not uni1
+        # The newly opened tab in the right pane must be a fresh ephemeral shell (term-1)
         tab_texts = [t.strip() for t in pg.locator("[role='tab']").all_inner_texts()]
         assert any("term-1" in t for t in tab_texts), f"expected new term-1 tab, got {tab_texts}"
+        assert pg.get_by_text("临时终端").first.is_visible(), "expected ephemeral terminal badge in SessionContextBar"
+        assert pg.locator("aside").get_by_text("term-1").count() == 0, "ephemeral scratch terminal must not pollute sidebar"
         assert pg.get_by_text("LATEST-TAIL-MARKER-999").first.is_visible(), (
             "opening new terminal in right split pane hijacked the left Chat pane!"
         )
+        # Promoting the ephemeral terminal pins it to the sidebar as a persistent session
+        pg.get_by_role("button", name="固定到侧栏").first.click()
+        pg.locator("aside").get_by_text("term-1").first.wait_for(timeout=10000)
         assert [e for e in errs if "favicon" not in e] == []
         pg.close()

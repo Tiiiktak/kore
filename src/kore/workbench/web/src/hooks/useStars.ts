@@ -1,7 +1,7 @@
-import { useCallback, useState } from 'react'
+import { useSyncExternalStore } from 'react'
 
-// Starred sessions (pin to top), local-only, keyed by node_ip/name. Same localStorage key
-// as the old board so stars carry over.
+// Starred (pinned) sessions, local-only, keyed by node_ip/name.
+// Shared store so pinning from Sidebar or Overview stays instantly in sync.
 const KEY = 'kore.stars'
 
 function load(): Set<string> {
@@ -12,20 +12,33 @@ function load(): Set<string> {
   }
 }
 
+let stars: Set<string> = load()
+const listeners = new Set<() => void>()
+
+function emit() {
+  for (const fn of listeners) fn()
+}
+
+export function toggleStar(id: string) {
+  const next = new Set(stars)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  stars = next
+  try {
+    localStorage.setItem(KEY, JSON.stringify([...next]))
+  } catch {
+    /* ignore */
+  }
+  emit()
+}
+
 export function useStars() {
-  const [stars, setStars] = useState<Set<string>>(load)
-  const toggle = useCallback((id: string) => {
-    setStars((prev) => {
-      const next = new Set(prev)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
-      try {
-        localStorage.setItem(KEY, JSON.stringify([...next]))
-      } catch {
-        /* ignore */
-      }
-      return next
-    })
-  }, [])
-  return { stars, toggle }
+  const cur = useSyncExternalStore(
+    (l) => {
+      listeners.add(l)
+      return () => listeners.delete(l)
+    },
+    () => stars,
+  )
+  return { stars: cur, toggle: toggleStar }
 }

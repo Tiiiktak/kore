@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react'
+import { kPost } from '@/lib/api'
 import { stripPrefix } from '@/lib/kore'
 import {
   getLastSessionView,
@@ -99,6 +100,7 @@ function sanitizeTab(raw: unknown): PaneTab | null {
         runtime: typeof r.runtime === 'string' ? r.runtime : undefined,
         writable: r.writable !== false,
         pane: typeof r.pane === 'string' ? r.pane : undefined,
+        cwd: typeof r.cwd === 'string' ? r.cwd : undefined,
       }
     case 'terminal':
       if (typeof r.node_ip !== 'string' || typeof r.name !== 'string') return null
@@ -114,6 +116,8 @@ function sanitizeTab(raw: unknown): PaneTab | null {
         writable: r.writable !== false,
         window: typeof r.window === 'number' ? r.window : undefined,
         pane: typeof r.pane === 'number' ? r.pane : undefined,
+        ephemeral: r.ephemeral === true ? true : undefined,
+        cwd: typeof r.cwd === 'string' ? r.cwd : undefined,
       }
     case 'browser':
       return {
@@ -456,6 +460,26 @@ export function tabSubtitle(tab: PaneTab): string {
       return tab.title ? hostOf(tab.url) : ''
     case 'overview':
       return ''
+  }
+}
+
+function cleanupClosedEphemeralTabs(removed: PaneTab[], remaining: Record<string, PaneTab>): void {
+  const stillOpen = new Set<string>()
+  for (const t of Object.values(remaining)) {
+    if (t.kind === 'terminal' || t.kind === 'chat') {
+      stillOpen.add(`${t.node_ip}/${t.name}`)
+    }
+  }
+  const killed = new Set<string>()
+  for (const t of removed) {
+    if (t.kind !== 'terminal' || !t.ephemeral) continue
+    const key = `${t.node_ip}/${t.name}`
+    if (stillOpen.has(key) || killed.has(key)) continue
+    killed.add(key)
+    protectedSessions.delete(key)
+    void kPost('stop', { node_ip: t.node_ip, name: t.name }).catch(() => {
+      /* already exited or node unreachable */
+    })
   }
 }
 
@@ -811,6 +835,7 @@ export const paneStore = {
     const g = state.groups[groupId]
     if (!g || !g.tabIds.includes(tabId)) return
 
+    const removed = state.tabs[tabId] ? [state.tabs[tabId]] : []
     const idx = g.tabIds.indexOf(tabId)
     const nextTabIds = g.tabIds.filter((id) => id !== tabId)
     const nextTabs = { ...state.tabs }
@@ -833,6 +858,7 @@ export const paneStore = {
           focusedGroupId: nextFocused,
           zoomedGroupId: normalizeZoom(nextRoot, state.zoomedGroupId === groupId ? null : state.zoomedGroupId),
         })
+        cleanupClosedEphemeralTabs(removed, nextTabs)
         return
       }
     }
@@ -850,14 +876,19 @@ export const paneStore = {
       },
       tabs: nextTabs,
     })
+    cleanupClosedEphemeralTabs(removed, nextTabs)
   },
 
   closeOtherTabs(groupId: string, keepTabId: string): void {
     const g = state.groups[groupId]
     if (!g || !g.tabIds.includes(keepTabId) || g.tabIds.length <= 1) return
+    const removed: PaneTab[] = []
     const nextTabs = { ...state.tabs }
     for (const id of g.tabIds) {
-      if (id !== keepTabId) delete nextTabs[id]
+      if (id !== keepTabId) {
+        if (nextTabs[id]) removed.push(nextTabs[id])
+        delete nextTabs[id]
+      }
     }
     commit({
       ...state,
@@ -868,6 +899,7 @@ export const paneStore = {
       tabs: nextTabs,
       focusedGroupId: groupId,
     })
+    cleanupClosedEphemeralTabs(removed, nextTabs)
   },
 
   reorderTab(groupId: string, tabId: string, toIndex: number): void {
@@ -1044,8 +1076,12 @@ export const paneStore = {
   closeGroup(groupId: string): void {
     const g = state.groups[groupId]
     if (!g) return
+    const removed: PaneTab[] = []
     const nextTabs = { ...state.tabs }
-    for (const tid of g.tabIds) delete nextTabs[tid]
+    for (const tid of g.tabIds) {
+      if (nextTabs[tid]) removed.push(nextTabs[tid])
+      delete nextTabs[tid]
+    }
 
     const ids = listGroupIds(state.root)
     if (ids.length <= 1) {
@@ -1058,6 +1094,7 @@ export const paneStore = {
         tabs: nextTabs,
         zoomedGroupId: null,
       })
+      cleanupClosedEphemeralTabs(removed, nextTabs)
       return
     }
 
@@ -1076,6 +1113,7 @@ export const paneStore = {
       focusedGroupId: nextFocused,
       zoomedGroupId: normalizeZoom(nextRoot, state.zoomedGroupId === groupId ? null : state.zoomedGroupId),
     })
+    cleanupClosedEphemeralTabs(removed, nextTabs)
   },
 
   setSplitRatio(splitId: string, ratio: number): void {

@@ -203,7 +203,7 @@ function Shell() {
   useEffect(() => {
     if (bootstrappedRef.current) return
     if (!roster || roster.ok === false) return
-    const sessions = roster.sessions || []
+    const sessions = (roster.sessions || []).filter((s) => !s.ephemeral)
     if (sessions.length === 0) return
     bootstrappedRef.current = true
     if (Object.keys(paneStore.get().tabs).length > 0) return
@@ -280,7 +280,12 @@ function Shell() {
   // Single source of truth for all global dialogs across Workbench and Overview.
   const globalDialogs = (
     <>
-      <NewSessionDialog open={ui.newSession} onOpenChange={(v) => setUi({ newSession: v })} roster={roster} />
+      <NewSessionDialog
+        open={ui.newSession}
+        onOpenChange={(v) => setUi(v ? { newSession: true } : { newSession: false, newSessionPrefill: null })}
+        roster={roster}
+        prefill={ui.newSessionPrefill}
+      />
       <AddMachineDialog open={ui.addMachine} onOpenChange={(v) => setUi({ addMachine: v })} />
       <AdoptDialog open={ui.adopt} onOpenChange={(v) => setUi({ adopt: v })} roster={roster} onAdopted={refresh} />
       <RenameDialog target={ui.rename} onOpenChange={(v) => !v && setUi({ rename: null })} onSaved={refresh} />

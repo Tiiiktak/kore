@@ -47,6 +47,22 @@ export async function kPost<T = unknown>(
   return d as T
 }
 
+// Promote an ephemeral native-pty scratch terminal into a persistent sidebar session.
+export async function kPtyPromote(
+  nodeIp: string,
+  name: string,
+): Promise<{ ok: boolean; node_ip: string; name: string }> {
+  const confirm = `pty-promote:${nodeIp}:${fullName(name)}`
+  const r = await kfetch('/api/kore/pty/promote', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({ node_ip: nodeIp, name, confirm }),
+  })
+  const d = await r.json().catch(() => ({ error: 'HTTP ' + r.status }))
+  if (!r.ok) throw new Error((d as any).refused || (d as any).error || 'HTTP ' + r.status)
+  return d as { ok: boolean; node_ip: string; name: string }
+}
+
 // ---- file-browser writes (Phase 2) -----------------------------------------------------
 // A separate door from kPost: the target is a PATH, not a tmux session, so the server keys
 // `confirm` and the audit by path. `op` is the URL route (upload is the chunked `put`).

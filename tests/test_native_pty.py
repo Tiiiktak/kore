@@ -619,3 +619,81 @@ def test_native_pty_strips_tmux_env_vars(tmp_path: Path, monkeypatch: pytest.Mon
             assert "TMUX=NONE|PANE=NONE|KORE=kore-envchk" in text
     finally:
         client.shutdown(kill_sessions=True)
+
+
+def test_native_pty_ephemeral_promote_and_read_tail(tmp_path: Path):
+    rdir = str(tmp_path / "pty-eph")
+    client = NativePtyClient(runtime_dir=rdir, node_ip="127.0.0.1")
+    backend = NativePtyBackend(client=client)
+    try:
+        meta = backend.create(
+            SessionSpec(
+                name="eph1",
+                cwd=str(tmp_path),
+                provider="shell",
+                runtime="native-pty",
+                ephemeral=True,
+                command=[
+                    "/bin/sh",
+                    "-c",
+                    'printf "\\033[32mHELLO_EPH_TAIL\\033[0m\\nLINE_TWO\\n"; sleep 5',
+                ],
+            )
+        )
+        assert meta.ephemeral is True
+
+        # Wait until ring captures output, then verify ANSI-stripped read_tail
+        deadline = time.monotonic() + 5.0
+        txt = ""
+        while time.monotonic() < deadline:
+            rd = backend.read_tail("kore-eph1", lines=20, ansi=False)
+            if rd.get("ok") and "LINE_TWO" in str(rd.get("text") or ""):
+                txt = str(rd.get("text") or "")
+                break
+            time.sleep(0.05)
+        assert "HELLO_EPH_TAIL" in txt
+        assert "\x1b[" not in txt
+
+        # Promote ephemeral -> persistent
+        prom = backend.promote("kore-eph1")
+        assert prom.get("ok") is True
+        assert prom["session"]["ephemeral"] is False
+        meta2 = backend.get_meta("kore-eph1")
+        assert meta2 is not None and meta2.ephemeral is False
+    finally:
+        client.shutdown(kill_sessions=True)
+
+
+def test_backend_router_cache_avoids_redundant_pty_list():
+    from contextlib import nullcontext
+    from kore.backends.router import BackendRouter, RuntimeRouteCache
+
+    calls: list[str] = []
+
+    class FakeBridge:
+        def session_lock(self, _ip: str, _name: str):
+            return nullcontext()
+
+        def node_runtime_call(self, _ip: str, op: str, params: dict, timeout: int = 5):
+            calls.append(op)
+            if op == "pty_list":
+                return {"ok": True, "sessions": [{"name": "kore-term-1"}]}
+            if op == "pty_write":
+                return {"ok": True, "sent_bytes": 1}
+            if op == "pty_resize":
+                return {"ok": True, "cols": params["cols"], "rows": params["rows"]}
+            if op == "pty_read":
+                return {"ok": True, "text": "ok", "cols": 80, "rows": 24, "status": "running"}
+            return {"ok": False}
+
+    router = BackendRouter(cache=RuntimeRouteCache(ttl_s=30.0))
+    br = FakeBridge()
+    r1 = router.write_pty_input(br, "127.0.0.1", "kore-term-1", b"a", 1)
+    r2 = router.write_pty_input(br, "127.0.0.1", "kore-term-1", b"b", 1)
+    r3 = router.resize_pty(br, "127.0.0.1", "kore-term-1", 100, 30)
+    r4 = router.read_pty(br, "127.0.0.1", "kore-term-1", lines=10)
+    assert r1 and r1["ok"] and r2 and r2["ok"] and r3 and r3["ok"] and r4 and r4["text"] == "ok"
+    # pty_list called ONLY ONCE across 4 operations thanks to route cache!
+    assert calls.count("pty_list") == 1
+    router.forget("127.0.0.1", "kore-term-1")
+    assert router.cache.get("127.0.0.1", "kore-term-1") is None

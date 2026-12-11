@@ -38,19 +38,35 @@ function reserveTermName(nodeIp: string, prefix: string, sessions: Session[]): s
   return bare
 }
 
-async function waitForStartJob(jobId?: string): Promise<{ ok: boolean; error?: string }> {
+interface StartJobResult {
+  ok: boolean
+  error?: string
+  runtime?: string
+  ephemeral?: boolean
+  cwd?: string
+}
+
+async function waitForStartJob(jobId?: string): Promise<StartJobResult> {
   if (!jobId) return { ok: true }
   for (let i = 0; i < 60; i++) {
-    await new Promise((r) => setTimeout(r, i < 10 ? 180 : 350))
+    await new Promise((r) => setTimeout(r, i < 10 ? 160 : 320))
     try {
-      const j = await apiGet<{ state?: string; ok?: boolean; error?: string }>(
-        '/api/kore/job?id=' + encodeURIComponent(jobId),
-      )
+      const j = await apiGet<{
+        state?: string
+        ok?: boolean
+        error?: string
+        result?: { runtime?: string; ephemeral?: boolean; cwd?: string }
+      }>('/api/kore/job?id=' + encodeURIComponent(jobId))
       if (j.state === 'failed' || j.ok === false) {
         return { ok: false, error: j.error || '新建终端失败' }
       }
       if (j.state === 'done') {
-        return { ok: true }
+        return {
+          ok: true,
+          runtime: j.result?.runtime,
+          ephemeral: j.result?.ephemeral,
+          cwd: j.result?.cwd,
+        }
       }
     } catch {
       /* transient poll error — keep polling */
@@ -60,16 +76,18 @@ async function waitForStartJob(jobId?: string): Promise<{ ok: boolean; error?: s
 }
 
 export interface QuickTerminalOpts {
-  groupId: string
+  groupId?: string
   split?: 'left' | 'right' | 'up' | 'down'
   contextSession?: Session | null
   nodeIp?: string
   cwd?: string
+  /** Defaults to true (ephemeral scratch terminal: zero tmux, hidden from sidebar, auto-killed on close). */
+  ephemeral?: boolean
 }
 
 /**
- * Spawns a brand-new independent shell tmux session (inheriting the active session's machine
- * and working directory when available) and opens it straight into the requested pane/split.
+ * Spawns a brand-new independent Native PTY shell (zero tmux by default; gracefully falls back
+ * to tmux on legacy remote nodes without /runtime) and opens it straight into the target pane/split.
  */
 export function useQuickTerminal() {
   const { roster, refresh } = useRosterCtx()
@@ -111,6 +129,7 @@ export function useQuickTerminal() {
         return false
       }
 
+      const wantEphemeral = opts.ephemeral !== false
       const bareName = reserveTermName(target.nodeIp, prefix, sessions)
       const fullName = prefix + bareName
       setBusy(true)
@@ -122,17 +141,20 @@ export function useQuickTerminal() {
             cwd,
             role: '',
             provider: 'shell',
-            runtime: 'tmux',
+            runtime: 'native-pty',
             view: 'terminal',
+            ephemeral: wantEphemeral,
           })
 
+        let actualCwd = target.cwd
         let res: { id?: string }
         try {
-          res = await launch(target.cwd)
+          res = await launch(actualCwd)
         } catch (err) {
           const msg = (err as Error).message || ''
           // If the inherited cwd is outside node cwd_roots, cleanly fall back to ~.
-          if (target.cwd !== '~' && msg.includes('cwd')) {
+          if (actualCwd !== '~' && msg.includes('cwd')) {
+            actualCwd = '~'
             res = await launch('~')
           } else {
             throw err
@@ -145,6 +167,11 @@ export function useQuickTerminal() {
           return false
         }
 
+        const effectiveRuntime = waited.runtime || 'native-pty'
+        const effectiveEphemeral =
+          effectiveRuntime === 'native-pty' ? (waited.ephemeral ?? wantEphemeral) : false
+
+        paneStore.setMainMode('workbench')
         paneStore.protectSession(target.nodeIp, fullName, 20_000)
         paneStore.openTab(
           {
@@ -155,7 +182,9 @@ export function useQuickTerminal() {
             label: bareName,
             node: target.nodeLabel,
             provider: 'shell',
-            runtime: 'tmux',
+            runtime: effectiveRuntime,
+            ephemeral: effectiveEphemeral || undefined,
+            cwd: waited.cwd || actualCwd,
           },
           {
             groupId: opts.groupId,

@@ -16,6 +16,7 @@ import { apiGet } from '@/lib/api'
 import { buildNodes, emptyLabels, nodeName, nodeOrder } from '@/lib/kore'
 import type { AgentProvider, SessionRuntime, SessionView } from '@/lib/chat/events'
 import type { Roster } from '@/lib/types'
+import type { NewSessionPrefill } from '@/lib/ui'
 import { cn } from '@/lib/utils'
 
 interface ChatCapabilities {
@@ -52,10 +53,12 @@ export function NewSessionDialog({
   open,
   onOpenChange,
   roster,
+  prefill = null,
 }: {
   open: boolean
   onOpenChange: (v: boolean) => void
   roster: Roster | null
+  prefill?: NewSessionPrefill | null
 }) {
   const prefix = roster?.prefix || 'kore-'
   const labels = roster?.labels || emptyLabels
@@ -77,14 +80,15 @@ export function NewSessionDialog({
 
   useEffect(() => {
     if (!open) return
-    setNode('')
+    const nextProv: AgentProvider = prefill?.provider || 'claude'
+    setNode(prefill?.node_ip || '')
     setName('')
-    setCwd('~')
+    setCwd(prefill?.cwd || '~')
     setRole('')
-    setProvider('claude')
-    setMode('tmux-chat')
+    setProvider(nextProv)
+    setMode(nextProv === 'shell' ? 'native-pty' : 'tmux-chat')
     setCapsState(null)
-  }, [open])
+  }, [open, prefill])
 
   useEffect(() => {
     if (open && !node && ips.length) setNode(ips.find((i) => nodes[i]?.self) || ips[0])
@@ -111,10 +115,10 @@ export function NewSessionDialog({
 
   const effectiveMode: LaunchMode = useMemo(() => {
     if (mode === 'structured' && !structuredAllowed) {
-      return tmuxChatAllowed ? 'tmux-chat' : 'tmux-terminal'
+      return tmuxChatAllowed ? 'tmux-chat' : 'native-pty'
     }
     if (mode === 'tmux-chat' && !tmuxChatAllowed) {
-      return 'tmux-terminal'
+      return 'native-pty'
     }
     return mode
   }, [mode, structuredAllowed, tmuxChatAllowed])
@@ -122,8 +126,10 @@ export function NewSessionDialog({
   const handleProviderChange = (next: AgentProvider) => {
     setProvider(next)
     if (next === 'shell' && (mode === 'structured' || mode === 'tmux-chat')) {
-      setMode('tmux-terminal')
+      setMode('native-pty')
     } else if (next === 'codex' && mode === 'structured') {
+      setMode('tmux-chat')
+    } else if (next !== 'shell' && mode === 'native-pty') {
       setMode('tmux-chat')
     }
   }
@@ -141,7 +147,7 @@ export function NewSessionDialog({
       : effectiveMode === 'tmux-chat'
         ? '在 tmux 中运行 Agent，默认以对话视图打开，可随时切回终端。'
         : effectiveMode === 'native-pty'
-          ? '通过 Native PTY 启动轻量终端会话。'
+          ? '通过独立 Native PTY 直接启动无 tmux 轻量终端（升级不断连）。'
           : '在选定机器创建 tmux 会话并预填启动命令（不自动回车）。'
 
   const submit = async () => {

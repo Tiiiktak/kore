@@ -2224,6 +2224,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 # matching confirm string, never accessible via ?token= or /api/share/.
                 self._chat_write_endpoint(path, raw)
                 return
+            if path == "/api/kore/pty/promote":
+                self._pty_promote_endpoint(raw)
+                return
             verb = path.rsplit("/", 1)[1] if path.startswith("/api/kore/") else ""
             if verb not in koreops.WRITE_VERBS:
                 self._json(404, {"ok": False, "error": f"no write endpoint {path!r}"})
@@ -2245,7 +2248,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             params = {k: v for k, v in body.items()
                       if k in ("cwd", "role", "message", "key", "wait", "timeout",
-                               "provider", "runtime", "view", "resume_id",
+                               "provider", "runtime", "view", "resume_id", "ephemeral",
                                # ROUND8: the keystroke batch, as hex codepoints. Checked
                                # by koreops HEX_RE / max_input_codepoints, not here — this
                                # whitelist decides what MAY be named, never what is valid.
@@ -2572,6 +2575,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
             inner = join if action == "restart" else f"{px}kore upgrade{ver} && {join}"
         payload = f'sleep 1; {inner} >> "$HOME/.kore/action.log" 2>&1'
         return f"setsid sh -c {shlex.quote(payload)} </dev/null >/dev/null 2>&1 &"
+
+    def _pty_promote_endpoint(self, raw: bytes) -> None:
+        """POST /api/kore/pty/promote {node_ip, name, confirm}. Bearer already verified."""
+        try:
+            body = json.loads(raw.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self._json(400, {"ok": False, "error": f"bad JSON body: {exc}"})
+            return
+        if not isinstance(body, dict):
+            self._json(400, {"ok": False, "error": "body must be a JSON object"})
+            return
+        node_ip = str(body.get("node_ip") or "")
+        name = str(body.get("name") or "")
+        want = f"pty-promote:{node_ip}:{koreops.full_name(name) if name else ''}"
+        if str(body.get("confirm") or "") != want:
+            self._json(400, {"ok": False, "error": f"confirm must equal {want!r}",
+                             "hint": "a write has to name its own target"})
+            return
+        try:
+            res = koreops.pty_promote(node_ip, name, who=self._who())
+            self._json(200 if res.get("ok") else 400, res)
+        except koreops.KoreOpsError as exc:
+            self._json(403, {"ok": False, "refused": str(exc)})
 
     def _chat_write_endpoint(self, path: str, raw: bytes) -> None:
         """POST /api/kore/chat/{send,cancel,permission,handoff}. Bearer already verified.

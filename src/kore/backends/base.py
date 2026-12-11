@@ -70,6 +70,7 @@ class SessionSpec:
     command: list[str] | None = None
     env: dict[str, str] | None = None
     resume_id: str = ""
+    ephemeral: bool = False
 
 
 @dataclass
@@ -91,6 +92,7 @@ class SessionMeta:
     default_view: SessionView = "terminal"
     provider_session_id: str = ""
     transcript_path: str = ""
+    ephemeral: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -113,6 +115,7 @@ class SessionMeta:
             default_view=data.get("default_view", "terminal"),
             provider_session_id=str(data.get("provider_session_id") or ""),
             transcript_path=str(data.get("transcript_path") or ""),
+            ephemeral=bool(data.get("ephemeral", False)),
         )
 
 

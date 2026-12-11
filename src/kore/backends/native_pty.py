@@ -28,6 +28,7 @@ import fcntl
 import json
 import os
 import pty
+import re
 import secrets
 import selectors
 import signal
@@ -75,6 +76,9 @@ DEFAULT_RING_MAX_BYTES = 4 * 1024 * 1024  # 4 MiB per session
 DEFAULT_RESIZE_LEASE_TTL = 30.0
 DEFAULT_STREAM_OUTBUF_MAX = 8 * 1024 * 1024
 MAX_UNIX_SOCK_PATH = 104
+_ANSI_STRIP_RE = re.compile(
+    r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])"
+)
 
 
 def pty_runtime_dir(runtime_dir: str | None = None) -> str:
@@ -226,6 +230,49 @@ class EventRing:
         out = [ev.to_wire(replay=True) for ev in self._entries if ev.seq > since]
         return out, truncated
 
+    def tail_text(
+        self,
+        *,
+        lines: int = 120,
+        ansi: bool = False,
+        max_bytes: int = 262144,
+    ) -> str:
+        """Extract the trailing text lines from buffered output chunks.
+
+        Gives Native PTY sessions first-class read/preview/SSE-fallback support
+        without needing tmux capture-pane.
+        """
+        cap = max(4096, int(max_bytes or 262144))
+        chunks: list[bytes] = []
+        total = 0
+        for ev in reversed(self._entries):
+            if ev.kind != "output" or not ev.data:
+                continue
+            chunks.append(ev.data)
+            total += len(ev.data)
+            if total >= cap:
+                break
+        if not chunks:
+            return ""
+        chunks.reverse()
+        raw = b"".join(chunks)
+        if len(raw) > cap:
+            raw = _trim_front_escape_safe(raw, cap)
+        text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
+        if not ansi:
+            text = _ANSI_STRIP_RE.sub("", text)
+            # Simulate basic carriage-return overwrite on single lines for clean previews
+            cleaned_lines: list[str] = []
+            for line in text.split("\n"):
+                if "\r" in line:
+                    line = line.rsplit("\r", 1)[-1]
+                cleaned_lines.append(line)
+            line_list = cleaned_lines
+        else:
+            line_list = text.split("\n")
+        want = max(1, int(lines or 120))
+        return "\n".join(line_list[-want:])
+
 
 class _ClientConn:
     """One non-blocking Unix socket client connection inside PtyDaemon."""
@@ -261,6 +308,7 @@ class _PtySession:
         master_fd: int,
         ring_max_bytes: int,
         resize_lease_ttl: float,
+        ephemeral: bool = False,
     ) -> None:
         self.id = name
         self.name = name
@@ -288,6 +336,7 @@ class _PtySession:
         self.resize_lease_ttl: float = float(resize_lease_ttl)
         self.provider_session_id: str = ""
         self.transcript_path: str = ""
+        self.ephemeral: bool = bool(ephemeral)
 
     def active_resize_owner(self, now: float | None = None) -> str:
         if not self.resize_owner:
@@ -322,6 +371,7 @@ class _PtySession:
             "seq": self.ring.seq,
             "resize_owner": self.active_resize_owner(),
             "subscribers": len(self.subscribers),
+            "ephemeral": self.ephemeral,
         }
 
 
@@ -793,6 +843,37 @@ class PtyDaemon:
                 remove = bool(req.get("remove", True))
                 killed = self._kill_session(name, remove=remove)
                 self._queue_json(conn, {"ok": killed, "name": name, "killed": killed})
+            elif op == "read":
+                name = str(req.get("name") or conn.session_name or "")
+                sess = self._find_session(name)
+                if sess is None:
+                    self._queue_json(conn, {"ok": False, "error": f"session {name!r} not found"})
+                else:
+                    lines = max(1, min(5000, int(req.get("lines") or 120)))
+                    ansi = bool(req.get("ansi", False))
+                    max_bytes = max(4096, min(2 * 1024 * 1024, int(req.get("max_bytes") or 262144)))
+                    text = sess.ring.tail_text(lines=lines, ansi=ansi, max_bytes=max_bytes)
+                    self._queue_json(
+                        conn,
+                        {
+                            "ok": True,
+                            "name": sess.name,
+                            "text": text,
+                            "cols": sess.cols,
+                            "rows": sess.rows,
+                            "status": sess.status,
+                            "seq": sess.ring.seq,
+                        },
+                    )
+            elif op == "promote":
+                name = str(req.get("name") or "")
+                sess = self._find_session(name)
+                if sess is None:
+                    self._queue_json(conn, {"ok": False, "error": f"session {name!r} not found"})
+                else:
+                    sess.ephemeral = False
+                    self._persist_session(sess)
+                    self._queue_json(conn, {"ok": True, "session": sess.to_meta_dict()})
             elif op == "attach":
                 self._attach_client(conn, req)
             elif op == "detach":
@@ -921,6 +1002,7 @@ class PtyDaemon:
             master_fd=master_fd,
             ring_max_bytes=self.ring_max_bytes,
             resize_lease_ttl=self.resize_lease_ttl,
+            ephemeral=bool(req.get("ephemeral", False)),
         )
         self._sessions[name] = sess
         self._fd_to_session[master_fd] = sess
@@ -1408,6 +1490,7 @@ class NativePtyClient:
             "cols": spec.cols,
             "rows": spec.rows,
             "resume_id": spec.resume_id,
+            "ephemeral": bool(spec.ephemeral),
         }
         if spec.command is not None:
             req["command"] = list(spec.command)
@@ -1453,6 +1536,28 @@ class NativePtyClient:
     def kill(self, name: str, *, remove: bool = True) -> bool:
         res = self._rpc({"op": "kill", "name": name, "remove": bool(remove)}, timeout=10.0)
         return bool(res.get("ok"))
+
+    def read_tail(
+        self,
+        name: str,
+        *,
+        lines: int = 120,
+        ansi: bool = False,
+        max_bytes: int = 262144,
+    ) -> dict[str, Any]:
+        return self._rpc(
+            {
+                "op": "read",
+                "name": name,
+                "lines": int(lines),
+                "ansi": bool(ansi),
+                "max_bytes": int(max_bytes),
+            },
+            timeout=5.0,
+        )
+
+    def promote(self, name: str) -> dict[str, Any]:
+        return self._rpc({"op": "promote", "name": name}, timeout=5.0)
 
     def open_stream(
         self, name: str, *, since_seq: int = 0, client_id: str = "", timeout: float = 5.0
@@ -1551,6 +1656,19 @@ class NativePtyBackend:
 
     def kill(self, session_id: str) -> bool:
         return self.client.kill(session_id)
+
+    def read_tail(
+        self,
+        session_id: str,
+        *,
+        lines: int = 120,
+        ansi: bool = False,
+        max_bytes: int = 262144,
+    ) -> dict[str, Any]:
+        return self.client.read_tail(session_id, lines=lines, ansi=ansi, max_bytes=max_bytes)
+
+    def promote(self, session_id: str) -> dict[str, Any]:
+        return self.client.promote(session_id)
 
     def get_meta(self, session_id: str) -> SessionMeta | None:
         rec = self.client.info(session_id)

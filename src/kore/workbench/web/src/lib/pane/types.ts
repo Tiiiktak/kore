@@ -11,6 +11,7 @@ export interface ChatPaneTab {
   runtime?: string
   writable: boolean
   pane?: string
+  cwd?: string
 }
 
 export interface TerminalPaneTab {
@@ -25,6 +26,8 @@ export interface TerminalPaneTab {
   writable: boolean
   window?: number
   pane?: number
+  ephemeral?: boolean
+  cwd?: string
 }
 
 export interface BrowserPaneTab {

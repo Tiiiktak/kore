@@ -31,6 +31,7 @@ export interface Session {
   has_transcript?: boolean
   chat_capable?: boolean
   pane_id?: string
+  ephemeral?: boolean
 }
 
 export interface NodeInfo {

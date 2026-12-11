@@ -28,6 +28,7 @@ import type { Session } from '@/lib/types'
 import { setUi } from '@/lib/ui'
 import { cn } from '@/lib/utils'
 import { TabGroupHeaderStrip } from './TabGroupHeaderStrip'
+import { SessionContextBar } from './SessionContextBar'
 
 export interface TabGroupPanelProps {
   group: TabGroup
@@ -608,19 +609,30 @@ export function TabGroupPanel({
       <div
         data-focused={!mobile && groupCount > 1 && effectiveFocused ? 'true' : undefined}
         className={cn(
-          'relative min-h-0 flex-1 overflow-hidden',
+          'relative flex min-h-0 flex-1 flex-col overflow-hidden',
           surfaceClassName,
           !mobile && 'agy-inset-card rounded-[12px]',
         )}
       >
-        <RetainedTabBody
-          group={group}
-          tabs={tabs}
-          effectiveFocused={effectiveFocused}
-          hidden={hidden}
-          mobile={mobile}
-          reloadKeys={reloadKeys}
-        />
+        {!mobile &&
+          activeTab &&
+          (activeTab.kind === 'chat' || activeTab.kind === 'terminal') && (
+            <SessionContextBar
+              groupId={group.id}
+              tab={activeTab}
+              onReloadTerminal={handleReloadTerminal}
+            />
+          )}
+        <div className="relative min-h-0 flex-1 overflow-hidden">
+          <RetainedTabBody
+            group={group}
+            tabs={tabs}
+            effectiveFocused={effectiveFocused}
+            hidden={hidden}
+            mobile={mobile}
+            reloadKeys={reloadKeys}
+          />
+        </div>
 
         {/* Transparent drag shield during active Kore drags so xterm/iframes never swallow drops */}
         {dragActive && !hidden && <div className="absolute inset-0 z-30" aria-hidden="true" />}
