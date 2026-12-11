@@ -8,6 +8,7 @@ export interface SessionPref {
 }
 
 const STORAGE_KEY = 'kore.sessprefs.v1'
+const LAST_VIEW_KEY = '__last_view__'
 const EMPTY_PREF: SessionPref = Object.freeze({})
 
 type PrefMap = Record<string, SessionPref>
@@ -63,6 +64,17 @@ export function setSessionPref(key: string, patch: Partial<SessionPref>): void {
   const prev = state[key] ?? {}
   const next: SessionPref = { ...prev, ...patch }
   state = { ...state, [key]: next }
+  emit()
+}
+
+export function getLastSessionView(): SessionView | undefined {
+  return state[LAST_VIEW_KEY]?.view
+}
+
+export function setLastSessionView(view: SessionView): void {
+  const prev = state[LAST_VIEW_KEY]
+  if (prev?.view === view) return
+  state = { ...state, [LAST_VIEW_KEY]: { view } }
   emit()
 }
 

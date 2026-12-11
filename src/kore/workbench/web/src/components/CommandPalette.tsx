@@ -129,15 +129,6 @@ export function CommandPalette() {
         markActed(sessKey(sess))
         refresh()
       }
-      const resolvedKind: 'chat' | 'terminal' | undefined =
-        opts?.kind ??
-        (sess.runtime === 'structured'
-          ? 'chat'
-          : sess.default_view === 'chat'
-            ? 'chat'
-            : sess.default_view === 'terminal'
-              ? 'terminal'
-              : undefined)
       paneStore.setMainMode('workbench')
       paneStore.openSession(
         {
@@ -148,7 +139,8 @@ export function CommandPalette() {
           node: nodeName(sess.node_ip, nodes, labels),
           provider: sess.provider,
           runtime: sess.runtime,
-          kind: resolvedKind,
+          kind: opts?.kind,
+          defaultKind: sess.default_view,
         },
         opts?.split ? { split: opts.split } : undefined,
       )

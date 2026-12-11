@@ -23,7 +23,7 @@ import {
 } from '@/lib/pane/tree'
 import type { DropZone } from '@/lib/pane/types'
 import { useRosterCtx } from '@/lib/roster-context'
-import { getSessionPref, sessionPrefKey } from '@/lib/session-prefs'
+import { getLastSessionView, getSessionPref, sessionPrefKey } from '@/lib/session-prefs'
 import { cn } from '@/lib/utils'
 import { TabGroupPanel } from './TabGroupPanel'
 
@@ -221,9 +221,15 @@ export function TabGroupStage({
           if (!payload?.node_ip || !payload?.name) return
           const prefKey = sessionPrefKey(payload.node_ip, payload.name)
           const isStructured = payload.runtime === 'structured'
+          const isShell = payload.provider === 'shell'
           const kind: 'chat' | 'terminal' = isStructured
             ? 'chat'
-            : (payload.preferredKind ?? getSessionPref(prefKey).view ?? 'terminal')
+            : isShell
+              ? 'terminal'
+              : (getSessionPref(prefKey).view ??
+                  getLastSessionView() ??
+                  payload.preferredKind ??
+                  'terminal')
 
           if (zone === 'center') {
             paneStore.openSession(
@@ -235,7 +241,7 @@ export function TabGroupStage({
                 node: payload.node,
                 provider: payload.provider,
                 runtime: payload.runtime,
-                kind,
+                defaultKind: payload.preferredKind,
               },
               { groupId },
             )

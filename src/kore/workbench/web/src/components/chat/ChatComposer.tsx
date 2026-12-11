@@ -9,10 +9,10 @@ import {
   Lock,
   MessageSquare,
   PencilLine,
+  Plus,
   RotateCw,
   SendHorizontal,
   ShieldAlert,
-  Slash,
   SlidersHorizontal,
   Square,
   Terminal,
@@ -555,7 +555,7 @@ export function ChatComposer({
               </div>
             )}
 
-            <div className="rounded-[20px] border border-chat-composer-border bg-chat-composer-surface shadow-[0_2px_16px_-4px_rgba(0,0,0,0.08)] dark:shadow-[0_6px_28px_-6px_rgba(0,0,0,0.65)] transition-[border-color,box-shadow] duration-150 focus-within:border-foreground/25 dark:focus-within:border-white/20">
+            <div className="rounded-[24px] border border-chat-composer-border bg-chat-composer-surface shadow-[0_2px_16px_-4px_rgba(0,0,0,0.08)] dark:shadow-[0_6px_28px_-6px_rgba(0,0,0,0.65)] transition-[border-color,box-shadow] duration-150 focus-within:border-foreground/25 dark:focus-within:border-white/20">
               <textarea
                 ref={taRef}
                 rows={1}
@@ -574,32 +574,14 @@ export function ChatComposer({
                 enterKeyHint="send"
                 placeholder={effectivePlaceholder}
                 aria-label="对话输入框"
-                className="scrollbar-sleek block max-h-40 min-h-[48px] w-full resize-none bg-transparent px-4 pt-3.5 pb-1.5 text-[15px] leading-relaxed text-chat-foreground-strong placeholder:text-chat-foreground-faint/80 outline-none sm:text-[14.5px]"
+                className="scrollbar-sleek block max-h-40 min-h-[48px] w-full resize-none bg-transparent px-4 pt-3.5 pb-1.5 text-[16px] leading-relaxed text-chat-foreground-strong placeholder:text-chat-foreground-faint/80 outline-none sm:text-[14.5px]"
               />
 
               {/* Bottom toolbar inside composer */}
               <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
                 <div className="flex min-w-0 items-center gap-1">
-                  {/* Provider & runtime subtle status pill */}
+                  {/* Quiet Provider & runtime pill — clicking opens BindingBadge provenance popover */}
                   {pillText && (
-                    <span
-                      className="inline-flex h-8 max-w-[180px] items-center gap-2 rounded-lg px-2 text-[12.5px] text-chat-foreground-faint select-none"
-                      title={pillText}
-                    >
-                      <span
-                        className={cn(
-                          'relative inline-block size-2 shrink-0 rounded-full',
-                          busy && 'bg-[var(--st-busy)] text-[var(--st-busy)] kore-pulse',
-                          !busy && waiting && 'bg-[var(--st-waiting)] kore-blink',
-                          !busy && !waiting && 'bg-[var(--st-idle)]/70',
-                        )}
-                      />
-                      <span className="truncate">{pillText}</span>
-                    </span>
-                  )}
-
-                  {/* Inspectable Main-Session Binding Provenance Badge */}
-                  <span className="hidden shrink-0 @[500px]:inline-flex">
                     <BindingBadge
                       provider={provider}
                       runtime={runtime}
@@ -609,8 +591,26 @@ export function ChatComposer({
                       paneId={paneId}
                       sessionTitle={sessionTitle}
                       subagentCount={subagents.length}
+                      trigger={
+                        <button
+                          type="button"
+                          data-chat-binding-badge=""
+                          className="inline-flex h-8 max-w-[180px] items-center gap-2 rounded-lg px-2 text-[12.5px] text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground select-none"
+                          title={bindingSource ? `${pillText} · 点击查看会话绑定详情` : pillText}
+                        >
+                          <span
+                            className={cn(
+                              'relative inline-block size-2 shrink-0 rounded-full',
+                              busy && 'bg-[var(--st-busy)] text-[var(--st-busy)] kore-pulse',
+                              !busy && waiting && 'bg-[var(--st-waiting)] kore-blink',
+                              !busy && !waiting && 'bg-[var(--st-idle)]/70',
+                            )}
+                          />
+                          <span className="truncate">{pillText}</span>
+                        </button>
+                      }
                     />
-                  </span>
+                  )}
 
                   {/* Permission mode chip */}
                   {permissionMode && (
@@ -639,9 +639,9 @@ export function ChatComposer({
                         <button
                           type="button"
                           aria-label="斜杠命令"
-                          className="flex size-8 shrink-0 items-center justify-center rounded-lg text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground"
+                          className="flex size-8 shrink-0 items-center justify-center rounded-full text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground"
                         >
-                          <Slash className="size-4" />
+                          <Plus className="size-4" />
                         </button>
                       </PopoverTrigger>
                     </Hint>

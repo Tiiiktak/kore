@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import { Check, Copy, Link2, ShieldCheck, ShieldQuestion } from 'lucide-react'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { copyText } from '@/lib/clipboard'
@@ -61,6 +61,7 @@ export interface BindingBadgeProps {
   paneId?: string
   sessionTitle?: string
   subagentCount?: number
+  trigger?: ReactNode
 }
 
 /**
@@ -76,9 +77,10 @@ export function BindingBadge({
   paneId = '',
   sessionTitle = '',
   subagentCount = 0,
+  trigger,
 }: BindingBadgeProps) {
   const [copied, setCopied] = useState(false)
-  if (!bindingSource) return null
+  if (!bindingSource) return trigger ? <>{trigger}</> : null
   const meta = SOURCE_META[bindingSource] || SOURCE_META.unbound
   const shortSid = providerSessionId ? providerSessionId.slice(0, 8) : ''
 
@@ -95,23 +97,27 @@ export function BindingBadge({
   return (
     <Popover>
       <PopoverTrigger asChild>
-        <button
-          type="button"
-          data-chat-binding-badge=""
-          aria-label={`会话绑定来源：${meta.label}`}
-          className={cn(
-            'hidden h-7 max-w-[190px] items-center gap-1.5 rounded-lg px-2 font-mono text-xs transition-colors hover:bg-accent hover:text-chat-foreground sm:inline-flex',
-            verified ? 'text-chat-foreground-faint' : 'text-[var(--warn)]',
-          )}
-        >
-          {verified ? (
-            <ShieldCheck aria-hidden className="size-3.5 shrink-0 text-[var(--ok)]" />
-          ) : (
-            <ShieldQuestion aria-hidden className="size-3.5 shrink-0" />
-          )}
-          <span className="truncate">{meta.short}</span>
-          {shortSid && <span className="shrink-0 opacity-70">· {shortSid}</span>}
-        </button>
+        {trigger ? (
+          trigger
+        ) : (
+          <button
+            type="button"
+            data-chat-binding-badge=""
+            aria-label={`会话绑定来源：${meta.label}`}
+            className={cn(
+              'hidden h-7 max-w-[190px] items-center gap-1.5 rounded-lg px-2 font-mono text-xs transition-colors hover:bg-accent hover:text-chat-foreground sm:inline-flex',
+              verified ? 'text-chat-foreground-faint' : 'text-[var(--warn)]',
+            )}
+          >
+            {verified ? (
+              <ShieldCheck aria-hidden className="size-3.5 shrink-0 text-[var(--ok)]" />
+            ) : (
+              <ShieldQuestion aria-hidden className="size-3.5 shrink-0" />
+            )}
+            <span className="truncate">{meta.short}</span>
+            {shortSid && <span className="shrink-0 opacity-70">· {shortSid}</span>}
+          </button>
+        )}
       </PopoverTrigger>
       <PopoverContent side="top" align="start" sideOffset={8} className="w-72 p-3 text-xs">
         <div className="flex items-center justify-between gap-2">

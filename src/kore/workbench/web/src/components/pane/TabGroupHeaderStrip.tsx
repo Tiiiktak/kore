@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react'
 import {
+  ArrowLeft,
   ChevronDown,
   Columns2,
   FileCode,
@@ -11,6 +12,7 @@ import {
   Menu,
   MessageSquare,
   Minimize2,
+  MoreVertical,
   Plus,
   RotateCw,
   Rows2,
@@ -28,9 +30,11 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { Hint } from '@/components/Hint'
+import { SettingsMenu } from '@/components/SettingsMenu'
 import { StatusDot } from '@/components/StatusDot'
 import { ShareMenu } from '@/components/wm/ShareMenu'
 import {
@@ -246,7 +250,7 @@ export function TabGroupHeaderStrip({
             node: payload.node,
             provider: payload.provider,
             runtime: payload.runtime,
-            kind: payload.preferredKind,
+            defaultKind: payload.preferredKind,
           },
           { groupId: group.id },
         )
@@ -284,30 +288,25 @@ export function TabGroupHeaderStrip({
       ? 'bg-chat-canvas'
       : 'bg-[var(--tab-bar,var(--card))]'
 
-  const isSingleSeamlessDesktop = !mobile && groupCount === 1 && validTabIds.length === 1
-
   if (mobile) {
     const activeTitle = activeTab ? tabTitle(activeTab, labels, prefix) : '工作台'
-    const activeNodeLabel =
-      activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')
-        ? activeTab.node
-        : undefined
     const activeSt = activeTab ? sessionStateOf(activeTab) : undefined
 
     return (
       <header
         className={cn(
-          'safe-top border-border/50 flex min-h-12 shrink-0 items-center gap-1.5 border-b px-2 select-none',
+          'safe-top border-border/40 flex min-h-[52px] shrink-0 items-center gap-1.5 border-b px-2 select-none',
           headerBgCls,
         )}
       >
+        {/* Antigravity ref: Back arrow straight to Mobile Overview */}
         <button
           type="button"
-          onClick={onOpenMobileMenu}
-          aria-label="打开会话菜单"
-          className="text-muted-foreground hover:bg-accent hover:text-foreground relative flex size-9 shrink-0 items-center justify-center rounded-lg transition-colors"
+          onClick={() => paneStore.setMainMode('overview')}
+          aria-label="返回会话总览"
+          className="text-muted-foreground hover:bg-accent hover:text-foreground relative flex size-9 shrink-0 items-center justify-center rounded-xl transition-colors"
         >
-          <Menu className="size-4.5" />
+          <ArrowLeft className="size-[19px]" />
           {mobileHasAlert && (
             <span
               className={cn(
@@ -322,22 +321,17 @@ export function TabGroupHeaderStrip({
           )}
         </button>
 
-        {/* Single-row T3-style breadcrumb / tab switcher */}
+        {/* Clean session title (dropdown switcher when multiple tabs exist) */}
         <div role="tablist" aria-label="标签页" className="flex min-w-0 flex-1 items-center">
           {validTabIds.length > 1 ? (
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <button
                   type="button"
-                  className="hover:bg-accent/70 flex h-8 min-w-0 max-w-full items-center gap-1.5 rounded-lg px-2 text-left transition-colors"
+                  className="hover:bg-accent/60 flex h-8 min-w-0 max-w-full items-center gap-1.5 rounded-lg px-1.5 text-left transition-colors"
                 >
                   {activeSt && <StatusDot state={activeSt} className="size-2 shrink-0" />}
-                  {activeNodeLabel && (
-                    <span className="text-muted-foreground hidden shrink-0 text-xs min-[390px]:inline">
-                      {activeNodeLabel} /
-                    </span>
-                  )}
-                  <span className="text-foreground min-w-0 truncate text-[14px] font-medium">
+                  <span className="text-foreground min-w-0 truncate text-[15.5px] font-medium">
                     {activeTitle}
                   </span>
                   <span className="bg-muted text-muted-foreground shrink-0 rounded px-1 font-mono text-[10px] tabular-nums">
@@ -380,79 +374,80 @@ export function TabGroupHeaderStrip({
               </DropdownMenuContent>
             </DropdownMenu>
           ) : (
-            <div className="flex min-w-0 items-center gap-1.5 px-1">
+            <div className="flex min-w-0 items-center gap-2 px-1">
               {activeSt && <StatusDot state={activeSt} className="size-2 shrink-0" />}
-              {activeNodeLabel && (
-                <span className="text-muted-foreground hidden shrink-0 text-xs min-[390px]:inline">
-                  {activeNodeLabel} /
-                </span>
-              )}
-              <span className="text-foreground min-w-0 truncate text-[14px] font-medium">
+              <span className="text-foreground min-w-0 truncate text-[15.5px] font-medium">
                 {activeTitle}
               </span>
             </div>
           )}
         </div>
 
-        {/* Compact right-side controls */}
-        <div className="flex shrink-0 items-center gap-1">
+        {/* Antigravity ref right icon trio: [⋮ More] [Chat/Terminal toggle] [⚙ Settings Sheet] */}
+        <div className="flex shrink-0 items-center gap-0.5">
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <button
+                type="button"
+                aria-label="更多会话操作"
+                className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 items-center justify-center rounded-xl transition-colors"
+              >
+                <MoreVertical className="size-[18px]" />
+              </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-48">
+              <DropdownMenuItem onSelect={() => onOpenMobileMenu?.()}>
+                <Menu className="size-4" /> 打开侧边会话栏
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => setUi({ newSession: true })}>
+                <Plus className="size-4" /> 新建会话
+              </DropdownMenuItem>
+              {activeTab?.kind === 'terminal' && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem onSelect={() => onReloadTerminal?.(activeTab.id)}>
+                    <RotateCw className="size-4" /> 重连终端
+                  </DropdownMenuItem>
+                </>
+              )}
+              {activeTab && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem onSelect={() => paneStore.closeTab(group.id, activeTab.id)}>
+                    <X className="size-4" /> 关闭当前标签
+                  </DropdownMenuItem>
+                </>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+
           {canToggleSessionMode && activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal') && (
-            <div
-              role="group"
-              aria-label="切换对话或终端视图"
-              data-session-mode-switch=""
-              className="bg-muted/70 border-border/60 inline-flex h-8 items-center rounded-lg border p-0.5 text-xs"
-            >
-              <button
-                type="button"
-                aria-pressed={activeTab.kind === 'chat'}
-                onClick={() => paneStore.setTabMode(activeTab.id, 'chat')}
-                className={cn(
-                  'inline-flex h-6.5 items-center gap-1 rounded-md px-2 transition-colors',
-                  activeTab.kind === 'chat'
-                    ? 'bg-[var(--segment-active)] border border-[var(--segment-active-border)] text-foreground font-medium shadow-2xs'
-                    : 'border border-transparent text-muted-foreground',
-                )}
-              >
-                <MessageSquare className="size-3.5 text-[var(--claude)]" />
-                <span>对话</span>
-              </button>
-              <button
-                type="button"
-                aria-pressed={activeTab.kind === 'terminal'}
-                onClick={() => paneStore.setTabMode(activeTab.id, 'terminal')}
-                className={cn(
-                  'inline-flex h-6.5 items-center gap-1 rounded-md px-2 transition-colors',
-                  activeTab.kind === 'terminal'
-                    ? 'bg-[var(--segment-active)] border border-[var(--segment-active-border)] text-foreground font-medium shadow-2xs'
-                    : 'border border-transparent text-muted-foreground',
-                )}
-              >
-                <Terminal className="size-3.5" />
-                <span>终端</span>
-              </button>
+            <div data-session-mode-switch="" className="inline-flex items-center">
+              {activeTab.kind === 'chat' ? (
+                <button
+                  type="button"
+                  aria-label="终端"
+                  title="切换到终端"
+                  onClick={() => paneStore.setTabMode(activeTab.id, 'terminal')}
+                  className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 items-center justify-center rounded-xl transition-colors"
+                >
+                  <Terminal className="size-[18px]" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  aria-label="对话"
+                  title="切换到对话"
+                  onClick={() => paneStore.setTabMode(activeTab.id, 'chat')}
+                  className="text-[var(--claude)] hover:bg-accent flex size-9 items-center justify-center rounded-xl transition-colors"
+                >
+                  <MessageSquare className="size-[18px]" />
+                </button>
+              )}
             </div>
           )}
 
-          {activeTab?.kind === 'terminal' && (
-            <button
-              type="button"
-              onClick={() => onReloadTerminal?.(activeTab.id)}
-              aria-label="重连终端"
-              className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-8 items-center justify-center rounded-lg transition-colors"
-            >
-              <RotateCw className="size-3.5" />
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={() => setUi({ newSession: true })}
-            aria-label="新建会话"
-            className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-8 items-center justify-center rounded-lg transition-colors"
-          >
-            <Plus className="size-4" />
-          </button>
+          <SettingsMenu placement="topbar" />
         </div>
       </header>
     )
@@ -558,17 +553,15 @@ export function TabGroupHeaderStrip({
                   }}
                   title={title}
                   className={cn(
-                    'group/tab relative flex h-[30px] max-w-[260px] shrink-0 cursor-pointer items-center gap-2 rounded-lg px-2.5 text-[13.5px] transition-[color,background-color,opacity] duration-150 select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                    isSingleSeamlessDesktop
-                      ? 'bg-transparent px-1.5 text-foreground font-medium hover:bg-foreground/[0.05]'
-                      : isActive
-                        ? cn(
-                            'bg-[var(--tab-active,var(--accent))] text-foreground font-medium',
-                            isFocused
-                              ? 'shadow-2xs ring-1 ring-border/70'
-                              : 'shadow-none group-data-[unfocused-split-group]/pane:opacity-65 group-data-[unfocused-split-group]/pane:hover:opacity-100 group-data-[unfocused-split-group]/pane:focus-visible:opacity-100',
-                          )
-                        : 'text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground',
+                    'group/tab relative flex h-[30px] max-w-[220px] shrink-0 cursor-pointer items-center gap-2 rounded-lg px-2.5 text-[13px] transition-[color,background-color,opacity] duration-150 select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                    isActive
+                      ? cn(
+                          'bg-[var(--tab-active,var(--accent))] text-foreground font-medium',
+                          isFocused
+                            ? 'ring-1 ring-border/75 shadow-2xs'
+                            : 'shadow-none group-data-[unfocused-split-group]/pane:opacity-65 group-data-[unfocused-split-group]/pane:hover:opacity-100 group-data-[unfocused-split-group]/pane:focus-visible:opacity-100',
+                        )
+                      : 'text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground',
                   )}
                 >
                   {showBefore && (
@@ -584,13 +577,6 @@ export function TabGroupHeaderStrip({
                     />
                   )}
                   <TabIcon tab={tab} sessionState={st} />
-                  {isSingleSeamlessDesktop &&
-                    (tab.kind === 'chat' || tab.kind === 'terminal') &&
-                    tab.node && (
-                      <span className="text-muted-foreground/75 shrink-0 font-normal">
-                        {tab.node} <span className="mx-0.5 opacity-55">/</span>
-                      </span>
-                    )}
                   <span className="min-w-0 truncate">{title}</span>
                   <button
                     type="button"
@@ -601,12 +587,10 @@ export function TabGroupHeaderStrip({
                       paneStore.closeTab(group.id, tabId)
                     }}
                     className={cn(
-                      'hover:bg-foreground/15 -mr-0.5 flex size-5 shrink-0 items-center justify-center rounded-sm transition-opacity',
-                      isSingleSeamlessDesktop
-                        ? 'opacity-0 group-hover/tab:opacity-75 hover:!opacity-100'
-                        : isActive
-                          ? 'opacity-60 hover:opacity-100'
-                          : 'opacity-0 group-hover/tab:opacity-70 hover:!opacity-100 touch:opacity-70',
+                      'hover:bg-foreground/15 -mr-0.5 flex size-4.5 shrink-0 items-center justify-center rounded-sm transition-opacity',
+                      isActive
+                        ? 'opacity-55 hover:opacity-100'
+                        : 'opacity-0 group-hover/tab:opacity-70 hover:!opacity-100 touch:opacity-70',
                     )}
                   >
                     <X className="size-3.5" />
@@ -685,20 +669,6 @@ export function TabGroupHeaderStrip({
           </div>
         )}
 
-        {activeTab?.kind === 'chat' && !isStructured && !mobile && (
-          <Hint label="右侧并排打开终端">
-            <button
-              type="button"
-              disabled={!canSplitRow}
-              onClick={() => openSiblingMode('terminal', 'right')}
-              aria-label="右侧并排打开终端"
-              className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors disabled:pointer-events-none disabled:opacity-40"
-            >
-              <Columns2 className="size-4" />
-            </button>
-          </Hint>
-        )}
-
         {activeTab?.kind === 'terminal' && (
           <>
             <ShareMenu nodeIp={activeTab.node_ip} name={activeTab.name} />
@@ -709,7 +679,7 @@ export function TabGroupHeaderStrip({
                 aria-label="重连终端"
                 className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors"
               >
-                <RotateCw className="size-4" />
+                <RotateCw className="size-3.5" />
               </button>
             </Hint>
           </>
@@ -728,7 +698,15 @@ export function TabGroupHeaderStrip({
                 </button>
               </DropdownMenuTrigger>
             </Hint>
-            <DropdownMenuContent align="end" className="w-40">
+            <DropdownMenuContent align="end" className="w-44">
+              {activeTab?.kind === 'chat' && !isStructured && (
+                <DropdownMenuItem
+                  disabled={!canSplitRow}
+                  onSelect={() => openSiblingMode('terminal', 'right')}
+                >
+                  <Terminal className="size-4" /> 右侧并排终端
+                </DropdownMenuItem>
+              )}
               <DropdownMenuItem
                 disabled={!canSplitRow}
                 onSelect={() => paneStore.splitGroup(group.id, 'row')}

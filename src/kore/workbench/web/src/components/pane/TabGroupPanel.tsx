@@ -365,7 +365,8 @@ function RetainedTabBody({
         node: nodeName(p.session.node_ip, p.nodes, p.labels),
         provider: p.session.provider,
         runtime: p.session.runtime,
-        kind: p.session.runtime === 'structured' ? 'chat' : p.session.default_view,
+        kind: p.session.runtime === 'structured' ? 'chat' : undefined,
+        defaultKind: p.session.default_view,
       },
       { groupId: group.id },
     )

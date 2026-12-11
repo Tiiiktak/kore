@@ -173,20 +173,20 @@ def test_sidebar_dropdown_menu_never_displaces_on_hover(chrome):
         assert "本机\n本机" not in dialog_txt and "本机 本机" not in dialog_txt, dialog_txt
         pg.keyboard.press("Escape")
 
-        # SettingsMenu opens cleanly inside viewport from bottom-left footer and omits dead 标签分组
+        # SettingsMenu opens as centered Dialog on desktop and omits dead 标签分组
         pg.get_by_role("button", name="设置").first.click()
-        popover = pg.locator("[data-slot='popover-content']").first
-        popover.wait_for(timeout=5000)
+        settings_dlg = pg.locator("[role='dialog']").first
+        settings_dlg.wait_for(timeout=5000)
         pg.wait_for_timeout(150)
-        pbox = popover.bounding_box()
+        pbox = settings_dlg.bounding_box()
         assert pbox is not None and pbox["x"] >= 4 and pbox["y"] >= 4, f"SettingsMenu clipped: {pbox}"
-        assert "标签分组" not in popover.inner_text()
+        assert "标签分组" not in settings_dlg.inner_text()
         pg.keyboard.press("Escape")
 
-        # Switching to Overview hides all sidebars (zero <aside> columns)
+        # Switching to Overview keeps the unified persistent left sidebar and renders Overview in main
         pg.get_by_role("button", name="总览").first.click()
-        pg.wait_for_timeout(200)
-        assert pg.locator("aside").count() == 0, "Overview should hide all sidebars"
+        pg.get_by_text("集群总览").first.wait_for(timeout=5000)
+        assert pg.locator("aside").count() == 1, "Overview should keep the unified persistent sidebar"
         assert [e for e in errs if "favicon" not in e] == []
         pg.close()
 
@@ -308,6 +308,14 @@ def test_unified_session_tab_and_stable_chat_cursor(chrome):
         switcher.get_by_role("button", name="对话").click()
         pg.get_by_text("LATEST-TAIL-MARKER-999").first.wait_for(timeout=10000)
         assert pg.locator("[role='tab']").count() == tabs_before
+
+        # Regression: clicking the session in the sidebar must remember its last Chat view
+        # (never snap back to Terminal via server default_view)
+        pg.locator("aside").get_by_text(PREFIX + "uni1").first.click()
+        pg.wait_for_timeout(300)
+        assert pg.get_by_text("LATEST-TAIL-MARKER-999").first.is_visible(), (
+            "clicking session in sidebar snapped away from remembered Chat view"
+        )
 
         # Regression: opening Terminal inside a newly split RIGHT pane must open in the RIGHT pane
         # and NEVER hijack or mutate the LEFT pane's Chat tab!

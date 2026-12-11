@@ -5,6 +5,7 @@ import {
   FolderOpen,
   Import,
   Keyboard,
+  LayoutGrid,
   MessageSquare,
   MoreHorizontal,
   PanelLeftClose,
@@ -91,13 +92,10 @@ function nodeHealthInfo(sys?: NodeMetrics): { level: 0 | 1 | 2; title: string } 
   return { level, title: parts.join(' · ') }
 }
 
-function providerMicroLabel(provider?: string): { text: string; cls: string } {
+function providerMicroLabel(provider?: string): string {
   const p = (provider || 'shell').toLowerCase()
-  if (p === 'claude') return { text: 'claude', cls: 'text-[var(--claude)]' }
-  if (p === 'agy' || p === 'antigravity') return { text: 'agy', cls: 'text-[var(--brand)]' }
-  if (p === 'codex') return { text: 'codex', cls: 'text-[var(--ok)]' }
-  if (p === 'shell') return { text: 'shell', cls: 'text-muted-foreground/65' }
-  return { text: p.slice(0, 8), cls: 'text-muted-foreground/75' }
+  if (p === 'antigravity') return 'agy'
+  return p.slice(0, 8)
 }
 
 export function SessionSidebar({
@@ -167,15 +165,6 @@ export function SessionSidebar({
       }
       const displayName = sessName(s, labels, prefix)
       const nLabel = nodeName(s.node_ip, nodes, labels)
-      const kind: 'chat' | 'terminal' | undefined =
-        opts?.kind ??
-        (s.runtime === 'structured'
-          ? 'chat'
-          : s.default_view === 'chat'
-            ? 'chat'
-            : s.default_view === 'terminal'
-              ? 'terminal'
-              : undefined)
       paneStore.setMainMode('workbench')
       paneStore.openSession(
         {
@@ -186,7 +175,8 @@ export function SessionSidebar({
           node: nLabel,
           provider: s.provider,
           runtime: s.runtime,
-          kind,
+          kind: opts?.kind,
+          defaultKind: s.default_view,
         },
         opts?.split ? { split: opts.split } : undefined,
       )
@@ -281,88 +271,24 @@ export function SessionSidebar({
         mobile ? 'h-full w-full' : 'h-full',
       )}
     >
-      {/* Top header */}
-      <div className="border-border/40 flex h-[var(--chrome-header-h)] shrink-0 items-center gap-2 border-b px-3">
-        <BrandMark animate="hover" className="size-4.5 shrink-0 text-[var(--claude)]" />
-        <div
-          role="group"
-          aria-label="视图模式"
-          className="bg-muted/80 flex shrink-0 items-center gap-0.5 rounded-lg p-0.5"
-        >
-          <button
-            type="button"
-            onClick={() => {
-              paneStore.setMainMode('workbench')
-              if (mobile) onAfterSelect?.()
-            }}
-            aria-pressed={pane.mainMode === 'workbench'}
-            className={cn(
-              'flex h-7 items-center rounded-md border px-2 text-[13px] font-medium transition-colors',
-              pane.mainMode === 'workbench'
-                ? 'bg-[var(--segment-active)] border-[var(--segment-active-border)] text-foreground shadow-2xs'
-                : 'border-transparent text-muted-foreground hover:text-foreground',
-            )}
-          >
-            工作台
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              paneStore.setMainMode('overview')
-              if (mobile) onAfterSelect?.()
-            }}
-            aria-pressed={pane.mainMode === 'overview'}
-            className={cn(
-              'relative flex h-7 items-center gap-1.5 rounded-md border px-2 text-[13px] font-medium transition-colors',
-              pane.mainMode === 'overview'
-                ? 'bg-[var(--segment-active)] border-[var(--segment-active-border)] text-foreground shadow-2xs'
-                : 'border-transparent text-muted-foreground hover:text-foreground',
-            )}
-          >
-            <span>总览</span>
-            {(needsYou || doneSomewhere) && (
-              <span
-                className={cn('size-2 shrink-0 rounded-full', needsYou && 'kore-blink')}
-                style={{ background: needsYou ? 'var(--st-waiting)' : 'var(--st-done)' }}
-                aria-label={needsYou ? '有会话需要你回复' : '有会话刚完成'}
-              />
-            )}
-          </button>
+      {/* Top brand bar — T3-style calm wordmark + collapse only */}
+      <div className="border-border/40 flex h-[var(--chrome-header-h)] shrink-0 items-center justify-between border-b px-3">
+        <div className="flex items-center gap-2">
+          <BrandMark animate="hover" className="size-4 shrink-0 text-[var(--claude)]" />
+          <span className="text-foreground font-mono text-[14px] font-semibold tracking-tight">kore</span>
         </div>
-        <div className="ml-auto flex shrink-0 items-center gap-0.5">
-          <Hint label="新建会话" side="bottom">
+        {!mobile && (
+          <Hint label="折叠左侧栏 (⌘B)" side="bottom">
             <button
               type="button"
-              onClick={() => setUi({ newSession: true })}
-              aria-label="新建会话"
+              onClick={() => paneStore.setLeftOpen(false)}
+              aria-label="折叠左侧栏"
               className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors"
             >
-              <Plus className="size-4" />
+              <PanelLeftClose className="size-4" />
             </button>
           </Hint>
-          <Hint label="接管已有 tmux 会话" side="bottom">
-            <button
-              type="button"
-              onClick={() => setUi({ adopt: true })}
-              aria-label="接管已有 tmux 会话"
-              className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors"
-            >
-              <Import className="size-4" />
-            </button>
-          </Hint>
-          {!mobile && (
-            <Hint label="折叠左侧栏 (⌘B)" side="bottom">
-              <button
-                type="button"
-                onClick={() => paneStore.setLeftOpen(false)}
-                aria-label="折叠左侧栏"
-                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors"
-              >
-                <PanelLeftClose className="size-4" />
-              </button>
-            </Hint>
-          )}
-        </div>
+        )}
       </div>
 
       {/* Error status strip */}
@@ -385,10 +311,38 @@ export function SessionSidebar({
         </div>
       )}
 
-      {/* Search & quick command bar — frameless T3-style subtle pill */}
-      <div className="shrink-0 px-2.5 pt-2.5 pb-2">
-        <div className="bg-foreground/[0.04] hover:bg-foreground/[0.06] focus-within:bg-foreground/[0.06] focus-within:border-border/90 relative flex h-8.5 items-center gap-2 rounded-lg border border-transparent px-2.5 transition-colors">
-          <Search className="text-muted-foreground/65 size-3.5 shrink-0" />
+      {/* T3-style primary actions, search & Overview nav */}
+      <div className="flex shrink-0 flex-col gap-1.5 px-2.5 pt-2.5 pb-2">
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              if (mobile) onAfterSelect?.()
+              setUi({ newSession: true })
+            }}
+            aria-label="新建会话"
+            className="bg-foreground/[0.06] hover:bg-foreground/[0.1] text-foreground border-border/50 flex h-8.5 flex-1 items-center gap-2 rounded-lg border px-2.5 text-[13px] font-medium transition-colors"
+          >
+            <Plus className="size-3.5 shrink-0" />
+            <span>新建会话</span>
+          </button>
+          <Hint label="接管已有 tmux 会话" side="bottom">
+            <button
+              type="button"
+              onClick={() => {
+                if (mobile) onAfterSelect?.()
+                setUi({ adopt: true })
+              }}
+              aria-label="接管已有 tmux 会话"
+              className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground border-border/50 flex size-8.5 shrink-0 items-center justify-center rounded-lg border transition-colors"
+            >
+              <Import className="size-3.5" />
+            </button>
+          </Hint>
+        </div>
+
+        <div className="bg-foreground/[0.035] hover:bg-foreground/[0.055] focus-within:bg-foreground/[0.06] focus-within:border-border/80 relative flex h-8 items-center gap-2 rounded-lg border border-transparent px-2.5 transition-colors">
+          <Search className="text-muted-foreground/60 size-3.5 shrink-0" />
           <input
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
@@ -399,9 +353,9 @@ export function SessionSidebar({
                 setFilter('')
               }
             }}
-            placeholder="搜索会话、机器…"
+            placeholder="搜索会话…"
             aria-label="筛选会话"
-            className="text-foreground placeholder:text-muted-foreground/65 min-w-0 flex-1 bg-transparent text-[13px] outline-none"
+            className="text-foreground placeholder:text-muted-foreground/60 min-w-0 flex-1 bg-transparent text-[16px] sm:text-[13px] outline-none"
           />
           {filter && (
             <button
@@ -418,12 +372,42 @@ export function SessionSidebar({
               type="button"
               onClick={openCommandPalette}
               aria-label="打开命令面板"
-              className="bg-foreground/[0.05] text-muted-foreground/80 hover:bg-foreground/[0.1] hover:text-foreground inline-flex h-5 shrink-0 items-center rounded px-1.5 font-mono text-[10.5px] leading-none transition-colors"
+              className="bg-foreground/[0.05] text-muted-foreground/75 hover:bg-foreground/[0.1] hover:text-foreground inline-flex h-5 shrink-0 items-center rounded px-1.5 font-mono text-[10.5px] leading-none transition-colors"
             >
               ⌘K
             </button>
           </Hint>
         </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            paneStore.setMainMode(pane.mainMode === 'overview' ? 'workbench' : 'overview')
+            if (mobile) onAfterSelect?.()
+          }}
+          aria-pressed={pane.mainMode === 'overview'}
+          className={cn(
+            'flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-[13px] transition-colors',
+            pane.mainMode === 'overview'
+              ? 'bg-[var(--worktree-sidebar-accent)] text-foreground font-medium dark:bg-white/[0.08] dark:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.06)] shadow-2xs'
+              : 'text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)]/70 hover:text-foreground',
+          )}
+        >
+          <LayoutGrid className="size-3.5 shrink-0" />
+          <span>总览</span>
+          <span className="ml-auto flex items-center gap-1.5">
+            {(needsYou || doneSomewhere) && (
+              <span
+                className={cn('size-1.5 shrink-0 rounded-full', needsYou && 'kore-blink')}
+                style={{ background: needsYou ? 'var(--st-waiting)' : 'var(--st-done)' }}
+                aria-label={needsYou ? '有会话需要你回复' : '有会话刚完成'}
+              />
+            )}
+            <span className="text-muted-foreground/65 font-mono text-[11px] tabular-nums">
+              {totalSessions}
+            </span>
+          </span>
+        </button>
       </div>
 
       {/* Machine-grouped live sessions */}
@@ -478,35 +462,27 @@ export function SessionSidebar({
                       setOpenMenuKey(null)
                       setCollapsed((prev) => ({ ...prev, [group.ip]: !prev[group.ip] }))
                     }}
-                    className="text-muted-foreground hover:text-foreground flex h-7 w-full items-center gap-1.5 rounded-md px-2 text-[12.5px] font-medium transition-colors"
+                    className="text-muted-foreground/80 hover:text-foreground flex h-6.5 w-full items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium tracking-wide transition-colors"
                   >
                     <ChevronRight
                       className={cn(
-                        'size-3.5 shrink-0 transition-transform duration-150',
+                        'size-3 shrink-0 opacity-70 transition-transform duration-150',
                         !isCollapsed && 'rotate-90',
                       )}
                     />
-                    <span
-                      className="size-2 shrink-0 rounded-full"
-                      style={{ background: group.color }}
-                      aria-hidden
-                    />
                     <span className="min-w-0 truncate text-left">{group.label}</span>
-                    {group.self && (
-                      <span className="bg-foreground/[0.08] text-muted-foreground shrink-0 rounded px-1.5 py-0.5 text-[11px] leading-none">
-                        self
-                      </span>
-                    )}
                     <span className="ml-auto flex shrink-0 items-center gap-1.5">
-                      {health && (
+                      {health && health.level > 0 && (
                         <span
                           title={health.title}
-                          className="size-2 rounded-full"
+                          className="size-1.5 rounded-full"
                           style={{ background: healthColor }}
                           aria-label={health.title}
                         />
                       )}
-                      <span className="text-muted-foreground/75 text-xs tabular-nums">{group.items.length}</span>
+                      <span className="text-muted-foreground/55 font-mono text-[11px] tabular-nums">
+                        {group.items.length}
+                      </span>
                     </span>
                   </button>
 
@@ -519,7 +495,9 @@ export function SessionSidebar({
                         const isActive = pane.mainMode === 'workbench' && activeSessionKey === key
                         const isVisibleElsewhere = !isActive && visible.has(key)
                         const menuOpen = openMenuKey === key
-                        const pMeta = providerMicroLabel(s.provider)
+                        const pTag = providerMicroLabel(s.provider)
+                        const cwdBase = s.live_cwd ? s.live_cwd.split('/').filter(Boolean).pop() || '' : ''
+                        const subLine = cwdBase && cwdBase !== displayName ? `${cwdBase} · ${s.name}` : s.name
                         const preferredKind: 'chat' | 'terminal' =
                           s.runtime === 'structured'
                             ? 'chat'
@@ -557,73 +535,38 @@ export function SessionSidebar({
                             title={`${displayName} (${s.name}) · ${group.label} · 拖拽到面板边缘可分屏`}
                             data-menu-open={menuOpen ? 'true' : undefined}
                             className={cn(
-                              'group relative flex min-h-[44px] cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13.5px] transition-colors',
+                              'group relative flex min-h-[40px] cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13.5px] transition-colors',
                               isActive
                                 ? 'bg-[var(--worktree-sidebar-accent)] text-foreground font-medium dark:bg-white/[0.08] dark:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.06)] shadow-2xs'
                                 : menuOpen
                                   ? 'bg-[var(--worktree-sidebar-accent)]/75 text-foreground'
                                   : isVisibleElsewhere
-                                    ? 'text-foreground/90 hover:bg-[var(--worktree-sidebar-accent)]/75'
-                                    : 'text-foreground/75 hover:bg-[var(--worktree-sidebar-accent)]/75 hover:text-foreground',
+                                    ? 'text-foreground/90 hover:bg-[var(--worktree-sidebar-accent)]/70'
+                                    : 'text-foreground/75 hover:bg-[var(--worktree-sidebar-accent)]/70 hover:text-foreground',
                             )}
                           >
                             <StatusDot state={st} />
-                            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                            <div className="flex min-w-0 flex-1 flex-col">
                               <span className="truncate leading-5">{displayName}</span>
-                              <span className="text-muted-foreground/80 truncate font-mono text-xs leading-4">
-                                {s.name}
-                                {s.live_cwd ? ` · ${s.live_cwd.split('/').filter(Boolean).pop() || ''}` : ''}
+                              <span className="text-muted-foreground/65 truncate font-mono text-[11px] leading-4">
+                                {subLine}
                               </span>
                             </div>
 
-                            {/* Right-side micro provider label (fades out on hover/open without layout shift) */}
+                            {/* Quiet monochrome provider tag (fades smoothly to `...` on hover) */}
                             <span
                               data-menu-open={menuOpen ? 'true' : undefined}
-                              className={cn(
-                                'pointer-events-none shrink-0 font-mono text-xs tracking-tight opacity-85 transition-opacity duration-100 group-hover:opacity-0 group-focus-within:opacity-0 data-[menu-open=true]:opacity-0 touch:opacity-0',
-                                pMeta.cls,
-                              )}
+                              className="text-muted-foreground/55 pointer-events-none shrink-0 font-mono text-[11px] tracking-tight transition-opacity duration-100 group-hover:opacity-0 group-focus-within:opacity-0 data-[menu-open=true]:opacity-0 touch:opacity-0"
                             >
-                              {pMeta.text}
+                              {pTag}
                             </span>
 
-                            {/* Right-edge quick actions overlay (never display:none so Radix trigger anchor stays stable) */}
+                            {/* Single calm `...` menu button on hover (all secondary actions neatly grouped inside) */}
                             <div
                               data-menu-open={menuOpen ? 'true' : undefined}
-                              className="pointer-events-none absolute inset-y-0 right-0 z-10 flex items-center gap-0.5 rounded-r-lg bg-gradient-to-l from-[var(--worktree-sidebar-accent)] via-[var(--worktree-sidebar-accent)]/95 to-transparent pl-4 pr-1.5 opacity-0 transition-opacity duration-100 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 data-[menu-open=true]:pointer-events-auto data-[menu-open=true]:opacity-100 touch:pointer-events-auto touch:opacity-100"
+                              className="pointer-events-none absolute inset-y-0 right-0 z-10 flex items-center rounded-r-lg pl-3 pr-1.5 opacity-0 transition-opacity duration-100 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 data-[menu-open=true]:pointer-events-auto data-[menu-open=true]:opacity-100 touch:pointer-events-auto touch:opacity-100"
                               onClick={(e) => e.stopPropagation()}
                             >
-                              {s.provider !== 'shell' && (
-                                <button
-                                  type="button"
-                                  title="对话视图"
-                                  aria-label="对话视图"
-                                  onClick={() => openSession(s, { kind: 'chat' })}
-                                  className="text-muted-foreground hover:bg-background/80 hover:text-foreground flex size-6 items-center justify-center rounded-md transition-colors"
-                                >
-                                  <MessageSquare className="size-3.5" />
-                                </button>
-                              )}
-                              {s.runtime !== 'structured' && (
-                                <button
-                                  type="button"
-                                  title="终端视图"
-                                  aria-label="终端视图"
-                                  onClick={() => openSession(s, { kind: 'terminal' })}
-                                  className="text-muted-foreground hover:bg-background/80 hover:text-foreground flex size-6 items-center justify-center rounded-md transition-colors"
-                                >
-                                  <Terminal className="size-3.5" />
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                title="右侧分屏打开"
-                                aria-label="右侧分屏打开"
-                                onClick={() => openSession(s, { split: 'right' })}
-                                className="text-muted-foreground hover:bg-background/80 hover:text-foreground flex size-6 items-center justify-center rounded-md transition-colors"
-                              >
-                                <Columns2 className="size-3.5" />
-                              </button>
                               <DropdownMenu
                                 modal={false}
                                 open={menuOpen}
@@ -636,12 +579,26 @@ export function SessionSidebar({
                                     type="button"
                                     title="更多操作"
                                     aria-label="更多操作"
-                                    className="text-muted-foreground hover:bg-background/80 hover:text-foreground data-[state=open]:bg-background/80 flex size-6 items-center justify-center rounded-md transition-colors"
+                                    className="text-muted-foreground hover:bg-background/80 hover:text-foreground data-[state=open]:bg-background/80 flex size-6.5 items-center justify-center rounded-md transition-colors"
                                   >
                                     <MoreHorizontal className="size-4" />
                                   </button>
                                 </DropdownMenuTrigger>
-                                <DropdownMenuContent align="end" className="min-w-36">
+                                <DropdownMenuContent align="end" className="min-w-40">
+                                  {s.provider !== 'shell' && (
+                                    <DropdownMenuItem onSelect={() => openSession(s, { kind: 'chat' })}>
+                                      <MessageSquare /> 在对话中打开
+                                    </DropdownMenuItem>
+                                  )}
+                                  {s.runtime !== 'structured' && (
+                                    <DropdownMenuItem onSelect={() => openSession(s, { kind: 'terminal' })}>
+                                      <Terminal /> 在终端中打开
+                                    </DropdownMenuItem>
+                                  )}
+                                  <DropdownMenuItem onSelect={() => openSession(s, { split: 'right' })}>
+                                    <Columns2 /> 右侧分屏打开
+                                  </DropdownMenuItem>
+                                  <DropdownMenuSeparator />
                                   <DropdownMenuItem
                                     onSelect={() =>
                                       setUi({

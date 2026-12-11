@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Columns2, Keyboard, LayoutGrid, Menu, PanelLeft, Plus, Search, X } from 'lucide-react'
+import { LayoutGrid, PanelLeft, Search, X } from 'lucide-react'
 import { SessionSidebar } from '@/components/shell/SessionSidebar'
 import { TabGroupStage } from '@/components/pane/TabGroupStage'
 import { Overview, type OpenPayload } from '@/components/overview/Overview'
@@ -10,7 +10,6 @@ import { RenameDialog } from '@/components/overview/RenameDialog'
 import { BrandMark } from '@/components/BrandMark'
 import { CommandPalette, openCommandPalette } from '@/components/CommandPalette'
 import { Hint } from '@/components/Hint'
-import { SettingsMenu } from '@/components/SettingsMenu'
 import { ShortcutsDialog } from '@/components/ShortcutsDialog'
 import { SystemDialog } from '@/components/SystemDialog'
 import { RosterProvider, useRosterCtx } from '@/lib/roster-context'
@@ -251,14 +250,8 @@ function Shell() {
       node: nodeNameOf(p.session.node_ip, p.nodes, p.labels),
       provider: p.session.provider,
       runtime: p.session.runtime,
-      kind:
-        p.session.runtime === 'structured'
-          ? 'chat'
-          : p.session.default_view === 'chat'
-            ? 'chat'
-            : p.session.default_view === 'terminal'
-              ? 'terminal'
-              : undefined,
+      kind: p.session.runtime === 'structured' ? 'chat' : undefined,
+      defaultKind: p.session.default_view,
     })
   }
 
@@ -307,61 +300,9 @@ function Shell() {
     return (
       <>
         <div className="bg-[var(--app-canvas)] flex h-dvh w-screen flex-col overflow-hidden">
-          {/* Overview uses a single 48px top bar; Workbench integrates the drawer trigger directly
-              into TabGroupHeaderStrip so mobile never wastes vertical space on a double header. */}
-          {pane.mainMode === 'overview' && (
-            <header className="safe-top bg-[var(--worktree-sidebar)] border-[var(--worktree-sidebar-border)] flex min-h-12 shrink-0 items-center gap-2 border-b px-2.5">
-              <button
-                type="button"
-                onClick={() => setMobileMenuOpen(true)}
-                aria-label="打开会话菜单"
-                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground relative flex size-9 items-center justify-center rounded-lg transition-colors"
-              >
-                <Menu className="size-4.5" />
-              </button>
-              <BrandMark className="size-4 shrink-0 text-[var(--claude)]" />
-              <div className="bg-muted/80 ml-1 flex items-center gap-0.5 rounded-lg p-0.5">
-                <button
-                  type="button"
-                  onClick={() => paneStore.setMainMode('workbench')}
-                  aria-pressed={false}
-                  className="text-muted-foreground flex h-7 items-center gap-1.5 rounded-md border border-transparent px-2.5 text-[13px] font-medium transition-colors"
-                >
-                  <Columns2 className="size-3.5" />
-                  <span>工作台</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => paneStore.setMainMode('overview')}
-                  aria-pressed={true}
-                  className="bg-[var(--segment-active)] border-[var(--segment-active-border)] text-foreground relative flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[13px] font-medium shadow-2xs transition-colors"
-                >
-                  <LayoutGrid className="size-3.5" />
-                  <span>总览</span>
-                  {mobileHasAlert && (
-                    <span
-                      className={cn('size-2 rounded-full', mobileHasAlert === 'waiting' && 'kore-blink')}
-                      style={{ background: mobileHasAlert === 'waiting' ? 'var(--st-waiting)' : 'var(--st-done)' }}
-                      aria-hidden
-                    />
-                  )}
-                </button>
-              </div>
-              <div className="ml-auto flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => setUi({ newSession: true })}
-                  aria-label="新建会话"
-                  className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-9 items-center justify-center rounded-lg transition-colors"
-                >
-                  <Plus className="size-4.5" />
-                </button>
-                <SettingsMenu placement="topbar" />
-              </div>
-            </header>
-          )}
-
-          {/* Full-bleed mobile stage or overview */}
+          {/* Antigravity mobile navigation stack:
+              - Overview owns its single 52px header ([Logo] [● Host ∨] ... [🔍 ⚙ ↻ +])
+              - Session view owns its single 52px header ([← Title] ... [··· 对话|终端 ⚙]) */}
           <main className="relative min-h-0 flex-1 overflow-hidden">
             {pane.mainMode === 'overview' ? (
               <Overview onOpen={openSession} />
@@ -373,7 +314,7 @@ function Shell() {
             )}
           </main>
 
-          {/* Slide-over SessionSidebar drawer */}
+          {/* Optional slide-over SessionSidebar drawer (reachable from session `···` menu) */}
           {mobileMenuOpen && (
             <div
               className="fixed inset-0 z-40 flex bg-black/60 backdrop-blur-[2px]"
@@ -405,128 +346,91 @@ function Shell() {
     )
   }
 
-  if (pane.mainMode === 'overview') {
-    return (
-      <>
-        <div className="bg-[var(--app-canvas)] flex h-dvh w-screen flex-col overflow-hidden">
-          <header className="border-border/60 bg-[var(--worktree-sidebar)] flex h-[var(--chrome-header-h)] shrink-0 items-center justify-between border-b px-3.5 select-none">
-            <div className="flex items-center gap-2.5">
-              <BrandMark animate="hover" className="size-4.5 shrink-0 text-[var(--claude)]" />
-              <div
-                role="group"
-                aria-label="视图模式"
-                className="bg-muted/80 flex items-center gap-0.5 rounded-lg p-0.5"
-              >
-                <button
-                  type="button"
-                  onClick={() => paneStore.setMainMode('workbench')}
-                  aria-pressed={false}
-                  className="text-muted-foreground hover:text-foreground flex h-7 items-center gap-1.5 rounded-md border border-transparent px-2.5 text-[13px] font-medium transition-colors"
-                >
-                  <Columns2 className="size-3.5" />
-                  <span>工作台</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => paneStore.setMainMode('overview')}
-                  aria-pressed={true}
-                  className="bg-[var(--segment-active)] border-[var(--segment-active-border)] text-foreground relative flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[13px] font-medium shadow-2xs transition-colors"
-                >
-                  <LayoutGrid className="size-3.5" />
-                  <span>总览</span>
-                  {(needsYou || doneSomewhere) && (
-                    <span
-                      className={cn('size-2 rounded-full', needsYou && 'kore-blink')}
-                      style={{ background: needsYou ? 'var(--st-waiting)' : 'var(--st-done)' }}
-                      aria-hidden
-                    />
-                  )}
-                </button>
-              </div>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <Hint label="命令面板 (⌘K)" side="bottom">
-                <button
-                  type="button"
-                  onClick={openCommandPalette}
-                  aria-label="打开命令面板"
-                  className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground border-border/60 bg-background/50 inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs transition-colors"
-                >
-                  <Search className="size-3.5" />
-                  <span className="font-mono text-xs">⌘K</span>
-                </button>
-              </Hint>
-              <Hint label="快捷键说明 (⌘/)" side="bottom">
-                <button
-                  type="button"
-                  onClick={() => setShortcutsOpen(true)}
-                  aria-label="快捷键说明"
-                  className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-8 items-center justify-center rounded-lg transition-colors"
-                >
-                  <Keyboard className="size-4" />
-                </button>
-              </Hint>
-              <SettingsMenu placement="topbar" />
-              <Hint label={healthHint} side="bottom">
-                <button
-                  type="button"
-                  onClick={() => setUi({ system: true })}
-                  aria-label={healthHint}
-                  className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground inline-flex h-8 items-center gap-2 rounded-lg px-2.5 text-[13px] font-medium tabular-nums transition-colors"
-                >
-                  <span className={cn('size-2 shrink-0 rounded-full', healthDotCls)} aria-hidden />
-                  <span>{versionLabel}</span>
-                </button>
-              </Hint>
-            </div>
-          </header>
-          <main className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
-            <Overview onOpen={openSession} />
-          </main>
-        </div>
-        {globalDialogs}
-      </>
-    )
-  }
-
+  // Unified single-shell desktop layout: persistent left sidebar stays anchored across both
+  // Workbench and Overview (T3 Code / Linear spatial consistency — no jumping chrome).
   return (
     <>
       <div className="bg-[var(--app-canvas)] flex h-dvh w-screen overflow-hidden">
         {pane.leftOpen ? (
           <SessionSidebar onOpenShortcuts={() => setShortcutsOpen(true)} />
         ) : (
-          <div className="fixed top-[6px] left-2.5 z-20 flex h-8 items-center gap-1">
-            <Hint label="展开左侧会话栏 (⌘B)" side="bottom">
+          <div className="fixed top-[7px] left-2.5 z-20 flex h-8 items-center gap-1">
+            <Hint label="展开左侧栏 (⌘B)" side="bottom">
               <button
                 type="button"
                 onClick={() => paneStore.setLeftOpen(true)}
                 aria-label="展开左侧会话栏"
                 className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-8 items-center justify-center rounded-lg transition-colors"
               >
-                <PanelLeft className="size-4.5" />
+                <PanelLeft className="size-4" />
               </button>
             </Hint>
-            <Hint label="集群总览" side="bottom">
-              <button
-                type="button"
-                onClick={() => paneStore.setMainMode('overview')}
-                aria-label="集群总览"
-                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground relative flex size-8 items-center justify-center rounded-lg transition-colors"
-              >
-                <LayoutGrid className="size-4.5" />
-                {(needsYou || doneSomewhere) && (
-                  <span
-                    className={cn('absolute top-1.5 right-1.5 size-2 rounded-full', needsYou && 'kore-blink')}
-                    style={{ background: needsYou ? 'var(--st-waiting)' : 'var(--st-done)' }}
-                    aria-label={needsYou ? '有会话需要你回复' : '有会话刚完成'}
-                  />
-                )}
-              </button>
-            </Hint>
+            {pane.mainMode === 'workbench' && (
+              <Hint label="总览" side="bottom">
+                <button
+                  type="button"
+                  onClick={() => paneStore.setMainMode('overview')}
+                  aria-label="总览"
+                  className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground relative flex size-8 items-center justify-center rounded-lg transition-colors"
+                >
+                  <LayoutGrid className="size-4" />
+                  {(needsYou || doneSomewhere) && (
+                    <span
+                      className={cn('absolute top-1.5 right-1.5 size-1.5 rounded-full', needsYou && 'kore-blink')}
+                      style={{ background: needsYou ? 'var(--st-waiting)' : 'var(--st-done)' }}
+                      aria-hidden
+                    />
+                  )}
+                </button>
+              </Hint>
+            )}
           </div>
         )}
-        <main className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
-          <TabGroupStage />
+        <main className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          {pane.mainMode === 'overview' ? (
+            <>
+              <header
+                className={cn(
+                  'border-border/50 bg-[var(--tab-bar,var(--card))] flex h-[var(--chrome-header-h)] shrink-0 items-center justify-between border-b pr-3.5 select-none',
+                  pane.leftOpen ? 'pl-4' : 'pl-[52px]',
+                )}
+              >
+                <div className="flex items-center gap-2">
+                  <BrandMark className="size-4 shrink-0 text-[var(--claude)]" />
+                  <span className="text-foreground text-[14px] font-medium">集群总览</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Hint label="命令面板 (⌘K)" side="bottom">
+                    <button
+                      type="button"
+                      onClick={openCommandPalette}
+                      aria-label="打开命令面板"
+                      className="text-muted-foreground hover:bg-accent hover:text-foreground border-border/60 inline-flex h-7.5 items-center gap-1.5 rounded-lg border px-2.5 text-xs transition-colors"
+                    >
+                      <Search className="size-3.5" />
+                      <span className="font-mono text-[11px]">⌘K</span>
+                    </button>
+                  </Hint>
+                  <Hint label={healthHint} side="bottom">
+                    <button
+                      type="button"
+                      onClick={() => setUi({ system: true })}
+                      aria-label={healthHint}
+                      className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-7.5 items-center gap-1.5 rounded-lg px-2 font-mono text-xs tabular-nums transition-colors"
+                    >
+                      <span className={cn('size-2 shrink-0 rounded-full', healthDotCls)} aria-hidden />
+                      <span>{versionLabel}</span>
+                    </button>
+                  </Hint>
+                </div>
+              </header>
+              <div className="relative min-h-0 flex-1 overflow-hidden">
+                <Overview onOpen={openSession} />
+              </div>
+            </>
+          ) : (
+            <TabGroupStage />
+          )}
         </main>
       </div>
       {globalDialogs}

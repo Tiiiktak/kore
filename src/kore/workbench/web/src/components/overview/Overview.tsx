@@ -1,13 +1,32 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ChevronDown, CircleFadingArrowUp, Import, Plus, RefreshCw, RotateCw, Server, TerminalSquare, X } from 'lucide-react'
+import {
+  ChevronDown,
+  ChevronRight,
+  CircleFadingArrowUp,
+  Folder,
+  Import,
+  Plus,
+  RefreshCw,
+  RotateCw,
+  Search,
+  Server,
+  Star,
+  Terminal,
+  TerminalSquare,
+  X,
+} from 'lucide-react'
 import { toast } from 'sonner'
 import { kNode, type NodeMetrics } from '@/lib/api'
 import { useSysinfo } from '@/hooks/useSysinfo'
+import { useIsMobile } from '@/hooks/useIsMobile'
+import { BrandMark } from '@/components/BrandMark'
+import { SettingsMenu } from '@/components/SettingsMenu'
 import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
@@ -26,11 +45,67 @@ import {
   nodeName,
   nodeOrder,
   sessKey,
+  sessName,
   versionLt,
   type NodeView,
 } from '@/lib/kore'
 import type { Labels, Session } from '@/lib/types'
 import { cn } from '@/lib/utils'
+
+function fmtRelativeAge(sinceSec?: number): string {
+  if (!sinceSec) return ''
+  const delta = Math.max(0, Math.floor(Date.now() / 1000 - sinceSec))
+  if (delta < 60) return 'now'
+  if (delta < 3600) return `${Math.floor(delta / 60)}m`
+  if (delta < 86400) return `${Math.floor(delta / 3600)}h`
+  return `${Math.floor(delta / 86400)}d`
+}
+
+function MobileStatusIndicator({
+  state,
+  provider,
+  since,
+}: {
+  state: string
+  provider?: string
+  since?: number
+}) {
+  if (state === 'busy') {
+    return (
+      <span
+        className="relative inline-block size-2.5 shrink-0 rounded-full bg-[var(--st-busy)] text-[var(--st-busy)] kore-pulse"
+        aria-label="运行中"
+      />
+    )
+  }
+  if (state === 'waiting') {
+    return (
+      <span
+        className="inline-block size-2.5 shrink-0 rounded-full bg-[var(--st-waiting)] shadow-[0_0_8px_rgba(227,179,65,0.65)] kore-blink"
+        aria-label="需要你"
+      />
+    )
+  }
+  if (state === 'done') {
+    return (
+      <span
+        className="inline-block size-2.5 shrink-0 rounded-full bg-[#3b82f6] ring-4 ring-[#3b82f6]/20"
+        aria-label="刚完成"
+      />
+    )
+  }
+  if ((provider || '').toLowerCase() === 'shell') {
+    return <Terminal className="size-3.5 shrink-0 text-muted-foreground/75" aria-label="Shell" />
+  }
+  const age = fmtRelativeAge(since)
+  return age ? (
+    <span className="shrink-0 font-mono text-[12.5px] tabular-nums text-muted-foreground/75">
+      {age}
+    </span>
+  ) : (
+    <span className="inline-block size-2 shrink-0 rounded-full bg-muted-foreground/40" />
+  )
+}
 
 export interface OpenPayload {
   session: Session
@@ -50,12 +125,18 @@ const ST_TILES: Array<{ st: Exclude<StFilter, ''>; label: string; tone: string }
 export function Overview({ onOpen }: { onOpen: (p: OpenPayload) => void }) {
   const { roster, loading, error, refreshing, refresh, fetchedAt } = useRosterCtx()
   const sysinfo = useSysinfo()
+  const mobile = useIsMobile()
   const { stars, toggle } = useStars()
   useSeenVersion()
   usePaneVersion()
   const visible = paneStore.visibleSessionKeys()
   const [filter, setFilter] = useState('') // '' = all machines, else node_ip
   const [stFilter, setStFilter] = useState<StFilter>('')
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false)
+  const [mobileQuery, setMobileQuery] = useState('')
+  const [pinnedOpen, setPinnedOpen] = useState(true)
+  const [projectsOpen, setProjectsOpen] = useState(true)
+  const [collapsedNodes, setCollapsedNodes] = useState<Record<string, boolean>>({})
 
   const prefix = roster?.prefix || 'kore-'
   const labels = roster?.labels || emptyLabels
@@ -118,72 +199,502 @@ export function Overview({ onOpen }: { onOpen: (p: OpenPayload) => void }) {
     setStFilter('')
   }
 
+  // ---- Antigravity-inspired Mobile Overview (frameless, airy, host-pill top bar) ----
+  if (mobile) {
+    const q = mobileQuery.trim().toLowerCase()
+    const matchQuery = (s: Session) => {
+      if (!q) return true
+      const name = sessName(s, labels, prefix)
+      const nLabel = nodeName(s.node_ip, nodes, labels)
+      const hay = `${name} ${s.name} ${s.live_cwd || ''} ${s.provider || ''} ${nLabel}`.toLowerCase()
+      return hay.includes(q)
+    }
+    const mobileRows = rows.filter(matchQuery)
+    const pinnedRows = mobileRows.filter((s) => stars.has(sessKey(s)))
+    const mobileGroups: Array<{ ip: string; rows: Session[] }> = []
+    for (const s of mobileRows) {
+      const last = mobileGroups[mobileGroups.length - 1]
+      if (last && last.ip === s.node_ip) last.rows.push(s)
+      else mobileGroups.push({ ip: s.node_ip, rows: [s] })
+    }
+    const activeHostLabel = filter ? nodeName(filter, nodes, labels) : '所有机器'
+    const hasDegraded = Boolean(
+      error || roster?.stale || (roster?.unreachable_nodes && roster.unreachable_nodes.length > 0),
+    )
+
+    return (
+      <div className="bg-[var(--app-canvas)] flex h-full w-full flex-col overflow-hidden">
+        {/* Antigravity-style clean single-row mobile header: [Logo] [● Host Pill ∨] ... [Search] [Settings] [Refresh] [+] */}
+        <header className="safe-top border-border/40 bg-[var(--app-canvas)] flex min-h-[52px] shrink-0 items-center gap-2 border-b px-3.5 select-none">
+          <BrandMark className="size-5 shrink-0 text-[var(--claude)]" />
+
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <button
+                type="button"
+                aria-label="切换机器筛选"
+                className="border-border/80 bg-card/90 hover:bg-accent/70 flex h-9 max-w-[155px] items-center gap-2 rounded-xl border px-3 text-[13.5px] font-medium text-foreground transition-colors"
+              >
+                <span
+                  className={cn(
+                    'size-2 shrink-0 rounded-full',
+                    hasDegraded ? 'bg-[var(--warn)]' : 'bg-[var(--ok)]',
+                  )}
+                  aria-hidden
+                />
+                <span className="min-w-0 truncate">{activeHostLabel}</span>
+                <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+              </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="start" className="w-56">
+              <DropdownMenuItem
+                onSelect={() => setFilter('')}
+                className={cn(!filter && 'bg-accent font-medium')}
+              >
+                <span className="size-2 rounded-full bg-[var(--ok)]" />
+                <span className="flex-1">所有机器</span>
+                <span className="font-mono text-xs text-muted-foreground tabular-nums">{all.length}</span>
+              </DropdownMenuItem>
+              {nodeIps.map((ip) => (
+                <DropdownMenuItem
+                  key={ip}
+                  onSelect={() => setFilter(ip)}
+                  className={cn(filter === ip && 'bg-accent font-medium')}
+                >
+                  <span
+                    className="size-2 rounded-full"
+                    style={{ background: nodes[ip]?.color || 'var(--muted-foreground)' }}
+                  />
+                  <span className="min-w-0 flex-1 truncate">{nodeName(ip, nodes, labels)}</span>
+                  <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                    {counts[ip] || 0}
+                  </span>
+                </DropdownMenuItem>
+              ))}
+              <DropdownMenuSeparator />
+              <DropdownMenuItem onSelect={() => setUi({ addMachine: true })}>
+                <Server className="size-3.5" />
+                <span>添加机器…</span>
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+
+          <div className="ml-auto flex items-center gap-0.5">
+            <button
+              type="button"
+              onClick={() => {
+                setMobileSearchOpen((v) => !v)
+                if (mobileSearchOpen) setMobileQuery('')
+              }}
+              aria-label="搜索会话"
+              className={cn(
+                'flex size-9 items-center justify-center rounded-xl transition-colors',
+                mobileSearchOpen
+                  ? 'bg-accent text-foreground'
+                  : 'text-muted-foreground hover:bg-accent hover:text-foreground',
+              )}
+            >
+              <Search className="size-[18px]" />
+            </button>
+            <SettingsMenu placement="topbar" />
+            <button
+              type="button"
+              onClick={refresh}
+              disabled={refreshing}
+              aria-label="刷新"
+              className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 items-center justify-center rounded-xl transition-colors disabled:opacity-50"
+            >
+              <RefreshCw className={cn('size-[18px]', refreshing && 'animate-spin')} />
+            </button>
+            <button
+              type="button"
+              onClick={() => setUi({ newSession: true })}
+              aria-label="新建会话"
+              className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 items-center justify-center rounded-xl transition-colors"
+            >
+              <Plus className="size-[19px]" />
+            </button>
+          </div>
+        </header>
+
+        {/* Expandable frameless mobile search bar (16px font — never triggers iOS zoom) */}
+        {mobileSearchOpen && (
+          <div className="border-border/40 border-b px-4 py-2">
+            <div className="bg-foreground/[0.05] flex h-10 items-center gap-2 rounded-xl px-3">
+              <Search className="size-4 shrink-0 text-muted-foreground/70" />
+              <input
+                value={mobileQuery}
+                onChange={(e) => setMobileQuery(e.target.value)}
+                placeholder="搜索会话、目录、机器…"
+                autoFocus
+                className="min-w-0 flex-1 bg-transparent text-[16px] text-foreground placeholder:text-muted-foreground/65 outline-none"
+              />
+              {mobileQuery && (
+                <button
+                  type="button"
+                  onClick={() => setMobileQuery('')}
+                  aria-label="清空搜索"
+                  className="text-muted-foreground flex size-6 items-center justify-center rounded-full"
+                >
+                  <X className="size-4" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Airy Antigravity-style scrollable conversation list */}
+        <div className="scrollbar-sleek safe-bottom min-h-0 flex-1 overflow-y-auto px-4 pt-3 pb-8">
+          {/* Compact state filter pills only when there are active alerts or an active filter */}
+          {(stateCounts.waiting > 0 || stateCounts.busy > 0 || stFilter) && (
+            <div className="mb-3 flex items-center gap-1.5 overflow-x-auto [scrollbar-width:none]">
+              <button
+                type="button"
+                onClick={() => setStFilter('')}
+                className={cn(
+                  'shrink-0 rounded-full px-3 py-1 text-xs font-medium transition-colors',
+                  !stFilter
+                    ? 'bg-foreground text-background'
+                    : 'bg-foreground/[0.06] text-muted-foreground',
+                )}
+              >
+                全部 {all.length}
+              </button>
+              {ST_TILES.map((t) => {
+                const cnt = stateCounts[t.st] || 0
+                if (cnt === 0 && stFilter !== t.st) return null
+                return (
+                  <button
+                    key={t.st}
+                    type="button"
+                    onClick={() => setStFilter(stFilter === t.st ? '' : t.st)}
+                    className={cn(
+                      'shrink-0 rounded-full px-3 py-1 text-xs font-medium transition-colors',
+                      stFilter === t.st
+                        ? 'bg-foreground text-background'
+                        : 'bg-foreground/[0.06] text-muted-foreground',
+                    )}
+                  >
+                    {t.label} {cnt}
+                  </button>
+                )
+              })}
+            </div>
+          )}
+
+          {error && (
+            <div className="text-bad bg-bad-bg mb-3 rounded-xl px-3.5 py-2.5 text-xs">{error}</div>
+          )}
+
+          {/* Pinned Conversations section (Antigravity ref top section) */}
+          {pinnedRows.length > 0 && (
+            <section className="mb-5">
+              <button
+                type="button"
+                onClick={() => setPinnedOpen((v) => !v)}
+                className="mb-1.5 flex items-center gap-1 text-[13px] font-medium text-muted-foreground"
+              >
+                <span>置顶会话</span>
+                <ChevronDown
+                  className={cn(
+                    'size-3.5 transition-transform duration-150',
+                    !pinnedOpen && '-rotate-90',
+                  )}
+                />
+              </button>
+              {pinnedOpen && (
+                <div className="flex flex-col">
+                  {pinnedRows.map((s) => {
+                    const key = sessKey(s)
+                    const st = shownState(s)
+                    const title = sessName(s, labels, prefix)
+                    const folder =
+                      (s.live_cwd ? s.live_cwd.split('/').filter(Boolean).pop() : '') ||
+                      nodeName(s.node_ip, nodes, labels)
+                    return (
+                      <div
+                        key={`pin:${key}`}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => openSession(s)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault()
+                            openSession(s)
+                          }
+                        }}
+                        className="active:bg-foreground/[0.06] -mx-2 flex items-center gap-3 rounded-xl px-2.5 py-2.5 transition-colors"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-[16px] font-normal leading-snug text-foreground">
+                            {title}
+                          </div>
+                          <div className="mt-1 flex items-center gap-1.5 text-[13px] text-muted-foreground/80">
+                            <Folder className="size-3.5 shrink-0 opacity-75" />
+                            <span className="truncate">{folder}</span>
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-3">
+                          <MobileStatusIndicator state={st} provider={s.provider} since={s.state_since} />
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* Machine-grouped sessions (Antigravity Projects section) */}
+          <section>
+            <div className="mb-2 flex items-center justify-between">
+              <button
+                type="button"
+                onClick={() => setProjectsOpen((v) => !v)}
+                className="flex items-center gap-1 text-[13px] font-medium text-muted-foreground"
+              >
+                <span>全部机器</span>
+                <ChevronDown
+                  className={cn(
+                    'size-3.5 transition-transform duration-150',
+                    !projectsOpen && '-rotate-90',
+                  )}
+                />
+              </button>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setUi({ adopt: true })}
+                  aria-label="接管已有 tmux 会话"
+                  className="text-muted-foreground hover:text-foreground flex size-7 items-center justify-center rounded-lg"
+                >
+                  <Import className="size-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setUi({ addMachine: true })}
+                  aria-label="添加机器"
+                  className="text-muted-foreground hover:text-foreground flex size-7 items-center justify-center rounded-lg"
+                >
+                  <Server className="size-4" />
+                </button>
+              </div>
+            </div>
+
+            {projectsOpen && (
+              <div className="flex flex-col gap-4">
+                {loading && !roster ? (
+                  <div className="flex flex-col gap-3 py-2">
+                    {Array.from({ length: 5 }, (_, i) => (
+                      <div key={i} className="bg-muted/50 h-12 animate-pulse rounded-xl" />
+                    ))}
+                  </div>
+                ) : mobileGroups.length === 0 ? (
+                  filtered || q ? (
+                    <NoMatch
+                      onClear={() => {
+                        clearFilters()
+                        setMobileQuery('')
+                      }}
+                    />
+                  ) : (
+                    <EmptyState />
+                  )
+                ) : (
+                  mobileGroups.map((g) => {
+                    const isClosed = !!collapsedNodes[g.ip] && !q
+                    const nLabel = nodeName(g.ip, nodes, labels)
+                    return (
+                      <div key={g.ip} className="flex flex-col">
+                        <div className="flex items-center justify-between py-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setCollapsedNodes((prev) => ({ ...prev, [g.ip]: !prev[g.ip] }))
+                            }
+                            className="flex min-w-0 flex-1 items-center gap-2 text-left text-[14.5px] font-medium text-foreground/85"
+                          >
+                            <ChevronRight
+                              className={cn(
+                                'size-3.5 shrink-0 text-muted-foreground transition-transform duration-150',
+                                !isClosed && 'rotate-90',
+                              )}
+                            />
+                            <Folder className="size-4 shrink-0 text-muted-foreground" />
+                            <span className="truncate">{nLabel}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setUi({ newSession: true })}
+                            aria-label={`在 ${nLabel} 新建会话`}
+                            className="text-muted-foreground hover:text-foreground flex size-7 items-center justify-center rounded-lg"
+                          >
+                            <Plus className="size-4" />
+                          </button>
+                        </div>
+
+                        {!isClosed && (
+                          <div className="flex flex-col pl-5">
+                            {g.rows.map((s) => {
+                              const key = sessKey(s)
+                              const st = shownState(s)
+                              const title = sessName(s, labels, prefix)
+                              const isStarred = stars.has(key)
+                              const cwdBase = s.live_cwd
+                                ? s.live_cwd.split('/').filter(Boolean).pop() || ''
+                                : ''
+                              return (
+                                <div
+                                  key={key}
+                                  role="button"
+                                  tabIndex={0}
+                                  onClick={() => openSession(s)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter' || e.key === ' ') {
+                                      e.preventDefault()
+                                      openSession(s)
+                                    }
+                                  }}
+                                  className="active:bg-foreground/[0.06] -mx-2 flex items-center gap-2.5 rounded-xl px-2.5 py-2.5 transition-colors"
+                                >
+                                  <div className="min-w-0 flex-1">
+                                    <div className="truncate text-[15.5px] font-normal leading-snug text-foreground">
+                                      {title}
+                                    </div>
+                                    {cwdBase && cwdBase !== title && (
+                                      <div className="mt-0.5 truncate font-mono text-[12px] text-muted-foreground/70">
+                                        {cwdBase}
+                                      </div>
+                                    )}
+                                  </div>
+                                  <button
+                                    type="button"
+                                    aria-label={isStarred ? '取消置顶' : '置顶会话'}
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      toggle(key)
+                                    }}
+                                    className={cn(
+                                      'flex size-7 shrink-0 items-center justify-center rounded-lg transition-colors',
+                                      isStarred
+                                        ? 'text-[var(--st-waiting)]'
+                                        : 'text-muted-foreground/35 active:text-muted-foreground',
+                                    )}
+                                  >
+                                    <Star className={cn('size-3.5', isStarred && 'fill-current')} />
+                                  </button>
+                                  <MobileStatusIndicator
+                                    state={st}
+                                    provider={s.provider}
+                                    since={s.state_since}
+                                  />
+                                </div>
+                              )
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })
+                )}
+              </div>
+            )}
+          </section>
+        </div>
+      </div>
+    )
+  }
+
+  // ---- Desktop Overview (calm Antigravity-toned strip + grouped cards inside persistent sidebar shell) ----
   return (
-    // One page-level scroll: the KPI strip and chips scroll away with the content, so on mobile
-    // the whole area is swipeable (not just the inner panel). Nothing is pinned at the top.
-    <div className="h-full w-full overflow-y-auto">
-      <div className="flex w-full flex-col gap-3 p-4">
-        {/* KPI strip — the headline numbers; each tile is also the state filter (click again = all) */}
-        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-          <KpiTile label="全部会话" value={all.length} active={!stFilter} onClick={() => setStFilter('')} />
-          {ST_TILES.map((t) => (
-            <KpiTile
-              key={t.st}
-              label={t.label}
-              value={stateCounts[t.st] || 0}
-              tone={stateCounts[t.st] ? t.tone : undefined}
-              active={stFilter === t.st}
-              onClick={() => setStFilter(stFilter === t.st ? '' : t.st)}
-            />
-          ))}
-        </div>
+    <div className="scrollbar-sleek h-full w-full overflow-y-auto">
+      <div className="mx-auto flex w-full max-w-[1280px] flex-col gap-3.5 px-5 py-4">
+        {/* Compact inline status & machine filter bar */}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="bg-muted/60 border-border/60 inline-flex items-center gap-0.5 rounded-xl border p-0.5">
+            <button
+              type="button"
+              onClick={() => setStFilter('')}
+              aria-pressed={!stFilter}
+              className={cn(
+                'inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors',
+                !stFilter
+                  ? 'bg-[var(--segment-active)] border border-[var(--segment-active-border)] text-foreground shadow-2xs'
+                  : 'border border-transparent text-muted-foreground hover:text-foreground',
+              )}
+            >
+              <span>全部</span>
+              <span className="font-mono tabular-nums opacity-75">{all.length}</span>
+            </button>
+            {ST_TILES.map((t) => {
+              const cnt = stateCounts[t.st] || 0
+              const active = stFilter === t.st
+              return (
+                <button
+                  key={t.st}
+                  type="button"
+                  onClick={() => setStFilter(active ? '' : t.st)}
+                  aria-pressed={active}
+                  className={cn(
+                    'inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors',
+                    active
+                      ? 'bg-[var(--segment-active)] border border-[var(--segment-active-border)] text-foreground shadow-2xs'
+                      : 'border border-transparent text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  <span>{t.label}</span>
+                  <span className={cn('font-mono tabular-nums', cnt > 0 ? t.tone : 'opacity-50')}>
+                    {cnt}
+                  </span>
+                </button>
+              )
+            })}
+          </div>
 
-        {/* machine filter chips, then the add-machine entry at the end of the same row */}
-        <div className="flex flex-wrap items-center gap-1.5">
-          <Chip active={filter === ''} onClick={() => setFilter('')} label="所有机器" />
-          {nodeIps.map((ip) => (
-            <Chip
-              key={ip}
-              active={filter === ip}
-              onClick={() => setFilter(filter === ip ? '' : ip)}
-              label={nodeName(ip, nodes, labels)}
-              count={counts[ip] || 0}
-              dot={nodes[ip]?.color}
-            />
-          ))}
-          <button
-            onClick={() => setUi({ addMachine: true })}
-            className="text-muted-foreground hover:text-foreground hover:bg-accent flex items-center gap-1 rounded-full px-2.5 py-1 text-xs transition-colors"
-          >
-            <Plus className="size-3.5" />
-            添加机器
-          </button>
-        </div>
+          <div className="flex flex-wrap items-center gap-1">
+            <Chip active={filter === ''} onClick={() => setFilter('')} label="所有机器" />
+            {nodeIps.map((ip) => (
+              <Chip
+                key={ip}
+                active={filter === ip}
+                onClick={() => setFilter(filter === ip ? '' : ip)}
+                label={nodeName(ip, nodes, labels)}
+                count={counts[ip] || 0}
+                dot={nodes[ip]?.color}
+              />
+            ))}
+            <button
+              type="button"
+              onClick={() => setUi({ addMachine: true })}
+              className="text-muted-foreground hover:text-foreground hover:bg-accent flex items-center gap-1 rounded-full px-2.5 py-1 text-xs transition-colors"
+            >
+              <Plus className="size-3.5" />
+              添加机器
+            </button>
+          </div>
 
-        <div className="bg-card flex flex-col rounded-xl border">
-          <div className="flex flex-wrap items-center gap-2 border-b px-4 py-3">
-            <h2 className="text-sm font-semibold">会话</h2>
+          <div className="ml-auto flex items-center gap-1.5">
             {filtered && (
               <button
+                type="button"
                 onClick={clearFilters}
-                className="text-muted-foreground hover:text-foreground bg-muted flex items-center gap-1 rounded-full py-0.5 pr-1.5 pl-2 text-xs"
+                className="text-muted-foreground hover:text-foreground bg-muted flex items-center gap-1 rounded-full py-1 pr-2 pl-2.5 text-xs"
               >
-                {[stFilter && STATE_LABEL[stFilter], filter && nodeName(filter, nodes, labels)].filter(Boolean).join(' · ')}
-                <span className="tabular-nums">{rows.length}</span>
+                清除筛选
                 <X className="size-3" />
               </button>
             )}
-            <div className="ml-auto flex items-center gap-1.5">
-              <Hint label="立即刷新">
-                <Button variant="ghost" size="icon" className="size-8" onClick={refresh} disabled={refreshing} aria-label="刷新">
-                  <RefreshCw className={cn(refreshing && 'animate-spin')} />
-                </Button>
-              </Hint>
-              <NewButton />
-            </div>
+            <Hint label="立即刷新">
+              <Button variant="ghost" size="icon" className="size-8" onClick={refresh} disabled={refreshing} aria-label="刷新">
+                <RefreshCw className={cn('size-4', refreshing && 'animate-spin')} />
+              </Button>
+            </Hint>
+            <NewButton />
           </div>
+        </div>
 
-          <div className="grid grid-cols-[repeat(auto-fill,minmax(260px,1fr))] gap-2.5 p-3">
+        <div className="bg-card/80 border-border/70 flex flex-col rounded-2xl border">
+          <div className="grid grid-cols-[repeat(auto-fill,minmax(260px,1fr))] gap-2.5 p-3.5">
             {loading && !roster && <SkeletonCards />}
             {error && (
               <div className="text-bad bg-bad-bg col-span-full m-2 rounded-md px-3 py-2 text-xs">{error}</div>
@@ -310,34 +821,6 @@ function NoMatch({ onClear }: { onClear: () => void }) {
         清除筛选
       </Button>
     </div>
-  )
-}
-
-function KpiTile({
-  label,
-  value,
-  tone,
-  active,
-  onClick,
-}: {
-  label: string
-  value: number
-  tone?: string
-  active: boolean
-  onClick: () => void
-}) {
-  return (
-    <button
-      onClick={onClick}
-      aria-pressed={active}
-      className={cn(
-        'bg-card flex flex-col gap-1 rounded-xl border px-4 py-3 text-left transition-colors',
-        active ? 'border-ring' : 'hover:bg-accent/40',
-      )}
-    >
-      <span className={cn('text-2xl leading-none font-semibold tabular-nums', tone)}>{value}</span>
-      <span className="text-muted-foreground text-xs">{label}</span>
-    </button>
   )
 }
 

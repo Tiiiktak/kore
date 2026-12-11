@@ -1,41 +1,94 @@
 import { useEffect, useState } from 'react'
-import { ChevronRight, Monitor, Moon, Settings, Sun } from 'lucide-react'
-import { Button } from '@/components/ui/button'
-import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
-import { getTheme, setTheme, subscribeTheme, type Theme } from '@/lib/theme'
-import { fontGet, fontSet, mouseModeGet, mouseModeSet, rendererGet, type MouseMode, type Renderer } from '@/lib/term/settings'
-import { Segmented } from '@/components/Segmented'
-import { canNotify, requestNotifyPermission, setNotifySettings, useNotifySettings } from '@/lib/notify'
-import { broadcastTerminalSettings } from '@/lib/term/terminal'
-import { Hint } from '@/components/Hint'
-import { setUi } from '@/lib/ui'
-import { kConfigGet, kConfigSet } from '@/lib/api'
+import {
+  Bell,
+  ChevronRight,
+  Monitor,
+  Moon,
+  Palette,
+  Server,
+  Settings,
+  Sun,
+  Terminal,
+  X,
+} from 'lucide-react'
 import { toast } from 'sonner'
+import { Button } from '@/components/ui/button'
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
+import { Hint } from '@/components/Hint'
+import { Segmented } from '@/components/Segmented'
+import { useIsMobile } from '@/hooks/useIsMobile'
+import { kConfigGet, kConfigSet } from '@/lib/api'
+import {
+  canNotify,
+  requestNotifyPermission,
+  setNotifySettings,
+  useNotifySettings,
+} from '@/lib/notify'
 import { useRosterCtx } from '@/lib/roster-context'
+import {
+  fontGet,
+  fontSet,
+  mouseModeGet,
+  mouseModeSet,
+  rendererGet,
+  type MouseMode,
+  type Renderer,
+} from '@/lib/term/settings'
+import { broadcastTerminalSettings } from '@/lib/term/terminal'
+import { getTheme, setTheme, subscribeTheme, type Theme } from '@/lib/theme'
+import { setUi } from '@/lib/ui'
 import { cn } from '@/lib/utils'
 
-const THEMES: { v: Theme; label: string; icon: typeof Sun }[] = [
-  { v: 'light', label: '浅色', icon: Sun },
-  { v: 'dark', label: '深色', icon: Moon },
-  { v: 'auto', label: '跟随系统', icon: Monitor },
+type SettingsTab = 'appearance' | 'terminal' | 'notifications' | 'system'
+
+const TABS: Array<{ id: SettingsTab; label: string; icon: typeof Palette }> = [
+  { id: 'appearance', label: '外观', icon: Palette },
+  { id: 'terminal', label: '终端', icon: Terminal },
+  { id: 'notifications', label: '通知', icon: Bell },
+  { id: 'system', label: '系统', icon: Server },
 ]
-const RENDERERS: { v: Renderer; label: string }[] = [
+
+const THEMES: Array<{ v: Theme; label: string; desc: string; icon: typeof Sun }> = [
+  { v: 'light', label: '浅色', desc: '明亮通透', icon: Sun },
+  { v: 'dark', label: '深色', desc: 'OLED 纯黑', icon: Moon },
+  { v: 'auto', label: '跟随系统', desc: '自动切换', icon: Monitor },
+]
+
+const RENDERERS: Array<{ v: Renderer; label: string }> = [
   { v: 'auto', label: '自动' },
   { v: 'dom', label: 'DOM' },
   { v: 'webgl', label: 'WebGL' },
 ]
 
-function Row({ label, children }: { label: string; children: React.ReactNode }) {
+function SettingRow({
+  label,
+  desc,
+  children,
+}: {
+  label: string
+  desc?: string
+  children: React.ReactNode
+}) {
   return (
-    <div className="flex items-center justify-between gap-4">
-      <span className="text-sm font-medium">{label}</span>
-      {children}
+    <div className="flex items-start justify-between gap-4 py-3 first:pt-0 last:pb-0">
+      <div className="min-w-0 flex-1">
+        <div className="text-[13.5px] font-medium text-foreground">{label}</div>
+        {desc && <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">{desc}</p>}
+      </div>
+      <div className="shrink-0 pt-0.5">{children}</div>
     </div>
   )
 }
 
-// iOS-style switch with high-contrast track & knob in both Light and Dark themes.
-function Switch({ checked, onChange, disabled }: { checked: boolean; onChange: (v: boolean) => void; disabled?: boolean }) {
+function Switch({
+  checked,
+  onChange,
+  disabled,
+}: {
+  checked: boolean
+  onChange: (v: boolean) => void
+  disabled?: boolean
+}) {
   return (
     <button
       type="button"
@@ -44,29 +97,39 @@ function Switch({ checked, onChange, disabled }: { checked: boolean; onChange: (
       disabled={disabled}
       onClick={() => onChange(!checked)}
       className={cn(
-        'relative h-5 w-9 shrink-0 rounded-full border transition-colors',
-        disabled ? 'cursor-not-allowed opacity-40' : '',
-        checked ? 'border-transparent bg-[var(--claude)]' : 'border-border bg-muted dark:bg-zinc-700/80',
+        'relative h-5.5 w-10 shrink-0 rounded-full border transition-colors',
+        disabled ? 'cursor-not-allowed opacity-40' : 'cursor-pointer',
+        checked
+          ? 'border-transparent bg-[var(--claude)]'
+          : 'border-border bg-muted dark:bg-zinc-700/80',
       )}
     >
       <span
         className={cn(
-          'absolute top-px size-4 rounded-full shadow-xs transition-all',
-          checked ? 'left-[17px] bg-white' : 'left-px bg-white/85 dark:bg-zinc-300',
+          'absolute top-[2px] size-4 rounded-full shadow-xs transition-all',
+          checked ? 'left-[20px] bg-white' : 'left-[2px] bg-white/90 dark:bg-zinc-300',
         )}
       />
     </button>
   )
 }
 
-function EventPill({ on, onClick, children }: { on: boolean; onClick: () => void; children: React.ReactNode }) {
+function EventPill({
+  on,
+  onClick,
+  children,
+}: {
+  on: boolean
+  onClick: () => void
+  children: React.ReactNode
+}) {
   return (
     <button
       type="button"
       onClick={onClick}
       aria-pressed={on}
       className={cn(
-        'rounded-sm border px-2 py-1 text-xs font-medium transition-colors',
+        'rounded-md border px-2.5 py-1 text-xs font-medium transition-colors',
         on
           ? 'bg-[var(--segment-active)] border-[var(--segment-active-border)] text-foreground shadow-2xs'
           : 'border-transparent text-muted-foreground hover:text-foreground',
@@ -77,10 +140,67 @@ function EventPill({ on, onClick, children }: { on: boolean; onClick: () => void
   )
 }
 
-// GPU metrics in the overview's machine strip. A BOARD setting (server config, shared by every
-// device), off by default: it runs nvidia-smi on every node each poll, which hangs on a host
-// with a broken NVIDIA driver.
-function GpuMetricsRow({ open }: { open: boolean }) {
+function ThemeCards({ value, onChange }: { value: Theme; onChange: (v: Theme) => void }) {
+  return (
+    <div role="radiogroup" aria-label="外观主题" className="grid grid-cols-3 gap-2.5">
+      {THEMES.map(({ v, label, desc, icon: Icon }) => {
+        const active = value === v
+        return (
+          <button
+            key={v}
+            type="button"
+            role="radio"
+            aria-checked={active}
+            onClick={() => onChange(v)}
+            className={cn(
+              'flex flex-col items-start gap-2 rounded-xl border p-3 text-left transition-all',
+              active
+                ? 'border-foreground/35 bg-foreground/[0.06] ring-1 ring-foreground/15'
+                : 'border-border/70 bg-card/50 hover:border-foreground/20 hover:bg-accent/40',
+            )}
+          >
+            {/* Mini schematic swatch */}
+            <div
+              className={cn(
+                'flex h-10 w-full overflow-hidden rounded-lg border border-black/10 dark:border-white/10',
+                v === 'light'
+                  ? 'bg-[#ffffff]'
+                  : v === 'dark'
+                    ? 'bg-[#09090b]'
+                    : 'bg-gradient-to-r from-[#ffffff] via-[#ffffff] to-[#09090b]',
+              )}
+            >
+              <div
+                className={cn(
+                  'h-full w-1/3 border-r border-black/10 dark:border-white/10',
+                  v === 'light'
+                    ? 'bg-[#f4f4f5]'
+                    : v === 'dark'
+                      ? 'bg-[#000000]'
+                      : 'bg-[#f4f4f5]',
+                )}
+              />
+            </div>
+            <div className="flex w-full items-center justify-between gap-1">
+              <div>
+                <div className="text-[13px] font-medium text-foreground">{label}</div>
+                <div className="text-[11px] text-muted-foreground">{desc}</div>
+              </div>
+              <Icon
+                className={cn(
+                  'size-3.5 shrink-0',
+                  active ? 'text-foreground' : 'text-muted-foreground/70',
+                )}
+              />
+            </div>
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
+function GpuMetricsSetting({ open }: { open: boolean }) {
   const [on, setOn] = useState<boolean | null>(null)
   useEffect(() => {
     if (!open) return
@@ -88,6 +208,7 @@ function GpuMetricsRow({ open }: { open: boolean }) {
       .then((r) => setOn(r.config?.sysinfo_gpu === '1'))
       .catch(() => {})
   }, [open])
+
   const flip = async (v: boolean) => {
     setOn(v)
     try {
@@ -97,19 +218,18 @@ function GpuMetricsRow({ open }: { open: boolean }) {
       toast.error('保存失败', { description: (e as Error).message })
     }
   }
+
   return (
-    <div className="flex flex-col gap-1">
-      <Row label="GPU 指标">
-        <Switch checked={!!on} disabled={on === null} onChange={flip} />
-      </Row>
-      <p className="text-muted-foreground text-xs leading-relaxed">在各机器上运行 nvidia-smi；驱动异常的机器上它会卡住。对所有设备生效。</p>
-    </div>
+    <SettingRow
+      label="GPU 指标采集"
+      desc="在各机器上轮询 nvidia-smi；驱动异常的机器可能卡顿。此设置对所有设备生效。"
+    >
+      <Switch checked={!!on} disabled={on === null} onChange={flip} />
+    </SettingRow>
   )
 }
 
-// Notification prefs — browser (Notification API) + sound (WebAudio beep) + which events fire.
-// All alerts route through lib/notify; this is just its control surface.
-function NotifySection() {
+function NotifySettingsSection() {
   const s = useNotifySettings()
   const supported = canNotify()
 
@@ -125,43 +245,69 @@ function NotifySection() {
   }
 
   return (
-    <div className="flex flex-col gap-2.5 border-t pt-2.5">
-      <Row label="浏览器通知">
+    <div className="divide-y divide-border/60">
+      <SettingRow
+        label="浏览器通知"
+        desc={
+          supported
+            ? '当会话需要你回复或任务完成时弹出系统通知。'
+            : '需安全上下文：从 127.0.0.1 / localhost 或 HTTPS 打开后可用。'
+        }
+      >
         <Switch checked={s.browser && supported} disabled={!supported} onChange={toggleBrowser} />
-      </Row>
-      {!supported && (
-        <p className="text-muted-foreground text-xs leading-relaxed">
-          浏览器通知需安全上下文：从 <kbd className="bg-muted rounded px-1">127.0.0.1</kbd>/localhost 或 HTTPS 打开才可用。
-        </p>
-      )}
-      <Row label="声音提示">
+      </SettingRow>
+      <SettingRow label="声音提示" desc="在收到关键状态变更时播放轻量提示音。">
         <Switch checked={s.sound} onChange={(v) => setNotifySettings({ sound: v })} />
-      </Row>
-      <Row label="通知事件">
-        <div className="bg-muted flex items-center gap-0.5 rounded-md p-0.5">
-          <EventPill on={s.events.waiting} onClick={() => setNotifySettings({ events: { waiting: !s.events.waiting } })}>
+      </SettingRow>
+      <SettingRow label="通知事件" desc="选择哪些会话状态会触发提醒。">
+        <div className="bg-muted/80 flex items-center gap-0.5 rounded-lg p-0.5">
+          <EventPill
+            on={s.events.waiting}
+            onClick={() => setNotifySettings({ events: { waiting: !s.events.waiting } })}
+          >
             需要你
           </EventPill>
-          <EventPill on={s.events.done} onClick={() => setNotifySettings({ events: { done: !s.events.done } })}>
+          <EventPill
+            on={s.events.done}
+            onClick={() => setNotifySettings({ events: { done: !s.events.done } })}
+          >
             刚完成
           </EventPill>
         </div>
-      </Row>
+      </SettingRow>
     </div>
   )
 }
 
-// Everyday display + notification prefs only. Version / upgrade / rollback / proxy are ops,
-// not preferences — they live in the 版本与升级 dialog (SystemDialog) behind the last row.
 export function SettingsMenu({ placement = 'footer' }: { placement?: 'footer' | 'topbar' }) {
   const { roster } = useRosterCtx()
+  const mobile = useIsMobile()
   const [open, setOpen] = useState(false)
+  const [tab, setTab] = useState<SettingsTab>('appearance')
   const [theme, setThemeState] = useState<Theme>(getTheme)
   const [renderer, setRendererState] = useState<Renderer>(rendererGet)
   const [mouseMode, setMouseModeState] = useState<MouseMode>(mouseModeGet)
   const [font, setFontState] = useState<number>(fontGet)
 
   useEffect(() => subscribeTheme(() => setThemeState(getTheme())), [])
+
+  // Close mobile bottom sheet on Escape
+  useEffect(() => {
+    if (!open || !mobile) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false)
+    }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [open, mobile])
+
+  const openModal = () => {
+    setThemeState(getTheme())
+    setMouseModeState(mouseModeGet())
+    setRendererState(rendererGet())
+    setFontState(fontGet())
+    setOpen(true)
+  }
 
   const pickTheme = (v: Theme) => {
     setTheme(v)
@@ -187,125 +333,257 @@ export function SettingsMenu({ placement = 'footer' }: { placement?: 'footer' | 
     broadcastTerminalSettings()
   }
 
-  return (
-    <Popover
-      open={open}
-      onOpenChange={(v) => {
-        setOpen(v)
-        if (v) {
-          setThemeState(getTheme()) // the ⌘K palette can change it too
-          setMouseModeState(mouseModeGet())
-        }
-      }}
-    >
-      {placement === 'footer' ? (
-        <PopoverTrigger asChild>
-          <button
-            type="button"
-            aria-label="设置"
-            className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2 text-[13px] font-normal transition-colors"
+  const appearanceSection = (
+    <div className="flex flex-col gap-3">
+      <div>
+        <div className="text-[13.5px] font-medium text-foreground">外观主题</div>
+        <p className="mt-0.5 text-xs text-muted-foreground">
+          深色模式采用高对比 OLED 纯黑界面，浅色模式保持清爽通透。
+        </p>
+      </div>
+      <ThemeCards value={theme} onChange={pickTheme} />
+    </div>
+  )
+
+  const terminalSection = (
+    <div className="divide-y divide-border/60">
+      <SettingRow
+        label="终端渲染器"
+        desc="「自动」在 Retina / HiDPI 屏优先 DOM 保持字迹锐利，1x 屏启用 WebGL。"
+      >
+        <Segmented
+          ariaLabel="终端渲染器"
+          value={renderer}
+          onChange={pickRenderer}
+          options={RENDERERS.map(({ v, label }) => ({ value: v, label }))}
+        />
+      </SettingRow>
+      <SettingRow
+        label="终端鼠标模式"
+        desc="「文本选择」方便直接拖选复制；「原生透传」将点击和滚轮交给 tmux 应用。"
+      >
+        <Segmented
+          ariaLabel="终端鼠标模式"
+          value={mouseMode}
+          onChange={pickMouseMode}
+          options={[
+            { value: 'select', label: '文本选择' },
+            { value: 'native', label: '原生透传' },
+          ]}
+        />
+      </SettingRow>
+      <SettingRow label="终端字号" desc="调整 xterm 终端显示字号，立即同步所有打开的终端面板。">
+        <div className="flex items-center gap-1.5">
+          <Button
+            variant="outline"
+            size="icon"
+            className="size-7.5 rounded-lg"
+            onClick={() => bumpFont(-1)}
+            aria-label="字号减小"
           >
-            <Settings className="size-4 shrink-0" />
-            <span>设置</span>
-          </button>
-        </PopoverTrigger>
+            −
+          </Button>
+          <span className="w-11 text-center font-mono text-xs tabular-nums">{font}px</span>
+          <Button
+            variant="outline"
+            size="icon"
+            className="size-7.5 rounded-lg"
+            onClick={() => bumpFont(1)}
+            aria-label="字号增大"
+          >
+            +
+          </Button>
+        </div>
+      </SettingRow>
+    </div>
+  )
+
+  const systemSection = (
+    <div className="divide-y divide-border/60">
+      <GpuMetricsSetting open={open} />
+      <div className="pt-3">
+        <button
+          type="button"
+          onClick={() => {
+            setOpen(false)
+            setUi({ system: true })
+          }}
+          className="border-border/70 bg-card/60 hover:bg-accent/60 flex w-full items-center justify-between rounded-xl border px-3.5 py-2.5 text-left transition-colors"
+        >
+          <div>
+            <div className="text-[13.5px] font-medium text-foreground">版本与集群诊断</div>
+            <div className="mt-0.5 text-xs text-muted-foreground">
+              查看节点连接状态、升级或回滚版本
+            </div>
+          </div>
+          <span className="text-muted-foreground flex items-center gap-1 font-mono text-xs tabular-nums">
+            {roster?.version ? `v${roster.version.replace(/^v/, '')}` : '—'}
+            <ChevronRight className="size-4" />
+          </span>
+        </button>
+      </div>
+      {!mobile && (
+        <div className="pt-3 text-xs text-muted-foreground">
+          快捷提示：按 <kbd className="bg-muted rounded px-1.5 py-0.5 font-mono">⌘K</kbd> 打开命令面板，按{' '}
+          <kbd className="bg-muted rounded px-1.5 py-0.5 font-mono">⌘/</kbd> 查看全部快捷键。
+        </div>
+      )}
+    </div>
+  )
+
+  return (
+    <>
+      {placement === 'footer' ? (
+        <button
+          type="button"
+          aria-label="设置"
+          onClick={openModal}
+          className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2 text-[13px] font-normal transition-colors"
+        >
+          <Settings className="size-4 shrink-0" />
+          <span>设置</span>
+        </button>
       ) : (
         <Hint label="设置" side="bottom">
-          <PopoverTrigger asChild>
-            <Button
-              variant="ghost"
-              size="icon"
-              className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground size-8 rounded-lg"
-              aria-label="设置"
-            >
-              <Settings className="size-4" />
-            </Button>
-          </PopoverTrigger>
+          <Button
+            variant="ghost"
+            size="icon"
+            onClick={openModal}
+            className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground size-8 rounded-lg"
+            aria-label="设置"
+          >
+            <Settings className="size-4" />
+          </Button>
         </Hint>
       )}
-      <PopoverContent
-        side={placement === 'footer' ? 'top' : 'bottom'}
-        align={placement === 'footer' ? 'start' : 'end'}
-        sideOffset={8}
-        collisionPadding={12}
-        onOpenAutoFocus={(e) => e.preventDefault()}
-        className="w-72"
-      >
-        <div className="flex flex-col gap-3.5">
-          <Row label="外观">
-            <Segmented
-              ariaLabel="外观主题"
-              value={theme}
-              onChange={pickTheme}
-              options={THEMES.map(({ v, label, icon: Icon }) => ({
-                value: v,
-                label: <Icon className="size-3.5" />,
-                title: label,
-              }))}
-            />
-          </Row>
-          <div className="flex flex-col gap-1">
-            <Row label="终端渲染器">
-              <Segmented
-                ariaLabel="终端渲染器"
-                value={renderer}
-                onChange={pickRenderer}
-                options={RENDERERS.map(({ v, label }) => ({ value: v, label }))}
-              />
-            </Row>
-            <p className="text-muted-foreground text-xs leading-relaxed">
-              「自动」在 HiDPI / Retina（DPR ≠ 1）屏幕上优先使用 DOM，确保文字锐利不裁切；在 1x 屏幕上使用 WebGL 加速。
-            </p>
-          </div>
-          <div className="flex flex-col gap-1">
-            <Row label="终端鼠标">
-              <Segmented
-                ariaLabel="终端鼠标模式"
-                value={mouseMode}
-                onChange={pickMouseMode}
-                options={[
-                  { value: 'select', label: '文本选择' },
-                  { value: 'native', label: '原生透传' },
-                ]}
-              />
-            </Row>
-            <p className="text-muted-foreground text-xs leading-relaxed">「文本选择」方便直接拖选复制；「原生透传」将点击和滚轮交给应用。</p>
-          </div>
-          <Row label="终端字号">
-            <div className="flex items-center gap-1">
-              <Button variant="outline" size="icon" className="size-7" onClick={() => bumpFont(-1)} aria-label="字号减小">
-                −
-              </Button>
-              <span className="w-10 text-center text-xs tabular-nums">{font}px</span>
-              <Button variant="outline" size="icon" className="size-7" onClick={() => bumpFont(1)} aria-label="字号增大">
-                +
-              </Button>
+
+      {/* Desktop: Centered spacious two-column Settings Dialog */}
+      {!mobile && (
+        <Dialog open={open} onOpenChange={setOpen}>
+          <DialogContent
+            showCloseButton={false}
+            className="gap-0 overflow-hidden rounded-2xl border-border/80 bg-popover p-0 shadow-2xl sm:max-w-[660px]"
+          >
+            <DialogTitle className="sr-only">设置</DialogTitle>
+            <DialogDescription className="sr-only">
+              配置 Kore 外观主题、终端显示、通知提醒与集群系统选项
+            </DialogDescription>
+            <div className="flex h-[460px] min-h-0">
+              {/* Left settings navigation rail */}
+              <div className="bg-muted/35 border-border/60 flex w-44 shrink-0 flex-col border-r p-3">
+                <div className="mb-2 px-2.5 pt-1 text-[13px] font-semibold text-foreground">设置</div>
+                <nav className="flex flex-col gap-0.5" aria-label="设置分类">
+                  {TABS.map(({ id, label, icon: Icon }) => {
+                    const active = tab === id
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => setTab(id)}
+                        className={cn(
+                          'flex h-8.5 items-center gap-2.5 rounded-lg px-2.5 text-[13px] transition-colors',
+                          active
+                            ? 'bg-foreground/[0.08] font-medium text-foreground'
+                            : 'text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground',
+                        )}
+                      >
+                        <Icon className="size-4 shrink-0" />
+                        <span>{label}</span>
+                      </button>
+                    )
+                  })}
+                </nav>
+                <div className="mt-auto px-2.5 pb-1 font-mono text-[11px] text-muted-foreground/70">
+                  kore {roster?.version ? `v${roster.version.replace(/^v/, '')}` : ''}
+                </div>
+              </div>
+
+              {/* Right active panel */}
+              <div className="flex min-w-0 flex-1 flex-col">
+                <div className="border-border/50 flex h-12 shrink-0 items-center justify-between border-b px-5">
+                  <span className="text-[14px] font-semibold text-foreground">
+                    {TABS.find((t) => t.id === tab)?.label}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setOpen(false)}
+                    aria-label="关闭设置"
+                    className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors"
+                  >
+                    <X className="size-4" />
+                  </button>
+                </div>
+                <div className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto p-5">
+                  {tab === 'appearance' && appearanceSection}
+                  {tab === 'terminal' && terminalSection}
+                  {tab === 'notifications' && <NotifySettingsSection />}
+                  {tab === 'system' && systemSection}
+                </div>
+              </div>
             </div>
-          </Row>
-          <GpuMetricsRow open={open} />
-          <NotifySection />
-          <div className="border-t pt-1.5">
-            <button
-              type="button"
-              onClick={() => {
-                setOpen(false)
-                setUi({ system: true })
-              }}
-              className="hover:bg-accent -mx-1.5 flex w-[calc(100%+0.75rem)] items-center justify-between rounded-md px-1.5 py-1 text-left"
-            >
-              <span className="text-sm font-medium">版本与升级</span>
-              <span className="text-muted-foreground flex items-center gap-1 text-xs tabular-nums">
-                {roster?.version || '—'}
-                <ChevronRight className="size-3.5" />
-              </span>
-            </button>
+          </DialogContent>
+        </Dialog>
+      )}
+
+      {/* Mobile: Native-feeling Antigravity Bottom Sheet Drawer */}
+      {mobile && open && (
+        <div
+          className="fixed inset-0 z-50 flex items-end bg-black/60 backdrop-blur-[2px]"
+          onClick={() => setOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="设置"
+            onClick={(e) => e.stopPropagation()}
+            className="sheet-slide-up safe-bottom border-border/80 bg-popover flex max-h-[86dvh] w-full flex-col overflow-hidden rounded-t-[24px] border-t shadow-2xl"
+          >
+            {/* Grab handle */}
+            <div className="flex justify-center pt-2.5 pb-1">
+              <span className="bg-muted-foreground/30 h-1 w-10 rounded-full" aria-hidden />
+            </div>
+
+            <div className="border-border/50 flex items-center justify-between border-b px-5 py-2.5">
+              <span className="text-[16px] font-semibold text-foreground">设置</span>
+              <button
+                type="button"
+                onClick={() => setOpen(false)}
+                aria-label="关闭设置"
+                className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-8 items-center justify-center rounded-full transition-colors"
+              >
+                <X className="size-4.5" />
+              </button>
+            </div>
+
+            <div className="scrollbar-sleek flex min-h-0 flex-1 flex-col gap-6 overflow-y-auto px-5 py-4">
+              <section>
+                <div className="mb-2.5 text-xs font-medium tracking-wide text-muted-foreground">
+                  外观
+                </div>
+                {appearanceSection}
+              </section>
+              <section>
+                <div className="mb-2 text-xs font-medium tracking-wide text-muted-foreground">
+                  终端
+                </div>
+                {terminalSection}
+              </section>
+              <section>
+                <div className="mb-2 text-xs font-medium tracking-wide text-muted-foreground">
+                  通知
+                </div>
+                <NotifySettingsSection />
+              </section>
+              <section>
+                <div className="mb-2 text-xs font-medium tracking-wide text-muted-foreground">
+                  系统与版本
+                </div>
+                {systemSection}
+              </section>
+            </div>
           </div>
-          <p className="text-muted-foreground text-xs leading-relaxed">
-            按 <kbd className="bg-muted rounded px-1">⌘K</kbd> 打开命令面板。
-          </p>
         </div>
-      </PopoverContent>
-    </Popover>
+      )}
+    </>
   )
 }
-

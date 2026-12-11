@@ -1,6 +1,12 @@
 import { useSyncExternalStore } from 'react'
 import { stripPrefix } from '@/lib/kore'
-import { getSessionPref, sessionPrefKey, setSessionPref } from '@/lib/session-prefs'
+import {
+  getLastSessionView,
+  getSessionPref,
+  sessionPrefKey,
+  setLastSessionView,
+  setSessionPref,
+} from '@/lib/session-prefs'
 import { normUrl } from '@/lib/wm/web'
 import type { Labels, Session } from '@/lib/types'
 import {
@@ -631,9 +637,11 @@ export const paneStore = {
     const prev = state.tabs[tabId]
     if (!prev || (prev.kind !== 'chat' && prev.kind !== 'terminal')) return
     const isStructured = prev.runtime === 'structured'
-    const nextKind: 'chat' | 'terminal' = isStructured ? 'chat' : kind
-    if (!isStructured) {
+    const isShell = prev.provider === 'shell'
+    const nextKind: 'chat' | 'terminal' = isStructured ? 'chat' : isShell ? 'terminal' : kind
+    if (!isStructured && !isShell) {
       setSessionPref(sessionPrefKey(prev.node_ip, prev.name), { view: nextKind })
+      setLastSessionView(nextKind)
     }
     if (prev.kind === nextKind) return
     const nextTab: PaneTab =
@@ -675,17 +683,21 @@ export const paneStore = {
       node?: string
       provider?: string
       runtime?: string
+      /** Explicit user-requested view (e.g. "Open in Chat/Terminal" menu action). Overrides saved prefs. */
       kind?: 'chat' | 'terminal'
+      /** Server-provided default_view fallback used only when no existing tab or saved user preference exists. */
+      defaultKind?: 'chat' | 'terminal'
     },
     opts?: { groupId?: string; split?: 'right' | 'down' },
   ): string {
     const prefKey = sessionPrefKey(session.node_ip, session.name)
     const isStructured = session.runtime === 'structured'
+    const isShell = session.provider === 'shell'
     const targetGroupId = resolveGroupId(state, opts?.groupId)
     const scope: DedupeScope = opts?.groupId ? 'group' : 'all'
 
     // If not explicitly splitting, keep one unified tab per session within the target scope
-    // (preserving its current mode when kind is omitted).
+    // (preserving its current mode when explicit kind is omitted).
     let existingKind: 'chat' | 'terminal' | undefined
     if (!opts?.split) {
       const hit = findDedupeHit(
@@ -709,12 +721,18 @@ export const paneStore = {
 
     const kind: 'chat' | 'terminal' = isStructured
       ? 'chat'
-      : (session.kind ?? existingKind ?? getSessionPref(prefKey).view ?? 'terminal')
+      : isShell
+        ? 'terminal'
+        : (session.kind ??
+            existingKind ??
+            getSessionPref(prefKey).view ??
+            getLastSessionView() ??
+            session.defaultKind ??
+            'terminal')
 
-    // Only persist global session view preference when opening without a sibling copy of this
-    // session in another pane group (so opening a side-by-side terminal in a split never clobbers
-    // the user's preferred view for the session).
-    if (!isStructured && !opts?.split) {
+    // Persist session view preference only when user explicitly picked a mode (or already had one),
+    // never when opening a side-by-side split sibling.
+    if (!isStructured && !isShell && !opts?.split && session.kind) {
       const hasSiblingCopy = hasSessionInOtherGroup(
         state,
         session.node_ip,
@@ -723,6 +741,7 @@ export const paneStore = {
       )
       if (!hasSiblingCopy) {
         setSessionPref(prefKey, { view: kind })
+        setLastSessionView(kind)
       }
     }
 
@@ -1154,12 +1173,6 @@ export const paneStore = {
     defaultSessionSeeded = true
     if (totalTabs > 0) return
 
-    const prefKey = sessionPrefKey(session.node_ip, session.name)
-    const kind: 'chat' | 'terminal' =
-      session.runtime === 'structured'
-        ? 'chat'
-        : (session.default_view ?? getSessionPref(prefKey).view ?? 'terminal')
-
     this.openSession({
       node_ip: session.node_ip,
       name: session.name,
@@ -1168,7 +1181,7 @@ export const paneStore = {
       node,
       provider: session.provider,
       runtime: session.runtime,
-      kind,
+      defaultKind: session.default_view,
     })
   },
 

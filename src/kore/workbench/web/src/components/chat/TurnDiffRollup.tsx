@@ -224,7 +224,7 @@ export function TurnDiffRollup({
     <div
       data-chat-turn-diff-rollup=""
       className={cn(
-        'min-w-0 overflow-hidden rounded-xl border border-chat-code-border bg-chat-composer-surface/60 transition-colors',
+        'min-w-0 overflow-hidden rounded-2xl border border-chat-code-border bg-chat-composer-surface/75 transition-colors',
         className,
       )}
     >
@@ -232,7 +232,7 @@ export function TurnDiffRollup({
         type="button"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        className="flex min-h-8.5 w-full cursor-pointer items-center gap-2 px-3 py-1.5 text-left text-xs transition-colors hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="flex min-h-10 w-full cursor-pointer items-center gap-2 px-3.5 py-2 text-left text-xs transition-colors hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
         <FileDiff aria-hidden className="size-3.5 shrink-0 text-chat-foreground-faint" />
         <span className="font-medium text-chat-foreground-strong">
@@ -241,19 +241,20 @@ export function TurnDiffRollup({
         {(totalAdded > 0 || totalRemoved > 0) && (
           <span className="shrink-0 font-mono text-[11.5px] tabular-nums">
             {totalAdded > 0 && <span className="text-chat-diff-added">+{totalAdded}</span>}
-            {totalAdded > 0 && totalRemoved > 0 && (
-              <span className="mx-1 text-chat-foreground-faint">/</span>
-            )}
+            {totalAdded > 0 && totalRemoved > 0 && <span className="mx-1 text-chat-foreground-faint"> </span>}
             {totalRemoved > 0 && <span className="text-chat-diff-removed">-{totalRemoved}</span>}
           </span>
         )}
         <ChevronRight
           aria-hidden
           className={cn(
-            'ml-auto size-3.5 shrink-0 text-chat-foreground-faint transition-transform',
+            'size-3.5 shrink-0 text-chat-foreground-faint transition-transform',
             open && 'rotate-90',
           )}
         />
+        <span className="ml-auto inline-flex h-6 shrink-0 items-center rounded-full border border-border/80 bg-background/60 px-2.5 text-[11.5px] font-medium text-chat-foreground-strong">
+          {open ? '收起' : '查看变更'}
+        </span>
       </button>
 
       {open && (
