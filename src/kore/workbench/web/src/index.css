@@ -144,58 +144,58 @@
 :root {
     color-scheme: light;
     --radius: 0.5rem;
-    /* Recessed neutral canvas vs elevated crisp white cards */
-    --app-canvas: #f3f3f4;
-    --background: #f3f3f4;
-    --foreground: #141416;
+    /* Crisp light canvas & hairline neutral elevation */
+    --app-canvas: #f7f7f8;
+    --background: #f7f7f8;
+    --foreground: #111113;
     --card: #ffffff;
-    --card-foreground: #141416;
+    --card-foreground: #111113;
     --popover: #ffffff;
-    --popover-foreground: #141416;
-    --primary: #171717;
+    --popover-foreground: #111113;
+    --primary: #111113;
     --primary-foreground: #fafafa;
-    --secondary: #ededf0;
+    --secondary: #f0f0f2;
     --secondary-foreground: #171717;
-    --muted: #ededf0;
-    --muted-foreground: #66666e;
-    --accent: #e8e8ec;
-    --accent-foreground: #141416;
+    --muted: #f0f0f2;
+    --muted-foreground: #686870;
+    --accent: #ebebef;
+    --accent-foreground: #111113;
     --destructive: #cf222e;
-    --border: #e4e4e7;
-    --input: #e4e4e7;
+    --border: rgba(0, 0, 0, 0.08);
+    --input: rgba(0, 0, 0, 0.12);
     --ring: #a1a1aa;
 
     /* Shell geometry & elevated active pill tokens */
-    --chrome-header-h: 44px;
+    --chrome-header-h: 46px;
     --segment-active: #ffffff;
     --segment-active-border: rgba(0, 0, 0, 0.08);
 
     /* Multi-pane layout & divider metrics */
     --pane-card-gap: 6px;
     --divider-grab-reach: 7px;
-    --pane-card-border: rgb(24 24 27 / 0.11);
-    --pane-card-border-active: rgb(24 24 27 / 0.28);
+    --pane-card-border: rgb(24 24 27 / 0.1);
+    --pane-card-border-active: rgb(24 24 27 / 0.24);
     --split-divider: #868690;
     --split-divider-hover: #71717a;
 
     /* Chat mix percentages (light) */
     --chat-canvas-mix: 0%;
     --chat-sheet-mix: 0%;
-    --chat-foreground-mix: 88%;
-    --chat-strong-mix: 98%;
-    --chat-faint-mix: 100%;
+    --chat-foreground-mix: 90%;
+    --chat-strong-mix: 100%;
+    --chat-faint-mix: 95%;
     --chat-hint-mix: 72%;
-    --chat-user-mix: 4%;
-    --chat-user-border-mix: 7%;
+    --chat-user-mix: 4.5%;
+    --chat-user-border-mix: 6%;
     --chat-code-mix: 2.5%;
     --chat-code-base: var(--chat-canvas);
-    --chat-inline-code-mix: 4.5%;
+    --chat-inline-code-mix: 5%;
     --chat-inline-code-base: var(--chat-canvas);
-    --chat-inline-code-border-mix: 9%;
+    --chat-inline-code-border-mix: 0%;
     --chat-composer-mix: 0%;
     --chat-composer-base: var(--chat-canvas);
     --chat-composer-border-mix: 12%;
-    --chat-content-max-width: 48rem;
+    --chat-content-max-width: 46rem;
 
     /* Diff & callout bases (light) */
     --callout-note: #0969da;
@@ -259,56 +259,56 @@
 
 .dark {
     color-scheme: dark;
-    /* Crisp neutral obsidian hierarchy */
-    --app-canvas: #0e0e10;
-    --background: #0e0e10;
-    --foreground: #f0f0f2;
-    --card: #161618;
-    --card-foreground: #f0f0f2;
-    --popover: #1b1b1f;
-    --popover-foreground: #f0f0f2;
-    --primary: #ececef;
-    --primary-foreground: #141416;
-    --secondary: #222226;
-    --secondary-foreground: #f0f0f2;
-    --muted: #222226;
-    --muted-foreground: #a1a1aa;
-    --accent: #27272c;
-    --accent-foreground: #f0f0f2;
+    /* T3-inspired OLED obsidian hierarchy: true deep canvas + crisp hairline borders */
+    --app-canvas: #050506;
+    --background: #050506;
+    --foreground: #f2f3f6;
+    --card: #09090b;
+    --card-foreground: #f2f3f6;
+    --popover: #111114;
+    --popover-foreground: #f2f3f6;
+    --primary: #f4f4f6;
+    --primary-foreground: #09090b;
+    --secondary: #151518;
+    --secondary-foreground: #f2f3f6;
+    --muted: #141417;
+    --muted-foreground: #8f939e;
+    --accent: #1b1b20;
+    --accent-foreground: #f7f8fb;
     --destructive: #f85149;
     --border: rgb(255 255 255 / 0.08);
     --input: rgb(255 255 255 / 0.14);
     --ring: #71717a;
 
     /* Shell geometry & elevated active pill tokens (dark) */
-    --chrome-header-h: 44px;
-    --segment-active: #2c2c32;
-    --segment-active-border: rgba(255, 255, 255, 0.1);
+    --chrome-header-h: 46px;
+    --segment-active: #1c1c21;
+    --segment-active-border: rgba(255, 255, 255, 0.11);
 
     /* Multi-pane borders & divider tones (dark) */
     --pane-card-border: rgb(255 255 255 / 0.08);
-    --pane-card-border-active: rgb(255 255 255 / 0.24);
-    --split-divider: #71717a;
+    --pane-card-border-active: rgb(255 255 255 / 0.22);
+    --split-divider: #52525b;
     --split-divider-hover: #a1a1aa;
 
-    /* Chat mix percentages (dark) */
-    --chat-canvas-mix: 2%;
-    --chat-sheet-mix: 3%;
-    --chat-foreground-mix: 88%;
-    --chat-strong-mix: 98%;
-    --chat-faint-mix: 83%;
-    --chat-hint-mix: 67%;
-    --chat-user-mix: 7%;
-    --chat-user-border-mix: 7%;
+    /* Chat mix percentages (dark — pure OLED canvas, luminous floating composer, soft borderless inline code) */
+    --chat-canvas-mix: 0%;
+    --chat-sheet-mix: 2%;
+    --chat-foreground-mix: 91%;
+    --chat-strong-mix: 100%;
+    --chat-faint-mix: 86%;
+    --chat-hint-mix: 68%;
+    --chat-user-mix: 7.5%;
+    --chat-user-border-mix: 8%;
     --chat-code-mix: 3.5%;
     --chat-code-base: transparent;
-    --chat-inline-code-mix: 6.5%;
+    --chat-inline-code-mix: 6%;
     --chat-inline-code-base: transparent;
-    --chat-inline-code-border-mix: 9%;
-    --chat-composer-mix: 4%;
+    --chat-inline-code-border-mix: 0%;
+    --chat-composer-mix: 5.5%;
     --chat-composer-base: transparent;
-    --chat-composer-border-mix: 10%;
-    --chat-content-max-width: 48rem;
+    --chat-composer-border-mix: 11%;
+    --chat-content-max-width: 46rem;
 
     /* Diff & callout bases (dark) */
     --callout-note: #4493f8;
@@ -343,7 +343,7 @@
     --brand: #a371f7;
     --brand-bg: #1e1830;
 
-    --term-bg: #161618;
+    --term-bg: #08080a;
 
     --chart-1: #a371f7;
     --chart-2: #58a6ff;
@@ -351,18 +351,18 @@
     --chart-4: #d29922;
     --chart-5: #bf3989;
 
-    /* Recessed left rail (dark) */
-    --worktree-sidebar: #131316;
-    --worktree-sidebar-foreground: #f0f0f2;
-    --worktree-sidebar-accent: #222226;
-    --worktree-sidebar-border: rgb(255 255 255 / 0.07);
+    /* Pure black left sidebar rail (T3 Code obsidian contrast) */
+    --worktree-sidebar: #000000;
+    --worktree-sidebar-foreground: #f2f3f6;
+    --worktree-sidebar-accent: #16161a;
+    --worktree-sidebar-border: rgb(255 255 255 / 0.08);
 
-    --sidebar: #131316;
-    --sidebar-foreground: #f0f0f2;
-    --sidebar-primary: #ececef;
-    --sidebar-primary-foreground: #141416;
-    --sidebar-accent: #222226;
-    --sidebar-accent-foreground: #f0f0f2;
+    --sidebar: #000000;
+    --sidebar-foreground: #f2f3f6;
+    --sidebar-primary: #f4f4f6;
+    --sidebar-primary-foreground: #09090b;
+    --sidebar-accent: #16161a;
+    --sidebar-accent-foreground: #f2f3f6;
     --sidebar-border: rgb(255 255 255 / 0.08);
     --sidebar-ring: #71717a;
 }
@@ -569,15 +569,15 @@
   --shimmer-angle: calc(--value(integer) * 1deg);
 }
 
-/* ---- Sleek Scrollbar ---- */
+/* ---- Sleek 6px Scrollbar (T3-calibrated) ---- */
 .scrollbar-sleek {
   scrollbar-width: thin;
-  scrollbar-color: color-mix(in srgb, var(--muted-foreground, #737373) 34%, transparent) transparent;
+  scrollbar-color: color-mix(in srgb, var(--muted-foreground, #737373) 28%, transparent) transparent;
 }
 
 .scrollbar-sleek::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
+  width: 6px;
+  height: 6px;
 }
 
 .scrollbar-sleek::-webkit-scrollbar-track {
@@ -585,8 +585,8 @@
 }
 
 .scrollbar-sleek::-webkit-scrollbar-thumb {
-  background: color-mix(in srgb, var(--muted-foreground, #737373) 26%, transparent);
-  border: 2.5px solid transparent;
+  background: color-mix(in srgb, var(--muted-foreground, #737373) 24%, transparent);
+  border: 1px solid transparent;
   border-radius: 9999px;
   background-clip: padding-box;
   min-height: 28px;
@@ -602,7 +602,33 @@
 
 .scrollbar-sleek-parent:hover .scrollbar-sleek,
 .scrollbar-sleek:hover {
-  scrollbar-color: color-mix(in srgb, var(--muted-foreground, #737373) 48%, transparent) transparent;
+  scrollbar-color: color-mix(in srgb, var(--muted-foreground, #737373) 45%, transparent) transparent;
+}
+
+/* ---- T3-style Top Scroll Fade & Safe-Area Utilities ---- */
+.chat-scroll-fade {
+  -webkit-mask-image:
+    linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.25) 10px, rgba(0, 0, 0, 0.85) 20px, #000 28px),
+    linear-gradient(#000, #000),
+    linear-gradient(#000, #000);
+  -webkit-mask-position: top, bottom, right top;
+  -webkit-mask-repeat: no-repeat;
+  -webkit-mask-size: 100% 28px, 100% calc(100% - 28px), 8px 100%;
+  mask-image:
+    linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.25) 10px, rgba(0, 0, 0, 0.85) 20px, #000 28px),
+    linear-gradient(#000, #000),
+    linear-gradient(#000, #000);
+  mask-position: top, bottom, right top;
+  mask-repeat: no-repeat;
+  mask-size: 100% 28px, 100% calc(100% - 28px), 8px 100%;
+}
+
+.safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.safe-bottom {
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom, 0px));
 }
 
 /* ---- Floating Pane Cards, Dividers & Drag-to-Split Overlay ---- */
@@ -794,17 +820,17 @@
 
 /* ---- Shell Rail, Tab-Bar & Sidebar Resizer Tokens ---- */
 :root {
-  --tab-bar: #ededf0;
-  --tab-active: #ffffff;
+  --tab-bar: #ffffff;
+  --tab-active: #f2f2f4;
   --tab-contrast-mix: 6%;
   --sidebar-resizer-hover: rgba(130, 80, 223, 0.55);
 }
 
 .dark {
-  --tab-bar: #121215;
-  --tab-active: #1a1a1e;
+  --tab-bar: #09090b;
+  --tab-active: #16161a;
   --tab-contrast-mix: 8%;
-  --sidebar-resizer-hover: rgba(163, 113, 247, 0.6);
+  --sidebar-resizer-hover: rgba(255, 255, 255, 0.22);
 }
 
 .shell-sidebar-resizer {

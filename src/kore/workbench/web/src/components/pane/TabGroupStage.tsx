@@ -99,7 +99,13 @@ function PaneSash({ sash, box }: { sash: GroupSash; box: { w: number; h: number 
   )
 }
 
-export function TabGroupStage() {
+export function TabGroupStage({
+  onOpenMobileMenu,
+  mobileHasAlert = null,
+}: {
+  onOpenMobileMenu?: () => void
+  mobileHasAlert?: 'waiting' | 'done' | null
+} = {}) {
   const state = usePaneState()
   const { roster } = useRosterCtx()
   const mobile = useIsMobile()
@@ -295,6 +301,8 @@ export function TabGroupStage() {
               zoomed={false}
               hidden={false}
               mobile
+              onOpenMobileMenu={onOpenMobileMenu}
+              mobileHasAlert={mobileHasAlert}
             />
           )}
         </div>

@@ -490,19 +490,19 @@ export function ToolCallCard({
         <CategoryIcon
           category={presentation.category}
           className={cn(
-            'size-4 shrink-0',
-            isError ? 'text-destructive/80' : 'text-chat-foreground-faint',
+            'size-3.5 shrink-0',
+            isError ? 'text-destructive/85' : 'text-chat-foreground-faint/80',
           )}
         />
 
-        <span className="shrink-0 text-chat-foreground-faint transition-colors group-hover/tool-line:text-chat-foreground">
+        <span className="shrink-0 text-[12.5px] text-chat-foreground-faint/90 transition-colors group-hover/tool-line:text-chat-foreground">
           {presentation.verb ?? start.name}
         </span>
 
         {start.mcp_server && (
           <span
             title={`MCP 服务器: ${start.mcp_server}`}
-            className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[11.5px] text-chat-foreground-faint"
+            className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-chat-foreground-faint"
           >
             {start.mcp_server}
           </span>
@@ -510,7 +510,7 @@ export function ToolCallCard({
 
         {target.display && (
           <span
-            className="min-w-0 flex-1 truncate font-mono text-[13px] text-chat-foreground transition-colors group-hover/tool-line:text-chat-foreground-strong"
+            className="min-w-0 flex-1 truncate font-mono text-[12.5px] text-chat-foreground/85 transition-colors group-hover/tool-line:text-chat-foreground-strong"
             title={target.full}
           >
             {target.display}

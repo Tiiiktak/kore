@@ -156,7 +156,7 @@ const markdownComponents: Components = {
     return (
       <code
         className={cn(
-          'rounded-[5px] border border-chat-inline-code-border bg-chat-inline-code-surface px-1.5 py-[0.08em] font-mono text-[0.86em] text-chat-foreground-strong break-words',
+          'rounded-[5px] bg-chat-inline-code-surface px-1.5 py-[0.1em] font-mono text-[0.87em] text-chat-foreground-strong/95 break-words',
           className,
         )}
         {...props}

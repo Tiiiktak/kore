@@ -298,87 +298,89 @@ function Shell() {
   )
 
   if (mobile) {
+    const mobileHasAlert: 'waiting' | 'done' | null = needsYou
+      ? 'waiting'
+      : doneSomewhere
+        ? 'done'
+        : null
+
     return (
       <>
         <div className="bg-[var(--app-canvas)] flex h-dvh w-screen flex-col overflow-hidden">
-          {/* Clean mobile top bar */}
-          <header className="bg-[var(--worktree-sidebar)] border-[var(--worktree-sidebar-border)] flex h-12 shrink-0 items-center gap-2 border-b px-2.5">
-            <button
-              type="button"
-              onClick={() => setMobileMenuOpen(true)}
-              aria-label="打开会话菜单"
-              className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-9 items-center justify-center rounded-lg transition-colors"
-            >
-              <Menu className="size-4.5" />
-            </button>
-            <BrandMark className="size-4.5 shrink-0 text-[var(--claude)]" />
-            <div className="bg-muted/80 ml-1 flex items-center gap-0.5 rounded-lg p-0.5">
+          {/* Overview uses a single 48px top bar; Workbench integrates the drawer trigger directly
+              into TabGroupHeaderStrip so mobile never wastes vertical space on a double header. */}
+          {pane.mainMode === 'overview' && (
+            <header className="safe-top bg-[var(--worktree-sidebar)] border-[var(--worktree-sidebar-border)] flex min-h-12 shrink-0 items-center gap-2 border-b px-2.5">
               <button
                 type="button"
-                onClick={() => paneStore.setMainMode('workbench')}
-                aria-pressed={pane.mainMode === 'workbench'}
-                className={cn(
-                  'flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[13px] font-medium transition-colors',
-                  pane.mainMode === 'workbench'
-                    ? 'bg-[var(--segment-active)] border-[var(--segment-active-border)] text-foreground shadow-2xs'
-                    : 'border-transparent text-muted-foreground',
-                )}
+                onClick={() => setMobileMenuOpen(true)}
+                aria-label="打开会话菜单"
+                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground relative flex size-9 items-center justify-center rounded-lg transition-colors"
               >
-                <Columns2 className="size-3.5" />
-                <span>工作台</span>
+                <Menu className="size-4.5" />
               </button>
-              <button
-                type="button"
-                onClick={() => paneStore.setMainMode('overview')}
-                aria-pressed={pane.mainMode === 'overview'}
-                className={cn(
-                  'relative flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[13px] font-medium transition-colors',
-                  pane.mainMode === 'overview'
-                    ? 'bg-[var(--segment-active)] border-[var(--segment-active-border)] text-foreground shadow-2xs'
-                    : 'border-transparent text-muted-foreground',
-                )}
-              >
-                <LayoutGrid className="size-3.5" />
-                <span>总览</span>
-                {(needsYou || doneSomewhere) && (
-                  <span
-                    className={cn('size-2 rounded-full', needsYou && 'kore-blink')}
-                    style={{ background: needsYou ? 'var(--st-waiting)' : 'var(--st-done)' }}
-                    aria-hidden
-                  />
-                )}
-              </button>
-            </div>
-            <div className="ml-auto flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => setUi({ newSession: true })}
-                aria-label="新建会话"
-                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-9 items-center justify-center rounded-lg transition-colors"
-              >
-                <Plus className="size-4.5" />
-              </button>
-              <SettingsMenu placement="topbar" />
-            </div>
-          </header>
+              <BrandMark className="size-4 shrink-0 text-[var(--claude)]" />
+              <div className="bg-muted/80 ml-1 flex items-center gap-0.5 rounded-lg p-0.5">
+                <button
+                  type="button"
+                  onClick={() => paneStore.setMainMode('workbench')}
+                  aria-pressed={false}
+                  className="text-muted-foreground flex h-7 items-center gap-1.5 rounded-md border border-transparent px-2.5 text-[13px] font-medium transition-colors"
+                >
+                  <Columns2 className="size-3.5" />
+                  <span>工作台</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => paneStore.setMainMode('overview')}
+                  aria-pressed={true}
+                  className="bg-[var(--segment-active)] border-[var(--segment-active-border)] text-foreground relative flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[13px] font-medium shadow-2xs transition-colors"
+                >
+                  <LayoutGrid className="size-3.5" />
+                  <span>总览</span>
+                  {mobileHasAlert && (
+                    <span
+                      className={cn('size-2 rounded-full', mobileHasAlert === 'waiting' && 'kore-blink')}
+                      style={{ background: mobileHasAlert === 'waiting' ? 'var(--st-waiting)' : 'var(--st-done)' }}
+                      aria-hidden
+                    />
+                  )}
+                </button>
+              </div>
+              <div className="ml-auto flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setUi({ newSession: true })}
+                  aria-label="新建会话"
+                  className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-9 items-center justify-center rounded-lg transition-colors"
+                >
+                  <Plus className="size-4.5" />
+                </button>
+                <SettingsMenu placement="topbar" />
+              </div>
+            </header>
+          )}
 
           {/* Full-bleed mobile stage or overview */}
           <main className="relative min-h-0 flex-1 overflow-hidden">
             {pane.mainMode === 'overview' ? (
               <Overview onOpen={openSession} />
             ) : (
-              <TabGroupStage />
+              <TabGroupStage
+                onOpenMobileMenu={() => setMobileMenuOpen(true)}
+                mobileHasAlert={mobileHasAlert}
+              />
             )}
           </main>
 
           {/* Slide-over SessionSidebar drawer */}
           {mobileMenuOpen && (
             <div
-              className="fixed inset-0 z-40 flex bg-black/45 backdrop-blur-[1px]"
+              className="fixed inset-0 z-40 flex bg-black/60 backdrop-blur-[2px]"
               onClick={() => setMobileMenuOpen(false)}
             >
               <div
-                className="relative flex h-full w-[min(300px,85vw)] shadow-2xl"
+                className="relative flex h-full w-[min(304px,86vw)] shadow-2xl"
                 onClick={(e) => e.stopPropagation()}
               >
                 <SessionSidebar
@@ -390,7 +392,7 @@ function Shell() {
                   type="button"
                   onClick={() => setMobileMenuOpen(false)}
                   aria-label="关闭菜单"
-                  className="bg-card/90 text-foreground border-border absolute top-2 -right-10 flex size-8 items-center justify-center rounded-full border shadow-md"
+                  className="bg-popover/95 text-foreground border-border absolute top-3 -right-11 flex size-8 items-center justify-center rounded-full border shadow-lg"
                 >
                   <X className="size-4" />
                 </button>

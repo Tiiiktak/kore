@@ -345,8 +345,11 @@ export function ChatComposer({
 
   return (
     <div
-      className={cn('bg-chat-canvas shrink-0 px-3 pt-1 sm:px-5', className)}
-      style={{ paddingBottom: 'max(12px, env(safe-area-inset-bottom, 0px))' }}
+      className={cn(
+        'relative shrink-0 bg-gradient-to-t from-chat-canvas via-chat-canvas/95 to-transparent px-3 pt-2 sm:px-6',
+        className,
+      )}
+      style={{ paddingBottom: 'max(14px, env(safe-area-inset-bottom, 0px))' }}
     >
       <div className="@container mx-auto flex w-full max-w-[46rem] flex-col gap-2">
         {/* Docked Subagents / Workers & Task Checklist strips */}
@@ -552,7 +555,7 @@ export function ChatComposer({
               </div>
             )}
 
-            <div className="rounded-2xl border border-chat-composer-border bg-chat-composer-surface shadow-xs transition-colors focus-within:border-foreground/25">
+            <div className="rounded-[20px] border border-chat-composer-border bg-chat-composer-surface shadow-[0_2px_16px_-4px_rgba(0,0,0,0.08)] dark:shadow-[0_6px_28px_-6px_rgba(0,0,0,0.65)] transition-[border-color,box-shadow] duration-150 focus-within:border-foreground/25 dark:focus-within:border-white/20">
               <textarea
                 ref={taRef}
                 rows={1}
@@ -571,11 +574,11 @@ export function ChatComposer({
                 enterKeyHint="send"
                 placeholder={effectivePlaceholder}
                 aria-label="对话输入框"
-                className="scrollbar-sleek block max-h-40 min-h-[46px] w-full resize-none bg-transparent px-4 pt-3.5 pb-1.5 text-[15px] leading-relaxed text-chat-foreground-strong placeholder:text-chat-foreground-faint outline-none sm:text-[14.5px]"
+                className="scrollbar-sleek block max-h-40 min-h-[48px] w-full resize-none bg-transparent px-4 pt-3.5 pb-1.5 text-[15px] leading-relaxed text-chat-foreground-strong placeholder:text-chat-foreground-faint/80 outline-none sm:text-[14.5px]"
               />
 
               {/* Bottom toolbar inside composer */}
-              <div className="flex items-center justify-between gap-2 px-2.5 pb-2.5 pt-1">
+              <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
                 <div className="flex min-w-0 items-center gap-1">
                   {/* Provider & runtime subtle status pill */}
                   {pillText && (

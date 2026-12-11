@@ -282,7 +282,7 @@ export function SessionSidebar({
       )}
     >
       {/* Top header */}
-      <div className="border-border/60 flex h-[var(--chrome-header-h)] shrink-0 items-center gap-2 border-b px-3">
+      <div className="border-border/40 flex h-[var(--chrome-header-h)] shrink-0 items-center gap-2 border-b px-3">
         <BrandMark animate="hover" className="size-4.5 shrink-0 text-[var(--claude)]" />
         <div
           role="group"
@@ -385,10 +385,10 @@ export function SessionSidebar({
         </div>
       )}
 
-      {/* Search & quick command bar */}
+      {/* Search & quick command bar — frameless T3-style subtle pill */}
       <div className="shrink-0 px-2.5 pt-2.5 pb-2">
-        <div className="bg-background/75 border-[var(--worktree-sidebar-border)] focus-within:border-ring relative flex h-9 items-center gap-2 rounded-lg border px-2.5 transition-colors">
-          <Search className="text-muted-foreground/75 size-4 shrink-0" />
+        <div className="bg-foreground/[0.04] hover:bg-foreground/[0.06] focus-within:bg-foreground/[0.06] focus-within:border-border/90 relative flex h-8.5 items-center gap-2 rounded-lg border border-transparent px-2.5 transition-colors">
+          <Search className="text-muted-foreground/65 size-3.5 shrink-0" />
           <input
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
@@ -399,9 +399,9 @@ export function SessionSidebar({
                 setFilter('')
               }
             }}
-            placeholder="筛选会话、机器…"
+            placeholder="搜索会话、机器…"
             aria-label="筛选会话"
-            className="text-foreground placeholder:text-muted-foreground/75 min-w-0 flex-1 bg-transparent text-[13.5px] outline-none"
+            className="text-foreground placeholder:text-muted-foreground/65 min-w-0 flex-1 bg-transparent text-[13px] outline-none"
           />
           {filter && (
             <button
@@ -418,7 +418,7 @@ export function SessionSidebar({
               type="button"
               onClick={openCommandPalette}
               aria-label="打开命令面板"
-              className="bg-muted/80 border-border/80 text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground inline-flex h-5.5 shrink-0 items-center rounded border px-1.5 font-mono text-[11px] leading-none transition-colors"
+              className="bg-foreground/[0.05] text-muted-foreground/80 hover:bg-foreground/[0.1] hover:text-foreground inline-flex h-5 shrink-0 items-center rounded px-1.5 font-mono text-[10.5px] leading-none transition-colors"
             >
               ⌘K
             </button>
@@ -557,14 +557,14 @@ export function SessionSidebar({
                             title={`${displayName} (${s.name}) · ${group.label} · 拖拽到面板边缘可分屏`}
                             data-menu-open={menuOpen ? 'true' : undefined}
                             className={cn(
-                              'group relative flex min-h-[48px] cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-sm transition-colors',
+                              'group relative flex min-h-[44px] cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13.5px] transition-colors',
                               isActive
-                                ? 'bg-[var(--worktree-sidebar-accent)] text-foreground font-medium'
+                                ? 'bg-[var(--worktree-sidebar-accent)] text-foreground font-medium dark:bg-white/[0.08] dark:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.06)] shadow-2xs'
                                 : menuOpen
-                                  ? 'bg-[var(--worktree-sidebar-accent)]/70 text-foreground'
+                                  ? 'bg-[var(--worktree-sidebar-accent)]/75 text-foreground'
                                   : isVisibleElsewhere
-                                    ? 'text-foreground/90 hover:bg-[var(--worktree-sidebar-accent)]/70'
-                                    : 'text-foreground/80 hover:bg-[var(--worktree-sidebar-accent)]/70 hover:text-foreground',
+                                    ? 'text-foreground/90 hover:bg-[var(--worktree-sidebar-accent)]/75'
+                                    : 'text-foreground/75 hover:bg-[var(--worktree-sidebar-accent)]/75 hover:text-foreground',
                             )}
                           >
                             <StatusDot state={st} />
@@ -681,48 +681,45 @@ export function SessionSidebar({
         )}
       </div>
 
-      {/* Calm two-row bottom-left footer matching clean desktop workbench proportions */}
-      <div className="border-border/60 text-muted-foreground flex shrink-0 flex-col gap-1.5 border-t px-2.5 pt-2 pb-2.5">
-        <div className="flex items-center gap-1">
-          <SettingsMenu placement="footer" />
-          {onOpenShortcuts && (
-            <Hint label="快捷键说明 (⌘/)" side="top">
-              <button
-                type="button"
-                onClick={() => {
-                  if (mobile) onAfterSelect?.()
-                  onOpenShortcuts()
-                }}
-                aria-label="快捷键说明"
-                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-9 shrink-0 items-center justify-center rounded-lg transition-colors"
-              >
-                <Keyboard className="size-4" />
-              </button>
-            </Hint>
-          )}
-        </div>
-        <div className="border-border/80 bg-card/70 flex h-9 items-center overflow-hidden rounded-lg border">
-          <Hint label={healthHint} side="top">
+      {/* Streamlined single-row T3-style bottom utility bar */}
+      <div className="safe-bottom border-border/40 text-muted-foreground flex shrink-0 items-center gap-1 border-t px-2 pt-2">
+        <SettingsMenu placement="footer" />
+        {onOpenShortcuts && (
+          <Hint label="快捷键说明 (⌘/)" side="top">
             <button
               type="button"
-              onClick={() => setUi({ system: true })}
-              aria-label={healthHint}
-              className="text-foreground/85 hover:bg-[var(--worktree-sidebar-accent)]/70 hover:text-foreground inline-flex h-full min-w-0 flex-1 items-center gap-2 px-3 text-[13px] font-medium tabular-nums transition-colors"
+              onClick={() => {
+                if (mobile) onAfterSelect?.()
+                onOpenShortcuts()
+              }}
+              aria-label="快捷键说明"
+              className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-8 shrink-0 items-center justify-center rounded-lg transition-colors"
             >
-              <span className={cn('size-2 shrink-0 rounded-full', healthDotCls)} aria-hidden />
-              <span className="truncate">{versionLabel}</span>
+              <Keyboard className="size-4" />
             </button>
           </Hint>
-          <div className="bg-border/70 h-4 w-px shrink-0" />
+        )}
+        <Hint label="添加机器" side="top">
           <button
             type="button"
             onClick={() => setUi({ addMachine: true })}
-            className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)]/70 hover:text-foreground inline-flex h-full shrink-0 items-center gap-1.5 px-3 text-[13px] transition-colors"
+            aria-label="添加机器"
+            className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-8 shrink-0 items-center justify-center rounded-lg transition-colors"
           >
             <Server className="size-3.5" />
-            <span>添加机器</span>
           </button>
-        </div>
+        </Hint>
+        <Hint label={healthHint} side="top">
+          <button
+            type="button"
+            onClick={() => setUi({ system: true })}
+            aria-label={healthHint}
+            className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground ml-auto inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2 font-mono text-xs tabular-nums transition-colors"
+          >
+            <span className={cn('size-2 shrink-0 rounded-full', healthDotCls)} aria-hidden />
+            <span>{versionLabel}</span>
+          </button>
+        </Hint>
       </div>
 
       {/* Right-edge smooth 5px drag resizer (desktop only) */}

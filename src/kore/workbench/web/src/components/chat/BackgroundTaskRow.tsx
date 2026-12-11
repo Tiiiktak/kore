@@ -64,7 +64,7 @@ export function BackgroundTaskRow({ event }: { event: BackgroundTaskEvent }) {
       </span>
       <Terminal aria-hidden className="size-3 shrink-0 text-chat-foreground-faint" />
       <span
-        className="min-w-0 flex-1 truncate text-[13px] text-chat-foreground"
+        className="min-w-0 flex-1 truncate text-[12.5px] text-chat-foreground/85"
         title={event.label || event.command || event.task_id}
       >
         {event.label || event.command || event.task_id}

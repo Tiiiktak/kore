@@ -203,10 +203,10 @@ export function SettingsMenu({ placement = 'footer' }: { placement?: 'footer' | 
           <button
             type="button"
             aria-label="设置"
-            className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground inline-flex h-9 min-w-0 flex-1 items-center gap-2 rounded-lg px-2.5 text-sm font-normal transition-colors"
+            className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2 text-[13px] font-normal transition-colors"
           >
             <Settings className="size-4 shrink-0" />
-            <span className="truncate">设置</span>
+            <span>设置</span>
           </button>
         </PopoverTrigger>
       ) : (

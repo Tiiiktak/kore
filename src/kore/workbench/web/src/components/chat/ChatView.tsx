@@ -878,7 +878,7 @@ export function ChatView({
         <div
           ref={scrollRef}
           onScroll={handleScroll}
-          className="scrollbar-sleek absolute inset-0 overflow-y-auto px-4 pt-5 pb-4 sm:px-6"
+          className="scrollbar-sleek chat-scroll-fade absolute inset-0 overflow-y-auto px-4 pt-6 pb-6 sm:px-8"
         >
           <div ref={contentRef} className="mx-auto flex w-full max-w-[46rem] flex-col gap-5">
             {/* Load older messages pill */}
@@ -1026,7 +1026,7 @@ export function ChatView({
                   >
                     <div
                       className={cn(
-                        'min-w-0 max-w-[82%] rounded-2xl border border-chat-user-border bg-chat-user-surface px-3.5 py-2.5 text-[14px] leading-[1.6] whitespace-pre-wrap break-words text-chat-foreground-strong',
+                        'min-w-0 max-w-[82%] rounded-[20px] border border-chat-user-border bg-chat-user-surface px-4 py-2.5 text-[14.5px] leading-[1.6] whitespace-pre-wrap break-words text-chat-foreground-strong',
                         isUnsentDraftBubble && 'border-dashed opacity-60',
                       )}
                     >
@@ -1131,7 +1131,7 @@ export function ChatView({
                           return (
                             <div
                               key={ev.id}
-                              className="group/msg relative max-w-full select-text text-[14px] leading-[1.65] text-chat-foreground"
+                              className="group/msg relative max-w-full select-text text-[14.5px] leading-[1.7] text-chat-foreground"
                             >
                               <MarkdownMessage content={ev.text} />
                               {showFooter && (
@@ -1299,7 +1299,7 @@ export function ChatView({
             {/* Optimistic pending user message */}
             {session.pendingText && (
               <div className="flex flex-col items-end gap-1">
-                <div className="min-w-0 max-w-[82%] rounded-2xl border border-dashed border-chat-user-border bg-chat-user-surface/75 px-3.5 py-2.5 text-[14px] leading-[1.6] whitespace-pre-wrap break-words text-chat-foreground-strong opacity-85">
+                <div className="min-w-0 max-w-[82%] rounded-[20px] border border-dashed border-chat-user-border bg-chat-user-surface/75 px-4 py-2.5 text-[14.5px] leading-[1.6] whitespace-pre-wrap break-words text-chat-foreground-strong opacity-85">
                   {session.pendingText}
                 </div>
                 <span className="inline-flex items-center gap-1 px-1 text-xs text-chat-foreground-faint">

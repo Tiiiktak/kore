@@ -81,7 +81,10 @@ export function getResolvedTheme(): 'light' | 'dark' {
 
 export function applyTheme(t: Theme = getTheme()): void {
   if (typeof document === 'undefined') return
-  document.documentElement.classList.toggle('dark', isDark(t))
+  const dark = isDark(t)
+  document.documentElement.classList.toggle('dark', dark)
+  const meta = document.querySelector('meta[name="theme-color"]')
+  if (meta) meta.setAttribute('content', dark ? '#050506' : '#ffffff')
 }
 
 export function setTheme(t: Theme): void {

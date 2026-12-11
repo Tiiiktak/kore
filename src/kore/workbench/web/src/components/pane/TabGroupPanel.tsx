@@ -37,6 +37,8 @@ export interface TabGroupPanelProps {
   zoomed: boolean
   hidden: boolean
   mobile?: boolean
+  onOpenMobileMenu?: () => void
+  mobileHasAlert?: 'waiting' | 'done' | null
   reserveLeftSpacer?: boolean
   dragActive?: boolean
   dropZone?: DropZone | null
@@ -533,6 +535,8 @@ export function TabGroupPanel({
   zoomed,
   hidden,
   mobile = false,
+  onOpenMobileMenu,
+  mobileHasAlert = null,
   reserveLeftSpacer = false,
   dragActive = false,
   dropZone = null,
@@ -593,6 +597,8 @@ export function TabGroupPanel({
         groupCount={groupCount}
         zoomed={zoomed}
         mobile={mobile}
+        onOpenMobileMenu={onOpenMobileMenu}
+        mobileHasAlert={mobileHasAlert}
         reserveLeftSpacer={reserveLeftSpacer}
         canSplitRow={canSplitRow}
         canSplitCol={canSplitCol}
