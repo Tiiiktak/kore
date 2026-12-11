@@ -200,7 +200,11 @@ def parse_footer_meta(plain_cap: str) -> tuple[str, int | None]:
     # (never grab stray percentages like pytest `[100%]` or progress bars from AGY output).
     for ln in reversed(tail.splitlines()):
         low = ln.lower()
-        if "context" in low or (any(ch in ln for ch in ("━", "█", "▓")) and "│" not in ln and "[" not in ln):
+        if "context" in low or (
+            any(ch in ln for ch in ("━", "█", "▓"))
+            and "│" not in ln
+            and not re.search(r"\[\s*\d{1,3}%\s*\]", ln)
+        ):
             m = _CTX_RE.search(ln)
             if m:
                 val = int(m.group(1))
