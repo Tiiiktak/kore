@@ -772,21 +772,62 @@ export function SessionSidebar({
         </div>
       )}
 
-      {/* Primary actions, search, Overview & Grouping bar */}
+      {/* Compact single-row Search + New Session + Adopt bar, followed by Overview & Grouping */}
       <div className="flex shrink-0 flex-col gap-1.5 px-2 pt-1 pb-2">
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => {
-              if (mobile) onAfterSelect?.()
-              openNewSessionDialog()
-            }}
-            aria-label="新建会话"
-            className="bg-white/90 hover:bg-white dark:bg-white/[0.047] dark:hover:bg-white/[0.08] text-foreground border-black/[0.08] dark:border-white/[0.06] flex h-8 flex-1 items-center gap-2 rounded-[8px] border px-2.5 text-[13px] font-medium shadow-2xs dark:shadow-none transition-colors"
-          >
-            <Plus className="size-3.5 shrink-0" />
-            <span>新建会话</span>
-          </button>
+        <div className="flex items-center gap-1">
+          <div className="bg-foreground/[0.04] hover:bg-foreground/[0.06] focus-within:bg-foreground/[0.065] focus-within:border-border/80 relative flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-[8px] border border-transparent px-2 transition-colors">
+            <Search className="text-muted-foreground/60 size-3.5 shrink-0" />
+            <input
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape' && filter) {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  setFilter('')
+                }
+              }}
+              placeholder="搜索工作区…"
+              aria-label="筛选工作区"
+              className="text-foreground placeholder:text-muted-foreground/60 min-w-0 flex-1 bg-transparent text-[16px] sm:text-[12.5px] outline-none"
+            />
+            {filter ? (
+              <button
+                type="button"
+                onClick={() => setFilter('')}
+                aria-label="清除筛选"
+                className="text-muted-foreground hover:text-foreground flex size-4 shrink-0 items-center justify-center rounded"
+              >
+                <X className="size-3" />
+              </button>
+            ) : (
+              <Hint label="命令面板 (⌘K)" side="bottom">
+                <button
+                  type="button"
+                  onClick={openCommandPalette}
+                  aria-label="打开命令面板"
+                  className="bg-foreground/[0.05] text-muted-foreground/70 hover:bg-foreground/[0.1] hover:text-foreground inline-flex h-[18px] shrink-0 items-center rounded px-1 font-mono text-[10px] leading-none transition-colors"
+                >
+                  ⌘K
+                </button>
+              </Hint>
+            )}
+          </div>
+
+          <Hint label="新建会话" side="bottom">
+            <button
+              type="button"
+              onClick={() => {
+                if (mobile) onAfterSelect?.()
+                openNewSessionDialog()
+              }}
+              aria-label="新建会话"
+              className="bg-white/90 hover:bg-white dark:bg-white/[0.06] dark:hover:bg-white/[0.11] text-foreground border-black/[0.08] dark:border-white/[0.07] flex size-8 shrink-0 items-center justify-center rounded-[8px] border shadow-2xs dark:shadow-none transition-colors"
+            >
+              <Plus className="size-3.5" />
+            </button>
+          </Hint>
+
           <Hint label="接管已有 tmux 会话" side="bottom">
             <button
               type="button"
@@ -798,44 +839,6 @@ export function SessionSidebar({
               className="text-muted-foreground hover:bg-[var(--onyx-selected)] hover:text-foreground border-black/[0.08] dark:border-white/[0.06] bg-white/70 dark:bg-white/[0.03] flex size-8 shrink-0 items-center justify-center rounded-[8px] border transition-colors"
             >
               <Import className="size-3.5" />
-            </button>
-          </Hint>
-        </div>
-
-        <div className="bg-foreground/[0.035] hover:bg-foreground/[0.055] focus-within:bg-foreground/[0.06] focus-within:border-border/80 relative flex h-8 items-center gap-2 rounded-lg border border-transparent px-2.5 transition-colors">
-          <Search className="text-muted-foreground/60 size-3.5 shrink-0" />
-          <input
-            value={filter}
-            onChange={(e) => setFilter(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape' && filter) {
-                e.preventDefault()
-                e.stopPropagation()
-                setFilter('')
-              }
-            }}
-            placeholder="搜索项目或工作区…"
-            aria-label="筛选工作区"
-            className="text-foreground placeholder:text-muted-foreground/60 min-w-0 flex-1 bg-transparent text-[16px] sm:text-[13px] outline-none"
-          />
-          {filter && (
-            <button
-              type="button"
-              onClick={() => setFilter('')}
-              aria-label="清除筛选"
-              className="text-muted-foreground hover:text-foreground flex size-5 shrink-0 items-center justify-center rounded"
-            >
-              <X className="size-3.5" />
-            </button>
-          )}
-          <Hint label="命令面板 (⌘K)" side="bottom">
-            <button
-              type="button"
-              onClick={openCommandPalette}
-              aria-label="打开命令面板"
-              className="bg-foreground/[0.05] text-muted-foreground/75 hover:bg-foreground/[0.1] hover:text-foreground inline-flex h-5 shrink-0 items-center rounded px-1.5 font-mono text-[10.5px] leading-none transition-colors"
-            >
-              ⌘K
             </button>
           </Hint>
         </div>

@@ -28,7 +28,6 @@ import type { Session } from '@/lib/types'
 import { setUi } from '@/lib/ui'
 import { cn } from '@/lib/utils'
 import { TabGroupHeaderStrip } from './TabGroupHeaderStrip'
-import { SessionContextBar } from './SessionContextBar'
 
 export interface TabGroupPanelProps {
   group: TabGroup
@@ -615,15 +614,6 @@ export function TabGroupPanel({
           !mobile && 'agy-inset-card rounded-[12px]',
         )}
       >
-        {!mobile &&
-          activeTab &&
-          (activeTab.kind === 'chat' || activeTab.kind === 'terminal') && (
-            <SessionContextBar
-              groupId={group.id}
-              tab={activeTab}
-              onReloadTerminal={handleReloadTerminal}
-            />
-          )}
         <div className="relative min-h-0 flex-1 overflow-hidden">
           <RetainedTabBody
             group={group}

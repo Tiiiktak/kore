@@ -1,23 +1,23 @@
+import { useMemo, useState } from 'react'
 import {
   ArrowLeft,
-  Columns2,
   FileCode,
   Folder,
   Globe,
   LayoutGrid,
-  LayoutPanelLeft,
   Loader2,
   Maximize2,
   Menu,
   MessageSquare,
   Minimize2,
   MoreVertical,
+  Pin,
   Plus,
   RotateCw,
-  Rows2,
   Terminal,
   X,
 } from 'lucide-react'
+import { toast } from 'sonner'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -28,6 +28,10 @@ import {
 import { Hint } from '@/components/Hint'
 import { SettingsMenu } from '@/components/SettingsMenu'
 import { StatusDot } from '@/components/StatusDot'
+import { ShareMenu } from '@/components/wm/ShareMenu'
+import { useQuickTerminal } from '@/hooks/useQuickTerminal'
+import { kPtyPromote } from '@/lib/api'
+import { buildNodes, emptyLabels, nodeName } from '@/lib/kore'
 import {
   KORE_SESSION_MIME,
   KORE_TAB_MIME,
@@ -36,8 +40,7 @@ import {
 } from '@/lib/pane/dnd'
 import { paneStore, tabTitle } from '@/lib/pane/store'
 import type { PaneTab, TabGroup } from '@/lib/pane/types'
-import { useQuickTerminal } from '@/hooks/useQuickTerminal'
-import { emptyLabels } from '@/lib/kore'
+import { projectBaseName } from '@/lib/projects'
 import { useRosterCtx } from '@/lib/roster-context'
 import { effectiveState, useSeenVersion } from '@/lib/seen'
 import { openNewSessionDialog } from '@/lib/ui'
@@ -60,41 +63,97 @@ export interface TabGroupHeaderStripProps {
   onTabDragEnd?: () => void
 }
 
-function PaneIcon({
+function SplitRightSvg({ className }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" className={className} aria-hidden="true">
+      <rect
+        x="1.75"
+        y="2.5"
+        width="12.5"
+        height="11"
+        rx="2.25"
+        stroke="currentColor"
+        strokeWidth="1.25"
+      />
+      <path
+        d="M9.25 3.1v9.8h2.85c.75 0 1.3-.55 1.3-1.3V4.4c0-.75-.55-1.3-1.3-1.3H9.25Z"
+        fill="currentColor"
+        fillOpacity="0.22"
+      />
+      <path d="M9.25 2.75v10.5" stroke="currentColor" strokeWidth="1.25" />
+    </svg>
+  )
+}
+
+function SplitDownSvg({ className }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" className={className} aria-hidden="true">
+      <rect
+        x="1.75"
+        y="2.5"
+        width="12.5"
+        height="11"
+        rx="2.25"
+        stroke="currentColor"
+        strokeWidth="1.25"
+      />
+      <path
+        d="M2.35 9.25h11.3v2.35c0 .75-.55 1.3-1.3 1.3H3.65c-.75 0-1.3-.55-1.3-1.3V9.25Z"
+        fill="currentColor"
+        fillOpacity="0.22"
+      />
+      <path d="M2 9.25h12" stroke="currentColor" strokeWidth="1.25" />
+    </svg>
+  )
+}
+
+function providerDisplay(provider?: string): string {
+  const p = (provider || 'shell').toLowerCase()
+  if (p === 'claude') return 'Claude'
+  if (p === 'agy' || p === 'antigravity') return 'AGY'
+  if (p === 'codex') return 'Codex'
+  return 'Shell'
+}
+
+function runtimeDisplay(runtime?: string): string {
+  if (runtime === 'native-pty') return 'Native PTY'
+  if (runtime === 'structured') return '原生'
+  return 'tmux'
+}
+
+function PaneLeadIcon({
   tab,
   sessionState,
+  isEphemeral,
 }: {
   tab: PaneTab
   sessionState?: string
+  isEphemeral?: boolean
 }) {
+  if (tab.kind === 'chat' || tab.kind === 'terminal') {
+    if (isEphemeral) {
+      return <Terminal className="size-3.5 shrink-0 text-emerald-500 dark:text-emerald-400" />
+    }
+    if (sessionState) {
+      return <StatusDot state={sessionState} className="size-2 shrink-0" />
+    }
+    return tab.kind === 'chat' ? (
+      <MessageSquare className="size-3.5 shrink-0 text-muted-foreground" />
+    ) : (
+      <Terminal className="size-3.5 shrink-0 text-muted-foreground" />
+    )
+  }
   switch (tab.kind) {
-    case 'chat':
-      return (
-        <span className="relative flex shrink-0 items-center">
-          <MessageSquare className="size-4 text-[var(--claude)]" />
-          {sessionState &&
-            (sessionState === 'busy' || sessionState === 'waiting' || sessionState === 'done') && (
-              <StatusDot state={sessionState} className="ml-1.5 size-2" />
-            )}
-        </span>
-      )
-    case 'terminal':
-      return (
-        <span className="flex shrink-0 items-center gap-1.5">
-          <Terminal className="size-4 text-muted-foreground" />
-          {sessionState && !tab.ephemeral && <StatusDot state={sessionState} className="size-2" />}
-        </span>
-      )
     case 'browser':
-      return <Globe className="size-4 shrink-0 text-[var(--info)]" />
+      return <Globe className="size-3.5 shrink-0 text-[var(--info)]" />
     case 'files':
       return tab.selectedFile ? (
-        <FileCode className="size-4 shrink-0 text-[var(--info)]" />
+        <FileCode className="size-3.5 shrink-0 text-[var(--info)]" />
       ) : (
-        <Folder className="size-4 shrink-0 text-[var(--info)]" />
+        <Folder className="size-3.5 shrink-0 text-[var(--info)]" />
       )
     case 'overview':
-      return <LayoutGrid className="size-4 shrink-0 text-[var(--brand)]" />
+      return <LayoutGrid className="size-3.5 shrink-0 text-[var(--brand)]" />
   }
 }
 
@@ -115,41 +174,49 @@ export function TabGroupHeaderStrip({
   onTabDragEnd,
 }: TabGroupHeaderStripProps) {
   useSeenVersion()
-  const { roster, fetchedAt } = useRosterCtx()
+  const { roster, fetchedAt, refresh } = useRosterCtx()
   const quickTerm = useQuickTerminal()
+  const [promoting, setPromoting] = useState(false)
 
   const prefix = roster?.prefix || 'kore-'
   const labels = roster?.labels || emptyLabels
+  const nodes = useMemo(() => buildNodes(roster?.nodes || []), [roster])
   const visible = paneStore.visibleSessionKeys()
 
   const activeTab = group.activeTabId ? tabs[group.activeTabId] ?? null : null
-  const activeSession =
-    activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')
-      ? roster?.sessions?.find((s) => s.node_ip === activeTab.node_ip && s.name === activeTab.name)
-      : undefined
-  const activeRuntime =
-    activeSession?.runtime ||
-    (activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')
-      ? activeTab.runtime
-      : undefined)
-  const activeProvider =
-    activeSession?.provider ||
-    (activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')
-      ? activeTab.provider
-      : undefined)
+  const isSessionTab =
+    activeTab !== null && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')
+  const activeSession = isSessionTab
+    ? roster?.sessions?.find((s) => s.node_ip === activeTab.node_ip && s.name === activeTab.name)
+    : undefined
+  const activeRuntime = activeSession?.runtime || (isSessionTab ? activeTab.runtime : undefined)
+  const activeProvider = activeSession?.provider || (isSessionTab ? activeTab.provider : undefined)
   const isStructured = activeRuntime === 'structured'
+  const isEphemeral =
+    activeTab?.kind === 'terminal' && Boolean(activeTab.ephemeral ?? activeSession?.ephemeral)
   const canToggleSessionMode =
-    !!activeTab &&
-    (activeTab.kind === 'chat' || activeTab.kind === 'terminal') &&
-    !isStructured &&
-    activeProvider !== 'shell' &&
-    !(activeTab.kind === 'terminal' && activeTab.ephemeral)
+    isSessionTab && !isStructured && activeProvider !== 'shell' && !isEphemeral
 
-  const sessionStateOf = (tab: PaneTab): string | undefined => {
-    if (tab.kind !== 'chat' && tab.kind !== 'terminal') return undefined
-    const s = roster?.sessions?.find((x) => x.node_ip === tab.node_ip && x.name === tab.name)
-    return s ? effectiveState(s, visible, fetchedAt) : undefined
-  }
+  const activeSt = activeSession ? effectiveState(activeSession, visible, fetchedAt) : undefined
+  const activeTitle = activeTab ? tabTitle(activeTab, labels, prefix) : '空工作面板'
+
+  const activeNodeIp = isSessionTab
+    ? activeTab.node_ip
+    : activeTab?.kind === 'files'
+      ? activeTab.node_ip
+      : ''
+  const activeNode = activeNodeIp
+    ? nodeName(activeNodeIp, nodes, labels) ||
+      (isSessionTab ? activeTab.node : activeTab?.kind === 'files' ? activeTab.nodeName : '') ||
+      activeNodeIp
+    : ''
+  const activeNodeColor = activeNodeIp ? nodes[activeNodeIp]?.color : undefined
+  const activeCwd = isSessionTab
+    ? activeSession?.live_cwd || activeSession?.cwd || activeTab.cwd || ''
+    : activeTab?.kind === 'files'
+      ? activeTab.path
+      : ''
+  const activeProjName = activeCwd ? projectBaseName(activeCwd) : ''
 
   const handleHeaderDrop = (e: React.DragEvent) => {
     const types = Array.from(e.dataTransfer.types || [])
@@ -207,14 +274,29 @@ export function TabGroupHeaderStrip({
     })
   }
 
-  const activeTitle = activeTab ? tabTitle(activeTab, labels, prefix) : '空工作面板'
-  const activeSt = activeTab ? sessionStateOf(activeTab) : undefined
-  const activeNode =
-    activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')
-      ? activeTab.node || ''
-      : activeTab && activeTab.kind === 'files'
-        ? activeTab.nodeName || ''
-        : ''
+  const openProjectFiles = () => {
+    if (!activeNodeIp || !activeCwd || !activeCwd.startsWith('/')) return
+    paneStore.openFiles(
+      { node_ip: activeNodeIp, root: activeCwd, path: activeCwd, nodeName: activeNode },
+      { groupId: group.id, split: 'right' },
+    )
+  }
+
+  const handlePromote = async () => {
+    if (!activeTab || activeTab.kind !== 'terminal' || promoting) return
+    setPromoting(true)
+    try {
+      await kPtyPromote(activeTab.node_ip, activeTab.name)
+      paneStore.updateTab(activeTab.id, { ephemeral: false })
+      refresh()
+      setTimeout(refresh, 1000)
+      toast('已固定到侧栏', { description: `${activeTab.label || activeTab.name} · 现为持久终端` })
+    } catch (e) {
+      toast.error('固定失败', { description: (e as Error).message })
+    } finally {
+      setPromoting(false)
+    }
+  }
 
   if (mobile) {
     const mobileHeaderBgCls =
@@ -293,7 +375,7 @@ export function TabGroupHeaderStrip({
             </DropdownMenuContent>
           </DropdownMenu>
 
-          {canToggleSessionMode && activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal') && (
+          {canToggleSessionMode && activeTab && isSessionTab && (
             <div data-session-mode-switch="" className="inline-flex items-center">
               {activeTab.kind === 'chat' ? (
                 <button
@@ -311,7 +393,7 @@ export function TabGroupHeaderStrip({
                   aria-label="对话"
                   title="切换到对话"
                   onClick={() => paneStore.setTabMode(activeTab.id, 'chat')}
-                  className="text-[var(--claude)] hover:bg-accent flex size-9 items-center justify-center rounded-xl transition-colors"
+                  className="text-foreground hover:bg-accent flex size-9 items-center justify-center rounded-xl transition-colors"
                 >
                   <MessageSquare className="size-[18px]" />
                 </button>
@@ -325,7 +407,10 @@ export function TabGroupHeaderStrip({
     )
   }
 
-  // Desktop: Minimalist tabless 40px Antigravity pane header (breadcrumb on left, split/layout on right)
+  const hasLeftControls =
+    isEphemeral || canToggleSessionMode || activeTab?.kind === 'terminal'
+
+  // Desktop: Unified single-row 40px T3/Antigravity pane header
   return (
     <div
       data-pane-header=""
@@ -342,7 +427,7 @@ export function TabGroupHeaderStrip({
       }}
       onDrop={handleHeaderDrop}
     >
-      {/* Left: clean draggable pane breadcrumb (no browser tab strip!) */}
+      {/* Left: Single-row breadcrumb (Status · Machine / Project / Session + subtle runtime tag) */}
       <div
         draggable={Boolean(activeTab) && groupCount > 1}
         onDragStart={(e) => {
@@ -353,9 +438,8 @@ export function TabGroupHeaderStrip({
           onTabDragStart?.(payload)
         }}
         onDragEnd={() => onTabDragEnd?.()}
-        title={activeNode ? `${activeNode} / ${activeTitle}` : activeTitle}
         className={cn(
-          'flex min-w-0 items-center gap-2 rounded-lg px-1.5 py-1 text-[13px] transition-opacity duration-150',
+          'flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden rounded-lg px-1 py-0.5 text-[12.5px] transition-opacity duration-150',
           activeTab && groupCount > 1 && 'cursor-grab active:cursor-grabbing',
           !isFocused &&
             'group-data-[unfocused-split-group]/pane:opacity-65 group-data-[unfocused-split-group]/pane:hover:opacity-100',
@@ -363,97 +447,229 @@ export function TabGroupHeaderStrip({
       >
         {activeTab ? (
           <>
-            <PaneIcon tab={activeTab} sessionState={activeSt} />
+            <PaneLeadIcon tab={activeTab} sessionState={activeSt} isEphemeral={isEphemeral} />
+
+            {/* Machine label */}
             {activeNode && (
-              <span className="text-muted-foreground/70 hidden shrink-0 items-center gap-1.5 font-normal sm:inline-flex">
-                <span className="max-w-[110px] truncate">{activeNode}</span>
-                <span className="opacity-45">/</span>
-              </span>
+              <>
+                <span
+                  className="text-muted-foreground/75 hidden shrink-0 items-center gap-1.5 sm:inline-flex"
+                  title={`${activeNode}${activeNodeIp ? ` (${activeNodeIp})` : ''}`}
+                >
+                  {activeNodeColor && (
+                    <span
+                      className="size-1.5 shrink-0 rounded-full opacity-80"
+                      style={{ background: activeNodeColor }}
+                      aria-hidden
+                    />
+                  )}
+                  <span className="max-w-[84px] truncate">{activeNode}</span>
+                </span>
+                <span className="text-muted-foreground/30 hidden shrink-0 sm:inline" aria-hidden>
+                  /
+                </span>
+              </>
             )}
-            <span className="text-foreground/92 min-w-0 truncate font-medium">{activeTitle}</span>
+
+            {/* Project folder breadcrumb (click to open files on right) */}
+            {activeProjName && isSessionTab && (
+              <>
+                <Hint
+                  label={activeCwd ? `${activeCwd}（点击右侧浏览文件）` : activeProjName}
+                  side="bottom"
+                >
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      openProjectFiles()
+                    }}
+                    disabled={!activeCwd.startsWith('/')}
+                    className="text-muted-foreground/80 hover:bg-foreground/[0.06] hover:text-foreground inline-flex min-w-0 max-w-[150px] shrink items-center gap-1 rounded-md px-1 py-0.5 font-mono text-[12px] transition-colors disabled:hover:bg-transparent"
+                  >
+                    <Folder className="size-3 shrink-0 opacity-65" />
+                    <span className="truncate">{activeProjName}</span>
+                  </button>
+                </Hint>
+                <span className="text-muted-foreground/30 shrink-0" aria-hidden>
+                  /
+                </span>
+              </>
+            )}
+
+            {/* Session / pane title */}
+            <span
+              className="text-foreground/95 min-w-0 truncate font-medium"
+              title={activeTitle}
+            >
+              {activeTitle}
+            </span>
+
+            {/* Quiet inline runtime / ephemeral tag */}
+            {isEphemeral ? (
+              <span className="ml-1 inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10.5px] font-medium text-emerald-600 dark:text-emerald-300/90">
+                <span>临时终端</span>
+                <span className="hidden opacity-60 xl:inline">· Native PTY</span>
+              </span>
+            ) : isSessionTab ? (
+              <span className="text-muted-foreground/50 ml-1 hidden shrink-0 items-center gap-1 font-mono text-[11px] xl:inline-flex">
+                <span>{providerDisplay(activeProvider)}</span>
+                <span className="opacity-50">·</span>
+                <span>{runtimeDisplay(activeRuntime)}</span>
+              </span>
+            ) : null}
           </>
         ) : (
-          <span className="text-muted-foreground/75 text-[12.5px]">空工作面板</span>
+          <span className="text-muted-foreground/70 text-[12.5px]">空工作面板</span>
         )}
       </div>
 
-      {/* Right: Pure workspace layout actions (Split / Zoom / Close pane) */}
-      <div className="flex shrink-0 items-center gap-0.5 transition-opacity duration-150 group-data-[unfocused-split-group]/pane:opacity-55 group-data-[unfocused-split-group]/pane:hover:opacity-100 group-data-[unfocused-split-group]/pane:focus-within:opacity-100">
-        <DropdownMenu>
-          <Hint label="分屏">
-            <DropdownMenuTrigger asChild>
-              <button
-                type="button"
-                aria-label="分屏"
-                className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground aria-expanded:bg-foreground/[0.08] flex size-7 items-center justify-center rounded-lg transition-colors"
-              >
-                <LayoutPanelLeft className="size-4" />
-              </button>
-            </DropdownMenuTrigger>
-          </Hint>
-          <DropdownMenuContent align="end" className="w-44">
-            <DropdownMenuItem
-              disabled={!canSplitRow || quickTerm.busy}
-              onSelect={() => openNewSplitTerminal('right')}
+      {/* Right: Sleek view toggle + terminal controls + T3-style visual SVG split buttons */}
+      <div className="flex shrink-0 items-center gap-1 transition-opacity duration-150 group-data-[unfocused-split-group]/pane:opacity-60 group-data-[unfocused-split-group]/pane:hover:opacity-100 group-data-[unfocused-split-group]/pane:focus-within:opacity-100">
+        {isEphemeral && (
+          <Hint label="固定为持久终端（关闭面板后继续在后台保留）" side="bottom">
+            <button
+              type="button"
+              disabled={promoting}
+              onClick={() => void handlePromote()}
+              aria-label="固定到侧栏"
+              className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground inline-flex h-[24px] shrink-0 items-center gap-1 rounded-full border border-border/60 bg-foreground/[0.03] px-2 text-[11px] font-medium transition-colors disabled:opacity-50"
             >
-              {quickTerm.busy ? (
-                <Loader2 className="size-4 animate-spin" />
+              {promoting ? (
+                <Loader2 className="size-3 animate-spin" />
               ) : (
-                <Terminal className="size-4" />
-              )}{' '}
-              右侧新开终端
-            </DropdownMenuItem>
-            <DropdownMenuItem
-              disabled={!canSplitCol || quickTerm.busy}
-              onSelect={() => openNewSplitTerminal('down')}
-            >
-              <Terminal className="size-4" /> 下方新开终端
-            </DropdownMenuItem>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem
-              disabled={!canSplitRow}
-              onSelect={() => paneStore.splitGroup(group.id, 'row')}
-            >
-              <Columns2 className="size-4" /> 向右分屏
-            </DropdownMenuItem>
-            <DropdownMenuItem
-              disabled={!canSplitCol}
-              onSelect={() => paneStore.splitGroup(group.id, 'col')}
-            >
-              <Rows2 className="size-4" /> 向下分屏
-            </DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
-
-        {groupCount > 1 && (
-          <>
-            <Hint label={zoomed ? '还原分屏' : '最大化面板'}>
-              <button
-                type="button"
-                onClick={() => paneStore.toggleZoom(group.id)}
-                aria-label={zoomed ? '还原分屏' : '最大化面板'}
-                className={cn(
-                  'flex size-7 items-center justify-center rounded-lg transition-colors',
-                  zoomed
-                    ? 'bg-accent text-foreground'
-                    : 'text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground',
-                )}
-              >
-                {zoomed ? <Minimize2 className="size-4" /> : <Maximize2 className="size-4" />}
-              </button>
-            </Hint>
-            <Hint label="关闭分屏">
-              <button
-                type="button"
-                onClick={() => paneStore.closeGroup(group.id)}
-                aria-label="关闭面板"
-                className="text-muted-foreground hover:bg-[var(--bad-bg)] hover:text-[var(--bad)] flex size-7 items-center justify-center rounded-lg transition-colors"
-              >
-                <X className="size-4" />
-              </button>
-            </Hint>
-          </>
+                <Pin className="size-3" />
+              )}
+              <span>固定</span>
+            </button>
+          </Hint>
         )}
+
+        {/* Redesigned sleek pill toggle for Chat <-> Terminal */}
+        {canToggleSessionMode && activeTab && isSessionTab && (
+          <div
+            role="group"
+            aria-label="切换对话或终端视图"
+            data-session-mode-switch=""
+            className="inline-flex h-[26px] shrink-0 items-center rounded-full bg-foreground/[0.055] p-[2px] ring-1 ring-foreground/[0.06]"
+          >
+            <button
+              type="button"
+              aria-pressed={activeTab.kind === 'chat'}
+              onClick={() => paneStore.setTabMode(activeTab.id, 'chat')}
+              className={cn(
+                'inline-flex h-[22px] items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-all duration-150',
+                activeTab.kind === 'chat'
+                  ? 'bg-background text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.14)] dark:bg-white/[0.12] dark:text-zinc-50 dark:shadow-[0_1px_3px_rgba(0,0,0,0.35)]'
+                  : 'text-muted-foreground/75 hover:text-foreground',
+              )}
+            >
+              <MessageSquare className="size-3 opacity-80" />
+              <span>对话</span>
+            </button>
+            <button
+              type="button"
+              aria-pressed={activeTab.kind === 'terminal'}
+              onClick={() => paneStore.setTabMode(activeTab.id, 'terminal')}
+              className={cn(
+                'inline-flex h-[22px] items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-all duration-150',
+                activeTab.kind === 'terminal'
+                  ? 'bg-background text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.14)] dark:bg-white/[0.12] dark:text-zinc-50 dark:shadow-[0_1px_3px_rgba(0,0,0,0.35)]'
+                  : 'text-muted-foreground/75 hover:text-foreground',
+              )}
+            >
+              <Terminal className="size-3 opacity-80" />
+              <span>终端</span>
+            </button>
+          </div>
+        )}
+
+        {activeTab?.kind === 'terminal' && (
+          <div className="flex items-center gap-0.5">
+            {!isEphemeral && <ShareMenu nodeIp={activeTab.node_ip} name={activeTab.name} />}
+            <Hint label="重连终端" side="bottom">
+              <button
+                type="button"
+                onClick={() => onReloadTerminal?.(activeTab.id)}
+                aria-label="重连终端"
+                className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors"
+              >
+                <RotateCw className="size-3.5" />
+              </button>
+            </Hint>
+          </div>
+        )}
+
+        {hasLeftControls && (
+          <span className="mx-0.5 h-3.5 w-px shrink-0 bg-border/60" aria-hidden />
+        )}
+
+        {/* T3-style direct visual SVG split buttons */}
+        <div className="flex items-center gap-0.5" data-pane-layout-controls="">
+          <Hint label="向下分屏（Shift+点击直接下方新开终端）" side="bottom">
+            <button
+              type="button"
+              disabled={!canSplitCol || quickTerm.busy}
+              aria-label="向下分屏"
+              onClick={(e) => {
+                if (e.shiftKey) openNewSplitTerminal('down')
+                else paneStore.splitGroup(group.id, 'col')
+              }}
+              className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors disabled:pointer-events-none disabled:opacity-35"
+            >
+              <SplitDownSvg className="size-[16px]" />
+            </button>
+          </Hint>
+
+          <Hint label="向右分屏（Shift+点击直接右侧新开终端）" side="bottom">
+            <button
+              type="button"
+              disabled={!canSplitRow || quickTerm.busy}
+              aria-label="向右分屏"
+              onClick={(e) => {
+                if (e.shiftKey) openNewSplitTerminal('right')
+                else paneStore.splitGroup(group.id, 'row')
+              }}
+              className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors disabled:pointer-events-none disabled:opacity-35"
+            >
+              <SplitRightSvg className="size-[16px]" />
+            </button>
+          </Hint>
+
+          {groupCount > 1 && (
+            <>
+              <Hint label={zoomed ? '还原分屏' : '最大化面板'} side="bottom">
+                <button
+                  type="button"
+                  onClick={() => paneStore.toggleZoom(group.id)}
+                  aria-label={zoomed ? '还原分屏' : '最大化面板'}
+                  className={cn(
+                    'flex size-7 items-center justify-center rounded-lg transition-colors',
+                    zoomed
+                      ? 'bg-foreground/[0.1] text-foreground'
+                      : 'text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground',
+                  )}
+                >
+                  {zoomed ? (
+                    <Minimize2 className="size-3.5" />
+                  ) : (
+                    <Maximize2 className="size-3.5" />
+                  )}
+                </button>
+              </Hint>
+              <Hint label="关闭分屏" side="bottom">
+                <button
+                  type="button"
+                  onClick={() => paneStore.closeGroup(group.id)}
+                  aria-label="关闭面板"
+                  className="text-muted-foreground hover:bg-[var(--bad-bg)] hover:text-[var(--bad)] flex size-7 items-center justify-center rounded-lg transition-colors"
+                >
+                  <X className="size-3.5" />
+                </button>
+              </Hint>
+            </>
+          )}
+        </div>
       </div>
     </div>
   )

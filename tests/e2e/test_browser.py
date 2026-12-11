@@ -273,6 +273,7 @@ def test_unified_session_tab_and_stable_chat_cursor(chrome):
         switcher = pg.locator("[data-session-mode-switch]").first
         switcher.wait_for(timeout=15000)
         assert pg.locator("[role='tab']").count() == 0, "top browser tab strip must be removed"
+        assert pg.locator("[data-session-context-bar]").count() == 0, "pane header must be unified into a single row"
         assert pg.locator("[data-pane-header]").count() == 1
         assert pg.locator("[data-pane-card]").count() == 1
 
@@ -331,11 +332,10 @@ def test_unified_session_tab_and_stable_chat_cursor(chrome):
 
         ws_count_before = pg.locator("aside [data-workspace-row]").count()
 
-        # Regression: splitting right & clicking 新开 Shell spawns a BRAND-NEW ephemeral Native
-        # PTY (term-1) on the right, auto-groups it into uni1's Workspace row in the sidebar
-        # (2分屏 + term-1 chip, NO extra top-level workspace row), and keeps left Chat intact.
-        pg.get_by_role("button", name="分屏", exact=True).first.click()
-        pg.get_by_text("向右分屏").first.click()
+        # Regression: clicking the direct 向右分屏 visual SVG button & 新开 Shell spawns a
+        # BRAND-NEW ephemeral Native PTY (term-1) on the right, auto-groups it into uni1's
+        # Workspace row in the sidebar (2分屏 + term-1 chip), and keeps left Chat intact.
+        pg.get_by_role("button", name="向右分屏", exact=True).first.click()
         pg.get_by_text("空工作面板").first.wait_for(timeout=5000)
         pg.locator("button:has-text('新开 Shell')").first.click()
         pg.locator(".xterm:visible").first.wait_for(timeout=15000)
@@ -343,7 +343,7 @@ def test_unified_session_tab_and_stable_chat_cursor(chrome):
         assert pg.locator("[data-pane-card]").count() == 2
         header_texts = [t.strip() for t in pg.locator("[data-pane-header]").all_inner_texts()]
         assert any("term-1" in t for t in header_texts), f"expected term-1 pane header, got {header_texts}"
-        assert pg.get_by_text("临时终端").first.is_visible(), "expected ephemeral terminal badge in SessionContextBar"
+        assert pg.get_by_text("临时终端").first.is_visible(), "expected ephemeral terminal badge in unified header"
         assert pg.get_by_text("LATEST-TAIL-MARKER-999").first.is_visible(), (
             "opening new terminal in right split pane hijacked the left Chat pane!"
         )
