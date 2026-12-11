@@ -6,6 +6,50 @@ All notable changes to **kore** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-12-12
+
+### Added
+- **Decoupled runtime & ephemeral Native PTY.** Added `BackendRouter` and `NativePtyManager` so
+  split/quick terminals launch fresh, upgrade-surviving native PTY shells without requiring tmux,
+  with one-click promotion (`固定到侧栏`) into persistent workspaces.
+- **Workspace-First tabless workbench & T3-style Projects.** Replaced top tab bars with saved
+  per-workspace split layouts (`kore.workbench.v2`), atomic whole-stage workspace switching,
+  project-grouped sidebar with pinning and inline quick-launch (`+ Agent` / `>_ Terminal`), and
+  single-row 40px pane headers with T3-style visual split SVG controls and a rounded `[对话 | 终端]`
+  capsule toggle.
+- **T3-style Multi-Agent Profile Registry.** Configurable per-agent profiles (`binary`, `args`,
+  `env`, default runtime/view) stored in `/api/kore/config` (`agent_profiles`) with presets for
+  Claude Code, Antigravity, Codex, and custom Codex builds (e.g. DUCX), wired end-to-end across
+  tmux, Native PTY, and structured runtimes (including Codex App-Server).
+- **IDE-grade FileBrowser & Arc/T3 WebBrowser.** Rebuilt `FilesView` with resizable/collapsible
+  tree, color-coded icons, hidden-files toggle, create/rename/delete modals, Markdown preview/source
+  toggle, and inline editor (`⌘S`); rebuilt `BrowserView` with history, bookmarks, smart web/dev
+  port discovery via `/api/kore/ports`, no-reload Desktop/Tablet/Mobile viewports, and proxy/direct
+  toggle.
+- **Rich Chat Composer & Floating Top-Corner HUD.** Added drag/drop & `⌘V` image/file uploads,
+  unified `+` add-context popover (local upload + searchable `@` project file mentions), semantically
+  accurate `/` slash command menu (Claude / AGY / Codex), AGY `swarm` & `ArtifactMetadata` parsing,
+  one-click Chat-to-Files links, and a floating Chat Canvas top-corner HUD housing binding provenance,
+  foreground process alerts, `ContextUsageRing`, and unified view/handoff options.
+- **Unified Creation Hub (`LaunchDialog`) & Settings System panel.** Consolidated `新建会话`,
+  `接管会话`, and `添加机器` into a single segmented modal with shared machine pills, and merged
+  version/upgrade/rollback/proxy controls directly into Settings → `系统`.
+
+### Changed
+- **Kore Soft Onyx design language.** Standardized radii, matte popover/dialog surfaces, rounded
+  pill controls, `450ms` Onyx tooltips, OLED dark/light theme parity, mobile bottom-sheet Settings,
+  and quiet signal-only sidebar/header indicators (hiding resting gray dots unless `busy`, `waiting`,
+  `done`, or `dead`).
+
+### Fixed
+- **Accurate Antigravity & Codex context usage.** Computed single-turn live context % against each
+  model's true window (e.g. Gemini 1M) instead of cumulative multi-turn sums over 200K.
+- **Dialog & popover long-text overflow.** Hardened `DialogContent` (`grid-cols-1`, `[&>*]:min-w-0`,
+  `overflow-x-hidden`), `PopoverContent`, `DirPicker`, `CopyLine`, and all modals so long unbroken
+  paths, hostnames, and tokens wrap or truncate with zero horizontal overflow.
+- **Mobile iOS zoom & view persistence.** Prevented iOS auto-zoom on input focus (`16px` mobile
+  input font) and preserved last-used Chat/Terminal view when re-entering sessions.
+
 ## [0.7.2] — 2026-12-07
 
 ### Changed
