@@ -487,7 +487,7 @@ def read_chat_delta(
             adapter.provider,
             real_path,
             session_id=session_id,
-            limit=DEFAULT_HISTORY_LIMIT,
+            limit=80,
             extra_roots=extra_roots,
             allow_sidechain=allow_sidechain,
         )

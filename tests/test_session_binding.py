@@ -1475,3 +1475,41 @@ def test_ended_structured_record_does_not_shadow_live_tmux_session(monkeypatch):
     monkeypatch.setattr(node_runtime, "_live_tmux_sessions", lambda: set())
     rec = node_runtime._find_structured("kore-test")
     assert rec is not None and rec["state"] == "ended"
+
+
+def test_read_chat_delta_compacted_large_file_fast_forwards_to_tail(tmp_path: Path):
+    """Rebinding onto a large transcript via chat_delta fast-forwards to tail without NameError."""
+    from kore.chat.registry import read_chat_delta
+
+    codex_root = tmp_path / ".codex" / "sessions"
+    rollout = codex_root / "2026" / "12" / "12" / "rollout-big.jsonl"
+    recs = [{"type": "session_meta", "payload": {"id": "big-sid"}}]
+    for i in range(40):
+        recs.append(
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": f"turn-{i} " + ("x" * 120)}],
+                },
+            }
+        )
+    _write_jsonl(rollout, recs)
+    size = rollout.stat().st_size
+    assert size > 4000
+
+    # Stale inode triggers compacted=True with max_bytes < size -> must jump to tail (end_offset == size).
+    res = read_chat_delta(
+        "codex",
+        str(rollout),
+        session_id="kore-big",
+        offset=100,
+        inode=999999,
+        max_bytes=512,
+        extra_roots=[str(codex_root)],
+    )
+    assert res["ok"] is True
+    assert res["compacted"] is True
+    assert res["offset"] == size
+    assert any("turn-39" in str(ev.get("text", "")) for ev in res["events"])
