@@ -315,7 +315,7 @@ export function TabGroupHeaderStrip({
         <button
           type="button"
           onClick={() => paneStore.setMainMode('overview')}
-          aria-label="返回会话总览"
+          aria-label="返回首页"
           className="text-muted-foreground hover:bg-accent hover:text-foreground relative flex size-9 shrink-0 items-center justify-center rounded-xl transition-colors"
         >
           <ArrowLeft className="size-[19px]" />

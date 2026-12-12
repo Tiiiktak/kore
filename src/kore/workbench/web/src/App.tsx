@@ -39,6 +39,21 @@ function Shell() {
   const { roster, error, fetchedAt, refresh } = useRosterCtx()
   const mobile = useIsMobile()
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
+  const [mobileHomeTab, setMobileHomeTabState] = useState<'projects' | 'overview'>(() => {
+    try {
+      return localStorage.getItem('kore.mobile.homeTab') === 'overview' ? 'overview' : 'projects'
+    } catch {
+      return 'projects'
+    }
+  })
+  const setMobileHomeTab = (next: 'projects' | 'overview') => {
+    setMobileHomeTabState(next)
+    try {
+      localStorage.setItem('kore.mobile.homeTab', next)
+    } catch {
+      /* ignore storage errors */
+    }
+  }
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
   const [prevMobile, setPrevMobile] = useState(mobile)
   const rosterRef = useRef(roster)
@@ -264,12 +279,25 @@ function Shell() {
     return (
       <>
         <div className="bg-[var(--app-canvas)] flex h-dvh w-screen flex-col overflow-hidden">
-          {/* Antigravity mobile navigation stack:
-              - Overview owns its single 52px header ([Logo] [● Host ∨] ... [🔍 ⚙ ↻ +])
-              - Session view owns its single 52px header ([← Title] ... [··· 对话|终端 ⚙]) */}
+          {/* Mobile navigation stack:
+              - Home (mainMode === 'overview') toggles seamlessly between Sidebar-style Projects tree
+                and Cluster Overview via a unified [项目 | 总览] header switcher
+              - Session view (mainMode === 'workbench') owns its 52px header ([← Title] ... [··· 对话|终端]) */}
           <main className="relative min-h-0 flex-1 overflow-hidden">
             {pane.mainMode === 'overview' ? (
-              <Overview onOpen={openSession} />
+              mobileHomeTab === 'overview' ? (
+                <Overview
+                  onOpen={openSession}
+                  onSwitchToProjects={() => setMobileHomeTab('projects')}
+                />
+              ) : (
+                <SessionSidebar
+                  mobile
+                  mobileHome
+                  onOpenOverview={() => setMobileHomeTab('overview')}
+                  onOpenShortcuts={() => setShortcutsOpen(true)}
+                />
+              )
             ) : (
               <TabGroupStage
                 onOpenMobileMenu={() => setMobileMenuOpen(true)}
@@ -291,6 +319,10 @@ function Shell() {
                 <SessionSidebar
                   mobile
                   onAfterSelect={() => setMobileMenuOpen(false)}
+                  onOpenOverview={() => {
+                    setMobileHomeTab('overview')
+                    paneStore.setMainMode('overview')
+                  }}
                   onOpenShortcuts={() => setShortcutsOpen(true)}
                 />
                 <button

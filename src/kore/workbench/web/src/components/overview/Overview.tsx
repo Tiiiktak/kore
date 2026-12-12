@@ -5,6 +5,7 @@ import {
   CircleFadingArrowUp,
   Folder,
   Import,
+  LayoutGrid,
   Plus,
   RefreshCw,
   RotateCw,
@@ -20,6 +21,7 @@ import { kNode, type NodeMetrics } from '@/lib/api'
 import { useSysinfo } from '@/hooks/useSysinfo'
 import { useIsMobile } from '@/hooks/useIsMobile'
 import { BrandMark } from '@/components/BrandMark'
+import { Segmented } from '@/components/Segmented'
 import { SettingsMenu } from '@/components/SettingsMenu'
 import { Button } from '@/components/ui/button'
 import {
@@ -122,7 +124,13 @@ const ST_TILES: Array<{ st: Exclude<StFilter, ''>; label: string; tone: string }
   { st: 'done', label: STATE_LABEL.done, tone: 'text-st-done' },
 ]
 
-export function Overview({ onOpen }: { onOpen: (p: OpenPayload) => void }) {
+export function Overview({
+  onOpen,
+  onSwitchToProjects,
+}: {
+  onOpen: (p: OpenPayload) => void
+  onSwitchToProjects?: () => void
+}) {
   const { roster, loading, error, refreshing, refresh, fetchedAt } = useRosterCtx()
   const sysinfo = useSysinfo()
   const mobile = useIsMobile()
@@ -224,60 +232,42 @@ export function Overview({ onOpen }: { onOpen: (p: OpenPayload) => void }) {
 
     return (
       <div className="bg-[var(--app-canvas)] flex h-full w-full flex-col overflow-hidden">
-        {/* Antigravity-style clean single-row mobile header: [Logo] [● Host Pill ∨] ... [Search] [Settings] [Refresh] [+] */}
+        {/* Unified mobile header: [Brand] [项目 | 总览] ... [Search] [Settings] [Refresh] [+] */}
         <header className="safe-top border-border/40 bg-[var(--app-canvas)] flex min-h-[52px] shrink-0 items-center gap-2 border-b px-3.5 select-none">
           <BrandMark className="size-5 shrink-0 text-[var(--claude)]" />
 
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <button
-                type="button"
-                aria-label="切换机器筛选"
-                className="border-border/80 bg-card/90 hover:bg-accent/70 flex h-9 max-w-[155px] items-center gap-2 rounded-xl border px-3 text-[13.5px] font-medium text-foreground transition-colors"
-              >
-                <span
-                  className={cn(
-                    'size-2 shrink-0 rounded-full',
-                    hasDegraded ? 'bg-[var(--warn)]' : 'bg-[var(--ok)]',
-                  )}
-                  aria-hidden
-                />
-                <span className="min-w-0 truncate">{activeHostLabel}</span>
-                <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
-              </button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="start" className="w-56">
-              <DropdownMenuItem
-                onSelect={() => setFilter('')}
-                className={cn(!filter && 'bg-accent font-medium')}
-              >
-                <span className="size-2 rounded-full bg-[var(--ok)]" />
-                <span className="flex-1">所有机器</span>
-                <span className="font-mono text-xs text-muted-foreground tabular-nums">{all.length}</span>
-              </DropdownMenuItem>
-              {nodeIps.map((ip) => (
-                <DropdownMenuItem
-                  key={ip}
-                  onSelect={() => setFilter(ip)}
-                  className={cn(filter === ip && 'bg-accent font-medium')}
-                >
-                  <span
-                    className="size-2 rounded-full"
-                    style={{ background: nodes[ip]?.color || 'var(--muted-foreground)' }}
-                  />
-                  <span className="min-w-0 flex-1 truncate">{nodeName(ip, nodes, labels)}</span>
-                  <span className="font-mono text-xs text-muted-foreground tabular-nums">
-                    {counts[ip] || 0}
-                  </span>
-                </DropdownMenuItem>
-              ))}
-              <DropdownMenuSeparator />
-              <DropdownMenuItem onSelect={() => openLaunch('machine')}>
-                <Server className="size-3.5" />
-                <span>添加机器…</span>
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
+          {onSwitchToProjects ? (
+            <Segmented<'projects' | 'overview'>
+              size="sm"
+              ariaLabel="切换首页视图"
+              value="overview"
+              onChange={(v) => {
+                if (v === 'projects') onSwitchToProjects()
+              }}
+              options={[
+                {
+                  value: 'projects',
+                  label: (
+                    <span className="inline-flex items-center gap-1">
+                      <Folder className="size-3.5" />
+                      <span>项目</span>
+                    </span>
+                  ),
+                },
+                {
+                  value: 'overview',
+                  label: (
+                    <span className="inline-flex items-center gap-1">
+                      <LayoutGrid className="size-3.5" />
+                      <span>总览</span>
+                    </span>
+                  ),
+                },
+              ]}
+            />
+          ) : (
+            <span className="text-[14px] font-semibold tracking-tight">总览</span>
+          )}
 
           <div className="ml-auto flex items-center gap-0.5">
             <button
@@ -294,7 +284,7 @@ export function Overview({ onOpen }: { onOpen: (p: OpenPayload) => void }) {
                   : 'text-muted-foreground hover:bg-accent hover:text-foreground',
               )}
             >
-              <Search className="size-[18px]" />
+              <Search className="size-[17px]" />
             </button>
             <SettingsMenu placement="topbar" />
             <button
@@ -304,7 +294,7 @@ export function Overview({ onOpen }: { onOpen: (p: OpenPayload) => void }) {
               aria-label="刷新"
               className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 items-center justify-center rounded-xl transition-colors disabled:opacity-50"
             >
-              <RefreshCw className={cn('size-[18px]', refreshing && 'animate-spin')} />
+              <RefreshCw className={cn('size-[17px]', refreshing && 'animate-spin')} />
             </button>
             <button
               type="button"
@@ -345,42 +335,95 @@ export function Overview({ onOpen }: { onOpen: (p: OpenPayload) => void }) {
 
         {/* Airy Antigravity-style scrollable conversation list */}
         <div className="scrollbar-sleek safe-bottom min-h-0 flex-1 overflow-y-auto px-4 pt-3 pb-8">
-          {/* Compact state filter pills only when there are active alerts or an active filter */}
-          {(stateCounts.waiting > 0 || stateCounts.busy > 0 || stFilter) && (
-            <div className="mb-3 flex items-center gap-1.5 overflow-x-auto [scrollbar-width:none]">
-              <button
-                type="button"
-                onClick={() => setStFilter('')}
-                className={cn(
-                  'shrink-0 rounded-full px-3 py-1 text-xs font-medium transition-colors',
-                  !stFilter
-                    ? 'bg-foreground text-background'
-                    : 'bg-foreground/[0.06] text-muted-foreground',
-                )}
-              >
-                全部 {all.length}
-              </button>
-              {ST_TILES.map((t) => {
-                const cnt = stateCounts[t.st] || 0
-                if (cnt === 0 && stFilter !== t.st) return null
-                return (
-                  <button
-                    key={t.st}
-                    type="button"
-                    onClick={() => setStFilter(stFilter === t.st ? '' : t.st)}
+          {/* Compact host selector + state filter pills */}
+          <div className="mb-3 flex items-center gap-1.5 overflow-x-auto [scrollbar-width:none]">
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <button
+                  type="button"
+                  aria-label="切换机器筛选"
+                  className="border-border/75 bg-card/85 hover:bg-accent/70 flex h-7 max-w-[148px] shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium text-foreground transition-colors"
+                >
+                  <span
                     className={cn(
-                      'shrink-0 rounded-full px-3 py-1 text-xs font-medium transition-colors',
-                      stFilter === t.st
-                        ? 'bg-foreground text-background'
-                        : 'bg-foreground/[0.06] text-muted-foreground',
+                      'size-1.5 shrink-0 rounded-full',
+                      hasDegraded ? 'bg-[var(--warn)]' : 'bg-[var(--ok)]',
                     )}
+                    aria-hidden
+                  />
+                  <span className="min-w-0 truncate">{activeHostLabel}</span>
+                  <ChevronDown className="size-3 shrink-0 text-muted-foreground" />
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="start" className="w-56">
+                <DropdownMenuItem
+                  onSelect={() => setFilter('')}
+                  className={cn(!filter && 'bg-accent font-medium')}
+                >
+                  <span className="size-2 rounded-full bg-[var(--ok)]" />
+                  <span className="flex-1">所有机器</span>
+                  <span className="font-mono text-xs text-muted-foreground tabular-nums">{all.length}</span>
+                </DropdownMenuItem>
+                {nodeIps.map((ip) => (
+                  <DropdownMenuItem
+                    key={ip}
+                    onSelect={() => setFilter(ip)}
+                    className={cn(filter === ip && 'bg-accent font-medium')}
                   >
-                    {t.label} {cnt}
-                  </button>
-                )
-              })}
-            </div>
-          )}
+                    <span
+                      className="size-2 rounded-full"
+                      style={{ background: nodes[ip]?.color || 'var(--muted-foreground)' }}
+                    />
+                    <span className="min-w-0 flex-1 truncate">{nodeName(ip, nodes, labels)}</span>
+                    <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                      {counts[ip] || 0}
+                    </span>
+                  </DropdownMenuItem>
+                ))}
+                <DropdownMenuSeparator />
+                <DropdownMenuItem onSelect={() => openLaunch('machine')}>
+                  <Server className="size-3.5" />
+                  <span>添加机器…</span>
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+
+            {(stateCounts.waiting > 0 || stateCounts.busy > 0 || stFilter) && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setStFilter('')}
+                  className={cn(
+                    'shrink-0 rounded-full px-2.5 py-1 text-xs font-medium transition-colors',
+                    !stFilter
+                      ? 'bg-foreground text-background'
+                      : 'bg-foreground/[0.06] text-muted-foreground',
+                  )}
+                >
+                  全部 {all.length}
+                </button>
+                {ST_TILES.map((t) => {
+                  const cnt = stateCounts[t.st] || 0
+                  if (cnt === 0 && stFilter !== t.st) return null
+                  return (
+                    <button
+                      key={t.st}
+                      type="button"
+                      onClick={() => setStFilter(stFilter === t.st ? '' : t.st)}
+                      className={cn(
+                        'shrink-0 rounded-full px-2.5 py-1 text-xs font-medium transition-colors',
+                        stFilter === t.st
+                          ? 'bg-foreground text-background'
+                          : 'bg-foreground/[0.06] text-muted-foreground',
+                      )}
+                    >
+                      {t.label} {cnt}
+                    </button>
+                  )
+                })}
+              </>
+            )}
+          </div>
 
           {error && (
             <div className="text-bad bg-bad-bg mb-3 rounded-xl px-3.5 py-2.5 text-xs">{error}</div>

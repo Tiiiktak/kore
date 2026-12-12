@@ -17,6 +17,7 @@ import {
   Pin,
   PinOff,
   Plus,
+  RefreshCw,
   Search,
   Server,
   Terminal,
@@ -43,6 +44,7 @@ import {
 import { BrandMark } from '@/components/BrandMark'
 import { openCommandPalette } from '@/components/CommandPalette'
 import { Hint } from '@/components/Hint'
+import { Segmented } from '@/components/Segmented'
 import { SettingsMenu } from '@/components/SettingsMenu'
 import { isSignalState, StatusDot } from '@/components/StatusDot'
 import { useQuickTerminal } from '@/hooks/useQuickTerminal'
@@ -148,11 +150,15 @@ interface WorkspaceProjectGroup {
 
 export function SessionSidebar({
   mobile = false,
+  mobileHome = false,
   onAfterSelect,
+  onOpenOverview,
   onOpenShortcuts,
 }: {
   mobile?: boolean
+  mobileHome?: boolean
   onAfterSelect?: () => void
+  onOpenOverview?: () => void
   onOpenShortcuts?: () => void
 }) {
   const pane = usePaneState()
@@ -571,8 +577,9 @@ export function SessionSidebar({
         }}
         title={`${title} · ${nLabel || '本机'} · ${ws.cwd}${isMultiPane ? ` · ${panes.length} 分屏组合` : ''}`}
         className={cn(
-          'group relative flex min-h-[38px] cursor-pointer items-start gap-2 rounded-[8px] py-1.5 pr-2 text-[13px] transition-colors',
-          opts.indent ? 'pl-5' : 'pl-2.5',
+          'group relative flex cursor-pointer items-start gap-2 rounded-[8px] pr-2 transition-colors',
+          mobileHome ? 'min-h-[46px] py-2 text-[14.5px]' : 'min-h-[38px] py-1.5 text-[13px]',
+          opts.indent ? (mobileHome ? 'pl-6' : 'pl-5') : 'pl-2.5',
           isActive
             ? 'bg-[var(--onyx-selected)] text-foreground font-medium'
             : menuOpen
@@ -754,29 +761,97 @@ export function SessionSidebar({
       aria-label="工作区与项目列表"
       style={mobile ? undefined : { width: Math.max(MIN_W, Math.min(MAX_W, pane.leftWidth)) }}
       className={cn(
-        'bg-[var(--worktree-sidebar)] relative flex shrink-0 flex-col select-none',
-        mobile ? 'border-[var(--worktree-sidebar-border)] h-full w-full border-r' : 'h-full',
+        'relative flex shrink-0 flex-col select-none',
+        mobileHome
+          ? 'bg-[var(--app-canvas)] h-full w-full'
+          : mobile
+            ? 'bg-[var(--worktree-sidebar)] border-[var(--worktree-sidebar-border)] h-full w-full border-r'
+            : 'bg-[var(--worktree-sidebar)] h-full',
       )}
     >
-      {/* Top brand bar — seamless 40px Antigravity header */}
-      <div className="flex h-[var(--chrome-header-h)] shrink-0 items-center justify-between px-3">
-        <div className="flex items-center gap-2">
-          <BrandMark animate="hover" className="size-4 shrink-0 text-[var(--claude)]" />
-          <span className="text-foreground font-mono text-[14px] font-semibold tracking-tight">kore</span>
-        </div>
-        {!mobile && (
-          <Hint label="折叠侧栏" shortcut="⌘B" side="bottom">
+      {/* Top brand bar — mobileHome shows unified [Brand] [项目 | 总览] [↻] [+] bar */}
+      {mobileHome ? (
+        <header className="safe-top border-border/40 bg-[var(--app-canvas)] flex min-h-[52px] shrink-0 items-center gap-2 border-b px-3.5">
+          <div className="flex items-center gap-1.5">
+            <BrandMark animate="hover" className="size-5 shrink-0 text-[var(--claude)]" />
+          </div>
+
+          <Segmented<'projects' | 'overview'>
+            size="sm"
+            ariaLabel="切换首页视图"
+            value="projects"
+            onChange={(v) => {
+              if (v === 'overview') onOpenOverview?.()
+            }}
+            options={[
+              {
+                value: 'projects',
+                label: (
+                  <span className="inline-flex items-center gap-1">
+                    <Folder className="size-3.5" />
+                    <span>项目</span>
+                  </span>
+                ),
+              },
+              {
+                value: 'overview',
+                label: (
+                  <span className="inline-flex items-center gap-1.5">
+                    <LayoutGrid className="size-3.5" />
+                    <span>总览</span>
+                    {(needsYou || doneSomewhere) && (
+                      <span
+                        className={cn('size-1.5 shrink-0 rounded-full', needsYou && 'kore-blink')}
+                        style={{ background: needsYou ? 'var(--st-waiting)' : 'var(--st-done)' }}
+                        aria-hidden
+                      />
+                    )}
+                  </span>
+                ),
+              },
+            ]}
+          />
+
+          <div className="ml-auto flex items-center gap-0.5">
             <button
               type="button"
-              onClick={() => paneStore.setLeftOpen(false)}
-              aria-label="折叠左侧栏"
-              className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors"
+              onClick={refresh}
+              disabled={refreshing}
+              aria-label="刷新"
+              className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 items-center justify-center rounded-xl transition-colors disabled:opacity-50"
             >
-              <PanelLeftClose className="size-4" />
+              <RefreshCw className={cn('size-[17px]', refreshing && 'animate-spin')} />
             </button>
-          </Hint>
-        )}
-      </div>
+            <button
+              type="button"
+              onClick={() => openNewSessionDialog()}
+              aria-label="新建会话"
+              className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 items-center justify-center rounded-xl transition-colors"
+            >
+              <Plus className="size-[19px]" />
+            </button>
+          </div>
+        </header>
+      ) : (
+        <div className="flex h-[var(--chrome-header-h)] shrink-0 items-center justify-between px-3">
+          <div className="flex items-center gap-2">
+            <BrandMark animate="hover" className="size-4 shrink-0 text-[var(--claude)]" />
+            <span className="text-foreground font-mono text-[14px] font-semibold tracking-tight">kore</span>
+          </div>
+          {!mobile && (
+            <Hint label="折叠侧栏" shortcut="⌘B" side="bottom">
+              <button
+                type="button"
+                onClick={() => paneStore.setLeftOpen(false)}
+                aria-label="折叠左侧栏"
+                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors"
+              >
+                <PanelLeftClose className="size-4" />
+              </button>
+            </Hint>
+          )}
+        </div>
+      )}
 
       {/* Error status strip */}
       {error && (
@@ -798,10 +873,15 @@ export function SessionSidebar({
         </div>
       )}
 
-      {/* Compact single-row Search + New Session + Adopt bar, followed by Overview & Grouping */}
-      <div className="flex shrink-0 flex-col gap-1.5 px-2 pt-1 pb-2">
+      {/* Compact single-row Search + New Session bar, followed by Overview (non-mobileHome) & Grouping */}
+      <div className={cn('flex shrink-0 flex-col gap-2 pb-2', mobileHome ? 'px-3.5 pt-2.5' : 'px-2 pt-1 gap-1.5')}>
         <div className="flex items-center gap-1.5">
-          <div className="bg-foreground/[0.04] hover:bg-foreground/[0.06] focus-within:bg-foreground/[0.065] focus-within:border-border/80 relative flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-full border border-transparent px-2.5 transition-colors">
+          <div
+            className={cn(
+              'bg-foreground/[0.04] hover:bg-foreground/[0.06] focus-within:bg-foreground/[0.065] focus-within:border-border/80 relative flex min-w-0 flex-1 items-center gap-1.5 rounded-full border border-transparent px-3 transition-colors',
+              mobileHome ? 'h-9' : 'h-8 px-2.5',
+            )}
+          >
             <Search className="text-muted-foreground/60 size-3.5 shrink-0" />
             <input
               value={filter}
@@ -813,7 +893,7 @@ export function SessionSidebar({
                   setFilter('')
                 }
               }}
-              placeholder="搜索工作区…"
+              placeholder="搜索项目或工作区…"
               aria-label="筛选工作区"
               className="text-foreground placeholder:text-muted-foreground/60 min-w-0 flex-1 bg-transparent text-[16px] sm:text-[12.5px] outline-none"
             />
@@ -827,63 +907,73 @@ export function SessionSidebar({
                 <X className="size-3" />
               </button>
             ) : (
-              <Hint label="命令面板" shortcut="⌘K" side="bottom">
-                <button
-                  type="button"
-                  onClick={openCommandPalette}
-                  aria-label="打开命令面板"
-                  className="bg-foreground/[0.06] text-muted-foreground/75 hover:bg-foreground/[0.12] hover:text-foreground inline-flex h-[18px] shrink-0 items-center rounded-full px-1.5 font-mono text-[10px] leading-none transition-colors"
-                >
-                  ⌘K
-                </button>
-              </Hint>
+              !mobileHome && (
+                <Hint label="命令面板" shortcut="⌘K" side="bottom">
+                  <button
+                    type="button"
+                    onClick={openCommandPalette}
+                    aria-label="打开命令面板"
+                    className="bg-foreground/[0.06] text-muted-foreground/75 hover:bg-foreground/[0.12] hover:text-foreground inline-flex h-[18px] shrink-0 items-center rounded-full px-1.5 font-mono text-[10px] leading-none transition-colors"
+                  >
+                    ⌘K
+                  </button>
+                </Hint>
+              )
             )}
           </div>
 
-          <Hint label="新建 / 接入" side="bottom">
-            <button
-              type="button"
-              onClick={() => {
-                if (mobile) onAfterSelect?.()
-                openNewSessionDialog()
-              }}
-              aria-label="新建会话"
-              className="bg-white/90 hover:bg-white dark:bg-white/[0.07] dark:hover:bg-white/[0.13] text-foreground border-black/[0.08] dark:border-white/[0.08] flex size-8 shrink-0 items-center justify-center rounded-full border shadow-2xs dark:shadow-none transition-colors"
-            >
-              <Plus className="size-3.5" />
-            </button>
-          </Hint>
+          {!mobileHome && (
+            <Hint label="新建 / 接入" side="bottom">
+              <button
+                type="button"
+                onClick={() => {
+                  if (mobile) onAfterSelect?.()
+                  openNewSessionDialog()
+                }}
+                aria-label="新建会话"
+                className="bg-white/90 hover:bg-white dark:bg-white/[0.07] dark:hover:bg-white/[0.13] text-foreground border-black/[0.08] dark:border-white/[0.08] flex size-8 shrink-0 items-center justify-center rounded-full border shadow-2xs dark:shadow-none transition-colors"
+              >
+                <Plus className="size-3.5" />
+              </button>
+            </Hint>
+          )}
         </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            paneStore.setMainMode(pane.mainMode === 'overview' ? 'workbench' : 'overview')
-            if (mobile) onAfterSelect?.()
-          }}
-          aria-pressed={pane.mainMode === 'overview'}
-          className={cn(
-            'flex h-8 w-full items-center gap-2 rounded-[8px] px-2.5 text-[13px] transition-colors',
-            pane.mainMode === 'overview'
-              ? 'bg-[var(--onyx-selected)] text-foreground font-medium'
-              : 'text-muted-foreground hover:bg-[var(--onyx-selected)]/65 hover:text-foreground',
-          )}
-        >
-          <LayoutGrid className="size-3.5 shrink-0" />
-          <span>总览</span>
-          <span className="ml-auto flex items-center gap-1.5">
-            {(needsYou || doneSomewhere) && (
-              <span
-                className={cn('size-1.5 shrink-0 rounded-full', needsYou && 'kore-blink')}
-                style={{ background: needsYou ? 'var(--st-waiting)' : 'var(--st-done)' }}
-                aria-label={needsYou ? '有会话需要你回复' : '有会话刚完成'}
-              />
+        {!mobileHome && (
+          <button
+            type="button"
+            onClick={() => {
+              if (onOpenOverview) {
+                onOpenOverview()
+              } else {
+                paneStore.setMainMode(pane.mainMode === 'overview' ? 'workbench' : 'overview')
+              }
+              if (mobile) onAfterSelect?.()
+            }}
+            aria-pressed={pane.mainMode === 'overview'}
+            className={cn(
+              'flex h-8 w-full items-center gap-2 rounded-[8px] px-2.5 text-[13px] transition-colors',
+              pane.mainMode === 'overview'
+                ? 'bg-[var(--onyx-selected)] text-foreground font-medium'
+                : 'text-muted-foreground hover:bg-[var(--onyx-selected)]/65 hover:text-foreground',
             )}
-            <span className="text-muted-foreground/65 font-mono text-[11px] tabular-nums">
-              {totalSessions}
+          >
+            <LayoutGrid className="size-3.5 shrink-0" />
+            <span>总览</span>
+            <span className="ml-auto flex items-center gap-1.5">
+              {(needsYou || doneSomewhere) && (
+                <span
+                  className={cn('size-1.5 shrink-0 rounded-full', needsYou && 'kore-blink')}
+                  style={{ background: needsYou ? 'var(--st-waiting)' : 'var(--st-done)' }}
+                  aria-label={needsYou ? '有会话需要你回复' : '有会话刚完成'}
+                />
+              )}
+              <span className="text-muted-foreground/65 font-mono text-[11px] tabular-nums">
+                {totalSessions}
+              </span>
             </span>
-          </span>
-        </button>
+          </button>
+        )}
 
         {/* Compact grouping toggle (按项目 | 按机器) + machine filter + Add Project */}
         <div className="flex items-center justify-between gap-1 pt-0.5">
@@ -980,7 +1070,7 @@ export function SessionSidebar({
       </div>
 
       {/* Scrollable Pinned Workspaces + Projects / Machines Workspaces list */}
-      <div className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+      <div className={cn('scrollbar-sleek min-h-0 flex-1 overflow-y-auto pb-2', mobileHome ? 'px-3.5' : 'px-2')}>
         {loading && !roster ? (
           <div className="flex flex-col gap-1.5 px-1 pt-1" aria-busy="true" aria-label="正在加载工作区列表">
             {[
@@ -1012,7 +1102,10 @@ export function SessionSidebar({
                 size="sm"
                 variant="outline"
                 className="h-7 text-xs"
-                onClick={() => paneStore.setMainMode('overview')}
+                onClick={() => {
+                  if (onOpenOverview) onOpenOverview()
+                  else paneStore.setMainMode('overview')
+                }}
               >
                 去总览
               </Button>
@@ -1056,13 +1149,19 @@ export function SessionSidebar({
                     <div key={proj.key} className="flex flex-col gap-0.5">
                       <div
                         data-menu-open={projMenuOpen ? 'true' : undefined}
-                        className="group/proj relative flex h-7 w-full items-center gap-1 rounded-[7px] px-1.5 transition-colors hover:bg-[var(--onyx-selected)]/55"
+                        className={cn(
+                          'group/proj relative flex w-full items-center gap-1 rounded-[7px] px-1.5 transition-colors hover:bg-[var(--onyx-selected)]/55',
+                          mobileHome ? 'h-9' : 'h-7',
+                        )}
                       >
                         <button
                           type="button"
                           onClick={() => projectsStore.toggleCollapse(proj.key)}
                           title={`${proj.name} · ${proj.nodeLabel} · ${proj.cwd}`}
-                          className="text-foreground/85 hover:text-foreground flex min-w-0 flex-1 items-center gap-1.5 text-left text-[12px] font-medium"
+                          className={cn(
+                            'text-foreground/85 hover:text-foreground flex min-w-0 flex-1 items-center gap-1.5 text-left font-medium',
+                            mobileHome ? 'text-[13.5px]' : 'text-[12px]',
+                          )}
                         >
                           <ChevronRight
                             className={cn(
@@ -1295,9 +1394,14 @@ export function SessionSidebar({
       </div>
 
       {/* Streamlined single-row Antigravity-style bottom utility bar */}
-      <div className="safe-bottom text-muted-foreground flex shrink-0 items-center gap-1 px-2 pt-1.5">
+        <div
+          className={cn(
+            'safe-bottom text-muted-foreground flex shrink-0 items-center gap-1 pt-1.5',
+            mobileHome ? 'border-border/40 border-t px-3.5 pb-1.5' : 'px-2',
+          )}
+        >
         <SettingsMenu placement="footer" />
-        {onOpenShortcuts && (
+        {onOpenShortcuts && !mobileHome && (
           <Hint label="快捷键" shortcut="⌘/" side="top">
             <button
               type="button"
