@@ -94,7 +94,7 @@ interface FsListEntry {
 }
 
 const UPLOAD_CHUNK = 49152
-const MAX_TEXTAREA_HEIGHT = 160
+const MAX_TEXTAREA_HEIGHT = 260
 
 function base64FromBytes(u8: Uint8Array): string {
   let s = ''

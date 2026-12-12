@@ -97,7 +97,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 TOKEN_FILE = os.environ.get("WB_TOKEN_FILE", os.path.join(HERE, ".token"))
 KORE_OPS_PATH = os.environ.get("KORE_OPS_PATH", os.path.join(os.path.dirname(HERE), "koreops.py"))
-MAX_BODY = 128 * 1024
+MAX_BODY = 16 * 1024 * 1024
 WVIEW_MAX = 12 * 1024 * 1024   # browser-window reverse proxy: cap one fetched response
 WVIEW_TTL = 12 * 3600          # a wview ticket's lifetime (seconds)
 # The dashboard page itself: only kore may frame it (a proxied page must never frame the
@@ -584,7 +584,7 @@ def _agents_register(node_ip: str, agent_url: str, sessions: list,
 # nothing that can outlive a connection and leak. The cap is the whole admission
 # control, and it is checked before any stream header goes out so an over-limit client
 # gets an ordinary JSON 503 instead of half a stream.
-MAX_STREAMS = int(os.environ.get("WB_MAX_STREAMS", "8"))
+MAX_STREAMS = int(os.environ.get("WB_MAX_STREAMS", "32"))
 STREAM_TICK_S = 1.0          # target cadence of one capture
 # ROUND9 方案 C②：有人正在往这个 pane 里打字的时候，把这条流的节奏临时提到 ~0.13s。
 # 为什么要：1.0s 是「对面自己冒出来的输出」看得见的上界 —— 敲完回车、命令 300ms 后才打印
@@ -1103,14 +1103,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(out)
 
-    def _send_static(self, path: str, ctype: str, cache: str) -> None:
+    def _send_static(
+        self,
+        path: str,
+        ctype: str,
+        cache: str,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         """静态文件：进程内缓存 + 预压好的 gzip + ETag/If-None-Match 的 304。"""
         got = _static(path)
         if got is None:
             self._send(404, b'{"error":"not found"}', "application/json")
             return
         body, gz, etag = got
-        hdrs = PAGE_HEADERS if ctype.startswith("text/html") else None
+        hdrs = dict(PAGE_HEADERS) if ctype.startswith("text/html") else {}
+        if extra_headers:
+            hdrs.update(extra_headers)
         if etag and etag in (self.headers.get("If-None-Match") or ""):
             # 304 不带 body，也就不需要 Content-Length/Content-Encoding。
             self.send_response(304)
@@ -1118,7 +1126,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Cache-Control", cache)
             self.end_headers()
             return
-        self._send(200, body, ctype, cache=cache, etag=etag, gz=gz, headers=hdrs)
+        self._send(200, body, ctype, cache=cache, etag=etag, gz=gz, headers=hdrs or None)
 
     def _json(self, code: int, obj) -> None:
         self._send(code, json.dumps(obj, ensure_ascii=False).encode(),
@@ -1640,7 +1648,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # Two caps, and the smaller wins: MAX_STREAMS counts open pane feeds on this
         # board, `tap_max_streams` counts resident processes this board may hold on
         # somebody else's node. The second is the one that costs them something.
-        cap = min(MAX_STREAMS, int(koreops.policy().get("tap_max_streams", 8) or 8))
+        cap = min(MAX_STREAMS, int(koreops.policy().get("tap_max_streams", 32) or 32))
         with _stream_mu:
             if _streams_open >= cap:
                 self._json(503, {"ok": False, "open": _streams_open, "max": cap,
@@ -1829,7 +1837,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return iv if (iv is not None and 0 <= iv < 1000) else None
             win = _idx(window)
             pane_i = _idx(pane) if win is not None else None  # a pane needs a window
-            cap = min(MAX_STREAMS, int(koreops.policy().get("tap_max_streams", 8) or 8))
+            cap = min(MAX_STREAMS, int(koreops.policy().get("tap_max_streams", 32) or 32))
             # Decide and reserve UNDER the locks; send and spawn OUTSIDE them. send_json is a
             # blocking socket write — doing it while holding the process-global _stream_mu
             # (or subs_mu) would let one wedged client pin stream accounting board-wide.
@@ -2286,11 +2294,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._wview(path, parts.query)
                 return
             if path.startswith("/s/"):
-                # A share link's page: the same one-file app, which renders the share view
-                # for /s/<token>. The page itself grants nothing — every call it makes is
-                # checked against the token by the /api/share/ door below.
-                self._send_static(os.path.join(HERE, "index.html"),
-                                  "text/html; charset=utf-8", "no-cache")
+                # A share link's page: browsers receive the React SPA; CLI/Agent clients
+                # (Accept: text/markdown|text/plain|application/json, curl/python/fetch UA
+                # without text/html, or explicit ?format=md|json|txt) receive direct
+                # machine-readable Markdown or JSON via the same share token check.
+                self._share_entry_get(path, parts.query)
                 return
             if path.startswith("/api/share/"):
                 self._share_get(path, parts.query)
@@ -2522,14 +2530,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         node_ip, name = str(body.get("node_ip") or ""), str(body.get("name") or "")
         try:
-            # The session must be one this board may READ — the same gate a share's own
-            # reads will hit, checked now so a dead/unknown target never gets a link.
+            # The session must be one this board may READ — check tmux/pty status first,
+            # and also allow structured (chat-only) sessions that have no tmux pane.
             r = koreops.read_verb("status", node_ip, name, who=self._who())
-            if not r.get("ok") or not r.get("tmux"):   # status answers ok for a missing one
+            alive_ok = bool(r.get("ok") and r.get("tmux"))
+            if not alive_ok:
+                ch = koreops.chat_history(node_ip, name, limit=1)
+                if ch.get("ok") and ch.get("runtime") in ("structured", "native-pty", "tmux") and (
+                    ch.get("runtime") == "structured" or ch.get("transcript_bound")
+                ):
+                    alive_ok = True
+            if not alive_ok:
                 self._json(404, {"ok": False, "error": r.get("error") or "no such session"})
                 return
-            share = SHARES.create(node_ip, koreops.full_name(name), str(body.get("scope") or ""),
-                                  int(body.get("ttl_s") or 86400), str(body.get("label") or ""))
+            share = SHARES.create(
+                node_ip,
+                koreops.full_name(name),
+                str(body.get("scope") or ""),
+                int(body.get("ttl_s") or 86400),
+                str(body.get("label") or ""),
+                mode=str(body.get("mode") or "both"),
+                default_view=str(body.get("default_view") or ""),
+            )
         except (ValueError, TypeError) as exc:
             self._json(400, {"ok": False, "error": str(exc)})
             return
@@ -2538,45 +2560,312 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         self._json(200, {"ok": True, "share": share})
 
+    def _share_origin(self) -> str:
+        host = (self.headers.get("Host") or "").strip()
+        if not host:
+            return ""
+        proto = (self.headers.get("X-Forwarded-Proto") or "http").split(",", 1)[0].strip()
+        return f"{proto}://{host}"
+
+    def _share_wants_format(self, query: str, *, default_html: bool = False) -> str:
+        """Resolve desired output format ('html'|'md'|'json'|'txt') from ?format, Accept, UA."""
+        qs = parse_qs(query)
+        fmt = (qs.get("format", [""])[0] or "").strip().lower()
+        if fmt in ("md", "markdown"):
+            return "md"
+        if fmt in ("json",):
+            return "json"
+        if fmt in ("txt", "text", "plain"):
+            return "txt"
+        if fmt == "html":
+            return "html"
+
+        accept = (self.headers.get("Accept") or "").lower()
+        ua = (self.headers.get("User-Agent") or "").lower()
+        wants_html = "text/html" in accept or "application/xhtml+xml" in accept
+        if "text/markdown" in accept:
+            return "md"
+        if "application/json" in accept and not wants_html:
+            return "json"
+        if "text/plain" in accept and not wants_html:
+            return "txt" if not default_html else "md"
+        if default_html:
+            cli_ua = any(tok in ua for tok in (
+                "curl/", "wget/", "httpie/",
+                "claudebot", "anthropic", "openai", "codex", "antigravity",
+            ))
+            if cli_ua and not wants_html:
+                return "md"
+            return "html"
+        return "json"
+
+    def _share_entry_get(self, path: str, query: str) -> None:
+        """GET /s/<token>: serves the interactive SharePage to browsers, or direct Agent-friendly
+        Markdown/JSON when requested via Accept header, CLI User-Agent, or ?format=md|json|txt."""
+        token = path[len("/s/"):].split("/", 1)[0]
+        fmt = self._share_wants_format(query, default_html=True)
+        if fmt == "html":
+            # Keep backwards-compatible behavior: serve SPA shell without requiring token lookup
+            # here (SharePage fetches /api/share/<token> and renders a friendly expiry screen).
+            extra_headers = {}
+            if token:
+                extra_headers["X-Kore-Share-Api"] = f"/api/share/{token}"
+                extra_headers["Link"] = f"</api/share/{token}>; rel=\"describedby\""
+            self._send_static(
+                os.path.join(HERE, "index.html"),
+                "text/html; charset=utf-8",
+                "no-cache",
+                extra_headers=extra_headers or None,
+            )
+            return
+        rec = SHARES.lookup(token)
+        if rec is None:
+            if fmt == "json":
+                self._json(404, {"ok": False, "error": "share link is invalid or has expired"})
+            else:
+                self._send(404, b"# Share Link Invalid or Expired\n", "text/markdown; charset=utf-8")
+            return
+        self._share_export_response(rec, token, query, fmt=fmt)
+
     def _share_auth(self, path: str):
-        """(record, rest-of-path) for /api/share/<token>[/<rest>], or (None, "") after a 404.
+        """(record, token, rest-of-path) for /api/share/<token>[/<rest>], or (None, "", "") after 404.
         One answer for unknown, expired and revoked: a probe learns nothing."""
         tail = path[len("/api/share/"):]
         token, _, rest = tail.partition("/")
         rec = SHARES.lookup(token)
         if rec is None:
             self._json(404, {"ok": False, "error": "share link is invalid or has expired"})
-            return None, ""
-        return rec, rest
+            return None, "", ""
+        return rec, token, rest
 
     def _share_who(self, rec) -> str:
         return f"share:{rec['id']}:{self.client_address[0]}"
 
+    def _share_info_payload(self, rec: dict, token: str, *, include_live_meta: bool = True) -> dict:
+        labels = _labels_load()
+        eng = state_mod.bridge()
+        prefix = getattr(eng, "TMUX_PREFIX", "kore-")
+        key = f"{rec['node_ip']}/{rec['name']}"
+        display = (labels["sessions"].get(key) or {}).get("name") or (
+            rec["name"][len(prefix):] if rec["name"].startswith(prefix) else rec["name"])
+        node = (labels["nodes"].get(rec["node_ip"]) or {}).get("name") or rec["node_ip"]
+        can_chat = rec["scope"] == "chat"
+        can_r_chat = shares_mod.can_read_chat(rec)
+        can_r_term = shares_mod.can_read_terminal(rec)
+        api_path = f"/api/share/{token}"
+        endpoints: dict[str, str] = {
+            "info": api_path,
+            "export_md": f"{api_path}/export?format=md",
+            "export_json": f"{api_path}/export?format=json",
+        }
+        if can_r_chat:
+            endpoints["chat_history"] = f"{api_path}/chat?limit=80"
+            endpoints["chat_markdown"] = f"{api_path}/chat?limit=80&format=md"
+            endpoints["chat_delta"] = f"{api_path}/chat/delta?offset=0&inode=0"
+            endpoints["chat_subagent"] = f"{api_path}/chat/subagent?agent_id=<id>"
+        if can_r_term:
+            endpoints["terminal_read"] = f"{api_path}/read?ansi=0&lines=200"
+            endpoints["terminal_text"] = f"{api_path}/read?ansi=0&format=txt"
+        if can_chat:
+            endpoints["send"] = f"{api_path}/send"
+            endpoints["job"] = f"{api_path}/job?id=<job_id>"
+
+        provider = ""
+        runtime = ""
+        status = ""
+        transcript_bound: bool | None = None
+        if include_live_meta and can_r_chat:
+            try:
+                ch = koreops.chat_history(rec["node_ip"], rec["name"], limit=1)
+                if ch.get("ok"):
+                    provider = str(ch.get("provider") or "")
+                    runtime = str(ch.get("runtime") or "")
+                    status = str(ch.get("status") or "")
+                    transcript_bound = bool(ch.get("transcript_bound"))
+            except Exception:  # noqa: BLE001
+                pass
+        if include_live_meta and not status and can_r_term:
+            try:
+                st = koreops.read_verb("status", rec["node_ip"], rec["name"], who=self._share_who(rec))
+                if st.get("ok"):
+                    status = str(st.get("state") or "")
+            except Exception:  # noqa: BLE001
+                pass
+
+        guide_parts = [
+            f"Shared Kore session '{display}' on node '{node}' (mode={rec['mode']}, scope={rec['scope']}).",
+            "GET /export?format=md for a concise Markdown snapshot.",
+        ]
+        if can_r_chat:
+            guide_parts.append("GET /chat?limit=80 for structured ChatEvent v1 JSON (or &format=md); poll /chat/delta for updates.")
+        if can_r_term:
+            guide_parts.append("GET /read?ansi=0&format=txt for plain-text terminal screen.")
+        if can_chat:
+            guide_parts.append("POST /send with JSON {\"message\": \"...\", \"wait\": true} to send a prompt (multiline supported) and wait for reply.")
+
+        return {
+            "ok": True,
+            "schema_version": 2,
+            **SHARES.public(rec),
+            "session": display,
+            "node": node,
+            "can_chat": can_chat,
+            "can_read_chat": can_r_chat,
+            "can_read_terminal": can_r_term,
+            "provider": provider,
+            "runtime": runtime,
+            "status": status,
+            "transcript_bound": transcript_bound,
+            "endpoints": endpoints,
+            "agent_guide": " ".join(guide_parts),
+        }
+
+    def _share_export_response(self, rec: dict, token: str, query: str, *, fmt: str = "md") -> None:
+        qs = parse_qs(query)
+        limit = _qint((qs.get("limit") or ["80"])[0], 80, 1, 500)
+        lines = _qint((qs.get("lines") or ["200"])[0], 200, 1, 2000)
+        inc_think = (qs.get("include_thinking") or ["0"])[0] in ("1", "true", "yes")
+        info = self._share_info_payload(rec, token, include_live_meta=False)
+
+        chat_data: dict | None = None
+        term_data: dict | None = None
+        if shares_mod.can_read_chat(rec):
+            try:
+                ch = koreops.chat_history(rec["node_ip"], rec["name"], limit=limit)
+                if ch.get("ok"):
+                    chat_data = ch
+                    info["provider"] = str(ch.get("provider") or "")
+                    info["runtime"] = str(ch.get("runtime") or "")
+                    info["status"] = str(ch.get("status") or "")
+                    info["transcript_bound"] = bool(ch.get("transcript_bound"))
+            except koreops.KoreOpsError:
+                chat_data = None
+        if shares_mod.can_read_terminal(rec):
+            try:
+                tr = koreops.read_verb(
+                    "read", rec["node_ip"], rec["name"],
+                    who=self._share_who(rec), lines=lines, ansi=False, screen=False,
+                )
+                if tr.get("ok"):
+                    term_data = tr
+                    if not info["status"]:
+                        info["status"] = str(tr.get("state") or "")
+            except koreops.KoreOpsError:
+                term_data = None
+
+        if fmt == "json":
+            payload: dict = {**info}
+            if chat_data is not None:
+                payload["chat"] = chat_data
+            if term_data is not None:
+                payload["terminal"] = {
+                    k: term_data.get(k) for k in ("ok", "output", "cols", "rows", "state", "error")
+                }
+            self._json(200, payload)
+            return
+
+        origin = self._share_origin()
+        api_base = f"{origin}/api/share/{token}" if origin else f"/api/share/{token}"
+        md = shares_mod.render_share_markdown(
+            info,
+            chat_data=chat_data,
+            terminal_data=term_data,
+            api_base=api_base,
+            include_thinking=inc_think,
+        )
+        ctype = "text/plain; charset=utf-8" if fmt == "txt" else "text/markdown; charset=utf-8"
+        self._send(200, md.encode("utf-8"), ctype, headers={
+            "Cache-Control": "no-store",
+            "X-Kore-Share-Api": f"/api/share/{token}",
+            "X-Kore-Share-Mode": rec["mode"],
+            "X-Kore-Share-Scope": rec["scope"],
+        })
+
     def _share_get(self, path: str, query: str) -> None:
-        rec, rest = self._share_auth(path)
+        rec, token, rest = self._share_auth(path)
         if rec is None:
             return
+        qs = parse_qs(query)
+        one = lambda k, d="": (qs.get(k) or [d])[0]
         try:
             if rest == "":
-                # What this link is: enough for the page header and for an agent to learn
-                # its own capabilities. Never the board token, never other sessions.
-                labels = _labels_load()
-                eng = state_mod.bridge()
-                prefix = getattr(eng, "TMUX_PREFIX", "kore-")
-                key = f"{rec['node_ip']}/{rec['name']}"
-                display = (labels["sessions"].get(key) or {}).get("name") or (
-                    rec["name"][len(prefix):] if rec["name"].startswith(prefix) else rec["name"])
-                node = (labels["nodes"].get(rec["node_ip"]) or {}).get("name") or rec["node_ip"]
-                self._json(200, {"ok": True, **SHARES.public(rec), "session": display,
-                                 "node": node, "can_chat": rec["scope"] == "chat"})
+                fmt = self._share_wants_format(query, default_html=False)
+                if fmt in ("md", "txt"):
+                    self._share_export_response(rec, token, query, fmt=fmt)
+                    return
+                self._json(200, self._share_info_payload(rec, token))
+            elif rest == "export":
+                fmt = self._share_wants_format(query, default_html=False)
+                if not one("format") and "application/json" not in (self.headers.get("Accept") or "").lower():
+                    fmt = "md"
+                self._share_export_response(rec, token, query, fmt=fmt)
             elif rest == "read":
-                r = koreops.read_verb("read", rec["node_ip"], rec["name"], who=self._share_who(rec),
-                                      lines=200, ansi=parse_qs(query).get("ansi", ["1"])[0] != "0",
-                                      screen=True)
+                if not shares_mod.can_read_terminal(rec):
+                    self._json(403, {"ok": False, "refused": "this share link does not include terminal access"})
+                    return
+                fmt = self._share_wants_format(query, default_html=False)
+                lines = _qint(one("lines", "200"), 200, 1, 2000)
+                ansi = one("ansi", "1") != "0" and fmt == "json"
+                screen_only = one("screen", "1") != "0" and fmt == "json"
+                r = koreops.read_verb(
+                    "read", rec["node_ip"], rec["name"],
+                    who=self._share_who(rec), lines=lines, ansi=ansi, screen=screen_only,
+                )
+                if fmt in ("txt", "md"):
+                    txt = shares_mod.strip_ansi(str(r.get("output") or ""))
+                    if fmt == "md":
+                        txt = f"```text\n{txt.rstrip()}\n```\n"
+                        self._send(200, txt.encode("utf-8"), "text/markdown; charset=utf-8",
+                                   headers={"Cache-Control": "no-store"})
+                    else:
+                        self._send(200, txt.encode("utf-8"), "text/plain; charset=utf-8",
+                                   headers={"Cache-Control": "no-store"})
+                    return
                 self._json(200, {k: r.get(k) for k in ("ok", "output", "cols", "rows", "state",
                                                        "cursor_x", "cursor_y", "error")})
+            elif rest == "chat":
+                if not shares_mod.can_read_chat(rec):
+                    self._json(403, {"ok": False, "refused": "this share link does not include conversation access"})
+                    return
+                bo_raw = one("before_offset", "")
+                bo = _qint(bo_raw, 0, 0, 10_000_000_000) if bo_raw != "" else None
+                limit = _qint(one("limit", "80"), 80, 1, 500)
+                r = koreops.chat_history(rec["node_ip"], rec["name"], limit=limit, before_offset=bo)
+                fmt = self._share_wants_format(query, default_html=False)
+                if fmt in ("md", "txt"):
+                    inc_think = one("include_thinking", "0") in ("1", "true", "yes")
+                    md = shares_mod.render_chat_events_markdown(
+                        list(r.get("events") or []), include_thinking=inc_think,
+                    ) + "\n"
+                    ctype = "text/plain; charset=utf-8" if fmt == "txt" else "text/markdown; charset=utf-8"
+                    self._send(200, md.encode("utf-8"), ctype, headers={"Cache-Control": "no-store"})
+                    return
+                self._json(200, r)
+            elif rest == "chat/delta":
+                if not shares_mod.can_read_chat(rec):
+                    self._json(403, {"ok": False, "refused": "this share link does not include conversation access"})
+                    return
+                r = koreops.chat_delta(
+                    rec["node_ip"], rec["name"],
+                    offset=_qint(one("offset", "0"), 0, 0, 10_000_000_000),
+                    inode=_qint(one("inode", "0"), 0, 0, 10_000_000_000_000),
+                    after_seq=_qint(one("after_seq", "0"), 0, 0, 10_000_000_000),
+                )
+                self._json(200, r)
+            elif rest == "chat/subagent":
+                if not shares_mod.can_read_chat(rec):
+                    self._json(403, {"ok": False, "refused": "this share link does not include conversation access"})
+                    return
+                bo_raw = one("before_offset", "")
+                bo = _qint(bo_raw, 0, 0, 10_000_000_000) if bo_raw != "" else None
+                r = koreops.chat_subagent_history(
+                    rec["node_ip"], rec["name"], one("agent_id", ""),
+                    limit=_qint(one("limit", "80"), 80, 1, 500),
+                    before_offset=bo,
+                )
+                self._json(200, r)
             elif rest == "job":
-                j = koreops.job(parse_qs(query).get("id", [""])[0])
+                j = koreops.job(one("id", ""))
                 if not j or j.get("who", "").split(":")[:2] != ["share", rec["id"]]:
                     self._json(404, {"ok": False, "error": "no such job for this share"})
                     return
@@ -2600,10 +2889,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return out
 
     def _share_post(self, path: str, raw: bytes) -> None:
-        """POST /api/share/<token>/send {message, wait=true, timeout=600}: one line to the
-        agent. wait=true blocks until the turn settles and returns {reply, screen,
-        agent_state}; wait=false returns {job_id} at once (poll .../job?id=)."""
-        rec, rest = self._share_auth(path)
+        """POST /api/share/<token>/send {message|text, wait=true, timeout=600}: send a message
+        (single- or multi-line) to the shared session. wait=true waits until the turn settles and
+        returns {reply, chat_reply?, screen?, agent_state}; wait=false returns immediately."""
+        rec, _token, rest = self._share_auth(path)
         if rec is None:
             return
         if rest != "send":
@@ -2617,7 +2906,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             self._json(400, {"ok": False, "error": f"bad JSON body: {exc}"})
             return
-        msg = body.get("message") if isinstance(body, dict) else None
+        msg = (body.get("message") if isinstance(body, dict) else None)
+        if msg is None and isinstance(body, dict):
+            msg = body.get("text")
         if not isinstance(msg, str) or not msg.strip():
             self._json(400, {"ok": False, "error": "message must be a non-empty string"})
             return
@@ -2627,10 +2918,81 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         wait = body.get("wait", True) is not False
         timeout = max(10, min(int(body.get("timeout") or 600), 1800))
+
+        # Use unified chat_send for multiline prompts or chat-only shares (supports structured
+        # sessions, native-pty, and tmux bracketed-paste multiline delivery cleanly).
+        use_chat_send = ("\n" in msg) or (rec.get("mode") == "chat")
+        if not use_chat_send and shares_mod.can_read_chat(rec):
+            try:
+                ch_probe = koreops.chat_history(rec["node_ip"], rec["name"], limit=1)
+                if ch_probe.get("ok") and ch_probe.get("runtime") == "structured":
+                    use_chat_send = True
+            except Exception:  # noqa: BLE001
+                pass
+
+        if use_chat_send:
+            sent_at = time.time()
+            try:
+                res = koreops.chat_send(rec["node_ip"], rec["name"], msg, who=self._share_who(rec))
+            except koreops.KoreOpsError as exc:
+                self._json(403, {"ok": False, "refused": str(exc)})
+                return
+            if not res.get("ok"):
+                self._json(502, {"ok": False, "error": str(res.get("error") or "send failed")})
+                return
+            if not wait:
+                self._json(202, {"ok": True, "done": False, "runtime": res.get("runtime", "")})
+                return
+            deadline = time.time() + timeout
+            seen_busy = False
+            last_status = "busy"
+            chat_reply = ""
+            while time.time() < deadline:
+                time.sleep(1.2)
+                try:
+                    ch = koreops.chat_history(rec["node_ip"], rec["name"], limit=20)
+                except Exception:  # noqa: BLE001
+                    continue
+                if not ch.get("ok"):
+                    continue
+                st = str(ch.get("status") or "idle")
+                last_status = st
+                evs = list(ch.get("events") or [])
+                reply_cand = shares_mod.extract_latest_assistant_reply(evs, after_ts=sent_at)
+                if st == "busy":
+                    seen_busy = True
+                if st == "waiting":
+                    chat_reply = reply_cand
+                    break
+                if st == "idle" and (reply_cand or (seen_busy and time.time() - sent_at > 2.5) or time.time() - sent_at > 6.0):
+                    chat_reply = reply_cand
+                    break
+            screen = ""
+            if shares_mod.can_read_terminal(rec):
+                try:
+                    tr = koreops.read_verb(
+                        "read", rec["node_ip"], rec["name"],
+                        who=self._share_who(rec), lines=200, ansi=False, screen=False,
+                    )
+                    if tr.get("ok"):
+                        screen = str(tr.get("output") or "")
+                except Exception:  # noqa: BLE001
+                    pass
+            out_resp: dict = {
+                "ok": True,
+                "done": last_status != "busy",
+                "agent_state": last_status,
+                "reply": chat_reply or (shares_mod.reply_after(screen, msg) if screen else ""),
+            }
+            if chat_reply:
+                out_resp["chat_reply"] = chat_reply
+            if screen:
+                out_resp["screen"] = screen
+            self._json(200, out_resp)
+            return
+
         try:
-            # The SAME write door as the board's own send: koreops validates (one line, size
-            # cap, protected sessions, deny_nodes), rate-limits and audits it, with `who`
-            # naming this share — so the ledger says which link said what.
+            # Backwards-compatible single-line tmux write door with job tracking.
             j = koreops.submit("send", rec["node_ip"], rec["name"], who=self._share_who(rec),
                                message=msg, wait=True, timeout=timeout)
         except koreops.KoreOpsError as exc:
@@ -2644,11 +3006,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not wait or not jid:
             self._json(202, {"ok": True, "job_id": jid})
             return
+        sent_at = time.time()
         deadline = time.time() + timeout + 30
         while time.time() < deadline:
             cur = koreops.job(jid)
             if cur and cur.get("state") in ("done", "failed"):
-                self._json(200, self._share_job_view({**cur, "_message": msg}))
+                view = self._share_job_view({**cur, "_message": msg})
+                if shares_mod.can_read_chat(rec):
+                    try:
+                        ch = koreops.chat_history(rec["node_ip"], rec["name"], limit=20)
+                        if ch.get("ok"):
+                            cr = shares_mod.extract_latest_assistant_reply(
+                                list(ch.get("events") or []), after_ts=sent_at,
+                            )
+                            if cr:
+                                view["chat_reply"] = cr
+                                view["reply"] = cr
+                    except Exception:  # noqa: BLE001
+                        pass
+                self._json(200, view)
                 return
             time.sleep(1.0)
         self._json(200, {"ok": True, "job_id": jid, "done": False,

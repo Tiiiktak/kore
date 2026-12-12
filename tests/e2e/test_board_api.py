@@ -178,3 +178,47 @@ def test_share_link_scopes_expiry_and_revoke(b):
 def test_share_page_is_served_without_a_board_token(b):
     s, raw = b.req("GET", "/s/anything", auth=False)
     assert s == 200 and b"<div id=\"root\"" in raw
+
+
+def test_share_modes_and_agent_friendly_endpoints(b):
+    b.new_session("shared2", cwd=os.path.join(b.tmp, "work"), cmd="cat")
+
+    # 1. Dual-mode share exposes discovery schema, chat, terminal, and Markdown export
+    s, d = b.post(
+        "/api/kore/shares",
+        {"node_ip": NODE, "name": "shared2", "scope": "read", "mode": "both", "ttl_s": 3600},
+    )
+    assert s == 200
+    tok = d["share"]["token"]
+    s, info = b.get(f"/api/share/{tok}", auth=False)
+    assert s == 200
+    assert info["schema_version"] == 2
+    assert info["mode"] == "both"
+    assert info["can_read_chat"] is True and info["can_read_terminal"] is True
+    assert "export_md" in info["endpoints"] and "chat_history" in info["endpoints"]
+    assert "agent_guide" in info
+
+    s, raw_md = b.req("GET", f"/s/{tok}?format=md", auth=False)
+    assert s == 200 and b"# Kore Shared Session:" in raw_md
+
+    s, raw_txt = b.req("GET", f"/api/share/{tok}/read?ansi=0&format=txt", auth=False)
+    assert s == 200
+
+    # 2. Terminal-only share refuses /chat; Chat-only share refuses /read
+    s, d_term = b.post(
+        "/api/kore/shares",
+        {"node_ip": NODE, "name": "shared2", "scope": "read", "mode": "terminal", "ttl_s": 3600},
+    )
+    assert s == 200
+    tok_term = d_term["share"]["token"]
+    assert b.get(f"/api/share/{tok_term}/chat", auth=False)[0] == 403
+    assert b.get(f"/api/share/{tok_term}/read", auth=False)[0] == 200
+
+    s, d_chat = b.post(
+        "/api/kore/shares",
+        {"node_ip": NODE, "name": "shared2", "scope": "read", "mode": "chat", "ttl_s": 3600},
+    )
+    assert s == 200
+    tok_chat = d_chat["share"]["token"]
+    assert b.get(f"/api/share/{tok_chat}/read", auth=False)[0] == 403
+    assert b.get(f"/api/share/{tok_chat}/chat", auth=False)[0] == 200

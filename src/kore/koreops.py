@@ -184,12 +184,12 @@ DEFAULT_POLICY: dict[str, Any] = {
     # 41-45KB on the two live panes (vs 23-32KB with the codes stripped); a per-tick
     # repaint of the visible screen alone is 1.3-3.8KB, which is why the stream sends
     # history once and repaints the screen after that.
-    "term_lines": 400,
+    "term_lines": 2000,
     # Hard cap on one term payload. The ANSI text does NOT go through bridge's clean()
     # (that is the function that strips the escape codes), so its 20000-char clip does not
     # apply here and this is the only thing standing between a 100k-line scrollback and
     # the browser. Trimmed from the FRONT: the newest lines are the ones being looked at.
-    "term_max_bytes": 262144,
+    "term_max_bytes": 1048576,
     # One `sh()` round trip's budget for the term capture (has-session + display-message
     # + up to two capture-panes). Same order as bridge's own 20s capture timeout.
     "term_capture_timeout_s": 20,
@@ -208,10 +208,10 @@ DEFAULT_POLICY: dict[str, Any] = {
     # would mean either "typing stops after 20 characters" or "twenty real writes a minute
     # becomes six hundred". Coalesced batches, not raw keys: the browser sends one POST
     # per ~25ms of typing, so 600/min is roughly ten seconds of held-down autorepeat.
-    "max_input_per_minute": 600,
-    # Codepoints per batch. A paste arrives as one `onData` string; this is what stops a
-    # 2MB clipboard from becoming one tmux command line.
-    "max_input_codepoints": 512,
+    "max_input_per_minute": 2400,
+    # Codepoints per batch. Large pastes are chunked client-side and delivered via tmux
+    # paste-buffer on the backend, so generous batches avoid artificial stalls/refusals.
+    "max_input_codepoints": 16384,
     # The keystroke audit is its own file (state/ccops/input.jsonl) with its own cap, NOT
     # log.jsonl. Reason: `_rate_ok()` counts real writes inside the last 400 audit rows,
     # and keyboard-rate rows would push them out of that window — the rate limit would
@@ -231,7 +231,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     # Its own minute budget, separate from both `max_per_minute` (20 real writes) and
     # `max_input_per_minute` (600 keystroke batches). A window drag coalesces client-side
     # to one request per ~250ms of quiet, so 60/min is a minute of continuous resizing.
-    "max_resize_per_minute": 60,
+    "max_resize_per_minute": 240,
     # ---- `tap`: the byte stream (tmux control mode), read side ------------------------
     # A capture-pane poll on a tick had visible lag (far read ~21-23ms, but the tick was
     # 1000ms idle / 130ms typing — the lag was the tick, not the node). A control-mode
@@ -242,16 +242,16 @@ DEFAULT_POLICY: dict[str, Any] = {
     # write door, because that is a write.
     # Scrollback in the first paint. Same number and the same reason as `term_lines`:
     # 400 ANSI lines measured 41-45KB on the two live panes.
-    "tap_hist_lines": 400,
+    "tap_hist_lines": 2000,
     # What one `pull()` may hand back. The byte stream is not clean()ed and not clipped
     # anywhere else, so this is the only thing between `yes` in a pane and the browser.
     # Overflow is NOT truncated in the middle (half an escape sequence corrupts the
     # emulator for good) — the tap drops the backlog and repaints the screen instead.
-    "tap_chunk_max_bytes": 262144,
+    "tap_chunk_max_bytes": 1048576,
     # Concurrent taps, i.e. remote `tmux -C` processes this board may hold open at once.
     # Each one is a resident process on somebody else's node: that is the cost the poll
     # tick did not have, and this is the cap on it.
-    "tap_max_streams": 8,
+    "tap_max_streams": 32,
     # How long `pull()` waits for the first byte before coming back empty. Not a latency
     # knob (a byte returns the instant it arrives) — it is the heartbeat period: every
     # empty pull writes one `h` line down the pipe, and a reader that has gone away turns
@@ -259,8 +259,8 @@ DEFAULT_POLICY: dict[str, Any] = {
     # timer deciding when a tap is stale, because the pipe already knows.
     "tap_pull_wait_s": 2.0,
     "cwd_roots": ["/data", "/root", "/tmp", "/home"],
-    "max_message_bytes": 16384,
-    "max_per_minute": 20,
+    "max_message_bytes": 2097152,
+    "max_per_minute": 120,
     # A read costs ~20ms on the resident read agent, so this TTL's job is only to collapse
     # the N viewers of ONE pane into one round trip per tick — and the SSE stream polls at
     # ~0.8s, so a TTL at or above that would serve the second viewer a frame that is a whole
@@ -3826,6 +3826,55 @@ def _send_bytes_cmd(full: str, raw: bytes, window: int | None = None, pane: int 
             f"{{ k=\"$(printf '%b' '{octs}X')\"; tmux send-keys -t {tgt} -l -- \"${{k%X}}\"; }}; }}")
 
 
+def _tmux_paste_raw_bytes(
+    br: Any,
+    node_ip: str,
+    full: str,
+    raw: bytes,
+    window: int | None = None,
+    pane: int | None = None,
+    timeout_s: int = 25,
+) -> dict[str, Any]:
+    """Deliver arbitrary-length raw terminal bytes to tmux via load-buffer + paste-buffer.
+
+    Avoids shell MAX_ARG_STRLEN limits when pasting multi-KB payloads while preserving
+    exact raw bytes (UTF-8, newlines, bracketed-paste sequences from xterm.js).
+    """
+    tgt = _tgt(full, window, pane)
+    buf_name = f"kore_in_{os.getpid()}_{int(time.time() * 1000) % 100000}"
+    chunk_raw = 24576  # 24 KiB raw -> ~32 KiB base64, safely under 128 KiB MAX_ARG_STRLEN
+    if len(raw) <= chunk_raw:
+        b64 = base64.b64encode(raw).decode("ascii")
+        cmd = (
+            f"python3 -I -c 'import base64,subprocess,sys; "
+            f"p=subprocess.run([\"tmux\",\"load-buffer\",\"-b\",sys.argv[1],\"-\"], "
+            f"input=base64.b64decode(sys.argv[2])); sys.exit(p.returncode)' "
+            f"{buf_name} {b64} && tmux paste-buffer -d -b {buf_name} -t {tgt}"
+        )
+        return br.sh(node_ip, cmd, timeout_s)
+    first = True
+    for i in range(0, len(raw), chunk_raw):
+        b64 = base64.b64encode(raw[i:i + chunk_raw]).decode("ascii")
+        cmd = (
+            f"python3 -I -c 'import base64,subprocess,sys; "
+            f"p=subprocess.run([\"tmux\",\"load-buffer\",\"-b\",sys.argv[1],\"-\"], "
+            f"input=base64.b64decode(sys.argv[2])); sys.exit(p.returncode)' "
+            f"{buf_name} {b64}"
+        ) if first else (
+            f"python3 -I -c 'import base64,subprocess,sys; "
+            f"prev=subprocess.run([\"tmux\",\"show-buffer\",\"-b\",sys.argv[1]],capture_output=True).stdout; "
+            f"p=subprocess.run([\"tmux\",\"load-buffer\",\"-b\",sys.argv[1],\"-\"], "
+            f"input=prev+base64.b64decode(sys.argv[2])); sys.exit(p.returncode)' "
+            f"{buf_name} {b64}"
+        )
+        r = br.sh(node_ip, cmd, timeout_s)
+        if int(r.get("rc") or 0) != 0:
+            br.sh(node_ip, f"tmux delete-buffer -b {buf_name} 2>/dev/null || true", 10)
+            return r
+        first = False
+    return br.sh(node_ip, f"tmux paste-buffer -d -b {buf_name} -t {tgt}", timeout_s)
+
+
 def _input_apply(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dict[str, Any]:
     """Type validated codepoints into a pane and bring back the screen they produced.
 
@@ -3889,20 +3938,32 @@ def _input_apply(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dict[st
         except Exception:  # noqa: BLE001 - fall through to tmux
             pass
     if not bool(p.get("echo", True)):
+        timeout_s = int(pol.get("input_send_timeout_s", 20))
         with br.session_lock(node_ip, full):
-            r = br.sh(node_ip, _send_bytes_cmd(full, raw, window, pane),
-                      int(pol.get("input_send_timeout_s", 20)))
+            if len(raw) > 512:
+                r = _tmux_paste_raw_bytes(br, node_ip, full, raw, window, pane, timeout_s=max(timeout_s, 25))
+            else:
+                r = br.sh(node_ip, _send_bytes_cmd(full, raw, window, pane), timeout_s)
         rc = int(r.get("rc") or 0)
         err = (r.get("stderr") or "").strip()
         return {"ok": rc == 0, "echo": False, "screen_only": True,
                 "error": "" if rc == 0 else (err or f"tmux send-keys 退出码 {rc}")[:200],
                 "sent_codepoints": len([c for c in hx.split(" ") if c]),
                 "sent_bytes": len(raw)}
-    settle_cmd = f"{_send_bytes_cmd(full, raw, window, pane)}; sleep {settle:.3f}; "
-    with br.session_lock(node_ip, full):
-        r = br.sh(node_ip,
-                  _term_cmd(full, 0, True, settle=settle_cmd, window=window, pane=pane),
-                  int(pol.get("term_capture_timeout_s", 20)))
+    if len(raw) > 512:
+        with br.session_lock(node_ip, full):
+            r_in = _tmux_paste_raw_bytes(br, node_ip, full, raw, window, pane, timeout_s=25)
+            if int(r_in.get("rc") or 0) != 0:
+                return {"ok": False, "error": (r_in.get("stderr") or "tmux paste-buffer failed")[:200]}
+            r = br.sh(node_ip,
+                      _term_cmd(full, 0, True, settle=f"sleep {settle:.3f}; ", window=window, pane=pane),
+                      int(pol.get("term_capture_timeout_s", 20)))
+    else:
+        settle_cmd = f"{_send_bytes_cmd(full, raw, window, pane)}; sleep {settle:.3f}; "
+        with br.session_lock(node_ip, full):
+            r = br.sh(node_ip,
+                      _term_cmd(full, 0, True, settle=settle_cmd, window=window, pane=pane),
+                      int(pol.get("term_capture_timeout_s", 20)))
     res = _term_parse(br, node_ip, full, r.get("stdout") or "", r.get("stderr") or "",
                       True, int(pol.get("term_max_bytes", 262144)))
     res["sent_codepoints"] = len(hx.split(" "))
@@ -4596,7 +4657,7 @@ def _validate_params(pol: dict[str, Any], verb: str, params: dict[str, Any]) -> 
                 vs = str(v)
                 if not re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$", ks):
                     raise KoreOpsError(f"refused: invalid env var name {ks!r}")
-                if len(vs) > 1024 or any(c in vs for c in "\x00\r\n"):
+                if len(vs) > 8192 or any(c in vs for c in "\x00\r\n"):
                     raise KoreOpsError(f"refused: invalid env value for {ks!r}")
                 env_clean[ks] = vs
         clean = {"cwd": cwd, "role": role, "provider": provider, "runtime": runtime,
@@ -4608,7 +4669,7 @@ def _validate_params(pol: dict[str, Any], verb: str, params: dict[str, Any]) -> 
         if not isinstance(msg, str) or not msg.strip():
             raise KoreOpsError("refused: empty message")
         nbytes = len(msg.encode("utf-8"))
-        cap = int(pol.get("max_message_bytes", 16384))
+        cap = int(pol.get("max_message_bytes", 2097152))
         if nbytes > cap:
             raise KoreOpsError(f"refused: message is {nbytes}B, limit is {cap}B")
         if "\n" in msg:
@@ -4634,7 +4695,7 @@ def _validate_params(pol: dict[str, Any], verb: str, params: dict[str, Any]) -> 
                 f"refused: hex {hx[:40]!r} must be space-separated lowercase codepoints "
                 f"matching {HEX_RE.pattern}")
         cps = hx.split(" ")
-        cap = int(pol.get("max_input_codepoints", 512))
+        cap = int(pol.get("max_input_codepoints", 16384))
         if len(cps) > cap:
             raise KoreOpsError(f"refused: {len(cps)} codepoints in one batch, limit is {cap}")
         for c in cps:
@@ -5286,7 +5347,7 @@ def submit(verb: str, node_ip: str, name: str, *, who: str = "unknown",
     except KoreOpsError as exc:
         refuse(str(exc))
         raise  # unreachable; keeps type checkers honest
-    ok, recent = _rate_ok(int(pol.get("max_per_minute", 20)))
+    ok, recent = _rate_ok(int(pol.get("max_per_minute", 120)))
     if not ok:
         refuse(f"refused: rate limit — {recent} kore writes in the last 60s")
 
@@ -5420,7 +5481,7 @@ def input_keys(node_ip: str, name: str, *, hex_keys: str,
     except KoreOpsError as exc:
         refuse(str(exc))
         raise  # unreachable; keeps type checkers honest
-    ok, recent = _input_rate_ok(int(pol.get("max_input_per_minute", 600)))
+    ok, recent = _input_rate_ok(int(pol.get("max_input_per_minute", 2400)))
     if not ok:
         refuse(f"refused: input rate limit — {recent} keystroke batches in the last 60s")
     res = _agent_call("input", node_ip, name, clean)
@@ -5471,7 +5532,7 @@ def resize_window(node_ip: str, name: str, *, cols: int, rows: int, auto: bool =
     except KoreOpsError as exc:
         refuse(str(exc))
         raise  # unreachable; keeps type checkers honest
-    ok, recent = _resize_rate_ok(int(pol.get("max_resize_per_minute", 60)))
+    ok, recent = _resize_rate_ok(int(pol.get("max_resize_per_minute", 240)))
     if not ok:
         refuse(f"refused: resize rate limit — {recent} resizes in the last 60s")
     res = _agent_call("resize", node_ip, name, clean)
@@ -5511,7 +5572,7 @@ def manage_window(node_ip: str, name: str, *, action: str, window: int | None = 
     except KoreOpsError as exc:
         refuse(str(exc))
         raise  # unreachable; keeps type checkers honest
-    ok, recent = _resize_rate_ok(int(pol.get("max_resize_per_minute", 60)))
+    ok, recent = _resize_rate_ok(int(pol.get("max_resize_per_minute", 240)))
     if not ok:
         refuse(f"refused: manage rate limit — {recent} ops in the last 60s")
     res = _agent_call("manage", node_ip, name, clean)
@@ -5670,10 +5731,10 @@ def chat_send(
     if not isinstance(text, str) or not text.strip():
         raise KoreOpsError("refused: empty chat message")
     nbytes = len(text.encode("utf-8"))
-    cap = max(int(pol.get("max_message_bytes", 16384)), 65536)
+    cap = max(int(pol.get("max_message_bytes", 2097152)), 4 * 1024 * 1024)
     if nbytes > cap:
         raise KoreOpsError(f"refused: chat message is {nbytes}B, limit is {cap}B")
-    ok, recent = _rate_ok(int(pol.get("max_per_minute", 20)))
+    ok, recent = _rate_ok(int(pol.get("max_per_minute", 120)))
     if not ok:
         raise KoreOpsError(f"refused: rate limit — {recent} writes in the last 60s")
     res = _agent_call("chat", node_ip, name, {"op": "send", "text": text, "pane": str(pane or "")[:32]})

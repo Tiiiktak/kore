@@ -19,7 +19,7 @@ const COLS_MIN = 20
 const COLS_MAX = 400
 const ROWS_MIN = 5
 const ROWS_MAX = 200
-const PASTE_MAX = 2048
+const INPUT_BATCH_CODEPOINTS = 4096
 
 export interface TermSession {
   node_ip: string
@@ -178,7 +178,7 @@ export function createKoreTerminal(
     cursorStyle: 'block',
     cursorInactiveStyle: 'outline',
     disableStdin: true,
-    scrollback: 2000,
+    scrollback: 10000,
     fontSize: fontGet(),
     fontFamily: 'Monaco, Menlo, "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace',
     fontWeight: 400,
@@ -290,17 +290,13 @@ export function createKoreTerminal(
       onCtrl(false)
     }
     const cps = [...data]
-    if (cps.length > PASTE_MAX) {
-      say(`一批 ${cps.length} 字符超上限 ${PASTE_MAX}`)
-      return
-    }
-    if (wire === 'screen' && echoable(data)) term.write(data)
+    if (wire === 'screen' && echoable(data) && cps.length <= 256) term.write(data)
     for (const ch of cps) queue.push(ch.codePointAt(0)!.toString(16))
     flush()
   }
   function flush() {
-    if (sending || !queue.length || !s.writable || !focused) return
-    const batch = queue.splice(0, 256)
+    if (sending || !queue.length || !s.writable || disposed) return
+    const batch = queue.splice(0, INPUT_BATCH_CODEPOINTS)
     sending = true
     const tap = wire === 'bytes'
     kPost<any>('input', {

@@ -244,11 +244,15 @@ export async function setLabel(kind: 'node' | 'session', key: string, name: stri
 
 // ---- share links (owner side: board token) ---------------------------------------------
 export type ShareScope = 'read' | 'chat'
+export type ShareMode = 'both' | 'chat' | 'terminal'
+export type ShareView = 'chat' | 'terminal'
 export interface Share {
   id: string
   node_ip: string
   name: string
   scope: ShareScope
+  mode?: ShareMode
+  default_view?: ShareView
   label: string
   created_at: number
   expires_at: number
@@ -269,7 +273,14 @@ async function sharePost<T>(path: string, body: unknown): Promise<T> {
   return d as T
 }
 
-export const kShareCreate = (b: { node_ip: string; name: string; scope: ShareScope; ttl_s: number; label?: string }) =>
-  sharePost<{ ok: boolean; share: Share }>('/api/kore/shares', b).then((d) => d.share)
+export const kShareCreate = (b: {
+  node_ip: string
+  name: string
+  scope: ShareScope
+  ttl_s: number
+  label?: string
+  mode?: ShareMode
+  default_view?: ShareView
+}) => sharePost<{ ok: boolean; share: Share }>('/api/kore/shares', b).then((d) => d.share)
 
 export const kShareRevoke = (id: string) => sharePost<{ ok: boolean }>('/api/kore/shares/revoke', { id })

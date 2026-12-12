@@ -41,8 +41,8 @@
       "enabled": true,
       "actions": {"restart": true, "upgrade": true}
     },
-    "max_message_bytes": 16384,
-    "max_per_minute": 20,
+    "max_message_bytes": 2097152,
+    "max_per_minute": 120,
     "read_cache_s": 0.5,
     "roster_ttl_s": 20.0,
     "cluster_ttl_s": 6.0,

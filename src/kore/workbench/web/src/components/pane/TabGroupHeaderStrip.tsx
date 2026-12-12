@@ -584,19 +584,27 @@ export function TabGroupHeaderStrip({
           </div>
         )}
 
-        {activeTab?.kind === 'terminal' && (
+        {(activeTab?.kind === 'terminal' || activeTab?.kind === 'chat') && (
           <div className="flex items-center gap-0.5">
-            {!isEphemeral && <ShareMenu nodeIp={activeTab.node_ip} name={activeTab.name} />}
-            <Hint label="重连终端" side="bottom">
-              <button
-                type="button"
-                onClick={() => onReloadTerminal?.(activeTab.id)}
-                aria-label="重连终端"
-                className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors"
-              >
-                <RotateCw className="size-3.5" />
-              </button>
-            </Hint>
+            {!isEphemeral && (
+              <ShareMenu
+                nodeIp={activeTab.node_ip}
+                name={activeTab.name}
+                currentView={activeTab.kind === 'chat' ? 'chat' : 'terminal'}
+              />
+            )}
+            {activeTab.kind === 'terminal' && (
+              <Hint label="重连终端" side="bottom">
+                <button
+                  type="button"
+                  onClick={() => onReloadTerminal?.(activeTab.id)}
+                  aria-label="重连终端"
+                  className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors"
+                >
+                  <RotateCw className="size-3.5" />
+                </button>
+              </Hint>
+            )}
           </div>
         )}
 

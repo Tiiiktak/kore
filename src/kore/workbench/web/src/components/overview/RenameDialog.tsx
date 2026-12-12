@@ -58,7 +58,7 @@ export function RenameDialog({
           onChange={(e) => setName(e.target.value)}
           placeholder={target?.placeholder}
           autoFocus
-          maxLength={40}
+          maxLength={80}
           onKeyDown={(e) => e.key === 'Enter' && save()}
         />
         <DialogFooter>
