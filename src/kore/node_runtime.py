@@ -200,21 +200,32 @@ def _resolve_transcript_binding(
     }
 
 
+def _has_live_terminal_session(session: str) -> bool:
+    if not session:
+        return False
+    if pty_has(session):
+        return True
+    live = _live_tmux_sessions()
+    return bool(live and session in live)
+
+
 def _find_structured(session: str) -> dict[str, Any] | None:
     mgr = get_structured_manager()
     rec = mgr.get_session(session)
-    if rec is not None:
-        return rec
-    prefix = os.environ.get("KORE_BRIDGE_PREFIX", "kore-")
-    if prefix and session.startswith(prefix):
-        rec = mgr.get_session(session[len(prefix):])
-        if rec is not None:
-            return rec
-    elif prefix:
-        rec = mgr.get_session(prefix + session)
-        if rec is not None:
-            return rec
-    return None
+    if rec is None:
+        prefix = os.environ.get("KORE_BRIDGE_PREFIX", "kore-")
+        if prefix and session.startswith(prefix):
+            rec = mgr.get_session(session[len(prefix):])
+        elif prefix:
+            rec = mgr.get_session(prefix + session)
+    if rec is None:
+        return None
+    # Never let a dead/ended structured session record shadow a live tmux or native-pty session
+    # of the same name (e.g. user closed structured session and later launched a tmux session).
+    state = str(rec.get("state") or "").strip().lower()
+    if state in ("ended", "dead", "stopped") and _has_live_terminal_session(session):
+        return None
+    return rec
 
 
 def _structured_key(session: str) -> str:

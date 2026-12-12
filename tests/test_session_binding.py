@@ -1452,3 +1452,26 @@ def test_hook_write_state_clears_stale_identity_across_switches(tmp_path: Path):
     assert pane_rec2["agent"] == "claude"
     assert "transcript_path" not in pane_rec2
     assert "provider_session_id" not in pane_rec2
+
+
+def test_ended_structured_record_does_not_shadow_live_tmux_session(monkeypatch):
+    """An ended structured session must not shadow a live tmux session of the same name."""
+    from kore import node_runtime
+
+    class _FakeMgr:
+        def get_session(self, name: str):
+            if name == "kore-test":
+                return {"name": "kore-test", "provider": "antigravity", "state": "ended"}
+            return None
+
+    monkeypatch.setattr(node_runtime, "get_structured_manager", lambda: _FakeMgr())
+    monkeypatch.setattr(node_runtime, "pty_has", lambda s: False)
+
+    # When a live tmux session named kore-test exists, the ended structured record is ignored.
+    monkeypatch.setattr(node_runtime, "_live_tmux_sessions", lambda: {"kore-test"})
+    assert node_runtime._find_structured("kore-test") is None
+
+    # When no live tmux/pty session exists, the ended structured record remains viewable.
+    monkeypatch.setattr(node_runtime, "_live_tmux_sessions", lambda: set())
+    rec = node_runtime._find_structured("kore-test")
+    assert rec is not None and rec["state"] == "ended"
