@@ -344,6 +344,7 @@ export function Overview({
                   aria-label="切换机器筛选"
                   className="border-border/75 bg-card/85 hover:bg-accent/70 flex h-7 max-w-[148px] shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium text-foreground transition-colors"
                 >
+                  <Server className="size-3 shrink-0 text-muted-foreground" />
                   <span
                     className={cn(
                       'size-1.5 shrink-0 rounded-full',
@@ -451,9 +452,8 @@ export function Overview({
                     const key = sessKey(s)
                     const st = shownState(s)
                     const title = sessName(s, labels, prefix)
-                    const folder =
-                      (s.live_cwd ? s.live_cwd.split('/').filter(Boolean).pop() : '') ||
-                      nodeName(s.node_ip, nodes, labels)
+                    const cwdBase = s.live_cwd ? s.live_cwd.split('/').filter(Boolean).pop() || '' : ''
+                    const subtitle = cwdBase || nodeName(s.node_ip, nodes, labels)
                     return (
                       <div
                         key={`pin:${key}`}
@@ -473,8 +473,12 @@ export function Overview({
                             {title}
                           </div>
                           <div className="mt-1 flex items-center gap-1.5 text-[13px] text-muted-foreground/80">
-                            <Folder className="size-3.5 shrink-0 opacity-75" />
-                            <span className="truncate">{folder}</span>
+                            {cwdBase ? (
+                              <Folder className="size-3.5 shrink-0 opacity-75" />
+                            ) : (
+                              <Server className="size-3.5 shrink-0 opacity-75" />
+                            )}
+                            <span className="truncate">{subtitle}</span>
                           </div>
                         </div>
                         <div className="flex shrink-0 items-center gap-3">
@@ -563,7 +567,7 @@ export function Overview({
                                 !isClosed && 'rotate-90',
                               )}
                             />
-                            <Folder className="size-4 shrink-0 text-muted-foreground" />
+                            <Server className="size-3.5 shrink-0 text-muted-foreground" />
                             <span className="truncate">{nLabel}</span>
                           </button>
                           <button
@@ -1008,6 +1012,7 @@ function GroupHeader({
 }) {
   return (
     <div className="text-muted-foreground bg-card sticky top-0 z-[1] flex items-center gap-2 overflow-hidden px-4 pt-3.5 pb-1.5 text-[12px]">
+      <Server className="size-3.5 shrink-0 opacity-75" />
       {/* tinted role chip in the machine's colour, foreground text — legible in both themes */}
       <span
         className="text-foreground shrink-0 rounded px-1.5 py-0.5 text-[11px] font-semibold"

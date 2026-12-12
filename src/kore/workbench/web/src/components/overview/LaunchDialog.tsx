@@ -216,6 +216,7 @@ function MachinePills({
             )}
             title={`${label} (${ip})`}
           >
+            <Server className="size-3 shrink-0 opacity-70" />
             <span className="min-w-0 truncate">{label}</span>
             {info?.self && label !== '本机' && (
               <span

@@ -14,6 +14,7 @@ import {
   Pin,
   Plus,
   RotateCw,
+  Server,
   Terminal,
   X,
 } from 'lucide-react'
@@ -456,9 +457,10 @@ export function TabGroupHeaderStrip({
             {activeNode && (
               <>
                 <span
-                  className="text-muted-foreground/75 hidden shrink-0 items-center gap-1.5 sm:inline-flex"
+                  className="text-muted-foreground/75 hidden shrink-0 items-center gap-1 sm:inline-flex"
                   title={`${activeNode}${activeNodeIp ? ` (${activeNodeIp})` : ''}`}
                 >
+                  <Server className="size-3 shrink-0 opacity-65" />
                   {Object.keys(nodes).length > 1 && activeNodeColor && (
                     <span
                       className="size-1.5 shrink-0 rounded-full opacity-80"

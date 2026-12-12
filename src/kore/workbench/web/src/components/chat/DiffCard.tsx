@@ -212,7 +212,7 @@ function shortPathLabel(path: string): string {
 export function DiffCard({
   event,
   hunks: propHunks,
-  defaultOpen = true,
+  defaultOpen = false,
   onOpenFile,
   className,
 }: {

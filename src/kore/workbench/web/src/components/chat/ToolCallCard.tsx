@@ -1,6 +1,5 @@
 import { useMemo, useState } from 'react'
 import {
-  AlertCircle,
   Check,
   ChevronRight,
   Copy,
@@ -439,7 +438,7 @@ export function ToolCallCard({
   defaultOpen?: boolean
   className?: string
 }) {
-  const baseOpen = defaultOpen || !!result?.is_error
+  const baseOpen = defaultOpen
   const [override, setOverride] = useState<{ base: boolean; open: boolean } | null>(null)
   const open = override && override.base === baseOpen ? override.open : baseOpen
 
@@ -489,13 +488,17 @@ export function ToolCallCard({
       >
         <CategoryIcon
           category={presentation.category}
-          className={cn(
-            'size-3.5 shrink-0',
-            isError ? 'text-destructive/85' : 'text-chat-foreground-faint/80',
-          )}
+          className="size-3.5 shrink-0 text-chat-foreground-faint/80"
         />
 
-        <span className="shrink-0 text-[12.5px] text-chat-foreground-faint/90 transition-colors group-hover/tool-line:text-chat-foreground">
+        <span
+          className={cn(
+            'shrink-0 text-[12.5px] transition-colors',
+            isRunning
+              ? 'shimmer font-medium text-chat-foreground'
+              : 'text-chat-foreground-faint/90 group-hover/tool-line:text-chat-foreground',
+          )}
+        >
           {presentation.verb ?? start.name}
         </span>
 
@@ -518,7 +521,7 @@ export function ToolCallCard({
         )}
 
         <span className="ml-auto flex shrink-0 items-center gap-1.5 pl-1">
-          {nonZeroExit !== null && (
+          {open && nonZeroExit !== null && (
             <span className="rounded bg-destructive/12 px-1.5 py-0.5 font-mono text-[11.5px] font-medium tabular-nums text-destructive">
               exit {nonZeroExit}
             </span>
@@ -532,10 +535,8 @@ export function ToolCallCard({
 
           {isRunning ? (
             <Loader2 className="size-3.5 animate-spin text-chat-foreground-faint" />
-          ) : isError ? (
-            <AlertCircle className="size-4 text-destructive/85" />
           ) : (
-            <Check className="size-3.5 text-chat-foreground-faint/75" />
+            <Check className="size-3.5 text-chat-foreground-faint/65" />
           )}
 
           {hasDetail && (
@@ -648,11 +649,9 @@ export function ToolCallGroup({
   className?: string
 }) {
   const runningTools = tools.filter((t) => !toolResults[t.tool_id])
-  const errorCount = tools.filter((t) => toolResults[t.tool_id]?.is_error).length
   const hasRunning = runningTools.length > 0
-  const hasError = errorCount > 0
 
-  const baseOpen = defaultOpen || hasError
+  const baseOpen = defaultOpen
   const [override, setOverride] = useState<{ base: boolean; open: boolean } | null>(null)
   const open = override && override.base === baseOpen ? override.open : baseOpen
 
@@ -686,10 +685,7 @@ export function ToolCallGroup({
         />
         <CategoryIcon
           category={activeTool ? classifyTool(activeTool.name).category : primaryCategory}
-          className={cn(
-            'size-3.5 shrink-0',
-            hasError && !hasRunning ? 'text-destructive/80' : 'text-chat-foreground-faint',
-          )}
+          className="size-3.5 shrink-0 text-chat-foreground-faint"
         />
         <span
           className={cn(
@@ -708,12 +704,10 @@ export function ToolCallGroup({
           </span>
         )}
 
-        {!hasRunning && hasError && (
-          <span className="shrink-0 text-xs text-destructive/85">· {errorCount} 失败</span>
-        )}
-
-        {!hasRunning && !hasError && (
-          <Check className="size-3 shrink-0 text-chat-foreground-faint/75" />
+        {hasRunning ? (
+          <Loader2 className="ml-auto size-3.5 shrink-0 animate-spin text-chat-foreground-faint" />
+        ) : (
+          <Check className="ml-auto size-3 shrink-0 text-chat-foreground-faint/65" />
         )}
       </button>
 

@@ -1024,12 +1024,14 @@ export function SessionSidebar({
                         : 'text-muted-foreground hover:text-foreground',
                     )}
                   >
-                    {effectiveNodeFilter && (
+                    {effectiveNodeFilter ? (
                       <span
                         className="size-1.5 shrink-0 rounded-full"
                         style={{ background: nodes[effectiveNodeFilter]?.color }}
                         aria-hidden
                       />
+                    ) : (
+                      <Server className="size-3 shrink-0 opacity-70" />
                     )}
                     <span className="truncate">
                       {effectiveNodeFilter ? nodeName(effectiveNodeFilter, nodes, labels) : '全部机器'}
@@ -1349,14 +1351,13 @@ export function SessionSidebar({
                           !isCollapsed && 'rotate-90',
                         )}
                       />
-                      {nodeIps.length > 1 ? (
+                      <Server className="size-3.5 shrink-0 opacity-70" />
+                      {nodeIps.length > 1 && (
                         <span
                           className="size-1.5 shrink-0 rounded-full"
                           style={{ background: group.color }}
                           aria-hidden
                         />
-                      ) : (
-                        <Server className="size-3 shrink-0 opacity-65" />
                       )}
                       <span className="min-w-0 truncate text-left">{group.label}</span>
                       <span className="ml-auto flex shrink-0 items-center gap-1.5">
