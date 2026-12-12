@@ -672,6 +672,25 @@ def _read_state(session: str, pane_id: str = "") -> dict | None:
     return None
 
 
+def _infer_hook_agent(payload: dict, transcript_path: str) -> str:
+    """Infer agent provider from hook payload or transcript path."""
+    explicit = str(payload.get("agent") or payload.get("provider") or "").strip().lower()
+    if explicit:
+        if explicit in ("agy", "antigravity", "antigravity-cli"):
+            return "agy"
+        if explicit in ("codex", "openai-codex", "ducx"):
+            return "codex"
+        if explicit in ("claude", "claude-code", "claude_code"):
+            return "claude"
+        return explicit
+    tp = (transcript_path or "").replace("\\", "/").lower()
+    if "antigravity-cli/brain/" in tp or "/.system_generated/logs/transcript" in tp:
+        return "agy"
+    if "/.codex/sessions/" in tp or "/.ducx/sessions/" in tp:
+        return "codex"
+    return "claude"
+
+
 def write_state(
     session: str,
     state: str,
@@ -693,16 +712,40 @@ def write_state(
     prev_pane = _read_state(session, pane_id) if pane_id else prev_session
     prev = prev_pane or prev_session
 
+    prev_ended = bool(prev and str(prev.get("state") or "").strip().lower() == "ended")
+    eff_agent = agent or (str(prev.get("agent") or "claude") if (prev and not prev_ended) else "claude")
+    prev_agent = str(prev.get("agent") or "").strip().lower() if prev else ""
+    prev_tp = str(prev.get("transcript_path") or "").strip() if prev else ""
+    prev_sid = str(prev.get("provider_session_id") or "").strip() if prev else ""
+
+    # Never carry forward transcript/session identity across SessionStart, after a SessionEnd,
+    # across an agent switch (e.g. claude -> agy), or when a new transcript/session id arrives.
+    is_fresh_session = event == "SessionStart" or prev_ended
+    agent_changed = bool(prev_agent and eff_agent and prev_agent != eff_agent.lower())
+    tp_changed = bool(transcript_path and prev_tp and transcript_path != prev_tp)
+    sid_changed = bool(provider_session_id and prev_sid and provider_session_id != prev_sid)
+
     since = now
-    if prev and prev.get("state") == state and prev.get("since"):
+    if (
+        prev
+        and not is_fresh_session
+        and not agent_changed
+        and not tp_changed
+        and not sid_changed
+        and prev.get("state") == state
+        and prev.get("since")
+    ):
         since = prev["since"]   # keep the start time while the state holds
 
-    # Carry forward transcript binding for the same pane across hooks that omit it
-    # (e.g., Stop / Notification), while immediately updating on SessionStart / resume.
-    eff_sid = provider_session_id or (str(prev.get("provider_session_id") or "") if prev else "")
-    eff_tp = transcript_path or (str(prev.get("transcript_path") or "") if prev else "")
-    eff_cwd = cwd or (str(prev.get("cwd") or "") if prev else "")
-    eff_agent = agent or (str(prev.get("agent") or "claude") if prev else "claude")
+    # Carry forward transcript binding ONLY within the same active session & agent across
+    # hooks that omit it (e.g., Stop / Notification).
+    can_carry_sid = bool(prev) and not (is_fresh_session or agent_changed or tp_changed)
+    can_carry_tp = bool(prev) and not (is_fresh_session or agent_changed or sid_changed)
+    can_carry_cwd = bool(prev) and not (is_fresh_session or agent_changed)
+
+    eff_sid = provider_session_id or (prev_sid if can_carry_sid else "")
+    eff_tp = transcript_path or (prev_tp if can_carry_tp else "")
+    eff_cwd = cwd or (str(prev.get("cwd") or "") if can_carry_cwd else "")
 
     pane_entry: dict = {
         "state": state,
@@ -787,7 +830,7 @@ def _hook_work(event: str) -> None:
         provider_session_id = str(payload.get("session_id") or payload.get("sessionId") or "").strip()
         transcript_path = str(payload.get("transcript_path") or payload.get("transcriptPath") or "").strip()
         cwd = str(payload.get("cwd") or "").strip()
-        agent = str(payload.get("agent") or "claude").strip() or "claude"
+        agent = _infer_hook_agent(payload, transcript_path)
         write_state(
             session,
             state,

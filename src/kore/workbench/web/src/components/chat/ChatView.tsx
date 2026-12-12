@@ -20,6 +20,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import type {
+  ChatDeltaResponse,
   ChatEvent,
   FileChangeEvent,
   MediaAttachment,
@@ -29,6 +30,7 @@ import type {
 } from '@/lib/chat/events'
 import {
   chatKey,
+  classifyDeltaBindingChange,
   commitDelta,
   commitHistory,
   commitOlderHistory,
@@ -318,6 +320,7 @@ export function ChatView({
   const snappedRef = useRef(false)
   const programmaticScrollUntilRef = useRef(0)
   const pendingPrependAnchorRef = useRef<{ prevHeight: number; prevTop: number } | null>(null)
+  const rebindReloadingRef = useRef(false)
 
   const [cancelling, setCancelling] = useState(false)
   const [handoffing, setHandoffing] = useState(false)
@@ -367,14 +370,49 @@ export function ChatView({
           loading: false,
           error: err instanceof Error ? err.message : String(err),
         })
+      } finally {
+        rebindReloadingRef.current = false
       }
     },
     [key, nodeIp, name, pane],
   )
 
+  const handleDelta = useCallback(
+    (delta: Pick<ChatDeltaResponse, 'events'> & Partial<ChatDeltaResponse>) => {
+      const prev = getChatSession(key)
+      const { becameUnbound, rebound } = classifyDeltaBindingChange(prev, delta)
+      const newlyBoundLarge =
+        prev.transcriptBound === false &&
+        delta.transcript_bound === true &&
+        typeof delta.size === 'number' &&
+        typeof delta.offset === 'number' &&
+        delta.size > delta.offset
+
+      commitDelta(key, delta)
+
+      if (becameUnbound || rebound || newlyBoundLarge) {
+        setActiveSubagentId(null)
+        pendingPrependAnchorRef.current = null
+        stickBottomRef.current = true
+        snappedRef.current = false
+      }
+
+      if (
+        (rebound || newlyBoundLarge) &&
+        delta.transcript_bound !== false &&
+        !rebindReloadingRef.current
+      ) {
+        rebindReloadingRef.current = true
+        void loadInitialHistory(false)
+      }
+    },
+    [key, loadInitialHistory, setActiveSubagentId],
+  )
+
   // Fetch initial history only on first-ever load; cached sessions catch up via lightweight delta
   useEffect(() => {
     pendingPrependAnchorRef.current = null
+    rebindReloadingRef.current = false
     const cur = getChatSession(key)
     stickBottomRef.current = cur.pinnedBottom
 
@@ -387,7 +425,7 @@ export function ChatView({
         pane,
       })
         .then((delta) => {
-          if (!cancelled && delta.ok) commitDelta(key, delta)
+          if (!cancelled && delta.ok) handleDelta(delta)
         })
         .catch(() => {
           /* live subscription will retry */
@@ -398,7 +436,7 @@ export function ChatView({
     }
     void loadInitialHistory(false)
     return undefined
-  }, [key, nodeIp, name, pane, loadInitialHistory])
+  }, [key, nodeIp, name, pane, loadInitialHistory, handleDelta])
 
   // Real-time delta subscription while ChatView is visible AND initial tail cursor is established
   useEffect(() => {
@@ -420,11 +458,11 @@ export function ChatView({
         },
       },
       (delta) => {
-        commitDelta(key, delta)
+        handleDelta(delta)
       },
     )
     return unsub
-  }, [visible, session.initialized, key, nodeIp, name, pane])
+  }, [visible, session.initialized, key, nodeIp, name, pane, handleDelta])
 
   // Keep pinned to bottom whenever inner content or scroll viewport resizes
   useEffect(() => {
@@ -474,7 +512,7 @@ export function ChatView({
         pane,
       })
         .then((delta) => {
-          if (!cancelled && delta.ok) commitDelta(key, delta)
+          if (!cancelled && delta.ok) handleDelta(delta)
         })
         .catch(() => {
           /* live subscription will retry */
@@ -483,7 +521,7 @@ export function ChatView({
     return () => {
       cancelled = true
     }
-  }, [visible, key, nodeIp, name, pane])
+  }, [visible, key, nodeIp, name, pane, handleDelta])
 
   // Synchronously snap to bottom (or saved position) BEFORE browser paint on initial load,
   // session switch, or returning from Terminal view — eliminates any flash of old messages at top.

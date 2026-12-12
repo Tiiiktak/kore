@@ -1216,3 +1216,239 @@ def test_ducx_custom_codex_home_proc_fd_binding(tmp_path: Path):
     assert b.transcript_path == os.path.realpath(str(rollout))
     assert b.source == "proc_fd"
     assert b.verified is True
+
+
+def _write_fake_proc_stat_with_start(
+    proc_root: Path,
+    pid: int,
+    ppid: int,
+    comm: str,
+    argv: list[str],
+    start_ticks: int,
+    fds: list[Path] | None = None,
+) -> None:
+    _make_fake_proc(proc_root, pid, ppid, comm, argv, fds=fds)
+    # 20 fields after ')' so index 19 (field 22) is starttime in clock ticks.
+    fields = ["S", str(ppid)] + ["0"] * 17 + [str(start_ticks), "0"]
+    (proc_root / str(pid) / "stat").write_text(
+        f"{pid} ({comm}) {' '.join(fields)}\n",
+        encoding="utf-8",
+    )
+
+
+def test_stale_hook_older_than_restarted_agent_is_ignored(tmp_path: Path):
+    """Exiting an agent and starting a new one in the same pane must never bind the old hook."""
+    btime = 1700000000
+    clk_tck = int(os.sysconf("SC_CLK_TCK"))
+    proc_root = tmp_path / "fakeproc"
+    proc_root.mkdir(parents=True, exist_ok=True)
+    (proc_root / "stat").write_text(f"cpu  0 0 0 0\nbtime {btime}\n", encoding="utf-8")
+
+    # 1) AGY restarted at t=btime+2000 while stale hook is from t=btime+1000
+    brain_root = tmp_path / ".gemini" / "antigravity-cli" / "brain"
+    old_agy_cid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    old_agy_log = brain_root / old_agy_cid / ".system_generated" / "logs" / "transcript_full.jsonl"
+    _write_jsonl(old_agy_log, [{"type": "USER_INPUT", "content": "old agy session"}])
+
+    _write_fake_proc_stat_with_start(proc_root, 80000, 1, "bash", ["bash"], 100 * clk_tck)
+    _write_fake_proc_stat_with_start(proc_root, 80001, 80000, "agy", ["agy"], 2000 * clk_tck, fds=[])
+
+    snap_agy = PaneProcessSnapshot(
+        session="kore-rebind",
+        pane_id="%77",
+        pane_pid=80000,
+        command="agy",
+        live_cwd="/work/demo",
+        title="demo",
+        descendant_pids=(80000, 80001),
+        descendant_commands={80000: ["bash"], 80001: ["agy"]},
+    )
+    stale_agy_hook = {
+        "state": "idle",
+        "agent": "agy",
+        "pane_id": "%77",
+        "ts": float(btime + 1000),
+        "transcript_path": str(old_agy_log),
+        "cwd": "/work/demo",
+    }
+    b_stale_agy = resolve_pane_binding(
+        "kore-rebind",
+        snapshot=snap_agy,
+        hook_meta=stale_agy_hook,
+        extra_roots=[str(brain_root)],
+        proc_root=str(proc_root),
+    )
+    assert b_stale_agy.provider == "agy"
+    assert b_stale_agy.transcript_path == ""
+    assert b_stale_agy.source == "unbound"
+
+    # Fresh hook written AFTER new AGY started (plus a child helper started even later) IS accepted.
+    new_agy_cid = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+    new_agy_log = brain_root / new_agy_cid / ".system_generated" / "logs" / "transcript_full.jsonl"
+    _write_jsonl(new_agy_log, [{"type": "USER_INPUT", "content": "new agy session"}])
+    _write_fake_proc_stat_with_start(proc_root, 80002, 80001, "agy", ["agy", "--helper"], 2100 * clk_tck)
+    snap_agy_child = PaneProcessSnapshot(
+        session="kore-rebind",
+        pane_id="%77",
+        pane_pid=80000,
+        command="agy",
+        live_cwd="/work/demo",
+        title="demo",
+        descendant_pids=(80000, 80001, 80002),
+        descendant_commands={80000: ["bash"], 80001: ["agy"], 80002: ["agy", "--helper"]},
+    )
+    fresh_agy_hook = {
+        "state": "idle",
+        "agent": "agy",
+        "pane_id": "%77",
+        "ts": float(btime + 2050),
+        "transcript_path": str(new_agy_log),
+        "cwd": "/work/demo",
+    }
+    b_fresh_agy = resolve_pane_binding(
+        "kore-rebind",
+        snapshot=snap_agy_child,
+        hook_meta=fresh_agy_hook,
+        extra_roots=[str(brain_root)],
+        proc_root=str(proc_root),
+    )
+    assert b_fresh_agy.provider == "agy"
+    assert b_fresh_agy.provider_session_id == new_agy_cid
+    assert b_fresh_agy.transcript_path == os.path.realpath(str(new_agy_log))
+    assert b_fresh_agy.source == "hook_pane"
+
+    # 2) Codex/DUCX restarted before opening a new rollout file must ignore stale Codex hook.
+    codex_root = tmp_path / ".codex" / "sessions"
+    old_rollout = codex_root / "2026" / "12" / "12" / "rollout-old-01a26aaa.jsonl"
+    _write_jsonl(old_rollout, [{"type": "session_meta", "payload": {"id": "01a26aaa"}}])
+    _write_fake_proc_stat_with_start(proc_root, 80010, 80000, "codex", ["ducx"], 2500 * clk_tck, fds=[])
+    snap_codex = PaneProcessSnapshot(
+        session="kore-rebind",
+        pane_id="%77",
+        pane_pid=80000,
+        command="codex",
+        live_cwd="/work/demo",
+        title="demo",
+        descendant_pids=(80000, 80010),
+        descendant_commands={80000: ["bash"], 80010: ["ducx"]},
+    )
+    stale_codex_hook = {
+        "state": "idle",
+        "agent": "codex",
+        "pane_id": "%77",
+        "ts": float(btime + 1500),
+        "provider_session_id": "01a26aaa",
+        "transcript_path": str(old_rollout),
+        "cwd": "/work/demo",
+    }
+    b_stale_codex = resolve_pane_binding(
+        "kore-rebind",
+        snapshot=snap_codex,
+        hook_meta=stale_codex_hook,
+        extra_roots=[str(codex_root)],
+        proc_root=str(proc_root),
+    )
+    assert b_stale_codex.provider == "codex"
+    assert b_stale_codex.transcript_path == ""
+    assert b_stale_codex.source == "unbound"
+
+
+def test_chat_delta_unbound_resets_cursor_and_sets_compacted(monkeypatch, tmp_path: Path):
+    """When a previously bound chat session becomes unbound/shell, chat_delta resets cursor to 0."""
+    from kore import node_runtime
+
+    monkeypatch.setattr(node_runtime, "_find_structured", lambda s: None)
+    monkeypatch.setattr(node_runtime, "pty_has", lambda s: False)
+    monkeypatch.setattr(
+        node_runtime,
+        "_resolve_transcript_binding",
+        lambda session, **kw: {
+            "provider": "shell",
+            "provider_session_id": "",
+            "transcript_path": "",
+            "cwd": "/work/demo",
+            "state": "idle",
+            "pane_id": "%77",
+            "source": "proc_shell",
+            "verified": True,
+            "session_title": "",
+        },
+    )
+    monkeypatch.setattr(
+        node_runtime,
+        "inspect_tmux_pane",
+        lambda session, **kw: {
+            "status": "idle",
+            "spinner": None,
+            "terminal_draft": "",
+            "prompt_screen": None,
+            "permission_mode": "",
+            "context_pct": None,
+            "away": {"cmd": "bash", "shell": True},
+        },
+    )
+
+    res = node_runtime.chat_delta({"session": "kore-demo", "offset": 4096, "inode": 999})
+    assert res["ok"] is True
+    assert res["transcript_bound"] is False
+    assert res["provider"] == "shell"
+    assert res["offset"] == 0
+    assert res["inode"] == 0
+    assert res["compacted"] is True
+    assert res["events"] == []
+    assert res["subagents"] == []
+
+
+def test_hook_write_state_clears_stale_identity_across_switches(tmp_path: Path):
+    """kore-agent write_state must not leak old session_id/transcript across agent or session switches."""
+    import importlib.util
+
+    agent_path = os.path.join(SRC_DIR, "kore", "kore-agent.py")
+    spec = importlib.util.spec_from_file_location("kore_agent_test_mod", agent_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    state_dir = tmp_path / "agent-state"
+    mod.AGENT_STATE_DIR = str(state_dir)
+
+    # 1. Claude session writes state
+    mod.write_state(
+        "kore-switch",
+        "idle",
+        "Stop",
+        "stop",
+        pane_id="%9",
+        provider_session_id="claude-sid-old",
+        transcript_path="/opt/data/.claude/projects/-work-x/claude-sid-old.jsonl",
+        cwd="/work/x",
+        agent="claude",
+    )
+
+    # 2. AGY fires hook in same pane without provider_session_id -> must NOT inherit claude-sid-old
+    agy_tp = "/opt/data/.gemini/antigravity-cli/brain/agy-cid-new/.system_generated/logs/transcript_full.jsonl"
+    inferred = mod._infer_hook_agent({}, agy_tp)
+    assert inferred == "agy"
+    mod.write_state(
+        "kore-switch",
+        "idle",
+        "Stop",
+        "stop",
+        pane_id="%9",
+        provider_session_id="",
+        transcript_path=agy_tp,
+        cwd="/work/y",
+        agent=inferred,
+    )
+    pane_rec = json.loads((state_dir / "kore-switch__p9.json").read_text(encoding="utf-8"))
+    assert pane_rec["agent"] == "agy"
+    assert pane_rec["transcript_path"] == agy_tp
+    assert "provider_session_id" not in pane_rec
+
+    # 3. SessionEnd followed by SessionStart without transcript_path -> must NOT inherit old agy_tp
+    mod.write_state("kore-switch", "ended", "SessionEnd", "exit", pane_id="%9", agent="agy")
+    mod.write_state("kore-switch", "idle", "SessionStart", "start", pane_id="%9", agent="claude")
+    pane_rec2 = json.loads((state_dir / "kore-switch__p9.json").read_text(encoding="utf-8"))
+    assert pane_rec2["agent"] == "claude"
+    assert "transcript_path" not in pane_rec2
+    assert "provider_session_id" not in pane_rec2

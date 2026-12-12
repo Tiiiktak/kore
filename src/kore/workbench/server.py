@@ -2030,21 +2030,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         return
                     continue
                 evs = d.get("events") or []
-                new_off = int(d.get("offset") or cur_off)
-                new_ino = int(d.get("inode") or cur_ino)
+                raw_off = d.get("offset")
+                raw_ino = d.get("inode")
+                new_off = int(raw_off) if raw_off is not None else cur_off
+                new_ino = int(raw_ino) if raw_ino is not None else cur_ino
                 compacted = bool(d.get("compacted"))
                 status = str(d.get("status") or "idle")
                 meta_sig = json.dumps([
                     status, d.get("spinner"), d.get("terminal_draft"),
                     d.get("prompt_screen"), d.get("permission_mode"),
                     d.get("context_pct"), d.get("away"), d.get("transcript_bound"),
+                    d.get("provider"), d.get("runtime"),
                     d.get("provider_session_id"), d.get("binding_source"),
                     d.get("binding_verified"), d.get("session_title"),
                 ], ensure_ascii=False, sort_keys=True)
                 if evs or compacted or new_off != cur_off or new_ino != cur_ino or meta_sig != last_meta_sig:
+                    reset_stream = compacted or (d.get("transcript_bound") is False) or (new_ino != cur_ino)
                     cur_off, cur_ino = new_off, new_ino
                     last_meta_sig = meta_sig
-                    if evs:
+                    if reset_stream:
+                        cur_seq = int(evs[-1].get("seq") or 0) if evs else 0
+                    elif evs:
                         cur_seq = max(cur_seq, int(evs[-1].get("seq") or 0))
                     payload = {
                         "t": "chat_delta",
@@ -2062,6 +2068,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         "context_pct": d.get("context_pct"),
                         "away": d.get("away"),
                         "transcript_bound": d.get("transcript_bound"),
+                        "provider": d.get("provider"),
+                        "runtime": d.get("runtime"),
                         "provider_session_id": d.get("provider_session_id"),
                         "binding_source": d.get("binding_source"),
                         "binding_verified": d.get("binding_verified"),

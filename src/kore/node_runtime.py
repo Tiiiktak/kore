@@ -169,12 +169,30 @@ def _resolve_transcript_binding(
                 cwd_hint=cwd,
             )
 
+    hook_state_eff = "idle"
+    if binding.provider != "shell" and hook:
+        raw_hstate = str(hook.get("state") or "idle").strip().lower()
+        h_prov = str(hook.get("agent") or hook.get("provider") or "").strip().lower()
+        # Only trust hook state when it matches the live binding (not a stale/ended prior agent).
+        if (
+            raw_hstate in ("busy", "waiting", "idle")
+            and raw_hstate != "ended"
+            and (not h_prov or h_prov == binding.provider)
+            and (
+                binding.source == "hook_pane"
+                or not binding.provider_session_id
+                or not hook.get("provider_session_id")
+                or str(hook.get("provider_session_id")) == binding.provider_session_id
+            )
+        ):
+            hook_state_eff = raw_hstate
+
     return {
         "provider": binding.provider,
         "provider_session_id": binding.provider_session_id,
         "transcript_path": binding.transcript_path,
         "cwd": binding.cwd,
-        "state": "idle" if binding.provider == "shell" else str(hook.get("state") or "idle"),
+        "state": hook_state_eff,
         "pane_id": binding.pane_id,
         "source": binding.source,
         "verified": binding.verified,
@@ -362,6 +380,7 @@ def chat_delta(params: dict[str, Any]) -> dict[str, Any]:
     )
     tpath = bind["transcript_path"]
     if not tpath:
+        was_bound = offset > 0 or inode > 0
         return {
             "ok": True,
             "provider": bind["provider"],
@@ -371,11 +390,12 @@ def chat_delta(params: dict[str, Any]) -> dict[str, Any]:
             "binding_verified": bind["verified"],
             "pane_id": bind["pane_id"],
             "session_title": bind["session_title"],
+            "subagents": [],
             "events": [],
-            "offset": offset,
-            "inode": inode,
+            "offset": 0,
+            "inode": 0,
             "size": 0,
-            "compacted": False,
+            "compacted": was_bound,
             "status": probe["status"],
             "spinner": probe["spinner"],
             "terminal_draft": probe["terminal_draft"],
@@ -403,7 +423,7 @@ def chat_delta(params: dict[str, Any]) -> dict[str, Any]:
     res["binding_verified"] = bind["verified"]
     res["pane_id"] = bind["pane_id"]
     res["session_title"] = bind["session_title"]
-    if res.get("events"):
+    if res.get("events") or res.get("compacted"):
         res["subagents"] = list_session_subagents(bind["provider"], tpath)
     res["status"] = probe["status"]
     res["spinner"] = probe["spinner"]

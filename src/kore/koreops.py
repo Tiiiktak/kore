@@ -1939,15 +1939,92 @@ def extract_resume_id(argv):
                 return c
     return ""
 
+def read_proc_btime():
+    try:
+        with open("/proc/stat", "r", encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                if ln.startswith("btime "):
+                    ps = ln.split()
+                    if len(ps) >= 2 and ps[1].isdigit():
+                        return float(int(ps[1]))
+                    break
+    except OSError:
+        pass
+    return 0.0
+
+def read_proc_start_time(pid, btime):
+    if not isinstance(pid, int) or pid <= 0 or btime <= 0.0:
+        return 0.0
+    try:
+        clk = float(os.sysconf("SC_CLK_TCK"))
+    except Exception:
+        clk = 100.0
+    if clk <= 0.0:
+        clk = 100.0
+    try:
+        with open("/proc/" + str(pid) + "/stat", "r", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read(1024)
+        rp = raw.rfind(")")
+        if rp != -1:
+            fs = raw[rp + 1:].split()
+            if len(fs) >= 20 and fs[19].isdigit():
+                return btime + (float(int(fs[19])) / clk)
+    except OSError:
+        pass
+    return 0.0
+
+def hook_timestamp(h):
+    if not isinstance(h, dict):
+        return 0.0
+    for k in ("ts", "updated_at", "since"):
+        v = h.get(k)
+        if isinstance(v, (int, float)) and v > 0:
+            fv = float(v)
+            return fv / 1000.0 if fv > 1e12 else fv
+        if isinstance(v, str) and v.strip():
+            try:
+                fv = float(v.strip())
+                if fv > 0:
+                    return fv / 1000.0 if fv > 1e12 else fv
+            except ValueError:
+                continue
+    return 0.0
+
 def read_claude_pid_session(pid):
     if not isinstance(pid, int) or pid <= 0:
         return None
-    p = os.path.join(os.path.expanduser("~"), ".claude", "sessions", str(pid) + ".json")
+    bases = []
+    ev_dir = (os.environ.get("CLAUDE_CONFIG_DIR") or "").strip()
+    if ev_dir:
+        bases.append(os.path.expanduser(ev_dir))
     try:
-        with open(p, "r", encoding="utf-8") as fh:
-            d = json.load(fh)
-    except Exception:
-        return None
+        with open("/proc/" + str(pid) + "/environ", "rb") as efh:
+            raw_e = efh.read(65536)
+        for entry in raw_e.split(b"\x00"):
+            if entry.startswith(b"CLAUDE_CONFIG_DIR="):
+                val = entry.split(b"=", 1)[1].decode("utf-8", errors="ignore").strip()
+                if val and os.path.isabs(val) and "\x00" not in val:
+                    bases.append(val)
+                break
+    except OSError:
+        pass
+    bases.append(os.path.join(os.path.expanduser("~"), ".claude"))
+    d = None
+    seen_b = set()
+    for b in bases:
+        rb = os.path.realpath(b)
+        if rb in seen_b:
+            continue
+        seen_b.add(rb)
+        p = os.path.join(b, "sessions", str(pid) + ".json")
+        try:
+            with open(p, "r", encoding="utf-8") as fh:
+                parsed = json.load(fh)
+            if isinstance(parsed, dict):
+                d = parsed
+                break
+        except Exception:
+            continue
     if not isinstance(d, dict):
         return None
     sid_v = str(d.get("sessionId") or d.get("session_id") or "").strip()
@@ -2268,8 +2345,21 @@ if probe.get("live"):
         probe["status"] = "idle"
         probe["away"] = {"cmd": probe.get("cmd") or "", "shell": True}
     else:
+        if hook_ok:
+            btime = read_proc_btime()
+            if btime > 0.0:
+                starts = []
+                for p in desc_pids:
+                    av = desc_cmds.get(p)
+                    if (av and classify_argv(av) == live_agent) or (live_agent == "claude" and p in pid_sessions):
+                        st_ts = read_proc_start_time(p, btime)
+                        if st_ts > 0.0:
+                            starts.append(st_ts)
+                hts = hook_timestamp(hook)
+                if starts and hts > 0.0 and hts < (min(starts) - 2.0):
+                    hook_ok = False
         if not probe.get("status"):
-            probe["status"] = hook_state if hook_state in ("busy", "waiting", "idle") else "idle"
+            probe["status"] = hook_state if (hook_ok and hook_state in ("busy", "waiting", "idle")) else "idle"
         # Tier 1: live process ground truth
         if live_agent == "claude":
             for p in desc_pids:
@@ -2933,6 +3023,8 @@ if OP == "chat_subagent_history":
     })
 
 if not resolved:
+    req_off = max(0, int(A.get("offset") or 0))
+    req_ino = max(0, int(A.get("inode") or 0))
     out({
         "ok": True,
         "provider": prov,
@@ -2944,10 +3036,10 @@ if not resolved:
         "next_before_offset": None,
         "has_more": False,
         "end_offset": 0,
-        "offset": max(0, int(A.get("offset") or 0)),
-        "inode": max(0, int(A.get("inode") or 0)),
+        "offset": 0,
+        "inode": 0,
         "size": 0,
-        "compacted": False,
+        "compacted": bool(req_off > 0 or req_ino > 0),
     })
 
 if OP == "chat_history":
@@ -3179,10 +3271,10 @@ def _remote_chat_probe_run(
         return {
             **base_meta,
             "events": [],
-            "offset": int(got.get("offset") or 0),
-            "inode": int(got.get("inode") or 0),
+            "offset": 0,
+            "inode": 0,
             "size": 0,
-            "compacted": False,
+            "compacted": bool(got.get("compacted")),
         }
 
     if op == "chat_history":

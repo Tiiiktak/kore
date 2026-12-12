@@ -226,6 +226,107 @@ def scan_proc_children(proc_root: str = "/proc") -> dict[int, list[int]] | None:
     return children
 
 
+def _read_proc_boot_time(proc_root: str = "/proc") -> float:
+    """Read Linux system boot time (epoch seconds) from `<proc_root>/stat`."""
+    if not proc_root:
+        return 0.0
+    try:
+        with open(os.path.join(proc_root, "stat"), "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("btime "):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        return float(int(parts[1]))
+                    break
+    except OSError:
+        pass
+    return 0.0
+
+
+def _read_proc_start_time(
+    pid: int,
+    *,
+    proc_root: str = "/proc",
+    btime: float | None = None,
+) -> float:
+    """Return process start timestamp (epoch seconds) from `<proc_root>/<pid>/stat`, or 0.0."""
+    if not isinstance(pid, int) or pid <= 0 or not proc_root:
+        return 0.0
+    boot = _read_proc_boot_time(proc_root) if btime is None else btime
+    if boot <= 0.0:
+        return 0.0
+    try:
+        clk_tck = float(os.sysconf("SC_CLK_TCK"))
+    except (AttributeError, ValueError, OSError):
+        clk_tck = 100.0
+    if clk_tck <= 0.0:
+        clk_tck = 100.0
+    try:
+        with open(os.path.join(proc_root, str(pid), "stat"), "r", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read(1024)
+        rparen = raw.rfind(")")
+        if rparen == -1:
+            return 0.0
+        fields = raw[rparen + 1:].split()
+        # Field 22 in /proc/<pid>/stat is index 19 after ')'.
+        if len(fields) >= 20 and fields[19].isdigit():
+            return boot + (float(int(fields[19])) / clk_tck)
+    except OSError:
+        pass
+    return 0.0
+
+
+def _extract_hook_timestamp(hook_meta: dict[str, Any]) -> float:
+    """Extract epoch timestamp (seconds) from hook metadata, or 0.0 if absent."""
+    if not isinstance(hook_meta, dict) or not hook_meta:
+        return 0.0
+    for key in ("ts", "updated_at", "since"):
+        val = hook_meta.get(key)
+        if isinstance(val, (int, float)) and val > 0:
+            fv = float(val)
+            return fv / 1000.0 if fv > 1e12 else fv
+        if isinstance(val, str) and val.strip():
+            try:
+                fv = float(val.strip())
+                if fv > 0:
+                    return fv / 1000.0 if fv > 1e12 else fv
+            except ValueError:
+                continue
+    return 0.0
+
+
+def _live_agent_start_time(
+    snapshot: PaneProcessSnapshot,
+    live_agent: str,
+    pid_sessions: dict[int, dict[str, Any]],
+    *,
+    proc_root: str = "/proc",
+) -> float:
+    """Earliest start epoch of live descendant process(es) matching *live_agent*.
+
+    Using the earliest matching PID ensures child helpers/subagents spawned later
+    never invalidate hooks written by the still-running parent agent, while restarting
+    the agent in the same pane advances the start time past any stale prior hook.
+    """
+    if not live_agent or live_agent == "shell" or not proc_root:
+        return 0.0
+    btime = _read_proc_boot_time(proc_root)
+    if btime <= 0.0:
+        return 0.0
+    starts: list[float] = []
+    for pid in _ordered_snapshot_pids(snapshot):
+        argv = snapshot.descendant_commands.get(pid)
+        matched = (bool(argv) and _classify_argv(argv) == live_agent) or (
+            live_agent == "claude" and pid in pid_sessions
+        )
+        if not matched:
+            continue
+        ts = _read_proc_start_time(pid, proc_root=proc_root, btime=btime)
+        if ts > 0.0:
+            starts.append(ts)
+    return min(starts) if starts else 0.0
+
+
 def read_proc_cmdline(pid: int, *, proc_root: str = "/proc") -> list[str]:
     """Read argv tokens from `<proc_root>/<pid>/cmdline`."""
     if pid <= 0 or not proc_root:
@@ -607,21 +708,52 @@ def _infer_hook_provider(hook_meta: dict[str, Any]) -> str:
 # ------------------------------------------------------------------ Tier 1 helpers
 
 
-def read_claude_pid_session(pid: int, claude_home: str = "") -> dict[str, Any] | None:
+def read_claude_pid_session(
+    pid: int,
+    claude_home: str = "",
+    *,
+    proc_root: str = "/proc",
+) -> dict[str, Any] | None:
     """O(1) direct read of `~/.claude/sessions/<pid>.json` for a live Claude process."""
     if not isinstance(pid, int) or pid <= 0:
         return None
-    base = (
-        os.path.expanduser(claude_home)
-        if claude_home
-        else os.path.join(os.path.expanduser("~"), ".claude")
-    )
-    path = os.path.join(base, "sessions", f"{pid}.json")
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-    except (OSError, ValueError):
-        return None
+    bases: list[str] = []
+    if claude_home:
+        bases.append(os.path.expanduser(claude_home))
+    else:
+        env_dir = (os.environ.get("CLAUDE_CONFIG_DIR") or "").strip()
+        if env_dir:
+            bases.append(os.path.expanduser(env_dir))
+        if proc_root:
+            try:
+                with open(os.path.join(proc_root, str(pid), "environ"), "rb") as efh:
+                    raw_env = efh.read(65536)
+                for entry in raw_env.split(b"\x00"):
+                    if entry.startswith(b"CLAUDE_CONFIG_DIR="):
+                        val = entry.split(b"=", 1)[1].decode("utf-8", errors="ignore").strip()
+                        if val and os.path.isabs(val) and "\x00" not in val:
+                            bases.append(val)
+                        break
+            except OSError:
+                pass
+        bases.append(os.path.join(os.path.expanduser("~"), ".claude"))
+
+    seen_bases: set[str] = set()
+    data: Any = None
+    for base in bases:
+        rb = os.path.realpath(base)
+        if rb in seen_bases:
+            continue
+        seen_bases.add(rb)
+        path = os.path.join(base, "sessions", f"{pid}.json")
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                parsed = json.load(fh)
+            if isinstance(parsed, dict):
+                data = parsed
+                break
+        except (OSError, ValueError):
+            continue
     if not isinstance(data, dict):
         return None
     sid = str(data.get("sessionId") or data.get("session_id") or "").strip()
@@ -1241,6 +1373,7 @@ def _detect_live_agent(
     snapshot: PaneProcessSnapshot,
     *,
     claude_home: str = "",
+    proc_root: str = "/proc",
 ) -> tuple[str, dict[int, dict[str, Any]]]:
     """Classify the live AI agent running in *snapshot* from its process tree."""
     pid_sessions: dict[int, dict[str, Any]] = {}
@@ -1259,7 +1392,7 @@ def _detect_live_agent(
     #    (also handles Claude native binaries whose argv0 is a version string).
     if not detected or detected == "claude":
         for pid in ordered_pids:
-            rec = read_claude_pid_session(pid, claude_home=claude_home)
+            rec = read_claude_pid_session(pid, claude_home=claude_home, proc_root=proc_root)
             if rec is not None:
                 pid_sessions[pid] = rec
         if not detected and pid_sessions:
@@ -1401,7 +1534,11 @@ def resolve_pane_binding(
     live_agent = ""
     pid_sessions: dict[int, dict[str, Any]] = {}
     if snapshot is not None:
-        live_agent, pid_sessions = _detect_live_agent(snapshot, claude_home=claude_home)
+        live_agent, pid_sessions = _detect_live_agent(
+            snapshot,
+            claude_home=claude_home,
+            proc_root=proc_root,
+        )
         if live_agent == "shell":
             return SessionBinding(
                 provider="shell",
@@ -1412,6 +1549,19 @@ def resolve_pane_binding(
                 source="proc_shell",
                 verified=True,
             )
+        # Reject stale hooks left over from an exited prior agent process in the same pane.
+        # If the live agent process started strictly AFTER the hook was written (beyond 2s jitter),
+        # that hook cannot belong to the currently running agent.
+        if hook_pane_ok:
+            agent_start_ts = _live_agent_start_time(
+                snapshot,
+                live_agent,
+                pid_sessions,
+                proc_root=proc_root,
+            )
+            hook_ts = _extract_hook_timestamp(hook)
+            if agent_start_ts > 0.0 and hook_ts > 0.0 and hook_ts < (agent_start_ts - 2.0):
+                hook_pane_ok = False
 
     # ------------------------------------------------------------ Tier 1: Live Process
     if snapshot is not None:

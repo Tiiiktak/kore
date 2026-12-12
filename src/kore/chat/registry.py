@@ -478,6 +478,31 @@ def read_chat_delta(
     )
     reader = IncrementalJsonlReader(real_path, offset=offset, inode=inode)
     chunk = reader.read_new(max_bytes=max_bytes)
+    # When rebinding/replacing onto a large resumed transcript (>max_bytes), fast-forward
+    # directly to the latest tail window instead of replaying from byte 0 (head).
+    if (chunk.compacted or (offset == 0 and inode == 0 and max_bytes >= DEFAULT_MAX_READ_BYTES)) and (
+        reader.committed_offset < chunk.size
+    ):
+        hist = read_chat_history(
+            adapter.provider,
+            real_path,
+            session_id=session_id,
+            limit=DEFAULT_HISTORY_LIMIT,
+            extra_roots=extra_roots,
+            allow_sidechain=allow_sidechain,
+        )
+        return {
+            "ok": True,
+            "provider": hist["provider"],
+            "events": hist["events"],
+            "offset": hist["end_offset"],
+            "inode": hist["inode"],
+            "size": hist["size"],
+            "compacted": True,
+            "has_more": hist["has_more"],
+            "next_before_offset": hist["next_before_offset"],
+            "context_tokens": hist["context_tokens"],
+        }
     events = adapter.parse_records(chunk.records, session_id=session_id)
     return {
         "ok": True,

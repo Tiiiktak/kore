@@ -611,6 +611,50 @@ function hasActivePrompt(screen: ChatPromptScreen | null): boolean {
   return Boolean(screen && ((screen.opts && screen.opts.length > 0) || screen.setup))
 }
 
+export interface DeltaBindingTransition {
+  becameUnbound: boolean
+  rebound: boolean
+}
+
+export function classifyDeltaBindingChange(
+  prev: ChatSessionState,
+  resp: Partial<ChatDeltaResponse>,
+): DeltaBindingTransition {
+  const hadConversation =
+    prev.transcriptBound === true ||
+    prev.events.length > 0 ||
+    prev.endOffset > 0 ||
+    prev.inode > 0 ||
+    Boolean(prev.providerSessionId) ||
+    prev.subagents.length > 0
+
+  if (resp.transcript_bound === false) {
+    return { becameUnbound: hadConversation, rebound: false }
+  }
+
+  const inodeChanged =
+    prev.inode > 0 &&
+    typeof resp.inode === 'number' &&
+    resp.inode > 0 &&
+    resp.inode !== prev.inode
+  const sidChanged = Boolean(
+    prev.providerSessionId &&
+      typeof resp.provider_session_id === 'string' &&
+      resp.provider_session_id &&
+      resp.provider_session_id !== prev.providerSessionId,
+  )
+  const providerChanged = Boolean(
+    prev.provider &&
+      typeof resp.provider === 'string' &&
+      resp.provider &&
+      resp.provider !== prev.provider &&
+      prev.provider !== 'shell' &&
+      resp.provider !== 'shell',
+  )
+  const rebound = Boolean(resp.compacted || inodeChanged || sidChanged || providerChanged)
+  return { becameUnbound: false, rebound }
+}
+
 // ---- Pure reducers / mergers -------------------------------------------------------------------
 
 export function applyHistory(
@@ -623,7 +667,22 @@ export function applyHistory(
     typeof resp.transcript_bound === 'boolean'
       ? resp.transcript_bound
       : events.length > 0 || resp.end_offset > 0 || resp.inode > 0
-  const pendingText = matchesPendingUserMessage(events, prev.pendingText) ? null : prev.pendingText
+
+  const isDifferentBinding =
+    !bound ||
+    (prev.inode > 0 && typeof resp.inode === 'number' && resp.inode !== prev.inode) ||
+    Boolean(
+      prev.providerSessionId &&
+        resp.provider_session_id !== undefined &&
+        resp.provider_session_id !== prev.providerSessionId,
+    ) ||
+    Boolean(prev.provider && resp.provider && resp.provider !== prev.provider)
+
+  const pendingText = isDifferentBinding
+    ? null
+    : matchesPendingUserMessage(events, prev.pendingText)
+      ? null
+      : prev.pendingText
 
   const spinner = resp.spinner !== undefined ? resp.spinner : null
   const terminalDraft = typeof resp.terminal_draft === 'string' ? resp.terminal_draft : ''
@@ -647,7 +706,9 @@ export function applyHistory(
         ? meta.statusDetail
         : ''
 
-  const subagents = mergeSubagentRoster(resp.subagents, prev.subagents, events)
+  const subagents = bound
+    ? mergeSubagentRoster(resp.subagents, isDifferentBinding ? [] : prev.subagents, events)
+    : []
 
   return {
     ...prev,
@@ -656,7 +717,7 @@ export function applyHistory(
     usage: meta.usage,
     status,
     statusDetail,
-    lastSeq: Math.max(prev.lastSeq, meta.lastSeq),
+    lastSeq: isDifferentBinding ? meta.lastSeq : Math.max(prev.lastSeq, meta.lastSeq),
     initialized: resp.ok === false ? prev.initialized : true,
     loading: false,
     loadingMore: false,
@@ -664,25 +725,37 @@ export function applyHistory(
     transcriptBound: bound,
     provider: resp.provider ?? prev.provider,
     runtime: resp.runtime ?? prev.runtime,
-    providerSessionId: resp.provider_session_id ?? prev.providerSessionId,
+    providerSessionId:
+      resp.provider_session_id !== undefined
+        ? resp.provider_session_id
+        : isDifferentBinding
+          ? ''
+          : prev.providerSessionId,
     bindingSource: resp.binding_source ?? prev.bindingSource,
     bindingVerified:
       typeof resp.binding_verified === 'boolean' ? resp.binding_verified : prev.bindingVerified,
     paneId: resp.pane_id ?? prev.paneId,
-    sessionTitle: resp.session_title ?? prev.sessionTitle,
+    sessionTitle:
+      resp.session_title !== undefined
+        ? resp.session_title
+        : isDifferentBinding
+          ? ''
+          : prev.sessionTitle,
     subagents,
     latestTaskList: meta.latestTaskList,
     activeBackgroundTasks: meta.activeBackgroundTasks,
     hasMore: !!resp.has_more,
     nextBeforeOffset: resp.next_before_offset ?? null,
-    endOffset: typeof resp.end_offset === 'number' ? resp.end_offset : prev.endOffset,
-    inode: typeof resp.inode === 'number' ? resp.inode : prev.inode,
+    endOffset: typeof resp.end_offset === 'number' ? resp.end_offset : isDifferentBinding ? 0 : prev.endOffset,
+    inode: typeof resp.inode === 'number' ? resp.inode : isDifferentBinding ? 0 : prev.inode,
     spinner,
     terminalDraft,
     promptScreen,
     contextPct,
     permissionMode,
     away,
+    scrollTop: isDifferentBinding ? null : prev.scrollTop,
+    pinnedBottom: isDifferentBinding ? true : prev.pinnedBottom,
     pendingText,
   }
 }
@@ -714,23 +787,84 @@ export function applyDeltaEvents(
   prev: ChatSessionState,
   resp: Pick<ChatDeltaResponse, 'events'> & Partial<ChatDeltaResponse>,
 ): ChatSessionState {
-  // Monotonic cursor guard: on the same file inode without compaction, ignore any stale/out-of-order
-  // delta frame whose byte offset regresses behind our already-loaded tail.
+  const { becameUnbound, rebound } = classifyDeltaBindingChange(prev, resp)
+
+  // When the underlying terminal agent exits or switches to an unbound fresh session,
+  // immediately clear all cached events & telemetry from the closed conversation so
+  // stale messages from the previous agent never ghost on screen.
+  if (becameUnbound) {
+    const spinner = resp.spinner !== undefined ? resp.spinner : null
+    const terminalDraft = typeof resp.terminal_draft === 'string' ? resp.terminal_draft : ''
+    const promptScreen = resp.prompt_screen !== undefined ? resp.prompt_screen : null
+    const contextPct = resp.context_pct !== undefined ? resp.context_pct : null
+    const permissionMode = typeof resp.permission_mode === 'string' ? resp.permission_mode : ''
+    const away = resp.away !== undefined ? resp.away : null
+    const status =
+      typeof resp.status === 'string' && resp.status
+        ? resp.status
+        : hasActivePrompt(promptScreen)
+          ? 'waiting'
+          : spinner
+            ? 'busy'
+            : 'idle'
+    const statusDetail = typeof resp.status_detail === 'string' ? resp.status_detail : ''
+    return {
+      ...prev,
+      events: [],
+      toolResults: {},
+      usage: { ...EMPTY_USAGE },
+      status,
+      statusDetail,
+      lastSeq: 0,
+      initialized: resp.ok === false ? prev.initialized : true,
+      loading: false,
+      loadingMore: false,
+      error: null,
+      transcriptBound: false,
+      provider: resp.provider ?? prev.provider,
+      runtime: resp.runtime ?? prev.runtime,
+      providerSessionId: resp.provider_session_id ?? '',
+      bindingSource: resp.binding_source ?? prev.bindingSource,
+      bindingVerified:
+        typeof resp.binding_verified === 'boolean' ? resp.binding_verified : prev.bindingVerified,
+      paneId: resp.pane_id ?? prev.paneId,
+      sessionTitle: resp.session_title ?? '',
+      subagents: [],
+      latestTaskList: null,
+      activeBackgroundTasks: [],
+      hasMore: false,
+      nextBeforeOffset: null,
+      endOffset: 0,
+      inode: 0,
+      spinner,
+      terminalDraft,
+      promptScreen,
+      contextPct,
+      permissionMode,
+      away,
+      scrollTop: null,
+      pinnedBottom: true,
+      pendingText: null,
+    }
+  }
+
+  // Monotonic cursor guard: on the same file inode without rebind/compaction, ignore any
+  // stale/out-of-order delta frame whose byte offset regresses behind our already-loaded tail.
   const isRegressiveFrame =
-    !resp.compacted &&
+    !rebound &&
     prev.inode > 0 &&
     typeof resp.inode === 'number' &&
     resp.inode === prev.inode &&
     typeof resp.offset === 'number' &&
     resp.offset < prev.endOffset
   const incoming = isRegressiveFrame ? [] : resp.events || []
-  const baseEvents = resp.compacted ? [] : prev.events
+  const baseEvents = rebound ? [] : prev.events
   const events =
-    incoming.length > 0 || resp.compacted
+    incoming.length > 0 || rebound
       ? normalizeAndMergeEvents(baseEvents, incoming, 'append')
       : prev.events
   const meta =
-    events === prev.events
+    events === prev.events && !rebound
       ? {
           toolResults: prev.toolResults,
           usage: prev.usage,
@@ -740,7 +874,7 @@ export function applyDeltaEvents(
           latestTaskList: prev.latestTaskList,
           activeBackgroundTasks: prev.activeBackgroundTasks,
         }
-      : deriveMetadata(events, prev.status, prev.statusDetail)
+      : deriveMetadata(events, rebound ? 'idle' : prev.status, rebound ? '' : prev.statusDetail)
 
   const bound =
     typeof resp.transcript_bound === 'boolean'
@@ -749,17 +883,30 @@ export function applyDeltaEvents(
         ? true
         : prev.transcriptBound
 
-  const pendingText = matchesPendingUserMessage(events, prev.pendingText) ? null : prev.pendingText
+  const pendingText = rebound
+    ? null
+    : matchesPendingUserMessage(events, prev.pendingText)
+      ? null
+      : prev.pendingText
 
-  const spinner = resp.spinner !== undefined ? resp.spinner : prev.spinner
+  const spinner = resp.spinner !== undefined ? resp.spinner : rebound ? null : prev.spinner
   const terminalDraft =
-    typeof resp.terminal_draft === 'string' ? resp.terminal_draft : prev.terminalDraft
+    typeof resp.terminal_draft === 'string'
+      ? resp.terminal_draft
+      : rebound
+        ? ''
+        : prev.terminalDraft
   const promptScreen =
-    resp.prompt_screen !== undefined ? resp.prompt_screen : prev.promptScreen
-  const contextPct = resp.context_pct !== undefined ? resp.context_pct : prev.contextPct
+    resp.prompt_screen !== undefined ? resp.prompt_screen : rebound ? null : prev.promptScreen
+  const contextPct =
+    resp.context_pct !== undefined ? resp.context_pct : rebound ? null : prev.contextPct
   const permissionMode =
-    typeof resp.permission_mode === 'string' ? resp.permission_mode : prev.permissionMode
-  const away = resp.away !== undefined ? resp.away : prev.away
+    typeof resp.permission_mode === 'string'
+      ? resp.permission_mode
+      : rebound
+        ? ''
+        : prev.permissionMode
+  const away = resp.away !== undefined ? resp.away : rebound ? null : prev.away
 
   const status =
     typeof resp.status === 'string' && resp.status
@@ -779,25 +926,43 @@ export function applyDeltaEvents(
   const initialized = resp.ok === false ? prev.initialized : true
   const provider = resp.provider ?? prev.provider
   const runtime = resp.runtime ?? prev.runtime
-  const providerSessionId = resp.provider_session_id ?? prev.providerSessionId
+  const providerSessionId =
+    resp.provider_session_id !== undefined
+      ? resp.provider_session_id
+      : rebound
+        ? ''
+        : prev.providerSessionId
   const bindingSource = resp.binding_source ?? prev.bindingSource
   const bindingVerified =
     typeof resp.binding_verified === 'boolean' ? resp.binding_verified : prev.bindingVerified
   const paneId = resp.pane_id ?? prev.paneId
-  const sessionTitle = resp.session_title ?? prev.sessionTitle
-  const subagents =
-    events !== prev.events || Array.isArray(resp.subagents)
+  const sessionTitle =
+    resp.session_title !== undefined
+      ? resp.session_title
+      : rebound
+        ? ''
+        : prev.sessionTitle
+  const subagents = rebound
+    ? mergeSubagentRoster(resp.subagents, [], events)
+    : events !== prev.events || Array.isArray(resp.subagents)
       ? mergeSubagentRoster(resp.subagents, prev.subagents, events)
       : prev.subagents
   const endOffset = isRegressiveFrame
     ? prev.endOffset
     : typeof resp.offset === 'number'
       ? resp.offset
-      : prev.endOffset
-  const inode = typeof resp.inode === 'number' ? resp.inode : prev.inode
-  const lastSeq = Math.max(prev.lastSeq, meta.lastSeq)
+      : rebound
+        ? 0
+        : prev.endOffset
+  const inode = typeof resp.inode === 'number' ? resp.inode : rebound ? 0 : prev.inode
+  const lastSeq = rebound ? meta.lastSeq : Math.max(prev.lastSeq, meta.lastSeq)
+  const hasMore = rebound ? false : prev.hasMore
+  const nextBeforeOffset = rebound ? null : prev.nextBeforeOffset
+  const scrollTop = rebound ? null : prev.scrollTop
+  const pinnedBottom = rebound ? true : prev.pinnedBottom
 
   if (
+    !rebound &&
     events === prev.events &&
     status === prev.status &&
     statusDetail === prev.statusDetail &&
@@ -845,6 +1010,8 @@ export function applyDeltaEvents(
     subagents,
     latestTaskList: meta.latestTaskList,
     activeBackgroundTasks: meta.activeBackgroundTasks,
+    hasMore,
+    nextBeforeOffset,
     endOffset,
     inode,
     spinner,
@@ -853,6 +1020,8 @@ export function applyDeltaEvents(
     contextPct,
     permissionMode,
     away,
+    scrollTop,
+    pinnedBottom,
     pendingText,
   }
 }
