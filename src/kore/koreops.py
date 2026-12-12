@@ -1677,9 +1677,9 @@ def read_hook(sess, pane):
             continue
     return {}
 
-def allowed_roots(prov):
+def allowed_roots(prov, extra_roots=None):
     home = os.path.expanduser("~")
-    rels = {"claude": [".claude/projects"], "agy": [".gemini/antigravity-cli/brain"], "codex": [".codex/sessions"]}
+    rels = {"claude": [".claude/projects"], "agy": [".gemini/antigravity-cli/brain"], "codex": [".codex/sessions", ".ducx/sessions"]}
     raw = []
     if prov in rels:
         for r in rels[prov]:
@@ -1688,9 +1688,22 @@ def allowed_roots(prov):
         for rs in rels.values():
             for r in rs:
                 raw.append(os.path.join(home, r))
+    if prov in ("", "codex"):
+        for ek in ("CODEX_HOME", "DUCX_HOME"):
+            ev = (os.environ.get(ek) or "").strip()
+            if ev:
+                raw.append(os.path.join(ev, "sessions"))
+    if prov in ("", "claude"):
+        ev = (os.environ.get("CLAUDE_CONFIG_DIR") or "").strip()
+        if ev:
+            raw.append(os.path.join(ev, "projects"))
     for part in (os.environ.get("KORE_CHAT_TRANSCRIPT_ROOTS") or "").split(os.pathsep):
         if part.strip():
             raw.append(part.strip())
+    if extra_roots:
+        for part in extra_roots:
+            if part and isinstance(part, str) and "\x00" not in part:
+                raw.append(part)
     out_r, seen = [], set()
     for p in raw:
         rp = os.path.realpath(os.path.expanduser(p))
@@ -1699,13 +1712,13 @@ def allowed_roots(prov):
             out_r.append(rp)
     return out_r
 
-def validate_path(path, prov):
+def validate_path(path, prov, extra_roots=None):
     if not isinstance(path, str) or not path.strip() or "\x00" in path:
         return None
     rp = os.path.realpath(os.path.expanduser(path.strip()))
     if not rp.lower().endswith(".jsonl") or not os.path.isfile(rp):
         return None
-    for root in allowed_roots(prov):
+    for root in allowed_roots(prov, extra_roots=extra_roots):
         try:
             if os.path.commonpath([rp, root]) == root and rp != root:
                 return rp
@@ -1891,7 +1904,7 @@ def classify_argv(argv):
         return "claude"
     if b in ("agy", "antigravity", "antigravity-cli") or "/antigravity-cli/" in low or "/antigravity/" in low:
         return "agy"
-    if b in ("codex", "@openai/codex") or "/@openai/codex/" in low:
+    if b in ("codex", "@openai/codex", "ducx", "ducxmax", "ducx-max") or b.startswith("ducxmax-") or "/@openai/codex/" in low or "/codex-du/" in low:
         return "codex"
     if b in RUNTIME_BINS:
         for arg in argv[idx + 1:]:
@@ -1906,7 +1919,7 @@ def classify_argv(argv):
                 return "claude"
             if ab in ("agy", "antigravity", "antigravity-cli") or "antigravity-cli" in al or "/antigravity/" in al or al.endswith("/agy"):
                 return "agy"
-            if ab in ("codex", "@openai/codex") or "@openai/codex" in al or al.endswith("/codex"):
+            if ab in ("codex", "@openai/codex", "ducx", "ducxmax", "ducx-max") or ab.startswith("ducxmax-") or "@openai/codex" in al or "/codex-du/" in al or al.endswith("/codex") or al.endswith("/ducx") or al.endswith("/ducxmax"):
                 return "codex"
             break
     return ""
@@ -2040,12 +2053,36 @@ def detect_live_agy(pids, hook_tp, live_cwd):
         return h_cid, h_res
     return "", None
 
+def read_proc_codex_roots(pids):
+    roots, seen = [], set()
+    if not os.path.isdir("/proc"):
+        return roots
+    for pid in pids:
+        try:
+            with open(os.path.join("/proc", str(pid), "environ"), "rb") as fh:
+                raw = fh.read(65536)
+        except OSError:
+            continue
+        for entry in raw.split(b"\x00"):
+            if b"=" not in entry:
+                continue
+            kb, vb = entry.split(b"=", 1)
+            if kb in (b"CODEX_HOME", b"DUCX_HOME"):
+                val = vb.decode("utf-8", errors="ignore").strip()
+                if val and os.path.isabs(val) and "\x00" not in val:
+                    sd = os.path.join(val, "sessions")
+                    if sd not in seen and os.path.isdir(sd):
+                        seen.add(sd)
+                        roots.append(sd)
+    return roots
+
 def detect_live_codex(pids):
+    proc_roots = read_proc_codex_roots(pids)
     cands, seen = [], set()
     for tgt in iter_fd_targets(pids):
         if not tgt.lower().endswith(".jsonl"):
             continue
-        vp = validate_path(tgt, "codex")
+        vp = validate_path(tgt, "codex", extra_roots=proc_roots)
         if vp and vp not in seen:
             seen.add(vp)
             try:
@@ -2083,9 +2120,9 @@ def infer_hook_provider(hk):
         return "agy"
     if "/.claude/projects/" in tp:
         return "claude"
-    if "/.codex/sessions/" in tp:
+    if "/.codex/sessions/" in tp or "/.ducx/sessions/" in tp:
         return "codex"
-    al = {"claude":"claude","claude-code":"claude","claude_code":"claude","agy":"agy","antigravity":"agy","codex":"codex","openai-codex":"codex"}
+    al = {"claude":"claude","claude-code":"claude","claude_code":"claude","agy":"agy","antigravity":"agy","codex":"codex","openai-codex":"codex","ducx":"codex","ducxmax":"codex"}
     ex = str(hk.get("provider") or hk.get("agent") or "").strip().lower()
     if ex in al:
         return al[ex]

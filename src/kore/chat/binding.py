@@ -475,9 +475,9 @@ def _classify_argv(argv: Sequence[str]) -> str:
         return "agy"
     if "/antigravity-cli/" in low or "/antigravity/" in low:
         return "agy"
-    if base in ("codex", "@openai/codex"):
+    if base in ("codex", "@openai/codex", "ducx", "ducxmax", "ducx-max") or base.startswith("ducxmax-"):
         return "codex"
-    if "/@openai/codex/" in low:
+    if "/@openai/codex/" in low or "/codex-du/" in low:
         return "codex"
 
     is_shell_interp = base in ("sh", "bash", "dash", "zsh", "ash", "ksh")
@@ -508,9 +508,13 @@ def _classify_argv(argv: Sequence[str]) -> str:
             ):
                 return "agy"
             if (
-                ab in ("codex", "@openai/codex")
+                ab in ("codex", "@openai/codex", "ducx", "ducxmax", "ducx-max")
+                or ab.startswith("ducxmax-")
                 or "@openai/codex" in al
+                or "/codex-du/" in al
                 or al.endswith("/codex")
+                or al.endswith("/ducx")
+                or al.endswith("/ducxmax")
             ):
                 return "codex"
             # Stop after inspecting the main script/package argument.
@@ -590,7 +594,7 @@ def _infer_hook_provider(hook_meta: dict[str, Any]) -> str:
         return "agy"
     if "/.claude/projects/" in tpath:
         return "claude"
-    if "/.codex/sessions/" in tpath:
+    if "/.codex/sessions/" in tpath or "/.ducx/sessions/" in tpath:
         return "codex"
     explicit = _normalize_provider(str(hook_meta.get("provider") or hook_meta.get("agent") or ""))
     if explicit in ("claude", "agy", "codex"):
@@ -878,20 +882,63 @@ def _extract_codex_session_id(tpath: str) -> str:
     return stem if _is_safe_session_id(stem) else ""
 
 
+def _read_proc_env_roots(
+    pids: Sequence[int],
+    *,
+    proc_root: str = "/proc",
+) -> tuple[list[str], str]:
+    """Read `CODEX_HOME`/`DUCX_HOME` and `CLAUDE_CONFIG_DIR` from live `/proc/<pid>/environ`."""
+    codex_roots: list[str] = []
+    seen: set[str] = set()
+    claude_dir = ""
+    if not proc_root or not os.path.isdir(proc_root):
+        return codex_roots, claude_dir
+    for pid in pids:
+        if not isinstance(pid, int) or pid <= 0:
+            continue
+        env_path = os.path.join(proc_root, str(pid), "environ")
+        try:
+            with open(env_path, "rb") as fh:
+                raw = fh.read(65536)
+        except OSError:
+            continue
+        for entry in raw.split(b"\x00"):
+            if b"=" not in entry:
+                continue
+            k_b, v_b = entry.split(b"=", 1)
+            if k_b in (b"CODEX_HOME", b"DUCX_HOME"):
+                val = v_b.decode("utf-8", errors="ignore").strip()
+                if val and os.path.isabs(val) and "\x00" not in val:
+                    sess_dir = os.path.join(val, "sessions")
+                    if sess_dir not in seen and os.path.isdir(sess_dir):
+                        seen.add(sess_dir)
+                        codex_roots.append(sess_dir)
+            elif k_b == b"CLAUDE_CONFIG_DIR" and not claude_dir:
+                val = v_b.decode("utf-8", errors="ignore").strip()
+                if val and os.path.isabs(val) and "\x00" not in val and os.path.isdir(val):
+                    claude_dir = val
+    return codex_roots, claude_dir
+
+
 def detect_live_codex_transcript(
     pids: Sequence[int],
     extra_roots: list[str] | None = None,
     *,
     proc_root: str = "/proc",
 ) -> tuple[str, str]:
-    """Inspect `/proc/<pid>/fd` for open `~/.codex/sessions/.../rollout-*.jsonl` files."""
+    """Inspect `/proc/<pid>/fd` for open Codex/DUCX `sessions/.../rollout-*.jsonl` files."""
+    proc_codex_roots, _ = _read_proc_env_roots(pids, proc_root=proc_root)
+    eff_extra = list(extra_roots or [])
+    for r in proc_codex_roots:
+        if r not in eff_extra:
+            eff_extra.append(r)
     candidates: list[tuple[float, str]] = []
     seen: set[str] = set()
     for target in _iter_proc_fd_targets(pids, proc_root=proc_root):
         if not target.lower().endswith(".jsonl"):
             continue
         try:
-            validated = validate_transcript_path(target, provider="codex", extra_roots=extra_roots)
+            validated = validate_transcript_path(target, provider="codex", extra_roots=eff_extra)
         except ValueError:
             continue
         if validated in seen or not os.path.isfile(validated):

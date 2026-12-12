@@ -20,7 +20,10 @@ _CODEX_MAX_SCAN_FILES = 2048
 _PROVIDER_RELATIVE_ROOTS: dict[str, tuple[str, ...]] = {
     "claude": (os.path.join(".claude", "projects"),),
     "agy": (os.path.join(".gemini", "antigravity-cli", "brain"),),
-    "codex": (os.path.join(".codex", "sessions"),),
+    "codex": (
+        os.path.join(".codex", "sessions"),
+        os.path.join(".ducx", "sessions"),
+    ),
 }
 
 _PROVIDER_ALIASES: dict[str, str] = {
@@ -31,6 +34,8 @@ _PROVIDER_ALIASES: dict[str, str] = {
     "antigravity": "agy",
     "codex": "codex",
     "openai-codex": "codex",
+    "ducx": "codex",
+    "ducxmax": "codex",
 }
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -85,6 +90,16 @@ def allowed_transcript_roots(
         for rels in _PROVIDER_RELATIVE_ROOTS.values():
             for rel in rels:
                 raw_roots.append(os.path.join(home, rel))
+
+    if norm in ("", "codex"):
+        for env_key in ("CODEX_HOME", "DUCX_HOME"):
+            env_dir = (os.environ.get(env_key) or "").strip()
+            if env_dir:
+                raw_roots.append(os.path.join(env_dir, "sessions"))
+    if norm in ("", "claude"):
+        claude_cfg = (os.environ.get("CLAUDE_CONFIG_DIR") or "").strip()
+        if claude_cfg:
+            raw_roots.append(os.path.join(claude_cfg, "projects"))
 
     raw_roots.extend(_env_extra_roots())
     if extra_roots:

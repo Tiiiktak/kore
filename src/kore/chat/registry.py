@@ -118,7 +118,7 @@ def detect_provider(
 
         if "/.claude/projects/" in tpath:
             return "claude"
-        if "/.codex/sessions/" in tpath:
+        if "/.codex/sessions/" in tpath or "/.ducx/sessions/" in tpath:
             return "codex"
 
         if from_cmd:

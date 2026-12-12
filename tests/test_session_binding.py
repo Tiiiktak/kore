@@ -1164,3 +1164,55 @@ def test_agy_subagents_list_and_resolve(tmp_path: Path):
     assert resolve_subagent_transcript(
         "agy", str(main_file), "../escape", extra_roots=[str(brain_root)]
     ) == ""
+
+
+def test_ducx_custom_codex_home_proc_fd_binding(tmp_path: Path):
+    """DUCX / custom CODEX_HOME rollout JSONLs bind via /proc/<pid>/environ + /proc/<pid>/fd."""
+    from kore.chat.binding import _classify_argv
+
+    assert _classify_argv(["/opt/tools/bin/ducx"]) == "codex"
+    assert _classify_argv(["/opt/tools/.ducx/bin/ducxMax-linux-x86_64_v5"]) == "codex"
+    assert _classify_argv(["/var/cache/codex-du/abc/bin/codex"]) == "codex"
+
+    ducx_home = tmp_path / "custom-ducx-home"
+    rollout = (
+        ducx_home
+        / "sessions"
+        / "2026"
+        / "12"
+        / "12"
+        / "rollout-2026-12-12T22-31-54-01a26aaa-e412-7ef3-ab36-99320a182a3e.jsonl"
+    )
+    _write_jsonl(
+        rollout,
+        [
+            {
+                "type": "session_meta",
+                "payload": {"id": "01a26aaa-e412-7ef3-ab36-99320a182a3e", "cwd": "/work/danmi-aio"},
+            }
+        ],
+    )
+
+    proc_root = tmp_path / "fakeproc"
+    _make_fake_proc(proc_root, 91000, 1, "bash", ["bash"])
+    _make_fake_proc(proc_root, 91001, 91000, "codex", ["codex"], fds=[rollout])
+    (proc_root / "91001" / "environ").write_bytes(
+        f"HOME={tmp_path}\x00CODEX_HOME={ducx_home}\x00".encode("utf-8")
+    )
+
+    snap = PaneProcessSnapshot(
+        session="kore-ducx",
+        pane_id="%1246",
+        pane_pid=91000,
+        command="codex",
+        live_cwd="/work/danmi-aio",
+        title="danmi-aio",
+        descendant_pids=(91000, 91001),
+        descendant_commands={91000: ["bash"], 91001: ["codex"]},
+    )
+    b = resolve_pane_binding("kore-ducx", snapshot=snap, proc_root=str(proc_root))
+    assert b.provider == "codex"
+    assert b.provider_session_id == "01a26aaa-e412-7ef3-ab36-99320a182a3e"
+    assert b.transcript_path == os.path.realpath(str(rollout))
+    assert b.source == "proc_fd"
+    assert b.verified is True
