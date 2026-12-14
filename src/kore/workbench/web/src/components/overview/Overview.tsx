@@ -284,7 +284,7 @@ export function Overview({
                   : 'text-muted-foreground hover:bg-accent hover:text-foreground',
               )}
             >
-              <Search className="size-[17px]" />
+              <Search className="size-[18px]" strokeWidth={1.85} />
             </button>
             <SettingsMenu placement="topbar" />
             <button
@@ -294,7 +294,7 @@ export function Overview({
               aria-label="刷新"
               className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 items-center justify-center rounded-xl transition-colors disabled:opacity-50"
             >
-              <RefreshCw className={cn('size-[17px]', refreshing && 'animate-spin')} />
+              <RefreshCw className={cn('size-[18px]', refreshing && 'animate-spin')} strokeWidth={1.85} />
             </button>
             <button
               type="button"
@@ -302,7 +302,7 @@ export function Overview({
               aria-label="新建会话"
               className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 items-center justify-center rounded-xl transition-colors"
             >
-              <Plus className="size-[19px]" />
+              <Plus className="size-[18px]" strokeWidth={1.85} />
             </button>
           </div>
         </header>

@@ -7,6 +7,7 @@ import {
   ChevronUp,
   Clock,
   Copy,
+  Ellipsis,
   GitFork,
   Link2,
   Loader2,
@@ -14,7 +15,6 @@ import {
   RotateCw,
   ShieldCheck,
   ShieldQuestion,
-  SlidersHorizontal,
   Terminal,
   Wrench,
 } from 'lucide-react'
@@ -1002,8 +1002,8 @@ export function ChatView({
             )}
           </div>
 
-          {/* Top-right: Unified frosted telemetry + view/handoff options capsule */}
-          <div className="pointer-events-auto flex shrink-0 items-center gap-0.5 rounded-full border border-border/55 bg-chat-canvas/85 p-0.5 shadow-2xs backdrop-blur-md dark:border-white/[0.08] dark:bg-[#111115]/80">
+          {/* Top-right: Unified frosted telemetry + view/handoff options capsule (h-7 aligned with left pill) */}
+          <div className="pointer-events-auto inline-flex h-7 shrink-0 items-center rounded-full border border-border/55 bg-chat-canvas/85 shadow-2xs backdrop-blur-md dark:border-white/[0.08] dark:bg-[#111115]/80">
             {hasUsageMetric && (
               <ContextUsageRing
                 contextPct={session.contextPct}
@@ -1024,7 +1024,7 @@ export function ChatView({
                     {handoffing ? (
                       <Loader2 className="size-3.5 animate-spin" />
                     ) : (
-                      <SlidersHorizontal className="size-3.5" />
+                      <Ellipsis className="size-3.5" strokeWidth={1.85} />
                     )}
                   </button>
                 </DropdownMenuTrigger>

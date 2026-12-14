@@ -293,15 +293,14 @@ export function SettingsMenu({ placement = 'footer' }: { placement?: 'footer' | 
     </button>
   ) : (
     <Hint label="设置" side="bottom">
-      <Button
-        variant="ghost"
-        size="icon"
+      <button
+        type="button"
         onClick={() => openSettings()}
-        className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground size-8 rounded-lg"
+        className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 shrink-0 items-center justify-center rounded-xl transition-colors"
         aria-label="设置"
       >
-        <Settings className="size-4" />
-      </Button>
+        <Settings className="size-[18px]" strokeWidth={1.85} />
+      </button>
     </Hint>
   )
 }

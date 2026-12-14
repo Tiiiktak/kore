@@ -349,7 +349,7 @@ export function TabGroupHeaderStrip({
                 aria-label="更多会话操作"
                 className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 items-center justify-center rounded-xl transition-colors"
               >
-                <MoreVertical className="size-[18px]" />
+                <MoreVertical className="size-[18px]" strokeWidth={1.85} />
               </button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-48">
@@ -388,7 +388,7 @@ export function TabGroupHeaderStrip({
                   onClick={() => paneStore.setTabMode(activeTab.id, 'terminal')}
                   className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 items-center justify-center rounded-xl transition-colors"
                 >
-                  <Terminal className="size-[18px]" />
+                  <Terminal className="size-[18px]" strokeWidth={1.85} />
                 </button>
               ) : (
                 <button
@@ -396,9 +396,9 @@ export function TabGroupHeaderStrip({
                   aria-label="对话"
                   title="切换到对话"
                   onClick={() => paneStore.setTabMode(activeTab.id, 'chat')}
-                  className="text-foreground hover:bg-accent flex size-9 items-center justify-center rounded-xl transition-colors"
+                  className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 items-center justify-center rounded-xl transition-colors"
                 >
-                  <MessageSquare className="size-[18px]" />
+                  <MessageSquare className="size-[18px]" strokeWidth={1.85} />
                 </button>
               )}
             </div>
