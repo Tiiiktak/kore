@@ -1,6 +1,6 @@
 // TypeScript types for Kore's ChatEvent v1 protocol and related session metadata.
 
-export type AgentProvider = 'claude' | 'agy' | 'codex' | 'shell'
+export type AgentProvider = 'claude' | 'agy' | 'codex' | 'acp' | 'shell'
 export type SessionRuntime = 'tmux' | 'structured' | 'native-pty'
 export type SessionView = 'terminal' | 'chat'
 

@@ -58,39 +58,17 @@ import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Hint } from '@/components/Hint'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import { useProviderCapabilities } from '@/lib/runtime/client-runtime'
 import { TaskListCard } from './TaskListCard'
 import { SubagentDock } from './SubagentDock'
 import { QueuedRunsDock } from './QueuedRunsDock'
 
-const CLAUDE_SLASH_COMMANDS: Array<{ cmd: string; desc: string; instant?: boolean }> = [
+const FALLBACK_SLASH_COMMANDS: Array<{ cmd: string; desc: string; instant?: boolean }> = [
   { cmd: '/compact', desc: '压缩当前对话上下文', instant: true },
   { cmd: '/clear', desc: '清空对话上下文', instant: true },
   { cmd: '/status', desc: '查看会话与模型状态', instant: true },
   { cmd: '/model', desc: '查看或切换当前模型', instant: false },
-  { cmd: '/cost', desc: '查看 Token 与费用消耗', instant: true },
-  { cmd: '/plan', desc: '进入规划模式', instant: false },
   { cmd: '/help', desc: '查看可用斜杠命令', instant: true },
-]
-
-const CODEX_SLASH_COMMANDS: Array<{ cmd: string; desc: string; instant?: boolean }> = [
-  { cmd: '/model', desc: '切换模型或思考深度', instant: false },
-  { cmd: '/compact', desc: '压缩当前对话上下文', instant: true },
-  { cmd: '/status', desc: '查看会话、模型与配额状态', instant: true },
-  { cmd: '/diff', desc: '查看当前工作区 Git 改动', instant: true },
-  { cmd: '/approvals', desc: '查看或调整审批策略', instant: false },
-  { cmd: '/new', desc: '开启新对话轮次', instant: true },
-  { cmd: '/help', desc: '查看可用斜杠命令', instant: true },
-]
-
-const AGY_SLASH_COMMANDS: Array<{ cmd: string; desc: string; instant?: boolean }> = [
-  { cmd: '/plan', desc: '先制定详细步骤方案再执行', instant: false },
-  { cmd: '/compact', desc: '压缩当前对话上下文', instant: true },
-  { cmd: '/goal', desc: '开启持久目标模式直到完全达成', instant: false },
-  { cmd: '/grill-me', desc: '通过交互式追问对齐设计决策', instant: false },
-  { cmd: '/boost', desc: '深度思考、多视角与严格校验', instant: false },
-  { cmd: '/swarm', desc: '拉起多 Agent 协作群组', instant: false },
-  { cmd: '/learn', desc: '沉淀本次经验到持久化记忆', instant: true },
-  { cmd: '/schedule', desc: '设置定时任务或单次提醒', instant: false },
 ]
 
 interface PendingAttachment {
@@ -302,14 +280,10 @@ export function ChatComposer({
   const [filePickerEntries, setFilePickerEntries] = useState<FsListEntry[]>([])
   const [filePickerLoading, setFilePickerLoading] = useState(false)
 
+  const providerCaps = useProviderCapabilities(provider)
   const slashCommands = useMemo(
-    () =>
-      provider === 'agy'
-        ? AGY_SLASH_COMMANDS
-        : provider === 'codex'
-          ? CODEX_SLASH_COMMANDS
-          : CLAUDE_SLASH_COMMANDS,
-    [provider],
+    () => (providerCaps.slash_commands.length > 0 ? providerCaps.slash_commands : FALLBACK_SLASH_COMMANDS),
+    [providerCaps.slash_commands],
   )
 
   useEffect(() => {
@@ -1331,11 +1305,7 @@ export function ChatComposer({
                       </Hint>
                       <PopoverContent side="top" align="start" sideOffset={10} className="w-64 p-1.5">
                         <div className="px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
-                          {provider === 'agy'
-                            ? 'AGY 快捷命令'
-                            : provider === 'codex'
-                              ? 'Codex / DUCX 快捷命令'
-                              : '快捷命令'}
+                          {providerCaps.label ? `${providerCaps.label} 快捷命令` : '快捷命令'}
                         </div>
                         <div className="flex flex-col gap-0.5">
                           {slashCommands.map((item) => (

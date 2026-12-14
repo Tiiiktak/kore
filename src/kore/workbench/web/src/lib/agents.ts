@@ -128,6 +128,20 @@ export const AGENT_PROFILE_PRESETS: Array<{
     },
   },
   {
+    label: '通用 ACP Agent（OpenCode / Pi / Kiro 等）',
+    desc: '通用 ACP 协议驱动 · 适配任意支持 Agent Client Protocol 的外部 CLI',
+    template: {
+      name: 'ACP Agent',
+      driver: 'acp',
+      binary: 'opencode',
+      args: ['acp'],
+      env: {},
+      default_runtime: 'structured',
+      default_view: 'chat',
+      enabled: true,
+    },
+  },
+  {
     label: '自定义 Shell / CLI',
     desc: '独立命令行环境 · 可指定启动命令与环境变量',
     template: {
@@ -147,6 +161,7 @@ export const DRIVER_LABELS: Record<AgentProvider, string> = {
   claude: 'Claude 协议',
   agy: 'AGY / ACP 协议',
   codex: 'Codex 协议',
+  acp: '通用 ACP 协议',
   shell: '纯终端 Shell',
 }
 
@@ -165,7 +180,11 @@ function normalizeProfiles(raw?: AgentProfile[] | null): AgentProfile[] {
     id: String(p.id || '').trim() || 'custom',
     name: String(p.name || p.id || 'Agent').trim(),
     driver:
-      p.driver === 'claude' || p.driver === 'agy' || p.driver === 'codex' || p.driver === 'shell'
+      p.driver === 'claude' ||
+      p.driver === 'agy' ||
+      p.driver === 'codex' ||
+      p.driver === 'acp' ||
+      p.driver === 'shell'
         ? p.driver
         : 'claude',
     binary: String(p.binary || '').trim(),

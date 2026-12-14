@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { apiGet, setKorePrefix } from '@/lib/api'
+import { useCallback, useEffect } from 'react'
+import { clientRuntime, useClientRuntime } from '@/lib/runtime/client-runtime'
 import type { Roster } from '@/lib/types'
 
 export interface RosterState {
@@ -8,45 +8,32 @@ export interface RosterState {
   error: string | null
   refreshing: boolean
   fetchedAt: number | null
+  transport: 'ws' | 'polling'
+  connected: boolean
   refresh: () => void
 }
 
-// Reads /api/kore/roster. First load uses the cached cluster scan (fast); the refresh button
-// forces a real re-scan (force=1). A ~6s poll keeps the view fresh — the cluster sweep carries
-// every session's live state, so this cadence (with the short cluster_ttl_s) is what makes the
-// "需要你" indicator responsive instead of lagging minutes behind.
+// Subscribes to the unified ClientRuntime control stream (`/ws` push-first projection stream
+// with automatic REST fallback when disconnected), replacing independent per-component polling.
 export function useRoster(pollMs = 6_000): RosterState {
-  const [roster, setRoster] = useState<Roster | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
-  const [refreshing, setRefreshing] = useState(false)
-  const [fetchedAt, setFetchedAt] = useState<number | null>(null)
-  const busy = useRef(false)
-
-  const load = useCallback(async (force: boolean) => {
-    if (busy.current) return
-    busy.current = true
-    if (force) setRefreshing(true)
-    try {
-      const r = await apiGet<Roster>(`/api/kore/roster?scan=cluster${force ? '&force=1' : ''}`)
-      setKorePrefix(r.prefix)
-      setRoster(r)
-      setError(r.ok === false ? r.error || '读取失败' : null)
-      setFetchedAt(Date.now())
-    } catch (e) {
-      setError((e as Error).message)
-    } finally {
-      busy.current = false
-      setLoading(false)
-      setRefreshing(false)
-    }
-  }, [])
+  const snap = useClientRuntime()
 
   useEffect(() => {
-    load(false)
-    const id = setInterval(() => load(false), pollMs)
-    return () => clearInterval(id)
-  }, [load, pollMs])
+    return clientRuntime.retain(pollMs)
+  }, [pollMs])
 
-  return { roster, loading, error, refreshing, fetchedAt, refresh: () => load(true) }
+  const refresh = useCallback(() => {
+    void clientRuntime.refresh(true)
+  }, [])
+
+  return {
+    roster: snap.roster,
+    loading: snap.loading,
+    error: snap.error,
+    refreshing: snap.refreshing,
+    fetchedAt: snap.fetchedAt,
+    transport: snap.transport,
+    connected: snap.connected,
+    refresh,
+  }
 }

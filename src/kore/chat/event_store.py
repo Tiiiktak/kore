@@ -113,12 +113,55 @@ class EventStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_queued_session_status_pos
                     ON queued_messages(session_key, status, position);
+
+                CREATE TABLE IF NOT EXISTS command_receipts (
+                    command_id TEXT PRIMARY KEY,
+                    command_type TEXT NOT NULL,
+                    session_key TEXT NOT NULL,
+                    node_ip TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'accepted',
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    result_json TEXT NOT NULL DEFAULT '{}',
+                    error TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_cmd_session_created
+                    ON command_receipts(session_key, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS outbox_effects (
+                    effect_id TEXT PRIMARY KEY,
+                    command_id TEXT NOT NULL,
+                    session_key TEXT NOT NULL,
+                    effect_type TEXT NOT NULL,
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_outbox_status_created
+                    ON outbox_effects(status, created_at ASC);
                 """
             )
             # Recover any items left in 'dispatching' from an abrupt server crash
             now = time.time()
             conn.execute(
                 "UPDATE queued_messages SET status='pending', updated_at=? WHERE status='dispatching'",
+                (now,),
+            )
+            # Retire in-flight outbox effects tied to a previous server process rather than
+            # blindly replaying side effects into a potentially lost provider process.
+            conn.execute(
+                "UPDATE outbox_effects SET status='retired', last_error='retired on server restart', updated_at=? "
+                "WHERE status IN ('running', 'pending')",
+                (now,),
+            )
+            conn.execute(
+                "UPDATE command_receipts SET status='retired', error='retired on server restart', updated_at=? "
+                "WHERE status IN ('running', 'accepted')",
                 (now,),
             )
 
@@ -723,6 +766,213 @@ class EventStore:
                 conn.execute("ROLLBACK")
                 raise
 
+    # ---- Durable Command Receipts & Outbox Effects -----------------------------------------
+
+    def _row_to_receipt(self, row: sqlite3.Row, *, idempotent_hit: bool = False) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        try:
+            parsed = json.loads(row["result_json"] or "{}")
+            if isinstance(parsed, dict):
+                result = parsed
+        except ValueError:
+            pass
+        return {
+            "command_id": row["command_id"],
+            "command_type": row["command_type"],
+            "session_key": row["session_key"],
+            "node_ip": row["node_ip"],
+            "name": row["name"],
+            "status": row["status"],
+            "result": result,
+            "error": row["error"],
+            "created_at": float(row["created_at"]),
+            "updated_at": float(row["updated_at"]),
+            "idempotent_hit": idempotent_hit,
+        }
+
+    def _row_to_effect(self, row: sqlite3.Row) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        try:
+            parsed = json.loads(row["payload_json"] or "{}")
+            if isinstance(parsed, dict):
+                payload = parsed
+        except ValueError:
+            pass
+        return {
+            "effect_id": row["effect_id"],
+            "command_id": row["command_id"],
+            "session_key": row["session_key"],
+            "effect_type": row["effect_type"],
+            "payload": payload,
+            "status": row["status"],
+            "attempts": int(row["attempts"]),
+            "last_error": row["last_error"],
+            "created_at": float(row["created_at"]),
+            "updated_at": float(row["updated_at"]),
+        }
+
+    def record_command_and_effect(
+        self,
+        *,
+        command_id: str,
+        command_type: str,
+        node_ip: str,
+        name: str,
+        payload: dict[str, Any],
+        effect_type: str = "",
+    ) -> tuple[dict[str, Any], dict[str, Any] | None, bool]:
+        """Atomically record a command receipt (+ optional outbox effect) with idempotency."""
+        cid = (command_id or "").strip() or f"cmd_{secrets.token_hex(8)}"
+        skey = make_session_key(node_ip, name)
+        now = time.time()
+        payload_str = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = conn.execute(
+                    "SELECT * FROM command_receipts WHERE command_id = ?",
+                    (cid,),
+                ).fetchone()
+                if existing is not None:
+                    conn.execute("COMMIT")
+                    return self._row_to_receipt(existing, idempotent_hit=True), None, True
+
+                conn.execute(
+                    """
+                    INSERT INTO command_receipts
+                        (command_id, command_type, session_key, node_ip, name, status,
+                         payload_json, result_json, error, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, 'accepted', ?, '{}', '', ?, ?)
+                    """,
+                    (cid, command_type, skey, node_ip, name, payload_str, now, now),
+                )
+                eff_row = None
+                if effect_type:
+                    eid = f"eff_{secrets.token_hex(8)}"
+                    conn.execute(
+                        """
+                        INSERT INTO outbox_effects
+                            (effect_id, command_id, session_key, effect_type, payload_json,
+                             status, attempts, last_error, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, 'pending', 0, '', ?, ?)
+                        """,
+                        (eid, cid, skey, effect_type, payload_str, now, now),
+                    )
+                    eff_row = conn.execute(
+                        "SELECT * FROM outbox_effects WHERE effect_id = ?",
+                        (eid,),
+                    ).fetchone()
+                cmd_row = conn.execute(
+                    "SELECT * FROM command_receipts WHERE command_id = ?",
+                    (cid,),
+                ).fetchone()
+                conn.execute("COMMIT")
+                return (
+                    self._row_to_receipt(cmd_row, idempotent_hit=False),
+                    self._row_to_effect(eff_row) if eff_row is not None else None,
+                    False,
+                )
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def mark_effect_running(self, effect_id: str, command_id: str) -> None:
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "UPDATE outbox_effects SET status='running', attempts=attempts+1, updated_at=? WHERE effect_id=?",
+                    (now, effect_id),
+                )
+                conn.execute(
+                    "UPDATE command_receipts SET status='running', updated_at=? WHERE command_id=?",
+                    (now, command_id),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def complete_command(
+        self,
+        command_id: str,
+        *,
+        status: str,
+        result: dict[str, Any] | None = None,
+        error: str = "",
+        effect_id: str = "",
+    ) -> dict[str, Any] | None:
+        now = time.time()
+        res_str = json.dumps(result or {}, ensure_ascii=False, separators=(",", ":"))
+        err_clean = (error or "")[:1000]
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "UPDATE command_receipts SET status=?, result_json=?, error=?, updated_at=? WHERE command_id=?",
+                    (status, res_str, err_clean, now, command_id),
+                )
+                if effect_id:
+                    conn.execute(
+                        "UPDATE outbox_effects SET status=?, last_error=?, updated_at=? WHERE effect_id=?",
+                        (status, err_clean, now, effect_id),
+                    )
+                # Bounded retention: keep latest 500 command receipts & effects
+                conn.execute(
+                    """
+                    DELETE FROM command_receipts
+                     WHERE command_id NOT IN (
+                         SELECT command_id FROM command_receipts ORDER BY created_at DESC LIMIT 500
+                     )
+                    """
+                )
+                conn.execute(
+                    """
+                    DELETE FROM outbox_effects
+                     WHERE effect_id NOT IN (
+                         SELECT effect_id FROM outbox_effects ORDER BY created_at DESC LIMIT 500
+                     )
+                    """
+                )
+                row = conn.execute(
+                    "SELECT * FROM command_receipts WHERE command_id = ?",
+                    (command_id,),
+                ).fetchone()
+                conn.execute("COMMIT")
+                return self._row_to_receipt(row) if row else None
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def get_command(self, command_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connect().execute(
+                "SELECT * FROM command_receipts WHERE command_id = ?",
+                (command_id,),
+            ).fetchone()
+            return self._row_to_receipt(row) if row else None
+
+    def list_commands(self, *, session_key: str = "", limit: int = 50) -> list[dict[str, Any]]:
+        lim = max(1, min(200, int(limit)))
+        with self._lock:
+            conn = self._connect()
+            if session_key:
+                rows = conn.execute(
+                    "SELECT * FROM command_receipts WHERE session_key = ? ORDER BY created_at DESC LIMIT ?",
+                    (session_key, lim),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM command_receipts ORDER BY created_at DESC LIMIT ?",
+                    (lim,),
+                ).fetchall()
+            return [self._row_to_receipt(r) for r in rows]
+
     def stats(self) -> dict[str, Any]:
         with self._lock:
             conn = self._connect()
@@ -731,6 +981,7 @@ class EventStore:
             q_pending = int(
                 conn.execute("SELECT COUNT(*) FROM queued_messages WHERE status = 'pending'").fetchone()[0]
             )
+            cmd_total = int(conn.execute("SELECT COUNT(*) FROM command_receipts").fetchone()[0])
         size_bytes = 0
         try:
             size_bytes = os.path.getsize(self.db_path)
@@ -741,5 +992,6 @@ class EventStore:
             "events_total": ev_total,
             "sessions_total": sess_total,
             "queue_pending": q_pending,
+            "commands_total": cmd_total,
             "size_bytes": size_bytes,
         }

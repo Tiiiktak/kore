@@ -94,6 +94,13 @@ PORT = int(os.environ.get("WB_PORT", "8198"))
 # /api/kore/streams 槽位池。鉴权没有任何松动 —— 从哪个口进来都走 _validate。
 ALSO = [int(p) for p in (os.environ.get("WB_PORT_ALSO") or "").replace(",", " ").split()]
 HERE = os.path.dirname(os.path.abspath(__file__))
+_SRC_ROOT = os.path.dirname(os.path.dirname(HERE))
+if _SRC_ROOT not in sys.path:
+    sys.path.insert(0, _SRC_ROOT)
+
+from kore.contracts.schema import PROTOCOL_VERSION  # noqa: E402
+from kore.orchestration import Orchestrator, ProjectionBroker  # noqa: E402
+from kore.providers import create_default_registry  # noqa: E402
 
 TOKEN_FILE = os.environ.get("WB_TOKEN_FILE", os.path.join(HERE, ".token"))
 KORE_OPS_PATH = os.environ.get("KORE_OPS_PATH", os.path.join(os.path.dirname(HERE), "koreops.py"))
@@ -336,7 +343,7 @@ def _sanitize_agent_profiles(raw: object) -> list[dict]:
             continue
         seen.add(pid)
         driver = str(item.get("driver") or "claude").strip().lower()
-        if driver not in ("claude", "agy", "codex", "shell"):
+        if driver not in ("claude", "agy", "codex", "acp", "shell"):
             driver = "claude"
         name = str(item.get("name") or pid).strip()[:48] or pid
         binary = str(item.get("binary") or "").strip()[:256]
@@ -425,6 +432,11 @@ def _config_set(updates: dict) -> dict:
     if "sysinfo_gpu" in updates:
         with _sysinfo_lock:
             _sysinfo_cache["data"] = None   # next poll reflects the toggle at once
+    if "agent_profiles" in updates:
+        try:
+            BROKER.publish("capabilities", {"manifest": _capabilities_manifest()})
+        except Exception:  # noqa: BLE001
+            pass
     return cfg
 
 
@@ -844,6 +856,81 @@ SHARES = shares_mod.ShareStore(os.path.join(_STATE_HOME, "shares.json"))
 EVENT_STORE = event_store_mod.EventStore(os.path.join(_STATE_HOME, "events.db"))
 NOTIFIER = notifier_mod.NotificationEngine()
 TUNNEL = tunnel_mod.RemoteTunnelManager(PORT)
+PROVIDER_REGISTRY = create_default_registry()
+BROKER = ProjectionBroker()
+
+
+def _capabilities_manifest() -> dict:
+    cfg = _config_load()
+    profiles = cfg.get("agent_profiles") if isinstance(cfg.get("agent_profiles"), list) else []
+    return PROVIDER_REGISTRY.manifest(profiles=profiles).to_dict()
+
+
+def _orchestrator_execute(
+    command_type: str,
+    node_ip: str,
+    name: str,
+    payload: dict,
+    who: str,
+) -> dict:
+    if command_type == "chat.send":
+        return koreops.chat_send(
+            node_ip, name, str(payload.get("text") or ""),
+            pane=str(payload.get("pane") or ""), who=who,
+        )
+    if command_type == "chat.cancel":
+        return koreops.chat_cancel(node_ip, name, who=who)
+    if command_type == "chat.permission":
+        return koreops.chat_permission(
+            node_ip, name,
+            str(payload.get("request_id") or ""),
+            str(payload.get("decision") or "deny"),
+            option_id=str(payload.get("option_id") or ""),
+            who=who,
+        )
+    if command_type == "chat.handoff":
+        return koreops.chat_handoff(
+            node_ip, name,
+            str(payload.get("target_runtime") or "structured"),
+            mode=str(payload.get("mode") or "resume"),
+            new_name=str(payload.get("new_name") or ""),
+            who=who,
+        )
+    if command_type == "queue.steer_now":
+        if payload.get("interrupt"):
+            try:
+                koreops.chat_cancel(node_ip, name, who=who)
+                time.sleep(0.35)
+            except Exception:  # noqa: BLE001
+                pass
+        return koreops.chat_send(
+            node_ip, name, str(payload.get("text") or ""),
+            pane=str(payload.get("pane") or ""), who=who,
+        )
+    raise ValueError(f"unsupported orchestrator effect: {command_type!r}")
+
+
+ORCHESTRATOR = Orchestrator(EVENT_STORE, BROKER, _orchestrator_execute)
+
+
+def _build_roster_snapshot(scan: str = "cluster", force: bool = False) -> dict:
+    r = koreops.roster(scan, force=force)
+    if isinstance(r, dict):
+        r.setdefault("prefix", getattr(state_mod.bridge(), "TMUX_PREFIX", "kore-"))
+        r.setdefault("version", KORE_VERSION)
+        lbls = _labels_load()
+        r = {**r, "labels": lbls}
+        try:
+            cfg = _config_load()
+            NOTIFIER.process_roster(
+                r,
+                cfg.get("notifications") or {},
+                base_url=TUNNEL.active_base_url(cfg.get("remote_access") or {}),
+                labels=lbls,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    return r if isinstance(r, dict) else {"ok": False, "error": "roster unavailable"}
 
 _SEARCH_SKIP_DIRS = frozenset({
     ".git", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache",
@@ -1004,12 +1091,13 @@ def _fs_search_files(node_ip: str, root: str, query: str, limit: int = 30) -> di
 
 
 def _background_supervisor_loop() -> None:
-    """Background daemon that dispatches pending queued messages when sessions become idle
-    and evaluates server-side notifications even when no browser tabs are open."""
+    """Background daemon that dispatches pending queued messages when sessions become idle,
+    broadcasts live cluster roster projections over WS, and evaluates offline notifications."""
+    last_roster_push = 0.0
     last_notify_poll = 0.0
     while True:
-        time.sleep(2.0)
-        # 1) Auto-dispatch server-side queued messages when target session settles to idle
+        time.sleep(1.5)
+        # 1) Auto-dispatch server-side queued messages via Orchestrator when target session settles
         try:
             pending_sessions = EVENT_STORE.list_sessions_with_pending_queue()
             for _skey, nip, sname in pending_sessions:
@@ -1019,42 +1107,33 @@ def _background_supervisor_loop() -> None:
                         continue
                     st = str(d.get("status") or "idle").lower()
                     has_prompt = bool(d.get("prompt_screen"))
-                    if st in ("idle", "done") and not has_prompt:
-                        item = EVENT_STORE.claim_next_pending(nip, sname)
-                        if item is None:
-                            continue
-                        res = koreops.chat_send(
-                            nip, sname, item["text"],
-                            pane=item.get("pane") or "",
-                            who="queue:auto",
-                        )
-                        EVENT_STORE.mark_dispatched(
-                            item["id"],
-                            ok=bool(res.get("ok")),
-                            error=str(res.get("error") or ""),
-                        )
+                    ORCHESTRATOR.dispatch_next_queued_if_idle(
+                        nip, sname, status=st, has_prompt=has_prompt,
+                    )
                 except Exception:  # noqa: BLE001
                     continue
         except Exception:  # noqa: BLE001
             pass
 
-        # 2) Server-side notification watcher (runs every 6s when notifications are enabled)
         now = time.monotonic()
-        if now - last_notify_poll >= 6.0:
+        # 2) Push-first cluster roster projection broadcast for all connected WS clients
+        if BROKER.subscriber_count > 0 and (now - last_roster_push >= 3.0):
+            last_roster_push = now
+            try:
+                r = _build_roster_snapshot(scan="cluster", force=False)
+                if r.get("ok") is not False:
+                    BROKER.publish_roster(r)
+            except Exception:  # noqa: BLE001
+                pass
+
+        # 3) Server-side notification watcher (runs every 6s even when zero browsers are connected)
+        if BROKER.subscriber_count == 0 and (now - last_notify_poll >= 6.0):
             last_notify_poll = now
             try:
                 cfg = _config_load()
                 ncfg = cfg.get("notifications") or {}
                 if ncfg.get("enabled") and ncfg.get("channels"):
-                    r = koreops.roster("registry", force=False)
-                    if isinstance(r, dict):
-                        r.setdefault("prefix", getattr(state_mod.bridge(), "TMUX_PREFIX", "kore-"))
-                        NOTIFIER.process_roster(
-                            r,
-                            ncfg,
-                            base_url=TUNNEL.active_base_url(cfg.get("remote_access") or {}),
-                            labels=_labels_load(),
-                        )
+                    _build_roster_snapshot(scan="registry", force=False)
             except Exception:  # noqa: BLE001
                 pass
 # job id -> the message a share sent, so /job can cut the reply out of the screen (koreops
@@ -1408,23 +1487,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/kore/policy":
             self._json(200, {"ok": True, "policy": koreops.policy()})
         elif path == "/api/kore/roster":
-            r = koreops.roster(one("scan", "registry"), force=one("force") == "1")
-            if isinstance(r, dict):   # tell the UI the live prefix so it never hardcodes it
-                r.setdefault("prefix", getattr(state_mod.bridge(), "TMUX_PREFIX", "kore-"))
-                r.setdefault("version", KORE_VERSION)   # so the titlebar can show the build
-                # Labels change independently of the (cached) roster: a fresh copy each time.
-                lbls = _labels_load()
-                r = {**r, "labels": lbls}
-                try:
-                    cfg = _config_load()
-                    NOTIFIER.process_roster(
-                        r,
-                        cfg.get("notifications") or {},
-                        base_url=TUNNEL.active_base_url(cfg.get("remote_access") or {}),
-                        labels=lbls,
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
+            r = _build_roster_snapshot(scan=one("scan", "registry"), force=one("force") == "1")
+            if one("force") == "1" and r.get("ok") is not False:
+                BROKER.publish_roster(r, force=True)
             self._json(200, r)
         elif path == "/api/kore/unmanaged":
             # tmux sessions on one node WITHOUT the prefix — the "add an existing session"
@@ -1519,8 +1584,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/kore/projections":
             self._json(200, {
                 "ok": True,
+                "protocol_version": PROTOCOL_VERSION,
+                "broker_seq": BROKER.current_seq,
                 "projections": EVENT_STORE.list_projections(limit=_qint(one("limit"), 200, 1, 1000)),
                 "stats": EVENT_STORE.stats(),
+            })
+        elif path == "/api/kore/capabilities":
+            self._json(200, {"ok": True, **_capabilities_manifest()})
+        elif path == "/api/kore/commands":
+            self._json(200, {
+                "ok": True,
+                "commands": EVENT_STORE.list_commands(
+                    session_key=one("session_key", ""),
+                    limit=_qint(one("limit"), 50, 1, 200),
+                ),
             })
         elif path == "/api/kore/notify/history":
             cfg = _config_load()
@@ -2104,6 +2181,53 @@ class Handler(http.server.BaseHTTPRequestHandler):
         def send_json(obj) -> bool:
             return ws_send(0x1, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
 
+        # Immediately announce wire protocol version and current projection sequence
+        send_json({
+            "t": "hello",
+            "protocol_version": PROTOCOL_VERSION,
+            "broker_seq": BROKER.current_seq,
+            "version": KORE_VERSION,
+        })
+
+        control_sub_id: str | None = None
+
+        def start_control_sub(after_seq: int = 0) -> None:
+            nonlocal control_sub_id
+            if control_sub_id is None:
+                def _on_frame(frame: dict) -> None:
+                    if not shutdown.is_set():
+                        send_json(frame)
+                control_sub_id = BROKER.subscribe(_on_frame)
+            send_json({
+                "t": "capabilities",
+                "seq": BROKER.current_seq,
+                "manifest": _capabilities_manifest(),
+            })
+            if after_seq > 0:
+                for replay in BROKER.replay_since(after_seq):
+                    if shutdown.is_set():
+                        return
+                    send_json(replay)
+            def _push_initial_roster() -> None:
+                try:
+                    cached = BROKER.latest_roster()
+                    if cached and not shutdown.is_set():
+                        send_json({"t": "roster_snapshot", "seq": BROKER.current_seq, "roster": cached})
+                    fresh = _build_roster_snapshot(scan="cluster", force=False)
+                    if not shutdown.is_set() and fresh.get("ok") is not False:
+                        BROKER.publish_roster(fresh)
+                        if not cached:
+                            send_json({"t": "roster_snapshot", "seq": BROKER.current_seq, "roster": fresh})
+                except Exception:  # noqa: BLE001
+                    pass
+            threading.Thread(target=_push_initial_roster, daemon=True, name="wb-ws-roster-init").start()
+
+        def stop_control_sub() -> None:
+            nonlocal control_sub_id
+            if control_sub_id is not None:
+                BROKER.unsubscribe(control_sub_id)
+                control_sub_id = None
+
         def start_sub(sid, node_ip, name, window=None, pane=None) -> None:
             global _streams_open
             if (not isinstance(sid, str) or not sid or not _IP_RE.match(str(node_ip))
@@ -2249,11 +2373,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             )
                         elif m.get("t") == "chat_unsub":
                             stop_chat_sub(m.get("id"))
+                        elif m.get("t") == "roster_sub":
+                            start_control_sub(int(m.get("after_seq") or 0))
+                        elif m.get("t") == "roster_unsub":
+                            stop_control_sub()
                 msg_op, msg_buf = 0, bytearray()   # message complete; reset the assembler
         except OSError:
             pass
         finally:
             shutdown.set()
+            stop_control_sub()
             with subs_mu:
                 live = list(subs.values()) + list(chat_subs.values())
             for s in live:
@@ -2711,9 +2840,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._node_action_endpoint(path, raw)
                 return
             if path.startswith("/api/kore/chat/"):
-                # Unified Chat WRITES (send / cancel / permission / handoff). Bearer-only +
-                # matching confirm string, never accessible via ?token= or /api/share/.
+                # Unified Chat WRITES (send / cancel / permission / handoff / queue) via Orchestrator.
                 self._chat_write_endpoint(path, raw)
+                return
+            if path == "/api/kore/command":
+                # Versioned Orchestrator CommandBus endpoint (idempotent command_id + receipt).
+                self._command_endpoint(raw)
                 return
             if path == "/api/kore/pty/promote":
                 self._pty_promote_endpoint(raw)
@@ -3357,6 +3489,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json(400, {"ok": False, "error": str(exc)})
             return
         self._json(200, {"ok": True, "labels": labels})
+        try:
+            r = _build_roster_snapshot(scan="cluster", force=False)
+            if r.get("ok") is not False:
+                BROKER.publish_roster(r, force=True)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _config_endpoint(self, raw: bytes) -> None:
         """POST platform config. Only _CONFIG_KEYS are honored; returns the stored config."""
@@ -3524,11 +3662,51 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         self._json(404, {"ok": False, "error": f"unknown remote action {action!r}"})
 
+    def _command_endpoint(self, raw: bytes) -> None:
+        """POST /api/kore/command — unified idempotent CommandBus entrypoint.
+
+        Body: {command_id?, command_type, node_ip, name, payload, confirm, sync?}
+        `confirm` must equal `command:<command_type>:<node_ip>:<full_name>`.
+        """
+        try:
+            body = json.loads(raw.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self._json(400, {"ok": False, "error": f"bad JSON body: {exc}"})
+            return
+        if not isinstance(body, dict):
+            self._json(400, {"ok": False, "error": "body must be a JSON object"})
+            return
+        cmd_type = str(body.get("command_type") or "").strip()
+        node_ip = str(body.get("node_ip") or "")
+        name = str(body.get("name") or "")
+        full = koreops.full_name(name) if name else ""
+        want = f"command:{cmd_type}:{node_ip}:{full}"
+        if str(body.get("confirm") or "") != want:
+            self._json(400, {"ok": False, "error": f"confirm must equal {want!r}"})
+            return
+        try:
+            res = ORCHESTRATOR.dispatch(
+                cmd_type,
+                node_ip,
+                full,
+                body.get("payload") if isinstance(body.get("payload"), dict) else {},
+                command_id=str(body.get("command_id") or ""),
+                who=self._who(),
+                sync=bool(body.get("sync", True)),
+            )
+            code = int(res.get("status_code") or (200 if res.get("ok") else 400))
+            self._json(code, res)
+        except ValueError as exc:
+            self._json(400, {"ok": False, "error": str(exc)})
+        except koreops.KoreOpsError as exc:
+            self._json(403, {"ok": False, "refused": str(exc)})
+
     def _chat_write_endpoint(self, path: str, raw: bytes) -> None:
         """POST /api/kore/chat/{send,cancel,permission,handoff,queue}. Bearer already verified.
 
-        Uses the exact same confirm discipline as other writes:
-        `confirm == "chat-<action>:<node_ip>:<full_name>"`.
+        All chat & queue writes flow through `ORCHESTRATOR.dispatch(...)` so every action
+        is lane-serialized, recorded in `command_receipts`/`outbox_effects`, and broadcast
+        live to subscribed clients via `ProjectionBroker`.
         """
         action = path[len("/api/kore/chat/"):]
         if action not in ("send", "cancel", "permission", "handoff", "queue"):
@@ -3550,94 +3728,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json(400, {"ok": False, "error": f"confirm must equal {want!r}",
                              "hint": "a write has to name its own target"})
             return
+        cmd_id = str(body.get("command_id") or "")
         try:
             if action == "queue":
                 op = str(body.get("op") or "enqueue").strip().lower()
-                item_id = str(body.get("item_id") or "").strip()
-                pane = str(body.get("pane") or "")
-                if op == "enqueue":
-                    item = EVENT_STORE.enqueue(
-                        node_ip, full, str(body.get("text") or ""),
-                        pane=pane, mode=str(body.get("mode") or "queue"),
-                    )
-                    self._json(200, {"ok": True, "item": item, "items": EVENT_STORE.list_queue(node_ip, full)})
+                q_map = {
+                    "enqueue": "queue.enqueue",
+                    "update": "queue.update",
+                    "delete": "queue.delete",
+                    "move": "queue.move",
+                    "clear": "queue.clear",
+                    "steer_now": "queue.steer_now",
+                }
+                cmd_type = q_map.get(op)
+                if not cmd_type:
+                    self._json(400, {"ok": False, "error": f"unknown queue op {op!r}"})
                     return
-                if op == "update":
-                    item = EVENT_STORE.update_queued(
-                        item_id,
-                        text=str(body["text"]) if "text" in body else None,
-                        mode=str(body["mode"]) if "mode" in body else None,
-                    )
-                    if item is None:
-                        self._json(404, {"ok": False, "error": "排队消息不存在或已发出"})
-                        return
-                    self._json(200, {"ok": True, "item": item, "items": EVENT_STORE.list_queue(node_ip, full)})
-                    return
-                if op == "delete":
-                    ok = EVENT_STORE.delete_queued(item_id)
-                    self._json(200, {"ok": ok, "items": EVENT_STORE.list_queue(node_ip, full)})
-                    return
-                if op == "move":
-                    direction = "up" if str(body.get("direction") or "up") == "up" else "down"
-                    items = EVENT_STORE.move_queued(node_ip, full, item_id, direction)
-                    self._json(200, {"ok": True, "items": items})
-                    return
-                if op == "clear":
-                    removed = EVENT_STORE.clear_queue(node_ip, full)
-                    self._json(200, {"ok": True, "removed": removed, "items": []})
-                    return
-                if op == "steer_now":
-                    # Immediately send an existing queued item (or direct text), optionally cancelling first.
-                    interrupt = bool(body.get("interrupt", False))
-                    claimed = EVENT_STORE.claim_item(item_id) if item_id else None
-                    send_text = claimed["text"] if claimed else str(body.get("text") or "").strip()
-                    send_pane = (claimed.get("pane") if claimed else pane) or ""
-                    if not send_text:
-                        self._json(400, {"ok": False, "error": "消息不能为空或已发送"})
-                        return
-                    if interrupt:
-                        try:
-                            koreops.chat_cancel(node_ip, name, who=self._who())
-                            time.sleep(0.35)
-                        except Exception:  # noqa: BLE001
-                            pass
-                    res = koreops.chat_send(node_ip, name, send_text, pane=send_pane, who=self._who())
-                    if claimed:
-                        EVENT_STORE.mark_dispatched(
-                            claimed["id"], ok=bool(res.get("ok")), error=str(res.get("error") or ""),
-                        )
-                    self._json(200 if res.get("ok") else 400, {
-                        **res,
-                        "items": EVENT_STORE.list_queue(node_ip, full),
-                    })
-                    return
-                self._json(400, {"ok": False, "error": f"unknown queue op {op!r}"})
-                return
-
-            if action == "send":
-                res = koreops.chat_send(
-                    node_ip, name, str(body.get("text") or ""),
-                    pane=str(body.get("pane") or ""), who=self._who(),
-                )
-            elif action == "cancel":
-                res = koreops.chat_cancel(node_ip, name, who=self._who())
-            elif action == "permission":
-                res = koreops.chat_permission(
-                    node_ip, name,
-                    str(body.get("request_id") or ""),
-                    str(body.get("decision") or "deny"),
-                    option_id=str(body.get("option_id") or ""),
-                    who=self._who(),
+                res = ORCHESTRATOR.dispatch(
+                    cmd_type, node_ip, full, body, command_id=cmd_id, who=self._who(), sync=True,
                 )
             else:
-                res = koreops.chat_handoff(
-                    node_ip, name,
-                    str(body.get("target_runtime") or "structured"),
-                    mode=str(body.get("mode") or "resume"),
-                    new_name=str(body.get("new_name") or ""),
-                    who=self._who(),
+                res = ORCHESTRATOR.dispatch(
+                    f"chat.{action}", node_ip, full, body, command_id=cmd_id, who=self._who(), sync=True,
                 )
-            self._json(200 if res.get("ok") else 400, res)
+            code = int(res.get("status_code") or (200 if res.get("ok") else 400))
+            self._json(code, res)
         except ValueError as exc:
             self._json(400, {"ok": False, "error": str(exc)})
         except koreops.KoreOpsError as exc:

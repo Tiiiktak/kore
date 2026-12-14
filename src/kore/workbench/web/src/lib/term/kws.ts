@@ -36,7 +36,23 @@ export interface KwsChatHandlers {
   name?: string
 }
 
+export interface KwsControlHandlers {
+  getAfterSeq?: () => number
+  onFrame?: (frame: any) => void
+  _up?: () => void
+  _down?: () => void
+}
+
 const CHAT_FRAMES = new Set(['chat_event', 'chat_delta', 'chat_err', 'chat_end'])
+const CONTROL_FRAMES = new Set([
+  'hello',
+  'roster_snapshot',
+  'roster_update',
+  'projection_update',
+  'queue_update',
+  'command_receipt',
+  'capabilities',
+])
 
 function makeKws() {
   let ws: WebSocket | null = null
@@ -45,6 +61,7 @@ function makeKws() {
   let timer: ReturnType<typeof setTimeout> | null = null
   const subs = new Map<string, KwsHandlers>()
   const chatSubs = new Map<string, KwsChatHandlers>()
+  const controlSubs = new Map<string, KwsControlHandlers>()
 
   const wsUrl = () =>
     (location.protocol === 'https:' ? 'wss:' : 'ws:') +
@@ -86,6 +103,15 @@ function makeKws() {
         })
         h._up?.()
       }
+      if (controlSubs.size > 0) {
+        let minSeq = 0
+        for (const [, ch] of controlSubs) {
+          const s = ch.getAfterSeq?.() ?? 0
+          if (s > 0 && (minSeq === 0 || s < minSeq)) minSeq = s
+        }
+        rawsend({ t: 'roster_sub', after_seq: minSeq })
+        for (const [, ch] of controlSubs) ch._up?.()
+      }
     }
     sock.onmessage = (ev) => {
       let m: any
@@ -94,7 +120,18 @@ function makeKws() {
       } catch {
         return
       }
-      if (!m || typeof m.id !== 'string') return
+      if (!m) return
+      if (CONTROL_FRAMES.has(m.t) && typeof m.id !== 'string') {
+        for (const [, ch] of controlSubs) {
+          try {
+            ch.onFrame?.(m)
+          } catch {
+            /* ignore handler throw */
+          }
+        }
+        return
+      }
+      if (typeof m.id !== 'string') return
       if (CHAT_FRAMES.has(m.t)) {
         const ch = chatSubs.get(m.id)
         const fn = ch && (ch as any)[m.t]
@@ -123,6 +160,7 @@ function makeKws() {
       connected = false
       for (const [, h] of subs) h._down?.()
       for (const [, h] of chatSubs) h._down?.()
+      for (const [, ch] of controlSubs) ch._down?.()
       schedule()
     }
     sock.onclose = dropped
@@ -130,7 +168,7 @@ function makeKws() {
   }
 
   function schedule() {
-    if (timer || (!subs.size && !chatSubs.size)) return
+    if (timer || (!subs.size && !chatSubs.size && !controlSubs.size)) return
     timer = setTimeout(() => {
       timer = null
       connect()
@@ -139,7 +177,7 @@ function makeKws() {
   }
 
   function closeIfIdle() {
-    if (subs.size || chatSubs.size) return
+    if (subs.size || chatSubs.size || controlSubs.size) return
     if (timer) {
       clearTimeout(timer)
       timer = null
@@ -199,6 +237,23 @@ function makeKws() {
     },
     unsubChat(id: string) {
       if (chatSubs.delete(id)) rawsend({ t: 'chat_unsub', id })
+      closeIfIdle()
+    },
+    subControl(id: string, handlers: KwsControlHandlers) {
+      const wasEmpty = controlSubs.size === 0
+      controlSubs.set(id, handlers)
+      connect()
+      if (connected && wasEmpty) {
+        rawsend({ t: 'roster_sub', after_seq: handlers.getAfterSeq?.() ?? 0 })
+        handlers._up?.()
+      } else if (connected) {
+        handlers._up?.()
+      }
+    },
+    unsubControl(id: string) {
+      if (controlSubs.delete(id) && controlSubs.size === 0) {
+        rawsend({ t: 'roster_unsub' })
+      }
       closeIfIdle()
     },
   }

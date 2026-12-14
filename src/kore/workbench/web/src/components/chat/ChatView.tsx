@@ -61,6 +61,7 @@ import {
   updateQueuedChatMessage,
 } from '@/lib/chat/transport'
 import { pushComposerContext, setActiveComposerKey } from '@/lib/chat/composer-bridge'
+import { useProviderCapabilities } from '@/lib/runtime/client-runtime'
 import { sessionPrefKey, setSessionPref, useSessionPref } from '@/lib/session-prefs'
 import { useRosterCtx } from '@/lib/roster-context'
 import { copyText } from '@/lib/clipboard'
@@ -961,8 +962,9 @@ export function ChatView({
   )
 
   const effectiveProvider = (session.provider || propProvider || '').toLowerCase()
+  const providerCaps = useProviderCapabilities(effectiveProvider)
   const effectiveRuntime = (session.runtime || propRuntime || 'tmux').toLowerCase()
-  const providerLabel = PROVIDER_LABELS[effectiveProvider] ?? (effectiveProvider || undefined)
+  const providerLabel = providerCaps.label || PROVIDER_LABELS[effectiveProvider] || (effectiveProvider || undefined)
   const runtimeLabel = RUNTIME_LABELS[effectiveRuntime] ?? (effectiveRuntime || undefined)
   const effectiveProviderSessionId =
     session.providerSessionId || rosterSession?.provider_session_id || ''
@@ -1218,11 +1220,11 @@ export function ChatView({
   const showScrollBtn = !session.pinnedBottom && visible && session.initialized && !session.loading
 
   const pillText = [providerLabel, runtimeLabel].filter(Boolean).join(' · ')
-  const structuredSupported = effectiveProvider === 'claude' || effectiveProvider === 'agy'
-  const canShowHandoff = writable && (structuredSupported || effectiveProvider === 'codex')
+  const structuredSupported = providerCaps.supports_structured
+  const canShowHandoff = writable && providerCaps.supports_handoff
   const hasSessionId = Boolean(effectiveProviderSessionId)
   const canResumeStructured = structuredSupported && effectiveRuntime !== 'structured' && hasSessionId
-  const canForkStructured = structuredSupported && hasSessionId
+  const canForkStructured = providerCaps.supports_fork && hasSessionId
   const canHandoffToTmux = effectiveRuntime === 'structured' && hasSessionId
   const hasUsageMetric = Boolean(
     session.contextPct != null ||

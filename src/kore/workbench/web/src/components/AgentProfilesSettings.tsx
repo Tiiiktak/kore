@@ -342,7 +342,7 @@ export function AgentProfilesSettings() {
                         }}
                         className="border-border/75 dark:border-white/[0.1] bg-foreground/[0.03] dark:bg-white/[0.035] text-foreground h-8 w-full min-w-0 rounded-[11px] border px-2.5 text-xs outline-none"
                       >
-                        {(['claude', 'agy', 'codex', 'shell'] as const).map((drv) => (
+                        {(['claude', 'agy', 'codex', 'acp', 'shell'] as const).map((drv) => (
                           <option key={drv} value={drv}>
                             {DRIVER_LABELS[drv]} ({drv})
                           </option>
