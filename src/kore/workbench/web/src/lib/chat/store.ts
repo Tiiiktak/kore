@@ -10,6 +10,7 @@ import type {
   PermissionRequestEvent,
   PlanReviewEvent,
   QuestionEvent,
+  QueuedMessageItem,
   SubagentSummary,
   SubagentUpdateEvent,
   TaskListEvent,
@@ -69,6 +70,9 @@ export interface ChatSessionState {
   contextPct: number | null
   permissionMode: string
   away: ChatAwayInfo | null
+  // Server-backed durable projection + follow-up queue
+  storeSeq: number
+  queue: QueuedMessageItem[]
   // Preserved across Chat <-> Terminal view switches
   draft: string
   scrollTop: number | null
@@ -121,6 +125,8 @@ const EMPTY_STATE: ChatSessionState = Object.freeze({
   contextPct: null,
   permissionMode: '',
   away: null,
+  storeSeq: 0,
+  queue: [],
   draft: '',
   scrollTop: null,
   pinnedBottom: true,
@@ -138,6 +144,7 @@ export function createEmptyChatState(): ChatSessionState {
     toolResults: {},
     subagents: [],
     activeBackgroundTasks: [],
+    queue: [],
     usage: { ...EMPTY_USAGE },
   }
 }
@@ -754,6 +761,8 @@ export function applyHistory(
     contextPct,
     permissionMode,
     away,
+    storeSeq: typeof resp.store_seq === 'number' ? resp.store_seq : prev.storeSeq,
+    queue: Array.isArray(resp.queue) ? resp.queue : prev.queue,
     scrollTop: isDifferentBinding ? null : prev.scrollTop,
     pinnedBottom: isDifferentBinding ? true : prev.pinnedBottom,
     pendingText,
@@ -956,6 +965,18 @@ export function applyDeltaEvents(
         : prev.endOffset
   const inode = typeof resp.inode === 'number' ? resp.inode : rebound ? 0 : prev.inode
   const lastSeq = rebound ? meta.lastSeq : Math.max(prev.lastSeq, meta.lastSeq)
+  const storeSeq = typeof resp.store_seq === 'number' ? resp.store_seq : prev.storeSeq
+  const nextQueue = Array.isArray(resp.queue) ? resp.queue : prev.queue
+  const sameQueue =
+    nextQueue === prev.queue ||
+    (nextQueue.length === prev.queue.length &&
+      nextQueue.every(
+        (q, i) =>
+          q.id === prev.queue[i]?.id &&
+          q.text === prev.queue[i]?.text &&
+          q.status === prev.queue[i]?.status &&
+          q.position === prev.queue[i]?.position,
+      ))
   const hasMore = rebound ? false : prev.hasMore
   const nextBeforeOffset = rebound ? null : prev.nextBeforeOffset
   const scrollTop = rebound ? null : prev.scrollTop
@@ -967,6 +988,8 @@ export function applyDeltaEvents(
     status === prev.status &&
     statusDetail === prev.statusDetail &&
     lastSeq === prev.lastSeq &&
+    storeSeq === prev.storeSeq &&
+    sameQueue &&
     initialized === prev.initialized &&
     bound === prev.transcriptBound &&
     provider === prev.provider &&
@@ -1020,6 +1043,8 @@ export function applyDeltaEvents(
     contextPct,
     permissionMode,
     away,
+    storeSeq,
+    queue: sameQueue ? prev.queue : nextQueue,
     scrollTop,
     pinnedBottom,
     pendingText,

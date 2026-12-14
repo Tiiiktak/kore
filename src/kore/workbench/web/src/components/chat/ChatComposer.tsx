@@ -9,6 +9,7 @@ import {
   type KeyboardEvent,
 } from 'react'
 import {
+  Archive,
   ArrowUp,
   ChevronDown,
   ChevronRight,
@@ -16,11 +17,14 @@ import {
   Folder,
   Image as ImageIcon,
   ImagePlus,
+  ListPlus,
   Loader2,
   Lock,
+  MessageSquareQuote,
   Paperclip,
   PencilLine,
   Plus,
+  RotateCcw,
   SendHorizontal,
   Shield,
   ShieldAlert,
@@ -29,21 +33,34 @@ import {
   Terminal,
   Trash2,
   X,
+  Zap,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { apiGet, kFsWrite, TOKEN } from '@/lib/api'
+import { apiGet, kFsSearch, kFsWrite, TOKEN, type FsSearchItem } from '@/lib/api'
 import type {
   BackgroundTaskEvent,
   ChatPromptScreen,
+  QueuedMessageItem,
   SubagentSummary,
   TaskListEvent,
 } from '@/lib/chat/events'
+import {
+  clearComposerContexts,
+  pushDraftStash,
+  recordPromptHistory,
+  removeComposerContext,
+  removeDraftStash,
+  restoreDraftStash,
+  useComposerBridge,
+  type ComposerContextChip,
+} from '@/lib/chat/composer-bridge'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Hint } from '@/components/Hint'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { TaskListCard } from './TaskListCard'
 import { SubagentDock } from './SubagentDock'
+import { QueuedRunsDock } from './QueuedRunsDock'
 
 const CLAUDE_SLASH_COMMANDS: Array<{ cmd: string; desc: string; instant?: boolean }> = [
   { cmd: '/compact', desc: '压缩当前对话上下文', instant: true },
@@ -150,11 +167,14 @@ function SlashCommandSvg({ className }: { className?: string }) {
 }
 
 export interface ChatComposerProps {
+  sessionKey?: string
   nodeIp?: string
   cwd?: string
   draft: string
   onDraftChange: (text: string) => void
   onSend: (text: string) => void
+  onEnqueue?: (text: string) => void
+  onSteer?: (text: string) => void
   onCancel?: () => void
   onSwitchToTerminal?: () => void
   writable: boolean
@@ -169,6 +189,14 @@ export interface ChatComposerProps {
   providerLabel?: string
   model?: string
   permissionMode?: string
+  // Server-persisted follow-up queue
+  queuedItems?: QueuedMessageItem[]
+  queueBusyId?: string | null
+  onSteerQueuedItem?: (itemId: string) => void
+  onEditQueuedItem?: (itemId: string, text: string) => void
+  onMoveQueuedItem?: (itemId: string, dir: 'up' | 'down') => void
+  onDeleteQueuedItem?: (itemId: string) => void
+  onClearQueue?: () => void
   // Docked runtime strips
   subagents?: SubagentSummary[]
   activeBackgroundTasks?: BackgroundTaskEvent[]
@@ -187,11 +215,14 @@ export interface ChatComposerProps {
 }
 
 export function ChatComposer({
+  sessionKey = '',
   nodeIp = '',
   cwd = '',
   draft,
   onDraftChange,
   onSend,
+  onEnqueue,
+  onSteer,
   onCancel,
   onSwitchToTerminal,
   writable,
@@ -205,6 +236,13 @@ export function ChatComposer({
   providerLabel,
   model,
   permissionMode,
+  queuedItems = [],
+  queueBusyId = null,
+  onSteerQueuedItem,
+  onEditQueuedItem,
+  onMoveQueuedItem,
+  onDeleteQueuedItem,
+  onClearQueue,
   subagents = [],
   activeBackgroundTasks = [],
   latestTaskList = null,
@@ -223,6 +261,35 @@ export function ChatComposer({
   const composingRef = useRef(false)
   const [slashPopoverOpen, setSlashPopoverOpen] = useState(false)
   const [slashIndex, setSlashIndex] = useState(0)
+
+  // Composer 2.0: cross-pane context chips (quote / terminal), draft stash, prompt history
+  const bridgeKey = sessionKey || `${nodeIp}/${cwd}`
+  const { chips: contextChips, focusSeq, stash, history } = useComposerBridge(bridgeKey)
+  const [stashPopoverOpen, setStashPopoverOpen] = useState(false)
+  const [historyIdx, setHistoryIdx] = useState(-1)
+  const savedBeforeHistoryRef = useRef('')
+
+  // Inline `@` workspace file mention autocomplete state
+  const [cursorPos, setCursorPos] = useState(0)
+  const [atItems, setAtItems] = useState<FsSearchItem[]>([])
+  const [atLoading, setAtLoading] = useState(false)
+  const [atIndex, setAtIndex] = useState(0)
+  const [atDismissedStart, setAtDismissedStart] = useState<number | null>(null)
+
+  // Focus textarea when a quote or terminal selection is pushed from another pane
+  const lastFocusSeqRef = useRef(focusSeq)
+  useEffect(() => {
+    if (focusSeq > lastFocusSeqRef.current) {
+      lastFocusSeqRef.current = focusSeq
+      requestAnimationFrame(() => {
+        const el = taRef.current
+        if (el) {
+          el.focus()
+          el.setSelectionRange(el.value.length, el.value.length)
+        }
+      })
+    }
+  }, [focusSeq])
 
   // Attachments (images / media / local files uploaded to <cwd>/.kore-uploads/)
   const [attachments, setAttachments] = useState<PendingAttachment[]>([])
@@ -430,6 +497,72 @@ export function ChatComposer({
     el.style.height = `${Math.min(MAX_TEXTAREA_HEIGHT, Math.max(44, el.scrollHeight))}px`
   }, [draft])
 
+  // Inline `@` workspace file mention detection at current cursor position
+  const activeAtMention = useMemo(() => {
+    if (!writable || !hasProjectCwd) return null
+    const pos = Math.min(cursorPos, draft.length)
+    const before = draft.slice(0, pos)
+    const m = before.match(/(?:^|\s)@([^\s@]{0,80})$/)
+    if (!m) return null
+    const atStart = pos - m[1].length - 1
+    if (atDismissedStart === atStart) return null
+    return { start: atStart, end: pos, query: m[1] }
+  }, [writable, hasProjectCwd, cursorPos, draft, atDismissedStart])
+
+  const atQuery = activeAtMention ? activeAtMention.query : null
+
+  useEffect(() => {
+    if (atQuery === null || !nodeIp || !cwd) {
+      setAtItems([])
+      setAtLoading(false)
+      return
+    }
+    let alive = true
+    setAtLoading(true)
+    const timer = setTimeout(() => {
+      void kFsSearch(nodeIp, cwd, atQuery, 20)
+        .then((res) => {
+          if (!alive) return
+          setAtItems(res.ok && Array.isArray(res.items) ? res.items : [])
+          setAtIndex(0)
+        })
+        .catch(() => {
+          if (alive) setAtItems([])
+        })
+        .finally(() => {
+          if (alive) setAtLoading(false)
+        })
+    }, 110)
+    return () => {
+      alive = false
+      clearTimeout(timer)
+    }
+  }, [atQuery, nodeIp, cwd])
+
+  const inlineAtOpen = Boolean(activeAtMention && (atLoading || atItems.length > 0))
+  const clampedAtIdx = atItems.length > 0 ? Math.min(atIndex, atItems.length - 1) : 0
+
+  const applyAtMention = (item: FsSearchItem) => {
+    if (!activeAtMention) return
+    const suffix = item.kind === 'dir' ? '/' : ' '
+    const replacement = `@${item.rel}${suffix}`
+    const next = draft.slice(0, activeAtMention.start) + replacement + draft.slice(activeAtMention.end)
+    const nextPos = activeAtMention.start + replacement.length
+    onDraftChange(next)
+    setCursorPos(nextPos)
+    setAtIndex(0)
+    if (item.kind !== 'dir') {
+      setAtItems([])
+    }
+    requestAnimationFrame(() => {
+      const el = taRef.current
+      if (el) {
+        el.focus()
+        el.setSelectionRange(nextPos, nextPos)
+      }
+    })
+  }
+
   // Inline slash completion when typing `/` at start of draft (single token, no newline)
   const inlineSlashQuery = useMemo(() => {
     if (!draft.startsWith('/') || draft.includes('\n') || draft.includes(' ')) return null
@@ -467,20 +600,67 @@ export function ChatComposer({
   const readyAttachments = attachments.filter((a) => !a.uploading && !a.error && a.remotePath)
   const uploadingAny = attachments.some((a) => a.uploading)
 
-  const submit = () => {
+  const formatContextChipsPrefix = (chips: ComposerContextChip[]): string => {
+    if (chips.length === 0) return ''
+    return chips
+      .map((chip) => {
+        if (chip.kind === 'terminal') {
+          const header = chip.source ? `[终端选区 · ${chip.source}]` : `[${chip.label}]`
+          return `${header}\n\`\`\`\n${chip.text}\n\`\`\``
+        }
+        const quoted = chip.text
+          .split('\n')
+          .map((line) => `> ${line}`)
+          .join('\n')
+        return `[引用回复]\n${quoted}`
+      })
+      .join('\n\n')
+  }
+
+  const buildSubmissionPayload = (): string | null => {
     const trimmed = draft.trim()
-    if ((!trimmed && readyAttachments.length === 0) || !writable || sending || uploadingAny) return
+    if (
+      (!trimmed && readyAttachments.length === 0 && contextChips.length === 0) ||
+      !writable ||
+      sending ||
+      uploadingAny
+    ) {
+      return null
+    }
     setSlashPopoverOpen(false)
-    let payload = trimmed
+    setAtItems([])
+    setHistoryIdx(-1)
+    const parts: string[] = []
+    const ctxPrefix = formatContextChipsPrefix(contextChips)
+    if (ctxPrefix) parts.push(ctxPrefix)
     if (readyAttachments.length > 0) {
       const refs = readyAttachments
         .map((a) => (a.isImage ? `[图片附件: ${a.remotePath}]` : `[文件附件: ${a.remotePath}]`))
         .join('\n')
-      payload = trimmed ? `${refs}\n\n${trimmed}` : `请查看以下附件：\n${refs}`
+      parts.push(trimmed || ctxPrefix ? refs : `请查看以下附件：\n${refs}`)
       for (const a of attachments) {
         if (a.previewUrl) URL.revokeObjectURL(a.previewUrl)
       }
       setAttachments([])
+    }
+    if (trimmed) parts.push(trimmed)
+    if (contextChips.length > 0) clearComposerContexts(bridgeKey)
+    if (trimmed) recordPromptHistory(bridgeKey, trimmed)
+    return parts.join('\n\n')
+  }
+
+  const submit = (mode: 'auto' | 'steer' = 'auto') => {
+    const payload = buildSubmissionPayload()
+    if (!payload) return
+    if (busy && mode === 'auto' && onEnqueue) {
+      onDraftChange('')
+      onEnqueue(payload)
+      return
+    }
+    if (busy && mode === 'steer' && onSteer) {
+      onDraftChange('')
+      onSteer(payload)
+      return
     }
     onSend(payload)
   }
@@ -488,6 +668,31 @@ export function ChatComposer({
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (composingRef.current || e.nativeEvent.isComposing || e.keyCode === 229) {
       return
+    }
+
+    if (inlineAtOpen && atItems.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault()
+        setAtIndex((i) => (i + 1) % atItems.length)
+        return
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault()
+        setAtIndex((i) => (i - 1 + atItems.length) % atItems.length)
+        return
+      }
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+        e.preventDefault()
+        const picked = atItems[clampedAtIdx]
+        if (picked) applyAtMention(picked)
+        return
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        if (activeAtMention) setAtDismissedStart(activeAtMention.start)
+        setAtItems([])
+        return
+      }
     }
 
     if (inlineSlashOpen) {
@@ -522,18 +727,48 @@ export function ChatComposer({
       }
     }
 
+    // Prompt history recall with Up/Down when input is empty or cycling history
+    if (e.key === 'ArrowUp' && !e.shiftKey && !e.metaKey && !e.ctrlKey && history.length > 0) {
+      const el = taRef.current
+      const atTop = !el || (el.selectionStart === 0 && el.selectionEnd === 0)
+      if ((draft.length === 0 || historyIdx >= 0) && atTop) {
+        e.preventDefault()
+        if (historyIdx === -1) savedBeforeHistoryRef.current = draft
+        const nextIdx = Math.min(history.length - 1, historyIdx + 1)
+        setHistoryIdx(nextIdx)
+        onDraftChange(history[nextIdx] || '')
+        return
+      }
+    }
+    if (e.key === 'ArrowDown' && !e.shiftKey && !e.metaKey && !e.ctrlKey && historyIdx >= 0) {
+      const el = taRef.current
+      const atEnd = !el || el.selectionStart === draft.length
+      if (atEnd) {
+        e.preventDefault()
+        const nextIdx = historyIdx - 1
+        setHistoryIdx(nextIdx)
+        onDraftChange(nextIdx < 0 ? savedBeforeHistoryRef.current : history[nextIdx] || '')
+        return
+      }
+    }
+
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault()
+      submit('steer')
+      return
+    }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
-      submit()
+      submit('auto')
     }
   }
 
   const effectivePlaceholder = useMemo(() => {
     if (placeholder) return placeholder
-    if (busy) return '运行中… 可输入补充消息，或点击右侧停止'
+    if (busy) return '运行中… Enter 加入队列，⌘Enter 立即插话，@ 引用文件'
     if (waiting) return '等待确认…'
-    if (providerLabel) return `向 ${providerLabel} 发送消息…`
-    return '输入消息… Enter 发送，Shift+Enter 换行'
+    if (providerLabel) return `向 ${providerLabel} 发送消息… (@ 引用文件，/ 快捷命令)`
+    return '输入消息… Enter 发送，@ 引用文件，Shift+Enter 换行'
   }, [placeholder, busy, waiting, providerLabel])
 
   const hasTmuxPrompt = Boolean(
@@ -548,7 +783,9 @@ export function ChatComposer({
   }, [trimmedTerminalDraft])
 
   const canSend =
-    (draft.trim().length > 0 || readyAttachments.length > 0) && !sending && !uploadingAny
+    (draft.trim().length > 0 || readyAttachments.length > 0 || contextChips.length > 0) &&
+    !sending &&
+    !uploadingAny
   const permLabel = fmtPermissionMode(permissionMode)
   const hasContextChips = Boolean(model || permLabel)
 
@@ -561,6 +798,25 @@ export function ChatComposer({
       style={{ paddingBottom: 'max(14px, env(safe-area-inset-bottom, 0px))' }}
     >
       <div className="@container mx-auto flex w-full max-w-[46rem] flex-col gap-2">
+        {/* Docked Server-Persisted Follow-up Queue */}
+        {queuedItems.length > 0 &&
+          onSteerQueuedItem &&
+          onEditQueuedItem &&
+          onMoveQueuedItem &&
+          onDeleteQueuedItem &&
+          onClearQueue && (
+            <QueuedRunsDock
+              items={queuedItems}
+              writable={writable}
+              busyActionId={queueBusyId}
+              onSteerItem={onSteerQueuedItem}
+              onEditItem={onEditQueuedItem}
+              onMoveItem={onMoveQueuedItem}
+              onDeleteItem={onDeleteQueuedItem}
+              onClearAll={onClearQueue}
+            />
+          )}
+
         {/* Docked Subagents / Workers & Task Checklist strips */}
         {onOpenSubagent && (subagents.length > 0 || activeBackgroundTasks.length > 0) && (
           <SubagentDock
@@ -720,6 +976,46 @@ export function ChatComposer({
           </div>
         ) : (
           <div className="relative">
+            {/* Inline `@` workspace file autocomplete menu */}
+            {inlineAtOpen && (
+              <div className="absolute right-0 bottom-full left-0 z-20 mb-2 overflow-hidden rounded-[14px] border border-border/80 bg-popover/96 p-1.5 shadow-[0_14px_38px_-12px_rgba(0,0,0,0.45)] backdrop-blur-md dark:border-white/[0.1]">
+                <div className="flex items-center justify-between px-2.5 py-1 text-[11px] text-muted-foreground">
+                  <span>引用工作区文件 (@)</span>
+                  <span className="font-mono text-[10px] opacity-75">↑↓ 选择 · Tab/Enter 确认</span>
+                </div>
+                {atLoading && atItems.length === 0 ? (
+                  <div className="flex items-center gap-1.5 px-2.5 py-3 text-xs text-muted-foreground">
+                    <Loader2 className="size-3.5 animate-spin" />
+                    <span>检索工作区文件…</span>
+                  </div>
+                ) : (
+                  <div className="scrollbar-sleek max-h-56 overflow-y-auto">
+                    {atItems.map((item, idx) => (
+                      <button
+                        key={item.rel}
+                        type="button"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => applyAtMention(item)}
+                        className={cn(
+                          'flex w-full items-center gap-2 rounded-[9px] px-2.5 py-1.5 text-left text-xs transition-colors',
+                          idx === clampedAtIdx
+                            ? 'bg-accent text-accent-foreground'
+                            : 'text-popover-foreground hover:bg-accent/60',
+                        )}
+                      >
+                        {item.kind === 'dir' ? (
+                          <Folder className="size-3.5 shrink-0 text-sky-400" />
+                        ) : (
+                          <FileIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                        )}
+                        <span className="min-w-0 flex-1 truncate font-mono">{item.rel}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Inline `/` autocomplete menu */}
             {inlineSlashOpen && (
               <div className="absolute right-0 bottom-full left-0 z-20 mb-2 overflow-hidden rounded-[14px] border border-border/80 bg-popover/96 p-1.5 shadow-[0_14px_38px_-12px_rgba(0,0,0,0.45)] backdrop-blur-md dark:border-white/[0.1]">
@@ -772,6 +1068,40 @@ export function ChatComposer({
                 </div>
               )}
               <div className="agy-composer-card flex flex-col">
+                {/* Context chips strip (quoted replies & terminal selections) */}
+                {contextChips.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 px-3.5 pt-3">
+                    {contextChips.map((chip) => {
+                      const snippet = chip.text.replace(/\s+/g, ' ').trim()
+                      return (
+                        <div
+                          key={chip.id}
+                          title={chip.text}
+                          className="flex max-w-[280px] items-center gap-1.5 rounded-xl border border-border/70 bg-foreground/[0.04] px-2.5 py-1 text-[11.5px] text-foreground dark:border-white/[0.09] dark:bg-white/[0.05]"
+                        >
+                          {chip.kind === 'terminal' ? (
+                            <Terminal className="size-3.5 shrink-0 text-emerald-500" />
+                          ) : (
+                            <MessageSquareQuote className="size-3.5 shrink-0 text-[var(--brand)]" />
+                          )}
+                          <span className="shrink-0 font-medium">{chip.label}</span>
+                          <span className="min-w-0 flex-1 truncate text-muted-foreground">
+                            {snippet}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => removeComposerContext(bridgeKey, chip.id)}
+                            aria-label={`移除 ${chip.label}`}
+                            className="flex size-4.5 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-foreground/[0.08] hover:text-foreground"
+                          >
+                            <X className="size-3" />
+                          </button>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+
                 {/* Attached files / media preview strip */}
                 {attachments.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5 px-3.5 pt-3">
@@ -830,8 +1160,13 @@ export function ChatComposer({
                   value={draft}
                   onChange={(e) => {
                     onDraftChange(e.target.value)
+                    setCursorPos(e.target.selectionStart ?? e.target.value.length)
                     setSlashIndex(0)
+                    setAtDismissedStart(null)
+                    if (historyIdx >= 0) setHistoryIdx(-1)
                   }}
+                  onClick={(e) => setCursorPos(e.currentTarget.selectionStart ?? draft.length)}
+                  onKeyUp={(e) => setCursorPos(e.currentTarget.selectionStart ?? draft.length)}
                   onKeyDown={handleKeyDown}
                   onPaste={handlePaste}
                   onCompositionStart={() => {
@@ -1035,6 +1370,89 @@ export function ChatComposer({
                       </PopoverContent>
                     </Popover>
 
+                    {/* Subtle Draft Stash button (visible only when draft or stash is non-empty) */}
+                    {(draft.trim().length > 0 || contextChips.length > 0 || stash.length > 0) && (
+                      <Popover open={stashPopoverOpen} onOpenChange={setStashPopoverOpen}>
+                        <Hint label={stash.length > 0 ? `草稿箱 (${stash.length})` : '暂存草稿'}>
+                          <PopoverTrigger asChild>
+                            <button
+                              type="button"
+                              aria-label="草稿暂存箱"
+                              className="relative flex size-8 shrink-0 items-center justify-center rounded-full text-chat-foreground-faint transition-colors hover:bg-foreground/[0.07] hover:text-chat-foreground"
+                            >
+                              <Archive className="size-[15px]" strokeWidth={1.85} />
+                              {stash.length > 0 && (
+                                <span className="absolute top-1 right-1 flex size-3.5 items-center justify-center rounded-full bg-foreground text-[9px] font-semibold text-background">
+                                  {stash.length}
+                                </span>
+                              )}
+                            </button>
+                          </PopoverTrigger>
+                        </Hint>
+                        <PopoverContent side="top" align="start" sideOffset={10} className="w-72 p-1.5">
+                          <div className="flex items-center justify-between px-2 py-1">
+                            <span className="text-[11px] font-medium text-muted-foreground">
+                              草稿暂存箱
+                            </span>
+                            {(draft.trim().length > 0 || contextChips.length > 0) && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  pushDraftStash(bridgeKey, draft, contextChips)
+                                  onDraftChange('')
+                                  clearComposerContexts(bridgeKey)
+                                  toast.success('已暂存当前草稿')
+                                }}
+                                className="rounded-full bg-foreground px-2 py-0.5 text-[11px] font-medium text-background hover:opacity-90"
+                              >
+                                暂存当前
+                              </button>
+                            )}
+                          </div>
+                          {stash.length === 0 ? (
+                            <div className="px-2 py-4 text-center text-xs text-muted-foreground">
+                              点击右上角「暂存当前」可先收起草稿，随时恢复
+                            </div>
+                          ) : (
+                            <div className="scrollbar-sleek mt-1 flex max-h-52 flex-col gap-1 overflow-y-auto">
+                              {stash.map((item) => (
+                                <div
+                                  key={item.id}
+                                  className="flex items-center gap-1.5 rounded-[9px] px-2 py-1.5 text-xs transition-colors hover:bg-accent"
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const res = restoreDraftStash(bridgeKey, item.id)
+                                      if (res) {
+                                        onDraftChange(res.text)
+                                        setStashPopoverOpen(false)
+                                      }
+                                    }}
+                                    className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                                  >
+                                    <RotateCcw className="size-3 shrink-0 text-muted-foreground" />
+                                    <span className="truncate text-foreground">
+                                      {item.text.replace(/\s+/g, ' ').trim() ||
+                                        `(${item.chips.length} 条引用)`}
+                                    </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => removeDraftStash(bridgeKey, item.id)}
+                                    aria-label="删除暂存草稿"
+                                    className="flex size-5 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-background hover:text-destructive"
+                                  >
+                                    <Trash2 className="size-3" />
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </PopoverContent>
+                      </Popover>
+                    )}
+
                     {/* Active Model & Execution Mode pills (only what governs the next message) */}
                     {hasContextChips && (
                       <>
@@ -1104,20 +1522,39 @@ export function ChatComposer({
                             </button>
                           </Hint>
                         )}
-                        <button
-                          type="button"
-                          onClick={submit}
-                          disabled={!canSend}
-                          aria-label="发送消息"
-                          title="发送 (Enter)"
-                          className="flex size-8 items-center justify-center rounded-full bg-foreground text-background transition-all hover:opacity-90 active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-25"
+                        {busy && canSend && onSteer && (
+                          <Hint label="立即插话发送" shortcut="⌘↵">
+                            <button
+                              type="button"
+                              onClick={() => submit('steer')}
+                              disabled={!canSend}
+                              aria-label="立即插话发送"
+                              className="flex size-8 items-center justify-center rounded-full border border-border/80 text-chat-foreground transition-colors hover:bg-accent disabled:opacity-30"
+                            >
+                              <Zap className="size-3.5" strokeWidth={2} />
+                            </button>
+                          </Hint>
+                        )}
+                        <Hint
+                          label={busy && onEnqueue ? '加入待发送队列' : '发送消息'}
+                          shortcut="Enter"
                         >
-                          {sending ? (
-                            <Loader2 className="size-4 animate-spin" />
-                          ) : (
-                            <ArrowUp className="size-4.5" strokeWidth={2.25} />
-                          )}
-                        </button>
+                          <button
+                            type="button"
+                            onClick={() => submit('auto')}
+                            disabled={!canSend}
+                            aria-label={busy && onEnqueue ? '加入队列' : '发送消息'}
+                            className="flex size-8 items-center justify-center rounded-full bg-foreground text-background transition-all hover:opacity-90 active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-25"
+                          >
+                            {sending ? (
+                              <Loader2 className="size-4 animate-spin" />
+                            ) : busy && onEnqueue ? (
+                              <ListPlus className="size-4" strokeWidth={2.1} />
+                            ) : (
+                              <ArrowUp className="size-4.5" strokeWidth={2.25} />
+                            )}
+                          </button>
+                        </Hint>
                       </>
                     )}
                   </div>

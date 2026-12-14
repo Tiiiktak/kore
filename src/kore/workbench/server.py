@@ -391,6 +391,14 @@ def _config_read() -> dict:
     out = {k: str(d.get(k) or "") for k in _CONFIG_KEYS}
     if "agent_profiles" in d and isinstance(d["agent_profiles"], list):
         out["agent_profiles"] = _sanitize_agent_profiles(d["agent_profiles"])
+    if "notifications" in d and isinstance(d["notifications"], dict):
+        out["notifications"] = notifier_mod.sanitize_notification_config(d["notifications"])
+    else:
+        out["notifications"] = notifier_mod.default_notification_config()
+    if "remote_access" in d and isinstance(d["remote_access"], dict):
+        out["remote_access"] = tunnel_mod.sanitize_remote_config(d["remote_access"])
+    else:
+        out["remote_access"] = tunnel_mod.default_remote_config()
     return out
 
 
@@ -403,6 +411,10 @@ def _config_set(updates: dict) -> dict:
                 cfg[k] = str(updates[k] or "").strip()
         if "agent_profiles" in updates:
             cfg["agent_profiles"] = _sanitize_agent_profiles(updates["agent_profiles"])
+        if "notifications" in updates:
+            cfg["notifications"] = notifier_mod.sanitize_notification_config(updates["notifications"])
+        if "remote_access" in updates:
+            cfg["remote_access"] = tunnel_mod.sanitize_remote_config(updates["remote_access"])
         os.makedirs(_STATE_HOME, exist_ok=True)
         tmp = f"{CONFIG_FILE}.tmp.{os.getpid()}"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -825,7 +837,226 @@ def _qint(raw, default: int, lo: int, hi: int) -> int:
 
 state_mod = _load("wb_state", os.path.join(HERE, "state.py"))
 shares_mod = _load("wb_shares", os.path.join(HERE, "shares.py"))
+event_store_mod = _load("wb_event_store", os.path.join(os.path.dirname(HERE), "chat", "event_store.py"))
+notifier_mod = _load("wb_notifier", os.path.join(HERE, "notifier.py"))
+tunnel_mod = _load("wb_tunnel", os.path.join(HERE, "tunnel.py"))
 SHARES = shares_mod.ShareStore(os.path.join(_STATE_HOME, "shares.json"))
+EVENT_STORE = event_store_mod.EventStore(os.path.join(_STATE_HOME, "events.db"))
+NOTIFIER = notifier_mod.NotificationEngine()
+TUNNEL = tunnel_mod.RemoteTunnelManager(PORT)
+
+_SEARCH_SKIP_DIRS = frozenset({
+    ".git", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache",
+    ".mypy_cache", ".ruff_cache", "dist", "build", ".next", ".turbo", ".cache",
+    ".kore-uploads", "target", ".hg", ".svn",
+})
+
+
+def _ingest_chat_response(node_ip: str, name: str, resp: dict | None) -> dict:
+    """Persist normalized events + projection into SQLite and attach live queue state."""
+    if not isinstance(resp, dict) or not resp.get("ok"):
+        return resp if isinstance(resp, dict) else {"ok": False}
+    try:
+        full = koreops.full_name(name)
+        meta: dict = {}
+        for mk in ("binding_source", "binding_verified", "transcript_bound", "permission_mode", "context_pct"):
+            if mk in resp and resp.get(mk) is not None:
+                meta[mk] = resp.get(mk)
+        ing = EVENT_STORE.ingest_batch(
+            node_ip,
+            full,
+            resp.get("events") if isinstance(resp.get("events"), list) else [],
+            provider=str(resp.get("provider") or ""),
+            runtime=str(resp.get("runtime") or ""),
+            provider_session_id=str(resp.get("provider_session_id") or ""),
+            status=str(resp.get("status") or ""),
+            title=str(resp.get("session_title") or ""),
+            meta=meta,
+        )
+        out = dict(resp)
+        out["store_seq"] = ing["last_seq"]
+        out["queue"] = EVENT_STORE.list_queue(node_ip, full)
+        return out
+    except Exception:  # noqa: BLE001 - durable log must never break live chat reads
+        return resp
+
+
+def _fs_search_files(node_ip: str, root: str, query: str, limit: int = 30) -> dict:
+    """Bounded workspace file search for Composer `@file` mentions.
+
+    Always verifies `root` via `koreops.fs_list` first so node-side path sandbox & deny
+    rules are never bypassed. On the local host, performs a fast bounded BFS; on remote
+    nodes, falls back cleanly to shallow `koreops.fs_list` scanning.
+    """
+    lim = max(1, min(100, int(limit)))
+    q = (query or "").strip().lower()
+    # Validate root through koreops path policy first
+    root_res = koreops.fs_list(node_ip, root, hidden=False)
+    if not root_res.get("ok"):
+        return root_res
+
+    clean_root = os.path.normpath(root)
+    matches: list[tuple[int, str, dict]] = []
+
+    def _score(rel_path: str, base: str) -> int | None:
+        if not q:
+            return 20 + rel_path.count("/")
+        bl = base.lower()
+        rl = rel_path.lower()
+        if bl == q:
+            return 0
+        if bl.startswith(q):
+            return 1
+        if q in bl:
+            return 2
+        if q in rl:
+            return 3
+        # Simple subsequence fuzzy match on relative path
+        it = iter(rl)
+        if all(ch in it for ch in q):
+            return 4
+        return None
+
+    br = state_mod.bridge()
+    is_local = node_ip == br._local_node_ip()
+    if is_local and os.path.isdir(clean_root):
+        deadline = time.monotonic() + 1.2
+        scanned = 0
+        queue_dirs: list[tuple[str, str, int]] = [(clean_root, "", 0)]
+        while queue_dirs and scanned < 2500 and time.monotonic() < deadline:
+            cur_abs, cur_rel, depth = queue_dirs.pop(0)
+            try:
+                with os.scandir(cur_abs) as it:
+                    for entry in it:
+                        scanned += 1
+                        if scanned > 2500:
+                            break
+                        ename = entry.name
+                        if ename.startswith(".") and not q.startswith("."):
+                            continue
+                        try:
+                            is_dir = entry.is_dir(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if is_dir and ename in _SEARCH_SKIP_DIRS:
+                            continue
+                        rel = f"{cur_rel}/{ename}" if cur_rel else ename
+                        sc = _score(rel, ename)
+                        if sc is not None:
+                            matches.append((
+                                sc,
+                                rel,
+                                {
+                                    "path": entry.path,
+                                    "rel": rel,
+                                    "name": ename,
+                                    "kind": "dir" if is_dir else "file",
+                                },
+                            ))
+                        if is_dir and depth < 4:
+                            queue_dirs.append((entry.path, rel, depth + 1))
+            except OSError:
+                continue
+    else:
+        # Remote node fallback: root listing + top-level subdirectories
+        top_entries = root_res.get("entries") or []
+        subdirs: list[str] = []
+        for e in top_entries:
+            if not isinstance(e, dict):
+                continue
+            ename = str(e.get("name") or "")
+            ekind = str(e.get("kind") or "file")
+            if not ename or (ename.startswith(".") and not q.startswith(".")):
+                continue
+            if ekind == "dir" and ename in _SEARCH_SKIP_DIRS:
+                continue
+            sc = _score(ename, ename)
+            full_p = clean_root.rstrip("/") + "/" + ename
+            if sc is not None:
+                matches.append((sc, ename, {"path": full_p, "rel": ename, "name": ename, "kind": ekind}))
+            if ekind == "dir" and len(subdirs) < 12:
+                subdirs.append(ename)
+        if q and len(matches) < lim:
+            for sd in subdirs:
+                sub_abs = clean_root.rstrip("/") + "/" + sd
+                sr = koreops.fs_list(node_ip, sub_abs, hidden=False)
+                if not sr.get("ok"):
+                    continue
+                for e in (sr.get("entries") or [])[:120]:
+                    if not isinstance(e, dict):
+                        continue
+                    ename = str(e.get("name") or "")
+                    ekind = str(e.get("kind") or "file")
+                    if not ename or (ekind == "dir" and ename in _SEARCH_SKIP_DIRS):
+                        continue
+                    rel = f"{sd}/{ename}"
+                    sc = _score(rel, ename)
+                    if sc is not None:
+                        matches.append((
+                            sc,
+                            rel,
+                            {"path": sub_abs + "/" + ename, "rel": rel, "name": ename, "kind": ekind},
+                        ))
+
+    # Prefer files over directories on equal score, then shorter paths
+    matches.sort(key=lambda item: (item[0], 1 if item[2]["kind"] == "dir" else 0, len(item[1]), item[1]))
+    return {"ok": True, "node_ip": node_ip, "root": clean_root, "items": [m[2] for m in matches[:lim]]}
+
+
+def _background_supervisor_loop() -> None:
+    """Background daemon that dispatches pending queued messages when sessions become idle
+    and evaluates server-side notifications even when no browser tabs are open."""
+    last_notify_poll = 0.0
+    while True:
+        time.sleep(2.0)
+        # 1) Auto-dispatch server-side queued messages when target session settles to idle
+        try:
+            pending_sessions = EVENT_STORE.list_sessions_with_pending_queue()
+            for _skey, nip, sname in pending_sessions:
+                try:
+                    d = koreops.chat_delta(nip, sname, offset=0, inode=0, after_seq=0)
+                    if not d.get("ok"):
+                        continue
+                    st = str(d.get("status") or "idle").lower()
+                    has_prompt = bool(d.get("prompt_screen"))
+                    if st in ("idle", "done") and not has_prompt:
+                        item = EVENT_STORE.claim_next_pending(nip, sname)
+                        if item is None:
+                            continue
+                        res = koreops.chat_send(
+                            nip, sname, item["text"],
+                            pane=item.get("pane") or "",
+                            who="queue:auto",
+                        )
+                        EVENT_STORE.mark_dispatched(
+                            item["id"],
+                            ok=bool(res.get("ok")),
+                            error=str(res.get("error") or ""),
+                        )
+                except Exception:  # noqa: BLE001
+                    continue
+        except Exception:  # noqa: BLE001
+            pass
+
+        # 2) Server-side notification watcher (runs every 6s when notifications are enabled)
+        now = time.monotonic()
+        if now - last_notify_poll >= 6.0:
+            last_notify_poll = now
+            try:
+                cfg = _config_load()
+                ncfg = cfg.get("notifications") or {}
+                if ncfg.get("enabled") and ncfg.get("channels"):
+                    r = koreops.roster("registry", force=False)
+                    if isinstance(r, dict):
+                        r.setdefault("prefix", getattr(state_mod.bridge(), "TMUX_PREFIX", "kore-"))
+                        NOTIFIER.process_roster(
+                            r,
+                            ncfg,
+                            base_url=TUNNEL.active_base_url(cfg.get("remote_access") or {}),
+                            labels=_labels_load(),
+                        )
+            except Exception:  # noqa: BLE001
+                pass
 # job id -> the message a share sent, so /job can cut the reply out of the screen (koreops
 # deliberately keeps message text out of job records). Bounded; oldest dropped first.
 _SHARE_MSGS: dict[str, str] = {}
@@ -1182,7 +1413,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 r.setdefault("prefix", getattr(state_mod.bridge(), "TMUX_PREFIX", "kore-"))
                 r.setdefault("version", KORE_VERSION)   # so the titlebar can show the build
                 # Labels change independently of the (cached) roster: a fresh copy each time.
-                r = {**r, "labels": _labels_load()}
+                lbls = _labels_load()
+                r = {**r, "labels": lbls}
+                try:
+                    cfg = _config_load()
+                    NOTIFIER.process_roster(
+                        r,
+                        cfg.get("notifications") or {},
+                        base_url=TUNNEL.active_base_url(cfg.get("remote_access") or {}),
+                        labels=lbls,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             self._json(200, r)
         elif path == "/api/kore/unmanaged":
             # tmux sessions on one node WITHOUT the prefix — the "add an existing session"
@@ -1192,7 +1434,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except koreops.KoreOpsError as exc:
                 self._json(403, {"ok": False, "refused": str(exc)})
         elif path in ("/api/kore/fs/roots", "/api/kore/fs/list", "/api/kore/fs/read",
-                      "/api/kore/fs/readb"):
+                      "/api/kore/fs/readb", "/api/kore/fs/search"):
             # File-browser window, READ side. All path policy is enforced on the node by
             # koreops' fixed script. Policy refusals -> KoreOpsError -> 403; not-found /
             # not-a-dir / permission -> 200 {"ok": false, "error"}. `readb` is the byte-range
@@ -1204,6 +1446,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 elif op == "list":
                     r = koreops.fs_list(one("node_ip"), one("path"), hidden=one("hidden") == "1",
                                         cwd_pick=one("cwd") == "1")
+                elif op == "search":
+                    r = _fs_search_files(
+                        one("node_ip"),
+                        one("root") or one("path"),
+                        one("q"),
+                        limit=_qint(one("limit"), 30, 1, 100),
+                    )
                 elif op == "readb":
                     r = koreops.fs_readb(one("node_ip"), one("path"),
                                          offset=_qint(one("offset"), 0, 0, 1 << 40),
@@ -1215,12 +1464,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._json(200, r)
             except koreops.KoreOpsError as exc:
                 self._json(403, {"ok": False, "refused": str(exc)})
-        elif path in ("/api/kore/chat/history", "/api/kore/chat/delta", "/api/kore/chat/subagent", "/api/kore/chat/capabilities"):
+        elif path in ("/api/kore/chat/history", "/api/kore/chat/delta", "/api/kore/chat/subagent",
+                      "/api/kore/chat/capabilities", "/api/kore/chat/queue"):
             # Unified Chat API reads — guarded by WB token (NEVER reachable from /api/share/),
             # isolated in koreops' read-agent child so NFS home mounts never stall the board.
             try:
                 if path == "/api/kore/chat/capabilities":
                     r = koreops.chat_capabilities(one("node_ip"))
+                elif path == "/api/kore/chat/queue":
+                    nip = one("node_ip")
+                    nm = koreops.full_name(one("name"))
+                    r = {"ok": True, "items": EVENT_STORE.list_queue(nip, nm)}
                 elif path == "/api/kore/chat/history":
                     bo_raw = one("before_offset", "")
                     bo = _qint(bo_raw, 0, 0, 10_000_000_000) if bo_raw != "" else None
@@ -1230,6 +1484,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         before_offset=bo,
                         pane=one("pane", ""),
                     )
+                    r = _ingest_chat_response(one("node_ip"), one("name"), r)
                 elif path == "/api/kore/chat/subagent":
                     bo_raw = one("before_offset", "")
                     bo = _qint(bo_raw, 0, 0, 10_000_000_000) if bo_raw != "" else None
@@ -1247,9 +1502,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         after_seq=_qint(one("after_seq"), 0, 0, 10_000_000_000),
                         pane=one("pane", ""),
                     )
+                    r = _ingest_chat_response(one("node_ip"), one("name"), r)
                 self._json(200, r)
             except koreops.KoreOpsError as exc:
                 self._json(403, {"ok": False, "refused": str(exc)})
+        elif path == "/api/kore/events":
+            nip = one("node_ip")
+            nm = koreops.full_name(one("name"))
+            r = EVENT_STORE.read_events(
+                nip, nm,
+                after_seq=_qint(one("after_seq"), 0, 0, 10_000_000_000),
+                limit=_qint(one("limit"), 100, 1, 500),
+                provider_session_id=one("provider_session_id", ""),
+            )
+            self._json(200, r)
+        elif path == "/api/kore/projections":
+            self._json(200, {
+                "ok": True,
+                "projections": EVENT_STORE.list_projections(limit=_qint(one("limit"), 200, 1, 1000)),
+                "stats": EVENT_STORE.stats(),
+            })
+        elif path == "/api/kore/notify/history":
+            cfg = _config_load()
+            self._json(200, {
+                "ok": True,
+                "history": NOTIFIER.history(),
+                "config": cfg.get("notifications") or notifier_mod.default_notification_config(),
+            })
+        elif path == "/api/kore/remote/status":
+            cfg = _config_load()
+            self._json(200, TUNNEL.status(cfg.get("remote_access") or {}))
         elif path in ("/api/kore/read", "/api/kore/status"):
             verb = path.rsplit("/", 1)[1]
             kw = {"lines": _qint(one("lines"), 120, 1, 5000),
@@ -2053,6 +2335,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     d.get("binding_verified"), d.get("session_title"),
                 ], ensure_ascii=False, sort_keys=True)
                 if evs or compacted or new_off != cur_off or new_ino != cur_ino or meta_sig != last_meta_sig:
+                    d_ing = _ingest_chat_response(node_ip, name, d)
                     reset_stream = compacted or (d.get("transcript_bound") is False) or (new_ino != cur_ino)
                     cur_off, cur_ino = new_off, new_ino
                     last_meta_sig = meta_sig
@@ -2083,6 +2366,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         "binding_verified": d.get("binding_verified"),
                         "pane_id": d.get("pane_id"),
                         "session_title": d.get("session_title"),
+                        "store_seq": d_ing.get("store_seq"),
+                        "queue": d_ing.get("queue"),
                     }
                     if "subagents" in d:
                         payload["subagents"] = d["subagents"]
@@ -2303,6 +2588,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path.startswith("/api/share/"):
                 self._share_get(path, parts.query)
                 return
+            if path.startswith("/pair/"):
+                # Single-use mobile QR pairing code -> 302 redirect with board token
+                code = path[len("/pair/"):].split("/", 1)[0]
+                if TUNNEL.redeem_pair_code(code):
+                    self.send_response(302)
+                    self.send_header("Location", f"/?token={TOKEN}")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                else:
+                    html = (
+                        "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+                        "<body style='font-family:system-ui;background:#0a0a0c;color:#e5e5e7;display:grid;place-items:center;height:100vh;margin:0'>"
+                        "<div style='text-align:center;padding:24px'><h3>配对二维码已失效或已被使用</h3>"
+                        "<p style='color:#9ca3af;font-size:14px'>请在电脑端 Kore「设置 → 远程访问」重新生成二维码。</p></div></body>"
+                    ).encode("utf-8")
+                    self._send(410, html, "text/html; charset=utf-8")
+                return
             if not self._authorized(parts.query):
                 self._send(401, b'{"error":"unauthorized"}', "application/json")
                 return
@@ -2386,6 +2689,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 # Platform settings (upgrade proxy, sysinfo_gpu). Local to this board — nothing reaches a
                 # node on save — so like /api/labels it needs the Bearer but no confirm.
                 self._config_endpoint(raw)
+                return
+            if path == "/api/kore/notify/test":
+                self._notify_test_endpoint(raw)
+                return
+            if path in ("/api/kore/remote/config", "/api/kore/remote/start",
+                        "/api/kore/remote/stop", "/api/kore/remote/pair"):
+                self._remote_post_endpoint(path, raw)
                 return
             if path.startswith("/api/kore/fs/"):
                 # File-browser WRITES (mkdir/rename/delete/upload). A separate door from the
@@ -3148,14 +3458,80 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except koreops.KoreOpsError as exc:
             self._json(403, {"ok": False, "refused": str(exc)})
 
+    def _notify_test_endpoint(self, raw: bytes) -> None:
+        """POST /api/kore/notify/test {channel_id?}. Synchronously tests configured webhook channels."""
+        try:
+            body = json.loads(raw.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self._json(400, {"ok": False, "error": f"bad JSON body: {exc}"})
+            return
+        if not isinstance(body, dict):
+            self._json(400, {"ok": False, "error": "body must be a JSON object"})
+            return
+        cfg = _config_load()
+        ncfg = body.get("config") if isinstance(body.get("config"), dict) else (cfg.get("notifications") or {})
+        cid = str(body.get("channel_id") or "").strip() or None
+        results = NOTIFIER.dispatch_event(
+            ncfg,
+            event="waiting",
+            title="[Kore] 测试提醒 · 连接正常",
+            body="这是一条来自 Kore 服务端通知引擎的测试消息，收到即说明离网/强提醒渠道配置成功。",
+            base_url=TUNNEL.active_base_url(cfg.get("remote_access") or {}),
+            channel_id=cid,
+            sync=True,
+        )
+        if not results:
+            self._json(400, {"ok": False, "error": "没有可测试的已启用通知渠道（请先填写 Webhook URL）", "results": []})
+            return
+        all_ok = all(r.get("ok") for r in results)
+        self._json(200, {"ok": all_ok, "results": results, "history": NOTIFIER.history()})
+
+    def _remote_post_endpoint(self, path: str, raw: bytes) -> None:
+        """POST /api/kore/remote/{config,start,stop,pair}. Bearer already verified."""
+        try:
+            body = json.loads(raw.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self._json(400, {"ok": False, "error": f"bad JSON body: {exc}"})
+            return
+        if not isinstance(body, dict):
+            self._json(400, {"ok": False, "error": "body must be a JSON object"})
+            return
+        action = path.rsplit("/", 1)[1]
+        if action == "config":
+            cfg = _config_set({"remote_access": body})
+            self._json(200, TUNNEL.status(cfg.get("remote_access") or {}))
+            return
+        if action == "stop":
+            TUNNEL.stop()
+            cfg = _config_load()
+            self._json(200, TUNNEL.status(cfg.get("remote_access") or {}))
+            return
+        if action == "start":
+            if body:
+                cfg = _config_set({"remote_access": body})
+            else:
+                cfg = _config_load()
+            try:
+                st = TUNNEL.start(cfg.get("remote_access") or {})
+                self._json(200, st)
+            except ValueError as exc:
+                self._json(400, {"ok": False, "error": str(exc)})
+            return
+        if action == "pair":
+            cfg = _config_load()
+            ttl = _qint(body.get("ttl_s"), 300, 30, 1800)
+            self._json(200, TUNNEL.mint_pair_code(cfg.get("remote_access") or {}, ttl_s=ttl))
+            return
+        self._json(404, {"ok": False, "error": f"unknown remote action {action!r}"})
+
     def _chat_write_endpoint(self, path: str, raw: bytes) -> None:
-        """POST /api/kore/chat/{send,cancel,permission,handoff}. Bearer already verified.
+        """POST /api/kore/chat/{send,cancel,permission,handoff,queue}. Bearer already verified.
 
         Uses the exact same confirm discipline as other writes:
         `confirm == "chat-<action>:<node_ip>:<full_name>"`.
         """
         action = path[len("/api/kore/chat/"):]
-        if action not in ("send", "cancel", "permission", "handoff"):
+        if action not in ("send", "cancel", "permission", "handoff", "queue"):
             self._json(404, {"ok": False, "error": f"no chat write endpoint {path!r}"})
             return
         try:
@@ -3168,12 +3544,76 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         node_ip = str(body.get("node_ip") or "")
         name = str(body.get("name") or "")
-        want = f"chat-{action}:{node_ip}:{koreops.full_name(name) if name else ''}"
+        full = koreops.full_name(name) if name else ""
+        want = f"chat-{action}:{node_ip}:{full}"
         if str(body.get("confirm") or "") != want:
             self._json(400, {"ok": False, "error": f"confirm must equal {want!r}",
                              "hint": "a write has to name its own target"})
             return
         try:
+            if action == "queue":
+                op = str(body.get("op") or "enqueue").strip().lower()
+                item_id = str(body.get("item_id") or "").strip()
+                pane = str(body.get("pane") or "")
+                if op == "enqueue":
+                    item = EVENT_STORE.enqueue(
+                        node_ip, full, str(body.get("text") or ""),
+                        pane=pane, mode=str(body.get("mode") or "queue"),
+                    )
+                    self._json(200, {"ok": True, "item": item, "items": EVENT_STORE.list_queue(node_ip, full)})
+                    return
+                if op == "update":
+                    item = EVENT_STORE.update_queued(
+                        item_id,
+                        text=str(body["text"]) if "text" in body else None,
+                        mode=str(body["mode"]) if "mode" in body else None,
+                    )
+                    if item is None:
+                        self._json(404, {"ok": False, "error": "排队消息不存在或已发出"})
+                        return
+                    self._json(200, {"ok": True, "item": item, "items": EVENT_STORE.list_queue(node_ip, full)})
+                    return
+                if op == "delete":
+                    ok = EVENT_STORE.delete_queued(item_id)
+                    self._json(200, {"ok": ok, "items": EVENT_STORE.list_queue(node_ip, full)})
+                    return
+                if op == "move":
+                    direction = "up" if str(body.get("direction") or "up") == "up" else "down"
+                    items = EVENT_STORE.move_queued(node_ip, full, item_id, direction)
+                    self._json(200, {"ok": True, "items": items})
+                    return
+                if op == "clear":
+                    removed = EVENT_STORE.clear_queue(node_ip, full)
+                    self._json(200, {"ok": True, "removed": removed, "items": []})
+                    return
+                if op == "steer_now":
+                    # Immediately send an existing queued item (or direct text), optionally cancelling first.
+                    interrupt = bool(body.get("interrupt", False))
+                    claimed = EVENT_STORE.claim_item(item_id) if item_id else None
+                    send_text = claimed["text"] if claimed else str(body.get("text") or "").strip()
+                    send_pane = (claimed.get("pane") if claimed else pane) or ""
+                    if not send_text:
+                        self._json(400, {"ok": False, "error": "消息不能为空或已发送"})
+                        return
+                    if interrupt:
+                        try:
+                            koreops.chat_cancel(node_ip, name, who=self._who())
+                            time.sleep(0.35)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    res = koreops.chat_send(node_ip, name, send_text, pane=send_pane, who=self._who())
+                    if claimed:
+                        EVENT_STORE.mark_dispatched(
+                            claimed["id"], ok=bool(res.get("ok")), error=str(res.get("error") or ""),
+                        )
+                    self._json(200 if res.get("ok") else 400, {
+                        **res,
+                        "items": EVENT_STORE.list_queue(node_ip, full),
+                    })
+                    return
+                self._json(400, {"ok": False, "error": f"unknown queue op {op!r}"})
+                return
+
             if action == "send":
                 res = koreops.chat_send(
                     node_ip, name, str(body.get("text") or ""),
@@ -3198,6 +3638,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     who=self._who(),
                 )
             self._json(200 if res.get("ok") else 400, res)
+        except ValueError as exc:
+            self._json(400, {"ok": False, "error": str(exc)})
         except koreops.KoreOpsError as exc:
             self._json(403, {"ok": False, "refused": str(exc)})
 
@@ -3340,6 +3782,19 @@ if __name__ == "__main__":
                          f"{_self_ip} (clients join via POST /api/agents/register)\n")
     except Exception:  # noqa: BLE001 - a logging nicety must never block startup
         pass
+    # Start background supervisor for auto-dispatching queued runs & server-side notifications.
+    threading.Thread(
+        target=_background_supervisor_loop,
+        name="kore-supervisor",
+        daemon=True,
+    ).start()
+    # Auto-start managed tunnel if user enabled remote_access.auto_start
+    try:
+        _rcfg = _config_load().get("remote_access") or {}
+        if _rcfg.get("auto_start") and _rcfg.get("mode") in ("ssh_reverse", "cloudflared"):
+            TUNNEL.start(_rcfg)
+    except Exception as _exc:  # noqa: BLE001
+        sys.stderr.write(f"[workbench] remote tunnel auto_start skipped: {_exc}\n")
     # 副口在守护线程里 serve_forever：主口留在主线程，Ctrl-C / SIGTERM 的行为一个字不变，
     # 副口跟着进程一起走（daemon=True），不会把一个空壳监听留在那儿骗 health 探针。
     for p in extra:

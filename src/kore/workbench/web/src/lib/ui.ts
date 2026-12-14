@@ -14,7 +14,13 @@ export interface NewSessionPrefill {
   cwd?: string
   provider?: 'claude' | 'agy' | 'codex' | 'shell'
 }
-export type SettingsTab = 'appearance' | 'agents' | 'terminal' | 'notifications' | 'system'
+export type SettingsTab =
+  | 'appearance'
+  | 'agents'
+  | 'terminal'
+  | 'notifications'
+  | 'remote'
+  | 'system'
 export type LaunchTab = 'new' | 'adopt' | 'machine'
 
 interface UiState {

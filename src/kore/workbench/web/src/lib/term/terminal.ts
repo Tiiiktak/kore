@@ -38,6 +38,8 @@ export interface KoreTerminal {
   applyMouseMode(): void
   send(data: string): void
   setCtrl(on: boolean): void
+  getSelection(): string
+  clearSelection(): void
   dispose(): void
 }
 
@@ -134,6 +136,7 @@ export function createKoreTerminal(
   winId: string,
   onCtrl: (on: boolean) => void = () => {},
   onReady: () => void = () => {},
+  onSelectionChange: (text: string) => void = () => {},
 ): KoreTerminal {
   const s = session
   const id = winId + '|' + s.node_ip + '/' + s.name + (s.window != null ? '#' + s.window + (s.pane != null ? '.' + s.pane : '') : '')
@@ -189,6 +192,15 @@ export function createKoreTerminal(
   const unsubTheme = subscribeTheme(() => {
     if (disposed) return
     term.options.theme = buildTermTheme()
+  })
+
+  const selDisp = term.onSelectionChange(() => {
+    if (disposed) return
+    try {
+      onSelectionChange(term.getSelection() || '')
+    } catch {
+      /* ignore */
+    }
   })
 
   function boxDims() {
@@ -592,6 +604,20 @@ export function createKoreTerminal(
       ctrlArmed = !!on
       onCtrl(ctrlArmed)
     },
+    getSelection() {
+      try {
+        return term.getSelection() || ''
+      } catch {
+        return ''
+      }
+    },
+    clearSelection() {
+      try {
+        term.clearSelection()
+      } catch {
+        /* ignore */
+      }
+    },
     setFont(px: number) {
       if (term.options.fontSize !== px) {
         term.options.fontSize = px
@@ -640,6 +666,11 @@ export function createKoreTerminal(
       disposed = true
       registry.delete(ctl)
       unsubTheme()
+      try {
+        selDisp.dispose()
+      } catch {
+        /* ignore */
+      }
       teardownTouch()
       unsub()
       if (borrowed) release()

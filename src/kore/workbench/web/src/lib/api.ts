@@ -101,6 +101,25 @@ export const kFsRoots = (nodeIp: string, cwdPick = false) =>
   apiGet<{ ok: boolean; roots?: FsRoot[]; error?: string }>(
     '/api/kore/fs/roots?node_ip=' + encodeURIComponent(nodeIp) + (cwdPick ? '&cwd=1' : ''),
   )
+export interface FsSearchItem {
+  path: string
+  rel: string
+  name: string
+  kind: 'dir' | 'file' | 'link' | 'other'
+}
+
+export const kFsSearch = (nodeIp: string, root: string, query: string, limit = 30) =>
+  apiGet<{ ok: boolean; items?: FsSearchItem[]; error?: string }>(
+    '/api/kore/fs/search?node_ip=' +
+      encodeURIComponent(nodeIp) +
+      '&root=' +
+      encodeURIComponent(root) +
+      '&q=' +
+      encodeURIComponent(query) +
+      '&limit=' +
+      limit,
+  )
+
 export const kFsList = (nodeIp: string, path: string, hidden = false, cwdPick = false) =>
   apiGet<{ ok: boolean; entries?: FsEntry[]; error?: string }>(
     '/api/kore/fs/list?node_ip=' +
@@ -201,14 +220,97 @@ export interface SysinfoResp {
 export const kSysinfo = (force = false): Promise<SysinfoResp> =>
   apiGet<SysinfoResp>('/api/kore/sysinfo' + (force ? '?force=1' : ''))
 
-// ---- platform config (the upgrade proxy + Agent profiles, editable from the dashboard) -
+// ---- platform config (the upgrade proxy + Agent profiles + notifications + remote) -----
 import type { AgentProfile } from '@/lib/agents'
+
+export type NotificationChannelKind =
+  | 'infoflow'
+  | 'feishu'
+  | 'dingtalk'
+  | 'bark'
+  | 'ntfy'
+  | 'webhook'
+
+export interface NotificationChannel {
+  id: string
+  name: string
+  kind: NotificationChannelKind
+  enabled: boolean
+  url: string
+  secret?: string
+  group_id?: string
+}
+
+export interface NotificationConfig {
+  enabled: boolean
+  events: { waiting: boolean; done: boolean; error: boolean }
+  cooldown_s: number
+  quiet_hours: string
+  external_url: string
+  channels: NotificationChannel[]
+}
+
+export interface NotificationReceipt {
+  id: string
+  name: string
+  kind: string
+  ok: boolean
+  status: number
+  error: string
+  latency_ms: number
+  ts: number
+  event?: string
+  title?: string
+  session?: string
+}
+
+export type RemoteTunnelMode = 'custom_url' | 'ssh_reverse' | 'cloudflared' | 'tailscale'
+
+export interface RemoteAccessConfig {
+  mode: RemoteTunnelMode
+  custom_url: string
+  ssh_target: string
+  ssh_port: number
+  ssh_remote_bind: string
+  ssh_remote_port: number
+  ssh_identity_file: string
+  ssh_public_url: string
+  auto_start: boolean
+}
+
+export interface RemoteStatusResp {
+  ok: boolean
+  local_port: number
+  lan_url: string
+  effective_url: string
+  mode: RemoteTunnelMode
+  state: 'stopped' | 'starting' | 'running' | 'configured' | 'error'
+  public_url: string
+  pid: number | null
+  started_at: number
+  error: string
+  logs: string[]
+  tools: { ssh: boolean; cloudflared: boolean; tailscale: boolean; frpc: boolean }
+  config: RemoteAccessConfig
+}
+
+export interface RemotePairResp {
+  ok: boolean
+  code: string
+  expires_at: number
+  ttl_s: number
+  pair_url: string
+  lan_pair_url: string
+  base_url: string
+}
 
 export interface KoreConfig {
   upgrade_proxy: string
   no_proxy: string
   sysinfo_gpu: string // "1" = overview metrics also query nvidia-smi
   agent_profiles?: AgentProfile[]
+  notifications?: NotificationConfig
+  remote_access?: RemoteAccessConfig
 }
 
 export const kConfigGet = (): Promise<{ ok: boolean; config: KoreConfig }> =>
@@ -224,6 +326,50 @@ export async function kConfigSet(updates: Partial<KoreConfig>): Promise<KoreConf
   if (!r.ok) throw new Error((d as any).refused || (d as any).error || 'HTTP ' + r.status)
   return (d as any).config as KoreConfig
 }
+
+export const kNotifyHistory = (): Promise<{
+  ok: boolean
+  history: NotificationReceipt[]
+  config: NotificationConfig
+}> => apiGet('/api/kore/notify/history')
+
+export async function kNotifyTest(opts: {
+  channel_id?: string
+  config?: NotificationConfig
+} = {}): Promise<{ ok: boolean; results: NotificationReceipt[]; history: NotificationReceipt[]; error?: string }> {
+  const r = await kfetch('/api/kore/notify/test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(opts),
+  })
+  const d = await r.json().catch(() => ({ error: 'HTTP ' + r.status }))
+  if (!r.ok) throw new Error((d as any).refused || (d as any).error || 'HTTP ' + r.status)
+  return d as { ok: boolean; results: NotificationReceipt[]; history: NotificationReceipt[]; error?: string }
+}
+
+export const kRemoteStatus = (): Promise<RemoteStatusResp> => apiGet('/api/kore/remote/status')
+
+async function remotePost<T>(path: string, body: unknown = {}): Promise<T> {
+  const r = await kfetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(body),
+  })
+  const d = await r.json().catch(() => ({ error: 'HTTP ' + r.status }))
+  if (!r.ok) throw new Error((d as any).refused || (d as any).error || 'HTTP ' + r.status)
+  return d as T
+}
+
+export const kRemoteConfig = (cfg: Partial<RemoteAccessConfig>) =>
+  remotePost<RemoteStatusResp>('/api/kore/remote/config', cfg)
+
+export const kRemoteStart = (cfg?: Partial<RemoteAccessConfig>) =>
+  remotePost<RemoteStatusResp>('/api/kore/remote/start', cfg ?? {})
+
+export const kRemoteStop = () => remotePost<RemoteStatusResp>('/api/kore/remote/stop', {})
+
+export const kRemotePair = (ttl_s = 300) =>
+  remotePost<RemotePairResp>('/api/kore/remote/pair', { ttl_s })
 
 // Token appended for transports that cannot set a header (EventSource / WebSocket).
 export const withToken = (path: string): string =>

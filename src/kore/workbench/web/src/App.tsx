@@ -208,6 +208,42 @@ function Shell() {
     paneStore.syncRoster(roster.sessions || [], reachable, labels, prefix, nodes)
   }, [roster])
 
+  // Deep link `?session=<node_ip>/<name>` (used by server-side Infoflow/Bark/Webhook alerts)
+  const deepLinkHandledRef = useRef(false)
+  useEffect(() => {
+    if (deepLinkHandledRef.current || !roster || roster.ok === false) return
+    const qs = new URLSearchParams(location.search)
+    const target = (qs.get('session') || '').trim()
+    if (!target) {
+      deepLinkHandledRef.current = true
+      return
+    }
+    const prefix = roster.prefix || 'kore-'
+    const labels = roster.labels || emptyLabels
+    const nodes = buildNodes(roster.nodes || [])
+    const hit = (roster.sessions || []).find(
+      (s) => `${s.node_ip}/${s.name}` === target || s.name === target,
+    )
+    if (!hit) return
+    deepLinkHandledRef.current = true
+    paneStore.setMainMode('workbench')
+    paneStore.openSession({
+      node_ip: hit.node_ip,
+      name: hit.name,
+      writable: hit.writable,
+      label: labels.sessions[sessKey(hit)]?.name || sessName(hit, labels, prefix),
+      node: nodeNameOf(hit.node_ip, nodes, labels),
+      provider: hit.provider,
+      runtime: hit.runtime,
+      cwd: hit.live_cwd || hit.cwd,
+      kind: hit.runtime === 'structured' ? 'chat' : undefined,
+      defaultKind: hit.default_view,
+    })
+    qs.delete('session')
+    const nextUrl = location.pathname + (qs.toString() ? `?${qs.toString()}` : '') + location.hash
+    history.replaceState(null, '', nextUrl)
+  }, [roster])
+
   // Clear the one-shot "done" reminder for any session currently visible in a pane.
   useEffect(() => {
     if (!roster || roster.ok === false) return

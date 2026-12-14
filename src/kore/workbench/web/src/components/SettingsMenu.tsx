@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import {
   Bell,
   Bot,
+  Globe,
   Monitor,
   Moon,
   Palette,
@@ -13,6 +14,8 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { AgentProfilesSettings } from '@/components/AgentProfilesSettings'
+import { RemoteAccessSettings } from '@/components/RemoteAccessSettings'
+import { ServerNotifySettings } from '@/components/ServerNotifySettings'
 import { SystemUpgradeSection } from '@/components/SystemDialog'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
@@ -46,6 +49,7 @@ const TABS: Array<{ id: SettingsTab; label: string; icon: typeof Palette }> = [
   { id: 'agents', label: 'Agent 配置', icon: Bot },
   { id: 'terminal', label: '终端', icon: Terminal },
   { id: 'notifications', label: '通知', icon: Bell },
+  { id: 'remote', label: '远程访问', icon: Globe },
   { id: 'system', label: '系统', icon: Server },
 ]
 
@@ -276,6 +280,7 @@ function NotifySettingsSection() {
           </EventPill>
         </div>
       </SettingRow>
+      <ServerNotifySettings />
     </div>
   )
 }
@@ -504,6 +509,7 @@ export function SettingsDialog() {
                   {tab === 'agents' && <AgentProfilesSettings />}
                   {tab === 'terminal' && terminalSection}
                   {tab === 'notifications' && <NotifySettingsSection />}
+                  {tab === 'remote' && <RemoteAccessSettings />}
                   {tab === 'system' && systemSection}
                 </div>
               </div>
@@ -563,9 +569,15 @@ export function SettingsDialog() {
               </section>
               <section>
                 <div className="mb-2 text-xs font-medium tracking-wide text-muted-foreground">
-                  通知
+                  通知与离线推送
                 </div>
                 <NotifySettingsSection />
+              </section>
+              <section>
+                <div className="mb-2 text-xs font-medium tracking-wide text-muted-foreground">
+                  远程访问与手机配对
+                </div>
+                <RemoteAccessSettings />
               </section>
               <section>
                 <div className="mb-2 text-xs font-medium tracking-wide text-muted-foreground">

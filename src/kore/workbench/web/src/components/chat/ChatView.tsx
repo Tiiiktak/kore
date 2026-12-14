@@ -12,7 +12,9 @@ import {
   Link2,
   Loader2,
   MessageSquare,
+  MessageSquareQuote,
   RotateCw,
+  Search,
   ShieldCheck,
   ShieldQuestion,
   Terminal,
@@ -44,14 +46,21 @@ import {
 } from '@/lib/chat/store'
 import {
   cancelChatTurn,
+  clearQueuedChatMessages,
+  deleteQueuedChatMessage,
+  enqueueChatMessage,
   fetchChatDelta,
   fetchChatHistory,
   handoffSession,
+  moveQueuedChatMessage,
   respondChatPermission,
   sendChatMessage,
   setChatPrefix,
+  steerChatNow,
   subscribeChat,
+  updateQueuedChatMessage,
 } from '@/lib/chat/transport'
+import { pushComposerContext, setActiveComposerKey } from '@/lib/chat/composer-bridge'
 import { sessionPrefKey, setSessionPref, useSessionPref } from '@/lib/session-prefs'
 import { useRosterCtx } from '@/lib/roster-context'
 import { copyText } from '@/lib/clipboard'
@@ -85,6 +94,9 @@ import { AgentMessageRow } from './AgentMessageRow'
 import { PlanReviewCard } from './PlanReviewCard'
 import { MediaGallery } from './MediaGallery'
 import { TurnDiffRollup } from './TurnDiffRollup'
+import { AssistantSelectionToolbar } from './AssistantSelectionToolbar'
+import { ThreadFindBar } from './ThreadFindBar'
+import { TimelineMinimap, type MinimapEntry } from './TimelineMinimap'
 
 export interface ChatViewProps {
   nodeIp: string
@@ -298,7 +310,7 @@ export function ChatView({
   provider: propProvider,
   runtime: propRuntime,
   pane,
-  active: _active,
+  active,
   visible = true,
   onSwitchToTerminal,
   onHandoffComplete,
@@ -802,6 +814,147 @@ export function ChatView({
     }
   }
 
+  // ---- Composer 2.0: active composer tracking, server-side Queue/Steer, Quote ----
+  const [queueBusyId, setQueueBusyId] = useState<string | null>(null)
+  const streamWrapRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (active && visible) {
+      setActiveComposerKey(key)
+    }
+  }, [active, visible, key])
+
+  const handleQuoteExcerpt = useCallback(
+    (excerpt: string) => {
+      const clean = excerpt.trim()
+      if (!clean) return
+      pushComposerContext(key, {
+        kind: 'quote',
+        label: '引用回复',
+        text: clean,
+      })
+    },
+    [key],
+  )
+
+  const handleEnqueue = useCallback(
+    async (text: string) => {
+      if (!writable) return
+      try {
+        const res = await enqueueChatMessage(nodeIp, name, text, { pane })
+        if (Array.isArray(res.items)) patchChatSession(key, { queue: res.items })
+        toast.success('已加入待发送队列')
+      } catch (err) {
+        toast.error('加入队列失败', {
+          description: err instanceof Error ? err.message : String(err),
+        })
+      }
+    },
+    [writable, nodeIp, name, pane, key],
+  )
+
+  const handleSteer = useCallback(
+    async (text: string) => {
+      if (!writable) return
+      patchChatSession(key, { sending: true })
+      try {
+        const res = await steerChatNow(nodeIp, name, { text, pane })
+        if (Array.isArray(res.items)) patchChatSession(key, { queue: res.items })
+        setPendingText(key, text)
+        toast.success('已立即插话发送')
+      } catch (err) {
+        toast.error('立即发送失败', {
+          description: err instanceof Error ? err.message : String(err),
+        })
+      } finally {
+        patchChatSession(key, { sending: false })
+      }
+    },
+    [writable, nodeIp, name, pane, key],
+  )
+
+  const handleSteerQueuedItem = useCallback(
+    async (itemId: string) => {
+      if (!writable) return
+      setQueueBusyId(itemId)
+      try {
+        const res = await steerChatNow(nodeIp, name, { itemId, pane })
+        if (Array.isArray(res.items)) patchChatSession(key, { queue: res.items })
+        toast.success('已立即发出排队消息')
+      } catch (err) {
+        toast.error('发出失败', {
+          description: err instanceof Error ? err.message : String(err),
+        })
+      } finally {
+        setQueueBusyId(null)
+      }
+    },
+    [writable, nodeIp, name, pane, key],
+  )
+
+  const handleEditQueuedItem = useCallback(
+    async (itemId: string, nextText: string) => {
+      setQueueBusyId(itemId)
+      try {
+        const res = await updateQueuedChatMessage(nodeIp, name, itemId, nextText)
+        if (Array.isArray(res.items)) patchChatSession(key, { queue: res.items })
+      } catch (err) {
+        toast.error('修改失败', {
+          description: err instanceof Error ? err.message : String(err),
+        })
+      } finally {
+        setQueueBusyId(null)
+      }
+    },
+    [nodeIp, name, key],
+  )
+
+  const handleMoveQueuedItem = useCallback(
+    async (itemId: string, dir: 'up' | 'down') => {
+      setQueueBusyId(itemId)
+      try {
+        const res = await moveQueuedChatMessage(nodeIp, name, itemId, dir)
+        if (Array.isArray(res.items)) patchChatSession(key, { queue: res.items })
+      } catch (err) {
+        toast.error('排序失败', {
+          description: err instanceof Error ? err.message : String(err),
+        })
+      } finally {
+        setQueueBusyId(null)
+      }
+    },
+    [nodeIp, name, key],
+  )
+
+  const handleDeleteQueuedItem = useCallback(
+    async (itemId: string) => {
+      setQueueBusyId(itemId)
+      try {
+        const res = await deleteQueuedChatMessage(nodeIp, name, itemId)
+        if (Array.isArray(res.items)) patchChatSession(key, { queue: res.items })
+      } catch (err) {
+        toast.error('移除失败', {
+          description: err instanceof Error ? err.message : String(err),
+        })
+      } finally {
+        setQueueBusyId(null)
+      }
+    },
+    [nodeIp, name, key],
+  )
+
+  const handleClearQueue = useCallback(async () => {
+    try {
+      await clearQueuedChatMessages(nodeIp, name)
+      patchChatSession(key, { queue: [] })
+      toast.success('已清空待发送队列')
+    } catch (err) {
+      toast.error('清空队列失败', {
+        description: err instanceof Error ? err.message : String(err),
+      })
+    }
+  }, [nodeIp, name, key])
+
   const rosterSession = useMemo(
     () => roster?.sessions?.find((s) => s.node_ip === nodeIp && s.name === name),
     [roster?.sessions, nodeIp, name],
@@ -921,6 +1074,140 @@ export function ChatView({
     return -1
   }, [groups])
 
+  // ---- Long-conversation navigation: Thread Find (Cmd+F) + Timeline Minimap ----
+  const [findOpen, setFindOpen] = useState(false)
+  const [findQuery, setFindQuery] = useState('')
+  const [findIdx, setFindIdx] = useState(0)
+  const [activeTurnKey, setActiveTurnKey] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!active || !visible) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault()
+        setFindOpen(true)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [active, visible])
+
+  const groupSearchText = useMemo(() => {
+    return groups.map((g) => {
+      if (g.kind === 'user') return g.text.toLowerCase()
+      const chunks: string[] = []
+      for (const ev of g.events) {
+        if (ev.type === 'assistant_message' || ev.type === 'assistant_delta' || ev.type === 'thinking') {
+          chunks.push(ev.text)
+        } else if (ev.type === 'tool_start') {
+          chunks.push(ev.name, typeof ev.input === 'string' ? ev.input : JSON.stringify(ev.input ?? ''))
+        } else if (ev.type === 'file_change') {
+          chunks.push(ev.path)
+        } else if (ev.type === 'error') {
+          chunks.push(ev.message)
+        } else if (ev.type === 'notice') {
+          chunks.push(ev.label, ev.detail || '')
+        }
+      }
+      return chunks.join('\n').toLowerCase()
+    })
+  }, [groups])
+
+  const matchedTurnKeys = useMemo(() => {
+    const q = findQuery.trim().toLowerCase()
+    if (!q) return [] as string[]
+    const hits: string[] = []
+    for (let i = 0; i < groups.length; i++) {
+      if (groupSearchText[i]?.includes(q)) {
+        hits.push(groups[i].key)
+      }
+    }
+    return hits
+  }, [findQuery, groups, groupSearchText])
+
+  const matchedTurnSet = useMemo(() => new Set(matchedTurnKeys), [matchedTurnKeys])
+  const clampedFindIdx =
+    matchedTurnKeys.length > 0 ? Math.min(findIdx, matchedTurnKeys.length - 1) : 0
+  const activeMatchedTurnKey =
+    matchedTurnKeys.length > 0 ? matchedTurnKeys[clampedFindIdx] : null
+
+  const jumpToTurn = useCallback((turnKey: string) => {
+    const container = scrollRef.current
+    if (!container) return
+    const target = container.querySelector<HTMLElement>(`[data-turn-key="${CSS.escape(turnKey)}"]`)
+    if (!target) return
+    target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    setActiveTurnKey(turnKey)
+  }, [])
+
+  useEffect(() => {
+    if (findOpen && activeMatchedTurnKey) {
+      jumpToTurn(activeMatchedTurnKey)
+    }
+  }, [findOpen, activeMatchedTurnKey, jumpToTurn])
+
+  const minimapEntries = useMemo<MinimapEntry[]>(() => {
+    const out: MinimapEntry[] = []
+    let userCounter = 0
+    for (let idx = 0; idx < groups.length; idx++) {
+      const g = groups[idx]
+      if (g.kind === 'user') {
+        userCounter += 1
+        const snippet = g.text.replace(/\s+/g, ' ').trim()
+        out.push({
+          key: g.key,
+          turnNum: userCounter,
+          kind: 'user',
+          label: snippet.slice(0, 48) || `第 ${userCounter} 轮`,
+          time: fmtTime(g.ts),
+          tone: 'normal',
+          matched: matchedTurnSet.has(g.key),
+        })
+        continue
+      }
+      const hasErr = g.events.some((e) => e.type === 'error')
+      const hasWarn = g.events.some(
+        (e) =>
+          (e.type === 'permission_request' && !e.resolved) ||
+          (e.type === 'question' && !e.answered),
+      )
+      const firstText = g.events.find(
+        (e) => e.type === 'assistant_message' && e.text.trim().length > 0,
+      )
+      const label =
+        firstText && firstText.type === 'assistant_message'
+          ? firstText.text.replace(/\s+/g, ' ').trim().slice(0, 48)
+          : `回复 #${idx + 1}`
+      out.push({
+        key: g.key,
+        turnNum: Math.max(1, userCounter),
+        kind: 'assistant',
+        label,
+        time: fmtTime(g.ts),
+        tone: hasErr ? 'error' : hasWarn ? 'warn' : 'normal',
+        matched: matchedTurnSet.has(g.key),
+      })
+    }
+    return out
+  }, [groups, matchedTurnSet])
+
+  const updateActiveTurnFromScroll = useCallback(() => {
+    const el = scrollRef.current
+    if (!el || groups.length < 3) return
+    const mid = el.getBoundingClientRect().top + el.clientHeight * 0.35
+    const nodes = el.querySelectorAll<HTMLElement>('[data-turn-key]')
+    let best: string | null = null
+    for (const node of nodes) {
+      const r = node.getBoundingClientRect()
+      if (r.top <= mid) {
+        best = node.dataset.turnKey || null
+      } else {
+        break
+      }
+    }
+    if (best) setActiveTurnKey(best)
+  }, [groups.length])
+
   const isEmptyUnbound =
     !session.loading &&
     groups.length === 0 &&
@@ -950,7 +1237,7 @@ export function ChatView({
   return (
     <div className="bg-chat-canvas absolute inset-0 flex min-w-0 flex-col overflow-hidden">
       {/* Message stream — fills entire pane cleanly with floating top-corner HUD */}
-      <div className="relative min-h-0 flex-1">
+      <div ref={streamWrapRef} className="relative min-h-0 flex-1">
         {/* Floating Top-Corner HUD: Session provenance (left) + Context telemetry & view/session menu (right) */}
         <div className="pointer-events-none absolute top-2.5 right-3 left-3 z-20 flex items-center justify-between gap-2 select-none">
           {/* Top-left: Session binding provenance & foreground process warning */}
@@ -1002,7 +1289,7 @@ export function ChatView({
             )}
           </div>
 
-          {/* Top-right: Unified frosted telemetry + view/handoff options capsule (h-7 aligned with left pill) */}
+          {/* Top-right: Unified frosted telemetry + search + view/handoff options capsule */}
           <div className="pointer-events-auto inline-flex h-7 shrink-0 items-center rounded-full border border-border/55 bg-chat-canvas/85 shadow-2xs backdrop-blur-md dark:border-white/[0.08] dark:bg-[#111115]/80">
             {hasUsageMetric && (
               <ContextUsageRing
@@ -1012,6 +1299,22 @@ export function ChatView({
                 align="end"
               />
             )}
+
+            <Hint label="搜索对话" shortcut="⌘F" side="bottom">
+              <button
+                type="button"
+                aria-label="在对话中搜索"
+                onClick={() => setFindOpen((v) => !v)}
+                className={cn(
+                  'flex size-7 shrink-0 items-center justify-center rounded-full transition-colors',
+                  findOpen
+                    ? 'bg-foreground/[0.09] text-chat-foreground'
+                    : 'text-chat-foreground-faint hover:bg-foreground/[0.07] hover:text-chat-foreground',
+                )}
+              >
+                <Search className="size-3.5" strokeWidth={1.85} />
+              </button>
+            </Hint>
 
             <DropdownMenu>
               <Hint label="对话选项" side="bottom">
@@ -1105,9 +1408,52 @@ export function ChatView({
           </div>
         </div>
 
+        {/* Floating Thread Find bar (Cmd+F) */}
+        <ThreadFindBar
+          open={findOpen}
+          query={findQuery}
+          matchCount={matchedTurnKeys.length}
+          activeIndex={clampedFindIdx}
+          onQueryChange={(q) => {
+            setFindQuery(q)
+            setFindIdx(0)
+          }}
+          onPrev={() =>
+            setFindIdx((i) =>
+              matchedTurnKeys.length > 0
+                ? (i - 1 + matchedTurnKeys.length) % matchedTurnKeys.length
+                : 0,
+            )
+          }
+          onNext={() =>
+            setFindIdx((i) => (matchedTurnKeys.length > 0 ? (i + 1) % matchedTurnKeys.length : 0))
+          }
+          onClose={() => {
+            setFindOpen(false)
+            setFindQuery('')
+          }}
+        />
+
+        {/* Floating Assistant Text Selection -> Quote/Annotate toolbar */}
+        <AssistantSelectionToolbar
+          containerRef={streamWrapRef}
+          onQuote={handleQuoteExcerpt}
+          disabled={!writable}
+        />
+
+        {/* Right-edge Timeline Minimap & Turn Directory */}
+        <TimelineMinimap
+          entries={minimapEntries}
+          activeKey={activeTurnKey}
+          onJump={jumpToTurn}
+        />
+
         <div
           ref={scrollRef}
-          onScroll={handleScroll}
+          onScroll={() => {
+            handleScroll()
+            updateActiveTurnFromScroll()
+          }}
           className="scrollbar-sleek chat-scroll-fade absolute inset-0 overflow-y-auto px-4 pt-12 pb-6 sm:px-8"
         >
           <div ref={contentRef} className="mx-auto flex w-full max-w-[46rem] flex-col gap-5">
@@ -1249,10 +1595,18 @@ export function ChatView({
                   showTerminalDraft &&
                   groupIdx === lastUserGroupIdx &&
                   group.text.trim() === trimmedTerminalDraft
+                const isFindActive = findOpen && activeMatchedTurnKey === group.key
+                const isFindMatched = findOpen && matchedTurnSet.has(group.key)
                 return (
                   <div
                     key={group.key}
-                    className={cn('group/user flex flex-col items-end gap-1', virtCls)}
+                    data-turn-key={group.key}
+                    className={cn(
+                      'group/user flex flex-col items-end gap-1 rounded-2xl transition-shadow',
+                      isFindActive && 'ring-2 ring-[var(--warn)]/70 ring-offset-2 ring-offset-chat-canvas',
+                      !isFindActive && isFindMatched && 'ring-1 ring-[var(--warn)]/35',
+                      virtCls,
+                    )}
                   >
                     <div
                       className={cn(
@@ -1311,8 +1665,23 @@ export function ChatView({
               const lastAssistantMsgItemIdx = turnData?.lastAssistantMsgItemIdx ?? -1
               const isLastGroup = groupIdx === groups.length - 1
 
+              const isFindActive = findOpen && activeMatchedTurnKey === group.key
+              const isFindMatched = findOpen && matchedTurnSet.has(group.key)
+
               return (
-                <div key={group.key} className={cn('flex min-w-0 flex-col gap-2', virtCls)}>
+                <div
+                  key={group.key}
+                  data-turn-key={group.key}
+                  className={cn(
+                    'flex min-w-0 flex-col gap-2 rounded-2xl transition-shadow',
+                    isFindActive &&
+                      'bg-[var(--warn-bg)]/20 p-2 -mx-2 ring-2 ring-[var(--warn)]/65',
+                    !isFindActive &&
+                      isFindMatched &&
+                      'bg-[var(--warn-bg)]/10 p-1.5 -mx-1.5 ring-1 ring-[var(--warn)]/30',
+                    virtCls,
+                  )}
+                >
                     {assistantItems.map((item, itemIdx) => {
                       if (item.kind === 'tool_group') {
                         return (
@@ -1361,6 +1730,7 @@ export function ChatView({
                           return (
                             <div
                               key={ev.id}
+                              data-kore-assistant-msg=""
                               className="group/msg relative max-w-full select-text text-[14.5px] leading-[1.7] text-chat-foreground"
                             >
                               <MarkdownMessage content={ev.text} />
@@ -1373,6 +1743,17 @@ export function ChatView({
                                   )}
                                 >
                                   <CopyMessageButton text={ev.text} />
+                                  {writable && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleQuoteExcerpt(ev.text.slice(0, 600))}
+                                      aria-label="引用此回复"
+                                      title="引用此回复到输入框"
+                                      className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-xs text-chat-foreground-faint transition-colors hover:bg-accent hover:text-chat-foreground"
+                                    >
+                                      <MessageSquareQuote className="size-3.5" />
+                                    </button>
+                                  )}
                                   {metaParts.length > 0 && (
                                     <span className="text-xs tabular-nums text-chat-foreground-faint">
                                       {metaParts.join(' · ')}
@@ -1587,11 +1968,14 @@ export function ChatView({
 
       {/* Docked floating composer */}
       <ChatComposer
+        sessionKey={key}
         nodeIp={nodeIp}
         cwd={rosterSession?.live_cwd || rosterSession?.cwd || ''}
         draft={session.draft}
         onDraftChange={(text) => setDraft(key, text)}
         onSend={handleSend}
+        onEnqueue={handleEnqueue}
+        onSteer={handleSteer}
         onCancel={handleCancel}
         onSwitchToTerminal={onSwitchToTerminal}
         writable={writable}
@@ -1603,6 +1987,13 @@ export function ChatView({
         providerLabel={providerLabel}
         model={session.usage.model}
         permissionMode={session.permissionMode}
+        queuedItems={session.queue}
+        queueBusyId={queueBusyId}
+        onSteerQueuedItem={handleSteerQueuedItem}
+        onEditQueuedItem={handleEditQueuedItem}
+        onMoveQueuedItem={handleMoveQueuedItem}
+        onDeleteQueuedItem={handleDeleteQueuedItem}
+        onClearQueue={handleClearQueue}
         subagents={session.subagents}
         activeBackgroundTasks={session.activeBackgroundTasks}
         latestTaskList={session.latestTaskList}

@@ -69,10 +69,14 @@ export function ShortcutsDialog({
       ],
     },
     {
-      title: '对话输入',
+      title: '对话输入与导航',
       rows: [
-        { label: '发送消息', keys: [['Enter']] },
+        { label: '发送消息（运行中则加入队列）', keys: [['Enter']] },
+        { label: '运行中立即插话发送 (Steer)', keys: [[mod, 'Enter']] },
         { label: '换行', keys: [[shift, 'Enter']] },
+        { label: '引用工作区文件', keys: [['@']] },
+        { label: '在本会话中搜索', keys: [[mod, 'F']] },
+        { label: '回溯最近发送的历史消息', keys: [['↑'], ['↓']] },
         { label: '取消弹层 / 关闭弹窗', keys: [['Esc']] },
       ],
     },
@@ -95,7 +99,7 @@ export function ShortcutsDialog({
           {sections.map((section) => (
             <section
               key={section.title}
-              className={section.title === '对话输入' ? 'sm:col-span-2' : undefined}
+              className={section.title === '对话输入与导航' ? 'sm:col-span-2' : undefined}
             >
               <h3 className="mb-2 text-[11px] font-medium tracking-wide text-muted-foreground">
                 {section.title}

@@ -6,6 +6,7 @@ import type {
   ChatDeltaResponse,
   ChatEvent,
   ChatHistoryResponse,
+  QueuedMessageItem,
   SessionRuntime,
   SubagentHistoryResponse,
 } from './events'
@@ -163,6 +164,106 @@ export async function handoffSession(
   }
   if (newName) body.new_name = newName
   return chatPost<ChatActionResponse>('/api/kore/chat/handoff', 'chat-handoff', body)
+}
+
+export interface ChatQueueResponse {
+  ok: boolean
+  item?: QueuedMessageItem
+  items?: QueuedMessageItem[]
+  removed?: number
+  error?: string
+}
+
+export async function fetchChatQueue(nodeIp: string, name: string): Promise<QueuedMessageItem[]> {
+  const qs = new URLSearchParams({ node_ip: nodeIp, name })
+  const res = await apiGet<ChatQueueResponse>('/api/kore/chat/queue?' + qs.toString())
+  return Array.isArray(res.items) ? res.items : []
+}
+
+export async function enqueueChatMessage(
+  nodeIp: string,
+  name: string,
+  text: string,
+  opts: { pane?: string; mode?: 'queue' | 'steer' } = {},
+): Promise<ChatQueueResponse> {
+  return chatPost<ChatQueueResponse>('/api/kore/chat/queue', 'chat-queue', {
+    node_ip: nodeIp,
+    name,
+    op: 'enqueue',
+    text,
+    ...(opts.pane ? { pane: opts.pane } : {}),
+    ...(opts.mode ? { mode: opts.mode } : {}),
+  })
+}
+
+export async function updateQueuedChatMessage(
+  nodeIp: string,
+  name: string,
+  itemId: string,
+  text: string,
+): Promise<ChatQueueResponse> {
+  return chatPost<ChatQueueResponse>('/api/kore/chat/queue', 'chat-queue', {
+    node_ip: nodeIp,
+    name,
+    op: 'update',
+    item_id: itemId,
+    text,
+  })
+}
+
+export async function deleteQueuedChatMessage(
+  nodeIp: string,
+  name: string,
+  itemId: string,
+): Promise<ChatQueueResponse> {
+  return chatPost<ChatQueueResponse>('/api/kore/chat/queue', 'chat-queue', {
+    node_ip: nodeIp,
+    name,
+    op: 'delete',
+    item_id: itemId,
+  })
+}
+
+export async function moveQueuedChatMessage(
+  nodeIp: string,
+  name: string,
+  itemId: string,
+  direction: 'up' | 'down',
+): Promise<ChatQueueResponse> {
+  return chatPost<ChatQueueResponse>('/api/kore/chat/queue', 'chat-queue', {
+    node_ip: nodeIp,
+    name,
+    op: 'move',
+    item_id: itemId,
+    direction,
+  })
+}
+
+export async function clearQueuedChatMessages(
+  nodeIp: string,
+  name: string,
+): Promise<ChatQueueResponse> {
+  return chatPost<ChatQueueResponse>('/api/kore/chat/queue', 'chat-queue', {
+    node_ip: nodeIp,
+    name,
+    op: 'clear',
+  })
+}
+
+export async function steerChatNow(
+  nodeIp: string,
+  name: string,
+  opts: { itemId?: string; text?: string; pane?: string; interrupt?: boolean },
+): Promise<ChatQueueResponse> {
+  return chatPost<ChatQueueResponse>('/api/kore/chat/queue', 'chat-queue', {
+    node_ip: nodeIp,
+    name,
+    op: 'steer_now',
+    ...(opts.itemId ? { item_id: opts.itemId } : {}),
+    ...(opts.text !== undefined ? { text: opts.text } : {}),
+    ...(opts.pane ? { pane: opts.pane } : {}),
+    ...(opts.interrupt ? { interrupt: true } : {}),
+  })
 }
 
 // ---- Real-time subscription (WS chat_sub with adaptive HTTP delta polling fallback) ------------

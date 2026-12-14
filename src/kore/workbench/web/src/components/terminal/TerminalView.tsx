@@ -1,9 +1,14 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { Copy, MessageSquareQuote } from 'lucide-react'
+import { toast } from 'sonner'
 import '@xterm/xterm/css/xterm.css'
 import { createKoreTerminal, type KoreTerminal } from '@/lib/term/terminal'
 import { MobileInput } from './MobileInput'
 import { useKeyboardInset } from '@/hooks/useKeyboardInset'
 import { BrandMark } from '@/components/BrandMark'
+import { copyText } from '@/lib/clipboard'
+import { getActiveComposerKey, pushComposerContext } from '@/lib/chat/composer-bridge'
+import { chatKey } from '@/lib/chat/store'
 
 // Bare backend session states are already surfaced via tab dots and sidebar badges; suppress
 // them from the terminal canvas overlay so they never clutter or cover prompts.
@@ -48,6 +53,7 @@ export function TerminalView({
   const [ctrlArmed, setCtrlArmed] = useState(false)
   const [compose, setCompose] = useState(false)
   const [ready, setReady] = useState(false)
+  const [selectedText, setSelectedText] = useState('')
   const kbInset = useKeyboardInset()
 
   useEffect(() => {
@@ -55,6 +61,7 @@ export function TerminalView({
     if (!host) return
     setStatus('')
     setReady(false)
+    setSelectedText('')
     const engine = createKoreTerminal(
       host,
       { node_ip: nodeIp, name, writable, window: tmuxWindow, pane: tmuxPane },
@@ -62,6 +69,7 @@ export function TerminalView({
       winId,
       setCtrlArmed,
       () => setReady(true),
+      (sel) => setSelectedText(sel.trim()),
     )
     engineRef.current = engine
     // On mobile, keep the window logically focused (so compose/key-row sends pass the input
@@ -115,6 +123,48 @@ export function TerminalView({
               style={{ filter: 'drop-shadow(0 0 7px color-mix(in oklch, var(--claude) 60%, transparent))' }}
             />
             <div className="text-muted-foreground text-[10px] font-medium tracking-[0.3em] uppercase">Connecting…</div>
+          </div>
+        )}
+        {selectedText && (
+          <div className="absolute right-3 bottom-9 z-[4] flex items-center gap-1 rounded-full border border-white/[0.12] bg-[#16161a]/92 p-1 text-[11.5px] text-zinc-200 shadow-lg backdrop-blur-md">
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                const lines = selectedText.split('\n').length
+                const target = getActiveComposerKey() || chatKey(nodeIp, name)
+                pushComposerContext(target, {
+                  kind: 'terminal',
+                  label: `终端选区 (${lines} 行)`,
+                  text: selectedText,
+                  source: name,
+                })
+                engineRef.current?.clearSelection()
+                setSelectedText('')
+                toast.success('已添加到对话上下文', {
+                  description: `已引用 ${lines} 行终端内容`,
+                })
+              }}
+              className="inline-flex h-6 items-center gap-1.5 rounded-full bg-white/[0.1] px-2.5 font-medium text-white transition-colors hover:bg-white/[0.18]"
+            >
+              <MessageSquareQuote className="size-3.5" />
+              <span>引用到对话</span>
+            </button>
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                void copyText(selectedText).then((ok) => {
+                  if (ok) toast.success(`已复制 ${selectedText.length} 字符`)
+                })
+                engineRef.current?.clearSelection()
+                setSelectedText('')
+              }}
+              aria-label="复制选区"
+              className="flex size-6 items-center justify-center rounded-full text-zinc-300 transition-colors hover:bg-white/[0.12] hover:text-white"
+            >
+              <Copy className="size-3" />
+            </button>
           </div>
         )}
         {status && (

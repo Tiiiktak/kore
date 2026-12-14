@@ -338,6 +338,21 @@ export interface ChatAwayInfo {
   shell: boolean
 }
 
+export interface QueuedMessageItem {
+  id: string
+  session_key: string
+  node_ip: string
+  name: string
+  pane?: string
+  text: string
+  mode: 'queue' | 'steer'
+  position: number
+  status: 'pending' | 'dispatching' | 'dispatched' | 'failed' | 'cancelled'
+  error?: string
+  created_at: number
+  updated_at: number
+}
+
 export interface ChatHistoryResponse {
   ok: boolean
   provider?: string
@@ -364,6 +379,8 @@ export interface ChatHistoryResponse {
   end_offset: number
   inode: number
   size?: number
+  store_seq?: number
+  queue?: QueuedMessageItem[]
   error?: string
 }
 
@@ -392,6 +409,8 @@ export interface ChatDeltaResponse {
   inode: number
   size?: number
   compacted?: boolean
+  store_seq?: number
+  queue?: QueuedMessageItem[]
   error?: string
 }
 
