@@ -137,7 +137,15 @@ def main() -> int:
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("KORE_", "WB_", "RSI_")) and k not in ("TMUX", "TMUX_PANE")}
         env.update({"KORE_UNDER_TEST": "1", "KORE_UNDER_TEST_ROOT": build})
-        r = subprocess.run([py, "-m", "pytest", "-q", "-x", "tests/e2e/test_canary.py"], cwd=build, env=env,
+        if subprocess.run([py, "-c", "import pytest"], capture_output=True).returncode == 0:
+            canary_cmd = [py, "-m", "pytest", "-q", "-x", "tests/e2e/test_canary.py"]
+        else:
+            canary_cmd = [
+                py, "-c",
+                "import sys; sys.path.insert(0, 'tests/e2e'); "
+                "import test_canary; test_canary.test_canary_boots_serves_and_drives_a_pane()",
+            ]
+        r = subprocess.run(canary_cmd, cwd=build, env=env,
                            capture_output=True, text=True, timeout=300)
         if r.returncode != 0:
             die("canary failed — live board untouched:\n" + (r.stdout + r.stderr)[-1500:])
