@@ -273,6 +273,13 @@ def chat_history(params: dict[str, Any]) -> dict[str, Any]:
             "size": len(events),
             "status": hist.get("status", srec.get("state", "idle")),
             "context_pct": hist.get("context_pct"),
+            "runtime_mode": srec.get("runtime_mode", ""),
+            "interaction_mode": srec.get("interaction_mode", "default"),
+            "model": srec.get("model", ""),
+            "effort": srec.get("effort", ""),
+            "service_tier": srec.get("service_tier", ""),
+            "available_modes": list(srec.get("available_modes") or []),
+            "available_models": list(srec.get("available_models") or []),
             "transcript_bound": True,
         }
 
@@ -378,6 +385,13 @@ def chat_delta(params: dict[str, Any]) -> dict[str, Any]:
             "compacted": False,
             "status": hist.get("status", srec.get("state", "idle")),
             "context_pct": hist.get("context_pct"),
+            "runtime_mode": srec.get("runtime_mode", ""),
+            "interaction_mode": srec.get("interaction_mode", "default"),
+            "model": srec.get("model", ""),
+            "effort": srec.get("effort", ""),
+            "service_tier": srec.get("service_tier", ""),
+            "available_modes": list(srec.get("available_modes") or []),
+            "available_models": list(srec.get("available_models") or []),
             "transcript_bound": True,
         }
 
@@ -536,9 +550,18 @@ def chat_create(params: dict[str, Any]) -> dict[str, Any]:
     role = str(params.get("role") or "").strip()
     resume_id = str(params.get("resume_id") or "").strip()
     fork_from = str(params.get("fork_from") or "").strip()
+    fork = bool(params.get("fork", False))
     binary = str(params.get("binary") or "").strip()
     extra_args = params.get("extra_args") if isinstance(params.get("extra_args"), list) else None
     env = params.get("env") if isinstance(params.get("env"), dict) else None
+    model = str(params.get("model") or "").strip()
+    effort = str(params.get("effort") or "").strip()
+    service_tier = str(params.get("service_tier") or "").strip()
+    permission_mode = str(params.get("permission_mode") or "").strip()
+    runtime_mode = str(params.get("runtime_mode") or "").strip()
+    interaction_mode = str(params.get("interaction_mode") or "default").strip()
+    sandbox = str(params.get("sandbox") or "").strip()
+    additional_dirs = params.get("additional_dirs") if isinstance(params.get("additional_dirs"), list) else None
     if not name:
         return {"ok": False, "error": "name required"}
     try:
@@ -549,6 +572,15 @@ def chat_create(params: dict[str, Any]) -> dict[str, Any]:
             role=role,
             resume_id=resume_id,
             fork_from=fork_from,
+            fork=fork,
+            permission_mode=permission_mode,
+            runtime_mode=runtime_mode,
+            interaction_mode=interaction_mode,
+            additional_dirs=additional_dirs,
+            model=model,
+            effort=effort,
+            service_tier=service_tier,
+            sandbox=sandbox,
             binary=binary,
             extra_args=extra_args,
             env=env,
@@ -561,12 +593,26 @@ def chat_create(params: dict[str, Any]) -> dict[str, Any]:
 def chat_send(params: dict[str, Any]) -> dict[str, Any]:
     session = str(params.get("session") or "").strip()
     text = str(params.get("text") or "")
-    attachments = params.get("attachments")
-    if not session or not text.strip():
-        return {"ok": False, "error": "session and text required"}
+    attachments = params.get("attachments") if isinstance(params.get("attachments"), list) else None
+    if not session or (not text.strip() and not attachments):
+        return {"ok": False, "error": "session and text or attachments required"}
     key = _structured_key(session)
+    model = str(params.get("model") or "").strip() or None
+    effort = str(params.get("effort") or "").strip() or None
+    runtime_mode = str(params.get("runtime_mode") or "").strip() or None
+    interaction_mode = str(params.get("interaction_mode") or "").strip() or None
+    service_tier = str(params.get("service_tier") or "").strip() or None
     try:
-        res = get_structured_manager().send_prompt(key, text, attachments=attachments)
+        res = get_structured_manager().send_prompt(
+            key,
+            text,
+            attachments=attachments,
+            model=model,
+            effort=effort,
+            runtime_mode=runtime_mode,
+            interaction_mode=interaction_mode,
+            service_tier=service_tier,
+        )
         return {"ok": True, "runtime": "structured", **res}
     except (SessionNotFoundError, ValueError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}
@@ -574,9 +620,10 @@ def chat_send(params: dict[str, Any]) -> dict[str, Any]:
 
 def chat_cancel(params: dict[str, Any]) -> dict[str, Any]:
     session = str(params.get("session") or "").strip()
+    force = bool(params.get("force", False))
     key = _structured_key(session)
     try:
-        return get_structured_manager().cancel_turn(key)
+        return get_structured_manager().cancel_turn(key, force=force)
     except (SessionNotFoundError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}
 
@@ -584,17 +631,105 @@ def chat_cancel(params: dict[str, Any]) -> dict[str, Any]:
 def chat_permission(params: dict[str, Any]) -> dict[str, Any]:
     session = str(params.get("session") or "").strip()
     request_id = str(params.get("request_id") or "").strip()
-    decision = str(params.get("decision") or "deny").strip().lower()
+    decision = str(params.get("decision") or "decline").strip()
     option_id = str(params.get("option_id") or "").strip()
+    feedback = str(params.get("feedback") or "").strip()
+    answers = params.get("answers") if isinstance(params.get("answers"), dict) else None
+    interrupt = bool(params.get("interrupt", False))
     pane = str(params.get("pane") or "").strip()
     if request_id in ("tmux-screen", "tmux-draft") or _find_structured(session) is None:
         return send_tmux_screen_action(session, option_id or decision, pane_id=pane)
     key = _structured_key(session)
     try:
         return get_structured_manager().respond_permission(
-            key, request_id, decision, option_id=option_id
+            key,
+            request_id,
+            decision,
+            option_id=option_id,
+            feedback=feedback,
+            answers=answers,
+            interrupt=interrupt,
         )
     except (SessionNotFoundError, KeyError, ValueError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def chat_set_mode(params: dict[str, Any]) -> dict[str, Any]:
+    session = str(params.get("session") or "").strip()
+    if not session:
+        return {"ok": False, "error": "session required"}
+    runtime_mode = str(params.get("runtime_mode") or params.get("permission_mode") or "").strip()
+    interaction_mode = str(params.get("interaction_mode") or "").strip()
+    key = _structured_key(session)
+    try:
+        return get_structured_manager().set_mode(
+            key,
+            runtime_mode=runtime_mode,
+            interaction_mode=interaction_mode,
+        )
+    except (SessionNotFoundError, ValueError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def chat_set_model(params: dict[str, Any]) -> dict[str, Any]:
+    session = str(params.get("session") or "").strip()
+    if not session:
+        return {"ok": False, "error": "session required"}
+    model = str(params.get("model") or "").strip()
+    effort = str(params.get("effort") or "").strip()
+    service_tier = str(params.get("service_tier") or "").strip()
+    key = _structured_key(session)
+    try:
+        return get_structured_manager().set_model(
+            key,
+            model=model,
+            effort=effort,
+            service_tier=service_tier,
+        )
+    except (SessionNotFoundError, ValueError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def chat_compact(params: dict[str, Any]) -> dict[str, Any]:
+    session = str(params.get("session") or "").strip()
+    if not session:
+        return {"ok": False, "error": "session required"}
+    instructions = str(params.get("instructions") or "").strip()
+    key = _structured_key(session)
+    try:
+        return get_structured_manager().compact(key, instructions=instructions)
+    except (SessionNotFoundError, ValueError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def chat_steer(params: dict[str, Any]) -> dict[str, Any]:
+    session = str(params.get("session") or "").strip()
+    text = str(params.get("text") or "").strip()
+    if not session or not text:
+        return {"ok": False, "error": "session and text required"}
+    interrupt = bool(params.get("interrupt", False))
+    attachments = params.get("attachments") if isinstance(params.get("attachments"), list) else None
+    key = _structured_key(session)
+    try:
+        return get_structured_manager().steer(
+            key,
+            text,
+            interrupt=interrupt,
+            attachments=attachments,
+        )
+    except (SessionNotFoundError, ValueError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def chat_models(params: dict[str, Any]) -> dict[str, Any]:
+    session = str(params.get("session") or "").strip()
+    if not session:
+        return {"ok": False, "error": "session required"}
+    refresh = bool(params.get("refresh", False))
+    key = _structured_key(session)
+    try:
+        return get_structured_manager().list_models(key, refresh=refresh)
+    except (SessionNotFoundError, ValueError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}
 
 
@@ -616,12 +751,15 @@ def chat_handoff_to_structured(params: dict[str, Any]) -> dict[str, Any]:
     mode = str(params.get("mode") or "resume").strip().lower()
     pane = str(params.get("pane") or "").strip()
     role = str(params.get("role") or "").strip()
+    binary = str(params.get("binary") or "").strip()
+    extra_args = params.get("extra_args") if isinstance(params.get("extra_args"), list) else None
+    env = params.get("env") if isinstance(params.get("env"), dict) else None
 
     bind = _resolve_transcript_binding(source, pane=pane, provider=provider, cwd=cwd)
     eff_provider = provider or bind["provider"]
     eff_sid = str(params.get("provider_session_id") or bind["provider_session_id"]).strip()
     eff_cwd = os.path.expanduser(cwd or bind["cwd"] or "~")
-    if eff_provider not in ("agy", "claude", "codex"):
+    if eff_provider not in ("agy", "claude", "codex", "acp"):
         return {"ok": False, "error": f"structured handoff unsupported for provider {eff_provider!r}"}
     if not eff_sid:
         return {"ok": False, "error": "no provider_session_id bound to source session"}
@@ -634,6 +772,9 @@ def chat_handoff_to_structured(params: dict[str, Any]) -> dict[str, Any]:
             eff_sid,
             mode="fork" if mode == "fork" else "resume",
             role=role,
+            binary=binary,
+            extra_args=extra_args,
+            env=env,
         )
         return {"ok": True, "session": rec}
     except (ValueError, OwnershipConflictError, RuntimeError) as exc:
@@ -814,6 +955,11 @@ _DISPATCH_TABLE = {
     "chat_send": chat_send,
     "chat_cancel": chat_cancel,
     "chat_permission": chat_permission,
+    "chat_set_mode": chat_set_mode,
+    "chat_set_model": chat_set_model,
+    "chat_compact": chat_compact,
+    "chat_steer": chat_steer,
+    "chat_models": chat_models,
     "chat_stop": chat_stop,
     "chat_handoff_to_structured": chat_handoff_to_structured,
     "chat_handoff_to_terminal": chat_handoff_to_terminal,

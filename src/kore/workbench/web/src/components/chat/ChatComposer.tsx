@@ -11,8 +11,10 @@ import {
 import {
   Archive,
   ArrowUp,
+  Check,
   ChevronDown,
   ChevronRight,
+  ClipboardList,
   File as FileIcon,
   Folder,
   Image as ImageIcon,
@@ -21,6 +23,7 @@ import {
   Loader2,
   Lock,
   MessageSquareQuote,
+  Minimize2,
   Paperclip,
   PencilLine,
   Plus,
@@ -38,7 +41,14 @@ import {
 import { toast } from 'sonner'
 import { apiGet, kFsSearch, kFsWrite, TOKEN, type FsSearchItem } from '@/lib/api'
 import type {
+  InteractionMode,
+  ProviderCapabilities,
+  RuntimeMode,
+} from '@/lib/contracts.generated'
+import type {
   BackgroundTaskEvent,
+  ChatAttachmentPayload,
+  ChatModelInfo,
   ChatPromptScreen,
   QueuedMessageItem,
   SubagentSummary,
@@ -75,11 +85,45 @@ interface PendingAttachment {
   id: string
   name: string
   size: number
+  mimeType: string
   isImage: boolean
   previewUrl?: string
   remotePath?: string
   uploading: boolean
   error?: string
+}
+
+const RUNTIME_MODE_META: Record<RuntimeMode, { label: string; desc: string }> = {
+  'approval-required': {
+    label: '需审批',
+    desc: '执行命令与修改文件前逐项确认',
+  },
+  'auto-accept-edits': {
+    label: '自动编辑',
+    desc: '自动批准文件编辑，命令执行仍需确认',
+  },
+  auto: {
+    label: '自动',
+    desc: '常规工作区操作自动执行，异常时暂停确认',
+  },
+  'full-access': {
+    label: '完全访问',
+    desc: '跳过审批与沙箱限制，直接执行所有操作',
+  },
+}
+
+const EFFORT_LABELS: Record<string, string> = {
+  minimal: '极简',
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: '极高',
+  max: '最高',
+}
+
+const SERVICE_TIER_LABELS: Record<string, string> = {
+  fast: 'Fast',
+  flex: 'Flex',
 }
 
 interface FsListEntry {
@@ -113,10 +157,14 @@ function sanitizeUploadName(raw: string): string {
 
 function fmtPermissionMode(raw?: string): string {
   if (!raw) return ''
-  const low = raw.toLowerCase()
+  const low = raw.toLowerCase().replace(/_/g, '-')
   if (low === 'plan') return '规划模式'
-  if (low === 'acceptedits' || low === 'accept_edits') return '自动编辑'
-  if (low === 'bypasspermissions' || low === 'bypass_permissions' || low === 'yolo') return '全自动'
+  if (low === 'approval-required' || low === 'default' || low === 'suggest') return '需审批'
+  if (low === 'auto-accept-edits' || low === 'acceptedits' || low === 'auto-edit') return '自动编辑'
+  if (low === 'auto') return '自动'
+  if (low === 'full-access' || low === 'bypasspermissions' || low === 'yolo' || low === 'full-auto') {
+    return '完全访问'
+  }
   return raw
 }
 
@@ -150,7 +198,7 @@ export interface ChatComposerProps {
   cwd?: string
   draft: string
   onDraftChange: (text: string) => void
-  onSend: (text: string) => void
+  onSend: (text: string, attachments?: ChatAttachmentPayload[]) => void
   onEnqueue?: (text: string) => void
   onSteer?: (text: string) => void
   onCancel?: () => void
@@ -164,9 +212,22 @@ export interface ChatComposerProps {
   className?: string
   // Compose-time context metadata (model & execution mode)
   provider?: string
+  runtime?: string
+  providerCaps?: ProviderCapabilities
   providerLabel?: string
   model?: string
+  effort?: string
+  serviceTier?: string
   permissionMode?: string
+  runtimeMode?: RuntimeMode | ''
+  interactionMode?: InteractionMode
+  availableModels?: ChatModelInfo[]
+  availableModes?: string[]
+  onSetRuntimeMode?: (mode: RuntimeMode) => void | Promise<unknown>
+  onSetInteractionMode?: (mode: InteractionMode) => void | Promise<unknown>
+  onSetModel?: (opts: { model?: string; effort?: string; service_tier?: string }) => void | Promise<unknown>
+  onCompact?: (instructions?: string) => void | Promise<unknown>
+  compacting?: boolean
   // Server-persisted follow-up queue
   queuedItems?: QueuedMessageItem[]
   queueBusyId?: string | null
@@ -211,9 +272,21 @@ export function ChatComposer({
   placeholder,
   className,
   provider = '',
+  runtime = '',
+  providerCaps: propProviderCaps,
   providerLabel,
   model,
+  effort = '',
+  serviceTier = '',
   permissionMode,
+  runtimeMode = '',
+  interactionMode = 'default',
+  availableModels = [],
+  onSetRuntimeMode,
+  onSetInteractionMode,
+  onSetModel,
+  onCompact,
+  compacting = false,
   queuedItems = [],
   queueBusyId = null,
   onSteerQueuedItem,
@@ -239,6 +312,9 @@ export function ChatComposer({
   const composingRef = useRef(false)
   const [slashPopoverOpen, setSlashPopoverOpen] = useState(false)
   const [slashIndex, setSlashIndex] = useState(0)
+  const [modelPopoverOpen, setModelPopoverOpen] = useState(false)
+  const [customModelInput, setCustomModelInput] = useState('')
+  const [modePopoverOpen, setModePopoverOpen] = useState(false)
 
   // Composer 2.0: cross-pane context chips (quote / terminal), draft stash, prompt history
   const bridgeKey = sessionKey || `${nodeIp}/${cwd}`
@@ -280,11 +356,27 @@ export function ChatComposer({
   const [filePickerEntries, setFilePickerEntries] = useState<FsListEntry[]>([])
   const [filePickerLoading, setFilePickerLoading] = useState(false)
 
-  const providerCaps = useProviderCapabilities(provider)
+  const fallbackCaps = useProviderCapabilities(provider)
+  const providerCaps = propProviderCaps ?? fallbackCaps
   const slashCommands = useMemo(
     () => (providerCaps.slash_commands.length > 0 ? providerCaps.slash_commands : FALLBACK_SLASH_COMMANDS),
     [providerCaps.slash_commands],
   )
+
+  const modelChoices = useMemo<ChatModelInfo[]>(() => {
+    const seen = new Set<string>()
+    const out: ChatModelInfo[] = []
+    const push = (item: ChatModelInfo) => {
+      const id = item.id.trim()
+      if (!id || seen.has(id)) return
+      seen.add(id)
+      out.push({ ...item, id })
+    }
+    if (model) push({ id: model, label: model })
+    for (const m of availableModels) push(m)
+    for (const id of providerCaps.default_models || []) push({ id, label: id })
+    return out
+  }, [model, availableModels, providerCaps.default_models])
 
   useEffect(() => {
     return () => {
@@ -330,6 +422,7 @@ export function ChatComposer({
             id,
             name: file.name || safeName,
             size: file.size,
+            mimeType: file.type || (isImg ? 'image/png' : 'application/octet-stream'),
             isImage: isImg,
             previewUrl,
             uploading: true,
@@ -557,6 +650,10 @@ export function ChatComposer({
   const applySlashCommand = (cmd: string, runImmediately = false) => {
     setSlashPopoverOpen(false)
     setSlashIndex(0)
+    if (cmd === '/compact' && runImmediately && providerCaps.supports_compact && onCompact && writable) {
+      void onCompact()
+      return
+    }
     if (runImmediately && writable && !sending) {
       onSend(cmd)
       return
@@ -591,7 +688,9 @@ export function ChatComposer({
       .join('\n\n')
   }
 
-  const buildSubmissionPayload = (): string | null => {
+  const buildSubmissionPayload = (
+    forStructuredSend: boolean,
+  ): { text: string; attachments: ChatAttachmentPayload[] } | null => {
     const trimmed = draft.trim()
     if (
       (!trimmed && readyAttachments.length === 0 && contextChips.length === 0) ||
@@ -607,11 +706,26 @@ export function ChatComposer({
     const parts: string[] = []
     const ctxPrefix = formatContextChipsPrefix(contextChips)
     if (ctxPrefix) parts.push(ctxPrefix)
+
+    const structuredAttachments: ChatAttachmentPayload[] = readyAttachments
+      .filter((a) => Boolean(a.remotePath))
+      .map((a) => ({
+        type: a.isImage ? 'image' : 'file',
+        path: a.remotePath!,
+        name: a.name,
+        mime_type: a.mimeType,
+        size: a.size,
+      }))
+
     if (readyAttachments.length > 0) {
-      const refs = readyAttachments
-        .map((a) => (a.isImage ? `[图片附件: ${a.remotePath}]` : `[文件附件: ${a.remotePath}]`))
-        .join('\n')
-      parts.push(trimmed || ctxPrefix ? refs : `请查看以下附件：\n${refs}`)
+      const useStructuredOnly =
+        forStructuredSend && providerCaps.supports_attachments && runtime === 'structured'
+      if (!useStructuredOnly) {
+        const refs = readyAttachments
+          .map((a) => (a.isImage ? `[图片附件: ${a.remotePath}]` : `[文件附件: ${a.remotePath}]`))
+          .join('\n')
+        parts.push(trimmed || ctxPrefix ? refs : `请查看以下附件：\n${refs}`)
+      }
       for (const a of attachments) {
         if (a.previewUrl) URL.revokeObjectURL(a.previewUrl)
       }
@@ -620,23 +734,42 @@ export function ChatComposer({
     if (trimmed) parts.push(trimmed)
     if (contextChips.length > 0) clearComposerContexts(bridgeKey)
     if (trimmed) recordPromptHistory(bridgeKey, trimmed)
-    return parts.join('\n\n')
+    return {
+      text: parts.join('\n\n'),
+      attachments: structuredAttachments,
+    }
   }
 
   const submit = (mode: 'auto' | 'steer' = 'auto') => {
-    const payload = buildSubmissionPayload()
+    const trimmed = draft.trim()
+    if (
+      mode === 'auto' &&
+      !busy &&
+      readyAttachments.length === 0 &&
+      contextChips.length === 0 &&
+      providerCaps.supports_compact &&
+      onCompact &&
+      /^\/compact(?:\s+(.*))?$/i.test(trimmed)
+    ) {
+      const m = trimmed.match(/^\/compact(?:\s+(.*))?$/i)
+      onDraftChange('')
+      void onCompact(m?.[1]?.trim() || undefined)
+      return
+    }
+    const willSendDirectly = !(busy && mode === 'auto' && onEnqueue) && !(busy && mode === 'steer' && onSteer)
+    const payload = buildSubmissionPayload(willSendDirectly)
     if (!payload) return
     if (busy && mode === 'auto' && onEnqueue) {
       onDraftChange('')
-      onEnqueue(payload)
+      onEnqueue(payload.text)
       return
     }
     if (busy && mode === 'steer' && onSteer) {
       onDraftChange('')
-      onSteer(payload)
+      onSteer(payload.text)
       return
     }
-    onSend(payload)
+    onSend(payload.text, payload.attachments.length > 0 ? payload.attachments : undefined)
   }
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -760,8 +893,19 @@ export function ChatComposer({
     (draft.trim().length > 0 || readyAttachments.length > 0 || contextChips.length > 0) &&
     !sending &&
     !uploadingAny
-  const permLabel = fmtPermissionMode(permissionMode)
-  const hasContextChips = Boolean(model || permLabel)
+  const supportedRuntimeModes = providerCaps.supported_runtime_modes || []
+  const showModelSelector = Boolean(providerCaps.supports_model_switch && onSetModel)
+  const showRuntimeModeSelector = Boolean(
+    providerCaps.supports_permissions && supportedRuntimeModes.length > 0 && onSetRuntimeMode,
+  )
+  const showPlanToggle = Boolean(providerCaps.supports_plan_mode && onSetInteractionMode)
+  const permLabel = runtimeMode
+    ? RUNTIME_MODE_META[runtimeMode]?.label || runtimeMode
+    : fmtPermissionMode(permissionMode)
+  const hasContextChips = Boolean(
+    showModelSelector || showRuntimeModeSelector || showPlanToggle || model || permLabel,
+  )
+  const isPlanMode = interactionMode === 'plan'
 
   return (
     <div
@@ -1304,8 +1448,28 @@ export function ChatComposer({
                         </PopoverTrigger>
                       </Hint>
                       <PopoverContent side="top" align="start" sideOffset={10} className="w-64 p-1.5">
-                        <div className="px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
-                          {providerCaps.label ? `${providerCaps.label} 快捷命令` : '快捷命令'}
+                        <div className="flex items-center justify-between gap-2 px-2.5 py-1">
+                          <span className="text-[11px] font-medium text-muted-foreground">
+                            {providerCaps.label ? `${providerCaps.label} 快捷命令` : '快捷命令'}
+                          </span>
+                          {providerCaps.supports_compact && onCompact && (
+                            <button
+                              type="button"
+                              disabled={compacting || !writable}
+                              onClick={() => {
+                                setSlashPopoverOpen(false)
+                                void onCompact()
+                              }}
+                              className="inline-flex items-center gap-1 rounded-full bg-foreground/[0.06] px-2 py-0.5 text-[10.5px] font-medium text-foreground transition-colors hover:bg-foreground/[0.12] disabled:opacity-50"
+                            >
+                              {compacting ? (
+                                <Loader2 className="size-2.5 animate-spin" />
+                              ) : (
+                                <Minimize2 className="size-2.5" />
+                              )}
+                              <span>压缩</span>
+                            </button>
+                          )}
                         </div>
                         <div className="flex flex-col gap-0.5">
                           {slashCommands.map((item) => (
@@ -1423,12 +1587,154 @@ export function ChatComposer({
                       </Popover>
                     )}
 
-                    {/* Active Model & Execution Mode pills (only what governs the next message) */}
+                    {/* Interactive Model/Effort, Permission/Runtime Mode & Plan Mode pills */}
                     {hasContextChips && (
                       <>
                         <span className="mx-0.5 h-3.5 w-px shrink-0 bg-border/60" aria-hidden />
 
-                        {model && (
+                        {showModelSelector ? (
+                          <Popover
+                            open={modelPopoverOpen}
+                            onOpenChange={(open) => {
+                              setModelPopoverOpen(open)
+                              if (!open) setCustomModelInput('')
+                            }}
+                          >
+                            <Hint label="切换模型与思考深度">
+                              <PopoverTrigger asChild>
+                                <button
+                                  type="button"
+                                  data-composer-model-trigger=""
+                                  className="inline-flex h-7 max-w-[185px] shrink-0 items-center gap-1 rounded-full px-2.5 font-mono text-[11.5px] text-chat-foreground-faint transition-colors hover:bg-foreground/[0.06] hover:text-chat-foreground"
+                                >
+                                  <Sparkles className="size-3 shrink-0 opacity-65" />
+                                  <span className="truncate">{model || '模型'}</span>
+                                  {providerCaps.supports_effort && effort && (
+                                    <span className="hidden shrink-0 rounded-full bg-foreground/[0.07] px-1.5 py-0.2 text-[10px] font-sans text-chat-foreground-faint @[460px]:inline">
+                                      {EFFORT_LABELS[effort] || effort}
+                                    </span>
+                                  )}
+                                  <ChevronDown className="size-3 shrink-0 opacity-50" />
+                                </button>
+                              </PopoverTrigger>
+                            </Hint>
+                            <PopoverContent side="top" align="start" sideOffset={10} className="w-68 p-2">
+                              <div className="px-1.5 pb-1 text-[11px] font-medium text-muted-foreground">
+                                选择模型
+                              </div>
+                              {modelChoices.length > 0 && (
+                                <div className="scrollbar-sleek flex max-h-44 flex-col gap-0.5 overflow-y-auto">
+                                  {modelChoices.map((choice) => {
+                                    const active = choice.id === model
+                                    return (
+                                      <button
+                                        key={choice.id}
+                                        type="button"
+                                        onClick={() => {
+                                          void onSetModel?.({ model: choice.id })
+                                          setModelPopoverOpen(false)
+                                        }}
+                                        className={cn(
+                                          'flex w-full items-center gap-2 rounded-[9px] px-2 py-1.5 text-left text-xs transition-colors',
+                                          active
+                                            ? 'bg-accent font-medium text-foreground'
+                                            : 'text-popover-foreground hover:bg-accent/60',
+                                        )}
+                                      >
+                                        <span className="min-w-0 flex-1 truncate font-mono">
+                                          {choice.label || choice.id}
+                                        </span>
+                                        {active && <Check className="size-3.5 shrink-0 text-foreground" />}
+                                      </button>
+                                    )
+                                  })}
+                                </div>
+                              )}
+                              <form
+                                className="mt-1.5 flex items-center gap-1"
+                                onSubmit={(e) => {
+                                  e.preventDefault()
+                                  const next = customModelInput.trim()
+                                  if (!next) return
+                                  void onSetModel?.({ model: next })
+                                  setCustomModelInput('')
+                                  setModelPopoverOpen(false)
+                                }}
+                              >
+                                <input
+                                  value={customModelInput}
+                                  onChange={(e) => setCustomModelInput(e.target.value)}
+                                  placeholder="自定义模型名…"
+                                  className="h-7 min-w-0 flex-1 rounded-lg bg-foreground/[0.04] px-2 font-mono text-[11.5px] text-foreground placeholder:text-muted-foreground/75 outline-none dark:bg-white/[0.05]"
+                                />
+                                <button
+                                  type="submit"
+                                  disabled={!customModelInput.trim()}
+                                  className="h-7 shrink-0 rounded-lg bg-foreground px-2.5 text-[11px] font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-35"
+                                >
+                                  应用
+                                </button>
+                              </form>
+
+                              {providerCaps.supports_effort &&
+                                providerCaps.reasoning_efforts.length > 0 && (
+                                  <div className="mt-2 border-t border-border/60 pt-2">
+                                    <div className="px-1 pb-1 text-[11px] font-medium text-muted-foreground">
+                                      思考深度
+                                    </div>
+                                    <div className="flex flex-wrap gap-1">
+                                      {providerCaps.reasoning_efforts.map((level) => {
+                                        const active = effort === level
+                                        return (
+                                          <button
+                                            key={level}
+                                            type="button"
+                                            onClick={() => void onSetModel?.({ effort: level })}
+                                            className={cn(
+                                              'h-6.5 rounded-full px-2.5 text-[11px] transition-colors',
+                                              active
+                                                ? 'bg-foreground font-medium text-background'
+                                                : 'bg-foreground/[0.05] text-muted-foreground hover:bg-foreground/[0.1] hover:text-foreground',
+                                            )}
+                                          >
+                                            {EFFORT_LABELS[level] || level}
+                                          </button>
+                                        )
+                                      })}
+                                    </div>
+                                  </div>
+                                )}
+
+                              {providerCaps.service_tiers.length > 0 && (
+                                <div className="mt-2 border-t border-border/60 pt-2">
+                                  <div className="px-1 pb-1 text-[11px] font-medium text-muted-foreground">
+                                    服务档位
+                                  </div>
+                                  <div className="flex flex-wrap gap-1">
+                                    {providerCaps.service_tiers.map((tier) => {
+                                      const active = serviceTier === tier
+                                      return (
+                                        <button
+                                          key={tier}
+                                          type="button"
+                                          onClick={() => void onSetModel?.({ service_tier: tier })}
+                                          className={cn(
+                                            'h-6.5 rounded-full px-2.5 text-[11px] transition-colors',
+                                            active
+                                              ? 'bg-foreground font-medium text-background'
+                                              : 'bg-foreground/[0.05] text-muted-foreground hover:bg-foreground/[0.1] hover:text-foreground',
+                                          )}
+                                        >
+                                          {SERVICE_TIER_LABELS[tier] || tier}
+                                        </button>
+                                      )
+                                    })}
+                                  </div>
+                                </div>
+                              )}
+                            </PopoverContent>
+                          </Popover>
+                        ) : model ? (
                           <Hint label="切换模型">
                             <button
                               type="button"
@@ -1440,9 +1746,71 @@ export function ChatComposer({
                               <ChevronDown className="size-3 shrink-0 opacity-50" />
                             </button>
                           </Hint>
-                        )}
+                        ) : null}
 
-                        {permLabel && (
+                        {showRuntimeModeSelector ? (
+                          <Popover open={modePopoverOpen} onOpenChange={setModePopoverOpen}>
+                            <Hint label="权限与执行模式">
+                              <PopoverTrigger asChild>
+                                <button
+                                  type="button"
+                                  data-composer-runtime-mode-trigger=""
+                                  className={cn(
+                                    'inline-flex h-7 max-w-32 shrink-0 items-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition-colors',
+                                    runtimeMode === 'full-access'
+                                      ? 'bg-[var(--warn-bg)]/80 text-[var(--warn)] hover:bg-[var(--warn-bg)]'
+                                      : 'bg-foreground/[0.045] text-chat-foreground-faint hover:bg-foreground/[0.08] hover:text-chat-foreground dark:bg-white/[0.055]',
+                                  )}
+                                >
+                                  <Shield className="size-3 shrink-0 opacity-75" />
+                                  <span className="truncate">{permLabel || '权限'}</span>
+                                  <ChevronDown className="size-3 shrink-0 opacity-50" />
+                                </button>
+                              </PopoverTrigger>
+                            </Hint>
+                            <PopoverContent side="top" align="start" sideOffset={10} className="w-60 p-1.5">
+                              <div className="px-2 py-1 text-[11px] font-medium text-muted-foreground">
+                                执行权限模式
+                              </div>
+                              <div className="flex flex-col gap-0.5">
+                                {supportedRuntimeModes.map((m) => {
+                                  const meta = RUNTIME_MODE_META[m]
+                                  const active = runtimeMode === m
+                                  return (
+                                    <button
+                                      key={m}
+                                      type="button"
+                                      onClick={() => {
+                                        void onSetRuntimeMode?.(m)
+                                        setModePopoverOpen(false)
+                                      }}
+                                      className={cn(
+                                        'flex w-full items-start gap-2 rounded-[9px] px-2 py-1.5 text-left transition-colors',
+                                        active
+                                          ? 'bg-accent text-foreground'
+                                          : 'text-popover-foreground hover:bg-accent/60',
+                                      )}
+                                    >
+                                      <span className="min-w-0 flex-1">
+                                        <span className="block text-xs font-medium">
+                                          {meta?.label || m}
+                                        </span>
+                                        {meta?.desc && (
+                                          <span className="mt-0.5 block text-[10.5px] leading-snug text-muted-foreground">
+                                            {meta.desc}
+                                          </span>
+                                        )}
+                                      </span>
+                                      {active && (
+                                        <Check className="mt-0.5 size-3.5 shrink-0 text-foreground" />
+                                      )}
+                                    </button>
+                                  )
+                                })}
+                              </div>
+                            </PopoverContent>
+                          </Popover>
+                        ) : permLabel ? (
                           <span
                             className="hidden h-7 max-w-32 shrink-0 items-center gap-1 truncate rounded-full bg-foreground/[0.045] px-2.5 text-[11px] font-medium text-chat-foreground-faint @[460px]:inline-flex dark:bg-white/[0.055]"
                             title={`权限模式: ${permissionMode}`}
@@ -1450,6 +1818,28 @@ export function ChatComposer({
                             <Shield className="size-3 shrink-0 opacity-65" />
                             <span className="truncate">{permLabel}</span>
                           </span>
+                        ) : null}
+
+                        {showPlanToggle && (
+                          <Hint label={isPlanMode ? '退出规划模式' : '切换到规划模式'}>
+                            <button
+                              type="button"
+                              aria-pressed={isPlanMode}
+                              data-composer-plan-toggle=""
+                              onClick={() =>
+                                void onSetInteractionMode?.(isPlanMode ? 'default' : 'plan')
+                              }
+                              className={cn(
+                                'inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition-colors',
+                                isPlanMode
+                                  ? 'border border-[var(--brand)]/40 bg-[var(--brand)]/14 text-[var(--brand)]'
+                                  : 'text-chat-foreground-faint hover:bg-foreground/[0.06] hover:text-chat-foreground',
+                              )}
+                            >
+                              <ClipboardList className="size-3 shrink-0" />
+                              <span className="hidden @[400px]:inline">规划</span>
+                            </button>
+                          </Hint>
                         )}
                       </>
                     )}

@@ -512,7 +512,15 @@ def _resolve_approval_decision(decision: str = "", option_id: str = "") -> str:
     norm = raw.lower().replace("-", "_")
     if norm in ("accept", "allow", "allow_once", "approve", "approved", "yes", "ok"):
         return "accept"
-    if norm in ("acceptforsession", "accept_for_session", "allow_always", "approve_always", "always"):
+    if norm in (
+        "acceptforsession",
+        "accept_for_session",
+        "acceptalways",
+        "accept_always",
+        "allow_always",
+        "approve_always",
+        "always",
+    ):
         return "acceptForSession"
     if norm in ("cancel", "cancelled", "canceled", "abort", "reject_always"):
         return "cancel"
@@ -554,6 +562,13 @@ def _build_user_input_response(
     return {"answers": formatted}
 
 
+CODEX_DEFAULT_MODELS: tuple[str, ...] = (
+    "gpt-5.3-codex",
+    "gpt-5.2-codex",
+    "o3",
+)
+
+
 def _build_turn_input(text: str, attachments: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """Build Codex ``turn/start`` ``input`` array from text and optional attachments."""
     blocks: list[dict[str, Any]] = []
@@ -563,10 +578,15 @@ def _build_turn_input(text: str, attachments: list[dict[str, Any]] | None = None
         if not isinstance(att, dict):
             continue
         atype = str(att.get("type") or "")
+        mime = str(att.get("mimeType") or att.get("mime_type") or "").strip().lower()
         if atype in ("text", "image", "localImage", "skill", "mention"):
             blocks.append(dict(att))
         elif "path" in att:
-            blocks.append({"type": "localImage", "path": str(att["path"])})
+            fpath = str(att["path"])
+            if atype == "file" or (mime and not mime.startswith("image/")):
+                blocks.append({"type": "text", "text": f"[file: {fpath}]"})
+            else:
+                blocks.append({"type": "localImage", "path": fpath})
         elif "url" in att:
             blocks.append({"type": "image", "url": str(att["url"])})
         elif "text" in att:
@@ -576,19 +596,45 @@ def _build_turn_input(text: str, attachments: list[dict[str, Any]] | None = None
     return blocks
 
 
+def map_codex_runtime_mode(mode: str) -> tuple[str, str]:
+    """Map canonical T3 RuntimeMode (or legacy mode) to ``(approvalPolicy, sandbox)``."""
+    raw = (mode or "").strip()
+    if not raw:
+        return "", ""
+    low = raw.lower().replace("_", "-")
+    if low in ("full-access", "full-auto", "bypasspermissions", "bypass", "yolo", "never", "auto-approve"):
+        return "never", "danger-full-access"
+    if low in ("auto", "on-failure"):
+        return "on-failure", "workspace-write"
+    if low in ("auto-accept-edits", "auto-edit", "acceptedits", "accept-edits"):
+        return "on-request", "workspace-write"
+    if low in ("approval-required", "suggest", "default", "ask", "interactive", "on-request"):
+        return "on-request", "workspace-write"
+    if low == "untrusted":
+        return "untrusted", "read-only"
+    return raw, ""
+
+
+def _build_sandbox_policy(sandbox: str | dict[str, Any] | None) -> dict[str, Any] | None:
+    if isinstance(sandbox, dict):
+        return dict(sandbox)
+    raw = str(sandbox or "").strip()
+    if not raw:
+        return None
+    low = raw.lower().replace("_", "-")
+    if low in ("danger-full-access", "dangerfullaccess", "full-access"):
+        return {"type": "dangerFullAccess"}
+    if low in ("workspace-write", "workspacewrite"):
+        return {"type": "workspaceWrite"}
+    if low in ("read-only", "readonly"):
+        return {"type": "readOnly"}
+    return {"type": raw}
+
+
 def _map_approval_policy(permission_mode: str) -> str:
     """Map generic Kore permission mode strings to Codex ``approvalPolicy`` values."""
-    norm = (permission_mode or "").strip()
-    if not norm:
-        return ""
-    low = norm.lower().replace("_", "-")
-    if low in ("never", "bypasspermissions", "bypass", "yolo", "auto-approve"):
-        return "never"
-    if low in ("on-request", "default", "ask", "interactive"):
-        return "on-request"
-    if low in ("on-failure", "untrusted"):
-        return low
-    return norm
+    policy, _ = map_codex_runtime_mode(permission_mode)
+    return policy
 
 
 def _translate_item_started(
@@ -960,6 +1006,8 @@ def _translate_item_completed(
                 tool_id=item_id or None,
                 title=title,
                 plan_text=plan_text or None,
+                interaction_mode="plan",
+                actionable=True,
                 status="pending",
             )
         )
@@ -1861,6 +1909,7 @@ class CodexAppServerClient:
         option_id: str = "",
         feedback: str = "",
         answers: dict[str, Any] | None = None,
+        interrupt: bool = False,
     ) -> bool:
         """Resolve an awaiting approval or user-input request and send its JSON-RPC response."""
         pending = self._find_pending_request(request_id)
@@ -1877,6 +1926,8 @@ class CodexAppServerClient:
             )
         else:
             resolved = _resolve_approval_decision(decision, option_id)
+            if interrupt and resolved == "decline":
+                resolved = "cancel"
             resp: dict[str, Any] = {"decision": resolved}
             fb = (feedback or "").strip()
             if fb:
@@ -1985,7 +2036,11 @@ class CodexAppServerClient:
         attachments: list[dict[str, Any]] | None = None,
         cwd: str = "",
         model: str = "",
+        effort: str = "",
+        service_tier: str = "",
         approval_policy: str = "",
+        sandbox_policy: dict[str, Any] | str | None = None,
+        collaboration_mode: dict[str, Any] | None = None,
         timeout: float = 30.0,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {
@@ -1996,9 +2051,53 @@ class CodexAppServerClient:
             params["cwd"] = cwd
         if model:
             params["model"] = model
+        if effort:
+            params["effort"] = effort
+        if service_tier:
+            params["serviceTier"] = service_tier
         if approval_policy:
             params["approvalPolicy"] = approval_policy
+        sp = _build_sandbox_policy(sandbox_policy)
+        if sp is not None:
+            params["sandboxPolicy"] = sp
+        if isinstance(collaboration_mode, dict) and collaboration_mode:
+            params["collaborationMode"] = dict(collaboration_mode)
         res = self.call("turn/start", params, timeout=timeout)
+        return res if isinstance(res, dict) else {}
+
+    def turn_steer(
+        self,
+        thread_id: str,
+        text: str,
+        *,
+        expected_turn_id: str = "",
+        attachments: list[dict[str, Any]] | None = None,
+        timeout: float = 15.0,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "threadId": thread_id,
+            "input": _build_turn_input(text, attachments),
+        }
+        if expected_turn_id:
+            params["expectedTurnId"] = expected_turn_id
+        res = self.call("turn/steer", params, timeout=timeout)
+        return res if isinstance(res, dict) else {}
+
+    def thread_compact_start(
+        self,
+        thread_id: str,
+        *,
+        instructions: str = "",
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"threadId": thread_id}
+        if instructions:
+            params["instructions"] = instructions
+        res = self.call("thread/compact/start", params, timeout=timeout)
+        return res if isinstance(res, dict) else {}
+
+    def model_list(self, *, timeout: float = 15.0) -> dict[str, Any]:
+        res = self.call("model/list", {}, timeout=timeout)
         return res if isinstance(res, dict) else {}
 
     def turn_interrupt(
@@ -2082,8 +2181,13 @@ class CodexAppServerSession:
         *,
         command: list[str] | None = None,
         codex_bin: str = "codex",
+        extra_args: list[str] | None = None,
         model: str = "",
+        effort: str = "",
+        service_tier: str = "",
         approval_policy: str = "",
+        runtime_mode: str = "",
+        interaction_mode: str = "default",
         sandbox: str = "",
         resume_session_id: str = "",
         fork_from: str = "",
@@ -2095,9 +2199,16 @@ class CodexAppServerSession:
     ) -> None:
         self.cwd = cwd
         self.provider = provider
-        self.model = model
-        self.approval_policy = _map_approval_policy(approval_policy)
-        self.sandbox = sandbox
+        self.model = (model or "").strip()
+        self.effort = (effort or "").strip()
+        self.service_tier = (service_tier or "").strip()
+        self.runtime_mode = (runtime_mode or "").strip()
+        inter = (interaction_mode or "default").strip().lower()
+        self.interaction_mode = inter if inter in ("default", "plan") else "default"
+
+        mapped_policy, mapped_sandbox = map_codex_runtime_mode(self.runtime_mode or approval_policy)
+        self.approval_policy = _map_approval_policy(approval_policy) if approval_policy else mapped_policy
+        self.sandbox = (sandbox or mapped_sandbox or "").strip()
         self.resume_session_id = resume_session_id
         self.fork_from = fork_from
         self.init_timeout = float(init_timeout)
@@ -2108,6 +2219,7 @@ class CodexAppServerSession:
         self.provider_session_id: str = ""
         self.init_result: dict[str, Any] = {}
         self.thread_info: dict[str, Any] = {}
+        self._cached_models: list[dict[str, Any]] | None = None
 
         self._lock = threading.Lock()
         self._busy = False
@@ -2116,8 +2228,13 @@ class CodexAppServerSession:
         self._turn_done.set()
         self._last_turn_result: dict[str, Any] | None = None
 
+        eff_cmd = list(command) if command is not None else (
+            [codex_bin, "app-server", *(str(a) for a in extra_args if str(a))]
+            if extra_args
+            else None
+        )
         self.client = CodexAppServerClient(
-            command=command,
+            command=eff_cmd,
             codex_bin=codex_bin,
             cwd=cwd,
             env=env,
@@ -2148,12 +2265,40 @@ class CodexAppServerSession:
             "fork": True,
             "permissions": True,
             "user_input": True,
+            "active_steering": True,
+            "plan_mode": True,
+            "compact": True,
             "protocol": "app-server",
             "model": self.model,
+            "effort": self.effort,
+            "service_tier": self.service_tier,
+            "runtime_mode": self.runtime_mode,
+            "interaction_mode": self.interaction_mode,
             "approval_policy": self.approval_policy,
+            "sandbox": self.sandbox,
         }
 
+    def _emit_status(self, state: str, detail: str = "") -> None:
+        ev = make_event(
+            "status",
+            session_id=self.thread_id,
+            seq=self.client._next_seq(),
+            provider=self.provider,
+            state=state,
+            detail=detail or None,
+            model=self.model or None,
+            effort=self.effort or None,
+            service_tier=self.service_tier or None,
+            runtime_mode=self.runtime_mode or None,
+            interaction_mode=self.interaction_mode or None,
+            approval_policy=self.approval_policy or None,
+            sandbox=self.sandbox or None,
+        )
+        self._handle_client_event(ev)
+
     def _handle_client_event(self, ev: dict[str, Any]) -> None:
+        if ev.get("type") == "plan_review" and not ev.get("interaction_mode"):
+            ev = {**ev, "interaction_mode": self.interaction_mode}
         if self._user_on_event is not None:
             self._user_on_event(ev)
 
@@ -2258,11 +2403,118 @@ class CodexAppServerSession:
             "thread_info": dict(res),
         }
 
+    def set_mode(self, runtime_mode: str = "", interaction_mode: str = "") -> dict[str, Any]:
+        """Update active runtime_mode / interaction_mode for subsequent turns and emit status."""
+        with self._lock:
+            if runtime_mode:
+                clean_rt = runtime_mode.strip()
+                self.runtime_mode = clean_rt
+                pol, sb = map_codex_runtime_mode(clean_rt)
+                if pol:
+                    self.approval_policy = pol
+                if sb:
+                    self.sandbox = sb
+            if interaction_mode:
+                inter = interaction_mode.strip().lower()
+                if inter in ("default", "plan"):
+                    self.interaction_mode = inter
+        self._emit_status("busy" if self._busy else "idle", f"mode: {self.runtime_mode or self.approval_policy or 'default'}")
+        return {
+            "ok": True,
+            "runtime_mode": self.runtime_mode,
+            "interaction_mode": self.interaction_mode,
+            "approval_policy": self.approval_policy,
+            "sandbox": self.sandbox,
+        }
+
+    def set_model(
+        self,
+        model: str = "",
+        *,
+        effort: str = "",
+        service_tier: str = "",
+    ) -> dict[str, Any]:
+        """Update active model / effort / service_tier for subsequent turns and emit status."""
+        with self._lock:
+            if model:
+                self.model = model.strip()
+            if effort:
+                self.effort = effort.strip()
+            if service_tier:
+                self.service_tier = service_tier.strip()
+        self._emit_status("busy" if self._busy else "idle", f"model: {self.model or 'default'}")
+        return {
+            "ok": True,
+            "model": self.model,
+            "effort": self.effort,
+            "service_tier": self.service_tier,
+        }
+
+    def list_models(self, *, refresh: bool = False, timeout: float = 15.0) -> list[dict[str, Any]]:
+        """Query ``model/list`` RPC (cached) with graceful fallback to default Codex models."""
+        if not refresh and self._cached_models is not None:
+            return [dict(m) for m in self._cached_models]
+        models: list[dict[str, Any]] = []
+        if self.alive:
+            try:
+                res = self.client.model_list(timeout=timeout)
+                raw = res.get("data") if isinstance(res.get("data"), list) else (
+                    res.get("models") if isinstance(res.get("models"), list) else []
+                )
+                for item in raw:
+                    if isinstance(item, str) and item.strip():
+                        models.append({"id": item.strip(), "label": item.strip(), "provider": self.provider})
+                    elif isinstance(item, dict):
+                        mid = str(item.get("id") or item.get("model") or item.get("name") or "").strip()
+                        if mid:
+                            models.append({
+                                "id": mid,
+                                "label": str(item.get("displayName") or item.get("label") or mid),
+                                "provider": self.provider,
+                                **{k: v for k, v in item.items() if k not in ("id", "label", "provider")},
+                            })
+            except CodexAppServerError:
+                pass
+        if not models:
+            seen: set[str] = set()
+            for mid in (*CODEX_DEFAULT_MODELS, self.model):
+                if mid and mid not in seen:
+                    seen.add(mid)
+                    models.append({"id": mid, "label": mid, "provider": self.provider})
+        self._cached_models = [dict(m) for m in models]
+        return models
+
+    def fork_thread(
+        self,
+        *,
+        cwd: str = "",
+        model: str = "",
+        approval_policy: str = "",
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        """Fork the active Codex thread via ``thread/fork``."""
+        if not self.thread_id:
+            raise CodexAppServerError("CodexAppServerSession has not been started")
+        res = self.client.thread_fork(
+            self.thread_id,
+            cwd=cwd or self.cwd,
+            model=model or self.model,
+            approval_policy=_map_approval_policy(approval_policy) or self.approval_policy,
+            timeout=timeout,
+        )
+        tid = self._extract_thread_id(res)
+        return {"ok": bool(tid), "thread_id": tid, "thread_info": dict(res)}
+
     def send(
         self,
         text: str,
         *,
         attachments: list[dict[str, Any]] | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        runtime_mode: str | None = None,
+        interaction_mode: str | None = None,
+        service_tier: str | None = None,
         wait: bool = False,
         timeout: float = 600.0,
     ) -> dict[str, Any]:
@@ -2271,6 +2523,26 @@ class CodexAppServerSession:
             raise CodexAppServerError("CodexAppServerSession has not been started")
         if not self.alive:
             raise CodexAppServerClosedError("Codex app-server process is not running")
+
+        if (runtime_mode and runtime_mode != self.runtime_mode) or (
+            interaction_mode and interaction_mode != self.interaction_mode
+        ):
+            self.set_mode(runtime_mode=runtime_mode or "", interaction_mode=interaction_mode or "")
+        if (model and model != self.model) or (effort and effort != self.effort) or (
+            service_tier and service_tier != self.service_tier
+        ):
+            self.set_model(model=model or "", effort=effort or "", service_tier=service_tier or "")
+
+        collab_mode: dict[str, Any] | None = None
+        if self.interaction_mode == "plan":
+            settings: dict[str, Any] = {}
+            if self.model:
+                settings["model"] = self.model
+            if self.effort:
+                settings["reasoning_effort"] = self.effort
+            collab_mode = {"mode": "plan", **({"settings": settings} if settings else {})}
+        elif interaction_mode is not None:
+            collab_mode = {"mode": "default"}
 
         with self._lock:
             self._busy = True
@@ -2282,6 +2554,12 @@ class CodexAppServerSession:
                 self.thread_id,
                 text,
                 attachments=attachments,
+                model=self.model,
+                effort=self.effort,
+                service_tier=self.service_tier,
+                approval_policy=self.approval_policy,
+                sandbox_policy=self.sandbox or None,
+                collaboration_mode=collab_mode,
                 timeout=min(float(timeout), 60.0),
             )
         except Exception:
@@ -2306,21 +2584,93 @@ class CodexAppServerSession:
 
     send_prompt = send
 
+    def steer(
+        self,
+        text: str,
+        *,
+        interrupt: bool = False,
+        attachments: list[dict[str, Any]] | None = None,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        """Steer active Codex turn via ``turn/steer``; falls back to ``turn/interrupt`` + ``turn/start``."""
+        if not self.thread_id:
+            raise CodexAppServerError("CodexAppServerSession has not been started")
+        if not self.alive:
+            raise CodexAppServerClosedError("Codex app-server process is not running")
+
+        with self._lock:
+            busy = self._busy
+            active_turn_id = self._active_turn_id
+
+        if not interrupt and busy and active_turn_id:
+            try:
+                res = self.client.turn_steer(
+                    self.thread_id,
+                    text,
+                    expected_turn_id=active_turn_id,
+                    attachments=attachments,
+                    timeout=timeout,
+                )
+                return {
+                    "ok": True,
+                    "mode": "turn_steer",
+                    "thread_id": self.thread_id,
+                    "turn_id": active_turn_id,
+                    "result": res,
+                }
+            except CodexAppServerError:
+                pass
+
+        interrupted = False
+        if busy or interrupt:
+            interrupted = self.cancel(timeout=min(timeout, 10.0))
+        res = self.send(text, attachments=attachments, wait=False, timeout=timeout)
+        return {
+            "ok": True,
+            "mode": "interrupt_and_send",
+            "interrupted": interrupted,
+            **res,
+        }
+
+    def compact(self, instructions: str = "", *, timeout: float = 30.0) -> dict[str, Any]:
+        """Trigger ``thread/compact/start`` RPC, falling back to ``/compact`` turn if unsupported."""
+        if not self.thread_id:
+            raise CodexAppServerError("CodexAppServerSession has not been started")
+        if not self.alive:
+            raise CodexAppServerClosedError("Codex app-server process is not running")
+        extra = (instructions or "").strip()
+        try:
+            res = self.client.thread_compact_start(self.thread_id, instructions=extra, timeout=timeout)
+            return {"ok": True, "mode": "rpc", "thread_id": self.thread_id, "result": res}
+        except CodexAppServerError:
+            cmd = f"/compact {extra}" if extra else "/compact"
+            res = self.send(cmd, wait=False, timeout=timeout)
+            return {"ok": True, "mode": "slash_fallback", "command": cmd, **res}
+
     def wait_turn(self, timeout: float = 60.0) -> bool:
         """Wait until the current turn finishes (or returns True immediately if idle)."""
         return self._turn_done.wait(timeout=timeout)
 
-    def cancel(self, *, timeout: float = 10.0) -> bool:
-        """Interrupt the in-flight turn via ``turn/interrupt``."""
+    def cancel(self, *, force: bool = False, timeout: float = 10.0) -> bool:
+        """Interrupt the in-flight turn via ``turn/interrupt`` (falling back to process signal if force=True)."""
         if not self.thread_id or not self.client.alive:
             return False
         with self._lock:
             turn_id = self._active_turn_id
         try:
             self.client.turn_interrupt(self.thread_id, turn_id, timeout=timeout)
-            return True
+            if not force:
+                return True
         except CodexAppServerError:
-            return False
+            if not force:
+                return False
+        if force and self.client._proc is not None and self.client._proc.poll() is None:
+            try:
+                self.client._proc.send_signal(signal.SIGINT)
+                return True
+            except (ProcessLookupError, OSError):
+                return False
+        return True
 
     def pending_permissions(self) -> list[dict[str, Any]]:
         return self.client.pending_permissions()
@@ -2333,6 +2683,7 @@ class CodexAppServerSession:
         option_id: str = "",
         feedback: str = "",
         answers: dict[str, Any] | None = None,
+        interrupt: bool = False,
     ) -> bool:
         return self.client.respond_permission(
             request_id,
@@ -2340,6 +2691,7 @@ class CodexAppServerSession:
             option_id=option_id,
             feedback=feedback,
             answers=answers,
+            interrupt=interrupt,
         )
 
     def respond_user_input(self, request_id: str, answers: dict[str, Any]) -> bool:

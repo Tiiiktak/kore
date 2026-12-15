@@ -22,14 +22,22 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import type {
+  ChatAttachmentPayload,
   ChatDeltaResponse,
   ChatEvent,
+  ChatModelInfo,
   FileChangeEvent,
   MediaAttachment,
+  QuestionEvent,
   SubagentUpdateEvent,
   TaskListEvent,
   ToolStartEvent,
 } from '@/lib/chat/events'
+import type {
+  InteractionMode,
+  ResponseCapability,
+  RuntimeMode,
+} from '@/lib/contracts.generated'
 import {
   chatKey,
   classifyDeltaBindingChange,
@@ -38,6 +46,8 @@ import {
   commitOlderHistory,
   commitPermissionResolved,
   getChatSession,
+  normalizeInteractionMode,
+  normalizeRuntimeMode,
   patchChatSession,
   setDraft,
   setPendingText,
@@ -47,21 +57,29 @@ import {
 import {
   cancelChatTurn,
   clearQueuedChatMessages,
+  compactChatSession,
   deleteQueuedChatMessage,
   enqueueChatMessage,
   fetchChatDelta,
   fetchChatHistory,
+  fetchChatModels,
   handoffSession,
   moveQueuedChatMessage,
   respondChatPermission,
   sendChatMessage,
+  setChatMode,
+  setChatModel,
   setChatPrefix,
   steerChatNow,
+  steerChatTurn,
   subscribeChat,
   updateQueuedChatMessage,
 } from '@/lib/chat/transport'
 import { pushComposerContext, setActiveComposerKey } from '@/lib/chat/composer-bridge'
-import { useProviderCapabilities } from '@/lib/runtime/client-runtime'
+import {
+  useProviderCapabilities,
+  useSessionProjection,
+} from '@/lib/runtime/client-runtime'
 import { sessionPrefKey, setSessionPref, useSessionPref } from '@/lib/session-prefs'
 import { useRosterCtx } from '@/lib/roster-context'
 import { copyText } from '@/lib/clipboard'
@@ -117,13 +135,6 @@ const INITIAL_HISTORY_LIMIT = 30
 const LOAD_OLDER_LIMIT = 50
 const PROGRAMMATIC_SCROLL_GUARD_MS = 80
 const AUTO_LOAD_OLDER_THRESHOLD_PX = 120
-
-const PROVIDER_LABELS: Record<string, string> = {
-  claude: 'Claude',
-  agy: 'Antigravity',
-  codex: 'Codex',
-  shell: 'Shell',
-}
 
 const RUNTIME_LABELS: Record<string, string> = {
   structured: '原生',
@@ -336,13 +347,20 @@ export function ChatView({
   const rebindReloadingRef = useRef(false)
 
   const [cancelling, setCancelling] = useState(false)
+  const [compacting, setCompacting] = useState(false)
   const [handoffing, setHandoffing] = useState(false)
   const [resolvingReqId, setResolvingReqId] = useState<string | null>(null)
   const [draftActionBusy, setDraftActionBusy] = useState<'send' | 'pull' | 'clear' | null>(null)
   const [promptSubmitting, setPromptSubmitting] = useState(false)
+  const [modelsState, setModelsState] = useState<{
+    key: string
+    models: ChatModelInfo[]
+    modes: string[]
+  } | null>(null)
   const [activeSubagent, setActiveSubagent] = useState<{ key: string; agentId: string } | null>(
     null,
   )
+  const sessionProjection = useSessionProjection(nodeIp, name)
   const activeSubagentId = activeSubagent?.key === key ? activeSubagent.agentId : null
   const setActiveSubagentId = useCallback(
     (aid: string | null) => setActiveSubagent(aid ? { key, agentId: aid } : null),
@@ -671,14 +689,75 @@ export function ChatView({
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
   }
 
-  const handleSend = async (text: string) => {
+  const rosterSession = useMemo(
+    () => roster?.sessions?.find((s) => s.node_ip === nodeIp && s.name === name),
+    [roster?.sessions, nodeIp, name],
+  )
+
+  const effectiveProvider = (session.provider || propProvider || '').toLowerCase()
+  const providerCaps = useProviderCapabilities(effectiveProvider)
+  const effectiveRuntime = (session.runtime || propRuntime || 'tmux').toLowerCase()
+  const providerLabel = providerCaps.label || (effectiveProvider || undefined)
+  const runtimeLabel = RUNTIME_LABELS[effectiveRuntime] ?? (effectiveRuntime || undefined)
+  const effectiveProviderSessionId =
+    session.providerSessionId || rosterSession?.provider_session_id || ''
+  const isTerminalOnly = !providerCaps.supports_structured && providerCaps.default_view === 'terminal'
+
+  const projMeta = sessionProjection?.meta || {}
+  const effectiveRuntimeMode: RuntimeMode | '' =
+    session.runtimeMode ||
+    normalizeRuntimeMode(
+      typeof projMeta.runtime_mode === 'string'
+        ? projMeta.runtime_mode
+        : typeof projMeta.permission_mode === 'string'
+          ? projMeta.permission_mode
+          : session.permissionMode,
+    )
+  const effectiveInteractionMode: InteractionMode =
+    session.interactionMode ||
+    normalizeInteractionMode(
+      typeof projMeta.interaction_mode === 'string' ? projMeta.interaction_mode : undefined,
+      typeof projMeta.permission_mode === 'string'
+        ? projMeta.permission_mode
+        : session.permissionMode,
+    ) ||
+    'default'
+  const effectiveModel =
+    session.model ||
+    session.usage.model ||
+    (typeof projMeta.model === 'string' ? projMeta.model : '')
+  const effectiveEffort =
+    session.effort || (typeof projMeta.effort === 'string' ? projMeta.effort : '')
+  const effectiveServiceTier =
+    session.serviceTier ||
+    (typeof projMeta.service_tier === 'string' ? projMeta.service_tier : '')
+  const effectiveContextPct =
+    session.contextPct ??
+    (typeof projMeta.context_pct === 'number' && Number.isFinite(projMeta.context_pct)
+      ? Math.max(0, Math.min(100, Math.round(projMeta.context_pct)))
+      : null)
+
+  const handleSend = async (text: string, attachments?: ChatAttachmentPayload[]) => {
     setDraft(key, '')
-    setPendingText(key, text)
+    const displayPending =
+      text.trim() ||
+      (attachments && attachments.length > 0
+        ? attachments.map((a) => `[${a.type === 'image' ? '图片' : '文件'}: ${a.name || a.path}]`).join(' ')
+        : '')
+    setPendingText(key, displayPending)
     patchChatSession(key, { sending: true, error: null })
     stickBottomRef.current = true
     setScrollState(key, scrollRef.current?.scrollHeight ?? null, true)
     try {
-      await sendChatMessage(nodeIp, name, text, pane)
+      await sendChatMessage(nodeIp, name, text, {
+        pane,
+        attachments: providerCaps.supports_attachments && attachments?.length ? attachments : undefined,
+        model: effectiveModel || undefined,
+        effort: effectiveEffort || undefined,
+        runtime_mode: effectiveRuntimeMode || undefined,
+        interaction_mode: effectiveInteractionMode || undefined,
+        service_tier: effectiveServiceTier || undefined,
+      })
       patchChatSession(key, { sending: false, status: 'busy' })
     } catch (err) {
       setDraft(key, text)
@@ -773,10 +852,20 @@ export function ChatView({
     decision: string,
     optionId?: string,
     feedback?: string,
+    responseCapability?: ResponseCapability,
   ) => {
+    if (responseCapability === 'not_resumable') return
+    if (responseCapability === 'message' || !requestId) {
+      const msg = feedback?.trim() || (decision === 'accept' ? '批准并继续' : decision)
+      await handleSend(msg)
+      if (requestId) commitPermissionResolved(key, requestId, decision, feedback)
+      return
+    }
     setResolvingReqId(requestId)
     try {
-      await respondChatPermission(nodeIp, name, requestId, decision, optionId, feedback)
+      await respondChatPermission(nodeIp, name, requestId, decision, optionId, feedback, undefined, {
+        pane,
+      })
       commitPermissionResolved(key, requestId, decision, feedback)
     } catch (err) {
       toast.error('权限响应失败', {
@@ -785,6 +874,40 @@ export function ChatView({
     } finally {
       setResolvingReqId(null)
     }
+  }
+
+  const handleQuestionAnswer = async (
+    ev: QuestionEvent,
+    answerText: string,
+    answers: Record<string, string>,
+  ): Promise<boolean> => {
+    if (!writable || ev.response_capability === 'not_resumable') return false
+    if (ev.request_id && ev.response_capability !== 'message') {
+      setResolvingReqId(ev.request_id)
+      try {
+        await respondChatPermission(
+          nodeIp,
+          name,
+          ev.request_id,
+          'accept',
+          undefined,
+          undefined,
+          answers,
+          { pane },
+        )
+        commitPermissionResolved(key, ev.request_id, 'accept', answerText)
+        return true
+      } catch (err) {
+        toast.error('提交回答失败', {
+          description: err instanceof Error ? err.message : String(err),
+        })
+        return false
+      } finally {
+        setResolvingReqId(null)
+      }
+    }
+    await handleSend(answerText)
+    return true
   }
 
   const handleHandoff = async (targetRuntime: 'structured' | 'tmux', mode: 'resume' | 'fork') => {
@@ -857,12 +980,12 @@ export function ChatView({
   const handleSteer = useCallback(
     async (text: string) => {
       if (!writable) return
+      const useInterrupt = !providerCaps.supports_active_steering
       patchChatSession(key, { sending: true })
       try {
-        const res = await steerChatNow(nodeIp, name, { text, pane })
-        if (Array.isArray(res.items)) patchChatSession(key, { queue: res.items })
+        await steerChatTurn(nodeIp, name, text, useInterrupt, pane)
         setPendingText(key, text)
-        toast.success('已立即插话发送')
+        toast.success(providerCaps.supports_active_steering ? '已实时引导当前轮次' : '已中断并发送')
       } catch (err) {
         toast.error('立即发送失败', {
           description: err instanceof Error ? err.message : String(err),
@@ -871,7 +994,7 @@ export function ChatView({
         patchChatSession(key, { sending: false })
       }
     },
-    [writable, nodeIp, name, pane, key],
+    [writable, nodeIp, name, pane, key, providerCaps.supports_active_steering],
   )
 
   const handleSteerQueuedItem = useCallback(
@@ -879,7 +1002,11 @@ export function ChatView({
       if (!writable) return
       setQueueBusyId(itemId)
       try {
-        const res = await steerChatNow(nodeIp, name, { itemId, pane })
+        const res = await steerChatNow(nodeIp, name, {
+          itemId,
+          pane,
+          interrupt: !providerCaps.supports_active_steering,
+        })
         if (Array.isArray(res.items)) patchChatSession(key, { queue: res.items })
         toast.success('已立即发出排队消息')
       } catch (err) {
@@ -890,7 +1017,7 @@ export function ChatView({
         setQueueBusyId(null)
       }
     },
-    [writable, nodeIp, name, pane, key],
+    [writable, nodeIp, name, pane, key, providerCaps.supports_active_steering],
   )
 
   const handleEditQueuedItem = useCallback(
@@ -956,18 +1083,129 @@ export function ChatView({
     }
   }, [nodeIp, name, key])
 
-  const rosterSession = useMemo(
-    () => roster?.sessions?.find((s) => s.node_ip === nodeIp && s.name === name),
-    [roster?.sessions, nodeIp, name],
+  const availableModels = useMemo(
+    () => (modelsState?.key === key ? modelsState.models : []),
+    [modelsState, key],
+  )
+  const availableModes = useMemo(() => {
+    if (session.availableModes.length > 0) return session.availableModes
+    if (modelsState?.key === key && modelsState.modes.length > 0) return modelsState.modes
+    return Array.isArray(projMeta.available_modes)
+      ? projMeta.available_modes.map((m) => String(m))
+      : []
+  }, [session.availableModes, modelsState, key, projMeta.available_modes])
+
+  // Fetch live models & mode metadata when chat session becomes visible
+  useEffect(() => {
+    if (!visible || !session.initialized || !providerCaps.supports_model_switch) return
+    let alive = true
+    void fetchChatModels(nodeIp, name)
+      .then((res) => {
+        if (!alive || !res?.ok) return
+        const parsedModels: ChatModelInfo[] = Array.isArray(res.models)
+          ? res.models
+              .map((m) => (typeof m === 'string' ? { id: m, label: m } : m))
+              .filter((m) => Boolean(m && m.id))
+          : []
+        const parsedModes = Array.isArray(res.available_modes)
+          ? res.available_modes.map((m) => String(m))
+          : []
+        setModelsState({ key, models: parsedModels, modes: parsedModes })
+        const patch: Partial<ReturnType<typeof getChatSession>> = {}
+        const cur = getChatSession(key)
+        if (res.current_model && !cur.model) patch.model = res.current_model
+        if (res.current_effort && !cur.effort) patch.effort = res.current_effort
+        if (res.service_tier && !cur.serviceTier) patch.serviceTier = res.service_tier
+        const rm = normalizeRuntimeMode(res.runtime_mode)
+        if (rm && !cur.runtimeMode) patch.runtimeMode = rm
+        const im = normalizeInteractionMode(res.interaction_mode)
+        if (im && cur.interactionMode === 'default') patch.interactionMode = im
+        if (parsedModes.length > 0 && cur.availableModes.length === 0) {
+          patch.availableModes = parsedModes
+        }
+        if (Object.keys(patch).length > 0) patchChatSession(key, patch)
+      })
+      .catch(() => {
+        /* fallback to providerCaps.default_models */
+      })
+    return () => {
+      alive = false
+    }
+  }, [visible, session.initialized, providerCaps.supports_model_switch, nodeIp, name, key])
+
+  const handleSetRuntimeMode = useCallback(
+    async (nextMode: RuntimeMode) => {
+      if (!writable) return
+      const prev = getChatSession(key).runtimeMode
+      patchChatSession(key, { runtimeMode: nextMode })
+      try {
+        await setChatMode(nodeIp, name, { runtime_mode: nextMode })
+      } catch (err) {
+        patchChatSession(key, { runtimeMode: prev })
+        toast.error('切换权限模式失败', {
+          description: err instanceof Error ? err.message : String(err),
+        })
+      }
+    },
+    [writable, key, nodeIp, name],
   )
 
-  const effectiveProvider = (session.provider || propProvider || '').toLowerCase()
-  const providerCaps = useProviderCapabilities(effectiveProvider)
-  const effectiveRuntime = (session.runtime || propRuntime || 'tmux').toLowerCase()
-  const providerLabel = providerCaps.label || PROVIDER_LABELS[effectiveProvider] || (effectiveProvider || undefined)
-  const runtimeLabel = RUNTIME_LABELS[effectiveRuntime] ?? (effectiveRuntime || undefined)
-  const effectiveProviderSessionId =
-    session.providerSessionId || rosterSession?.provider_session_id || ''
+  const handleSetInteractionMode = useCallback(
+    async (nextMode: InteractionMode) => {
+      if (!writable) return
+      const prev = getChatSession(key).interactionMode
+      patchChatSession(key, { interactionMode: nextMode })
+      try {
+        await setChatMode(nodeIp, name, { interaction_mode: nextMode })
+      } catch (err) {
+        patchChatSession(key, { interactionMode: prev })
+        toast.error('切换规划模式失败', {
+          description: err instanceof Error ? err.message : String(err),
+        })
+      }
+    },
+    [writable, key, nodeIp, name],
+  )
+
+  const handleSetModel = useCallback(
+    async (opts: { model?: string; effort?: string; service_tier?: string }) => {
+      if (!writable) return
+      const cur = getChatSession(key)
+      const prev = { model: cur.model, effort: cur.effort, serviceTier: cur.serviceTier }
+      patchChatSession(key, {
+        ...(opts.model !== undefined ? { model: opts.model } : {}),
+        ...(opts.effort !== undefined ? { effort: opts.effort } : {}),
+        ...(opts.service_tier !== undefined ? { serviceTier: opts.service_tier } : {}),
+      })
+      try {
+        await setChatModel(nodeIp, name, opts)
+      } catch (err) {
+        patchChatSession(key, prev)
+        toast.error('切换模型配置失败', {
+          description: err instanceof Error ? err.message : String(err),
+        })
+      }
+    },
+    [writable, key, nodeIp, name],
+  )
+
+  const handleCompact = useCallback(
+    async (instructions?: string) => {
+      if (!writable || compacting) return
+      setCompacting(true)
+      try {
+        await compactChatSession(nodeIp, name, instructions)
+        toast.success('已发起上下文压缩')
+      } catch (err) {
+        toast.error('上下文压缩失败', {
+          description: err instanceof Error ? err.message : String(err),
+        })
+      } finally {
+        setCompacting(false)
+      }
+    },
+    [writable, compacting, nodeIp, name],
+  )
 
   const hasTmuxPrompt = Boolean(
     session.promptScreen &&
@@ -1214,7 +1452,7 @@ export function ChatView({
     !session.loading &&
     groups.length === 0 &&
     !session.pendingText &&
-    (effectiveProvider === 'shell' || session.transcriptBound === false)
+    (isTerminalOnly || session.transcriptBound === false)
 
   const showUpgradeHint = Boolean(session.error && isRemoteUpgradeError(session.error))
   const showScrollBtn = !session.pinnedBottom && visible && session.initialized && !session.loading
@@ -1227,7 +1465,7 @@ export function ChatView({
   const canForkStructured = providerCaps.supports_fork && hasSessionId
   const canHandoffToTmux = effectiveRuntime === 'structured' && hasSessionId
   const hasUsageMetric = Boolean(
-    session.contextPct != null ||
+    effectiveContextPct != null ||
       session.usage.latestContextPct != null ||
       session.usage.inputTokens +
         session.usage.outputTokens +
@@ -1295,7 +1533,7 @@ export function ChatView({
           <div className="pointer-events-auto inline-flex h-7 shrink-0 items-center rounded-full border border-border/55 bg-chat-canvas/85 shadow-2xs backdrop-blur-md dark:border-white/[0.08] dark:bg-[#111115]/80">
             {hasUsageMetric && (
               <ContextUsageRing
-                contextPct={session.contextPct}
+                contextPct={effectiveContextPct}
                 usage={session.usage}
                 side="bottom"
                 align="end"
@@ -1537,12 +1775,12 @@ export function ChatView({
                   <Terminal className="size-4" />
                 </div>
                 <h3 className="text-[14px] font-medium text-chat-foreground-strong">
-                  {effectiveProvider === 'shell'
-                    ? '当前是普通 Shell 会话'
+                  {isTerminalOnly
+                    ? `当前是普通 ${providerCaps.label || 'Shell'} 会话`
                     : '暂未关联到结构化对话记录'}
                 </h3>
                 <p className="mt-1.5 text-xs leading-relaxed text-chat-foreground-faint">
-                  {effectiveProvider === 'shell'
+                  {isTerminalOnly
                     ? '普通终端会话没有结构化对话流，可直接切到终端视图操作。'
                     : 'Agent 尚未开始第一轮对话，或 transcript 尚未绑定。可切到终端查看实时画面，或直接发送首条消息。'}
                 </p>
@@ -1846,7 +2084,13 @@ export function ChatView({
                               writable={writable}
                               submitting={Boolean(ev.request_id && resolvingReqId === ev.request_id)}
                               onRespond={(reqId, decision, optionId, feedback) =>
-                                handlePermission(reqId, decision, optionId, feedback)
+                                handlePermission(
+                                  reqId,
+                                  decision,
+                                  optionId,
+                                  feedback,
+                                  ev.response_capability,
+                                )
                               }
                             />
                           )
@@ -1867,10 +2111,15 @@ export function ChatView({
                             <QuestionCard
                               key={ev.id}
                               event={ev}
-                              submitting={session.sending}
+                              submitting={
+                                ev.request_id
+                                  ? resolvingReqId === ev.request_id
+                                  : session.sending
+                              }
                               onAnswer={
                                 writable && !ev.answered
-                                  ? (answerText) => void handleSend(answerText)
+                                  ? (answerText, answers) =>
+                                      handleQuestionAnswer(ev, answerText, answers)
                                   : undefined
                               }
                             />
@@ -1882,9 +2131,16 @@ export function ChatView({
                               key={ev.id}
                               event={ev}
                               writable={writable}
+                              supportsFeedback={providerCaps.supports_feedback}
                               submitting={resolvingReqId === ev.request_id}
                               onRespond={(decision, optionId, feedback) =>
-                                handlePermission(ev.request_id, decision, optionId, feedback)
+                                handlePermission(
+                                  ev.request_id,
+                                  decision,
+                                  optionId,
+                                  feedback,
+                                  ev.response_capability,
+                                )
                               }
                               onSwitchToTerminal={onSwitchToTerminal}
                             />
@@ -1986,9 +2242,22 @@ export function ChatView({
         sending={session.sending}
         cancelling={cancelling}
         provider={effectiveProvider}
+        runtime={effectiveRuntime}
+        providerCaps={providerCaps}
         providerLabel={providerLabel}
-        model={session.usage.model}
+        model={effectiveModel}
+        effort={effectiveEffort}
+        serviceTier={effectiveServiceTier}
         permissionMode={session.permissionMode}
+        runtimeMode={effectiveRuntimeMode}
+        interactionMode={effectiveInteractionMode}
+        availableModels={availableModels}
+        availableModes={availableModes}
+        onSetRuntimeMode={handleSetRuntimeMode}
+        onSetInteractionMode={handleSetInteractionMode}
+        onSetModel={handleSetModel}
+        onCompact={handleCompact}
+        compacting={compacting}
         queuedItems={session.queue}
         queueBusyId={queueBusyId}
         onSteerQueuedItem={handleSteerQueuedItem}

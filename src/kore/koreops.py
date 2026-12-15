@@ -3400,7 +3400,14 @@ def _read_dispatch(kind: str, args: dict[str, Any], br: Any) -> Any:
         # Chat read ops (history / delta / capabilities): run in the isolated read child so a
         # wedged NFS/GPFS home mount behind ~/.claude or ~/.gemini can never stall server.py.
         op = str(args.get("op") or "")
-        if op not in ("chat_history", "chat_delta", "chat_subagent_history", "chat_capabilities", "chat_sessions"):
+        if op not in (
+            "chat_history",
+            "chat_delta",
+            "chat_subagent_history",
+            "chat_capabilities",
+            "chat_sessions",
+            "chat_models",
+        ):
             raise KoreOpsError(f"refused: chat read op {op!r} not allowed")
         return _runtime_call(br, str(args["node_ip"]), op, dict(args.get("params") or {}), 25)
     raise KoreOpsError(f"refused: {kind!r} is not a probe kind")
@@ -4111,14 +4118,28 @@ def _chat_write_exec(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dic
         if op == "send":
             text = str(p.get("text") or "")
             pane = str(p.get("pane") or "")
+            attachments = p.get("attachments") if isinstance(p.get("attachments"), list) else None
             # 1. Try structured runtime first (404 on old agents falls back cleanly to tmux)
             extra = _runtime_call(br, node_ip, "list_extra_sessions", {}, timeout=10)
             struct_names = {str(s.get("name") or "") for s in (extra.get("structured") or [])}
             pty_names = {str(s.get("name") or "") for s in (extra.get("native_pty") or [])}
             if full in struct_names or name in struct_names:
-                return _runtime_call(br, node_ip, "chat_send", {"session": full, "text": text}, timeout=30)
+                send_payload: dict[str, Any] = {"session": full, "text": text}
+                if attachments:
+                    send_payload["attachments"] = attachments
+                for k in ("model", "effort", "runtime_mode", "interaction_mode", "service_tier"):
+                    if p.get(k):
+                        send_payload[k] = str(p[k])
+                return _runtime_call(br, node_ip, "chat_send", send_payload, timeout=30)
+            tmux_text = text
+            if attachments:
+                att_paths = [str(a.get("path") or a.get("url") or "") for a in attachments if isinstance(a, dict)]
+                att_paths = [ap for ap in att_paths if ap]
+                if att_paths:
+                    suffix = " ".join(att_paths)
+                    tmux_text = f"{tmux_text}\n{suffix}".strip() if tmux_text else suffix
             if full in pty_names:
-                payload = text.encode("utf-8") + b"\r"
+                payload = tmux_text.encode("utf-8") + b"\r"
                 wr = _runtime_call(
                     br, node_ip, "pty_write",
                     {"session": full, "data_b64": base64.b64encode(payload).decode("ascii")},
@@ -4128,14 +4149,15 @@ def _chat_write_exec(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dic
                         "error": str(wr.get("error") or ""), "sent_bytes": len(payload)}
             if not br.has_session(node_ip, full):
                 return {"ok": False, "error": f"session {full!r} not found on {node_ip}"}
-            return _tmux_deliver_chat_text(br, node_ip, full, text, pane=pane)
+            return _tmux_deliver_chat_text(br, node_ip, full, tmux_text, pane=pane)
 
         if op == "cancel":
+            force = bool(p.get("force", False))
             extra = _runtime_call(br, node_ip, "list_extra_sessions", {}, timeout=10)
             struct_names = {str(s.get("name") or "") for s in (extra.get("structured") or [])}
             pty_names = {str(s.get("name") or "") for s in (extra.get("native_pty") or [])}
             if full in struct_names or name in struct_names:
-                return _runtime_call(br, node_ip, "chat_cancel", {"session": full}, timeout=15)
+                return _runtime_call(br, node_ip, "chat_cancel", {"session": full, "force": force}, timeout=15)
             if full in pty_names:
                 return _runtime_call(
                     br, node_ip, "pty_write",
@@ -4147,12 +4169,89 @@ def _chat_write_exec(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dic
             return {"ok": False, "error": f"session {full!r} not found on {node_ip}"}
 
         if op == "permission":
-            return _runtime_call(br, node_ip, "chat_permission", {
+            perm_payload: dict[str, Any] = {
                 "session": full,
                 "request_id": str(p.get("request_id") or ""),
-                "decision": str(p.get("decision") or "deny"),
+                "decision": str(p.get("decision") or "decline"),
                 "option_id": str(p.get("option_id") or ""),
-            }, timeout=15)
+            }
+            if p.get("feedback"):
+                perm_payload["feedback"] = str(p["feedback"])
+            if isinstance(p.get("answers"), dict):
+                perm_payload["answers"] = dict(p["answers"])
+            if p.get("pane"):
+                perm_payload["pane"] = str(p["pane"])
+            if p.get("interrupt") is not None:
+                perm_payload["interrupt"] = bool(p["interrupt"])
+            return _runtime_call(br, node_ip, "chat_permission", perm_payload, timeout=15)
+
+        if op == "set_mode":
+            extra = _runtime_call(br, node_ip, "list_extra_sessions", {}, timeout=10)
+            struct_names = {str(s.get("name") or "") for s in (extra.get("structured") or [])}
+            if full in struct_names or name in struct_names:
+                return _runtime_call(br, node_ip, "chat_set_mode", {
+                    "session": full,
+                    "runtime_mode": str(p.get("runtime_mode") or ""),
+                    "interaction_mode": str(p.get("interaction_mode") or ""),
+                }, timeout=15)
+            return {
+                "ok": True,
+                "supported": False,
+                "runtime": "tmux",
+                "runtime_mode": str(p.get("runtime_mode") or ""),
+                "interaction_mode": str(p.get("interaction_mode") or ""),
+            }
+
+        if op == "set_model":
+            extra = _runtime_call(br, node_ip, "list_extra_sessions", {}, timeout=10)
+            struct_names = {str(s.get("name") or "") for s in (extra.get("structured") or [])}
+            if full in struct_names or name in struct_names:
+                return _runtime_call(br, node_ip, "chat_set_model", {
+                    "session": full,
+                    "model": str(p.get("model") or ""),
+                    "effort": str(p.get("effort") or ""),
+                    "service_tier": str(p.get("service_tier") or ""),
+                }, timeout=15)
+            model_val = str(p.get("model") or "").strip()
+            if model_val and br.has_session(node_ip, full):
+                return _tmux_deliver_chat_text(br, node_ip, full, f"/model {model_val}", pane=str(p.get("pane") or ""))
+            return {"ok": True, "supported": False, "runtime": "tmux", "model": model_val}
+
+        if op == "compact":
+            instructions = str(p.get("instructions") or "").strip()
+            extra = _runtime_call(br, node_ip, "list_extra_sessions", {}, timeout=10)
+            struct_names = {str(s.get("name") or "") for s in (extra.get("structured") or [])}
+            if full in struct_names or name in struct_names:
+                return _runtime_call(br, node_ip, "chat_compact", {
+                    "session": full,
+                    "instructions": instructions,
+                }, timeout=30)
+            if br.has_session(node_ip, full):
+                cmd = f"/compact {instructions}" if instructions else "/compact"
+                return _tmux_deliver_chat_text(br, node_ip, full, cmd, pane=str(p.get("pane") or ""))
+            return {"ok": False, "error": f"session {full!r} not found on {node_ip}"}
+
+        if op == "steer":
+            text = str(p.get("text") or "").strip()
+            interrupt = bool(p.get("interrupt", False))
+            pane = str(p.get("pane") or "")
+            attachments = p.get("attachments") if isinstance(p.get("attachments"), list) else None
+            extra = _runtime_call(br, node_ip, "list_extra_sessions", {}, timeout=10)
+            struct_names = {str(s.get("name") or "") for s in (extra.get("structured") or [])}
+            if full in struct_names or name in struct_names:
+                steer_payload: dict[str, Any] = {
+                    "session": full,
+                    "text": text,
+                    "interrupt": interrupt,
+                }
+                if attachments:
+                    steer_payload["attachments"] = attachments
+                return _runtime_call(br, node_ip, "chat_steer", steer_payload, timeout=30)
+            if br.has_session(node_ip, full):
+                if interrupt:
+                    br.kore_keys(node_ip, full, "Escape")
+                return _tmux_deliver_chat_text(br, node_ip, full, text, pane=pane)
+            return {"ok": False, "error": f"session {full!r} not found on {node_ip}"}
 
         if op == "handoff":
             target_runtime = str(p.get("target_runtime") or "structured")
@@ -4160,11 +4259,15 @@ def _chat_write_exec(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dic
             new_name = str(p.get("new_name") or "").strip()
             if target_runtime == "structured":
                 target_full = br.norm_name(new_name) if new_name else br.norm_name(f"{name}-chat")
-                res = _runtime_call(br, node_ip, "chat_handoff_to_structured", {
+                ho_payload: dict[str, Any] = {
                     "source_session": full,
                     "new_name": target_full,
                     "mode": mode,
-                }, timeout=30)
+                }
+                for k in ("pane", "provider", "binary", "extra_args", "env"):
+                    if p.get(k):
+                        ho_payload[k] = p[k]
+                res = _runtime_call(br, node_ip, "chat_handoff_to_structured", ho_payload, timeout=30)
                 if not res.get("ok"):
                     return res
                 srec = res.get("session") or {}
@@ -4196,6 +4299,9 @@ def _chat_write_exec(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dic
                     runtime=target_runtime,
                     view="terminal",
                     resume_id=str(info.get("provider_session_id") or ""),
+                    binary=str(info.get("binary") or ""),
+                    extra_args=info.get("extra_args") if isinstance(info.get("extra_args"), list) else None,
+                    env=info.get("env") if isinstance(info.get("env"), dict) else None,
                 )
                 if not started.get("ok"):
                     return started
@@ -4242,6 +4348,14 @@ def _write_agent_child() -> int:
                     binary=str(p.get("binary") or ""),
                     extra_args=p.get("extra_args") if isinstance(p.get("extra_args"), list) else None,
                     env=p.get("env") if isinstance(p.get("env"), dict) else None,
+                    model=str(p.get("model") or ""),
+                    effort=str(p.get("effort") or ""),
+                    permission_mode=str(p.get("permission_mode") or ""),
+                    runtime_mode=str(p.get("runtime_mode") or ""),
+                    interaction_mode=str(p.get("interaction_mode") or ""),
+                    service_tier=str(p.get("service_tier") or ""),
+                    sandbox=str(p.get("sandbox") or ""),
+                    profile_id=str(p.get("profile_id") or ""),
                 )
             elif verb == "stop":
                 res = br.kore_stop(ip, name)
@@ -4622,7 +4736,7 @@ def _validate_params(pol: dict[str, Any], verb: str, params: dict[str, Any]) -> 
         if not ROLE_RE.match(role):
             raise KoreOpsError("refused: role contains control characters")
         provider = str(params.get("provider") or "claude").strip().lower()
-        if provider not in ("claude", "agy", "codex", "shell"):
+        if provider not in ("claude", "agy", "codex", "acp", "shell"):
             raise KoreOpsError(f"refused: unknown provider {provider!r}")
         runtime = str(params.get("runtime") or "tmux").strip().lower()
         if runtime not in ("tmux", "structured", "native-pty"):
@@ -4660,10 +4774,33 @@ def _validate_params(pol: dict[str, Any], verb: str, params: dict[str, Any]) -> 
                 if len(vs) > 8192 or any(c in vs for c in "\x00\r\n"):
                     raise KoreOpsError(f"refused: invalid env value for {ks!r}")
                 env_clean[ks] = vs
-        clean = {"cwd": cwd, "role": role, "provider": provider, "runtime": runtime,
-                 "view": view, "resume_id": resume_id,
-                 "ephemeral": bool(params.get("ephemeral", False)),
-                 "binary": binary, "extra_args": extra_args, "env": env_clean}
+
+        def _clean_opt(field_name: str, max_len: int = 128) -> str:
+            val = str(params.get(field_name) or "").strip()
+            if val and (len(val) > max_len or any(c in val for c in "\x00\r\n;|&$`<>")):
+                raise KoreOpsError(f"refused: {field_name} contains invalid characters")
+            return val
+
+        clean = {
+            "cwd": cwd,
+            "role": role,
+            "provider": provider,
+            "runtime": runtime,
+            "view": view,
+            "resume_id": resume_id,
+            "ephemeral": bool(params.get("ephemeral", False)),
+            "binary": binary,
+            "extra_args": extra_args,
+            "env": env_clean,
+            "model": _clean_opt("model"),
+            "effort": _clean_opt("effort", 32),
+            "permission_mode": _clean_opt("permission_mode", 64),
+            "runtime_mode": _clean_opt("runtime_mode", 64),
+            "interaction_mode": _clean_opt("interaction_mode", 32),
+            "service_tier": _clean_opt("service_tier", 32),
+            "sandbox": _clean_opt("sandbox", 64),
+            "profile_id": _clean_opt("profile_id", 64),
+        }
     elif verb == "send":
         msg = params.get("message")
         if not isinstance(msg, str) or not msg.strip():
@@ -5717,27 +5854,77 @@ def pty_promote(node_ip: str, name: str, *, who: str = "unknown") -> dict[str, A
     return {**res, "node_ip": node_ip, "name": full}
 
 
+_ALLOWED_PERMISSION_DECISIONS = frozenset({
+    "accept",
+    "acceptForSession",
+    "acceptAlways",
+    "decline",
+    "cancel",
+    "allow",
+    "deny",
+    "approve",
+    "reject",
+    "allow_once",
+    "allow_always",
+    "reject_once",
+    "reject_always",
+    "pick",
+    "key",
+})
+
+
+def _clean_attachments(attachments: Any) -> list[dict[str, Any]]:
+    if not isinstance(attachments, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in attachments[:16]:
+        if isinstance(item, dict):
+            out.append(dict(item))
+    return out
+
+
 def chat_send(
     node_ip: str,
     name: str,
     text: str,
     *,
+    attachments: list[dict[str, Any]] | None = None,
+    model: str = "",
+    effort: str = "",
+    runtime_mode: str = "",
+    interaction_mode: str = "",
+    service_tier: str = "",
     pane: str = "",
     who: str = "unknown",
 ) -> dict[str, Any]:
     """Send a chat prompt to a structured, native-pty, or tmux session via the write agent."""
     pol = policy()
     full = _validate_chat_node_session(pol, node_ip, name, write=True)
-    if not isinstance(text, str) or not text.strip():
+    clean_att = _clean_attachments(attachments)
+    if (not isinstance(text, str) or not text.strip()) and not clean_att:
         raise KoreOpsError("refused: empty chat message")
-    nbytes = len(text.encode("utf-8"))
+    text_str = text if isinstance(text, str) else ""
+    nbytes = len(text_str.encode("utf-8"))
     cap = max(int(pol.get("max_message_bytes", 2097152)), 4 * 1024 * 1024)
     if nbytes > cap:
         raise KoreOpsError(f"refused: chat message is {nbytes}B, limit is {cap}B")
     ok, recent = _rate_ok(int(pol.get("max_per_minute", 120)))
     if not ok:
         raise KoreOpsError(f"refused: rate limit — {recent} writes in the last 60s")
-    res = _agent_call("chat", node_ip, name, {"op": "send", "text": text, "pane": str(pane or "")[:32]})
+    payload: dict[str, Any] = {"op": "send", "text": text_str, "pane": str(pane or "")[:32]}
+    if clean_att:
+        payload["attachments"] = clean_att
+    if model:
+        payload["model"] = str(model)[:128]
+    if effort:
+        payload["effort"] = str(effort)[:32]
+    if runtime_mode:
+        payload["runtime_mode"] = str(runtime_mode)[:64]
+    if interaction_mode:
+        payload["interaction_mode"] = str(interaction_mode)[:32]
+    if service_tier:
+        payload["service_tier"] = str(service_tier)[:32]
+    res = _agent_call("chat", node_ip, name, payload)
     _audit_input({
         "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "at_epoch": time.time(),
         "verb": "chat-send", "who": who, "node_ip": node_ip, "name": full,
@@ -5746,10 +5933,16 @@ def chat_send(
     return {**res, "node_ip": node_ip, "name": full}
 
 
-def chat_cancel(node_ip: str, name: str, *, who: str = "unknown") -> dict[str, Any]:
+def chat_cancel(
+    node_ip: str,
+    name: str,
+    *,
+    force: bool = False,
+    who: str = "unknown",
+) -> dict[str, Any]:
     pol = policy()
     full = _validate_chat_node_session(pol, node_ip, name, write=True)
-    res = _agent_call("chat", node_ip, name, {"op": "cancel"})
+    res = _agent_call("chat", node_ip, name, {"op": "cancel", "force": bool(force)})
     _audit_input({
         "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "at_epoch": time.time(),
         "verb": "chat-cancel", "who": who, "node_ip": node_ip, "name": full,
@@ -5765,17 +5958,33 @@ def chat_permission(
     decision: str,
     *,
     option_id: str = "",
+    feedback: str = "",
+    answers: dict[str, Any] | None = None,
+    pane: str = "",
+    interrupt: bool = False,
     who: str = "unknown",
 ) -> dict[str, Any]:
     pol = policy()
     full = _validate_chat_node_session(pol, node_ip, name, write=True)
     if not request_id or len(request_id) > 128:
         raise KoreOpsError("refused: invalid request_id")
-    if decision not in ("allow", "deny", "approve", "reject", "pick", "key"):
+    if decision not in _ALLOWED_PERMISSION_DECISIONS:
         raise KoreOpsError(f"refused: invalid permission decision {decision!r}")
-    res = _agent_call("chat", node_ip, name, {
-        "op": "permission", "request_id": request_id, "decision": decision, "option_id": str(option_id or "")[:128],
-    })
+    payload: dict[str, Any] = {
+        "op": "permission",
+        "request_id": request_id,
+        "decision": decision,
+        "option_id": str(option_id or "")[:128],
+    }
+    if feedback:
+        payload["feedback"] = str(feedback)[:4096]
+    if isinstance(answers, dict):
+        payload["answers"] = dict(answers)
+    if pane:
+        payload["pane"] = str(pane)[:32]
+    if interrupt:
+        payload["interrupt"] = True
+    res = _agent_call("chat", node_ip, name, payload)
     _audit_input({
         "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "at_epoch": time.time(),
         "verb": "chat-permission", "who": who, "node_ip": node_ip, "name": full,
@@ -5785,6 +5994,147 @@ def chat_permission(
     return {**res, "node_ip": node_ip, "name": full}
 
 
+def chat_set_mode(
+    node_ip: str,
+    name: str,
+    *,
+    runtime_mode: str = "",
+    interaction_mode: str = "",
+    who: str = "unknown",
+) -> dict[str, Any]:
+    pol = policy()
+    full = _validate_chat_node_session(pol, node_ip, name, write=True)
+    rt = str(runtime_mode or "").strip()
+    inter = str(interaction_mode or "").strip()
+    if not rt and not inter:
+        raise KoreOpsError("refused: runtime_mode or interaction_mode is required")
+    if len(rt) > 64 or len(inter) > 32:
+        raise KoreOpsError("refused: invalid mode value")
+    res = _agent_call("chat", node_ip, name, {
+        "op": "set_mode",
+        "runtime_mode": rt,
+        "interaction_mode": inter,
+    })
+    _audit_input({
+        "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "at_epoch": time.time(),
+        "verb": "chat-set-mode", "who": who, "node_ip": node_ip, "name": full,
+        "runtime_mode": rt, "interaction_mode": inter,
+        "ok": bool(res.get("ok")), "error": str(res.get("error") or "")[:200],
+    })
+    return {**res, "node_ip": node_ip, "name": full}
+
+
+def chat_set_model(
+    node_ip: str,
+    name: str,
+    *,
+    model: str = "",
+    effort: str = "",
+    service_tier: str = "",
+    pane: str = "",
+    who: str = "unknown",
+) -> dict[str, Any]:
+    pol = policy()
+    full = _validate_chat_node_session(pol, node_ip, name, write=True)
+    m = str(model or "").strip()
+    eff = str(effort or "").strip()
+    tier = str(service_tier or "").strip()
+    if not m and not eff and not tier:
+        raise KoreOpsError("refused: model, effort, or service_tier is required")
+    if len(m) > 128 or len(eff) > 32 or len(tier) > 32:
+        raise KoreOpsError("refused: invalid model parameter")
+    res = _agent_call("chat", node_ip, name, {
+        "op": "set_model",
+        "model": m,
+        "effort": eff,
+        "service_tier": tier,
+        "pane": str(pane or "")[:32],
+    })
+    _audit_input({
+        "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "at_epoch": time.time(),
+        "verb": "chat-set-model", "who": who, "node_ip": node_ip, "name": full,
+        "model": m, "effort": eff, "service_tier": tier,
+        "ok": bool(res.get("ok")), "error": str(res.get("error") or "")[:200],
+    })
+    return {**res, "node_ip": node_ip, "name": full}
+
+
+def chat_compact(
+    node_ip: str,
+    name: str,
+    *,
+    instructions: str = "",
+    pane: str = "",
+    who: str = "unknown",
+) -> dict[str, Any]:
+    pol = policy()
+    full = _validate_chat_node_session(pol, node_ip, name, write=True)
+    inst = str(instructions or "").strip()[:4096]
+    res = _agent_call("chat", node_ip, name, {
+        "op": "compact",
+        "instructions": inst,
+        "pane": str(pane or "")[:32],
+    })
+    _audit_input({
+        "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "at_epoch": time.time(),
+        "verb": "chat-compact", "who": who, "node_ip": node_ip, "name": full,
+        "ok": bool(res.get("ok")), "error": str(res.get("error") or "")[:200],
+    })
+    return {**res, "node_ip": node_ip, "name": full}
+
+
+def chat_steer(
+    node_ip: str,
+    name: str,
+    text: str,
+    *,
+    interrupt: bool = False,
+    attachments: list[dict[str, Any]] | None = None,
+    pane: str = "",
+    who: str = "unknown",
+) -> dict[str, Any]:
+    pol = policy()
+    full = _validate_chat_node_session(pol, node_ip, name, write=True)
+    if not isinstance(text, str) or not text.strip():
+        raise KoreOpsError("refused: empty steer text")
+    nbytes = len(text.encode("utf-8"))
+    cap = max(int(pol.get("max_message_bytes", 2097152)), 4 * 1024 * 1024)
+    if nbytes > cap:
+        raise KoreOpsError(f"refused: steer message is {nbytes}B, limit is {cap}B")
+    payload: dict[str, Any] = {
+        "op": "steer",
+        "text": text,
+        "interrupt": bool(interrupt),
+        "pane": str(pane or "")[:32],
+    }
+    clean_att = _clean_attachments(attachments)
+    if clean_att:
+        payload["attachments"] = clean_att
+    res = _agent_call("chat", node_ip, name, payload)
+    _audit_input({
+        "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "at_epoch": time.time(),
+        "verb": "chat-steer", "who": who, "node_ip": node_ip, "name": full,
+        "bytes": nbytes, "interrupt": bool(interrupt),
+        "ok": bool(res.get("ok")), "error": str(res.get("error") or "")[:200],
+    })
+    return {**res, "node_ip": node_ip, "name": full}
+
+
+def chat_models(node_ip: str, name: str, *, refresh: bool = False) -> dict[str, Any]:
+    """List available models for a structured session (isolated in read-agent)."""
+    pol = policy()
+    full = _validate_chat_node_session(pol, node_ip, name, write=False)
+    got = _read_call("chat", {
+        "node_ip": node_ip,
+        "op": "chat_models",
+        "params": {"session": full, "refresh": bool(refresh)},
+    })
+    if not got.get("ok"):
+        return {"ok": False, "error": str(got.get("error") or "chat models failed")}
+    data = got.get("data")
+    return data if isinstance(data, dict) else {"ok": False, "error": "invalid chat models response"}
+
+
 def chat_handoff(
     node_ip: str,
     name: str,
@@ -5792,6 +6142,11 @@ def chat_handoff(
     *,
     mode: str = "resume",
     new_name: str = "",
+    pane: str = "",
+    provider: str = "",
+    binary: str = "",
+    extra_args: list[str] | None = None,
+    env: dict[str, str] | None = None,
     who: str = "unknown",
 ) -> dict[str, Any]:
     pol = policy()
@@ -5802,9 +6157,23 @@ def chat_handoff(
         raise KoreOpsError(f"refused: unknown handoff mode {mode!r}")
     if new_name and not NAME_RE.match(new_name):
         raise KoreOpsError(f"refused: new_name {new_name!r} must match {NAME_RE.pattern}")
-    res = _agent_call("chat", node_ip, name, {
-        "op": "handoff", "target_runtime": target_runtime, "mode": mode, "new_name": new_name,
-    })
+    ho_payload: dict[str, Any] = {
+        "op": "handoff",
+        "target_runtime": target_runtime,
+        "mode": mode,
+        "new_name": new_name,
+    }
+    if pane:
+        ho_payload["pane"] = str(pane)[:32]
+    if provider:
+        ho_payload["provider"] = str(provider).strip().lower()[:32]
+    if binary:
+        ho_payload["binary"] = str(binary).strip()[:256]
+    if isinstance(extra_args, list) and extra_args:
+        ho_payload["extra_args"] = [str(a)[:256] for a in extra_args[:32] if str(a)]
+    if isinstance(env, dict) and env:
+        ho_payload["env"] = {str(k): str(v) for k, v in list(env.items())[:32]}
+    res = _agent_call("chat", node_ip, name, ho_payload)
     _audit_input({
         "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "at_epoch": time.time(),
         "verb": "chat-handoff", "who": who, "node_ip": node_ip, "name": full,

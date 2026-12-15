@@ -2,6 +2,7 @@ import { useSyncExternalStore } from 'react'
 import { kPost } from '@/lib/api'
 import { nodeName as nodeNameOf, sessName, stripPrefix, type NodeView } from '@/lib/kore'
 import { normalizeProjectPath } from '@/lib/projects'
+import { isTerminalOnlyProvider } from '@/lib/runtime/client-runtime'
 import {
   getLastSessionView,
   getSessionPref,
@@ -1101,9 +1102,9 @@ export const paneStore = {
     const prev = state.tabs[tabId]
     if (!prev || (prev.kind !== 'chat' && prev.kind !== 'terminal')) return
     const isStructured = prev.runtime === 'structured'
-    const isShell = prev.provider === 'shell'
-    const nextKind: 'chat' | 'terminal' = isStructured ? 'chat' : isShell ? 'terminal' : kind
-    if (!isStructured && !isShell) {
+    const isTerminalOnly = isTerminalOnlyProvider(prev.provider)
+    const nextKind: 'chat' | 'terminal' = isStructured ? 'chat' : isTerminalOnly ? 'terminal' : kind
+    if (!isStructured && !isTerminalOnly) {
       setSessionPref(sessionPrefKey(prev.node_ip, prev.name), { view: nextKind })
       setLastSessionView(nextKind)
     }
@@ -1157,13 +1158,13 @@ export const paneStore = {
   ): string {
     const prefKey = sessionPrefKey(session.node_ip, session.name)
     const isStructured = session.runtime === 'structured'
-    const isShell = session.provider === 'shell'
+    const isTerminalOnly = isTerminalOnlyProvider(session.provider)
 
     // If explicitly targeting a split or a specific pane inside the CURRENT workspace
     if (opts?.split || opts?.groupId) {
       const kind: 'chat' | 'terminal' = isStructured
         ? 'chat'
-        : isShell
+        : isTerminalOnly
           ? 'terminal'
           : (session.kind ??
               getSessionPref(prefKey).view ??
@@ -1212,7 +1213,7 @@ export const paneStore = {
     // 2) Otherwise -> create a fresh Workspace for this session and switch to it!
     const kind: 'chat' | 'terminal' = isStructured
       ? 'chat'
-      : isShell
+      : isTerminalOnly
         ? 'terminal'
         : (session.kind ??
             getSessionPref(prefKey).view ??
@@ -1608,10 +1609,10 @@ export const paneStore = {
       if (coveredSessions.has(key) || dismissedSet.has(key)) continue
       const prefKey = sessionPrefKey(s.node_ip, s.name)
       const isStructured = s.runtime === 'structured'
-      const isShell = s.provider === 'shell'
+      const isTerminalOnly = isTerminalOnlyProvider(s.provider)
       const kind: 'chat' | 'terminal' = isStructured
         ? 'chat'
-        : isShell
+        : isTerminalOnly
           ? 'terminal'
           : (getSessionPref(prefKey).view ?? getLastSessionView() ?? s.default_view ?? 'terminal')
       const cwd = normalizeProjectPath(s.live_cwd || s.cwd || '~')

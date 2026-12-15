@@ -43,6 +43,7 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { BrandMark } from '@/components/BrandMark'
 import { openCommandPalette } from '@/components/CommandPalette'
+import { resolveProviderCapabilities } from '@/lib/runtime/client-runtime'
 import { Hint } from '@/components/Hint'
 import { Segmented } from '@/components/Segmented'
 import { SettingsMenu } from '@/components/SettingsMenu'
@@ -116,9 +117,8 @@ function nodeHealthInfo(sys?: NodeMetrics): { level: 0 | 1 | 2; title: string } 
 }
 
 function providerMicroLabel(provider?: string): string {
-  const p = (provider || 'shell').toLowerCase()
-  if (p === 'antigravity') return 'agy'
-  return p.slice(0, 8)
+  const caps = resolveProviderCapabilities(provider || 'shell')
+  return (caps.id || provider || 'shell').slice(0, 8)
 }
 
 function stateRank(st?: string): number {

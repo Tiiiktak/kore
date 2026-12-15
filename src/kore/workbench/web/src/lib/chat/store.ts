@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react'
+import type { InteractionMode, RuntimeMode } from '@/lib/contracts.generated'
 import type {
   BackgroundTaskEvent,
   ChatAwayInfo,
@@ -69,6 +70,12 @@ export interface ChatSessionState {
   promptScreen: ChatPromptScreen | null
   contextPct: number | null
   permissionMode: string
+  runtimeMode: RuntimeMode | ''
+  interactionMode: InteractionMode
+  model: string
+  effort: string
+  serviceTier: string
+  availableModes: string[]
   away: ChatAwayInfo | null
   // Server-backed durable projection + follow-up queue
   storeSeq: number
@@ -124,6 +131,12 @@ const EMPTY_STATE: ChatSessionState = Object.freeze({
   promptScreen: null,
   contextPct: null,
   permissionMode: '',
+  runtimeMode: '',
+  interactionMode: 'default',
+  model: '',
+  effort: '',
+  serviceTier: '',
+  availableModes: [],
   away: null,
   storeSeq: 0,
   queue: [],
@@ -144,9 +157,46 @@ export function createEmptyChatState(): ChatSessionState {
     toolResults: {},
     subagents: [],
     activeBackgroundTasks: [],
+    availableModes: [],
     queue: [],
     usage: { ...EMPTY_USAGE },
   }
+}
+
+export function normalizeRuntimeMode(raw?: string | null): RuntimeMode | '' {
+  const low = (raw || '').trim().toLowerCase().replace(/_/g, '-')
+  if (!low || low === 'plan') return ''
+  if (low === 'approval-required' || low === 'default' || low === 'suggest' || low === 'ask') {
+    return 'approval-required'
+  }
+  if (low === 'auto-accept-edits' || low === 'acceptedits' || low === 'auto-edit') {
+    return 'auto-accept-edits'
+  }
+  if (low === 'auto') {
+    return 'auto'
+  }
+  if (
+    low === 'full-access' ||
+    low === 'bypasspermissions' ||
+    low === 'bypass' ||
+    low === 'yolo' ||
+    low === 'full-auto' ||
+    low === 'never'
+  ) {
+    return 'full-access'
+  }
+  return ''
+}
+
+export function normalizeInteractionMode(
+  interaction?: string | null,
+  permissionMode?: string | null,
+): InteractionMode | '' {
+  const low = (interaction || '').trim().toLowerCase()
+  if (low === 'plan') return 'plan'
+  if (low === 'default') return 'default'
+  if ((permissionMode || '').trim().toLowerCase() === 'plan') return 'plan'
+  return ''
 }
 
 function sameMessageId(a?: string, b?: string): boolean {
@@ -245,6 +295,7 @@ export function normalizeAndMergeEvents(
           subject: ev.subject ?? old.subject,
           plan_path: ev.plan_path ?? old.plan_path,
           plan_text: ev.plan_text ?? old.plan_text,
+          response_capability: ev.response_capability ?? old.response_capability,
         }
         continue
       }
@@ -275,6 +326,7 @@ export function normalizeAndMergeEvents(
           status: ev.status ?? old.status,
           feedback: ev.feedback ?? old.feedback,
           options: ev.options?.length ? ev.options : old.options,
+          response_capability: ev.response_capability ?? old.response_capability,
         }
         continue
       }
@@ -283,16 +335,24 @@ export function normalizeAndMergeEvents(
     }
 
     // Coalesce question answered receipts into the original question card in place
-    if (ev.type === 'question' && ev.tool_id) {
-      const idx = out.findIndex((item) => item.type === 'question' && item.tool_id === ev.tool_id)
+    if (ev.type === 'question' && (ev.request_id || ev.tool_id)) {
+      const idx = out.findIndex((item) => {
+        if (item.type !== 'question') return false
+        if (ev.request_id && item.request_id === ev.request_id) return true
+        if (ev.tool_id && item.tool_id === ev.tool_id) return true
+        return false
+      })
       if (idx >= 0) {
         const old = out[idx] as QuestionEvent
         out[idx] = {
           ...old,
           ...ev,
+          request_id: ev.request_id || old.request_id,
+          tool_id: ev.tool_id || old.tool_id,
           questions: ev.questions?.length ? ev.questions : old.questions,
           answered: ev.answered ?? old.answered,
           answer_text: ev.answer_text ?? old.answer_text,
+          response_capability: ev.response_capability ?? old.response_capability,
         }
         continue
       }
@@ -478,6 +538,12 @@ function deriveMetadata(events: ChatEvent[], fallbackStatus: string, fallbackDet
   let model: string | undefined
   let status = fallbackStatus
   let statusDetail = fallbackDetail
+  let runtimeMode: RuntimeMode | '' = ''
+  let interactionMode: InteractionMode | '' = ''
+  let permissionMode = ''
+  let effort = ''
+  let serviceTier = ''
+  let availableModes: string[] | null = null
   let lastSeq = 0
   let latestTaskList: TaskListEvent | null = null
   const bgMap = new Map<string, BackgroundTaskEvent>()
@@ -525,6 +591,20 @@ function deriveMetadata(events: ChatEvent[], fallbackStatus: string, fallbackDet
     } else if (ev.type === 'status') {
       status = ev.state || status
       statusDetail = ev.detail || ''
+      if (ev.model) model = ev.model
+      if (ev.effort) effort = ev.effort
+      if (ev.service_tier) serviceTier = ev.service_tier
+      if (ev.permission_mode) permissionMode = ev.permission_mode
+      const rm = normalizeRuntimeMode(ev.runtime_mode || ev.permission_mode)
+      if (rm) runtimeMode = rm
+      const im = normalizeInteractionMode(ev.interaction_mode, ev.permission_mode)
+      if (im) interactionMode = im
+      if (typeof ev.context_pct === 'number' && Number.isFinite(ev.context_pct)) {
+        latestContextPct = Math.max(0, Math.min(100, Math.round(ev.context_pct)))
+      }
+      if (Array.isArray(ev.available_modes) && ev.available_modes.length > 0) {
+        availableModes = ev.available_modes
+      }
     } else if (ev.type === 'task_list') {
       latestTaskList = ev
     } else if (ev.type === 'background_task') {
@@ -568,6 +648,13 @@ function deriveMetadata(events: ChatEvent[], fallbackStatus: string, fallbackDet
     },
     status,
     statusDetail,
+    runtimeMode,
+    interactionMode,
+    permissionMode,
+    model: model || '',
+    effort,
+    serviceTier,
+    availableModes,
     lastSeq,
     latestTaskList,
     activeBackgroundTasks,
@@ -694,8 +781,27 @@ export function applyHistory(
   const spinner = resp.spinner !== undefined ? resp.spinner : null
   const terminalDraft = typeof resp.terminal_draft === 'string' ? resp.terminal_draft : ''
   const promptScreen = resp.prompt_screen !== undefined ? resp.prompt_screen : null
-  const contextPct = resp.context_pct !== undefined ? resp.context_pct : null
-  const permissionMode = typeof resp.permission_mode === 'string' ? resp.permission_mode : ''
+  const contextPct =
+    resp.context_pct !== undefined ? resp.context_pct : meta.usage.latestContextPct
+  const permissionMode =
+    typeof resp.permission_mode === 'string' && resp.permission_mode
+      ? resp.permission_mode
+      : meta.permissionMode
+  const runtimeMode =
+    normalizeRuntimeMode(resp.runtime_mode) ||
+    meta.runtimeMode ||
+    normalizeRuntimeMode(permissionMode)
+  const interactionMode: InteractionMode =
+    normalizeInteractionMode(resp.interaction_mode, resp.permission_mode) ||
+    meta.interactionMode ||
+    (isDifferentBinding ? 'default' : prev.interactionMode)
+  const model = resp.model || meta.model || (isDifferentBinding ? '' : prev.model)
+  const effort = resp.effort || meta.effort || (isDifferentBinding ? '' : prev.effort)
+  const serviceTier =
+    resp.service_tier || meta.serviceTier || (isDifferentBinding ? '' : prev.serviceTier)
+  const availableModes = Array.isArray(resp.available_modes)
+    ? resp.available_modes
+    : meta.availableModes ?? (isDifferentBinding ? [] : prev.availableModes)
   const away = resp.away !== undefined ? resp.away : null
 
   const status =
@@ -760,6 +866,12 @@ export function applyHistory(
     promptScreen,
     contextPct,
     permissionMode,
+    runtimeMode,
+    interactionMode,
+    model,
+    effort,
+    serviceTier,
+    availableModes,
     away,
     storeSeq: typeof resp.store_seq === 'number' ? resp.store_seq : prev.storeSeq,
     queue: Array.isArray(resp.queue) ? resp.queue : prev.queue,
@@ -850,6 +962,13 @@ export function applyDeltaEvents(
       promptScreen,
       contextPct,
       permissionMode,
+      runtimeMode: normalizeRuntimeMode(resp.runtime_mode) || normalizeRuntimeMode(permissionMode),
+      interactionMode:
+        normalizeInteractionMode(resp.interaction_mode, resp.permission_mode) || 'default',
+      model: resp.model || '',
+      effort: resp.effort || '',
+      serviceTier: resp.service_tier || '',
+      availableModes: Array.isArray(resp.available_modes) ? resp.available_modes : [],
       away,
       scrollTop: null,
       pinnedBottom: true,
@@ -879,6 +998,13 @@ export function applyDeltaEvents(
           usage: prev.usage,
           status: prev.status,
           statusDetail: prev.statusDetail,
+          runtimeMode: prev.runtimeMode,
+          interactionMode: prev.interactionMode as InteractionMode | '',
+          permissionMode: prev.permissionMode,
+          model: prev.model,
+          effort: prev.effort,
+          serviceTier: prev.serviceTier,
+          availableModes: prev.availableModes as string[] | null,
           lastSeq: prev.lastSeq,
           latestTaskList: prev.latestTaskList,
           activeBackgroundTasks: prev.activeBackgroundTasks,
@@ -908,13 +1034,32 @@ export function applyDeltaEvents(
   const promptScreen =
     resp.prompt_screen !== undefined ? resp.prompt_screen : rebound ? null : prev.promptScreen
   const contextPct =
-    resp.context_pct !== undefined ? resp.context_pct : rebound ? null : prev.contextPct
+    resp.context_pct !== undefined
+      ? resp.context_pct
+      : meta.usage.latestContextPct !== null
+        ? meta.usage.latestContextPct
+        : rebound
+          ? null
+          : prev.contextPct
   const permissionMode =
-    typeof resp.permission_mode === 'string'
+    typeof resp.permission_mode === 'string' && resp.permission_mode
       ? resp.permission_mode
-      : rebound
-        ? ''
-        : prev.permissionMode
+      : meta.permissionMode || (rebound ? '' : prev.permissionMode)
+  const runtimeMode =
+    normalizeRuntimeMode(resp.runtime_mode) ||
+    meta.runtimeMode ||
+    normalizeRuntimeMode(resp.permission_mode) ||
+    (rebound ? '' : prev.runtimeMode)
+  const interactionMode: InteractionMode =
+    normalizeInteractionMode(resp.interaction_mode, resp.permission_mode) ||
+    meta.interactionMode ||
+    (rebound ? 'default' : prev.interactionMode)
+  const model = resp.model || meta.model || (rebound ? '' : prev.model)
+  const effort = resp.effort || meta.effort || (rebound ? '' : prev.effort)
+  const serviceTier = resp.service_tier || meta.serviceTier || (rebound ? '' : prev.serviceTier)
+  const availableModes = Array.isArray(resp.available_modes)
+    ? resp.available_modes
+    : meta.availableModes ?? (rebound ? [] : prev.availableModes)
   const away = resp.away !== undefined ? resp.away : rebound ? null : prev.away
 
   const status =
@@ -1006,6 +1151,13 @@ export function applyDeltaEvents(
     terminalDraft === prev.terminalDraft &&
     contextPct === prev.contextPct &&
     permissionMode === prev.permissionMode &&
+    runtimeMode === prev.runtimeMode &&
+    interactionMode === prev.interactionMode &&
+    model === prev.model &&
+    effort === prev.effort &&
+    serviceTier === prev.serviceTier &&
+    availableModes.length === prev.availableModes.length &&
+    availableModes.every((m, i) => m === prev.availableModes[i]) &&
     sameSpinner(spinner, prev.spinner) &&
     samePromptScreen(promptScreen, prev.promptScreen) &&
     sameAway(away, prev.away)
@@ -1042,6 +1194,12 @@ export function applyDeltaEvents(
     promptScreen,
     contextPct,
     permissionMode,
+    runtimeMode,
+    interactionMode,
+    model,
+    effort,
+    serviceTier,
+    availableModes,
     away,
     storeSeq,
     queue: sameQueue ? prev.queue : nextQueue,
@@ -1061,6 +1219,7 @@ export function markPermissionResolved(
   const lowerDecision = decision.toLowerCase()
   const isDeny =
     lowerDecision.includes('deny') ||
+    lowerDecision.includes('decline') ||
     lowerDecision.includes('reject') ||
     lowerDecision.includes('cancel')
   const events = prev.events.map((ev) => {
@@ -1081,13 +1240,22 @@ export function markPermissionResolved(
         feedback: feedback ?? ev.feedback,
       }
     }
+    if (ev.type === 'question' && ev.request_id === requestId) {
+      changed = true
+      return {
+        ...ev,
+        answered: true,
+        answer_text: feedback ?? ev.answer_text,
+      }
+    }
     return ev
   })
   if (!changed) return prev
   const stillWaiting = events.some(
     (ev) =>
       (ev.type === 'permission_request' && !ev.resolved) ||
-      (ev.type === 'plan_review' && ev.status === 'pending'),
+      (ev.type === 'plan_review' && ev.status === 'pending') ||
+      (ev.type === 'question' && !ev.answered && Boolean(ev.request_id)),
   )
   return {
     ...prev,

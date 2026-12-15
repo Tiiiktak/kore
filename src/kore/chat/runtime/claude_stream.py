@@ -9,8 +9,10 @@ and translates newline-delimited stdout frames into Kore ``ChatEvent`` v1 dicts.
 """
 from __future__ import annotations
 
+import base64
 import collections
 import json
+import mimetypes
 import os
 import signal
 import subprocess
@@ -60,6 +62,118 @@ class ClaudeStreamError(RuntimeError):
 _FILE_WRITE_TOOLS = frozenset({"write", "edit", "multiedit", "notebookedit", "create", "str_replace_editor"})
 _SYSTEM_TASK_SUBTYPES = frozenset({"task_started", "task_updated", "task_progress", "task_notification"})
 _AGENT_TASK_TYPES = frozenset({"local_agent", "remote_agent", "in_process_teammate", "agent"})
+
+CLAUDE_DEFAULT_MODELS: tuple[str, ...] = (
+    "claude-sonnet-4-5",
+    "claude-opus-4-1",
+    "claude-haiku-4-5",
+)
+_DEFAULT_CLAUDE_CONTEXT_WINDOW = 200_000
+
+
+def map_claude_permission_mode(runtime_mode: str = "", interaction_mode: str = "default") -> str:
+    """Map canonical T3 RuntimeMode + InteractionMode (or legacy mode) to Claude CLI permission mode."""
+    if (interaction_mode or "").strip().lower() == "plan":
+        return "plan"
+    raw = (runtime_mode or "").strip()
+    if not raw:
+        return ""
+    low = raw.lower().replace("_", "-")
+    if low in ("approval-required", "default", "suggest", "ask", "interactive"):
+        return "default"
+    if low in ("auto-accept-edits", "auto-edit", "acceptedits", "accept-edits", "auto"):
+        return "acceptEdits"
+    if low in ("full-access", "full-auto", "bypasspermissions", "bypass", "yolo", "never"):
+        return "bypassPermissions"
+    if low == "plan":
+        return "plan"
+    return raw
+
+
+def claude_mode_to_canonical(mode: str) -> tuple[str, str]:
+    """Return ``(runtime_mode, interaction_mode)`` from a Claude or canonical mode string."""
+    raw = (mode or "").strip()
+    low = raw.lower().replace("_", "-")
+    if low == "plan":
+        return "approval-required", "plan"
+    if low in ("bypasspermissions", "bypass", "full-access", "full-auto", "yolo"):
+        return "full-access", "default"
+    if low in ("acceptedits", "accept-edits", "auto-accept-edits", "auto-edit"):
+        return "auto-accept-edits", "default"
+    if low == "auto":
+        return "auto", "default"
+    return "approval-required", "default"
+
+
+def _compute_claude_context_pct(usage: dict[str, Any], context_window: int = _DEFAULT_CLAUDE_CONTEXT_WINDOW) -> int | None:
+    if not isinstance(usage, dict) or context_window <= 0:
+        return None
+    inp = usage.get("input_tokens")
+    cache_read = usage.get("cache_read_input_tokens")
+    cache_create = usage.get("cache_creation_input_tokens")
+    used = 0
+    has_val = False
+    for v in (inp, cache_read, cache_create):
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+            used += v
+            has_val = True
+    if not has_val or used <= 0:
+        return None
+    return max(0, min(100, round(used * 100 / context_window)))
+
+
+def _build_claude_user_content(text: str, attachments: list[dict[str, Any]] | None = None) -> Any:
+    """Build Claude stream-json ``message.content`` string or multimodal content-block list."""
+    if not attachments:
+        return text
+    blocks: list[dict[str, Any]] = []
+    if text:
+        blocks.append({"type": "text", "text": text})
+    for att in attachments:
+        if not isinstance(att, dict):
+            continue
+        atype = str(att.get("type") or "").strip().lower()
+        if atype in ("text", "image", "document") and (
+            "source" in att or "text" in att
+        ):
+            blocks.append(dict(att))
+            continue
+        mime = str(att.get("mimeType") or att.get("mime_type") or att.get("media_type") or "").strip()
+        raw_b64 = att.get("data") or att.get("base64")
+        if isinstance(raw_b64, str) and raw_b64:
+            eff_mime = mime or "image/png"
+            if eff_mime.startswith("image/"):
+                blocks.append({
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": eff_mime, "data": raw_b64},
+                })
+                continue
+        url = str(att.get("url") or "").strip()
+        if url and (atype == "image" or mime.startswith("image/")):
+            blocks.append({"type": "image", "source": {"type": "url", "url": url}})
+            continue
+        fpath = str(att.get("path") or "").strip()
+        if fpath:
+            guessed_mime = mime or (mimetypes.guess_type(fpath)[0] or "")
+            if guessed_mime.startswith("image/") and os.path.isfile(fpath):
+                try:
+                    if os.path.getsize(fpath) <= 10 * 1024 * 1024:
+                        with open(fpath, "rb") as fh:
+                            b64 = base64.b64encode(fh.read()).decode("ascii")
+                        blocks.append({
+                            "type": "image",
+                            "source": {"type": "base64", "media_type": guessed_mime, "data": b64},
+                        })
+                        continue
+                except OSError:
+                    pass
+            blocks.append({"type": "text", "text": f"[attachment: {fpath}]"})
+            continue
+        if isinstance(att.get("text"), str):
+            blocks.append({"type": "text", "text": att["text"]})
+    if not blocks:
+        return text
+    return blocks
 
 
 class _ClaudeStreamState:
@@ -1337,6 +1451,51 @@ def translate_claude_message(
         req = msg.get("request") if isinstance(msg.get("request"), dict) else {}
         tool_name = str(req.get("tool_name") or req.get("tool") or req.get("subtype") or "tool")
         tool_input = req.get("input") if "input" in req else req.get("tool_input")
+        tool_use_id = str(req.get("tool_use_id") or req.get("toolUseId") or request_id)
+        if tool_name == "ExitPlanMode":
+            ti = tool_input if isinstance(tool_input, dict) else {}
+            plan_text = str(
+                ti.get("plan") or ti.get("planText") or ti.get("content") or ""
+            ).strip()
+            plan_path = str(
+                ti.get("planFilePath") or ti.get("plan_path") or ti.get("file_path") or ""
+            ).strip()
+            title = str(ti.get("title") or "").strip() or "执行计划"
+            events.append(
+                make_event(
+                    "plan_review",
+                    session_id=sid,
+                    seq=_seq(),
+                    provider=provider,
+                    request_id=request_id,
+                    tool_id=tool_use_id or None,
+                    title=title,
+                    plan_path=plan_path or None,
+                    plan_text=plan_text or None,
+                    status="pending",
+                    options=[
+                        {"id": "accept", "label": "Approve", "optionId": "accept", "name": "Approve", "kind": "allow_once"},
+                        {"id": "decline", "label": "Revise", "optionId": "decline", "name": "Revise", "kind": "reject_once"},
+                    ],
+                )
+            )
+            return events
+        if tool_name == "AskUserQuestion":
+            ti = tool_input if isinstance(tool_input, dict) else {}
+            questions = _normalize_questions(ti.get("questions"))
+            events.append(
+                make_event(
+                    "question",
+                    session_id=sid,
+                    seq=_seq(),
+                    provider=provider,
+                    request_id=request_id,
+                    tool_id=tool_use_id or None,
+                    questions=questions,
+                    answered=False,
+                )
+            )
+            return events
         description = ""
         if isinstance(tool_input, dict):
             description = _tool_summary(tool_name, tool_input)
@@ -1353,6 +1512,7 @@ def translate_claude_message(
             {"id": "allow", "label": "Allow", "optionId": "allow", "name": "Allow", "kind": "allow_once"},
             {"id": "deny", "label": "Deny", "optionId": "deny", "name": "Deny", "kind": "reject_once"},
         ]
+        perm_suggestions = req.get("permission_suggestions") or req.get("permissionSuggestions")
         events.append(
             make_event(
                 "permission_request",
@@ -1366,6 +1526,7 @@ def translate_claude_message(
                 input=tool_input,
                 subtype=req.get("subtype"),
                 options=options,
+                permission_suggestions=perm_suggestions if isinstance(perm_suggestions, list) else None,
             )
         )
         return events
@@ -1384,7 +1545,16 @@ class ClaudeStreamSession:
         command: list[str] | None = None,
         resume_id: str = "",
         fork_session: bool = False,
+        fork: bool = False,
         permission_mode: str = "",
+        runtime_mode: str = "",
+        interaction_mode: str = "default",
+        model: str = "",
+        effort: str = "",
+        service_tier: str = "",
+        additional_dirs: list[str] | None = None,
+        extra_args: list[str] | None = None,
+        permission_prompt_tool: str | None = None,
         include_partial_messages: bool = True,
         env: dict[str, str] | None = None,
         provider: str = "claude",
@@ -1394,8 +1564,25 @@ class ClaudeStreamSession:
         self.cwd = cwd
         self.binary = binary
         self.resume_id = resume_id
-        self.fork_session = fork_session
-        self.permission_mode = permission_mode
+        self.fork_session = bool(fork_session or fork)
+        eff_interaction = (interaction_mode or "default").strip().lower()
+        if eff_interaction not in ("default", "plan"):
+            eff_interaction = "default"
+        raw_mode = (runtime_mode or permission_mode or "").strip()
+        if raw_mode and not runtime_mode:
+            inferred_rt, inferred_inter = claude_mode_to_canonical(raw_mode)
+            self.runtime_mode = inferred_rt
+            if interaction_mode == "default" and inferred_inter == "plan":
+                eff_interaction = "plan"
+        else:
+            self.runtime_mode = runtime_mode or "approval-required"
+        self.interaction_mode = eff_interaction
+        self.permission_mode = map_claude_permission_mode(raw_mode or self.runtime_mode, self.interaction_mode) if (raw_mode or self.interaction_mode == "plan") else ""
+        self.model = (model or "").strip()
+        self.effort = (effort or "").strip()
+        self.service_tier = (service_tier or "").strip()
+        self.additional_dirs = [str(d) for d in (additional_dirs or []) if str(d)]
+        self.extra_args = [str(a) for a in (extra_args or []) if str(a)]
         self.include_partial_messages = include_partial_messages
         self.env = dict(env) if env is not None else None
         self.provider = provider
@@ -1416,18 +1603,29 @@ class ClaudeStreamSession:
             ]
             if include_partial_messages:
                 cmd.append("--include-partial-messages")
+            if self.permission_mode != "bypassPermissions" and permission_prompt_tool != "":
+                cmd.extend(["--permission-prompt-tool", permission_prompt_tool or "stdio"])
+            if self.permission_mode:
+                cmd.extend(["--permission-mode", self.permission_mode])
+            if self.model:
+                cmd.extend(["--model", self.model])
+            if self.effort:
+                cmd.extend(["--effort", self.effort])
+            for add_dir in self.additional_dirs:
+                cmd.extend(["--add-dir", add_dir])
             if resume_id:
                 cmd.extend(["--resume", resume_id])
-                if fork_session:
+                if self.fork_session:
                     cmd.append("--fork-session")
-            if permission_mode:
-                cmd.extend(["--permission-mode", permission_mode])
+            if self.extra_args:
+                cmd.extend(self.extra_args)
             self.command = cmd
 
         self._proc: subprocess.Popen[str] | None = None
         self._write_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._seq = 0
+        self._ctrl_seq = 0
         self._closed = False
         self._busy = False
         self._turn_done = threading.Event()
@@ -1435,8 +1633,9 @@ class ClaudeStreamSession:
         self._last_result: dict[str, Any] | None = None
 
         self.provider_session_id: str = resume_id or ""
-        self.model: str = ""
         self.tools: list[str] = []
+        self.context_pct: int | None = None
+        self._context_window: int = _DEFAULT_CLAUDE_CONTEXT_WINDOW
         self._pending_permissions: dict[str, dict[str, Any]] = {}
         self._stderr_lines: collections.deque[str] = collections.deque(maxlen=200)
         self._translator_state = _ClaudeStreamState()
@@ -1465,6 +1664,10 @@ class ClaudeStreamSession:
             "fork": True,
             "permissions": True,
             "model": self.model,
+            "effort": self.effort,
+            "runtime_mode": self.runtime_mode,
+            "interaction_mode": self.interaction_mode,
+            "service_tier": self.service_tier,
             "tools": list(self.tools),
         }
 
@@ -1485,6 +1688,25 @@ class ClaudeStreamSession:
             except Exception:
                 pass
 
+    def _emit_status(self, state: str, detail: str = "") -> None:
+        self._emit_event(
+            make_event(
+                "status",
+                session_id=self.provider_session_id,
+                seq=self._next_seq(),
+                provider=self.provider,
+                state=state,
+                detail=detail or None,
+                model=self.model or None,
+                effort=self.effort or None,
+                service_tier=self.service_tier or None,
+                runtime_mode=self.runtime_mode or None,
+                interaction_mode=self.interaction_mode or None,
+                permission_mode=self.permission_mode or None,
+                context_pct=self.context_pct,
+            )
+        )
+
     def start(self) -> "ClaudeStreamSession":
         """Spawn the Claude Code stream-json child process and start reader threads."""
         with self._state_lock:
@@ -1493,7 +1715,7 @@ class ClaudeStreamSession:
             if self._closed:
                 raise ClaudeStreamError("cannot start a closed ClaudeStreamSession")
             proc_env = os.environ.copy()
-            for _k in ("TMUX", "TMUX_PANE", "KORE_SESSION"):
+            for _k in ("TMUX", "TMUX_PANE", "KORE_SESSION", "CLAUDECODE"):
                 proc_env.pop(_k, None)
             if not proc_env.get("http_proxy") and proc_env.get("KORE_ORIG_HTTP_PROXY"):
                 proc_env["http_proxy"] = proc_env["KORE_ORIG_HTTP_PROXY"]
@@ -1542,11 +1764,129 @@ class ClaudeStreamSession:
             except (BrokenPipeError, OSError, ValueError) as exc:
                 raise ClaudeStreamError(f"failed writing to Claude stdin: {exc}") from exc
 
+    def _send_control_request(self, subtype: str, payload: dict[str, Any] | None = None) -> str:
+        """Send a bidirectional client->stdin ``control_request`` frame."""
+        with self._state_lock:
+            self._ctrl_seq += 1
+            req_id = f"ctrl-{self._ctrl_seq}"
+        req: dict[str, Any] = {"subtype": subtype}
+        if isinstance(payload, dict):
+            req.update(payload)
+        self._write_json(
+            {
+                "type": "control_request",
+                "request_id": req_id,
+                "request": req,
+            }
+        )
+        return req_id
+
+    def set_permission_mode(self, mode: str) -> dict[str, Any]:
+        """Switch Claude CLI permission mode live via ``control_request``."""
+        raw = (mode or "").strip()
+        rt_mode, inter_mode = claude_mode_to_canonical(raw)
+        mapped = map_claude_permission_mode(raw) or "default"
+        with self._state_lock:
+            self.runtime_mode = rt_mode
+            self.interaction_mode = inter_mode
+            self.permission_mode = mapped
+        sent = False
+        if self.alive:
+            try:
+                self._send_control_request("set_permission_mode", {"mode": mapped})
+                sent = True
+            except ClaudeStreamError:
+                sent = False
+        self._emit_status("busy" if self._busy else "idle", f"mode: {mapped}")
+        return {
+            "ok": True,
+            "runtime_mode": self.runtime_mode,
+            "interaction_mode": self.interaction_mode,
+            "permission_mode": mapped,
+            "applied": sent,
+        }
+
+    def set_mode(self, runtime_mode: str = "", interaction_mode: str = "") -> dict[str, Any]:
+        """Update canonical runtime_mode and/or interaction_mode live."""
+        with self._state_lock:
+            if runtime_mode:
+                self.runtime_mode = runtime_mode.strip()
+            if interaction_mode:
+                inter = interaction_mode.strip().lower()
+                if inter in ("default", "plan"):
+                    self.interaction_mode = inter
+            mapped = map_claude_permission_mode(self.runtime_mode, self.interaction_mode) or "default"
+            self.permission_mode = mapped
+        sent = False
+        if self.alive:
+            try:
+                self._send_control_request("set_permission_mode", {"mode": mapped})
+                sent = True
+            except ClaudeStreamError:
+                sent = False
+        self._emit_status("busy" if self._busy else "idle", f"mode: {mapped}")
+        return {
+            "ok": True,
+            "runtime_mode": self.runtime_mode,
+            "interaction_mode": self.interaction_mode,
+            "permission_mode": mapped,
+            "applied": sent,
+        }
+
+    def set_model(
+        self,
+        model: str = "",
+        *,
+        effort: str = "",
+        service_tier: str = "",
+    ) -> dict[str, Any]:
+        """Update model/effort/service_tier live (sending ``set_model`` control request when model changes)."""
+        clean_model = (model or "").strip()
+        clean_effort = (effort or "").strip()
+        clean_tier = (service_tier or "").strip()
+        with self._state_lock:
+            if clean_model:
+                self.model = clean_model
+            if clean_effort:
+                self.effort = clean_effort
+            if clean_tier:
+                self.service_tier = clean_tier
+        sent = False
+        if clean_model and self.alive:
+            try:
+                self._send_control_request("set_model", {"model": clean_model})
+                sent = True
+            except ClaudeStreamError:
+                sent = False
+        self._emit_status("busy" if self._busy else "idle", f"model: {self.model or 'default'}")
+        return {
+            "ok": True,
+            "model": self.model,
+            "effort": self.effort,
+            "service_tier": self.service_tier,
+            "applied": sent,
+        }
+
+    def list_models(self) -> list[dict[str, Any]]:
+        """Return available Claude models."""
+        seen: set[str] = set()
+        models: list[dict[str, Any]] = []
+        for mid in (*CLAUDE_DEFAULT_MODELS, self.model):
+            if mid and mid not in seen:
+                seen.add(mid)
+                models.append({"id": mid, "label": mid, "provider": self.provider})
+        return models
+
     def send_prompt(
         self,
         text: str,
         *,
         attachments: list[dict[str, Any]] | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        runtime_mode: str | None = None,
+        interaction_mode: str | None = None,
+        service_tier: str | None = None,
         wait: bool = False,
         timeout: float = 600.0,
     ) -> dict[str, Any]:
@@ -1556,17 +1896,16 @@ class ClaudeStreamSession:
         if not self.alive:
             raise ClaudeStreamError("Claude process is not running")
 
-        content: Any
-        if attachments:
-            blocks: list[dict[str, Any]] = []
-            if text:
-                blocks.append({"type": "text", "text": text})
-            for att in attachments:
-                if isinstance(att, dict):
-                    blocks.append(dict(att))
-            content = blocks
-        else:
-            content = text
+        if (runtime_mode and runtime_mode != self.runtime_mode) or (
+            interaction_mode and interaction_mode != self.interaction_mode
+        ):
+            self.set_mode(runtime_mode=runtime_mode or "", interaction_mode=interaction_mode or "")
+        if (model and model != self.model) or (effort and effort != self.effort) or (
+            service_tier and service_tier != self.service_tier
+        ):
+            self.set_model(model=model or "", effort=effort or "", service_tier=service_tier or "")
+
+        content = _build_claude_user_content(text, attachments)
 
         with self._state_lock:
             self._busy = True
@@ -1588,6 +1927,31 @@ class ClaudeStreamSession:
             raise ClaudeStreamError(f"Claude turn timed out after {timeout}s")
         return dict(self._last_result or {"ok": True})
 
+    send = send_prompt
+
+    def compact(self, instructions: str = "", *, wait: bool = False, timeout: float = 600.0) -> dict[str, Any]:
+        """Trigger context compaction via ``/compact`` turn."""
+        extra = (instructions or "").strip()
+        cmd = f"/compact {extra}" if extra else "/compact"
+        res = self.send_prompt(cmd, wait=wait, timeout=timeout)
+        return {"ok": True, "command": cmd, **res}
+
+    def steer(
+        self,
+        text: str,
+        *,
+        interrupt: bool = False,
+        attachments: list[dict[str, Any]] | None = None,
+        wait: bool = False,
+        timeout: float = 600.0,
+    ) -> dict[str, Any]:
+        """Interrupt active turn (if busy or requested) and send a steering turn."""
+        interrupted = False
+        if self._busy or interrupt:
+            interrupted = self.cancel(force=False)
+        res = self.send_prompt(text, attachments=attachments, wait=wait, timeout=timeout)
+        return {"ok": True, "mode": "interrupt_and_send", "interrupted": interrupted, **res}
+
     def wait_turn(self, timeout: float = 60.0) -> bool:
         """Wait until the current turn finishes (or returns True immediately if idle)."""
         return self._turn_done.wait(timeout=timeout)
@@ -1603,6 +1967,9 @@ class ClaudeStreamSession:
         *,
         option_id: str = "",
         message: str = "",
+        feedback: str = "",
+        answers: dict[str, Any] | None = None,
+        interrupt: bool = False,
     ) -> bool:
         """Send a ``control_response`` answering a pending ``control_request``."""
         with self._state_lock:
@@ -1610,18 +1977,70 @@ class ClaudeStreamSession:
         if pending is None:
             return False
 
-        choice = (option_id or decision or "").strip().lower()
-        allow = choice in ("allow", "approve", "approved", "allow_once", "allow_always", "yes", "ok")
+        eff_feedback = (feedback or message or "").strip()
+        raw_choice = (option_id or decision or "").strip()
+        choice = raw_choice.lower().replace("-", "_")
+        tool_name = str(pending.get("tool_name") or pending.get("tool") or "")
+        orig_input = pending.get("input") if isinstance(pending.get("input"), dict) else {}
+
+        allow_tokens = {
+            "accept",
+            "acceptforsession",
+            "accept_for_session",
+            "acceptalways",
+            "accept_always",
+            "allow",
+            "allow_once",
+            "allow_always",
+            "approve",
+            "approved",
+            "yes",
+            "ok",
+        }
+        deny_tokens = {
+            "decline",
+            "cancel",
+            "cancelled",
+            "canceled",
+            "deny",
+            "denied",
+            "reject",
+            "reject_once",
+            "reject_always",
+            "no",
+        }
+        always_tokens = {
+            "acceptforsession",
+            "accept_for_session",
+            "acceptalways",
+            "accept_always",
+            "allow_always",
+        }
+
+        if tool_name == "AskUserQuestion" and isinstance(answers, dict) and answers and choice not in deny_tokens:
+            allow = True
+        else:
+            allow = choice in allow_tokens
+
         if allow:
+            updated_input = dict(orig_input)
+            if tool_name == "AskUserQuestion" and isinstance(answers, dict):
+                updated_input["answers"] = dict(answers)
+            elif tool_name == "ExitPlanMode" and eff_feedback:
+                updated_input["feedback"] = eff_feedback
             inner_resp: dict[str, Any] = {
                 "behavior": "allow",
-                "updatedInput": pending.get("input") if isinstance(pending.get("input"), dict) else {},
+                "updatedInput": updated_input,
             }
+            if choice in always_tokens and pending.get("permission_suggestions"):
+                inner_resp["updatedPermissions"] = pending["permission_suggestions"]
         else:
             inner_resp = {
                 "behavior": "deny",
-                "message": message or "Denied by user",
+                "message": eff_feedback or "Denied by user",
             }
+            if interrupt or choice in ("cancel", "cancelled", "canceled"):
+                inner_resp["interrupt"] = True
 
         self._write_json(
             {
@@ -1635,30 +2054,29 @@ class ClaudeStreamSession:
         )
         return True
 
-    def cancel(self) -> bool:
-        """Interrupt the current turn via ``SIGINT`` and emit ``status('idle', 'cancelled')``."""
+    def cancel(self, *, force: bool = False) -> bool:
+        """Interrupt the current turn via ``control_request(interrupt)``, falling back to SIGINT/SIGKILL."""
         proc = self._proc
         sent = False
         if proc is not None and proc.poll() is None:
-            try:
-                proc.send_signal(signal.SIGINT)
-                sent = True
-            except (ProcessLookupError, OSError):
-                pass
+            if not force:
+                try:
+                    self._send_control_request("interrupt")
+                    sent = True
+                except ClaudeStreamError:
+                    sent = False
+            if force or not sent:
+                sig = signal.SIGKILL if force else signal.SIGINT
+                try:
+                    proc.send_signal(sig)
+                    sent = True
+                except (ProcessLookupError, OSError):
+                    pass
         with self._state_lock:
             self._busy = False
             self._pending_permissions.clear()
             self._turn_done.set()
-        self._emit_event(
-            make_event(
-                "status",
-                session_id=self.provider_session_id,
-                seq=self._next_seq(),
-                provider=self.provider,
-                state="idle",
-                detail="cancelled",
-            )
-        )
+        self._emit_status("idle", "cancelled")
         return sent
 
     def _stderr_loop(self) -> None:
@@ -1702,27 +2120,59 @@ class ClaudeStreamSession:
                 self._pending_permissions.clear()
                 self._turn_done.set()
 
+    def _update_context_from_usage(self, msg: dict[str, Any], usage: dict[str, Any] | None) -> None:
+        model_usage = msg.get("modelUsage") if isinstance(msg.get("modelUsage"), dict) else None
+        if model_usage:
+            for mu in model_usage.values():
+                if isinstance(mu, dict):
+                    cw = mu.get("contextWindow") or mu.get("context_window")
+                    if isinstance(cw, int) and cw > 0:
+                        self._context_window = cw
+                        break
+        if isinstance(usage, dict) and usage:
+            pct = _compute_claude_context_pct(usage, self._context_window)
+            if pct is not None:
+                self.context_pct = pct
+
     def _handle_frame(self, msg: dict[str, Any]) -> None:
         msg_type = str(msg.get("type") or "")
         if isinstance(msg.get("session_id"), str) and msg["session_id"]:
             self.provider_session_id = msg["session_id"]
 
         if msg_type == "system" and msg.get("subtype") == "init":
-            if isinstance(msg.get("model"), str):
+            if isinstance(msg.get("model"), str) and msg["model"]:
                 self.model = msg["model"]
             if isinstance(msg.get("tools"), list):
                 self.tools = [str(t) for t in msg["tools"]]
+            if isinstance(msg.get("permissionMode"), str) and msg["permissionMode"]:
+                self.permission_mode = msg["permissionMode"]
+                rt, inter = claude_mode_to_canonical(msg["permissionMode"])
+                self.runtime_mode = rt
+                self.interaction_mode = inter
+
+        if msg_type == "assistant":
+            message = msg.get("message") if isinstance(msg.get("message"), dict) else {}
+            if isinstance(message.get("usage"), dict):
+                self._update_context_from_usage(msg, message["usage"])
+
+        if msg_type == "result":
+            if isinstance(msg.get("usage"), dict):
+                self._update_context_from_usage(msg, msg["usage"])
 
         if msg_type == "control_request":
             req_id = str(msg.get("request_id") or "")
             req = msg.get("request") if isinstance(msg.get("request"), dict) else {}
+            tool_name = str(req.get("tool_name") or req.get("tool") or "")
             if req_id:
                 with self._state_lock:
                     self._pending_permissions[req_id] = {
                         "request_id": req_id,
-                        "tool": str(req.get("tool_name") or req.get("tool") or ""),
+                        "tool": tool_name,
+                        "tool_name": tool_name,
                         "input": req.get("input") if "input" in req else req.get("tool_input"),
                         "subtype": req.get("subtype"),
+                        "permission_suggestions": req.get("permission_suggestions")
+                        or req.get("permissionSuggestions"),
                     }
 
         events = translate_claude_message(
@@ -1733,6 +2183,15 @@ class ClaudeStreamSession:
             state=self._translator_state,
         )
         for ev in events:
+            if ev.get("type") == "status":
+                ev.setdefault("model", self.model or None)
+                ev.setdefault("effort", self.effort or None)
+                ev.setdefault("runtime_mode", self.runtime_mode or None)
+                ev.setdefault("interaction_mode", self.interaction_mode or None)
+                if self.context_pct is not None and ev.get("context_pct") is None:
+                    ev["context_pct"] = self.context_pct
+            elif ev.get("type") == "usage" and self.context_pct is not None and ev.get("context_pct") is None:
+                ev["context_pct"] = self.context_pct
             self._emit_event(ev)
 
         if msg_type == "result":

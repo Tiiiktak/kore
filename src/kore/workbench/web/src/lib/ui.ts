@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react'
+import type { Provider } from '@/lib/types'
 
 // App-level dialog flags. The dialogs render once (App), while several surfaces open them
 // — overview buttons, the ⌘K palette, sidebar footer, nav version pill — so their open state
@@ -12,7 +13,7 @@ export interface RenameTarget {
 export interface NewSessionPrefill {
   node_ip?: string
   cwd?: string
-  provider?: 'claude' | 'agy' | 'codex' | 'shell'
+  provider?: Provider | string
 }
 export type SettingsTab =
   | 'appearance'

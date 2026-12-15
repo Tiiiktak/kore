@@ -12,6 +12,10 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { sessKey, sessName, sessionStopConfirmText, stateLabel } from '@/lib/kore'
+import {
+  isTerminalOnlyProvider,
+  resolveProviderCapabilities,
+} from '@/lib/runtime/client-runtime'
 import type { Labels, Session } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
@@ -20,10 +24,9 @@ import { cn } from '@/lib/utils'
 const REVEAL = 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 touch:opacity-100 data-[state=open]:opacity-100'
 
 function providerRuntimeTag(s: Session): string {
-  const p = (s.provider || '').toLowerCase()
+  const caps = s.provider ? resolveProviderCapabilities(s.provider) : null
   const r = (s.runtime || '').toLowerCase()
-  const pLabel =
-    p === 'agy' ? 'AGY' : p === 'claude' ? 'Claude' : p === 'codex' ? 'Codex' : p === 'shell' ? 'Shell' : s.provider || ''
+  const pLabel = caps ? caps.label : ''
   const rLabel =
     r === 'structured'
       ? '原生对话'
@@ -94,7 +97,7 @@ export function SessionCard({
       <div className="flex items-center gap-2">
         {isSignalState(st) ? (
           <StatusDot state={st} />
-        ) : s.provider === 'shell' ? (
+        ) : isTerminalOnlyProvider(s.provider) ? (
           <Terminal className="size-3.5 shrink-0 text-muted-foreground/65" />
         ) : (
           <MessageSquare className="size-3.5 shrink-0 text-muted-foreground/65" />

@@ -22,10 +22,18 @@ import {
   type CommandType,
   type ControlServerFrame,
   type ProviderCapabilities,
+  type RuntimeMode,
   type SessionProjection,
 } from '@/lib/contracts.generated'
 import { kws } from '@/lib/term/kws'
 import type { Roster } from '@/lib/types'
+
+const ALL_RUNTIME_MODES: RuntimeMode[] = [
+  'approval-required',
+  'auto-accept-edits',
+  'auto',
+  'full-access',
+]
 
 const FALLBACK_PROVIDERS: Record<string, ProviderCapabilities> = {
   claude: {
@@ -42,6 +50,13 @@ const FALLBACK_PROVIDERS: Record<string, ProviderCapabilities> = {
     supports_subagents: true,
     supports_plan_mode: true,
     supports_acp: false,
+    supports_active_steering: false,
+    supports_feedback: true,
+    supports_compact: true,
+    supports_model_switch: true,
+    supports_effort: true,
+    supports_attachments: true,
+    supports_questions: true,
     default_runtime: 'tmux',
     default_view: 'chat',
     slash_commands: [
@@ -54,6 +69,10 @@ const FALLBACK_PROVIDERS: Record<string, ProviderCapabilities> = {
       { cmd: '/help', desc: '查看可用斜杠命令', instant: true },
     ],
     permission_modes: ['default', 'acceptEdits', 'plan', 'bypassPermissions'],
+    supported_runtime_modes: [...ALL_RUNTIME_MODES],
+    reasoning_efforts: ['low', 'medium', 'high', 'max'],
+    service_tiers: [],
+    default_models: ['claude-sonnet-4-6', 'claude-opus-4-6', 'claude-haiku-4-5'],
   },
   codex: {
     id: 'codex',
@@ -63,12 +82,19 @@ const FALLBACK_PROVIDERS: Record<string, ProviderCapabilities> = {
     supports_tmux: true,
     supports_native_pty: false,
     supports_handoff: true,
-    supports_fork: false,
+    supports_fork: true,
     supports_cancel: true,
     supports_permissions: true,
     supports_subagents: true,
-    supports_plan_mode: false,
+    supports_plan_mode: true,
     supports_acp: false,
+    supports_active_steering: true,
+    supports_feedback: true,
+    supports_compact: true,
+    supports_model_switch: true,
+    supports_effort: true,
+    supports_attachments: true,
+    supports_questions: true,
     default_runtime: 'tmux',
     default_view: 'chat',
     slash_commands: [
@@ -81,6 +107,10 @@ const FALLBACK_PROVIDERS: Record<string, ProviderCapabilities> = {
       { cmd: '/help', desc: '查看可用斜杠命令', instant: true },
     ],
     permission_modes: ['suggest', 'auto-edit', 'full-auto'],
+    supported_runtime_modes: [...ALL_RUNTIME_MODES],
+    reasoning_efforts: ['minimal', 'low', 'medium', 'high', 'xhigh'],
+    service_tiers: ['fast', 'flex'],
+    default_models: ['gpt-5.4', 'gpt-5.3-codex', 'o4-mini'],
   },
   agy: {
     id: 'agy',
@@ -96,6 +126,13 @@ const FALLBACK_PROVIDERS: Record<string, ProviderCapabilities> = {
     supports_subagents: true,
     supports_plan_mode: true,
     supports_acp: true,
+    supports_active_steering: false,
+    supports_feedback: true,
+    supports_compact: true,
+    supports_model_switch: true,
+    supports_effort: false,
+    supports_attachments: true,
+    supports_questions: true,
     default_runtime: 'tmux',
     default_view: 'chat',
     slash_commands: [
@@ -109,6 +146,10 @@ const FALLBACK_PROVIDERS: Record<string, ProviderCapabilities> = {
       { cmd: '/schedule', desc: '设置定时任务或单次提醒', instant: false },
     ],
     permission_modes: ['default', 'acceptEdits', 'plan', 'yolo'],
+    supported_runtime_modes: [...ALL_RUNTIME_MODES],
+    reasoning_efforts: [],
+    service_tiers: [],
+    default_models: [],
   },
   acp: {
     id: 'acp',
@@ -121,9 +162,16 @@ const FALLBACK_PROVIDERS: Record<string, ProviderCapabilities> = {
     supports_fork: false,
     supports_cancel: true,
     supports_permissions: true,
-    supports_subagents: false,
-    supports_plan_mode: false,
+    supports_subagents: true,
+    supports_plan_mode: true,
     supports_acp: true,
+    supports_active_steering: false,
+    supports_feedback: true,
+    supports_compact: true,
+    supports_model_switch: true,
+    supports_effort: false,
+    supports_attachments: true,
+    supports_questions: true,
     default_runtime: 'structured',
     default_view: 'chat',
     slash_commands: [
@@ -132,6 +180,10 @@ const FALLBACK_PROVIDERS: Record<string, ProviderCapabilities> = {
       { cmd: '/help', desc: '查看可用斜杠命令', instant: true },
     ],
     permission_modes: ['default', 'auto', 'full-access'],
+    supported_runtime_modes: [...ALL_RUNTIME_MODES],
+    reasoning_efforts: [],
+    service_tiers: [],
+    default_models: [],
   },
   shell: {
     id: 'shell',
@@ -147,11 +199,92 @@ const FALLBACK_PROVIDERS: Record<string, ProviderCapabilities> = {
     supports_subagents: false,
     supports_plan_mode: false,
     supports_acp: false,
+    supports_active_steering: false,
+    supports_feedback: false,
+    supports_compact: false,
+    supports_model_switch: false,
+    supports_effort: false,
+    supports_attachments: false,
+    supports_questions: false,
     default_runtime: 'native-pty',
     default_view: 'terminal',
     slash_commands: [],
     permission_modes: [],
+    supported_runtime_modes: [],
+    reasoning_efforts: [],
+    service_tiers: [],
+    default_models: [],
   },
+}
+
+const UNKNOWN_PROVIDER_DEFAULTS: Omit<ProviderCapabilities, 'id' | 'label'> = {
+  aliases: [],
+  supports_structured: false,
+  supports_tmux: true,
+  supports_native_pty: false,
+  supports_handoff: false,
+  supports_fork: false,
+  supports_cancel: true,
+  supports_permissions: false,
+  supports_subagents: false,
+  supports_plan_mode: false,
+  supports_acp: false,
+  supports_active_steering: false,
+  supports_feedback: false,
+  supports_compact: false,
+  supports_model_switch: false,
+  supports_effort: false,
+  supports_attachments: false,
+  supports_questions: false,
+  default_runtime: 'tmux',
+  default_view: 'chat',
+  slash_commands: [],
+  permission_modes: [],
+  supported_runtime_modes: [],
+  reasoning_efforts: [],
+  service_tiers: [],
+  default_models: [],
+}
+
+function normalizeProviderCapabilities(
+  raw: Partial<ProviderCapabilities> | undefined,
+  fallback?: ProviderCapabilities,
+): ProviderCapabilities {
+  const base: ProviderCapabilities = fallback || {
+    id: raw?.id || 'unknown',
+    label: raw?.label || raw?.id || 'Agent',
+    ...UNKNOWN_PROVIDER_DEFAULTS,
+  }
+  if (!raw) return base
+  return {
+    ...base,
+    ...raw,
+    aliases: Array.isArray(raw.aliases) ? raw.aliases : base.aliases,
+    slash_commands: Array.isArray(raw.slash_commands) ? raw.slash_commands : base.slash_commands,
+    permission_modes: Array.isArray(raw.permission_modes)
+      ? raw.permission_modes
+      : base.permission_modes,
+    supported_runtime_modes: Array.isArray(raw.supported_runtime_modes)
+      ? raw.supported_runtime_modes
+      : base.supported_runtime_modes,
+    reasoning_efforts: Array.isArray(raw.reasoning_efforts)
+      ? raw.reasoning_efforts
+      : base.reasoning_efforts,
+    service_tiers: Array.isArray(raw.service_tiers) ? raw.service_tiers : base.service_tiers,
+    default_models: Array.isArray(raw.default_models) ? raw.default_models : base.default_models,
+  }
+}
+
+function mergeProviders(
+  incoming?: Record<string, ProviderCapabilities>,
+): Record<string, ProviderCapabilities> {
+  const out: Record<string, ProviderCapabilities> = { ...FALLBACK_PROVIDERS }
+  if (!incoming) return out
+  for (const [key, raw] of Object.entries(incoming)) {
+    const k = key.toLowerCase()
+    out[k] = normalizeProviderCapabilities(raw, FALLBACK_PROVIDERS[k])
+  }
+  return out
 }
 
 const DEFAULT_MANIFEST: CapabilitiesManifest = {
@@ -197,6 +330,20 @@ let pollTimer: ReturnType<typeof setInterval> | null = null
 let rosterInFlight = false
 let prefixCache = 'kore-'
 
+export function getKorePrefix(): string {
+  return prefixCache
+}
+
+export function setRuntimePrefix(prefix?: string): void {
+  if (!prefix) return
+  prefixCache = prefix
+  setKorePrefix(prefix)
+}
+
+export function fullSessionName(name: string): string {
+  return prefixCache && name.startsWith(prefixCache) ? name : prefixCache + name
+}
+
 function emit() {
   for (const l of listeners) l()
 }
@@ -208,8 +355,7 @@ function updateState(patch: Partial<ClientRuntimeSnapshot>) {
 
 function applyRoster(r: Roster) {
   if (r.prefix) {
-    prefixCache = r.prefix
-    setKorePrefix(r.prefix)
+    setRuntimePrefix(r.prefix)
   }
   updateState({
     roster: r,
@@ -245,8 +391,8 @@ async function fetchCapabilitiesHttp(): Promise<void> {
       updateState({
         capabilities: {
           protocol_version: res.protocol_version ?? PROTOCOL_VERSION,
-          providers: { ...FALLBACK_PROVIDERS, ...res.providers },
-          profiles: Array.isArray(res.profiles) ? res.profiles : [],
+          providers: mergeProviders(res.providers),
+          profiles: Array.isArray(res.profiles) ? res.profiles : state.capabilities.profiles,
         },
       })
     }
@@ -274,8 +420,10 @@ function handleControlFrame(frame: ControlServerFrame) {
           brokerSeq: Math.max(state.brokerSeq, frame.seq || 0),
           capabilities: {
             protocol_version: frame.manifest.protocol_version ?? PROTOCOL_VERSION,
-            providers: { ...FALLBACK_PROVIDERS, ...frame.manifest.providers },
-            profiles: Array.isArray(frame.manifest.profiles) ? frame.manifest.profiles : [],
+            providers: mergeProviders(frame.manifest.providers),
+            profiles: Array.isArray(frame.manifest.profiles)
+              ? frame.manifest.profiles
+              : state.capabilities.profiles,
           },
         })
       }
@@ -382,6 +530,17 @@ export const clientRuntime = {
   refresh(force = true): Promise<void> {
     return fetchRosterHttp(force)
   },
+  refreshCapabilities(): Promise<void> {
+    return fetchCapabilitiesHttp()
+  },
+  syncProfiles(profiles: Array<Record<string, unknown>>): void {
+    updateState({
+      capabilities: {
+        ...state.capabilities,
+        profiles: [...profiles],
+      },
+    })
+  },
   getSnapshot(): ClientRuntimeSnapshot {
     return state
   },
@@ -397,31 +556,27 @@ export function resolveProviderCapabilities(
 ): ProviderCapabilities {
   const key = (provider || '').trim().toLowerCase()
   const map = manifest.providers || FALLBACK_PROVIDERS
-  if (key && map[key]) return map[key]
+  if (key && map[key]) return normalizeProviderCapabilities(map[key], FALLBACK_PROVIDERS[key])
   if (key) {
-    for (const cap of Object.values(map)) {
-      if (cap.aliases?.some((a) => a.toLowerCase() === key)) return cap
+    for (const [k, cap] of Object.entries(map)) {
+      if (cap.aliases?.some((a) => a.toLowerCase() === key)) {
+        return normalizeProviderCapabilities(cap, FALLBACK_PROVIDERS[k])
+      }
     }
   }
   return {
     id: key || 'unknown',
     label: provider || 'Agent',
-    aliases: [],
-    supports_structured: false,
-    supports_tmux: true,
-    supports_native_pty: false,
-    supports_handoff: false,
-    supports_fork: false,
-    supports_cancel: true,
-    supports_permissions: false,
-    supports_subagents: false,
-    supports_plan_mode: false,
-    supports_acp: false,
-    default_runtime: 'tmux',
-    default_view: 'chat',
-    slash_commands: [],
-    permission_modes: [],
+    ...UNKNOWN_PROVIDER_DEFAULTS,
   }
+}
+
+export function isTerminalOnlyProvider(
+  provider?: string | null,
+  manifest: CapabilitiesManifest = state.capabilities,
+): boolean {
+  const caps = resolveProviderCapabilities(provider, manifest)
+  return !caps.supports_structured && caps.default_view === 'terminal'
 }
 
 export function useClientRuntime(): ClientRuntimeSnapshot {
@@ -433,43 +588,87 @@ export function useProviderCapabilities(provider?: string | null): ProviderCapab
   return resolveProviderCapabilities(provider, snap.capabilities)
 }
 
+export function useSessionProjection(nodeIp: string, name: string): SessionProjection | null {
+  const snap = useClientRuntime()
+  const full = fullSessionName(name)
+  const fullKey = `${nodeIp}/${full}`
+  const bareKey = `${nodeIp}/${name}`
+  return snap.projections[fullKey] ?? snap.projections[bareKey] ?? null
+}
+
+export function generateCommandId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `cmd_${crypto.randomUUID()}`
+  }
+  return `cmd_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`
+}
+
+function isTransientStatus(status: number): boolean {
+  return status === 502 || status === 503 || status === 504 || status === 408
+}
+
 export async function dispatchCommand<T = Record<string, unknown>>(
   commandType: CommandType,
   nodeIp: string,
   name: string,
   payload: Record<string, unknown> = {},
-  opts: { commandId?: string; sync?: boolean } = {},
+  opts: { commandId?: string; sync?: boolean; retry?: boolean } = {},
 ): Promise<T & { ok: boolean; receipt?: CommandReceipt }> {
-  const full = prefixCache && name.startsWith(prefixCache) ? name : prefixCache + name
-  const commandId =
-    opts.commandId || `cmd_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+  const full = fullSessionName(name)
+  const commandId = opts.commandId || generateCommandId()
   const confirm = `command:${commandType}:${nodeIp}:${full}`
-  const res = await fetch(withBase('/api/kore/command'), {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(TOKEN ? { Authorization: 'Bearer ' + TOKEN } : {}),
-    },
-    body: JSON.stringify({
-      command_id: commandId,
-      command_type: commandType,
-      node_ip: nodeIp,
-      name: full,
-      payload,
-      confirm,
-      sync: opts.sync ?? true,
-    }),
+  const bodyStr = JSON.stringify({
+    command_id: commandId,
+    command_type: commandType,
+    node_ip: nodeIp,
+    ip: nodeIp,
+    name: full,
+    payload,
+    confirm,
+    sync: opts.sync ?? true,
   })
-  const data = (await res.json().catch(() => ({ error: 'HTTP ' + res.status }))) as Record<
-    string,
-    unknown
-  >
-  if (!res.ok) {
-    const msg =
-      (typeof data.refused === 'string' && data.refused) ||
-      (typeof data.error === 'string' && data.error) ||
-      'HTTP ' + res.status
-    throw new Error(msg)
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(TOKEN ? { Authorization: 'Bearer ' + TOKEN } : {}),
   }
-  return data as T & { ok: boolean; receipt?: CommandReceipt }
+
+  const maxAttempts = opts.retry === false ? 1 : 2
+  let lastErr: Error | null = null
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const res = await fetch(withBase('/api/kore/command'), {
+        method: 'POST',
+        headers,
+        body: bodyStr,
+      })
+      if (!res.ok && isTransientStatus(res.status) && attempt + 1 < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 350))
+        continue
+      }
+      const data = (await res.json().catch(() => ({ error: 'HTTP ' + res.status }))) as Record<
+        string,
+        unknown
+      >
+      if (!res.ok) {
+        const msg =
+          (typeof data.refused === 'string' && data.refused) ||
+          (typeof data.error === 'string' && data.error) ||
+          'HTTP ' + res.status
+        throw new Error(msg)
+      }
+      return data as T & { ok: boolean; receipt?: CommandReceipt }
+    } catch (err) {
+      const e = err instanceof Error ? err : new Error(String(err))
+      lastErr = e
+      // Retry once on transient network failures (reusing identical command_id for idempotency)
+      const isNetworkErr = err instanceof TypeError
+      if (isNetworkErr && attempt + 1 < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 350))
+        continue
+      }
+      throw e
+    }
+  }
+  throw lastErr ?? new Error('Command dispatch failed')
 }

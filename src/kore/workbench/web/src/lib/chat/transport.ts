@@ -1,53 +1,21 @@
-import { apiGet, TOKEN } from '@/lib/api'
-import { withBase } from '@/lib/base'
+import { apiGet } from '@/lib/api'
+import type { InteractionMode, PermissionDecision, RuntimeMode } from '@/lib/contracts.generated'
+import { dispatchCommand, setRuntimePrefix } from '@/lib/runtime/client-runtime'
 import { kws } from '@/lib/term/kws'
 import type {
   ChatActionResponse,
+  ChatAttachmentPayload,
   ChatDeltaResponse,
   ChatEvent,
   ChatHistoryResponse,
+  ChatModelsResponse,
   QueuedMessageItem,
   SessionRuntime,
   SubagentHistoryResponse,
 } from './events'
 
-let chatPrefix = 'kore-'
-
 export function setChatPrefix(prefix?: string): void {
-  if (prefix) chatPrefix = prefix
-}
-
-function fullName(name: string): string {
-  return chatPrefix && name.startsWith(chatPrefix) ? name : chatPrefix + name
-}
-
-function authHeaders(): Record<string, string> {
-  return TOKEN ? { Authorization: 'Bearer ' + TOKEN } : {}
-}
-
-async function chatPost<T = ChatActionResponse>(
-  path: string,
-  confirmVerb: string,
-  body: { node_ip: string; name: string } & Record<string, unknown>,
-): Promise<T> {
-  const confirm = `${confirmVerb}:${body.node_ip}:${fullName(body.name)}`
-  const res = await fetch(withBase(path), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify({ ...body, confirm }),
-  })
-  const data = (await res.json().catch(() => ({ error: 'HTTP ' + res.status }))) as Record<
-    string,
-    unknown
-  >
-  if (!res.ok) {
-    const msg =
-      (typeof data.refused === 'string' && data.refused) ||
-      (typeof data.error === 'string' && data.error) ||
-      'HTTP ' + res.status
-    throw new Error(msg)
-  }
-  return data as T
+  if (prefix) setRuntimePrefix(prefix)
 }
 
 export async function fetchChatHistory(
@@ -95,25 +63,47 @@ export async function fetchSubagentHistory(
   return apiGet<SubagentHistoryResponse>('/api/kore/chat/subagent?' + qs.toString())
 }
 
+export interface SendChatMessageOpts {
+  pane?: string
+  attachments?: ChatAttachmentPayload[]
+  model?: string
+  effort?: string
+  runtime_mode?: RuntimeMode | string
+  interaction_mode?: InteractionMode | string
+  service_tier?: string
+  commandId?: string
+}
+
 export async function sendChatMessage(
   nodeIp: string,
   name: string,
   text: string,
-  pane?: string,
+  paneOrOpts?: string | SendChatMessageOpts,
 ): Promise<ChatActionResponse> {
-  const body: { node_ip: string; name: string; text: string; pane?: string } = {
-    node_ip: nodeIp,
-    name,
-    text,
-  }
-  if (pane) body.pane = pane
-  return chatPost<ChatActionResponse>('/api/kore/chat/send', 'chat-send', body)
+  const opts: SendChatMessageOpts =
+    typeof paneOrOpts === 'string' ? { pane: paneOrOpts } : paneOrOpts || {}
+  const payload: Record<string, unknown> = { text }
+  if (opts.pane) payload.pane = opts.pane
+  if (opts.attachments && opts.attachments.length > 0) payload.attachments = opts.attachments
+  if (opts.model) payload.model = opts.model
+  if (opts.effort) payload.effort = opts.effort
+  if (opts.runtime_mode) payload.runtime_mode = opts.runtime_mode
+  if (opts.interaction_mode) payload.interaction_mode = opts.interaction_mode
+  if (opts.service_tier) payload.service_tier = opts.service_tier
+  return dispatchCommand<ChatActionResponse>('chat.send', nodeIp, name, payload, {
+    commandId: opts.commandId,
+  })
 }
 
-export async function cancelChatTurn(nodeIp: string, name: string): Promise<ChatActionResponse> {
-  return chatPost<ChatActionResponse>('/api/kore/chat/cancel', 'chat-cancel', {
-    node_ip: nodeIp,
-    name,
+export async function cancelChatTurn(
+  nodeIp: string,
+  name: string,
+  opts: { force?: boolean; commandId?: string } = {},
+): Promise<ChatActionResponse> {
+  const payload: Record<string, unknown> = {}
+  if (opts.force) payload.force = true
+  return dispatchCommand<ChatActionResponse>('chat.cancel', nodeIp, name, payload, {
+    commandId: opts.commandId,
   })
 }
 
@@ -121,26 +111,24 @@ export async function respondChatPermission(
   nodeIp: string,
   name: string,
   requestId: string,
-  decision: string,
+  decision: PermissionDecision | string,
   optionId?: string,
   feedback?: string,
+  answers?: Record<string, unknown>,
+  opts: { pane?: string; interrupt?: boolean; commandId?: string } = {},
 ): Promise<ChatActionResponse> {
-  const body: {
-    node_ip: string
-    name: string
-    request_id: string
-    decision: string
-    option_id?: string
-    feedback?: string
-  } = {
-    node_ip: nodeIp,
-    name,
+  const payload: Record<string, unknown> = {
     request_id: requestId,
     decision,
   }
-  if (optionId) body.option_id = optionId
-  if (feedback && feedback.trim()) body.feedback = feedback.trim()
-  return chatPost<ChatActionResponse>('/api/kore/chat/permission', 'chat-permission', body)
+  if (optionId) payload.option_id = optionId
+  if (feedback && feedback.trim()) payload.feedback = feedback.trim()
+  if (answers && Object.keys(answers).length > 0) payload.answers = answers
+  if (opts.pane) payload.pane = opts.pane
+  if (typeof opts.interrupt === 'boolean') payload.interrupt = opts.interrupt
+  return dispatchCommand<ChatActionResponse>('chat.permission', nodeIp, name, payload, {
+    commandId: opts.commandId,
+  })
 }
 
 export async function handoffSession(
@@ -149,21 +137,94 @@ export async function handoffSession(
   targetRuntime: SessionRuntime,
   mode: 'resume' | 'fork' | 'takeover' | string,
   newName?: string,
+  opts: { commandId?: string } = {},
 ): Promise<ChatActionResponse> {
-  const body: {
-    node_ip: string
-    name: string
-    target_runtime: SessionRuntime
-    mode: string
-    new_name?: string
-  } = {
-    node_ip: nodeIp,
-    name,
+  const payload: Record<string, unknown> = {
     target_runtime: targetRuntime,
     mode,
   }
-  if (newName) body.new_name = newName
-  return chatPost<ChatActionResponse>('/api/kore/chat/handoff', 'chat-handoff', body)
+  if (newName) payload.new_name = newName
+  return dispatchCommand<ChatActionResponse>('chat.handoff', nodeIp, name, payload, {
+    commandId: opts.commandId,
+  })
+}
+
+export async function setChatMode(
+  nodeIp: string,
+  name: string,
+  opts: {
+    runtime_mode?: RuntimeMode | string
+    interaction_mode?: InteractionMode | string
+    commandId?: string
+  },
+): Promise<ChatActionResponse> {
+  const payload: Record<string, unknown> = {}
+  if (opts.runtime_mode) payload.runtime_mode = opts.runtime_mode
+  if (opts.interaction_mode) payload.interaction_mode = opts.interaction_mode
+  return dispatchCommand<ChatActionResponse>('chat.set_mode', nodeIp, name, payload, {
+    commandId: opts.commandId,
+  })
+}
+
+export async function setChatModel(
+  nodeIp: string,
+  name: string,
+  opts: {
+    model?: string
+    effort?: string
+    service_tier?: string
+    commandId?: string
+  },
+): Promise<ChatActionResponse> {
+  const payload: Record<string, unknown> = {}
+  if (opts.model) payload.model = opts.model
+  if (opts.effort) payload.effort = opts.effort
+  if (opts.service_tier) payload.service_tier = opts.service_tier
+  return dispatchCommand<ChatActionResponse>('chat.set_model', nodeIp, name, payload, {
+    commandId: opts.commandId,
+  })
+}
+
+export async function compactChatSession(
+  nodeIp: string,
+  name: string,
+  instructions?: string,
+  opts: { commandId?: string } = {},
+): Promise<ChatActionResponse> {
+  const payload: Record<string, unknown> = {}
+  if (instructions && instructions.trim()) payload.instructions = instructions.trim()
+  return dispatchCommand<ChatActionResponse>('chat.compact', nodeIp, name, payload, {
+    commandId: opts.commandId,
+  })
+}
+
+export async function steerChatTurn(
+  nodeIp: string,
+  name: string,
+  text: string,
+  interrupt = false,
+  pane?: string,
+  opts: { commandId?: string } = {},
+): Promise<ChatActionResponse> {
+  const payload: Record<string, unknown> = {
+    text,
+    interrupt,
+  }
+  if (pane) payload.pane = pane
+  return dispatchCommand<ChatActionResponse>('chat.steer', nodeIp, name, payload, {
+    commandId: opts.commandId,
+  })
+}
+
+export async function fetchChatModels(
+  nodeIp: string,
+  name: string,
+): Promise<ChatModelsResponse> {
+  const qs = new URLSearchParams()
+  qs.set('node_ip', nodeIp)
+  qs.set('ip', nodeIp)
+  qs.set('name', name)
+  return apiGet<ChatModelsResponse>('/api/kore/chat/models?' + qs.toString())
 }
 
 export interface ChatQueueResponse {
@@ -184,16 +245,19 @@ export async function enqueueChatMessage(
   nodeIp: string,
   name: string,
   text: string,
-  opts: { pane?: string; mode?: 'queue' | 'steer' } = {},
+  opts: { pane?: string; mode?: 'queue' | 'steer'; commandId?: string } = {},
 ): Promise<ChatQueueResponse> {
-  return chatPost<ChatQueueResponse>('/api/kore/chat/queue', 'chat-queue', {
-    node_ip: nodeIp,
+  return dispatchCommand<ChatQueueResponse>(
+    'queue.enqueue',
+    nodeIp,
     name,
-    op: 'enqueue',
-    text,
-    ...(opts.pane ? { pane: opts.pane } : {}),
-    ...(opts.mode ? { mode: opts.mode } : {}),
-  })
+    {
+      text,
+      ...(opts.pane ? { pane: opts.pane } : {}),
+      ...(opts.mode ? { mode: opts.mode } : {}),
+    },
+    { commandId: opts.commandId },
+  )
 }
 
 export async function updateQueuedChatMessage(
@@ -201,27 +265,35 @@ export async function updateQueuedChatMessage(
   name: string,
   itemId: string,
   text: string,
+  opts: { commandId?: string } = {},
 ): Promise<ChatQueueResponse> {
-  return chatPost<ChatQueueResponse>('/api/kore/chat/queue', 'chat-queue', {
-    node_ip: nodeIp,
+  return dispatchCommand<ChatQueueResponse>(
+    'queue.update',
+    nodeIp,
     name,
-    op: 'update',
-    item_id: itemId,
-    text,
-  })
+    {
+      item_id: itemId,
+      text,
+    },
+    { commandId: opts.commandId },
+  )
 }
 
 export async function deleteQueuedChatMessage(
   nodeIp: string,
   name: string,
   itemId: string,
+  opts: { commandId?: string } = {},
 ): Promise<ChatQueueResponse> {
-  return chatPost<ChatQueueResponse>('/api/kore/chat/queue', 'chat-queue', {
-    node_ip: nodeIp,
+  return dispatchCommand<ChatQueueResponse>(
+    'queue.delete',
+    nodeIp,
     name,
-    op: 'delete',
-    item_id: itemId,
-  })
+    {
+      item_id: itemId,
+    },
+    { commandId: opts.commandId },
+  )
 }
 
 export async function moveQueuedChatMessage(
@@ -229,41 +301,47 @@ export async function moveQueuedChatMessage(
   name: string,
   itemId: string,
   direction: 'up' | 'down',
+  opts: { commandId?: string } = {},
 ): Promise<ChatQueueResponse> {
-  return chatPost<ChatQueueResponse>('/api/kore/chat/queue', 'chat-queue', {
-    node_ip: nodeIp,
+  return dispatchCommand<ChatQueueResponse>(
+    'queue.move',
+    nodeIp,
     name,
-    op: 'move',
-    item_id: itemId,
-    direction,
-  })
+    {
+      item_id: itemId,
+      direction,
+    },
+    { commandId: opts.commandId },
+  )
 }
 
 export async function clearQueuedChatMessages(
   nodeIp: string,
   name: string,
+  opts: { commandId?: string } = {},
 ): Promise<ChatQueueResponse> {
-  return chatPost<ChatQueueResponse>('/api/kore/chat/queue', 'chat-queue', {
-    node_ip: nodeIp,
-    name,
-    op: 'clear',
+  return dispatchCommand<ChatQueueResponse>('queue.clear', nodeIp, name, {}, {
+    commandId: opts.commandId,
   })
 }
 
 export async function steerChatNow(
   nodeIp: string,
   name: string,
-  opts: { itemId?: string; text?: string; pane?: string; interrupt?: boolean },
+  opts: { itemId?: string; text?: string; pane?: string; interrupt?: boolean; commandId?: string },
 ): Promise<ChatQueueResponse> {
-  return chatPost<ChatQueueResponse>('/api/kore/chat/queue', 'chat-queue', {
-    node_ip: nodeIp,
+  return dispatchCommand<ChatQueueResponse>(
+    'queue.steer_now',
+    nodeIp,
     name,
-    op: 'steer_now',
-    ...(opts.itemId ? { item_id: opts.itemId } : {}),
-    ...(opts.text !== undefined ? { text: opts.text } : {}),
-    ...(opts.pane ? { pane: opts.pane } : {}),
-    ...(opts.interrupt ? { interrupt: true } : {}),
-  })
+    {
+      ...(opts.itemId ? { item_id: opts.itemId } : {}),
+      ...(opts.text !== undefined ? { text: opts.text } : {}),
+      ...(opts.pane ? { pane: opts.pane } : {}),
+      ...(opts.interrupt ? { interrupt: true } : {}),
+    },
+    { commandId: opts.commandId },
+  )
 }
 
 // ---- Real-time subscription (WS chat_sub with adaptive HTTP delta polling fallback) ------------
@@ -356,6 +434,10 @@ export function subscribeChat(
           resp.prompt_screen !== undefined ||
           resp.context_pct !== undefined ||
           typeof resp.permission_mode === 'string' ||
+          typeof resp.runtime_mode === 'string' ||
+          typeof resp.interaction_mode === 'string' ||
+          typeof resp.model === 'string' ||
+          typeof resp.effort === 'string' ||
           resp.away !== undefined ||
           typeof resp.binding_source === 'string' ||
           Array.isArray(resp.subagents)

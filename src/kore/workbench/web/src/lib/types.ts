@@ -1,6 +1,7 @@
 // Shapes returned by the kore board backend (/api/kore/roster etc.).
 
 export type SessionState = 'busy' | 'waiting' | 'idle' | 'tmux_only' | 'dead' | string
+export type Provider = 'claude' | 'agy' | 'codex' | 'acp' | 'shell'
 
 export interface Session {
   name: string
@@ -24,7 +25,7 @@ export interface Session {
   title?: string // active pane title
   live_cwd?: string // active pane's current directory (fresh, unlike cwd)
   // multi-agent / structured chat metadata
-  provider?: 'claude' | 'agy' | 'codex' | 'shell' | string
+  provider?: Provider | string
   runtime?: 'tmux' | 'structured' | 'native-pty' | string
   default_view?: 'terminal' | 'chat'
   provider_session_id?: string

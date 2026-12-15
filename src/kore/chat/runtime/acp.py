@@ -238,14 +238,39 @@ def _resolve_permission_outcome(
     option_id: str = "",
     outcome: dict[str, Any] | None = None,
     feedback: str = "",
+    answers: dict[str, Any] | None = None,
+    interrupt: bool = False,
 ) -> dict[str, Any]:
     """Build an ACP ``RequestPermissionOutcome`` dict."""
     fb = (feedback or "").strip()
+    if not fb and isinstance(answers, dict) and answers:
+        vals: list[str] = []
+        for v in answers.values():
+            if isinstance(v, list):
+                vals.extend(str(x) for x in v if str(x).strip())
+            elif isinstance(v, dict) and isinstance(v.get("answers"), list):
+                vals.extend(str(x) for x in v["answers"] if str(x).strip())
+            elif v is not None and str(v).strip():
+                vals.append(str(v).strip())
+        if vals:
+            fb = ", ".join(vals)
+            if not option_id and len(vals) == 1:
+                # Match single answer against optionId or option label if possible.
+                ans_low = vals[0].lower()
+                for opt in options:
+                    oid = str(opt.get("optionId", ""))
+                    lbl = str(opt.get("label") or opt.get("name") or "").strip().lower()
+                    if oid and (oid.lower() == ans_low or lbl == ans_low):
+                        option_id = oid
+                        break
 
     def _with_feedback(res: dict[str, Any]) -> dict[str, Any]:
         if fb and "feedback" not in res:
             res = dict(res)
             res["feedback"] = fb
+        if isinstance(answers, dict) and answers and "answers" not in res:
+            res = dict(res)
+            res["answers"] = dict(answers)
         return res
 
     if isinstance(outcome, dict) and outcome.get("outcome"):
@@ -253,7 +278,8 @@ def _resolve_permission_outcome(
     if option_id:
         return _with_feedback({"outcome": "selected", "optionId": option_id})
 
-    norm = (decision or "").strip().lower()
+    raw_dec = (decision or "").strip()
+    norm = raw_dec.lower().replace("-", "_")
     if not norm:
         if fb:
             for opt in options:
@@ -271,21 +297,42 @@ def _resolve_permission_outcome(
     # Exact optionId match first.
     for opt in options:
         oid = str(opt.get("optionId", ""))
-        if oid and oid.lower() == norm:
+        if oid and oid.lower() == raw_dec.lower():
             return _with_feedback({"outcome": "selected", "optionId": oid})
 
     # Exact option label/name match (supports answering interaction questions by label).
     for opt in options:
         oid = str(opt.get("optionId", ""))
         label = str(opt.get("label") or opt.get("name") or "").strip().lower()
-        if oid and label and label == norm:
+        if oid and label and label == raw_dec.lower():
             return _with_feedback({"outcome": "selected", "optionId": oid})
 
-    approve_words = {"approve", "approved", "allow", "allow_once", "allow_always", "yes", "ok", "accept"}
-    deny_words = {"deny", "denied", "reject", "reject_once", "reject_always", "no", "decline"}
+    approve_words = {
+        "approve",
+        "approved",
+        "allow",
+        "allow_once",
+        "allow_always",
+        "yes",
+        "ok",
+        "accept",
+        "acceptforsession",
+        "accept_for_session",
+        "acceptalways",
+        "accept_always",
+    }
+    deny_words = {
+        "deny",
+        "denied",
+        "reject",
+        "reject_once",
+        "reject_always",
+        "no",
+        "decline",
+    }
 
     if norm in approve_words:
-        want_always = "always" in norm
+        want_always = ("always" in norm) or ("session" in norm)
         preferred_kinds = ("allow_always", "allow_once") if want_always else ("allow_once", "allow_always")
         for kind in preferred_kinds:
             for opt in options:
@@ -299,6 +346,8 @@ def _resolve_permission_outcome(
         return _with_feedback({"outcome": "cancelled"})
 
     if norm in deny_words:
+        if interrupt:
+            return _with_feedback({"outcome": "cancelled"})
         want_always = "always" in norm
         preferred_kinds = ("reject_always", "reject_once") if want_always else ("reject_once", "reject_always")
         for kind in preferred_kinds:
@@ -788,6 +837,44 @@ def translate_acp_update(
                 detail=f"mode: {mode_id}" if mode_id else "mode updated",
             )
         )
+    elif kind == "config_option_update":
+        cfg_opts = update.get("configOptions") if isinstance(update.get("configOptions"), list) else []
+        events.append(
+            make_event(
+                "status",
+                session_id=sid,
+                seq=_seq(),
+                provider=provider,
+                state="config",
+                config_options=cfg_opts,
+                detail="config updated",
+            )
+        )
+    elif kind == "available_commands_update":
+        cmds = update.get("availableCommands") if isinstance(update.get("availableCommands"), list) else []
+        events.append(
+            make_event(
+                "status",
+                session_id=sid,
+                seq=_seq(),
+                provider=provider,
+                state="commands",
+                available_commands=cmds,
+                detail="commands updated",
+            )
+        )
+    elif kind == "session_info_update":
+        events.append(
+            make_event(
+                "status",
+                session_id=sid,
+                seq=_seq(),
+                provider=provider,
+                state="session_info",
+                title=update.get("title"),
+                detail=str(update.get("title") or "session info updated"),
+            )
+        )
     elif kind == "usage_update":
         usage_obj = update.get("usage") if isinstance(update.get("usage"), dict) else {}
         cost_obj = update.get("cost") if isinstance(update.get("cost"), dict) else {}
@@ -845,6 +932,15 @@ def _build_prompt_blocks(text: str, attachments: list[dict[str, Any]] | None = N
         atype = att.get("type")
         if atype in ("text", "image", "audio", "resource", "resource_link"):
             blocks.append(dict(att))
+        elif att.get("data") or att.get("base64"):
+            mime = str(att.get("mimeType") or att.get("mime_type") or "image/png")
+            blocks.append(
+                {
+                    "type": "image" if mime.startswith("image/") else "resource",
+                    "data": str(att.get("data") or att.get("base64")),
+                    "mimeType": mime,
+                }
+            )
         elif "path" in att:
             blocks.append(
                 {
@@ -861,13 +957,40 @@ def _build_prompt_blocks(text: str, attachments: list[dict[str, Any]] | None = N
     return blocks
 
 
+def _resolve_acp_command(
+    command: list[str] | None,
+    *,
+    provider: str = "antigravity",
+    binary: str = "",
+    args: list[str] | None = None,
+) -> list[str]:
+    """Build ACP launch argv without unconditionally forcing ``acp --stdio`` on custom CLIs."""
+    if command is not None and len(command) > 0:
+        return list(command)
+    clean_args = [str(a) for a in (args or []) if str(a)]
+    clean_bin = (binary or "").strip()
+    prov = (provider or "antigravity").strip().lower()
+    if prov == "acp":
+        if clean_bin:
+            return [clean_bin, *clean_args] if clean_args else [clean_bin, "acp"]
+        if clean_args:
+            return list(clean_args)
+        return ["acp"]
+    exe = clean_bin or "agy"
+    if clean_args:
+        return [exe, *clean_args]
+    return [exe, "acp", "--stdio"]
+
+
 class AcpClient:
-    """JSON-RPC 2.0 over stdio client for ACP v1 servers (such as ``agy acp --stdio``)."""
+    """JSON-RPC 2.0 over stdio client for ACP v1/v2 servers."""
 
     def __init__(
         self,
         command: list[str] | None = None,
         *,
+        binary: str = "",
+        args: list[str] | None = None,
         cwd: str | None = None,
         env: dict[str, str] | None = None,
         provider: str = "antigravity",
@@ -876,7 +999,7 @@ class AcpClient:
         on_stderr: Callable[[str], None] | None = None,
         default_permission_timeout: float = 300.0,
     ) -> None:
-        self.command = list(command) if command else ["agy", "acp", "--stdio"]
+        self.command = _resolve_acp_command(command, provider=provider, binary=binary, args=args)
         self.cwd = cwd
         self.env = dict(env) if env is not None else None
         self.provider = provider
@@ -1250,6 +1373,8 @@ class AcpClient:
         option_id: str = "",
         outcome: dict[str, Any] | None = None,
         feedback: str = "",
+        answers: dict[str, Any] | None = None,
+        interrupt: bool = False,
     ) -> bool:
         """Resolve an awaiting ``session/request_permission`` and send JSON-RPC response."""
         with self._state_lock:
@@ -1266,6 +1391,8 @@ class AcpClient:
             option_id=option_id,
             outcome=outcome,
             feedback=feedback,
+            answers=answers,
+            interrupt=interrupt,
         )
         pending.event.set()
         return True
@@ -1379,6 +1506,41 @@ class AcpClient:
         res = self.call("session/prompt", params, timeout=timeout)
         return res if isinstance(res, dict) else {}
 
+    def session_set_mode(
+        self,
+        session_id: str,
+        mode_id: str,
+        *,
+        timeout: float = 15.0,
+    ) -> dict[str, Any]:
+        res = self.call("session/set_mode", {"sessionId": session_id, "modeId": mode_id}, timeout=timeout)
+        return res if isinstance(res, dict) else {}
+
+    def session_set_model(
+        self,
+        session_id: str,
+        model_id: str,
+        *,
+        timeout: float = 15.0,
+    ) -> dict[str, Any]:
+        res = self.call("session/set_model", {"sessionId": session_id, "modelId": model_id}, timeout=timeout)
+        return res if isinstance(res, dict) else {}
+
+    def session_set_config_option(
+        self,
+        session_id: str,
+        config_id: str,
+        value: Any,
+        *,
+        timeout: float = 15.0,
+    ) -> dict[str, Any]:
+        res = self.call(
+            "session/set_config_option",
+            {"sessionId": session_id, "configId": config_id, "value": value},
+            timeout=timeout,
+        )
+        return res if isinstance(res, dict) else {}
+
     def session_cancel(self, session_id: str) -> None:
         """Send ``session/cancel`` notification and release pending permission waits."""
         with self._state_lock:
@@ -1459,7 +1621,12 @@ class AcpSession:
         cwd: str,
         *,
         command: list[str] | None = None,
+        binary: str = "",
+        args: list[str] | None = None,
         provider: str = "antigravity",
+        runtime_mode: str = "",
+        interaction_mode: str = "default",
+        model: str = "",
         on_event: Callable[[dict[str, Any]], None] | None = None,
         env: dict[str, str] | None = None,
         init_timeout: float = 15.0,
@@ -1472,14 +1639,28 @@ class AcpSession:
         self.session_id: str = ""
         self.init_result: dict[str, Any] = {}
         self.session_info: dict[str, Any] = {}
+        self.available_modes: list[dict[str, Any]] = []
+        self.current_mode_id: str = ""
+        self.available_models: list[dict[str, Any]] = []
+        self.current_model_id: str = (model or "").strip()
+        self.config_options: list[dict[str, Any]] = []
+        self.available_commands: list[dict[str, Any]] = []
+        self.runtime_mode: str = (runtime_mode or "").strip()
+        inter = (interaction_mode or "default").strip().lower()
+        self.interaction_mode: str = inter if inter in ("default", "plan") else "default"
+        self.effort: str = ""
+        self.service_tier: str = ""
         self._busy = False
         self._lock = threading.Lock()
         self.client = AcpClient(
             command=command,
+            binary=binary,
+            args=args,
             cwd=cwd,
             env=env,
             provider=provider,
             on_event=self._handle_client_event,
+            on_notification=self._handle_notification,
             default_permission_timeout=default_permission_timeout,
         )
 
@@ -1499,9 +1680,156 @@ class AcpSession:
     def capabilities(self) -> dict[str, Any]:
         return dict(self.client.capabilities)
 
+    @property
+    def model(self) -> str:
+        return self.current_model_id
+
     def _handle_client_event(self, ev: dict[str, Any]) -> None:
         if self._user_on_event is not None:
             self._user_on_event(ev)
+
+    def _emit_status(self, state: str, detail: str = "") -> None:
+        self._handle_client_event(
+            make_event(
+                "status",
+                session_id=self.session_id,
+                seq=self.client._next_seq(),
+                provider=self.provider,
+                state=state,
+                detail=detail or None,
+                mode=self.current_mode_id or None,
+                runtime_mode=self.runtime_mode or None,
+                interaction_mode=self.interaction_mode or None,
+                model=self.current_model_id or None,
+                effort=self.effort or None,
+                service_tier=self.service_tier or None,
+            )
+        )
+
+    def _ingest_session_metadata(self, data: dict[str, Any]) -> None:
+        if not isinstance(data, dict):
+            return
+        modes_field = data.get("modes")
+        if isinstance(modes_field, dict):
+            avail = modes_field.get("availableModes") or modes_field.get("available_modes")
+            if isinstance(avail, list):
+                self.available_modes = [dict(m) for m in avail if isinstance(m, dict)]
+            cur_mode = modes_field.get("currentModeId") or modes_field.get("current_mode_id")
+            if isinstance(cur_mode, str) and cur_mode:
+                self.current_mode_id = cur_mode
+        elif isinstance(modes_field, list):
+            self.available_modes = [dict(m) for m in modes_field if isinstance(m, dict)]
+
+        models_field = data.get("models")
+        if isinstance(models_field, dict):
+            avail = models_field.get("availableModels") or models_field.get("available_models")
+            if isinstance(avail, list):
+                self.available_models = [dict(m) for m in avail if isinstance(m, dict)]
+            cur_model = models_field.get("currentModelId") or models_field.get("current_model_id")
+            if isinstance(cur_model, str) and cur_model:
+                self.current_model_id = cur_model
+        elif isinstance(models_field, list):
+            self.available_models = [dict(m) for m in models_field if isinstance(m, dict)]
+
+        cfg_opts = data.get("configOptions")
+        if isinstance(cfg_opts, list):
+            self.config_options = [dict(c) for c in cfg_opts if isinstance(c, dict)]
+
+        avail_cmds = data.get("availableCommands")
+        if isinstance(avail_cmds, list):
+            self.available_commands = [dict(c) for c in avail_cmds if isinstance(c, dict)]
+
+    def _merge_config_options(self, incoming: list[Any]) -> None:
+        if not incoming:
+            return
+        by_id: dict[str, dict[str, Any]] = {}
+        order: list[str] = []
+        for opt in self.config_options:
+            if isinstance(opt, dict):
+                cid = str(opt.get("id") or opt.get("configId") or "")
+                if cid:
+                    by_id[cid] = dict(opt)
+                    order.append(cid)
+        for opt in incoming:
+            if not isinstance(opt, dict):
+                continue
+            cid = str(opt.get("id") or opt.get("configId") or "")
+            if cid:
+                if cid not in by_id:
+                    order.append(cid)
+                merged = dict(by_id.get(cid) or {})
+                merged.update(opt)
+                by_id[cid] = merged
+        self.config_options = [by_id[cid] for cid in order if cid in by_id]
+
+    def _handle_notification(self, method: str, params: dict[str, Any]) -> None:
+        if method != "session/update" or not isinstance(params, dict):
+            return
+        update = params.get("update") if isinstance(params.get("update"), dict) else params
+        kind = str(update.get("sessionUpdate") or update.get("type") or "")
+        if kind == "current_mode_update":
+            mode_id = str(update.get("currentModeId") or update.get("modeId") or "").strip()
+            if mode_id:
+                self.current_mode_id = mode_id
+                if "plan" in mode_id.lower():
+                    self.interaction_mode = "plan"
+        elif kind == "config_option_update":
+            cfg_opts = update.get("configOptions")
+            if isinstance(cfg_opts, list):
+                self._merge_config_options(cfg_opts)
+        elif kind == "available_commands_update":
+            cmds = update.get("availableCommands")
+            if isinstance(cmds, list):
+                self.available_commands = [dict(c) for c in cmds if isinstance(c, dict)]
+        elif kind == "session_info_update":
+            for k, v in update.items():
+                if k not in ("sessionUpdate", "type"):
+                    self.session_info[k] = v
+
+    def _match_advertised_mode(self, runtime_mode: str, interaction_mode: str) -> str:
+        """Pick the best matching advertised modeId, or map canonical T3 mode."""
+        if interaction_mode == "plan":
+            candidates = ("plan", "architect", "planning")
+        else:
+            low = (runtime_mode or "").strip().lower().replace("_", "-")
+            if low in ("full-access", "full-auto", "bypasspermissions", "bypass", "yolo"):
+                candidates = ("yolo", "full-access", "full_access", "bypassPermissions", "bypass", "auto-approve")
+            elif low == "auto":
+                candidates = ("auto", "auto-edit", "acceptEdits", "code")
+            elif low in ("auto-accept-edits", "auto-edit", "acceptedits", "accept-edits"):
+                candidates = ("acceptEdits", "auto-edit", "auto_edit", "auto-accept-edits", "edit")
+            elif low in ("approval-required", "default", "suggest", "ask"):
+                candidates = ("default", "ask", "approval-required", "supervised", "manual")
+            else:
+                candidates = (runtime_mode,) if runtime_mode else ("default",)
+
+        avail_ids: list[str] = []
+        for m in self.available_modes:
+            mid = str(m.get("id") or m.get("modeId") or "").strip()
+            if mid:
+                avail_ids.append(mid)
+
+        if avail_ids:
+            avail_lower = {mid.lower(): mid for mid in avail_ids}
+            for cand in candidates:
+                if cand.lower() in avail_lower:
+                    return avail_lower[cand.lower()]
+            for cand in candidates:
+                cl = cand.lower()
+                for mid in avail_ids:
+                    if cl in mid.lower():
+                        return mid
+        return candidates[0] if candidates else "default"
+
+    def _find_config_option_id(self, category_or_names: tuple[str, ...]) -> str:
+        targets = {n.lower() for n in category_or_names}
+        for opt in self.config_options:
+            cid = str(opt.get("id") or opt.get("configId") or "").strip()
+            cat = str(opt.get("category") or "").strip().lower()
+            name = str(opt.get("name") or "").strip().lower()
+            if cid and (cid.lower() in targets or cat in targets or name in targets):
+                return cid
+        return ""
 
     def start(
         self,
@@ -1533,13 +1861,198 @@ class AcpSession:
             )
             self.session_id = str(res.get("sessionId") or "")
 
-        self.session_info = res
+        self.session_info = dict(res)
+        self._ingest_session_metadata(res)
+        if self.runtime_mode or self.interaction_mode == "plan":
+            try:
+                self.set_mode(runtime_mode=self.runtime_mode, interaction_mode=self.interaction_mode)
+            except Exception:
+                pass
+        if self.current_model_id and self.current_model_id != str(
+            (res.get("models") or {}).get("currentModelId") if isinstance(res.get("models"), dict) else ""
+        ):
+            try:
+                self.set_model(self.current_model_id)
+            except Exception:
+                pass
         return {
             "session_id": self.session_id,
             "capabilities": self.capabilities,
             "agent_info": dict(self.client.agent_info),
             "session_info": dict(res),
+            "available_modes": list(self.available_modes),
+            "available_models": list(self.available_models),
+            "config_options": list(self.config_options),
+            "available_commands": list(self.available_commands),
+            "current_mode_id": self.current_mode_id,
+            "current_model_id": self.current_model_id,
         }
+
+    def set_mode(
+        self,
+        runtime_mode: str = "",
+        interaction_mode: str = "",
+        *,
+        timeout: float = 15.0,
+    ) -> dict[str, Any]:
+        """Switch ACP session mode via ``session/set_mode`` or ``session/set_config_option``."""
+        with self._lock:
+            if runtime_mode:
+                self.runtime_mode = runtime_mode.strip()
+            if interaction_mode:
+                inter = interaction_mode.strip().lower()
+                if inter in ("default", "plan"):
+                    self.interaction_mode = inter
+            target_mode = self._match_advertised_mode(self.runtime_mode, self.interaction_mode)
+
+        applied = False
+        if self.session_id and self.alive:
+            try:
+                self.client.session_set_mode(self.session_id, target_mode, timeout=timeout)
+                self.current_mode_id = target_mode
+                applied = True
+            except AcpError:
+                cfg_id = self._find_config_option_id(("mode", "approval_mode", "permission_mode"))
+                if cfg_id:
+                    try:
+                        res = self.client.session_set_config_option(
+                            self.session_id, cfg_id, target_mode, timeout=timeout
+                        )
+                        if isinstance(res.get("configOptions"), list):
+                            self._merge_config_options(res["configOptions"])
+                        self.current_mode_id = target_mode
+                        applied = True
+                    except AcpError:
+                        applied = False
+        self._emit_status("busy" if self._busy else "idle", f"mode: {target_mode}")
+        return {
+            "ok": True,
+            "mode_id": target_mode,
+            "runtime_mode": self.runtime_mode,
+            "interaction_mode": self.interaction_mode,
+            "applied": applied,
+        }
+
+    def set_model(
+        self,
+        model: str = "",
+        *,
+        effort: str = "",
+        service_tier: str = "",
+        timeout: float = 15.0,
+    ) -> dict[str, Any]:
+        """Switch ACP session model via ``session/set_model`` or ``session/set_config_option``."""
+        clean_model = (model or "").strip()
+        with self._lock:
+            if clean_model:
+                self.current_model_id = clean_model
+            if effort:
+                self.effort = effort.strip()
+            if service_tier:
+                self.service_tier = service_tier.strip()
+
+        applied = False
+        if clean_model and self.session_id and self.alive:
+            try:
+                self.client.session_set_model(self.session_id, clean_model, timeout=timeout)
+                applied = True
+            except AcpError:
+                cfg_id = self._find_config_option_id(("model",))
+                if cfg_id:
+                    try:
+                        res = self.client.session_set_config_option(
+                            self.session_id, cfg_id, clean_model, timeout=timeout
+                        )
+                        if isinstance(res.get("configOptions"), list):
+                            self._merge_config_options(res["configOptions"])
+                        applied = True
+                    except AcpError:
+                        applied = False
+        self._emit_status("busy" if self._busy else "idle", f"model: {self.current_model_id or 'default'}")
+        return {
+            "ok": True,
+            "model": self.current_model_id,
+            "effort": self.effort,
+            "service_tier": self.service_tier,
+            "applied": applied,
+        }
+
+    def list_models(self) -> list[dict[str, Any]]:
+        """Return models advertised by the ACP agent (from session metadata or configOptions)."""
+        models: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in self.available_models:
+            mid = str(item.get("modelId") or item.get("id") or item.get("name") or "").strip()
+            if mid and mid not in seen:
+                seen.add(mid)
+                models.append({
+                    "id": mid,
+                    "label": str(item.get("name") or item.get("label") or mid),
+                    "provider": self.provider,
+                    **{k: v for k, v in item.items() if k not in ("id", "label", "provider")},
+                })
+        if not models:
+            for opt in self.config_options:
+                if str(opt.get("category") or opt.get("id") or "").strip().lower() == "model":
+                    for choice in opt.get("options") or []:
+                        if isinstance(choice, dict):
+                            mid = str(choice.get("value") or choice.get("id") or "").strip()
+                            if mid and mid not in seen:
+                                seen.add(mid)
+                                models.append({
+                                    "id": mid,
+                                    "label": str(choice.get("name") or choice.get("label") or mid),
+                                    "provider": self.provider,
+                                })
+        if self.current_model_id and self.current_model_id not in seen:
+            models.append({"id": self.current_model_id, "label": self.current_model_id, "provider": self.provider})
+        return models
+
+    def send(
+        self,
+        text: str,
+        *,
+        attachments: list[dict[str, Any]] | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        runtime_mode: str | None = None,
+        interaction_mode: str | None = None,
+        service_tier: str | None = None,
+        timeout: float = 600.0,
+    ) -> dict[str, Any]:
+        """Apply optional per-turn mode/model changes and run ``session/prompt``."""
+        if (runtime_mode and runtime_mode != self.runtime_mode) or (
+            interaction_mode and interaction_mode != self.interaction_mode
+        ):
+            self.set_mode(runtime_mode=runtime_mode or "", interaction_mode=interaction_mode or "")
+        if (model and model != self.current_model_id) or (effort and effort != self.effort) or (
+            service_tier and service_tier != self.service_tier
+        ):
+            self.set_model(model=model or "", effort=effort or "", service_tier=service_tier or "")
+        return self.prompt(text, attachments=attachments, timeout=timeout)
+
+    def compact(self, instructions: str = "", *, timeout: float = 600.0) -> dict[str, Any]:
+        """Send ``/compact`` prompt to the ACP agent."""
+        extra = (instructions or "").strip()
+        cmd = f"/compact {extra}" if extra else "/compact"
+        res = self.prompt(cmd, timeout=timeout)
+        return {"ok": True, "command": cmd, "result": res}
+
+    def steer(
+        self,
+        text: str,
+        *,
+        interrupt: bool = False,
+        attachments: list[dict[str, Any]] | None = None,
+        timeout: float = 600.0,
+    ) -> dict[str, Any]:
+        """Cancel active ACP prompt (if busy or requested) and send a steering prompt."""
+        cancelled = False
+        if self._busy or interrupt:
+            self.cancel()
+            cancelled = True
+        res = self.prompt(text, attachments=attachments, timeout=timeout)
+        return {"ok": True, "mode": "cancel_and_send", "cancelled": cancelled, "result": res}
 
     def prompt(
         self,
@@ -1633,9 +2146,14 @@ class AcpSession:
             with self._lock:
                 self._busy = False
 
-    def cancel(self) -> None:
+    def cancel(self, *, force: bool = False) -> None:
         if self.session_id:
             self.client.session_cancel(self.session_id)
+        if force and self.client._proc is not None and self.client._proc.poll() is None:
+            try:
+                self.client._proc.send_signal(signal.SIGINT)
+            except (ProcessLookupError, OSError):
+                pass
 
     def respond_permission(
         self,
@@ -1645,6 +2163,8 @@ class AcpSession:
         option_id: str = "",
         outcome: dict[str, Any] | None = None,
         feedback: str = "",
+        answers: dict[str, Any] | None = None,
+        interrupt: bool = False,
     ) -> bool:
         return self.client.respond_permission(
             request_id,
@@ -1652,6 +2172,8 @@ class AcpSession:
             option_id=option_id,
             outcome=outcome,
             feedback=feedback,
+            answers=answers,
+            interrupt=interrupt,
         )
 
     def close(self) -> None:

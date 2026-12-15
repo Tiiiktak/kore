@@ -217,6 +217,7 @@ function makeKws() {
     },
     unsub(id: string) {
       if (subs.delete(id)) rawsend({ t: 'unsub', id })
+      closeIfIdle()
     },
     subChat(id: string, nodeIp: string, name: string, handlers: KwsChatHandlers) {
       handlers.node_ip = nodeIp

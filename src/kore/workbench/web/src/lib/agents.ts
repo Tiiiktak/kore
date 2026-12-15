@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react'
 import { kConfigGet, kConfigSet } from '@/lib/api'
 import type { AgentProvider, SessionRuntime, SessionView } from '@/lib/chat/events'
+import { clientRuntime } from '@/lib/runtime/client-runtime'
 
 export interface AgentProfile {
   id: string
@@ -220,6 +221,7 @@ export function loadAgentProfiles(force = false): Promise<AgentProfile[]> {
       } else {
         profilesCache = DEFAULT_AGENT_PROFILES
       }
+      clientRuntime.syncProfiles(profilesCache as unknown as Array<Record<string, unknown>>)
       emit()
       return profilesCache
     })
@@ -235,6 +237,8 @@ export async function saveAgentProfiles(next: AgentProfile[]): Promise<AgentProf
   const cfg = await kConfigSet({ agent_profiles: cleaned })
   loadedFromServer = true
   profilesCache = normalizeProfiles(cfg.agent_profiles ?? cleaned)
+  clientRuntime.syncProfiles(profilesCache as unknown as Array<Record<string, unknown>>)
+  void clientRuntime.refreshCapabilities()
   emit()
   return profilesCache
 }

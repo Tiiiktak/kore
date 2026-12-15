@@ -1,8 +1,25 @@
 // TypeScript types for Kore's ChatEvent v1 protocol and related session metadata.
 
+import type { InteractionMode, ResponseCapability, RuntimeMode } from '@/lib/contracts.generated'
+
 export type AgentProvider = 'claude' | 'agy' | 'codex' | 'acp' | 'shell'
 export type SessionRuntime = 'tmux' | 'structured' | 'native-pty'
 export type SessionView = 'terminal' | 'chat'
+
+export interface ChatAttachmentPayload {
+  type: 'image' | 'file'
+  path: string
+  name?: string
+  mime_type?: string
+  size?: number
+}
+
+export interface ChatModelInfo {
+  id: string
+  label?: string
+  description?: string
+  efforts?: string[]
+}
 
 export interface ChatEventBase {
   v: 1
@@ -102,6 +119,7 @@ export interface PermissionRequestEvent extends ChatEventBase {
   subject?: 'tool' | 'plan'
   plan_path?: string
   plan_text?: string
+  response_capability?: ResponseCapability
 }
 
 export interface FileChangeEvent extends ChatEventBase {
@@ -133,6 +151,14 @@ export interface StatusEvent extends ChatEventBase {
   type: 'status'
   state: string
   detail?: string
+  runtime_mode?: RuntimeMode | string
+  interaction_mode?: InteractionMode | string
+  permission_mode?: string
+  model?: string
+  effort?: string
+  service_tier?: string
+  context_pct?: number | null
+  available_modes?: string[]
 }
 
 export interface TurnEndEvent extends ChatEventBase {
@@ -247,6 +273,7 @@ export interface QuestionEvent extends ChatEventBase {
   questions: QuestionSpec[]
   answered?: boolean
   answer_text?: string
+  response_capability?: ResponseCapability
 }
 
 export type AgentMessageSenderKind = 'subagent' | 'teammate' | 'parent' | 'system'
@@ -275,6 +302,7 @@ export interface PlanReviewEvent extends ChatEventBase {
   status?: 'pending' | 'approved' | 'rejected' | 'presented' | string
   feedback?: string
   options?: PermissionOption[]
+  response_capability?: ResponseCapability
 }
 
 export type ChatEvent =
@@ -372,6 +400,12 @@ export interface ChatHistoryResponse {
   prompt_screen?: ChatPromptScreen | null
   context_pct?: number | null
   permission_mode?: string
+  runtime_mode?: RuntimeMode | string
+  interaction_mode?: InteractionMode | string
+  model?: string
+  effort?: string
+  service_tier?: string
+  available_modes?: string[]
   away?: ChatAwayInfo | null
   events: ChatEvent[]
   next_before_offset: number | null
@@ -403,6 +437,12 @@ export interface ChatDeltaResponse {
   prompt_screen?: ChatPromptScreen | null
   context_pct?: number | null
   permission_mode?: string
+  runtime_mode?: RuntimeMode | string
+  interaction_mode?: InteractionMode | string
+  model?: string
+  effort?: string
+  service_tier?: string
+  available_modes?: string[]
   away?: ChatAwayInfo | null
   events: ChatEvent[]
   offset: number
@@ -411,6 +451,18 @@ export interface ChatDeltaResponse {
   compacted?: boolean
   store_seq?: number
   queue?: QueuedMessageItem[]
+  error?: string
+}
+
+export interface ChatModelsResponse {
+  ok: boolean
+  models?: Array<string | ChatModelInfo>
+  current_model?: string
+  current_effort?: string
+  service_tier?: string
+  runtime_mode?: RuntimeMode | string
+  interaction_mode?: InteractionMode | string
+  available_modes?: string[]
   error?: string
 }
 

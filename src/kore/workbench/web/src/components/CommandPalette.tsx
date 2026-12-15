@@ -28,6 +28,10 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/compone
 import { Button } from '@/components/ui/button'
 import { isSignalState, StatusDot } from '@/components/StatusDot'
 import { useRosterCtx } from '@/lib/roster-context'
+import {
+  isTerminalOnlyProvider,
+  resolveProviderCapabilities,
+} from '@/lib/runtime/client-runtime'
 import { STATE_LABEL, buildNodes, emptyLabels, nodeName, nodeOrder, sessKey, sessName } from '@/lib/kore'
 import { kFsRoots, kPost } from '@/lib/api'
 import { effectiveState, markActed } from '@/lib/seen'
@@ -408,7 +412,9 @@ export function CommandPalette() {
       const nn = nodeName(sess.node_ip, nodes, labels)
       const st = effectiveState(sess, visible, fetchedAt)
       const quickActions: QuickAction[] = []
-      if (sess.provider !== 'shell') {
+      const terminalOnly = isTerminalOnlyProvider(sess.provider)
+      const provCaps = sess.provider ? resolveProviderCapabilities(sess.provider) : null
+      if (!terminalOnly) {
         quickActions.push({
           title: '对话标签打开',
           icon: MessageSquare,
@@ -432,8 +438,8 @@ export function CommandPalette() {
         id: 'sess:' + sess.node_ip + '/' + sess.name,
         group: '打开会话',
         label: nm,
-        sub: [sess.provider && sess.provider !== 'shell' ? sess.provider : '', nn].filter(Boolean).join(' · '),
-        icon: sess.provider === 'shell' ? Terminal : MessageSquare,
+        sub: [provCaps && !terminalOnly ? provCaps.label : '', nn].filter(Boolean).join(' · '),
+        icon: terminalOnly ? Terminal : MessageSquare,
         stateDot: isSignalState(st) ? st : undefined,
         keywords: `${nm} ${sess.name} ${nn} ${sess.provider || ''} ${sess.node_ip}`.toLowerCase(),
         quickActions,

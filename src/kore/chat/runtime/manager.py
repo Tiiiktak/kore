@@ -60,11 +60,13 @@ def _safe_id(name: str) -> str:
 
 def _canonical_provider(provider: str) -> str:
     p = (provider or "").strip().lower()
-    if p in ("agy", "antigravity", "acp"):
+    if p in ("agy", "antigravity", "antigravity-cli"):
         return "antigravity"
+    if p == "acp":
+        return "acp"
     if p in ("claude", "claude-code", "claude_code"):
         return "claude"
-    if p in ("codex", "codex-cli", "codex_cli", "codex-app-server", "codex_app_server"):
+    if p in ("codex", "codex-cli", "codex_cli", "codex-app-server", "codex_app_server", "ducx"):
         return "codex"
     raise ValueError(f"unsupported structured runtime provider: {provider!r}")
 
@@ -419,8 +421,10 @@ class StructuredSessionManager:
 
             # Update session state from normalized events.
             cur_state = rec.meta.get("state", "idle")
-            if ev_type == "permission_request" or (
-                ev_type == "question" and ev_copy.get("request_id") and not ev_copy.get("answered")
+            if (
+                ev_type == "permission_request"
+                or (ev_type == "question" and ev_copy.get("request_id") and not ev_copy.get("answered"))
+                or (ev_type == "plan_review" and ev_copy.get("request_id") and ev_copy.get("status") == "pending")
             ):
                 if cur_state != "waiting":
                     rec.meta["state"] = "waiting"
@@ -452,6 +456,17 @@ class StructuredSessionManager:
                     rec.meta["provider_session_id"] = psid
                     new_provider_sid = psid
                     meta_dirty = True
+                for mkey in ("model", "effort", "service_tier", "runtime_mode", "interaction_mode"):
+                    mval = ev_copy.get(mkey)
+                    if isinstance(mval, str) and mval and mval != rec.meta.get(mkey):
+                        rec.meta[mkey] = mval
+                        meta_dirty = True
+                cp = ev_copy.get("context_pct")
+                if isinstance(cp, (int, float)) and not isinstance(cp, bool):
+                    cp_int = int(round(cp))
+                    if cp_int != rec.meta.get("context_pct"):
+                        rec.meta["context_pct"] = cp_int
+                        meta_dirty = True
                 if isinstance(rec.runtime, ClaudeStreamSession) and rec.runtime.model:
                     rec.meta["capabilities"] = rec.runtime.capabilities
                     meta_dirty = True
@@ -490,16 +505,22 @@ class StructuredSessionManager:
         role: str = "",
         resume_id: str = "",
         fork_from: str = "",
+        fork: bool = False,
         command: list[str] | None = None,
         permission_mode: str = "",
+        runtime_mode: str = "",
+        interaction_mode: str = "default",
         additional_dirs: list[str] | None = None,
         model: str = "",
+        effort: str = "",
+        service_tier: str = "",
         approval_policy: str = "",
+        sandbox: str = "",
         binary: str = "",
         extra_args: list[str] | None = None,
         env: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Create and start a structured session (``antigravity``/``agy``, ``claude``, or ``codex``)."""
+        """Create and start a structured session (``antigravity``/``agy``, ``acp``, ``claude``, or ``codex``)."""
         if not name or not name.strip():
             raise ValueError("session name must be non-empty")
         canon = _canonical_provider(provider)
@@ -511,7 +532,8 @@ class StructuredSessionManager:
                 raise ValueError(f"structured session {name!r} is already running")
 
         # Enforce exclusive write ownership before launching when resuming.
-        pre_lock_sid = resume_id if (resume_id and not fork_from) else ""
+        is_fork = bool(fork_from or fork)
+        pre_lock_sid = resume_id if (resume_id and not is_fork) else ""
         owner_lock: dict[str, Any] = {}
         if pre_lock_sid:
             owner_lock = self._acquire_owner_lock(name, canon, pre_lock_sid)
@@ -521,6 +543,13 @@ class StructuredSessionManager:
         events_path = self._events_path(sid)
         initial_seq = self._last_seq_from_jsonl(events_path)
         now = round(time.time(), 3)
+
+        clean_extra = [str(a) for a in (extra_args or []) if str(a)]
+        clean_env = {str(k): str(v) for k, v in (env or {}).items() if str(k)} if isinstance(env, dict) else {}
+        eff_interaction = (interaction_mode or "default").strip().lower()
+        if eff_interaction not in ("default", "plan"):
+            eff_interaction = "default"
+        eff_runtime_mode = (runtime_mode or permission_mode or "").strip()
 
         meta: dict[str, Any] = {
             "id": sid,
@@ -532,6 +561,16 @@ class StructuredSessionManager:
             "provider_session_id": resume_id or "",
             "state": "idle",
             "owner_pid": os.getpid(),
+            "runtime_mode": eff_runtime_mode,
+            "interaction_mode": eff_interaction,
+            "model": (model or "").strip(),
+            "effort": (effort or "").strip(),
+            "service_tier": (service_tier or "").strip(),
+            "available_modes": [],
+            "available_models": [],
+            "binary": (binary or "").strip(),
+            "extra_args": list(clean_extra),
+            "env": dict(clean_env),
             "created_at": now,
             "updated_at": now,
             "capabilities": {},
@@ -546,32 +585,54 @@ class StructuredSessionManager:
                 self._record_and_broadcast(rec_holder[0], ev)
 
         merged_env: dict[str, str] | None = None
-        if isinstance(env, dict) and env:
-            merged_env = {**os.environ, **{str(k): str(v) for k, v in env.items()}}
-        extra = [str(a) for a in (extra_args or []) if str(a)]
+        if clean_env:
+            merged_env = {**os.environ, **clean_env}
 
         runtime: AcpSession | ClaudeStreamSession | CodexAppServerSession
         try:
-            if canon == "antigravity":
+            if canon in ("antigravity", "acp"):
                 if command is not None:
-                    cmd = list(command)
-                elif binary or extra:
-                    cmd = [binary or "agy", "acp", "--stdio", *extra]
-                elif self._acp_cmd_factory is not None:
-                    cmd = _invoke_cmd_factory(
-                        self._acp_cmd_factory,
-                        cwd=abs_cwd,
-                        name=name,
-                        resume_id=resume_id,
-                        fork_from=fork_from,
-                    )
+                    cmd: list[str] | None = list(command)
+                elif canon == "acp":
+                    if binary:
+                        cmd = [binary, *clean_extra] if clean_extra else [binary, "acp"]
+                    elif clean_extra:
+                        cmd = list(clean_extra)
+                    elif self._acp_cmd_factory is not None:
+                        cmd = _invoke_cmd_factory(
+                            self._acp_cmd_factory,
+                            cwd=abs_cwd,
+                            name=name,
+                            provider=canon,
+                            resume_id=resume_id,
+                            fork_from=fork_from,
+                        )
+                    else:
+                        cmd = ["acp"]
                 else:
-                    cmd = ["agy", "acp", "--stdio"]
+                    if binary or clean_extra:
+                        cmd = [binary or "agy", "acp", "--stdio", *clean_extra]
+                    elif self._acp_cmd_factory is not None:
+                        cmd = _invoke_cmd_factory(
+                            self._acp_cmd_factory,
+                            cwd=abs_cwd,
+                            name=name,
+                            provider=canon,
+                            resume_id=resume_id,
+                            fork_from=fork_from,
+                        )
+                    else:
+                        cmd = ["agy", "acp", "--stdio"]
                 runtime = AcpSession(
                     abs_cwd,
                     command=cmd,
+                    binary=binary,
+                    args=clean_extra or None,
                     env=merged_env,
                     provider=canon,
+                    runtime_mode=eff_runtime_mode,
+                    interaction_mode=eff_interaction,
+                    model=model,
                     on_event=_on_runtime_event,
                     init_timeout=self._acp_init_timeout,
                 )
@@ -594,12 +655,19 @@ class StructuredSessionManager:
                 )
                 meta["provider_session_id"] = started.get("session_id") or resume_id or ""
                 meta["capabilities"] = started.get("capabilities") or {}
+                meta["available_modes"] = list(started.get("available_modes") or [])
+                meta["available_models"] = runtime.list_models()
+                if runtime.current_model_id:
+                    meta["model"] = runtime.current_model_id
+                if runtime.runtime_mode:
+                    meta["runtime_mode"] = runtime.runtime_mode
+                meta["interaction_mode"] = runtime.interaction_mode
             elif canon == "codex":
                 eff_approval = approval_policy or permission_mode
                 if command is not None:
                     cmd = list(command)
-                elif extra:
-                    cmd = [binary or "codex", "app-server", *extra]
+                elif clean_extra:
+                    cmd = [binary or "codex", "app-server", *clean_extra]
                 elif self._codex_cmd_factory is not None:
                     cmd = _invoke_cmd_factory(
                         self._codex_cmd_factory,
@@ -608,7 +676,11 @@ class StructuredSessionManager:
                         resume_id=resume_id,
                         fork_from=fork_from,
                         model=model,
+                        effort=effort,
                         approval_policy=eff_approval,
+                        runtime_mode=runtime_mode,
+                        interaction_mode=eff_interaction,
+                        sandbox=sandbox,
                     )
                 else:
                     cmd = None
@@ -616,9 +688,15 @@ class StructuredSessionManager:
                     abs_cwd,
                     command=cmd,
                     codex_bin=binary or "codex",
+                    extra_args=clean_extra or None,
                     env=merged_env,
                     model=model,
+                    effort=effort,
+                    service_tier=service_tier,
                     approval_policy=eff_approval,
+                    runtime_mode=runtime_mode,
+                    interaction_mode=eff_interaction,
+                    sandbox=sandbox,
                     provider=canon,
                     on_event=_on_runtime_event,
                     init_timeout=self._codex_init_timeout,
@@ -641,9 +719,12 @@ class StructuredSessionManager:
                 )
                 meta["provider_session_id"] = started.get("session_id") or resume_id or ""
                 meta["capabilities"] = started.get("capabilities") or {}
+                if runtime.model:
+                    meta["model"] = runtime.model
+                meta["runtime_mode"] = runtime.runtime_mode or eff_runtime_mode
+                meta["interaction_mode"] = runtime.interaction_mode
             else:
                 target_resume = fork_from or resume_id
-                is_fork = bool(fork_from)
                 cmd = list(command) if command is not None else (
                     _invoke_cmd_factory(
                         self._claude_cmd_factory,
@@ -653,6 +734,10 @@ class StructuredSessionManager:
                         fork_from=fork_from,
                         fork_session=is_fork,
                         permission_mode=permission_mode,
+                        runtime_mode=runtime_mode,
+                        interaction_mode=eff_interaction,
+                        model=model,
+                        effort=effort,
                     )
                     if self._claude_cmd_factory is not None
                     else None
@@ -665,6 +750,13 @@ class StructuredSessionManager:
                     resume_id=target_resume,
                     fork_session=is_fork,
                     permission_mode=permission_mode,
+                    runtime_mode=runtime_mode,
+                    interaction_mode=eff_interaction,
+                    model=model,
+                    effort=effort,
+                    service_tier=service_tier,
+                    additional_dirs=additional_dirs,
+                    extra_args=clean_extra or None,
                     include_partial_messages=(cmd is None),
                     provider=canon,
                     on_event=_on_runtime_event,
@@ -683,6 +775,9 @@ class StructuredSessionManager:
                 rec_holder.append(rec)
                 runtime.start()
                 meta["capabilities"] = runtime.capabilities
+                meta["available_models"] = runtime.list_models()
+                meta["runtime_mode"] = runtime.runtime_mode
+                meta["interaction_mode"] = runtime.interaction_mode
                 if is_fork:
                     meta["provider_session_id"] = ""
 
@@ -891,6 +986,11 @@ class StructuredSessionManager:
         text: str,
         *,
         attachments: list[dict[str, Any]] | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        runtime_mode: str | None = None,
+        interaction_mode: str | None = None,
+        service_tier: str | None = None,
         wait: bool = False,
         timeout: float | None = None,
     ) -> dict[str, Any]:
@@ -906,6 +1006,16 @@ class StructuredSessionManager:
             rec.last_turn_result = None
             rec.last_turn_error = None
             rec.turn_done.clear()
+            if model:
+                rec.meta["model"] = model
+            if effort:
+                rec.meta["effort"] = effort
+            if service_tier:
+                rec.meta["service_tier"] = service_tier
+            if runtime_mode:
+                rec.meta["runtime_mode"] = runtime_mode
+            if interaction_mode:
+                rec.meta["interaction_mode"] = interaction_mode
             self._persist_meta(rec)
 
         user_ev = self._record_and_broadcast(
@@ -924,7 +1034,16 @@ class StructuredSessionManager:
 
             def _run_acp_turn() -> None:
                 try:
-                    res = acp_rt.prompt(text, attachments=attachments, timeout=turn_timeout)
+                    res = acp_rt.send(
+                        text,
+                        attachments=attachments,
+                        model=model,
+                        effort=effort,
+                        runtime_mode=runtime_mode,
+                        interaction_mode=interaction_mode,
+                        service_tier=service_tier,
+                        timeout=turn_timeout,
+                    )
                     with rec.lock:
                         rec.last_turn_result = res
                         rec.meta["state"] = "idle"
@@ -965,7 +1084,17 @@ class StructuredSessionManager:
         if isinstance(rec.runtime, CodexAppServerSession):
             codex_rt = rec.runtime
             try:
-                codex_rt.send(text, attachments=attachments, wait=False, timeout=turn_timeout)
+                codex_rt.send(
+                    text,
+                    attachments=attachments,
+                    model=model,
+                    effort=effort,
+                    runtime_mode=runtime_mode,
+                    interaction_mode=interaction_mode,
+                    service_tier=service_tier,
+                    wait=False,
+                    timeout=turn_timeout,
+                )
             except Exception as exc:
                 with rec.lock:
                     rec.last_turn_error = exc
@@ -997,7 +1126,17 @@ class StructuredSessionManager:
 
         # ClaudeStreamSession
         claude_rt = rec.runtime
-        claude_rt.send_prompt(text, attachments=attachments, wait=False, timeout=turn_timeout)
+        claude_rt.send_prompt(
+            text,
+            attachments=attachments,
+            model=model,
+            effort=effort,
+            runtime_mode=runtime_mode,
+            interaction_mode=interaction_mode,
+            service_tier=service_tier,
+            wait=False,
+            timeout=turn_timeout,
+        )
         if wait:
             if not rec.turn_done.wait(timeout=turn_timeout):
                 raise TimeoutError(f"prompt on {name!r} timed out after {turn_timeout}s")
@@ -1017,10 +1156,10 @@ class StructuredSessionManager:
         rec = self._require_live(name)
         return rec.turn_done.wait(timeout=timeout)
 
-    def cancel_turn(self, name: str) -> dict[str, Any]:
+    def cancel_turn(self, name: str, *, force: bool = False) -> dict[str, Any]:
         """Cancel the in-flight turn for a live structured session."""
         rec = self._require_live(name)
-        rec.runtime.cancel()
+        rec.runtime.cancel(force=force)
         if isinstance(rec.runtime, AcpSession):
             self._record_and_broadcast(
                 rec,
@@ -1036,6 +1175,222 @@ class StructuredSessionManager:
 
     cancel = cancel_turn
 
+    def set_mode(
+        self,
+        name: str,
+        *,
+        runtime_mode: str = "",
+        interaction_mode: str = "",
+    ) -> dict[str, Any]:
+        """Update runtime_mode and/or interaction_mode on a live structured session."""
+        rec = self._require_live(name)
+        res = rec.runtime.set_mode(runtime_mode=runtime_mode, interaction_mode=interaction_mode)
+        with rec.lock:
+            if res.get("runtime_mode"):
+                rec.meta["runtime_mode"] = str(res["runtime_mode"])
+            if res.get("interaction_mode"):
+                rec.meta["interaction_mode"] = str(res["interaction_mode"])
+            self._persist_meta(rec)
+        return {"ok": True, "name": name, **res}
+
+    def set_model(
+        self,
+        name: str,
+        *,
+        model: str = "",
+        effort: str = "",
+        service_tier: str = "",
+    ) -> dict[str, Any]:
+        """Update model / effort / service_tier on a live structured session."""
+        rec = self._require_live(name)
+        res = rec.runtime.set_model(model=model, effort=effort, service_tier=service_tier)
+        with rec.lock:
+            if res.get("model"):
+                rec.meta["model"] = str(res["model"])
+            if res.get("effort"):
+                rec.meta["effort"] = str(res["effort"])
+            if res.get("service_tier"):
+                rec.meta["service_tier"] = str(res["service_tier"])
+            self._persist_meta(rec)
+        return {"ok": True, "name": name, **res}
+
+    def compact(
+        self,
+        name: str,
+        *,
+        instructions: str = "",
+        wait: bool = False,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Trigger context compaction on a live structured session."""
+        rec = self._require_live(name)
+        if not rec.runtime.alive:
+            raise RuntimeError(f"structured session {name!r} is no longer alive")
+        turn_timeout = self._prompt_timeout if timeout is None else float(timeout)
+
+        if isinstance(rec.runtime, AcpSession):
+            acp_rt = rec.runtime
+            with rec.lock:
+                rec.meta["state"] = "busy"
+                rec.last_turn_result = None
+                rec.last_turn_error = None
+                rec.turn_done.clear()
+                self._persist_meta(rec)
+
+            def _run_acp_compact() -> None:
+                try:
+                    res = acp_rt.compact(instructions=instructions, timeout=turn_timeout)
+                    with rec.lock:
+                        rec.last_turn_result = res
+                        rec.meta["state"] = "idle"
+                        self._persist_meta(rec)
+                        rec.turn_done.set()
+                except Exception as exc:
+                    with rec.lock:
+                        rec.last_turn_error = exc
+                    self._record_and_broadcast(
+                        rec,
+                        make_event("error", session_id=name, provider=rec.provider, message=str(exc)),
+                    )
+                    with rec.lock:
+                        rec.turn_done.set()
+
+            threading.Thread(target=_run_acp_compact, name=f"acp-compact-{rec.id}", daemon=True).start()
+            if wait:
+                if not rec.turn_done.wait(timeout=turn_timeout):
+                    raise TimeoutError(f"compact on {name!r} timed out after {turn_timeout}s")
+                if rec.last_turn_error is not None:
+                    raise rec.last_turn_error
+                return {"ok": True, "name": name, "state": rec.meta.get("state", "idle"), "result": rec.last_turn_result}
+            return {"ok": True, "name": name, "state": "busy"}
+
+        if isinstance(rec.runtime, CodexAppServerSession):
+            res = rec.runtime.compact(instructions=instructions, timeout=min(turn_timeout, 60.0))
+            return {"ok": True, "name": name, **res}
+
+        # ClaudeStreamSession
+        res = rec.runtime.compact(instructions=instructions, wait=wait, timeout=turn_timeout)
+        return {"ok": True, "name": name, **res}
+
+    def steer(
+        self,
+        name: str,
+        text: str,
+        *,
+        interrupt: bool = False,
+        attachments: list[dict[str, Any]] | None = None,
+        wait: bool = False,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Steer a live structured session (native ``turn/steer`` on Codex, interrupt+send fallback elsewhere)."""
+        rec = self._require_live(name)
+        if not rec.runtime.alive:
+            raise RuntimeError(f"structured session {name!r} is no longer alive")
+        turn_timeout = self._prompt_timeout if timeout is None else float(timeout)
+
+        user_ev = self._record_and_broadcast(
+            rec,
+            make_event(
+                "user_message",
+                session_id=name,
+                provider=rec.provider,
+                text=text,
+                attachments=attachments,
+                steered=True,
+            ),
+        )
+
+        if isinstance(rec.runtime, AcpSession):
+            acp_rt = rec.runtime
+            with rec.lock:
+                rec.meta["state"] = "busy"
+                rec.last_turn_result = None
+                rec.last_turn_error = None
+                rec.turn_done.clear()
+                self._persist_meta(rec)
+
+            def _run_acp_steer() -> None:
+                try:
+                    res = acp_rt.steer(text, interrupt=interrupt, attachments=attachments, timeout=turn_timeout)
+                    with rec.lock:
+                        rec.last_turn_result = res
+                        rec.meta["state"] = "idle"
+                        self._persist_meta(rec)
+                        rec.turn_done.set()
+                except Exception as exc:
+                    with rec.lock:
+                        rec.last_turn_error = exc
+                    self._record_and_broadcast(
+                        rec,
+                        make_event("error", session_id=name, provider=rec.provider, message=str(exc)),
+                    )
+                    with rec.lock:
+                        rec.turn_done.set()
+
+            threading.Thread(target=_run_acp_steer, name=f"acp-steer-{rec.id}", daemon=True).start()
+            if wait:
+                if not rec.turn_done.wait(timeout=turn_timeout):
+                    raise TimeoutError(f"steer on {name!r} timed out after {turn_timeout}s")
+                if rec.last_turn_error is not None:
+                    raise rec.last_turn_error
+                return {"ok": True, "name": name, "seq": user_ev["seq"], "mode": "cancel_and_send", "result": rec.last_turn_result}
+            return {"ok": True, "name": name, "seq": user_ev["seq"], "mode": "cancel_and_send", "state": "busy"}
+
+        if isinstance(rec.runtime, CodexAppServerSession):
+            res = rec.runtime.steer(
+                text,
+                interrupt=interrupt,
+                attachments=attachments,
+                timeout=min(turn_timeout, 60.0),
+            )
+            with rec.lock:
+                rec.meta["state"] = "busy"
+                self._persist_meta(rec)
+            return {"ok": True, "name": name, "seq": user_ev["seq"], **res}
+
+        # ClaudeStreamSession
+        res = rec.runtime.steer(
+            text,
+            interrupt=interrupt,
+            attachments=attachments,
+            wait=wait,
+            timeout=turn_timeout,
+        )
+        with rec.lock:
+            rec.meta["state"] = "busy" if not wait else rec.meta.get("state", "idle")
+            self._persist_meta(rec)
+        return {"ok": True, "name": name, "seq": user_ev["seq"], **res}
+
+    def list_models(self, name: str, *, refresh: bool = False) -> dict[str, Any]:
+        """Return available models for a live (or persisted) structured session."""
+        with self._lock:
+            rec = self._live.get(name)
+        if rec is None:
+            meta = self._load_meta_by_name(name)
+            if meta is None:
+                raise SessionNotFoundError(f"structured session not found: {name!r}")
+            return {
+                "ok": True,
+                "name": name,
+                "provider": meta.get("provider", ""),
+                "current_model": meta.get("model", ""),
+                "models": list(meta.get("available_models") or []),
+            }
+        if isinstance(rec.runtime, CodexAppServerSession):
+            models = rec.runtime.list_models(refresh=refresh)
+        else:
+            models = rec.runtime.list_models()
+        with rec.lock:
+            rec.meta["available_models"] = list(models)
+            self._persist_meta(rec)
+        return {
+            "ok": True,
+            "name": name,
+            "provider": rec.provider,
+            "current_model": rec.meta.get("model", ""),
+            "models": models,
+        }
+
     def respond_permission(
         self,
         name: str,
@@ -1045,6 +1400,7 @@ class StructuredSessionManager:
         *,
         feedback: str = "",
         answers: dict[str, Any] | None = None,
+        interrupt: bool = False,
     ) -> dict[str, Any]:
         """Answer an awaiting permission or user-input prompt on a live structured session."""
         rec = self._require_live(name)
@@ -1055,6 +1411,7 @@ class StructuredSessionManager:
                 option_id=option_id,
                 feedback=feedback,
                 answers=answers,
+                interrupt=interrupt,
             )
         elif isinstance(rec.runtime, AcpSession):
             resolved = rec.runtime.respond_permission(
@@ -1062,13 +1419,17 @@ class StructuredSessionManager:
                 decision,
                 option_id=option_id,
                 feedback=feedback,
+                answers=answers,
+                interrupt=interrupt,
             )
         else:
             resolved = rec.runtime.respond_permission(
                 request_id,
                 decision,
                 option_id=option_id,
-                message=feedback,
+                feedback=feedback,
+                answers=answers,
+                interrupt=interrupt,
             )
         if resolved:
             with rec.lock:
@@ -1192,6 +1553,14 @@ class StructuredSessionManager:
         role: str = "",
         command: list[str] | None = None,
         permission_mode: str = "",
+        runtime_mode: str = "",
+        interaction_mode: str = "default",
+        model: str = "",
+        effort: str = "",
+        sandbox: str = "",
+        binary: str = "",
+        extra_args: list[str] | None = None,
+        env: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Take over (``resume``) or branch (``fork``) a terminal conversation into structured mode.
 
@@ -1207,25 +1576,25 @@ class StructuredSessionManager:
         if not provider_session_id:
             raise ValueError("provider_session_id is required for terminal handoff")
 
+        common_kwargs: dict[str, Any] = {
+            "name": name,
+            "provider": provider,
+            "cwd": cwd,
+            "role": role,
+            "command": command,
+            "permission_mode": permission_mode,
+            "runtime_mode": runtime_mode,
+            "interaction_mode": interaction_mode,
+            "model": model,
+            "effort": effort,
+            "sandbox": sandbox,
+            "binary": binary,
+            "extra_args": extra_args,
+            "env": env,
+        }
         if norm_mode == "resume":
-            return self.create_session(
-                name=name,
-                provider=provider,
-                cwd=cwd,
-                role=role,
-                resume_id=provider_session_id,
-                command=command,
-                permission_mode=permission_mode,
-            )
-        return self.create_session(
-            name=name,
-            provider=provider,
-            cwd=cwd,
-            role=role,
-            fork_from=provider_session_id,
-            command=command,
-            permission_mode=permission_mode,
-        )
+            return self.create_session(resume_id=provider_session_id, **common_kwargs)
+        return self.create_session(fork_from=provider_session_id, **common_kwargs)
 
     def handoff_to_terminal_cmd(self, name: str, mode: str = "resume") -> dict[str, Any]:
         """Close structured session (releasing write ownership) and return CLI resume command."""
@@ -1240,6 +1609,9 @@ class StructuredSessionManager:
         provider = str(meta.get("provider") or "")
         cwd = str(meta.get("cwd") or "")
         target_sid = str(meta.get("provider_session_id") or "")
+        custom_bin = str(meta.get("binary") or "").strip()
+        custom_extra = [str(a) for a in (meta.get("extra_args") or []) if str(a)]
+        custom_env = dict(meta.get("env") or {}) if isinstance(meta.get("env"), dict) else {}
 
         # For ACP fork handoff while still live, fork before closing if supported.
         with self._lock:
@@ -1247,7 +1619,7 @@ class StructuredSessionManager:
 
         if (
             norm_mode == "fork"
-            and provider == "antigravity"
+            and provider in ("antigravity", "acp")
             and live_rec is not None
             and isinstance(live_rec.runtime, AcpSession)
             and live_rec.runtime.alive
@@ -1288,16 +1660,26 @@ class StructuredSessionManager:
             raise RuntimeError(f"session {name!r} has no provider_session_id available for terminal handoff")
 
         if provider == "claude":
-            cmd = ["claude", "--resume", target_sid]
+            cmd = [custom_bin or "claude", "--resume", target_sid]
             if norm_mode == "fork":
                 cmd.append("--fork-session")
+            if custom_extra:
+                cmd.extend(custom_extra)
         elif provider == "antigravity":
-            cmd = ["agy", "--resume", target_sid]
+            cmd = [custom_bin or "agy", "--resume", target_sid, *custom_extra]
         elif provider == "codex":
-            cmd = ["codex", "resume", target_sid]
+            cmd = [custom_bin or "codex", "resume", target_sid, *custom_extra]
+        elif provider == "acp":
+            if custom_bin:
+                cmd = [custom_bin, *custom_extra]
+            elif custom_extra:
+                cmd = list(custom_extra)
+            else:
+                cmd = ["acp"]
         else:
             raise ValueError(f"unsupported provider for terminal handoff: {provider!r}")
 
+        env_prefix = "".join(f"{k}={shlex.quote(str(v))} " for k, v in custom_env.items())
         return {
             "ok": True,
             "name": name,
@@ -1305,8 +1687,11 @@ class StructuredSessionManager:
             "mode": norm_mode,
             "provider_session_id": target_sid,
             "cwd": cwd,
+            "binary": custom_bin,
+            "extra_args": custom_extra,
+            "env": custom_env,
             "command": cmd,
-            "shell_command": shlex.join(cmd),
+            "shell_command": f"{env_prefix}{shlex.join(cmd)}",
             "released_lock": True,
         }
 

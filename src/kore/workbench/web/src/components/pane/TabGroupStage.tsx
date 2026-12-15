@@ -23,6 +23,7 @@ import {
 } from '@/lib/pane/tree'
 import type { DropZone } from '@/lib/pane/types'
 import { useRosterCtx } from '@/lib/roster-context'
+import { isTerminalOnlyProvider } from '@/lib/runtime/client-runtime'
 import { getLastSessionView, getSessionPref, sessionPrefKey } from '@/lib/session-prefs'
 import { cn } from '@/lib/utils'
 import { TabGroupPanel } from './TabGroupPanel'
@@ -221,10 +222,10 @@ export function TabGroupStage({
           if (!payload?.node_ip || !payload?.name) return
           const prefKey = sessionPrefKey(payload.node_ip, payload.name)
           const isStructured = payload.runtime === 'structured'
-          const isShell = payload.provider === 'shell'
+          const isTerminalOnly = isTerminalOnlyProvider(payload.provider)
           const kind: 'chat' | 'terminal' = isStructured
             ? 'chat'
-            : isShell
+            : isTerminalOnly
               ? 'terminal'
               : (getSessionPref(prefKey).view ??
                   getLastSessionView() ??

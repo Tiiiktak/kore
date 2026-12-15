@@ -58,12 +58,18 @@ function pickActionOptions(options?: PermissionOption[]): {
     list.find((o) => {
       const k = (o.kind || o.id || '').toLowerCase()
       return k.includes('allow') || k.includes('approve') || k.includes('accept')
-    }) ?? { id: 'approve', label: '批准计划', kind: 'allow' }
+    }) ?? { id: 'accept', label: '批准计划', kind: 'accept' }
   const rejectOpt =
     list.find((o) => {
       const k = (o.kind || o.id || '').toLowerCase()
-      return k.includes('deny') || k.includes('reject') || k.includes('revise') || k.includes('cancel')
-    }) ?? { id: 'reject', label: '继续规划', kind: 'deny' }
+      return (
+        k.includes('deny') ||
+        k.includes('decline') ||
+        k.includes('reject') ||
+        k.includes('revise') ||
+        k.includes('cancel')
+      )
+    }) ?? { id: 'decline', label: '修订计划', kind: 'decline' }
   return { approveOpt, rejectOpt }
 }
 
@@ -99,7 +105,10 @@ export function PlanReviewCard({
   )
 
   const hasBody = Boolean(event.plan_text && event.plan_text.trim().length > 0)
-  const canInteract = Boolean(meta.isPending && onRespond && event.request_id)
+  const isExpired = meta.isPending && event.response_capability === 'not_resumable'
+  const canInteract = Boolean(
+    meta.isPending && !isExpired && onRespond && (event.request_id || event.response_capability === 'message'),
+  )
   const isApproved = (event.status || '').toLowerCase() === 'approved'
 
   const onCopy = async () => {
@@ -161,10 +170,10 @@ export function PlanReviewCard({
           <span
             className={cn(
               'ml-auto shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium',
-              meta.cls,
+              isExpired ? 'bg-muted text-chat-foreground-faint' : meta.cls,
             )}
           >
-            {meta.label}
+            {isExpired ? '已过期' : meta.label}
           </span>
 
           {hasBody && (
@@ -207,7 +216,7 @@ export function PlanReviewCard({
         </div>
       )}
 
-      {canInteract && event.request_id && (
+      {canInteract && (
         <div className="border-t border-border/60 px-3.5 py-2.5">
           <div className="flex flex-col gap-2">
             <input
@@ -226,9 +235,9 @@ export function PlanReviewCard({
                 disabled={!writable || submitting}
                 onClick={() =>
                   onRespond?.(
-                    event.request_id!,
-                    approveOpt.kind || approveOpt.id,
-                    approveOpt.id,
+                    event.request_id || '',
+                    'accept',
+                    approveOpt.id !== 'accept' ? approveOpt.id : undefined,
                     feedback.trim() || undefined,
                   )
                 }
@@ -244,24 +253,34 @@ export function PlanReviewCard({
                 disabled={!writable || submitting}
                 onClick={() =>
                   onRespond?.(
-                    event.request_id!,
-                    rejectOpt.kind || rejectOpt.id,
-                    rejectOpt.id,
+                    event.request_id || '',
+                    'decline',
+                    rejectOpt.id !== 'decline' ? rejectOpt.id : undefined,
                     feedback.trim() || undefined,
                   )
                 }
                 className="h-7.5 rounded-lg px-3 text-xs"
               >
-                {rejectOpt.label || '继续规划'}
+                {rejectOpt.label || '修订计划'}
               </Button>
-              {!writable && (
+              {!writable ? (
                 <span className="ml-auto text-[11px] text-chat-foreground-faint">
                   只读模式无法审批
                 </span>
-              )}
+              ) : event.response_capability === 'message' ? (
+                <span className="ml-auto text-[11px] text-chat-foreground-faint">
+                  将作为后续消息发送
+                </span>
+              ) : null}
             </div>
           </div>
         </div>
+      )}
+
+      {isExpired && (
+        <p className="border-t border-border/60 px-3.5 py-2 text-[11px] text-chat-foreground-faint">
+          该计划审批已过期（只读），无法直接恢复响应。
+        </p>
       )}
     </div>
   )

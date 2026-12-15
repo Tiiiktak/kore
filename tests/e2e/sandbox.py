@@ -116,7 +116,9 @@ def board(allowlist: dict | None = None, extra_env: dict | None = None):
         os.chmod(fake, 0o755)
         port = free_port()
         env = {k: v for k, v in os.environ.items()
-               if k not in ("TMUX", "TMUX_PANE") and not k.upper().endswith("_PROXY")}
+               if k not in ("TMUX", "TMUX_PANE")
+               and not k.upper().endswith("_PROXY")
+               and not k.startswith(("KORE_", "WB_", "RSI_"))}
         env.update({
             "HOME": os.path.join(tmp, "home"),
             "KORE_STATE_HOME": os.path.join(tmp, "state"),

@@ -43,6 +43,10 @@ import { paneStore, tabTitle } from '@/lib/pane/store'
 import type { PaneTab, TabGroup } from '@/lib/pane/types'
 import { projectBaseName } from '@/lib/projects'
 import { useRosterCtx } from '@/lib/roster-context'
+import {
+  isTerminalOnlyProvider,
+  resolveProviderCapabilities,
+} from '@/lib/runtime/client-runtime'
 import { effectiveState, useSeenVersion } from '@/lib/seen'
 import { openNewSessionDialog } from '@/lib/ui'
 import { cn } from '@/lib/utils'
@@ -110,11 +114,7 @@ function SplitDownSvg({ className }: { className?: string }) {
 }
 
 function providerDisplay(provider?: string): string {
-  const p = (provider || 'shell').toLowerCase()
-  if (p === 'claude') return 'Claude'
-  if (p === 'agy' || p === 'antigravity') return 'AGY'
-  if (p === 'codex') return 'Codex'
-  return 'Shell'
+  return resolveProviderCapabilities(provider || 'shell').label
 }
 
 function runtimeDisplay(runtime?: string): string {
@@ -198,7 +198,7 @@ export function TabGroupHeaderStrip({
   const isEphemeral =
     activeTab?.kind === 'terminal' && Boolean(activeTab.ephemeral ?? activeSession?.ephemeral)
   const canToggleSessionMode =
-    isSessionTab && !isStructured && activeProvider !== 'shell' && !isEphemeral
+    isSessionTab && !isStructured && !isTerminalOnlyProvider(activeProvider) && !isEphemeral
 
   const activeSt = activeSession ? effectiveState(activeSession, visible, fetchedAt) : undefined
   const activeTitle = activeTab ? tabTitle(activeTab, labels, prefix) : '空工作面板'

@@ -16,8 +16,13 @@ import { Segmented } from '@/components/Segmented'
 import { useSessionCreate } from '@/hooks/useSessionCreate'
 import { useAgentProfiles, type AgentProfile } from '@/lib/agents'
 import { apiGet, kPost } from '@/lib/api'
+import type { RuntimeMode } from '@/lib/contracts.generated'
 import { buildNodes, emptyLabels, nodeName, nodeOrder, type NodeView } from '@/lib/kore'
 import type { AgentProvider, SessionRuntime, SessionView } from '@/lib/chat/events'
+import {
+  isTerminalOnlyProvider,
+  useProviderCapabilities,
+} from '@/lib/runtime/client-runtime'
 import type { Labels, Roster } from '@/lib/types'
 import { setUi, useUi, type LaunchTab, type NewSessionPrefill } from '@/lib/ui'
 import { cn } from '@/lib/utils'
@@ -68,6 +73,13 @@ function modeToRuntimeView(mode: LaunchMode): { runtime: SessionRuntime; view: S
       return { runtime: 'tmux', view: 'terminal' }
   }
 }
+
+const RUNTIME_MODE_OPTIONS: Array<{ value: RuntimeMode; label: string }> = [
+  { value: 'approval-required', label: '需审批' },
+  { value: 'auto-accept-edits', label: '自动编辑' },
+  { value: 'auto', label: '自动' },
+  { value: 'full-access', label: '完全访问' },
+]
 
 const LAUNCH_TABS: Array<{ id: LaunchTab; label: string; icon: typeof Plus }> = [
   { id: 'new', label: '新建会话', icon: Plus },
@@ -272,6 +284,8 @@ function NewSessionTab({
   const [name, setName] = useState('')
   const [cwd, setCwd] = useState('~')
   const [role, setRole] = useState('')
+  const [model, setModel] = useState('')
+  const [runtimeMode, setRuntimeMode] = useState<RuntimeMode | ''>('')
   const [profileId, setProfileId] = useState<string>('claude')
   const [mode, setMode] = useState<LaunchMode>('tmux-chat')
   const [capsState, setCapsState] = useState<{ node: string; data: ChatCapabilities } | null>(null)
@@ -283,10 +297,11 @@ function NewSessionTab({
     [enabledProfiles, profileId],
   )
   const provider: AgentProvider = activeProfile?.driver || 'claude'
+  const providerCaps = useProviderCapabilities(provider)
 
   useEffect(() => {
     if (!open) return
-    const nextProv: AgentProvider = prefill?.provider || 'claude'
+    const nextProv = (prefill?.provider || 'claude') as AgentProvider
     const matched =
       enabledProfiles.find((p) => p.id === nextProv) ||
       enabledProfiles.find((p) => p.driver === nextProv) ||
@@ -295,8 +310,16 @@ function NewSessionTab({
     setName('')
     setCwd(prefill?.cwd || '~')
     setRole('')
+    setModel('')
+    setRuntimeMode('')
     setProfileId(matched?.id || 'claude')
-    setMode(matched ? profileToLaunchMode(matched) : nextProv === 'shell' ? 'native-pty' : 'tmux-chat')
+    setMode(
+      matched
+        ? profileToLaunchMode(matched)
+        : isTerminalOnlyProvider(nextProv)
+          ? 'native-pty'
+          : 'tmux-chat',
+    )
     setCapsState(null)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, prefill])
@@ -321,8 +344,9 @@ function NewSessionTab({
   }, [open, node])
 
   const caps = capsState?.node === node ? capsState.data : null
-  const structuredAllowed = provider === 'claude' || provider === 'agy' || provider === 'codex'
-  const tmuxChatAllowed = provider !== 'shell'
+  const structuredAllowed = providerCaps.supports_structured
+  const tmuxChatAllowed = providerCaps.supports_structured || providerCaps.default_view === 'chat'
+  const supportedRuntimeModes = providerCaps.supported_runtime_modes || []
 
   const effectiveMode: LaunchMode = useMemo(() => {
     if (mode === 'structured' && !structuredAllowed) {
@@ -336,18 +360,22 @@ function NewSessionTab({
 
   const handleProfileChange = (nextId: string) => {
     setProfileId(nextId)
+    setModel('')
+    setRuntimeMode('')
     const p = enabledProfiles.find((x) => x.id === nextId)
     if (p) setMode(profileToLaunchMode(p))
   }
 
   const acpBadge =
-    provider === 'agy' && caps?.agy_acp?.available
+    providerCaps.supports_acp && caps?.agy_acp?.available && provider === 'agy'
       ? caps.agy_acp.version
         ? `ACP ${caps.agy_acp.version}`
         : 'ACP 就绪'
-      : provider === 'codex' && caps?.codex_cli?.available
-        ? 'App-Server 就绪'
-        : null
+      : providerCaps.supports_acp
+        ? 'ACP 协议'
+        : provider === 'codex' && caps?.codex_cli?.available
+          ? 'App-Server 就绪'
+          : null
 
   const modeHint =
     effectiveMode === 'structured'
@@ -366,9 +394,12 @@ function NewSessionTab({
       provider,
       runtime,
       view,
+      profile_id: activeProfile?.id || undefined,
       binary: activeProfile?.binary || undefined,
       extra_args: activeProfile?.args?.length ? activeProfile.args : undefined,
       env: activeProfile?.env && Object.keys(activeProfile.env).length > 0 ? activeProfile.env : undefined,
+      model: model.trim() || undefined,
+      runtime_mode: runtimeMode || undefined,
     })
     setBusy(false)
     if (ok) onClose()
@@ -480,20 +511,62 @@ function NewSessionTab({
               value: 'tmux-chat',
               label: '终端 + 对话',
               disabled: !tmuxChatAllowed,
-              title: tmuxChatAllowed ? 'tmux 后端 · 默认对话视图' : 'Shell 仅支持终端模式',
+              title: tmuxChatAllowed ? 'tmux 后端 · 默认对话视图' : '当前类型仅支持终端模式',
             },
             {
               value: 'structured',
               label: '原生对话',
               disabled: !structuredAllowed,
               title: structuredAllowed
-                ? '无终端原生结构化对话（Claude / AGY / Codex）'
-                : 'Shell 仅支持终端模式',
+                ? `无终端原生结构化对话（${providerCaps.label}）`
+                : '当前类型不支持原生结构化对话',
             },
             { value: 'native-pty', label: 'Native PTY', title: 'Native PTY 后端 · 终端视图' },
           ]}
         />
       </Field>
+
+      {(providerCaps.supports_permissions && supportedRuntimeModes.length > 0) ||
+      providerCaps.supports_model_switch ? (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          {providerCaps.supports_permissions && supportedRuntimeModes.length > 0 && (
+            <Field label="权限模式（可选）">
+              <select
+                value={runtimeMode}
+                onChange={(e) => setRuntimeMode(e.target.value as RuntimeMode | '')}
+                className="border-border/75 dark:border-white/[0.1] bg-foreground/[0.03] dark:bg-white/[0.035] text-foreground h-9 w-full min-w-0 rounded-[11px] border px-2.5 text-xs outline-none"
+              >
+                <option value="">默认</option>
+                {RUNTIME_MODE_OPTIONS.filter((opt) =>
+                  supportedRuntimeModes.includes(opt.value),
+                ).map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </Field>
+          )}
+          {providerCaps.supports_model_switch && (
+            <Field label="模型（可选）">
+              <Input
+                value={model}
+                onChange={(e) => setModel(e.target.value)}
+                list="kore-launch-models"
+                placeholder={providerCaps.default_models[0] || '留空使用默认模型'}
+                className="h-9 font-mono text-xs"
+              />
+              {providerCaps.default_models.length > 0 && (
+                <datalist id="kore-launch-models">
+                  {providerCaps.default_models.map((m) => (
+                    <option key={m} value={m} />
+                  ))}
+                </datalist>
+              )}
+            </Field>
+          )}
+        </div>
+      ) : null}
 
       <Field label="工作目录">
         <DirPicker nodeIp={node} value={cwd} onChange={setCwd} disabled={!node} />

@@ -12,6 +12,11 @@ export interface SessionCreateOpts {
   binary?: string
   extra_args?: string[]
   env?: Record<string, string>
+  model?: string
+  effort?: string
+  runtime_mode?: string
+  interaction_mode?: string
+  profile_id?: string
 }
 
 // The one new-session flow, shared by the overview's 新建 dialog and an empty window's launcher:
@@ -64,6 +69,11 @@ export function useSessionCreate(onAppeared?: (s: Session) => void) {
     if (opts?.binary) payload.binary = opts.binary
     if (opts?.extra_args && opts.extra_args.length > 0) payload.extra_args = opts.extra_args
     if (opts?.env && Object.keys(opts.env).length > 0) payload.env = opts.env
+    if (opts?.model) payload.model = opts.model
+    if (opts?.effort) payload.effort = opts.effort
+    if (opts?.runtime_mode) payload.runtime_mode = opts.runtime_mode
+    if (opts?.interaction_mode) payload.interaction_mode = opts.interaction_mode
+    if (opts?.profile_id) payload.profile_id = opts.profile_id
     let res: { id?: string }
     try {
       res = await kPost<{ id?: string }>('start', payload)

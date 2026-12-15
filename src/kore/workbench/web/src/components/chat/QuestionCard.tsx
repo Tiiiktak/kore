@@ -15,7 +15,7 @@ export function QuestionCard({
   submitting = false,
 }: {
   event: QuestionEvent
-  onAnswer?: (answerText: string) => void
+  onAnswer?: (answerText: string, answers: Record<string, string>) => void | Promise<unknown>
   submitting?: boolean
 }) {
   const questions = event.questions || []
@@ -26,7 +26,8 @@ export function QuestionCard({
   if (questions.length === 0 && !event.answer_text) return null
 
   const isAnswered = Boolean(event.answered || localSubmitted)
-  const interactive = Boolean(!isAnswered && onAnswer)
+  const isExpired = !isAnswered && event.response_capability === 'not_resumable'
+  const interactive = Boolean(!isAnswered && !isExpired && onAnswer)
 
   const toggleOption = (qIdx: number, label: string, multiSelect?: boolean) => {
     if (!interactive || submitting) return
@@ -49,35 +50,62 @@ export function QuestionCard({
   const hasSelection = Object.values(selected).some((arr) => arr.length > 0)
   const canSubmit = (hasSelection || extraText.trim().length > 0) && !submitting
 
-  const handleSubmit = () => {
+  const handleSubmit = async () => {
     if (!onAnswer || !canSubmit) return
     const lines: string[] = []
+    const answers: Record<string, string> = {}
+    const extra = extraText.trim()
+
     if (questions.length === 1) {
+      const q = questions[0]
+      const qKey = q.question || q.header || 'question_1'
       const picks = selected[0] || []
       if (picks.length > 0) lines.push(picks.join(', '))
+      const combined = [picks.join(', '), extra].filter(Boolean).join('\n')
+      if (combined) answers[qKey] = combined
     } else {
       questions.forEach((q, idx) => {
         const picks = selected[idx] || []
         if (picks.length > 0) {
           const prefix = q.header || q.question || `问题 ${idx + 1}`
-          lines.push(`${prefix}: ${picks.join(', ')}`)
+          const val = picks.join(', ')
+          lines.push(`${prefix}: ${val}`)
+          answers[q.question || q.header || `question_${idx + 1}`] = val
         }
       })
+      if (extra) {
+        if (Object.keys(answers).length === 0 && questions[0]) {
+          answers[questions[0].question || questions[0].header || 'question_1'] = extra
+        } else {
+          answers.note = extra
+        }
+      }
     }
-    const extra = extraText.trim()
     if (extra) {
       lines.push(lines.length > 0 ? `补充说明：${extra}` : extra)
     }
     const payload = lines.join('\n').trim()
     if (!payload) return
-    setLocalSubmitted(true)
-    onAnswer(payload)
+    try {
+      const res = await onAnswer(payload, answers)
+      if (res !== false) setLocalSubmitted(true)
+    } catch {
+      /* keep interactive so user can retry */
+    }
   }
 
-  const handleSkip = () => {
+  const handleSkip = async () => {
     if (!onAnswer || submitting) return
-    setLocalSubmitted(true)
-    onAnswer('跳过')
+    const answers: Record<string, string> = {}
+    if (questions[0]) {
+      answers[questions[0].question || questions[0].header || 'question_1'] = '跳过'
+    }
+    try {
+      const res = await onAnswer('跳过', answers)
+      if (res !== false) setLocalSubmitted(true)
+    } catch {
+      /* keep interactive so user can retry */
+    }
   }
 
   return (
@@ -96,10 +124,12 @@ export function QuestionCard({
             'rounded-full px-2 py-0.5 text-[10.5px]',
             isAnswered
               ? 'bg-[var(--ok)]/12 text-[var(--ok)]'
-              : 'bg-[var(--st-waiting)]/15 text-[var(--st-waiting)]',
+              : isExpired
+                ? 'bg-muted text-chat-foreground-faint'
+                : 'bg-[var(--st-waiting)]/15 text-[var(--st-waiting)]',
           )}
         >
-          {isAnswered ? '已完成' : '待回复'}
+          {isAnswered ? '已完成' : isExpired ? '已过期' : '待回复'}
         </span>
       </div>
 
@@ -200,7 +230,7 @@ export function QuestionCard({
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey && canSubmit) {
                 e.preventDefault()
-                handleSubmit()
+                void handleSubmit()
               }
             }}
             placeholder="其他补充…"
@@ -212,7 +242,7 @@ export function QuestionCard({
               type="button"
               size="sm"
               disabled={!canSubmit}
-              onClick={handleSubmit}
+              onClick={() => void handleSubmit()}
               className="h-7.5 rounded-lg bg-foreground px-3 text-xs text-background hover:bg-foreground/90"
             >
               {submitting && <Loader2 className="mr-1 size-3 animate-spin" />}
@@ -223,13 +253,24 @@ export function QuestionCard({
               size="sm"
               variant="ghost"
               disabled={submitting}
-              onClick={handleSkip}
+              onClick={() => void handleSkip()}
               className="h-7.5 rounded-lg px-2.5 text-xs text-chat-foreground-faint hover:text-chat-foreground"
             >
               跳过
             </Button>
+            {event.response_capability === 'message' && (
+              <span className="ml-auto text-[11px] text-chat-foreground-faint">
+                将作为后续消息发送
+              </span>
+            )}
           </div>
         </div>
+      )}
+
+      {isExpired && (
+        <p className="mt-2.5 border-t border-border/60 pt-2 text-[11px] text-chat-foreground-faint">
+          该提问已过期（只读），无法直接恢复响应。
+        </p>
       )}
 
       {event.answered && event.answer_text && (

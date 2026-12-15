@@ -6,7 +6,15 @@ import type { Roster } from '@/lib/types'
 
 export const PROTOCOL_VERSION = 2 as const
 
-export type CommandType = 'chat.send' | 'chat.cancel' | 'chat.permission' | 'chat.handoff' | 'queue.enqueue' | 'queue.update' | 'queue.delete' | 'queue.move' | 'queue.clear' | 'queue.steer_now'
+export type RuntimeMode = 'approval-required' | 'auto-accept-edits' | 'auto' | 'full-access'
+
+export type InteractionMode = 'default' | 'plan'
+
+export type PermissionDecision = 'accept' | 'acceptForSession' | 'acceptAlways' | 'decline' | 'cancel'
+
+export type ResponseCapability = 'live' | 'message' | 'not_resumable'
+
+export type CommandType = 'chat.send' | 'chat.cancel' | 'chat.permission' | 'chat.handoff' | 'chat.set_mode' | 'chat.set_model' | 'chat.compact' | 'chat.steer' | 'queue.enqueue' | 'queue.update' | 'queue.delete' | 'queue.move' | 'queue.clear' | 'queue.steer_now' | 'session.start' | 'session.stop' | 'session.adopt' | 'session.promote'
 
 export type CommandStatus = 'accepted' | 'running' | 'completed' | 'failed' | 'retired'
 
@@ -34,10 +42,21 @@ export interface ProviderCapabilities {
   supports_subagents: boolean
   supports_plan_mode: boolean
   supports_acp: boolean
+  supports_active_steering: boolean
+  supports_feedback: boolean
+  supports_compact: boolean
+  supports_model_switch: boolean
+  supports_effort: boolean
+  supports_attachments: boolean
+  supports_questions: boolean
   default_runtime: 'tmux' | 'structured' | 'native-pty' | string
   default_view: 'chat' | 'terminal' | string
   slash_commands: SlashCommandSpec[]
   permission_modes: string[]
+  supported_runtime_modes: RuntimeMode[]
+  reasoning_efforts: string[]
+  service_tiers: string[]
+  default_models: string[]
 }
 
 export interface CapabilitiesManifest {

@@ -1068,7 +1068,7 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
                     "runtime": "tmux",
                     "default_view": str(reg_rec.get("default_view") or "terminal"),
                     "has_transcript": has_transcript,
-                    "chat_capable": has_transcript or detected_provider in ("claude", "agy", "codex"),
+                    "chat_capable": has_transcript or detected_provider in ("claude", "agy", "codex", "acp"),
                 }
                 # Surface the hook record's idle-stretch identity so the board can show a one-shot
                 # "刚干完，去看看" indicator that clears once the user opens the session. `since`
@@ -1164,7 +1164,7 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
                     "runtime": "native-pty",
                     "default_view": str(pr.get("default_view") or reg_rec.get("default_view") or "terminal"),
                     "has_transcript": False,
-                    "chat_capable": prov in ("claude", "agy", "codex"),
+                    "chat_capable": prov in ("claude", "agy", "codex", "acp"),
                     "ephemeral": is_ephemeral,
                 }
                 if summary_text:
@@ -1294,6 +1294,14 @@ def kore_start(
     binary: str = "",
     extra_args: list[str] | None = None,
     env: dict[str, str] | None = None,
+    model: str = "",
+    effort: str = "",
+    permission_mode: str = "",
+    runtime_mode: str = "",
+    interaction_mode: str = "",
+    service_tier: str = "",
+    sandbox: str = "",
+    profile_id: str = "",
 ) -> dict[str, Any]:
     validate_ip(node_ip)
     name = norm_name(name)
@@ -1304,19 +1312,36 @@ def kore_start(
     clean_binary = str(binary or "").strip()
     clean_args = [str(a) for a in (extra_args or []) if str(a)]
     clean_env = {str(k): str(v) for k, v in (env or {}).items() if str(k)}
+    clean_model = str(model or "").strip()
+    clean_effort = str(effort or "").strip()
+    clean_perm = str(permission_mode or "").strip()
+    clean_rt_mode = str(runtime_mode or "").strip()
+    clean_inter_mode = str(interaction_mode or "").strip()
+    clean_tier = str(service_tier or "").strip()
+    clean_sandbox = str(sandbox or "").strip()
+    clean_profile = str(profile_id or "").strip()
 
     with session_lock(node_ip, name):
         if runtime == "structured":
             try:
+                struct_prov = provider if provider in ("agy", "claude", "codex", "acp") else "agy"
                 res = node_runtime_call(node_ip, "chat_create", {
                     "name": name,
-                    "provider": provider if provider in ("agy", "claude", "codex") else "agy",
+                    "provider": struct_prov,
                     "cwd": target,
                     "role": role,
                     "resume_id": resume_id,
                     "binary": clean_binary,
                     "extra_args": clean_args,
                     "env": clean_env,
+                    "model": clean_model,
+                    "effort": clean_effort,
+                    "permission_mode": clean_perm,
+                    "runtime_mode": clean_rt_mode,
+                    "interaction_mode": clean_inter_mode,
+                    "service_tier": clean_tier,
+                    "sandbox": clean_sandbox,
+                    "profile_id": clean_profile,
                 }, timeout=30)
             except Exception as exc:  # noqa: BLE001
                 if _is_http_404(exc):
@@ -1324,14 +1349,14 @@ def kore_start(
                 raise
             if not res.get("ok"):
                 return {"ok": False, "error": str(res.get("error") or "structured session create failed"), "name": name}
-            register(name, node_ip, cwd, role, provider=provider, runtime="structured", view="chat")
+            register(name, node_ip, cwd, role, provider=struct_prov, runtime="structured", view="chat")
             return {
                 "ok": True,
                 "name": name,
                 "node_ip": node_ip,
                 "cwd": cwd,
                 "role": role,
-                "provider": provider,
+                "provider": struct_prov,
                 "runtime": "structured",
                 "default_view": "chat",
                 "state": "created",
@@ -1401,10 +1426,25 @@ def kore_start(
         inner = ""
         if provider == "claude":
             bin_cmd = clean_binary or claude_path or "claude"
-            inner = (
-                f"cd {quote_path(target)} && {env_prefix}{shlex.quote(bin_cmd)} "
-                f"--dangerously-skip-permissions"
-            )
+            eff_pm = clean_rt_mode or clean_perm
+            pm_low = eff_pm.lower().replace("_", "-")
+            if not eff_pm or pm_low in ("full-access", "bypasspermissions", "bypass", "yolo", "full-auto"):
+                pm_flag = "--dangerously-skip-permissions"
+            else:
+                pm_map = {
+                    "approval-required": "default",
+                    "suggest": "default",
+                    "default": "default",
+                    "auto-accept-edits": "acceptEdits",
+                    "auto-edit": "acceptEdits",
+                    "acceptedits": "acceptEdits",
+                    "auto": "acceptEdits",
+                    "plan": "plan",
+                }
+                pm_flag = f"--permission-mode {shlex.quote(pm_map.get(pm_low, eff_pm))}"
+            inner = f"cd {quote_path(target)} && {env_prefix}{shlex.quote(bin_cmd)} {pm_flag}"
+            if clean_model:
+                inner += f" --model {shlex.quote(clean_model)}"
             if resume_id:
                 inner += f" --resume {shlex.quote(resume_id)}"
             inner += args_suffix
@@ -1416,7 +1456,19 @@ def kore_start(
             inner += args_suffix
         elif provider == "codex":
             bin_cmd = clean_binary or "codex"
-            inner = f"cd {quote_path(target)} && {env_prefix}{shlex.quote(bin_cmd)}{args_suffix}"
+            inner = f"cd {quote_path(target)} && {env_prefix}{shlex.quote(bin_cmd)}"
+            if resume_id:
+                inner += f" resume {shlex.quote(resume_id)}"
+            if clean_model:
+                inner += f" --model {shlex.quote(clean_model)}"
+            inner += args_suffix
+        elif provider == "acp":
+            if clean_binary:
+                inner = f"cd {quote_path(target)} && {env_prefix}{shlex.quote(clean_binary)}{args_suffix}"
+            elif clean_args:
+                inner = f"cd {quote_path(target)} && {env_prefix}" + " ".join(shlex.quote(a) for a in clean_args)
+            else:
+                inner = f"cd {quote_path(target)} && {env_prefix}acp"
         elif clean_binary or clean_env:
             # Custom shell / CLI command with optional env vars
             if clean_binary:
@@ -1544,15 +1596,52 @@ def kore_status(node_ip: str, name: str) -> dict[str, Any]:
         return {"ok": True, "name": name, "tmux": False, "claude": False, "state": "dead"}
     r = sh(
         node_ip,
-        f"tmux list-panes -t {name} -F '#{{pane_pid}}' | head -1 | "
-        f"xargs -I{{}} sh -c 'pgrep -P {{}} -a 2>/dev/null | grep -q claude && echo ALIVE || echo GONE'",
+        f"tmux list-panes -t {name} -F '#{{pane_pid}}\t#{{pane_current_command}}' | head -1 | "
+        f"while IFS=$(printf '\\t') read -r pid cmd; do "
+        f"echo \"CMD:$cmd\"; "
+        f"pgrep -P \"$pid\" -a 2>/dev/null || true; "
+        f"done",
         25,
     )
-    claude_alive = "ALIVE" in r["stdout"]
+    out_text = (r.get("stdout") or "").lower()
+    reg_rec = load_registry().get(name) or {}
+    reg_prov = str(reg_rec.get("provider") or "").strip().lower()
+    claude_alive = "claude" in out_text
+    if claude_alive:
+        detected_prov = "claude"
+        agent_alive = True
+    elif any(tok in out_text for tok in ("agy", "antigravity")):
+        detected_prov = "agy"
+        agent_alive = True
+    elif any(tok in out_text for tok in ("codex", "ducx")):
+        detected_prov = "codex"
+        agent_alive = True
+    elif any(tok in out_text for tok in ("opencode", "kiro", "acp")):
+        detected_prov = "acp"
+        agent_alive = True
+    elif reg_prov == "shell":
+        detected_prov = "shell"
+        agent_alive = False
+    else:
+        detected_prov = reg_prov or "shell"
+        # Non-shell registered provider with a running child process counts as alive.
+        child_lines = [ln for ln in (r.get("stdout") or "").splitlines() if ln.strip() and not ln.startswith("CMD:")]
+        agent_alive = bool(reg_prov and reg_prov != "shell" and child_lines)
     pane = capture(node_ip, name, 40)
-    state = session_state(node_ip, name, pane) if claude_alive else "tmux_only"
-    return {"ok": True, "name": name, "tmux": True, "claude": claude_alive,
-            "state": state, "summary": summarize(node_ip, name)}
+    if detected_prov == "shell" and not agent_alive:
+        state = "idle" if reg_prov == "shell" else "tmux_only"
+    else:
+        state = session_state(node_ip, name, pane) if agent_alive else "tmux_only"
+    return {
+        "ok": True,
+        "name": name,
+        "tmux": True,
+        "provider": detected_prov,
+        "claude": claude_alive,
+        "agent_alive": agent_alive,
+        "state": state,
+        "summary": summarize(node_ip, name),
+    }
 
 
 def list_unmanaged(node_ip: str) -> list[dict[str, Any]]:

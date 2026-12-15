@@ -12,11 +12,11 @@ import tempfile
 from dataclasses import asdict, dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
 
-AgentProvider = Literal["claude", "agy", "codex", "shell"]
+AgentProvider = Literal["claude", "agy", "codex", "acp", "shell"]
 SessionRuntime = Literal["tmux", "native-pty", "structured"]
 SessionView = Literal["terminal", "chat"]
 
-AGENT_PROVIDERS: tuple[str, ...] = ("claude", "agy", "codex", "shell")
+AGENT_PROVIDERS: tuple[str, ...] = ("claude", "agy", "codex", "acp", "shell")
 SESSION_RUNTIMES: tuple[str, ...] = ("tmux", "native-pty", "structured")
 SESSION_VIEWS: tuple[str, ...] = ("terminal", "chat")
 
@@ -133,11 +133,32 @@ def build_provider_command(
     resume_id: str = "",
     extra_args: list[str] | None = None,
     binary: str = "",
+    model: str = "",
+    permission_mode: str = "",
 ) -> list[str]:
     """Return the argv list for launching an agent provider or interactive shell."""
     prov = (provider or "claude").strip()
+    remaining_extra = [str(a) for a in (extra_args or []) if str(a)]
     if prov == "claude":
-        cmd = [binary or "claude", "--dangerously-skip-permissions"]
+        cmd = [binary or "claude"]
+        pm = (permission_mode or "").strip()
+        pm_low = pm.lower().replace("_", "-")
+        if not pm or pm_low in ("full-access", "bypasspermissions", "bypass", "yolo", "full-auto"):
+            cmd.append("--dangerously-skip-permissions")
+        else:
+            pm_map = {
+                "approval-required": "default",
+                "suggest": "default",
+                "default": "default",
+                "auto-accept-edits": "acceptEdits",
+                "auto-edit": "acceptEdits",
+                "acceptedits": "acceptEdits",
+                "auto": "acceptEdits",
+                "plan": "plan",
+            }
+            cmd.extend(["--permission-mode", pm_map.get(pm_low, pm)])
+        if model:
+            cmd.extend(["--model", str(model)])
         if resume_id:
             cmd.extend(["--resume", resume_id])
     elif prov == "agy":
@@ -146,6 +167,18 @@ def build_provider_command(
             cmd.extend(["--resume", resume_id])
     elif prov == "codex":
         cmd = [binary or "codex"]
+        if resume_id:
+            cmd.extend(["resume", resume_id])
+        if model:
+            cmd.extend(["--model", str(model)])
+    elif prov == "acp":
+        if binary:
+            cmd = [binary]
+        elif remaining_extra:
+            cmd = [remaining_extra[0]]
+            remaining_extra = remaining_extra[1:]
+        else:
+            cmd = ["acp"]
     elif prov == "shell":
         shell_bin = binary or os.environ.get("SHELL") or "/bin/bash"
         cmd = [shell_bin, "-l"]
@@ -153,8 +186,8 @@ def build_provider_command(
         raise ValueError(
             f"unknown agent provider {provider!r}; expected one of {AGENT_PROVIDERS}"
         )
-    if extra_args:
-        cmd.extend(str(a) for a in extra_args)
+    if remaining_extra:
+        cmd.extend(remaining_extra)
     return cmd
 
 
@@ -165,6 +198,8 @@ def build_provider_shell_cmd(
     resume_id: str = "",
     extra_args: list[str] | None = None,
     binary: str = "",
+    model: str = "",
+    permission_mode: str = "",
 ) -> str:
     """Build a safely shell-quoted launch command string (e.g. for tmux send-keys)."""
     raw_cwd = cwd or "~"
@@ -174,7 +209,12 @@ def build_provider_shell_cmd(
         target = f"~/{raw_cwd}"
 
     argv = build_provider_command(
-        provider, resume_id=resume_id, extra_args=extra_args, binary=binary
+        provider,
+        resume_id=resume_id,
+        extra_args=extra_args,
+        binary=binary,
+        model=model,
+        permission_mode=permission_mode,
     )
     env_map = provider_env_overrides(provider)
     env_prefix = "".join(f"{k}={shlex.quote(v)} " for k, v in env_map.items())

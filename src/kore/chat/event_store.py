@@ -1,27 +1,298 @@
 """Durable SQLite event log, session projections, and server-side message queue.
 
-Pure Python standard library (`sqlite3` in WAL mode). Provides a single-transaction
-sink for normalized ChatEvents + materialized session projections (inspired by T3 Code's
-EventSink) plus a persistent per-session follow-up queue so queued/steered messages
-survive reloads and dispatch automatically when an agent finishes its current turn.
+Pure Python standard library (`sqlite3`). Provides a single-transaction sink for
+normalized ChatEvents + materialized session projections (inspired by T3 Code's
+EventSink) plus a persistent per-session follow-up queue, durable command receipts,
+and outbox effects.
+
+Storage safety:
+- Prefers host-local fast storage (SSD/NVMe) by default with periodic verified
+  `sqlite3.Connection.backup()` snapshots to a durable backup path and automatic
+  startup restore when the local DB is absent.
+- Auto-detects network filesystems (NFS, GPFS, Lustre, CIFS, FUSE/SSHFS) via
+  `/proc/mounts` and switches from `WAL` to `journal_mode=TRUNCATE` +
+  `synchronous=FULL` to avoid `-shm` mmap lock corruption on shared filesystems.
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import secrets
+import shutil
 import sqlite3
 import threading
 import time
+import weakref
 from typing import Any
 
 _DEFAULT_MAX_EVENTS_PER_SESSION = 2000
 _MAX_QUEUE_PER_SESSION = 50
 _MAX_QUEUE_TEXT_LEN = 256 * 1024  # 256 KiB
 
+_NETWORK_FS_EXACT = frozenset({
+    "nfs",
+    "nfs4",
+    "gpfs",
+    "lustre",
+    "cifs",
+    "smb",
+    "smb3",
+    "smbfs",
+    "ceph",
+    "glusterfs",
+    "afs",
+    "9p",
+    "fuse.sshfs",
+    "fuse.s3fs",
+    "fuse.gcsfuse",
+    "fuse.glusterfs",
+    "fuse.ceph",
+})
+_NETWORK_FS_PREFIXES = (
+    "nfs",
+    "gpfs",
+    "lustre",
+    "cifs",
+    "smb",
+    "fuse.sshfs",
+)
+
+# Status event keys that carry meaningful runtime/model/context state and must be
+# preserved in the event log and projected into session_projections.meta.
+_STATUS_META_KEYS = (
+    "runtime_mode",
+    "interaction_mode",
+    "permission_mode",
+    "model",
+    "effort",
+    "service_tier",
+    "context_pct",
+    "usage",
+    "tokens",
+    "message",
+    "text",
+    "detail",
+    "reason",
+    "error",
+    "substate",
+    "phase",
+)
+
+_REQUEST_EVENT_TYPES = frozenset({
+    "permission",
+    "permission_request",
+    "question",
+    "ask_user_question",
+    "user_input",
+    "plan_review",
+    "runtime_request",
+})
+
+_MESSAGE_CAPABLE_REQUEST_TYPES = frozenset({
+    "question",
+    "ask_user_question",
+    "user_input",
+    "plan_review",
+})
+
+_RESOLUTION_EVENT_TYPES = frozenset({
+    "permission_response",
+    "permission_resolved",
+    "question_answered",
+    "plan_review_response",
+    "runtime_request_resolved",
+})
+
+_RESOLVED_STATUSES = frozenset({
+    "resolved",
+    "answered",
+    "approved",
+    "accepted",
+    "denied",
+    "declined",
+    "cancelled",
+    "canceled",
+    "expired",
+})
+
 
 def make_session_key(node_ip: str, name: str) -> str:
     return f"{(node_ip or '').strip()}/{(name or '').strip()}"
+
+
+def _nearest_existing_realpath(path: str) -> str:
+    cur = os.path.abspath(os.path.expanduser(path or "."))
+    while cur and not os.path.exists(cur):
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    try:
+        return os.path.realpath(cur)
+    except OSError:
+        return cur
+
+
+def _unescape_mount_path(raw: str) -> str:
+    return (
+        raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+    )
+
+
+def _detect_fs_type(path: str, *, mounts_path: str = "/proc/mounts") -> str:
+    """Detect filesystem type for *path* via longest mount-point prefix in /proc/mounts."""
+    target = _nearest_existing_realpath(path)
+    best_len = -1
+    best_fs = ""
+    try:
+        with open(mounts_path, encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                mount_pt = _unescape_mount_path(parts[1])
+                fstype = parts[2].strip().lower()
+                if not mount_pt or not fstype:
+                    continue
+                if mount_pt == "/":
+                    matched = True
+                    mlen = 1
+                else:
+                    norm_mp = mount_pt.rstrip("/")
+                    matched = target == norm_mp or target.startswith(norm_mp + "/")
+                    mlen = len(norm_mp)
+                if matched and mlen > best_len:
+                    best_len = mlen
+                    best_fs = fstype
+    except OSError:
+        return ""
+    return best_fs
+
+
+def _is_network_fs(fs_type: str) -> bool:
+    ft = (fs_type or "").strip().lower()
+    if not ft:
+        return False
+    return ft in _NETWORK_FS_EXACT or ft.startswith(_NETWORK_FS_PREFIXES)
+
+
+def _is_local_writable_dir(
+    target_dir: str,
+    *,
+    require_root: str = "",
+    mounts_path: str = "/proc/mounts",
+) -> bool:
+    if require_root and not os.path.isdir(require_root):
+        return False
+    anc = _nearest_existing_realpath(target_dir)
+    if not os.path.isdir(anc):
+        return False
+    if not os.access(anc, os.W_OK | os.X_OK):
+        return False
+    if _is_network_fs(_detect_fs_type(anc, mounts_path=mounts_path)):
+        return False
+    return True
+
+
+def _state_home_dir() -> str:
+    return os.path.abspath(os.path.expanduser(os.environ.get("KORE_STATE_HOME") or "~/.kore"))
+
+
+def default_db_path(*, mounts_path: str = "/proc/mounts") -> str:
+    """Resolve the default SQLite path, preferring host-local SSD over network storage."""
+    explicit = (os.environ.get("KORE_EVENTS_DB") or "").strip()
+    if explicit:
+        return os.path.abspath(os.path.expanduser(explicit))
+
+    hot_root = (os.environ.get("DSHOK_HOT_ROOT") or "").strip()
+    if hot_root:
+        cand_dir = os.path.abspath(os.path.join(os.path.expanduser(hot_root), "kore"))
+        if _is_local_writable_dir(cand_dir, mounts_path=mounts_path):
+            return os.path.join(cand_dir, "events.db")
+
+    for root_dir, rel in (
+        ("/ssd1", os.path.join("dshok-hot", "kore")),
+        ("/data", os.path.join("dshok-hot", "kore")),
+    ):
+        cand_dir = os.path.join(root_dir, rel)
+        if _is_local_writable_dir(cand_dir, require_root=root_dir, mounts_path=mounts_path):
+            return os.path.join(cand_dir, "events.db")
+
+    runtime_dir = (os.environ.get("KORE_RUNTIME_DIR") or "").strip()
+    if runtime_dir:
+        cand_dir = os.path.abspath(os.path.expanduser(runtime_dir))
+        if _is_local_writable_dir(cand_dir, mounts_path=mounts_path):
+            return os.path.join(cand_dir, "events.db")
+
+    return os.path.join(_state_home_dir(), "events.db")
+
+
+def default_backup_path(db_path: str, *, mounts_path: str = "/proc/mounts") -> str:
+    """Resolve optional durable backup mirror path when the primary DB lives on local disk."""
+    raw = os.environ.get("KORE_EVENTS_DB_BACKUP")
+    if raw is not None:
+        clean = raw.strip()
+        if not clean or clean.lower() in ("0", "off", "none", "false"):
+            return ""
+        return os.path.abspath(os.path.expanduser(clean))
+
+    abs_db = os.path.abspath(os.path.expanduser(db_path))
+    if _is_network_fs(_detect_fs_type(abs_db, mounts_path=mounts_path)):
+        return ""
+    state_home = _state_home_dir()
+    primary_dir = os.path.dirname(abs_db)
+    if _nearest_existing_realpath(primary_dir) == _nearest_existing_realpath(state_home):
+        return ""
+    return os.path.join(state_home, "events.db.bak")
+
+
+def _quick_check_db(path: str) -> bool:
+    """Return True if *path* is a non-empty SQLite database passing PRAGMA quick_check."""
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) <= 0:
+            return False
+    except OSError:
+        return False
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(path, timeout=5.0)
+        row = conn.execute("PRAGMA quick_check").fetchone()
+        return bool(row and str(row[0]).lower() == "ok")
+    except sqlite3.Error:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _flush_weak_store(ref: weakref.ReferenceType["EventStore"]) -> None:
+    store = ref()
+    if store is not None:
+        try:
+            store.flush_backup()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 class EventStore:
@@ -29,15 +300,82 @@ class EventStore:
 
     def __init__(
         self,
-        db_path: str,
+        db_path: str | None = None,
         *,
         max_events_per_session: int = _DEFAULT_MAX_EVENTS_PER_SESSION,
+        backup_path: str | None = None,
+        backup_interval_s: float = 60.0,
+        fs_type: str | None = None,
+        mounts_path: str = "/proc/mounts",
     ) -> None:
-        self.db_path = os.path.abspath(db_path)
+        used_default_path = not (db_path and str(db_path).strip())
+        resolved_db = default_db_path(mounts_path=mounts_path) if used_default_path else str(db_path)
+        self.db_path = os.path.abspath(os.path.expanduser(resolved_db))
         self.max_events_per_session = max(100, int(max_events_per_session))
+        self.backup_interval_s = max(0.0, float(backup_interval_s))
+        self._mounts_path = mounts_path
+
+        if backup_path is not None:
+            self.backup_path = os.path.abspath(os.path.expanduser(backup_path)) if backup_path.strip() else ""
+        elif used_default_path:
+            self.backup_path = default_backup_path(self.db_path, mounts_path=mounts_path)
+        elif os.environ.get("KORE_EVENTS_DB_BACKUP") is not None:
+            self.backup_path = default_backup_path(self.db_path, mounts_path=mounts_path)
+        else:
+            self.backup_path = ""
+
+        self.fs_type = (
+            fs_type.strip().lower()
+            if isinstance(fs_type, str)
+            else _detect_fs_type(self.db_path, mounts_path=mounts_path)
+        )
+        self.is_network_fs = _is_network_fs(self.fs_type)
+        self.journal_mode = "TRUNCATE" if self.is_network_fs else "WAL"
+        self.restored_from_backup = False
+
         self._lock = threading.RLock()
+        self._backup_mu = threading.Lock()
+        self._backup_running = False
+        self._dirty = False
+        self._last_backup_at = time.monotonic()
         self._conn: sqlite3.Connection | None = None
+
+        self._maybe_restore_from_backup()
         self._init_db()
+        if self.backup_path:
+            atexit.register(_flush_weak_store, weakref.ref(self))
+
+    def _maybe_restore_from_backup(self) -> None:
+        if not self.backup_path:
+            return
+        try:
+            needs_restore = (not os.path.exists(self.db_path)) or os.path.getsize(self.db_path) == 0
+        except OSError:
+            needs_restore = True
+        if not needs_restore:
+            return
+        if not _quick_check_db(self.backup_path):
+            return
+        parent = os.path.dirname(self.db_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = f"{self.db_path}.restore.{os.getpid()}.{secrets.token_hex(4)}"
+        try:
+            shutil.copy2(self.backup_path, tmp)
+            if _quick_check_db(tmp):
+                os.replace(tmp, self.db_path)
+                self.restored_from_backup = True
+            else:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+        except OSError:
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass
 
     def _connect(self) -> sqlite3.Connection:
         if self._conn is not None:
@@ -52,9 +390,17 @@ class EventStore:
             check_same_thread=False,
         )
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA busy_timeout=5000")
+        if self.is_network_fs:
+            # Avoid WAL -shm mmap corruption on NFSv3/GPFS/Lustre/CIFS mounts
+            conn.execute("PRAGMA journal_mode=TRUNCATE")
+            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("PRAGMA busy_timeout=10000")
+            self.journal_mode = "TRUNCATE"
+        else:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=5000")
+            self.journal_mode = "WAL"
         conn.execute("PRAGMA temp_store=MEMORY")
         self._conn = conn
         return conn
@@ -146,28 +492,252 @@ class EventStore:
                     ON outbox_effects(status, created_at ASC);
                 """
             )
-            # Recover any items left in 'dispatching' from an abrupt server crash
-            now = time.time()
-            conn.execute(
-                "UPDATE queued_messages SET status='pending', updated_at=? WHERE status='dispatching'",
-                (now,),
-            )
-            # Retire in-flight outbox effects tied to a previous server process rather than
-            # blindly replaying side effects into a potentially lost provider process.
-            conn.execute(
-                "UPDATE outbox_effects SET status='retired', last_error='retired on server restart', updated_at=? "
-                "WHERE status IN ('running', 'pending')",
-                (now,),
-            )
-            conn.execute(
-                "UPDATE command_receipts SET status='retired', error='retired on server restart', updated_at=? "
-                "WHERE status IN ('running', 'accepted')",
-                (now,),
-            )
+            self.retire_inflight_effects()
+            self.recover_stale_requests(server_pid=os.getpid())
+
+    def retire_inflight_effects(self) -> dict[str, int]:
+        """Atomically recover crashed queue dispatches and retire in-flight outbox effects."""
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                q_cur = conn.execute(
+                    "UPDATE queued_messages SET status='pending', updated_at=? WHERE status='dispatching'",
+                    (now,),
+                )
+                e_cur = conn.execute(
+                    "UPDATE outbox_effects SET status='retired', last_error='retired on server restart', updated_at=? "
+                    "WHERE status IN ('running', 'pending')",
+                    (now,),
+                )
+                c_cur = conn.execute(
+                    "UPDATE command_receipts SET status='retired', error='retired on server restart', updated_at=? "
+                    "WHERE status IN ('running', 'accepted')",
+                    (now,),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        return {
+            "queued_recovered": int(q_cur.rowcount or 0),
+            "effects_retired": int(e_cur.rowcount or 0),
+            "commands_retired": int(c_cur.rowcount or 0),
+        }
+
+    def recover_stale_requests(
+        self,
+        *,
+        live_pids: set[int] | None = None,
+        server_pid: int | None = None,
+    ) -> int:
+        """Annotate unresolved interactive requests from dead/previous processes.
+
+        Matches T3 Code post-restart recovery semantics:
+        - `question` / `ask_user_question` / `user_input` / `plan_review` -> `response_capability = "message"`
+        - `permission` / `permission_request` -> `response_capability = "not_resumable"`
+        """
+        updated = 0
+        with self._lock:
+            conn = self._connect()
+            placeholders = ",".join("?" for _ in _REQUEST_EVENT_TYPES)
+            rows = conn.execute(
+                f"SELECT seq, session_key, event_type, payload_json FROM chat_events WHERE event_type IN ({placeholders})",
+                tuple(_REQUEST_EVENT_TYPES),
+            ).fetchall()
+            if not rows:
+                return 0
+
+            # Preload session projection metadata (for session-level owner_pid)
+            skeys = sorted({str(r["session_key"]) for r in rows})
+            proj_pids: dict[str, int] = {}
+            if skeys:
+                p_ph = ",".join("?" for _ in skeys)
+                for prow in conn.execute(
+                    f"SELECT session_key, meta_json FROM session_projections WHERE session_key IN ({p_ph})",
+                    tuple(skeys),
+                ).fetchall():
+                    try:
+                        pmeta = json.loads(prow["meta_json"] or "{}")
+                        if isinstance(pmeta, dict) and pmeta.get("owner_pid"):
+                            proj_pids[str(prow["session_key"])] = int(pmeta["owner_pid"])
+                    except (ValueError, TypeError):
+                        pass
+
+            # Preload resolved request_ids per session so already-answered requests are untouched
+            res_ph = ",".join("?" for _ in _RESOLUTION_EVENT_TYPES)
+            resolved_ids: set[tuple[str, str]] = set()
+            for rrow in conn.execute(
+                f"SELECT session_key, payload_json FROM chat_events WHERE event_type IN ({res_ph})",
+                tuple(_RESOLUTION_EVENT_TYPES),
+            ).fetchall():
+                try:
+                    rp = json.loads(rrow["payload_json"] or "{}")
+                    rid = str(rp.get("request_id") or "") if isinstance(rp, dict) else ""
+                    if rid:
+                        resolved_ids.add((str(rrow["session_key"]), rid))
+                except ValueError:
+                    continue
+
+            updates: list[tuple[str, int]] = []
+            for row in rows:
+                skey = str(row["session_key"])
+                etype = str(row["event_type"])
+                try:
+                    payload = json.loads(row["payload_json"] or "{}")
+                except ValueError:
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                if payload.get("resolved") is True:
+                    continue
+                st = str(payload.get("status") or "").strip().lower()
+                if st in _RESOLVED_STATUSES:
+                    continue
+                cur_cap = str(payload.get("response_capability") or "").strip()
+                if cur_cap in ("message", "not_resumable"):
+                    continue
+                rid = str(payload.get("request_id") or "")
+                if rid and (skey, rid) in resolved_ids:
+                    continue
+
+                raw_pid = payload.get("owner_pid")
+                if raw_pid is None:
+                    raw_pid = proj_pids.get(skey, 0)
+                try:
+                    owner_pid = int(raw_pid or 0)
+                except (ValueError, TypeError):
+                    owner_pid = 0
+
+                if live_pids is not None:
+                    is_live = owner_pid > 0 and owner_pid in live_pids
+                else:
+                    if owner_pid <= 0:
+                        is_live = False
+                    elif server_pid is not None and owner_pid == server_pid:
+                        is_live = True
+                    else:
+                        is_live = _pid_alive(owner_pid)
+
+                if is_live:
+                    continue
+
+                req_kind = str(payload.get("kind") or etype).strip().lower()
+                if etype in _MESSAGE_CAPABLE_REQUEST_TYPES or req_kind in _MESSAGE_CAPABLE_REQUEST_TYPES:
+                    new_cap = "message"
+                else:
+                    new_cap = "not_resumable"
+
+                payload["response_capability"] = new_cap
+                updates.append((json.dumps(payload, ensure_ascii=False, separators=(",", ":")), int(row["seq"])))
+
+            if not updates:
+                return 0
+
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.executemany(
+                    "UPDATE chat_events SET payload_json = ? WHERE seq = ?",
+                    updates,
+                )
+                conn.execute("COMMIT")
+                updated = len(updates)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+        if updated:
+            self._mark_dirty()
+        return updated
+
+    # ---- Backup & Lifecycle ----------------------------------------------------------------
+
+    def backup_to(self, target_path: str) -> bool:
+        """Create a verified online SQLite backup at *target_path* via atomic os.replace."""
+        abs_target = os.path.abspath(os.path.expanduser(target_path))
+        parent = os.path.dirname(abs_target)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp_path = f"{abs_target}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+        dst: sqlite3.Connection | None = None
+        try:
+            with self._lock:
+                src = self._connect()
+                dst = sqlite3.connect(tmp_path, timeout=10.0)
+                src.backup(dst)
+                dst.close()
+                dst = None
+            if not _quick_check_db(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                return False
+            os.replace(tmp_path, abs_target)
+            with self._backup_mu:
+                self._last_backup_at = time.monotonic()
+                self._dirty = False
+            return True
+        except (sqlite3.Error, OSError):
+            if dst is not None:
+                try:
+                    dst.close()
+                except sqlite3.Error:
+                    pass
+            try:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
+            return False
+
+    def flush_backup(self, *, force: bool = False) -> bool:
+        """Flush a verified backup snapshot to `self.backup_path` if dirty (or forced)."""
+        if not self.backup_path:
+            return False
+        with self._backup_mu:
+            if not force and not self._dirty:
+                return False
+        if self._conn is None:
+            return False
+        return self.backup_to(self.backup_path)
+
+    def _mark_dirty(self) -> None:
+        if not self.backup_path:
+            return
+        should_spawn = False
+        with self._backup_mu:
+            self._dirty = True
+            now = time.monotonic()
+            if (
+                self.backup_interval_s > 0
+                and not self._backup_running
+                and (now - self._last_backup_at) >= self.backup_interval_s
+            ):
+                self._backup_running = True
+                should_spawn = True
+        if should_spawn:
+            def _bg_backup() -> None:
+                try:
+                    self.flush_backup(force=True)
+                finally:
+                    with self._backup_mu:
+                        self._backup_running = False
+
+            threading.Thread(
+                target=_bg_backup,
+                name="kore-eventstore-backup",
+                daemon=True,
+            ).start()
 
     def close(self) -> None:
         with self._lock:
             if self._conn is not None:
+                try:
+                    self.flush_backup()
+                except Exception:  # noqa: BLE001
+                    pass
                 try:
                     self._conn.close()
                 except sqlite3.Error:
@@ -227,52 +797,121 @@ class EventStore:
                 eff_status = status or prev_status or "idle"
                 eff_cwd = cwd or prev_cwd
                 eff_title = title or prev_title
-                eff_since = now if (eff_status != prev_status or not prev_since) else prev_since
 
                 if isinstance(meta, dict):
                     merged_meta = {**prev_meta, **meta}
                 else:
-                    merged_meta = prev_meta
+                    merged_meta = dict(prev_meta)
 
-                inserted = 0
-                last_seq = prev_last_seq
+                # Filter & classify incoming events in-memory first, extracting status metadata
+                persist_candidates: list[tuple[str, str, str, str, float, str]] = []
+                running_status = prev_status
                 for ev in ev_list:
                     eid = str(ev.get("id") or "")
                     etype = str(ev.get("type") or "unknown")
-                    # Skip noisy ephemeral status heartbeats from the durable event log;
-                    # projection already tracks live status cleanly.
                     if etype == "status":
-                        continue
+                        has_meta = False
+                        for mk in _STATUS_META_KEYS:
+                            val = ev.get(mk)
+                            if val is not None and val != "":
+                                has_meta = True
+                                if mk in (
+                                    "runtime_mode",
+                                    "interaction_mode",
+                                    "permission_mode",
+                                    "model",
+                                    "effort",
+                                    "service_tier",
+                                    "context_pct",
+                                ):
+                                    merged_meta[mk] = val
+                        ev_state = str(ev.get("state") or ev.get("status") or "").strip()
+                        if ev_state:
+                            if not status:
+                                eff_status = ev_state
+                        state_changed = bool(ev_state) and (ev_state != running_status)
+                        if ev_state:
+                            running_status = ev_state
+                        # Keep every status event carrying meaningful metadata or a real state
+                        # transition; skip only bare redundant idle heartbeats.
+                        bare_redundant_heartbeat = (
+                            not has_meta
+                            and (
+                                not ev_state
+                                or (not state_changed)
+                                or (ev_state == "idle" and status == "idle" and not prev_status)
+                            )
+                        )
+                        if bare_redundant_heartbeat:
+                            continue
+
                     eprov = str(ev.get("provider") or eff_provider)
                     epsid = str(ev.get("session_id") or eff_psid)
                     ets = float(ev.get("ts") or now)
                     payload = json.dumps(ev, ensure_ascii=False, separators=(",", ":"))
+                    persist_candidates.append((eid, etype, eprov, epsid, ets, payload))
 
-                    existing = conn.execute(
-                        "SELECT seq, payload_json FROM chat_events WHERE session_key = ? AND event_id = ?",
-                        (skey, eid),
-                    ).fetchone()
-                    if existing is None:
-                        cur = conn.execute(
-                            """
-                            INSERT INTO chat_events
-                                (session_key, event_id, provider, provider_session_id, event_type, ts, payload_json)
-                            VALUES (?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (skey, eid, eprov, epsid, etype, ets, payload),
-                        )
-                        if cur.lastrowid:
-                            last_seq = max(last_seq, int(cur.lastrowid))
-                        inserted += 1
-                    elif existing["payload_json"] != payload:
-                        conn.execute(
-                            """
-                            UPDATE chat_events
-                               SET payload_json = ?, ts = ?, provider = ?, provider_session_id = ?
-                             WHERE seq = ?
-                            """,
-                            (payload, ets, eprov, epsid, int(existing["seq"])),
-                        )
+                eff_since = now if (eff_status != prev_status or not prev_since) else prev_since
+
+                # Deduplicate within the incoming batch (last write wins for same event_id)
+                deduped_order: list[str] = []
+                deduped_map: dict[str, tuple[str, str, str, str, float, str]] = {}
+                for item in persist_candidates:
+                    eid = item[0]
+                    if eid not in deduped_map:
+                        deduped_order.append(eid)
+                    deduped_map[eid] = item
+
+                # Pre-fetch existing rows in bulk chunks (avoids N individual SELECTs)
+                existing_map: dict[str, tuple[int, str]] = {}
+                if deduped_order:
+                    chunk_size = 450
+                    for i in range(0, len(deduped_order), chunk_size):
+                        chunk = deduped_order[i : i + chunk_size]
+                        ph = ",".join("?" for _ in chunk)
+                        for erow in conn.execute(
+                            f"SELECT seq, event_id, payload_json FROM chat_events "
+                            f"WHERE session_key = ? AND event_id IN ({ph})",
+                            (skey, *chunk),
+                        ).fetchall():
+                            existing_map[str(erow["event_id"])] = (
+                                int(erow["seq"]),
+                                str(erow["payload_json"]),
+                            )
+
+                to_insert: list[tuple[str, str, str, str, str, float, str]] = []
+                to_update: list[tuple[str, float, str, str, int]] = []
+                for eid in deduped_order:
+                    _eid, etype, eprov, epsid, ets, payload = deduped_map[eid]
+                    ex = existing_map.get(eid)
+                    if ex is None:
+                        to_insert.append((skey, eid, eprov, epsid, etype, ets, payload))
+                    elif ex[1] != payload:
+                        to_update.append((payload, ets, eprov, epsid, ex[0]))
+
+                inserted = 0
+                updated = 0
+                last_seq = prev_last_seq
+                if to_insert:
+                    conn.executemany(
+                        """
+                        INSERT INTO chat_events
+                            (session_key, event_id, provider, provider_session_id, event_type, ts, payload_json)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        to_insert,
+                    )
+                    inserted = len(to_insert)
+                if to_update:
+                    conn.executemany(
+                        """
+                        UPDATE chat_events
+                           SET payload_json = ?, ts = ?, provider = ?, provider_session_id = ?
+                         WHERE seq = ?
+                        """,
+                        to_update,
+                    )
+                    updated = len(to_update)
 
                 ev_count_row = conn.execute(
                     "SELECT COUNT(*) AS cnt, COALESCE(MAX(seq), 0) AS max_seq FROM chat_events WHERE session_key = ?",
@@ -297,6 +936,19 @@ class EventStore:
                         (skey, excess),
                     )
                     ev_count = self.max_events_per_session
+
+                changed = bool(
+                    inserted > 0
+                    or updated > 0
+                    or row is None
+                    or eff_status != prev_status
+                    or eff_provider != prev_provider
+                    or eff_runtime != prev_runtime
+                    or eff_psid != prev_psid
+                    or eff_cwd != prev_cwd
+                    or eff_title != prev_title
+                    or merged_meta != prev_meta
+                )
 
                 conn.execute(
                     """
@@ -339,14 +991,22 @@ class EventStore:
                 conn.execute("ROLLBACK")
                 raise
 
+        if changed:
+            self._mark_dirty()
+
         return {
             "session_key": skey,
             "inserted": inserted,
+            "updated": updated,
+            "changed": changed,
             "last_seq": last_seq,
             "event_count": ev_count,
             "status": eff_status,
             "status_since": eff_since,
         }
+
+    # Alias for callers using the shorter name
+    ingest = ingest_batch
 
     def _row_to_projection(self, row: sqlite3.Row) -> dict[str, Any]:
         meta: dict[str, Any] = {}
@@ -483,9 +1143,9 @@ class EventStore:
     ) -> dict[str, Any]:
         clean = (text or "").strip()
         if not clean:
-            raise ValueError("消息不能为空")
+            raise ValueError("message cannot be empty")
         if len(clean.encode("utf-8")) > _MAX_QUEUE_TEXT_LEN:
-            raise ValueError("排队消息超过大小限制 (256 KiB)")
+            raise ValueError("queued message exceeds size limit (256 KiB)")
         eff_mode = "steer" if mode == "steer" else "queue"
         skey = make_session_key(node_ip, name)
         now = time.time()
@@ -502,7 +1162,7 @@ class EventStore:
                 ).fetchone()
                 cnt = int(cnt_row["cnt"]) if cnt_row else 0
                 if cnt >= _MAX_QUEUE_PER_SESSION:
-                    raise ValueError(f"单会话最多排队 {_MAX_QUEUE_PER_SESSION} 条消息")
+                    raise ValueError(f"max {_MAX_QUEUE_PER_SESSION} queued messages per session")
                 pos = int(cnt_row["max_pos"]) + 1 if cnt_row else 1
                 conn.execute(
                     """
@@ -517,10 +1177,11 @@ class EventStore:
                     (item_id,),
                 ).fetchone()
                 conn.execute("COMMIT")
-                return self._row_to_queue_item(row)
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+        self._mark_dirty()
+        return self._row_to_queue_item(row)
 
     def list_queue(
         self,
@@ -576,9 +1237,9 @@ class EventStore:
                 if text is not None:
                     clean = text.strip()
                     if not clean:
-                        raise ValueError("消息不能为空")
+                        raise ValueError("message cannot be empty")
                     if len(clean.encode("utf-8")) > _MAX_QUEUE_TEXT_LEN:
-                        raise ValueError("排队消息超过大小限制 (256 KiB)")
+                        raise ValueError("queued message exceeds size limit (256 KiB)")
                     new_text = clean
                 new_mode = row["mode"]
                 if mode in ("queue", "steer"):
@@ -592,10 +1253,11 @@ class EventStore:
                     (item_id,),
                 ).fetchone()
                 conn.execute("COMMIT")
-                return self._row_to_queue_item(updated) if updated else None
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+        self._mark_dirty()
+        return self._row_to_queue_item(updated) if updated else None
 
     def delete_queued(self, item_id: str) -> bool:
         with self._lock:
@@ -607,13 +1269,17 @@ class EventStore:
                     (item_id,),
                 )
                 conn.execute("COMMIT")
-                return cur.rowcount > 0
+                deleted = cur.rowcount > 0
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+        if deleted:
+            self._mark_dirty()
+        return deleted
 
     def move_queued(self, node_ip: str, name: str, item_id: str, direction: str) -> list[dict[str, Any]]:
         skey = make_session_key(node_ip, name)
+        moved = False
         with self._lock:
             conn = self._connect()
             conn.execute("BEGIN IMMEDIATE")
@@ -630,15 +1296,17 @@ class EventStore:
                     if 0 <= swap_idx < len(ids):
                         ids[idx], ids[swap_idx] = ids[swap_idx], ids[idx]
                         now = time.time()
-                        for pos, qid in enumerate(ids, start=1):
-                            conn.execute(
-                                "UPDATE queued_messages SET position = ?, updated_at = ? WHERE id = ?",
-                                (pos, now, qid),
-                            )
+                        conn.executemany(
+                            "UPDATE queued_messages SET position = ?, updated_at = ? WHERE id = ?",
+                            [(pos, now, qid) for pos, qid in enumerate(ids, start=1)],
+                        )
+                        moved = True
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+        if moved:
+            self._mark_dirty()
         return self.list_queue(node_ip, name)
 
     def clear_queue(self, node_ip: str, name: str) -> int:
@@ -652,10 +1320,13 @@ class EventStore:
                     (skey,),
                 )
                 conn.execute("COMMIT")
-                return cur.rowcount
+                removed = int(cur.rowcount or 0)
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+        if removed:
+            self._mark_dirty()
+        return removed
 
     def list_sessions_with_pending_queue(self) -> list[tuple[str, str, str]]:
         with self._lock:
@@ -761,10 +1432,11 @@ class EventStore:
                     (item_id,),
                 ).fetchone()
                 conn.execute("COMMIT")
-                return self._row_to_queue_item(row) if row else None
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+        self._mark_dirty()
+        return self._row_to_queue_item(row) if row else None
 
     # ---- Durable Command Receipts & Outbox Effects -----------------------------------------
 
@@ -869,14 +1541,15 @@ class EventStore:
                     (cid,),
                 ).fetchone()
                 conn.execute("COMMIT")
-                return (
-                    self._row_to_receipt(cmd_row, idempotent_hit=False),
-                    self._row_to_effect(eff_row) if eff_row is not None else None,
-                    False,
-                )
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+        self._mark_dirty()
+        return (
+            self._row_to_receipt(cmd_row, idempotent_hit=False),
+            self._row_to_effect(eff_row) if eff_row is not None else None,
+            False,
+        )
 
     def mark_effect_running(self, effect_id: str, command_id: str) -> None:
         now = time.time()
@@ -944,10 +1617,11 @@ class EventStore:
                     (command_id,),
                 ).fetchone()
                 conn.execute("COMMIT")
-                return self._row_to_receipt(row) if row else None
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+        self._mark_dirty()
+        return self._row_to_receipt(row) if row else None
 
     def get_command(self, command_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -989,6 +1663,10 @@ class EventStore:
             pass
         return {
             "db_path": self.db_path,
+            "backup_path": self.backup_path,
+            "fs_type": self.fs_type,
+            "journal_mode": self.journal_mode,
+            "restored_from_backup": self.restored_from_backup,
             "events_total": ev_total,
             "sessions_total": sess_total,
             "queue_pending": q_pending,

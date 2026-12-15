@@ -33,6 +33,13 @@ class ClaudeDriver(ProviderDriver):
             supports_subagents=True,
             supports_plan_mode=True,
             supports_acp=False,
+            supports_active_steering=False,
+            supports_feedback=True,
+            supports_compact=True,
+            supports_model_switch=True,
+            supports_effort=True,
+            supports_attachments=True,
+            supports_questions=True,
             default_runtime="tmux",
             default_view="chat",
             slash_commands=(
@@ -45,6 +52,10 @@ class ClaudeDriver(ProviderDriver):
                 SlashCommandSpec("/help", "查看可用斜杠命令", True),
             ),
             permission_modes=("default", "acceptEdits", "plan", "bypassPermissions"),
+            supported_runtime_modes=("approval-required", "auto-accept-edits", "auto", "full-access"),
+            reasoning_efforts=("low", "medium", "high", "max"),
+            service_tiers=("default", "fast"),
+            default_models=("claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5"),
         )
 
 
@@ -62,12 +73,19 @@ class CodexDriver(ProviderDriver):
             supports_tmux=True,
             supports_native_pty=False,
             supports_handoff=True,
-            supports_fork=False,
+            supports_fork=True,
             supports_cancel=True,
             supports_permissions=True,
             supports_subagents=True,
-            supports_plan_mode=False,
+            supports_plan_mode=True,
             supports_acp=False,
+            supports_active_steering=True,
+            supports_feedback=True,
+            supports_compact=True,
+            supports_model_switch=True,
+            supports_effort=True,
+            supports_attachments=True,
+            supports_questions=True,
             default_runtime="tmux",
             default_view="chat",
             slash_commands=(
@@ -80,6 +98,10 @@ class CodexDriver(ProviderDriver):
                 SlashCommandSpec("/help", "查看可用斜杠命令", True),
             ),
             permission_modes=("suggest", "auto-edit", "full-auto"),
+            supported_runtime_modes=("approval-required", "auto-accept-edits", "auto", "full-access"),
+            reasoning_efforts=("minimal", "low", "medium", "high", "xhigh"),
+            service_tiers=("default", "fast"),
+            default_models=("gpt-5.3-codex", "gpt-5.2-codex", "o3"),
         )
 
 
@@ -103,6 +125,13 @@ class AgyDriver(ProviderDriver):
             supports_subagents=True,
             supports_plan_mode=True,
             supports_acp=True,
+            supports_active_steering=False,
+            supports_feedback=True,
+            supports_compact=True,
+            supports_model_switch=True,
+            supports_effort=False,
+            supports_attachments=True,
+            supports_questions=True,
             default_runtime="tmux",
             default_view="chat",
             slash_commands=(
@@ -116,6 +145,7 @@ class AgyDriver(ProviderDriver):
                 SlashCommandSpec("/schedule", "设置定时任务或单次提醒", False),
             ),
             permission_modes=("default", "acceptEdits", "plan", "yolo"),
+            supported_runtime_modes=("approval-required", "auto-accept-edits", "auto", "full-access"),
         )
 
 
@@ -138,9 +168,16 @@ class AcpDriver(ProviderDriver):
             supports_fork=False,
             supports_cancel=True,
             supports_permissions=True,
-            supports_subagents=False,
-            supports_plan_mode=False,
+            supports_subagents=True,
+            supports_plan_mode=True,
             supports_acp=True,
+            supports_active_steering=False,
+            supports_feedback=True,
+            supports_compact=True,
+            supports_model_switch=True,
+            supports_effort=False,
+            supports_attachments=True,
+            supports_questions=True,
             default_runtime="structured",
             default_view="chat",
             slash_commands=(
@@ -149,6 +186,7 @@ class AcpDriver(ProviderDriver):
                 SlashCommandSpec("/help", "查看可用斜杠命令", True),
             ),
             permission_modes=("default", "auto", "full-access"),
+            supported_runtime_modes=("approval-required", "auto-accept-edits", "auto", "full-access"),
         )
 
 
@@ -172,10 +210,21 @@ class ShellDriver(ProviderDriver):
             supports_subagents=False,
             supports_plan_mode=False,
             supports_acp=False,
+            supports_active_steering=False,
+            supports_feedback=False,
+            supports_compact=False,
+            supports_model_switch=False,
+            supports_effort=False,
+            supports_attachments=False,
+            supports_questions=False,
             default_runtime="native-pty",
             default_view="terminal",
             slash_commands=(),
             permission_modes=(),
+            supported_runtime_modes=(),
+            reasoning_efforts=(),
+            service_tiers=(),
+            default_models=(),
         )
 
 
@@ -257,10 +306,23 @@ class ProviderRegistry:
                     supports_subagents=base_cap.supports_subagents,
                     supports_plan_mode=base_cap.supports_plan_mode,
                     supports_acp=base_cap.supports_acp,
+                    supports_active_steering=base_cap.supports_active_steering,
+                    supports_feedback=base_cap.supports_feedback,
+                    supports_compact=base_cap.supports_compact,
+                    supports_model_switch=base_cap.supports_model_switch,
+                    supports_effort=base_cap.supports_effort,
+                    supports_attachments=base_cap.supports_attachments,
+                    supports_questions=base_cap.supports_questions,
                     default_runtime=str(prof.get("default_runtime") or base_cap.default_runtime),
                     default_view=str(prof.get("default_view") or base_cap.default_view),
                     slash_commands=base_cap.slash_commands,
                     permission_modes=base_cap.permission_modes,
+                    supported_runtime_modes=base_cap.supported_runtime_modes,
+                    reasoning_efforts=base_cap.reasoning_efforts,
+                    service_tiers=base_cap.service_tiers,
+                    default_models=tuple(prof["default_models"])
+                    if isinstance(prof.get("default_models"), list)
+                    else base_cap.default_models,
                 )
         return CapabilitiesManifest(
             protocol_version=PROTOCOL_VERSION,

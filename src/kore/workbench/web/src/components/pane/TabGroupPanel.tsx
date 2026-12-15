@@ -23,6 +23,7 @@ import { paneStore, tabTitle } from '@/lib/pane/store'
 import { PANE_GAP, PANE_MIN_H, PANE_MIN_W, type GroupRect } from '@/lib/pane/tree'
 import type { DropZone, PaneTab, TabGroup } from '@/lib/pane/types'
 import { useRosterCtx } from '@/lib/roster-context'
+import { isTerminalOnlyProvider } from '@/lib/runtime/client-runtime'
 import { effectiveState, useSeenVersion } from '@/lib/seen'
 import type { Session } from '@/lib/types'
 import { openLaunch } from '@/lib/ui'
@@ -253,7 +254,7 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
                     >
                       {isSignalState(st) ? (
                         <StatusDot state={st} />
-                      ) : s.provider === 'shell' ? (
+                      ) : isTerminalOnlyProvider(s.provider) ? (
                         <Terminal className="size-3.5 shrink-0 text-muted-foreground/65" />
                       ) : (
                         <MessageSquare className="size-3.5 shrink-0 text-muted-foreground/65" />

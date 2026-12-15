@@ -38,6 +38,7 @@ import { SessionCard } from './SessionCard'
 import { useRosterCtx } from '@/lib/roster-context'
 import { useStars } from '@/hooks/useStars'
 import { effectiveState, markActed, useSeenVersion } from '@/lib/seen'
+import { isTerminalOnlyProvider } from '@/lib/runtime/client-runtime'
 import { paneStore, usePaneVersion } from '@/lib/pane/store'
 import { openLaunch, setUi } from '@/lib/ui'
 import {
@@ -96,8 +97,8 @@ function MobileStatusIndicator({
       />
     )
   }
-  if ((provider || '').toLowerCase() === 'shell') {
-    return <Terminal className="size-3.5 shrink-0 text-muted-foreground/75" aria-label="Shell" />
+  if (isTerminalOnlyProvider(provider)) {
+    return <Terminal className="size-3.5 shrink-0 text-muted-foreground/75" aria-label="终端" />
   }
   const age = fmtRelativeAge(since)
   return age ? (

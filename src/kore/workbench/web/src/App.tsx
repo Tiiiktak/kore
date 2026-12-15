@@ -11,6 +11,7 @@ import { Hint } from '@/components/Hint'
 import { ShortcutsDialog } from '@/components/ShortcutsDialog'
 import { SettingsDialog } from '@/components/SettingsMenu'
 import { RosterProvider, useRosterCtx } from '@/lib/roster-context'
+import { isTerminalOnlyProvider } from '@/lib/runtime/client-runtime'
 import { paneStore, usePaneState, usePaneVersion } from '@/lib/pane/store'
 import { useIsMobile } from '@/hooks/useIsMobile'
 import { useNotifier } from '@/hooks/useNotifier'
@@ -165,7 +166,7 @@ function Shell() {
                 )
                 const runtime = liveSess?.runtime || tab.runtime
                 const provider = liveSess?.provider || tab.provider
-                if (runtime !== 'structured' && provider !== 'shell') {
+                if (runtime !== 'structured' && !isTerminalOnlyProvider(provider)) {
                   e.preventDefault()
                   paneStore.setTabMode(tab.id, tab.kind === 'chat' ? 'terminal' : 'chat')
                 }

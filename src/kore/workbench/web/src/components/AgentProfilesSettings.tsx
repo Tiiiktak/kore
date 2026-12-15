@@ -30,6 +30,10 @@ import {
   type AgentProfile,
 } from '@/lib/agents'
 import type { AgentProvider, SessionRuntime, SessionView } from '@/lib/chat/events'
+import {
+  isTerminalOnlyProvider,
+  resolveProviderCapabilities,
+} from '@/lib/runtime/client-runtime'
 import { cn } from '@/lib/utils'
 
 type ModeKey = 'tmux-chat' | 'tmux-terminal' | 'structured' | 'native-pty'
@@ -189,7 +193,7 @@ export function AgentProfilesSettings() {
         <div className="min-w-0">
           <div className="text-[13px] font-medium text-foreground">多 Agent 实例与连接配置</div>
           <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-            参考 T3 多实例模式：可为 Claude / AGY / Codex（含 DUCX）添加多个独立实例，自定义可执行路径、启动参数、环境变量与默认运行模式，同时保留 Kore 终端↔对话双向切换。
+            可为 Claude / AGY / Codex / 通用 ACP 添加多个独立实例，自定义可执行路径、启动参数、环境变量与默认运行模式，同时保留 Kore 终端↔对话双向切换。
           </p>
         </div>
 
@@ -271,7 +275,9 @@ export function AgentProfilesSettings() {
                       )}
                     </div>
                     <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] text-muted-foreground/75">
-                      <span className="max-w-full break-all">{p.binary || (p.driver === 'shell' ? '$SHELL' : p.driver)}</span>
+                      <span className="max-w-full break-all">
+                        {p.binary || (isTerminalOnlyProvider(p.driver) ? '$SHELL' : p.driver)}
+                      </span>
                       <span>·</span>
                       <span className="break-words">{MODE_LABELS[modeKey]}</span>
                       {envCount > 0 && (
@@ -316,7 +322,7 @@ export function AgentProfilesSettings() {
                       <Input
                         value={p.name}
                         onChange={(e) => updateProfileField(p.id, { name: e.target.value })}
-                        placeholder="例如 DUCX (dshok)"
+                        placeholder="例如 OpenCode (ACP) 或 Claude (自定义)"
                         className="h-8 text-xs"
                       />
                     </label>
@@ -329,9 +335,11 @@ export function AgentProfilesSettings() {
                         value={p.driver}
                         onChange={(e) => {
                           const drv = e.target.value as AgentProvider
-                          const nextMode: ModeKey =
-                            drv === 'shell'
-                              ? 'native-pty'
+                          const caps = resolveProviderCapabilities(drv)
+                          const nextMode: ModeKey = isTerminalOnlyProvider(drv)
+                            ? 'native-pty'
+                            : caps.default_runtime === 'structured'
+                              ? 'structured'
                               : modeKey === 'native-pty'
                                 ? 'tmux-chat'
                                 : modeKey
@@ -358,13 +366,15 @@ export function AgentProfilesSettings() {
                         value={p.binary}
                         onChange={(e) => updateProfileField(p.id, { binary: e.target.value })}
                         placeholder={
-                          p.driver === 'codex'
-                            ? 'codex 或 ducx 或 /abs/path/to/ducx'
-                            : p.driver === 'agy'
-                              ? 'agy 或 /abs/path/to/agy'
-                              : p.driver === 'claude'
-                                ? 'claude 或 /abs/path/to/claude'
-                                : '/bin/bash（留空使用默认 Shell）'
+                          p.driver === 'acp'
+                            ? 'opencode / kiro / 或自定义 ACP CLI 路径'
+                            : p.driver === 'codex'
+                              ? 'codex 或自定义 Codex CLI 路径'
+                              : p.driver === 'agy'
+                                ? 'agy 或 /abs/path/to/agy'
+                                : p.driver === 'claude'
+                                  ? 'claude 或 /abs/path/to/claude'
+                                  : '/bin/bash（留空使用默认 Shell）'
                         }
                         className="h-8 font-mono text-xs"
                       />
@@ -379,7 +389,7 @@ export function AgentProfilesSettings() {
                         }
                         className="border-border/75 dark:border-white/[0.1] bg-foreground/[0.03] dark:bg-white/[0.035] text-foreground h-8 w-full min-w-0 rounded-[11px] border px-2.5 text-xs outline-none"
                       >
-                        {p.driver !== 'shell' && (
+                        {resolveProviderCapabilities(p.driver).supports_structured && (
                           <>
                             <option value="tmux-chat">终端 + 对话（tmux，可双向切换）</option>
                             <option value="structured">原生结构化对话（ACP / Stream / App-Server）</option>
@@ -394,7 +404,9 @@ export function AgentProfilesSettings() {
                   {/* Extra CLI args */}
                   <label className="flex flex-col gap-1">
                     <span className="text-[11px] font-medium text-muted-foreground">
-                      附加启动参数（空格分隔，如 --model gpt-5.3-codex）
+                      {p.driver === 'acp'
+                        ? 'ACP 启动参数（空格分隔，如 acp 或 --stdio，将原样传递给进程）'
+                        : '附加启动参数（空格分隔，如 --model gpt-5.4）'}
                     </span>
                     <Input
                       value={d.argsText}
@@ -404,7 +416,7 @@ export function AgentProfilesSettings() {
                           [p.id]: { ...d, argsText: e.target.value },
                         }))
                       }
-                      placeholder="可选 CLI 参数"
+                      placeholder={p.driver === 'acp' ? 'acp' : '可选 CLI 参数'}
                       className="h-8 font-mono text-xs"
                     />
                   </label>

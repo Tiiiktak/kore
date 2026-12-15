@@ -13,13 +13,20 @@ import { cn } from '@/lib/utils'
 import { MarkdownMessage } from './MarkdownMessage'
 
 const DEFAULT_OPTIONS: PermissionOption[] = [
-  { id: 'allow', label: '允许', kind: 'allow' },
-  { id: 'deny', label: '拒绝', kind: 'deny' },
+  { id: 'accept', label: '允许', kind: 'accept' },
+  { id: 'acceptForSession', label: '本会话允许', kind: 'acceptForSession' },
+  { id: 'decline', label: '拒绝', kind: 'decline' },
+  { id: 'cancel', label: '取消', kind: 'cancel' },
 ]
 
 function isDenyOption(opt: PermissionOption): boolean {
   const k = (opt.kind || opt.id || '').toLowerCase()
-  return k.includes('deny') || k.includes('reject') || k.includes('cancel')
+  return k.includes('deny') || k.includes('decline') || k.includes('reject') || k.includes('cancel')
+}
+
+function isPrimaryAllowOption(opt: PermissionOption): boolean {
+  const k = (opt.kind || opt.id || '').toLowerCase()
+  return k === 'allow' || k === 'accept' || k === 'approve'
 }
 
 function isAllowOption(opt: PermissionOption): boolean {
@@ -36,6 +43,7 @@ function shortPath(raw: string): string {
 export function PermissionCard({
   event,
   writable,
+  supportsFeedback = true,
   submitting = false,
   onRespond,
   onSwitchToTerminal,
@@ -43,6 +51,7 @@ export function PermissionCard({
 }: {
   event: PermissionRequestEvent
   writable: boolean
+  supportsFeedback?: boolean
   submitting?: boolean
   onRespond: (decision: string, optionId?: string, feedback?: string) => void
   onSwitchToTerminal: () => void
@@ -52,13 +61,15 @@ export function PermissionCard({
   const [rejectReason, setRejectReason] = useState('')
 
   const options = event.options && event.options.length > 0 ? event.options : DEFAULT_OPTIONS
-  const denyOption = options.find(isDenyOption) ?? { id: 'deny', label: '拒绝', kind: 'deny' }
+  const denyOption = options.find(isDenyOption) ?? { id: 'decline', label: '拒绝', kind: 'decline' }
   const isPlan = event.subject === 'plan'
+  const isExpired = !event.resolved && event.response_capability === 'not_resumable'
+  const isMessageFallback = !event.resolved && event.response_capability === 'message'
 
   const submitRejectWithFeedback = () => {
-    if (!writable || submitting) return
+    if (!writable || submitting || isExpired) return
     const trimmed = rejectReason.trim()
-    onRespond(denyOption.kind || denyOption.id, denyOption.id, trimmed || undefined)
+    onRespond(denyOption.kind || denyOption.id || 'decline', denyOption.id, trimmed || undefined)
     setShowRejectInput(false)
     setRejectReason('')
   }
@@ -67,7 +78,7 @@ export function PermissionCard({
     <div
       className={cn(
         'rounded-xl border px-3.5 py-3 transition-colors',
-        event.resolved
+        event.resolved || isExpired
           ? 'border-chat-code-border bg-chat-code-surface/60'
           : 'border-[var(--warn)]/30 bg-[var(--warn-bg)]/45',
         className,
@@ -108,6 +119,11 @@ export function PermissionCard({
             {event.decision}
           </span>
         )}
+        {isExpired && (
+          <span className="ml-auto rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-chat-foreground-faint">
+            已过期
+          </span>
+        )}
       </div>
 
       {event.description && (
@@ -132,23 +148,25 @@ export function PermissionCard({
         </div>
       )}
 
-      {!event.resolved && (
+      {!event.resolved && !isExpired && (
         <div className="mt-3 flex flex-col gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
             {options.map((opt) => {
               const deny = isDenyOption(opt)
+              const primaryAllow = isPrimaryAllowOption(opt)
               const allow = isAllowOption(opt)
               return (
                 <Button
                   key={opt.id}
                   type="button"
                   size="sm"
-                  variant={deny ? 'outline' : allow ? 'default' : 'outline'}
+                  variant={deny ? 'outline' : primaryAllow ? 'default' : 'outline'}
                   disabled={!writable || submitting}
                   onClick={() => onRespond(opt.kind || opt.id, opt.id)}
                   className={cn(
                     'h-7.5 rounded-lg px-3 text-xs',
-                    allow && 'bg-foreground text-background hover:bg-foreground/90',
+                    primaryAllow && 'bg-foreground text-background hover:bg-foreground/90',
+                    !primaryAllow && allow && 'border-foreground/25 text-chat-foreground-strong hover:bg-accent',
                     deny && 'border-destructive/30 text-destructive hover:bg-destructive/10',
                   )}
                 >
@@ -158,7 +176,7 @@ export function PermissionCard({
               )
             })}
 
-            {writable && (
+            {writable && supportsFeedback && (
               <Button
                 type="button"
                 size="sm"
@@ -183,7 +201,7 @@ export function PermissionCard({
             </Button>
           </div>
 
-          {showRejectInput && writable && (
+          {showRejectInput && writable && supportsFeedback && (
             <div className="flex flex-wrap items-center gap-1.5">
               <input
                 type="text"
@@ -228,10 +246,22 @@ export function PermissionCard({
               </Button>
             </div>
           )}
+
+          {isMessageFallback && writable && (
+            <p className="text-[11px] text-chat-foreground-faint">
+              当前请求将以文本消息形式发送到会话。
+            </p>
+          )}
         </div>
       )}
 
-      {!event.resolved && !writable && (
+      {isExpired && (
+        <p className="mt-2 text-[11px] text-chat-foreground-faint">
+          该权限请求已过期（只读），无法直接恢复响应。
+        </p>
+      )}
+
+      {!event.resolved && !isExpired && !writable && (
         <p className="mt-2 text-[11px] text-chat-foreground-faint">
           当前会话为只读模式，无法直接批准操作。
         </p>

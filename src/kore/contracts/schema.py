@@ -11,17 +11,51 @@ from typing import Any
 
 PROTOCOL_VERSION = 2
 
+RUNTIME_MODES: tuple[str, ...] = (
+    "approval-required",
+    "auto-accept-edits",
+    "auto",
+    "full-access",
+)
+
+INTERACTION_MODES: tuple[str, ...] = (
+    "default",
+    "plan",
+)
+
+PERMISSION_DECISIONS: tuple[str, ...] = (
+    "accept",
+    "acceptForSession",
+    "acceptAlways",
+    "decline",
+    "cancel",
+)
+
+RESPONSE_CAPABILITIES: tuple[str, ...] = (
+    "live",
+    "message",
+    "not_resumable",
+)
+
 COMMAND_TYPES: tuple[str, ...] = (
     "chat.send",
     "chat.cancel",
     "chat.permission",
     "chat.handoff",
+    "chat.set_mode",
+    "chat.set_model",
+    "chat.compact",
+    "chat.steer",
     "queue.enqueue",
     "queue.update",
     "queue.delete",
     "queue.move",
     "queue.clear",
     "queue.steer_now",
+    "session.start",
+    "session.stop",
+    "session.adopt",
+    "session.promote",
 )
 
 COMMAND_STATUSES: tuple[str, ...] = (
@@ -76,10 +110,21 @@ class ProviderCapabilities:
     supports_subagents: bool = False
     supports_plan_mode: bool = False
     supports_acp: bool = False
+    supports_active_steering: bool = False
+    supports_feedback: bool = False
+    supports_compact: bool = False
+    supports_model_switch: bool = False
+    supports_effort: bool = False
+    supports_attachments: bool = False
+    supports_questions: bool = False
     default_runtime: str = "tmux"
     default_view: str = "chat"
     slash_commands: tuple[SlashCommandSpec, ...] = ()
     permission_modes: tuple[str, ...] = ()
+    supported_runtime_modes: tuple[str, ...] = ()
+    reasoning_efforts: tuple[str, ...] = ()
+    service_tiers: tuple[str, ...] = ()
+    default_models: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -96,10 +141,21 @@ class ProviderCapabilities:
             "supports_subagents": self.supports_subagents,
             "supports_plan_mode": self.supports_plan_mode,
             "supports_acp": self.supports_acp,
+            "supports_active_steering": self.supports_active_steering,
+            "supports_feedback": self.supports_feedback,
+            "supports_compact": self.supports_compact,
+            "supports_model_switch": self.supports_model_switch,
+            "supports_effort": self.supports_effort,
+            "supports_attachments": self.supports_attachments,
+            "supports_questions": self.supports_questions,
             "default_runtime": self.default_runtime,
             "default_view": self.default_view,
             "slash_commands": [c.to_dict() for c in self.slash_commands],
             "permission_modes": list(self.permission_modes),
+            "supported_runtime_modes": list(self.supported_runtime_modes),
+            "reasoning_efforts": list(self.reasoning_efforts),
+            "service_tiers": list(self.service_tiers),
+            "default_models": list(self.default_models),
         }
 
 
@@ -183,23 +239,49 @@ def validate_command_payload(command_type: str, payload: Any) -> dict[str, Any]:
     out: dict[str, Any] = {}
     if command_type == "chat.send":
         text = str(payload.get("text") or "")
-        if not text.strip():
-            raise ValueError("text is required for chat.send")
+        attachments = payload.get("attachments")
+        clean_att: list[dict[str, Any]] = []
+        if isinstance(attachments, list):
+            for item in attachments:
+                if isinstance(item, dict):
+                    clean_att.append(dict(item))
+        if not text.strip() and not clean_att:
+            raise ValueError("text or attachments is required for chat.send")
         out["text"] = text
+        if clean_att:
+            out["attachments"] = clean_att
         if payload.get("pane"):
             out["pane"] = str(payload["pane"])
+        if payload.get("model"):
+            out["model"] = str(payload["model"])
+        if payload.get("effort"):
+            out["effort"] = str(payload["effort"])
+        if payload.get("runtime_mode"):
+            out["runtime_mode"] = str(payload["runtime_mode"])
+        if payload.get("interaction_mode"):
+            out["interaction_mode"] = str(payload["interaction_mode"])
+        if payload.get("service_tier"):
+            out["service_tier"] = str(payload["service_tier"])
         return out
 
     if command_type == "chat.cancel":
+        if payload.get("force"):
+            out["force"] = True
         return out
 
     if command_type == "chat.permission":
         out["request_id"] = str(payload.get("request_id") or "")
-        out["decision"] = str(payload.get("decision") or "deny")
+        out["decision"] = str(payload.get("decision") or "decline")
         if payload.get("option_id"):
             out["option_id"] = str(payload["option_id"])
         if payload.get("feedback"):
             out["feedback"] = str(payload["feedback"])
+        if isinstance(payload.get("answers"), dict):
+            out["answers"] = dict(payload["answers"])
+        if payload.get("pane"):
+            out["pane"] = str(payload["pane"])
+        if payload.get("interrupt") is not None:
+            out["interrupt"] = bool(payload["interrupt"])
         return out
 
     if command_type == "chat.handoff":
@@ -207,6 +289,74 @@ def validate_command_payload(command_type: str, payload: Any) -> dict[str, Any]:
         out["mode"] = str(payload.get("mode") or "resume")
         if payload.get("new_name"):
             out["new_name"] = str(payload["new_name"])
+        return out
+
+    if command_type == "chat.set_mode":
+        if payload.get("runtime_mode"):
+            out["runtime_mode"] = str(payload["runtime_mode"])
+        if payload.get("permission_mode") and not out.get("runtime_mode"):
+            out["runtime_mode"] = str(payload["permission_mode"])
+        if payload.get("interaction_mode"):
+            out["interaction_mode"] = str(payload["interaction_mode"])
+        if not out:
+            raise ValueError("runtime_mode or interaction_mode is required for chat.set_mode")
+        return out
+
+    if command_type == "chat.set_model":
+        if payload.get("model"):
+            out["model"] = str(payload["model"])
+        if payload.get("effort"):
+            out["effort"] = str(payload["effort"])
+        if payload.get("service_tier"):
+            out["service_tier"] = str(payload["service_tier"])
+        if not out:
+            raise ValueError("model, effort, or service_tier is required for chat.set_model")
+        return out
+
+    if command_type == "chat.compact":
+        if payload.get("instructions"):
+            out["instructions"] = str(payload["instructions"])
+        return out
+
+    if command_type == "chat.steer":
+        text = str(payload.get("text") or "").strip()
+        if not text:
+            raise ValueError("text is required for chat.steer")
+        out["text"] = text
+        out["interrupt"] = bool(payload.get("interrupt", False))
+        if payload.get("pane"):
+            out["pane"] = str(payload["pane"])
+        return out
+
+    if command_type == "session.start":
+        for k in (
+            "cwd", "provider", "runtime", "binary", "permission_mode", "runtime_mode",
+            "interaction_mode", "model", "effort", "sandbox", "command", "prompt",
+            "resume", "profile_id",
+        ):
+            if payload.get(k) is not None and payload.get(k) != "":
+                out[k] = str(payload[k])
+        if isinstance(payload.get("extra_args"), list):
+            out["extra_args"] = [str(x) for x in payload["extra_args"]]
+        if isinstance(payload.get("env"), dict):
+            out["env"] = {str(k): str(v) for k, v in payload["env"].items()}
+        return out
+
+    if command_type == "session.stop":
+        if payload.get("force"):
+            out["force"] = True
+        return out
+
+    if command_type == "session.adopt":
+        if payload.get("tmux_name"):
+            out["tmux_name"] = str(payload["tmux_name"])
+        if payload.get("provider"):
+            out["provider"] = str(payload["provider"])
+        return out
+
+    if command_type == "session.promote":
+        if payload.get("provider"):
+            out["provider"] = str(payload["provider"])
         return out
 
     if command_type == "queue.enqueue":
@@ -275,6 +425,14 @@ import type {{ Roster }} from '@/lib/types'
 
 export const PROTOCOL_VERSION = {PROTOCOL_VERSION} as const
 
+export type RuntimeMode = {_ts_union(RUNTIME_MODES)}
+
+export type InteractionMode = {_ts_union(INTERACTION_MODES)}
+
+export type PermissionDecision = {_ts_union(PERMISSION_DECISIONS)}
+
+export type ResponseCapability = {_ts_union(RESPONSE_CAPABILITIES)}
+
 export type CommandType = {_ts_union(COMMAND_TYPES)}
 
 export type CommandStatus = {_ts_union(COMMAND_STATUSES)}
@@ -303,10 +461,21 @@ export interface ProviderCapabilities {{
   supports_subagents: boolean
   supports_plan_mode: boolean
   supports_acp: boolean
+  supports_active_steering: boolean
+  supports_feedback: boolean
+  supports_compact: boolean
+  supports_model_switch: boolean
+  supports_effort: boolean
+  supports_attachments: boolean
+  supports_questions: boolean
   default_runtime: 'tmux' | 'structured' | 'native-pty' | string
   default_view: 'chat' | 'terminal' | string
   slash_commands: SlashCommandSpec[]
   permission_modes: string[]
+  supported_runtime_modes: RuntimeMode[]
+  reasoning_efforts: string[]
+  service_tiers: string[]
+  default_models: string[]
 }}
 
 export interface CapabilitiesManifest {{
