@@ -22,6 +22,11 @@ edit on `dev`  →  git commit  →  scripts/ship
 Deploy runs **before** publish, so the public branch is never ahead of what was proven live.
 `--dry-run` runs G0–G3 only. `--no-deploy` / `--no-push` skip G4 / G5.
 
+## Engineering principles (design before coding)
+
+1. **Convergence before branching**: Before writing a feature or bug fix, ask whether the change really warrants a new conditional branch or provider special-case, or whether a small refactor can converge it into a unified model, wire contract (`src/kore/contracts/schema.py`), capability declaration (`ProviderCapabilities`), or runtime adapter (`src/kore/providers/`, `src/kore/chat/runtime/`). Modular boundaries and capability-driven dispatch beat accumulated `if/elif` patches every time.
+2. **Multi-Agent Runtime E2E gate**: Every functional or architectural change must be verified end-to-end across **multiple agent runtimes** — covering `claude`, `codex`, `agy`, generic `acp`, and `shell` across `structured`, `tmux`, and `native-pty` runtimes (`tests/e2e/test_architecture_e2e.py`, `tests/e2e/test_board_api.py`, and harness parity suites). Single-provider checks or mock-only tests are insufficient.
+
 ## Test layers
 
 - `tests/` — unit: routing, fs sandbox, registry cache, shares, leak gate, lessons. Seconds.

@@ -5,6 +5,15 @@ engine. `CONTRIBUTING.md` has the module layout, the two token domains, the rout
 contract, and the release model — read it; this file is the fast path for common tasks.
 Keep the runtime stdlib-only.
 
+## Engineering Standards (Mandatory)
+
+1. **Modular Convergence Over Ad-Hoc Branching**:
+   - Before adding any feature or bug fix, STOP and ask: *"Does this truly require a new conditional branch or provider special-case, or can a small, focused refactor converge it into a unified domain model, wire contract (`src/kore/contracts/schema.py`), capability flag (`ProviderCapabilities`), or provider adapter/driver (`src/kore/providers/`, `src/kore/chat/runtime/`)?"*
+   - Never scatter `if provider == ...` checks across orchestration (`orchestrator.py`, `broker.py`), server routes (`server.py`), or frontend UI components. Drive behavior from declared capabilities and adapters, keeping a single source of truth (`scripts/gen_contracts.py --check` must stay green).
+2. **Multi-Agent Runtime E2E Verification Gate**:
+   - All architectural and functional changes MUST pass real end-to-end tests across **multiple agent runtimes** (`claude`, `codex`, `agy`, generic `acp`, and `shell`, covering `structured`, `tmux`, and `native-pty` modes) — never validate against a single provider or unit mocks alone.
+   - Always run the full verification loop before declaring done: `scripts/gen_contracts.py --check`, unit tests, `tests/e2e/test_architecture_e2e.py` + `tests/e2e/test_board_api.py`, frontend `npm run lint && npm run build`, and `scripts/leakscan --staged`.
+
 ## Ship it
 
 `scripts/ship` is the definition of done: gates → deploy (canary, auto-rollback) → publish.
