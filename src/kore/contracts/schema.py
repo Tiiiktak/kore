@@ -9,7 +9,62 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
+SUPPORTED_PROTOCOL_VERSIONS: tuple[int, ...] = (2, 3)
+API_REVISION = 41
+BINARY_WIRE_VERSION = 1
+
+BINARY_FRAME_TYPES: dict[str, int] = {
+    "TERM_DATA": 0x01,
+    "TERM_SNAPSHOT": 0x02,
+    "TERM_INPUT": 0x03,
+    "TERM_RESUME_REQ": 0x04,
+    "TERM_RESUME_ACK": 0x05,
+    "TERM_SEQ_GAP": 0x06,
+    "TERM_APC_EVENT": 0x07,
+    "AUDIO_PCM": 0x08,
+}
+
+ACTIVITY_STATES: tuple[str, ...] = (
+    "blocked",
+    "error",
+    "done",
+    "working",
+    "idle",
+)
+
+ACTIVITY_BLOCKED_KINDS: tuple[str, ...] = (
+    "permission",
+    "question",
+    "auth",
+)
+
+ACTIVITY_PRIORITY_RANK: dict[str, int] = {
+    "blocked": 100,
+    "error": 80,
+    "done": 60,
+    "working": 40,
+    "idle": 10,
+}
+
+UI_PROMPT_MODES: tuple[str, ...] = (
+    "input",
+    "pick",
+    "confirm",
+)
+
+TUNNEL_STATES: tuple[str, ...] = (
+    "active",
+    "away",
+    "orphaned",
+    "stopped",
+)
+
+OWN_BLOCK_ACTIONS: tuple[str, ...] = (
+    "take",
+    "request",
+    "disown",
+)
 
 RUNTIME_MODES: tuple[str, ...] = (
     "approval-required",
@@ -75,6 +130,7 @@ EFFECT_STATUSES: tuple[str, ...] = (
 )
 
 CONTROL_FRAME_TYPES: tuple[str, ...] = (
+    # v2 frames (preserved verbatim for backward compatibility)
     "hello",
     "roster_snapshot",
     "roster_update",
@@ -82,6 +138,19 @@ CONTROL_FRAME_TYPES: tuple[str, ...] = (
     "queue_update",
     "command_receipt",
     "capabilities",
+    # v3 frames (REX parity)
+    "welcome",
+    "pong",
+    "session.bootstrap_ok",
+    "term_input_ack",
+    "seq_gap",
+    "own_block_update",
+    "undo_close_update",
+    "activity_update",
+    "ui_prompt",
+    "ui_prompt_resolved",
+    "layout_sync",
+    "open_url",
 )
 
 
@@ -157,6 +226,123 @@ class ProviderCapabilities:
             "service_tiers": list(self.service_tiers),
             "default_models": list(self.default_models),
         }
+
+
+@dataclass(frozen=True)
+class ServerCapabilities:
+    binary_frames: bool = True
+    ws_term_input: bool = True
+    since_seq_resume: bool = True
+    own_block_queue: bool = True
+    undo_close: bool = True
+    osc7501: bool = True
+    osc7577: bool = True
+    layout_sync: bool = True
+    ui_prompt: bool = True
+    audio_pcm: bool = True
+    zlib_snapshot: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class ActivityRecord:
+    session_key: str
+    node_ip: str
+    name: str
+    id: str
+    state: str
+    kind: str = ""
+    progress: int | None = None
+    app: str = ""
+    title: str = ""
+    msg: str = ""
+    priority: int = 10
+    updated_at: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class UndoableEntry:
+    undo_id: str
+    node_ip: str
+    name: str
+    entity_id: str = ""
+    label: str = ""
+    provider: str = ""
+    cwd: str = ""
+    closed_at: float = 0.0
+    expires_at: float = 0.0
+    undoable_for_secs: int = 60
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class WorkspaceLayoutSync:
+    profile: str = "default"
+    revision: int = 0
+    payload: dict[str, Any] = field(default_factory=dict)
+    origin_client_id: str = ""
+    updated_at: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class UiPromptOption:
+    value: str
+    label: str
+    desc: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class UiPromptSpec:
+    prompt_id: str
+    mode: str
+    title: str
+    placeholder: str = ""
+    options: list[UiPromptOption] = field(default_factory=list)
+    default_value: str = ""
+    timeout_s: float = 120.0
+    session_key: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "prompt_id": self.prompt_id,
+            "mode": self.mode,
+            "title": self.title,
+            "placeholder": self.placeholder,
+            "options": [o.to_dict() if isinstance(o, UiPromptOption) else dict(o) for o in self.options],
+            "default_value": self.default_value,
+            "timeout_s": self.timeout_s,
+            "session_key": self.session_key,
+        }
+
+
+@dataclass
+class TunnelSpec:
+    tunnel_id: str
+    node_ip: str
+    direction: str
+    bind_host: str
+    bind_port: int
+    target_host: str
+    target_port: int
+    state: str = "active"
+    created_at: float = 0.0
+    ephemeral_oauth: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass(frozen=True)
@@ -425,6 +611,31 @@ import type {{ Roster }} from '@/lib/types'
 
 export const PROTOCOL_VERSION = {PROTOCOL_VERSION} as const
 
+export const API_REVISION = {API_REVISION} as const
+
+export const BINARY_WIRE_VERSION = {BINARY_WIRE_VERSION} as const
+
+export const BINARY_FRAME_TYPES = {{
+  TERM_DATA: 0x01,
+  TERM_SNAPSHOT: 0x02,
+  TERM_INPUT: 0x03,
+  TERM_RESUME_REQ: 0x04,
+  TERM_RESUME_ACK: 0x05,
+  TERM_SEQ_GAP: 0x06,
+  TERM_APC_EVENT: 0x07,
+  AUDIO_PCM: 0x08,
+}} as const
+
+export type ActivityState = {_ts_union(ACTIVITY_STATES)}
+
+export type ActivityBlockedKind = {_ts_union(ACTIVITY_BLOCKED_KINDS)}
+
+export type UiPromptMode = {_ts_union(UI_PROMPT_MODES)}
+
+export type TunnelState = {_ts_union(TUNNEL_STATES)}
+
+export type OwnBlockAction = {_ts_union(OWN_BLOCK_ACTIONS)}
+
 export type RuntimeMode = {_ts_union(RUNTIME_MODES)}
 
 export type InteractionMode = {_ts_union(INTERACTION_MODES)}
@@ -515,11 +726,197 @@ export interface SessionProjection {{
   meta: Record<string, unknown>
 }}
 
+export interface ServerCapabilities {{
+  binary_frames: boolean
+  ws_term_input: boolean
+  since_seq_resume: boolean
+  own_block_queue: boolean
+  undo_close: boolean
+  osc7501: boolean
+  osc7577: boolean
+  layout_sync: boolean
+  ui_prompt: boolean
+  audio_pcm: boolean
+  zlib_snapshot: boolean
+}}
+
+export interface ActivityRecord {{
+  session_key: string
+  node_ip: string
+  name: string
+  id: string
+  state: ActivityState
+  kind?: ActivityBlockedKind | ''
+  progress?: number | null
+  app?: string
+  title?: string
+  msg?: string
+  priority: number
+  updated_at: number
+}}
+
+export interface UndoableEntry {{
+  undo_id: string
+  node_ip: string
+  name: string
+  entity_id?: string
+  label?: string
+  provider?: string
+  cwd?: string
+  closed_at: number
+  expires_at: number
+  undoable_for_secs: number
+}}
+
+export interface WorkspaceLayoutSync {{
+  profile: string
+  revision: number
+  payload: Record<string, unknown>
+  origin_client_id?: string
+  updated_at?: number
+}}
+
+export interface UiPromptOption {{
+  value: string
+  label: string
+  desc?: string
+}}
+
+export interface TunnelSpec {{
+  tunnel_id: string
+  node_ip: string
+  direction: 'L' | 'R' | string
+  bind_host: string
+  bind_port: number
+  target_host: string
+  target_port: number
+  state: TunnelState
+  created_at: number
+  ephemeral_oauth?: boolean
+}}
+
 export interface WsHelloFrame {{
   t: 'hello'
   protocol_version: number
   broker_seq: number
   version?: string
+  reconnect_token?: string
+  reconnect_ttl_s?: number
+  client_id?: string
+  apc_nonce?: string
+  server_capabilities?: ServerCapabilities
+}}
+
+export interface WsWelcomeFrame {{
+  t: 'welcome'
+  protocol_version: number
+  resumed: boolean
+  client_id: string
+  reconnect_token: string
+  reconnect_ttl_s: number
+  apc_nonce: string
+  binary: boolean
+}}
+
+export interface WsPongFrame {{
+  t: 'pong'
+  ts: number
+  server_ts: number
+}}
+
+export interface WsSessionBootstrapOkFrame {{
+  t: 'session.bootstrap_ok'
+  req_id: string
+  seq: number
+  capabilities: CapabilitiesManifest
+  roster: Roster
+  activities: ActivityRecord[]
+  undoable: UndoableEntry[]
+  layout: WorkspaceLayoutSync | null
+  tunnels: TunnelSpec[]
+  data_tickets?: Record<string, string>
+}}
+
+export interface WsTermInputAckFrame {{
+  t: 'term_input_ack'
+  id: string
+  sub_num?: number
+  client_seq: number
+  ok: boolean
+  error?: string
+  dedup?: boolean
+}}
+
+export interface WsSeqGapFrame {{
+  t: 'seq_gap'
+  id: string
+  sub_num?: number
+  base_seq: number
+  requested_seq: number
+  reason?: string
+}}
+
+export interface WsOwnBlockUpdateFrame {{
+  t: 'own_block_update'
+  seq: number
+  session_key: string
+  owner_client_id: string
+  queue: string[]
+  cols: number
+  rows: number
+}}
+
+export interface WsUndoCloseUpdateFrame {{
+  t: 'undo_close_update'
+  seq: number
+  entries: UndoableEntry[]
+}}
+
+export interface WsActivityUpdateFrame {{
+  t: 'activity_update'
+  seq: number
+  session_key: string
+  records: ActivityRecord[]
+}}
+
+export interface WsUiPromptFrame {{
+  t: 'ui_prompt'
+  seq: number
+  prompt_id: string
+  mode: UiPromptMode
+  title: string
+  placeholder?: string
+  options?: UiPromptOption[]
+  default_value?: string
+  timeout_s: number
+  session_key?: string
+}}
+
+export interface WsUiPromptResolvedFrame {{
+  t: 'ui_prompt_resolved'
+  seq: number
+  prompt_id: string
+  winner_client_id: string
+  cancelled: boolean
+}}
+
+export interface WsLayoutSyncFrame {{
+  t: 'layout_sync'
+  seq: number
+  revision: number
+  profile: string
+  origin_client_id?: string
+  payload: Record<string, unknown>
+}}
+
+export interface WsOpenUrlFrame {{
+  t: 'open_url'
+  seq: number
+  url: string
+  tunnel_id?: string
+  local_port?: number
+  node_ip?: string
+  session_key?: string
 }}
 
 export interface WsRosterFrame {{
@@ -558,6 +955,18 @@ export interface WsCapabilitiesFrame {{
 
 export type ControlServerFrame =
   | WsHelloFrame
+  | WsWelcomeFrame
+  | WsPongFrame
+  | WsSessionBootstrapOkFrame
+  | WsTermInputAckFrame
+  | WsSeqGapFrame
+  | WsOwnBlockUpdateFrame
+  | WsUndoCloseUpdateFrame
+  | WsActivityUpdateFrame
+  | WsUiPromptFrame
+  | WsUiPromptResolvedFrame
+  | WsLayoutSyncFrame
+  | WsOpenUrlFrame
   | WsRosterFrame
   | WsProjectionUpdateFrame
   | WsQueueUpdateFrame

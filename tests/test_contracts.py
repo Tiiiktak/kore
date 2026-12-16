@@ -11,16 +11,32 @@ if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
 from kore.contracts.schema import (  # noqa: E402
+    ACTIVITY_PRIORITY_RANK,
+    ACTIVITY_STATES,
+    API_REVISION,
+    BINARY_FRAME_TYPES,
+    BINARY_WIRE_VERSION,
     COMMAND_STATUSES,
     COMMAND_TYPES,
     CONTROL_FRAME_TYPES,
     EFFECT_STATUSES,
     INTERACTION_MODES,
+    OWN_BLOCK_ACTIONS,
     PERMISSION_DECISIONS,
     PROTOCOL_VERSION,
     RESPONSE_CAPABILITIES,
     RUNTIME_MODES,
+    SUPPORTED_PROTOCOL_VERSIONS,
+    TUNNEL_STATES,
+    UI_PROMPT_MODES,
+    ActivityRecord,
     ProviderCapabilities,
+    ServerCapabilities,
+    TunnelSpec,
+    UiPromptOption,
+    UiPromptSpec,
+    UndoableEntry,
+    WorkspaceLayoutSync,
     render_typescript_contracts,
     validate_command_payload,
 )
@@ -28,7 +44,27 @@ from kore.contracts.schema import (  # noqa: E402
 
 class TestContracts(unittest.TestCase):
     def test_contract_enums_and_command_types(self) -> None:
-        self.assertEqual(PROTOCOL_VERSION, 2)
+        self.assertEqual(PROTOCOL_VERSION, 3)
+        self.assertIn(2, SUPPORTED_PROTOCOL_VERSIONS)
+        self.assertIn(3, SUPPORTED_PROTOCOL_VERSIONS)
+        self.assertGreaterEqual(API_REVISION, 41)
+        self.assertEqual(BINARY_WIRE_VERSION, 1)
+        self.assertEqual(BINARY_FRAME_TYPES["TERM_DATA"], 0x01)
+        self.assertEqual(BINARY_FRAME_TYPES["TERM_SNAPSHOT"], 0x02)
+        self.assertEqual(BINARY_FRAME_TYPES["TERM_INPUT"], 0x03)
+        self.assertEqual(BINARY_FRAME_TYPES["TERM_RESUME_REQ"], 0x04)
+        self.assertEqual(BINARY_FRAME_TYPES["TERM_RESUME_ACK"], 0x05)
+        self.assertEqual(BINARY_FRAME_TYPES["TERM_SEQ_GAP"], 0x06)
+        self.assertEqual(BINARY_FRAME_TYPES["TERM_APC_EVENT"], 0x07)
+        self.assertEqual(BINARY_FRAME_TYPES["AUDIO_PCM"], 0x08)
+        self.assertEqual(ACTIVITY_STATES, ("blocked", "error", "done", "working", "idle"))
+        self.assertGreater(ACTIVITY_PRIORITY_RANK["blocked"], ACTIVITY_PRIORITY_RANK["error"])
+        self.assertGreater(ACTIVITY_PRIORITY_RANK["error"], ACTIVITY_PRIORITY_RANK["done"])
+        self.assertGreater(ACTIVITY_PRIORITY_RANK["done"], ACTIVITY_PRIORITY_RANK["working"])
+        self.assertGreater(ACTIVITY_PRIORITY_RANK["working"], ACTIVITY_PRIORITY_RANK["idle"])
+        self.assertEqual(UI_PROMPT_MODES, ("input", "pick", "confirm"))
+        self.assertEqual(TUNNEL_STATES, ("active", "away", "orphaned", "stopped"))
+        self.assertEqual(OWN_BLOCK_ACTIONS, ("take", "request", "disown"))
         self.assertEqual(
             RUNTIME_MODES,
             ("approval-required", "auto-accept-edits", "auto", "full-access"),
@@ -64,6 +100,82 @@ class TestContracts(unittest.TestCase):
         self.assertIn("retired", COMMAND_STATUSES)
         self.assertIn("retired", EFFECT_STATUSES)
         self.assertIn("projection_update", CONTROL_FRAME_TYPES)
+        # v2 frames preserved verbatim for backward compatibility
+        for v2_frame in (
+            "hello",
+            "roster_snapshot",
+            "roster_update",
+            "projection_update",
+            "queue_update",
+            "command_receipt",
+            "capabilities",
+        ):
+            self.assertIn(v2_frame, CONTROL_FRAME_TYPES)
+        # v3 frames present
+        for v3_frame in (
+            "welcome",
+            "pong",
+            "session.bootstrap_ok",
+            "term_input_ack",
+            "seq_gap",
+            "own_block_update",
+            "undo_close_update",
+            "activity_update",
+            "ui_prompt",
+            "ui_prompt_resolved",
+            "layout_sync",
+            "open_url",
+        ):
+            self.assertIn(v3_frame, CONTROL_FRAME_TYPES)
+
+    def test_v3_dataclasses_serialization(self) -> None:
+        caps = ServerCapabilities().to_dict()
+        self.assertTrue(caps["binary_frames"])
+        self.assertTrue(caps["ws_term_input"])
+        self.assertTrue(caps["since_seq_resume"])
+        self.assertTrue(caps["audio_pcm"])
+
+        act = ActivityRecord(
+            session_key="10.0.0.1/kore-a",
+            node_ip="10.0.0.1",
+            name="kore-a",
+            id="build/test",
+            state="blocked",
+            kind="permission",
+            progress=50,
+            app="claude",
+            title="Allow?",
+            msg="run tests",
+            priority=100,
+            updated_at=123.4,
+        ).to_dict()
+        self.assertEqual(act["state"], "blocked")
+        self.assertEqual(act["priority"], 100)
+
+        undo = UndoableEntry(undo_id="undo_1", node_ip="10.0.0.1", name="kore-a").to_dict()
+        self.assertEqual(undo["undoable_for_secs"], 60)
+
+        lay = WorkspaceLayoutSync(profile="default", revision=3, payload={"themeId": "merino-dark"}).to_dict()
+        self.assertEqual(lay["revision"], 3)
+
+        prm = UiPromptSpec(
+            prompt_id="prm_1",
+            mode="pick",
+            title="Choose",
+            options=[UiPromptOption(value="a", label="A")],
+        ).to_dict()
+        self.assertEqual(prm["options"][0]["value"], "a")
+
+        tun = TunnelSpec(
+            tunnel_id="tun_1",
+            node_ip="10.0.0.2",
+            direction="L",
+            bind_host="127.0.0.1",
+            bind_port=8080,
+            target_host="127.0.0.1",
+            target_port=3000,
+        ).to_dict()
+        self.assertEqual(tun["state"], "active")
 
     def test_provider_capabilities_serialization(self) -> None:
         caps = ProviderCapabilities(

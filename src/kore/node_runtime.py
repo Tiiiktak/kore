@@ -52,6 +52,9 @@ _CAP_LOCK = threading.Lock()
 _CAP_CACHE: dict[str, Any] = {"at": 0.0, "data": None}
 _CAP_TTL_S = 60.0
 
+_PORT_TRACKER_LOCK = threading.Lock()
+_PORT_TRACKER: Any = None
+
 _PANE_CLEAN_RE = re.compile(r"[^A-Za-z0-9_-]")
 
 
@@ -867,10 +870,22 @@ def pty_create(params: dict[str, Any]) -> dict[str, Any]:
 def pty_write(params: dict[str, Any]) -> dict[str, Any]:
     session = str(params.get("session") or "").strip()
     data_b64 = str(params.get("data_b64") or "")
+    submit = bool(params.get("submit", False))
+    bracketed_paste = bool(params.get("bracketed_paste", False))
     if not session:
         return {"ok": False, "error": "session required"}
     try:
         raw = base64.b64decode(data_b64.encode("ascii"))
+        if submit or bracketed_paste:
+            client = NativePtyClient(runtime_dir=runtime_dir())
+            if hasattr(client, "write_atomic"):
+                written = client.write_atomic(
+                    session,
+                    raw,
+                    submit=submit,
+                    bracketed_paste=bracketed_paste,
+                )
+                return {"ok": True, "sent_bytes": int(written)}
         get_pty_backend().write(session, raw)
         return {"ok": True, "sent_bytes": len(raw)}
     except Exception as exc:  # noqa: BLE001
@@ -881,6 +896,8 @@ def pty_resize(params: dict[str, Any]) -> dict[str, Any]:
     session = str(params.get("session") or "").strip()
     cols = max(20, min(400, int(params.get("cols") or 120)))
     rows = max(5, min(200, int(params.get("rows") or 36)))
+    pixel_w = max(0, int(params.get("pixel_w") or 0))
+    pixel_h = max(0, int(params.get("pixel_h") or 0))
     owner = str(params.get("owner") or "")
     force = bool(params.get("force", True))
     auto = bool(params.get("auto", False))
@@ -889,7 +906,18 @@ def pty_resize(params: dict[str, Any]) -> dict[str, Any]:
         if auto and owner:
             client.release_resize(session, owner)
             return {"ok": True, "cols": cols, "rows": rows, "auto": True}
-        res = client.resize(session, cols, rows, owner=owner, force=force)
+        try:
+            res = client.resize(
+                session,
+                cols,
+                rows,
+                pixel_w=pixel_w,
+                pixel_h=pixel_h,
+                owner=owner,
+                force=force,
+            )
+        except TypeError:
+            res = client.resize(session, cols, rows, owner=owner, force=force)
         return {"ok": bool(res.get("ok", True)), "cols": cols, "rows": rows, **res}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": str(exc)}
@@ -942,6 +970,270 @@ def list_all_extra_sessions(_params: dict[str, Any] | None = None) -> dict[str, 
     }
 
 
+# ------------------------------------------------------------------ multihost & REX ops
+
+
+def _get_port_tracker():
+    global _PORT_TRACKER
+    with _PORT_TRACKER_LOCK:
+        if _PORT_TRACKER is None:
+            from kore.multihost.port_tunnel import PortDiscoveryTracker  # noqa: PLC0415
+            _PORT_TRACKER = PortDiscoveryTracker()
+        return _PORT_TRACKER
+
+
+def ports_list(params: dict[str, Any] | None = None) -> dict[str, Any]:
+    """REX-28: Discover local TCP listening ports via `/proc/net/tcp*` and track deltas."""
+    p = params or {}
+    node_key = str(p.get("node_key") or "local")
+    proc_root = str(p.get("proc_root") or "/proc")
+    try:
+        if proc_root != "/proc":
+            from kore.multihost.port_tunnel import PortDiscoveryTracker  # noqa: PLC0415
+            return PortDiscoveryTracker(proc_root=proc_root).scan(node_key)
+        return _get_port_tracker().scan(node_key)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "ports": []}
+
+
+def upload_chunk(params: dict[str, Any]) -> dict[str, Any]:
+    """REX-31: Stage a chunk for atomic file upload on this node."""
+    try:
+        from kore.multihost.kore_open import get_upload_manager  # noqa: PLC0415
+        mgr = get_upload_manager()
+        dest_dir = str(params.get("cwd") or params.get("dest_dir") or ".")
+        filename = str(params.get("filename") or "")
+        upload_id = str(params.get("upload_id") or "")
+        data_b64 = str(params.get("data_b64") or "")
+        session_key = str(params.get("session_key") or params.get("session") or "default")
+        mode = int(params["mode"]) if params.get("mode") is not None else None
+        mtime = float(params["mtime"]) if params.get("mtime") is not None else None
+        return mgr.upload_chunk(
+            upload_id=upload_id,
+            dest_dir=dest_dir,
+            filename=filename,
+            data_b64=data_b64,
+            session_key=session_key,
+            mode=mode,
+            mtime=mtime,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def upload_commit(params: dict[str, Any]) -> dict[str, Any]:
+    """REX-31: Atomically commit a staged upload via `os.replace`."""
+    upload_id = str(params.get("upload_id") or "").strip()
+    if not upload_id:
+        return {"ok": False, "error": "upload_id required"}
+    try:
+        from kore.multihost.kore_open import get_upload_manager  # noqa: PLC0415
+        return get_upload_manager().upload_commit(upload_id)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def upload_abort(params: dict[str, Any]) -> dict[str, Any]:
+    """REX-31: Abort and remove a staged upload temp file."""
+    upload_id = str(params.get("upload_id") or "").strip()
+    if not upload_id:
+        return {"ok": False, "error": "upload_id required"}
+    try:
+        from kore.multihost.kore_open import get_upload_manager  # noqa: PLC0415
+        return {"ok": get_upload_manager().upload_abort(upload_id), "upload_id": upload_id}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def ssh_agent_bind(params: dict[str, Any]) -> dict[str, Any]:
+    """REX-29: Live-rebind or query per-session virtual `SSH_AUTH_SOCK`."""
+    session_key = str(params.get("session_key") or params.get("session") or "").strip()
+    if not session_key:
+        return {"ok": False, "error": "session_key required"}
+    target_sock = params.get("target_sock")
+    try:
+        from kore.multihost.port_tunnel import get_port_tunnel_manager  # noqa: PLC0415
+        mgr = get_port_tunnel_manager()
+        sock_path = mgr.virtual_ssh_auth_sock(session_key)
+        if "target_sock" in params:
+            mgr.bind_ssh_agent(session_key, None if target_sock is None else str(target_sock))
+        return {
+            "ok": True,
+            "session_key": session_key,
+            "virtual_sock": sock_path,
+            "target_sock": None if target_sock is None else str(target_sock),
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def tunnels_list(params: dict[str, Any] | None = None) -> dict[str, Any]:
+    """REX-27: List first-class Tunnel Blocks managed on this node."""
+    try:
+        from kore.multihost.port_tunnel import get_port_tunnel_manager  # noqa: PLC0415
+        include_stopped = bool((params or {}).get("include_stopped", False))
+        return {"ok": True, "tunnels": get_port_tunnel_manager().list_tunnels(include_stopped=include_stopped)}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "tunnels": []}
+
+
+def tunnel_create(params: dict[str, Any]) -> dict[str, Any]:
+    """REX-27: Create (or adopt orphaned) `-L`/`-R` tunnel block."""
+    try:
+        from kore.multihost.port_tunnel import get_port_tunnel_manager  # noqa: PLC0415
+        mgr = get_port_tunnel_manager()
+        rec = mgr.create_tunnel(
+            str(params.get("node_ip") or ""),
+            direction=str(params.get("direction") or "L"),
+            bind_port=int(params.get("bind_port") or 0),
+            target_host=str(params.get("target_host") or "127.0.0.1"),
+            target_port=int(params.get("target_port") or 0),
+            ephemeral_oauth=bool(params.get("ephemeral_oauth", False)),
+            bind_host=str(params.get("bind_host") or "127.0.0.1"),
+            unix_bind_path=str(params.get("unix_bind_path") or ""),
+            unix_target_path=str(params.get("unix_target_path") or ""),
+            owner_session=str(params.get("owner_session") or ""),
+            start_forwarder=bool(params.get("start_forwarder", True)),
+            ttl_s=float(params.get("ttl_s") or 0.0),
+        )
+        return {"ok": True, "tunnel": rec.to_dict()}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def tunnel_close(params: dict[str, Any]) -> dict[str, Any]:
+    """REX-27: Close a managed tunnel block."""
+    tid = str(params.get("tunnel_id") or "").strip()
+    if not tid:
+        return {"ok": False, "error": "tunnel_id required"}
+    try:
+        from kore.multihost.port_tunnel import get_port_tunnel_manager  # noqa: PLC0415
+        return {"ok": get_port_tunnel_manager().close_tunnel(tid), "tunnel_id": tid}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _pty_daemon_rpc(op: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Direct bridge to PtyDaemon ops (`own_block`, `close`, `undo_close`, `events_since`)."""
+    if not _pty_sock_exists():
+        return {"ok": False, "error": "native-pty daemon not running"}
+    try:
+        client = NativePtyClient(runtime_dir=runtime_dir())
+        rpc_fn = getattr(client, "_rpc", None)
+        if callable(rpc_fn):
+            res = rpc_fn({"op": op, **payload})
+            return res if isinstance(res, dict) else {"ok": True, "result": res}
+        return {"ok": False, "error": f"NativePtyClient does not support op {op!r}"}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def pty_own_block(params: dict[str, Any]) -> dict[str, Any]:
+    """Forward per-block ownership queue action (`take`/`request`/`disown`) to PtyDaemon."""
+    session = str(params.get("session") or "").strip()
+    if not session:
+        return {"ok": False, "error": "session required"}
+    if not _pty_sock_exists():
+        return {"ok": False, "error": "native-pty daemon not running"}
+    try:
+        client = NativePtyClient(runtime_dir=runtime_dir())
+        return client.own_block(
+            session,
+            client_id=str(params.get("client_id") or ""),
+            action=str(params.get("action") or "take"),
+            cols=int(params.get("cols") or 0),
+            rows=int(params.get("rows") or 0),
+            pixel_w=int(params.get("pixel_w") or 0),
+            pixel_h=int(params.get("pixel_h") or 0),
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def pty_close(params: dict[str, Any]) -> dict[str, Any]:
+    """Soft-close (undoable_for_secs > 0) or immediately close a native-pty session."""
+    session = str(params.get("session") or "").strip()
+    if not session:
+        return {"ok": False, "error": "session required"}
+    if not _pty_sock_exists():
+        return {"ok": False, "error": "native-pty daemon not running"}
+    secs = max(0, min(600, int(params.get("undoable_for_secs") or 0)))
+    try:
+        client = NativePtyClient(runtime_dir=runtime_dir())
+        return client.close_session(session, undoable_for_secs=secs)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def pty_list_undoable(_params: dict[str, Any] | None = None) -> dict[str, Any]:
+    """List native-pty sessions currently held in the undo-close grace window."""
+    if not _pty_sock_exists():
+        return {"ok": True, "entries": []}
+    try:
+        client = NativePtyClient(runtime_dir=runtime_dir())
+        entries = client.list_undoable()
+        return {"ok": True, "entries": entries}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "entries": []}
+
+
+def pty_undo_close(params: dict[str, Any]) -> dict[str, Any]:
+    """Forward undo-close (`close` / `restore` / `list`) action to PtyDaemon."""
+    action = str(params.get("action") or "restore").strip().lower()
+    if action == "close":
+        return pty_close(params)
+    if action == "list":
+        return pty_list_undoable(params)
+    target = str(params.get("undo_id") or params.get("session") or "").strip()
+    if not target:
+        return {"ok": False, "error": "undo_id or session required"}
+    if not _pty_sock_exists():
+        return {"ok": False, "error": "native-pty daemon not running"}
+    try:
+        client = NativePtyClient(runtime_dir=runtime_dir())
+        return client.undo_close(target)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def pty_activity(params: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Query OSC 7501 activity records held by PtyDaemon."""
+    if not _pty_sock_exists():
+        return {"ok": True, "records": []}
+    try:
+        client = NativePtyClient(runtime_dir=runtime_dir())
+        return client.activity(str((params or {}).get("session") or ""))
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "records": []}
+
+
+def pty_activity_ack(params: dict[str, Any]) -> dict[str, Any]:
+    """Ack/clear an OSC 7501 activity record on PtyDaemon."""
+    session = str(params.get("session") or "").strip()
+    if not session:
+        return {"ok": False, "error": "session required"}
+    if not _pty_sock_exists():
+        return {"ok": False, "error": "native-pty daemon not running"}
+    try:
+        client = NativePtyClient(runtime_dir=runtime_dir())
+        rec_id = params.get("record_id")
+        return client.activity_ack(session, record_id=None if rec_id is None else str(rec_id))
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def pty_events_since(params: dict[str, Any]) -> dict[str, Any]:
+    """Forward `since_seq` incremental read query to PtyDaemon when available."""
+    session = str(params.get("session") or "").strip()
+    if not session:
+        return {"ok": False, "error": "session required"}
+    since_seq = max(0, int(params.get("since_seq") or 0))
+    return _pty_daemon_rpc("pty_events_since", {
+        "session": session,
+        "since_seq": since_seq,
+    })
+
+
 # ------------------------------------------------------------------ explicit router
 
 
@@ -970,7 +1262,22 @@ _DISPATCH_TABLE = {
     "pty_read": pty_read,
     "pty_promote": pty_promote,
     "pty_kill": pty_kill,
+    "pty_close": pty_close,
+    "pty_own_block": pty_own_block,
+    "pty_undo_close": pty_undo_close,
+    "pty_list_undoable": pty_list_undoable,
+    "pty_activity": pty_activity,
+    "pty_activity_ack": pty_activity_ack,
+    "pty_events_since": pty_events_since,
     "list_extra_sessions": list_all_extra_sessions,
+    "ports_list": ports_list,
+    "upload_chunk": upload_chunk,
+    "upload_commit": upload_commit,
+    "upload_abort": upload_abort,
+    "ssh_agent_bind": ssh_agent_bind,
+    "tunnels_list": tunnels_list,
+    "tunnel_create": tunnel_create,
+    "tunnel_close": tunnel_close,
 }
 
 

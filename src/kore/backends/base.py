@@ -71,6 +71,11 @@ class SessionSpec:
     env: dict[str, str] | None = None
     resume_id: str = ""
     ephemeral: bool = False
+    pixel_w: int = 0
+    pixel_h: int = 0
+    entity_id: str = ""
+    block_type: str = "terminal"
+    systemd_scope: bool | None = None
 
 
 @dataclass
@@ -93,6 +98,11 @@ class SessionMeta:
     provider_session_id: str = ""
     transcript_path: str = ""
     ephemeral: bool = False
+    entity_id: str = ""
+    block_type: str = "terminal"
+    pixel_w: int = 0
+    pixel_h: int = 0
+    pid_start_ticks: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -116,6 +126,11 @@ class SessionMeta:
             provider_session_id=str(data.get("provider_session_id") or ""),
             transcript_path=str(data.get("transcript_path") or ""),
             ephemeral=bool(data.get("ephemeral", False)),
+            entity_id=str(data.get("entity_id") or ""),
+            block_type=str(data.get("block_type") or "terminal"),
+            pixel_w=int(data.get("pixel_w") or 0),
+            pixel_h=int(data.get("pixel_h") or 0),
+            pid_start_ticks=int(data.get("pid_start_ticks") or 0),
         )
 
 

@@ -22,6 +22,8 @@ a leak is RCE on this node). Empty token is refused unless bound to localhost.
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -33,7 +35,7 @@ import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 # ------------------------------------------------------------------------- config
 
@@ -55,6 +57,11 @@ HEARTBEAT_S = float(os.environ.get("KORE_AGENT_HEARTBEAT_S", "15"))
 # Agent-side counterparts of the tap policy keys in koreops' DEFAULT_POLICY. The server
 # passes hist/max_bytes per request; these are only the fallbacks and the pull cadence.
 TAP_PULL_WAIT_S = float(os.environ.get("KORE_AGENT_TAP_WAIT_S", "2.0"))
+KORE_AGENT_REVERSE = os.environ.get("KORE_AGENT_REVERSE", "").strip().lower() in ("1", "true", "yes", "on")
+KORE_AGENT_TLS_CERT = os.environ.get("KORE_AGENT_TLS_CERT", "").strip()
+KORE_AGENT_TLS_KEY = os.environ.get("KORE_AGENT_TLS_KEY", "").strip()
+KORE_AGENT_TLS_CA = os.environ.get("KORE_AGENT_TLS_CA", "").strip()
+KORE_AGENT_SCHEME = "https" if KORE_AGENT_TLS_CERT else "http"
 
 # Everything this agent writes is hot or host-bound, so it lives in the host-LOCAL runtime
 # dir, never in ~/.kore: that is often an NFS/GPFS home, where one open() can stall for
@@ -123,6 +130,23 @@ def detect_node_ip() -> str:
 
 
 NODE_IP = detect_node_ip()
+
+
+def _compute_server_id() -> str:
+    """Stable per-host identifier used for multi-alias server_id deduplication (REX-26)."""
+    for p in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+        try:
+            with open(p, encoding="utf-8") as fh:
+                val = fh.read().strip()
+            if val:
+                return f"srv_{hashlib.sha256(f'{val}:{os.getuid()}'.encode()).hexdigest()[:16]}"
+        except OSError:
+            continue
+    raw = f"{socket.gethostname()}:{NODE_IP}:{os.getuid()}"
+    return f"srv_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:16]}"
+
+
+SERVER_ID = _compute_server_id()
 
 
 def list_kore_sessions() -> list[str]:
@@ -462,9 +486,9 @@ class PaneTap:
 
 
 def _my_record(port: int) -> dict:
-    return {"agent_url": f"http://{NODE_IP}:{port}", "last_seen": time.time(),
+    return {"agent_url": f"{KORE_AGENT_SCHEME}://{NODE_IP}:{port}", "last_seen": time.time(),
             "started_at": STARTED_AT, "pid": os.getpid(), "sessions": list_kore_sessions(),
-            "hostname": socket.gethostname()}
+            "hostname": socket.gethostname(), "server_id": SERVER_ID}
 
 
 class RegisterRejected(RuntimeError):
@@ -940,16 +964,49 @@ def _load_node_runtime():
     return _nr
 
 
+def _load_multihost():
+    """Lazy loader for kore.multihost helpers (works under `python3 -I` and run-by-path)."""
+    pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if pkg_parent not in sys.path:
+        sys.path.insert(0, pkg_parent)
+    from kore import multihost as _mh  # noqa: PLC0415
+    return _mh
+
+
+def _make_native_pty_tap(session: str, *, since_seq: int = 0):
+    pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if pkg_parent not in sys.path:
+        sys.path.insert(0, pkg_parent)
+    from kore.backends.native_pty import NativePtyTap  # noqa: PLC0415
+    try:
+        return NativePtyTap(session, runtime_dir=RUNTIME_DIR, since_seq=since_seq)
+    except TypeError:
+        return NativePtyTap(session, runtime_dir=RUNTIME_DIR)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):  # noqa: A003 - quiet; our own log() is enough
         return
 
+    # -- DNS-rebinding Host guard (REX-24) ----------------------------------------
+    def _check_host(self) -> bool:
+        host_hdr = self.headers.get("Host", "")
+        if not host_hdr:
+            return True
+        mh = _load_multihost()
+        if mh.is_valid_host_header(host_hdr):
+            return True
+        self._json(403, {"ok": False, "error": f"forbidden: untrusted Host header {host_hdr!r}"})
+        return False
+
     # -- auth ---------------------------------------------------------------------
     def _bearer(self) -> bool:
         h = self.headers.get("Authorization", "")
-        return h.startswith("Bearer ") and h[7:].strip() == KORE_AGENT_TOKEN
+        if not h.startswith("Bearer "):
+            return False
+        return hmac.compare_digest(h[7:].strip(), KORE_AGENT_TOKEN)
 
     def _authed(self, query: dict, *, allow_query: bool) -> bool:
         """Empty token => auth off (startup already refused that off localhost). /exec
@@ -960,7 +1017,7 @@ class Handler(BaseHTTPRequestHandler):
         if self._bearer():
             return True
         if allow_query:
-            return any(t == KORE_AGENT_TOKEN for t in query.get("token", []))
+            return any(hmac.compare_digest(t, KORE_AGENT_TOKEN) for t in query.get("token", []))
         return False
 
     def _json(self, code: int, obj) -> None:
@@ -974,15 +1031,25 @@ class Handler(BaseHTTPRequestHandler):
     def _deny(self) -> None:
         self._json(401, {"ok": False, "error": "unauthorized: kore-agent token required"})
 
-    # -- GET: /ping /sessions /tap ------------------------------------------------
+    # -- GET: /ping /sessions /ports /tap -----------------------------------------
     def do_GET(self):  # noqa: N802
+        if not self._check_host():
+            return
         parts = urlsplit(self.path)
         q = parse_qs(parts.query)
         if parts.path in ("/ping", "/sessions"):
             if not self._authed(q, allow_query=True):
                 return self._deny()
             self._json(200, {"ok": True, "node_ip": NODE_IP, "pid": os.getpid(),
-                             "started_at": STARTED_AT, "sessions": list_kore_sessions()})
+                             "started_at": STARTED_AT, "server_id": SERVER_ID,
+                             "sessions": list_kore_sessions()})
+            return
+        if parts.path == "/ports":
+            if not self._authed(q, allow_query=True):
+                return self._deny()
+            mh = _load_multihost()
+            self._json(200, {"ok": True, "node_ip": NODE_IP,
+                             "ports": mh.list_listening_ports_linux()})
             return
         if parts.path == "/tap":
             if not self._authed(q, allow_query=True):
@@ -991,13 +1058,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._json(404, {"ok": False, "error": f"no endpoint {parts.path!r}"})
 
-    # -- POST: /exec /runtime -----------------------------------------------------
+    # -- POST: /exec /runtime /upload ---------------------------------------------
     def do_POST(self):  # noqa: N802
+        if not self._check_host():
+            return
         parts = urlsplit(self.path)
-        if parts.path not in ("/exec", "/runtime"):
+        if parts.path not in ("/exec", "/runtime", "/upload"):
             return self._json(404, {"ok": False, "error": f"no endpoint {parts.path!r}"})
         if not self._authed({}, allow_query=False):
             return self._deny()
+        if parts.path == "/upload":
+            return self._handle_upload(parts)
         try:
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
@@ -1022,6 +1093,55 @@ class Handler(BaseHTTPRequestHandler):
         timeout = int(body.get("timeout") or 30)
         self._json(200, _exec(body["cmd"], timeout))
 
+    def _handle_upload(self, parts) -> None:
+        """REX-31: Streaming atomic file upload (binary stream or JSON base64)."""
+        mh = _load_multihost()
+        mgr = mh.get_upload_manager()
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        try:
+            if ctype == "application/json":
+                raw = self.rfile.read(n) if n > 0 else b""
+                body = json.loads(raw.decode("utf-8") or "{}")
+                if not isinstance(body, dict):
+                    return self._json(400, {"ok": False, "error": "JSON object required"})
+                filename = str(body.get("filename") or "")
+                cwd = str(body.get("cwd") or ".")
+                sess = str(body.get("session") or body.get("name") or "default")
+                mode = int(body["mode"]) if body.get("mode") is not None else None
+                mtime = float(body["mtime"]) if body.get("mtime") is not None else None
+                data = base64.b64decode(str(body.get("data_b64") or "").encode("ascii"))
+                res = mgr.save_stream(cwd, filename, data, session_key=sess, mode=mode, mtime=mtime)
+                return self._json(200, res)
+
+            q = parse_qs(parts.query)
+            filename = unquote(self.headers.get("X-Kore-Filename") or "") or (q.get("filename") or [""])[0]
+            cwd = unquote(self.headers.get("X-Kore-Cwd") or "") or (q.get("cwd") or ["."])[0]
+            sess = unquote(self.headers.get("X-Kore-Session") or "") or (q.get("session") or ["default"])[0]
+            mode_hdr = self.headers.get("X-Kore-Mode", "").strip()
+            mtime_hdr = self.headers.get("X-Kore-Mtime", "").strip()
+            mode = int(mode_hdr, 0) if mode_hdr else None
+            mtime = float(mtime_hdr) if mtime_hdr else None
+            res = mgr.save_stream(
+                cwd,
+                filename,
+                self.rfile,
+                session_key=sess,
+                expected_size=n,
+                mode=mode,
+                mtime=mtime,
+            )
+            return self._json(200, res)
+        except ValueError as exc:
+            return self._json(400, {"ok": False, "error": str(exc)})
+        except OSError as exc:
+            return self._json(507 if "disk" in str(exc).lower() else 500, {"ok": False, "error": str(exc)})
+        except Exception as exc:  # noqa: BLE001
+            return self._json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+
     # -- the tap: r/o/g/h/e over HTTP/1.1 chunked text/plain ----------------------
     def _tap(self, q: dict) -> None:
         session = (q.get("session") or [""])[0]
@@ -1034,6 +1154,8 @@ class Handler(BaseHTTPRequestHandler):
         window = int(win_raw) if win_raw.isdigit() else None
         pane_raw = (q.get("pane") or [""])[0]
         pane = int(pane_raw) if pane_raw.isdigit() else None
+        since_raw = (q.get("since_seq") or ["0"])[0]
+        since_seq = int(since_raw) if since_raw.isdigit() else 0
 
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -1052,11 +1174,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:  # noqa: BLE001
                 pass
         if use_pty:
-            pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            if pkg_parent not in sys.path:
-                sys.path.insert(0, pkg_parent)
-            from kore.backends.native_pty import NativePtyTap  # noqa: PLC0415
-            tap = NativePtyTap(session, runtime_dir=RUNTIME_DIR)
+            tap = _make_native_pty_tap(session, since_seq=since_seq)
         else:
             tap = PaneTap(session, hist, max_bytes, window=window, pane=pane)
         last_beat = time.time()
@@ -1077,6 +1195,12 @@ class Handler(BaseHTTPRequestHandler):
             if not res.get("ok"):
                 emit("e", str(res.get("error") or "attach 失败，没说为什么"))
                 return
+            emitted_gap = False
+            if res.get("seq_gap"):
+                gap = res["seq_gap"] if isinstance(res["seq_gap"], dict) else {}
+                if not emit("q", f"{int(gap.get('base_seq') or 0)}:{int(gap.get('requested_seq') or since_seq)}"):
+                    return
+                emitted_gap = True
             if not emit("r", f"{res['cols']}x{res['rows']}"):
                 return
             if res.get("paint") and not emit(
@@ -1084,11 +1208,21 @@ class Handler(BaseHTTPRequestHandler):
                 return
             while True:
                 got = tap.pull(TAP_PULL_WAIT_S)
+                if got.get("seq_gap") and not emitted_gap:
+                    gap = got["seq_gap"] if isinstance(got["seq_gap"], dict) else {}
+                    if not emit("q", f"{int(gap.get('base_seq') or 0)}:{int(gap.get('requested_seq') or since_seq)}"):
+                        return
+                    emitted_gap = True
                 if got.get("geom") and not emit("g", got["geom"]):
                     return
                 data = got.get("bytes") or b""
                 if data:
-                    if not emit("o", base64.b64encode(data).decode("ascii")):
+                    b64_data = base64.b64encode(data).decode("ascii")
+                    seq_val = got.get("seq")
+                    if seq_val is not None:
+                        if not emit("s", f"{int(seq_val)} {b64_data}"):
+                            return
+                    elif not emit("o", b64_data):
                         return
                     last_beat = time.time()
                 elif not got.get("dead"):
@@ -1135,12 +1269,189 @@ class _AgentServer(ThreadingHTTPServer):
     request_queue_size = 128
 
 
-def main() -> int:
+def _reverse_rpc_dispatch(op: str, params: dict) -> dict:
+    """Handle multiplexed RPC requests arriving over outbound `/ws/agent` (REX-23)."""
+    if op == "exec":
+        cmd = str(params.get("cmd") or "")
+        timeout = int(params.get("timeout") or 30)
+        return _exec(cmd, timeout)
+    if op == "runtime":
+        sub_op = str(params.get("op") or "")
+        sub_params = params.get("params") if isinstance(params.get("params"), dict) else {}
+        return _load_node_runtime().dispatch(sub_op, sub_params)
+    if op == "ports":
+        mh = _load_multihost()
+        return {"ok": True, "node_ip": NODE_IP, "ports": mh.list_listening_ports_linux()}
+    if op == "upload":
+        mh = _load_multihost()
+        mgr = mh.get_upload_manager()
+        raw = base64.b64decode(str(params.get("data_b64") or "").encode("ascii"))
+        return mgr.save_stream(
+            str(params.get("cwd") or "."),
+            str(params.get("filename") or ""),
+            raw,
+            session_key=str(params.get("session") or "default"),
+            mode=int(params["mode"]) if params.get("mode") is not None else None,
+            mtime=float(params["mtime"]) if params.get("mtime") is not None else None,
+        )
+    return {"ok": False, "error": f"unknown reverse agent rpc op {op!r}"}
+
+
+def _reverse_tap_dispatch(_stream_id: str, req: dict, emit, stop_ev: threading.Event) -> None:
+    """Stream a pane or native-pty session back over the reverse WS channel (REX-23)."""
+    session = str(req.get("session") or "")
+    if not SESSION_NAME_RE.match(session):
+        emit("e", 0, f"bad session name {session!r}")
+        return
+    hist = int(req.get("hist") or 400)
+    max_bytes = int(req.get("max_bytes") or 262144)
+    window = req.get("window")
+    pane = req.get("pane")
+    since_seq = int(req.get("since_seq") or 0)
+
+    use_pty = False
+    if window is None and pane is None:
+        try:
+            use_pty = _load_node_runtime().pty_has(session)
+        except Exception:  # noqa: BLE001
+            use_pty = False
+    tap = _make_native_pty_tap(session, since_seq=since_seq) if use_pty else PaneTap(
+        session, hist, max_bytes, window=window, pane=pane
+    )
+    seq = since_seq
+    last_beat = time.time()
+    try:
+        res = tap.start()
+        if not res.get("ok"):
+            emit("e", seq, str(res.get("error") or "attach failed"))
+            return
+        if res.get("seq_gap"):
+            if not emit("s", seq, json.dumps(res["seq_gap"])):
+                return
+        if not emit("r", seq, f"{res['cols']}x{res['rows']}"):
+            return
+        if res.get("paint"):
+            seq = int(res.get("seq") or (seq + 1))
+            if not emit("o", seq, base64.b64encode(res["paint"]).decode("ascii")):
+                return
+        while not stop_ev.is_set():
+            got = tap.pull(TAP_PULL_WAIT_S)
+            if stop_ev.is_set():
+                return
+            if got.get("seq_gap"):
+                if not emit("s", seq, json.dumps(got["seq_gap"])):
+                    return
+            if got.get("geom"):
+                if not emit("g", seq, str(got["geom"])):
+                    return
+            data = got.get("bytes") or b""
+            if data:
+                seq = int(got.get("seq") or (seq + 1))
+                if not emit("o", seq, base64.b64encode(data).decode("ascii")):
+                    return
+                last_beat = time.time()
+            elif not got.get("dead") and time.time() - last_beat >= 2.0:
+                if not emit("h", seq, f"{time.time():.3f}"):
+                    return
+                last_beat = time.time()
+            if got.get("dead"):
+                emit("e", seq, str(got["dead"]))
+                return
+    finally:
+        tap.close()
+
+
+def _parse_agent_cli_args(argv: list[str]) -> dict:
+    opts = {
+        "reverse": KORE_AGENT_REVERSE,
+        "server": KORE_BRIDGE_URL,
+        "token": KORE_AGENT_TOKEN,
+        "tls_cert": KORE_AGENT_TLS_CERT,
+        "tls_key": KORE_AGENT_TLS_KEY,
+        "tls_ca": KORE_AGENT_TLS_CA,
+    }
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--reverse":
+            opts["reverse"] = True
+        elif a == "--server" and i + 1 < len(argv):
+            i += 1
+            opts["server"] = argv[i]
+        elif a == "--token" and i + 1 < len(argv):
+            i += 1
+            opts["token"] = argv[i]
+        elif a == "--tls-cert" and i + 1 < len(argv):
+            i += 1
+            opts["tls_cert"] = argv[i]
+        elif a == "--tls-key" and i + 1 < len(argv):
+            i += 1
+            opts["tls_key"] = argv[i]
+        elif a == "--tls-ca" and i + 1 < len(argv):
+            i += 1
+            opts["tls_ca"] = argv[i]
+        i += 1
+    return opts
+
+
+def _run_reverse_mode(server_url: str, token: str, stop: threading.Event) -> int:
+    """REX-23: Outbound persistent WS client mode — zero inbound listening ports."""
+    mh = _load_multihost()
+    install_hooks()
+    log(f"starting in --reverse outbound WS mode -> {server_url} (node_ip={NODE_IP}, zero inbound ports)")
+    client = mh.ReverseAgentClient(
+        server_url,
+        token=token,
+        node_ip=NODE_IP,
+        hostname=socket.gethostname(),
+        server_id=SERVER_ID,
+        sessions_fn=list_kore_sessions,
+        rpc_handler=_reverse_rpc_dispatch,
+        tap_handler=_reverse_tap_dispatch,
+        heartbeat_s=HEARTBEAT_S,
+    )
+    _write_status(ok=True, mode="reverse_ws", server=server_url, reachable=True)
+    rc = client.run_forever(stop, on_disconnect=lambda msg: log(f"reverse WS: {msg}"))
+    if rc == 3:
+        _write_status(ok=False, rejected=True, mode="reverse_ws", error="token rejected by server")
+    return rc
+
+
+def main(argv: list[str] | None = None) -> int:
+    global KORE_BRIDGE_URL, KORE_AGENT_TOKEN, KORE_AGENT_TLS_CERT, KORE_AGENT_TLS_KEY, KORE_AGENT_TLS_CA, KORE_AGENT_SCHEME
+    opts = _parse_agent_cli_args(list(sys.argv[1:] if argv is None else argv))
+    if opts["server"]:
+        KORE_BRIDGE_URL = opts["server"]
+    if opts["token"]:
+        KORE_AGENT_TOKEN = opts["token"]
+    if opts["tls_cert"]:
+        KORE_AGENT_TLS_CERT = opts["tls_cert"]
+        KORE_AGENT_SCHEME = "https"
+    if opts["tls_key"]:
+        KORE_AGENT_TLS_KEY = opts["tls_key"]
+    if opts["tls_ca"]:
+        KORE_AGENT_TLS_CA = opts["tls_ca"]
+
     if not KORE_BRIDGE_URL:
         log("REFUSING to start: KORE_BRIDGE_URL is unset — a client agent has no server to "
             "report to. Join with `kore client --server <ip:port> --token <tok>`, which sets "
             "it for you; there is no default and no shared-file fallback.")
         return 2
+
+    stop = threading.Event()
+
+    def _shutdown(signum, frame):  # noqa: ARG001
+        stop.set()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _shutdown)
+        except (ValueError, OSError):
+            pass
+
+    if opts["reverse"]:
+        return _run_reverse_mode(KORE_BRIDGE_URL, KORE_AGENT_TOKEN, stop)
+
     local_only = KORE_AGENT_BIND in ("127.0.0.1", "localhost", "::1")
     if not KORE_AGENT_TOKEN and not local_only:
         log(f"REFUSING to start: KORE_AGENT_TOKEN is empty and bind is {KORE_AGENT_BIND!r} "
@@ -1160,27 +1471,27 @@ def main() -> int:
             httpd = _AgentServer((KORE_AGENT_BIND, 0), Handler)
         else:
             raise
+    if KORE_AGENT_TLS_CERT:
+        mh = _load_multihost()
+        ssl_ctx = mh.build_ssl_context(
+            server_side=True,
+            cert_file=KORE_AGENT_TLS_CERT,
+            key_file=KORE_AGENT_TLS_KEY,
+            ca_file=KORE_AGENT_TLS_CA,
+        )
+        if ssl_ctx is not None:
+            httpd.socket = ssl_ctx.wrap_socket(httpd.socket, server_side=True)
     httpd.daemon_threads = True
     port = httpd.server_address[1]
     _write_portfile(port)
     install_hooks()  # idempotent; opt out with KORE_NO_HOOKS=1
     log(f"listening on {KORE_AGENT_BIND}:{port} (node_ip={NODE_IP}, "
-        f"url=http://{NODE_IP}:{port}, auth={'on' if KORE_AGENT_TOKEN else 'OFF'})")
+        f"url={KORE_AGENT_SCHEME}://{NODE_IP}:{port}, auth={'on' if KORE_AGENT_TOKEN else 'OFF'})")
 
-    stop = threading.Event()
     # Serve FIRST, then register: the server probes this agent back while answering the
     # registration (to tell the user whether server -> client works), so the agent must
     # already be answering requests when the first POST goes out.
     threading.Thread(target=httpd.serve_forever, daemon=True, name="kore-agent-http").start()
-
-    def _shutdown(signum, frame):  # noqa: ARG001
-        stop.set()
-
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        try:
-            signal.signal(sig, _shutdown)
-        except (ValueError, OSError):
-            pass
 
     # Seed the registration before the first heartbeat interval elapses. A refused token is
     # final (exit 3); any other failure is transient and the heartbeat keeps retrying.

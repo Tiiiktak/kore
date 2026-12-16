@@ -51,6 +51,9 @@ MAX_OUTPUT_CHARS = int(os.environ.get("KORE_MAX_OUTPUT_CHARS", "20000"))
 KORE_AGENTS_FILE = os.path.expanduser(os.environ.get("KORE_AGENTS_FILE") or os.path.join(
     os.environ.get("KORE_RUNTIME_DIR") or os.path.join(tempfile.gettempdir(), f"kore-{os.getuid()}"),
     "agents.json"))
+KORE_HOSTS_FILE = os.path.expanduser(os.environ.get("KORE_HOSTS_FILE") or os.path.join(
+    os.environ.get("KORE_RUNTIME_DIR") or os.path.join(tempfile.gettempdir(), f"kore-{os.getuid()}"),
+    "hosts.json"))
 # How long an agent's registry entry is trusted after its last heartbeat. Generous on
 # purpose (heartbeat ~15s): a node that flaps for one missed beat must not vanish from
 # the roster. Readers filter by this; nobody deletes a stale entry (flap-safe).
@@ -162,10 +165,17 @@ def _sh_local(node_ip: str, cmd: str, timeout: int = 30) -> dict[str, Any]:
 
 
 def _sh_http(node_ip: str, cmd: str, timeout: int = 30) -> dict[str, Any]:
-    """HTTP mode: POST /exec on the node's kore-agent. The agent runs the same
-    `subprocess.run(shell=True)` _sh_local does and returns the same shape, so the only
-    difference from local is which host the shell runs on."""
+    """Remote node command: prefers ReverseAgentHub if outbound-connected, else pooled HTTP/HTTPS /exec."""
     validate_ip(node_ip)
+    if is_node_suspended(node_ip):
+        raise RuntimeError(f"node {node_ip} is explicitly suspended")
+    hub = _get_reverse_hub()
+    if hub is not None and hub.has_node(node_ip):
+        r = hub.rpc(node_ip, "exec", {"cmd": cmd, "timeout": timeout}, timeout=timeout + 15)
+        if not isinstance(r, dict):
+            raise RuntimeError(f"reverse agent {node_ip} /exec returned non-JSON-object: {r!r:.120}")
+        return {"stdout": r.get("stdout", ""), "stderr": r.get("stderr", ""),
+                "rc": int(r.get("rc", 0))}
     url = resolve_agent_url(node_ip)
     r = _agent_post(url, "/exec", {"cmd": cmd, "timeout": timeout}, timeout + 15)
     if not isinstance(r, dict):
@@ -180,6 +190,54 @@ def _load_node_runtime():
         sys.path.insert(0, pkg_parent)
     from kore import node_runtime as _nr  # noqa: PLC0415
     return _nr
+
+
+def _load_multihost():
+    pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if pkg_parent not in sys.path:
+        sys.path.insert(0, pkg_parent)
+    from kore import multihost as _mh  # noqa: PLC0415
+    return _mh
+
+
+def _get_reverse_hub():
+    try:
+        return _load_multihost().get_reverse_hub()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+_host_reg_lock = threading.Lock()
+_host_reg_instance = None
+_host_reg_path = ""
+
+
+def host_registry():
+    """Host-local multi-endpoint & explicit-suspend registry (REX-26)."""
+    global _host_reg_instance, _host_reg_path
+    with _host_reg_lock:
+        if _host_reg_instance is None or _host_reg_path != KORE_HOSTS_FILE:
+            mh = _load_multihost()
+            _host_reg_instance = mh.HostRegistry(KORE_HOSTS_FILE)
+            _host_reg_path = KORE_HOSTS_FILE
+        return _host_reg_instance
+
+
+def suspend_node(node_ip: str) -> bool:
+    """Persistently suspend/disconnect a remote node without deleting its config (REX-26)."""
+    return bool(host_registry().suspend_host(node_ip))
+
+
+def resume_node(node_ip: str) -> bool:
+    """Re-enable a previously suspended remote node (REX-26)."""
+    return bool(host_registry().resume_host(node_ip))
+
+
+def is_node_suspended(node_ip: str) -> bool:
+    try:
+        return bool(host_registry().is_suspended(node_ip))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _load_chat_registry():
@@ -208,6 +266,8 @@ def _is_http_404(exc: Exception) -> bool:
 
     if isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
         return True
+    if getattr(exc, "code", None) == 404 or getattr(exc, "status", None) == 404:
+        return True
     msg = str(exc)
     return "HTTP Error 404" in msg or "404: Not Found" in msg
 
@@ -218,10 +278,19 @@ def node_runtime_call(
     params: dict[str, Any] | None = None,
     timeout: int = 30,
 ) -> dict[str, Any]:
-    """Invoke a per-node runtime op (chat/structured/native-pty) locally or via HTTP /runtime."""
+    """Invoke a per-node runtime op (chat/structured/native-pty/ports/upload) locally,
+    over ReverseAgentHub, or via pooled HTTP/HTTPS /runtime."""
     validate_ip(node_ip)
     if node_ip == _local_node_ip():
         return _load_node_runtime().dispatch(op, params or {})
+    if is_node_suspended(node_ip):
+        return {"ok": False, "error": f"node {node_ip} is explicitly suspended"}
+    hub = _get_reverse_hub()
+    if hub is not None and hub.has_node(node_ip):
+        r = hub.rpc(node_ip, "runtime", {"op": op, "params": params or {}}, timeout=timeout + 15)
+        if not isinstance(r, dict):
+            return {"ok": False, "error": f"reverse agent {node_ip} /runtime returned non-JSON-object"}
+        return r
     url = resolve_agent_url(node_ip)
     r = _agent_post(url, "/runtime", {"op": op, "params": params or {}}, timeout + 15)
     if not isinstance(r, dict):
@@ -229,65 +298,59 @@ def node_runtime_call(
     return r
 
 
-# ----------------------------------------------------------------- HTTP transport
+# ----------------------------------------------------------------- HTTP transport (REX-24)
 #
-# stdlib urllib only — the engine stays import-light and a client agent is reached over a
-# plain socket. A public HTTP proxy would break a direct node connection, so the opener is
-# built with an empty ProxyHandler, i.e. proxies off entirely for agent traffic.
+# Thread-safe stdlib http.client.HTTPConnection/HTTPSConnection keep-alive pool replacing
+# unpooled urllib.request.urlopen(). Supports optional TLS/mTLS and retries once on a
+# stale keep-alive socket.
 
-_agent_opener = None
-_agent_opener_lock = threading.Lock()
+_agent_pool = None
+_agent_pool_lock = threading.Lock()
 
 
-def _opener():
-    global _agent_opener
-    if _agent_opener is not None:
-        return _agent_opener
-    with _agent_opener_lock:
-        if _agent_opener is None:
-            import urllib.request  # noqa: PLC0415
-
-            _agent_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        return _agent_opener
+def _http_pool():
+    global _agent_pool
+    if _agent_pool is not None:
+        return _agent_pool
+    with _agent_pool_lock:
+        if _agent_pool is None:
+            _agent_pool = _load_multihost().AgentHttpPool(max_per_host=8)
+        return _agent_pool
 
 
 def _agent_request(url: str, path: str, *, data: bytes | None = None,
                    query: dict[str, Any] | None = None, timeout: float = 45.0):
-    """Build + open one request to an agent, bypassing proxies and carrying the token.
+    """Open a streaming GET or raw request to an agent via AgentHttpPool (TLS-aware, no proxy)."""
+    if data is None:
+        return _http_pool().open_stream(
+            url, path, query=query, token=KORE_AGENT_TOKEN, timeout=timeout
+        )
+    import io  # noqa: PLC0415
 
-    Returns the open response object; the caller reads it (and closes it). POSTs pass
-    `data`; streams pass `query`. The token rides as a Bearer header on every call."""
-    import urllib.parse  # noqa: PLC0415
-    import urllib.request  # noqa: PLC0415
-
-    full = url.rstrip("/") + path
-    if query:
-        full += "?" + urllib.parse.urlencode(query)
-    headers = {}
-    if data is not None:
-        headers["Content-Type"] = "application/json"
+    hdrs = {"Content-Type": "application/json"}
     if KORE_AGENT_TOKEN:
-        headers["Authorization"] = "Bearer " + KORE_AGENT_TOKEN
-    req = urllib.request.Request(full, data=data, headers=headers,
-                                 method="POST" if data is not None else "GET")
-    return _opener().open(req, timeout=timeout)
+        hdrs["Authorization"] = "Bearer " + KORE_AGENT_TOKEN
+    status, _, raw = _http_pool().request(
+        url, path, method="POST", body=data, headers=hdrs, query=query, timeout=timeout
+    )
+    if status < 200 or status >= 300:
+        mh = _load_multihost()
+        raise mh.AgentHttpError(status, "Error", raw)
+    return io.BytesIO(raw)
 
 
 def _agent_post(url: str, path: str, body: dict[str, Any], timeout: float = 45.0) -> Any:
-    """POST a JSON body to an agent and return the parsed JSON response."""
-    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-    with _agent_request(url, path, data=data, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    """POST a JSON body to an agent over the keep-alive pool and return parsed JSON."""
+    return _http_pool().post_json(
+        url, path, body, token=KORE_AGENT_TOKEN, timeout=timeout
+    )
 
 
 def _agent_stream(url: str, path: str, query: dict[str, Any], timeout: float = 6.0):
-    """Open a streaming GET and hand back the raw response for line iteration.
-
-    `timeout` becomes the socket timeout, so it is also the per-line READ timeout: once
-    the agent goes silent for this long a `.readline()` raises socket.timeout, which is
-    exactly the "agent went quiet" signal the tap relay turns into an `e`. Set it to a
-    few heartbeats so a normal quiet pane (one `h` every ~2s) never trips it."""
-    return _agent_request(url, path, query=query, timeout=timeout)
+    """Open a dedicated streaming GET and hand back the raw HTTPResponse for line iteration."""
+    return _http_pool().open_stream(
+        url, path, query=query, token=KORE_AGENT_TOKEN, timeout=timeout
+    )
 
 
 # ------------------------------------------------------------------ pane helpers
@@ -756,29 +819,65 @@ def agents_prune(agents: dict[str, Any] | None = None) -> dict[str, Any]:
     }
 
 
-def resolve_agent_url(node_ip: str) -> str:
-    """The agent URL for node_ip, or a clean refusal. Raises (never returns a bad URL) so
-    a miss surfaces as a stated reason — koreops routes it through `_degraded_roster`, not a
-    traceback — instead of a connection attempt against nothing."""
+def resolve_agent_url(node_ip: str, *, probe_fn=None) -> str:
+    """The agent URL for node_ip (with multi-endpoint failover when configured), or a clean refusal."""
     validate_ip(node_ip)
+    if is_node_suspended(node_ip):
+        raise RuntimeError(f"kore-agent for node {node_ip} is explicitly suspended")
     rec = agents_load().get(node_ip)
-    if not isinstance(rec, dict) or not rec.get("agent_url"):
+    if not isinstance(rec, dict) or (not rec.get("agent_url") and not rec.get("endpoints")):
         raise RuntimeError(f"no kore-agent registered for node {node_ip} "
                            f"(unknown node — has a client joined from there?)")
     age = time.time() - float(rec.get("last_seen", 0) or 0)
     if age > KORE_AGENT_TTL:
         raise RuntimeError(f"kore-agent for node {node_ip} is stale "
                            f"(last heartbeat {int(age)}s ago, TTL {int(KORE_AGENT_TTL)}s)")
-    return str(rec["agent_url"])
+    endpoints = rec.get("endpoints")
+    if isinstance(endpoints, list) and len(endpoints) > 1:
+        mh = _load_multihost()
+        best, _ = mh.resolve_best_endpoint([str(e) for e in endpoints], probe_fn=probe_fn)
+        if best:
+            return best
+    if rec.get("agent_url"):
+        return str(rec["agent_url"])
+    if isinstance(endpoints, list) and endpoints:
+        return str(endpoints[0])
+    raise RuntimeError(f"no reachable endpoint for node {node_ip}")
 
 
 def agents_live() -> list[str]:
-    """Every node_ip the engine can route to: the server's own node first, then every
-    client with a fresh agent. The server is always a worker, so its node is always in
-    the set even when no client has joined; the duplicate a same-host client would add is
-    collapsed. This is the one list roster / job_map / alive_ips are built from."""
-    ips = [_local_node_ip()] + [ip for ip in agents_prune() if IP_RE.match(ip)]
-    return list(dict.fromkeys(ips))
+    """Every node_ip the engine can route to: self first, then fresh HTTP clients and
+    reverse-connected WS clients, deduplicated by `server_id` and excluding suspended nodes."""
+    self_ip = _local_node_ip()
+    seen_server_ids: set[str] = set()
+    ips: list[str] = [self_ip]
+
+    pruned = agents_prune()
+    hub = _get_reverse_hub()
+    rev_nodes = hub.list_nodes() if hub is not None else []
+
+    candidates: list[tuple[str, str]] = []
+    for rec in rev_nodes:
+        ip = str(rec.get("node_ip") or "").strip()
+        sid = str(rec.get("server_id") or "").strip()
+        if ip:
+            candidates.append((ip, sid))
+    for ip, rec in pruned.items():
+        sid = str(rec.get("server_id") or "").strip() if isinstance(rec, dict) else ""
+        candidates.append((ip, sid))
+
+    for ip, sid in candidates:
+        if not IP_RE.match(ip) or ip == self_ip:
+            continue
+        if is_node_suspended(ip):
+            continue
+        if sid:
+            if sid in seen_server_ids:
+                continue
+            seen_server_ids.add(sid)
+        if ip not in ips:
+            ips.append(ip)
+    return ips
 
 
 _local_ip_cache: str = ""
@@ -841,21 +940,23 @@ def job_map(force: bool = False) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     self_ip = _local_node_ip()
     reg = agents_load()
+    hub = _get_reverse_hub()
+    rev_map = {str(n.get("node_ip") or ""): n for n in (hub.list_nodes() if hub is not None else [])}
     for ip in agents_live():
         if not IP_RE.match(ip):
             continue
         is_self = ip == self_ip
+        rec = rev_map.get(ip) or reg.get(ip) or {}
         host = (socket.gethostname() if is_self
-                else str((reg.get(ip) or {}).get("hostname") or ""))
-        # `self` / `hostname` let the dashboard say WHICH machine a session lives on: the
-        # server's own host, or a client (by its hostname). `agent_started` / `pid` come from
-        # the client's register record (None for self) — the dashboard watches `agent_started`
-        # change to confirm a "restart agent" actually bounced the process.
-        rec = reg.get(ip) or {}
+                else str(rec.get("hostname") or ""))
         out[ip] = {"job_name": "", "job_id": "", "user": "", "gpus": 0, "nnode": 0,
                    "status": "", "alive": True, "cpus": 0,
                    "self": is_self, "hostname": host,
-                   "agent_started": rec.get("started_at"), "pid": rec.get("pid")}
+                   "transport": "local" if is_self else ("reverse_ws" if ip in rev_map else "http"),
+                   "server_id": str(rec.get("server_id") or ""),
+                   "suspended": False,
+                   "agent_started": rec.get("started_at") or rec.get("connected_at"),
+                   "pid": rec.get("pid")}
     return out
 
 

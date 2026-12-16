@@ -76,6 +76,7 @@ import base64
 import getpass
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -5588,8 +5589,108 @@ def _audit_input(record: dict[str, Any]) -> dict[str, Any]:
     return record
 
 
+_INPUT_DEDUP_MU = threading.Lock()
+_INPUT_DEDUP_RING: dict[tuple[str, str], deque[int]] = {}
+_INPUT_DEDUP_MAX = 64
+_INPUT_DEDUP_MAX_KEYS = 512
+
+_ENTITY_REG_MU = threading.Lock()
+_ENTITY_REG: Any = None
+
+
+def _get_entity_registry() -> Any:
+    """Lazy-load immutable entity ID registry (`kore.protocols.entity_ids` with inline fallback)."""
+    global _ENTITY_REG
+    with _ENTITY_REG_MU:
+        if _ENTITY_REG is not None:
+            return _ENTITY_REG
+        state_home = os.path.expanduser(os.environ.get("KORE_STATE_HOME") or "~/.kore")
+        path = os.path.join(state_home, "entities.json")
+        try:
+            pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            if pkg_parent not in sys.path:
+                sys.path.insert(0, pkg_parent)
+            from kore.protocols.entity_ids import EntityRegistry  # noqa: PLC0415
+            _ENTITY_REG = EntityRegistry(path)
+            return _ENTITY_REG
+        except Exception:  # noqa: BLE001
+            pass
+
+        class _FallbackEntityRegistry:
+            def __init__(self) -> None:
+                self._mu = threading.Lock()
+                self._by_key: dict[tuple[str, str], str] = {}
+                self._by_id: dict[str, dict[str, Any]] = {}
+
+            def ensure(self, kind: str, key: str, *, label: str = "") -> str:
+                k = (str(kind), str(key))
+                with self._mu:
+                    eid = self._by_key.get(k)
+                    if eid is None:
+                        eid = f"{kind}:{secrets.token_hex(10)}"
+                        self._by_key[k] = eid
+                        self._by_id[eid] = {"id": eid, "kind": kind, "key": key, "label": label}
+                    elif label:
+                        self._by_id[eid]["label"] = label
+                    return eid
+
+            def resolve(self, entity_id: str) -> dict[str, Any] | None:
+                with self._mu:
+                    rec = self._by_id.get(str(entity_id))
+                    return dict(rec) if rec else None
+
+            def key_to_id(self, kind: str, key: str) -> str | None:
+                with self._mu:
+                    return self._by_key.get((str(kind), str(key)))
+
+            def set_label(self, entity_id: str, label: str) -> bool:
+                with self._mu:
+                    rec = self._by_id.get(str(entity_id))
+                    if not rec:
+                        return False
+                    rec["label"] = str(label)
+                    return True
+
+        _ENTITY_REG = _FallbackEntityRegistry()
+        return _ENTITY_REG
+
+
+def ensure_entity_id(kind: str, key: str, *, label: str = "") -> str:
+    """Return a stable immutable entity ID (`session:<hex>`, `block:<hex>`, `node:<hex>`)."""
+    return str(_get_entity_registry().ensure(kind, key, label=label))
+
+
+def resolve_entity_id(entity_id: str) -> dict[str, Any] | None:
+    """Resolve an immutable entity ID back to `{id, kind, key, label}`."""
+    return _get_entity_registry().resolve(entity_id)
+
+
+def _dedup_seen_or_record(client_id: str, session_key: str, client_seq: int | None) -> bool:
+    """Return True if `(client_id, session_key, client_seq)` was already accepted in the 64-entry ring."""
+    if not client_id or client_seq is None:
+        return False
+    seq_i = int(client_seq)
+    if seq_i <= 0:
+        return False
+    key = (str(client_id), str(session_key))
+    with _INPUT_DEDUP_MU:
+        ring = _INPUT_DEDUP_RING.get(key)
+        if ring is None:
+            if len(_INPUT_DEDUP_RING) >= _INPUT_DEDUP_MAX_KEYS:
+                oldest = next(iter(_INPUT_DEDUP_RING))
+                _INPUT_DEDUP_RING.pop(oldest, None)
+            ring = deque(maxlen=_INPUT_DEDUP_MAX)
+            _INPUT_DEDUP_RING[key] = ring
+        if seq_i in ring:
+            return True
+        ring.append(seq_i)
+        return False
+
+
 def input_keys(node_ip: str, name: str, *, hex_keys: str,
-               echo: bool = True, window: int | None = None, pane: int | None = None, who: str = "unknown") -> dict[str, Any]:
+               echo: bool = True, window: int | None = None, pane: int | None = None,
+               who: str = "unknown", client_id: str = "", client_seq: int | None = None,
+               submit: bool = False) -> dict[str, Any]:
     """One batch of keystrokes, typed now, with the resulting screen as the receipt.
 
     Synchronous on purpose (see the section comment): the caller is a terminal waiting to
@@ -5599,25 +5700,52 @@ def input_keys(node_ip: str, name: str, *, hex_keys: str,
     `echo=False` asks for the receipt WITHOUT that screen (ROUND10) — for a caller that is
     already watching the same pane as a byte stream. It is written into the ledger row, so
     the ledger still says what happened and under which shape.
+
+    REX-16 extensions:
+    - `client_id` + `client_seq`: 64-entry per-(client, session) idempotency ring so WS
+      reconnect retries never double-type.
+    - `submit=True`: atomically appends CR (`0d`) in the same hex batch if not already
+      terminated by CR/LF, guaranteeing no concurrent interleaving between payload and Enter.
     """
     pol = policy()
     at = time.time()
     cps = [c for c in str(hex_keys or "").strip().split(" ") if c]
+    if submit and (not cps or cps[-1].lower() not in ("0d", "0a")):
+        cps.append("0d")
+    eff_hex = " ".join(cps)
+    sess_name = full_name(name) if NAME_RE.match(name or "") else str(name)[:64]
     base = {"at": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(at)),
             "at_epoch": at, "verb": "input", "who": who, "node_ip": node_ip,
-            "name": full_name(name) if NAME_RE.match(name or "") else str(name)[:64],
+            "name": sess_name,
             "codepoints": len(cps), "echo": bool(echo),
             "sha256": hashlib.sha256(" ".join(cps).encode("utf-8")).hexdigest()}
+    if client_seq is not None:
+        base["client_seq"] = int(client_seq)
 
     def refuse(reason: str) -> None:
         _audit_input({**base, "action": "refused", "ok": False, "reason": reason})
         raise KoreOpsError(reason)
 
     try:
-        clean = _validate(pol, "input", node_ip, name, {"hex": hex_keys, "echo": echo, "window": window, "pane": pane})
+        clean = _validate(pol, "input", node_ip, name, {"hex": eff_hex, "echo": echo, "window": window, "pane": pane})
     except KoreOpsError as exc:
         refuse(str(exc))
         raise  # unreachable; keeps type checkers honest
+
+    skey = f"{node_ip}/{sess_name}"
+    if _dedup_seen_or_record(client_id, skey, client_seq):
+        _audit_input({**base, "action": "dedup", "ok": True})
+        return {
+            "ok": True,
+            "dedup": True,
+            "sent_bytes": 0,
+            "client_seq": int(client_seq) if client_seq is not None else None,
+            "fetched_at": time.time(),
+            "verb": "input",
+            "node_ip": node_ip,
+            "name": full_name(name),
+        }
+
     ok, recent = _input_rate_ok(int(pol.get("max_input_per_minute", 2400)))
     if not ok:
         refuse(f"refused: input rate limit — {recent} keystroke batches in the last 60s")
@@ -5633,8 +5761,151 @@ def input_keys(node_ip: str, name: str, *, hex_keys: str,
     # vacuous) would turn that into a coin flip and let a pre-keystroke tick paint over
     # the screen the keystroke produced. Not stamped in the write agent for the same
     # reason: that is a different process.
-    return {**res, "fetched_at": time.time(), "verb": "input",
-            "node_ip": node_ip, "name": full_name(name)}
+    out = {**res, "fetched_at": time.time(), "verb": "input",
+           "node_ip": node_ip, "name": full_name(name)}
+    if client_seq is not None:
+        out["client_seq"] = int(client_seq)
+    return out
+
+
+def input_raw_bytes(
+    node_ip: str,
+    name: str,
+    data: bytes,
+    *,
+    submit: bool = False,
+    echo: bool = False,
+    window: int | None = None,
+    pane: int | None = None,
+    who: str = "unknown",
+    client_id: str = "",
+    client_seq: int | None = None,
+) -> dict[str, Any]:
+    """REX-16 WS-friendly raw UTF-8/VT bytes input through the exact same allowlist & audit door."""
+    raw = bytes(data or b"")
+    if submit and (not raw or raw[-1:] not in (b"\r", b"\n")):
+        raw += b"\r"
+    if not raw:
+        return {"ok": True, "sent_bytes": 0, "node_ip": node_ip, "name": full_name(name)}
+    hex_str = " ".join(f"{b:02x}" for b in raw)
+    return input_keys(
+        node_ip,
+        name,
+        hex_keys=hex_str,
+        echo=echo,
+        window=window,
+        pane=pane,
+        who=who,
+        client_id=client_id,
+        client_seq=client_seq,
+        submit=False,
+    )
+
+
+def send_atomic(
+    node_ip: str,
+    name: str,
+    text: str,
+    *,
+    submit: bool = False,
+    bracketed: bool = True,
+    window: int | None = None,
+    pane: int | None = None,
+    who: str = "unknown",
+    client_id: str = "",
+    client_seq: int | None = None,
+) -> dict[str, Any]:
+    """REX-16/18 atomic bracketed-paste + optional CR in one serialized input batch."""
+    raw = str(text or "").encode("utf-8")
+    if bracketed and (b"\n" in raw or b"\r" in raw or len(raw) > 64):
+        payload = b"\x1b[200~" + raw + b"\x1b[201~"
+    else:
+        payload = raw
+    return input_raw_bytes(
+        node_ip,
+        name,
+        payload,
+        submit=submit,
+        echo=False,
+        window=window,
+        pane=pane,
+        who=who,
+        client_id=client_id,
+        client_seq=client_seq,
+    )
+
+
+def capture_pane(
+    node_ip: str,
+    name: str,
+    *,
+    lines: int = 200,
+    ansi: bool = False,
+    screen: bool = False,
+    window: int | None = None,
+    pane: int | None = None,
+    who: str = "unknown",
+) -> dict[str, Any]:
+    """REX-18 capture viewport + scrollback helper for CLI & API consumers."""
+    return read_verb(
+        "read",
+        node_ip,
+        name,
+        who=who,
+        lines=max(1, min(5000, int(lines or 200))),
+        ansi=bool(ansi),
+        screen=bool(screen),
+        window=window,
+        pane=pane,
+    )
+
+
+def wait_session(
+    node_ip: str,
+    name: str,
+    *,
+    timeout: float = 0.0,
+    poll_interval: float = 0.25,
+    who: str = "unknown",
+) -> dict[str, Any]:
+    """REX-18 block until target session exits and return its exit_code verbatim."""
+    deadline = (time.monotonic() + float(timeout)) if timeout and float(timeout) > 0 else None
+    step = max(0.05, min(2.0, float(poll_interval or 0.25)))
+    last: dict[str, Any] = {}
+    while True:
+        st = read_verb("status", node_ip, name, who=who)
+        last = st if isinstance(st, dict) else {}
+        state_str = str(last.get("state") or "").strip().lower()
+        exited = (
+            state_str in ("exited", "dead", "stopped")
+            or (last.get("ok") is True and last.get("tmux") is False and last.get("alive") is not True)
+            or (last.get("exit_code") is not None and state_str != "running")
+        )
+        if exited:
+            raw_rc = last.get("exit_code")
+            try:
+                exit_code = int(raw_rc) if raw_rc is not None else 0
+            except (TypeError, ValueError):
+                exit_code = 0
+            return {
+                "ok": True,
+                "exited": True,
+                "exit_code": exit_code,
+                "node_ip": node_ip,
+                "name": full_name(name),
+                "status": last,
+            }
+        if deadline is not None and time.monotonic() >= deadline:
+            return {
+                "ok": False,
+                "exited": False,
+                "timed_out": True,
+                "exit_code": 124,
+                "node_ip": node_ip,
+                "name": full_name(name),
+                "status": last,
+            }
+        time.sleep(step)
 
 
 def resize_window(node_ip: str, name: str, *, cols: int, rows: int, auto: bool = False,
@@ -6223,7 +6494,8 @@ def _tap_sigterm(signum, frame):  # noqa: ARG001 - signal handler signature
     raise KeyboardInterrupt
 
 
-def tap_stream(node_ip: str, name: str, *, window: int | None = None, pane: int | None = None, who: str = "unknown") -> int:
+def tap_stream(node_ip: str, name: str, *, window: int | None = None, pane: int | None = None,
+               who: str = "unknown", since_seq: int = 0) -> int:
     """`koreops.py tap <node_ip> <name>`: own one byte tap, print its bytes, forever.
 
     Runs in a child so a wedged node can never park the board. It is a READ door —
@@ -6251,7 +6523,7 @@ def tap_stream(node_ip: str, name: str, *, window: int | None = None, pane: int 
     # more panes somebody watches. A tap is a read; it has no business in the write ledger.
     _audit_input({"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "at_epoch": time.time(),
                   "verb": "tap", "who": who, "node_ip": node_ip, "name": sess,
-                  "action": "attach", "ok": True})
+                  "action": "attach", "ok": True, "since_seq": max(0, int(since_seq or 0))})
     # Everything above here is node-agnostic (refusal gate + audit). The tail routes PER
     # NODE exactly as the engine's `sh()` does — the server's own node taps in-process,
     # any other node taps through its agent over HTTP — and both re-emit the IDENTICAL
@@ -6259,11 +6531,12 @@ def tap_stream(node_ip: str, name: str, *, window: int | None = None, pane: int 
     # never learn which backend produced the bytes.
     br = bridge()
     if node_ip == br._local_node_ip():
-        return _tap_local(br, node_ip, sess, pol, window, pane)
-    return _tap_http(br, node_ip, sess, pol, window, pane)
+        return _tap_local(br, node_ip, sess, pol, window, pane, since_seq=max(0, int(since_seq or 0)))
+    return _tap_http(br, node_ip, sess, pol, window, pane, since_seq=max(0, int(since_seq or 0)))
 
 
-def _tap_http(br: Any, node_ip: str, sess: str, pol: dict[str, Any], window: int | None = None, pane: int | None = None) -> int:
+def _tap_http(br: Any, node_ip: str, sess: str, pol: dict[str, Any], window: int | None = None,
+              pane: int | None = None, *, since_seq: int = 0) -> int:
     """HTTP backend: the node's kore-agent holds the `tmux -C` and streams the r/o/g/h/e
     protocol as chunked text; this just forwards each line to `_tap_say` verbatim (the
     agent emits the identical vocabulary). Teardown is the three-layer story from the
@@ -6277,13 +6550,15 @@ def _tap_http(br: Any, node_ip: str, sess: str, pol: dict[str, Any], window: int
     except Exception as exc:  # noqa: BLE001 - unknown/stale node is a stated reason
         _tap_say("e", f"找不到 {node_ip} 的 kore-agent：{exc}")
         return 2
-    query = {"session": sess,
-             "hist": int(pol.get("tap_hist_lines", 400)),
-             "max_bytes": int(pol.get("tap_chunk_max_bytes", 262144))}
+    query: dict[str, Any] = {"session": sess,
+                             "hist": int(pol.get("tap_hist_lines", 400)),
+                             "max_bytes": int(pol.get("tap_chunk_max_bytes", 262144))}
     if window is not None:
         query["window"] = int(window)
     if pane is not None:
         query["pane"] = int(pane)
+    if since_seq and int(since_seq) > 0:
+        query["since_seq"] = int(since_seq)
     read_timeout = max(6.0, float(pol.get("tap_pull_wait_s", 2.0)) * 3)
     try:
         resp = br._agent_stream(url, "/tap", query, timeout=read_timeout)
@@ -6321,7 +6596,8 @@ def _tap_http(br: Any, node_ip: str, sess: str, pol: dict[str, Any], window: int
             pass
 
 
-def _tap_local(br: Any, node_ip: str, sess: str, pol: dict[str, Any], window: int | None = None, pane: int | None = None) -> int:
+def _tap_local(br: Any, node_ip: str, sess: str, pol: dict[str, Any], window: int | None = None,
+               pane: int | None = None, *, since_seq: int = 0) -> int:
     """Self-node backend: run PaneTap (tmux) or NativePtyTap (native-pty) in THIS process,
     re-emitting via `_tap_say` verbatim as the HTTP relay does. No agent, no round trip."""
     wait = float(pol.get("tap_pull_wait_s", 2.0))
@@ -6336,7 +6612,13 @@ def _tap_local(br: Any, node_ip: str, sess: str, pol: dict[str, Any], window: in
         if pkg_parent not in sys.path:
             sys.path.insert(0, pkg_parent)
         from kore.backends.native_pty import NativePtyTap  # noqa: PLC0415
-        tap = NativePtyTap(sess, runtime_dir=os.environ.get("KORE_RUNTIME_DIR") or None)
+        tap_kw: dict[str, Any] = {"runtime_dir": os.environ.get("KORE_RUNTIME_DIR") or None}
+        try:
+            if "since_seq" in inspect.signature(NativePtyTap.__init__).parameters:
+                tap_kw["since_seq"] = max(0, int(since_seq or 0))
+        except (TypeError, ValueError):
+            pass
+        tap = NativePtyTap(sess, **tap_kw)
     else:
         PaneTap = agent_mod().PaneTap
         tap = PaneTap(sess, int(pol.get("tap_hist_lines", 400)),
@@ -6346,6 +6628,9 @@ def _tap_local(br: Any, node_ip: str, sess: str, pol: dict[str, Any], window: in
         if not res.get("ok"):
             _tap_say("e", str(res.get("error") or "attach 失败，没说为什么"))
             return 2
+        if res.get("seq_gap"):
+            gap = res["seq_gap"] if isinstance(res["seq_gap"], dict) else {}
+            _tap_say("q", f"{int(gap.get('base_seq') or 0)}:{int(gap.get('requested_seq') or since_seq)}")
         if not _tap_say("r", f"{res['cols']}x{res['rows']}"):
             return 0
         if res.get("paint") and not _tap_say(
@@ -6353,6 +6638,9 @@ def _tap_local(br: Any, node_ip: str, sess: str, pol: dict[str, Any], window: in
             return 0
         while True:
             got = tap.pull(wait)
+            if got.get("seq_gap"):
+                gap = got["seq_gap"] if isinstance(got["seq_gap"], dict) else {}
+                _tap_say("q", f"{int(gap.get('base_seq') or 0)}:{int(gap.get('requested_seq') or since_seq)}")
             if got.get("geom") and not _tap_say("g", got["geom"]):
                 return 0
             data = got.get("bytes") or b""
@@ -6360,8 +6648,14 @@ def _tap_local(br: Any, node_ip: str, sess: str, pol: dict[str, Any], window: in
                 print(f"[tap] 丢了 {got['dropped']}B 积压（超过 tap_chunk_max_bytes），"
                       f"已整屏重画", file=sys.stderr, flush=True)
             if data:
-                if not _tap_say("o", base64.b64encode(data).decode("ascii")):
-                    return 0
+                seq_val = got.get("seq")
+                b64_data = base64.b64encode(data).decode("ascii")
+                if seq_val is not None:
+                    if not _tap_say("s", f"{int(seq_val)} {b64_data}"):
+                        return 0
+                else:
+                    if not _tap_say("o", b64_data):
+                        return 0
             elif not got.get("dead") and not _tap_say("h", f"{time.time():.3f}"):
                 return 0
             if got.get("dead"):
@@ -6380,7 +6674,8 @@ def _tap_local(br: Any, node_ip: str, sess: str, pol: dict[str, Any], window: in
             pass
 
 
-def tap_spawn(node_ip: str, name: str, *, window: int | None = None, pane: int | None = None, who: str = "unknown") -> subprocess.Popen:
+def tap_spawn(node_ip: str, name: str, *, window: int | None = None, pane: int | None = None,
+              who: str = "unknown", since_seq: int = 0) -> subprocess.Popen:
     """Start a `tap` child for somebody else to read, and hand back the process.
 
     Here rather than in the caller so the board does not grow its own idea of how to
@@ -6402,6 +6697,8 @@ def tap_spawn(node_ip: str, name: str, *, window: int | None = None, pane: int |
         cmd += ["--window", str(int(window))]
     if pane is not None:
         cmd += ["--pane", str(int(pane))]
+    if since_seq and int(since_seq) > 0:
+        cmd += ["--since-seq", str(int(since_seq))]
     return subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             env=_child_env())
 
@@ -6506,6 +6803,8 @@ def main(argv: list[str] | None = None) -> int:
                      help="tmux window index to stream (default: the session's active window)")
     ptp.add_argument("--pane", type=int, default=None,
                      help="tmux pane index within --window (default: that window's active pane)")
+    ptp.add_argument("--since-seq", type=int, default=0,
+                     help="resume monotonic sequence offset for native-pty streams")
 
     pj = sub.add_parser("jobs", help="recent write jobs (this process only)")
     pj.add_argument("--limit", type=int, default=30)
@@ -6552,7 +6851,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "tap":
             # No _dump(): stdout is the line protocol, and a JSON blob on it would be a
             # frame the reader cannot parse.
-            return tap_stream(args.node_ip, args.name, window=args.window, pane=args.pane, who=args.who or _cli_who())
+            return tap_stream(
+                args.node_ip, args.name,
+                window=args.window, pane=args.pane,
+                who=args.who or _cli_who(),
+                since_seq=int(args.since_seq or 0),
+            )
         if args.cmd == "input":
             # Not run_sync(): submit() refuses this verb on purpose (one door per verb).
             res = input_keys(args.node_ip, args.name, hex_keys=args.hex,

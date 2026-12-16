@@ -1,8 +1,8 @@
 """Unified session backend router with TTL runtime route caching.
 
 100% Python stdlib only. Decouples koreops / kore-bridge from tmux-first assumptions
-by dispatching session I/O (read, write, resize, promote, runtime resolution) across
-three equal backends:
+by dispatching session I/O (read, write, resize, own_block, undo_close, in_process_tap,
+promote, entity IDs, runtime resolution) across three equal backends:
   - ``native-pty``: independent persistent/ephemeral per-node PTY daemon (zero tmux)
   - ``structured``: native JSON/ACP structured chat sessions (zero tmux)
   - ``tmux``: optional compatibility backend (SSH attach / adopt existing tmux)
@@ -14,11 +14,19 @@ on every keystroke and resize while self-healing on cache miss or session death.
 from __future__ import annotations
 
 import base64
+import os
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
-from .base import SessionRuntime
+from kore.protocols.entity_ids import EntityRegistry, new_entity_id
+
+from .base import SessionRuntime, runtime_dir as _default_runtime_dir
+from .native_pty import (
+    DEFAULT_UNDOABLE_SECS,
+    NativePtyTap,
+    in_process_tap as _native_in_process_tap,
+)
 
 _DEFAULT_CACHE_TTL_S = 20.0
 _DEFAULT_NEG_TTL_S = 8.0
@@ -78,8 +86,44 @@ class RuntimeRouteCache:
 class BackendRouter:
     """Single routing entry point for terminal/session I/O across all backends."""
 
-    def __init__(self, cache: RuntimeRouteCache | None = None) -> None:
+    def __init__(
+        self,
+        cache: RuntimeRouteCache | None = None,
+        *,
+        entity_registry: EntityRegistry | None = None,
+    ) -> None:
         self.cache = cache or RuntimeRouteCache()
+        self._entity_registry = entity_registry
+        self._entity_lock = threading.Lock()
+
+    def _get_entity_registry(self) -> EntityRegistry:
+        with self._entity_lock:
+            if self._entity_registry is None:
+                path = os.path.join(_default_runtime_dir(), "entities.json")
+                self._entity_registry = EntityRegistry(path)
+            return self._entity_registry
+
+    def ensure_entity_id(
+        self,
+        kind: str,
+        node_ip: str,
+        full_name: str,
+        *,
+        label: str = "",
+        block_type: str = "terminal",
+    ) -> str:
+        """Return or mint an immutable UUID entity ID for ``(kind, node_ip/full_name)``."""
+        key = f"{node_ip}/{full_name}"
+        try:
+            return self._get_entity_registry().ensure(
+                kind, key, label=label or full_name, block_type=block_type
+            )
+        except OSError:
+            return new_entity_id(kind)
+
+    def resolve_entity(self, entity_id: str) -> dict[str, Any] | None:
+        """Resolve metadata for an immutable entity ID."""
+        return self._get_entity_registry().resolve(entity_id)
 
     def remember(self, node_ip: str, full_name: str, runtime: SessionRuntime) -> None:
         self.cache.set(node_ip, full_name, runtime)
@@ -105,6 +149,28 @@ class BackendRouter:
             self.cache.set(node_ip, full_name, "tmux", ttl_s=_DEFAULT_NEG_TTL_S)
         return False
 
+    def in_process_tap(
+        self,
+        session: str,
+        *,
+        since_seq: int = 0,
+        runtime_dir: str | None = None,
+        client_id: str = "",
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+        hist_lines: int = 400,
+        max_bytes: int = 262144,
+    ) -> NativePtyTap:
+        """Open a zero-subprocess in-process tap directly against local PtyDaemon (REX-07)."""
+        return _native_in_process_tap(
+            session,
+            since_seq=since_seq,
+            runtime_dir=runtime_dir,
+            client_id=client_id,
+            on_event=on_event,
+            hist_lines=hist_lines,
+            max_bytes=max_bytes,
+        )
+
     def write_pty_input(
         self,
         br: Any,
@@ -112,17 +178,23 @@ class BackendRouter:
         full_name: str,
         raw: bytes,
         codepoint_count: int,
+        *,
+        submit: bool = False,
+        bracketed_paste: bool = False,
     ) -> dict[str, Any] | None:
         """Route keystroke bytes to native-pty if owned by PtyDaemon; else return None."""
         if not self.is_native_pty(br, node_ip, full_name):
             return None
+        params: dict[str, Any] = {
+            "session": full_name,
+            "data_b64": base64.b64encode(raw).decode("ascii"),
+        }
+        if submit:
+            params["submit"] = True
+        if bracketed_paste:
+            params["bracketed_paste"] = True
         with br.session_lock(node_ip, full_name):
-            wr = br.node_runtime_call(
-                node_ip,
-                "pty_write",
-                {"session": full_name, "data_b64": base64.b64encode(raw).decode("ascii")},
-                timeout=15,
-            )
+            wr = br.node_runtime_call(node_ip, "pty_write", params, timeout=15)
         if not wr.get("ok") and "not found" in str(wr.get("error") or "").lower():
             self.cache.invalidate(node_ip, full_name)
             return None
@@ -144,26 +216,28 @@ class BackendRouter:
         cols: int,
         rows: int,
         *,
+        pixel_w: int = 0,
+        pixel_h: int = 0,
         auto: bool = False,
         owner: str = "",
     ) -> dict[str, Any] | None:
         """Route terminal resize to native-pty if owned by PtyDaemon; else return None."""
         if not self.is_native_pty(br, node_ip, full_name):
             return None
+        params: dict[str, Any] = {
+            "session": full_name,
+            "cols": int(cols),
+            "rows": int(rows),
+            "auto": bool(auto),
+            "owner": owner,
+            "force": True,
+        }
+        if pixel_w > 0:
+            params["pixel_w"] = int(pixel_w)
+        if pixel_h > 0:
+            params["pixel_h"] = int(pixel_h)
         with br.session_lock(node_ip, full_name):
-            rr = br.node_runtime_call(
-                node_ip,
-                "pty_resize",
-                {
-                    "session": full_name,
-                    "cols": int(cols),
-                    "rows": int(rows),
-                    "auto": bool(auto),
-                    "owner": owner,
-                    "force": True,
-                },
-                timeout=15,
-            )
+            rr = br.node_runtime_call(node_ip, "pty_resize", params, timeout=15)
         if not rr.get("ok") and "not found" in str(rr.get("error") or "").lower():
             self.cache.invalidate(node_ip, full_name)
             return None
@@ -175,6 +249,83 @@ class BackendRouter:
             "asked": {"cols": int(cols), "rows": int(rows), "auto": bool(auto)},
             "error": str(rr.get("error") or ""),
         }
+
+    def own_block(
+        self,
+        br: Any,
+        node_ip: str,
+        full_name: str,
+        *,
+        client_id: str,
+        action: str = "take",
+        cols: int = 0,
+        rows: int = 0,
+        pixel_w: int = 0,
+        pixel_h: int = 0,
+    ) -> dict[str, Any] | None:
+        """Route Per-Block priority ownership (take/request/disown) to native-pty (REX-08)."""
+        if not self.is_native_pty(br, node_ip, full_name):
+            return None
+        with br.session_lock(node_ip, full_name):
+            res = br.node_runtime_call(
+                node_ip,
+                "pty_own_block",
+                {
+                    "session": full_name,
+                    "client_id": client_id,
+                    "action": action,
+                    "cols": int(cols),
+                    "rows": int(rows),
+                    "pixel_w": int(pixel_w),
+                    "pixel_h": int(pixel_h),
+                },
+                timeout=10,
+            )
+        if not res.get("ok") and "not found" in str(res.get("error") or "").lower():
+            self.cache.invalidate(node_ip, full_name)
+            return None
+        return dict(res)
+
+    def undo_close(
+        self,
+        br: Any,
+        node_ip: str,
+        *,
+        action: str = "close",
+        full_name: str = "",
+        undo_id: str = "",
+        undoable_for_secs: int = DEFAULT_UNDOABLE_SECS,
+    ) -> dict[str, Any]:
+        """Route soft-close (undoable_for_secs) or restore (undo_close) to native-pty (REX-09)."""
+        act = str(action or "close").strip().lower()
+        if act == "restore":
+            res = br.node_runtime_call(
+                node_ip,
+                "pty_undo_close",
+                {"undo_id": undo_id or full_name, "session": full_name},
+                timeout=10,
+            )
+            if res.get("ok"):
+                sess = res.get("session") or {}
+                restored_name = str(sess.get("name") or full_name)
+                if restored_name:
+                    self.remember(node_ip, restored_name, "native-pty")
+            return dict(res)
+        if act == "list":
+            return dict(br.node_runtime_call(node_ip, "pty_list_undoable", {}, timeout=10))
+        with br.session_lock(node_ip, full_name):
+            res = br.node_runtime_call(
+                node_ip,
+                "pty_close",
+                {
+                    "session": full_name,
+                    "undoable_for_secs": int(undoable_for_secs),
+                },
+                timeout=10,
+            )
+        if res.get("ok"):
+            self.forget(node_ip, full_name)
+        return dict(res)
 
     def read_pty(
         self,
@@ -213,6 +364,7 @@ class BackendRouter:
             "cols": int(res.get("cols") or 120),
             "rows": int(res.get("rows") or 36),
             "status": str(res.get("status") or "running"),
+            "seq": int(res.get("seq") or 0),
         }
 
     def promote_pty(self, br: Any, node_ip: str, full_name: str) -> dict[str, Any]:

@@ -14,6 +14,7 @@ from __future__ import annotations
 import collections
 import json
 import os
+import random
 import re
 import secrets
 import shutil
@@ -134,17 +135,34 @@ def _detect_tailscale_url(local_port: int) -> str:
 class RemoteTunnelManager:
     """Manages optional reverse tunnels + one-time mobile pairing codes."""
 
-    def __init__(self, local_port: int) -> None:
+    def __init__(
+        self,
+        local_port: int,
+        *,
+        auto_reconnect: bool = True,
+        backoff_base_s: float = 1.0,
+        backoff_max_s: float = 30.0,
+        max_restarts: int = 0,
+    ) -> None:
         self.local_port = int(local_port)
+        self._auto_reconnect = bool(auto_reconnect)
+        self._backoff_base_s = max(0.01, float(backoff_base_s))
+        self._backoff_max_s = max(self._backoff_base_s, float(backoff_max_s))
+        self._max_restarts = max(0, int(max_restarts))
         self._lock = threading.RLock()
         self._proc: subprocess.Popen[str] | None = None
         self._mode: str = ""
-        self._state: str = "stopped"  # stopped | starting | running | error
+        self._state: str = "stopped"  # stopped | starting | running | reconnecting | error
         self._public_url: str = ""
         self._error: str = ""
         self._started_at: float = 0.0
         self._logs: collections.deque[str] = collections.deque(maxlen=40)
         self._pair_codes: dict[str, float] = {}  # code -> expires_at
+        self._stop_ev = threading.Event()
+        self._gen: int = 0
+        self._restart_count: int = 0
+        self._last_cmd: list[str] = []
+        self._last_expected_url: str = ""
 
     def _log(self, line: str) -> None:
         text = line.rstrip("\r\n")
@@ -186,6 +204,7 @@ class RemoteTunnelManager:
             err = self._error
             started_at = self._started_at if proc_alive else 0.0
             logs = list(self._logs)
+            restarts = self._restart_count
 
         if norm["mode"] == "custom_url" and norm["custom_url"]:
             pub = norm["custom_url"]
@@ -206,43 +225,108 @@ class RemoteTunnelManager:
             "public_url": pub,
             "pid": pid,
             "started_at": started_at,
+            "restarts": restarts,
             "error": err,
             "logs": logs,
             "tools": tools,
             "config": norm,
         }
 
-    def _watch_proc(self, proc: subprocess.Popen[str], mode: str) -> None:
-        try:
-            stream = proc.stderr or proc.stdout
-            if stream is not None:
-                for raw_line in iter(stream.readline, ""):
-                    if not raw_line:
-                        break
-                    self._log(raw_line)
-                    if mode == "cloudflared":
-                        m = _TRYCF_RE.search(raw_line)
-                        if m:
-                            with self._lock:
-                                if self._proc is proc:
-                                    self._public_url = m.group(0).rstrip("/")
-                                    self._state = "running"
-                                    self._error = ""
-            rc = proc.wait()
+    def _spawn_proc(self, cmd: list[str]) -> subprocess.Popen[str]:
+        return subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        )
+
+    def _watch_proc(self, proc: subprocess.Popen[str], mode: str, gen: int | None = None) -> None:
+        cur_proc = proc
+        attempt = 0
+        while True:
+            started_mono = time.monotonic()
+            try:
+                stream = cur_proc.stderr or cur_proc.stdout
+                if stream is not None:
+                    for raw_line in iter(stream.readline, ""):
+                        if not raw_line:
+                            break
+                        self._log(raw_line)
+                        if mode == "cloudflared":
+                            m = _TRYCF_RE.search(raw_line)
+                            if m:
+                                with self._lock:
+                                    if self._proc is cur_proc:
+                                        self._public_url = m.group(0).rstrip("/")
+                                        self._state = "running"
+                                        self._error = ""
+                rc = cur_proc.wait()
+            except Exception as exc:  # noqa: BLE001
+                with self._lock:
+                    if self._proc is cur_proc:
+                        self._proc = None
+                        self._state = "error"
+                        self._error = str(exc)
+                self._log(f"tunnel watcher error: {exc}")
+                return
+
             with self._lock:
-                if self._proc is proc:
+                gen_mismatch = gen is not None and self._gen != gen
+                stopped = self._stop_ev.is_set() or self._state == "stopped" or gen_mismatch
+                if self._proc is cur_proc:
                     self._proc = None
-                    if self._state != "stopped":
-                        self._state = "error" if rc != 0 else "stopped"
-                        if rc != 0:
-                            self._error = f"隧道进程退出 (code {rc})"
-                    self._log(f"tunnel exited with code {rc}")
-        except Exception as exc:  # noqa: BLE001
-            with self._lock:
-                if self._proc is proc:
-                    self._proc = None
+                cmd = list(self._last_cmd)
+                expected_url = self._last_expected_url
+                if stopped:
+                    if not gen_mismatch:
+                        self._state = "stopped"
+                    self._log(f"tunnel stopped cleanly (code {rc})")
+                    return
+
+                self._log(f"tunnel exited unexpectedly with code {rc}")
+                if not self._auto_reconnect or not cmd:
+                    self._state = "error" if rc != 0 else "stopped"
+                    if rc != 0:
+                        self._error = f"隧道进程退出 (code {rc})"
+                    return
+
+                if time.monotonic() - started_mono >= 30.0:
+                    attempt = 0
+                if self._max_restarts > 0 and attempt >= self._max_restarts:
                     self._state = "error"
-                    self._error = str(exc)
+                    self._error = f"隧道进程退出 (code {rc})，已达到最大重连次数 ({self._max_restarts})"
+                    self._log(f"tunnel gave up after {self._max_restarts} restarts")
+                    return
+
+                delay = min(self._backoff_max_s, self._backoff_base_s * (2 ** min(attempt, 8)))
+                delay = delay * (0.8 + random.random() * 0.4)
+                attempt += 1
+                self._state = "reconnecting"
+                self._error = f"隧道进程退出 (code {rc})，{delay:.1f}s 后自动重连 (第 {attempt} 次)"
+                self._log(f"tunnel reconnecting in {delay:.2f}s (attempt {attempt}, prev exit={rc})")
+
+            if self._stop_ev.wait(delay):
+                return
+
+            with self._lock:
+                if self._stop_ev.is_set() or (gen is not None and self._gen != gen) or self._state == "stopped":
+                    return
+                try:
+                    cur_proc = self._spawn_proc(cmd)
+                except Exception as exc:  # noqa: BLE001
+                    self._state = "error"
+                    self._error = f"重连启动失败: {exc}"
+                    self._log(f"tunnel respawn failed: {exc}")
+                    continue
+                self._proc = cur_proc
+                self._restart_count += 1
+                self._started_at = time.time()
+                self._public_url = expected_url if mode == "ssh_reverse" else ""
+                self._state = "running" if mode == "ssh_reverse" else "starting"
+                self._error = ""
+                self._log(f"tunnel respawned (pid={cur_proc.pid}, restarts={self._restart_count})")
 
     def start(self, cfg: dict[str, Any]) -> dict[str, Any]:
         norm = sanitize_remote_config(cfg)
@@ -281,7 +365,7 @@ class RemoteTunnelManager:
                 ssh_bin, "-N",
                 "-o", "BatchMode=yes",
                 "-o", "ExitOnForwardFailure=yes",
-                "-o", "ServerAliveInterval=30",
+                "-o", "ServerAliveInterval=15",
                 "-o", "ServerAliveCountMax=3",
                 "-o", "StrictHostKeyChecking=accept-new",
                 "-p", str(norm["ssh_port"]),
@@ -299,6 +383,12 @@ class RemoteTunnelManager:
             raise ValueError(f"不支持的隧道模式: {mode}")
 
         with self._lock:
+            self._gen += 1
+            gen = self._gen
+            self._stop_ev.clear()
+            self._restart_count = 0
+            self._last_cmd = list(cmd)
+            self._last_expected_url = expected_url
             self._logs.clear()
             self._error = ""
             self._mode = mode
@@ -306,19 +396,12 @@ class RemoteTunnelManager:
             self._state = "running" if mode == "ssh_reverse" else "starting"
             self._started_at = time.time()
             self._log("starting: " + " ".join(cmd))
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                start_new_session=True,
-            )
+            proc = self._spawn_proc(cmd)
             self._proc = proc
 
         threading.Thread(
             target=self._watch_proc,
-            args=(proc, mode),
+            args=(proc, mode, gen),
             name=f"kore-tunnel-{mode}",
             daemon=True,
         ).start()
@@ -326,6 +409,8 @@ class RemoteTunnelManager:
 
     def stop(self) -> None:
         with self._lock:
+            self._gen += 1
+            self._stop_ev.set()
             proc = self._proc
             self._proc = None
             self._state = "stopped"

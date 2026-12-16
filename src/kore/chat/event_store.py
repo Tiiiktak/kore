@@ -490,6 +490,14 @@ class EventStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_outbox_status_created
                     ON outbox_effects(status, created_at ASC);
+
+                CREATE TABLE IF NOT EXISTS workspace_layouts (
+                    profile TEXT PRIMARY KEY,
+                    revision INTEGER NOT NULL DEFAULT 0,
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    updated_by TEXT NOT NULL DEFAULT '',
+                    updated_at REAL NOT NULL DEFAULT 0
+                );
                 """
             )
             self.retire_inflight_effects()
@@ -1646,6 +1654,132 @@ class EventStore:
                     (lim,),
                 ).fetchall()
             return [self._row_to_receipt(r) for r in rows]
+
+    # ---- Workspace Layout / Theme / Keybindings Sync (REX-20) ------------------------------
+
+    def get_layout(self, profile: str = "default") -> dict[str, Any]:
+        """Fetch server-persisted workspace layout, theme, and keybindings for *profile*."""
+        prof = (str(profile or "default").strip() or "default")[:64]
+        with self._lock:
+            row = self._connect().execute(
+                "SELECT profile, revision, payload_json, updated_by, updated_at "
+                "FROM workspace_layouts WHERE profile = ?",
+                (prof,),
+            ).fetchone()
+        if row is None:
+            return {
+                "profile": prof,
+                "revision": 0,
+                "payload": {},
+                "updated_by": "",
+                "updated_at": 0.0,
+            }
+        try:
+            payload = json.loads(row["payload_json"] or "{}")
+            if not isinstance(payload, dict):
+                payload = {}
+        except ValueError:
+            payload = {}
+        return {
+            "profile": str(row["profile"]),
+            "revision": int(row["revision"] or 0),
+            "payload": payload,
+            "updated_by": str(row["updated_by"] or ""),
+            "updated_at": float(row["updated_at"] or 0.0),
+        }
+
+    def save_layout(
+        self,
+        payload: dict[str, Any],
+        *,
+        profile: str = "default",
+        expected_revision: int | None = None,
+        strict: bool = False,
+        updated_by: str = "",
+    ) -> dict[str, Any]:
+        """Atomically persist workspace layout/theme/keybindings with a monotonic revision."""
+        if not isinstance(payload, dict):
+            raise ValueError("layout payload must be a JSON object")
+        prof = (str(profile or "default").strip() or "default")[:64]
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded.encode("utf-8")) > 2 * 1024 * 1024:
+            raise ValueError("layout payload exceeds 2 MiB limit")
+        now = time.time()
+        actor = str(updated_by or "")[:128]
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT revision, payload_json, updated_by, updated_at "
+                    "FROM workspace_layouts WHERE profile = ?",
+                    (prof,),
+                ).fetchone()
+                prev_rev = int(row["revision"]) if row is not None else 0
+                if strict and expected_revision is not None and int(expected_revision) != prev_rev:
+                    conn.execute("ROLLBACK")
+                    try:
+                        cur_payload = json.loads(row["payload_json"] or "{}") if row is not None else {}
+                    except ValueError:
+                        cur_payload = {}
+                    return {
+                        "ok": False,
+                        "conflict": True,
+                        "profile": prof,
+                        "revision": prev_rev,
+                        "payload": cur_payload if isinstance(cur_payload, dict) else {},
+                        "updated_by": str(row["updated_by"]) if row is not None else "",
+                        "updated_at": float(row["updated_at"]) if row is not None else 0.0,
+                    }
+                new_rev = max(prev_rev, int(expected_revision or 0)) + 1
+                conn.execute(
+                    """
+                    INSERT INTO workspace_layouts (profile, revision, payload_json, updated_by, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(profile) DO UPDATE SET
+                        revision = excluded.revision,
+                        payload_json = excluded.payload_json,
+                        updated_by = excluded.updated_by,
+                        updated_at = excluded.updated_at
+                    """,
+                    (prof, new_rev, encoded, actor, now),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        self._mark_dirty()
+        return {
+            "ok": True,
+            "profile": prof,
+            "revision": new_rev,
+            "payload": dict(payload),
+            "updated_by": actor,
+            "updated_at": now,
+        }
+
+    def list_layouts(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._connect().execute(
+                "SELECT profile, revision, payload_json, updated_by, updated_at "
+                "FROM workspace_layouts ORDER BY profile ASC"
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                p = json.loads(r["payload_json"] or "{}")
+                if not isinstance(p, dict):
+                    p = {}
+            except ValueError:
+                p = {}
+            out.append({
+                "profile": str(r["profile"]),
+                "revision": int(r["revision"] or 0),
+                "payload": p,
+                "updated_by": str(r["updated_by"] or ""),
+                "updated_at": float(r["updated_at"] or 0.0),
+            })
+        return out
 
     def stats(self) -> dict[str, Any]:
         with self._lock:

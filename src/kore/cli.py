@@ -1245,10 +1245,591 @@ def _upgrade(rest: list) -> int:
     return 0
 
 
+# ----------------------------------------------------------------- REX-17/18 JSON-first CLI
+
+
+def _cli_server_url() -> str:
+    explicit = (os.environ.get("KORE_SERVER_URL") or os.environ.get("KORE_SERVER") or "").strip()
+    if explicit:
+        if "://" not in explicit:
+            explicit = f"http://{explicit}"
+        return explicit.rstrip("/")
+    cfg = _runfile_read()
+    port = cfg.get("port") or os.environ.get("WB_PORT", "8198")
+    host = cfg.get("host") or os.environ.get("WB_HOST", "127.0.0.1")
+    probe = "127.0.0.1" if host in ("0.0.0.0", "") else host
+    return f"http://{probe}:{port}"
+
+
+def _cli_wb_token() -> str:
+    explicit = (os.environ.get("KORE_WB_TOKEN") or "").strip()
+    if explicit:
+        return explicit
+    tok_file = os.environ.get("WB_TOKEN_FILE", os.path.join(STATE_HOME, "wb.token"))
+    try:
+        with open(tok_file, encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def _cli_http_json(
+    method: str,
+    path: str,
+    *,
+    body: dict | None = None,
+    raw_body: bytes | None = None,
+    extra_headers: dict[str, str] | None = None,
+    timeout: float = 30.0,
+) -> tuple[int, Any]:
+    import urllib.error  # noqa: PLC0415
+    import urllib.request  # noqa: PLC0415
+
+    url = _cli_server_url() + (path if path.startswith("/") else "/" + path)
+    headers: dict[str, str] = {}
+    tok = _cli_wb_token()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+    data: bytes | None = raw_body
+    if body is not None:
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read()
+            ctype = resp.headers.get("Content-Type", "")
+            if "json" in ctype or raw.lstrip().startswith((b"{", b"[")):
+                try:
+                    return resp.status, json.loads(raw.decode("utf-8"))
+                except ValueError:
+                    return resp.status, raw.decode("utf-8", "replace")
+            return resp.status, raw.decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        raw = exc.read()
+        try:
+            return exc.code, json.loads(raw.decode("utf-8"))
+        except ValueError:
+            return exc.code, {"ok": False, "error": raw.decode("utf-8", "replace"), "status": exc.code}
+    except Exception as exc:  # noqa: BLE001
+        return 0, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _split_session_ref(ref: str, default_node: str = "") -> tuple[str, str]:
+    raw = str(ref or "").strip()
+    if "/" in raw:
+        n, s = raw.split("/", 1)
+        if re.match(r"^\d{1,3}(?:\.\d{1,3}){3}$", n):
+            return n, s
+    node = (default_node or "").strip() or _detect_node_ip()
+    return node, raw
+
+
+def _full_sess_name(name: str) -> str:
+    prefix = _env("BRIDGE_PREFIX", "kore-")
+    n = str(name or "").strip()
+    return n if n.startswith(prefix) else f"{prefix}{n}"
+
+
+def _emit_cli(obj: Any, *, as_json: bool) -> None:
+    if as_json or isinstance(obj, (dict, list)):
+        sys.stdout.write(json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
+    else:
+        sys.stdout.write(str(obj) + ("" if str(obj).endswith("\n") else "\n"))
+
+
+def _cmd_run(rest: list) -> int:
+    ap = argparse.ArgumentParser(prog="kore run", description="Start a command in a Kore session/block.")
+    ap.add_argument("--node", default="", help="target node IP (default: local)")
+    ap.add_argument("--cwd", default="", help="working directory (default: current directory)")
+    ap.add_argument("--name", default="", help="session name (auto-generated if omitted)")
+    ap.add_argument("--provider", default="shell", help="provider (default: shell)")
+    ap.add_argument("--runtime", default="native-pty", help="runtime (native-pty|tmux|structured)")
+    ap.add_argument("--json", dest="as_json", action="store_true", help="output JSON")
+    ap.add_argument("cmd", nargs=argparse.REMAINDER, help="command to execute (after --)")
+    args = ap.parse_args(rest)
+
+    cmd_parts = list(args.cmd)
+    if cmd_parts and cmd_parts[0] == "--":
+        cmd_parts = cmd_parts[1:]
+    cmd_str = " ".join(cmd_parts).strip()
+    node_ip = args.node.strip() or _detect_node_ip()
+    raw_name = args.name.strip() or f"run-{secrets.token_hex(4)}"
+    full = _full_sess_name(raw_name)
+    cwd = os.path.abspath(os.path.expanduser(args.cwd)) if args.cwd else os.getcwd()
+    payload: dict[str, Any] = {
+        "node_ip": node_ip,
+        "name": full,
+        "confirm": f"start:{node_ip}:{full}",
+        "cwd": cwd,
+        "provider": args.provider,
+        "runtime": args.runtime,
+    }
+    if cmd_str:
+        payload["role"] = cmd_str
+        payload["command"] = cmd_str
+    code, res = _cli_http_json("POST", "/api/kore/start", body=payload)
+    skey = f"{node_ip}/{full}"
+    entity_id = f"session:{secrets.token_hex(10)}"
+    try:
+        from kore.protocols.entity_ids import new_entity_id  # noqa: PLC0415
+        entity_id = new_entity_id("session")
+    except Exception:  # noqa: BLE001
+        pass
+    out = {
+        "ok": bool(code in (200, 202) and isinstance(res, dict) and res.get("ok") is not False),
+        "session_key": skey,
+        "entity_id": entity_id,
+        "node_ip": node_ip,
+        "name": full,
+        "cwd": cwd,
+        "command": cmd_str,
+        "response": res,
+    }
+    _emit_cli(out, as_json=True if args.as_json else False)
+    return 0 if out["ok"] else 1
+
+
+def _cmd_wait(rest: list) -> int:
+    ap = argparse.ArgumentParser(prog="kore wait", description="Block until session exits and forward exit code.")
+    ap.add_argument("session", help="session name or <node_ip>/<session>")
+    ap.add_argument("--node", default="", help="target node IP")
+    ap.add_argument("--timeout", type=float, default=0.0, help="timeout seconds (0 = wait forever)")
+    ap.add_argument("--interval", type=float, default=0.25, help="poll interval seconds")
+    ap.add_argument("--json", dest="as_json", action="store_true", help="output JSON")
+    args = ap.parse_args(rest)
+
+    from urllib.parse import urlencode  # noqa: PLC0415
+
+    node_ip, name = _split_session_ref(args.session, args.node)
+    full = _full_sess_name(name)
+    deadline = (time.monotonic() + args.timeout) if args.timeout > 0 else None
+    step = max(0.05, min(2.0, args.interval))
+    while True:
+        qs = urlencode({"node_ip": node_ip, "name": full})
+        code, res = _cli_http_json("GET", f"/api/kore/status?{qs}")
+        if code == 200 and isinstance(res, dict):
+            state_str = str(res.get("state") or "").strip().lower()
+            exited = (
+                state_str in ("exited", "dead", "stopped")
+                or (res.get("ok") is True and res.get("tmux") is False and res.get("alive") is not True)
+                or (res.get("exit_code") is not None and state_str != "running")
+            )
+            if exited:
+                try:
+                    rc = int(res["exit_code"]) if res.get("exit_code") is not None else 0
+                except (TypeError, ValueError):
+                    rc = 0
+                out = {"ok": True, "exited": True, "exit_code": rc, "session_key": f"{node_ip}/{full}", "status": res}
+                if args.as_json:
+                    _emit_cli(out, as_json=True)
+                return rc
+        if deadline is not None and time.monotonic() >= deadline:
+            out = {"ok": False, "exited": False, "timed_out": True, "exit_code": 124, "session_key": f"{node_ip}/{full}"}
+            if args.as_json:
+                _emit_cli(out, as_json=True)
+            else:
+                sys.stderr.write(f"kore wait: timed out waiting for {node_ip}/{full}\n")
+            return 124
+        time.sleep(step)
+
+
+def _cmd_capture(rest: list) -> int:
+    ap = argparse.ArgumentParser(prog="kore capture", description="Capture viewport and scrollback for a session.")
+    ap.add_argument("session", help="session name or <node_ip>/<session>")
+    ap.add_argument("--node", default="", help="target node IP")
+    ap.add_argument("--lines", type=int, default=200, help="number of lines (default: 200)")
+    ap.add_argument("--ansi", action="store_true", help="preserve ANSI escape codes")
+    ap.add_argument("--screen", action="store_true", help="visible screen only")
+    ap.add_argument("--json", dest="as_json", action="store_true", help="output JSON")
+    args = ap.parse_args(rest)
+
+    from urllib.parse import urlencode  # noqa: PLC0415
+
+    node_ip, name = _split_session_ref(args.session, args.node)
+    full = _full_sess_name(name)
+    qs = urlencode({
+        "node_ip": node_ip,
+        "name": full,
+        "lines": max(1, min(5000, args.lines)),
+        "ansi": "1" if args.ansi else "0",
+        "screen": "1" if args.screen else "0",
+    })
+    code, res = _cli_http_json("GET", f"/api/kore/read?{qs}")
+    if args.as_json:
+        _emit_cli(res if isinstance(res, dict) else {"ok": False, "output": res}, as_json=True)
+        return 0 if (code == 200 and isinstance(res, dict) and res.get("ok")) else 1
+    if code == 200 and isinstance(res, dict) and res.get("ok"):
+        sys.stdout.write(str(res.get("output") or "") + "\n")
+        return 0
+    sys.stderr.write(f"kore capture failed: {res}\n")
+    return 1
+
+
+def _cmd_send(rest: list) -> int:
+    ap = argparse.ArgumentParser(prog="kore send", description="Atomically send text (with optional --submit) to a session.")
+    ap.add_argument("session", help="session name or <node_ip>/<session>")
+    ap.add_argument("text", help="text to send")
+    ap.add_argument("--node", default="", help="target node IP")
+    ap.add_argument("--submit", action="store_true", help="atomically append Enter (CR)")
+    ap.add_argument("--json", dest="as_json", action="store_true", help="output JSON")
+    args = ap.parse_args(rest)
+
+    node_ip, name = _split_session_ref(args.session, args.node)
+    full = _full_sess_name(name)
+    raw = args.text.encode("utf-8")
+    if b"\n" in raw or b"\r" in raw or len(raw) > 64:
+        raw = b"\x1b[200~" + raw + b"\x1b[201~"
+    if args.submit and (not raw or raw[-1:] not in (b"\r", b"\n")):
+        raw += b"\r"
+    hex_str = " ".join(f"{b:02x}" for b in raw)
+    body = {
+        "node_ip": node_ip,
+        "name": full,
+        "confirm": f"input:{node_ip}:{full}",
+        "hex": hex_str,
+        "echo": False,
+        "submit": False,
+    }
+    code, res = _cli_http_json("POST", "/api/kore/input", body=body)
+    ok = bool(code == 200 and isinstance(res, dict) and res.get("ok"))
+    if args.as_json:
+        _emit_cli(res if isinstance(res, dict) else {"ok": ok, "result": res}, as_json=True)
+    elif not ok:
+        sys.stderr.write(f"kore send failed: {res}\n")
+    return 0 if ok else 1
+
+
+def _cmd_events(rest: list) -> int:
+    ap = argparse.ArgumentParser(prog="kore events", description="Stream NDJSON control, chat, and OSC 7501 events.")
+    ap.add_argument("--follow", "-f", action="store_true", help="poll/follow new events")
+    ap.add_argument("--after-seq", type=int, default=0, help="start strictly after sequence number")
+    ap.add_argument("--node", default="", help="filter by node IP")
+    ap.add_argument("--name", default="", help="filter by session name")
+    ap.add_argument("--limit", type=int, default=100, help="max events per fetch")
+    ap.add_argument("--json", dest="as_json", action="store_true", help="NDJSON output (default)")
+    args = ap.parse_args(rest)
+
+    from urllib.parse import urlencode  # noqa: PLC0415
+
+    cursor = max(0, int(args.after_seq or 0))
+    seen_acts: set[tuple[str, str, float]] = set()
+    try:
+        while True:
+            if args.name:
+                nip, nm = _split_session_ref(args.name, args.node)
+                qs = urlencode({"node_ip": nip, "name": _full_sess_name(nm), "after_seq": cursor, "limit": args.limit})
+                code, res = _cli_http_json("GET", f"/api/kore/events?{qs}")
+                if code == 200 and isinstance(res, dict):
+                    for ev in res.get("events") or []:
+                        seq = int(ev.get("seq") or 0)
+                        if seq > cursor:
+                            cursor = seq
+                        sys.stdout.write(json.dumps({"kind": "chat_event", **ev}, ensure_ascii=False) + "\n")
+                    sys.stdout.flush()
+            else:
+                code, res = _cli_http_json("GET", "/api/kore/activity?include_idle=1")
+                if code == 200 and isinstance(res, dict):
+                    for rec in res.get("records") or []:
+                        sig = (str(rec.get("session_key") or ""), str(rec.get("id") or ""), float(rec.get("updated_at") or 0))
+                        if sig not in seen_acts:
+                            seen_acts.add(sig)
+                            sys.stdout.write(json.dumps({"kind": "activity", **rec}, ensure_ascii=False) + "\n")
+                    sys.stdout.flush()
+            if not args.follow:
+                return 0
+            time.sleep(1.0)
+    except KeyboardInterrupt:
+        return 0
+
+
+def _parse_remote_spec(spec: str) -> tuple[str, str] | None:
+    if ":" in spec and not os.path.exists(spec):
+        host, path = spec.split(":", 1)
+        if re.match(r"^\d{1,3}(?:\.\d{1,3}){3}$", host) and path:
+            return host, path
+    return None
+
+
+def _cmd_cp(rest: list) -> int:
+    ap = argparse.ArgumentParser(prog="kore cp", description="Atomic file copy between local host and Kore nodes.")
+    ap.add_argument("src", help="source path or <node_ip>:/abs/path")
+    ap.add_argument("dst", help="destination path or <node_ip>:/abs/path")
+    ap.add_argument("--json", dest="as_json", action="store_true", help="output JSON")
+    args = ap.parse_args(rest)
+
+    import base64  # noqa: PLC0415
+    from urllib.parse import urlencode  # noqa: PLC0415
+
+    src_r = _parse_remote_spec(args.src)
+    dst_r = _parse_remote_spec(args.dst)
+    if src_r is None and dst_r is not None:
+        # local -> remote via /api/kore/upload (streaming binary)
+        node_ip, remote_target = dst_r
+        if not os.path.isfile(args.src):
+            err = {"ok": False, "error": f"local source not found: {args.src}"}
+            _emit_cli(err, as_json=True if args.as_json else False)
+            return 1
+        with open(args.src, "rb") as fh:
+            raw_bytes = fh.read()
+        if remote_target.endswith("/"):
+            cwd = remote_target.rstrip("/") or "/"
+            fname = os.path.basename(args.src)
+        else:
+            cwd = os.path.dirname(remote_target) or "/"
+            fname = os.path.basename(remote_target)
+        code, res = _cli_http_json(
+            "POST",
+            "/api/kore/upload",
+            raw_body=raw_bytes,
+            extra_headers={
+                "Content-Type": "application/octet-stream",
+                "X-Kore-Node-Ip": node_ip,
+                "X-Kore-Cwd": cwd,
+                "X-Kore-Filename": fname,
+            },
+            timeout=60.0,
+        )
+        ok = bool(code == 200 and isinstance(res, dict) and res.get("ok"))
+        _emit_cli(res if isinstance(res, dict) else {"ok": ok, "result": res}, as_json=True if args.as_json else False)
+        return 0 if ok else 1
+
+    if src_r is not None and dst_r is None:
+        # remote -> local via /api/kore/fs/readb loop + atomic os.replace
+        node_ip, remote_path = src_r
+        out_path = os.path.abspath(os.path.expanduser(args.dst))
+        if os.path.isdir(out_path):
+            out_path = os.path.join(out_path, os.path.basename(remote_path))
+        tmp_path = f"{out_path}.kore-cp.{os.getpid()}.{secrets.token_hex(4)}"
+        offset = 0
+        total = 0
+        try:
+            with open(tmp_path, "wb") as out_f:
+                while True:
+                    qs = urlencode({"node_ip": node_ip, "path": remote_path, "offset": offset, "len": 524288})
+                    code, res = _cli_http_json("GET", f"/api/kore/fs/readb?{qs}", timeout=30.0)
+                    if code != 200 or not isinstance(res, dict) or not res.get("ok"):
+                        raise RuntimeError(str(res))
+                    chunk = base64.b64decode(str(res.get("data") or ""))
+                    if chunk:
+                        out_f.write(chunk)
+                        offset += len(chunk)
+                        total += len(chunk)
+                    if res.get("eof") or not chunk:
+                        break
+            os.replace(tmp_path, out_path)
+        except Exception as exc:  # noqa: BLE001
+            try:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
+            err = {"ok": False, "error": str(exc)}
+            _emit_cli(err, as_json=True if args.as_json else False)
+            return 1
+        out = {"ok": True, "src": args.src, "dst": out_path, "bytes": total}
+        _emit_cli(out, as_json=True if args.as_json else False)
+        return 0
+
+    err = {"ok": False, "error": "specify either local -> node_ip:/path or node_ip:/path -> local"}
+    _emit_cli(err, as_json=True if args.as_json else False)
+    return 2
+
+
+def _cmd_api(rest: list) -> int:
+    ap = argparse.ArgumentParser(prog="kore api", description="Self-describing API client backed by /api/help.")
+    ap.add_argument("action", nargs="?", default="list", choices=["list", "describe", "call"])
+    ap.add_argument("target", nargs="*", help="endpoint filter or METHOD PATH [JSON]")
+    ap.add_argument("--json", dest="as_json", action="store_true", help="output JSON")
+    args = ap.parse_args(rest)
+
+    if args.action == "list":
+        code, res = _cli_http_json("GET", "/api/help")
+        if code != 200 or not isinstance(res, dict):
+            # Offline fallback directly from help_schema module
+            from kore.workbench.help_schema import build_api_help_schema  # noqa: PLC0415
+            res = build_api_help_schema(version=_VERSION)
+        if args.as_json:
+            _emit_cli(res, as_json=True)
+            return 0
+        for ep in res.get("endpoints") or []:
+            sys.stdout.write(f"{ep['method']:5} {ep['path']:28} ({ep['auth']:12}) {ep['summary']}\n")
+        return 0
+
+    if args.action == "describe":
+        q = args.target[0] if args.target else ""
+        from urllib.parse import urlencode  # noqa: PLC0415
+        code, res = _cli_http_json("GET", f"/api/help?{urlencode({'endpoint': q})}")
+        if code != 200 or not isinstance(res, dict):
+            from kore.workbench.help_schema import build_api_help_schema  # noqa: PLC0415
+            res = build_api_help_schema(version=_VERSION, endpoint_filter=q)
+        _emit_cli(res, as_json=True)
+        return 0
+
+    # action == "call"
+    if len(args.target) < 2:
+        sys.stderr.write("usage: kore api call <METHOD> <PATH> [JSON_BODY]\n")
+        return 2
+    method, path = args.target[0].upper(), args.target[1]
+    body = None
+    if len(args.target) >= 3:
+        try:
+            body = json.loads(args.target[2])
+        except ValueError as exc:
+            sys.stderr.write(f"kore api call: invalid JSON body: {exc}\n")
+            return 2
+    code, res = _cli_http_json(method, path, body=body)
+    _emit_cli(res, as_json=True if args.as_json or isinstance(res, (dict, list)) else False)
+    return 0 if (200 <= code < 300) else 1
+
+
+def _cmd_skill(rest: list) -> int:
+    ap = argparse.ArgumentParser(prog="kore skill", description="Install Kore skill & hooks for coding agents.")
+    ap.add_argument("action", nargs="?", default="setup", choices=["setup"])
+    ap.add_argument(
+        "--agent",
+        default="all",
+        choices=["claude", "codex", "opencode", "pi", "agy", "all"],
+        help="target coding agent (default: all detected)",
+    )
+    ap.add_argument("--session-naming", action="store_true", help="enable automatic session naming guidance")
+    ap.add_argument("--dry-run", action="store_true", help="preview changes without writing files")
+    ap.add_argument("--json", dest="as_json", action="store_true", help="output JSON")
+    args = ap.parse_args(rest)
+
+    home = os.path.expanduser("~")
+    agent_defs = {
+        "claude": {
+            "bin": "claude",
+            "skill_path": os.path.join(home, ".claude", "skills", "kore", "SKILL.md"),
+        },
+        "codex": {
+            "bin": "codex",
+            "skill_path": os.path.join(home, ".codex", "skills", "kore", "SKILL.md"),
+        },
+        "opencode": {
+            "bin": "opencode",
+            "skill_path": os.path.join(home, ".config", "opencode", "skills", "kore", "SKILL.md"),
+        },
+        "pi": {
+            "bin": "pi",
+            "skill_path": os.path.join(home, ".pi", "agent", "skills", "kore", "SKILL.md"),
+        },
+        "agy": {
+            "bin": "agy",
+            "skill_path": os.path.join(home, ".gemini", "config", "skills", "kore", "SKILL.md"),
+        },
+    }
+    targets = list(agent_defs.keys()) if args.agent == "all" else [args.agent]
+    naming_note = (
+        "\n## Session Naming\nName long-running Kore sessions concisely by task/repo (e.g. `kore-api-fix`).\n"
+        if args.session_naming
+        else ""
+    )
+    skill_md = (
+        "---\n"
+        "name: kore\n"
+        "description: Drive Kore terminal sessions, multi-host nodes, and REST/WS APIs.\n"
+        "---\n\n"
+        "# Kore Agent Skill\n\n"
+        "Use `kore run`, `kore wait`, `kore capture`, `kore send --submit`, `kore events`, `kore cp`, "
+        "and `kore api list|describe|call` to inspect and drive terminal sessions.\n"
+        "Fetch `/llms.txt` or `/api/help` from `$KORE_SERVER_URL` for full schema discovery.\n"
+        + naming_note
+    )
+    results: list[dict[str, Any]] = []
+    for ag in targets:
+        info = agent_defs[ag]
+        detected = bool(shutil.which(info["bin"]) or os.path.isdir(os.path.dirname(os.path.dirname(info["skill_path"]))))
+        entry: dict[str, Any] = {
+            "agent": ag,
+            "detected": detected,
+            "skill_path": info["skill_path"],
+            "session_naming": bool(args.session_naming),
+            "written": False,
+        }
+        if not args.dry_run and (args.agent != "all" or detected):
+            os.makedirs(os.path.dirname(info["skill_path"]), exist_ok=True)
+            with open(info["skill_path"], "w", encoding="utf-8") as fh:
+                fh.write(skill_md)
+            entry["written"] = True
+        results.append(entry)
+
+    out = {"ok": True, "dry_run": bool(args.dry_run), "session_naming": bool(args.session_naming), "agents": results}
+    if args.as_json:
+        _emit_cli(out, as_json=True)
+    else:
+        for r in results:
+            status = "dry-run" if args.dry_run else ("installed" if r["written"] else "skipped (not detected)")
+            sys.stdout.write(f"  {r['agent']:10} {status:22} {r['skill_path']}\n")
+    return 0
+
+
+def _cmd_node(rest: list) -> int:
+    ap = argparse.ArgumentParser(prog="kore node", description="Manage remote Kore worker nodes.")
+    ap.add_argument("action", choices=["add"])
+    ap.add_argument("uri", help="ssh://[user@]host[:port]")
+    ap.add_argument("--reverse", action="store_true", default=True, help="use outbound reverse WS agent")
+    ap.add_argument("--dry-run", action="store_true", help="preview bootstrap commands without executing")
+    ap.add_argument("--tarball", "--tarball-file", dest="tarball", default="", help="offline tarball path")
+    ap.add_argument("--json", dest="as_json", action="store_true", help="output JSON")
+    args = ap.parse_args(rest)
+
+    srv_url = _cli_server_url()
+    agent_tok = _env("AGENT_TOKEN") or _load_agent_token()
+    try:
+        from kore.multihost.ssh_bootstrap import bootstrap_remote_host  # noqa: PLC0415
+        res = bootstrap_remote_host(
+            args.uri,
+            server_url=srv_url,
+            agent_token=agent_tok,
+            reverse=bool(args.reverse),
+            dry_run=bool(args.dry_run),
+            offline_tarball=args.tarball,
+        )
+    except ImportError:
+        # Clean inline preview fallback when multihost.ssh_bootstrap isn't merged yet
+        host = args.uri.split("://", 1)[-1]
+        plan = [
+            f"ssh -o ControlMaster=no {host} 'curl -fsSL {INSTALL_URL} | sh'"
+            if not args.tarball
+            else f"scp {args.tarball} {host}:/tmp/kore-offline.tgz && ssh {host} 'tar -xzf /tmp/kore-offline.tgz -C ~/.local/kore'",
+            f"ssh -o ControlMaster=no {host} 'kore client --reverse --server {srv_url} --token <KORE_AGENT_TOKEN>'",
+        ]
+        res = {"ok": True, "uri": args.uri, "dry_run": bool(args.dry_run), "plan": plan}
+    _emit_cli(res, as_json=True if args.as_json else False)
+    return 0 if (isinstance(res, dict) and res.get("ok") is not False) else 1
+
+
+def _cmd_open(rest: list) -> int:
+    ap = argparse.ArgumentParser(prog="kore open", description="Open URL on user client browser (BROWSER=kore-open).")
+    ap.add_argument("url", help="http(s) URL to open")
+    ap.add_argument("--node", default="", help="origin node IP")
+    ap.add_argument("--session", default="", help="origin session name")
+    ap.add_argument("--json", dest="as_json", action="store_true", help="output JSON")
+    args = ap.parse_args(rest)
+
+    body = {
+        "url": args.url,
+        "node_ip": args.node or _detect_node_ip(),
+        "session": args.session or os.environ.get("KORE_SESSION", ""),
+    }
+    code, res = _cli_http_json("POST", "/api/kore/open-url", body=body)
+    ok = bool(code == 200 and isinstance(res, dict) and res.get("ok"))
+    _emit_cli(res if isinstance(res, dict) else {"ok": ok, "result": res}, as_json=True if args.as_json else False)
+    return 0 if ok else 1
+
+
 def main(argv=None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     _apply_env_defaults()
-    commands = ["server", "client", "adopt", "down", "status", "upgrade", "mcp", "ops", "doctor"]
+    commands = [
+        "server", "client", "adopt", "down", "status", "upgrade", "mcp", "ops", "doctor",
+        "run", "wait", "capture", "send", "events", "cp", "api", "skill", "node", "open",
+    ]
 
     # Split at the FIRST recognized subcommand: everything before it is kore's own
     # (identity flags / -h), everything after is passed through verbatim. This keeps
@@ -1295,6 +1876,26 @@ def main(argv=None) -> int:
         return _upgrade(rest)
     if command == "doctor":
         return _doctor(rest)
+    if command == "run":
+        return _cmd_run(rest)
+    if command == "wait":
+        return _cmd_wait(rest)
+    if command == "capture":
+        return _cmd_capture(rest)
+    if command == "send":
+        return _cmd_send(rest)
+    if command == "events":
+        return _cmd_events(rest)
+    if command == "cp":
+        return _cmd_cp(rest)
+    if command == "api":
+        return _cmd_api(rest)
+    if command == "skill":
+        return _cmd_skill(rest)
+    if command == "node":
+        return _cmd_node(rest)
+    if command == "open":
+        return _cmd_open(rest)
     return _run(_SCRIPTS[command], rest)
 
 

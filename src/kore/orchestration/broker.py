@@ -22,8 +22,10 @@ import threading
 import time
 from typing import Any, Callable
 
-_DEFAULT_MAX_QUEUE_SIZE = 256
-_DEFAULT_MAX_QUEUE_BYTES = 4 * 1024 * 1024  # 4 MiB
+_DEFAULT_MAX_QUEUE_SIZE = 512
+_DEFAULT_MAX_QUEUE_BYTES = 8 * 1024 * 1024  # 8 MiB (REX-13 slow-consumer disconnect budget)
+SLOW_CONSUMER_CLOSE_CODE = 4008
+SLOW_CONSUMER_CLOSE_REASON = "slow consumer > 8 MiB"
 _SENTINEL = object()
 
 
@@ -63,6 +65,7 @@ class _Subscriber:
         self._idle = threading.Event()
         self._idle.set()
         self._started = threading.Event()
+        self._thread_started = False
         self._thread = threading.Thread(
             target=self._writer_loop,
             name=f"kore-broker-{sub_id[-6:]}",
@@ -70,6 +73,10 @@ class _Subscriber:
         )
 
     def start(self) -> None:
+        with self._mu:
+            if self._thread_started or self._closed:
+                return
+            self._thread_started = True
         self._thread.start()
         self._started.wait(0.05)
 
@@ -154,6 +161,160 @@ class _Subscriber:
                         self._idle.set()
 
 
+class _PendingUiPrompt:
+    """One active cross-client Human-in-the-Loop UI prompt (first responder wins)."""
+
+    def __init__(
+        self,
+        prompt_id: str,
+        spec: dict[str, Any],
+        timeout_s: float,
+    ) -> None:
+        self.prompt_id = prompt_id
+        self.spec = spec
+        self.timeout_s = max(1.0, float(timeout_s))
+        self.created_at = time.time()
+        self.event = threading.Event()
+        self.resolved = False
+        self.winner_client_id = ""
+        self.value: Any = None
+        self.cancelled = False
+
+
+class UiPromptCoordinator:
+    """First-winner cross-client `ui_prompt` coordinator backed by a ProjectionBroker."""
+
+    def __init__(self, broker: "ProjectionBroker") -> None:
+        self._broker = broker
+        self._lock = threading.Lock()
+        self._prompts: dict[str, _PendingUiPrompt] = {}
+
+    def create(
+        self,
+        *,
+        mode: str = "input",
+        title: str = "",
+        placeholder: str = "",
+        options: list[dict[str, Any]] | None = None,
+        default_value: str = "",
+        timeout_s: float = 120.0,
+        session_key: str = "",
+        prompt_id: str = "",
+    ) -> dict[str, Any]:
+        clean_mode = str(mode or "input").strip().lower()
+        if clean_mode not in ("input", "pick", "confirm"):
+            raise ValueError(f"unsupported ui_prompt mode: {mode!r}")
+        pid = (str(prompt_id or "").strip() or f"prm_{secrets.token_hex(6)}")
+        clean_opts: list[dict[str, Any]] = []
+        if isinstance(options, list):
+            for opt in options[:100]:
+                if isinstance(opt, dict):
+                    val = str(opt.get("value") if opt.get("value") is not None else opt.get("label") or "")
+                    lbl = str(opt.get("label") if opt.get("label") is not None else val)
+                    item: dict[str, Any] = {"value": val, "label": lbl}
+                    if opt.get("desc"):
+                        item["desc"] = str(opt["desc"])
+                    clean_opts.append(item)
+                elif isinstance(opt, str):
+                    clean_opts.append({"value": opt, "label": opt})
+        t_s = max(1.0, min(600.0, float(timeout_s or 120.0)))
+        spec: dict[str, Any] = {
+            "prompt_id": pid,
+            "mode": clean_mode,
+            "title": str(title or "Input required")[:240],
+            "placeholder": str(placeholder or "")[:240],
+            "options": clean_opts,
+            "default_value": str(default_value or ""),
+            "timeout_s": t_s,
+            "session_key": str(session_key or ""),
+        }
+        entry = _PendingUiPrompt(pid, spec, t_s)
+        with self._lock:
+            self._prompts[pid] = entry
+        frame = self._broker.publish("ui_prompt", spec)
+        return {**spec, "seq": frame["seq"]}
+
+    def resolve(
+        self,
+        prompt_id: str,
+        *,
+        client_id: str = "",
+        value: Any = None,
+        cancelled: bool = False,
+    ) -> tuple[bool, dict[str, Any]]:
+        """Atomically record the first responder. Later replies are rejected (won=False)."""
+        pid = str(prompt_id or "").strip()
+        with self._lock:
+            entry = self._prompts.get(pid)
+            if entry is None:
+                return False, {"ok": False, "error": "unknown or expired prompt_id", "prompt_id": pid}
+            if entry.resolved:
+                return False, {
+                    "ok": False,
+                    "already_resolved": True,
+                    "prompt_id": pid,
+                    "winner_client_id": entry.winner_client_id,
+                }
+            entry.resolved = True
+            entry.winner_client_id = str(client_id or "")
+            entry.value = "" if cancelled else ("" if value is None else value)
+            entry.cancelled = bool(cancelled)
+            entry.event.set()
+
+        frame = self._broker.publish(
+            "ui_prompt_resolved",
+            {
+                "prompt_id": pid,
+                "winner_client_id": entry.winner_client_id,
+                "cancelled": entry.cancelled,
+            },
+        )
+        return True, {
+            "ok": True,
+            "prompt_id": pid,
+            "winner_client_id": entry.winner_client_id,
+            "value": entry.value,
+            "cancelled": entry.cancelled,
+            "seq": frame["seq"],
+        }
+
+    def wait(self, prompt_id: str, *, timeout_s: float | None = None) -> dict[str, Any]:
+        pid = str(prompt_id or "").strip()
+        with self._lock:
+            entry = self._prompts.get(pid)
+        if entry is None:
+            return {"ok": False, "error": "unknown prompt_id", "prompt_id": pid, "cancelled": True}
+        wait_s = entry.timeout_s if timeout_s is None else max(0.05, float(timeout_s))
+        signaled = entry.event.wait(wait_s)
+        if not signaled:
+            # Timed out: broadcast dismiss so all clients close the modal cleanly.
+            self.resolve(pid, client_id="", value="", cancelled=True)
+            with self._lock:
+                self._prompts.pop(pid, None)
+            return {
+                "ok": False,
+                "timed_out": True,
+                "prompt_id": pid,
+                "value": "",
+                "cancelled": True,
+                "winner_client_id": "",
+                "error": "ui_prompt timed out",
+            }
+        with self._lock:
+            self._prompts.pop(pid, None)
+        return {
+            "ok": True,
+            "prompt_id": pid,
+            "value": entry.value,
+            "cancelled": entry.cancelled,
+            "winner_client_id": entry.winner_client_id,
+        }
+
+    def pending(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(e.spec) for e in self._prompts.values() if not e.resolved]
+
+
 class ProjectionBroker:
     """Thread-safe non-blocking broadcast hub with monotonic seq and replay ring buffer."""
 
@@ -178,6 +339,7 @@ class ProjectionBroker:
         self._last_roster_digest: str = ""
         self._total_published: int = 0
         self._total_dropped: int = 0
+        self.prompts = UiPromptCoordinator(self)
 
     @property
     def current_seq(self) -> int:
@@ -240,6 +402,77 @@ class ProjectionBroker:
 
         sub.start()
         return sub_id
+
+    def subscribe_with_snapshot(
+        self,
+        callback: Callable[[dict[str, Any]], Any],
+        snapshot_fn: Callable[[int], Any] | Callable[[], Any],
+        *,
+        replay_after_seq: int = 0,
+        max_queue_size: int | None = None,
+        max_queue_bytes: int | None = None,
+        on_drop: Callable[[str], None] | None = None,
+        defer_start: bool = False,
+    ) -> tuple[str, int, Any]:
+        """REX-13 atomic subscribe-before-snapshot for 1-RTT `session.bootstrap`.
+
+        Registers the subscriber under the broker lock BEFORE capturing the snapshot so
+        every event published concurrently during snapshot construction is guaranteed to be
+        queued with `seq > snapshot_seq` (zero missed or race-dropped events).
+
+        When `defer_start=True`, the subscriber's writer thread stays paused until the caller
+        invokes `start_subscriber(sub_id)` (allowing `session.bootstrap_ok` to hit the wire
+        strictly before any queued live events).
+        """
+        sub_id = f"sub_{secrets.token_hex(6)}"
+        sub = _Subscriber(
+            sub_id,
+            callback,
+            max_queue_size=self._default_max_queue_size if max_queue_size is None else max_queue_size,
+            max_queue_bytes=self._default_max_queue_bytes if max_queue_bytes is None else max_queue_bytes,
+            on_drop=on_drop,
+            on_writer_exit=self._evict_from_writer,
+        )
+        aseq = max(0, int(replay_after_seq))
+        drop_reason = ""
+        with self._lock:
+            snapshot_seq = self._seq
+            if aseq > 0:
+                for seq, frame, fbytes in self._ring:
+                    if seq > aseq:
+                        ok, reason = sub.try_enqueue(frame, fbytes)
+                        if not ok:
+                            drop_reason = reason
+                            self._total_dropped += 1
+                            break
+            if not drop_reason:
+                self._subscribers[sub_id] = sub
+
+        if drop_reason:
+            sub.close(drop_reason, notify_drop=True)
+            return sub_id, snapshot_seq, None
+
+        try:
+            try:
+                snapshot = snapshot_fn(snapshot_seq)  # type: ignore[call-arg]
+            except TypeError:
+                snapshot = snapshot_fn()  # type: ignore[call-arg]
+        except Exception:
+            self.unsubscribe(sub_id)
+            raise
+
+        if not defer_start:
+            sub.start()
+        return sub_id, snapshot_seq, snapshot
+
+    def start_subscriber(self, sub_id: str) -> bool:
+        """Start a subscriber previously registered with `defer_start=True`."""
+        with self._lock:
+            sub = self._subscribers.get(sub_id)
+        if sub is None:
+            return False
+        sub.start()
+        return True
 
     def unsubscribe(self, sub_id: str) -> None:
         with self._lock:
@@ -333,6 +566,72 @@ class ProjectionBroker:
 
     def publish_capabilities(self, manifest: dict[str, Any]) -> dict[str, Any]:
         return self.publish("capabilities", {"manifest": manifest})
+
+    def publish_activity(self, session_key: str, records: list[dict[str, Any]]) -> dict[str, Any]:
+        return self.publish(
+            "activity_update",
+            {"session_key": session_key, "records": list(records)},
+        )
+
+    def publish_layout_sync(
+        self,
+        profile: str,
+        revision: int,
+        payload: dict[str, Any],
+        *,
+        origin_client_id: str = "",
+    ) -> dict[str, Any]:
+        return self.publish(
+            "layout_sync",
+            {
+                "profile": str(profile or "default"),
+                "revision": int(revision),
+                "origin_client_id": str(origin_client_id or ""),
+                "payload": dict(payload) if isinstance(payload, dict) else {},
+            },
+        )
+
+    def publish_own_block(
+        self,
+        session_key: str,
+        owner_client_id: str,
+        queue_ids: list[str],
+        cols: int,
+        rows: int,
+    ) -> dict[str, Any]:
+        return self.publish(
+            "own_block_update",
+            {
+                "session_key": session_key,
+                "owner_client_id": owner_client_id,
+                "queue": list(queue_ids),
+                "cols": int(cols),
+                "rows": int(rows),
+            },
+        )
+
+    def publish_undo_close(self, entries: list[dict[str, Any]]) -> dict[str, Any]:
+        return self.publish("undo_close_update", {"entries": list(entries)})
+
+    def publish_open_url(
+        self,
+        url: str,
+        *,
+        tunnel_id: str = "",
+        local_port: int = 0,
+        node_ip: str = "",
+        session_key: str = "",
+    ) -> dict[str, Any]:
+        return self.publish(
+            "open_url",
+            {
+                "url": str(url),
+                "tunnel_id": str(tunnel_id or ""),
+                "local_port": int(local_port or 0),
+                "node_ip": str(node_ip or ""),
+                "session_key": str(session_key or ""),
+            },
+        )
 
     def replay_since(self, after_seq: int, *, limit: int = 100) -> list[dict[str, Any]]:
         """Return recorded frames strictly after *after_seq* for reconnect catch-up."""
