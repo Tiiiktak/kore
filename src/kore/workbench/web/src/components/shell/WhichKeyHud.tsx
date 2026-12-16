@@ -18,7 +18,7 @@ export function WhichKeyHud() {
     <div
       role="status"
       aria-live="polite"
-      className="fixed right-4 bottom-4 z-50 flex max-w-[360px] flex-col gap-2 rounded-[14px] border border-border/80 bg-popover/96 p-3 text-popover-foreground shadow-[0_14px_38px_-12px_rgba(0,0,0,0.5)] backdrop-blur-md dark:border-white/[0.1]"
+      className="fixed right-2 bottom-16 z-50 flex max-w-[min(360px,calc(100vw-16px))] flex-col gap-2 rounded-[14px] border border-border/80 bg-popover/96 p-3 text-popover-foreground shadow-lg backdrop-blur-md sm:right-4 dark:border-white/[0.1] dark:shadow-[0_14px_38px_-12px_rgba(0,0,0,0.5)]"
     >
       {mode && (
         <div className="flex items-center justify-between gap-2">
@@ -66,7 +66,9 @@ export function WhichKeyHud() {
                   key={`${h.key}-${h.commandId}`}
                   className="flex items-center justify-between gap-3 text-[11.5px]"
                 >
-                  <span className="text-foreground/85 truncate">{h.label}</span>
+                  <span className="text-foreground/85 truncate">
+                    {h.label.replace(/^和弦[：:]\s*/, '')}
+                  </span>
                   <kbd className="shrink-0 rounded border border-border/75 bg-foreground/[0.06] px-1.5 py-0.5 font-mono text-[10px] font-medium">
                     {h.displayKey}
                   </kbd>

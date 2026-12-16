@@ -1,7 +1,7 @@
 // REX-47: Path Browser (⌃⌘I Insert Path / ⇧⌘G Go to Directory) with per-host MRU history
 // (`Option+Return` dispatches `kore:term-insert-text`) + Quick Look (⌘Y) inline file/URL preview modal.
 
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowUp,
   Clock,
@@ -26,7 +26,7 @@ import {
 } from '@/components/ui/dialog'
 import { kFsList, kFsReadB, kFsRoots, safeHttpUrl, type FsEntry } from '@/lib/api'
 import { copyText } from '@/lib/clipboard'
-import { isMacPlatform } from '@/lib/keybindings'
+import { formatChordForDisplay, keybindingsStore, useKeybindings } from '@/lib/keybindings'
 import { buildNodes, emptyLabels, nodeName, nodeOrder } from '@/lib/kore'
 import { paneStore } from '@/lib/pane/store'
 import { useRosterCtx } from '@/lib/roster-context'
@@ -88,6 +88,7 @@ export function PathBrowserDialog({
         ? activeTab.path
         : ''
 
+  const kb = useKeybindings()
   const [nodeIp, setNodeIp] = useState(defaultIp)
   const [cwd, setCwd] = useState(defaultCwd)
   const [entries, setEntries] = useState<FsEntry[]>([])
@@ -95,9 +96,20 @@ export function PathBrowserDialog({
   const [filter, setFilter] = useState('')
   const [sel, setSel] = useState(0)
   const [mruMap, setMruMap] = useState<Record<string, string[]>>(loadMru)
+  const wasOpenRef = useRef(false)
+  const listRef = useRef<HTMLDivElement>(null)
+  const lastPointerRef = useRef<{ x: number; y: number }>({ x: -1, y: -1 })
+  const selByKeyboardRef = useRef(false)
 
+  // Only initialize host & directory on fresh dialog open (false -> true) so background
+  // roster_update ticks never yank the user out of a navigated directory.
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      wasOpenRef.current = false
+      return
+    }
+    if (wasOpenRef.current) return
+    wasOpenRef.current = true
     const nextIp = defaultIp
     setNodeIp(nextIp)
     setFilter('')
@@ -163,6 +175,25 @@ export function PathBrowserDialog({
 
   const clampedSel = Math.min(sel, Math.max(0, filteredEntries.length - 1))
 
+  useEffect(() => {
+    if (!open || !selByKeyboardRef.current) return
+    selByKeyboardRef.current = false
+    const el = listRef.current?.querySelector<HTMLElement>('[data-pb-sel="1"]')
+    el?.scrollIntoView({ block: 'nearest' })
+  }, [clampedSel, open])
+
+  void kb.version
+  const titleBinding = keybindingsStore.getBindingForCommand(
+    mode === 'goto' ? 'path.goto' : 'path.insert',
+  )
+  const titleShortcut = titleBinding ? formatChordForDisplay(titleBinding) : ''
+  const quickLookShortcut = formatChordForDisplay(
+    keybindingsStore.getBindingForCommand('quicklook.open') || 'mod+y',
+  )
+
+  const altEnterHint = formatChordForDisplay('alt+enter')
+  const enterHint = formatChordForDisplay('enter')
+
   const fullPathOf = (entry: FsEntry) =>
     `${cwd.replace(/\/+$/, '')}/${entry.name}`
 
@@ -170,14 +201,28 @@ export function PathBrowserDialog({
     recordMru(nodeIp, targetPath)
     const escaped = shellEscapePath(targetPath)
     const text = cdCommand ? `cd ${escaped}\r` : `${escaped} `
-    const winId = activeTab?.id
-    window.dispatchEvent(
-      new CustomEvent('kore:term-insert-text', { detail: { text, winId } }),
-    )
-    toast.success(cdCommand ? '已发送 cd 目录命令' : '已插入转义路径到终端', {
-      description: targetPath,
+    const winId =
+      (window as unknown as { __koreLastFocusedTermWinId?: string }).__koreLastFocusedTermWinId ||
+      paneStore.activeTab()?.id
+    const detail = { text, winId, handled: false }
+    window.dispatchEvent(new CustomEvent('kore:term-insert-text', { detail }))
+    if (detail.handled) {
+      toast.success(cdCommand ? '已发送 cd 目录命令' : '已插入转义路径到终端', {
+        description: targetPath,
+      })
+      onOpenChange(false)
+      return
+    }
+    void copyText(escaped).then((ok) => {
+      if (ok) {
+        toast.success('未检测到活跃终端，已复制转义路径', {
+          description: targetPath,
+        })
+        onOpenChange(false)
+      } else {
+        toast.error('未检测到可写入的终端且复制失败')
+      }
     })
-    onOpenChange(false)
   }
 
   const goParent = () => {
@@ -191,61 +236,60 @@ export function PathBrowserDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="gap-0 overflow-hidden p-0 sm:max-w-[600px]">
-        <DialogHeader className="border-b px-4 py-3">
-          <DialogTitle className="flex items-center justify-between gap-2 text-[14.5px]">
-            <span className="flex items-center gap-2">
-              <Folder className="size-4 text-[var(--info)]" />
-              <span>
-                {mode === 'goto'
-                  ? `Go to Directory (${isMacPlatform() ? '⇧⌘G' : 'Ctrl+Shift+G'})`
-                  : `Path Browser (${isMacPlatform() ? '⌃⌘I' : 'Ctrl+Alt+I'})`}
-              </span>
+      <DialogContent className="flex max-h-[90dvh] max-w-[calc(100vw-16px)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[min(600px,calc(100vw-2rem))]">
+        <DialogHeader className="shrink-0 border-b px-4 py-3 pr-11">
+          <DialogTitle className="flex items-center gap-2 text-[14.5px]">
+            <Folder className="size-4 shrink-0 text-[var(--info)]" />
+            <span className="min-w-0 truncate">
+              {mode === 'goto' ? 'Go to Directory' : 'Path Browser'}
+              {titleShortcut ? ` (${titleShortcut})` : ''}
             </span>
-            <div className="flex items-center gap-1 rounded-full bg-foreground/[0.05] px-2 py-0.5 text-[11px] font-normal">
-              <Server className="size-3 text-muted-foreground" />
-              <select
-                aria-label="选择主机"
-                value={nodeIp}
-                onChange={(e) => {
-                  const next = e.target.value
-                  setNodeIp(next)
-                  setFilter('')
-                  setSel(0)
-                  void kFsRoots(next)
-                    .then((res) => setCwd(res.ok && res.roots?.[0]?.path ? res.roots[0].path : '/'))
-                    .catch(() => setCwd('/'))
-                }}
-                className="bg-transparent text-xs outline-none"
-              >
-                {nodeIps.map((ip) => (
-                  <option key={ip} value={ip} className="bg-popover text-foreground">
-                    {nodeName(ip, nodes, labels)}
-                  </option>
-                ))}
-              </select>
-            </div>
           </DialogTitle>
           <DialogDescription className="truncate font-mono text-[11px]">
             {cwd || '/'}
           </DialogDescription>
         </DialogHeader>
 
-        {/* Search + Parent */}
-        <div className="flex items-center gap-2 border-b border-border/60 px-3 py-2">
+        {/* Host selector + Search + Parent toolbar (cleanly below header so Close X never collides) */}
+        <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border/60 px-3 py-2">
+          <div className="flex shrink-0 items-center gap-1 rounded-full border border-border/65 bg-foreground/[0.04] px-2 py-0.5 text-[11px]">
+            <Server className="size-3 shrink-0 text-muted-foreground" />
+            <select
+              aria-label="选择主机"
+              value={nodeIp}
+              onChange={(e) => {
+                const next = e.target.value
+                setNodeIp(next)
+                setFilter('')
+                setSel(0)
+                void kFsRoots(next)
+                  .then((res) => setCwd(res.ok && res.roots?.[0]?.path ? res.roots[0].path : '/'))
+                  .catch(() => setCwd('/'))
+              }}
+              className="max-w-[140px] truncate rounded bg-transparent text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              {nodeIps.map((ip) => (
+                <option key={ip} value={ip} className="bg-popover text-foreground">
+                  {nodeName(ip, nodes, labels)}
+                </option>
+              ))}
+            </select>
+          </div>
           <button
             type="button"
             onClick={goParent}
             disabled={!cwd || cwd === '/'}
+            aria-label="上一级目录"
             title="上一级目录"
-            className="text-muted-foreground hover:bg-foreground/[0.07] hover:text-foreground flex size-7 shrink-0 items-center justify-center rounded-lg disabled:opacity-35"
+            className="text-muted-foreground hover:bg-foreground/[0.07] hover:text-foreground flex size-7 shrink-0 items-center justify-center rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-35"
           >
             <ArrowUp className="size-3.5" />
           </button>
-          <div className="flex min-w-0 flex-1 items-center gap-1.5 rounded-lg bg-foreground/[0.04] px-2.5 py-1">
+          <div className="flex min-w-[160px] flex-1 items-center gap-1.5 rounded-lg bg-foreground/[0.04] px-2.5 py-1 focus-within:ring-2 focus-within:ring-ring">
             <Search className="size-3.5 shrink-0 text-muted-foreground" />
             <input
               autoFocus
+              aria-label="筛选路径"
               value={filter}
               onChange={(e) => {
                 setFilter(e.target.value)
@@ -256,9 +300,11 @@ export function PathBrowserDialog({
                 const isUp = e.key === 'ArrowUp' || (e.ctrlKey && e.key.toLowerCase() === 'k')
                 if (isDown) {
                   e.preventDefault()
+                  selByKeyboardRef.current = true
                   setSel((i) => (i + 1) % Math.max(1, filteredEntries.length))
                 } else if (isUp) {
                   e.preventDefault()
+                  selByKeyboardRef.current = true
                   setSel(
                     (i) =>
                       (i - 1 + Math.max(1, filteredEntries.length)) %
@@ -287,15 +333,15 @@ export function PathBrowserDialog({
                   }
                 }
               }}
-              placeholder="筛选路径… (Enter 进入 / Option+Enter 插入终端)"
-              className="min-w-0 flex-1 bg-transparent text-xs outline-none"
+              placeholder={`筛选路径… (${enterHint} 进入 / ${altEnterHint} 插入终端)`}
+              className="min-w-0 flex-1 bg-transparent text-xs focus-visible:outline-none"
             />
           </div>
         </div>
 
         {/* Per-host MRU pills */}
         {hostMru.length > 0 && !filter && (
-          <div className="flex items-center gap-1.5 overflow-x-auto border-b border-border/50 px-3 py-1.5 [scrollbar-width:none]">
+          <div className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-border/50 px-3 py-1.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
             <Clock className="size-3 shrink-0 text-muted-foreground/70" />
             {hostMru.slice(0, 6).map((p) => (
               <button
@@ -303,7 +349,7 @@ export function PathBrowserDialog({
                 type="button"
                 onClick={() => insertPathToTerminal(p, mode === 'goto')}
                 title={p}
-                className="shrink-0 rounded-full border border-border/65 bg-foreground/[0.03] px-2 py-0.5 font-mono text-[10.5px] text-foreground/85 hover:bg-accent"
+                className="shrink-0 rounded-full border border-border/65 bg-foreground/[0.03] px-2 py-0.5 font-mono text-[10.5px] text-foreground/85 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 {p.split('/').filter(Boolean).slice(-2).join('/') || '/'}
               </button>
@@ -312,7 +358,12 @@ export function PathBrowserDialog({
         )}
 
         {/* Directory entries */}
-        <div className="scrollbar-sleek max-h-[320px] min-h-[180px] overflow-y-auto p-1.5">
+        <div
+          ref={listRef}
+          role="listbox"
+          aria-label="目录列表"
+          className="scrollbar-sleek min-h-[180px] flex-1 overflow-y-auto p-1.5"
+        >
           {loading ? (
             <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
               <Loader2 className="size-4 animate-spin" />
@@ -327,7 +378,16 @@ export function PathBrowserDialog({
               return (
                 <div
                   key={entry.name}
-                  onMouseMove={() => setSel(idx)}
+                  role="option"
+                  aria-selected={selected}
+                  data-pb-sel={selected ? '1' : undefined}
+                  onMouseMove={(e) => {
+                    const last = lastPointerRef.current
+                    if (Math.abs(e.clientX - last.x) > 1 || Math.abs(e.clientY - last.y) > 1) {
+                      lastPointerRef.current = { x: e.clientX, y: e.clientY }
+                      setSel(idx)
+                    }
+                  }}
                   onClick={() => {
                     if (entry.kind === 'dir') {
                       recordMru(nodeIp, full)
@@ -339,7 +399,7 @@ export function PathBrowserDialog({
                     }
                   }}
                   className={cn(
-                    'group flex h-8 cursor-pointer items-center gap-2 rounded-[8px] px-2.5 text-xs transition-colors',
+                    'group flex min-h-[36px] cursor-pointer items-center gap-2 rounded-[8px] px-2.5 py-1 text-xs transition-colors',
                     selected ? 'bg-accent text-accent-foreground' : 'text-foreground',
                   )}
                 >
@@ -350,36 +410,39 @@ export function PathBrowserDialog({
                   )}
                   <span className="min-w-0 flex-1 truncate font-mono">{entry.name}</span>
                   <div
-                    className="flex shrink-0 items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100"
+                    className="flex shrink-0 items-center gap-1 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 touch:opacity-100"
                     onClick={(e) => e.stopPropagation()}
                   >
                     {entry.kind === 'file' && onQuickLook && (
                       <button
                         type="button"
-                        title="Quick Look 预览 (⌘Y)"
+                        aria-label={`Quick Look 预览 ${entry.name}`}
+                        title={`Quick Look 预览 (${quickLookShortcut})`}
                         onClick={() => onQuickLook({ kind: 'file', nodeIp, path: full })}
-                        className="text-muted-foreground hover:text-foreground rounded px-1.5 py-0.5 text-[10.5px] hover:bg-background/70"
+                        className="text-muted-foreground hover:text-foreground flex min-h-[28px] min-w-[28px] items-center justify-center rounded px-1.5 py-0.5 text-[10.5px] hover:bg-background/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       >
-                        <Eye className="size-3" />
+                        <Eye className="size-3.5" />
                       </button>
                     )}
                     <button
                       type="button"
-                      title="插入转义路径到终端 (⌥↵)"
+                      aria-label={`插入路径 ${entry.name}`}
+                      title={`插入转义路径到终端 (${altEnterHint})`}
                       onClick={() => insertPathToTerminal(full, false)}
-                      className="rounded bg-foreground/[0.08] px-1.5 py-0.5 text-[10.5px] hover:bg-foreground/[0.15]"
+                      className="min-h-[28px] rounded bg-foreground/[0.08] px-2 py-0.5 text-[10.5px] hover:bg-foreground/[0.15] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       插入
                     </button>
                     <button
                       type="button"
+                      aria-label={`复制路径 ${entry.name}`}
                       title="复制路径"
                       onClick={() => {
                         void copyText(full).then((ok) => ok && toast.success('已复制路径'))
                       }}
-                      className="text-muted-foreground hover:text-foreground rounded p-1 hover:bg-background/70"
+                      className="text-muted-foreground hover:text-foreground flex min-h-[28px] min-w-[28px] items-center justify-center rounded p-1 hover:bg-background/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
-                      <Copy className="size-3" />
+                      <Copy className="size-3.5" />
                     </button>
                   </div>
                 </div>
@@ -388,12 +451,14 @@ export function PathBrowserDialog({
           )}
         </div>
 
-        <div className="flex items-center justify-between border-t border-border/60 bg-foreground/[0.02] px-4 py-2 text-[11px] text-muted-foreground">
-          <span>⌥↵ 插入转义路径 · ↵ {mode === 'goto' ? '执行 cd' : '进入目录'}</span>
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-border/60 bg-foreground/[0.02] px-4 py-2 text-[11px] text-muted-foreground">
+          <span>
+            {altEnterHint} 插入转义路径 · {enterHint} {mode === 'goto' ? '执行 cd' : '进入目录'}
+          </span>
           <Button
             size="sm"
             variant="ghost"
-            className="h-6 text-xs"
+            className="h-7 text-xs"
             onClick={() => insertPathToTerminal(cwd, mode === 'goto')}
           >
             使用当前目录
@@ -404,7 +469,7 @@ export function PathBrowserDialog({
   )
 }
 
-// ---- REX-47: Quick Look (⌘Y) inline file & URL preview modal ----
+// ---- REX-47: Quick Look inline file & URL preview modal ----
 
 export type QuickLookTarget =
   | { kind: 'file'; nodeIp: string; path: string }
@@ -463,13 +528,13 @@ export function QuickLookModal({
 
   return (
     <Dialog open onOpenChange={(v) => !v && onClose()}>
-      <DialogContent className="gap-0 overflow-hidden p-0 sm:max-w-[680px]">
-        <DialogHeader className="border-b px-4 py-3">
+      <DialogContent className="flex max-h-[90dvh] max-w-[calc(100vw-16px)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[min(680px,calc(100vw-2rem))]">
+        <DialogHeader className="shrink-0 border-b px-4 py-3 pr-11">
           <DialogTitle className="flex items-center gap-2 text-[14px]">
             {target.kind === 'url' ? (
-              <Globe className="size-4 text-[var(--info)]" />
+              <Globe className="size-4 shrink-0 text-[var(--info)]" />
             ) : (
-              <Eye className="size-4 text-[var(--claude)]" />
+              <Eye className="size-4 shrink-0 text-[var(--claude)]" />
             )}
             <span className="min-w-0 flex-1 truncate font-mono text-xs">
               {target.kind === 'url' ? validatedUrl || target.url : target.path}
@@ -480,15 +545,15 @@ export function QuickLookModal({
 
         {target.kind === 'url' ? (
           validatedUrl ? (
-            <div className="flex flex-col">
+            <div className="flex min-h-0 flex-1 flex-col">
               <iframe
                 src={validatedUrl}
                 title="Quick Look URL Preview"
                 sandbox="allow-scripts allow-forms allow-popups"
                 referrerPolicy="no-referrer"
-                className="h-[440px] w-full bg-white"
+                className="h-[min(440px,52dvh)] w-full flex-1 bg-card"
               />
-              <div className="flex items-center justify-end gap-2 border-t border-border/60 px-4 py-2">
+              <div className="flex shrink-0 items-center justify-end gap-2 border-t border-border/60 bg-background px-4 py-2">
                 <Button
                   size="sm"
                   variant="outline"
@@ -505,7 +570,7 @@ export function QuickLookModal({
             </div>
           )
         ) : (
-          <div className="scrollbar-sleek max-h-[480px] overflow-auto bg-[var(--term-bg)] p-4">
+          <div className="scrollbar-sleek min-h-0 flex-1 overflow-auto border-t border-border/40 bg-muted p-4 text-foreground">
             {loading ? (
               <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
                 <Loader2 className="size-4 animate-spin" />
@@ -514,7 +579,7 @@ export function QuickLookModal({
             ) : error ? (
               <div className="py-8 text-center text-xs text-[var(--bad)]">{error}</div>
             ) : (
-              <pre className="font-mono text-[12px] leading-relaxed whitespace-pre-wrap text-zinc-200">
+              <pre className="font-mono text-[12px] leading-relaxed whitespace-pre-wrap text-foreground">
                 {textContent}
               </pre>
             )}

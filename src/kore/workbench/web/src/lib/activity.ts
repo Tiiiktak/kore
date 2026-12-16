@@ -491,3 +491,19 @@ export function useActivityStore(): ActivitySnapshot {
     activityStore.getSnapshot,
   )
 }
+
+// Auto-clear `Mark as Unread` whenever the user actively types into a terminal session.
+if (typeof window !== 'undefined') {
+  window.addEventListener('kore:term-user-input', (e: Event) => {
+    const detail = (
+      e as CustomEvent<{ nodeIp?: string; name?: string; sessionKey?: string }>
+    ).detail
+    if (!detail) return
+    const key =
+      detail.sessionKey ||
+      (detail.nodeIp && detail.name ? `${detail.nodeIp}/${detail.name}` : '')
+    if (key && unreadSet.has(key)) {
+      activityStore.markRead(key)
+    }
+  })
+}

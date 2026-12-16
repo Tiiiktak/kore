@@ -47,6 +47,7 @@ function DialogContent({
   className,
   children,
   showCloseButton = true,
+  onCloseAutoFocus,
   ...props
 }: React.ComponentProps<typeof DialogPrimitive.Content> & {
   showCloseButton?: boolean
@@ -56,6 +57,14 @@ function DialogContent({
       <DialogOverlay />
       <DialogPrimitive.Content
         data-slot="dialog-content"
+        onCloseAutoFocus={(e) => {
+          if (onCloseAutoFocus) {
+            onCloseAutoFocus(e)
+          } else if (!document.querySelector('[role="dialog"][data-state="open"]')) {
+            e.preventDefault()
+          }
+          window.dispatchEvent(new CustomEvent('kore:restore-terminal-focus'))
+        }}
         className={cn(
           "scrollbar-sleek fixed top-1/2 left-1/2 z-50 grid max-h-[min(88dvh,780px)] w-full max-w-[calc(100%-2rem)] min-w-0 -translate-x-1/2 -translate-y-1/2 grid-cols-1 gap-4 overflow-x-hidden overflow-y-auto rounded-[20px] border border-border/80 bg-popover p-5 text-sm text-popover-foreground shadow-[0_24px_64px_rgba(0,0,0,0.32)] duration-150 outline-none [&>*]:min-w-0 sm:max-w-md dark:border-white/[0.09] dark:shadow-[0_24px_72px_rgba(0,0,0,0.65)] data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
           className

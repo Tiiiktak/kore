@@ -40,6 +40,7 @@ import {
 import {
   copySheenGet,
   cursorRoundedGet,
+  cursorShaderGet,
   cursorThicknessGet,
   fontGet,
   forceThemePaletteGet,
@@ -53,13 +54,17 @@ import {
   predictiveEchoGet,
   themeIdGet,
   wantsWebgl,
+  type CursorShaderMode,
 } from './settings'
 import { isMacPlatform, keybindingsStore } from '@/lib/keybindings'
 import {
+  relativeLuminance,
   remapAnsiToThemePalette,
   resolveXtermTheme,
+  syncTermCssVarsFromTheme,
   type TerminalThemeMeta,
 } from './themes'
+export { syncTermCssVarsFromTheme }
 import { VimCopyModeController, type CopyModeState } from './copy-mode'
 
 const COLS_MIN = 20
@@ -104,6 +109,34 @@ export interface CursorMetric {
   visible: boolean
   thickness: number
   rounded: boolean
+  shader: CursorShaderMode
+}
+
+export interface CursorMetricChannel {
+  subscribe: (listener: (metric: CursorMetric | null) => void) => () => void
+  push: (metric: CursorMetric | null) => void
+  getLatest: () => CursorMetric | null
+}
+
+export function createCursorMetricChannel(): CursorMetricChannel {
+  let latest: CursorMetric | null = null
+  const listeners = new Set<(metric: CursorMetric | null) => void>()
+  return {
+    subscribe(listener) {
+      listeners.add(listener)
+      if (latest) listener(latest)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
+    push(metric) {
+      latest = metric
+      for (const fn of listeners) fn(metric)
+    },
+    getLatest() {
+      return latest
+    },
+  }
 }
 
 export interface CopySheenRect {
@@ -112,6 +145,7 @@ export interface CopySheenRect {
   width: number
   height: number
   nonce: number
+  tone: 'light' | 'dark'
 }
 
 export interface CopyBlockOverlay {
@@ -149,6 +183,7 @@ export interface KoreTerminal {
   applyMouseMode(): void
   applyTheme(): void
   send(data: string): void
+  insertText(data: string): boolean
   setCtrl(on: boolean): void
   getSelection(): string
   clearSelection(): void
@@ -169,6 +204,30 @@ export interface KoreTerminal {
 // broadcast live to every mounted terminal pane, and Quick Look (⌘Y) can read xterm selections.
 const registry = new Set<KoreTerminal>()
 let activeFocusedTerminal: KoreTerminal | null = null
+let lastFocusedTerminalWinId: string | null = null
+
+function recordLastFocusedTerm(winId: string, ctl: KoreTerminal): void {
+  activeFocusedTerminal = ctl
+  lastFocusedTerminalWinId = winId
+  if (typeof window !== 'undefined') {
+    ;(window as unknown as { __koreLastFocusedTermWinId?: string }).__koreLastFocusedTermWinId = winId
+  }
+}
+
+export function getLastFocusedTerminalWinId(): string | null {
+  if (typeof window !== 'undefined') {
+    const winGlobal = (window as unknown as { __koreLastFocusedTermWinId?: string }).__koreLastFocusedTermWinId
+    if (typeof winGlobal === 'string' && winGlobal) return winGlobal
+  }
+  return lastFocusedTerminalWinId
+}
+
+export function focusActiveTerminal(): boolean {
+  const target = activeFocusedTerminal || registry.values().next().value || null
+  if (!target) return false
+  target.focus(true)
+  return true
+}
 
 export function getActiveTerminalSelection(): string {
   if (activeFocusedTerminal) {
@@ -183,11 +242,22 @@ export function getActiveTerminalSelection(): string {
 }
 
 if (typeof window !== 'undefined') {
-  ;(window as unknown as { __koreGetTermSelection?: () => string }).__koreGetTermSelection =
-    getActiveTerminalSelection
+  const w = window as unknown as {
+    __koreGetTermSelection?: () => string
+    __koreFocusActiveTerminal?: () => boolean
+  }
+  w.__koreGetTermSelection = getActiveTerminalSelection
+  w.__koreFocusActiveTerminal = focusActiveTerminal
+  // Sync --term-bg / --term-fg / data-term-tone on startup AND on Light/Dark mode toggle
+  // even when zero terminals are mounted (e.g. Overview, Mobile Light header, QuickTerminal empty state).
+  syncTermCssVarsFromTheme(themeIdGet(), getResolvedTheme(), minContrastGet())
+  subscribeTheme(() => {
+    syncTermCssVarsFromTheme(themeIdGet(), getResolvedTheme(), minContrastGet())
+  })
 }
 
 export function broadcastTerminalSettings() {
+  syncTermCssVarsFromTheme(themeIdGet(), getResolvedTheme(), minContrastGet())
   for (const t of registry) {
     t.setFont(fontGet())
     t.applyRenderer()
@@ -258,6 +328,17 @@ function isGlobalKoreShortcut(ev: KeyboardEvent): boolean {
   // (e.g. RESIZE MODE) is active, let the follow-up key bubble cleanly to App.tsx.
   const kb = keybindingsStore.getSnapshot()
   if (kb.pendingSequence.length > 0 || kb.activeMode !== null) {
+    return true
+  }
+
+  // Allow Shift+Escape to bubble out of xterm so QuickTerminalOverlay closes cleanly.
+  if (
+    ev.shiftKey &&
+    !ev.ctrlKey &&
+    !ev.metaKey &&
+    !ev.altKey &&
+    (ev.key === 'Escape' || ev.code === 'Escape')
+  ) {
     return true
   }
 
@@ -401,15 +482,6 @@ interface PendingInput {
 
 const utf8Decoder = new TextDecoder('utf-8', { fatal: false })
 
-function resolveTermBg(resolved: 'light' | 'dark' = getResolvedTheme()): string {
-  const fallback = resolved === 'dark' ? '#070708' : '#141418'
-  try {
-    return getComputedStyle(document.documentElement).getPropertyValue('--term-bg').trim() || fallback
-  } catch {
-    return fallback
-  }
-}
-
 function parseOscColorToHex(raw: string): string | null {
   const s = raw.trim()
   if (/^#[0-9a-fA-F]{6}$/.test(s)) return s.toLowerCase()
@@ -480,8 +552,11 @@ export function createKoreTerminal(
   let sseRecoveryTimer: ReturnType<typeof setInterval> | 0 = 0
   let hiddenPauseTimer: ReturnType<typeof setTimeout> | 0 = 0
   let httpRetryTimer: ReturnType<typeof setTimeout> | 0 = 0
+  let resizeDebounceTimer: ReturnType<typeof setTimeout> | 0 = 0
+  let retryEnableTimer: ReturnType<typeof setTimeout> | 0 = 0
   let visible = true
   let pausedForHidden = false
+  let lastUserInputEventAt = 0
 
   let inputQueue: PendingInput[] = []
   let httpSending = false
@@ -525,6 +600,7 @@ export function createKoreTerminal(
     if (readyFired) return
     readyFired = true
     emitWaiting(null)
+    emitCursorMetric(true)
     try {
       onReady()
     } catch {
@@ -534,12 +610,14 @@ export function createKoreTerminal(
 
   function computeTheme() {
     const resolvedMode = getResolvedTheme()
-    const { meta, xtermTheme } = resolveXtermTheme(themeIdGet(), {
+    const tid = themeIdGet()
+    const contrast = minContrastGet()
+    const { meta, xtermTheme } = resolveXtermTheme(tid, {
       resolvedMode,
-      minContrast: minContrastGet(),
-      termBgOverride: resolveTermBg(resolvedMode),
+      minContrast: contrast,
     })
     activeThemeMeta = meta
+    syncTermCssVarsFromTheme(tid, resolvedMode, contrast)
     return xtermTheme
   }
 
@@ -548,6 +626,7 @@ export function createKoreTerminal(
     convertEol: true,
     cursorBlink: false,
     cursorStyle: 'block',
+    cursorWidth: Math.max(1, Math.round(cursorThicknessGet())),
     cursorInactiveStyle: 'outline',
     disableStdin: true,
     scrollback: 10000,
@@ -559,10 +638,16 @@ export function createKoreTerminal(
     theme: computeTheme(),
   })
 
+  function syncViewportTransparency() {
+    const vp = host.querySelector('.xterm-viewport') as HTMLElement | null
+    if (vp) vp.style.backgroundColor = 'transparent'
+  }
+
   const unsubTheme = subscribeTheme(() => {
     if (disposed) return
     term.options.theme = computeTheme()
-    emitCursorMetric()
+    syncViewportTransparency()
+    emitCursorMetric(true)
   })
 
   const selDisp = term.onSelectionChange(() => {
@@ -574,43 +659,99 @@ export function createKoreTerminal(
     }
   })
 
-  function computeCursorMetric(): CursorMetric | null {
-    if (disposed) return null
+  // Cached screen/cell metrics so cursor updates NEVER trigger 60fps DOM getBoundingClientRect reflows!
+  let cachedCellMetrics: { offsetX: number; offsetY: number; cellW: number; cellH: number } | null = null
+  let lastEmittedCursor: CursorMetric | null = null
+
+  function refreshCellMetrics(): { offsetX: number; offsetY: number; cellW: number; cellH: number } | null {
+    if (disposed || term.cols <= 0 || term.rows <= 0) return null
     const screen = host.querySelector('.xterm-screen') as HTMLElement | null
-    if (!screen || term.cols <= 0 || term.rows <= 0) return null
+    if (!screen) return null
     const hostRect = host.getBoundingClientRect()
     const screenRect = screen.getBoundingClientRect()
     if (screenRect.width <= 0 || screenRect.height <= 0) return null
-    const cellW = screenRect.width / term.cols
-    const cellH = screenRect.height / term.rows
+    const cssCell = (term as any)._core?._renderService?.dimensions?.css?.cell as
+      | { width?: number; height?: number }
+      | undefined
+    const cellW =
+      cssCell && typeof cssCell.width === 'number' && cssCell.width > 0
+        ? cssCell.width
+        : screenRect.width / term.cols
+    const cellH =
+      cssCell && typeof cssCell.height === 'number' && cssCell.height > 0
+        ? cssCell.height
+        : screenRect.height / term.rows
+    cachedCellMetrics = {
+      offsetX: screenRect.left - hostRect.left,
+      offsetY: screenRect.top - hostRect.top,
+      cellW,
+      cellH,
+    }
+    return cachedCellMetrics
+  }
+
+  function needsCursorOverlay(): boolean {
+    return cursorShaderGet() !== 'off' || cursorThicknessGet() !== 2 || cursorRoundedGet()
+  }
+
+  function computeCursorMetric(allowDomMeasure = false): CursorMetric | null {
+    if (disposed || term.cols <= 0 || term.rows <= 0) return null
+    const metrics = cachedCellMetrics || (allowDomMeasure ? refreshCellMetrics() : null)
+    if (!metrics) return null
     const buf = term.buffer.active
     const relY = buf.baseY + buf.cursorY - buf.viewportY
     const inViewport = relY >= 0 && relY < term.rows
-    const x = screenRect.left - hostRect.left + buf.cursorX * cellW
-    const y = screenRect.top - hostRect.top + relY * cellH
+    const x = metrics.offsetX + buf.cursorX * metrics.cellW
+    const y = metrics.offsetY + relY * metrics.cellH
     const color =
       (typeof term.options.theme?.cursor === 'string' && term.options.theme.cursor) || '#ffcb6b'
     return {
       x,
       y,
-      width: cellW,
-      height: cellH,
+      width: metrics.cellW,
+      height: metrics.cellH,
       color,
-      visible: inViewport && focused && !copyMode.isActive(),
+      visible: readyFired && inViewport && focused && !copyMode.isActive(),
       thickness: cursorThicknessGet(),
       rounded: cursorRoundedGet(),
+      shader: cursorShaderGet(),
     }
   }
 
   let cursorEmitScheduled = false
-  function emitCursorMetric() {
-    if (disposed || !opts.onCursorChange || cursorEmitScheduled) return
+  let cursorEmitForce = false
+  function emitCursorMetric(force = false) {
+    if (disposed || !opts.onCursorChange) return
+    if (!force && !needsCursorOverlay()) return
+    if (force) cursorEmitForce = true
+    if (cursorEmitScheduled) return
     cursorEmitScheduled = true
     requestAnimationFrame(() => {
+      const wasForced = cursorEmitForce
       cursorEmitScheduled = false
+      cursorEmitForce = false
       if (disposed) return
-      const m = computeCursorMetric()
-      if (m) opts.onCursorChange?.(m)
+      if (!wasForced && !needsCursorOverlay()) return
+      const m = computeCursorMetric(wasForced || !cachedCellMetrics)
+      if (!m) return
+      const prev = lastEmittedCursor
+      if (
+        !wasForced &&
+        prev &&
+        Math.abs(prev.x - m.x) < 0.25 &&
+        Math.abs(prev.y - m.y) < 0.25 &&
+        Math.abs(prev.width - m.width) < 0.25 &&
+        Math.abs(prev.height - m.height) < 0.25 &&
+        prev.visible === m.visible &&
+        prev.color === m.color &&
+        prev.thickness === m.thickness &&
+        prev.rounded === m.rounded &&
+        prev.shader === m.shader
+      ) {
+        return
+      }
+      lastEmittedCursor = m
+      opts.onCursorChange?.(m)
     })
   }
 
@@ -662,8 +803,17 @@ export function createKoreTerminal(
     })
   }
 
+  function currentTerminalTone(): 'light' | 'dark' {
+    const bg =
+      (typeof term.options.theme?.background === 'string' && term.options.theme.background) ||
+      activeThemeMeta?.palette.background ||
+      '#141418'
+    return relativeLuminance(bg) > 0.45 ? 'light' : 'dark'
+  }
+
   function fireCopySheen(overrideRect?: { x: number; y: number; width: number; height: number } | null) {
     if (!copySheenGet() || !opts.onCopySheen) return
+    const tone = currentTerminalTone()
     if (overrideRect && overrideRect.width > 0 && overrideRect.height > 0) {
       opts.onCopySheen({
         x: overrideRect.x,
@@ -671,12 +821,12 @@ export function createKoreTerminal(
         width: overrideRect.width,
         height: overrideRect.height,
         nonce: sheenCounter++,
+        tone,
       })
       return
     }
     const selEl = host.querySelector('.xterm-selection') as HTMLElement | null
     const hostRect = host.getBoundingClientRect()
-    let rect: CopySheenRect
     if (selEl) {
       const boxes = selEl.querySelectorAll('div')
       if (boxes.length > 0) {
@@ -693,26 +843,55 @@ export function createKoreTerminal(
           maxY = Math.max(maxY, r.bottom - hostRect.top)
         }
         if (Number.isFinite(minX) && maxX > minX && maxY > minY) {
-          rect = {
+          opts.onCopySheen({
             x: minX,
             y: minY,
             width: maxX - minX,
             height: maxY - minY,
             nonce: sheenCounter++,
-          }
-          opts.onCopySheen(rect)
+            tone,
+          })
           return
         }
       }
     }
-    rect = {
+
+    // WebGL2 renderer renders selection on canvas (0 DOM `.xterm-selection div` boxes):
+    // compute exact selection bounding box from `term.getSelectionPosition()` × cell metrics!
+    const selPos = term.getSelectionPosition()
+    const metrics = refreshCellMetrics()
+    if (selPos && metrics) {
+      const buf = term.buffer.active
+      const startRow = Math.min(selPos.start.y, selPos.end.y)
+      const endRow = Math.max(selPos.start.y, selPos.end.y)
+      const visTop = Math.max(startRow, buf.viewportY)
+      const visBot = Math.min(endRow, buf.viewportY + term.rows - 1)
+      if (visTop <= visBot) {
+        const singleLine = startRow === endRow
+        const leftCol = singleLine ? Math.min(selPos.start.x, selPos.end.x) : 0
+        const rightCol = singleLine
+          ? Math.max(leftCol + 1, Math.max(selPos.start.x, selPos.end.x))
+          : term.cols
+        opts.onCopySheen({
+          x: metrics.offsetX + leftCol * metrics.cellW,
+          y: metrics.offsetY + (visTop - buf.viewportY) * metrics.cellH,
+          width: Math.max(metrics.cellW, (rightCol - leftCol) * metrics.cellW),
+          height: Math.max(metrics.cellH, (visBot - visTop + 1) * metrics.cellH),
+          nonce: sheenCounter++,
+          tone,
+        })
+        return
+      }
+    }
+
+    opts.onCopySheen({
       x: 8,
       y: 8,
       width: Math.max(40, hostRect.width - 16),
       height: Math.max(24, hostRect.height - 16),
       nonce: sheenCounter++,
-    }
-    opts.onCopySheen(rect)
+      tone,
+    })
   }
 
   function doCopySelection() {
@@ -767,16 +946,23 @@ export function createKoreTerminal(
 
   function setGeom(g: { cols: number; rows: number } | null) {
     if (!g) return
-    if (term.cols !== g.cols || term.rows !== g.rows) {
+    const resized = term.cols !== g.cols || term.rows !== g.rows
+    if (resized) {
+      cachedCellMetrics = null
+      lastEmittedCursor = null
       term.resize(g.cols, g.rows)
     }
     const box = boxDims()
     host.classList.toggle('scroll', !!box && (g.cols > box.cols || g.rows > box.rows))
-    emitCursorMetric()
+    // Defer cell metric measurement to the next animation frame (emitCursorMetric uses rAF)
+    // so xterm has finished updating `.xterm-screen` dimensions after `term.resize()`.
+    cachedCellMetrics = null
+    emitCursorMetric(true)
     emitCopyBlockOverlay()
   }
 
-  // Remote PTY resize is gated on owner status (focused pane claims 'take' ownership).
+  // Remote PTY resize is gated on owner status (focused pane claims 'take' ownership),
+  // debounced so continuous drag/slider resizing does not flood backend RPCs while 0-RTT local reflow stays instant.
   function fitGeom() {
     if (s.pane != null) return
     const box = boxDims()
@@ -795,18 +981,34 @@ export function createKoreTerminal(
     if (!far) return
     const key = box.cols + 'x' + box.rows
     if (box.cols === far.cols && box.rows === far.rows) return
-    if (geomBusy || key === geomAsked) return
-    geomAsked = key
-    geomBusy = true
-    borrowed = true
-    kPost('resize', { node_ip: s.node_ip, name: s.name, cols: box.cols, rows: box.rows, window: s.window })
-      .catch((e: Error) => {
-        geomAsked = ''
-        say('贴合失败（可滚动看全）：' + e.message)
+    if (key === geomAsked) return
+    if (resizeDebounceTimer) clearTimeout(resizeDebounceTimer)
+    resizeDebounceTimer = setTimeout(() => {
+      resizeDebounceTimer = 0
+      if (disposed || !focused || !s.writable) return
+      const latestBox = boxDims()
+      if (!latestBox || !far) return
+      const latestKey = latestBox.cols + 'x' + latestBox.rows
+      if (latestBox.cols === far.cols && latestBox.rows === far.rows) return
+      if (geomBusy || latestKey === geomAsked) return
+      geomAsked = latestKey
+      geomBusy = true
+      borrowed = true
+      kPost('resize', {
+        node_ip: s.node_ip,
+        name: s.name,
+        cols: latestBox.cols,
+        rows: latestBox.rows,
+        window: s.window,
       })
-      .finally(() => {
-        geomBusy = false
-      })
+        .catch((e: Error) => {
+          geomAsked = ''
+          say('贴合失败（可滚动看全）：' + e.message)
+        })
+        .finally(() => {
+          geomBusy = false
+        })
+    }, 120)
   }
 
   function release() {
@@ -978,22 +1180,31 @@ export function createKoreTerminal(
     return false
   }
 
-  function input(data: string) {
-    if (!focused || !s.writable || typeof data !== 'string' || !data) return
-    if (copyMode.isActive()) return
-    if (shouldDropDuplicateReport(data)) return
+  function dispatchUserInputEvent() {
+    if (typeof window === 'undefined') return
+    const now = Date.now()
+    if (now - lastUserInputEventAt < 400) return
+    lastUserInputEventAt = now
+    window.dispatchEvent(
+      new CustomEvent('kore:term-user-input', {
+        detail: { nodeIp: s.node_ip, name: s.name },
+      }),
+    )
+  }
 
-    // If user presses Esc while disconnected and keys are buffered, clear the offline buffer
-    if (data === '\x1b' && !kws.connected() && inputQueue.length > 0) {
-      clearInputQueue()
-      return
+  function isProtocolReportOnly(data: string): boolean {
+    if (data === '\x1b[I' || data === '\x1b[O') return true
+    if (data.startsWith('\x1b[<') && data.endsWith('M')) {
+      const m = data.slice(3, -1).match(/^(\d+);(\d+);(\d+)$/)
+      if (m && (parseInt(m[1], 10) & 32) !== 0) return true
     }
+    return false
+  }
 
+  function enqueueInputPayload(data: string) {
     markActed(s.node_ip + '/' + s.name)
-    if (ctrlArmed) {
-      data = ctrlify(data)
-      ctrlArmed = false
-      onCtrl(false)
+    if (!isProtocolReportOnly(data)) {
+      dispatchUserInputEvent()
     }
 
     const cps = [...data]
@@ -1015,6 +1226,34 @@ export function createKoreTerminal(
     })
     emitQueued()
     pumpInput()
+  }
+
+  function input(data: string) {
+    if (!focused || !s.writable || typeof data !== 'string' || !data) return
+    if (copyMode.isActive()) return
+    if (shouldDropDuplicateReport(data)) return
+
+    // If user presses Esc while disconnected and keys are buffered, clear the offline buffer
+    if (data === '\x1b' && !kws.connected() && inputQueue.length > 0) {
+      clearInputQueue()
+      return
+    }
+
+    if (ctrlArmed) {
+      data = ctrlify(data)
+      ctrlArmed = false
+      onCtrl(false)
+    }
+
+    enqueueInputPayload(data)
+  }
+
+  // Insert text into a writable terminal even if a modal (e.g. PathBrowserDialog) temporarily borrowed focus.
+  function insertText(data: string): boolean {
+    if (disposed || !s.writable || typeof data !== 'string' || !data) return false
+    if (copyMode.isActive()) copyMode.exit()
+    enqueueInputPayload(data)
+    return true
   }
 
   function clearInputQueue() {
@@ -1255,7 +1494,7 @@ export function createKoreTerminal(
       emitWaiting({
         visible: true,
         mode: 'offline',
-        reason: 'No internet connection',
+        reason: '无网络连接',
         detail: '等待网络恢复，可自由滚动查看本地历史',
         canRetry: true,
       })
@@ -1272,6 +1511,13 @@ export function createKoreTerminal(
       seen()
       kws.unsub(id)
       stream = null
+      emitWaiting({
+        visible: true,
+        mode: 'degraded',
+        reason: '实时流无响应，正在切换抓屏…',
+        detail: '本地历史可自由滚动，15s 后自动尝试恢复实时流',
+        canRetry: true,
+      })
       subScreen()
       say(msg)
       // REX-36: Never permanently lock into SSE — auto-probe WS recovery every 15s!
@@ -1395,7 +1641,7 @@ export function createKoreTerminal(
         emitWaiting({
           visible: true,
           mode: 'offline',
-          reason: 'No internet connection',
+          reason: '无网络连接',
           detail: '离线状态，仍可滚动查看历史输出',
           canRetry: true,
         })
@@ -1419,7 +1665,7 @@ export function createKoreTerminal(
         emitWaiting({
           visible: true,
           mode: isOffline ? 'offline' : 'reconnecting',
-          reason: isOffline ? 'No internet connection' : reason || '断线重连中…',
+          reason: isOffline ? '无网络连接' : reason || '断线重连中…',
           detail: '本地历史可自由滚动',
           canRetry: true,
         })
@@ -1692,31 +1938,51 @@ export function createKoreTerminal(
       return true
     })
 
-    // 5. REX-42 seam: OSC 11 background color detection for Fill-with-program-colors
+    // 5. REX-42 seam: OSC 11 background color & OSC 111 reset for Fill-with-program-colors
     term.parser.registerOscHandler(11, (data) => {
       if (data === '?') return false
       const hex = parseOscColorToHex(data)
       if (hex) opts.onProgramBgChange?.(hex)
       return false
     })
+    term.parser.registerOscHandler(111, () => {
+      opts.onProgramBgChange?.(null)
+      return false
+    })
   }
 
   // --- mount ---
   term.open(host)
+  syncViewportTransparency()
 
-  // Track Shift key globally while pointer interacts with terminal for Shift-hold mouse bypass
+  // Track Shift key globally while pointer interacts with terminal for Shift-hold mouse bypass,
+  // and always reset shiftHeld on window blur / visibility hide so Shift-hold never sticks.
   const onShiftKey = (ev: KeyboardEvent) => {
     shiftHeld = ev.shiftKey
   }
+  const onWindowBlur = () => {
+    shiftHeld = false
+  }
+  const onVisibilityChange = () => {
+    if (document.hidden) shiftHeld = false
+  }
   const onPointerDown = (ev: PointerEvent) => {
     shiftHeld = ev.shiftKey
+    recordLastFocusedTerm(winId, ctl)
+  }
+  const onFocusIn = () => {
+    recordLastFocusedTerm(winId, ctl)
   }
   window.addEventListener('keydown', onShiftKey, { passive: true })
   window.addEventListener('keyup', onShiftKey, { passive: true })
+  window.addEventListener('blur', onWindowBlur)
+  document.addEventListener('visibilitychange', onVisibilityChange)
   host.addEventListener('pointerdown', onPointerDown, { capture: true, passive: true })
+  host.addEventListener('focusin', onFocusIn, { capture: true, passive: true })
 
-  // Mobile touch scroll: single-finger vertical drags translate to scrollLines so mobile
-  // users can smoothly scroll scrollback even while WaitingCover is active.
+  // Mobile touch scroll: single-finger vertical drags translate to scrollLines in normal buffer
+  // so mobile users can smoothly scroll scrollback even while WaitingCover is active.
+  // Skip scrollLines in alternate screen so TUI mouse/scroll apps work properly.
   let touchY: number | null = null
   let touchAccum = 0
   let touchMoved = false
@@ -1729,6 +1995,7 @@ export function createKoreTerminal(
   }
   const onTouchMove = (e: TouchEvent) => {
     if (touchY === null || e.touches.length !== 1) return
+    if (term.buffer.active.type === 'alternate') return
     const y = e.touches[0].clientY
     touchAccum += y - touchY
     touchY = y
@@ -1750,7 +2017,10 @@ export function createKoreTerminal(
   const teardownDom = () => {
     window.removeEventListener('keydown', onShiftKey)
     window.removeEventListener('keyup', onShiftKey)
+    window.removeEventListener('blur', onWindowBlur)
+    document.removeEventListener('visibilitychange', onVisibilityChange)
     host.removeEventListener('pointerdown', onPointerDown, { capture: true })
+    host.removeEventListener('focusin', onFocusIn, { capture: true })
     host.removeEventListener('touchstart', onTouchStart)
     host.removeEventListener('touchmove', onTouchMove)
     host.removeEventListener('touchend', endTouch)
@@ -1759,6 +2029,12 @@ export function createKoreTerminal(
 
   term.onData(input)
   const cursorDisp = term.onCursorMove(() => emitCursorMetric())
+  const scrollDisp = term.onScroll(() => emitCursorMetric())
+  const resizeDisp = term.onResize(() => {
+    cachedCellMetrics = null
+    lastEmittedCursor = null
+    emitCursorMetric(true)
+  })
   const renderDisp = term.onRender(() => {
     emitCursorMetric()
     if (copyMode.isActive() && copyMode.getBlockRange()) {
@@ -1835,7 +2111,7 @@ export function createKoreTerminal(
   const ctl: KoreTerminal = {
     focus(domFocus = true) {
       focused = true
-      activeFocusedTerminal = ctl
+      recordLastFocusedTerm(winId, ctl)
       term.options.disableStdin = !s.writable
       term.options.cursorBlink = !!s.writable
       if (domFocus) {
@@ -1846,14 +2122,14 @@ export function createKoreTerminal(
         }
       }
       fitGeom()
-      emitCursorMetric()
+      emitCursorMetric(true)
     },
     blur() {
       focused = false
       term.options.disableStdin = true
       term.options.cursorBlink = false
       // REX-35: Do NOT discard buffered keystrokes on blur!
-      emitCursorMetric()
+      emitCursorMetric(true)
     },
     fit() {
       setGeom(localGeom())
@@ -1891,8 +2167,20 @@ export function createKoreTerminal(
       }
     },
     send(data: string) {
-      input(data)
+      if (disposed || !s.writable || typeof data !== 'string' || !data) return
+      if (copyMode.isActive()) return
+      if (data === '\x1b' && !kws.connected() && inputQueue.length > 0) {
+        clearInputQueue()
+        return
+      }
+      if (ctrlArmed) {
+        data = ctrlify(data)
+        ctrlArmed = false
+        onCtrl(false)
+      }
+      enqueueInputPayload(data)
     },
+    insertText,
     setCtrl(on: boolean) {
       ctrlArmed = !!on
       onCtrl(ctrlArmed)
@@ -1914,14 +2202,33 @@ export function createKoreTerminal(
     clearInputQueue,
     retryConnection() {
       errRetries = 0
+      if (retryEnableTimer) {
+        clearTimeout(retryEnableTimer)
+        retryEnableTimer = 0
+      }
       emitWaiting({
         visible: true,
         mode: 'reconnecting',
         reason: '正在重新连接…',
-        canRetry: false,
+        detail: '本地历史可自由滚动',
+        canRetry: true,
       })
+      // Unsubscribe cleanly BEFORE forcing WS reconnect so subscribe() doesn't churn unsub/sub
+      unsub()
       kws.forceReconnect()
       subscribe(lastSeq > 0)
+      retryEnableTimer = setTimeout(() => {
+        retryEnableTimer = 0
+        if (!disposed && !kws.connected() && wire !== 'screen') {
+          emitWaiting({
+            visible: true,
+            mode: 'reconnecting',
+            reason: '连接响应较慢，正在继续重试…',
+            detail: '本地历史可自由滚动',
+            canRetry: true,
+          })
+        }
+      }, 2000)
     },
     searchFindNext(query: string, searchOpts?: ISearchOptions): boolean {
       if (!searchAddon || !query) return false
@@ -1969,7 +2276,7 @@ export function createKoreTerminal(
       doCopySelection()
     },
     getCursorMetric() {
-      return computeCursorMetric()
+      return computeCursorMetric(true)
     },
     setFont(px: number) {
       if (term.options.fontSize !== px) {
@@ -2003,7 +2310,9 @@ export function createKoreTerminal(
     applyTheme() {
       if (disposed) return
       term.options.theme = computeTheme()
-      emitCursorMetric()
+      term.options.cursorWidth = Math.max(1, Math.round(cursorThicknessGet()))
+      syncViewportTransparency()
+      emitCursorMetric(true)
     },
     dispose() {
       disposed = true
@@ -2017,10 +2326,20 @@ export function createKoreTerminal(
         clearTimeout(httpRetryTimer)
         httpRetryTimer = 0
       }
+      if (resizeDebounceTimer) {
+        clearTimeout(resizeDebounceTimer)
+        resizeDebounceTimer = 0
+      }
+      if (retryEnableTimer) {
+        clearTimeout(retryEnableTimer)
+        retryEnableTimer = 0
+      }
       unsubTheme()
       try {
         selDisp.dispose()
         cursorDisp.dispose()
+        scrollDisp.dispose()
+        resizeDisp.dispose()
         renderDisp.dispose()
       } catch {
         /* ignore */

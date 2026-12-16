@@ -15,6 +15,7 @@ import {
 import { normUrl } from '@/lib/wm/web'
 import type { Labels, Session } from '@/lib/types'
 import {
+  balanceSplitTree,
   collectGroupIds,
   computeGroupRects,
   hasGroup,
@@ -81,7 +82,16 @@ let suppressHistoryPush = false
 let layoutRevision = 0
 let layoutSyncTimer: ReturnType<typeof setTimeout> | null = null
 let applyingRemoteLayout = false
-let floatZCounter = 40
+
+// Debounced localStorage persistence for high-frequency drag/resize (zero 20x sync writes during drags)
+const PERSIST_DEBOUNCE_MS = 250
+let persistTimer: ReturnType<typeof setTimeout> | null = null
+let persistDirty = false
+
+// Strict floating pane z-index band (31..38): ALWAYS strictly below z-40 Activity/QuickTerminal & z-50 CommandPalette/Dialogs
+const FLOAT_Z_MIN = 31
+const FLOAT_Z_MAX = 38
+const FLOAT_MARGIN = 8
 
 const VALID_DOCKS = new Set<DockPosition>(['left', 'right', 'top', 'bottom'])
 const VALID_VIS = new Set<ChromeVisibility>(['always', 'hover', 'hidden'])
@@ -106,16 +116,6 @@ function recordFocusHistory(workspaceId: string, groupId: string): void {
   focusHistoryIdx = focusHistory.length - 1
 }
 
-function balanceSplitTree(node: PaneSplitNode): PaneSplitNode {
-  if (node.type === 'group') return node
-  return {
-    ...node,
-    ratio: 0.5,
-    a: balanceSplitTree(node.a),
-    b: balanceSplitTree(node.b),
-  }
-}
-
 function findAncestorSplitForGroup(
   node: PaneSplitNode,
   groupId: string,
@@ -133,6 +133,74 @@ function findAncestorSplitForGroup(
   return null
 }
 
+function viewportBounds(): { vw: number; vh: number } {
+  if (typeof window === 'undefined') return { vw: 1280, vh: 800 }
+  return {
+    vw: Math.max(320, window.innerWidth || 1280),
+    vh: Math.max(240, window.innerHeight || 800),
+  }
+}
+
+export function clampFloatingRect(rect: { x: number; y: number; w: number; h: number }): {
+  x: number
+  y: number
+  w: number
+  h: number
+} {
+  const { vw, vh } = viewportBounds()
+  const maxW = Math.max(240, vw - FLOAT_MARGIN * 2)
+  const maxH = Math.max(180, vh - FLOAT_MARGIN * 2)
+  const minW = Math.min(300, maxW)
+  const minH = Math.min(200, maxH)
+  const w = Math.max(minW, Math.min(maxW, Math.round(rect.w)))
+  const h = Math.max(minH, Math.min(maxH, Math.round(rect.h)))
+  const maxX = Math.max(FLOAT_MARGIN, vw - w - FLOAT_MARGIN)
+  const maxY = Math.max(FLOAT_MARGIN, vh - h - FLOAT_MARGIN)
+  const x = Math.max(FLOAT_MARGIN, Math.min(maxX, Math.round(rect.x)))
+  const y = Math.max(FLOAT_MARGIN, Math.min(maxY, Math.round(rect.y)))
+  return { x, y, w, h }
+}
+
+function defaultFloatingRect(existingCount: number): { x: number; y: number; w: number; h: number } {
+  const { vw, vh } = viewportBounds()
+  const offset = (existingCount % 5) * 24
+  const maxW = Math.max(240, vw - FLOAT_MARGIN * 2)
+  const maxH = Math.max(180, vh - FLOAT_MARGIN * 2)
+  const targetW = Math.min(720, Math.max(Math.min(420, maxW), Math.round(vw * 0.48)))
+  const targetH = Math.min(500, Math.max(Math.min(300, maxH), Math.round(vh * 0.54)))
+  const w = Math.min(maxW, targetW)
+  const h = Math.min(maxH, targetH)
+  const rawX = Math.round((vw - w) / 2) + offset
+  const rawY = Math.round((vh - h) / 2) + offset
+  return clampFloatingRect({ x: rawX, y: rawY, w, h })
+}
+
+/** Renormalize floating pane z-indexes strictly inside 31..38 (never exceeding z-40 overlays or z-50 modals). */
+function normalizeFloatingZIndexes(panes: FloatingPaneItem[], frontId?: string): FloatingPaneItem[] {
+  if (panes.length === 0) return panes
+  const order = panes
+    .map((p, idx) => ({ id: p.id, z: Number.isFinite(p.zIndex) ? p.zIndex : FLOAT_Z_MIN, idx }))
+    .sort((a, b) => {
+      if (frontId && a.id === frontId) return 1
+      if (frontId && b.id === frontId) return -1
+      return a.z - b.z || a.idx - b.idx
+    })
+  const rankById = new Map<string, number>()
+  const span = FLOAT_Z_MAX - FLOAT_Z_MIN
+  const total = order.length
+  order.forEach((entry, rank) => {
+    const z =
+      total <= span + 1
+        ? FLOAT_Z_MIN + rank
+        : FLOAT_Z_MIN + Math.round((rank / Math.max(1, total - 1)) * span)
+    rankById.set(entry.id, Math.max(FLOAT_Z_MIN, Math.min(FLOAT_Z_MAX, z)))
+  })
+  return panes.map((p) => {
+    const nextZ = rankById.get(p.id) ?? FLOAT_Z_MIN
+    return p.zIndex === nextZ ? p : { ...p, zIndex: nextZ }
+  })
+}
+
 function sanitizeFloatingPanes(raw: unknown, bump: (id: string) => void): FloatingPaneItem[] {
   if (!Array.isArray(raw)) return []
   const out: FloatingPaneItem[] = []
@@ -143,21 +211,24 @@ function sanitizeFloatingPanes(raw: unknown, bump: (id: string) => void): Floati
     if (!tab || typeof r.id !== 'string' || !r.id) continue
     bump(r.id)
     bump(tab.id)
+    const rect = clampFloatingRect({
+      x: typeof r.x === 'number' && Number.isFinite(r.x) ? r.x : 80,
+      y: typeof r.y === 'number' && Number.isFinite(r.y) ? r.y : 72,
+      w: typeof r.w === 'number' && Number.isFinite(r.w) ? r.w : 620,
+      h: typeof r.h === 'number' && Number.isFinite(r.h) ? r.h : 420,
+    })
     out.push({
       id: r.id,
       tab,
-      x: typeof r.x === 'number' && Number.isFinite(r.x) ? r.x : 80,
-      y: typeof r.y === 'number' && Number.isFinite(r.y) ? r.y : 72,
-      w: typeof r.w === 'number' && Number.isFinite(r.w) ? Math.max(320, r.w) : 620,
-      h: typeof r.h === 'number' && Number.isFinite(r.h) ? Math.max(220, r.h) : 420,
+      ...rect,
       minimized: r.minimized === true,
       corner: VALID_CORNERS.has(r.corner as FloatingCorner)
         ? (r.corner as FloatingCorner)
         : 'bottom-right',
-      zIndex: typeof r.zIndex === 'number' && Number.isFinite(r.zIndex) ? r.zIndex : ++floatZCounter,
+      zIndex: typeof r.zIndex === 'number' && Number.isFinite(r.zIndex) ? r.zIndex : FLOAT_Z_MIN + out.length,
     })
   }
-  return out
+  return normalizeFloatingZIndexes(out)
 }
 
 function uid(prefix: string): string {
@@ -221,6 +292,7 @@ function createInitialState(): PaneState {
     chromeVisibility: 'always',
     paneHeaderVisibility: 'always',
     density: 'comfortable',
+    autoBalance: true,
     fillProgramColors: 'auto',
     fillIncludeHeader: false,
     floatingPanes: [],
@@ -311,7 +383,8 @@ function cleanSplitNode(
       const id = typeof r.id === 'string' && r.id && !splitIds.has(r.id) ? r.id : uid('s')
       splitIds.add(id)
       const ratio = typeof r.ratio === 'number' && r.ratio > 0.05 && r.ratio < 0.95 ? r.ratio : 0.5
-      return { type: 'split', id, dir: r.dir, ratio, a, b }
+      const manualRatio = r.manualRatio === true ? true : undefined
+      return { type: 'split', id, dir: r.dir, ratio, ...(manualRatio ? { manualRatio } : {}), a, b }
     }
     return a || b
   }
@@ -480,6 +553,7 @@ function restoreState(): PaneState {
             density: VALID_DENSITY.has(d.density as LayoutDensity)
               ? (d.density as LayoutDensity)
               : 'comfortable',
+            autoBalance: typeof d.autoBalance === 'boolean' ? d.autoBalance : true,
             fillProgramColors: VALID_FILL.has(d.fillProgramColors as FillProgramColorsMode)
               ? (d.fillProgramColors as FillProgramColorsMode)
               : 'auto',
@@ -534,6 +608,7 @@ function restoreState(): PaneState {
           chromeVisibility: 'always',
           paneHeaderVisibility: 'always',
           density: 'comfortable',
+          autoBalance: true,
           fillProgramColors: 'auto',
           fillIncludeHeader: false,
           floatingPanes: [],
@@ -594,11 +669,34 @@ function scheduleServerLayoutSync(): void {
   }, 900)
 }
 
-function save(opts?: { skipServerSync?: boolean }) {
+function writeStateNow(): void {
+  if (persistTimer) {
+    clearTimeout(persistTimer)
+    persistTimer = null
+  }
+  persistDirty = false
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state))
   } catch {
     /* ignore storage quota / private mode errors */
+  }
+}
+
+function flushPendingPersist(): void {
+  if (!persistDirty && !persistTimer) return
+  writeStateNow()
+}
+
+function save(opts?: { skipServerSync?: boolean; deferPersist?: boolean }) {
+  if (opts?.deferPersist) {
+    persistDirty = true
+    if (persistTimer) clearTimeout(persistTimer)
+    persistTimer = setTimeout(() => {
+      persistTimer = null
+      if (persistDirty) writeStateNow()
+    }, PERSIST_DEBOUNCE_MS)
+  } else {
+    writeStateNow()
   }
   if (!opts?.skipServerSync) {
     scheduleServerLayoutSync()
@@ -625,7 +723,7 @@ function projectWorkspace(next: PaneState, wsId: string): PaneState {
 
 function commit(
   next: PaneState,
-  opts?: { skipSyncActive?: boolean; skipServerSync?: boolean },
+  opts?: { skipSyncActive?: boolean; skipServerSync?: boolean; deferPersist?: boolean },
 ) {
   const prevWs = state.activeWorkspaceId
   const prevGroup = state.focusedGroupId
@@ -685,7 +783,7 @@ function commit(
   }
   state = final
   version++
-  save({ skipServerSync: opts?.skipServerSync })
+  save({ skipServerSync: opts?.skipServerSync, deferPersist: opts?.deferPersist })
   for (const fn of listeners) fn()
 }
 
@@ -1287,8 +1385,9 @@ export const paneStore = {
     if (opts?.split) {
       const { dir, place } = splitSpecToDirPlace(opts.split)
       const newGroupId = uid('g')
-      const nextRoot = insertGroupSplit(state.root, targetGroupId, dir, place, newGroupId, uid('s'))
-      if (nextRoot) {
+      const inserted = insertGroupSplit(state.root, targetGroupId, dir, place, newGroupId, uid('s'))
+      if (inserted) {
+        const nextRoot = state.autoBalance ? balanceSplitTree(inserted, { force: false }) : inserted
         const newGroup: TabGroup = { id: newGroupId, tabIds: [tab.id], activeTabId: tab.id }
         commit({
           ...state,
@@ -1439,6 +1538,18 @@ export const paneStore = {
     }
 
     // Workspace-level open (from Overview, CommandPalette, or NewSession):
+    // 0) If this session is currently floating -> bring it to front & unminimize!
+    const existingFloat = state.floatingPanes.find(
+      (f) =>
+        (f.tab.kind === 'chat' || f.tab.kind === 'terminal') &&
+        f.tab.node_ip === session.node_ip &&
+        f.tab.name === session.name,
+    )
+    if (existingFloat) {
+      this.bringFloatingToFront(existingFloat.id)
+      return existingFloat.tab.id
+    }
+
     // 1) If this session already belongs to ANY workspace -> switch atomically to that workspace!
     const existing = findSessionAcrossWorkspaces(state, session.node_ip, session.name)
     if (existing) {
@@ -1588,7 +1699,7 @@ export const paneStore = {
 
     commit({
       ...state,
-      root: nextRoot,
+      root: state.autoBalance ? balanceSplitTree(nextRoot, { force: false }) : nextRoot,
       groups: nextGroups,
       focusedGroupId: newGroupId,
       zoomedGroupId: null,
@@ -1598,8 +1709,9 @@ export const paneStore = {
   splitGroup(groupId: string, dir: SplitDir, initialTab?: NewPaneTab): string {
     const targetGroupId = resolveGroupId(state, groupId)
     const newGroupId = uid('g')
-    const nextRoot = insertGroupSplit(state.root, targetGroupId, dir, 'after', newGroupId, uid('s'))
-    if (!nextRoot) return targetGroupId
+    const inserted = insertGroupSplit(state.root, targetGroupId, dir, 'after', newGroupId, uid('s'))
+    if (!inserted) return targetGroupId
+    const nextRoot = state.autoBalance ? balanceSplitTree(inserted, { force: false }) : inserted
 
     const nextTabs = { ...state.tabs }
     let tabIds: string[] = []
@@ -1656,8 +1768,9 @@ export const paneStore = {
       return
     }
 
-    const nextRoot = removeGroupFromTree(state.root, groupId)
-    if (!nextRoot) return
+    const collapsed = removeGroupFromTree(state.root, groupId)
+    if (!collapsed) return
+    const nextRoot = state.autoBalance ? balanceSplitTree(collapsed, { force: false }) : collapsed
     const nextGroups = { ...state.groups }
     delete nextGroups[groupId]
     const remaining = listGroupIds(nextRoot)
@@ -1674,12 +1787,24 @@ export const paneStore = {
     cleanupClosedEphemeralTabs(removed, state.workspaces, state.activeWorkspaceId, nextTabs)
   },
 
-  setSplitRatio(splitId: string, ratio: number): void {
+  setSplitRatio(
+    splitId: string,
+    ratio: number,
+    opts?: { manual?: boolean; persistNow?: boolean },
+  ): void {
     if (!Number.isFinite(ratio)) return
     const clamped = Math.max(0.08, Math.min(0.92, ratio))
-    const nextRoot = updateSplitRatio(state.root, splitId, clamped)
+    const manual = opts?.manual ?? true
+    const nextRoot = updateSplitRatio(state.root, splitId, clamped, manual)
     if (nextRoot === state.root) return
-    commit({ ...state, root: nextRoot })
+    commit(
+      { ...state, root: nextRoot },
+      { deferPersist: !opts?.persistNow },
+    )
+  },
+
+  flushPersist(): void {
+    flushPendingPersist()
   },
 
   toggleZoom(groupId: string): void {
@@ -1865,6 +1990,52 @@ export const paneStore = {
       nextOrder.push(wid)
     }
 
+    // Keep floating panes covered (and prune dead floating sessions on reachable nodes)
+    const nextFloatingPanes: FloatingPaneItem[] = []
+    for (const flt of state.floatingPanes) {
+      if (flt.tab.kind === 'chat' || flt.tab.kind === 'terminal') {
+        const key = `${flt.tab.node_ip}/${flt.tab.name}`
+        const live = byKey.get(key)
+        if (!live) {
+          if (!protectedSessions.has(key) && reachableIps.has(flt.tab.node_ip)) {
+            changed = true
+            continue
+          }
+          coveredSessions.add(key)
+          nextFloatingPanes.push(flt)
+          continue
+        }
+        coveredSessions.add(key)
+        const liveCwd = normalizeProjectPath(live.live_cwd || live.cwd || flt.tab.cwd || '~')
+        const liveLabel = sessName(live, labels, prefix)
+        const liveNode = nodeNameOf(live.node_ip, nodes, labels)
+        if (
+          flt.tab.cwd !== liveCwd ||
+          flt.tab.label !== liveLabel ||
+          flt.tab.node !== liveNode ||
+          flt.tab.provider !== live.provider ||
+          flt.tab.runtime !== live.runtime
+        ) {
+          nextFloatingPanes.push({
+            ...flt,
+            tab: {
+              ...flt.tab,
+              cwd: liveCwd,
+              label: liveLabel,
+              node: liveNode,
+              provider: live.provider,
+              runtime: live.runtime,
+            },
+          })
+          changed = true
+        } else {
+          nextFloatingPanes.push(flt)
+        }
+      } else {
+        nextFloatingPanes.push(flt)
+      }
+    }
+
     // Drop stale dismissed keys for sessions that no longer exist
     const dismissedSet = new Set(state.dismissedSessions.filter((k) => byKey.has(k)))
     if (dismissedSet.size !== state.dismissedSessions.length) changed = true
@@ -1963,6 +2134,11 @@ export const paneStore = {
           workspaces: nextWorkspaces,
           workspaceOrder: nextOrder,
           dismissedSessions: Array.from(dismissedSet),
+          floatingPanes:
+            nextFloatingPanes.length !== state.floatingPanes.length ||
+            nextFloatingPanes.some((p, i) => p !== state.floatingPanes[i])
+              ? normalizeFloatingZIndexes(nextFloatingPanes)
+              : state.floatingPanes,
         },
         activeId,
       ),
@@ -1983,6 +2159,11 @@ export const paneStore = {
         out.add(`${tab.node_ip}/${tab.name}`)
       }
     }
+    for (const flt of state.floatingPanes) {
+      if (!flt.minimized && (flt.tab.kind === 'chat' || flt.tab.kind === 'terminal')) {
+        out.add(`${flt.tab.node_ip}/${flt.tab.name}`)
+      }
+    }
     return out
   },
 
@@ -2000,11 +2181,14 @@ export const paneStore = {
     commit({ ...state, leftOpen: !state.leftOpen }, { skipSyncActive: true })
   },
 
-  setLeftWidth(w: number): void {
+  setLeftWidth(w: number, opts?: { persistNow?: boolean }): void {
     if (!Number.isFinite(w)) return
     const next = clamp(w, MIN_LEFT_WIDTH, MAX_LEFT_WIDTH)
     if (state.leftWidth === next) return
-    commit({ ...state, leftWidth: next }, { skipSyncActive: true })
+    commit(
+      { ...state, leftWidth: next },
+      { skipSyncActive: true, deferPersist: !opts?.persistNow },
+    )
   },
 
   // ---- REX-42: 4-position chrome, density & Fill-with-program-colors ----
@@ -2038,6 +2222,11 @@ export const paneStore = {
   setDensity(density: LayoutDensity): void {
     if (!VALID_DENSITY.has(density) || state.density === density) return
     commit({ ...state, density }, { skipSyncActive: true })
+  },
+
+  setAutoBalance(on: boolean): void {
+    if (state.autoBalance === on) return
+    commit({ ...state, autoBalance: on }, { skipSyncActive: true })
   },
 
   setFillProgramColors(mode: FillProgramColorsMode): void {
@@ -2145,13 +2334,13 @@ export const paneStore = {
     if (!anc) return false
     const sign = dir === 'right' || dir === 'down' ? 1 : -1
     const nextRatio = anc.ratio + sign * step
-    this.setSplitRatio(anc.splitId, nextRatio)
+    this.setSplitRatio(anc.splitId, nextRatio, { manual: true, persistNow: true })
     return true
   },
 
-  balanceSplits(): void {
+  balanceSplits(opts?: { force?: boolean }): void {
     if (state.root.type === 'group') return
-    commit({ ...state, root: balanceSplitTree(state.root) })
+    commit({ ...state, root: balanceSplitTree(state.root, { force: opts?.force ?? true }) })
   },
 
   canNavigateBack(): boolean {
@@ -2208,21 +2397,14 @@ export const paneStore = {
     if (!tab) return null
 
     const floatId = uid('flt')
-    const offset = (state.floatingPanes.length % 5) * 24
-    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
-    const vh = typeof window !== 'undefined' ? window.innerHeight : 800
-    const w = Math.min(720, Math.max(420, Math.round(vw * 0.48)))
-    const h = Math.min(500, Math.max(300, Math.round(vh * 0.54)))
+    const rect = defaultFloatingRect(state.floatingPanes.length)
     const item: FloatingPaneItem = {
       id: floatId,
       tab: { ...tab },
-      x: Math.max(24, Math.round((vw - w) / 2) + offset),
-      y: Math.max(48, Math.round((vh - h) / 2) + offset),
-      w,
-      h,
+      ...rect,
       minimized: false,
       corner: 'bottom-right',
-      zIndex: ++floatZCounter,
+      zIndex: FLOAT_Z_MAX,
     }
 
     // Detach from split tree if multi-pane, otherwise leave workspace group empty so user can dock back
@@ -2236,7 +2418,7 @@ export const paneStore = {
     if (ids.length > 1) {
       const collapsed = removeGroupFromTree(state.root, targetId)
       if (collapsed) {
-        nextRoot = collapsed
+        nextRoot = state.autoBalance ? balanceSplitTree(collapsed, { force: false }) : collapsed
         delete nextGroups[targetId]
         const remaining = listGroupIds(nextRoot)
         nextFocused = state.focusedGroupId === targetId ? remaining[0] : state.focusedGroupId
@@ -2252,7 +2434,7 @@ export const paneStore = {
       tabs: nextTabs,
       focusedGroupId: nextFocused,
       zoomedGroupId: normalizeZoom(nextRoot, state.zoomedGroupId === targetId ? null : state.zoomedGroupId),
-      floatingPanes: [...state.floatingPanes, item],
+      floatingPanes: normalizeFloatingZIndexes([...state.floatingPanes, item], floatId),
     })
     return floatId
   },
@@ -2260,47 +2442,89 @@ export const paneStore = {
   openFloatingTab(tabSpec: NewPaneTab): string {
     const tab = createTab(tabSpec)
     const floatId = uid('flt')
-    const offset = (state.floatingPanes.length % 5) * 24
-    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
-    const vh = typeof window !== 'undefined' ? window.innerHeight : 800
-    const w = Math.min(720, Math.max(420, Math.round(vw * 0.48)))
-    const h = Math.min(500, Math.max(300, Math.round(vh * 0.54)))
+    const rect = defaultFloatingRect(state.floatingPanes.length)
     const item: FloatingPaneItem = {
       id: floatId,
       tab,
-      x: Math.max(24, Math.round((vw - w) / 2) + offset),
-      y: Math.max(48, Math.round((vh - h) / 2) + offset),
-      w,
-      h,
+      ...rect,
       minimized: false,
       corner: 'bottom-right',
-      zIndex: ++floatZCounter,
+      zIndex: FLOAT_Z_MAX,
     }
     commit(
-      { ...state, floatingPanes: [...state.floatingPanes, item] },
+      { ...state, floatingPanes: normalizeFloatingZIndexes([...state.floatingPanes, item], floatId) },
       { skipSyncActive: true },
     )
     return floatId
   },
 
-  updateFloatingPane(id: string, patch: Partial<Omit<FloatingPaneItem, 'id'>>): void {
+  updateFloatingPane(
+    id: string,
+    patch: Partial<Omit<FloatingPaneItem, 'id'>>,
+    opts?: { persistNow?: boolean },
+  ): void {
     const idx = state.floatingPanes.findIndex((p) => p.id === id)
     if (idx < 0) return
+    const prev = state.floatingPanes[idx]
+    const merged: FloatingPaneItem = { ...prev, ...patch }
+    const clamped = clampFloatingRect({
+      x: merged.x,
+      y: merged.y,
+      w: merged.w,
+      h: merged.h,
+    })
+    const nextItem: FloatingPaneItem = {
+      ...merged,
+      ...clamped,
+      zIndex: Math.max(FLOAT_Z_MIN, Math.min(FLOAT_Z_MAX, merged.zIndex)),
+    }
     const next = [...state.floatingPanes]
-    next[idx] = { ...next[idx], ...patch }
-    commit({ ...state, floatingPanes: next }, { skipSyncActive: true })
+    next[idx] = nextItem
+    const isGeometryOnly =
+      patch.minimized === undefined &&
+      patch.corner === undefined &&
+      patch.tab === undefined &&
+      patch.zIndex === undefined
+    const normalized = patch.zIndex !== undefined ? normalizeFloatingZIndexes(next) : next
+    commit(
+      { ...state, floatingPanes: normalized },
+      { skipSyncActive: true, deferPersist: isGeometryOnly && !opts?.persistNow },
+    )
+  },
+
+  clampAllFloatingPanes(): void {
+    if (state.floatingPanes.length === 0) return
+    let changed = false
+    const next = state.floatingPanes.map((p) => {
+      const clamped = clampFloatingRect({ x: p.x, y: p.y, w: p.w, h: p.h })
+      if (clamped.x === p.x && clamped.y === p.y && clamped.w === p.w && clamped.h === p.h) {
+        return p
+      }
+      changed = true
+      return { ...p, ...clamped }
+    })
+    if (!changed) return
+    commit({ ...state, floatingPanes: normalizeFloatingZIndexes(next) }, { skipSyncActive: true, deferPersist: true })
   },
 
   bringFloatingToFront(id: string): void {
     const idx = state.floatingPanes.findIndex((p) => p.id === id)
     if (idx < 0) return
     const item = state.floatingPanes[idx]
-    const maxZ = state.floatingPanes.reduce((m, p) => Math.max(m, p.zIndex), floatZCounter)
-    if (item.zIndex >= maxZ && !item.minimized) return
-    floatZCounter = maxZ + 1
-    const next = [...state.floatingPanes]
-    next[idx] = { ...item, zIndex: floatZCounter, minimized: false }
-    commit({ ...state, floatingPanes: next }, { skipSyncActive: true })
+    const maxZ = state.floatingPanes.reduce((m, p) => Math.max(m, p.zIndex), FLOAT_Z_MIN)
+    const alreadyTop =
+      !item.minimized &&
+      item.zIndex >= maxZ &&
+      state.floatingPanes.filter((p) => p.zIndex === maxZ).length === 1 &&
+      item.zIndex <= FLOAT_Z_MAX
+    if (alreadyTop) return
+    const next = state.floatingPanes.map((p) =>
+      p.id === id ? { ...p, minimized: false, ...clampFloatingRect({ x: p.x, y: p.y, w: p.w, h: p.h }) } : p,
+    )
+    commit(
+      { ...state, floatingPanes: normalizeFloatingZIndexes(next, id) },
+      { skipSyncActive: true },
+    )
   },
 
   toggleMinimizeFloatingPane(id?: string): boolean {
@@ -2310,17 +2534,29 @@ export const paneStore = {
       : [...state.floatingPanes].sort((a, b) => b.zIndex - a.zIndex)[0]
     if (!target) return false
     const nextMin = !target.minimized
-    this.updateFloatingPane(target.id, {
-      minimized: nextMin,
-      zIndex: nextMin ? target.zIndex : ++floatZCounter,
-    })
+    const next = state.floatingPanes.map((p) =>
+      p.id === target.id
+        ? {
+            ...p,
+            minimized: nextMin,
+            ...(!nextMin ? clampFloatingRect({ x: p.x, y: p.y, w: p.w, h: p.h }) : {}),
+          }
+        : p,
+    )
+    commit(
+      {
+        ...state,
+        floatingPanes: nextMin ? normalizeFloatingZIndexes(next) : normalizeFloatingZIndexes(next, target.id),
+      },
+      { skipSyncActive: true },
+    )
     return true
   },
 
   dockFloatingPane(id: string): void {
     const item = state.floatingPanes.find((p) => p.id === id)
     if (!item) return
-    const nextFloating = state.floatingPanes.filter((p) => p.id !== id)
+    const nextFloating = normalizeFloatingZIndexes(state.floatingPanes.filter((p) => p.id !== id))
     const activeGid = resolveGroupId(state)
     const activeGroup = state.groups[activeGid]
     const tabSpec = { ...item.tab } as NewPaneTab
@@ -2337,7 +2573,7 @@ export const paneStore = {
   closeFloatingPane(id: string): void {
     const item = state.floatingPanes.find((p) => p.id === id)
     if (!item) return
-    const nextFloating = state.floatingPanes.filter((p) => p.id !== id)
+    const nextFloating = normalizeFloatingZIndexes(state.floatingPanes.filter((p) => p.id !== id))
     commit({ ...state, floatingPanes: nextFloating }, { skipSyncActive: true })
     cleanupClosedEphemeralTabs([item.tab], state.workspaces, state.activeWorkspaceId, state.tabs)
   },
@@ -2436,4 +2672,23 @@ export function usePaneVersion(): number {
 
 export function usePaneState(): PaneState {
   return useSyncExternalStore(subscribe, () => state, () => state)
+}
+
+// Keep floating panes inside viewport on window resize and flush debounced drag writes on pointerup / unload.
+if (typeof window !== 'undefined') {
+  let resizeClampTimer: ReturnType<typeof setTimeout> | null = null
+  window.addEventListener(
+    'resize',
+    () => {
+      if (resizeClampTimer) clearTimeout(resizeClampTimer)
+      resizeClampTimer = setTimeout(() => {
+        resizeClampTimer = null
+        paneStore.clampAllFloatingPanes()
+      }, 80)
+    },
+    { passive: true },
+  )
+  window.addEventListener('pointerup', flushPendingPersist, { passive: true })
+  window.addEventListener('pointercancel', flushPendingPersist, { passive: true })
+  window.addEventListener('beforeunload', flushPendingPersist)
 }

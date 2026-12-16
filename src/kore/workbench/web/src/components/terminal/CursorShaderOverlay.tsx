@@ -1,12 +1,17 @@
-// REX-40: Smooth interpolated cursor + Canvas2D cursor trail shader overlay
+// REX-40: Zero-re-render imperative Canvas2D cursor overlay + trail shaders
 // Modes: off | warp | sweep | comet | blaze | gradient
-// Capped at 30 FPS for ambient trail fade and automatically disabled under prefers-reduced-motion.
+// - Subscribes imperatively via CursorMetricChannel (ZERO React re-renders of TerminalView!)
+// - Renders persistent crisp custom cursor whenever cursorThickness !== 2 || cursorRounded
+//   even when cursorShader === 'off' and when idle (stops rAF at 0% CPU once settled!)
+// - Computes true 2D convex hull for warp/sweep ribbons (zero leftward bowtie inversion)
+// - Live matchMedia('(prefers-reduced-motion: reduce)') listener disables trails immediately
 import { useEffect, useRef } from 'react'
-import type { CursorMetric } from '@/lib/term/terminal'
+import type { CursorMetric, CursorMetricChannel } from '@/lib/term/terminal'
 import { cursorShaderGet, prefersReducedMotion, type CursorShaderMode } from '@/lib/term/settings'
 
 export interface CursorShaderOverlayProps {
-  cursor: CursorMetric | null
+  channel?: CursorMetricChannel
+  cursor?: CursorMetric | null
   mode?: CursorShaderMode
 }
 
@@ -18,192 +23,367 @@ interface TrailPoint {
   born: number
 }
 
-const FRAME_BUDGET_MS = 1000 / 30 // 30 FPS cap for battery efficiency (REX-33 / REX-40)
+interface Point2D {
+  x: number
+  y: number
+}
+
+const FRAME_BUDGET_MS = 1000 / 30 // 30 FPS cap for ambient trail fade (REX-33 / REX-40)
 const TRAIL_TTL_MS = 220
 
-export function CursorShaderOverlay({ cursor, mode }: CursorShaderOverlayProps) {
+// Andrew's Monotone Chain 2D convex hull of 2 rects' 8 corners -> always a clean non-inverted ribbon
+function rectPairConvexHull(
+  a: { x: number; y: number; w: number; h: number },
+  b: { x: number; y: number; w: number; h: number },
+): Point2D[] {
+  const pts: Point2D[] = [
+    { x: a.x, y: a.y },
+    { x: a.x + a.w, y: a.y },
+    { x: a.x + a.w, y: a.y + a.h },
+    { x: a.x, y: a.y + a.h },
+    { x: b.x, y: b.y },
+    { x: b.x + b.w, y: b.y },
+    { x: b.x + b.w, y: b.y + b.h },
+    { x: b.x, y: b.y + b.h },
+  ]
+  pts.sort((p1, p2) => (p1.x !== p2.x ? p1.x - p2.x : p1.y - p2.y))
+  const cross = (o: Point2D, p1: Point2D, p2: Point2D) =>
+    (p1.x - o.x) * (p2.y - o.y) - (p1.y - o.y) * (p2.x - o.x)
+
+  const lower: Point2D[] = []
+  for (const p of pts) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) {
+      lower.pop()
+    }
+    lower.push(p)
+  }
+  const upper: Point2D[] = []
+  for (let i = pts.length - 1; i >= 0; i--) {
+    const p = pts[i]
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) {
+      upper.pop()
+    }
+    upper.push(p)
+  }
+  lower.pop()
+  upper.pop()
+  return lower.concat(upper)
+}
+
+export function CursorShaderOverlay({ channel, cursor, mode }: CursorShaderOverlayProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const targetRef = useRef<CursorMetric | null>(null)
   const currentRef = useRef<{ x: number; y: number; w: number; h: number } | null>(null)
   const trailRef = useRef<TrailPoint[]>([])
   const rafRef = useRef<number>(0)
   const lastDrawRef = useRef<number>(0)
-
-  const activeMode = mode ?? cursorShaderGet()
-  const reduced = prefersReducedMotion()
-  const enabled = activeMode !== 'off' && !reduced
+  const reducedRef = useRef<boolean>(prefersReducedMotion())
+  const modeOverrideRef = useRef<CursorShaderMode | undefined>(mode)
+  const pushMetricRef = useRef<(next: CursorMetric | null) => void>(() => {})
 
   useEffect(() => {
-    if (!enabled) {
-      trailRef.current = []
+    modeOverrideRef.current = mode
+  }, [mode])
+
+  useEffect(() => {
+    const clearCanvas = () => {
       const c = canvasRef.current
-      if (c) {
-        const ctx = c.getContext('2d')
-        ctx?.clearRect(0, 0, c.width, c.height)
-      }
-      return
-    }
-    if (!cursor || !cursor.visible) {
-      targetRef.current = cursor
-      return
+      if (!c) return
+      const ctx = c.getContext('2d')
+      ctx?.clearRect(0, 0, c.width, c.height)
     }
 
-    const prev = targetRef.current
-    targetRef.current = cursor
-    const moved =
-      !prev ||
-      Math.abs(prev.x - cursor.x) > 0.5 ||
-      Math.abs(prev.y - cursor.y) > 0.5
-
-    if (moved) {
-      const now = performance.now()
-      if (!currentRef.current) {
-        currentRef.current = { x: cursor.x, y: cursor.y, w: cursor.width, h: cursor.height }
-      } else {
-        trailRef.current.push({
-          x: currentRef.current.x,
-          y: currentRef.current.y,
-          w: currentRef.current.w,
-          h: currentRef.current.h,
-          born: now,
-        })
-        if (trailRef.current.length > 14) {
-          trailRef.current.splice(0, trailRef.current.length - 14)
-        }
-      }
-      startLoop()
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cursor, enabled, activeMode])
-
-  useEffect(() => {
-    return () => {
-      if (rafRef.current) cancelAnimationFrame(rafRef.current)
+    const drawFrame = (now: number, immediate = false) => {
       rafRef.current = 0
-    }
-  }, [])
+      const canvas = canvasRef.current
+      const target = targetRef.current
+      if (!canvas) return
+      if (!target || !target.visible) {
+        trailRef.current = []
+        clearCanvas()
+        return
+      }
 
-  function drawFrame(now: number) {
-    rafRef.current = 0
-    const canvas = canvasRef.current
-    const target = targetRef.current
-    if (!canvas || !target || !enabled) return
+      const activeMode = modeOverrideRef.current ?? target.shader ?? cursorShaderGet()
+      const trailEnabled = activeMode !== 'off' && !reducedRef.current
+      const hasCustomCursor = target.thickness !== 2 || target.rounded
 
-    // Cap ambient animation frame rate to 30 FPS
-    if (now - lastDrawRef.current < FRAME_BUDGET_MS) {
-      rafRef.current = requestAnimationFrame(drawFrame)
-      return
-    }
-    lastDrawRef.current = now
+      if (!trailEnabled && !hasCustomCursor) {
+        trailRef.current = []
+        clearCanvas()
+        return
+      }
 
-    const parent = canvas.parentElement
-    if (!parent) return
-    const dpr = Math.min(window.devicePixelRatio || 1, 2)
-    const cw = Math.max(1, Math.floor(parent.clientWidth))
-    const ch = Math.max(1, Math.floor(parent.clientHeight))
-    if (canvas.width !== Math.floor(cw * dpr) || canvas.height !== Math.floor(ch * dpr)) {
-      canvas.width = Math.floor(cw * dpr)
-      canvas.height = Math.floor(ch * dpr)
-    }
+      // Cap ambient animation frame rate to 30 FPS (skip budget check for immediate static paint)
+      if (!immediate && now - lastDrawRef.current < FRAME_BUDGET_MS) {
+        rafRef.current = requestAnimationFrame((ts) => drawFrame(ts))
+        return
+      }
+      lastDrawRef.current = now
 
-    const ctx = canvas.getContext('2d')
-    if (!ctx) return
-    ctx.save()
-    ctx.scale(dpr, dpr)
-    ctx.clearRect(0, 0, cw, ch)
+      const parent = canvas.parentElement
+      if (!parent) return
+      const dpr = Math.min(window.devicePixelRatio || 1, 3)
+      const cw = Math.max(1, Math.floor(parent.clientWidth))
+      const ch = Math.max(1, Math.floor(parent.clientHeight))
+      const wantW = Math.floor(cw * dpr)
+      const wantH = Math.floor(ch * dpr)
+      if (canvas.width !== wantW || canvas.height !== wantH) {
+        canvas.width = wantW
+        canvas.height = wantH
+      }
 
-    const cur = currentRef.current ?? {
-      x: target.x,
-      y: target.y,
-      w: target.width,
-      h: target.height,
-    }
-    // Smooth exponential interpolation toward target cell
-    const dx = target.x - cur.x
-    const dy = target.y - cur.y
-    cur.x += dx * 0.42
-    cur.y += dy * 0.42
-    cur.w = target.width
-    cur.h = target.height
-    currentRef.current = cur
+      const ctx = canvas.getContext('2d')
+      if (!ctx) return
+      ctx.save()
+      ctx.scale(dpr, dpr)
+      ctx.clearRect(0, 0, cw, ch)
 
-    // Prune expired trail points
-    const alive: TrailPoint[] = []
-    for (const pt of trailRef.current) {
-      if (now - pt.born < TRAIL_TTL_MS) alive.push(pt)
-    }
-    trailRef.current = alive
+      const cur = currentRef.current ?? {
+        x: target.x,
+        y: target.y,
+        w: target.width,
+        h: target.height,
+      }
+      let dx = target.x - cur.x
+      let dy = target.y - cur.y
+      if (trailEnabled) {
+        cur.x += dx * 0.42
+        cur.y += dy * 0.42
+        dx = target.x - cur.x
+        dy = target.y - cur.y
+      } else {
+        cur.x = target.x
+        cur.y = target.y
+        dx = 0
+        dy = 0
+      }
+      cur.w = target.width
+      cur.h = target.height
+      currentRef.current = cur
 
-    const color = target.color || '#ffcb6b'
-    const radius = target.rounded ? Math.min(3, Math.max(1.5, target.thickness)) : 0
+      // Prune expired trail points
+      const alive: TrailPoint[] = []
+      if (trailEnabled) {
+        for (const pt of trailRef.current) {
+          if (now - pt.born < TRAIL_TTL_MS) alive.push(pt)
+        }
+      }
+      trailRef.current = alive
 
-    if (alive.length > 0 && target.visible) {
-      if (activeMode === 'warp' || activeMode === 'sweep') {
-        const tail = alive[0]
-        const age = Math.min(1, (now - tail.born) / TRAIL_TTL_MS)
-        const alpha = (1 - age) * (activeMode === 'warp' ? 0.34 : 0.28)
-        const grad = ctx.createLinearGradient(tail.x, tail.y, cur.x, cur.y)
-        grad.addColorStop(0, 'rgba(255,255,255,0)')
-        grad.addColorStop(1, color)
-        ctx.globalAlpha = alpha
-        ctx.fillStyle = grad
-        ctx.beginPath()
-        ctx.moveTo(tail.x, tail.y)
-        ctx.lineTo(cur.x + cur.w, cur.y)
-        ctx.lineTo(cur.x + cur.w, cur.y + cur.h)
-        ctx.lineTo(tail.x, tail.y + tail.h)
-        ctx.closePath()
-        ctx.fill()
-      } else if (activeMode === 'comet' || activeMode === 'blaze' || activeMode === 'gradient') {
-        for (let i = 0; i < alive.length; i++) {
-          const pt = alive[i]
-          const age = Math.min(1, (now - pt.born) / TRAIL_TTL_MS)
-          const t = 1 - age
-          ctx.globalAlpha = t * 0.32
-          if (activeMode === 'blaze') {
-            ctx.fillStyle = age < 0.4 ? '#fbbf24' : '#f97316'
-          } else if (activeMode === 'gradient') {
-            const hue = (200 + i * 18) % 360
-            ctx.fillStyle = `hsl(${hue}, 90%, 68%)`
-          } else {
-            ctx.fillStyle = color
+      const color = target.color || '#ffcb6b'
+      const thickness = Math.max(0.5, Math.min(3, target.thickness))
+      const radius = target.rounded ? Math.min(3.5, Math.max(2, thickness + 0.5)) : 0
+
+      // 1. Optional shader trail while moving
+      if (trailEnabled && alive.length > 0) {
+        if (activeMode === 'warp' || activeMode === 'sweep') {
+          const tail = alive[0]
+          const age = Math.min(1, (now - tail.born) / TRAIL_TTL_MS)
+          const alpha = (1 - age) * (activeMode === 'warp' ? 0.34 : 0.28)
+          const grad = ctx.createLinearGradient(
+            tail.x + tail.w / 2,
+            tail.y + tail.h / 2,
+            cur.x + cur.w / 2,
+            cur.y + cur.h / 2,
+          )
+          grad.addColorStop(0, 'rgba(255,255,255,0)')
+          grad.addColorStop(1, color)
+          const hull = rectPairConvexHull(tail, cur)
+          if (hull.length >= 3) {
+            ctx.globalAlpha = alpha
+            ctx.fillStyle = grad
+            ctx.beginPath()
+            ctx.moveTo(hull[0].x, hull[0].y)
+            for (let i = 1; i < hull.length; i++) {
+              ctx.lineTo(hull[i].x, hull[i].y)
+            }
+            ctx.closePath()
+            ctx.fill()
           }
-          const scale = activeMode === 'comet' ? 0.4 + 0.6 * t : 0.7 + 0.3 * t
-          const w = pt.w * scale
-          const h = pt.h * scale
-          const ox = pt.x + (pt.w - w) / 2
-          const oy = pt.y + (pt.h - h) / 2
-          drawRoundedRect(ctx, ox, oy, w, h, radius)
-          ctx.fill()
+        } else if (activeMode === 'comet' || activeMode === 'blaze' || activeMode === 'gradient') {
+          for (let i = 0; i < alive.length; i++) {
+            const pt = alive[i]
+            const age = Math.min(1, (now - pt.born) / TRAIL_TTL_MS)
+            const t = 1 - age
+            ctx.globalAlpha = t * 0.32
+            if (activeMode === 'blaze') {
+              ctx.fillStyle = age < 0.4 ? '#fbbf24' : '#f97316'
+            } else if (activeMode === 'gradient') {
+              const hue = (200 + i * 18) % 360
+              ctx.fillStyle = `hsl(${hue}, 90%, 68%)`
+            } else {
+              ctx.fillStyle = color
+            }
+            const scale = activeMode === 'comet' ? 0.4 + 0.6 * t : 0.7 + 0.3 * t
+            const w = pt.w * scale
+            const h = pt.h * scale
+            const ox = pt.x + (pt.w - w) / 2
+            const oy = pt.y + (pt.h - h) / 2
+            drawRoundedRect(ctx, ox, oy, w, h, radius)
+            ctx.fill()
+          }
         }
       }
 
-      // Accent head highlight matching cursor thickness
-      ctx.globalAlpha = 0.45
-      ctx.strokeStyle = color
-      ctx.lineWidth = Math.max(0.5, Math.min(3, target.thickness))
-      drawRoundedRect(ctx, cur.x, cur.y, cur.w, cur.h, radius)
-      ctx.stroke()
+      // 2. Persistent crisp cursor head whenever custom thickness/rounded is active (even idle & shader='off'!)
+      //    or while a shader trail is active.
+      if (hasCustomCursor || (trailEnabled && alive.length > 0)) {
+        const inset = Math.min(thickness / 2, cur.w / 4, cur.h / 4)
+        ctx.globalAlpha = hasCustomCursor ? 0.92 : 0.55
+        ctx.strokeStyle = color
+        ctx.lineWidth = thickness
+        drawRoundedRect(
+          ctx,
+          cur.x + inset,
+          cur.y + inset,
+          Math.max(1, cur.w - inset * 2),
+          Math.max(1, cur.h - inset * 2),
+          radius,
+        )
+        ctx.stroke()
+      }
+
+      ctx.restore()
+
+      const stillMoving =
+        trailEnabled && (Math.abs(dx) > 0.35 || Math.abs(dy) > 0.35 || trailRef.current.length > 0)
+      if (stillMoving) {
+        rafRef.current = requestAnimationFrame((ts) => drawFrame(ts))
+      } else {
+        cur.x = target.x
+        cur.y = target.y
+      }
     }
 
-    ctx.restore()
+    const handleMetric = (next: CursorMetric | null) => {
+      const prev = targetRef.current
+      targetRef.current = next
 
-    const stillMoving = Math.abs(dx) > 0.35 || Math.abs(dy) > 0.35 || trailRef.current.length > 0
-    if (stillMoving) {
-      rafRef.current = requestAnimationFrame(drawFrame)
-    } else {
-      cur.x = target.x
-      cur.y = target.y
+      if (!next || !next.visible) {
+        trailRef.current = []
+        if (rafRef.current) {
+          cancelAnimationFrame(rafRef.current)
+          rafRef.current = 0
+        }
+        clearCanvas()
+        return
+      }
+
+      const activeMode = modeOverrideRef.current ?? next.shader ?? cursorShaderGet()
+      const trailEnabled = activeMode !== 'off' && !reducedRef.current
+      const hasCustomCursor = next.thickness !== 2 || next.rounded
+
+      if (!trailEnabled && !hasCustomCursor) {
+        trailRef.current = []
+        if (rafRef.current) {
+          cancelAnimationFrame(rafRef.current)
+          rafRef.current = 0
+        }
+        clearCanvas()
+        return
+      }
+
+      const moved =
+        !prev ||
+        Math.abs(prev.x - next.x) > 0.5 ||
+        Math.abs(prev.y - next.y) > 0.5
+
+      if (moved) {
+        const now = performance.now()
+        if (!currentRef.current || !trailEnabled) {
+          currentRef.current = { x: next.x, y: next.y, w: next.width, h: next.height }
+        } else {
+          trailRef.current.push({
+            x: currentRef.current.x,
+            y: currentRef.current.y,
+            w: currentRef.current.w,
+            h: currentRef.current.h,
+            born: now,
+          })
+          if (trailRef.current.length > 14) {
+            trailRef.current.splice(0, trailRef.current.length - 14)
+          }
+        }
+      }
+
+      if (trailEnabled && moved) {
+        if (!rafRef.current) {
+          rafRef.current = requestAnimationFrame((ts) => drawFrame(ts))
+        }
+      } else if (!rafRef.current) {
+        // Static repaint (0 ongoing rAF loops!)
+        rafRef.current = requestAnimationFrame((ts) => drawFrame(ts, true))
+      }
     }
-  }
 
-  function startLoop() {
-    if (!rafRef.current && enabled) {
-      rafRef.current = requestAnimationFrame(drawFrame)
+    pushMetricRef.current = handleMetric
+    const unsubChannel = channel ? channel.subscribe(handleMetric) : undefined
+
+    // Immediately clear canvas & reset trail/interpolated cursor on container resize so
+    // no stale ghost hollow cursor box ever lingers after dock switches or drawer resizes.
+    let ro: ResizeObserver | null = null
+    const parentEl = canvasRef.current?.parentElement
+    if (parentEl && typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => {
+        if (rafRef.current) {
+          cancelAnimationFrame(rafRef.current)
+          rafRef.current = 0
+        }
+        trailRef.current = []
+        currentRef.current = null
+        targetRef.current = null
+        const c = canvasRef.current
+        if (c) {
+          const dpr = Math.min(window.devicePixelRatio || 1, 3)
+          const wantW = Math.max(1, Math.floor(parentEl.clientWidth * dpr))
+          const wantH = Math.max(1, Math.floor(parentEl.clientHeight * dpr))
+          if (c.width !== wantW || c.height !== wantH) {
+            c.width = wantW
+            c.height = wantH
+          } else {
+            clearCanvas()
+          }
+        }
+      })
+      ro.observe(parentEl)
     }
-  }
 
-  if (!enabled) return null
+    // Live prefers-reduced-motion media query listener
+    let mq: MediaQueryList | null = null
+    const onMqChange = () => {
+      if (!mq) return
+      reducedRef.current = mq.matches
+      if (mq.matches) {
+        trailRef.current = []
+        if (rafRef.current) {
+          cancelAnimationFrame(rafRef.current)
+          rafRef.current = 0
+        }
+      }
+      drawFrame(performance.now(), true)
+    }
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      mq = window.matchMedia('(prefers-reduced-motion: reduce)')
+      mq.addEventListener('change', onMqChange)
+    }
+
+    return () => {
+      unsubChannel?.()
+      ro?.disconnect()
+      mq?.removeEventListener('change', onMqChange)
+      if (rafRef.current) {
+        cancelAnimationFrame(rafRef.current)
+        rafRef.current = 0
+      }
+    }
+  }, [channel])
+
+  // Backward-compatible prop support when `cursor` prop is passed directly
+  useEffect(() => {
+    if (channel) return
+    pushMetricRef.current(cursor ?? null)
+  }, [channel, cursor, mode])
 
   return (
     <canvas

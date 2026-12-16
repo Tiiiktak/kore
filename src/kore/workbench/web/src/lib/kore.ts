@@ -8,6 +8,7 @@ export const STATE_LABEL: Record<string, string> = {
   done: '刚完成',
   idle: '空闲',
   tmux_only: 'Claude 未运行',
+  error: '异常',
   dead: '已断开',
 }
 export const stateLabel = (st: string) => STATE_LABEL[st] || st || ''

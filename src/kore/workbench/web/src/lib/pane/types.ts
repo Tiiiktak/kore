@@ -78,7 +78,15 @@ export type DropZone = 'left' | 'right' | 'top' | 'bottom' | 'center'
 
 export type PaneSplitNode =
   | { type: 'group'; groupId: string }
-  | { type: 'split'; id: string; dir: SplitDir; ratio: number; a: PaneSplitNode; b: PaneSplitNode }
+  | {
+      type: 'split'
+      id: string
+      dir: SplitDir
+      ratio: number
+      manualRatio?: boolean
+      a: PaneSplitNode
+      b: PaneSplitNode
+    }
 
 export type MainShellMode = 'workbench' | 'overview'
 
@@ -142,6 +150,7 @@ export interface PaneState {
   chromeVisibility: ChromeVisibility
   paneHeaderVisibility: ChromeVisibility
   density: LayoutDensity
+  autoBalance: boolean
   fillProgramColors: FillProgramColorsMode
   fillIncludeHeader: boolean
   floatingPanes: FloatingPaneItem[]

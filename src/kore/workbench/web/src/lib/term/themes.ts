@@ -60,7 +60,7 @@ const BUILTIN_DEFS: readonly CompactThemeDef[] = [
      '#52574f', '#f07f88', '#aed48e', '#f2cf8d', '#7cc0ff', '#d68fee', '#6ec9d4', '#f5f5f2'],
   ],
   [
-    'merino-light', 'Merino Light', 'light', '#f5f5f4', '#1c1e1a', '#2c5e3b', '#d8e3db',
+    'merino-light', 'Merino Light', 'light', '#f6f4ef', '#1c1e1a', '#2c5e3b', '#d8e3db',
     ['#1c1e1a', '#b8322a', '#2d6a3e', '#946200', '#1d5fa3', '#7c3f99', '#166e75', '#d6d6d0',
      '#63675f', '#d13d34', '#39804d', '#ad7400', '#2772c2', '#9450b5', '#1d858e', '#ffffff'],
   ],
@@ -100,7 +100,7 @@ const BUILTIN_DEFS: readonly CompactThemeDef[] = [
      '#626880', '#e78284', '#a6d189', '#e5c890', '#8caaee', '#f4b8e4', '#81c8be', '#a5adce'],
   ],
   [
-    'catppuccin-latte', 'Catppuccin Latte', 'light', '#eff1f5', '#4c4f69', '#dc8a78', '#acb0be',
+    'catppuccin-latte', 'Catppuccin Latte', 'light', '#eff1f5', '#4c4f69', '#b55644', '#acb0be',
     ['#5c5f77', '#d20f39', '#40a02b', '#df8e1d', '#1e66f5', '#ea76cb', '#179299', '#acb0be',
      '#6c6f85', '#d20f39', '#40a02b', '#df8e1d', '#1e66f5', '#ea76cb', '#179299', '#bcc0cc'],
   ],
@@ -150,17 +150,17 @@ const BUILTIN_DEFS: readonly CompactThemeDef[] = [
      '#002b36', '#cb4b16', '#586e75', '#657b83', '#839496', '#6c71c4', '#93a1a1', '#fdf6e3'],
   ],
   [
-    'rose-pine', 'Rose Pine', 'dark', '#191724', '#e0def4', '#524f67', '#2a283e',
+    'rose-pine', 'Rose Pine', 'dark', '#191724', '#e0def4', '#908caa', '#2a283e',
     ['#26233a', '#eb6f92', '#31748f', '#f6c177', '#9ccfd8', '#c4a7e7', '#ebbcba', '#e0def4',
      '#6e6a86', '#eb6f92', '#31748f', '#f6c177', '#9ccfd8', '#c4a7e7', '#ebbcba', '#e0def4'],
   ],
   [
-    'rose-pine-moon', 'Rose Pine Moon', 'dark', '#232136', '#e0def4', '#56526e', '#393552',
+    'rose-pine-moon', 'Rose Pine Moon', 'dark', '#232136', '#e0def4', '#908caa', '#393552',
     ['#393552', '#eb6f92', '#3e8fb0', '#f6c177', '#9ccfd8', '#c4a7e7', '#ea9a97', '#e0def4',
      '#6e6a86', '#eb6f92', '#3e8fb0', '#f6c177', '#9ccfd8', '#c4a7e7', '#ea9a97', '#e0def4'],
   ],
   [
-    'rose-pine-dawn', 'Rose Pine Dawn', 'light', '#faf4ed', '#575279', '#cecacd', '#dfdad9',
+    'rose-pine-dawn', 'Rose Pine Dawn', 'light', '#faf4ed', '#575279', '#797593', '#dfdad9',
     ['#f2e9e1', '#b4637a', '#286983', '#ea9d34', '#56949f', '#907aa9', '#d7827e', '#575279',
      '#9893a5', '#b4637a', '#286983', '#ea9d34', '#56949f', '#907aa9', '#d7827e', '#575279'],
   ],
@@ -200,7 +200,7 @@ const BUILTIN_DEFS: readonly CompactThemeDef[] = [
      '#686868', '#f28779', '#bae67e', '#ffd580', '#73d0ff', '#d4bfff', '#95e6cb', '#ffffff'],
   ],
   [
-    'ayu-light', 'Ayu Light', 'light', '#fafafa', '#5c6166', '#ff9940', '#d1e4f4',
+    'ayu-light', 'Ayu Light', 'light', '#fafafa', '#5c6166', '#cc6600', '#d1e4f4',
     ['#000000', '#f07171', '#86b300', '#f2ae49', '#399ee6', '#a37acc', '#4cbf99', '#c7c7c7',
      '#686868', '#f51818', '#6cbf00', '#e69d00', '#2b88d8', '#8d5ec2', '#2aa889', '#5c6166'],
   ],
@@ -323,6 +323,14 @@ export function listThemes(): TerminalThemeMeta[] {
   return [...BUILTIN_THEMES, ...loadCustomThemes()]
 }
 
+export function deleteCustomTheme(id: string): boolean {
+  const existing = loadCustomThemes()
+  const next = existing.filter((t) => t.id !== id)
+  if (next.length === existing.length) return false
+  saveCustomThemes(next)
+  return true
+}
+
 export function getThemeById(
   id: string,
   resolvedMode: 'light' | 'dark' = 'dark',
@@ -438,15 +446,22 @@ export function resolveXtermTheme(
   const minContrast = opts.minContrast ?? 4.5
   const meta = getThemeById(themeId, resolvedMode)
   const p = { ...meta.palette }
-  if (themeId === 'auto' && opts.termBgOverride) {
-    p.background = opts.termBgOverride
-    p.cursorAccent = opts.termBgOverride
+  // Only allow termBgOverride when its polarity matches the resolved theme's appearance,
+  // so a dark CSS `--term-bg` can NEVER corrupt Light Mode `auto` (`merino-light`).
+  if (themeId === 'auto' && opts.termBgOverride && parseHexColor(opts.termBgOverride)) {
+    const overrideIsLight = relativeLuminance(opts.termBgOverride) > 0.45
+    if (overrideIsLight === (meta.appearance === 'light')) {
+      p.background = opts.termBgOverride
+      p.cursorAccent = opts.termBgOverride
+    }
   }
 
   const bg = p.background
   const adjusted: TerminalPalette = {
     ...p,
     foreground: adjustColorForContrast(p.foreground, bg, minContrast),
+    cursor: adjustColorForContrast(p.cursor, bg, Math.max(3.2, Math.min(minContrast, 4.5))),
+    cursorAccent: bg,
     black: adjustColorForContrast(p.black, bg, Math.min(minContrast, 2.5)),
     red: adjustColorForContrast(p.red, bg, minContrast),
     green: adjustColorForContrast(p.green, bg, minContrast),
@@ -466,6 +481,70 @@ export function resolveXtermTheme(
   }
 
   return { meta, xtermTheme: adjusted }
+}
+
+function detectResolvedAppearance(): 'light' | 'dark' {
+  try {
+    if (typeof document !== 'undefined') {
+      return document.documentElement.classList.contains('dark') ? 'dark' : 'light'
+    }
+    const stored = typeof localStorage !== 'undefined' ? localStorage.getItem('kore.theme') : null
+    if (stored === 'dark' || stored === 'light') return stored
+    if (typeof matchMedia === 'function' && matchMedia('(prefers-color-scheme: dark)').matches) {
+      return 'dark'
+    }
+  } catch {
+    /* ignore */
+  }
+  return 'dark'
+}
+
+export function syncTermCssVarsFromTheme(
+  themeId?: string,
+  resolvedMode?: 'light' | 'dark',
+  minContrast?: number,
+): TerminalThemeMeta {
+  let effectiveId = themeId
+  if (!effectiveId) {
+    try {
+      effectiveId = localStorage.getItem('kore.term.themeId') || 'auto'
+    } catch {
+      effectiveId = 'auto'
+    }
+  }
+  let effectiveContrast = minContrast
+  if (effectiveContrast === undefined) {
+    try {
+      const raw = localStorage.getItem('kore.term.minContrast')
+      const parsed = raw !== null ? parseFloat(raw) : 4.5
+      effectiveContrast = Number.isFinite(parsed) ? Math.max(1, Math.min(21, parsed)) : 4.5
+    } catch {
+      effectiveContrast = 4.5
+    }
+  }
+  const effectiveMode = resolvedMode ?? detectResolvedAppearance()
+  const { meta, xtermTheme } = resolveXtermTheme(effectiveId, {
+    resolvedMode: effectiveMode,
+    minContrast: effectiveContrast,
+  })
+  const bg = xtermTheme.background || meta.palette.background
+  const fg = xtermTheme.foreground || meta.palette.foreground
+  const cursor = xtermTheme.cursor || meta.palette.cursor
+  const tone: 'light' | 'dark' = relativeLuminance(bg) > 0.45 ? 'light' : 'dark'
+
+  if (typeof document !== 'undefined') {
+    const root = document.documentElement
+    root.style.setProperty('--term-bg', bg)
+    root.style.setProperty('--term-fg', fg)
+    root.style.setProperty('--term-cursor', cursor)
+    root.style.setProperty(
+      '--term-sheen',
+      tone === 'light' ? 'rgba(20, 20, 28, 0.22)' : 'rgba(255, 255, 255, 0.28)',
+    )
+    root.setAttribute('data-term-tone', tone)
+    root.setAttribute('data-term-appearance', tone)
+  }
+  return meta
 }
 
 // --- Force Theme Palette ANSI Remapper (REX-40) ------------------------------------------
@@ -514,11 +593,14 @@ function nearestPaletteIndex(rgb: Rgb, paletteRgbs: Rgb[]): number {
 
 const SGR_RE = new RegExp(String.fromCharCode(0x1b) + '\\[([0-9;:]*)m', 'g')
 
-// Rewrites SGR 256-color (38;5;N / 48;5;N) and truecolor (38;2;R;G;B / 48;2;R;G;B) into
+// Rewrites SGR 256-color (38;5;N / 48;5;N / 38:5:N / 48:5:N) and truecolor
+// (38;2;R;G;B / 48;2;R;G;B / 38:2::R:G:B / 38:2:R:G:B / 48:2::R:G:B) into
 // the active theme's 16-color palette with contrast enforcement.
 export function remapAnsiToThemePalette(text: string, theme: TerminalThemeMeta): string {
   if (!text.includes('\x1b[')) return text
   const paletteRgbs = ANSI_KEYS.map((k) => parseHexColor(theme.palette[k]) ?? { r: 128, g: 128, b: 128 })
+  const encodeIdx = (isFg: boolean, idx: number) =>
+    String((isFg ? (idx < 8 ? 30 : 90) : idx < 8 ? 40 : 100) + (idx % 8))
 
   return text.replace(SGR_RE, (full, paramsStr: string) => {
     if (!paramsStr.includes('38') && !paramsStr.includes('48')) return full
@@ -527,6 +609,35 @@ export function remapAnsiToThemePalette(text: string, theme: TerminalThemeMeta):
     let i = 0
     while (i < tokens.length) {
       const code = tokens[i]
+      // ISO-8613-6 colon-separated subparameters: 38:5:N, 38:2:R:G:B, 38:2:<cs>:R:G:B (e.g. 38:2::R:G:B)
+      if (code.includes(':')) {
+        const sub = code.split(':')
+        if (sub[0] === '38' || sub[0] === '48') {
+          const isFg = sub[0] === '38'
+          const mode = sub[1]
+          if (mode === '5' && sub.length >= 3) {
+            const n = parseInt(sub[2], 10)
+            if (Number.isFinite(n) && n >= 0 && n <= 255) {
+              const idx = n < 16 ? n : nearestPaletteIndex(xterm256ToRgb(n), paletteRgbs)
+              out.push(encodeIdx(isFg, idx))
+              i += 1
+              continue
+            }
+          } else if (mode === '2' && sub.length >= 5) {
+            // 38:2::R:G:B (length >= 6, index 2 is optional colorspace id) or 38:2:R:G:B (length === 5)
+            const offset = sub.length >= 6 ? 3 : 2
+            const r = parseInt(sub[offset], 10)
+            const g = parseInt(sub[offset + 1], 10)
+            const b = parseInt(sub[offset + 2], 10)
+            if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+              const idx = nearestPaletteIndex({ r, g, b }, paletteRgbs)
+              out.push(encodeIdx(isFg, idx))
+              i += 1
+              continue
+            }
+          }
+        }
+      }
       if ((code === '38' || code === '48') && i + 1 < tokens.length) {
         const isFg = code === '38'
         const mode = tokens[i + 1]
@@ -534,19 +645,25 @@ export function remapAnsiToThemePalette(text: string, theme: TerminalThemeMeta):
           const n = parseInt(tokens[i + 2], 10)
           if (Number.isFinite(n) && n >= 0 && n <= 255) {
             const idx = n < 16 ? n : nearestPaletteIndex(xterm256ToRgb(n), paletteRgbs)
-            out.push(String((isFg ? (idx < 8 ? 30 : 90) : idx < 8 ? 40 : 100) + (idx % 8)))
+            out.push(encodeIdx(isFg, idx))
             i += 3
             continue
           }
-        } else if (mode === '2' && i + 4 < tokens.length) {
-          const r = parseInt(tokens[i + 2], 10)
-          const g = parseInt(tokens[i + 3], 10)
-          const b = parseInt(tokens[i + 4], 10)
-          if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
-            const idx = nearestPaletteIndex({ r, g, b }, paletteRgbs)
-            out.push(String((isFg ? (idx < 8 ? 30 : 90) : idx < 8 ? 40 : 100) + (idx % 8)))
-            i += 5
-            continue
+        } else if (mode === '2') {
+          // Handle both 38;2;R;G;B and 38;2;;R;G;B (empty colorspace slot)
+          const hasEmptyCs = tokens[i + 2] === '' && i + 5 < tokens.length
+          const off = hasEmptyCs ? i + 3 : i + 2
+          const step = hasEmptyCs ? 6 : 5
+          if (off + 2 < tokens.length) {
+            const r = parseInt(tokens[off], 10)
+            const g = parseInt(tokens[off + 1], 10)
+            const b = parseInt(tokens[off + 2], 10)
+            if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+              const idx = nearestPaletteIndex({ r, g, b }, paletteRgbs)
+              out.push(encodeIdx(isFg, idx))
+              i += step
+              continue
+            }
           }
         }
       }

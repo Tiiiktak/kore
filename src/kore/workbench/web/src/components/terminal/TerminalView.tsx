@@ -13,10 +13,12 @@ import { Copy, MessageSquareQuote, ShieldAlert, Upload, X } from 'lucide-react'
 import { toast } from 'sonner'
 import '@xterm/xterm/css/xterm.css'
 import {
+  createCursorMetricChannel,
   createKoreTerminal,
+  getLastFocusedTerminalWinId,
   type CopyBlockOverlay,
   type CopySheenRect,
-  type CursorMetric,
+  type CursorMetricChannel,
   type KoreTerminal,
   type Osc52Request,
   type WaitingState,
@@ -24,11 +26,11 @@ import {
 import type { ActivityRecord } from '@/lib/term/binary-wire'
 import type { CopyModeState } from '@/lib/term/copy-mode'
 import { initAudioBridge } from '@/lib/term/audio-bridge'
-import { cursorShaderGet } from '@/lib/term/settings'
 import { kws } from '@/lib/term/kws'
 import { TOKEN } from '@/lib/api'
 import { withBase } from '@/lib/base'
-import { MobileInput } from './MobileInput'
+import { cn } from '@/lib/utils'
+import { MobileInput, type UploadFilesResult } from './MobileInput'
 import { TerminalSearchBar } from './TerminalSearchBar'
 import { WaitingCover } from './WaitingCover'
 import { CursorShaderOverlay } from './CursorShaderOverlay'
@@ -204,10 +206,20 @@ export function TerminalView({
   const [copyModeState, setCopyModeState] = useState<CopyModeState | null>(null)
   const [copyBlockRect, setCopyBlockRect] = useState<CopyBlockOverlay | null>(null)
   const [osc52Req, setOsc52Req] = useState<Osc52Request | null>(null)
-  const [cursorMetric, setCursorMetric] = useState<CursorMetric | null>(null)
   const [sheenRect, setSheenRect] = useState<CopySheenRect | null>(null)
   const [dragOver, setDragOver] = useState(false)
   const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null)
+  const [hasProgramBg, setHasProgramBg] = useState(false)
+
+  // Imperative zero-re-render cursor channel for CursorShaderOverlay (REX-40 perf fix!)
+  const cursorChannelRef = useRef<CursorMetricChannel | null>(null)
+  if (!cursorChannelRef.current) {
+    cursorChannelRef.current = createCursorMetricChannel()
+  }
+  const onProgramBgChangeRef = useRef(onProgramBgChange)
+  onProgramBgChangeRef.current = onProgramBgChange
+  const onActivityEventRef = useRef(onActivityEvent)
+  onActivityEventRef.current = onActivityEvent
 
   const kbInset = useKeyboardInset()
   const sheenTimerRef = useRef<ReturnType<typeof setTimeout> | 0>(0)
@@ -229,6 +241,9 @@ export function TerminalView({
     setCopyModeState(null)
     setCopyBlockRect(null)
     setOsc52Req(null)
+    setHasProgramBg(false)
+    onProgramBgChangeRef.current?.(null)
+    cursorChannelRef.current?.push(null)
 
     const engine = createKoreTerminal(
       host,
@@ -243,10 +258,16 @@ export function TerminalView({
         onQueuedCount: setQueuedChars,
         onCopyModeChange: (st) => setCopyModeState(st.active ? st : null),
         onCopyBlockOverlay: setCopyBlockRect,
-        onProgramBgChange,
-        onActivityEvent,
+        onProgramBgChange: (bg) => {
+          setHasProgramBg(Boolean(bg))
+          onProgramBgChangeRef.current?.(bg)
+        },
+        onActivityEvent: (recs) => onActivityEventRef.current?.(recs),
         onOsc52Prompt: setOsc52Req,
-        onCursorChange: setCursorMetric,
+        onCursorChange: (metric) => {
+          // Imperative push directly to canvas overlay -> ZERO React re-renders of TerminalView!
+          cursorChannelRef.current?.push(metric)
+        },
         onSearchResults: setSearchMatch,
         onCopySheen: (rect) => {
           setSheenRect(rect)
@@ -281,6 +302,8 @@ export function TerminalView({
         sheenTimerRef.current = 0
       }
       ro.disconnect()
+      onProgramBgChangeRef.current?.(null)
+      cursorChannelRef.current?.push(null)
       engine.dispose()
       engineRef.current = null
     }
@@ -298,10 +321,12 @@ export function TerminalView({
     engineRef.current?.setVisible(visible)
   }, [visible])
 
-  // §6.3 Cross-Pane CustomEvents: search, copy mode, insert-text
+  // §6.3 Cross-Pane CustomEvents: search, copy mode, insert-text (works in docked, Floating, & QuickTerminal!)
   useEffect(() => {
     const matchesTarget = (detail?: { winId?: string }) =>
-      detail?.winId ? detail.winId === winId : focusedRef.current
+      detail?.winId
+        ? detail.winId === winId
+        : focusedRef.current || getLastFocusedTerminalWinId() === winId
 
     const onSearchOpen = (ev: Event) => {
       const detail = (ev as CustomEvent<{ winId?: string }>).detail
@@ -312,9 +337,17 @@ export function TerminalView({
       if (matchesTarget(detail)) engineRef.current?.toggleCopyMode()
     }
     const onInsertText = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ text?: string; winId?: string }>).detail
-      if (detail?.text && writableRef.current && matchesTarget(detail)) {
-        engineRef.current?.send(detail.text)
+      const detail = (ev as CustomEvent<{ text?: string; winId?: string; handled?: boolean }>).detail
+      if (!detail || detail.handled || !detail.text || !writableRef.current) return
+      if (!matchesTarget(detail)) return
+      const ok = engineRef.current?.insertText(detail.text) ?? false
+      if (ok) {
+        detail.handled = true
+        window.dispatchEvent(
+          new CustomEvent('kore:term-insert-ack', {
+            detail: { winId, text: detail.text, ok: true },
+          }),
+        )
       }
     }
 
@@ -347,22 +380,26 @@ export function TerminalView({
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [focused])
 
-  // REX-41: Parallel multi-file upload to `/api/kore/upload` with progress capsule + path injection
+  // REX-41: Parallel multi-file upload to `/api/kore/upload` preserving deterministic index order
   const uploadFiles = useCallback(
-    async (files: File[], autoInject = true): Promise<string[]> => {
-      if (!writable || files.length === 0) return []
+    async (files: File[], autoInject = true): Promise<UploadFilesResult> => {
+      if (!writable || files.length === 0) {
+        return { escapedPaths: [], failedIndices: [], errors: [] }
+      }
       setUploadProgress({ total: files.length, done: 0, currentName: files[0].name || 'file' })
       let completed = 0
-      const escapedPaths: string[] = []
-      const errors: string[] = []
+      const slots: Array<{ ok: boolean; path?: string; error?: string }> = new Array(files.length)
 
       await Promise.all(
-        files.map(async (file) => {
+        files.map(async (file, idx) => {
           try {
             const escaped = await uploadSingleFileToSession(file, nodeIp, name, cwd)
-            escapedPaths.push(escaped)
+            slots[idx] = { ok: true, path: escaped }
           } catch (err) {
-            errors.push(`${file.name || 'file'}: ${err instanceof Error ? err.message : String(err)}`)
+            slots[idx] = {
+              ok: false,
+              error: `${file.name || 'file'}: ${err instanceof Error ? err.message : String(err)}`,
+            }
           } finally {
             completed += 1
             setUploadProgress({
@@ -374,15 +411,28 @@ export function TerminalView({
         }),
       )
 
+      const escapedPaths: string[] = []
+      const failedIndices: number[] = []
+      const errors: string[] = []
+      for (let i = 0; i < slots.length; i++) {
+        const s = slots[i]
+        if (s?.ok && s.path) {
+          escapedPaths.push(s.path)
+        } else {
+          failedIndices.push(i)
+          if (s?.error) errors.push(s.error)
+        }
+      }
+
       setUploadProgress(null)
       if (escapedPaths.length > 0 && autoInject) {
-        engineRef.current?.send(escapedPaths.join(' ') + ' ')
+        engineRef.current?.insertText(escapedPaths.join(' ') + ' ')
         toast.success(`已上传 ${escapedPaths.length} 个文件并插入路径`)
       }
-      if (errors.length > 0) {
+      if (errors.length > 0 && autoInject) {
         toast.error('部分文件上传失败', { description: errors[0] })
       }
-      return escapedPaths
+      return { escapedPaths, failedIndices, errors }
     },
     [cwd, name, nodeIp, writable],
   )
@@ -449,18 +499,30 @@ export function TerminalView({
           : 'COPY'
     : ''
 
-  const audioSubId = kws.subNumFor(
+  const audioSubKey =
     winId +
-      '|' +
-      nodeIp +
-      '/' +
-      name +
-      (tmuxWindow != null ? '#' + tmuxWindow + (tmuxPane != null ? '.' + tmuxPane : '') : ''),
-  )
+    '|' +
+    nodeIp +
+    '/' +
+    name +
+    (tmuxWindow != null ? '#' + tmuxWindow + (tmuxPane != null ? '.' + tmuxPane : '') : '')
+  const getAudioSubId = useCallback(() => kws.subNumFor(audioSubKey), [audioSubKey])
+
+  const recordTermFocus = () => {
+    if (typeof window !== 'undefined') {
+      ;(window as unknown as { __koreLastFocusedTermWinId?: string }).__koreLastFocusedTermWinId =
+        winId
+    }
+  }
 
   return (
     <div
-      className="flex size-full flex-col overflow-hidden bg-[var(--term-bg)]"
+      className={cn(
+        'flex size-full flex-col overflow-hidden',
+        onProgramBgChange || hasProgramBg ? 'bg-transparent' : 'bg-[var(--term-bg)]',
+      )}
+      onFocusCapture={recordTermFocus}
+      onPointerDownCapture={recordTermFocus}
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -471,12 +533,12 @@ export function TerminalView({
         {/* Main xterm host (full brightness even when unfocused per Soft Onyx invariant!) */}
         <div
           ref={hostRef}
-          onClick={mobile && writable ? () => setCompose(true) : undefined}
-          className="tw-host absolute inset-0 overflow-hidden [&.scroll]:overflow-auto [&_.xterm]:px-2.5 [&_.xterm]:pt-1.5"
+          data-ready={ready ? 'true' : 'false'}
+          className="tw-host absolute inset-0 overflow-hidden [&.scroll]:overflow-auto [&:not([data-ready='true'])_.xterm-cursor-layer]:opacity-0 [&_.xterm]:!bg-transparent [&_.xterm]:px-2.5 [&_.xterm]:pt-1.5 [&_.xterm-viewport]:!bg-transparent"
         />
 
-        {/* REX-40: Optional Smooth Interpolated Cursor Trail Overlay */}
-        <CursorShaderOverlay cursor={cursorMetric} mode={cursorShaderGet()} />
+        {/* REX-40: Imperative Zero-Re-Render Cursor Overlay & Trail Shaders */}
+        <CursorShaderOverlay channel={cursorChannelRef.current} />
 
         {/* REX-39: True rectangular visual-block (Ctrl+V) selection highlight overlay */}
         {copyBlockRect && (
@@ -484,7 +546,7 @@ export function TerminalView({
             <div
               aria-hidden
               data-copy-block-overlay="true"
-              className="pointer-events-none absolute z-[3] rounded-[2px] border border-amber-300/75 bg-amber-400/25"
+              className="pointer-events-none absolute z-[3] rounded-[2px] border border-amber-400/80 bg-amber-400/25"
               style={{
                 left: copyBlockRect.x,
                 top: copyBlockRect.y,
@@ -495,7 +557,7 @@ export function TerminalView({
             {copyBlockRect.cursorX !== null && copyBlockRect.cursorY !== null && (
               <div
                 aria-hidden
-                className="pointer-events-none absolute z-[3] rounded-[1px] bg-amber-300/60 ring-1 ring-amber-200"
+                className="pointer-events-none absolute z-[3] rounded-[1px] bg-amber-400/60 ring-1 ring-amber-300"
                 style={{
                   left: copyBlockRect.cursorX,
                   top: copyBlockRect.cursorY,
@@ -507,7 +569,7 @@ export function TerminalView({
           </>
         )}
 
-        {/* REX-40: Selection Copy Sheen animated highlight sweep */}
+        {/* REX-40: Selection Copy Sheen animated highlight sweep (Light & Dark tone adaptive) */}
         {sheenRect && (
           <div
             key={sheenRect.nonce}
@@ -520,7 +582,15 @@ export function TerminalView({
               height: sheenRect.height,
             }}
           >
-            <div className="kore-copy-sheen size-full rounded-sm" />
+            <div
+              className="kore-copy-sheen size-full rounded-sm"
+              style={{
+                backgroundImage:
+                  sheenRect.tone === 'light'
+                    ? 'linear-gradient(110deg, transparent 20%, rgba(28, 30, 26, 0.22) 50%, transparent 80%)'
+                    : 'linear-gradient(110deg, transparent 20%, rgba(255, 255, 255, 0.28) 50%, transparent 80%)',
+              }}
+            />
           </div>
         )}
 
@@ -569,7 +639,13 @@ export function TerminalView({
           }}
           onClose={() => {
             setSearchOpen(false)
-            engineRef.current?.focus(!mobile)
+            requestAnimationFrame(() => {
+              engineRef.current?.focus(!mobile)
+              if (!mobile) {
+                const ta = hostRef.current?.querySelector('.xterm-helper-textarea') as HTMLElement | null
+                ta?.focus({ preventScroll: true })
+              }
+            })
           }}
         />
 
@@ -578,10 +654,10 @@ export function TerminalView({
           <div
             role="alertdialog"
             aria-label="剪贴板权限请求"
-            className="absolute top-3 left-1/2 z-[8] flex w-[min(92%,420px)] -translate-x-1/2 flex-col gap-2 rounded-[14px] border border-white/[0.12] bg-[#16161a]/96 p-3 text-[12px] text-zinc-100 shadow-xl backdrop-blur-md"
+            className="border-border/80 bg-popover/95 text-popover-foreground dark:border-white/[0.12] absolute top-3 left-1/2 z-[8] flex w-[min(92%,420px)] -translate-x-1/2 flex-col gap-2 rounded-[14px] border p-3 text-[12px] shadow-xl backdrop-blur-md"
           >
             <div className="flex items-start gap-2">
-              <ShieldAlert className="mt-0.5 size-4 shrink-0 text-amber-400" />
+              <ShieldAlert className="mt-0.5 size-4 shrink-0 text-amber-500 dark:text-amber-400" />
               <div className="min-w-0 flex-1">
                 <div className="font-medium">
                   {osc52Req.kind === 'read'
@@ -589,7 +665,7 @@ export function TerminalView({
                     : '终端程序请求写入剪贴板 (OSC 52)'}
                 </div>
                 {osc52Req.preview && (
-                  <div className="mt-1 truncate rounded bg-white/[0.06] px-2 py-0.5 font-mono text-[11px] text-zinc-300">
+                  <div className="bg-muted text-foreground/90 mt-1 truncate rounded px-2 py-0.5 font-mono text-[11px]">
                     {osc52Req.preview}
                   </div>
                 )}
@@ -602,7 +678,7 @@ export function TerminalView({
                   osc52Req.respond(false, 'deny')
                   setOsc52Req(null)
                 }}
-                className="rounded-full px-2.5 py-1 text-[11px] text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-100"
+                className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground min-h-[28px] rounded-full px-2.5 py-1 text-[11px]"
               >
                 拒绝
               </button>
@@ -612,7 +688,7 @@ export function TerminalView({
                   osc52Req.respond(true)
                   setOsc52Req(null)
                 }}
-                className="rounded-full bg-white/[0.1] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-white/[0.18]"
+                className="bg-foreground/10 text-foreground hover:bg-foreground/16 min-h-[28px] rounded-full px-2.5 py-1 text-[11px] font-medium"
               >
                 允许一次
               </button>
@@ -623,7 +699,7 @@ export function TerminalView({
                     osc52Req.respond(true, 'allow')
                     setOsc52Req(null)
                   }}
-                  className="rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-zinc-950 hover:bg-zinc-200"
+                  className="bg-foreground text-background min-h-[28px] rounded-full px-2.5 py-1 text-[11px] font-medium hover:opacity-90"
                 >
                   始终允许
                 </button>
@@ -634,49 +710,59 @@ export function TerminalView({
 
         {/* REX-41: Drag-and-Drop File Upload Target Overlay */}
         {dragOver && (
-          <div className="pointer-events-none absolute inset-2 z-[7] flex flex-col items-center justify-center gap-2 rounded-[12px] border-2 border-dashed border-sky-400/70 bg-sky-950/35 text-sky-100 backdrop-blur-[2px]">
-            <Upload className="size-7 text-sky-300" />
+          <div className="pointer-events-none absolute inset-2 z-[7] flex flex-col items-center justify-center gap-2 rounded-[12px] border-2 border-dashed border-sky-500/70 bg-sky-500/15 text-sky-950 backdrop-blur-[2px] dark:bg-sky-950/40 dark:text-sky-100">
+            <Upload className="size-7 text-sky-600 dark:text-sky-300" />
             <div className="text-[13px] font-medium">松开上传文件并插入转义路径</div>
-            {cwd && <div className="max-w-[80%] truncate font-mono text-[11px] text-sky-200/80">{cwd}</div>}
+            {cwd && (
+              <div className="max-w-[80%] truncate font-mono text-[11px] text-sky-800/80 dark:text-sky-200/80">
+                {cwd}
+              </div>
+            )}
           </div>
         )}
 
         {/* REX-41: Upload Progress Capsule */}
         {uploadProgress && (
-          <div className="pointer-events-none absolute top-3 left-1/2 z-[7] flex -translate-x-1/2 items-center gap-2 rounded-full border border-white/[0.12] bg-[#16161a]/94 px-3 py-1 text-[11.5px] text-zinc-100 shadow-lg backdrop-blur-md">
-            <Upload className="size-3.5 animate-pulse text-sky-400" />
-            <span>
+          <div
+            aria-live="polite"
+            className="border-border/80 bg-popover/95 text-popover-foreground dark:border-white/[0.12] pointer-events-none absolute top-3 left-1/2 z-[7] flex max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-2 rounded-full border px-3 py-1 text-[11.5px] shadow-lg backdrop-blur-md"
+          >
+            <Upload className="size-3.5 shrink-0 animate-pulse text-sky-500 dark:text-sky-400" />
+            <span className="truncate">
               上传中 {uploadProgress.done}/{uploadProgress.total} ·{' '}
-              <span className="font-mono text-zinc-300">{uploadProgress.currentName}</span>
+              <span className="text-muted-foreground font-mono">{uploadProgress.currentName}</span>
             </span>
           </div>
         )}
 
         {/* REX-39: Client-side 0-RTT Vim Copy Mode HUD */}
         {copyModeState && (
-          <div className="absolute bottom-2 left-3 z-[6] flex items-center gap-2 rounded-full border border-amber-400/35 bg-[#16161a]/95 px-3 py-1 font-mono text-[11px] text-zinc-100 shadow-lg backdrop-blur-md">
-            <span className="rounded-full bg-amber-400/20 px-2 py-0.5 text-[10px] font-semibold tracking-wider text-amber-300">
+          <div
+            aria-live="polite"
+            className="bg-popover/95 text-popover-foreground absolute bottom-2 left-3 z-[6] flex max-w-[calc(100%-24px)] items-center gap-2 rounded-full border border-amber-500/40 px-3 py-1 font-mono text-[11px] shadow-lg backdrop-blur-md"
+          >
+            <span className="shrink-0 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold tracking-wider text-amber-700 dark:text-amber-300">
               -- {copyModeBadge} --
             </span>
-            <span className="text-zinc-400 tabular-nums">
+            <span className="text-muted-foreground shrink-0 tabular-nums">
               {copyModeState.cursor.row + 1}:{copyModeState.cursor.col + 1}
             </span>
             {copyModeState.countBuffer && (
-              <span className="text-sky-300">{copyModeState.countBuffer}</span>
+              <span className="shrink-0 text-sky-600 dark:text-sky-300">{copyModeState.countBuffer}</span>
             )}
             {copyModeState.pendingOp && (
-              <span className="text-amber-300">{copyModeState.pendingOp}_</span>
+              <span className="shrink-0 text-amber-700 dark:text-amber-300">{copyModeState.pendingOp}_</span>
             )}
             {copyModeState.searchActive ? (
-              <span className="text-emerald-300">
+              <span className="truncate text-emerald-700 dark:text-emerald-300">
                 {copyModeState.searchDir === 1 ? '/' : '?'}
                 {copyModeState.searchQuery}
                 <span className="animate-pulse">▎</span>
               </span>
             ) : copyModeState.statusMessage ? (
-              <span className="text-zinc-300">{copyModeState.statusMessage}</span>
+              <span className="text-foreground/85 truncate">{copyModeState.statusMessage}</span>
             ) : (
-              <span className="hidden text-zinc-500 sm:inline">
+              <span className="text-muted-foreground hidden truncate sm:inline">
                 hjkl/wbe · v/V/^V · y yank · / search · Esc
               </span>
             )}
@@ -684,21 +770,27 @@ export function TerminalView({
               type="button"
               onClick={() => engineRef.current?.exitCopyMode()}
               aria-label="退出 Copy Mode"
-              className="ml-0.5 rounded-full p-0.5 text-zinc-400 hover:bg-white/[0.1] hover:text-white"
+              className="text-muted-foreground hover:bg-foreground/10 hover:text-foreground ml-0.5 flex size-6 shrink-0 items-center justify-center rounded-full touch:size-8"
             >
-              <X className="size-3" />
+              <X className="size-3.5" />
             </button>
           </div>
         )}
 
-        {/* REX-35: Offline/Retrying Queued Keystroke Pill (when WaitingCover isn't shown) */}
+        {/* REX-35: Offline/Retrying Queued Keystroke Pill (positioned top-left so it NEVER overlaps bottom status/error footer) */}
         {queuedChars > 0 && !waiting?.visible && (
-          <div className="absolute bottom-2 left-3 z-[4] flex items-center gap-2 rounded-full border border-amber-400/25 bg-[#16161a]/92 px-2.5 py-0.5 font-mono text-[10.5px] text-amber-200 shadow">
+          <div
+            aria-live="polite"
+            className={cn(
+              'bg-popover/95 absolute left-3 z-[4] flex items-center gap-2 rounded-full border border-amber-500/35 px-2.5 py-0.5 font-mono text-[10.5px] text-amber-800 shadow-md backdrop-blur-md dark:text-amber-200',
+              searchOpen ? 'top-13' : 'top-2',
+            )}
+          >
             <span>已缓存 {queuedChars} 字符</span>
             <button
               type="button"
               onClick={() => engineRef.current?.clearInputQueue()}
-              className="underline decoration-amber-300/60 hover:text-white"
+              className="underline decoration-amber-600/60 hover:text-foreground dark:decoration-amber-300/60"
             >
               Esc 清空
             </button>
@@ -707,7 +799,7 @@ export function TerminalView({
 
         {/* Selection Quote-to-Chat & Copy Floating Pill (Kore rich-block moat) */}
         {selectedText && !copyModeState && (
-          <div className="absolute right-3 bottom-9 z-[4] flex items-center gap-1 rounded-full border border-white/[0.12] bg-[#16161a]/92 p-1 text-[11.5px] text-zinc-200 shadow-lg backdrop-blur-md">
+          <div className="border-border/80 bg-popover/95 text-popover-foreground dark:border-white/[0.12] absolute right-3 bottom-9 z-[4] flex items-center gap-1 rounded-full border p-1 text-[11.5px] shadow-lg backdrop-blur-md">
             <button
               type="button"
               onMouseDown={(e) => e.preventDefault()}
@@ -726,7 +818,7 @@ export function TerminalView({
                   description: `已引用 ${lines} 行终端内容`,
                 })
               }}
-              className="inline-flex h-6 items-center gap-1.5 rounded-full bg-white/[0.1] px-2.5 font-medium text-white transition-colors hover:bg-white/[0.18]"
+              className="bg-foreground/10 text-foreground hover:bg-foreground/16 inline-flex min-h-[28px] items-center gap-1.5 rounded-full px-2.5 font-medium transition-colors touch:min-h-[36px]"
             >
               <MessageSquareQuote className="size-3.5" />
               <span>引用到对话</span>
@@ -743,15 +835,18 @@ export function TerminalView({
                 setSelectedText('')
               }}
               aria-label="复制选区"
-              className="flex size-6 items-center justify-center rounded-full text-zinc-300 transition-colors hover:bg-white/[0.12] hover:text-white"
+              className="text-muted-foreground hover:bg-foreground/10 hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors touch:size-9"
             >
-              <Copy className="size-3" />
+              <Copy className="size-3.5" />
             </button>
           </div>
         )}
 
         {status && !waiting?.visible && (
-          <div className="pointer-events-none absolute right-3 bottom-2 z-[2] rounded-md border border-white/[0.08] bg-[#141416]/90 px-2 py-0.5 font-mono text-[10px] text-zinc-300 shadow-sm backdrop-blur-xs">
+          <div
+            aria-live="polite"
+            className="border-border/70 bg-popover/90 text-muted-foreground pointer-events-none absolute right-3 bottom-2 z-[2] max-w-[calc(100%-24px)] truncate rounded-md border px-2 py-0.5 font-mono text-[10px] shadow-sm backdrop-blur-xs"
+          >
             {status}
           </div>
         )}
@@ -768,7 +863,7 @@ export function TerminalView({
           compose={compose}
           onComposeChange={setCompose}
           onUploadFiles={(files) => uploadFiles(files, false)}
-          audioSubId={audioSubId}
+          getAudioSubId={getAudioSubId}
         />
       )}
     </div>

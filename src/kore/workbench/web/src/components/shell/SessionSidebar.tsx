@@ -11,12 +11,18 @@ import {
   Layers,
   LayoutGrid,
   Loader2,
+  Maximize2,
   MessageSquare,
+  Minimize2,
   MoreHorizontal,
+  PanelBottomClose,
   PanelLeftClose,
+  PanelRightClose,
   PanelTop,
+  PanelTopClose,
   Pause,
   Pencil,
+  PictureInPicture2,
   Pin,
   PinOff,
   Play,
@@ -57,6 +63,7 @@ import { useQuickTerminal } from '@/hooks/useQuickTerminal'
 import { useSysinfo } from '@/hooks/useSysinfo'
 import { activityStore, useActivityStore } from '@/lib/activity'
 import { kFsRoots, kPost, type NodeMetrics } from '@/lib/api'
+import { formatChordForDisplay, keybindingsStore, useKeybindings } from '@/lib/keybindings'
 import {
   buildNodes,
   emptyLabels,
@@ -73,7 +80,7 @@ import {
   workspaceOrderedTabs,
   workspaceTitle,
 } from '@/lib/pane/store'
-import type { DockPosition, PaneTab, Workspace } from '@/lib/pane/types'
+import type { DockPosition, FloatingPaneItem, PaneTab, Workspace } from '@/lib/pane/types'
 import {
   normalizeProjectPath,
   projectBaseName,
@@ -128,18 +135,33 @@ function providerMicroLabel(provider?: string): string {
   return (caps.id || provider || 'shell').slice(0, 8)
 }
 
+function activityToSignalState(actState?: string | null): string | undefined {
+  switch (actState) {
+    case 'blocked':
+      return 'waiting'
+    case 'error':
+      return 'dead'
+    case 'working':
+      return 'busy'
+    case 'done':
+      return 'done'
+    default:
+      return undefined
+  }
+}
+
 function stateRank(st?: string): number {
   switch (st) {
     case 'waiting':
       return 0
-    case 'busy':
-      return 1
-    case 'done':
-      return 2
     case 'dead':
-      return 4
-    default:
+      return 1
+    case 'busy':
+      return 2
+    case 'done':
       return 3
+    default:
+      return 4
   }
 }
 
@@ -153,6 +175,7 @@ interface WorkspaceProjectGroup {
   pinned: boolean
   saved: boolean
   workspaces: Workspace[]
+  floatingPanes: FloatingPaneItem[]
 }
 
 export function SessionSidebar({
@@ -179,6 +202,7 @@ export function SessionSidebar({
   const pane = usePaneState()
   const act = useActivityStore()
   const projState = useProjectsState()
+  useKeybindings()
   useSeenVersion()
   const effectiveDock: DockPosition = mobile ? 'left' : (dockPosition ?? pane.dockPosition ?? 'left')
   const isHorizontal = !mobile && (effectiveDock === 'top' || effectiveDock === 'bottom')
@@ -193,6 +217,29 @@ export function SessionSidebar({
   const [killing, setKilling] = useState(false)
   const startXRef = useRef(0)
   const startWRef = useRef(pane.leftWidth)
+
+  const kbPalette = formatChordForDisplay(keybindingsStore.getBindingForCommand('palette.open'))
+  const kbActivity = formatChordForDisplay(keybindingsStore.getBindingForCommand('activity.toggle'))
+  const kbCycleDock = formatChordForDisplay(keybindingsStore.getBindingForCommand('chrome.cycle_dock'))
+  const kbToggleSidebar = formatChordForDisplay(keybindingsStore.getBindingForCommand('chrome.toggle_sidebar'))
+  const kbShortcuts = formatChordForDisplay(keybindingsStore.getBindingForCommand('shortcuts.toggle'))
+
+  const collapseLabel =
+    effectiveDock === 'right'
+      ? '折叠右侧栏'
+      : effectiveDock === 'top'
+        ? '折叠顶栏'
+        : effectiveDock === 'bottom'
+          ? '折叠底栏'
+          : '折叠左侧栏'
+  const CollapseIcon =
+    effectiveDock === 'right'
+      ? PanelRightClose
+      : effectiveDock === 'top'
+        ? PanelTopClose
+        : effectiveDock === 'bottom'
+          ? PanelBottomClose
+          : PanelLeftClose
 
   const prefix = roster?.prefix || 'kore-'
   const labels = roster?.labels || emptyLabels
@@ -254,6 +301,25 @@ export function SessionSidebar({
     return allWorkspaces.filter((ws) => workspaceMatchesFilter(ws, q))
   }, [allWorkspaces, filter, workspaceMatchesFilter])
 
+  const filteredFloatingPanes = useMemo(() => {
+    const q = filter.trim().toLowerCase()
+    return pane.floatingPanes.filter((flt) => {
+      const nodeIp = 'node_ip' in flt.tab ? flt.tab.node_ip : ''
+      if (effectiveNodeFilter && nodeIp !== effectiveNodeFilter) return false
+      if (!q) return true
+      const title = tabTitle(flt.tab, labels, prefix)
+      const nLabel = nodeIp ? nodeName(nodeIp, nodes, labels) : '本机'
+      const rawCwd =
+        flt.tab.kind === 'chat' || flt.tab.kind === 'terminal'
+          ? flt.tab.cwd || ''
+          : flt.tab.kind === 'files'
+            ? flt.tab.path
+            : ''
+      const hay = `${title} ${nLabel} ${nodeIp} ${rawCwd} ${'name' in flt.tab ? flt.tab.name : ''} 悬浮`.toLowerCase()
+      return hay.includes(q)
+    })
+  }, [pane.floatingPanes, effectiveNodeFilter, filter, labels, prefix, nodes])
+
   const pinnedWorkspaces = useMemo(
     () => filteredWorkspaces.filter((ws) => ws.pinned),
     [filteredWorkspaces],
@@ -281,6 +347,7 @@ export function SessionSidebar({
           pinned: pinnedProjSet.has(key),
           saved: Boolean(sp),
           workspaces: [],
+          floatingPanes: [],
         }
         byKey.set(key, g)
       }
@@ -298,9 +365,26 @@ export function SessionSidebar({
       ensure(ws.node_ip, ws.cwd).workspaces.push(ws)
     }
 
+    for (const flt of filteredFloatingPanes) {
+      const nodeIp = 'node_ip' in flt.tab ? flt.tab.node_ip : ''
+      const sess =
+        flt.tab.kind === 'chat' || flt.tab.kind === 'terminal'
+          ? sessionByKey.get(`${flt.tab.node_ip}/${flt.tab.name}`)
+          : undefined
+      const rawCwd =
+        sess?.live_cwd ||
+        sess?.cwd ||
+        (flt.tab.kind === 'chat' || flt.tab.kind === 'terminal'
+          ? flt.tab.cwd
+          : flt.tab.kind === 'files'
+            ? flt.tab.path
+            : '~')
+      ensure(nodeIp, rawCwd || '~').floatingPanes.push(flt)
+    }
+
     const list = Array.from(byKey.values()).filter((g) => {
       if (!q) return true
-      if (g.workspaces.length > 0) return true
+      if (g.workspaces.length > 0 || g.floatingPanes.length > 0) return true
       return `${g.name} ${g.cwd} ${g.nodeLabel}`.toLowerCase().includes(q)
     })
 
@@ -314,31 +398,46 @@ export function SessionSidebar({
     return list
   }, [
     filteredWorkspaces,
+    filteredFloatingPanes,
     projState.savedProjects,
     projState.pinnedProjects,
     effectiveNodeFilter,
     filter,
     nodes,
     labels,
+    sessionByKey,
   ])
 
   const nodeGroups = useMemo(() => {
-    const byNode = new Map<string, Workspace[]>()
+    const byNode = new Map<string, { workspaces: Workspace[]; floatingPanes: FloatingPaneItem[] }>()
+    const ensureNode = (ip: string) => {
+      let entry = byNode.get(ip)
+      if (!entry) {
+        entry = { workspaces: [], floatingPanes: [] }
+        byNode.set(ip, entry)
+      }
+      return entry
+    }
     for (const ws of filteredWorkspaces) {
-      const ip = ws.node_ip || 'local'
-      let arr = byNode.get(ip)
-      if (!arr) byNode.set(ip, (arr = []))
-      arr.push(ws)
+      ensureNode(ws.node_ip || 'local').workspaces.push(ws)
+    }
+    for (const flt of filteredFloatingPanes) {
+      const ip = ('node_ip' in flt.tab ? flt.tab.node_ip : '') || 'local'
+      ensureNode(ip).floatingPanes.push(flt)
     }
     return [...byNode.keys()]
       .sort((a, b) => (nodeOrder(a, nodes) < nodeOrder(b, nodes) ? -1 : 1))
-      .map((ip) => ({
-        ip,
-        label: ip === 'local' ? '未分组' : nodeName(ip, nodes, labels),
-        color: nodes[ip]?.color || 'var(--muted-foreground)',
-        workspaces: byNode.get(ip)!,
-      }))
-  }, [filteredWorkspaces, nodes, labels])
+      .map((ip) => {
+        const entry = byNode.get(ip)!
+        return {
+          ip,
+          label: ip === 'local' ? '未分组' : nodeName(ip, nodes, labels),
+          color: nodes[ip]?.color || 'var(--muted-foreground)',
+          workspaces: entry.workspaces,
+          floatingPanes: entry.floatingPanes,
+        }
+      })
+  }, [filteredWorkspaces, filteredFloatingPanes, nodes, labels])
 
   const selectWorkspace = useCallback(
     (ws: Workspace) => {
@@ -440,7 +539,7 @@ export function SessionSidebar({
     }
   }
 
-  // Smooth horizontal drag resizer (adapts direction for left vs right dock)
+  // Smooth horizontal drag resizer (adapts direction for left vs right dock; cleans up on blur)
   useEffect(() => {
     if (!draggingResize) return
     const onMove = (e: PointerEvent) => {
@@ -448,21 +547,30 @@ export function SessionSidebar({
       const next = Math.max(MIN_W, Math.min(MAX_W, Math.round(startWRef.current + delta)))
       paneStore.setLeftWidth(next)
     }
-    const onUp = () => setDraggingResize(false)
+    const onUp = () => {
+      setDraggingResize(false)
+      paneStore.flushPersist()
+    }
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
     window.addEventListener('pointercancel', onUp)
+    window.addEventListener('blur', onUp)
     return () => {
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
       window.removeEventListener('pointercancel', onUp)
+      window.removeEventListener('blur', onUp)
     }
   }, [draggingResize, effectiveDock])
 
   const totalSessions = persistentSessions.length
-  const needsYou = persistentSessions.some((s) => effectiveState(s, visible, fetchedAt) === 'waiting')
+  const needsYou =
+    persistentSessions.some((s) => effectiveState(s, visible, fetchedAt) === 'waiting') ||
+    act.records.some((r) => r.state === 'blocked' || r.state === 'error')
   const doneSomewhere =
-    !needsYou && persistentSessions.some((s) => effectiveState(s, visible, fetchedAt) === 'done')
+    !needsYou &&
+    (persistentSessions.some((s) => effectiveState(s, visible, fetchedAt) === 'done') ||
+      act.records.some((r) => r.state === 'done'))
   const version = roster?.version || ''
   const versionLabel = version ? (version.startsWith('v') ? version : `v${version}`) : '状态'
   const hasDegradedNodes = Boolean(
@@ -577,24 +685,35 @@ export function SessionSidebar({
     const isUnread = primaryKey ? act.unreadSessions.includes(primaryKey) : false
     const primaryProgram = primarySession?.command || primaryAct?.app || primarySession?.provider || (primaryTab && 'provider' in primaryTab ? primaryTab.provider : '') || ''
 
-    // Aggregate highest-priority live state across all sessions in this workspace
+    // Aggregate highest-priority live state across all panes in this workspace (roster + live OSC 7501 activityStore)
     let aggState: string | undefined
+    let aggProgress: { progress: number; state: 'working' | 'blocked' } | null = null
     for (const t of panes) {
       if (t.kind !== 'chat' && t.kind !== 'terminal') continue
-      const s = sessionByKey.get(`${t.node_ip}/${t.name}`)
-      if (!s) continue
-      const st = effectiveState(s, visible, fetchedAt)
-      if (!aggState || stateRank(st) < stateRank(aggState)) aggState = st
+      const key = `${t.node_ip}/${t.name}`
+      const s = sessionByKey.get(key)
+      const rec = act.bySession[key]?.[0] ?? null
+      const rosterSt = s ? effectiveState(s, visible, fetchedAt) : undefined
+      const actSig = activityToSignalState(rec?.state)
+      const candidates = [rosterSt, actSig].filter((x): x is string => Boolean(x))
+      for (const st of candidates) {
+        if (!aggState || stateRank(st) < stateRank(aggState)) aggState = st
+      }
+      if (
+        !aggProgress &&
+        typeof rec?.progress === 'number' &&
+        (rec.state === 'working' || rec.state === 'blocked') &&
+        activityStore.shouldShowTabBadge(rec.state)
+      ) {
+        aggProgress = { progress: rec.progress, state: rec.state }
+      }
     }
 
     const nLabel = ws.node_ip ? nodeName(ws.node_ip, nodes, labels) : ''
     const nColor = ws.node_ip ? nodes[ws.node_ip]?.color : undefined
     const hostPaused = Boolean(ws.node_ip && pausedSet.has(ws.node_ip))
     const hostUnreachable = Boolean(ws.node_ip && unreachableSet.has(ws.node_ip))
-    const showPrimaryProgress =
-      typeof primaryAct?.progress === 'number' &&
-      (primaryAct.state === 'working' || primaryAct.state === 'blocked') &&
-      activityStore.shouldShowTabBadge(primaryAct.state)
+    const showPrimaryProgress = Boolean(aggProgress)
     const showAggStatusDot =
       isSignalState(aggState) && activityStore.shouldShowTabBadge(aggState)
     const projName = projectBaseName(ws.cwd)
@@ -614,23 +733,11 @@ export function SessionSidebar({
     return (
       <div
         key={menuId}
-        role="button"
-        tabIndex={0}
         data-workspace-row={ws.id}
         data-active-workspace={isActive ? 'true' : undefined}
         data-menu-open={menuOpen ? 'true' : undefined}
-        onClick={() => selectWorkspace(ws)}
-        onKeyDown={(e) => {
-          if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
-            e.preventDefault()
-            selectWorkspace(ws)
-          }
-        }}
-        title={`${title} · ${nLabel || '本机'} · ${ws.cwd}${isMultiPane ? ` · ${panes.length} 分屏组合` : ''}`}
         className={cn(
-          'group relative flex cursor-pointer items-start gap-2 rounded-[8px] pr-2 transition-colors',
-          mobileHome ? 'min-h-[46px] py-2 text-[14.5px]' : 'min-h-[38px] py-1.5 text-[13px]',
-          opts.indent ? (mobileHome ? 'pl-6' : 'pl-5') : 'pl-2.5',
+          'group relative flex items-start rounded-[8px] transition-colors',
           isActive
             ? 'bg-[var(--onyx-selected)] text-foreground font-medium'
             : menuOpen
@@ -639,16 +746,26 @@ export function SessionSidebar({
           (hostPaused || hostUnreachable) && 'opacity-60',
         )}
       >
+        <button
+          type="button"
+          onClick={() => selectWorkspace(ws)}
+          title={`${title} · ${nLabel || '本机'} · ${ws.cwd}${isMultiPane ? ` · ${panes.length} 分屏组合` : ''}`}
+          className={cn(
+            'flex min-w-0 flex-1 cursor-pointer items-start gap-2 rounded-[8px] pr-2 text-left',
+            mobileHome ? 'min-h-[46px] py-2 text-[14.5px]' : 'min-h-[38px] py-1.5 text-[13px]',
+            opts.indent ? (mobileHome ? 'pl-6' : 'pl-5') : 'pl-2.5',
+          )}
+        >
         <span className="mt-[3px] flex size-4 shrink-0 items-center justify-center">
           {altHeld && wsIndex >= 0 && wsIndex < 9 ? (
             <kbd className="inline-flex size-4 items-center justify-center rounded border border-foreground/30 bg-foreground text-background font-mono text-[10px] font-bold leading-none shadow-xs">
               {wsIndex + 1}
             </kbd>
-          ) : showPrimaryProgress ? (
+          ) : showPrimaryProgress && aggProgress ? (
             <ProgressPie
-              progress={primaryAct!.progress!}
+              progress={aggProgress.progress}
               size={14}
-              color={primaryAct!.state === 'blocked' ? 'var(--st-waiting)' : 'var(--st-busy)'}
+              color={aggProgress.state === 'blocked' ? 'var(--st-waiting)' : 'var(--st-busy)'}
             />
           ) : showAggStatusDot ? (
             <StatusDot state={aggState!} />
@@ -727,7 +844,7 @@ export function SessionSidebar({
           </div>
 
           {isMultiPane ? (
-            <div className="flex flex-wrap items-center gap-1 pr-4">
+            <div className="flex flex-wrap items-center gap-1 pr-7">
               {panes.map((t, idx) => renderPaneChip(t, idx === 0))}
             </div>
           ) : (
@@ -752,8 +869,9 @@ export function SessionSidebar({
             <span>{singleProv}</span>
           )}
         </span>
+        </button>
 
-        {/* Workspace context menu (always mounted so Radix anchor stays rock-solid) */}
+        {/* Workspace context menu (sibling to row button for valid WCAG 4.1.2 interactive semantics) */}
         <DropdownMenu
           open={menuOpen}
           onOpenChange={(open) => setOpenMenuKey(open ? menuId : null)}
@@ -853,137 +971,393 @@ export function SessionSidebar({
     )
   }
 
-  // REX-42: Horizontal toolbar layout when docked to 'top' or 'bottom'
-  if (isHorizontal) {
+  const renderFloatingRow = (
+    flt: FloatingPaneItem,
+    opts: { scopeId: string; indent?: boolean },
+  ) => {
+    const tab = flt.tab
+    const title = tabTitle(tab, labels, prefix)
+    const isSession = tab.kind === 'chat' || tab.kind === 'terminal'
+    const key = isSession ? `${tab.node_ip}/${tab.name}` : ''
+    const sess = key ? sessionByKey.get(key) : undefined
+    const rec = key ? act.bySession[key]?.[0] ?? null : null
+    const st =
+      activityToSignalState(rec?.state) ||
+      (sess ? effectiveState(sess, visible, fetchedAt) : undefined)
+    const showProgress =
+      typeof rec?.progress === 'number' &&
+      (rec.state === 'working' || rec.state === 'blocked') &&
+      activityStore.shouldShowTabBadge(rec.state)
+    const showDot = isSignalState(st) && activityStore.shouldShowTabBadge(st)
+    const prog = sess?.command || rec?.app || (isSession ? tab.provider : '') || ''
+    const menuId = `${opts.scopeId}:flt:${flt.id}`
+    const menuOpen = openMenuKey === menuId
+
     return (
-      <aside
-        aria-label="工作区标签栏"
+      <div
+        key={menuId}
+        data-workspace-row={`flt:${flt.id}`}
+        data-floating-row="true"
+        data-menu-open={menuOpen ? 'true' : undefined}
         className={cn(
-          'bg-[var(--worktree-sidebar)] flex h-11 w-full shrink-0 items-center gap-2 px-3 select-none',
-          effectiveDock === 'top' ? 'border-b border-border/50' : 'border-t border-border/50',
+          'group relative flex items-start rounded-[8px] transition-colors',
+          menuOpen
+            ? 'bg-[var(--onyx-selected)]/75 text-foreground'
+            : 'text-foreground/78 hover:bg-[var(--onyx-selected)]/65 hover:text-foreground',
         )}
       >
-        <div className="flex shrink-0 items-center gap-2">
-          <BrandMark animate="hover" className="size-4 shrink-0 text-[var(--claude)]" />
-          <span className="font-mono text-[13px] font-semibold text-foreground">kore</span>
-        </div>
-
         <button
           type="button"
-          onClick={() => paneStore.setMainMode(pane.mainMode === 'overview' ? 'workbench' : 'overview')}
+          onClick={() => {
+            paneStore.bringFloatingToFront(flt.id)
+            onAfterSelect?.()
+          }}
+          title={`${title} · 悬浮窗${flt.minimized ? '（已最小化，点击展开）' : '（点击聚焦）'}`}
           className={cn(
-            'inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-xs transition-colors',
-            pane.mainMode === 'overview'
-              ? 'bg-[var(--onyx-selected)] text-foreground font-medium'
-              : 'text-muted-foreground hover:bg-[var(--onyx-selected)]/65 hover:text-foreground',
+            'flex min-w-0 flex-1 cursor-pointer items-start gap-2 rounded-[8px] pr-2 text-left',
+            mobileHome ? 'min-h-[46px] py-2 text-[14.5px]' : 'min-h-[38px] py-1.5 text-[13px]',
+            opts.indent ? (mobileHome ? 'pl-6' : 'pl-5') : 'pl-2.5',
           )}
         >
-          <LayoutGrid className="size-3.5" />
-          <span>总览</span>
+          <span className="mt-[3px] flex size-4 shrink-0 items-center justify-center">
+            {showProgress && rec ? (
+              <ProgressPie
+                progress={rec.progress!}
+                size={14}
+                color={rec.state === 'blocked' ? 'var(--st-waiting)' : 'var(--st-busy)'}
+              />
+            ) : showDot ? (
+              <StatusDot state={st!} />
+            ) : prog ? (
+              <ProgramIcon program={prog} size="xs" />
+            ) : (
+              <PictureInPicture2 className="size-3.5 text-muted-foreground/70" />
+            )}
+          </span>
+          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+            <div className="flex items-center gap-1.5">
+              <span className="min-w-0 truncate leading-4.5">{title}</span>
+              <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-foreground/[0.07] px-1.5 py-0.2 text-[9.5px] font-medium text-muted-foreground">
+                <PictureInPicture2 className="size-2.5" />
+                <span>{flt.minimized ? '已最小化' : '悬浮'}</span>
+              </span>
+            </div>
+            {isSession && (
+              <span className="text-muted-foreground/65 truncate font-mono text-[10.5px] leading-3.5">
+                {tab.name}
+              </span>
+            )}
+          </div>
         </button>
 
-        {/* Scrollable horizontal workspace pills */}
-        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none]">
-          {allWorkspaces.map((ws, idx) => {
-            const isActive = pane.mainMode === 'workbench' && pane.activeWorkspaceId === ws.id
-            const title = workspaceTitle(ws, labels, prefix)
-            const panes = workspaceOrderedTabs(ws)
-            const primary = panes[0]
-            const primaryKey =
-              primary && (primary.kind === 'chat' || primary.kind === 'terminal')
-                ? `${primary.node_ip}/${primary.name}`
-                : ''
-            const primarySess = primaryKey ? sessionByKey.get(primaryKey) : undefined
-            const prog = primarySess?.command || primarySess?.provider || ''
-            const st = primarySess ? effectiveState(primarySess, visible, fetchedAt) : undefined
-            const showHorizDot = isSignalState(st) && activityStore.shouldShowTabBadge(st)
-            const unread = primaryKey ? act.unreadSessions.includes(primaryKey) : false
+        <DropdownMenu
+          open={menuOpen}
+          onOpenChange={(open) => setOpenMenuKey(open ? menuId : null)}
+        >
+          <DropdownMenuTrigger asChild>
+            <button
+              type="button"
+              aria-label="悬浮窗操作"
+              data-menu-open={menuOpen ? 'true' : undefined}
+              onClick={(e) => e.stopPropagation()}
+              onPointerDown={(e) => e.stopPropagation()}
+              className="text-muted-foreground hover:bg-foreground/10 hover:text-foreground absolute top-1.5 right-1.5 flex size-6 items-center justify-center rounded-md opacity-0 transition-opacity duration-100 group-hover:opacity-100 group-focus-within:opacity-100 data-[menu-open=true]:opacity-100 touch:opacity-100"
+            >
+              <MoreHorizontal className="size-3.5" />
+            </button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" sideOffset={4} className="w-44" onClick={(e) => e.stopPropagation()}>
+            <DropdownMenuItem onSelect={() => paneStore.dockFloatingPane(flt.id)}>
+              <Columns2 className="size-3.5" /> 停靠回工作区
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => paneStore.toggleMinimizeFloatingPane(flt.id)}>
+              {flt.minimized ? <Maximize2 className="size-3.5" /> : <Minimize2 className="size-3.5" />}
+              {flt.minimized ? '展开悬浮窗' : '最小化悬浮窗'}
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem variant="destructive" onSelect={() => paneStore.closeFloatingPane(flt.id)}>
+              <X className="size-3.5" /> 关闭悬浮窗
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </div>
+    )
+  }
 
-            return (
-              <button
-                key={ws.id}
-                type="button"
-                onClick={() => selectWorkspace(ws)}
-                className={cn(
-                  'inline-flex h-7 max-w-[180px] shrink-0 items-center gap-1.5 rounded-full px-2.5 text-xs transition-colors',
-                  isActive
-                    ? 'bg-[var(--onyx-selected)] text-foreground font-medium ring-1 ring-foreground/[0.08]'
-                    : 'text-foreground/75 hover:bg-[var(--onyx-selected)]/60 hover:text-foreground',
-                  ws.node_ip && (pausedSet.has(ws.node_ip) || unreachableSet.has(ws.node_ip)) && 'opacity-60',
-                )}
-              >
-                {altHeld && idx < 9 ? (
-                  <kbd className="inline-flex size-4 items-center justify-center rounded bg-foreground text-background font-mono text-[10px] font-bold">
-                    {idx + 1}
-                  </kbd>
-                ) : showHorizDot ? (
-                  <StatusDot state={st!} />
-                ) : prog ? (
-                  <ProgramIcon program={prog} size="xs" />
-                ) : (
-                  <Terminal className="size-3 text-muted-foreground" />
-                )}
-                <span className="truncate">{title}</span>
-                {unread && <span className="size-1.5 shrink-0 rounded-full bg-[var(--st-done)]" />}
-              </button>
-            )
-          })}
-        </div>
+  const sharedDialogs = (
+    <>
+      <AddProjectDialog open={addProjOpen} onOpenChange={setAddProjOpen} roster={roster} />
 
-        {/* Right utility actions */}
-        <div className="flex shrink-0 items-center gap-1">
-          {onOpenActivity && (
-            <Hint label="Activity Mode (⌘.)" side={effectiveDock === 'top' ? 'bottom' : 'top'}>
+      {/* Kill confirmation modal */}
+      <Dialog open={!!killTarget} onOpenChange={(v) => !v && !killing && setKillTarget(null)}>
+        <DialogContent className="sm:max-w-[400px]">
+          <DialogHeader>
+            <DialogTitle>结束会话「{killTarget?.displayName}」？</DialogTitle>
+            <DialogDescription>
+              {killTarget ? sessionStopConfirmText(killTarget.session.runtime) : ''}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="ghost" disabled={killing} onClick={() => setKillTarget(null)}>
+              取消
+            </Button>
+            <Button variant="destructive" disabled={killing} onClick={confirmKill}>
+              {killing ? '结束中…' : '结束会话'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
+  )
+
+  // REX-42: Horizontal toolbar layout when docked to 'top' or 'bottom'
+  if (isHorizontal) {
+    const tipSide = effectiveDock === 'top' ? 'bottom' : 'top'
+    return (
+      <>
+        <aside
+          aria-label="工作区标签栏"
+          className={cn(
+            'bg-[var(--worktree-sidebar)] flex h-11 w-full shrink-0 items-center gap-2 px-3 select-none',
+            effectiveDock === 'top' ? 'border-b border-border/50' : 'border-t border-border/50',
+          )}
+        >
+          <div className="flex shrink-0 items-center gap-2">
+            <BrandMark animate="hover" className="size-4 shrink-0 text-[var(--claude)]" />
+            <span className="font-mono text-[13px] font-semibold text-foreground">kore</span>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => paneStore.setMainMode(pane.mainMode === 'overview' ? 'workbench' : 'overview')}
+            className={cn(
+              'inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-xs transition-colors',
+              pane.mainMode === 'overview'
+                ? 'bg-[var(--onyx-selected)] text-foreground font-medium'
+                : 'text-muted-foreground hover:bg-[var(--onyx-selected)]/65 hover:text-foreground',
+            )}
+          >
+            <LayoutGrid className="size-3.5" />
+            <span>总览</span>
+            {(needsYou || doneSomewhere) && (
+              <span
+                className={cn('size-1.5 shrink-0 rounded-full', needsYou && 'kore-blink')}
+                style={{ background: needsYou ? 'var(--st-waiting)' : 'var(--st-done)' }}
+                aria-label={needsYou ? '有会话需要你处理' : '有会话刚完成'}
+              />
+            )}
+            <span className="text-muted-foreground/65 font-mono text-[10.5px] tabular-nums">
+              {totalSessions}
+            </span>
+          </button>
+
+          {/* Scrollable horizontal workspace & floating session pills (WebKit & Firefox scrollbars hidden) */}
+          <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+            {allWorkspaces.map((ws, idx) => {
+              const isActive = pane.mainMode === 'workbench' && pane.activeWorkspaceId === ws.id
+              const title = workspaceTitle(ws, labels, prefix)
+              const panes = workspaceOrderedTabs(ws)
+              const primary =
+                panes.find((t) => t.kind === 'chat') ||
+                panes.find((t) => t.kind === 'terminal' && !t.ephemeral) ||
+                panes[0]
+              const primaryKey =
+                primary && (primary.kind === 'chat' || primary.kind === 'terminal')
+                  ? `${primary.node_ip}/${primary.name}`
+                  : ''
+              const primarySess = primaryKey ? sessionByKey.get(primaryKey) : undefined
+              const primaryAct = primaryKey ? act.bySession[primaryKey]?.[0] ?? null : null
+              const prog =
+                primarySess?.command ||
+                primaryAct?.app ||
+                primarySess?.provider ||
+                (primary && 'provider' in primary ? primary.provider : '') ||
+                ''
+
+              let aggState: string | undefined
+              let aggProg: { progress: number; state: 'working' | 'blocked' } | null = null
+              let unread = false
+              for (const t of panes) {
+                if (t.kind !== 'chat' && t.kind !== 'terminal') continue
+                const k = `${t.node_ip}/${t.name}`
+                if (act.unreadSessions.includes(k)) unread = true
+                const s = sessionByKey.get(k)
+                const rec = act.bySession[k]?.[0] ?? null
+                const candidates = [
+                  s ? effectiveState(s, visible, fetchedAt) : undefined,
+                  activityToSignalState(rec?.state),
+                ].filter((x): x is string => Boolean(x))
+                for (const st of candidates) {
+                  if (!aggState || stateRank(st) < stateRank(aggState)) aggState = st
+                }
+                if (
+                  !aggProg &&
+                  typeof rec?.progress === 'number' &&
+                  (rec.state === 'working' || rec.state === 'blocked') &&
+                  activityStore.shouldShowTabBadge(rec.state)
+                ) {
+                  aggProg = { progress: rec.progress, state: rec.state }
+                }
+              }
+              const showHorizDot = isSignalState(aggState) && activityStore.shouldShowTabBadge(aggState)
+
+              return (
+                <button
+                  key={ws.id}
+                  type="button"
+                  onClick={() => selectWorkspace(ws)}
+                  className={cn(
+                    'inline-flex h-7 max-w-[180px] shrink-0 items-center gap-1.5 rounded-full px-2.5 text-xs transition-colors',
+                    isActive
+                      ? 'bg-[var(--onyx-selected)] text-foreground font-medium ring-1 ring-foreground/[0.08]'
+                      : 'text-foreground/75 hover:bg-[var(--onyx-selected)]/60 hover:text-foreground',
+                    ws.node_ip && (pausedSet.has(ws.node_ip) || unreachableSet.has(ws.node_ip)) && 'opacity-60',
+                  )}
+                >
+                  {altHeld && idx < 9 ? (
+                    <kbd className="inline-flex size-4 items-center justify-center rounded bg-foreground text-background font-mono text-[10px] font-bold">
+                      {idx + 1}
+                    </kbd>
+                  ) : aggProg ? (
+                    <ProgressPie
+                      progress={aggProg.progress}
+                      size={13}
+                      color={aggProg.state === 'blocked' ? 'var(--st-waiting)' : 'var(--st-busy)'}
+                    />
+                  ) : showHorizDot ? (
+                    <StatusDot state={aggState!} />
+                  ) : prog ? (
+                    <ProgramIcon program={prog} size="xs" />
+                  ) : (
+                    <Terminal className="size-3 text-muted-foreground" />
+                  )}
+                  <span className="truncate">{title}</span>
+                  {unread && <span className="size-1.5 shrink-0 rounded-full bg-[var(--st-done)]" />}
+                </button>
+              )
+            })}
+
+            {pane.floatingPanes.map((flt) => {
+              const tab = flt.tab
+              const title = tabTitle(tab, labels, prefix)
+              const key =
+                tab.kind === 'chat' || tab.kind === 'terminal' ? `${tab.node_ip}/${tab.name}` : ''
+              const sess = key ? sessionByKey.get(key) : undefined
+              const rec = key ? act.bySession[key]?.[0] ?? null : null
+              const st =
+                activityToSignalState(rec?.state) ||
+                (sess ? effectiveState(sess, visible, fetchedAt) : undefined)
+              const showProgress =
+                typeof rec?.progress === 'number' &&
+                (rec.state === 'working' || rec.state === 'blocked') &&
+                activityStore.shouldShowTabBadge(rec.state)
+              const showDot = isSignalState(st) && activityStore.shouldShowTabBadge(st)
+              return (
+                <button
+                  key={`flt:${flt.id}`}
+                  type="button"
+                  onClick={() => paneStore.bringFloatingToFront(flt.id)}
+                  title={`${title} · 悬浮窗`}
+                  className="text-foreground/75 hover:bg-[var(--onyx-selected)]/60 hover:text-foreground inline-flex h-7 max-w-[180px] shrink-0 items-center gap-1.5 rounded-full border border-border/50 px-2.5 text-xs transition-colors"
+                >
+                  {showProgress && rec ? (
+                    <ProgressPie
+                      progress={rec.progress!}
+                      size={13}
+                      color={rec.state === 'blocked' ? 'var(--st-waiting)' : 'var(--st-busy)'}
+                    />
+                  ) : showDot ? (
+                    <StatusDot state={st!} />
+                  ) : (
+                    <PictureInPicture2 className="size-3 shrink-0 text-muted-foreground" />
+                  )}
+                  <span className="truncate">{title}</span>
+                </button>
+              )
+            })}
+          </div>
+
+          {/* Right utility actions (uniform size-7 icons + Search + Collapse + normalized Settings) */}
+          <div className="flex shrink-0 items-center gap-1">
+            <Hint label="命令面板 / 搜索" shortcut={kbPalette || undefined} side={tipSide}>
               <button
                 type="button"
-                onClick={onOpenActivity}
-                aria-label="Activity Mode"
-                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground relative flex h-7 items-center gap-1 rounded-full px-2 text-xs transition-colors"
+                onClick={() => openCommandPalette('all')}
+                aria-label="搜索或打开命令面板"
+                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground inline-flex h-7 items-center gap-1 rounded-full px-2 text-xs transition-colors"
               >
-                <Sparkles className="size-3.5 text-[var(--claude)]" />
-                {act.attentionCount > 0 && (
-                  <span className="rounded-full bg-[var(--claude)] px-1.5 py-0.2 font-mono text-[10px] font-semibold text-background">
-                    {act.attentionCount}
-                  </span>
+                <Search className="size-3.5" />
+                {kbPalette && (
+                  <span className="hidden font-mono text-[10px] opacity-75 lg:inline">{kbPalette}</span>
                 )}
               </button>
             </Hint>
-          )}
-          {onOpenHostManager && (
-            <Hint label="主机与隧道" side={effectiveDock === 'top' ? 'bottom' : 'top'}>
+            {onOpenActivity && (
+              <Hint label="Activity Mode" shortcut={kbActivity || undefined} side={tipSide}>
+                <button
+                  type="button"
+                  onClick={onOpenActivity}
+                  aria-label="Activity Mode"
+                  className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground relative flex h-7 items-center gap-1 rounded-full px-2 text-xs transition-colors"
+                >
+                  <Sparkles className="size-3.5 text-[var(--claude)]" />
+                  {act.attentionCount > 0 && (
+                    <span className="rounded-full bg-[var(--claude)] px-1.5 py-0.2 font-mono text-[10px] font-semibold text-background">
+                      {act.attentionCount}
+                    </span>
+                  )}
+                </button>
+              </Hint>
+            )}
+            {onOpenHostManager && (
+              <Hint label="主机与隧道" side={tipSide}>
+                <button
+                  type="button"
+                  onClick={onOpenHostManager}
+                  aria-label="主机与隧道管理"
+                  className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 items-center justify-center rounded-full"
+                >
+                  <Server className="size-3.5" />
+                </button>
+              </Hint>
+            )}
+            <Hint label="切换停靠方位" shortcut={kbCycleDock || undefined} side={tipSide}>
               <button
                 type="button"
-                onClick={onOpenHostManager}
-                aria-label="主机与隧道管理"
+                onClick={() => paneStore.cycleDockPosition()}
+                aria-label="切换工作区栏方位"
                 className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 items-center justify-center rounded-full"
               >
-                <Server className="size-3.5" />
+                <PanelTop className="size-3.5" />
               </button>
             </Hint>
-          )}
-          <Hint label="切换停靠方位 (⇧⌘S)" side={effectiveDock === 'top' ? 'bottom' : 'top'}>
-            <button
-              type="button"
-              onClick={() => paneStore.cycleDockPosition()}
-              aria-label="切换工作区栏方位"
-              className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 items-center justify-center rounded-full"
-            >
-              <PanelTop className="size-3.5" />
-            </button>
-          </Hint>
-          <Hint label="新建会话" side={effectiveDock === 'top' ? 'bottom' : 'top'}>
-            <button
-              type="button"
-              onClick={() => openNewSessionDialog()}
-              aria-label="新建会话"
-              className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 items-center justify-center rounded-full"
-            >
-              <Plus className="size-3.5" />
-            </button>
-          </Hint>
-          <SettingsMenu placement="topbar" />
-        </div>
-      </aside>
+            <Hint label="新建会话" side={tipSide}>
+              <button
+                type="button"
+                onClick={() => openNewSessionDialog()}
+                aria-label="新建会话"
+                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 items-center justify-center rounded-full"
+              >
+                <Plus className="size-3.5" />
+              </button>
+            </Hint>
+            <span className="inline-flex items-center [&_button]:size-7 [&_button]:rounded-full [&_svg]:size-3.5">
+              <SettingsMenu placement="topbar" />
+            </span>
+            <Hint label={collapseLabel} shortcut={kbToggleSidebar || undefined} side={tipSide}>
+              <button
+                type="button"
+                onClick={() => paneStore.setLeftOpen(false)}
+                aria-label={collapseLabel}
+                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 items-center justify-center rounded-full"
+              >
+                <CollapseIcon className="size-3.5" />
+              </button>
+            </Hint>
+          </div>
+        </aside>
+        {sharedDialogs}
+      </>
     )
   }
 
@@ -1071,7 +1445,7 @@ export function SessionSidebar({
           </div>
           {!mobile && (
             <div className="flex items-center gap-0.5">
-              <Hint label="切换停靠方位 (⇧⌘S)" side="bottom">
+              <Hint label="切换停靠方位" shortcut={kbCycleDock || undefined} side="bottom">
                 <button
                   type="button"
                   onClick={() => paneStore.cycleDockPosition()}
@@ -1081,14 +1455,14 @@ export function SessionSidebar({
                   <PanelTop className="size-3.5" />
                 </button>
               </Hint>
-              <Hint label="折叠侧栏" shortcut="⌘B" side="bottom">
+              <Hint label={collapseLabel} shortcut={kbToggleSidebar || undefined} side="bottom">
                 <button
                   type="button"
                   onClick={() => paneStore.setLeftOpen(false)}
-                  aria-label="折叠左侧栏"
+                  aria-label={collapseLabel}
                   className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors"
                 >
-                  <PanelLeftClose className="size-4" />
+                  <CollapseIcon className="size-4" />
                 </button>
               </Hint>
             </div>
@@ -1151,14 +1525,14 @@ export function SessionSidebar({
               </button>
             ) : (
               !mobileHome && (
-                <Hint label="命令面板" shortcut="⌘K" side="bottom">
+                <Hint label="命令面板" shortcut={kbPalette || undefined} side="bottom">
                   <button
                     type="button"
                     onClick={() => openCommandPalette('all')}
                     aria-label="打开命令面板"
                     className="bg-foreground/[0.06] text-muted-foreground/75 hover:bg-foreground/[0.12] hover:text-foreground inline-flex h-[18px] shrink-0 items-center rounded-full px-1.5 font-mono text-[10px] leading-none transition-colors"
                   >
-                    ⌘K
+                    {kbPalette || 'Search'}
                   </button>
                 </Hint>
               )
@@ -1218,7 +1592,7 @@ export function SessionSidebar({
               </span>
             </button>
             {onOpenActivity && (
-              <Hint label="Activity Mode (⌘.)" side="bottom">
+              <Hint label="Activity Mode" shortcut={kbActivity || undefined} side="bottom">
                 <button
                   type="button"
                   onClick={() => {
@@ -1357,7 +1731,7 @@ export function SessionSidebar({
               </div>
             ))}
           </div>
-        ) : allWorkspaces.length === 0 && projState.savedProjects.length === 0 ? (
+        ) : allWorkspaces.length === 0 && pane.floatingPanes.length === 0 && projState.savedProjects.length === 0 ? (
           <div className="flex flex-col items-center gap-2 px-3 py-8 text-center">
             <div className="text-muted-foreground text-xs">暂无活跃工作区</div>
             <div className="flex items-center gap-1.5">
@@ -1484,7 +1858,7 @@ export function SessionSidebar({
                         </button>
 
                         <span className="text-muted-foreground/55 pointer-events-none shrink-0 pr-1 font-mono text-[10.5px] tabular-nums transition-opacity duration-100 group-hover/proj:opacity-0 group-focus-within/proj:opacity-0 data-[menu-open=true]:opacity-0 touch:opacity-0">
-                          {proj.workspaces.length}
+                          {proj.workspaces.length + proj.floatingPanes.length}
                         </span>
 
                         {/* Project inline quick actions: [+ New Agent] [>_ New Terminal Workspace] [···] */}
@@ -1574,7 +1948,7 @@ export function SessionSidebar({
                                 )}
                                 {proj.pinned ? '取消置顶项目' : '置顶项目'}
                               </DropdownMenuItem>
-                              {proj.saved && proj.workspaces.length === 0 && (
+                              {proj.saved && proj.workspaces.length === 0 && proj.floatingPanes.length === 0 && (
                                 <DropdownMenuItem
                                   variant="destructive"
                                   onSelect={() => projectsStore.removeProject(proj.key)}
@@ -1589,7 +1963,7 @@ export function SessionSidebar({
 
                       {!isCollapsed && (
                         <div className="flex flex-col gap-0.5">
-                          {proj.workspaces.length === 0 ? (
+                          {proj.workspaces.length === 0 && proj.floatingPanes.length === 0 ? (
                             <div className="text-muted-foreground/50 flex items-center justify-between py-1 pr-2 pl-6 text-[11.5px]">
                               <span>暂无工作区</span>
                               <button
@@ -1601,14 +1975,22 @@ export function SessionSidebar({
                               </button>
                             </div>
                           ) : (
-                            proj.workspaces.map((ws) =>
-                              renderWorkspaceRow(ws, {
-                                scopeId: proj.key,
-                                showProjectMeta: false,
-                                showNodeMeta: false,
-                                indent: true,
-                              }),
-                            )
+                            <>
+                              {proj.workspaces.map((ws) =>
+                                renderWorkspaceRow(ws, {
+                                  scopeId: proj.key,
+                                  showProjectMeta: false,
+                                  showNodeMeta: false,
+                                  indent: true,
+                                }),
+                              )}
+                              {proj.floatingPanes.map((flt) =>
+                                renderFloatingRow(flt, {
+                                  scopeId: proj.key,
+                                  indent: true,
+                                }),
+                              )}
+                            </>
                           )}
                         </div>
                       )}
@@ -1696,7 +2078,7 @@ export function SessionSidebar({
                           />
                         ) : null}
                         <span className="text-muted-foreground/55 font-mono text-[11px] tabular-nums">
-                          {group.workspaces.length}
+                          {group.workspaces.length + group.floatingPanes.length}
                         </span>
                       </span>
                     </div>
@@ -1708,6 +2090,11 @@ export function SessionSidebar({
                             scopeId: cKey,
                             showProjectMeta: true,
                             showNodeMeta: false,
+                          }),
+                        )}
+                        {group.floatingPanes.map((flt) =>
+                          renderFloatingRow(flt, {
+                            scopeId: cKey,
                           }),
                         )}
                       </div>
@@ -1744,7 +2131,7 @@ export function SessionSidebar({
           </Hint>
         )}
         {onOpenShortcuts && !mobileHome && (
-          <Hint label="快捷键" shortcut="⌘/" side="top">
+          <Hint label="快捷键" shortcut={kbShortcuts || undefined} side="top">
             <button
               type="button"
               onClick={() => {
@@ -1780,11 +2167,16 @@ export function SessionSidebar({
           data-dragging={draggingResize ? 'true' : undefined}
           onPointerDown={(e) => {
             e.preventDefault()
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId)
+            } catch {
+              /* ignore */
+            }
             startXRef.current = e.clientX
             startWRef.current = pane.leftWidth
             setDraggingResize(true)
           }}
-          onDoubleClick={() => paneStore.setLeftWidth(264)}
+          onDoubleClick={() => paneStore.setLeftWidth(264, { persistNow: true })}
           title="拖拽调整宽度 · 双击还原"
           className={cn(
             'shell-sidebar-resizer',
@@ -1793,27 +2185,7 @@ export function SessionSidebar({
         />
       )}
 
-      <AddProjectDialog open={addProjOpen} onOpenChange={setAddProjOpen} roster={roster} />
-
-      {/* Kill confirmation modal */}
-      <Dialog open={!!killTarget} onOpenChange={(v) => !v && !killing && setKillTarget(null)}>
-        <DialogContent className="sm:max-w-[400px]">
-          <DialogHeader>
-            <DialogTitle>结束会话「{killTarget?.displayName}」？</DialogTitle>
-            <DialogDescription>
-              {killTarget ? sessionStopConfirmText(killTarget.session.runtime) : ''}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="ghost" disabled={killing} onClick={() => setKillTarget(null)}>
-              取消
-            </Button>
-            <Button variant="destructive" disabled={killing} onClick={confirmKill}>
-              {killing ? '结束中…' : '结束会话'}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {sharedDialogs}
     </aside>
   )
 }

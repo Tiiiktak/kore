@@ -215,46 +215,83 @@ export function HostManagerModal({
     }
   }
 
+  const HOST_TABS = [
+    { id: 'hosts', label: '主机与接入', Icon: Server },
+    { id: 'tunnels', label: '端口隧道', Icon: ArrowRightLeft },
+    { id: 'ports', label: '跨节点端口', Icon: Radio },
+  ] as const
+
+  const onTabListKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight' && e.key !== 'Home' && e.key !== 'End') {
+      return
+    }
+    e.preventDefault()
+    const idx = HOST_TABS.findIndex((t) => t.id === tab)
+    let nextIdx = idx
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % HOST_TABS.length
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + HOST_TABS.length) % HOST_TABS.length
+    else if (e.key === 'Home') nextIdx = 0
+    else if (e.key === 'End') nextIdx = HOST_TABS.length - 1
+    setTab(HOST_TABS[nextIdx].id)
+  }
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="gap-0 overflow-hidden p-0 sm:max-w-[680px]">
-        <DialogHeader className="border-b px-5 py-3.5">
+      <DialogContent className="flex max-h-[90dvh] max-w-[calc(100vw-16px)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[min(680px,calc(100vw-2rem))]">
+        <DialogHeader className="shrink-0 border-b px-4 py-3.5 pr-11 sm:px-5">
           <DialogTitle className="flex items-center gap-2 text-[15px]">
-            <Server className="size-4 text-[var(--claude)]" />
-            <span>主机、远端端口与隧道管理</span>
+            <Server className="size-4 shrink-0 text-[var(--claude)]" />
+            <span className="truncate">主机、远端端口与隧道管理</span>
           </DialogTitle>
-          <DialogDescription className="text-xs">
-            添加 `ssh://` 远端自举节点、管理反向 Agent、暂停/恢复主机以及查看跨节点端口与 `-L`/`-R` 隧道块
+          <DialogDescription className="text-xs leading-relaxed">
+            添加{' '}
+            <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground">
+              ssh://
+            </code>{' '}
+            远端自举节点、管理反向 Agent、暂停/恢复主机以及查看跨节点端口与{' '}
+            <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground">
+              -L
+            </code>
+            /
+            <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground">
+              -R
+            </code>{' '}
+            端口隧道
           </DialogDescription>
         </DialogHeader>
 
         {/* Tabs */}
-        <div className="flex items-center gap-1 border-b border-border/60 bg-foreground/[0.02] px-5 py-2">
-          {(
-            [
-              { id: 'hosts', label: '主机与接入', Icon: Server },
-              { id: 'tunnels', label: 'Tunnel Blocks', Icon: ArrowRightLeft },
-              { id: 'ports', label: '跨节点端口', Icon: Radio },
-            ] as const
-          ).map(({ id, label, Icon }) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setTab(id)}
-              className={cn(
-                'inline-flex h-7.5 items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors',
-                tab === id
-                  ? 'bg-foreground text-background'
-                  : 'text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground',
-              )}
-            >
-              <Icon className="size-3.5" />
-              <span>{label}</span>
-            </button>
-          ))}
+        <div
+          role="tablist"
+          aria-label="主机管理分类"
+          onKeyDown={onTabListKeyDown}
+          className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-border/60 bg-foreground/[0.02] px-4 py-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:px-5"
+        >
+          {HOST_TABS.map(({ id, label, Icon }) => {
+            const active = tab === id
+            return (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                tabIndex={active ? 0 : -1}
+                onClick={() => setTab(id)}
+                className={cn(
+                  'inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full px-3 text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                  active
+                    ? 'bg-foreground text-background'
+                    : 'text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground',
+                )}
+              >
+                <Icon className="size-3.5 shrink-0" />
+                <span>{label}</span>
+              </button>
+            )
+          })}
         </div>
 
-        <div className="scrollbar-sleek max-h-[500px] overflow-y-auto p-5">
+        <div className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto p-4 pb-6 sm:p-5 sm:pb-6">
           {tab === 'hosts' && (
             <div className="flex flex-col gap-5">
               {/* Connected Hosts with Explicit Pause / Resume */}
@@ -293,8 +330,8 @@ export function HostManagerModal({
                           <div className="min-w-0">
                             <div className="flex items-center gap-1.5 text-[13px] font-medium text-foreground">
                               <span className="truncate">{nodeName(ip, nodes, labels)}</span>
-                              {node?.self && (
-                                <span className="rounded-full bg-foreground/[0.07] px-1.5 py-0.2 text-[10px] font-normal text-muted-foreground">
+                              {node?.self && nodeName(ip, nodes, labels) !== '本机' && (
+                                <span className="shrink-0 rounded-full bg-foreground/[0.07] px-1.5 py-0.2 text-[10px] font-normal text-muted-foreground">
                                   本机
                                 </span>
                               )}
@@ -345,15 +382,22 @@ export function HostManagerModal({
               {/* SSH Bootstrap Wizard */}
               <section className="flex flex-col gap-2.5 rounded-[14px] border border-border/65 bg-foreground/[0.02] p-3.5">
                 <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
-                  <Terminal className="size-3.5 text-[var(--claude)]" />
-                  <span>一键 SSH 自举远端节点 (`ssh://HOST`)</span>
+                  <Terminal className="size-3.5 shrink-0 text-[var(--claude)]" />
+                  <span>
+                    一键 SSH 自举远端节点 (
+                    <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px] font-normal text-foreground">
+                      ssh://HOST
+                    </code>
+                    )
+                  </span>
                 </div>
                 <div className="flex items-center gap-2">
                   <Input
+                    aria-label="SSH 远端主机地址"
                     value={sshTarget}
                     onChange={(e) => setSshTarget(e.target.value)}
                     placeholder="例如 user@gpu-box 或 ~/.ssh/config 别名"
-                    className="h-8 font-mono text-xs"
+                    className="h-8 min-w-0 flex-1 font-mono text-xs"
                   />
                   <Button
                     size="sm"
@@ -365,30 +409,43 @@ export function HostManagerModal({
                     <span>复制命令</span>
                   </Button>
                 </div>
-                <pre className="overflow-x-auto rounded-lg bg-[var(--term-bg)] px-3 py-2 font-mono text-[11px] text-zinc-200">
-                  {sshPreviewCmd}
-                </pre>
+                <div className="relative overflow-hidden rounded-lg border border-border bg-muted">
+                  <pre className="scrollbar-sleek overflow-x-auto px-3 py-2 pr-8 font-mono text-[11px] text-foreground">
+                    {sshPreviewCmd}
+                  </pre>
+                  <div
+                    aria-hidden
+                    className="pointer-events-none absolute inset-y-0 right-0 w-7 bg-gradient-to-l from-muted to-transparent"
+                  />
+                </div>
 
-                <div className="mt-1 flex items-center justify-between">
+                <div className="mt-1 flex items-center justify-between gap-2">
                   <span className="text-[11px] font-medium text-muted-foreground">
                     NAT / 无入站端口主机：反向出站 Agent 命令
                   </span>
                   <button
                     type="button"
+                    aria-label="复制反向 Agent 命令"
                     onClick={() => copyCmd('rev', reverseAgentCmd)}
-                    className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
+                    className="inline-flex shrink-0 items-center gap-1 rounded px-1 text-[11px] text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     {copiedId === 'rev' ? <Check className="size-3 text-emerald-500" /> : <Copy className="size-3" />}
                     <span>复制</span>
                   </button>
                 </div>
-                <pre className="overflow-x-auto rounded-lg bg-[var(--term-bg)] px-3 py-2 font-mono text-[11px] text-zinc-300">
-                  {reverseAgentCmd}
-                </pre>
+                <div className="relative overflow-hidden rounded-lg border border-border bg-muted">
+                  <pre className="scrollbar-sleek overflow-x-auto px-3 py-2 pr-8 font-mono text-[11px] text-foreground">
+                    {reverseAgentCmd}
+                  </pre>
+                  <div
+                    aria-hidden
+                    className="pointer-events-none absolute inset-y-0 right-0 w-7 bg-gradient-to-l from-muted to-transparent"
+                  />
+                </div>
               </section>
 
               {/* QR Pairing */}
-              <section className="flex items-center justify-between gap-4 rounded-[14px] border border-border/65 bg-foreground/[0.02] p-3.5">
+              <section className="flex flex-col items-start justify-between gap-4 rounded-[14px] border border-border/65 bg-foreground/[0.02] p-3.5 sm:flex-row sm:items-center">
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
                     <QrCode className="size-3.5 text-[var(--info)]" />
@@ -432,9 +489,10 @@ export function HostManagerModal({
                 <label className="flex flex-col gap-1 text-[11px] text-muted-foreground">
                   <span>方向</span>
                   <select
+                    aria-label="隧道转发方向"
                     value={tunDir}
                     onChange={(e) => setTunDir(e.target.value === 'R' ? 'R' : 'L')}
-                    className="h-8 rounded-lg border border-border/75 bg-background px-2 font-mono text-xs text-foreground outline-none"
+                    className="h-8 rounded-lg border border-border/75 bg-background px-2 font-mono text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     <option value="L">-L 本地转发</option>
                     <option value="R">-R 远端转发</option>
@@ -443,9 +501,10 @@ export function HostManagerModal({
                 <label className="flex min-w-[120px] flex-1 flex-col gap-1 text-[11px] text-muted-foreground">
                   <span>主机</span>
                   <select
+                    aria-label="隧道目标主机"
                     value={tunNodeIp}
                     onChange={(e) => setTunNodeIp(e.target.value)}
-                    className="h-8 rounded-lg border border-border/75 bg-background px-2 text-xs text-foreground outline-none"
+                    className="h-8 rounded-lg border border-border/75 bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     {nodeIps.map((ip) => (
                       <option key={ip} value={ip}>
@@ -488,11 +547,12 @@ export function HostManagerModal({
               {/* Active tunnels list */}
               <div className="flex flex-col gap-1.5">
                 <div className="flex items-center justify-between text-xs text-muted-foreground">
-                  <span>活跃 Tunnel Blocks ({tunnels.length})</span>
+                  <span>活跃端口隧道 ({tunnels.length})</span>
                   <button
                     type="button"
+                    aria-label="刷新端口隧道列表"
                     onClick={() => void loadTunnels()}
-                    className="inline-flex items-center gap-1 text-[11px] hover:text-foreground"
+                    className="inline-flex items-center gap-1 rounded px-1 text-[11px] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     <RotateCw className={cn('size-3', tunnelsLoading && 'animate-spin')} />
                     <span>刷新</span>
@@ -509,17 +569,17 @@ export function HostManagerModal({
                       key={t.tunnel_id}
                       className="flex items-center justify-between gap-3 rounded-[12px] border border-border/65 bg-card/70 px-3 py-2 text-xs"
                     >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 font-mono">
-                          <span className="rounded bg-foreground/[0.08] px-1.5 py-0.5 text-[10.5px] font-semibold">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex min-w-0 items-center gap-1.5 font-mono">
+                          <span className="shrink-0 rounded bg-foreground/[0.08] px-1.5 py-0.5 text-[10.5px] font-semibold">
                             -{t.direction}
                           </span>
-                          <span className="font-medium text-foreground">
+                          <span className="min-w-0 truncate font-medium text-foreground">
                             {t.bind_host}:{t.bind_port} → {t.target_host}:{t.target_port}
                           </span>
                           <span
                             className={cn(
-                              'rounded-full px-1.5 py-0.2 text-[10px]',
+                              'shrink-0 rounded-full px-1.5 py-0.2 text-[10px]',
                               t.state === 'active'
                                 ? 'bg-[var(--ok-bg)] text-[var(--ok)]'
                                 : t.state === 'orphaned'
@@ -551,23 +611,27 @@ export function HostManagerModal({
           )}
 
           {tab === 'ports' && (
-            <div className="flex flex-col gap-3">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <span className="text-xs text-muted-foreground">目标节点</span>
+            <div className="flex flex-col gap-3 pb-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="shrink-0 text-xs text-muted-foreground">目标节点</span>
                   <select
+                    aria-label="选择扫描端口的目标节点"
                     value={portNodeIp}
                     onChange={(e) => {
                       setPortNodeIp(e.target.value)
                       void loadPorts(e.target.value)
                     }}
-                    className="h-8 rounded-lg border border-border/75 bg-background px-2.5 text-xs text-foreground outline-none"
+                    className="h-8 min-w-0 max-w-full rounded-lg border border-border/75 bg-background px-2.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
-                    {nodeIps.map((ip) => (
-                      <option key={ip} value={ip}>
-                        {nodeName(ip, nodes, labels)} ({ip})
-                      </option>
-                    ))}
+                    {nodeIps.map((ip) => {
+                      const label = nodeName(ip, nodes, labels)
+                      return (
+                        <option key={ip} value={ip}>
+                          {label === ip ? ip : `${label} (${ip})`}
+                        </option>
+                      )
+                    })}
                   </select>
                 </div>
                 <Button
@@ -635,11 +699,12 @@ export function HostManagerModal({
                           <button
                             type="button"
                             title="新标签打开"
+                            aria-label={`在新标签页打开 :${p.port}`}
                             onClick={() => {
                               const safe = safeHttpUrl(targetUrl)
                               if (safe) window.open(safe, '_blank', 'noopener,noreferrer')
                             }}
-                            className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full"
+                            className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                           >
                             <ExternalLink className="size-3" />
                           </button>

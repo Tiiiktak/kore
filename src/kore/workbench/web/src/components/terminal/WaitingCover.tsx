@@ -31,32 +31,32 @@ export function WaitingCover({
     <div
       role="status"
       aria-live="polite"
-      className="pointer-events-none absolute inset-0 z-[5] flex items-start justify-center bg-black/22 pt-8 transition-opacity"
+      className="bg-background/30 dark:bg-black/25 pointer-events-none absolute inset-0 z-[5] flex items-start justify-center pt-8 transition-opacity"
     >
-      <div className="pointer-events-auto flex max-w-[340px] flex-col items-center gap-2 rounded-[16px] border border-white/[0.11] bg-[#141418]/92 px-4 py-3 text-center text-zinc-100 shadow-xl backdrop-blur-md">
+      <div className="border-border/80 bg-popover/95 text-popover-foreground dark:border-white/[0.11] pointer-events-auto flex max-w-[min(340px,calc(100%-24px))] flex-col items-center gap-2 rounded-[16px] border px-4 py-3 text-center shadow-lg backdrop-blur-md dark:shadow-xl">
         <div className="flex items-center gap-2 text-[12.5px] font-medium">
           <Icon
             className={
               spinning
-                ? 'size-4 shrink-0 animate-spin text-amber-400'
+                ? 'size-4 shrink-0 animate-spin text-amber-500 dark:text-amber-400'
                 : state.mode === 'offline'
-                  ? 'size-4 shrink-0 text-amber-400'
-                  : 'size-4 shrink-0 text-rose-400'
+                  ? 'size-4 shrink-0 text-amber-500 dark:text-amber-400'
+                  : 'size-4 shrink-0 text-rose-500 dark:text-rose-400'
             }
           />
           <span>{state.reason}</span>
         </div>
         {state.detail && (
-          <div className="text-[11px] leading-snug text-zinc-400">{state.detail}</div>
+          <div className="text-muted-foreground text-[11px] leading-snug">{state.detail}</div>
         )}
         {queuedChars > 0 && (
-          <div className="flex items-center gap-2 rounded-full border border-amber-400/25 bg-amber-500/10 px-2.5 py-0.5 font-mono text-[10.5px] text-amber-200">
+          <div className="flex items-center gap-2 rounded-full border border-amber-500/30 bg-amber-500/12 px-2.5 py-0.5 font-mono text-[10.5px] text-amber-800 dark:text-amber-200">
             <span>已缓存 {queuedChars} 字符</span>
             {onClearQueue && (
               <button
                 type="button"
                 onClick={onClearQueue}
-                className="underline decoration-amber-300/60 hover:text-white"
+                className="underline decoration-amber-600/60 hover:text-foreground dark:decoration-amber-300/60"
               >
                 清空 (Esc)
               </button>
@@ -67,10 +67,10 @@ export function WaitingCover({
           <button
             type="button"
             onClick={onRetry}
-            className="mt-0.5 inline-flex h-7 items-center gap-1.5 rounded-full bg-white/[0.12] px-3 text-[11.5px] font-medium text-white transition-colors hover:bg-white/[0.2] active:scale-[0.98]"
+            className="bg-foreground/10 text-foreground hover:bg-foreground/16 focus-visible:ring-ring mt-0.5 inline-flex min-h-[32px] items-center gap-1.5 rounded-full px-3.5 text-[11.5px] font-medium transition-colors focus-visible:ring-2 focus-visible:outline-none active:scale-[0.98]"
           >
             <RefreshCw className="size-3" />
-            <span>Retry</span>
+            <span>重试</span>
           </button>
         )}
       </div>

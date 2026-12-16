@@ -40,7 +40,12 @@ export function ShortcutsDialog({
   const kb = useKeybindings()
   const [filter, setFilter] = useState('')
   const [recordingId, setRecordingId] = useState<string | null>(null)
-  const mod = isMacPlatform() ? '⌘' : 'Ctrl'
+  const modEnterHint = formatChordForDisplay('mod+enter')
+  const leaderRaw = keybindingsStore.getBindingForCommand('hosts.open')
+  const leaderFirstStep = leaderRaw ? leaderRaw.split('>')[0] : ''
+  const leaderPrefix = formatChordForDisplay(
+    leaderFirstStep || (isMacPlatform() ? 'ctrl+b' : 'ctrl+shift+b'),
+  )
 
   useEffect(() => {
     if (!open) {
@@ -55,6 +60,7 @@ export function ShortcutsDialog({
     const onKey = (e: KeyboardEvent) => {
       e.preventDefault()
       e.stopPropagation()
+      if (e.repeat) return
       if (e.key === 'Escape' && !e.metaKey && !e.ctrlKey && !e.altKey) {
         setRecordingId(null)
         return
@@ -63,6 +69,10 @@ export function ShortcutsDialog({
         keybindingsStore.unbindCommand(recordingId)
         toast('已取消绑定')
         setRecordingId(null)
+        return
+      }
+      if (!e.metaKey && !e.ctrlKey && !e.altKey && (e.key === 'Enter' || e.key === ' ')) {
+        toast.error('请搭配修饰键（Ctrl / Alt / Cmd）设置全局快捷键')
         return
       }
       const chords = eventToChords(e)
@@ -96,9 +106,9 @@ export function ShortcutsDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="gap-0 overflow-hidden p-0 sm:max-w-[660px]">
-        <DialogHeader className="border-b px-5 py-3.5">
-          <DialogTitle className="flex items-center justify-between gap-2 text-[15px]">
+      <DialogContent className="flex max-h-[90dvh] max-w-[calc(100vw-16px)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[min(660px,calc(100vw-2rem))]">
+        <DialogHeader className="shrink-0 border-b px-5 py-3.5 pr-11">
+          <DialogTitle className="flex flex-wrap items-center justify-between gap-2 text-[15px]">
             <span className="flex items-center gap-2">
               <Keyboard className="size-4 text-muted-foreground" />
               <span>快捷键与按键模式</span>
@@ -119,23 +129,25 @@ export function ShortcutsDialog({
             )}
           </DialogTitle>
           <DialogDescription className="text-xs">
-            三层优先级（默认 &lt; 服务端 &lt; 用户自定义）· 点击任意快捷键即可原地录键改绑，或在命令面板中按 {mod}↵ 改键
+            三层优先级（默认 &lt; 服务端 &lt; 用户自定义）· 点击任意快捷键即可原地录键改绑，或在命令面板中按{' '}
+            {modEnterHint} 改键
           </DialogDescription>
         </DialogHeader>
 
-        <div className="border-b border-border/50 px-5 py-2">
-          <div className="flex h-8 items-center gap-2 rounded-full bg-foreground/[0.04] px-3">
-            <Search className="size-3.5 text-muted-foreground" />
+        <div className="shrink-0 border-b border-border/50 px-5 py-2">
+          <div className="flex h-8 items-center gap-2 rounded-full bg-foreground/[0.04] px-3 focus-within:ring-2 focus-within:ring-ring">
+            <Search className="size-3.5 shrink-0 text-muted-foreground" />
             <input
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
+              aria-label="搜索命令或快捷键"
               placeholder="搜索命令或快捷键…"
-              className="min-w-0 flex-1 bg-transparent text-xs outline-none"
+              className="min-w-0 flex-1 bg-transparent text-xs focus-visible:outline-none"
             />
           </div>
         </div>
 
-        <div className="scrollbar-sleek grid max-h-[60vh] grid-cols-1 gap-x-6 gap-y-5 overflow-y-auto px-5 py-4 sm:grid-cols-2">
+        <div className="scrollbar-sleek grid min-h-0 flex-1 grid-cols-1 gap-x-6 gap-y-5 overflow-y-auto px-5 py-4 sm:grid-cols-2">
           {sections.map((section) => (
             <section key={section.title}>
               <h3 className="mb-2 text-[11px] font-medium tracking-wide text-muted-foreground">
@@ -163,9 +175,10 @@ export function ShortcutsDialog({
                         <button
                           type="button"
                           onClick={() => setRecordingId(isRec ? null : row.def.id)}
+                          aria-label={`修改「${row.def.label}」快捷键`}
                           title="点击录键改绑（Backspace 清除，Esc 取消）"
                           className={cn(
-                            'inline-flex items-center gap-1 rounded-md px-1 py-0.5 transition-colors hover:bg-foreground/[0.07]',
+                            'inline-flex min-h-[28px] items-center gap-1 rounded-md px-1 py-0.5 transition-colors hover:bg-foreground/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                             isRec && 'ring-1 ring-[var(--claude)] bg-[var(--claude)]/10',
                           )}
                         >
@@ -183,8 +196,9 @@ export function ShortcutsDialog({
                           <button
                             type="button"
                             onClick={() => keybindingsStore.resetUserBinding(row.def.id)}
+                            aria-label={`恢复「${row.def.label}」默认快捷键`}
                             title="恢复默认"
-                            className="text-muted-foreground hover:text-foreground p-0.5"
+                            className="text-muted-foreground hover:text-foreground flex size-6 items-center justify-center rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                           >
                             <RotateCcw className="size-3" />
                           </button>
@@ -198,10 +212,10 @@ export function ShortcutsDialog({
           ))}
         </div>
 
-        <div className="flex items-center justify-between border-t border-border/60 bg-foreground/[0.02] px-5 py-2.5 text-[11px] text-muted-foreground dark:border-white/[0.07] dark:bg-white/[0.02]">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-border/60 bg-foreground/[0.02] px-5 py-2.5 text-[11px] text-muted-foreground dark:border-white/[0.07] dark:bg-white/[0.02]">
           <span>
-            按住 <KeyCap>Alt</KeyCap> 浮现工作区 1–9 键帽 · 按{' '}
-            <KeyCap>{isMacPlatform() ? '⌃B' : 'Ctrl+Shift+B'}</KeyCap> 呼出 Which-Key 多键和弦
+            按住 <KeyCap>{formatChordForDisplay('alt')}</KeyCap> 浮现工作区 1–9 键帽 · 按{' '}
+            <KeyCap>{leaderPrefix}</KeyCap> 呼出 Which-Key 多键和弦
           </span>
           <span className="inline-flex items-center gap-1">
             <KeyCap>Esc</KeyCap>

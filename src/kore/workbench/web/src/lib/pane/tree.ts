@@ -2,7 +2,9 @@ import type { PaneSplitNode, SplitDir, SplitPlace } from './types'
 
 export const PANE_GAP = 8
 export const PANE_COL_GAP = 4
+export const PANE_COMPACT_GAP = 4
 export const PANE_MIN_W = 260
+export const PANE_TABLET_MIN_W = 220
 export const PANE_MIN_H = 180
 
 export interface GroupRect {
@@ -172,14 +174,58 @@ export function removeGroupFromTree(root: PaneSplitNode, groupId: string): PaneS
   return root
 }
 
-export function updateSplitRatio(root: PaneSplitNode, splitId: string, ratio: number): PaneSplitNode {
+export function updateSplitRatio(
+  root: PaneSplitNode,
+  splitId: string,
+  ratio: number,
+  manual?: boolean,
+): PaneSplitNode {
   if (root.type !== 'split') return root
   if (root.id === splitId) {
-    return root.ratio === ratio ? root : { ...root, ratio }
+    const nextManual = manual === undefined ? root.manualRatio : manual
+    if (root.ratio === ratio && root.manualRatio === nextManual) return root
+    return { ...root, ratio, manualRatio: nextManual }
   }
-  const nextA = updateSplitRatio(root.a, splitId, ratio)
+  const nextA = updateSplitRatio(root.a, splitId, ratio, manual)
   if (nextA !== root.a) return { ...root, a: nextA }
-  const nextB = updateSplitRatio(root.b, splitId, ratio)
+  const nextB = updateSplitRatio(root.b, splitId, ratio, manual)
   if (nextB !== root.b) return { ...root, b: nextB }
   return root
+}
+
+/** Count how many leaf slots a subtree occupies along `dir` so N-pane splits equalize to 1/N each. */
+export function countAxisLeaves(node: PaneSplitNode, dir: SplitDir): number {
+  if (node.type === 'group') return 1
+  if (node.dir === dir) {
+    return countAxisLeaves(node.a, dir) + countAxisLeaves(node.b, dir)
+  }
+  return 1
+}
+
+/**
+ * Balance split ratios using leaf-count weighting along each split's axis
+ * (e.g., 3 horizontal panes balance to 33.3% / 33.3% / 33.3% instead of 50/25/25).
+ * When `force` is false (auto-balance), manually dragged sashes (`manualRatio: true`) are preserved.
+ */
+export function balanceSplitTree(
+  node: PaneSplitNode,
+  opts?: { force?: boolean },
+): PaneSplitNode {
+  if (node.type === 'group') return node
+  const nextA = balanceSplitTree(node.a, opts)
+  const nextB = balanceSplitTree(node.b, opts)
+  const force = opts?.force === true
+  if (!force && node.manualRatio) {
+    return nextA === node.a && nextB === node.b ? node : { ...node, a: nextA, b: nextB }
+  }
+  const wa = countAxisLeaves(nextA, node.dir)
+  const wb = countAxisLeaves(nextB, node.dir)
+  const ratio = Math.max(0.08, Math.min(0.92, wa / (wa + wb)))
+  return {
+    ...node,
+    ratio,
+    manualRatio: false,
+    a: nextA,
+    b: nextB,
+  }
 }

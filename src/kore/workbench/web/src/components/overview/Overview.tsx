@@ -36,6 +36,7 @@ import { ConfirmPopover } from '@/components/ConfirmPopover'
 import { Hint } from '@/components/Hint'
 import { SessionCard } from './SessionCard'
 import { useRosterCtx } from '@/lib/roster-context'
+import { useActivityStore } from '@/lib/activity'
 import { useStars } from '@/hooks/useStars'
 import { effectiveState, markActed, useSeenVersion } from '@/lib/seen'
 import { isTerminalOnlyProvider } from '@/lib/runtime/client-runtime'
@@ -92,8 +93,16 @@ function MobileStatusIndicator({
   if (state === 'done') {
     return (
       <span
-        className="inline-block size-2.5 shrink-0 rounded-full bg-[#3b82f6] ring-4 ring-[#3b82f6]/20"
+        className="inline-block size-2.5 shrink-0 rounded-full bg-[var(--st-done)] ring-4 ring-[var(--st-done)]/20"
         aria-label="刚完成"
+      />
+    )
+  }
+  if (state === 'error' || state === 'dead') {
+    return (
+      <span
+        className="inline-block size-2.5 shrink-0 rounded-full bg-[var(--st-dead)]"
+        aria-label={state === 'error' ? '异常' : '已断开'}
       />
     )
   }
@@ -105,9 +114,39 @@ function MobileStatusIndicator({
     <span className="shrink-0 font-mono text-[12.5px] tabular-nums text-muted-foreground/75">
       {age}
     </span>
-  ) : (
-    <span className="inline-block size-2 shrink-0 rounded-full bg-muted-foreground/40" />
-  )
+  ) : null
+}
+
+function activityToOverviewState(actState?: string | null): string | undefined {
+  switch (actState) {
+    case 'blocked':
+      return 'waiting'
+    case 'error':
+      return 'error'
+    case 'working':
+      return 'busy'
+    case 'done':
+      return 'done'
+    default:
+      return undefined
+  }
+}
+
+function overviewStateRank(st?: string): number {
+  switch (st) {
+    case 'waiting':
+      return 0
+    case 'error':
+      return 1
+    case 'dead':
+      return 2
+    case 'busy':
+      return 3
+    case 'done':
+      return 4
+    default:
+      return 5
+  }
 }
 
 export interface OpenPayload {
@@ -118,11 +157,13 @@ export interface OpenPayload {
 }
 
 // The KPI tiles double as the state filter. '' = all states.
-type StFilter = '' | 'waiting' | 'busy' | 'done'
-const ST_TILES: Array<{ st: Exclude<StFilter, ''>; label: string; tone: string }> = [
+type StFilter = '' | 'waiting' | 'busy' | 'done' | 'error' | 'dead'
+const ST_TILES: Array<{ st: Exclude<StFilter, ''>; label: string; tone: string; optional?: boolean }> = [
   { st: 'waiting', label: STATE_LABEL.waiting, tone: 'text-st-waiting' },
   { st: 'busy', label: STATE_LABEL.busy, tone: 'text-st-busy' },
   { st: 'done', label: STATE_LABEL.done, tone: 'text-st-done' },
+  { st: 'error', label: STATE_LABEL.error, tone: 'text-st-dead', optional: true },
+  { st: 'dead', label: STATE_LABEL.dead, tone: 'text-st-dead', optional: true },
 ]
 
 export function Overview({
@@ -133,6 +174,7 @@ export function Overview({
   onSwitchToProjects?: () => void
 }) {
   const { roster, loading, error, refreshing, refresh, fetchedAt } = useRosterCtx()
+  const act = useActivityStore()
   const sysinfo = useSysinfo()
   const mobile = useIsMobile()
   const { stars, toggle } = useStars()
@@ -151,9 +193,26 @@ export function Overview({
   const labels = roster?.labels || emptyLabels
   const nodes = useMemo<Record<string, NodeView>>(() => buildNodes(roster?.nodes || []), [roster])
   const all = useMemo(() => (roster?.sessions || []).filter((s) => !s.ephemeral), [roster])
-  // the state each card actually shows (acted-on waiting → busy, unseen idle → done); counts and
-  // the state filter use it too, so a tile never disagrees with the dots below it
-  const shownState = (s: Session) => effectiveState(s, visible, fetchedAt)
+  // Merge roster effectiveState with live OSC 7501 activityStore state so Overview KPIs & cards
+  // always stay in lockstep with the sidebar Activity badge and ActivityModeDrawer.
+  const shownState = (s: Session) => {
+    const base = effectiveState(s, visible, fetchedAt)
+    const rec = act.bySession[sessKey(s)]?.[0]
+    const live = activityToOverviewState(rec?.state)
+    if (!live) return base
+    return overviewStateRank(live) < overviewStateRank(base) ? live : base
+  }
+  const enrichedSession = (s: Session): Session => {
+    if (s.summary && s.summary.trim()) return s
+    const rec = act.bySession[sessKey(s)]?.[0]
+    if (!rec) return s
+    const parts: string[] = []
+    if (typeof rec.progress === 'number') parts.push(`${Math.round(rec.progress)}%`)
+    if (rec.title) parts.push(rec.title)
+    if (rec.msg) parts.push(rec.msg)
+    const liveSummary = parts.join(' · ')
+    return liveSummary ? { ...s, summary: liveSummary } : s
+  }
 
   // star-pinned stable sort, then group by node in node order
   const rows = useMemo(() => {
@@ -168,7 +227,7 @@ export function Overview({
     })
     return out.filter((s) => (!filter || s.node_ip === filter) && (!stFilter || shownState(s) === stFilter))
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [roster, stars, nodes, filter, stFilter, fetchedAt, visible.size])
+  }, [roster, stars, nodes, filter, stFilter, fetchedAt, visible.size, act.version])
 
   const counts: Record<string, number> = {}
   for (const s of all) counts[s.node_ip] = (counts[s.node_ip] || 0) + 1
@@ -390,7 +449,7 @@ export function Overview({
               </DropdownMenuContent>
             </DropdownMenu>
 
-            {(stateCounts.waiting > 0 || stateCounts.busy > 0 || stFilter) && (
+            {(stateCounts.waiting > 0 || stateCounts.busy > 0 || stateCounts.done > 0 || stateCounts.error > 0 || stateCounts.dead > 0 || stFilter) && (
               <>
                 <button
                   type="button"
@@ -677,6 +736,7 @@ export function Overview({
             {ST_TILES.map((t) => {
               const cnt = stateCounts[t.st] || 0
               const active = stFilter === t.st
+              if (t.optional && cnt === 0 && !active) return null
               return (
                 <button
                   key={t.st}
@@ -769,7 +829,7 @@ export function Overview({
                   {g.rows.map((s) => (
                     <SessionCard
                       key={sessKey(s)}
-                      s={s}
+                      s={enrichedSession(s)}
                       displayState={shownState(s)}
                       labels={labels}
                       prefix={prefix}

@@ -12,6 +12,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import type { BusyCloseItem } from '@/lib/activity'
+import { formatChordForDisplay, formatCommandShortcut } from '@/lib/keybindings'
 import { rexTermSettings } from '@/lib/rex-term-bridge'
 import { ProgramIcon } from './ProgramIcon'
 
@@ -40,10 +41,19 @@ export function BusyCloseDialog({
   onJumpToItem: (item: BusyCloseItem) => void
 }) {
   const graceSecs = rexTermSettings.undoableForSecsGet()
+  const undoShortcut = formatCommandShortcut('pane.undo_close') || formatChordForDisplay('mod+shift+t')
 
   return (
-    <Dialog open={open} onOpenChange={(v) => !v && onCancel()}>
-      <DialogContent className="sm:max-w-[440px]">
+    <Dialog
+      open={open}
+      onOpenChange={(v) => {
+        if (!v) {
+          onCancel()
+          window.dispatchEvent(new CustomEvent('kore:restore-terminal-focus'))
+        }
+      }}
+    >
+      <DialogContent className="z-50 max-w-[calc(100vw-16px)] sm:max-w-[min(440px,calc(100vw-16px))]">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-[15px]">
             <AlertTriangle className="size-4 text-[var(--warn)]" />
@@ -52,7 +62,7 @@ export function BusyCloseDialog({
           <DialogDescription className="text-xs leading-relaxed">
             以下进程当前处于活跃、阻塞或未读状态。点击条目可直接跳转查看。
             {graceSecs > 0
-              ? ` 关闭后进程将在服务端保留 ${graceSecs}s（可按 ⌘⇧T 撤销关闭）。`
+              ? ` 关闭后进程将在服务端保留 ${graceSecs}s（可按 ${undoShortcut} 撤销关闭）。`
               : ''}
           </DialogDescription>
         </DialogHeader>

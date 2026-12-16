@@ -1,12 +1,15 @@
 // REX-42: Curated ~180 CLI / Agent / Dev / Cloud / DB / Shell / TUI program icons & color tokens
 // plus deterministic SVG ProgressPie helper for Activity Mode & Sidebar indicators.
 
+import type { CSSProperties } from 'react'
 import { cn } from '@/lib/utils'
 
 export interface ProgramBadgeMeta {
   glyph: string
   color: string
+  lightColor: string
   bg: string
+  lightBg: string
   label: string
 }
 
@@ -100,7 +103,7 @@ const PROGRAM_REGISTRY: Record<string, RawEntry> = {
   ts: ['TS', '#3b82f6', 'TypeScript'],
   tsc: ['TS', '#3b82f6', 'tsc'],
   tsx: ['Tx', '#60a5fa', 'tsx'],
-  vite: ['⚡', '#a855f7', 'Vite'],
+  vite: ['Vi', '#a855f7', 'Vite'],
   vitest: ['Vt', '#84cc16', 'Vitest'],
   jest: ['Jt', '#f43f5e', 'Jest'],
   playwright: ['Pw', '#22c55e', 'Playwright'],
@@ -143,8 +146,8 @@ const PROGRAM_REGISTRY: Record<string, RawEntry> = {
   django: ['Dj', '#16a34a', 'Django'],
   flask: ['Fl', '#e2e8f0', 'Flask'],
   celery: ['Ce', '#84cc16', 'Celery'],
-  torchrun: ['🔥', '#f97316', 'PyTorch'],
-  pytorch: ['🔥', '#f97316', 'PyTorch'],
+  torchrun: ['Tr', '#f97316', 'PyTorch'],
+  pytorch: ['Pt', '#f97316', 'PyTorch'],
   paddle: ['Pd', '#3b82f6', 'PaddlePaddle'],
   tensorboard: ['Tb', '#f97316', 'TensorBoard'],
   wandb: ['Wb', '#facc15', 'W&B'],
@@ -288,31 +291,132 @@ const PROGRAM_REGISTRY: Record<string, RawEntry> = {
 
 export const PROGRAM_ICON_COUNT = Object.keys(PROGRAM_REGISTRY).length
 
+const LIGHT_SURFACE_LUM = 0.807 // #e6e8ec (sidebar active / tinted badge worst-case light bg)
+const DARK_SURFACE_LUM = 0.015 // #1f1f24 (sidebar active dark bg)
+const lightInkCache = new Map<string, string>()
+const darkInkCache = new Map<string, string>()
+
+function parseHexRgb(hex: string): [number, number, number] | null {
+  const s = hex.trim().replace(/^#/, '')
+  if (s.length === 3) {
+    return [
+      parseInt(s[0] + s[0], 16),
+      parseInt(s[1] + s[1], 16),
+      parseInt(s[2] + s[2], 16),
+    ]
+  }
+  if (s.length === 6) {
+    return [
+      parseInt(s.slice(0, 2), 16),
+      parseInt(s.slice(2, 4), 16),
+      parseInt(s.slice(4, 6), 16),
+    ]
+  }
+  return null
+}
+
+function toHexRgb(r: number, g: number, b: number): string {
+  const c = (n: number) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0')
+  return `#${c(r)}${c(g)}${c(b)}`
+}
+
+function rgbLuminance(r: number, g: number, b: number): number {
+  const lin = (v: number) => {
+    const s = v / 255
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
+  }
+  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+}
+
+function wcagContrast(l1: number, l2: number): number {
+  const hi = Math.max(l1, l2)
+  const lo = Math.min(l1, l2)
+  return (hi + 0.05) / (lo + 0.05)
+}
+
+/** Auto-darken pale/white accents for Light Mode so 100% of icons pass >= 4.5:1 on #f3f4f6 & #e6e8ec. */
+export function resolveLightProgramInk(hex: string): string {
+  const cached = lightInkCache.get(hex)
+  if (cached) return cached
+  const rgb = parseHexRgb(hex)
+  if (!rgb) return '#3f3f46'
+  const [r, g, b] = rgb
+  if (wcagContrast(rgbLuminance(r, g, b), LIGHT_SURFACE_LUM) >= 4.5) {
+    lightInkCache.set(hex, hex)
+    return hex
+  }
+  // Binary search highest scale factor t in [0, 1] whose darkened RGB meets 4.5:1 against #e6e8ec
+  let lo = 0
+  let hi = 1
+  for (let i = 0; i < 16; i++) {
+    const mid = (lo + hi) / 2
+    const lum = rgbLuminance(r * mid, g * mid, b * mid)
+    if (wcagContrast(lum, LIGHT_SURFACE_LUM) >= 4.5) {
+      lo = mid
+    } else {
+      hi = mid
+    }
+  }
+  const out = toHexRgb(r * lo, g * lo, b * lo)
+  lightInkCache.set(hex, out)
+  return out
+}
+
+/** Ensure Dark Mode accents pass >= 4.5:1 on #111114 / #1f1f24 sidebar. */
+function resolveDarkProgramInk(hex: string): string {
+  const cached = darkInkCache.get(hex)
+  if (cached) return cached
+  const rgb = parseHexRgb(hex)
+  if (!rgb) return '#cbd5e1'
+  const [r, g, b] = rgb
+  if (wcagContrast(rgbLuminance(r, g, b), DARK_SURFACE_LUM) >= 4.5) {
+    darkInkCache.set(hex, hex)
+    return hex
+  }
+  let lo = 0
+  let hi = 1
+  for (let i = 0; i < 16; i++) {
+    const mid = (lo + hi) / 2
+    const lum = rgbLuminance(r + (255 - r) * mid, g + (255 - g) * mid, b + (255 - b) * mid)
+    if (wcagContrast(lum, DARK_SURFACE_LUM) >= 4.5) {
+      hi = mid
+    } else {
+      lo = mid
+    }
+  }
+  const out = toHexRgb(r + (255 - r) * hi, g + (255 - g) * hi, b + (255 - b) * hi)
+  darkInkCache.set(hex, out)
+  return out
+}
+
+function makeBadgeMeta(glyph: string, rawColor: string, label: string): ProgramBadgeMeta {
+  const color = resolveDarkProgramInk(rawColor)
+  const lightColor = resolveLightProgramInk(rawColor)
+  return {
+    glyph,
+    color,
+    lightColor,
+    bg: `color-mix(in srgb, ${color} 16%, transparent)`,
+    lightBg: `color-mix(in srgb, ${lightColor} 12%, transparent)`,
+    label,
+  }
+}
+
 export function resolveProgramMeta(program?: string | null): ProgramBadgeMeta {
   const raw = (program || '').trim()
   if (!raw) {
-    return { glyph: '>_', color: '#94a3b8', bg: 'rgba(148,163,184,0.14)', label: 'Terminal' }
+    return makeBadgeMeta('>_', '#94a3b8', 'Terminal')
   }
-  // Extract binary basename from full paths or args e.g. `/usr/bin/python3 -m http.server`
+  // Extract binary basename from full paths/args and strip leading '-' from login shells (-zsh, -bash, -fish)
   const token = raw.split(/\s+/)[0] || raw
-  const base = token.slice(token.lastIndexOf('/') + 1).toLowerCase()
+  const base = token.slice(token.lastIndexOf('/') + 1).replace(/^-+/, '').toLowerCase()
   const hit = PROGRAM_REGISTRY[base] || PROGRAM_REGISTRY[base.replace(/\d+(\.\d+)?$/, '')]
   if (hit) {
-    return {
-      glyph: hit[0],
-      color: hit[1],
-      bg: `color-mix(in srgb, ${hit[1]} 16%, transparent)`,
-      label: hit[2],
-    }
+    return makeBadgeMeta(hit[0], hit[1], hit[2])
   }
   // Deterministic soft-onyx fallback badge from program name
   const glyph = base.slice(0, 2).replace(/[^a-z0-9]/gi, '').toUpperCase() || '>_'
-  return {
-    glyph,
-    color: '#94a3b8',
-    bg: 'rgba(148,163,184,0.14)',
-    label: base,
-  }
+  return makeBadgeMeta(glyph, '#94a3b8', base || 'Terminal')
 }
 
 export function ProgramIcon({
@@ -334,23 +438,26 @@ export function ProgramIcon({
         ? 'size-6 text-[10.5px] rounded-[7px]'
         : 'size-[18px] text-[9px] rounded-[5px]'
 
+  const style = colored
+    ? ({
+        '--prog-ink-dark': meta.color,
+        '--prog-ink-light': meta.lightColor,
+        '--prog-bg-dark': meta.bg,
+        '--prog-bg-light': meta.lightBg,
+      } as CSSProperties)
+    : undefined
+
   return (
     <span
       title={meta.label}
       aria-hidden="true"
-      style={
-        colored
-          ? {
-              color: meta.color,
-              backgroundColor: meta.bg,
-              boxShadow: `inset 0 0 0 1px color-mix(in srgb, ${meta.color} 28%, transparent)`,
-            }
-          : undefined
-      }
+      style={style}
       className={cn(
         'inline-flex shrink-0 items-center justify-center font-mono font-semibold leading-none tracking-tighter select-none',
         dims,
-        !colored && 'bg-foreground/[0.07] text-muted-foreground ring-1 ring-foreground/[0.08]',
+        colored
+          ? 'kore-prog-icon'
+          : 'bg-foreground/[0.07] text-muted-foreground ring-1 ring-foreground/[0.08]',
         className,
       )}
     >

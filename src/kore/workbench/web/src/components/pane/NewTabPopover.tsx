@@ -10,7 +10,7 @@ import {
   Terminal,
 } from 'lucide-react'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
-import { StatusDot } from '@/components/StatusDot'
+import { isSignalState, StatusDot } from '@/components/StatusDot'
 import { Hint } from '@/components/Hint'
 import { useQuickTerminal } from '@/hooks/useQuickTerminal'
 import { apiGet } from '@/lib/api'
@@ -18,6 +18,7 @@ import { buildNodes, emptyLabels, nodeName, nodeOrder, sessKey, sessName, type N
 import { paneStore } from '@/lib/pane/store'
 import type { PaneTab } from '@/lib/pane/types'
 import { useRosterCtx } from '@/lib/roster-context'
+import { isTerminalOnlyProvider } from '@/lib/runtime/client-runtime'
 import { effectiveState, useSeenVersion } from '@/lib/seen'
 import type { Session } from '@/lib/types'
 import { openLaunch } from '@/lib/ui'
@@ -371,8 +372,8 @@ export function NewTabPopover({
               ref={searchRef}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索 session 或机器…"
-              aria-label="搜索 session"
+              placeholder="搜索会话或机器…"
+              aria-label="搜索会话"
               className="bg-muted/45 text-foreground placeholder:text-muted-foreground border-border/60 h-8.5 w-full rounded-lg border pr-3 pl-8 text-[13px] outline-none focus:border-ring"
             />
           </div>
@@ -391,7 +392,13 @@ export function NewTabPopover({
                     onClick={() => openSessionInGroup(s)}
                     className="flex min-w-0 flex-1 items-center gap-2 text-left"
                   >
-                    <StatusDot state={st} />
+                    {isSignalState(st) ? (
+                      <StatusDot state={st} />
+                    ) : isTerminalOnlyProvider(s.provider) ? (
+                      <Terminal className="size-3.5 shrink-0 text-muted-foreground/65" />
+                    ) : (
+                      <MessageSquare className="size-3.5 shrink-0 text-muted-foreground/65" />
+                    )}
                     <span className="text-foreground min-w-0 truncate text-[13.5px] font-medium">
                       {sessName(s, labels, prefix)}
                     </span>
@@ -426,7 +433,7 @@ export function NewTabPopover({
             })}
             {filteredSessions.length === 0 && (
               <div className="text-muted-foreground py-5 text-center text-xs">
-                {sessions.length ? '没有匹配的 session' : '暂无活跃 session'}
+                {sessions.length ? '没有匹配的会话' : '暂无活跃会话'}
               </div>
             )}
           </div>
@@ -442,7 +449,7 @@ export function NewTabPopover({
               className="hover:bg-accent text-foreground flex flex-1 items-center justify-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium transition-colors"
             >
               <Plus className="size-3.5" />
-              新建 Session
+              新建会话
             </button>
             <div className="bg-border/70 h-4 w-px" />
             <button

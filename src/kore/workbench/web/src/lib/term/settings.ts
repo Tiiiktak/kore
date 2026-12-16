@@ -1,5 +1,6 @@
 // Terminal settings & preferences (REX-33, REX-40, docs/rex-wire-contract.md §6.5).
 // Preserves all legacy localStorage keys so existing user prefs carry over cleanly.
+import { syncTermCssVarsFromTheme } from './themes'
 
 const FONT_KEY = 'kore.pane.font'
 const RENDERER_KEY = 'kore.pane.renderer'
@@ -186,6 +187,7 @@ export function themeIdGet(): string {
 export function themeIdSet(id: string): string {
   const clean = (id || 'auto').trim() || 'auto'
   writeStorage(THEME_ID_KEY, clean)
+  syncTermCssVarsFromTheme(clean)
   return clean
 }
 
@@ -211,6 +213,7 @@ export function minContrastSet(ratio: number): number {
     ? Math.max(1, Math.min(21, Math.round(ratio * 10) / 10))
     : 4.5
   writeStorage(MIN_CONTRAST_KEY, String(clamped))
+  syncTermCssVarsFromTheme(themeIdGet(), undefined, clamped)
   return clamped
 }
 

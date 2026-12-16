@@ -36,6 +36,7 @@ import {
   type TunnelRecord,
 } from '@/lib/api'
 import { copyText } from '@/lib/clipboard'
+import { formatChordForDisplay, keybindingsStore, useKeybindings } from '@/lib/keybindings'
 import { buildNodes, emptyLabels, nodeName, nodeOrder } from '@/lib/kore'
 import { useRosterCtx } from '@/lib/roster-context'
 import { cn } from '@/lib/utils'
@@ -113,6 +114,10 @@ export function BrowserView({
   const [copied, setCopied] = useState(false)
 
   const { roster } = useRosterCtx()
+  const kb = useKeybindings()
+  void kb.version
+  const hostsBinding = keybindingsStore.getBindingForCommand('hosts.open')
+  const hostsShortcut = hostsBinding ? formatChordForDisplay(hostsBinding) : ''
   const labels = roster?.labels || emptyLabels
   const nodes = useMemo(() => buildNodes(roster?.nodes || []), [roster])
   const nodeIps = useMemo(
@@ -344,7 +349,7 @@ export function BrowserView({
       className="bg-chat-canvas absolute inset-0 flex min-w-0 flex-col select-none"
     >
       {/* Unified Arc/T3-style browser navigation bar */}
-      <div className="relative flex h-10 shrink-0 items-center gap-1.5 border-b border-border/50 px-2">
+      <div className="relative flex h-10 min-w-0 shrink-0 items-center gap-1 overflow-hidden border-b border-border/50 px-2 sm:gap-1.5">
         {/* Back / Forward / Reload / Home */}
         <div className="flex shrink-0 items-center gap-0.5">
           <Hint label="后退" side="bottom">
@@ -353,7 +358,7 @@ export function BrowserView({
               onClick={goBack}
               disabled={!canBack}
               aria-label="后退"
-              className="text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors disabled:opacity-30 disabled:pointer-events-none"
+              className="text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-30"
             >
               <ArrowLeft className="size-3.5" />
             </button>
@@ -364,7 +369,7 @@ export function BrowserView({
               onClick={goForward}
               disabled={!canForward}
               aria-label="前进"
-              className="text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors disabled:opacity-30 disabled:pointer-events-none"
+              className="text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground hidden size-7 items-center justify-center rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-30 sm:flex"
             >
               <ArrowRight className="size-3.5" />
             </button>
@@ -373,8 +378,8 @@ export function BrowserView({
             <button
               type="button"
               onClick={reload}
-              aria-label="刷新"
-              className="text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors"
+              aria-label={url ? '刷新页面' : '刷新活跃端口'}
+              className="text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               <RotateCw className={cn('size-3.5', (loading || portsLoading) && 'animate-spin')} />
             </button>
@@ -385,7 +390,7 @@ export function BrowserView({
                 type="button"
                 onClick={goHome}
                 aria-label="返回启动台"
-                className="text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors"
+                className="text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 <Home className="size-3.5" />
               </button>
@@ -394,7 +399,7 @@ export function BrowserView({
         </div>
 
         {/* Omnibox address bar */}
-        <div className="bg-foreground/[0.04] hover:bg-foreground/[0.055] focus-within:bg-background/90 focus-within:ring-ring/50 flex h-7 min-w-0 flex-1 items-center gap-1 rounded-full px-1.5 ring-1 ring-border/55 transition-colors focus-within:ring-2">
+        <div className="bg-foreground/[0.04] hover:bg-foreground/[0.055] focus-within:bg-background/90 focus-within:ring-ring flex h-7 min-w-0 flex-1 items-center gap-1 rounded-full px-1.5 ring-1 ring-border/55 transition-colors focus-within:ring-2">
           <Hint
             label={mode === 'proxy' ? '代理模式 · 点击切直连' : '直连模式 · 点击切代理'}
             side="bottom"
@@ -402,12 +407,12 @@ export function BrowserView({
             <button
               type="button"
               onClick={() => setMode((m) => (m === 'proxy' ? 'direct' : 'proxy'))}
-              aria-label="切换代理模式"
+              aria-label={mode === 'proxy' ? '当前代理模式，点击切换为直连模式' : '当前直连模式，点击切换为代理模式'}
               className={cn(
-                'inline-flex h-5 shrink-0 items-center gap-1 rounded-full px-1.5 text-[10.5px] font-medium transition-colors',
+                'inline-flex h-5 shrink-0 items-center gap-1 rounded-full px-1.5 text-[10.5px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                 mode === 'proxy'
-                  ? 'bg-emerald-500/12 text-emerald-600 hover:bg-emerald-500/20 dark:text-emerald-300/90'
-                  : 'bg-amber-500/12 text-amber-600 hover:bg-amber-500/20 dark:text-amber-300/90',
+                  ? 'bg-emerald-500/12 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300/90'
+                  : 'bg-amber-500/12 text-amber-700 hover:bg-amber-500/20 dark:text-amber-300/90',
               )}
             >
               {mode === 'proxy' ? <Shield className="size-3" /> : <Globe className="size-3" />}
@@ -431,8 +436,8 @@ export function BrowserView({
             spellCheck={false}
             autoComplete="off"
             placeholder="输入端口（5173 / 8427）或内部服务地址…"
-            aria-label="地址"
-            className="text-foreground placeholder:text-muted-foreground/60 min-w-0 flex-1 bg-transparent px-1 font-mono text-[12px] outline-none"
+            aria-label="预览地址"
+            className="text-foreground placeholder:text-muted-foreground/60 min-w-0 flex-1 bg-transparent px-1 font-mono text-[12px] focus-visible:outline-none"
           />
 
           {url && (
@@ -521,20 +526,24 @@ export function BrowserView({
           )}
 
           <Popover open={tunnelPopoverOpen} onOpenChange={setTunnelPopoverOpen}>
-            <PopoverTrigger asChild>
-              <button
-                type="button"
-                aria-label="端口隧道管理"
-                title="端口隧道 (-L / -R)"
-                className="text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground relative flex size-7 shrink-0 items-center justify-center rounded-lg transition-colors"
-              >
-                <ArrowRightLeft className="size-3.5" />
-                {tunnels.filter((t) => t.state === 'active').length > 0 && (
-                  <span className="absolute top-1 right-1 size-1.5 rounded-full bg-emerald-500" />
-                )}
-              </button>
-            </PopoverTrigger>
-            <PopoverContent align="end" className="w-80 p-3">
+            <Hint
+              label={hostsShortcut ? `端口隧道 (-L / -R) · 主机管理 ${hostsShortcut}` : '端口隧道 (-L / -R)'}
+              side="bottom"
+            >
+              <PopoverTrigger asChild>
+                <button
+                  type="button"
+                  aria-label="端口隧道管理"
+                  className="text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground relative flex size-7 shrink-0 items-center justify-center rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <ArrowRightLeft className="size-3.5" />
+                  {tunnels.filter((t) => t.state === 'active').length > 0 && (
+                    <span className="absolute top-1 right-1 size-1.5 rounded-full bg-emerald-500" />
+                  )}
+                </button>
+              </PopoverTrigger>
+            </Hint>
+            <PopoverContent align="end" className="w-[min(320px,calc(100vw-16px))] p-3">
               <div className="flex items-center justify-between gap-2 pb-1">
                 <span className="text-xs font-semibold text-foreground">活跃端口隧道</span>
                 <button
@@ -672,7 +681,7 @@ export function BrowserView({
                 </div>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex min-w-0 items-center gap-2">
                 <input
                   value={value}
                   onChange={(e) => setValue(e.target.value)}
@@ -685,8 +694,9 @@ export function BrowserView({
                   autoFocus
                   spellCheck={false}
                   autoComplete="off"
+                  aria-label="输入端口或完整 URL"
                   placeholder="输入端口（如 5173、8427）或完整 URL…"
-                  className="bg-foreground/[0.035] text-foreground placeholder:text-muted-foreground/60 border-border/70 focus:border-ring h-9 min-w-0 flex-1 rounded-xl border px-3.5 font-mono text-[12.5px] outline-none transition-colors"
+                  className="bg-foreground/[0.035] text-foreground placeholder:text-muted-foreground/60 border-border/70 h-9 min-w-0 flex-1 rounded-xl border px-3.5 font-mono text-[12.5px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 />
                 <button
                   type="button"
@@ -720,13 +730,16 @@ export function BrowserView({
                           setSelectedNodeIp(e.target.value)
                           void fetchPorts(e.target.value)
                         }}
-                        className="bg-transparent text-xs text-foreground outline-none"
+                        className="rounded bg-transparent text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       >
-                        {nodeIps.map((ip) => (
-                          <option key={ip} value={ip} className="bg-popover text-foreground">
-                            {nodeName(ip, nodes, labels)} {nodes[ip]?.self ? '(本机)' : ''}
-                          </option>
-                        ))}
+                        {nodeIps.map((ip) => {
+                          const label = nodeName(ip, nodes, labels)
+                          return (
+                            <option key={ip} value={ip} className="bg-popover text-foreground">
+                              {nodes[ip]?.self && label !== '本机' ? `${label} (本机)` : label}
+                            </option>
+                          )
+                        })}
                       </select>
                     </div>
                   )}
@@ -738,7 +751,7 @@ export function BrowserView({
                       onChange={(e) => setPortFilter(e.target.value)}
                       placeholder="筛选端口或进程…"
                       aria-label="筛选端口或进程"
-                      className="bg-foreground/[0.04] text-foreground placeholder:text-muted-foreground/55 border-border/50 h-6 w-32 rounded-md border px-2 font-mono text-[11px] outline-none focus:border-ring"
+                      className="bg-foreground/[0.04] text-foreground placeholder:text-muted-foreground/55 border-border/50 h-6 w-32 rounded-md border px-2 font-mono text-[11px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     />
                   )}
                   <button
@@ -858,8 +871,8 @@ export function BrowserView({
                       <button
                         type="button"
                         onClick={() => removeBookmark(b.url)}
-                        aria-label="移除收藏"
-                        className="text-muted-foreground/50 hover:text-foreground opacity-0 transition-opacity group-hover:opacity-100"
+                        aria-label={`移除收藏 ${b.label}`}
+                        className="text-muted-foreground/60 hover:text-foreground flex size-6 shrink-0 items-center justify-center rounded-md opacity-100 transition-opacity focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:opacity-0 sm:group-hover:opacity-100 touch:opacity-100"
                       >
                         <X className="size-3" />
                       </button>
@@ -950,16 +963,16 @@ export function BrowserView({
           <div
             style={deviceDims ? { width: deviceDims.w, height: deviceDims.h } : undefined}
             className={cn(
-              'flex flex-col overflow-hidden bg-white',
+              'flex flex-col overflow-hidden bg-card',
               deviceDims
-                ? 'border-border/80 shrink-0 rounded-[22px] border-2 shadow-[0_12px_40px_rgba(0,0,0,0.28)]'
+                ? 'border-border/80 shrink-0 rounded-[22px] border-2 shadow-lg dark:shadow-[0_12px_40px_rgba(0,0,0,0.45)]'
                 : 'min-h-0 flex-1',
             )}
           >
             <iframe
               ref={frameRef}
               onLoad={() => setLoading(false)}
-              className="h-full w-full flex-1 bg-white"
+              className="h-full w-full flex-1 bg-card"
               referrerPolicy="no-referrer"
               sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads"
               title="浏览器窗口"

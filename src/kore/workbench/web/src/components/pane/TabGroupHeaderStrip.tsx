@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { type CSSProperties, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
   Bell,
@@ -18,6 +18,7 @@ import {
   Plus,
   RotateCw,
   Server,
+  Share2,
   Terminal,
   X,
 } from 'lucide-react'
@@ -37,6 +38,7 @@ import { ShareMenu } from '@/components/wm/ShareMenu'
 import { useQuickTerminal } from '@/hooks/useQuickTerminal'
 import { activityStore, useActivityStore } from '@/lib/activity'
 import { kPtyPromote } from '@/lib/api'
+import { formatChordForDisplay, keybindingsStore } from '@/lib/keybindings'
 import { buildNodes, emptyLabels, nodeName } from '@/lib/kore'
 import {
   KORE_SESSION_MIME,
@@ -53,6 +55,7 @@ import {
   resolveProviderCapabilities,
 } from '@/lib/runtime/client-runtime'
 import { effectiveState, useSeenVersion } from '@/lib/seen'
+import { relativeLuminance } from '@/lib/term/themes'
 import { openNewSessionDialog } from '@/lib/ui'
 import { cn } from '@/lib/utils'
 
@@ -63,6 +66,7 @@ export interface TabGroupHeaderStripProps {
   groupCount: number
   zoomed: boolean
   mobile?: boolean
+  paneWidth?: number
   onOpenMobileMenu?: () => void
   mobileHasAlert?: 'waiting' | 'done' | null
   reserveLeftSpacer?: boolean
@@ -165,6 +169,14 @@ function PaneLeadIcon({
   }
 }
 
+function mapActivityToSignal(actState?: string | null): string | undefined {
+  if (actState === 'blocked') return 'waiting'
+  if (actState === 'error') return 'dead'
+  if (actState === 'working') return 'busy'
+  if (actState === 'done') return 'done'
+  return undefined
+}
+
 export function TabGroupHeaderStrip({
   group,
   tabs,
@@ -172,6 +184,7 @@ export function TabGroupHeaderStrip({
   groupCount,
   zoomed,
   mobile = false,
+  paneWidth,
   onOpenMobileMenu,
   mobileHasAlert = null,
   reserveLeftSpacer = false,
@@ -189,6 +202,7 @@ export function TabGroupHeaderStrip({
   const { roster, fetchedAt, refresh } = useRosterCtx()
   const quickTerm = useQuickTerminal()
   const [promoting, setPromoting] = useState(false)
+  const shareHostRef = useRef<HTMLSpanElement>(null)
 
   const prefix = roster?.prefix || 'kore-'
   const labels = roster?.labels || emptyLabels
@@ -209,10 +223,11 @@ export function TabGroupHeaderStrip({
   const canToggleSessionMode =
     isSessionTab && !isStructured && !isTerminalOnlyProvider(activeProvider) && !isEphemeral
 
-  const activeSt = activeSession ? effectiveState(activeSession, visible, fetchedAt) : undefined
+  const activeStBase = activeSession ? effectiveState(activeSession, visible, fetchedAt) : undefined
   const activeTitle = activeTab ? tabTitle(activeTab, labels, prefix) : '空工作面板'
   const activeSessionKey = isSessionTab ? `${activeTab.node_ip}/${activeTab.name}` : ''
   const activeRecord = activeSessionKey ? act.bySession[activeSessionKey]?.[0] ?? null : null
+  const activeSt = mapActivityToSignal(activeRecord?.state) || activeStBase
   const isMuted = activeSessionKey ? act.mutedSessions.includes(activeSessionKey) : false
   const isUnread = activeSessionKey ? act.unreadSessions.includes(activeSessionKey) : false
   const activeProgram = activeSession?.command || activeRecord?.app || activeProvider || ''
@@ -225,6 +240,8 @@ export function TabGroupHeaderStrip({
   const bounceActiveBadge =
     act.matrix.animateBlockedTabs &&
     (activeRecord?.state === 'blocked' || activeRecord?.state === 'error' || activeSt === 'waiting')
+  const floatShortcut = formatChordForDisplay(keybindingsStore.getBindingForCommand('pane.float'))
+  const floatTooltip = floatShortcut ? `切换为悬浮窗 (${floatShortcut})` : '切换为悬浮窗'
 
   const requestCloseGroup = () => {
     window.dispatchEvent(
@@ -332,13 +349,16 @@ export function TabGroupHeaderStrip({
 
   if (mobile) {
     const mobileHeaderBgCls =
-      activeTab?.kind === 'chat' ? 'bg-chat-canvas' : 'bg-[var(--tab-bar,var(--card))]'
+      activeTab?.kind === 'chat'
+        ? 'bg-chat-canvas text-foreground border-border/50'
+        : 'bg-background/95 text-foreground border-border/60'
 
     return (
       <header
         data-pane-header=""
+        data-mobile-header=""
         className={cn(
-          'safe-top border-border/40 flex min-h-[52px] shrink-0 items-center gap-1.5 border-b px-2 select-none',
+          'safe-top flex min-h-[52px] shrink-0 items-center gap-1.5 border-b px-2 select-none',
           mobileHeaderBgCls,
         )}
       >
@@ -346,13 +366,13 @@ export function TabGroupHeaderStrip({
           type="button"
           onClick={() => paneStore.setMainMode('overview')}
           aria-label="返回首页"
-          className="text-muted-foreground hover:bg-accent hover:text-foreground relative flex size-9 shrink-0 items-center justify-center rounded-xl transition-colors"
+          className="text-muted-foreground hover:bg-accent hover:text-foreground relative flex size-10 shrink-0 items-center justify-center rounded-xl transition-colors"
         >
           <ArrowLeft className="size-[19px]" />
           {mobileHasAlert && (
             <span
               className={cn(
-                'absolute top-2 right-1.5 size-1.5 rounded-full',
+                'absolute top-2.5 right-2 size-1.5 rounded-full',
                 mobileHasAlert === 'waiting' && 'kore-blink',
               )}
               style={{
@@ -376,7 +396,7 @@ export function TabGroupHeaderStrip({
               <button
                 type="button"
                 aria-label="更多会话操作"
-                className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 items-center justify-center rounded-xl transition-colors"
+                className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-10 items-center justify-center rounded-xl transition-colors"
               >
                 <MoreVertical className="size-[18px]" strokeWidth={1.85} />
               </button>
@@ -415,7 +435,7 @@ export function TabGroupHeaderStrip({
                   aria-label="终端"
                   title="切换到终端"
                   onClick={() => paneStore.setTabMode(activeTab.id, 'terminal')}
-                  className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 items-center justify-center rounded-xl transition-colors"
+                  className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-10 items-center justify-center rounded-xl transition-colors"
                 >
                   <Terminal className="size-[18px]" strokeWidth={1.85} />
                 </button>
@@ -425,7 +445,7 @@ export function TabGroupHeaderStrip({
                   aria-label="对话"
                   title="切换到对话"
                   onClick={() => paneStore.setTabMode(activeTab.id, 'chat')}
-                  className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 items-center justify-center rounded-xl transition-colors"
+                  className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-10 items-center justify-center rounded-xl transition-colors"
                 >
                   <MessageSquare className="size-[18px]" strokeWidth={1.85} />
                 </button>
@@ -449,17 +469,51 @@ export function TabGroupHeaderStrip({
 
   if (headerHidden) return null
 
+  const effectiveW = (paneWidth || 1000) - (reserveLeftSpacer ? 84 : 0)
+  const collapseSecondary = effectiveW < 680
+  const iconOnlyModeSwitch = effectiveW < 470
+  const showMachineCrumb = effectiveW >= 540
+  const showProjectCrumb = effectiveW >= 410
+  const showRuntimeTag = effectiveW >= 760
+
+  // WCAG luminance contrast selection when `fillIncludeHeader` paints programBg onto the header
+  const programBgTone: 'dark' | 'light' | null = programBg
+    ? relativeLuminance(programBg) < 0.45
+      ? 'dark'
+      : 'light'
+    : null
+  const programBgStyle: CSSProperties | undefined = programBg
+    ? programBgTone === 'dark'
+      ? ({
+          backgroundColor: programBg,
+          color: '#f5f5f7',
+          '--foreground': '#f5f5f7',
+          '--muted-foreground': 'rgba(245, 245, 247, 0.72)',
+          '--border': 'rgba(255, 255, 255, 0.14)',
+        } as CSSProperties)
+      : ({
+          backgroundColor: programBg,
+          color: '#111113',
+          '--foreground': '#111113',
+          '--muted-foreground': 'rgba(17, 17, 19, 0.65)',
+          '--border': 'rgba(17, 17, 19, 0.12)',
+        } as CSSProperties)
+    : undefined
+
   return (
     <div
       data-pane-header=""
       data-focused={isFocused ? 'true' : undefined}
-      style={programBg ? { backgroundColor: programBg } : undefined}
+      data-program-tone={programBgTone || undefined}
+      style={programBgStyle}
       className={cn(
-        'flex shrink-0 items-center justify-between gap-2 bg-transparent pr-1 transition-[padding-left,opacity] duration-150 select-none',
+        '@container flex shrink-0 items-center justify-between gap-2 bg-transparent pr-1 transition-[padding-left,opacity] duration-150 select-none',
         compact ? 'h-[30px]' : 'h-[var(--chrome-header-h)]',
         reserveLeftSpacer ? 'pl-[84px]' : 'pl-1.5',
-        programBg && 'rounded-t-[10px]',
-        headerHoverOnly && 'opacity-0 group-hover/pane:opacity-100 focus-within:opacity-100',
+        programBg && (pane.density === 'compact' ? 'rounded-t-[4px] rounded-b-none' : 'rounded-t-[10px] rounded-b-none'),
+        programBgTone === 'dark' && 'dark',
+        headerHoverOnly &&
+          'bg-popover/92 border-border/50 pointer-events-none absolute inset-x-0 top-0 z-20 border-b opacity-0 shadow-xs backdrop-blur-md group-hover/pane:pointer-events-auto group-hover/pane:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100',
       )}
       onDragOver={(e) => {
         const types = Array.from(e.dataTransfer.types || [])
@@ -482,7 +536,7 @@ export function TabGroupHeaderStrip({
         }}
         onDragEnd={() => onTabDragEnd?.()}
         className={cn(
-          'flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden rounded-lg px-1 py-0.5 text-[12.5px]',
+          'flex min-w-[120px] flex-1 items-center gap-1.5 overflow-hidden rounded-lg px-1 py-0.5 text-[12.5px]',
           activeTab && groupCount > 1 && 'cursor-grab active:cursor-grabbing',
         )}
       >
@@ -491,11 +545,7 @@ export function TabGroupHeaderStrip({
             {isSessionTab && activeProgram ? (
               <ProgramIcon program={activeProgram} size="xs" />
             ) : (
-              <PaneLeadIcon
-                tab={activeTab}
-                sessionState={showActiveStatusDot ? activeSt : undefined}
-                isEphemeral={isEphemeral}
-              />
+              <PaneLeadIcon tab={activeTab} isEphemeral={isEphemeral} />
             )}
             {showActiveProgress ? (
               <ProgressPie
@@ -516,8 +566,8 @@ export function TabGroupHeaderStrip({
               />
             )}
 
-            {/* Machine label */}
-            {activeNode && (
+            {/* Machine label (hidden on narrow splits so repo & session title always remain legible) */}
+            {activeNode && showMachineCrumb && (
               <>
                 <span
                   className="text-muted-foreground/75 hidden shrink-0 items-center gap-1 sm:inline-flex"
@@ -531,7 +581,7 @@ export function TabGroupHeaderStrip({
                       aria-hidden
                     />
                   )}
-                  <span className="max-w-[84px] truncate">{activeNode}</span>
+                  <span className="max-w-[76px] truncate">{activeNode}</span>
                 </span>
                 <span className="text-muted-foreground/30 hidden shrink-0 sm:inline" aria-hidden>
                   /
@@ -540,7 +590,7 @@ export function TabGroupHeaderStrip({
             )}
 
             {/* Project folder breadcrumb (click to open files on right) */}
-            {activeProjName && isSessionTab && (
+            {activeProjName && isSessionTab && showProjectCrumb && (
               <>
                 <Hint label="浏览项目文件" side="bottom">
                   <button
@@ -550,7 +600,7 @@ export function TabGroupHeaderStrip({
                       openProjectFiles()
                     }}
                     disabled={!activeCwd.startsWith('/')}
-                    className="text-muted-foreground/80 hover:bg-foreground/[0.06] hover:text-foreground inline-flex min-w-0 max-w-[150px] shrink items-center gap-1 rounded-md px-1 py-0.5 font-mono text-[12px] transition-colors disabled:hover:bg-transparent"
+                    className="text-muted-foreground/80 hover:bg-foreground/[0.06] hover:text-foreground inline-flex min-w-0 max-w-[130px] shrink items-center gap-1 rounded-md px-1 py-0.5 font-mono text-[12px] transition-colors disabled:hover:bg-transparent"
                   >
                     <Folder className="size-3 shrink-0 opacity-65" />
                     <span className="truncate">{activeProjName}</span>
@@ -564,20 +614,20 @@ export function TabGroupHeaderStrip({
 
             {/* Session / pane title */}
             <span
-              className="text-foreground/95 min-w-0 truncate font-medium"
+              className="text-foreground/95 min-w-[48px] flex-1 truncate font-medium"
               title={activeTitle}
             >
               {activeTitle}
             </span>
 
-            {/* Quiet inline runtime / ephemeral tag */}
+            {/* Quiet inline runtime / ephemeral tag (wide panes only) */}
             {isEphemeral ? (
               <span className="ml-1 inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10.5px] font-medium text-emerald-600 dark:text-emerald-300/90">
                 <span>临时终端</span>
-                <span className="hidden opacity-60 xl:inline">· Native PTY</span>
+                {showRuntimeTag && <span className="opacity-60">· Native PTY</span>}
               </span>
-            ) : isSessionTab ? (
-              <span className="text-muted-foreground/50 ml-1 hidden shrink-0 items-center gap-1 font-mono text-[11px] xl:inline-flex">
+            ) : isSessionTab && showRuntimeTag ? (
+              <span className="text-muted-foreground/50 ml-1 inline-flex shrink-0 items-center gap-1 font-mono text-[11px]">
                 <span>{providerDisplay(activeProvider)}</span>
                 <span className="opacity-50">·</span>
                 <span>{runtimeDisplay(activeRuntime)}</span>
@@ -585,13 +635,13 @@ export function TabGroupHeaderStrip({
             ) : null}
           </>
         ) : (
-          <span className="text-muted-foreground/70 text-[12.5px]">空工作面板</span>
+          <span className="text-muted-foreground/70 truncate text-[12.5px]">空工作面板</span>
         )}
       </div>
 
       {/* Right: Sleek view toggle + terminal controls + T3-style visual SVG split buttons */}
-      <div className="flex shrink-0 items-center gap-1">
-        {isEphemeral && (
+      <div className="relative flex shrink-0 items-center gap-1">
+        {isEphemeral && !collapseSecondary && (
           <Hint label="固定为持久终端" side="bottom">
             <button
               type="button"
@@ -621,35 +671,41 @@ export function TabGroupHeaderStrip({
             <button
               type="button"
               aria-pressed={activeTab.kind === 'chat'}
+              aria-label="对话视图"
+              title="对话"
               onClick={() => paneStore.setTabMode(activeTab.id, 'chat')}
               className={cn(
-                'inline-flex h-[22px] items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-all duration-150',
+                'inline-flex h-[22px] items-center gap-1 rounded-full text-[11.5px] font-medium transition-all duration-150',
+                iconOnlyModeSwitch ? 'px-2' : 'px-2.5',
                 activeTab.kind === 'chat'
                   ? 'bg-background text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.14)] dark:bg-white/[0.12] dark:text-zinc-50 dark:shadow-[0_1px_3px_rgba(0,0,0,0.35)]'
                   : 'text-muted-foreground/75 hover:text-foreground',
               )}
             >
               <MessageSquare className="size-3 opacity-80" />
-              <span>对话</span>
+              {!iconOnlyModeSwitch && <span>对话</span>}
             </button>
             <button
               type="button"
               aria-pressed={activeTab.kind === 'terminal'}
+              aria-label="终端视图"
+              title="终端"
               onClick={() => paneStore.setTabMode(activeTab.id, 'terminal')}
               className={cn(
-                'inline-flex h-[22px] items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-all duration-150',
+                'inline-flex h-[22px] items-center gap-1 rounded-full text-[11.5px] font-medium transition-all duration-150',
+                iconOnlyModeSwitch ? 'px-2' : 'px-2.5',
                 activeTab.kind === 'terminal'
                   ? 'bg-background text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.14)] dark:bg-white/[0.12] dark:text-zinc-50 dark:shadow-[0_1px_3px_rgba(0,0,0,0.35)]'
                   : 'text-muted-foreground/75 hover:text-foreground',
               )}
             >
               <Terminal className="size-3 opacity-80" />
-              <span>终端</span>
+              {!iconOnlyModeSwitch && <span>终端</span>}
             </button>
           </div>
         )}
 
-        {(activeTab?.kind === 'terminal' || activeTab?.kind === 'chat') && (
+        {!collapseSecondary && (activeTab?.kind === 'terminal' || activeTab?.kind === 'chat') && (
           <div className="flex items-center gap-0.5">
             {activeSessionKey && (
               <Hint label={isMuted ? '取消静音此标签' : '静音此标签通知'} side="bottom">
@@ -690,26 +746,43 @@ export function TabGroupHeaderStrip({
           </div>
         )}
 
-        {hasLeftControls && (
+        {!collapseSecondary && hasLeftControls && (
           <span className="mx-0.5 h-3.5 w-px shrink-0 bg-border/60" aria-hidden />
         )}
 
-        {/* T3-style direct visual SVG split buttons */}
+        {/* Hidden anchor for ShareMenu when secondary actions collapse into the overflow menu */}
+        {collapseSecondary && isSessionTab && !isEphemeral && activeTab && (
+          <span
+            ref={shareHostRef}
+            className="pointer-events-none absolute top-1/2 right-8 size-0 overflow-hidden opacity-0"
+            aria-hidden="true"
+          >
+            <ShareMenu
+              nodeIp={activeTab.node_ip}
+              name={activeTab.name}
+              currentView={activeTab.kind === 'chat' ? 'chat' : 'terminal'}
+            />
+          </span>
+        )}
+
+        {/* T3-style direct visual SVG split buttons + compact overflow menu */}
         <div className="flex items-center gap-0.5" data-pane-layout-controls="">
-          <Hint label="向下分屏" side="bottom">
-            <button
-              type="button"
-              disabled={!canSplitCol || quickTerm.busy}
-              aria-label="向下分屏"
-              onClick={(e) => {
-                if (e.shiftKey) openNewSplitTerminal('down')
-                else paneStore.splitGroup(group.id, 'col')
-              }}
-              className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors disabled:pointer-events-none disabled:opacity-35"
-            >
-              <SplitDownSvg className="size-[16px]" />
-            </button>
-          </Hint>
+          {!collapseSecondary && (
+            <Hint label="向下分屏" side="bottom">
+              <button
+                type="button"
+                disabled={!canSplitCol || quickTerm.busy}
+                aria-label="向下分屏"
+                onClick={(e) => {
+                  if (e.shiftKey) openNewSplitTerminal('down')
+                  else paneStore.splitGroup(group.id, 'col')
+                }}
+                className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors disabled:pointer-events-none disabled:opacity-35"
+              >
+                <SplitDownSvg className="size-[16px]" />
+              </button>
+            </Hint>
+          )}
 
           <Hint label="向右分屏" side="bottom">
             <button
@@ -726,8 +799,8 @@ export function TabGroupHeaderStrip({
             </button>
           </Hint>
 
-          {activeTab && (
-            <Hint label="切换为悬浮窗 (⌥⌘↵)" side="bottom">
+          {!collapseSecondary && activeTab && (
+            <Hint label={floatTooltip} side="bottom">
               <button
                 type="button"
                 onClick={() => paneStore.floatGroup(group.id)}
@@ -737,6 +810,75 @@ export function TabGroupHeaderStrip({
                 <PictureInPicture2 className="size-3.5" />
               </button>
             </Hint>
+          )}
+
+          {collapseSecondary && (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <button
+                  type="button"
+                  aria-label="更多面板操作"
+                  title="更多操作"
+                  className={cn(
+                    'flex size-7 items-center justify-center rounded-full transition-colors',
+                    isMuted
+                      ? 'bg-[var(--warn-bg)] text-[var(--warn)]'
+                      : 'text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground',
+                  )}
+                >
+                  <MoreVertical className="size-3.5" />
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" sideOffset={4} className="w-48">
+                <DropdownMenuItem
+                  disabled={!canSplitCol || quickTerm.busy}
+                  onSelect={() => paneStore.splitGroup(group.id, 'col')}
+                >
+                  <SplitDownSvg className="size-3.5" /> 向下分屏
+                </DropdownMenuItem>
+                {activeTab && (
+                  <DropdownMenuItem onSelect={() => paneStore.floatGroup(group.id)}>
+                    <PictureInPicture2 className="size-3.5" />
+                    <span className="flex-1">悬浮当前面板</span>
+                    {floatShortcut && (
+                      <span className="text-muted-foreground font-mono text-[10px]">
+                        {floatShortcut}
+                      </span>
+                    )}
+                  </DropdownMenuItem>
+                )}
+                {isEphemeral && (
+                  <DropdownMenuItem disabled={promoting} onSelect={() => void handlePromote()}>
+                    <Pin className="size-3.5" /> 固定为持久终端
+                  </DropdownMenuItem>
+                )}
+                {activeSessionKey && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem onSelect={() => activityStore.toggleMute(activeSessionKey)}>
+                      {isMuted ? <Bell className="size-3.5" /> : <BellOff className="size-3.5" />}
+                      {isMuted ? '取消静音此标签' : '静音此标签通知'}
+                    </DropdownMenuItem>
+                  </>
+                )}
+                {isSessionTab && !isEphemeral && (
+                  <DropdownMenuItem
+                    onSelect={() => {
+                      requestAnimationFrame(() => {
+                        shareHostRef.current?.querySelector('button')?.click()
+                      })
+                    }}
+                  >
+                    <Share2 className="size-3.5" /> 分享会话
+                  </DropdownMenuItem>
+                )}
+                {activeTab?.kind === 'terminal' && (
+                  <DropdownMenuItem onSelect={() => onReloadTerminal?.(activeTab.id)}>
+                    <RotateCw className="size-3.5" /> 重连终端
+                  </DropdownMenuItem>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
           )}
 
           {groupCount > 1 && (

@@ -8,7 +8,11 @@ import { initAudioBridge } from '@/lib/term/audio-bridge'
 import { kws } from '@/lib/term/kws'
 import * as termSettings from '@/lib/term/settings'
 import { broadcastTerminalSettings } from '@/lib/term/terminal'
-import { importThemeText as nativeImportThemeText, listThemes as nativeListThemes } from '@/lib/term/themes'
+import {
+  getThemeById as nativeGetThemeById,
+  importThemeText as nativeImportThemeText,
+  listThemes as nativeListThemes,
+} from '@/lib/term/themes'
 
 // Ensure term-ux-eng's 7-sound Web Audio listener is active on `kore:notify-sound`
 initAudioBridge()
@@ -154,7 +158,7 @@ function emitThemeIdChange(id: string): void {
 export const BUILTIN_TERMINAL_THEMES: RexTerminalThemeMeta[] = [
   { id: 'kore-onyx', name: 'Kore Soft Onyx', mode: 'dark', bg: '#070708', fg: '#e8e9ed', accent: '#e0a080' },
   { id: 'merino-dark', name: 'Merino Dark', mode: 'dark', bg: '#10120f', fg: '#ecebe6', accent: '#d99a6c' },
-  { id: 'merino-light', name: 'Merino Light', mode: 'light', bg: '#f5f5f4', fg: '#191b17', accent: '#b45309' },
+  { id: 'merino-light', name: 'Merino Light', mode: 'light', bg: '#f6f4ef', fg: '#1c1e1a', accent: '#2c5e3b' },
   { id: 'tokyo-night', name: 'Tokyo Night', mode: 'dark', bg: '#1a1b26', fg: '#c0caf5', accent: '#7aa2f7' },
   { id: 'tokyo-night-storm', name: 'Tokyo Night Storm', mode: 'dark', bg: '#24283b', fg: '#c0caf5', accent: '#7dcfff' },
   { id: 'tokyo-night-day', name: 'Tokyo Night Day', mode: 'light', bg: '#e1e2e7', fg: '#3760bf', accent: '#2e7de9' },
@@ -325,6 +329,59 @@ function parseItermColors(raw: string, fallbackName = 'Imported iTerm2'): RexTer
 type SettingsExt = Record<string, ((...args: any[]) => any) | undefined>
 const sExt = termSettings as unknown as SettingsExt
 
+function currentShellAppearance(): 'light' | 'dark' {
+  if (typeof document === 'undefined') return 'dark'
+  return document.documentElement.classList.contains('dark') ? 'dark' : 'light'
+}
+
+export function resolveTerminalSurface(themeId?: string): {
+  bg: string
+  fg: string
+  appearance: 'light' | 'dark'
+} {
+  const appMode = currentShellAppearance()
+  const id = themeId ?? rexTermSettings.themeIdGet()
+  try {
+    const meta = nativeGetThemeById(id, appMode)
+    if (meta?.palette?.background) {
+      return {
+        bg: meta.palette.background,
+        fg: meta.palette.foreground || (meta.appearance === 'light' ? '#1c1e1a' : '#e8e9ed'),
+        appearance: meta.appearance,
+      }
+    }
+  } catch {
+    /* fallback below */
+  }
+  const fallbackId = !id || id === 'auto' ? (appMode === 'light' ? 'merino-light' : 'kore-onyx') : id
+  const all = [...loadCustomThemes(), ...BUILTIN_TERMINAL_THEMES]
+  const hit =
+    all.find((t) => t.id === fallbackId) ||
+    all.find((t) => t.id === (appMode === 'light' ? 'merino-light' : 'kore-onyx'))
+  if (hit) {
+    return { bg: hit.bg, fg: hit.fg, appearance: hit.mode }
+  }
+  return appMode === 'light'
+    ? { bg: '#f6f4ef', fg: '#1c1e1a', appearance: 'light' }
+    : { bg: '#070708', fg: '#e8e9ed', appearance: 'dark' }
+}
+
+/** Sync `--term-bg`, `--term-fg`, and `data-term-appearance` on `<html>` for `'auto'`, light, and dark themes. */
+export function syncTerminalCssVars(themeId?: string): {
+  bg: string
+  fg: string
+  appearance: 'light' | 'dark'
+} {
+  const resolved = resolveTerminalSurface(themeId)
+  if (typeof document !== 'undefined') {
+    const root = document.documentElement
+    root.style.setProperty('--term-bg', resolved.bg)
+    root.style.setProperty('--term-fg', resolved.fg)
+    root.dataset.termAppearance = resolved.appearance
+  }
+  return resolved
+}
+
 export const rexTermSettings = {
   onThemeIdChange(fn: (id: string) => void): () => void {
     themeChangeListeners.add(fn)
@@ -333,24 +390,19 @@ export const rexTermSettings = {
 
   themeIdGet(): string {
     if (typeof sExt.themeIdGet === 'function') return String(sExt.themeIdGet())
-    return lsGet(THEME_ID_KEY) || 'kore-onyx'
+    return lsGet(THEME_ID_KEY) || 'auto'
   },
   themeIdSet(id: string): string {
+    let res = id
     if (typeof sExt.themeIdSet === 'function') {
-      const res = String(sExt.themeIdSet(id))
-      broadcastTerminalSettings()
-      emitThemeIdChange(res)
-      return res
+      res = String(sExt.themeIdSet(id))
+    } else {
+      lsSet(THEME_ID_KEY, id)
     }
-    lsSet(THEME_ID_KEY, id)
-    // Apply CSS var preview immediately for terminal card canvas
-    const hit = this.listThemes().find((t) => t.id === id)
-    if (hit && typeof document !== 'undefined') {
-      document.documentElement.style.setProperty('--term-bg', hit.bg)
-    }
+    syncTerminalCssVars(res)
     broadcastTerminalSettings()
-    emitThemeIdChange(id)
-    return id
+    emitThemeIdChange(res)
+    return res
   },
 
   forceThemePaletteGet(): boolean {
@@ -610,10 +662,33 @@ export const rexTermSettings = {
   deleteCustomTheme(id: string): void {
     const next = loadCustomThemes().filter((t) => t.id !== id)
     saveCustomThemes(next)
-    if (this.themeIdGet() === id) this.themeIdSet('kore-onyx')
+    if (this.themeIdGet() === id) {
+      this.themeIdSet('auto')
+    } else {
+      broadcastTerminalSettings()
+      emitThemeIdChange(this.themeIdGet())
+    }
   },
 
   broadcastSettings(): void {
+    syncTerminalCssVars()
     broadcastTerminalSettings()
   },
+}
+
+// Keep --term-bg / --term-fg / data-term-appearance synchronized on boot and on html.dark toggles.
+if (typeof document !== 'undefined') {
+  syncTerminalCssVars()
+  let lastDark = document.documentElement.classList.contains('dark')
+  if (typeof MutationObserver !== 'undefined') {
+    const obs = new MutationObserver(() => {
+      const nextDark = document.documentElement.classList.contains('dark')
+      if (nextDark !== lastDark) {
+        lastDark = nextDark
+        syncTerminalCssVars()
+        emitThemeIdChange(rexTermSettings.themeIdGet())
+      }
+    })
+    obs.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
+  }
 }

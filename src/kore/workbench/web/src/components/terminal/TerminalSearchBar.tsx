@@ -65,19 +65,23 @@ export function TerminalSearchBar({
     <div
       role="search"
       aria-label="终端搜索"
-      className="absolute top-2 right-3 z-[7] flex items-center gap-1 rounded-[14px] border border-white/[0.1] bg-[#16161a]/95 px-2 py-1 text-zinc-100 shadow-lg backdrop-blur-md"
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault()
+          e.stopPropagation()
+          onClose()
+        }
+      }}
+      className="bg-popover/95 text-popover-foreground border-border/80 dark:border-white/[0.12] absolute top-2 right-2 left-2 z-[7] flex max-w-[calc(100%-16px)] items-center gap-0.5 rounded-[14px] border px-2 py-1 shadow-lg backdrop-blur-md sm:right-3 sm:left-auto sm:w-[min(430px,calc(100%-24px))] sm:gap-1"
     >
       <input
         ref={inputRef}
         type="text"
         value={query}
+        aria-label="搜索终端输出"
         onChange={(e) => setQuery(e.target.value)}
         onKeyDown={(e) => {
-          if (e.key === 'Escape') {
-            e.preventDefault()
-            e.stopPropagation()
-            onClose()
-          } else if (e.key === 'Enter') {
+          if (e.key === 'Enter') {
             e.preventDefault()
             e.stopPropagation()
             if (e.shiftKey) onFindPrev(query, opts)
@@ -85,29 +89,31 @@ export function TerminalSearchBar({
           }
         }}
         placeholder="搜索终端输出…"
-        className="h-7 w-44 bg-transparent px-1.5 font-mono text-[12px] text-zinc-100 placeholder:text-zinc-500 outline-none sm:w-56"
+        className="text-foreground placeholder:text-muted-foreground focus-visible:ring-ring h-8 min-w-0 flex-1 rounded-md bg-transparent px-1.5 font-mono text-[12px] outline-none focus-visible:ring-2"
       />
       {countLabel && (
         <span
+          aria-live="polite"
           className={cn(
-            'min-w-[34px] text-right font-mono text-[11px] tabular-nums',
-            matchCount === 0 ? 'text-rose-400' : 'text-zinc-400',
+            'min-w-[30px] shrink-0 text-right font-mono text-[11px] tabular-nums',
+            matchCount === 0 ? 'text-rose-600 dark:text-rose-400' : 'text-muted-foreground',
           )}
         >
           {countLabel}
         </span>
       )}
-      <div className="mx-0.5 h-4 w-px bg-white/[0.08]" />
+      <div className="bg-border mx-0.5 h-4 w-px shrink-0" />
       <button
         type="button"
         onClick={() => setCaseSensitive((v) => !v)}
         aria-pressed={caseSensitive}
+        aria-label="区分大小写"
         title="区分大小写"
         className={cn(
-          'flex size-6 items-center justify-center rounded-full transition-colors',
+          'focus-visible:ring-ring flex min-h-[34px] min-w-[30px] shrink-0 items-center justify-center rounded-full transition-colors focus-visible:ring-2 focus-visible:outline-none sm:size-7 sm:min-h-0 sm:min-w-0',
           caseSensitive
-            ? 'bg-white text-zinc-950'
-            : 'text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-100',
+            ? 'bg-foreground text-background'
+            : 'text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground',
         )}
       >
         <CaseSensitive className="size-3.5" />
@@ -116,12 +122,13 @@ export function TerminalSearchBar({
         type="button"
         onClick={() => setWholeWord((v) => !v)}
         aria-pressed={wholeWord}
+        aria-label="全词匹配"
         title="全词匹配"
         className={cn(
-          'flex size-6 items-center justify-center rounded-full transition-colors',
+          'focus-visible:ring-ring flex min-h-[34px] min-w-[30px] shrink-0 items-center justify-center rounded-full transition-colors focus-visible:ring-2 focus-visible:outline-none sm:size-7 sm:min-h-0 sm:min-w-0',
           wholeWord
-            ? 'bg-white text-zinc-950'
-            : 'text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-100',
+            ? 'bg-foreground text-background'
+            : 'text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground',
         )}
       >
         <WholeWord className="size-3.5" />
@@ -130,24 +137,25 @@ export function TerminalSearchBar({
         type="button"
         onClick={() => setRegex((v) => !v)}
         aria-pressed={regex}
+        aria-label="正则表达式"
         title="正则表达式"
         className={cn(
-          'flex size-6 items-center justify-center rounded-full transition-colors',
+          'focus-visible:ring-ring flex min-h-[34px] min-w-[30px] shrink-0 items-center justify-center rounded-full transition-colors focus-visible:ring-2 focus-visible:outline-none sm:size-7 sm:min-h-0 sm:min-w-0',
           regex
-            ? 'bg-white text-zinc-950'
-            : 'text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-100',
+            ? 'bg-foreground text-background'
+            : 'text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground',
         )}
       >
         <Regex className="size-3.5" />
       </button>
-      <div className="mx-0.5 h-4 w-px bg-white/[0.08]" />
+      <div className="bg-border mx-0.5 h-4 w-px shrink-0" />
       <button
         type="button"
         onClick={() => query && onFindPrev(query, opts)}
         disabled={!query}
         aria-label="上一个匹配"
         title="上一个 (Shift+Enter)"
-        className="flex size-6 items-center justify-center rounded-full text-zinc-300 transition-colors hover:bg-white/[0.08] hover:text-white disabled:opacity-35"
+        className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground focus-visible:ring-ring flex min-h-[34px] min-w-[30px] shrink-0 items-center justify-center rounded-full transition-colors focus-visible:ring-2 focus-visible:outline-none disabled:opacity-35 sm:size-7 sm:min-h-0 sm:min-w-0"
       >
         <ChevronUp className="size-3.5" />
       </button>
@@ -157,7 +165,7 @@ export function TerminalSearchBar({
         disabled={!query}
         aria-label="下一个匹配"
         title="下一个 (Enter)"
-        className="flex size-6 items-center justify-center rounded-full text-zinc-300 transition-colors hover:bg-white/[0.08] hover:text-white disabled:opacity-35"
+        className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground focus-visible:ring-ring flex min-h-[34px] min-w-[30px] shrink-0 items-center justify-center rounded-full transition-colors focus-visible:ring-2 focus-visible:outline-none disabled:opacity-35 sm:size-7 sm:min-h-0 sm:min-w-0"
       >
         <ChevronDown className="size-3.5" />
       </button>
@@ -166,7 +174,7 @@ export function TerminalSearchBar({
         onClick={onClose}
         aria-label="关闭搜索"
         title="关闭 (Esc)"
-        className="flex size-6 items-center justify-center rounded-full text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-white"
+        className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground focus-visible:ring-ring flex min-h-[34px] min-w-[30px] shrink-0 items-center justify-center rounded-full transition-colors focus-visible:ring-2 focus-visible:outline-none sm:size-7 sm:min-h-0 sm:min-w-0"
       >
         <X className="size-3.5" />
       </button>

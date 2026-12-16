@@ -12,7 +12,7 @@ import {
   Terminal as TerminalIcon,
 } from 'lucide-react'
 import { BrandMark } from '@/components/BrandMark'
-import { StatusDot } from '@/components/StatusDot'
+import { isSignalState, StatusDot } from '@/components/StatusDot'
 import { CopyLine } from '@/components/CopyLine'
 import { Segmented } from '@/components/Segmented'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
@@ -432,7 +432,7 @@ export function SharePage({ token }: { token: string }) {
         )}
         {liveState && (
           <span className="flex items-center gap-1 text-[11.5px] text-muted-foreground">
-            <StatusDot state={liveState} />
+            {isSignalState(liveState) && <StatusDot state={liveState} />}
             {STATE_LABEL[liveState] || liveState}
           </span>
         )}

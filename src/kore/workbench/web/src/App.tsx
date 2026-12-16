@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ExternalLink, LayoutGrid, PanelLeft, Search, Undo2, X } from 'lucide-react'
+import { ExternalLink, LayoutGrid, PanelLeft, PanelRight, Search, Undo2, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { SessionSidebar } from '@/components/shell/SessionSidebar'
 import { ActivityModeDrawer } from '@/components/shell/ActivityModeDrawer'
@@ -36,9 +36,15 @@ import {
   safeHttpUrl,
   type LayoutSyncPayload,
 } from '@/lib/api'
-import { keybindingsStore, RESIZE_KEY_MODE } from '@/lib/keybindings'
+import {
+  formatChordForDisplay,
+  formatCommandShortcut,
+  keybindingsStore,
+  RESIZE_KEY_MODE,
+  useKeybindings,
+} from '@/lib/keybindings'
 import { buildNodes, emptyLabels, nodeName as nodeNameOf, sessKey, sessName } from '@/lib/kore'
-import { paneStore, usePaneState, usePaneVersion } from '@/lib/pane/store'
+import { paneStore, usePaneState } from '@/lib/pane/store'
 import { kwsSendControl, rexTermSettings } from '@/lib/rex-term-bridge'
 import { RosterProvider, useRosterCtx } from '@/lib/roster-context'
 import {
@@ -69,9 +75,139 @@ function isTextInputTarget(target: EventTarget | null): boolean {
   return target instanceof HTMLElement && target.isContentEditable
 }
 
+function hasOpenHigherOverlay(): boolean {
+  if (typeof document === 'undefined') return false
+  return Boolean(
+    document.querySelector(
+      '[role="dialog"][data-state="open"], [data-overlay-modal="true"]',
+    ),
+  )
+}
+
+function getFocusedTerminalWinId(): string | undefined {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return undefined
+  const winLast = (
+    window as unknown as { __koreLastFocusedTermWinId?: string }
+  ).__koreLastFocusedTermWinId
+
+  const activeEl = document.activeElement
+  if (activeEl instanceof Element) {
+    const qt = activeEl.closest('[data-quick-terminal="true"]')
+    if (qt) {
+      const qtWinId = qt.getAttribute('data-term-win-id')
+      if (qtWinId) return qtWinId
+      if (winLast && winLast.startsWith('quick-term-')) return winLast
+    }
+    const flt = activeEl.closest('[data-floating-pane]')
+    if (flt) {
+      const fltId = flt.getAttribute('data-floating-pane')
+      if (fltId) return `flt-${fltId}`
+    }
+    if (activeEl.closest('.xterm') && winLast) {
+      return winLast
+    }
+  }
+
+  const openQt = document.querySelector('[data-quick-terminal="true"]')
+  if (openQt) {
+    const qtWinId = openQt.getAttribute('data-term-win-id')
+    if (qtWinId) return qtWinId
+    if (winLast && winLast.startsWith('quick-term-')) return winLast
+  }
+
+  if (winLast && winLast.startsWith('flt-')) {
+    const fltId = winLast.slice(4)
+    if (document.querySelector(`[data-floating-pane="${fltId}"]`)) {
+      return winLast
+    }
+  }
+
+  const focusedFlt = document.querySelector('[data-floating-pane][data-focused="true"]')
+  if (focusedFlt) {
+    const fltId = focusedFlt.getAttribute('data-floating-pane')
+    if (fltId) return `flt-${fltId}`
+  }
+
+  const activeTab = paneStore.activeTab()
+  if (activeTab?.kind === 'terminal') return activeTab.id
+  return winLast || undefined
+}
+
+function restoreActiveTerminalFocus(): void {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return
+  const tryFocus = () => {
+    // Do not steal focus if any modal dialog or overlay drawer is still open
+    if (hasOpenHigherOverlay()) return
+    const active = document.activeElement
+    const focusDropped =
+      !active ||
+      active === document.body ||
+      active === document.documentElement ||
+      !active.isConnected
+    if (!focusDropped) return
+
+    // 1. QuickTerminalOverlay if open
+    const qtTextarea = document.querySelector<HTMLTextAreaElement>(
+      '[data-quick-terminal="true"] .xterm-helper-textarea',
+    )
+    if (qtTextarea) {
+      qtTextarea.focus({ preventScroll: true })
+      return
+    }
+
+    // 2. Last focused FloatingPane if still mounted
+    const winLast = (
+      window as unknown as { __koreLastFocusedTermWinId?: string }
+    ).__koreLastFocusedTermWinId
+    if (winLast && winLast.startsWith('flt-')) {
+      const fltTextarea = document.querySelector<HTMLTextAreaElement>(
+        `[data-floating-pane="${winLast.slice(4)}"] .xterm-helper-textarea`,
+      )
+      if (fltTextarea) {
+        fltTextarea.focus({ preventScroll: true })
+        return
+      }
+    }
+    const focusedFltTextarea = document.querySelector<HTMLTextAreaElement>(
+      '[data-floating-pane][data-focused="true"] .xterm-helper-textarea',
+    )
+    if (focusedFltTextarea) {
+      focusedFltTextarea.focus({ preventScroll: true })
+      return
+    }
+
+    // 3. Active docked terminal pane in workbench mode
+    const s = paneStore.get()
+    if (s.mainMode !== 'workbench') return
+    const activePaneTextarea = document.querySelector<HTMLTextAreaElement>(
+      '[data-pane-card][data-active-pane] .xterm-helper-textarea',
+    )
+    if (activePaneTextarea) {
+      activePaneTextarea.focus({ preventScroll: true })
+      return
+    }
+
+    // 4. Fallback to active terminal tab inside <main>
+    const activeTab = paneStore.activeTab()
+    if (activeTab?.kind === 'terminal') {
+      const mainTextarea = document.querySelector<HTMLTextAreaElement>(
+        'main .xterm-helper-textarea',
+      )
+      mainTextarea?.focus({ preventScroll: true })
+    }
+  }
+
+  requestAnimationFrame(() => {
+    tryFocus()
+    // Backup passes after Radix Dialog duration-150 close animation / inert cleanup finishes
+    setTimeout(tryFocus, 70)
+    setTimeout(tryFocus, 180)
+  })
+}
+
 function Shell() {
-  const paneVersion = usePaneVersion()
   const pane = usePaneState()
+  useKeybindings()
   const runtime = useClientRuntime()
   useSeenVersion()
   const ui = useUi()
@@ -124,6 +260,30 @@ function Shell() {
   const [hoverChromeOpen, setHoverChromeOpen] = useState(false)
   const [peekChrome, setPeekChrome] = useState(false)
   const [undoNowSec, setUndoNowSec] = useState(() => Math.floor(Date.now() / 1000))
+  const hoverCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const overlaySidebarRef = useRef<HTMLDivElement>(null)
+  const prevHeaderVisRef = useRef<'always' | 'hover' | 'hidden' | null>(null)
+  const [prevChromeState, setPrevChromeState] = useState({
+    vis: pane.chromeVisibility,
+    leftOpen: pane.leftOpen,
+  })
+  if (
+    prevChromeState.vis !== pane.chromeVisibility ||
+    prevChromeState.leftOpen !== pane.leftOpen
+  ) {
+    const wasOpen = prevChromeState.leftOpen
+    setPrevChromeState({ vis: pane.chromeVisibility, leftOpen: pane.leftOpen })
+    if (pane.chromeVisibility !== 'hover' && hoverChromeOpen) {
+      setHoverChromeOpen(false)
+    }
+    if (pane.chromeVisibility === 'always' && pane.leftOpen && peekChrome) {
+      setPeekChrome(false)
+    }
+    if (wasOpen && !pane.leftOpen) {
+      if (peekChrome) setPeekChrome(false)
+      if (hoverChromeOpen) setHoverChromeOpen(false)
+    }
+  }
 
   const [prevMobile, setPrevMobile] = useState(mobile)
   const rosterRef = useRef(roster)
@@ -138,6 +298,133 @@ function Shell() {
 
   useNotifier()
 
+  // Convergent focus restoration: whenever ANY global overlay closes and focus falls to document.body,
+  // restore keyboard focus to the active terminal (QuickTerminal / FloatingPane / active docked pane).
+  const openOverlayCount =
+    Number(shortcutsOpen) +
+    Number(activityOpen) +
+    Number(quickTermOpen) +
+    Number(pathBrowserOpen) +
+    Number(Boolean(quickLookTarget)) +
+    Number(hostManagerOpen) +
+    Number(Boolean(busyCloseState)) +
+    Number(mobileMenuOpen) +
+    Number(ui.settingsOpen) +
+    Number(ui.launchOpen) +
+    Number(Boolean(ui.rename)) +
+    Number(runtime.uiPrompts.length > 0)
+  const prevOverlayCountRef = useRef(openOverlayCount)
+  useEffect(() => {
+    const prev = prevOverlayCountRef.current
+    prevOverlayCountRef.current = openOverlayCount
+    if (openOverlayCount < prev) {
+      restoreActiveTerminalFocus()
+    }
+  }, [openOverlayCount])
+
+  useEffect(() => {
+    const onRestore = () => restoreActiveTerminalFocus()
+    window.addEventListener('kore:restore-terminal-focus', onRestore)
+    return () => window.removeEventListener('kore:restore-terminal-focus', onRestore)
+  }, [])
+
+  // Escape closes Mobile Navigation Drawer when topmost
+  useEffect(() => {
+    if (!mobileMenuOpen) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.metaKey || e.ctrlKey || e.altKey) return
+      if (
+        document.querySelector(
+          '[role="dialog"][data-state="open"], [data-command-palette="true"]',
+        )
+      ) {
+        return
+      }
+      e.preventDefault()
+      e.stopPropagation()
+      setMobileMenuOpen(false)
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [mobileMenuOpen])
+
+  const cancelHoverClose = useCallback(() => {
+    if (hoverCloseTimerRef.current) {
+      clearTimeout(hoverCloseTimerRef.current)
+      hoverCloseTimerRef.current = null
+    }
+  }, [])
+
+  const scheduleHoverClose = useCallback(
+    (relatedTarget?: EventTarget | null) => {
+      if (
+        relatedTarget instanceof Element &&
+        relatedTarget.closest(
+          '[data-radix-popper-content-wrapper], [role="menu"], [role="listbox"], [role="dialog"]',
+        )
+      ) {
+        return
+      }
+      cancelHoverClose()
+      hoverCloseTimerRef.current = setTimeout(() => {
+        hoverCloseTimerRef.current = null
+        // Do not collapse hover chrome while a portaled Radix dropdown/menu/popover is open
+        if (
+          document.querySelector(
+            '[data-radix-popper-content-wrapper], [role="menu"][data-state="open"], [role="listbox"][data-state="open"]',
+          )
+        ) {
+          return
+        }
+        setHoverChromeOpen(false)
+      }, 220)
+    },
+    [cancelHoverClose],
+  )
+
+  useEffect(() => {
+    return () => cancelHoverClose()
+  }, [cancelHoverClose])
+
+  // Dismiss overlay hover/peek sidebar cleanly on outside pointerdown or Escape (when no modal is open)
+  const pinnedChromeVisibleForEffect = pane.chromeVisibility === 'always' && pane.leftOpen
+  const overlayChromeActive =
+    !pinnedChromeVisibleForEffect &&
+    (peekChrome || (pane.chromeVisibility === 'hover' && hoverChromeOpen))
+  useEffect(() => {
+    if (!overlayChromeActive) return
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Element | null
+      if (!target) return
+      if (overlaySidebarRef.current?.contains(target)) return
+      if (
+        target.closest(
+          '[data-radix-popper-content-wrapper], [role="menu"], [role="listbox"], [role="dialog"]',
+        )
+      ) {
+        return
+      }
+      cancelHoverClose()
+      setHoverChromeOpen(false)
+      setPeekChrome(false)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.metaKey || e.ctrlKey || e.altKey) return
+      if (hasOpenHigherOverlay() || document.querySelector('[data-quick-terminal="true"]')) return
+      if (peekChrome) {
+        e.preventDefault()
+        setPeekChrome(false)
+        setHoverChromeOpen(false)
+      }
+    }
+    window.addEventListener('pointerdown', onPointerDown, true)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [overlayChromeActive, peekChrome, cancelHoverClose])
+
   // Sync density attribute on <html> for Comfortable vs Compact styling
   useEffect(() => {
     document.documentElement.dataset.density = pane.density
@@ -150,13 +437,19 @@ function Shell() {
     return () => clearTimeout(timer)
   }, [runtime.lastOpenUrl])
 
-  // Countdown tick for Undo-Close floating banner
-  const activeUndoEntries = runtime.undoableEntries.filter((e) => e.expires_at > undoNowSec)
+  // Countdown tick for Undo-Close floating banner (immediately sync undoNowSec when entries change)
+  const latestRawUndo = runtime.undoableEntries[0] ?? null
+  const effectiveUndoNowSec = Math.max(undoNowSec, latestRawUndo?.closed_at || 0)
+  const activeUndoEntries = runtime.undoableEntries.filter((e) => e.expires_at > effectiveUndoNowSec)
   useEffect(() => {
     if (runtime.undoableEntries.length === 0) return
+    const init = setTimeout(() => setUndoNowSec(Math.floor(Date.now() / 1000)), 0)
     const t = setInterval(() => setUndoNowSec(Math.floor(Date.now() / 1000)), 1000)
-    return () => clearInterval(t)
-  }, [runtime.undoableEntries.length])
+    return () => {
+      clearTimeout(init)
+      clearInterval(t)
+    }
+  }, [runtime.undoableEntries])
 
   // Jump helper for Activity Mode / Web Notifications / BusyCloseDialog
   const jumpToSessionKey = useCallback((sessionKey: string) => {
@@ -341,6 +634,7 @@ function Shell() {
           provider: target.provider,
           cwd: target.cwd,
         })
+        setTimeout(() => restoreActiveTerminalFocus(), 100)
         setTimeout(() => {
           refresh()
           void clientRuntime.refreshUndoable()
@@ -535,6 +829,8 @@ function Shell() {
           triggerQuickLook()
           return
         case 'chrome.toggle_sidebar':
+          setPeekChrome(false)
+          setHoverChromeOpen(false)
           if (s.mainMode === 'overview') {
             paneStore.setMainMode('workbench')
             paneStore.setLeftOpen(true)
@@ -551,9 +847,14 @@ function Shell() {
           setPeekChrome((v) => !v)
           return
         case 'chrome.peek_header':
-          paneStore.setPaneHeaderVisibility(
-            s.paneHeaderVisibility === 'hidden' ? 'always' : 'hidden',
-          )
+          if (s.paneHeaderVisibility !== 'always') {
+            prevHeaderVisRef.current = s.paneHeaderVisibility
+            paneStore.setPaneHeaderVisibility('always')
+          } else {
+            const restoreVis = prevHeaderVisRef.current || 'hidden'
+            prevHeaderVisRef.current = null
+            paneStore.setPaneHeaderVisibility(restoreVis)
+          }
           return
         case 'quick_terminal.toggle':
           setQuickTermOpen((v) => !v)
@@ -659,20 +960,24 @@ function Shell() {
             toast(unread ? '已标记为未读' : '已取消未读标记', { description: activeTab.label || activeTab.name })
           }
           return
-        case 'term.find':
-          if (activeTab?.kind === 'terminal') {
+        case 'term.find': {
+          const winId = getFocusedTerminalWinId()
+          if (winId) {
             window.dispatchEvent(
-              new CustomEvent('kore:term-search-open', { detail: { winId: activeTab.id } }),
+              new CustomEvent('kore:term-search-open', { detail: { winId } }),
             )
           }
           return
-        case 'term.copy_mode':
-          if (activeTab?.kind === 'terminal') {
+        }
+        case 'term.copy_mode': {
+          const winId = getFocusedTerminalWinId()
+          if (winId) {
             window.dispatchEvent(
-              new CustomEvent('kore:term-copy-mode-toggle', { detail: { winId: activeTab.id } }),
+              new CustomEvent('kore:term-copy-mode-toggle', { detail: { winId } }),
             )
           }
           return
+        }
         case 'leader.new_session':
           openLaunch('new')
           return
@@ -713,11 +1018,21 @@ function Shell() {
       const res = keybindingsStore.matchKeyEvent(e, inTextInput)
       if (!res.matched) return
 
-      // Special guard for `term.find` (⌘F): only intercept if active tab is terminal;
-      // let ChatView handle its own ⌘F ThreadFindBar otherwise.
+      // Special guard for `term.find` (⌘F): intercept when a terminal (QuickTerminal, FloatingPane,
+      // or active docked terminal tab) is focused/active; let ChatView handle its own ⌘F otherwise.
       if (res.commandId === 'term.find') {
+        const winId = getFocusedTerminalWinId()
         const activeTab = paneStore.activeTab()
-        if (!activeTab || activeTab.kind !== 'terminal') return
+        const hasTermTarget =
+          inTerminal ||
+          Boolean(document.querySelector('[data-quick-terminal="true"]')) ||
+          Boolean(
+            winId &&
+              winId.startsWith('flt-') &&
+              document.querySelector(`[data-floating-pane="${winId.slice(4)}"][data-focused="true"]`),
+          ) ||
+          activeTab?.kind === 'terminal'
+        if (!winId || !hasTermTarget) return
       }
 
       e.preventDefault()
@@ -785,7 +1100,7 @@ function Shell() {
     for (const s of roster.sessions || []) {
       if (vis.has(sessKey(s))) seenStore.markSeen(sessKey(s), s.state_since)
     }
-  }, [roster, paneVersion])
+  }, [roster, pane])
 
   const openSession = (p: OpenPayload) => {
     paneStore.setMainMode('workbench')
@@ -828,7 +1143,15 @@ function Shell() {
         : '版本与集群状态'
 
   const latestUndo = activeUndoEntries[0] ?? null
-  const latestUndoRemain = latestUndo ? Math.max(0, Math.ceil(latestUndo.expires_at - undoNowSec)) : 0
+  const latestUndoRemain = latestUndo
+    ? Math.max(0, Math.ceil(latestUndo.expires_at - effectiveUndoNowSec))
+    : 0
+  const undoShortcut =
+    formatCommandShortcut('pane.undo_close') || formatChordForDisplay('mod+shift+t')
+  const toggleSidebarShortcut =
+    formatCommandShortcut('chrome.toggle_sidebar') || formatChordForDisplay('mod+b')
+  const paletteShortcut =
+    formatCommandShortcut('palette.open') || formatChordForDisplay('mod+k')
 
   const globalDialogs = (
     <>
@@ -877,27 +1200,33 @@ function Shell() {
         }}
       />
 
-      {/* REX-47: Floating Undo-Close countdown banner */}
+      {/* REX-47: Floating Undo-Close countdown banner (top-14 compact pill on mobile above MobileInput, bottom-4 on desktop; z-[38] strictly below QuickTerminal z-40 & ActivityDrawer z-45 & CommandPalette z-50) */}
       {latestUndo && latestUndoRemain > 0 && (
-        <div
-          role="status"
-          className="fixed bottom-4 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2.5 rounded-full border border-border/80 bg-popover/96 py-1.5 pr-2 pl-3.5 text-xs text-popover-foreground shadow-[0_12px_32px_-10px_rgba(0,0,0,0.55)] backdrop-blur-md dark:border-white/[0.12]"
-        >
-          <Undo2 className="size-3.5 text-[var(--claude)]" />
-          <span className="max-w-[200px] truncate">
-            已软关闭「{latestUndo.label || latestUndo.name}」
-          </span>
-          <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-            {latestUndoRemain}s
-          </span>
-          <button
-            type="button"
-            onClick={() => void restoreLatestUndoable(latestUndo.undo_id)}
-            className="rounded-full bg-foreground px-2.5 py-0.5 text-[11px] font-medium text-background transition-opacity hover:opacity-90"
-          >
-            撤销关闭 (⌘⇧T)
-          </button>
-        </div>
+        <>
+          <div key={latestUndo.undo_id} role="status" aria-live="polite" className="sr-only">
+            已软关闭「{latestUndo.label || latestUndo.name}」，可撤销关闭
+          </div>
+          <div className="fixed top-14 left-1/2 z-[38] flex max-w-[calc(100vw-16px)] -translate-x-1/2 items-center gap-2 rounded-full border border-border/80 bg-popover/96 py-1.5 pr-1.5 pl-3 text-xs text-popover-foreground shadow-lg backdrop-blur-md sm:top-auto sm:bottom-4 sm:gap-2.5 sm:pr-2 sm:pl-3.5 dark:border-white/[0.12] dark:shadow-[0_12px_32px_-10px_rgba(0,0,0,0.55)]">
+            <Undo2 className="size-3.5 shrink-0 text-[var(--claude)]" />
+            <span className="min-w-0 max-w-[140px] truncate sm:max-w-[200px]">
+              已软关闭「{latestUndo.label || latestUndo.name}」
+            </span>
+            <span
+              aria-live="off"
+              className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums"
+            >
+              {latestUndoRemain}s
+            </span>
+            <button
+              type="button"
+              onClick={() => void restoreLatestUndoable(latestUndo.undo_id)}
+              className="shrink-0 rounded-full bg-foreground px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap text-background transition-opacity hover:opacity-90"
+            >
+              <span>撤销关闭</span>
+              <span className="hidden sm:inline"> ({undoShortcut})</span>
+            </button>
+          </div>
+        </>
       )}
 
       {/* Remote OAuth / open_url persistent action pill if present */}
@@ -905,7 +1234,7 @@ function Shell() {
         const safeOpenUrl = safeHttpUrl(runtime.lastOpenUrl?.url)
         if (!safeOpenUrl) return null
         return (
-          <div className="fixed top-3 right-4 z-45 flex max-w-[380px] items-center gap-2 rounded-full border border-border/80 bg-popover/96 py-1.5 pr-2 pl-3 text-xs shadow-xl backdrop-blur-md">
+          <div className="fixed top-3 right-3 z-[35] flex max-w-[min(380px,calc(100vw-24px))] items-center gap-2 rounded-full border border-border/80 bg-popover/96 py-1.5 pr-2 pl-3 text-xs shadow-lg backdrop-blur-md sm:right-4 dark:shadow-xl">
             <ExternalLink className="size-3.5 shrink-0 text-[var(--info)]" />
             <span className="min-w-0 flex-1 truncate font-mono text-[11px]">
               {safeOpenUrl}
@@ -916,7 +1245,7 @@ function Shell() {
                 window.open(safeOpenUrl, '_blank', 'noopener,noreferrer')
                 clientRuntime.clearLastOpenUrl()
               }}
-              className="rounded-full bg-[var(--info)] px-2.5 py-0.5 text-[11px] font-medium text-white"
+              className="shrink-0 rounded-full bg-[var(--info)] px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap text-white"
             >
               打开
             </button>
@@ -924,7 +1253,7 @@ function Shell() {
               type="button"
               onClick={() => clientRuntime.clearLastOpenUrl()}
               aria-label="关闭链接提示"
-              className="text-muted-foreground hover:text-foreground p-0.5"
+              className="text-muted-foreground hover:text-foreground shrink-0 p-0.5"
             >
               <X className="size-3" />
             </button>
@@ -971,12 +1300,17 @@ function Shell() {
 
           {mobileMenuOpen && (
             <div
-              className="fixed inset-0 z-40 flex bg-black/60 backdrop-blur-[2px]"
-              onClick={() => setMobileMenuOpen(false)}
+              data-overlay-modal="true"
+              className="fixed inset-0 z-[45] flex bg-black/60 backdrop-blur-[2px]"
+              onMouseDown={(e) => {
+                if (e.target === e.currentTarget) setMobileMenuOpen(false)
+              }}
             >
               <div
-                className="relative flex h-full w-[min(304px,86vw)] shadow-2xl"
-                onClick={(e) => e.stopPropagation()}
+                role="dialog"
+                aria-modal="true"
+                aria-label="工作区导航菜单"
+                className="relative flex h-full w-[min(304px,calc(100vw-52px))] shadow-2xl"
               >
                 <SessionSidebar
                   mobile
@@ -993,7 +1327,7 @@ function Shell() {
                   type="button"
                   onClick={() => setMobileMenuOpen(false)}
                   aria-label="关闭菜单"
-                  className="bg-popover/95 text-foreground border-border absolute top-3 -right-11 flex size-8 items-center justify-center rounded-full border shadow-lg"
+                  className="bg-popover/95 text-foreground border-border absolute top-3 -right-11 flex size-9 items-center justify-center rounded-full border shadow-lg"
                 >
                   <X className="size-4" />
                 </button>
@@ -1007,20 +1341,59 @@ function Shell() {
   }
 
   // REX-42: 4-position dockable chrome (left / right / top / bottom) + Always / Hover / Hidden visibility
+  // Hover & Peek chrome float as fixed z-30 overlays so edge hover NEVER causes PTY SIGWINCH reflow!
   const dock = pane.dockPosition
-  const chromeVisible =
-    peekChrome ||
-    (pane.chromeVisibility === 'always' && pane.leftOpen) ||
-    (pane.chromeVisibility === 'hover' && hoverChromeOpen)
+  const pinnedChromeVisible = pane.chromeVisibility === 'always' && pane.leftOpen
+  const overlayChromeVisible =
+    !pinnedChromeVisible &&
+    (peekChrome || (pane.chromeVisibility === 'hover' && hoverChromeOpen))
+  const chromeVisible = pinnedChromeVisible || overlayChromeVisible
 
-  const sidebarEl = chromeVisible ? (
+  const pinnedSidebarEl = pinnedChromeVisible ? (
     <div
-      onMouseLeave={() => {
-        if (pane.chromeVisibility === 'hover') setHoverChromeOpen(false)
-      }}
       className={cn(
         'flex shrink-0',
         dock === 'top' || dock === 'bottom' ? 'w-full' : 'h-full',
+      )}
+    >
+      <SessionSidebar
+        altHeld={altHeld}
+        dockPosition={dock}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
+        onOpenActivity={() => setActivityOpen(true)}
+        onOpenHostManager={() => setHostManagerOpen(true)}
+      />
+    </div>
+  ) : null
+
+  const overlaySidebarEl = overlayChromeVisible ? (
+    <div
+      ref={overlaySidebarRef}
+      onMouseEnter={cancelHoverClose}
+      onMouseLeave={(e) => {
+        if (pane.chromeVisibility === 'hover' && !peekChrome) {
+          scheduleHoverClose(e.relatedTarget)
+        }
+      }}
+      onClickCapture={(e) => {
+        const target = e.target as Element | null
+        const btn = target?.closest('button[aria-label]')
+        if (btn?.getAttribute('aria-label')?.includes('折叠')) {
+          cancelHoverClose()
+          setPeekChrome(false)
+          setHoverChromeOpen(false)
+        }
+      }}
+      className={cn(
+        'fixed z-30 flex bg-[var(--worktree-sidebar)]',
+        dock === 'left' &&
+          'inset-y-0 left-0 border-r border-border/60 shadow-[8px_0_28px_-8px_rgba(0,0,0,0.22)] dark:shadow-[8px_0_40px_-8px_rgba(0,0,0,0.65)]',
+        dock === 'right' &&
+          'inset-y-0 right-0 border-l border-border/60 shadow-[-8px_0_28px_-8px_rgba(0,0,0,0.22)] dark:shadow-[-8px_0_40px_-8px_rgba(0,0,0,0.65)]',
+        dock === 'top' &&
+          'inset-x-0 top-0 border-b border-border/60 shadow-[0_8px_24px_-8px_rgba(0,0,0,0.22)] dark:shadow-[0_8px_36px_-8px_rgba(0,0,0,0.65)]',
+        dock === 'bottom' &&
+          'inset-x-0 bottom-0 border-t border-border/60 shadow-[0_-8px_24px_-8px_rgba(0,0,0,0.22)] dark:shadow-[0_-8px_36px_-8px_rgba(0,0,0,0.65)]',
       )}
     >
       <SessionSidebar
@@ -1042,16 +1415,24 @@ function Shell() {
           ? 'flex-row-reverse'
           : 'flex-row'
 
+  const hiddenHeaderInWorkbench =
+    !pinnedChromeVisible &&
+    pane.mainMode === 'workbench' &&
+    pane.paneHeaderVisibility === 'hidden'
+
   return (
     <>
       <div className={cn('bg-[var(--app-canvas)] relative flex h-dvh w-screen overflow-hidden', shellFlexDir)}>
-        {/* Hover edge sensor when chromeVisibility === 'hover' */}
-        {pane.chromeVisibility === 'hover' && !hoverChromeOpen && (
+        {/* Hover edge sensor when chromeVisibility === 'hover' (z-20 so collapsed expand button at z-[25] is never shadowed) */}
+        {pane.chromeVisibility === 'hover' && !hoverChromeOpen && !peekChrome && (
           <div
-            onMouseEnter={() => setHoverChromeOpen(true)}
+            onMouseEnter={() => {
+              cancelHoverClose()
+              setHoverChromeOpen(true)
+            }}
             aria-hidden
             className={cn(
-              'fixed z-30',
+              'fixed z-20',
               dock === 'left' && 'top-0 bottom-0 left-0 w-2',
               dock === 'right' && 'top-0 right-0 bottom-0 w-2',
               dock === 'top' && 'top-0 right-0 left-0 h-2',
@@ -1060,21 +1441,35 @@ function Shell() {
           />
         )}
 
-        {sidebarEl}
+        {pinnedSidebarEl}
+        {overlaySidebarEl}
 
         {!chromeVisible && (
-          <div className="fixed top-[4px] left-2.5 z-20 flex h-8 items-center gap-1">
-            <Hint label="展开工作区栏 (⌘B)" side="bottom">
+          <div
+            className={cn(
+              'fixed z-[25] flex h-8 items-center gap-1',
+              hiddenHeaderInWorkbench
+                ? 'top-2 left-2.5 rounded-full border border-border/75 bg-popover/90 px-0.5 shadow-sm backdrop-blur-md dark:border-white/[0.12]'
+                : 'top-[4px] left-2.5',
+            )}
+          >
+            <Hint label={`展开工作区栏 (${toggleSidebarShortcut})`} side="bottom">
               <button
                 type="button"
                 onClick={() => {
+                  setPeekChrome(false)
+                  setHoverChromeOpen(false)
                   paneStore.setChromeVisibility('always')
                   paneStore.setLeftOpen(true)
                 }}
                 aria-label="展开工作区栏"
                 className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-8 items-center justify-center rounded-lg transition-colors"
               >
-                <PanelLeft className="size-4" />
+                {dock === 'right' ? (
+                  <PanelRight className="size-4" />
+                ) : (
+                  <PanelLeft className="size-4" />
+                )}
               </button>
             </Hint>
             {pane.mainMode === 'workbench' && (
@@ -1105,7 +1500,7 @@ function Shell() {
               <header
                 className={cn(
                   'flex h-[var(--chrome-header-h)] shrink-0 items-center justify-between bg-transparent pr-3 select-none',
-                  chromeVisible && dock === 'left' ? 'pl-2' : 'pl-[84px]',
+                  pinnedChromeVisible ? 'pl-2' : 'pl-[52px]',
                 )}
               >
                 <div className="flex items-center gap-2">
@@ -1113,7 +1508,7 @@ function Shell() {
                   <span className="text-foreground text-[13.5px] font-medium">集群总览</span>
                 </div>
                 <div className="flex items-center gap-1.5">
-                  <Hint label="命令面板" shortcut="⌘K" side="bottom">
+                  <Hint label="命令面板" shortcut={paletteShortcut} side="bottom">
                     <button
                       type="button"
                       onClick={() => openCommandPalette('all')}
@@ -1121,7 +1516,7 @@ function Shell() {
                       className="text-muted-foreground hover:bg-accent hover:text-foreground border-border/60 inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs transition-colors"
                     >
                       <Search className="size-3.5" />
-                      <span className="font-mono text-[11px]">⌘K</span>
+                      <span className="font-mono text-[11px]">{paletteShortcut}</span>
                     </button>
                   </Hint>
                   <Hint label={healthHint} side="bottom">
@@ -1139,15 +1534,17 @@ function Shell() {
               </header>
               <div
                 className={cn(
-                  'agy-inset-card bg-card relative mr-2 mb-2 min-h-0 flex-1 overflow-hidden rounded-[12px]',
-                  (!chromeVisible || dock !== 'left') && 'ml-2',
+                  'agy-inset-card bg-card relative min-h-0 flex-1 overflow-hidden rounded-[12px]',
+                  (!pinnedChromeVisible || dock !== 'left') && 'ml-2',
+                  (!pinnedChromeVisible || dock !== 'right') && 'mr-2',
+                  (!pinnedChromeVisible || dock !== 'bottom') && 'mb-2',
                 )}
               >
                 <Overview onOpen={openSession} />
               </div>
             </>
           ) : (
-            <TabGroupStage chromeVisible={chromeVisible} />
+            <TabGroupStage chromeVisible={pinnedChromeVisible} />
           )}
         </main>
       </div>

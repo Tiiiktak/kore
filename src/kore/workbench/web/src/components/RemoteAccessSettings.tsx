@@ -153,7 +153,7 @@ export function RemoteAccessSettings() {
   return (
     <div className="flex flex-col gap-4">
       {/* Live Endpoint & Mobile QR Pairing Hero */}
-      <div className="rounded-2xl border border-border/70 bg-foreground/[0.025] p-3.5 dark:bg-white/[0.03]">
+      <div className="rounded-2xl border border-border/70 bg-muted/40 p-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <span className={cn('size-2 rounded-full', stateColor)} />
@@ -201,6 +201,7 @@ export function RemoteAccessSettings() {
             </span>
             <button
               type="button"
+              aria-label="复制当前访问入口地址"
               onClick={() => {
                 void copyText(status.effective_url).then((ok) => {
                   if (ok) {
@@ -209,7 +210,7 @@ export function RemoteAccessSettings() {
                   }
                 })
               }}
-              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-2 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-2 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               {copiedUrl ? <Check className="size-3 text-[var(--ok)]" /> : <Copy className="size-3" />}
               复制
@@ -282,12 +283,16 @@ export function RemoteAccessSettings() {
       {/* Per-mode config form */}
       {form.mode === 'custom_url' && (
         <div className="flex flex-col gap-2 rounded-xl border border-border/60 p-3.5">
-          <label className="text-xs font-medium text-foreground">外部可访问地址</label>
+          <label htmlFor="remote-custom-url" className="text-xs font-medium text-foreground">
+            外部可访问地址
+          </label>
           <input
+            id="remote-custom-url"
+            aria-label="外部可访问地址"
             value={form.custom_url}
             onChange={(e) => setForm((p) => (p ? { ...p, custom_url: e.target.value } : p))}
             placeholder="https://kore.your-domain.com 或反向代理地址"
-            className="h-8 w-full rounded-lg border border-border/70 bg-background px-2.5 font-mono text-xs text-foreground outline-none focus:border-foreground/40"
+            className="h-8 w-full rounded-lg border border-border/70 bg-background px-2.5 font-mono text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           />
           <p className="text-[11px] text-muted-foreground">
             填写你已配置好的反向代理 / frp / 内网穿透网关地址；所有扫码配对和离线通知直达链接都会自动使用此入口。
@@ -318,32 +323,42 @@ export function RemoteAccessSettings() {
           </div>
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
             <div className="sm:col-span-2">
-              <label className="mb-1 block text-[11px] text-muted-foreground">
+              <label htmlFor="remote-ssh-target" className="mb-1 block text-[11px] text-muted-foreground">
                 跳板机 / 公网 VPS（user@host）
               </label>
               <input
+                id="remote-ssh-target"
+                aria-label="跳板机或公网 VPS 地址"
                 value={form.ssh_target}
                 onChange={(e) => setForm((p) => (p ? { ...p, ssh_target: e.target.value } : p))}
                 placeholder="ubuntu@your-vps.example.com"
-                className="h-7.5 w-full rounded-lg border border-border/70 bg-background px-2.5 font-mono text-xs text-foreground outline-none"
+                className="h-7.5 w-full rounded-lg border border-border/70 bg-background px-2.5 font-mono text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               />
             </div>
             <div>
-              <label className="mb-1 block text-[11px] text-muted-foreground">SSH 端口</label>
+              <label htmlFor="remote-ssh-port" className="mb-1 block text-[11px] text-muted-foreground">
+                SSH 端口
+              </label>
               <input
+                id="remote-ssh-port"
+                aria-label="SSH 端口"
                 type="number"
                 value={form.ssh_port}
                 onChange={(e) =>
                   setForm((p) => (p ? { ...p, ssh_port: Number(e.target.value) || 22 } : p))
                 }
-                className="h-7.5 w-full rounded-lg border border-border/70 bg-background px-2.5 font-mono text-xs text-foreground outline-none"
+                className="h-7.5 w-full rounded-lg border border-border/70 bg-background px-2.5 font-mono text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               />
             </div>
           </div>
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <div>
-              <label className="mb-1 block text-[11px] text-muted-foreground">远端监听端口</label>
+              <label htmlFor="remote-ssh-rport" className="mb-1 block text-[11px] text-muted-foreground">
+                远端监听端口
+              </label>
               <input
+                id="remote-ssh-rport"
+                aria-label="远端监听端口"
                 type="number"
                 value={form.ssh_remote_port}
                 onChange={(e) =>
@@ -351,41 +366,46 @@ export function RemoteAccessSettings() {
                     p ? { ...p, ssh_remote_port: Number(e.target.value) || 18198 } : p,
                   )
                 }
-                className="h-7.5 w-full rounded-lg border border-border/70 bg-background px-2.5 font-mono text-xs text-foreground outline-none"
+                className="h-7.5 w-full rounded-lg border border-border/70 bg-background px-2.5 font-mono text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               />
             </div>
             <div>
-              <label className="mb-1 block text-[11px] text-muted-foreground">
+              <label htmlFor="remote-ssh-key" className="mb-1 block text-[11px] text-muted-foreground">
                 SSH 私钥路径（可选）
               </label>
               <input
+                id="remote-ssh-key"
+                aria-label="SSH 私钥路径"
                 value={form.ssh_identity_file}
                 onChange={(e) =>
                   setForm((p) => (p ? { ...p, ssh_identity_file: e.target.value } : p))
                 }
                 placeholder="~/.ssh/id_ed25519"
-                className="h-7.5 w-full rounded-lg border border-border/70 bg-background px-2.5 font-mono text-xs text-foreground outline-none"
+                className="h-7.5 w-full rounded-lg border border-border/70 bg-background px-2.5 font-mono text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               />
             </div>
           </div>
           <div>
-            <label className="mb-1 block text-[11px] text-muted-foreground">
+            <label htmlFor="remote-ssh-puburl" className="mb-1 block text-[11px] text-muted-foreground">
               公网访问 URL（可选，填了 HTTPS 域名优先展示）
             </label>
             <input
+              id="remote-ssh-puburl"
+              aria-label="公网访问 URL"
               value={form.ssh_public_url}
               onChange={(e) => setForm((p) => (p ? { ...p, ssh_public_url: e.target.value } : p))}
               placeholder="https://kore.your-vps.com"
-              className="h-7.5 w-full rounded-lg border border-border/70 bg-background px-2.5 font-mono text-xs text-foreground outline-none"
+              className="h-7.5 w-full rounded-lg border border-border/70 bg-background px-2.5 font-mono text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             />
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
             <label className="flex items-center gap-2 text-xs text-muted-foreground">
               <input
                 type="checkbox"
+                aria-label="Kore 服务启动时自动拉起隧道"
                 checked={form.auto_start}
                 onChange={(e) => setForm((p) => (p ? { ...p, auto_start: e.target.checked } : p))}
-                className="rounded border-border"
+                className="rounded border-border accent-[var(--claude)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               />
               <span>Kore 服务启动时自动拉起隧道</span>
             </label>
@@ -479,14 +499,16 @@ export function RemoteAccessSettings() {
         <div>
           <button
             type="button"
+            aria-expanded={showLogs}
+            aria-label={showLogs ? '收起隧道日志' : `查看隧道日志 (${status.logs.length} 行)`}
             onClick={() => setShowLogs((v) => !v)}
-            className="inline-flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground"
+            className="inline-flex items-center gap-1.5 rounded-md text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <Terminal className="size-3.5" />
             <span>{showLogs ? '收起隧道日志' : `查看隧道日志 (${status.logs.length} 行)`}</span>
           </button>
           {showLogs && (
-            <pre className="scrollbar-sleek mt-1.5 max-h-36 overflow-auto rounded-xl border border-border/60 bg-black/80 p-2.5 font-mono text-[10.5px] leading-relaxed text-zinc-200">
+            <pre className="scrollbar-sleek mt-1.5 max-h-36 overflow-auto rounded-xl border border-border/70 bg-muted p-2.5 font-mono text-[10.5px] leading-relaxed text-foreground">
               {status.logs.join('\n')}
             </pre>
           )}

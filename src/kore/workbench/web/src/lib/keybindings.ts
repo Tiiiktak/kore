@@ -50,7 +50,7 @@ export interface KeybindingSnapshot {
 }
 
 const USER_STORAGE_KEY = 'kore.keybindings.user.v1'
-const SEQUENCE_TIMEOUT_MS = 2600
+const SEQUENCE_TIMEOUT_MS = 4000
 
 export const DEFAULT_KEYBINDINGS: KeybindingDef[] = [
   // Palette & Navigation
@@ -678,6 +678,11 @@ export const keybindingsStore = {
 
     return { matched: false }
   },
+}
+
+export function formatCommandShortcut(commandId: string): string {
+  const binding = keybindingsStore.getBindingForCommand(commandId)
+  return binding ? formatChordForDisplay(binding) : ''
 }
 
 export function useKeybindings(): KeybindingSnapshot {

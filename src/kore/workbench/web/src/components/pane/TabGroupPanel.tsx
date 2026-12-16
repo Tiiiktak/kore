@@ -19,12 +19,13 @@ import { apiGet } from '@/lib/api'
 import { buildNodes, emptyLabels, nodeName, nodeOrder, sessKey, sessName, type NodeView } from '@/lib/kore'
 import type { TabDragPayload } from '@/lib/pane/dnd'
 import { paneStore, tabTitle, usePaneState } from '@/lib/pane/store'
-import { PANE_GAP, PANE_MIN_H, PANE_MIN_W, type GroupRect } from '@/lib/pane/tree'
+import { PANE_COMPACT_GAP, PANE_GAP, PANE_MIN_H, PANE_MIN_W, PANE_TABLET_MIN_W, type GroupRect } from '@/lib/pane/tree'
 import type { DropZone, PaneTab, TabGroup } from '@/lib/pane/types'
-import { RexTerminalView } from '@/lib/rex-term-bridge'
+import { resolveTerminalSurface, rexTermSettings, RexTerminalView } from '@/lib/rex-term-bridge'
 import { useRosterCtx } from '@/lib/roster-context'
 import { isTerminalOnlyProvider } from '@/lib/runtime/client-runtime'
 import { effectiveState, useSeenVersion } from '@/lib/seen'
+import { relativeLuminance } from '@/lib/term/themes'
 import type { Session } from '@/lib/types'
 import { openLaunch } from '@/lib/ui'
 import { cn } from '@/lib/utils'
@@ -48,6 +49,27 @@ export interface TabGroupPanelProps {
   onGroupDrop?: (groupId: string, e: React.DragEvent<HTMLDivElement>) => void
   onTabDragStart?: (payload: TabDragPayload) => void
   onTabDragEnd?: () => void
+}
+
+function useIsCoarsePointer(): boolean {
+  const [coarse, setCoarse] = useState(() => {
+    try {
+      return matchMedia('(pointer: coarse)').matches
+    } catch {
+      return false
+    }
+  })
+  useEffect(() => {
+    try {
+      const mq = matchMedia('(pointer: coarse)')
+      const onChange = () => setCoarse(mq.matches)
+      mq.addEventListener('change', onChange)
+      return () => mq.removeEventListener('change', onChange)
+    } catch {
+      return undefined
+    }
+  }, [])
+  return coarse
 }
 
 function dropOverlayStyle(zone: DropZone): CSSProperties {
@@ -152,7 +174,7 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
           <div>
             <div className="text-foreground text-[15px] font-semibold tracking-tight">空工作面板</div>
             <div className="text-muted-foreground mt-0.5 text-[12.5px]">
-              打开对话、终端、预览或文件，或从左侧拖拽会话到此处
+              打开对话、终端、预览或文件，快速开始工作
             </div>
           </div>
         </div>
@@ -319,7 +341,7 @@ function RetainedTabBody({
   hidden: boolean
   mobile: boolean
   reloadKeys: Record<string, number>
-  onProgramBgChange?: (bgHex: string | null) => void
+  onProgramBgChange?: (tabId: string, bgHex: string | null) => void
 }) {
   const { roster, refresh } = useRosterCtx()
   const prefix = roster?.prefix || 'kore-'
@@ -512,7 +534,7 @@ function RetainedTabBody({
                       focused={effectiveFocused && isActive && !showChat}
                       visible={termVisible}
                       cwd={session?.live_cwd || session?.cwd || tab.cwd}
-                      onProgramBgChange={onProgramBgChange}
+                      onProgramBgChange={(bg) => onProgramBgChange?.(tab.id, bg)}
                       mobile={mobile}
                       reloadKey={reloadKey}
                       statusBar={statusBar}
@@ -586,21 +608,45 @@ export function TabGroupPanel({
   onTabDragEnd,
 }: TabGroupPanelProps) {
   const pane = usePaneState()
+  const isCoarsePointer = useIsCoarsePointer()
+  const isTouchOrMobile = mobile || isCoarsePointer
   const [reloadKeys, setReloadKeys] = useState<Record<string, number>>({})
-  const [programBg, setProgramBg] = useState<string | null>(null)
+  const [programBgByTab, setProgramBgByTab] = useState<Record<string, string | null>>({})
+  const [termAppearance, setTermAppearance] = useState<'light' | 'dark'>(
+    () => resolveTerminalSurface().appearance,
+  )
+
+  useEffect(() => {
+    const sync = () => setTermAppearance(resolveTerminalSurface().appearance)
+    sync()
+    return rexTermSettings.onThemeIdChange(sync)
+  }, [])
 
   const singlePane = groupCount <= 1
   const effectiveFocused = isFocused && !hidden
   const activeTab = group.activeTabId ? tabs[group.activeTabId] ?? null : null
-  const canSplitRow = mobile || rect.w >= 2 * PANE_MIN_W + PANE_GAP
-  const canSplitCol = mobile || rect.h >= 2 * PANE_MIN_H + PANE_GAP
+  const activeProgramBg = activeTab ? programBgByTab[activeTab.id] ?? null : null
+  const paneGap = pane.density === 'compact' ? PANE_COMPACT_GAP : PANE_GAP
+  const effectiveMinW = rect.w < 640 ? PANE_TABLET_MIN_W : PANE_MIN_W
+  const canSplitRow = mobile || rect.w >= 2 * effectiveMinW + paneGap
+  const canSplitCol = mobile || rect.h >= 2 * PANE_MIN_H + paneGap
 
   const applyProgramBg =
     activeTab?.kind === 'terminal' &&
-    programBg &&
+    activeProgramBg &&
     pane.fillProgramColors !== 'off'
-      ? programBg
+      ? activeProgramBg
       : null
+
+  const cardSurfaceTone: 'dark' | 'light' = applyProgramBg
+    ? relativeLuminance(applyProgramBg) < 0.45
+      ? 'dark'
+      : 'light'
+    : activeTab?.kind === 'terminal'
+      ? termAppearance
+      : typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
+        ? 'dark'
+        : 'light'
 
   const surfaceClassName =
     activeTab?.kind === 'terminal'
@@ -609,9 +655,16 @@ export function TabGroupPanel({
         ? 'bg-card'
         : 'bg-chat-canvas'
 
+  const handleProgramBgChange = (tabId: string, bgHex: string | null) => {
+    setProgramBgByTab((prev) => (prev[tabId] === bgHex ? prev : { ...prev, [tabId]: bgHex }))
+  }
+
   const handleReloadTerminal = (tabId: string) => {
+    setProgramBgByTab((prev) => (prev[tabId] == null ? prev : { ...prev, [tabId]: null }))
     setReloadKeys((prev) => ({ ...prev, [tabId]: (prev[tabId] || 0) + 1 }))
   }
+
+  const headerFilled = Boolean(pane.fillIncludeHeader && applyProgramBg && !mobile)
 
   return (
     <div
@@ -627,7 +680,7 @@ export function TabGroupPanel({
       onDrop={(e) => onGroupDrop?.(group.id, e)}
       className={cn(
         'group/pane absolute flex min-h-0 min-w-0 flex-col overflow-hidden',
-        mobile ? cn(surfaceClassName, 'rounded-none border-0') : 'bg-transparent',
+        mobile ? 'bg-background rounded-none border-0' : 'bg-transparent',
         hidden ? 'invisible pointer-events-none z-0' : 'z-10',
       )}
     >
@@ -638,6 +691,7 @@ export function TabGroupPanel({
         groupCount={groupCount}
         zoomed={zoomed}
         mobile={mobile}
+        paneWidth={rect.w}
         onOpenMobileMenu={onOpenMobileMenu}
         mobileHasAlert={mobileHasAlert}
         reserveLeftSpacer={reserveLeftSpacer}
@@ -652,7 +706,12 @@ export function TabGroupPanel({
 
       <div
         data-focused={!mobile && groupCount > 1 && effectiveFocused ? 'true' : undefined}
-        style={applyProgramBg ? { backgroundColor: applyProgramBg } : undefined}
+        data-surface-tone={cardSurfaceTone}
+        style={
+          applyProgramBg
+            ? ({ backgroundColor: applyProgramBg, '--term-bg': applyProgramBg } as CSSProperties)
+            : undefined
+        }
         className={cn(
           'relative flex min-h-0 flex-1 flex-col overflow-hidden',
           surfaceClassName,
@@ -660,6 +719,7 @@ export function TabGroupPanel({
             (pane.density === 'compact'
               ? 'agy-inset-card rounded-[4px]'
               : 'agy-inset-card rounded-[10px]'),
+          headerFilled && 'rounded-t-none',
         )}
       >
         <div className="relative min-h-0 flex-1 overflow-hidden">
@@ -668,9 +728,9 @@ export function TabGroupPanel({
             tabs={tabs}
             effectiveFocused={effectiveFocused}
             hidden={hidden}
-            mobile={mobile}
+            mobile={isTouchOrMobile}
             reloadKeys={reloadKeys}
-            onProgramBgChange={setProgramBg}
+            onProgramBgChange={handleProgramBgChange}
           />
         </div>
 

@@ -143,13 +143,16 @@ export function initAudioBridge(): void {
 
 export interface MicBridgeOptions {
   subId?: number
+  getSubId?: () => number
   onLevel?: (rms: number) => void
   onError?: (err: Error) => void
+  onStateChange?: (recording: boolean) => void
 }
 
 export interface MicBridgeHandle {
   start(): Promise<boolean>
   stop(): void
+  dispose(): void
   isRecording(): boolean
 }
 
@@ -184,32 +187,75 @@ function downsampleTo16kInt16(input: Float32Array, inputSampleRate: number): Int
   return out
 }
 
-function notifyServerAudio(enabled: boolean): void {
+function formatMicError(err: unknown): Error {
+  if (typeof window !== 'undefined' && window.isSecureContext === false) {
+    return new Error('麦克风需要 HTTPS 或 localhost 安全上下文')
+  }
+  const name = err instanceof Error ? err.name : ''
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+    return new Error('麦克风权限被拒绝，请在浏览器或系统设置中允许访问麦克风')
+  }
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+    return new Error('未检测到可用麦克风设备')
+  }
+  if (name === 'NotReadableError' || name === 'TrackStartError') {
+    return new Error('麦克风正被其他应用占用或无法打开')
+  }
+  if (name === 'OverconstrainedError') {
+    return new Error('麦克风音频参数不受当前设备支持')
+  }
+  return err instanceof Error ? err : new Error(String(err))
+}
+
+async function notifyServerAudio(enabled: boolean): Promise<{ ok: boolean; error?: string }> {
   try {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' }
     if (TOKEN) headers.Authorization = 'Bearer ' + TOKEN
-    void fetch(withBase('/api/kore/audio'), {
+    const res = await fetch(withBase('/api/kore/audio'), {
       method: 'POST',
       headers,
       body: JSON.stringify({ enabled, codec: 'pcm16k_mono' }),
-    }).catch(() => {})
-  } catch {
-    /* ignore */
+    })
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}))
+      return { ok: false, error: data.error || `服务端拒绝音频流 (HTTP ${res.status})` }
+    }
+    return { ok: true }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : '音频信令请求失败' }
+  }
+}
+
+function stopMediaStream(s: MediaStream | null): void {
+  if (!s) return
+  for (const track of s.getTracks()) {
+    try {
+      track.stop()
+    } catch {
+      /* ignore */
+    }
   }
 }
 
 export function createMicBridge(opts: MicBridgeOptions = {}): MicBridgeHandle {
   let recording = false
+  let starting = false
+  let disposed = false
+  let generation = 0
   let stream: MediaStream | null = null
   let ctx: AudioContext | null = null
   let source: MediaStreamAudioSourceNode | null = null
   let processor: ScriptProcessorNode | null = null
   let seq = 1
-  const subId = opts.subId ?? 0
+  let consecutiveDrops = 0
 
-  const stop = () => {
-    const was = recording
-    recording = false
+  const resolveSubId = () => {
+    const dynamic = opts.getSubId?.()
+    if (typeof dynamic === 'number' && Number.isFinite(dynamic)) return dynamic
+    return opts.subId ?? 0
+  }
+
+  const cleanupAudioGraph = () => {
     if (processor) {
       try {
         processor.disconnect()
@@ -228,34 +274,83 @@ export function createMicBridge(opts: MicBridgeOptions = {}): MicBridgeHandle {
       source = null
     }
     if (stream) {
-      for (const track of stream.getTracks()) {
-        try {
-          track.stop()
-        } catch {
-          /* ignore */
-        }
-      }
+      stopMediaStream(stream)
       stream = null
     }
     if (ctx) {
-      void ctx.close().catch(() => {})
+      const c = ctx
       ctx = null
+      void c.close().catch(() => {})
     }
+  }
+
+  const stop = () => {
+    const was = recording
+    generation += 1
+    starting = false
+    recording = false
+    consecutiveDrops = 0
+    cleanupAudioGraph()
     opts.onLevel?.(0)
-    if (was) notifyServerAudio(false)
+    if (was) {
+      opts.onStateChange?.(false)
+      void notifyServerAudio(false)
+    }
+  }
+
+  const dispose = () => {
+    disposed = true
+    stop()
   }
 
   return {
     isRecording: () => recording,
     stop,
+    dispose,
     async start(): Promise<boolean> {
+      if (disposed) return false
       if (recording) return true
+      if (starting) return false
+
+      if (typeof window !== 'undefined' && window.isSecureContext === false) {
+        opts.onError?.(new Error('麦克风需要 HTTPS 或 localhost 安全上下文'))
+        return false
+      }
       if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
         opts.onError?.(new Error('当前浏览器不支持麦克风采集'))
         return false
       }
+      const Ctor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+      if (!Ctor) {
+        opts.onError?.(new Error('当前浏览器不支持 Web Audio API'))
+        return false
+      }
+
+      const myGen = ++generation
+      starting = true
+      consecutiveDrops = 0
+
+      // iOS Safari fix: create & resume() AudioContext synchronously inside the user gesture
+      // BEFORE awaiting getUserMedia, otherwise Safari leaves AudioContext permanently suspended.
+      let localCtx: AudioContext | null = null
+      let resumePromise: Promise<void> = Promise.resolve()
       try {
-        stream = await navigator.mediaDevices.getUserMedia({
+        localCtx = new Ctor()
+        ctx = localCtx
+        if (localCtx.state === 'suspended') {
+          resumePromise = localCtx.resume().catch(() => {})
+        }
+      } catch (err) {
+        starting = false
+        opts.onError?.(formatMicError(err))
+        return false
+      }
+
+      let localStream: MediaStream | null = null
+      try {
+        localStream = await navigator.mediaDevices.getUserMedia({
           audio: {
             channelCount: 1,
             echoCancellation: true,
@@ -263,19 +358,56 @@ export function createMicBridge(opts: MicBridgeOptions = {}): MicBridgeHandle {
             autoGainControl: true,
           },
         })
-        const Ctor =
-          window.AudioContext ||
-          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
-        ctx = new Ctor()
-        source = ctx.createMediaStreamSource(stream)
+
+        // Guard against double-tap cancellation, release during permission prompt, or component unmount
+        if (disposed || !starting || myGen !== generation) {
+          stopMediaStream(localStream)
+          if (localCtx && localCtx.state !== 'closed') {
+            void localCtx.close().catch(() => {})
+          }
+          return false
+        }
+
+        await resumePromise
+        if (localCtx.state === 'suspended') {
+          await localCtx.resume().catch(() => {})
+        }
+        if (disposed || !starting || myGen !== generation) {
+          stopMediaStream(localStream)
+          if (localCtx.state !== 'closed') {
+            void localCtx.close().catch(() => {})
+          }
+          return false
+        }
+
+        const serverRes = await notifyServerAudio(true)
+        if (disposed || !starting || myGen !== generation) {
+          stopMediaStream(localStream)
+          if (localCtx.state !== 'closed') {
+            void localCtx.close().catch(() => {})
+          }
+          if (serverRes.ok) void notifyServerAudio(false)
+          return false
+        }
+        if (!serverRes.ok) {
+          stopMediaStream(localStream)
+          cleanupAudioGraph()
+          starting = false
+          opts.onError?.(new Error(serverRes.error || '远端未启用音频输入'))
+          return false
+        }
+
+        stream = localStream
+        source = localCtx.createMediaStreamSource(localStream)
         // ScriptProcessorNode has universal mobile Safari/Chrome support with zero worker URL bundling
-        processor = ctx.createScriptProcessor(2048, 1, 1)
-        const sampleRate = ctx.sampleRate || 48000
+        processor = localCtx.createScriptProcessor(2048, 1, 1)
+        const sampleRate = localCtx.sampleRate || 48000
+        starting = false
         recording = true
-        notifyServerAudio(true)
+        opts.onStateChange?.(true)
 
         processor.onaudioprocess = (ev) => {
-          if (!recording) return
+          if (!recording || disposed) return
           const ch = ev.inputBuffer.getChannelData(0)
           let sumSq = 0
           for (let i = 0; i < ch.length; i++) sumSq += ch[i] * ch[i]
@@ -284,15 +416,28 @@ export function createMicBridge(opts: MicBridgeOptions = {}): MicBridgeHandle {
 
           const pcm16 = downsampleTo16kInt16(ch, sampleRate)
           const payload = packAudioPcm(AUDIO_CODEC_PCM16K_MONO, AUDIO_DIR_MIC_UP, pcm16)
-          kws.sendBinary(FTYPE_AUDIO_PCM, subId, seq++, payload)
+          const sent = kws.sendBinary(FTYPE_AUDIO_PCM, resolveSubId(), seq++, payload)
+          if (sent) {
+            consecutiveDrops = 0
+          } else {
+            consecutiveDrops += 1
+            if (consecutiveDrops >= 20) {
+              stop()
+              opts.onError?.(new Error('实时连接已断开，麦克风音频流已停止'))
+            }
+          }
         }
 
         source.connect(processor)
-        processor.connect(ctx.destination)
+        processor.connect(localCtx.destination)
         return true
       } catch (err) {
+        stopMediaStream(localStream)
+        const wasCancelled = disposed || !starting || myGen !== generation
         stop()
-        opts.onError?.(err instanceof Error ? err : new Error(String(err)))
+        if (!wasCancelled) {
+          opts.onError?.(formatMicError(err))
+        }
         return false
       }
     },

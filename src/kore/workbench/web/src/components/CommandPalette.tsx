@@ -2,7 +2,7 @@
 // Features: multi-word out-of-order fuzzy search, ⌘Return inline shortcut recorder/rebind,
 // ⌃J / ⌃K Vim list navigation, click-outside pass-through close, and full REX command set.
 
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   BellRing,
@@ -38,12 +38,12 @@ import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { ProgramIcon } from '@/components/shell/ProgramIcon'
 import { isSignalState, StatusDot } from '@/components/StatusDot'
+import { useKeyboardInset } from '@/hooks/useKeyboardInset'
 import { useActivityStore } from '@/lib/activity'
 import { kFsRoots, kPost } from '@/lib/api'
 import {
   eventToChords,
   formatChordForDisplay,
-  isMacPlatform,
   keybindingsStore,
   RESIZE_KEY_MODE,
   useKeybindings,
@@ -131,20 +131,8 @@ function fuzzyScore(query: string, hay: string): number {
 }
 
 export function CommandPalette() {
-  usePaneVersion()
-  const kb = useKeybindings()
-  const act = useActivityStore()
   const [open, setOpen] = useState(false)
   const [mode, setMode] = useState<PaletteMode>('all')
-  const [q, setQ] = useState('')
-  const [sel, setSel] = useState(0)
-  const [confirm, setConfirm] = useState<Confirm | null>(null)
-  const [recordingCmdId, setRecordingCmdId] = useState<string | null>(null)
-  const [busy, setBusy] = useState(false)
-  const { roster, fetchedAt, refresh } = useRosterCtx()
-  const listRef = useRef<HTMLDivElement>(null)
-  const panelRef = useRef<HTMLDivElement>(null)
-  const inputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     const onOpenEvt = (e: Event) => {
@@ -164,25 +152,60 @@ export function CommandPalette() {
     }
   }, [])
 
-  useEffect(() => {
-    if (open) {
-      setQ('')
-      setSel(0)
-      setConfirm(null)
-      setRecordingCmdId(null)
-      requestAnimationFrame(() => inputRef.current?.focus())
-    }
-  }, [open, mode])
+  const closePalette = useCallback(() => {
+    setOpen(false)
+    window.dispatchEvent(new CustomEvent('kore:restore-terminal-focus'))
+  }, [])
+
+  if (!open) return null
+  return (
+    <CommandPaletteContent
+      mode={mode}
+      setMode={setMode}
+      onClose={closePalette}
+    />
+  )
+}
+
+function CommandPaletteContent({
+  mode,
+  setMode,
+  onClose,
+}: {
+  mode: PaletteMode
+  setMode: (mode: PaletteMode) => void
+  onClose: () => void
+}) {
+  usePaneVersion()
+  const kb = useKeybindings()
+  const act = useActivityStore()
+  const kbInset = useKeyboardInset()
+  const [q, setQ] = useState('')
+  const [sel, setSel] = useState(0)
+  const [confirm, setConfirm] = useState<Confirm | null>(null)
+  const [recordingCmdId, setRecordingCmdId] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const { roster, fetchedAt, refresh } = useRosterCtx()
+  const listRef = useRef<HTMLDivElement>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
+  const inputRef = useRef<HTMLInputElement>(null)
+  const lastPointerRef = useRef<{ x: number; y: number } | null>(null)
+  const keyboardNavRef = useRef(false)
 
   useEffect(() => {
-    const el = listRef.current?.querySelector('[data-sel="1"]') as HTMLElement | null
-    el?.scrollIntoView({ block: 'nearest' })
-  })
+    setQ('')
+    setSel(0)
+    setConfirm(null)
+    setRecordingCmdId(null)
+    const raf = requestAnimationFrame(() => inputRef.current?.focus())
+    return () => cancelAnimationFrame(raf)
+  }, [mode])
 
-  // Inline ⌘Return shortcut recorder
+  // Inline shortcut recorder
   useEffect(() => {
-    if (!open || !recordingCmdId) return
+    if (!recordingCmdId) return
     const onKey = (e: KeyboardEvent) => {
+      if (e.repeat) return
       e.preventDefault()
       e.stopPropagation()
       if (e.key === 'Escape' && !e.metaKey && !e.ctrlKey && !e.altKey) {
@@ -203,22 +226,22 @@ export function CommandPalette() {
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  }, [open, recordingCmdId])
+  }, [recordingCmdId])
 
-  // Escape closes palette
+  // Escape closes palette cleanly and restores terminal focus
   useEffect(() => {
-    if (!open || recordingCmdId) return
+    if (recordingCmdId) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault()
         e.stopPropagation()
         if (confirm) setConfirm(null)
-        else setOpen(false)
+        else onClose()
       }
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  }, [open, confirm, recordingCmdId])
+  }, [confirm, recordingCmdId, onClose])
 
   const items = useMemo<Item[]>(() => {
     const prefix = roster?.prefix || 'kore-'
@@ -470,7 +493,14 @@ export function CommandPalette() {
         sub: bindSub('term.copy_mode'),
         icon: Activity,
         keywords: 'vim copy mode scrollback yank 复制 模式',
-        run: () => window.dispatchEvent(new CustomEvent('kore:term-copy-mode-toggle', { detail: {} })),
+        run: () => {
+          const winId =
+            (window as unknown as { __koreLastFocusedTermWinId?: string })
+              .__koreLastFocusedTermWinId || paneStore.activeTab()?.id
+          window.dispatchEvent(
+            new CustomEvent('kore:term-copy-mode-toggle', { detail: { winId } }),
+          )
+        },
       },
       {
         id: 'rex-term-find',
@@ -480,7 +510,14 @@ export function CommandPalette() {
         sub: bindSub('term.find'),
         icon: Search,
         keywords: 'find search terminal 查找 搜索',
-        run: () => window.dispatchEvent(new CustomEvent('kore:term-search-open', { detail: {} })),
+        run: () => {
+          const winId =
+            (window as unknown as { __koreLastFocusedTermWinId?: string })
+              .__koreLastFocusedTermWinId || paneStore.activeTab()?.id
+          window.dispatchEvent(
+            new CustomEvent('kore:term-search-open', { detail: { winId } }),
+          )
+        },
       },
       {
         id: 'newsess',
@@ -798,7 +835,7 @@ export function CommandPalette() {
 
     return list
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [roster, open, mode, fetchedAt, kb.version, act.version])
+  }, [roster, mode, fetchedAt, kb.version, act.version])
 
   const filtered = useMemo(() => {
     const t = q.trim()
@@ -812,6 +849,11 @@ export function CommandPalette() {
 
   const selClamped = Math.min(sel, Math.max(0, filtered.length - 1))
 
+  useEffect(() => {
+    const el = listRef.current?.querySelector('[data-sel="1"]') as HTMLElement | null
+    el?.scrollIntoView({ block: 'nearest' })
+  }, [selClamped, mode])
+
   const runAt = (i: number) => {
     const it = filtered[i]
     if (!it) return
@@ -819,7 +861,7 @@ export function CommandPalette() {
       it.run()
       return
     }
-    setOpen(false)
+    onClose()
     it.run()
   }
 
@@ -828,7 +870,7 @@ export function CommandPalette() {
     setBusy(true)
     try {
       await confirm.run()
-      setOpen(false)
+      onClose()
     } catch (e) {
       toast.error('操作失败', { description: (e as Error).message })
     } finally {
@@ -846,24 +888,20 @@ export function CommandPalette() {
     g.items.push({ it, idx })
   })
 
-  if (!open) return null
-
-  const mod = isMacPlatform() ? '⌘' : 'Ctrl'
+  const ctrlJ = formatChordForDisplay('ctrl+j')
+  const ctrlK = formatChordForDisplay('ctrl+k')
+  const modEnter = formatChordForDisplay('mod+enter')
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/35 pt-[12vh] backdrop-blur-[2px]"
+      data-overlay-modal="true"
+      data-command-palette="true"
+      style={kbInset > 0 ? { paddingBottom: kbInset } : undefined}
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/35 pt-3 backdrop-blur-[2px] sm:pt-[12vh]"
       onMouseDown={(e) => {
-        // Click-outside closes AND passes click through to the underlying element!
         if (panelRef.current && !panelRef.current.contains(e.target as Node)) {
-          const { clientX, clientY } = e
-          setOpen(false)
-          requestAnimationFrame(() => {
-            const under = document.elementFromPoint(clientX, clientY)
-            if (under instanceof HTMLElement) {
-              under.click()
-            }
-          })
+          e.preventDefault()
+          onClose()
         }
       }}
     >
@@ -872,7 +910,7 @@ export function CommandPalette() {
         role="dialog"
         aria-modal="true"
         aria-label={mode === 'go' ? 'Go to Anything' : '命令面板'}
-        className="w-[min(600px,94vw)] overflow-hidden rounded-[20px] border border-border/80 bg-popover text-popover-foreground shadow-[0_24px_64px_-16px_rgba(0,0,0,0.65)] dark:border-white/[0.1]"
+        className="w-[min(600px,calc(100vw-16px))] overflow-hidden rounded-[20px] border border-border/80 bg-popover text-popover-foreground shadow-xl dark:border-white/[0.1] dark:shadow-[0_24px_64px_-16px_rgba(0,0,0,0.65)]"
       >
         {confirm ? (
           <div
@@ -912,14 +950,22 @@ export function CommandPalette() {
                   setSel(0)
                 }}
                 onKeyDown={(e) => {
-                  if (recordingCmdId) return
-                  const isDown = e.key === 'ArrowDown' || (e.ctrlKey && e.key.toLowerCase() === 'j')
-                  const isUp = e.key === 'ArrowUp' || (e.ctrlKey && e.key.toLowerCase() === 'k')
+                  if (recordingCmdId || e.nativeEvent.isComposing) return
+                  const isDown =
+                    e.key === 'ArrowDown' ||
+                    (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'j')
+                  const isUp =
+                    e.key === 'ArrowUp' ||
+                    (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'k')
                   if (isDown) {
                     e.preventDefault()
+                    keyboardNavRef.current = true
+                    lastPointerRef.current = null
                     setSel((s) => (s + 1) % Math.max(1, filtered.length))
                   } else if (isUp) {
                     e.preventDefault()
+                    keyboardNavRef.current = true
+                    lastPointerRef.current = null
                     setSel((s) => (s - 1 + Math.max(1, filtered.length)) % Math.max(1, filtered.length))
                   } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
                     const hit = filtered[selClamped]
@@ -935,7 +981,7 @@ export function CommandPalette() {
                 placeholder={
                   mode === 'go'
                     ? 'Go to Anything：输入任意会话、窗格、工作区或活动进程…'
-                    : '多词乱序模糊搜索命令或会话…（⌃J/⌃K 移动，⌘↵ 改键）'
+                    : `多词乱序模糊搜索命令或会话…（${ctrlJ}/${ctrlK} 移动，${modEnter} 改键）`
                 }
                 className="placeholder:text-muted-foreground h-full min-w-0 flex-1 bg-transparent text-sm outline-none"
                 aria-label="命令"
@@ -964,7 +1010,11 @@ export function CommandPalette() {
               </div>
             </div>
 
-            <div ref={listRef} className="scrollbar-sleek max-h-[54vh] overflow-auto p-1.5" role="listbox">
+            <div
+              ref={listRef}
+              className="scrollbar-sleek max-h-[min(54dvh,calc(100dvh-160px))] overflow-auto p-1.5"
+              role="listbox"
+            >
               {filtered.length === 0 && <div className="text-muted-foreground p-6 text-center text-sm">没有匹配项</div>}
               {groups.map((g) => (
                 <div key={g.name}>
@@ -978,29 +1028,49 @@ export function CommandPalette() {
                     return (
                       <div
                         key={it.id}
-                        role="option"
-                        aria-selected={selected}
-                        onMouseMove={() => setSel(idx)}
                         data-sel={selected ? '1' : undefined}
-                        onClick={() => runAt(idx)}
+                        onMouseMove={(e) => {
+                          const prev = lastPointerRef.current
+                          if (!prev) {
+                            lastPointerRef.current = { x: e.clientX, y: e.clientY }
+                            if (keyboardNavRef.current) return
+                          } else if (
+                            Math.abs(e.clientX - prev.x) < 2 &&
+                            Math.abs(e.clientY - prev.y) < 2
+                          ) {
+                            return
+                          } else {
+                            lastPointerRef.current = { x: e.clientX, y: e.clientY }
+                            keyboardNavRef.current = false
+                          }
+                          setSel(idx)
+                        }}
                         className={cn(
-                          'group/item flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-2.5 text-left text-[13px] transition-colors',
+                          'group/item flex h-9 w-full items-center gap-1.5 rounded-[10px] px-2 text-left text-[13px] transition-colors',
                           selected ? 'bg-accent text-accent-foreground' : 'text-foreground',
                         )}
                       >
-                        {it.stateDot ? (
-                          <StatusDot state={it.stateDot} />
-                        ) : it.programIcon ? (
-                          <ProgramIcon program={it.programIcon} size="xs" />
-                        ) : Icon ? (
-                          <Icon className="text-muted-foreground size-4 shrink-0" />
-                        ) : null}
-                        <span className="min-w-0 flex-1 truncate">{it.label}</span>
+                        <button
+                          type="button"
+                          role="option"
+                          aria-selected={selected}
+                          onClick={() => runAt(idx)}
+                          className="flex h-full min-w-0 flex-1 items-center gap-2.5 text-left focus-visible:outline-none"
+                        >
+                          {it.stateDot ? (
+                            <StatusDot state={it.stateDot} />
+                          ) : it.programIcon ? (
+                            <ProgramIcon program={it.programIcon} size="xs" />
+                          ) : Icon ? (
+                            <Icon className="text-muted-foreground size-4 shrink-0" />
+                          ) : null}
+                          <span className="min-w-0 flex-1 truncate">{it.label}</span>
+                        </button>
                         {it.quickActions && it.quickActions.length > 0 && (
                           <div
                             className={cn(
-                              'flex shrink-0 items-center gap-0.5 transition-opacity',
-                              selected ? 'opacity-100' : 'opacity-0 group-hover/item:opacity-100',
+                              'flex shrink-0 items-center gap-0.5 transition-opacity touch:opacity-100',
+                              selected ? 'opacity-100' : 'opacity-0 group-hover/item:opacity-100 group-focus-within/item:opacity-100',
                             )}
                           >
                             {it.quickActions.map((qa) => (
@@ -1009,12 +1079,11 @@ export function CommandPalette() {
                                 type="button"
                                 title={qa.title}
                                 aria-label={qa.title}
-                                onClick={(e) => {
-                                  e.stopPropagation()
-                                  setOpen(false)
+                                onClick={() => {
+                                  onClose()
                                   qa.run()
                                 }}
-                                className="text-muted-foreground hover:bg-background/80 hover:text-foreground flex size-6 items-center justify-center rounded-full transition-colors"
+                                className="text-muted-foreground hover:bg-background/80 hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors sm:size-6"
                               >
                                 <qa.icon className="size-3.5" />
                               </button>
@@ -1036,9 +1105,11 @@ export function CommandPalette() {
             </div>
 
             <div className="text-muted-foreground flex items-center justify-between border-t border-border/60 bg-foreground/[0.02] px-3.5 py-2 text-[11px] dark:border-white/[0.07] dark:bg-white/[0.02]">
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="hidden flex-wrap items-center gap-2 sm:flex">
                 <span className="inline-flex items-center gap-1">
-                  <kbd className="rounded-md border border-border/75 bg-foreground/[0.05] px-1.5 py-0.5 font-mono text-[10px] leading-none">↑↓ / ⌃J⌃K</kbd>
+                  <kbd className="rounded-md border border-border/75 bg-foreground/[0.05] px-1.5 py-0.5 font-mono text-[10px] leading-none">
+                    ↑↓ / {ctrlJ} {ctrlK}
+                  </kbd>
                   <span>选择</span>
                 </span>
                 <span aria-hidden>·</span>
@@ -1050,12 +1121,13 @@ export function CommandPalette() {
                   <>
                     <span aria-hidden>·</span>
                     <span className="inline-flex items-center gap-1">
-                      <kbd className="rounded-md border border-border/75 bg-foreground/[0.05] px-1.5 py-0.5 font-mono text-[10px] leading-none">{mod}↵</kbd>
+                      <kbd className="rounded-md border border-border/75 bg-foreground/[0.05] px-1.5 py-0.5 font-mono text-[10px] leading-none">{modEnter}</kbd>
                       <span>原地改键</span>
                     </span>
                   </>
                 )}
               </div>
+              <span className="text-[11px] sm:hidden">点选项目执行</span>
               <span className="tabular-nums">{filtered.length} 项</span>
             </div>
           </>

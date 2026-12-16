@@ -13,6 +13,7 @@ const MAP: Record<string, { color: string; pulse?: boolean; blink?: boolean; hol
   done: { color: 'var(--st-done)', pulse: true },
   waiting: { color: 'var(--st-waiting)', blink: true },
   idle: { color: 'var(--st-idle)' },
+  error: { color: 'var(--st-dead)' },
   dead: { color: 'var(--st-dead)' },
   tmux_only: { color: 'var(--st-tmux)', hollow: true },
 }
@@ -22,13 +23,14 @@ export const STATE_TAG: Record<string, string> = {
   busy: 'text-st-busy bg-st-busy-bg',
   waiting: 'text-st-waiting bg-st-waiting-bg font-semibold',
   done: 'text-st-done bg-st-done-bg font-medium',
+  error: 'text-st-dead bg-st-dead-bg font-medium',
   dead: 'text-st-dead bg-st-dead-bg',
 }
 
 // Active states that deserve a glowing/blinking visual signal in compact chrome
 // (sidebar rows, pane headers). Resting states (`idle`, `tmux_only`) stay clean without gray dots.
 export function isSignalState(state?: string | null): boolean {
-  return state === 'busy' || state === 'waiting' || state === 'done' || state === 'dead'
+  return state === 'busy' || state === 'waiting' || state === 'done' || state === 'dead' || state === 'error'
 }
 
 export function StatusDot({ state, className }: { state: string; className?: string }) {

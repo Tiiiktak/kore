@@ -12,10 +12,14 @@ import {
 } from '@/lib/pane/dnd'
 import { paneStore, tabTitle, usePaneState } from '@/lib/pane/store'
 import {
+  PANE_COL_GAP,
+  PANE_COMPACT_GAP,
   PANE_GAP,
   PANE_MIN_H,
   PANE_MIN_W,
+  PANE_TABLET_MIN_W,
   computeGroupRects,
+  findSplitNode,
   listGroupIds,
   regionOfSplit,
   type GroupRect,
@@ -28,11 +32,21 @@ import { getLastSessionView, getSessionPref, sessionPrefKey } from '@/lib/sessio
 import { cn } from '@/lib/utils'
 import { TabGroupPanel } from './TabGroupPanel'
 
-const MOBILE_GROUP_BAR_H = 34
-
-function PaneSash({ sash, box }: { sash: GroupSash; box: { w: number; h: number } }) {
+function PaneSash({
+  sash,
+  box,
+  paneGap,
+  colGap,
+}: {
+  sash: GroupSash
+  box: { w: number; h: number }
+  paneGap: number
+  colGap: number
+}) {
   const ref = useRef<HTMLDivElement>(null)
   const horiz = sash.dir === 'row'
+  const g = horiz ? paneGap : colGap
+  const minW = box.w < 640 ? PANE_TABLET_MIN_W : PANE_MIN_W
 
   const onPointerDown = (e: React.PointerEvent) => {
     if (e.button !== 0) return
@@ -49,16 +63,16 @@ function PaneSash({ sash, box }: { sash: GroupSash; box: { w: number; h: number 
     const apply = () => {
       raf = 0
       const st = paneStore.get()
-      const reg = regionOfSplit(st.root, box, sash.id, PANE_GAP)
+      const reg = regionOfSplit(st.root, box, sash.id, paneGap, colGap)
       if (!reg) return
       const span = horiz ? reg.w : reg.h
-      if (span <= PANE_GAP) return
+      if (span <= g) return
       const start = horiz ? reg.x : reg.y
       const pos = horiz ? lastX : lastY
-      const minPx = Math.min(horiz ? PANE_MIN_W : PANE_MIN_H, Math.max(80, (span - PANE_GAP) / 2))
+      const minPx = Math.min(horiz ? minW : PANE_MIN_H, Math.max(80, (span - g) / 2))
       let r = (pos - start) / span
       r = Math.max(minPx / span, Math.min(1 - minPx / span, r))
-      if (Number.isFinite(r)) paneStore.setSplitRatio(sash.id, r)
+      if (Number.isFinite(r)) paneStore.setSplitRatio(sash.id, r, { manual: true })
     }
 
     const stageRect = el.parentElement.getBoundingClientRect()
@@ -70,6 +84,7 @@ function PaneSash({ sash, box }: { sash: GroupSash; box: { w: number; h: number 
     const up = () => {
       if (raf) cancelAnimationFrame(raf)
       delete el.dataset.on
+      paneStore.flushPersist()
       el.removeEventListener('pointermove', move)
       el.removeEventListener('pointerup', up)
       el.removeEventListener('pointercancel', up)
@@ -81,12 +96,41 @@ function PaneSash({ sash, box }: { sash: GroupSash; box: { w: number; h: number 
     el.addEventListener('lostpointercapture', up)
   }
 
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    const split = findSplitNode(paneStore.get().root, sash.id)
+    if (!split) return
+    if (e.key === 'Enter' || e.key === '0') {
+      e.preventDefault()
+      paneStore.setSplitRatio(sash.id, 0.5, { manual: false, persistNow: true })
+      return
+    }
+    const step = e.shiftKey ? 0.1 : 0.04
+    if (horiz && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+      e.preventDefault()
+      const delta = e.key === 'ArrowRight' ? step : -step
+      paneStore.setSplitRatio(sash.id, split.ratio + delta, { manual: true, persistNow: true })
+    } else if (!horiz && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+      e.preventDefault()
+      const delta = e.key === 'ArrowDown' ? step : -step
+      paneStore.setSplitRatio(sash.id, split.ratio + delta, { manual: true, persistNow: true })
+    }
+  }
+
+  const currentSplit = findSplitNode(paneStore.get().root, sash.id)
+  const pct = currentSplit ? Math.round(currentSplit.ratio * 100) : 50
+
   return (
     <div
       ref={ref}
+      tabIndex={0}
       onPointerDown={onPointerDown}
-      onDoubleClick={() => paneStore.setSplitRatio(sash.id, 0.5)}
+      onKeyDown={onKeyDown}
+      onDoubleClick={() => paneStore.setSplitRatio(sash.id, 0.5, { manual: false, persistNow: true })}
       title="拖拽调整分屏比例 · 双击均分"
+      aria-label="调整分屏比例"
+      aria-valuemin={10}
+      aria-valuemax={90}
+      aria-valuenow={pct}
       className={cn(
         'pane-divider absolute touch-none select-none',
         horiz ? 'is-vertical' : 'is-horizontal',
@@ -318,8 +362,7 @@ export function TabGroupStage({
         </div>
         {groupCount > 1 && (
           <div
-            className="bg-card border-border/70 flex shrink-0 items-center gap-1 overflow-x-auto border-t px-2 [scrollbar-width:none]"
-            style={{ height: MOBILE_GROUP_BAR_H }}
+            className="bg-card border-border/70 flex min-h-[44px] shrink-0 items-center gap-1.5 overflow-x-auto border-t px-2 pt-1 pb-[max(4px,env(safe-area-inset-bottom,0px))] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
           >
             {groupIds.map((gid, i) => {
               const g = state.groups[gid]
@@ -332,7 +375,7 @@ export function TabGroupStage({
                   type="button"
                   onClick={() => paneStore.focusGroup(gid)}
                   className={cn(
-                    'flex h-6 shrink-0 items-center rounded-md px-2 text-xs transition-colors',
+                    'flex h-9 shrink-0 items-center rounded-lg px-3 text-xs transition-colors',
                     gid === activeGid
                       ? 'bg-accent text-foreground font-medium'
                       : 'text-muted-foreground hover:text-foreground',
@@ -348,9 +391,12 @@ export function TabGroupStage({
     )
   }
 
+  const isCompact = state.density === 'compact'
+  const paneGap = isCompact ? PANE_COMPACT_GAP : PANE_GAP
+  const colGap = isCompact ? PANE_COMPACT_GAP : PANE_COL_GAP
   const ready = box.w > 0 && box.h > 0
   const { rects, sashes } = ready
-    ? computeGroupRects(state.root, 0, 0, box.w, box.h, PANE_GAP)
+    ? computeGroupRects(state.root, 0, 0, box.w, box.h, paneGap, colGap)
     : { rects: [] as GroupRect[], sashes: [] as GroupSash[] }
 
   let topLeftGroupId: string | null = zoomedId
@@ -368,8 +414,13 @@ export function TabGroupStage({
   return (
     <div
       className={cn(
-        'bg-[var(--app-canvas)] absolute inset-0 overflow-hidden pr-2 pb-2',
-        (!effectiveChromeVisible || state.dockPosition !== 'left') && 'pl-2',
+        'bg-[var(--app-canvas)] absolute inset-0 overflow-hidden',
+        isCompact ? 'p-1' : 'p-2',
+        state.paneHeaderVisibility === 'always' && (!effectiveChromeVisible || state.dockPosition !== 'top') && 'pt-0',
+        effectiveChromeVisible && state.dockPosition === 'left' && 'pl-0',
+        effectiveChromeVisible && state.dockPosition === 'right' && 'pr-0',
+        effectiveChromeVisible && state.dockPosition === 'bottom' && 'pb-0',
+        effectiveChromeVisible && state.dockPosition === 'top' && state.paneHeaderVisibility !== 'hidden' && 'pt-0',
       )}
       onDragEnter={(e) => {
         if (isKoreDragEvent(e.dataTransfer)) {
@@ -416,7 +467,7 @@ export function TabGroupStage({
 
         {!zoomedId &&
           sashes.map((s) => (
-            <PaneSash key={s.id} sash={s} box={box} />
+            <PaneSash key={s.id} sash={s} box={box} paneGap={paneGap} colGap={colGap} />
           ))}
       </div>
     </div>

@@ -2,7 +2,7 @@
 // configurable % width/height, local or ANY remote host selector, hide-on-blur,
 // and privacy / screen-sharing mask toggle.
 
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Eye,
   EyeOff,
@@ -17,7 +17,14 @@ import {
   X,
 } from 'lucide-react'
 import { toast } from 'sonner'
+import { useIsMobile } from '@/hooks/useIsMobile'
+import { useKeyboardInset } from '@/hooks/useKeyboardInset'
 import { apiGet, kPost } from '@/lib/api'
+import {
+  formatChordForDisplay,
+  formatCommandShortcut,
+  useKeybindings,
+} from '@/lib/keybindings'
 import { buildNodes, emptyLabels, nodeName, nodeOrder } from '@/lib/kore'
 import { paneStore } from '@/lib/pane/store'
 import { RexTerminalView } from '@/lib/rex-term-bridge'
@@ -60,6 +67,14 @@ function loadPrefs(): QuickTermPrefs {
   }
 }
 
+function savePrefs(next: QuickTermPrefs) {
+  try {
+    localStorage.setItem(PREFS_KEY, JSON.stringify(next))
+  } catch {
+    /* ignore */
+  }
+}
+
 export function QuickTerminalOverlay({
   open,
   onOpenChange,
@@ -70,6 +85,9 @@ export function QuickTerminalOverlay({
   preferredNodeIp?: string
 }) {
   const { roster, refresh } = useRosterCtx()
+  const isMobile = useIsMobile()
+  const kbInset = useKeyboardInset()
+  useKeybindings()
   const [prefs, setPrefs] = useState<QuickTermPrefs>(loadPrefs)
   const [spawning, setSpawning] = useState(false)
   const [sessionByHost, setSessionByHost] = useState<Record<string, string>>({})
@@ -80,6 +98,11 @@ export function QuickTerminalOverlay({
     setPrevOpenMask({ open, mask: prefs.privacyMask })
     setTermFocused(open && !prefs.privacyMask)
   }
+
+  const closeOverlay = useCallback(() => {
+    onOpenChange(false)
+    window.dispatchEvent(new CustomEvent('kore:restore-terminal-focus'))
+  }, [onOpenChange])
 
   const labels = roster?.labels || emptyLabels
   const nodes = useMemo(() => buildNodes(roster?.nodes || []), [roster])
@@ -97,14 +120,10 @@ export function QuickTerminalOverlay({
     (prefs.nodeIp && nodes[prefs.nodeIp] ? prefs.nodeIp : '') ||
     selfIp
 
-  const patchPrefs = (p: Partial<QuickTermPrefs>) => {
+  const patchPrefs = (p: Partial<QuickTermPrefs>, persist = true) => {
     setPrefs((prev) => {
       const next = { ...prev, ...p }
-      try {
-        localStorage.setItem(PREFS_KEY, JSON.stringify(next))
-      } catch {
-        /* ignore */
-      }
+      if (persist) savePrefs(next)
       return next
     })
   }
@@ -170,37 +189,55 @@ export function QuickTerminalOverlay({
   }
 
   // Close Quick Terminal on Shift+Esc anywhere, or bare Esc ONLY when terminal (.xterm) is NOT focused
-  // so Vim / Copy Mode / TUI Escape keys inside Quick Terminal work undisturbed (toggle hotkey ⌘` also works).
+  // AND no higher-layer Radix Dialog / CommandPalette / ActivityModeDrawer / SearchBar is open above it.
   useEffect(() => {
     if (!open) return
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return
       if (e.key !== 'Escape' || e.metaKey || e.ctrlKey || e.altKey) return
+      // NEVER hijack Escape when any higher-layer Radix Dialog or modal overlay is open on top!
+      if (
+        document.querySelector(
+          '[role="dialog"][data-state="open"], [data-overlay-modal="true"]',
+        )
+      ) {
+        return
+      }
       const targetEl = e.target instanceof Element ? e.target : null
+      // Let TerminalSearchBar handle Esc first if focus is inside the search bar
+      if (targetEl?.closest('[role="search"]')) return
       const inXterm = Boolean(targetEl?.closest('.xterm'))
       if (e.shiftKey || !inXterm) {
         e.preventDefault()
-        onOpenChange(false)
+        e.stopPropagation()
+        closeOverlay()
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [open, onOpenChange])
+  }, [open, closeOverlay])
 
   if (!open) return null
 
   const horizEdge = prefs.edge === 'top' || prefs.edge === 'bottom'
-  const panelStyle: React.CSSProperties = horizEdge
+  const panelStyle: React.CSSProperties = isMobile
     ? {
-        width: `${prefs.widthPct}vw`,
-        height: `${prefs.heightPct}vh`,
+        width: 'min(94vw, 860px)',
+        height: kbInset > 0 ? `min(60dvh, calc(100dvh - ${kbInset + 16}px))` : 'min(60dvh, 480px)',
       }
-    : {
-        width: `${Math.min(72, prefs.widthPct)}vw`,
-        height: '92vh',
-      }
+    : horizEdge
+      ? {
+          width: `min(${prefs.widthPct}vw, calc(100vw - 16px))`,
+          height: `min(${prefs.heightPct}dvh, calc(100dvh - 16px))`,
+        }
+      : {
+          width: `min(${Math.min(72, prefs.widthPct)}vw, calc(100vw - 16px))`,
+          height: '92dvh',
+        }
 
-  const containerAlign =
-    prefs.edge === 'top'
+  const containerAlign = isMobile
+    ? 'items-start justify-center pt-2 px-2'
+    : prefs.edge === 'top'
       ? 'items-start justify-center pt-2'
       : prefs.edge === 'bottom'
         ? 'items-end justify-center pb-2'
@@ -208,44 +245,63 @@ export function QuickTerminalOverlay({
           ? 'items-center justify-start pl-2'
           : 'items-center justify-end pr-2'
 
+  const hasMountedTerm = Boolean(boundSessionName && activeNodeIp)
+  const termWinId = hasMountedTerm ? `quick-term-${activeNodeIp}-${boundSessionName}` : undefined
+  const toggleShortcut =
+    formatCommandShortcut('quick_terminal.toggle') || formatChordForDisplay('mod+`')
+
   return (
     <div
       className={cn(
-        'fixed inset-0 z-45 flex bg-black/30 backdrop-blur-[1.5px]',
+        'fixed inset-0 z-40 flex bg-black/30 backdrop-blur-[1.5px]',
         containerAlign,
       )}
       onMouseDown={(e) => {
         if (prefs.hideOnBlur && e.target === e.currentTarget) {
-          onOpenChange(false)
+          closeOverlay()
         }
       }}
     >
       <div
         role="dialog"
+        aria-modal="true"
         aria-label="Global Quick Terminal"
+        data-quick-terminal="true"
+        data-term-win-id={termWinId}
         style={panelStyle}
-        className="flex flex-col overflow-hidden rounded-[16px] border border-foreground/20 bg-popover/98 shadow-[0_24px_64px_-16px_rgba(0,0,0,0.72)] backdrop-blur-md dark:border-white/[0.12]"
+        className="flex flex-col overflow-hidden rounded-[16px] border border-border/80 bg-popover/98 shadow-xl backdrop-blur-md dark:border-white/[0.12] dark:shadow-[0_24px_64px_-16px_rgba(0,0,0,0.72)]"
       >
         {/* Control strip */}
-        <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-3 select-none">
-          <div className="flex min-w-0 items-center gap-2">
+        <div className="flex h-10 shrink-0 items-center justify-between gap-1.5 border-b border-border/60 px-2.5 select-none sm:gap-2 sm:px-3">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden sm:gap-2">
             <Terminal className="size-3.5 shrink-0 text-[var(--claude)]" />
-            <span className="text-xs font-semibold text-foreground">Quick Terminal</span>
+            <span className="hidden shrink-0 text-xs font-semibold text-foreground sm:inline">
+              Quick Terminal
+            </span>
 
             {/* Local or ANY Remote Host selector */}
-            <div className="flex items-center gap-1 rounded-full bg-foreground/[0.05] px-2 py-0.5 text-[11px]">
-              <Server className="size-3 text-muted-foreground" />
+            <div className="flex min-w-0 max-w-[148px] items-center gap-1 rounded-full bg-foreground/[0.05] px-2 py-0.5 text-[11px] sm:max-w-[220px]">
+              <Server className="size-3 shrink-0 text-muted-foreground" />
               <select
                 aria-label="选择目标主机"
                 value={activeNodeIp}
                 onChange={(e) => patchPrefs({ nodeIp: e.target.value })}
-                className="bg-transparent text-xs font-medium text-foreground outline-none"
+                className="min-w-0 max-w-full truncate rounded bg-transparent text-xs font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
-                {nodeIps.map((ip) => (
-                  <option key={ip} value={ip} className="bg-popover text-foreground">
-                    {nodeName(ip, nodes, labels)} {nodes[ip]?.self ? '(本机)' : `(${ip})`}
-                  </option>
-                ))}
+                {nodeIps.map((ip) => {
+                  const name = nodeName(ip, nodes, labels)
+                  const isSelf = Boolean(nodes[ip]?.self)
+                  const hostDisplay = isSelf
+                    ? name === '本机'
+                      ? '本机'
+                      : `${name} (本机)`
+                    : `${name} (${ip})`
+                  return (
+                    <option key={ip} value={ip} className="bg-popover text-foreground">
+                      {hostDisplay}
+                    </option>
+                  )
+                })}
               </select>
             </div>
 
@@ -254,14 +310,15 @@ export function QuickTerminalOverlay({
               disabled={spawning || !activeNodeIp}
               onClick={() => void spawnScratchOnHost(activeNodeIp)}
               title="在当前主机新开临时终端"
-              className="inline-flex h-6 items-center gap-1 rounded-full border border-border/60 bg-foreground/[0.04] px-2 text-[11px] text-muted-foreground hover:bg-foreground/[0.09] hover:text-foreground disabled:opacity-50"
+              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-border/60 bg-foreground/[0.04] px-2 text-[11px] whitespace-nowrap text-muted-foreground hover:bg-foreground/[0.09] hover:text-foreground disabled:opacity-50"
             >
               {spawning ? <Loader2 className="size-3 animate-spin" /> : <Plus className="size-3" />}
-              <span>新 Shell</span>
+              <span className="hidden sm:inline">新 Shell</span>
+              <span className="sm:hidden">新建</span>
             </button>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
             {/* 4-edge dock switcher */}
             <div className="hidden items-center gap-0.5 rounded-full bg-foreground/[0.05] p-0.5 sm:flex">
               {(
@@ -295,13 +352,16 @@ export function QuickTerminalOverlay({
               <span>{horizEdge ? '高' : '宽'}</span>
               <input
                 type="range"
+                aria-label={horizEdge ? '调整 Quick Terminal 高度比例' : '调整 Quick Terminal 宽度比例'}
                 min={30}
                 max={85}
                 value={horizEdge ? prefs.heightPct : prefs.widthPct}
                 onChange={(e) => {
                   const v = Number(e.target.value)
-                  patchPrefs(horizEdge ? { heightPct: v } : { widthPct: v })
+                  patchPrefs(horizEdge ? { heightPct: v } : { widthPct: v }, false)
                 }}
+                onPointerUp={() => savePrefs(prefs)}
+                onBlur={() => savePrefs(prefs)}
                 className="w-16 accent-[var(--claude)]"
               />
             </label>
@@ -311,7 +371,7 @@ export function QuickTerminalOverlay({
               type="button"
               onClick={() => patchPrefs({ hideOnBlur: !prefs.hideOnBlur })}
               className={cn(
-                'rounded-full px-2 py-0.5 text-[10.5px] font-medium transition-colors',
+                'hidden rounded-full px-2 py-0.5 text-[10.5px] font-medium whitespace-nowrap transition-colors sm:inline-flex',
                 prefs.hideOnBlur
                   ? 'bg-foreground/[0.1] text-foreground'
                   : 'text-muted-foreground hover:text-foreground',
@@ -328,7 +388,7 @@ export function QuickTerminalOverlay({
               title={prefs.privacyMask ? '取消隐私遮罩' : '开启录屏/共享隐私遮罩'}
               aria-label="隐私遮罩"
               className={cn(
-                'flex size-6.5 items-center justify-center rounded-full transition-colors',
+                'flex size-7 shrink-0 items-center justify-center rounded-full transition-colors sm:size-6.5',
                 prefs.privacyMask
                   ? 'bg-[var(--warn-bg)] text-[var(--warn)]'
                   : 'text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground',
@@ -339,19 +399,22 @@ export function QuickTerminalOverlay({
 
             <button
               type="button"
-              onClick={() => onOpenChange(false)}
-              title="隐藏 Quick Terminal (Shift+Esc 或 ⌘`)"
+              onClick={closeOverlay}
+              title={`隐藏 Quick Terminal (Shift+Esc 或 ${toggleShortcut})`}
               aria-label="隐藏 Quick Terminal"
-              className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-6.5 items-center justify-center rounded-full"
+              className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 shrink-0 items-center justify-center rounded-full sm:size-6.5"
             >
               <X className="size-3.5" />
             </button>
           </div>
         </div>
 
-        {/* Terminal Surface */}
+        {/* Terminal Surface (bg-[var(--term-bg)] ONLY when terminal is mounted; bg-card for empty launcher) */}
         <div
-          className="relative min-h-0 flex-1 bg-[var(--term-bg)]"
+          className={cn(
+            'relative min-h-0 flex-1',
+            hasMountedTerm ? 'bg-[var(--term-bg)]' : 'bg-card text-foreground',
+          )}
           onPointerDownCapture={() => setTermFocused(true)}
           onFocusCapture={() => setTermFocused(true)}
           onBlurCapture={(e) => {
@@ -360,17 +423,18 @@ export function QuickTerminalOverlay({
             }
           }}
         >
-          {boundSessionName && activeNodeIp ? (
+          {hasMountedTerm ? (
             <RexTerminalView
               nodeIp={activeNodeIp}
               name={boundSessionName}
               writable
-              winId={`quick-term-${activeNodeIp}-${boundSessionName}`}
+              winId={termWinId!}
               focused={open && !prefs.privacyMask && termFocused}
               visible
+              mobile={isMobile}
             />
           ) : (
-            <div className="flex size-full flex-col items-center justify-center gap-3 p-6 text-center">
+            <div className="flex size-full flex-col items-center justify-center gap-3 bg-card p-6 text-center text-foreground">
               <div className="text-sm font-medium text-foreground">
                 主机 {activeNodeIp ? nodeName(activeNodeIp, nodes, labels) : '本机'} 暂无活跃终端
               </div>
