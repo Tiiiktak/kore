@@ -1,0 +1,479 @@
+// REX-45: Cross-host Activity Mode store, 4-state x 4-channel notification matrix,
+// Favicon badge updater, Web Notifications click-to-jump, Mute Tab, Mark as Unread (⌥⌘U),
+// and 7-sound Web Audio + `kore:notify-sound` dispatcher.
+
+import { useSyncExternalStore } from 'react'
+import {
+  kActivityAction,
+  type ActivityRecord,
+  type ActivityState,
+} from '@/lib/api'
+import { rexTermSettings } from '@/lib/rex-term-bridge'
+import type { Session } from '@/lib/types'
+
+export type NotifySoundName =
+  | 'attention'
+  | 'warning'
+  | 'error'
+  | 'success'
+  | 'ready'
+  | 'loading'
+  | 'tap'
+  | 'none'
+
+export type ToastAnchor =
+  | 'top-left'
+  | 'top-center'
+  | 'top-right'
+  | 'bottom-left'
+  | 'bottom-center'
+  | 'bottom-right'
+
+export type NotifiableState = 'working' | 'blocked' | 'error' | 'done'
+
+export interface StateNotifyChannels {
+  tabBadge: boolean
+  webNotify: boolean
+  faviconBadge: boolean
+  sound: NotifySoundName
+}
+
+export interface ActivityNotifyMatrix {
+  working: StateNotifyChannels
+  blocked: StateNotifyChannels
+  error: StateNotifyChannels
+  done: StateNotifyChannels
+  animateBlockedTabs: boolean
+  toastAnchor: ToastAnchor
+  askBeforeClosingBusy: boolean
+}
+
+export const ACTIVITY_PRIORITY: Record<ActivityState, number> = {
+  blocked: 100,
+  error: 80,
+  done: 60,
+  working: 40,
+  idle: 10,
+}
+
+export const ALL_NOTIFY_SOUNDS: Array<{ id: NotifySoundName; label: string }> = [
+  { id: 'none', label: '静音' },
+  { id: 'attention', label: 'Attention' },
+  { id: 'warning', label: 'Warning' },
+  { id: 'error', label: 'Error' },
+  { id: 'success', label: 'Success' },
+  { id: 'ready', label: 'Ready' },
+  { id: 'loading', label: 'Loading' },
+  { id: 'tap', label: 'Tap' },
+]
+
+const MATRIX_STORAGE_KEY = 'kore.activity.matrix.v1'
+const MUTED_STORAGE_KEY = 'kore.activity.muted.v1'
+const UNREAD_STORAGE_KEY = 'kore.activity.unread.v1'
+
+const DEFAULT_MATRIX: ActivityNotifyMatrix = {
+  working: { tabBadge: true, webNotify: false, faviconBadge: false, sound: 'none' },
+  blocked: { tabBadge: true, webNotify: true, faviconBadge: true, sound: 'attention' },
+  error: { tabBadge: true, webNotify: true, faviconBadge: true, sound: 'error' },
+  done: { tabBadge: true, webNotify: false, faviconBadge: true, sound: 'success' },
+  animateBlockedTabs: true,
+  toastAnchor: 'bottom-right',
+  askBeforeClosingBusy: true,
+}
+
+function loadJson<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key)
+    if (!raw) return fallback
+    return JSON.parse(raw) as T
+  } catch {
+    return fallback
+  }
+}
+
+function saveJson(key: string, val: unknown): void {
+  try {
+    localStorage.setItem(key, JSON.stringify(val))
+  } catch {
+    /* ignore */
+  }
+}
+
+function loadMatrix(): ActivityNotifyMatrix {
+  const raw = loadJson<Partial<ActivityNotifyMatrix>>(MATRIX_STORAGE_KEY, {})
+  return {
+    working: { ...DEFAULT_MATRIX.working, ...(raw.working || {}) },
+    blocked: { ...DEFAULT_MATRIX.blocked, ...(raw.blocked || {}) },
+    error: { ...DEFAULT_MATRIX.error, ...(raw.error || {}) },
+    done: { ...DEFAULT_MATRIX.done, ...(raw.done || {}) },
+    animateBlockedTabs: raw.animateBlockedTabs ?? DEFAULT_MATRIX.animateBlockedTabs,
+    toastAnchor: raw.toastAnchor ?? DEFAULT_MATRIX.toastAnchor,
+    askBeforeClosingBusy: raw.askBeforeClosingBusy ?? DEFAULT_MATRIX.askBeforeClosingBusy,
+  }
+}
+
+export interface ActivitySnapshot {
+  version: number
+  records: ActivityRecord[]
+  bySession: Record<string, ActivityRecord[]>
+  mutedSessions: string[]
+  unreadSessions: string[]
+  matrix: ActivityNotifyMatrix
+  attentionCount: number
+}
+
+let version = 0
+let matrix: ActivityNotifyMatrix = loadMatrix()
+let mutedSet = new Set<string>(loadJson<string[]>(MUTED_STORAGE_KEY, []))
+let unreadSet = new Set<string>(loadJson<string[]>(UNREAD_STORAGE_KEY, []))
+const recordsBySession = new Map<string, ActivityRecord[]>()
+const seenNotifyStamp = new Map<string, string>()
+const listeners = new Set<() => void>()
+let jumpHandler: ((sessionKey: string) => void) | null = null
+
+export function triggerActivitySound(sound: NotifySoundName, volumeOverride?: number): void {
+  if (sound === 'none' || typeof window === 'undefined') return
+  const volume = volumeOverride ?? rexTermSettings.soundVolumeGet()
+  // Dispatch to term-ux-eng's audio-bridge (`initAudioBridge()` registered in rex-term-bridge.ts)
+  window.dispatchEvent(new CustomEvent('kore:notify-sound', { detail: { sound, volume } }))
+}
+
+// Dynamic Favicon badge renderer
+let originalFaviconHref: string | null = null
+let lastBadgeCount = -1
+
+function updateFaviconBadge(count: number): void {
+  if (typeof document === 'undefined' || count === lastBadgeCount) return
+  lastBadgeCount = count
+  let link = document.querySelector<HTMLLinkElement>('link[rel~="icon"]')
+  if (!link) {
+    link = document.createElement('link')
+    link.rel = 'icon'
+    document.head.appendChild(link)
+  }
+  if (originalFaviconHref === null) {
+    originalFaviconHref = link.href || ''
+  }
+  if (count <= 0) {
+    if (originalFaviconHref) link.href = originalFaviconHref
+    return
+  }
+  const label = count > 9 ? '9+' : String(count)
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#111114"/><circle cx="16" cy="16" r="12" fill="#e0a080"/><text x="16" y="21" text-anchor="middle" font-family="ui-monospace,monospace" font-size="14" font-weight="700" fill="#111114">${label}</text></svg>`
+  link.href = `data:image/svg+xml,${encodeURIComponent(svg)}`
+}
+
+function applyToastAnchorAttr(): void {
+  if (typeof document === 'undefined') return
+  document.documentElement.dataset.toastAnchor = matrix.toastAnchor
+}
+applyToastAnchorAttr()
+
+export function sortActivityRecords(records: ActivityRecord[]): ActivityRecord[] {
+  return [...records].sort((a, b) => {
+    const pa = a.priority ?? ACTIVITY_PRIORITY[a.state] ?? 10
+    const pb = b.priority ?? ACTIVITY_PRIORITY[b.state] ?? 10
+    if (pa !== pb) return pb - pa
+    return (b.updated_at || 0) - (a.updated_at || 0)
+  })
+}
+
+function computeSnapshot(): ActivitySnapshot {
+  const flat: ActivityRecord[] = []
+  const bySession: Record<string, ActivityRecord[]> = {}
+  for (const [key, list] of recordsBySession.entries()) {
+    const sorted = sortActivityRecords(list)
+    bySession[key] = sorted
+    for (const r of sorted) flat.push(r)
+  }
+  const sortedAll = sortActivityRecords(flat)
+
+  // Compute attention count for favicon badge & Activity pill
+  let attention = 0
+  const countedSessions = new Set<string>()
+  for (const r of sortedAll) {
+    if (mutedSet.has(r.session_key)) continue
+    if (r.state === 'blocked' && matrix.blocked.faviconBadge) {
+      countedSessions.add(r.session_key)
+    } else if (r.state === 'error' && matrix.error.faviconBadge) {
+      countedSessions.add(r.session_key)
+    } else if (r.state === 'done' && matrix.done.faviconBadge) {
+      countedSessions.add(r.session_key)
+    }
+  }
+  for (const sk of unreadSet) {
+    if (!mutedSet.has(sk)) countedSessions.add(sk)
+  }
+  attention = countedSessions.size
+  updateFaviconBadge(attention)
+
+  return {
+    version,
+    records: sortedAll,
+    bySession,
+    mutedSessions: Array.from(mutedSet),
+    unreadSessions: Array.from(unreadSet),
+    matrix,
+    attentionCount: attention,
+  }
+}
+
+let cachedSnapshot: ActivitySnapshot = computeSnapshot()
+
+function emit(): void {
+  version++
+  cachedSnapshot = computeSnapshot()
+  for (const fn of listeners) fn()
+}
+
+function maybeNotifyRecord(rec: ActivityRecord): void {
+  if (mutedSet.has(rec.session_key)) return
+  if (rec.state === 'idle') return
+  const cfg = matrix[rec.state as NotifiableState]
+  if (!cfg) return
+  const stamp = `${rec.state}:${rec.id}:${rec.title || ''}:${rec.msg || ''}`
+  if (seenNotifyStamp.get(rec.session_key) === stamp) return
+  seenNotifyStamp.set(rec.session_key, stamp)
+
+  if (cfg.sound && cfg.sound !== 'none') {
+    triggerActivitySound(cfg.sound)
+  }
+  if (
+    cfg.webNotify &&
+    typeof window !== 'undefined' &&
+    'Notification' in window &&
+    window.isSecureContext &&
+    Notification.permission === 'granted'
+  ) {
+    try {
+      const title = `${rec.app ? `[${rec.app}] ` : ''}${rec.title || rec.name}`
+      const body = rec.msg || `状态变更：${rec.state}`
+      const n = new Notification(title, { body, tag: `kore-act:${rec.session_key}` })
+      n.onclick = () => {
+        try {
+          window.focus()
+        } catch {
+          /* ignore */
+        }
+        if (jumpHandler) {
+          jumpHandler(rec.session_key)
+        } else {
+          window.dispatchEvent(
+            new CustomEvent('kore:jump-to-session', { detail: { sessionKey: rec.session_key } }),
+          )
+        }
+        n.close()
+      }
+    } catch {
+      /* ignore notification failure */
+    }
+  }
+}
+
+export interface BusyCloseItem {
+  sessionKey: string
+  nodeIp: string
+  name: string
+  label: string
+  state: ActivityState | 'unread'
+  app?: string
+  summary?: string
+}
+
+export const activityStore = {
+  subscribe(fn: () => void): () => void {
+    listeners.add(fn)
+    return () => listeners.delete(fn)
+  },
+
+  getSnapshot(): ActivitySnapshot {
+    return cachedSnapshot
+  },
+
+  setJumpHandler(fn: (sessionKey: string) => void): void {
+    jumpHandler = fn
+  },
+
+  ingestSessionRecords(sessionKey: string, records: ActivityRecord[], notify = true): void {
+    const clean = records.map((r) => ({
+      ...r,
+      session_key: r.session_key || sessionKey,
+      priority: r.priority ?? ACTIVITY_PRIORITY[r.state] ?? 10,
+      updated_at: r.updated_at || Date.now() / 1000,
+    }))
+    if (clean.length === 0) {
+      recordsBySession.delete(sessionKey)
+    } else {
+      recordsBySession.set(sessionKey, clean)
+      if (notify) {
+        const top = sortActivityRecords(clean)[0]
+        if (top && (top.state === 'blocked' || top.state === 'error' || top.state === 'done')) {
+          maybeNotifyRecord(top)
+        }
+      }
+    }
+    emit()
+  },
+
+  ingestBulk(records: ActivityRecord[], notify = false): void {
+    const grouped = new Map<string, ActivityRecord[]>()
+    for (const r of records) {
+      const key = r.session_key || `${r.node_ip}/${r.name}`
+      let arr = grouped.get(key)
+      if (!arr) grouped.set(key, (arr = []))
+      arr.push({
+        ...r,
+        session_key: key,
+        priority: r.priority ?? ACTIVITY_PRIORITY[r.state] ?? 10,
+      })
+    }
+    recordsBySession.clear()
+    for (const [k, arr] of grouped) {
+      recordsBySession.set(k, arr)
+      if (notify) {
+        const top = sortActivityRecords(arr)[0]
+        if (top && (top.state === 'blocked' || top.state === 'error')) {
+          maybeNotifyRecord(top)
+        }
+      }
+    }
+    emit()
+  },
+
+  topRecordForSession(sessionKey: string): ActivityRecord | null {
+    const list = cachedSnapshot.bySession[sessionKey]
+    return list && list.length > 0 ? list[0] : null
+  },
+
+  isMuted(sessionKey: string): boolean {
+    return mutedSet.has(sessionKey)
+  },
+
+  toggleMute(sessionKey: string): boolean {
+    if (mutedSet.has(sessionKey)) {
+      mutedSet.delete(sessionKey)
+    } else {
+      mutedSet.add(sessionKey)
+    }
+    const nowMuted = mutedSet.has(sessionKey)
+    saveJson(MUTED_STORAGE_KEY, Array.from(mutedSet))
+    void kActivityAction(nowMuted ? 'mute' : 'unmute', sessionKey, { muted: nowMuted }).catch(() => {})
+    emit()
+    return nowMuted
+  },
+
+  isUnread(sessionKey: string): boolean {
+    return unreadSet.has(sessionKey)
+  },
+
+  toggleUnread(sessionKey: string): boolean {
+    if (unreadSet.has(sessionKey)) {
+      unreadSet.delete(sessionKey)
+    } else {
+      unreadSet.add(sessionKey)
+    }
+    const nowUnread = unreadSet.has(sessionKey)
+    saveJson(UNREAD_STORAGE_KEY, Array.from(unreadSet))
+    void kActivityAction('mark_unread', sessionKey, { unread: nowUnread }).catch(() => {})
+    emit()
+    return nowUnread
+  },
+
+  markRead(sessionKey: string): void {
+    if (!unreadSet.has(sessionKey)) return
+    unreadSet.delete(sessionKey)
+    saveJson(UNREAD_STORAGE_KEY, Array.from(unreadSet))
+    void kActivityAction('mark_unread', sessionKey, { unread: false }).catch(() => {})
+    emit()
+  },
+
+  ackRecord(sessionKey: string, id?: string): void {
+    const existing = recordsBySession.get(sessionKey) || []
+    const next = id
+      ? existing.filter((r) => r.id !== id)
+      : existing.filter((r) => r.state === 'working')
+    if (next.length === 0) recordsBySession.delete(sessionKey)
+    else recordsBySession.set(sessionKey, next)
+    unreadSet.delete(sessionKey)
+    saveJson(UNREAD_STORAGE_KEY, Array.from(unreadSet))
+    void kActivityAction('ack', sessionKey, id).catch(() => {})
+    emit()
+  },
+
+  updateMatrix(patch: Partial<ActivityNotifyMatrix>): void {
+    matrix = {
+      ...matrix,
+      ...patch,
+      working: { ...matrix.working, ...(patch.working || {}) },
+      blocked: { ...matrix.blocked, ...(patch.blocked || {}) },
+      error: { ...matrix.error, ...(patch.error || {}) },
+      done: { ...matrix.done, ...(patch.done || {}) },
+    }
+    saveJson(MATRIX_STORAGE_KEY, matrix)
+    applyToastAnchorAttr()
+    emit()
+  },
+
+  updateStateChannel(state: NotifiableState, patch: Partial<StateNotifyChannels>): void {
+    this.updateMatrix({ [state]: { ...matrix[state], ...patch } })
+  },
+
+  /** Return busy/blocked/error/unread sessions among the given keys for BusyCloseDialog. */
+  getBusyCloseItems(
+    targets: Array<{ node_ip: string; name: string; label?: string }>,
+    rosterSessions: Session[] = [],
+  ): BusyCloseItem[] {
+    if (!matrix.askBeforeClosingBusy) return []
+    const sessMap = new Map<string, Session>()
+    for (const s of rosterSessions) sessMap.set(`${s.node_ip}/${s.name}`, s)
+
+    const out: BusyCloseItem[] = []
+    for (const t of targets) {
+      const key = `${t.node_ip}/${t.name}`
+      const rec = this.topRecordForSession(key)
+      const sess = sessMap.get(key)
+      const unread = unreadSet.has(key)
+
+      if (rec && (rec.state === 'blocked' || rec.state === 'error' || rec.state === 'working')) {
+        out.push({
+          sessionKey: key,
+          nodeIp: t.node_ip,
+          name: t.name,
+          label: t.label || t.name,
+          state: rec.state,
+          app: rec.app || sess?.command || sess?.provider,
+          summary: rec.title || rec.msg || sess?.summary,
+        })
+      } else if (sess && (sess.state === 'busy' || sess.state === 'waiting')) {
+        out.push({
+          sessionKey: key,
+          nodeIp: t.node_ip,
+          name: t.name,
+          label: t.label || t.name,
+          state: sess.state === 'waiting' ? 'blocked' : 'working',
+          app: sess.command || sess.provider,
+          summary: sess.state_detail || sess.summary,
+        })
+      } else if (unread) {
+        out.push({
+          sessionKey: key,
+          nodeIp: t.node_ip,
+          name: t.name,
+          label: t.label || t.name,
+          state: 'unread',
+          app: sess?.command || sess?.provider,
+          summary: '标记为未读',
+        })
+      }
+    }
+    return out
+  },
+}
+
+export function useActivityStore(): ActivitySnapshot {
+  return useSyncExternalStore(
+    activityStore.subscribe,
+    activityStore.getSnapshot,
+    activityStore.getSnapshot,
+  )
+}

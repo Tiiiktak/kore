@@ -12,7 +12,21 @@
 //  5. Provides idempotent `dispatchCommand()` targeting `POST /api/kore/command`.
 
 import { useSyncExternalStore } from 'react'
-import { apiGet, setKorePrefix, TOKEN } from '@/lib/api'
+import {
+  apiGet,
+  kActivityList,
+  kLayoutGet,
+  kTunnelsList,
+  kUndoCloseList,
+  setKorePrefix,
+  TOKEN,
+  type ActivityRecord,
+  type LayoutSyncPayload,
+  type TunnelRecord,
+  type UiPromptFrame,
+  type UndoableEntry,
+} from '@/lib/api'
+import { activityStore } from '@/lib/activity'
 import { withBase } from '@/lib/base'
 import { chatKey, patchChatSession } from '@/lib/chat/store'
 import {
@@ -293,6 +307,15 @@ const DEFAULT_MANIFEST: CapabilitiesManifest = {
   profiles: [],
 }
 
+export interface OpenUrlNotice {
+  url: string
+  tunnel_id?: string
+  local_port?: number
+  node_ip?: string
+  session_key?: string
+  ts: number
+}
+
 export interface ClientRuntimeSnapshot {
   roster: Roster | null
   loading: boolean
@@ -306,6 +329,10 @@ export interface ClientRuntimeSnapshot {
   capabilities: CapabilitiesManifest
   projections: Record<string, SessionProjection>
   recentReceipts: CommandReceipt[]
+  undoableEntries: UndoableEntry[]
+  uiPrompts: UiPromptFrame[]
+  tunnels: TunnelRecord[]
+  lastOpenUrl: OpenUrlNotice | null
 }
 
 const listeners = new Set<() => void>()
@@ -322,6 +349,10 @@ let state: ClientRuntimeSnapshot = {
   capabilities: DEFAULT_MANIFEST,
   projections: {},
   recentReceipts: [],
+  undoableEntries: [],
+  uiPrompts: [],
+  tunnels: [],
+  lastOpenUrl: null,
 }
 
 let started = false
@@ -401,77 +432,291 @@ async function fetchCapabilitiesHttp(): Promise<void> {
   }
 }
 
-function handleControlFrame(frame: ControlServerFrame) {
-  if (!frame || typeof frame !== 'object') return
+function dispatchLayoutSyncEvent(
+  payload: LayoutSyncPayload | null | undefined,
+  revision: number,
+  originClientId?: string,
+): void {
+  if (!payload || typeof window === 'undefined') return
+  window.dispatchEvent(
+    new CustomEvent('kore:layout-sync-received', {
+      detail: { payload, revision, originClientId },
+    }),
+  )
+}
 
-  switch (frame.t) {
-    case 'hello':
+async function seedRexV3StateHttp(): Promise<void> {
+  // Gracefully hydrate v3 endpoints (silently ignored on v2 servers)
+  void kActivityList()
+    .then((res) => {
+      if (res.ok && Array.isArray(res.records)) {
+        activityStore.ingestBulk(res.records, false)
+      }
+    })
+    .catch(() => {})
+
+  void kUndoCloseList()
+    .then((res) => {
+      if (res.ok && Array.isArray(res.entries)) {
+        updateState({ undoableEntries: res.entries })
+      }
+    })
+    .catch(() => {})
+
+  void kTunnelsList()
+    .then((res) => {
+      if (res.ok && Array.isArray(res.tunnels)) {
+        updateState({ tunnels: res.tunnels })
+      }
+    })
+    .catch(() => {})
+
+  void kLayoutGet('default')
+    .then((res) => {
+      if (res.ok && res.payload) {
+        dispatchLayoutSyncEvent(res.payload, res.revision || 1)
+      }
+    })
+    .catch(() => {})
+}
+
+function handleControlFrame(rawFrame: ControlServerFrame | Record<string, unknown>) {
+  if (!rawFrame || typeof rawFrame !== 'object') return
+  const f = rawFrame as Record<string, unknown>
+  const frameType = typeof f.t === 'string' ? f.t : ''
+  const seqNum = typeof f.seq === 'number' ? f.seq : 0
+
+  switch (frameType) {
+    case 'hello': {
+      const hf = rawFrame as Extract<ControlServerFrame, { t: 'hello' }>
       updateState({
         connected: true,
         transport: 'ws',
-        protocolVersion: frame.protocol_version || PROTOCOL_VERSION,
-        brokerSeq: Math.max(state.brokerSeq, frame.broker_seq || 0),
+        protocolVersion: hf.protocol_version || PROTOCOL_VERSION,
+        brokerSeq: Math.max(state.brokerSeq, hf.broker_seq || 0),
       })
       return
+    }
 
-    case 'capabilities':
-      if (frame.manifest && frame.manifest.providers) {
+    case 'welcome': {
+      const pv = typeof f.protocol_version === 'number' ? f.protocol_version : state.protocolVersion
+      updateState({
+        connected: true,
+        transport: 'ws',
+        protocolVersion: pv,
+      })
+      return
+    }
+
+    case 'session.bootstrap_ok': {
+      const nextPatch: Partial<ClientRuntimeSnapshot> = {
+        connected: true,
+        transport: 'ws',
+        brokerSeq: Math.max(state.brokerSeq, seqNum),
+      }
+      if (f.capabilities && typeof f.capabilities === 'object') {
+        const cap = f.capabilities as CapabilitiesManifest
+        if (cap.providers) {
+          nextPatch.capabilities = {
+            protocol_version: cap.protocol_version ?? PROTOCOL_VERSION,
+            providers: mergeProviders(cap.providers),
+            profiles: Array.isArray(cap.profiles) ? cap.profiles : state.capabilities.profiles,
+          }
+        }
+      }
+      if (Array.isArray(f.activities)) {
+        activityStore.ingestBulk(f.activities as ActivityRecord[], false)
+      }
+      if (Array.isArray(f.undoable)) {
+        nextPatch.undoableEntries = f.undoable as UndoableEntry[]
+      }
+      if (Array.isArray(f.tunnels)) {
+        nextPatch.tunnels = f.tunnels as TunnelRecord[]
+      }
+      if (f.layout && typeof f.layout === 'object') {
+        const lay = f.layout as { revision?: number; payload?: LayoutSyncPayload }
+        dispatchLayoutSyncEvent(
+          lay.payload ?? (f.layout as LayoutSyncPayload),
+          lay.revision ?? seqNum ?? 1,
+        )
+      }
+      updateState(nextPatch)
+      if (f.roster && typeof f.roster === 'object') {
+        applyRoster(f.roster as Roster)
+      }
+      return
+    }
+
+    case 'capabilities': {
+      const cf = rawFrame as Extract<ControlServerFrame, { t: 'capabilities' }>
+      if (cf.manifest && cf.manifest.providers) {
         updateState({
-          brokerSeq: Math.max(state.brokerSeq, frame.seq || 0),
+          brokerSeq: Math.max(state.brokerSeq, cf.seq || 0),
           capabilities: {
-            protocol_version: frame.manifest.protocol_version ?? PROTOCOL_VERSION,
-            providers: mergeProviders(frame.manifest.providers),
-            profiles: Array.isArray(frame.manifest.profiles)
-              ? frame.manifest.profiles
+            protocol_version: cf.manifest.protocol_version ?? PROTOCOL_VERSION,
+            providers: mergeProviders(cf.manifest.providers),
+            profiles: Array.isArray(cf.manifest.profiles)
+              ? cf.manifest.profiles
               : state.capabilities.profiles,
           },
         })
       }
       return
+    }
 
     case 'roster_snapshot':
-    case 'roster_update':
-      if (frame.roster) {
-        if (frame.seq) state = { ...state, brokerSeq: Math.max(state.brokerSeq, frame.seq) }
-        applyRoster(frame.roster)
+    case 'roster_update': {
+      const rf = rawFrame as Extract<ControlServerFrame, { t: 'roster_snapshot' | 'roster_update' }>
+      if (rf.roster) {
+        if (rf.seq) state = { ...state, brokerSeq: Math.max(state.brokerSeq, rf.seq) }
+        applyRoster(rf.roster)
       }
       return
+    }
 
-    case 'projection_update':
-      if (frame.session_key && frame.projection) {
+    case 'projection_update': {
+      const pf = rawFrame as Extract<ControlServerFrame, { t: 'projection_update' }>
+      if (pf.session_key && pf.projection) {
         updateState({
-          brokerSeq: Math.max(state.brokerSeq, frame.seq || 0),
-          projections: { ...state.projections, [frame.session_key]: frame.projection },
+          brokerSeq: Math.max(state.brokerSeq, pf.seq || 0),
+          projections: { ...state.projections, [pf.session_key]: pf.projection },
         })
       }
       return
+    }
 
     case 'queue_update': {
-      updateState({ brokerSeq: Math.max(state.brokerSeq, frame.seq || 0) })
-      if (frame.node_ip && frame.name && Array.isArray(frame.items)) {
+      const qf = rawFrame as Extract<ControlServerFrame, { t: 'queue_update' }>
+      updateState({ brokerSeq: Math.max(state.brokerSeq, qf.seq || 0) })
+      if (qf.node_ip && qf.name && Array.isArray(qf.items)) {
         // Sync both full-name and bare-name chat store keys so active panes update instantaneously
-        const fullKey = chatKey(frame.node_ip, frame.name)
-        patchChatSession(fullKey, { queue: frame.items })
-        if (prefixCache && frame.name.startsWith(prefixCache)) {
-          const bareKey = chatKey(frame.node_ip, frame.name.slice(prefixCache.length))
-          patchChatSession(bareKey, { queue: frame.items })
+        const fullKey = chatKey(qf.node_ip, qf.name)
+        patchChatSession(fullKey, { queue: qf.items })
+        if (prefixCache && qf.name.startsWith(prefixCache)) {
+          const bareKey = chatKey(qf.node_ip, qf.name.slice(prefixCache.length))
+          patchChatSession(bareKey, { queue: qf.items })
         }
       }
       return
     }
 
-    case 'command_receipt':
-      if (frame.receipt) {
+    case 'command_receipt': {
+      const cr = rawFrame as Extract<ControlServerFrame, { t: 'command_receipt' }>
+      if (cr.receipt) {
         const next = [
-          frame.receipt,
-          ...state.recentReceipts.filter((r) => r.command_id !== frame.receipt.command_id),
+          cr.receipt,
+          ...state.recentReceipts.filter((r) => r.command_id !== cr.receipt.command_id),
         ].slice(0, 30)
         updateState({
-          brokerSeq: Math.max(state.brokerSeq, frame.seq || 0),
+          brokerSeq: Math.max(state.brokerSeq, cr.seq || 0),
           recentReceipts: next,
         })
       }
       return
+    }
+
+    case 'activity_update': {
+      if (seqNum) updateState({ brokerSeq: Math.max(state.brokerSeq, seqNum) })
+      const sk = typeof f.session_key === 'string' ? f.session_key : ''
+      const recs = Array.isArray(f.records) ? (f.records as ActivityRecord[]) : []
+      if (sk) {
+        activityStore.ingestSessionRecords(sk, recs, true)
+      } else if (recs.length > 0) {
+        activityStore.ingestBulk(recs, true)
+      }
+      return
+    }
+
+    case 'undo_close_update': {
+      const entries = Array.isArray(f.entries) ? (f.entries as UndoableEntry[]) : []
+      updateState({
+        brokerSeq: Math.max(state.brokerSeq, seqNum),
+        undoableEntries: entries,
+      })
+      return
+    }
+
+    case 'ui_prompt': {
+      const promptId = typeof f.prompt_id === 'string' ? f.prompt_id : ''
+      if (!promptId) return
+      const prompt: UiPromptFrame = {
+        prompt_id: promptId,
+        mode: f.mode === 'pick' || f.mode === 'confirm' ? f.mode : 'input',
+        title: typeof f.title === 'string' ? f.title : '需要确认',
+        placeholder: typeof f.placeholder === 'string' ? f.placeholder : undefined,
+        options: Array.isArray(f.options)
+          ? (f.options as UiPromptFrame['options'])
+          : undefined,
+        default_value: typeof f.default_value === 'string' ? f.default_value : undefined,
+        timeout_s: typeof f.timeout_s === 'number' ? f.timeout_s : 120,
+        session_key: typeof f.session_key === 'string' ? f.session_key : undefined,
+        received_at: Date.now(),
+      }
+      const next = [
+        ...state.uiPrompts.filter((p) => p.prompt_id !== promptId),
+        prompt,
+      ]
+      updateState({
+        brokerSeq: Math.max(state.brokerSeq, seqNum),
+        uiPrompts: next,
+      })
+      return
+    }
+
+    case 'ui_prompt_resolved': {
+      const promptId = typeof f.prompt_id === 'string' ? f.prompt_id : ''
+      const winner = typeof f.winner_client_id === 'string' ? f.winner_client_id : ''
+      if (!promptId) return
+      const existed = state.uiPrompts.some((p) => p.prompt_id === promptId)
+      updateState({
+        brokerSeq: Math.max(state.brokerSeq, seqNum),
+        uiPrompts: state.uiPrompts.filter((p) => p.prompt_id !== promptId),
+      })
+      if (existed && typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('kore:ui-prompt-resolved', {
+            detail: { promptId, winnerClientId: winner, cancelled: f.cancelled === true },
+          }),
+        )
+      }
+      return
+    }
+
+    case 'layout_sync': {
+      if (seqNum) updateState({ brokerSeq: Math.max(state.brokerSeq, seqNum) })
+      const rev = typeof f.revision === 'number' ? f.revision : seqNum
+      const origin = typeof f.origin_client_id === 'string' ? f.origin_client_id : undefined
+      const payload =
+        f.payload && typeof f.payload === 'object' ? (f.payload as LayoutSyncPayload) : null
+      dispatchLayoutSyncEvent(payload, rev, origin)
+      return
+    }
+
+    case 'open_url': {
+      const url = typeof f.url === 'string' ? f.url : ''
+      if (!url) return
+      const notice: OpenUrlNotice = {
+        url,
+        tunnel_id: typeof f.tunnel_id === 'string' ? f.tunnel_id : undefined,
+        local_port: typeof f.local_port === 'number' ? f.local_port : undefined,
+        node_ip: typeof f.node_ip === 'string' ? f.node_ip : undefined,
+        session_key: typeof f.session_key === 'string' ? f.session_key : undefined,
+        ts: Date.now(),
+      }
+      updateState({
+        brokerSeq: Math.max(state.brokerSeq, seqNum),
+        lastOpenUrl: notice,
+      })
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('kore:open-url', { detail: notice }))
+      }
+      return
+    }
+
+    case 'own_block_update': {
+      if (seqNum) updateState({ brokerSeq: Math.max(state.brokerSeq, seqNum) })
+      return
+    }
   }
 }
 
@@ -498,9 +743,10 @@ function ensureStarted(pollMs = 6_000) {
   // Seed immediately via fast HTTP read + subscribe to WS push stream
   void fetchRosterHttp(false)
   void fetchCapabilitiesHttp()
+  void seedRexV3StateHttp()
   kws.subControl('client-runtime', {
     getAfterSeq: () => state.brokerSeq,
-    onFrame: (m) => handleControlFrame(m as ControlServerFrame),
+    onFrame: (m) => handleControlFrame(m as ControlServerFrame | Record<string, unknown>),
     _up: () => {
       updateState({ connected: true, transport: 'ws' })
     },
@@ -532,6 +778,32 @@ export const clientRuntime = {
   },
   refreshCapabilities(): Promise<void> {
     return fetchCapabilitiesHttp()
+  },
+  refreshUndoable(): Promise<void> {
+    return kUndoCloseList()
+      .then((res) => {
+        if (res.ok && Array.isArray(res.entries)) {
+          updateState({ undoableEntries: res.entries })
+        }
+      })
+      .catch(() => {})
+  },
+  refreshTunnels(): Promise<void> {
+    return kTunnelsList()
+      .then((res) => {
+        if (res.ok && Array.isArray(res.tunnels)) {
+          updateState({ tunnels: res.tunnels })
+        }
+      })
+      .catch(() => {})
+  },
+  dismissUiPrompt(promptId: string): void {
+    updateState({
+      uiPrompts: state.uiPrompts.filter((p) => p.prompt_id !== promptId),
+    })
+  },
+  clearLastOpenUrl(): void {
+    updateState({ lastOpenUrl: null })
   },
   syncProfiles(profiles: Array<Record<string, unknown>>): void {
     updateState({

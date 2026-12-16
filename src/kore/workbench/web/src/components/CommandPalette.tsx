@@ -1,10 +1,17 @@
+// REX-44: Enhanced Command Palette (⌘K / ⇧⌘P) + Go to Anything (⌘P)
+// Features: multi-word out-of-order fuzzy search, ⌘Return inline shortcut recorder/rebind,
+// ⌃J / ⌃K Vim list navigation, click-outside pass-through close, and full REX command set.
+
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  Activity,
   BellRing,
   CircleCheck,
   Columns2,
+  Compass,
   FolderOpen,
   Globe,
+  History,
   Import,
   Keyboard,
   LayoutGrid,
@@ -13,38 +20,59 @@ import {
   Monitor,
   Moon,
   PanelLeft,
+  PanelTop,
   Pencil,
+  PictureInPicture2,
   Plus,
   Rows2,
   Search,
   Server,
+  Sparkles,
   Sun,
   Terminal,
   TerminalSquare,
   Trash2,
+  Undo2,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
+import { ProgramIcon } from '@/components/shell/ProgramIcon'
 import { isSignalState, StatusDot } from '@/components/StatusDot'
+import { useActivityStore } from '@/lib/activity'
+import { kFsRoots, kPost } from '@/lib/api'
+import {
+  eventToChords,
+  formatChordForDisplay,
+  isMacPlatform,
+  keybindingsStore,
+  RESIZE_KEY_MODE,
+  useKeybindings,
+} from '@/lib/keybindings'
+import { STATE_LABEL, buildNodes, emptyLabels, nodeName, nodeOrder, sessKey, sessName } from '@/lib/kore'
+import { paneStore, tabTitle, usePaneVersion, workspaceOrderedTabs, workspaceTitle } from '@/lib/pane/store'
 import { useRosterCtx } from '@/lib/roster-context'
 import {
   isTerminalOnlyProvider,
   resolveProviderCapabilities,
 } from '@/lib/runtime/client-runtime'
-import { STATE_LABEL, buildNodes, emptyLabels, nodeName, nodeOrder, sessKey, sessName } from '@/lib/kore'
-import { kFsRoots, kPost } from '@/lib/api'
 import { effectiveState, markActed } from '@/lib/seen'
 import { setTheme } from '@/lib/theme'
-import { openLaunch, setUi } from '@/lib/ui'
-import { paneStore, usePaneVersion } from '@/lib/pane/store'
 import type { Session } from '@/lib/types'
+import { openLaunch, setUi } from '@/lib/ui'
 import { cn } from '@/lib/utils'
 
 const OPEN_EVENT = 'kore:open-command-palette'
+const OPEN_GO_EVENT = 'kore:open-go-to-anything'
 
-export function openCommandPalette() {
-  window.dispatchEvent(new CustomEvent(OPEN_EVENT))
+export type PaletteMode = 'all' | 'go'
+
+export function openCommandPalette(mode?: PaletteMode | unknown) {
+  const m: PaletteMode = mode === 'go' ? 'go' : 'all'
+  window.dispatchEvent(new CustomEvent(OPEN_EVENT, { detail: { mode: m } }))
+}
+
+export function openGoToAnything() {
+  window.dispatchEvent(new CustomEvent(OPEN_GO_EVENT))
 }
 
 interface QuickAction {
@@ -55,10 +83,12 @@ interface QuickAction {
 
 interface Item {
   id: string
+  commandId?: string
   group: string
   label: string
   sub?: string
   icon?: typeof Plus
+  programIcon?: string
   stateDot?: string
   keywords: string
   confirmable?: boolean
@@ -66,7 +96,6 @@ interface Item {
   run: () => void
 }
 
-// An irreversible palette action asks first, inside the palette itself (Enter confirms, Esc backs out).
 interface Confirm {
   title: string
   desc: string
@@ -74,30 +103,64 @@ interface Confirm {
   run: () => Promise<unknown>
 }
 
-// ⌘K / Ctrl+K palette wired to paneStore (multi-pane workbench).
+/** Multi-word out-of-order fuzzy match scorer (returns -1 if no match, higher = better). */
+function fuzzyScore(query: string, hay: string): number {
+  const tokens = query
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean)
+  if (tokens.length === 0) return 1
+  const target = hay.toLowerCase()
+  let score = 0
+  for (const tok of tokens) {
+    const idx = target.indexOf(tok)
+    if (idx >= 0) {
+      score += idx === 0 ? 12 : 6
+      continue
+    }
+    // Subsequence fuzzy fallback for each token
+    let ti = 0
+    for (let i = 0; i < target.length && ti < tok.length; i++) {
+      if (target[i] === tok[ti]) ti++
+    }
+    if (ti < tok.length) return -1
+    score += 2
+  }
+  return score
+}
+
 export function CommandPalette() {
   usePaneVersion()
+  const kb = useKeybindings()
+  const act = useActivityStore()
   const [open, setOpen] = useState(false)
+  const [mode, setMode] = useState<PaletteMode>('all')
   const [q, setQ] = useState('')
   const [sel, setSel] = useState(0)
   const [confirm, setConfirm] = useState<Confirm | null>(null)
+  const [recordingCmdId, setRecordingCmdId] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const { roster, fetchedAt, refresh } = useRosterCtx()
   const listRef = useRef<HTMLDivElement>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
+  const inputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'k') {
-        e.preventDefault()
-        setOpen((o) => !o)
-      }
+    const onOpenEvt = (e: Event) => {
+      const detail = (e as CustomEvent<{ mode?: PaletteMode }>).detail
+      setMode(detail?.mode === 'go' ? 'go' : 'all')
+      setOpen(true)
     }
-    const onOpenEvt = () => setOpen(true)
-    document.addEventListener('keydown', onKey)
+    const onOpenGo = () => {
+      setMode('go')
+      setOpen(true)
+    }
     window.addEventListener(OPEN_EVENT, onOpenEvt)
+    window.addEventListener(OPEN_GO_EVENT, onOpenGo)
     return () => {
-      document.removeEventListener('keydown', onKey)
       window.removeEventListener(OPEN_EVENT, onOpenEvt)
+      window.removeEventListener(OPEN_GO_EVENT, onOpenGo)
     }
   }, [])
 
@@ -106,13 +169,56 @@ export function CommandPalette() {
       setQ('')
       setSel(0)
       setConfirm(null)
+      setRecordingCmdId(null)
+      requestAnimationFrame(() => inputRef.current?.focus())
     }
-  }, [open])
+  }, [open, mode])
 
   useEffect(() => {
     const el = listRef.current?.querySelector('[data-sel="1"]') as HTMLElement | null
     el?.scrollIntoView({ block: 'nearest' })
   })
+
+  // Inline ⌘Return shortcut recorder
+  useEffect(() => {
+    if (!open || !recordingCmdId) return
+    const onKey = (e: KeyboardEvent) => {
+      e.preventDefault()
+      e.stopPropagation()
+      if (e.key === 'Escape' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        setRecordingCmdId(null)
+        return
+      }
+      if (e.key === 'Backspace' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        keybindingsStore.unbindCommand(recordingCmdId)
+        toast('已清除快捷键绑定')
+        setRecordingCmdId(null)
+        return
+      }
+      const chords = eventToChords(e)
+      if (!chords) return
+      keybindingsStore.setUserBinding(recordingCmdId, chords.logical)
+      toast.success('快捷键已改绑', { description: formatChordForDisplay(chords.logical) })
+      setRecordingCmdId(null)
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [open, recordingCmdId])
+
+  // Escape closes palette
+  useEffect(() => {
+    if (!open || recordingCmdId) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        if (confirm) setConfirm(null)
+        else setOpen(false)
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [open, confirm, recordingCmdId])
 
   const items = useMemo<Item[]>(() => {
     const prefix = roster?.prefix || 'kore-'
@@ -182,25 +288,90 @@ export function CommandPalette() {
         })
     }
 
-    // Cycle through the sessions in a state, starting after the active one.
+    const list: Item[] = []
+
+    // ---- Go to Anything mode (⌘P): Activity Processes + Workspaces + Open Panes + Sessions ----
+    if (mode === 'go') {
+      // 1. Reported active processes (OSC 7501)
+      for (const rec of act.records) {
+        if (rec.state === 'idle') continue
+        const s = sessions.find((x) => x.node_ip === rec.node_ip && x.name === rec.name)
+        list.push({
+          id: `go-act:${rec.session_key}:${rec.id}`,
+          group: '活动进程 (Activity)',
+          label: `${rec.title || rec.name}${rec.msg ? ` — ${rec.msg}` : ''}`,
+          sub: `${rec.state.toUpperCase()} · ${nodeName(rec.node_ip, nodes, labels)}`,
+          programIcon: rec.app || rec.name,
+          keywords: `${rec.state} ${rec.app || ''} ${rec.title || ''} ${rec.msg || ''} ${rec.name} ${rec.node_ip}`,
+          run: () => {
+            if (s) openSession(s)
+            else {
+              paneStore.setMainMode('workbench')
+              paneStore.openSession({
+                node_ip: rec.node_ip,
+                name: rec.name,
+                writable: true,
+                label: rec.title || rec.name,
+                node: nodeName(rec.node_ip, nodes, labels),
+              })
+            }
+          },
+        })
+      }
+
+      // 2. Workspaces & Blocks
+      for (const wid of paneState.workspaceOrder) {
+        const ws = paneState.workspaces[wid]
+        if (!ws) continue
+        const title = workspaceTitle(ws, labels, prefix)
+        const tabs = workspaceOrderedTabs(ws)
+        list.push({
+          id: `go-ws:${wid}`,
+          group: '工作区 (Workspaces)',
+          label: title,
+          sub: `${tabs.length} 窗格 · ${ws.cwd}`,
+          icon: LayoutGrid,
+          keywords: `${title} ${ws.cwd} ${tabs.map((t) => tabTitle(t, labels, prefix)).join(' ')}`,
+          run: () => paneStore.activateWorkspace(wid),
+        })
+      }
+
+      // 3. All live sessions across all hosts
+      for (const sess of sessions) {
+        const nm = sessName(sess, labels, prefix)
+        const nn = nodeName(sess.node_ip, nodes, labels)
+        const st = effectiveState(sess, visible, fetchedAt)
+        list.push({
+          id: `go-sess:${sessKey(sess)}`,
+          group: '所有会话 (Sessions)',
+          label: nm,
+          sub: `${sess.command || sess.provider || 'shell'} · ${nn}`,
+          programIcon: sess.command || sess.provider || 'shell',
+          stateDot: isSignalState(st) ? st : undefined,
+          keywords: `${nm} ${sess.name} ${nn} ${sess.provider || ''} ${sess.command || ''} ${sess.live_cwd || ''}`,
+          run: () => openSession(sess),
+        })
+      }
+
+      return list
+    }
+
+    // ---- Standard Command Palette mode ----
     const jumpNext = (want: 'waiting' | 'done') => {
-      const list = sessions
+      const filteredList = sessions
         .filter((x) => effectiveState(x, visible, fetchedAt) === want)
         .sort((a, b) => (nodeOrder(a.node_ip, nodes) + a.name < nodeOrder(b.node_ip, nodes) + b.name ? -1 : 1))
-      if (!list.length) return
+      if (!filteredList.length) return
       const curKey =
         inWorkbench && activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')
           ? `${activeTab.node_ip}/${activeTab.name}`
           : ''
-      const idx = curKey ? list.findIndex((x) => sessKey(x) === curKey) : -1
-      const next = list[(idx + 1) % list.length]
-      openSession(next)
+      const idx = curKey ? filteredList.findIndex((x) => sessKey(x) === curKey) : -1
+      openSession(filteredList[(idx + 1) % filteredList.length])
     }
 
     const nWaiting = sessions.filter((x) => effectiveState(x, visible, fetchedAt) === 'waiting').length
     const nDone = sessions.filter((x) => effectiveState(x, visible, fetchedAt) === 'done').length
-
-    const list: Item[] = []
 
     if (nWaiting) {
       list.push({
@@ -225,7 +396,92 @@ export function CommandPalette() {
       })
     }
 
+    const bindSub = (cmdId: string) => {
+      const b = keybindingsStore.getBindingForCommand(cmdId)
+      return b ? formatChordForDisplay(b) : undefined
+    }
+
     list.push(
+      {
+        id: 'rex-activity',
+        commandId: 'activity.toggle',
+        group: 'REX 工作流',
+        label: 'Activity Mode 跨机注意力面板',
+        sub: bindSub('activity.toggle'),
+        icon: Sparkles,
+        keywords: 'activity mode attention blocked working done progress 活动 注意力',
+        run: () => window.dispatchEvent(new CustomEvent('kore:activity-open', { detail: {} })),
+      },
+      {
+        id: 'rex-go-anything',
+        commandId: 'palette.go_to_anything',
+        group: 'REX 工作流',
+        label: 'Go to Anything 快速跳转',
+        sub: bindSub('palette.go_to_anything'),
+        icon: Compass,
+        keywords: 'go to anything jump session block workspace 跳转',
+        run: () => setTimeout(() => openGoToAnything(), 0),
+      },
+      {
+        id: 'rex-quick-term',
+        commandId: 'quick_terminal.toggle',
+        group: 'REX 工作流',
+        label: 'Global Quick Terminal 下拉终端',
+        sub: bindSub('quick_terminal.toggle'),
+        icon: Terminal,
+        keywords: 'quick terminal dropdown quake scratch remote 下拉终端',
+        run: () => window.dispatchEvent(new CustomEvent('kore:quick-terminal-toggle', { detail: {} })),
+      },
+      {
+        id: 'rex-path-browser',
+        commandId: 'path.insert',
+        group: 'REX 工作流',
+        label: 'Path Browser 插入远程路径',
+        sub: bindSub('path.insert'),
+        icon: FolderOpen,
+        keywords: 'path browser insert directory mru 路径 浏览器',
+        run: () => window.dispatchEvent(new CustomEvent('kore:open-path-browser', { detail: { mode: 'insert' } })),
+      },
+      {
+        id: 'rex-hosts',
+        commandId: 'hosts.open',
+        group: 'REX 工作流',
+        label: '主机、远端端口与 Tunnel Blocks 管理',
+        sub: bindSub('hosts.open'),
+        icon: Server,
+        keywords: 'host ssh bootstrap tunnel port forward remote 主机 隧道 端口',
+        run: () => window.dispatchEvent(new CustomEvent('kore:open-host-manager', { detail: {} })),
+      },
+      {
+        id: 'rex-undo-close',
+        commandId: 'pane.undo_close',
+        group: 'REX 工作流',
+        label: '撤销关闭（恢复活进程 PTY）',
+        sub: bindSub('pane.undo_close'),
+        icon: Undo2,
+        keywords: 'undo close restore reopen tab pty 撤销 关闭 恢复',
+        run: () => window.dispatchEvent(new CustomEvent('kore:undo-close-trigger', { detail: {} })),
+      },
+      {
+        id: 'rex-copy-mode',
+        commandId: 'term.copy_mode',
+        group: 'REX 工作流',
+        label: '切换终端 Vim Copy Mode',
+        sub: bindSub('term.copy_mode'),
+        icon: Activity,
+        keywords: 'vim copy mode scrollback yank 复制 模式',
+        run: () => window.dispatchEvent(new CustomEvent('kore:term-copy-mode-toggle', { detail: {} })),
+      },
+      {
+        id: 'rex-term-find',
+        commandId: 'term.find',
+        group: 'REX 工作流',
+        label: '终端内查找文本',
+        sub: bindSub('term.find'),
+        icon: Search,
+        keywords: 'find search terminal 查找 搜索',
+        run: () => window.dispatchEvent(new CustomEvent('kore:term-search-open', { detail: {} })),
+      },
       {
         id: 'newsess',
         group: '快捷命令',
@@ -252,19 +508,101 @@ export function CommandPalette() {
       },
       {
         id: 'split-right',
+        commandId: 'pane.split.right',
         group: '视图与窗口',
         label: '向右分屏',
+        sub: bindSub('pane.split.right'),
         icon: Columns2,
         keywords: 'split right row pane fenping zuoyou',
         run: () => paneStore.splitGroup(activeGroupId, 'row'),
       },
       {
         id: 'split-down',
+        commandId: 'pane.split.down',
         group: '视图与窗口',
         label: '向下分屏',
+        sub: bindSub('pane.split.down'),
         icon: Rows2,
         keywords: 'split down col pane fenping shangxia',
         run: () => paneStore.splitGroup(activeGroupId, 'col'),
+      },
+      {
+        id: 'split-auto',
+        commandId: 'pane.split.auto',
+        group: '视图与窗口',
+        label: '智能 Best-Fit 分屏',
+        sub: bindSub('pane.split.auto'),
+        icon: Columns2,
+        keywords: 'split auto best fit smart fenping',
+        run: () => paneStore.splitAuto(activeGroupId),
+      },
+      {
+        id: 'pane-balance',
+        commandId: 'pane.balance',
+        group: '视图与窗口',
+        label: '均分全部窗格比例 (Balance Splits)',
+        sub: bindSub('pane.balance'),
+        icon: LayoutGrid,
+        keywords: 'balance splits equal ratio 均分 比例',
+        run: () => paneStore.balanceSplits(),
+      },
+      {
+        id: 'pane-float',
+        commandId: 'pane.float',
+        group: '视图与窗口',
+        label: '将当前窗格切换为悬浮窗',
+        sub: bindSub('pane.float'),
+        icon: PictureInPicture2,
+        keywords: 'float floating pane pip overlay 悬浮窗',
+        run: () => paneStore.floatGroup(activeGroupId),
+      },
+      {
+        id: 'mode-resize',
+        commandId: 'mode.resize',
+        group: '视图与窗口',
+        label: '进入 Resize 键盘调比例模式',
+        sub: bindSub('mode.resize'),
+        icon: Keyboard,
+        keywords: 'resize mode split ratio 调整 比例 模式',
+        run: () => keybindingsStore.pushMode(RESIZE_KEY_MODE),
+      },
+      {
+        id: 'cycle-dock',
+        commandId: 'chrome.cycle_dock',
+        group: '视图与窗口',
+        label: '切换工具栏 4 方位停靠 (左/上/右/下)',
+        sub: bindSub('chrome.cycle_dock'),
+        icon: PanelTop,
+        keywords: 'dock position toolbar sidebar left right top bottom 方位',
+        run: () => paneStore.cycleDockPosition(),
+      },
+      {
+        id: 'toggle-density',
+        group: '视图与窗口',
+        label: `切换布局密度（当前：${paneState.density === 'compact' ? 'Compact 紧凑' : 'Comfortable 舒适'}）`,
+        icon: LayoutGrid,
+        keywords: 'density comfortable compact 密度 紧凑 舒适',
+        run: () => paneStore.setDensity(paneState.density === 'compact' ? 'comfortable' : 'compact'),
+      },
+      {
+        id: 'nav-back',
+        commandId: 'nav.back',
+        group: '视图与窗口',
+        label: '焦点历史后退',
+        sub: bindSub('nav.back'),
+        icon: History,
+        keywords: 'navigate back focus history 后退 历史',
+        run: () => paneStore.navigateBack(),
+      },
+      {
+        id: 'nav-forward',
+        commandId: 'nav.forward',
+        group: '视图与窗口',
+        label: '焦点历史前进',
+        sub: bindSub('nav.forward'),
+        icon: History,
+        keywords: 'navigate forward focus history 前进 历史',
+        run: () => paneStore.navigateForward(),
       },
       {
         id: 'open-browser',
@@ -287,9 +625,10 @@ export function CommandPalette() {
       },
       {
         id: 'toggle-left',
+        commandId: 'chrome.toggle_sidebar',
         group: '视图与窗口',
-        label: '切换左侧会话栏',
-        sub: '⌘B',
+        label: '切换工作区侧栏',
+        sub: bindSub('chrome.toggle_sidebar'),
         icon: PanelLeft,
         keywords: 'sidebar left toggle zuocelan huihualan',
         run: () => {
@@ -319,9 +658,10 @@ export function CommandPalette() {
       },
       {
         id: 'shortcuts',
+        commandId: 'shortcuts.toggle',
         group: '视图与窗口',
-        label: '快捷键说明',
-        sub: '⌘/',
+        label: '快捷键说明与自定义',
+        sub: bindSub('shortcuts.toggle'),
         icon: Keyboard,
         keywords: 'shortcuts keyboard help keymap kuaijiejian bangzhu jianpan ?',
         run: () => window.dispatchEvent(new CustomEvent('kore:open-shortcuts-dialog')),
@@ -331,8 +671,10 @@ export function CommandPalette() {
     if (inWorkbench && activeGroupId) {
       list.push({
         id: 'toggle-zoom',
+        commandId: 'pane.zoom',
         group: '视图与窗口',
         label: paneStore.zoomedGroupId() === activeGroupId ? '还原分屏大小' : '最大化当前面板',
+        sub: bindSub('pane.zoom'),
         icon: Maximize2,
         keywords: 'zoom maximize restore zuidahua huanyuan',
         run: () => paneStore.toggleZoom(activeGroupId),
@@ -351,9 +693,10 @@ export function CommandPalette() {
         const nextKind: 'chat' | 'terminal' = activeTab.kind === 'chat' ? 'terminal' : 'chat'
         list.push({
           id: 'switch-tab-kind',
+          commandId: 'session.toggle_mode',
           group: '当前会话',
           label: nextKind === 'chat' ? `以对话视图打开：${nm}` : `以终端视图打开：${nm}`,
-          sub: '⌘⇧M',
+          sub: bindSub('session.toggle_mode'),
           icon: nextKind === 'chat' ? MessageSquare : TerminalSquare,
           keywords: 'switch chat terminal duihua zhongduan qiehuan',
           run: () => openSession(activeSess, { kind: nextKind }),
@@ -439,7 +782,7 @@ export function CommandPalette() {
         group: '打开会话',
         label: nm,
         sub: [provCaps && !terminalOnly ? provCaps.label : '', nn].filter(Boolean).join(' · '),
-        icon: terminalOnly ? Terminal : MessageSquare,
+        programIcon: sess.command || sess.provider || 'shell',
         stateDot: isSignalState(st) ? st : undefined,
         keywords: `${nm} ${sess.name} ${nn} ${sess.provider || ''} ${sess.node_ip}`.toLowerCase(),
         quickActions,
@@ -455,11 +798,16 @@ export function CommandPalette() {
 
     return list
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [roster, open, fetchedAt])
+  }, [roster, open, mode, fetchedAt, kb.version, act.version])
 
   const filtered = useMemo(() => {
-    const t = q.trim().toLowerCase()
-    return t ? items.filter((it) => (it.label + ' ' + it.keywords).toLowerCase().includes(t)) : items
+    const t = q.trim()
+    if (!t) return items
+    return items
+      .map((it) => ({ it, score: fuzzyScore(t, `${it.label} ${it.sub || ''} ${it.keywords}`) }))
+      .filter((x) => x.score >= 0)
+      .sort((a, b) => b.score - a.score)
+      .map((x) => x.it)
   }, [items, q])
 
   const selClamped = Math.min(sel, Math.max(0, filtered.length - 1))
@@ -488,7 +836,6 @@ export function CommandPalette() {
     }
   }
 
-  // Group in render order while keeping a flat index for keyboard navigation.
   const groups: Array<{ name: string; items: Array<{ it: Item; idx: number }> }> = []
   filtered.forEach((it, idx) => {
     let g = groups.find((x) => x.name === it.group)
@@ -499,23 +846,37 @@ export function CommandPalette() {
     g.items.push({ it, idx })
   })
 
+  if (!open) return null
+
+  const mod = isMacPlatform() ? '⌘' : 'Ctrl'
+
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
-      <DialogContent
-        showCloseButton={false}
-        className="top-[14%] max-w-[580px] translate-y-0 gap-0 overflow-hidden p-0"
-        onEscapeKeyDown={(e) => {
-          if (confirm) {
-            e.preventDefault()
-            setConfirm(null)
-          }
-        }}
+    <div
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/35 pt-[12vh] backdrop-blur-[2px]"
+      onMouseDown={(e) => {
+        // Click-outside closes AND passes click through to the underlying element!
+        if (panelRef.current && !panelRef.current.contains(e.target as Node)) {
+          const { clientX, clientY } = e
+          setOpen(false)
+          requestAnimationFrame(() => {
+            const under = document.elementFromPoint(clientX, clientY)
+            if (under instanceof HTMLElement) {
+              under.click()
+            }
+          })
+        }
+      }}
+    >
+      <div
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={mode === 'go' ? 'Go to Anything' : '命令面板'}
+        className="w-[min(600px,94vw)] overflow-hidden rounded-[20px] border border-border/80 bg-popover text-popover-foreground shadow-[0_24px_64px_-16px_rgba(0,0,0,0.65)] dark:border-white/[0.1]"
       >
-        <DialogTitle className="sr-only">命令面板</DialogTitle>
-        <DialogDescription className="sr-only">搜索并打开会话、分屏、浏览器、文件或切换界面</DialogDescription>
         {confirm ? (
           <div
-            className="flex flex-col gap-3 p-4"
+            className="flex flex-col gap-3 p-5"
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
                 e.preventDefault()
@@ -536,9 +897,14 @@ export function CommandPalette() {
           </div>
         ) : (
           <>
-            <div className="flex h-12 items-center gap-2.5 border-b px-3.5">
-              <Search className="size-4 shrink-0 text-muted-foreground" />
+            <div className="flex h-12 items-center gap-2.5 border-b border-border/60 px-3.5">
+              {mode === 'go' ? (
+                <Compass className="size-4 shrink-0 text-[var(--claude)]" />
+              ) : (
+                <Search className="size-4 shrink-0 text-muted-foreground" />
+              )}
               <input
+                ref={inputRef}
                 autoFocus
                 value={q}
                 onChange={(e) => {
@@ -546,22 +912,58 @@ export function CommandPalette() {
                   setSel(0)
                 }}
                 onKeyDown={(e) => {
-                  if (e.key === 'ArrowDown') {
+                  if (recordingCmdId) return
+                  const isDown = e.key === 'ArrowDown' || (e.ctrlKey && e.key.toLowerCase() === 'j')
+                  const isUp = e.key === 'ArrowUp' || (e.ctrlKey && e.key.toLowerCase() === 'k')
+                  if (isDown) {
                     e.preventDefault()
                     setSel((s) => (s + 1) % Math.max(1, filtered.length))
-                  } else if (e.key === 'ArrowUp') {
+                  } else if (isUp) {
                     e.preventDefault()
-                    setSel((s) => (s - 1 + filtered.length) % Math.max(1, filtered.length))
+                    setSel((s) => (s - 1 + Math.max(1, filtered.length)) % Math.max(1, filtered.length))
+                  } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                    const hit = filtered[selClamped]
+                    if (hit?.commandId) {
+                      e.preventDefault()
+                      setRecordingCmdId(hit.commandId)
+                    }
                   } else if (e.key === 'Enter') {
                     e.preventDefault()
                     runAt(selClamped)
                   }
                 }}
-                placeholder="搜索会话、命令…"
+                placeholder={
+                  mode === 'go'
+                    ? 'Go to Anything：输入任意会话、窗格、工作区或活动进程…'
+                    : '多词乱序模糊搜索命令或会话…（⌃J/⌃K 移动，⌘↵ 改键）'
+                }
                 className="placeholder:text-muted-foreground h-full min-w-0 flex-1 bg-transparent text-sm outline-none"
                 aria-label="命令"
               />
+              <div className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-foreground/[0.05] p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setMode('all')}
+                  className={cn(
+                    'rounded-full px-2 py-0.5 transition-colors',
+                    mode === 'all' ? 'bg-background text-foreground font-medium dark:bg-white/[0.12]' : 'text-muted-foreground',
+                  )}
+                >
+                  命令
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMode('go')}
+                  className={cn(
+                    'rounded-full px-2 py-0.5 transition-colors',
+                    mode === 'go' ? 'bg-background text-foreground font-medium dark:bg-white/[0.12]' : 'text-muted-foreground',
+                  )}
+                >
+                  跳转
+                </button>
+              </div>
             </div>
+
             <div ref={listRef} className="scrollbar-sleek max-h-[54vh] overflow-auto p-1.5" role="listbox">
               {filtered.length === 0 && <div className="text-muted-foreground p-6 text-center text-sm">没有匹配项</div>}
               {groups.map((g) => (
@@ -572,6 +974,7 @@ export function CommandPalette() {
                   {g.items.map(({ it, idx }) => {
                     const selected = idx === selClamped
                     const Icon = it.icon
+                    const isRecording = Boolean(it.commandId && recordingCmdId === it.commandId)
                     return (
                       <div
                         key={it.id}
@@ -587,6 +990,8 @@ export function CommandPalette() {
                       >
                         {it.stateDot ? (
                           <StatusDot state={it.stateDot} />
+                        ) : it.programIcon ? (
+                          <ProgramIcon program={it.programIcon} size="xs" />
                         ) : Icon ? (
                           <Icon className="text-muted-foreground size-4 shrink-0" />
                         ) : null}
@@ -616,37 +1021,46 @@ export function CommandPalette() {
                             ))}
                           </div>
                         )}
-                        {it.sub && (
+                        {isRecording ? (
+                          <span className="shrink-0 rounded-full bg-[var(--claude)]/15 px-2 py-0.5 font-mono text-[10.5px] font-semibold text-[var(--claude)]">
+                            请按键改绑 (Esc 取消)
+                          </span>
+                        ) : it.sub ? (
                           <span className="text-muted-foreground max-w-[40%] shrink-0 truncate font-mono text-[11px]">{it.sub}</span>
-                        )}
+                        ) : null}
                       </div>
                     )
                   })}
                 </div>
               ))}
             </div>
+
             <div className="text-muted-foreground flex items-center justify-between border-t border-border/60 bg-foreground/[0.02] px-3.5 py-2 text-[11px] dark:border-white/[0.07] dark:bg-white/[0.02]">
-              <div className="flex items-center gap-2.5">
+              <div className="flex flex-wrap items-center gap-2">
                 <span className="inline-flex items-center gap-1">
-                  <kbd className="rounded-md border border-border/75 bg-foreground/[0.05] px-1.5 py-0.5 font-mono text-[10px] leading-none dark:border-white/[0.1] dark:bg-white/[0.08]">↑↓</kbd>
+                  <kbd className="rounded-md border border-border/75 bg-foreground/[0.05] px-1.5 py-0.5 font-mono text-[10px] leading-none">↑↓ / ⌃J⌃K</kbd>
                   <span>选择</span>
                 </span>
                 <span aria-hidden>·</span>
                 <span className="inline-flex items-center gap-1">
-                  <kbd className="rounded-md border border-border/75 bg-foreground/[0.05] px-1.5 py-0.5 font-mono text-[10px] leading-none dark:border-white/[0.1] dark:bg-white/[0.08]">↵</kbd>
+                  <kbd className="rounded-md border border-border/75 bg-foreground/[0.05] px-1.5 py-0.5 font-mono text-[10px] leading-none">↵</kbd>
                   <span>执行</span>
                 </span>
-                <span aria-hidden>·</span>
-                <span className="inline-flex items-center gap-1">
-                  <kbd className="rounded-md border border-border/75 bg-foreground/[0.05] px-1.5 py-0.5 font-mono text-[10px] leading-none dark:border-white/[0.1] dark:bg-white/[0.08]">Esc</kbd>
-                  <span>关闭</span>
-                </span>
+                {mode === 'all' && (
+                  <>
+                    <span aria-hidden>·</span>
+                    <span className="inline-flex items-center gap-1">
+                      <kbd className="rounded-md border border-border/75 bg-foreground/[0.05] px-1.5 py-0.5 font-mono text-[10px] leading-none">{mod}↵</kbd>
+                      <span>原地改键</span>
+                    </span>
+                  </>
+                )}
               </div>
               <span className="tabular-nums">{filtered.length} 项</span>
             </div>
           </>
         )}
-      </DialogContent>
-    </Dialog>
+      </div>
+    </div>
   )
 }

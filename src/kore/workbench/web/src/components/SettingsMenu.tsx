@@ -1,15 +1,20 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   Bell,
   Bot,
+  Copy,
   Globe,
   Monitor,
   Moon,
   Palette,
+  Play,
   Server,
   Settings,
+  Sparkles,
   Sun,
   Terminal,
+  Upload,
+  Volume2,
   X,
 } from 'lucide-react'
 import { toast } from 'sonner'
@@ -22,13 +27,30 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/compone
 import { Hint } from '@/components/Hint'
 import { Segmented } from '@/components/Segmented'
 import { useIsMobile } from '@/hooks/useIsMobile'
-import { kConfigGet, kConfigSet } from '@/lib/api'
+import {
+  activityStore,
+  ALL_NOTIFY_SOUNDS,
+  triggerActivitySound,
+  useActivityStore,
+  type NotifiableState,
+  type NotifySoundName,
+  type ToastAnchor,
+} from '@/lib/activity'
+import { kAudioGet, kAudioSet, kConfigGet, kConfigSet } from '@/lib/api'
+import { copyText } from '@/lib/clipboard'
 import {
   canNotify,
   requestNotifyPermission,
   setNotifySettings,
   useNotifySettings,
 } from '@/lib/notify'
+import { paneStore, usePaneState } from '@/lib/pane/store'
+import type { ChromeVisibility, DockPosition, FillProgramColorsMode, LayoutDensity } from '@/lib/pane/types'
+import {
+  rexTermSettings,
+  type RexCursorShader,
+  type RexTerminalThemeMeta,
+} from '@/lib/rex-term-bridge'
 import { useRosterCtx } from '@/lib/roster-context'
 import {
   fontGet,
@@ -55,7 +77,7 @@ const TABS: Array<{ id: SettingsTab; label: string; icon: typeof Palette }> = [
 
 const THEMES: Array<{ v: Theme; label: string; desc: string; icon: typeof Sun }> = [
   { v: 'light', label: '浅色', desc: '明亮通透', icon: Sun },
-  { v: 'dark', label: '深色', desc: 'OLED 纯黑', icon: Moon },
+  { v: 'dark', label: '深色', desc: 'Soft Onyx', icon: Moon },
   { v: 'auto', label: '跟随系统', desc: '自动切换', icon: Monitor },
 ]
 
@@ -63,6 +85,31 @@ const RENDERERS: Array<{ v: Renderer; label: string }> = [
   { v: 'auto', label: '自动' },
   { v: 'dom', label: 'DOM' },
   { v: 'webgl', label: 'WebGL' },
+]
+
+const CURSOR_SHADERS: Array<{ v: RexCursorShader; label: string }> = [
+  { v: 'off', label: '关闭' },
+  { v: 'warp', label: 'Warp' },
+  { v: 'sweep', label: 'Sweep' },
+  { v: 'comet', label: 'Comet' },
+  { v: 'blaze', label: 'Blaze' },
+  { v: 'gradient', label: 'Gradient' },
+]
+
+const TOAST_ANCHORS: Array<{ id: ToastAnchor; label: string }> = [
+  { id: 'top-left', label: '左上' },
+  { id: 'top-center', label: '顶部居中' },
+  { id: 'top-right', label: '右上' },
+  { id: 'bottom-left', label: '左下' },
+  { id: 'bottom-center', label: '底部居中' },
+  { id: 'bottom-right', label: '右下' },
+]
+
+const MATRIX_STATES: Array<{ id: NotifiableState; label: string; desc: string }> = [
+  { id: 'blocked', label: 'Blocked 阻塞', desc: '权限审批、提问或认证等待' },
+  { id: 'error', label: 'Error 失败', desc: '进程异常退出或错误上报' },
+  { id: 'done', label: 'Done 完成', desc: '任务或 Agent 回合结束' },
+  { id: 'working', label: 'Working 运行', desc: '长任务执行中与进度更新' },
 ]
 
 function SettingRow({
@@ -164,7 +211,6 @@ function ThemeCards({ value, onChange }: { value: Theme; onChange: (v: Theme) =>
                 : 'border-border/70 bg-card/50 hover:border-foreground/20 hover:bg-accent/40',
             )}
           >
-            {/* Mini schematic swatch */}
             <div
               className={cn(
                 'flex h-10 w-full overflow-hidden rounded-lg border border-black/10 dark:border-white/10',
@@ -181,7 +227,7 @@ function ThemeCards({ value, onChange }: { value: Theme; onChange: (v: Theme) =>
                   v === 'light'
                     ? 'bg-[#f4f4f5]'
                     : v === 'dark'
-                      ? 'bg-[#000000]'
+                      ? 'bg-[#111114]'
                       : 'bg-[#f4f4f5]',
                 )}
               />
@@ -236,7 +282,9 @@ function GpuMetricsSetting({ open }: { open: boolean }) {
 
 function NotifySettingsSection() {
   const s = useNotifySettings()
+  const act = useActivityStore()
   const supported = canNotify()
+  const [vol, setVol] = useState(() => rexTermSettings.soundVolumeGet())
 
   const toggleBrowser = async (v: boolean) => {
     if (v && typeof Notification !== 'undefined' && Notification.permission !== 'granted') {
@@ -250,37 +298,207 @@ function NotifySettingsSection() {
   }
 
   return (
-    <div className="divide-y divide-border/60">
-      <SettingRow
-        label="浏览器通知"
-        desc={
-          supported
-            ? '当会话需要你回复或任务完成时弹出系统通知。'
-            : '需安全上下文：从 127.0.0.1 / localhost 或 HTTPS 打开后可用。'
-        }
-      >
-        <Switch checked={s.browser && supported} disabled={!supported} onChange={toggleBrowser} />
-      </SettingRow>
-      <SettingRow label="声音提示" desc="在收到关键状态变更时播放轻量提示音。">
-        <Switch checked={s.sound} onChange={(v) => setNotifySettings({ sound: v })} />
-      </SettingRow>
-      <SettingRow label="通知事件" desc="选择哪些会话状态会触发提醒。">
-        <div className="bg-foreground/[0.055] dark:bg-white/[0.055] ring-foreground/[0.06] dark:ring-white/[0.07] flex items-center gap-0.5 rounded-full p-[2px] ring-1">
-          <EventPill
-            on={s.events.waiting}
-            onClick={() => setNotifySettings({ events: { waiting: !s.events.waiting } })}
-          >
-            需要你
-          </EventPill>
-          <EventPill
-            on={s.events.done}
-            onClick={() => setNotifySettings({ events: { done: !s.events.done } })}
-          >
-            刚完成
-          </EventPill>
+    <div className="flex flex-col gap-5">
+      {/* REX-45: 4-state x 4-channel Notification & Sound Matrix */}
+      <div className="flex flex-col gap-2.5">
+        <div>
+          <div className="text-[13.5px] font-medium text-foreground">
+            4×4 状态通知与音效矩阵 (OSC 7501)
+          </div>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            为 Blocked / Error / Done / Working 独立配置标签角标、系统桌面通知、Favicon 计数与 7 种定制音效。
+          </p>
         </div>
-      </SettingRow>
-      <ServerNotifySettings />
+
+        <div className="overflow-x-auto rounded-[12px] border border-border/65">
+          <table className="w-full text-left text-xs">
+            <thead className="border-b border-border/60 bg-foreground/[0.025] text-[11px] text-muted-foreground">
+              <tr>
+                <th className="px-3 py-2 font-medium">状态</th>
+                <th className="px-2 py-2 text-center font-medium">标签</th>
+                <th className="px-2 py-2 text-center font-medium">桌面</th>
+                <th className="px-2 py-2 text-center font-medium">角标</th>
+                <th className="px-2.5 py-2 font-medium">提示音</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border/50">
+              {MATRIX_STATES.map((st) => {
+                const row = act.matrix[st.id]
+                return (
+                  <tr key={st.id} className="hover:bg-foreground/[0.02]">
+                    <td className="px-3 py-2">
+                      <div className="font-medium text-foreground">{st.label}</div>
+                      <div className="text-[10.5px] text-muted-foreground">{st.desc}</div>
+                    </td>
+                    <td className="px-2 py-2 text-center">
+                      <input
+                        type="checkbox"
+                        checked={row.tabBadge}
+                        onChange={(e) =>
+                          activityStore.updateStateChannel(st.id, { tabBadge: e.target.checked })
+                        }
+                        className="accent-[var(--claude)]"
+                      />
+                    </td>
+                    <td className="px-2 py-2 text-center">
+                      <input
+                        type="checkbox"
+                        checked={row.webNotify}
+                        disabled={!supported}
+                        onChange={(e) => {
+                          if (e.target.checked) void requestNotifyPermission()
+                          activityStore.updateStateChannel(st.id, { webNotify: e.target.checked })
+                        }}
+                        className="accent-[var(--claude)]"
+                      />
+                    </td>
+                    <td className="px-2 py-2 text-center">
+                      <input
+                        type="checkbox"
+                        checked={row.faviconBadge}
+                        onChange={(e) =>
+                          activityStore.updateStateChannel(st.id, { faviconBadge: e.target.checked })
+                        }
+                        className="accent-[var(--claude)]"
+                      />
+                    </td>
+                    <td className="px-2.5 py-2">
+                      <div className="flex items-center gap-1">
+                        <select
+                          aria-label={`${st.label} 提示音`}
+                          value={row.sound}
+                          onChange={(e) => {
+                            const next = e.target.value as NotifySoundName
+                            activityStore.updateStateChannel(st.id, { sound: next })
+                            if (next !== 'none') triggerActivitySound(next, vol)
+                          }}
+                          className="h-7 rounded-md border border-border/70 bg-background px-1.5 text-[11px] outline-none"
+                        >
+                          {ALL_NOTIFY_SOUNDS.map((snd) => (
+                            <option key={snd.id} value={snd.id}>
+                              {snd.label}
+                            </option>
+                          ))}
+                        </select>
+                        {row.sound !== 'none' && (
+                          <button
+                            type="button"
+                            onClick={() => triggerActivitySound(row.sound, vol)}
+                            title="试听音效"
+                            className="text-muted-foreground hover:text-foreground flex size-6 items-center justify-center rounded-full hover:bg-foreground/[0.08]"
+                          >
+                            <Play className="size-3" />
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
+
+        {/* Global sound volume + behavior switches */}
+        <div className="divide-y divide-border/60">
+          <SettingRow label="全局提示音音量" desc="控制 7 种定制 Web Audio 合成音效的播放音量。">
+            <div className="flex items-center gap-2">
+              <Volume2 className="size-3.5 text-muted-foreground" />
+              <input
+                type="range"
+                min={0}
+                max={100}
+                value={Math.round(vol * 100)}
+                onChange={(e) => {
+                  const next = Number(e.target.value) / 100
+                  setVol(rexTermSettings.soundVolumeSet(next))
+                }}
+                className="w-24 accent-[var(--claude)]"
+              />
+              <span className="w-9 text-right font-mono text-xs tabular-nums">
+                {Math.round(vol * 100)}%
+              </span>
+            </div>
+          </SettingRow>
+
+          <SettingRow
+            label="阻塞/失败图标弹跳动效"
+            desc="在 Activity Mode 中用轻柔弹跳提示阻塞项（系统启用减少动效时自动关闭）。"
+          >
+            <Switch
+              checked={act.matrix.animateBlockedTabs}
+              onChange={(v) => activityStore.updateMatrix({ animateBlockedTabs: v })}
+            />
+          </SettingRow>
+
+          <SettingRow
+            label="关闭忙碌进程前确认 (Ask Before Closing)"
+            desc="关闭包含运行中、阻塞或未读会话的窗格时弹出进程清单并支持点击直跳。"
+          >
+            <Switch
+              checked={act.matrix.askBeforeClosingBusy}
+              onChange={(v) => activityStore.updateMatrix({ askBeforeClosingBusy: v })}
+            />
+          </SettingRow>
+
+          <SettingRow label="应用内 Toast 停靠方位 (6 方位)" desc="选择操作反馈与远程 URL 提示的弹出位置。">
+            <div className="grid grid-cols-3 gap-1">
+              {TOAST_ANCHORS.map((a) => (
+                <button
+                  key={a.id}
+                  type="button"
+                  onClick={() => {
+                    activityStore.updateMatrix({ toastAnchor: a.id })
+                    toast('Toast 停靠方位已更新', { description: a.label })
+                  }}
+                  className={cn(
+                    'rounded-md border px-2 py-1 text-[10.5px] transition-colors',
+                    act.matrix.toastAnchor === a.id
+                      ? 'border-foreground/40 bg-foreground text-background font-medium'
+                      : 'border-border/60 text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  {a.label}
+                </button>
+              ))}
+            </div>
+          </SettingRow>
+        </div>
+      </div>
+
+      {/* Legacy + Server Push Channels */}
+      <div className="divide-y divide-border/60 border-t border-border/60 pt-3">
+        <SettingRow
+          label="浏览器通知总开关"
+          desc={
+            supported
+              ? '当会话需要你回复或任务完成时弹出系统通知。'
+              : '需安全上下文：从 127.0.0.1 / localhost 或 HTTPS 打开后可用。'
+          }
+        >
+          <Switch checked={s.browser && supported} disabled={!supported} onChange={toggleBrowser} />
+        </SettingRow>
+        <SettingRow label="兼容提示音" desc="为未上报 OSC 7501 的传统会话播放状态提示音。">
+          <Switch checked={s.sound} onChange={(v) => setNotifySettings({ sound: v })} />
+        </SettingRow>
+        <SettingRow label="兼容通知事件" desc="选择传统会话触发提醒的状态。">
+          <div className="bg-foreground/[0.055] dark:bg-white/[0.055] ring-foreground/[0.06] dark:ring-white/[0.07] flex items-center gap-0.5 rounded-full p-[2px] ring-1">
+            <EventPill
+              on={s.events.waiting}
+              onClick={() => setNotifySettings({ events: { waiting: !s.events.waiting } })}
+            >
+              需要你
+            </EventPill>
+            <EventPill
+              on={s.events.done}
+              onClick={() => setNotifySettings({ events: { done: !s.events.done } })}
+            >
+              刚完成
+            </EventPill>
+          </div>
+        </SettingRow>
+        <ServerNotifySettings />
+      </div>
     </div>
   )
 }
@@ -312,27 +530,55 @@ export function SettingsMenu({ placement = 'footer' }: { placement?: 'footer' | 
 
 export function SettingsDialog() {
   const { roster } = useRosterCtx()
+  const pane = usePaneState()
   const mobile = useIsMobile()
   const { settingsOpen: open, settingsTab: tab } = useUi()
   const setOpen = (v: boolean) => setUi({ settingsOpen: v })
   const setTab = (next: SettingsTab) => setUi({ settingsTab: next })
+
   const [theme, setThemeState] = useState<Theme>(getTheme)
   const [renderer, setRendererState] = useState<Renderer>(rendererGet)
   const [mouseMode, setMouseModeState] = useState<MouseMode>(mouseModeGet)
   const [font, setFontState] = useState<number>(fontGet)
 
+  // REX terminal & theme settings
+  const [termThemeId, setTermThemeId] = useState(() => rexTermSettings.themeIdGet())
+  const [termThemes, setTermThemes] = useState<RexTerminalThemeMeta[]>(() =>
+    rexTermSettings.listThemes(),
+  )
+  const [themeQuery, setThemeQuery] = useState('')
+  const [forcePalette, setForcePalette] = useState(() => rexTermSettings.forceThemePaletteGet())
+  const [minContrast, setMinContrast] = useState(() => rexTermSettings.minContrastGet())
+  const [cursorShader, setCursorShader] = useState<RexCursorShader>(() =>
+    rexTermSettings.cursorShaderGet(),
+  )
+  const [copySheen, setCopySheen] = useState(() => rexTermSettings.copySheenGet())
+  const [predictiveEcho, setPredictiveEcho] = useState(() => rexTermSettings.predictiveEchoGet())
+  const [undoSecs, setUndoSecs] = useState(() => rexTermSettings.undoableForSecsGet())
+  const [remoteAudioOn, setRemoteAudioOn] = useState(false)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+
   useEffect(() => subscribeTheme(() => setThemeState(getTheme())), [])
 
-  // Sync terminal/theme prefs whenever opened
   useEffect(() => {
     if (!open) return
     setThemeState(getTheme())
     setMouseModeState(mouseModeGet())
     setRendererState(rendererGet())
     setFontState(fontGet())
+    setTermThemeId(rexTermSettings.themeIdGet())
+    setTermThemes(rexTermSettings.listThemes())
+    setForcePalette(rexTermSettings.forceThemePaletteGet())
+    setMinContrast(rexTermSettings.minContrastGet())
+    setCursorShader(rexTermSettings.cursorShaderGet())
+    setCopySheen(rexTermSettings.copySheenGet())
+    setPredictiveEcho(rexTermSettings.predictiveEchoGet())
+    setUndoSecs(rexTermSettings.undoableForSecsGet())
+    void kAudioGet()
+      .then((res) => setRemoteAudioOn(Boolean(res?.enabled)))
+      .catch(() => {})
   }, [open])
 
-  // Close mobile bottom sheet on Escape
   useEffect(() => {
     if (!open || !mobile) return
     const onKey = (e: KeyboardEvent) => {
@@ -366,15 +612,236 @@ export function SettingsDialog() {
     broadcastTerminalSettings()
   }
 
+  const handleImportThemeFile = async (file: File) => {
+    const raw = await file.text()
+    const isIterm = file.name.toLowerCase().endsWith('.itermcolors') || raw.includes('<plist')
+    const baseName = file.name.replace(/\.(itermcolors|ghostty|conf|txt)$/i, '')
+    const parsed = rexTermSettings.importThemeText(
+      raw,
+      isIterm ? 'itermcolors' : 'ghostty',
+      baseName || undefined,
+    )
+    if (!parsed) {
+      toast.error('无法解析主题文件', {
+        description: '支持 Ghostty 配色文件（background/foreground/palette）或 iTerm2 .itermcolors XML',
+      })
+      return
+    }
+    setTermThemes(rexTermSettings.listThemes())
+    setTermThemeId(parsed.id)
+    toast.success('已导入并应用主题', { description: parsed.name })
+  }
+
+  const filteredThemes = themeQuery.trim()
+    ? termThemes.filter((t) =>
+        `${t.name} ${t.id} ${t.mode}`.toLowerCase().includes(themeQuery.trim().toLowerCase()),
+      )
+    : termThemes
+
+  const migrationPrompt =
+    '帮我将现有的 ~/.tmux.conf、Ghostty 或 Zellij 快捷键/主题配置迁移到 Kore 快捷键与主题规范，并运行 `kore skill setup --agent all` 配置 Agent 技能。'
+
   const appearanceSection = (
-    <div className="flex flex-col gap-3">
-      <div>
-        <div className="text-[13.5px] font-medium text-foreground">外观主题</div>
-        <p className="mt-0.5 text-xs text-muted-foreground">
-          深色模式采用高对比 OLED 纯黑界面，浅色模式保持清爽通透。
-        </p>
+    <div className="flex flex-col gap-5">
+      <div className="flex flex-col gap-2.5">
+        <div>
+          <div className="text-[13.5px] font-medium text-foreground">壳体外观主题</div>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            深色模式遵循 Soft Onyx 契约：非焦点窗格始终保持 100% 全亮度，统一 1px 聚焦边框。
+          </p>
+        </div>
+        <ThemeCards value={theme} onChange={pickTheme} />
       </div>
-      <ThemeCards value={theme} onChange={pickTheme} />
+
+      {/* REX-42: 4-position Chrome, Visibility, Density & Fill-with-program-colors */}
+      <div className="divide-y divide-border/60 border-t border-border/60 pt-3">
+        <SettingRow label="工作区栏停靠方位 (⇧⌘S)" desc="支持左、右竖向侧栏或顶部、底部横向标签条。">
+          <Segmented<DockPosition>
+            ariaLabel="工作区栏停靠方位"
+            value={pane.dockPosition}
+            onChange={(v) => paneStore.setDockPosition(v)}
+            options={[
+              { value: 'left', label: '左' },
+              { value: 'top', label: '上' },
+              { value: 'right', label: '右' },
+              { value: 'bottom', label: '下' },
+            ]}
+          />
+        </SettingRow>
+
+        <SettingRow label="工作区栏显隐 (⌥⌘T 偷瞄)" desc="悬停模式在移至屏幕边缘时自动展开。">
+          <Segmented<ChromeVisibility>
+            ariaLabel="工作区栏显隐"
+            value={pane.chromeVisibility}
+            onChange={(v) => paneStore.setChromeVisibility(v)}
+            options={[
+              { value: 'always', label: '常显' },
+              { value: 'hover', label: '悬停' },
+              { value: 'hidden', label: '隐藏' },
+            ]}
+          />
+        </SettingRow>
+
+        <SettingRow label="窗格顶栏显隐 (⌥⇧⌘T)" desc="控制每个分屏顶部的程序图标与操作栏。">
+          <Segmented<ChromeVisibility>
+            ariaLabel="窗格顶栏显隐"
+            value={pane.paneHeaderVisibility}
+            onChange={(v) => paneStore.setPaneHeaderVisibility(v)}
+            options={[
+              { value: 'always', label: '常显' },
+              { value: 'hover', label: '悬停' },
+              { value: 'hidden', label: '隐藏' },
+            ]}
+          />
+        </SettingRow>
+
+        <SettingRow label="窗格卡片密度" desc="Comfortable 采用 10px 圆角卡片，Compact 采用极简细分割线。">
+          <Segmented<LayoutDensity>
+            ariaLabel="窗格卡片密度"
+            value={pane.density}
+            onChange={(v) => paneStore.setDensity(v)}
+            options={[
+              { value: 'comfortable', label: 'Comfortable' },
+              { value: 'compact', label: 'Compact' },
+            ]}
+          />
+        </SettingRow>
+
+        <SettingRow
+          label="程序背景色融合 (Fill with program colors)"
+          desc="将 Neovim/TUI 报告的背景色无缝延展至窗格卡片内边距。"
+        >
+          <Segmented<FillProgramColorsMode>
+            ariaLabel="程序背景色融合"
+            value={pane.fillProgramColors}
+            onChange={(v) => paneStore.setFillProgramColors(v)}
+            options={[
+              { value: 'off', label: '关闭' },
+              { value: 'auto', label: '自动' },
+              { value: 'always', label: '始终' },
+            ]}
+          />
+        </SettingRow>
+
+        {pane.fillProgramColors !== 'off' && (
+          <SettingRow label="同步染色窗格顶栏 (Include pane header)" desc="开启后顶栏与终端程序背景融为一体。">
+            <Switch
+              checked={pane.fillIncludeHeader}
+              onChange={(v) => paneStore.setFillIncludeHeader(v)}
+            />
+          </SettingRow>
+        )}
+      </div>
+
+      {/* REX-40: 41+ Terminal Themes + Ghostty / .itermcolors Importer */}
+      <div className="flex flex-col gap-2.5 border-t border-border/60 pt-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="text-[13.5px] font-medium text-foreground">
+              终端配色主题库 ({termThemes.length})
+            </div>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              内置 Merino / Tokyo Night / Catppuccin 等 41 套主题，支持导入 Ghostty 与 .itermcolors。
+            </p>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".itermcolors,.ghostty,.conf,.txt,*"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0]
+                if (file) void handleImportThemeFile(file)
+                e.target.value = ''
+              }}
+            />
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-7.5 rounded-full text-xs"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <Upload className="size-3" />
+              <span>导入 Ghostty / .itermcolors</span>
+            </Button>
+          </div>
+        </div>
+
+        <input
+          value={themeQuery}
+          onChange={(e) => setThemeQuery(e.target.value)}
+          placeholder="筛选主题名（如 merino、tokyo、catppuccin、light）…"
+          className="h-8 rounded-lg border border-border/70 bg-foreground/[0.03] px-3 text-xs outline-none focus:border-ring"
+        />
+
+        <div className="scrollbar-sleek grid max-h-[190px] grid-cols-2 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-3">
+          {filteredThemes.map((t) => {
+            const active = termThemeId === t.id
+            return (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => {
+                  rexTermSettings.themeIdSet(t.id)
+                  setTermThemeId(t.id)
+                }}
+                className={cn(
+                  'flex items-center gap-2 rounded-[10px] border px-2.5 py-2 text-left text-xs transition-all',
+                  active
+                    ? 'border-foreground/45 bg-foreground/[0.07] ring-1 ring-foreground/20'
+                    : 'border-border/60 bg-card/40 hover:border-foreground/20',
+                )}
+              >
+                <span
+                  className="flex size-5 shrink-0 items-center justify-center rounded-md border border-black/15 font-mono text-[9px] font-bold"
+                  style={{ backgroundColor: t.bg, color: t.fg }}
+                >
+                  <span style={{ color: t.accent }}>A</span>
+                </span>
+                <span className="min-w-0 flex-1 truncate font-medium text-foreground">
+                  {t.name}
+                </span>
+              </button>
+            )
+          })}
+        </div>
+      </div>
+
+      {/* REX-48: Onboarding Theme Import & Agent-Assisted Config Migration Card */}
+      <div className="rounded-[14px] border border-border/65 bg-foreground/[0.025] p-3.5">
+        <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+          <Sparkles className="size-3.5 text-[var(--claude)]" />
+          <span>从 Ghostty / tmux / Zellij / Windows Terminal 迁移</span>
+        </div>
+        <p className="mt-1 text-[11.5px] leading-relaxed text-muted-foreground">
+          主题配色可直接点击上方导入按钮原生解析；快捷键与复杂复用器配置推荐交由 Claude Code / Codex / OpenCode / Pi 协助迁移：
+        </p>
+        <div className="mt-2 flex items-center gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-7 rounded-full text-[11px]"
+            onClick={() => {
+              void copyText(migrationPrompt).then(
+                (ok) => ok && toast.success('已复制 Agent 迁移提示词'),
+              )
+            }}
+          >
+            <Copy className="size-3" />
+            <span>复制 Agent 迁移提示词</span>
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-7 rounded-full text-[11px]"
+            onClick={() => fileInputRef.current?.click()}
+          >
+            <Upload className="size-3" />
+            <span>导入主题文件</span>
+          </Button>
+        </div>
+      </div>
     </div>
   )
 
@@ -382,7 +849,7 @@ export function SettingsDialog() {
     <div className="divide-y divide-border/60">
       <SettingRow
         label="终端渲染器"
-        desc="「自动」在 Retina / HiDPI 屏优先 DOM 保持字迹锐利，1x 屏启用 WebGL。"
+        desc="「自动」在支持 WebGL2 的屏幕（含 HiDPI/Retina）启用 GPU 加速，故障时优雅降级。"
       >
         <Segmented
           ariaLabel="终端渲染器"
@@ -393,7 +860,7 @@ export function SettingsDialog() {
       </SettingRow>
       <SettingRow
         label="终端鼠标模式"
-        desc="「文本选择」方便直接拖选复制；「原生透传」将点击和滚轮交给 tmux 应用。"
+        desc="「原生透传」支持按住 Shift 临时框选复制；「文本选择」默认直接拖选复制。"
       >
         <Segmented
           ariaLabel="终端鼠标模式"
@@ -428,6 +895,111 @@ export function SettingsDialog() {
           </Button>
         </div>
       </SettingRow>
+
+      <SettingRow
+        label="Force Theme Palette"
+        desc="将 TUI 输出的 256 色 / 真彩色重映射至当前所选主题色板。"
+      >
+        <Switch
+          checked={forcePalette}
+          onChange={(v) => setForcePalette(rexTermSettings.forceThemePaletteSet(v))}
+        />
+      </SettingRow>
+
+      <SettingRow
+        label="最小文本对比度保护"
+        desc="自动提亮/加深低对比度前景色（1.0 = 关闭，推荐 4.5 WCAG AA）。"
+      >
+        <div className="flex items-center gap-2">
+          <input
+            type="range"
+            min={10}
+            max={70}
+            step={5}
+            value={Math.round(minContrast * 10)}
+            onChange={(e) =>
+              setMinContrast(rexTermSettings.minContrastSet(Number(e.target.value) / 10))
+            }
+            className="w-24 accent-[var(--claude)]"
+          />
+          <span className="w-9 text-right font-mono text-xs tabular-nums">
+            {minContrast <= 1 ? '关闭' : `${minContrast.toFixed(1)}`}
+          </span>
+        </div>
+      </SettingRow>
+
+      <SettingRow label="光标拖尾着色器 (Cursor Shader)" desc="开启丝滑光标格间滑行与拖尾视觉效果。">
+        <select
+          aria-label="光标拖尾着色器"
+          value={cursorShader}
+          onChange={(e) =>
+            setCursorShader(rexTermSettings.cursorShaderSet(e.target.value as RexCursorShader))
+          }
+          className="h-8 rounded-lg border border-border/75 bg-background px-2.5 text-xs outline-none"
+        >
+          {CURSOR_SHADERS.map((s) => (
+            <option key={s.v} value={s.v}>
+              {s.label}
+            </option>
+          ))}
+        </select>
+      </SettingRow>
+
+      <SettingRow
+        label="复制微光动效 (Selection Copy Sheen)"
+        desc="复制终端选区时触发一次高光扫过反馈。"
+      >
+        <Switch
+          checked={copySheen}
+          onChange={(v) => setCopySheen(rexTermSettings.copySheenSet(v))}
+        />
+      </SettingRow>
+
+      <SettingRow
+        label="规范行预测本地回显"
+        desc="高延迟链路上仅在普通 Shell 行编辑时本地预测回显（进入 Vim/TUI 自动关闭）。"
+      >
+        <Switch
+          checked={predictiveEcho}
+          onChange={(v) => setPredictiveEcho(rexTermSettings.predictiveEchoSet(v))}
+        />
+      </SettingRow>
+
+      <SettingRow
+        label="关闭后悔期 (Undo Close 0–300s)"
+        desc="关闭窗格后在服务端继续存活的缓冲秒数，按 ⌘⇧T 可无损复活活进程（0 = 立即关闭）。"
+      >
+        <div className="flex items-center gap-2">
+          <input
+            type="range"
+            min={0}
+            max={300}
+            step={15}
+            value={undoSecs}
+            onChange={(e) => setUndoSecs(rexTermSettings.undoableForSecsSet(Number(e.target.value)))}
+            className="w-24 accent-[var(--claude)]"
+          />
+          <span className="w-10 text-right font-mono text-xs tabular-nums">
+            {undoSecs === 0 ? '关闭' : `${undoSecs}s`}
+          </span>
+        </div>
+      </SettingRow>
+
+      <SettingRow
+        label="实验性远端语音块 (AUDIO_PCM)"
+        desc="启用 `/api/kore/audio` 16kHz PCM 语音通道，用于移动端 Push-to-Talk 语音编程。"
+      >
+        <Switch
+          checked={remoteAudioOn}
+          onChange={(v) => {
+            setRemoteAudioOn(v)
+            void kAudioSet(v).catch(() => {
+              setRemoteAudioOn(!v)
+              toast.error('当前服务端暂不支持远端音频通道')
+            })
+          }}
+        />
+      </SettingRow>
     </div>
   )
 
@@ -439,8 +1011,19 @@ export function SettingsDialog() {
       </div>
       {!mobile && (
         <div className="border-t border-border/60 pt-3 text-xs text-muted-foreground">
-          快捷提示：按 <kbd className="rounded-md border border-border/70 bg-foreground/[0.05] px-1.5 py-0.5 font-mono text-[10.5px]">⌘K</kbd> 打开命令面板，按{' '}
-          <kbd className="rounded-md border border-border/70 bg-foreground/[0.05] px-1.5 py-0.5 font-mono text-[10.5px]">⌘/</kbd> 查看全部快捷键。
+          快捷提示：按{' '}
+          <kbd className="rounded-md border border-border/70 bg-foreground/[0.05] px-1.5 py-0.5 font-mono text-[10.5px]">
+            ⌘K
+          </kbd>{' '}
+          打开命令面板，按{' '}
+          <kbd className="rounded-md border border-border/70 bg-foreground/[0.05] px-1.5 py-0.5 font-mono text-[10.5px]">
+            ⌘.
+          </kbd>{' '}
+          进入 Activity Mode，按{' '}
+          <kbd className="rounded-md border border-border/70 bg-foreground/[0.05] px-1.5 py-0.5 font-mono text-[10.5px]">
+            ⌘/
+          </kbd>{' '}
+          查看全部快捷键。
         </div>
       )}
     </div>
@@ -448,19 +1031,17 @@ export function SettingsDialog() {
 
   return (
     <>
-      {/* Desktop: Centered spacious two-column Settings Dialog */}
       {!mobile && (
         <Dialog open={open} onOpenChange={setOpen}>
           <DialogContent
             showCloseButton={false}
-            className="gap-0 overflow-hidden rounded-[20px] p-0 sm:max-w-[740px]"
+            className="gap-0 overflow-hidden rounded-[20px] p-0 sm:max-w-[780px]"
           >
             <DialogTitle className="sr-only">设置</DialogTitle>
             <DialogDescription className="sr-only">
               配置 Kore 外观主题、多 Agent 实例、终端显示、通知提醒与集群系统选项
             </DialogDescription>
-            <div className="flex h-[520px] min-h-0">
-              {/* Left settings navigation rail */}
+            <div className="flex h-[560px] min-h-0">
               <div className="bg-muted/35 border-border/60 flex w-44 shrink-0 flex-col border-r p-3">
                 <div className="mb-2 px-2.5 pt-1 text-[13px] font-semibold text-foreground">设置</div>
                 <nav className="flex flex-col gap-0.5" aria-label="设置分类">
@@ -489,7 +1070,6 @@ export function SettingsDialog() {
                 </div>
               </div>
 
-              {/* Right active panel */}
               <div className="flex min-w-0 flex-1 flex-col">
                 <div className="border-border/50 flex h-12 shrink-0 items-center justify-between border-b px-5">
                   <span className="text-[14px] font-semibold text-foreground">
@@ -518,7 +1098,6 @@ export function SettingsDialog() {
         </Dialog>
       )}
 
-      {/* Mobile: Native-feeling Antigravity Bottom Sheet Drawer */}
       {mobile && open && (
         <div
           className="fixed inset-0 z-50 flex items-end bg-black/60 backdrop-blur-[2px]"
@@ -531,7 +1110,6 @@ export function SettingsDialog() {
             onClick={(e) => e.stopPropagation()}
             className="sheet-slide-up safe-bottom border-border/80 bg-popover flex max-h-[86dvh] w-full flex-col overflow-hidden rounded-t-[24px] border-t shadow-2xl"
           >
-            {/* Grab handle */}
             <div className="flex justify-center pt-2.5 pb-1">
               <span className="bg-muted-foreground/30 h-1 w-10 rounded-full" aria-hidden />
             </div>

@@ -1,23 +1,53 @@
-import { useEffect, useRef, useState } from 'react'
-import { LayoutGrid, PanelLeft, Search, X } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { ExternalLink, LayoutGrid, PanelLeft, Search, Undo2, X } from 'lucide-react'
+import { toast } from 'sonner'
 import { SessionSidebar } from '@/components/shell/SessionSidebar'
+import { ActivityModeDrawer } from '@/components/shell/ActivityModeDrawer'
+import { BusyCloseDialog } from '@/components/shell/BusyCloseDialog'
+import { FloatingPanesLayer } from '@/components/shell/FloatingPanesLayer'
+import { HostManagerModal } from '@/components/shell/HostManagerModal'
+import {
+  PathBrowserDialog,
+  QuickLookModal,
+  type QuickLookTarget,
+} from '@/components/shell/PathBrowserDialog'
+import { QuickTerminalOverlay } from '@/components/shell/QuickTerminalOverlay'
+import { UiPromptModal } from '@/components/shell/UiPromptModal'
+import { WhichKeyHud } from '@/components/shell/WhichKeyHud'
 import { TabGroupStage } from '@/components/pane/TabGroupStage'
 import { Overview, type OpenPayload } from '@/components/overview/Overview'
 import { LaunchDialog } from '@/components/overview/LaunchDialog'
 import { RenameDialog } from '@/components/overview/RenameDialog'
 import { BrandMark } from '@/components/BrandMark'
-import { CommandPalette, openCommandPalette } from '@/components/CommandPalette'
+import {
+  CommandPalette,
+  openCommandPalette,
+  openGoToAnything,
+} from '@/components/CommandPalette'
 import { Hint } from '@/components/Hint'
 import { ShortcutsDialog } from '@/components/ShortcutsDialog'
 import { SettingsDialog } from '@/components/SettingsMenu'
-import { RosterProvider, useRosterCtx } from '@/lib/roster-context'
-import { isTerminalOnlyProvider } from '@/lib/runtime/client-runtime'
-import { paneStore, usePaneState, usePaneVersion } from '@/lib/pane/store'
 import { useIsMobile } from '@/hooks/useIsMobile'
 import { useNotifier } from '@/hooks/useNotifier'
+import { activityStore, type BusyCloseItem } from '@/lib/activity'
+import {
+  kUndoCloseRestore,
+  kUndoCloseSoftClose,
+  type LayoutSyncPayload,
+} from '@/lib/api'
+import { keybindingsStore, RESIZE_KEY_MODE } from '@/lib/keybindings'
 import { buildNodes, emptyLabels, nodeName as nodeNameOf, sessKey, sessName } from '@/lib/kore'
+import { paneStore, usePaneState, usePaneVersion } from '@/lib/pane/store'
+import { kwsSendControl, rexTermSettings } from '@/lib/rex-term-bridge'
+import { RosterProvider, useRosterCtx } from '@/lib/roster-context'
+import {
+  clientRuntime,
+  isTerminalOnlyProvider,
+  useClientRuntime,
+  type OpenUrlNotice,
+} from '@/lib/runtime/client-runtime'
 import { effectiveState, seenStore, useSeenVersion } from '@/lib/seen'
-import { openSettings, setUi, useUi } from '@/lib/ui'
+import { openLaunch, openSettings, setUi, useUi } from '@/lib/ui'
 import { cn } from '@/lib/utils'
 
 function isEditableOrTerminalTarget(target: EventTarget | null): boolean {
@@ -35,10 +65,12 @@ function isEditableOrTerminalTarget(target: EventTarget | null): boolean {
 function Shell() {
   const paneVersion = usePaneVersion()
   const pane = usePaneState()
+  const runtime = useClientRuntime()
   useSeenVersion()
   const ui = useUi()
   const { roster, error, fetchedAt, refresh } = useRosterCtx()
   const mobile = useIsMobile()
+
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [mobileHomeTab, setMobileHomeTabState] = useState<'projects' | 'overview'>(() => {
     try {
@@ -55,14 +87,33 @@ function Shell() {
       /* ignore storage errors */
     }
   }
+
+  // REX overlay states
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
+  const [activityOpen, setActivityOpen] = useState(false)
+  const [activityFilter, setActivityFilter] = useState<'all' | 'blocked' | 'done'>('all')
+  const [quickTermOpen, setQuickTermOpen] = useState(false)
+  const [quickTermNodeIp, setQuickTermNodeIp] = useState<string | undefined>(undefined)
+  const [pathBrowserOpen, setPathBrowserOpen] = useState(false)
+  const [pathBrowserMode, setPathBrowserMode] = useState<'insert' | 'goto'>('insert')
+  const [quickLookTarget, setQuickLookTarget] = useState<QuickLookTarget | null>(null)
+  const [hostManagerOpen, setHostManagerOpen] = useState(false)
+  const [busyCloseState, setBusyCloseState] = useState<{
+    groupId: string
+    title: string
+    items: BusyCloseItem[]
+  } | null>(null)
+  const [altHeld, setAltHeld] = useState(false)
+  const [hoverChromeOpen, setHoverChromeOpen] = useState(false)
+  const [peekChrome, setPeekChrome] = useState(false)
+  const [undoNowSec, setUndoNowSec] = useState(() => Math.floor(Date.now() / 1000))
+
   const [prevMobile, setPrevMobile] = useState(mobile)
   const rosterRef = useRef(roster)
   useEffect(() => {
     rosterRef.current = roster
   }, [roster])
 
-  // Close mobile drawer when switching back to desktop breakpoint (without cascading effect).
   if (prevMobile !== mobile) {
     setPrevMobile(mobile)
     if (!mobile && mobileMenuOpen) setMobileMenuOpen(false)
@@ -70,17 +121,461 @@ function Shell() {
 
   useNotifier()
 
-  // Global keyboard-first workspace shortcuts:
-  //   ⌘B (left sidebar), ⌘/ / Ctrl+/ / ? (shortcuts modal),
-  //   Alt+1..9 (tab switch), Alt+W (close tab),
-  //   ⌘⇧[ / ⌘⇧] (prev/next tab), ⌘⇧M (toggle Chat | Terminal mode in-place).
+  // Sync density attribute on <html> for Comfortable vs Compact styling
   useEffect(() => {
+    document.documentElement.dataset.density = pane.density
+  }, [pane.density])
+
+  // Auto-clear remote open_url pill after 30s (pure render without Date.now())
+  useEffect(() => {
+    if (!runtime.lastOpenUrl) return
+    const timer = setTimeout(() => clientRuntime.clearLastOpenUrl(), 30_000)
+    return () => clearTimeout(timer)
+  }, [runtime.lastOpenUrl])
+
+  // Countdown tick for Undo-Close floating banner
+  const activeUndoEntries = runtime.undoableEntries.filter((e) => e.expires_at > undoNowSec)
+  useEffect(() => {
+    if (runtime.undoableEntries.length === 0) return
+    const t = setInterval(() => setUndoNowSec(Math.floor(Date.now() / 1000)), 1000)
+    return () => clearInterval(t)
+  }, [runtime.undoableEntries.length])
+
+  // Jump helper for Activity Mode / Web Notifications / BusyCloseDialog
+  const jumpToSessionKey = useCallback((sessionKey: string) => {
+    const curRoster = rosterRef.current
+    const slash = sessionKey.indexOf('/')
+    if (slash <= 0) return
+    const nodeIp = sessionKey.slice(0, slash)
+    const name = sessionKey.slice(slash + 1)
+    const prefix = curRoster?.prefix || 'kore-'
+    const labels = curRoster?.labels || emptyLabels
+    const nodes = buildNodes(curRoster?.nodes || [])
+    const live = curRoster?.sessions?.find((s) => s.node_ip === nodeIp && s.name === name)
+    activityStore.markRead(sessionKey)
+    paneStore.setMainMode('workbench')
+    paneStore.openSession({
+      node_ip: nodeIp,
+      name,
+      writable: live ? live.writable : true,
+      label: live ? sessName(live, labels, prefix) : name,
+      node: nodeNameOf(nodeIp, nodes, labels),
+      provider: live?.provider,
+      runtime: live?.runtime,
+      cwd: live?.live_cwd || live?.cwd,
+      defaultKind: live?.default_view,
+    })
+  }, [])
+
+  useEffect(() => {
+    activityStore.setJumpHandler(jumpToSessionKey)
+  }, [jumpToSessionKey])
+
+  // Perform close group (with optional soft-close into server Undo-Close grace window)
+  const executeCloseGroup = useCallback(
+    (groupId: string) => {
+      const s = paneStore.get()
+      const g = s.groups[groupId]
+      const tab = g?.activeTabId ? s.tabs[g.activeTabId] : null
+      const graceSecs = rexTermSettings.undoableForSecsGet()
+      if (tab && (tab.kind === 'terminal' || tab.kind === 'chat') && graceSecs > 0) {
+        const sentWs = kwsSendControl({
+          t: 'undo_close',
+          action: 'close',
+          node_ip: tab.node_ip,
+          name: tab.name,
+          undoable_for_secs: graceSecs,
+        })
+        if (!sentWs) {
+          void kUndoCloseSoftClose(tab.node_ip, tab.name, graceSecs)
+            .then(() => clientRuntime.refreshUndoable())
+            .catch(() => {})
+        }
+      }
+      paneStore.closeGroup(groupId)
+    },
+    [],
+  )
+
+  const requestCloseGroupWithGuard = useCallback(
+    (groupId: string) => {
+      const s = paneStore.get()
+      const g = s.groups[groupId]
+      if (!g) return
+      const targets: Array<{ node_ip: string; name: string; label?: string }> = []
+      for (const tid of g.tabIds) {
+        const t = s.tabs[tid]
+        if (t && (t.kind === 'chat' || t.kind === 'terminal')) {
+          targets.push({ node_ip: t.node_ip, name: t.name, label: t.label || t.name })
+        }
+      }
+      const busyItems = activityStore.getBusyCloseItems(targets, rosterRef.current?.sessions || [])
+      if (busyItems.length > 0) {
+        setBusyCloseState({
+          groupId,
+          title: '关闭包含活跃任务的窗格？',
+          items: busyItems,
+        })
+        return
+      }
+      executeCloseGroup(groupId)
+    },
+    [executeCloseGroup],
+  )
+
+  const restoreLatestUndoable = useCallback(
+    async (undoId?: string) => {
+      const entries = clientRuntime.getSnapshot().undoableEntries
+      const target = undoId ? entries.find((e) => e.undo_id === undoId) : entries[0]
+      if (!target) {
+        toast('没有可撤销关闭的会话')
+        return
+      }
+      try {
+        const sentWs = kwsSendControl({
+          t: 'undo_close',
+          action: 'restore',
+          undo_id: target.undo_id,
+        })
+        if (!sentWs) {
+          await kUndoCloseRestore(target.undo_id)
+        }
+        toast.success('已恢复关闭的活进程会话', {
+          description: target.label || target.name,
+        })
+        paneStore.setMainMode('workbench')
+        paneStore.openSession({
+          node_ip: target.node_ip,
+          name: target.name,
+          writable: true,
+          label: target.label || target.name,
+          provider: target.provider,
+          cwd: target.cwd,
+        })
+        setTimeout(() => {
+          refresh()
+          void clientRuntime.refreshUndoable()
+        }, 400)
+      } catch (e) {
+        toast.error('恢复失败', { description: (e as Error).message })
+      }
+    },
+    [refresh],
+  )
+
+  // Quick Look trigger (⌘Y): preview selected file, browser URL, or highlighted text path/URL
+  const triggerQuickLook = useCallback(() => {
+    const sel = typeof window !== 'undefined' ? window.getSelection()?.toString().trim() || '' : ''
+    if (sel && /^https?:\/\//i.test(sel)) {
+      setQuickLookTarget({ kind: 'url', url: sel })
+      return
+    }
+    const activeTab = paneStore.activeTab()
+    if (sel && sel.startsWith('/') && activeTab && 'node_ip' in activeTab) {
+      setQuickLookTarget({ kind: 'file', nodeIp: activeTab.node_ip, path: sel })
+      return
+    }
+    if (activeTab?.kind === 'files' && activeTab.selectedFile) {
+      setQuickLookTarget({
+        kind: 'file',
+        nodeIp: activeTab.node_ip,
+        path: activeTab.selectedFile,
+      })
+      return
+    }
+    if (activeTab?.kind === 'browser' && activeTab.url) {
+      setQuickLookTarget({ kind: 'url', url: activeTab.url })
+      return
+    }
+    // Fallback: open Path Browser so user can pick a file to Quick Look
+    setPathBrowserMode('insert')
+    setPathBrowserOpen(true)
+  }, [])
+
+  // Cross-component CustomEvent listeners (layout_sync, activity, quick-terminal, undo-close, open-url, close-guard)
+  useEffect(() => {
+    const onLayoutSync = (e: Event) => {
+      const detail = (
+        e as CustomEvent<{
+          payload?: LayoutSyncPayload
+          revision?: number
+          originClientId?: string
+        }>
+      ).detail
+      paneStore.applyRemoteLayoutSync(
+        detail?.payload,
+        detail?.revision || 0,
+        detail?.originClientId,
+      )
+    }
+    const onActivityOpen = (e: Event) => {
+      const detail = (e as CustomEvent<{ filter?: 'all' | 'blocked' | 'done' }>).detail
+      if (detail?.filter) setActivityFilter(detail.filter)
+      setActivityOpen((v) => (detail?.filter ? true : !v))
+    }
+    const onQuickTermToggle = (e: Event) => {
+      const detail = (e as CustomEvent<{ nodeIp?: string }>).detail
+      if (detail?.nodeIp) setQuickTermNodeIp(detail.nodeIp)
+      setQuickTermOpen((v) => !v)
+    }
+    const onPathBrowserOpen = (e: Event) => {
+      const detail = (e as CustomEvent<{ mode?: 'insert' | 'goto' }>).detail
+      setPathBrowserMode(detail?.mode === 'goto' ? 'goto' : 'insert')
+      setPathBrowserOpen(true)
+    }
+    const onHostManagerOpen = () => setHostManagerOpen(true)
+    const onUndoClose = (e: Event) => {
+      const detail = (e as CustomEvent<{ undoId?: string }>).detail
+      void restoreLatestUndoable(detail?.undoId)
+    }
+    const onRequestCloseGroup = (e: Event) => {
+      const detail = (e as CustomEvent<{ groupId?: string }>).detail
+      if (detail?.groupId) requestCloseGroupWithGuard(detail.groupId)
+    }
+    const onJumpSession = (e: Event) => {
+      const detail = (e as CustomEvent<{ sessionKey?: string }>).detail
+      if (detail?.sessionKey) jumpToSessionKey(detail.sessionKey)
+    }
+    const onOpenUrl = (e: Event) => {
+      const detail = (e as CustomEvent<OpenUrlNotice>).detail
+      if (!detail?.url) return
+      toast('远端程序请求打开链接 (kore-open)', {
+        description: detail.url,
+        action: {
+          label: '打开',
+          onClick: () => window.open(detail.url, '_blank', 'noopener'),
+        },
+        duration: 12_000,
+      })
+    }
+    const onOpenShortcuts = () => setShortcutsOpen(true)
+
+    window.addEventListener('kore:layout-sync-received', onLayoutSync)
+    window.addEventListener('kore:activity-open', onActivityOpen)
+    window.addEventListener('kore:quick-terminal-toggle', onQuickTermToggle)
+    window.addEventListener('kore:open-path-browser', onPathBrowserOpen)
+    window.addEventListener('kore:open-host-manager', onHostManagerOpen)
+    window.addEventListener('kore:undo-close-trigger', onUndoClose)
+    window.addEventListener('kore:request-close-group', onRequestCloseGroup)
+    window.addEventListener('kore:jump-to-session', onJumpSession)
+    window.addEventListener('kore:open-url', onOpenUrl)
+    window.addEventListener('kore:open-shortcuts-dialog', onOpenShortcuts)
+    return () => {
+      window.removeEventListener('kore:layout-sync-received', onLayoutSync)
+      window.removeEventListener('kore:activity-open', onActivityOpen)
+      window.removeEventListener('kore:quick-terminal-toggle', onQuickTermToggle)
+      window.removeEventListener('kore:open-path-browser', onPathBrowserOpen)
+      window.removeEventListener('kore:open-host-manager', onHostManagerOpen)
+      window.removeEventListener('kore:undo-close-trigger', onUndoClose)
+      window.removeEventListener('kore:request-close-group', onRequestCloseGroup)
+      window.removeEventListener('kore:jump-to-session', onJumpSession)
+      window.removeEventListener('kore:open-url', onOpenUrl)
+      window.removeEventListener('kore:open-shortcuts-dialog', onOpenShortcuts)
+    }
+  }, [jumpToSessionKey, requestCloseGroupWithGuard, restoreLatestUndoable])
+
+  // Alt-hold workspace number keycaps (1..9) detector
+  useEffect(() => {
+    const onDown = (e: KeyboardEvent) => {
+      if (e.key === 'Alt' && !e.metaKey && !e.ctrlKey) setAltHeld(true)
+    }
+    const onUp = (e: KeyboardEvent) => {
+      if (e.key === 'Alt') setAltHeld(false)
+    }
+    const onBlur = () => setAltHeld(false)
+    window.addEventListener('keydown', onDown)
+    window.addEventListener('keyup', onUp)
+    window.addEventListener('blur', onBlur)
+    return () => {
+      window.removeEventListener('keydown', onDown)
+      window.removeEventListener('keyup', onUp)
+      window.removeEventListener('blur', onBlur)
+    }
+  }, [])
+
+  // Unified REX 3-layer Keybinding Engine + Alt+1..9 + bare `?`
+  useEffect(() => {
+    const executeCommand = (commandId: string) => {
+      const s = paneStore.get()
+      const gid = paneStore.activeGroupId()
+      const activeTab = paneStore.activeTab()
+
+      switch (commandId) {
+        case 'palette.open':
+        case 'palette.commands':
+          openCommandPalette('all')
+          return
+        case 'palette.go_to_anything':
+          openGoToAnything()
+          return
+        case 'activity.toggle':
+        case 'leader.activity':
+          setActivityOpen((v) => !v)
+          return
+        case 'shortcuts.toggle':
+          setShortcutsOpen((v) => !v)
+          return
+        case 'path.insert':
+          setPathBrowserMode('insert')
+          setPathBrowserOpen(true)
+          return
+        case 'path.goto':
+          setPathBrowserMode('goto')
+          setPathBrowserOpen(true)
+          return
+        case 'quicklook.open':
+          triggerQuickLook()
+          return
+        case 'chrome.toggle_sidebar':
+          if (s.mainMode === 'overview') {
+            paneStore.setMainMode('workbench')
+            paneStore.setLeftOpen(true)
+          } else {
+            paneStore.toggleLeft()
+          }
+          return
+        case 'chrome.cycle_dock': {
+          const next = paneStore.cycleDockPosition()
+          toast(`工作区栏已停靠至：${next.toUpperCase()}`)
+          return
+        }
+        case 'chrome.peek':
+          setPeekChrome((v) => !v)
+          return
+        case 'chrome.peek_header':
+          paneStore.setPaneHeaderVisibility(
+            s.paneHeaderVisibility === 'hidden' ? 'always' : 'hidden',
+          )
+          return
+        case 'quick_terminal.toggle':
+          setQuickTermOpen((v) => !v)
+          return
+        case 'hosts.open':
+          setHostManagerOpen(true)
+          return
+        case 'pane.split.right':
+        case 'leader.new_split_right':
+          paneStore.splitGroup(gid, 'row')
+          return
+        case 'pane.split.down':
+        case 'leader.new_split_down':
+          paneStore.splitGroup(gid, 'col')
+          return
+        case 'pane.split.auto':
+          paneStore.splitAuto(gid)
+          return
+        case 'pane.zoom':
+        case 'leader.zoom':
+          paneStore.toggleZoom(gid)
+          return
+        case 'pane.focus.left':
+          paneStore.focusDirection('left')
+          return
+        case 'pane.focus.right':
+          paneStore.focusDirection('right')
+          return
+        case 'pane.focus.up':
+          paneStore.focusDirection('up')
+          return
+        case 'pane.focus.down':
+          paneStore.focusDirection('down')
+          return
+        case 'pane.resize.left':
+          paneStore.resizeFocusedSplit('left')
+          return
+        case 'pane.resize.right':
+          paneStore.resizeFocusedSplit('right')
+          return
+        case 'pane.resize.up':
+          paneStore.resizeFocusedSplit('up')
+          return
+        case 'pane.resize.down':
+          paneStore.resizeFocusedSplit('down')
+          return
+        case 'pane.balance':
+          paneStore.balanceSplits()
+          toast('已均分窗格比例')
+          return
+        case 'mode.resize':
+          keybindingsStore.pushMode(RESIZE_KEY_MODE)
+          return
+        case 'pane.float':
+        case 'leader.float':
+          paneStore.floatGroup(gid)
+          return
+        case 'pane.float.minimize':
+          paneStore.toggleMinimizeFloatingPane()
+          return
+        case 'pane.close':
+        case 'leader.close':
+          if (s.mainMode === 'workbench') {
+            requestCloseGroupWithGuard(gid)
+          }
+          return
+        case 'pane.undo_close':
+          void restoreLatestUndoable()
+          return
+        case 'nav.back':
+          paneStore.navigateBack()
+          return
+        case 'nav.forward':
+          paneStore.navigateForward()
+          return
+        case 'workspace.prev':
+        case 'workspace.next':
+          if (s.mainMode === 'workbench' && s.workspaceOrder.length > 1) {
+            const curIdx = s.workspaceOrder.indexOf(s.activeWorkspaceId)
+            const baseIdx = curIdx >= 0 ? curIdx : 0
+            const nextIdx =
+              (baseIdx + (commandId === 'workspace.prev' ? -1 : 1) + s.workspaceOrder.length) %
+              s.workspaceOrder.length
+            paneStore.activateWorkspace(s.workspaceOrder[nextIdx])
+          }
+          return
+        case 'session.toggle_mode':
+          if (s.mainMode === 'workbench' && activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')) {
+            const liveSess = rosterRef.current?.sessions?.find(
+              (x) => x.node_ip === activeTab.node_ip && x.name === activeTab.name,
+            )
+            const runtimeKind = liveSess?.runtime || activeTab.runtime
+            const provider = liveSess?.provider || activeTab.provider
+            if (runtimeKind !== 'structured' && !isTerminalOnlyProvider(provider)) {
+              paneStore.setTabMode(activeTab.id, activeTab.kind === 'chat' ? 'terminal' : 'chat')
+            }
+          }
+          return
+        case 'session.mark_unread':
+          if (activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')) {
+            const sk = `${activeTab.node_ip}/${activeTab.name}`
+            const unread = activityStore.toggleUnread(sk)
+            toast(unread ? '已标记为未读' : '已取消未读标记', { description: activeTab.label || activeTab.name })
+          }
+          return
+        case 'term.find':
+          if (activeTab?.kind === 'terminal') {
+            window.dispatchEvent(
+              new CustomEvent('kore:term-search-open', { detail: { winId: activeTab.id } }),
+            )
+          }
+          return
+        case 'term.copy_mode':
+          if (activeTab?.kind === 'terminal') {
+            window.dispatchEvent(
+              new CustomEvent('kore:term-copy-mode-toggle', { detail: { winId: activeTab.id } }),
+            )
+          }
+          return
+        case 'leader.new_session':
+          openLaunch('new')
+          return
+      }
+    }
+
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing) return
       const inEditable = isEditableOrTerminalTarget(e.target)
-      const key = e.key.toLowerCase()
 
-      // Alt+1..9 and Alt+W are safe even while focused in inputs or xterm
+      // Alt+1..9 quick workspace switch (safe everywhere)
       if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
         const digitMatch = /^Digit([1-9])$/.exec(e.code)
         const digit = digitMatch
@@ -97,109 +592,36 @@ function Shell() {
           }
           return
         }
-
-        if (e.code === 'KeyW' || key === 'w') {
-          const s = paneStore.get()
-          if (s.mainMode === 'workbench') {
-            const gid = paneStore.activeGroupId()
-            const g = s.groups[gid]
-            if (g?.activeTabId) {
-              e.preventDefault()
-              paneStore.closeTab(gid, g.activeTabId)
-            }
-          }
-          return
-        }
-        return
       }
 
-      // Bare `?` opens shortcuts cheatsheet when not typing in an input or terminal
-      if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key === '?') {
-        if (!inEditable) {
-          e.preventDefault()
-          setShortcutsOpen((v) => !v)
-        }
-        return
-      }
-
-      const mod = e.metaKey || e.ctrlKey
-      if (!mod || e.altKey) return
-
-      // ⌘/ (safe everywhere) or Ctrl+/ (outside editable/xterm) -> toggle ShortcutsDialog
-      if (!e.shiftKey && (e.key === '/' || e.code === 'Slash')) {
-        if (e.metaKey || !inEditable) {
-          e.preventDefault()
-          setShortcutsOpen((v) => !v)
-        }
-        return
-      }
-
-      // ⌘⇧[ / ⌘⇧] (Meta safe everywhere; Ctrl+Shift guarded outside editable/xterm) -> prev / next tab
-      if (e.shiftKey) {
-        const isPrevBracket = e.code === 'BracketLeft' || e.key === '[' || e.key === '{'
-        const isNextBracket = e.code === 'BracketRight' || e.key === ']' || e.key === '}'
-        if (isPrevBracket || isNextBracket) {
-          if (e.metaKey || !inEditable) {
-            const s = paneStore.get()
-            if (s.mainMode === 'workbench' && s.workspaceOrder.length > 1) {
-              const curIdx = s.workspaceOrder.indexOf(s.activeWorkspaceId)
-              const baseIdx = curIdx >= 0 ? curIdx : 0
-              const nextIdx =
-                (baseIdx + (isPrevBracket ? -1 : 1) + s.workspaceOrder.length) %
-                s.workspaceOrder.length
-              e.preventDefault()
-              paneStore.activateWorkspace(s.workspaceOrder[nextIdx])
-            }
-          }
-          return
-        }
-
-        // ⌘⇧M / Ctrl+Shift+M -> toggle Chat | Terminal mode in-place on active session tab
-        if (e.code === 'KeyM' || key === 'm') {
-          if (!inEditable) {
-            const s = paneStore.get()
-            if (s.mainMode === 'workbench') {
-              const tab = paneStore.activeTab()
-              if (tab && (tab.kind === 'chat' || tab.kind === 'terminal')) {
-                const liveSess = rosterRef.current?.sessions?.find(
-                  (x) => x.node_ip === tab.node_ip && x.name === tab.name,
-                )
-                const runtime = liveSess?.runtime || tab.runtime
-                const provider = liveSess?.provider || tab.provider
-                if (runtime !== 'structured' && !isTerminalOnlyProvider(provider)) {
-                  e.preventDefault()
-                  paneStore.setTabMode(tab.id, tab.kind === 'chat' ? 'terminal' : 'chat')
-                }
-              }
-            }
-          }
-          return
-        }
-        return
-      }
-
-      // Workspace sidebar shortcut: ⌘B
-      if (key === 'b') {
+      // Bare `?` opens shortcuts cheatsheet outside inputs/xterm
+      if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key === '?' && !inEditable) {
         e.preventDefault()
-        if (paneStore.get().mainMode === 'overview') {
-          paneStore.setMainMode('workbench')
-          paneStore.setLeftOpen(true)
-        } else {
-          paneStore.toggleLeft()
-        }
+        setShortcutsOpen((v) => !v)
+        return
+      }
+
+      const res = keybindingsStore.matchKeyEvent(e, inEditable)
+      if (!res.matched) return
+
+      // Special guard for `term.find` (⌘F): only intercept if active tab is terminal;
+      // let ChatView handle its own ⌘F ThreadFindBar otherwise.
+      if (res.commandId === 'term.find') {
+        const activeTab = paneStore.activeTab()
+        if (!activeTab || activeTab.kind !== 'terminal') return
+      }
+
+      e.preventDefault()
+      if (res.commandId) {
+        executeCommand(res.commandId)
       }
     }
-    const onOpenShortcuts = () => setShortcutsOpen(true)
-    document.addEventListener('keydown', onKey)
-    window.addEventListener('kore:open-shortcuts-dialog', onOpenShortcuts)
-    return () => {
-      document.removeEventListener('keydown', onKey)
-      window.removeEventListener('kore:open-shortcuts-dialog', onOpenShortcuts)
-    }
-  }, [])
 
-  // Keep all workspaces in sync with live cluster reality: prune killed sessions across every
-  // workspace, refresh live cwd/labels, and auto-seed workspaces for active persistent sessions.
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [requestCloseGroupWithGuard, restoreLatestUndoable, triggerQuickLook])
+
+  // Sync live cluster roster into workspaces
   useEffect(() => {
     if (!roster || roster.ok === false) return
     const prefix = roster.prefix || 'kore-'
@@ -209,7 +631,7 @@ function Shell() {
     paneStore.syncRoster(roster.sessions || [], reachable, labels, prefix, nodes)
   }, [roster])
 
-  // Deep link `?session=<node_ip>/<name>` (used by server-side Infoflow/Bark/Webhook alerts)
+  // Deep link `?session=<node_ip>/<name>`
   const deepLinkHandledRef = useRef(false)
   useEffect(() => {
     if (deepLinkHandledRef.current || !roster || roster.ok === false) return
@@ -245,7 +667,7 @@ function Shell() {
     history.replaceState(null, '', nextUrl)
   }, [roster])
 
-  // Clear the one-shot "done" reminder for any session currently visible in a pane.
+  // Clear one-shot "done" reminder for visible sessions
   useEffect(() => {
     if (!roster || roster.ok === false) return
     const vis = paneStore.visibleSessionKeys()
@@ -295,7 +717,9 @@ function Shell() {
         ? `版本与集群状态 · ${versionLabel}`
         : '版本与集群状态'
 
-  // Single source of truth for all global dialogs across Workbench and Overview.
+  const latestUndo = activeUndoEntries[0] ?? null
+  const latestUndoRemain = latestUndo ? Math.max(0, Math.ceil(latestUndo.expires_at - undoNowSec)) : 0
+
   const globalDialogs = (
     <>
       <LaunchDialog roster={roster} onAdopted={refresh} />
@@ -303,6 +727,94 @@ function Shell() {
       <CommandPalette />
       <ShortcutsDialog open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
       <SettingsDialog />
+      <ActivityModeDrawer
+        open={activityOpen}
+        onOpenChange={setActivityOpen}
+        initialFilter={activityFilter}
+      />
+      <FloatingPanesLayer />
+      <QuickTerminalOverlay
+        open={quickTermOpen}
+        onOpenChange={setQuickTermOpen}
+        preferredNodeIp={quickTermNodeIp}
+      />
+      <PathBrowserDialog
+        open={pathBrowserOpen}
+        mode={pathBrowserMode}
+        onOpenChange={setPathBrowserOpen}
+        onQuickLook={(target) => setQuickLookTarget(target)}
+      />
+      <QuickLookModal target={quickLookTarget} onClose={() => setQuickLookTarget(null)} />
+      <WhichKeyHud />
+      <UiPromptModal />
+      <HostManagerModal open={hostManagerOpen} onOpenChange={setHostManagerOpen} />
+      <BusyCloseDialog
+        open={Boolean(busyCloseState)}
+        title={busyCloseState?.title || '关闭活跃窗格？'}
+        items={busyCloseState?.items || []}
+        onCancel={() => setBusyCloseState(null)}
+        onConfirmClose={() => {
+          if (busyCloseState) executeCloseGroup(busyCloseState.groupId)
+          setBusyCloseState(null)
+        }}
+        onJumpToItem={(item) => {
+          setBusyCloseState(null)
+          jumpToSessionKey(item.sessionKey)
+        }}
+      />
+
+      {/* REX-47: Floating Undo-Close countdown banner */}
+      {latestUndo && latestUndoRemain > 0 && (
+        <div
+          role="status"
+          className="fixed bottom-4 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2.5 rounded-full border border-border/80 bg-popover/96 py-1.5 pr-2 pl-3.5 text-xs text-popover-foreground shadow-[0_12px_32px_-10px_rgba(0,0,0,0.55)] backdrop-blur-md dark:border-white/[0.12]"
+        >
+          <Undo2 className="size-3.5 text-[var(--claude)]" />
+          <span className="max-w-[200px] truncate">
+            已软关闭「{latestUndo.label || latestUndo.name}」
+          </span>
+          <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+            {latestUndoRemain}s
+          </span>
+          <button
+            type="button"
+            onClick={() => void restoreLatestUndoable(latestUndo.undo_id)}
+            className="rounded-full bg-foreground px-2.5 py-0.5 text-[11px] font-medium text-background transition-opacity hover:opacity-90"
+          >
+            撤销关闭 (⌘⇧T)
+          </button>
+        </div>
+      )}
+
+      {/* Remote OAuth / open_url persistent action pill if present */}
+      {runtime.lastOpenUrl && (
+        <div className="fixed top-3 right-4 z-45 flex max-w-[380px] items-center gap-2 rounded-full border border-border/80 bg-popover/96 py-1.5 pr-2 pl-3 text-xs shadow-xl backdrop-blur-md">
+          <ExternalLink className="size-3.5 shrink-0 text-[var(--info)]" />
+          <span className="min-w-0 flex-1 truncate font-mono text-[11px]">
+            {runtime.lastOpenUrl.url}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              if (runtime.lastOpenUrl) {
+                window.open(runtime.lastOpenUrl.url, '_blank', 'noopener')
+                clientRuntime.clearLastOpenUrl()
+              }
+            }}
+            className="rounded-full bg-[var(--info)] px-2.5 py-0.5 text-[11px] font-medium text-white"
+          >
+            打开
+          </button>
+          <button
+            type="button"
+            onClick={() => clientRuntime.clearLastOpenUrl()}
+            aria-label="关闭链接提示"
+            className="text-muted-foreground hover:text-foreground p-0.5"
+          >
+            <X className="size-3" />
+          </button>
+        </div>
+      )}
     </>
   )
 
@@ -316,10 +828,6 @@ function Shell() {
     return (
       <>
         <div className="bg-[var(--app-canvas)] flex h-dvh w-screen flex-col overflow-hidden">
-          {/* Mobile navigation stack:
-              - Home (mainMode === 'overview') toggles seamlessly between Sidebar-style Projects tree
-                and Cluster Overview via a unified [项目 | 总览] header switcher
-              - Session view (mainMode === 'workbench') owns its 52px header ([← Title] ... [··· 对话|终端]) */}
           <main className="relative min-h-0 flex-1 overflow-hidden">
             {pane.mainMode === 'overview' ? (
               mobileHomeTab === 'overview' ? (
@@ -333,6 +841,8 @@ function Shell() {
                   mobileHome
                   onOpenOverview={() => setMobileHomeTab('overview')}
                   onOpenShortcuts={() => setShortcutsOpen(true)}
+                  onOpenActivity={() => setActivityOpen(true)}
+                  onOpenHostManager={() => setHostManagerOpen(true)}
                 />
               )
             ) : (
@@ -343,7 +853,6 @@ function Shell() {
             )}
           </main>
 
-          {/* Optional slide-over SessionSidebar drawer (reachable from session `···` menu) */}
           {mobileMenuOpen && (
             <div
               className="fixed inset-0 z-40 flex bg-black/60 backdrop-blur-[2px]"
@@ -361,6 +870,8 @@ function Shell() {
                     paneStore.setMainMode('overview')
                   }}
                   onOpenShortcuts={() => setShortcutsOpen(true)}
+                  onOpenActivity={() => setActivityOpen(true)}
+                  onOpenHostManager={() => setHostManagerOpen(true)}
                 />
                 <button
                   type="button"
@@ -379,20 +890,72 @@ function Shell() {
     )
   }
 
-  // Unified single-shell desktop layout: persistent left sidebar stays anchored across both
-  // Workbench and Overview (T3 Code / Linear spatial consistency — no jumping chrome).
+  // REX-42: 4-position dockable chrome (left / right / top / bottom) + Always / Hover / Hidden visibility
+  const dock = pane.dockPosition
+  const chromeVisible =
+    peekChrome ||
+    (pane.chromeVisibility === 'always' && pane.leftOpen) ||
+    (pane.chromeVisibility === 'hover' && hoverChromeOpen)
+
+  const sidebarEl = chromeVisible ? (
+    <div
+      onMouseLeave={() => {
+        if (pane.chromeVisibility === 'hover') setHoverChromeOpen(false)
+      }}
+      className={cn(
+        'flex shrink-0',
+        dock === 'top' || dock === 'bottom' ? 'w-full' : 'h-full',
+      )}
+    >
+      <SessionSidebar
+        altHeld={altHeld}
+        dockPosition={dock}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
+        onOpenActivity={() => setActivityOpen(true)}
+        onOpenHostManager={() => setHostManagerOpen(true)}
+      />
+    </div>
+  ) : null
+
+  const shellFlexDir =
+    dock === 'top'
+      ? 'flex-col'
+      : dock === 'bottom'
+        ? 'flex-col-reverse'
+        : dock === 'right'
+          ? 'flex-row-reverse'
+          : 'flex-row'
+
   return (
     <>
-      <div className="bg-[var(--app-canvas)] flex h-dvh w-screen overflow-hidden">
-        {pane.leftOpen ? (
-          <SessionSidebar onOpenShortcuts={() => setShortcutsOpen(true)} />
-        ) : (
+      <div className={cn('bg-[var(--app-canvas)] relative flex h-dvh w-screen overflow-hidden', shellFlexDir)}>
+        {/* Hover edge sensor when chromeVisibility === 'hover' */}
+        {pane.chromeVisibility === 'hover' && !hoverChromeOpen && (
+          <div
+            onMouseEnter={() => setHoverChromeOpen(true)}
+            aria-hidden
+            className={cn(
+              'fixed z-30',
+              dock === 'left' && 'top-0 bottom-0 left-0 w-2',
+              dock === 'right' && 'top-0 right-0 bottom-0 w-2',
+              dock === 'top' && 'top-0 right-0 left-0 h-2',
+              dock === 'bottom' && 'right-0 bottom-0 left-0 h-2',
+            )}
+          />
+        )}
+
+        {sidebarEl}
+
+        {!chromeVisible && (
           <div className="fixed top-[4px] left-2.5 z-20 flex h-8 items-center gap-1">
-            <Hint label="展开左侧栏 (⌘B)" side="bottom">
+            <Hint label="展开工作区栏 (⌘B)" side="bottom">
               <button
                 type="button"
-                onClick={() => paneStore.setLeftOpen(true)}
-                aria-label="展开左侧会话栏"
+                onClick={() => {
+                  paneStore.setChromeVisibility('always')
+                  paneStore.setLeftOpen(true)
+                }}
+                aria-label="展开工作区栏"
                 className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-8 items-center justify-center rounded-lg transition-colors"
               >
                 <PanelLeft className="size-4" />
@@ -419,13 +982,14 @@ function Shell() {
             )}
           </div>
         )}
+
         <main className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
           {pane.mainMode === 'overview' ? (
             <>
               <header
                 className={cn(
                   'flex h-[var(--chrome-header-h)] shrink-0 items-center justify-between bg-transparent pr-3 select-none',
-                  pane.leftOpen ? 'pl-2' : 'pl-[84px]',
+                  chromeVisible && dock === 'left' ? 'pl-2' : 'pl-[84px]',
                 )}
               >
                 <div className="flex items-center gap-2">
@@ -436,7 +1000,7 @@ function Shell() {
                   <Hint label="命令面板" shortcut="⌘K" side="bottom">
                     <button
                       type="button"
-                      onClick={openCommandPalette}
+                      onClick={() => openCommandPalette('all')}
                       aria-label="打开命令面板"
                       className="text-muted-foreground hover:bg-accent hover:text-foreground border-border/60 inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs transition-colors"
                     >
@@ -460,7 +1024,7 @@ function Shell() {
               <div
                 className={cn(
                   'agy-inset-card bg-card relative mr-2 mb-2 min-h-0 flex-1 overflow-hidden rounded-[12px]',
-                  !pane.leftOpen && 'ml-2',
+                  (!chromeVisible || dock !== 'left') && 'ml-2',
                 )}
               >
                 <Overview onOpen={openSession} />

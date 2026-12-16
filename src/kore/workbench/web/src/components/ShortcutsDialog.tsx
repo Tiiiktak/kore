@@ -1,4 +1,10 @@
-import { Keyboard } from 'lucide-react'
+// REX-44: Interactive 3-Layer Shortcuts Dialog (Default < Server < User Override)
+// with inline keystroke recorder, Key Sequences & Key Modes reference, and one-click reset.
+
+import { useEffect, useMemo, useState } from 'react'
+import { Keyboard, RotateCcw, Search } from 'lucide-react'
+import { toast } from 'sonner'
+import { Button } from '@/components/ui/button'
 import {
   Dialog,
   DialogContent,
@@ -6,37 +12,21 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-
-interface ShortcutRow {
-  label: string
-  keys: string[][]
-}
-
-interface ShortcutSection {
-  title: string
-  rows: ShortcutRow[]
-}
-
-function isMacPlatform(): boolean {
-  if (typeof navigator === 'undefined') return true
-  return /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)
-}
+import {
+  eventToChords,
+  formatChordForDisplay,
+  isMacPlatform,
+  keybindingsStore,
+  useKeybindings,
+  type ResolvedBinding,
+} from '@/lib/keybindings'
+import { cn } from '@/lib/utils'
 
 function KeyCap({ children }: { children: string }) {
   return (
     <kbd className="inline-flex h-5.5 min-w-5.5 items-center justify-center rounded-md border border-border/75 bg-foreground/[0.05] px-1.5 font-mono text-[10.5px] font-medium leading-none text-foreground/90 dark:border-white/[0.1] dark:bg-white/[0.08]">
       {children}
     </kbd>
-  )
-}
-
-function KeyCombo({ combo }: { combo: string[] }) {
-  return (
-    <span className="inline-flex items-center gap-0.5">
-      {combo.map((k, idx) => (
-        <KeyCap key={`${k}-${idx}`}>{k}</KeyCap>
-      ))}
-    </span>
   )
 }
 
@@ -47,89 +37,171 @@ export function ShortcutsDialog({
   open: boolean
   onOpenChange: (open: boolean) => void
 }) {
+  const kb = useKeybindings()
+  const [filter, setFilter] = useState('')
+  const [recordingId, setRecordingId] = useState<string | null>(null)
   const mod = isMacPlatform() ? '⌘' : 'Ctrl'
-  const shift = isMacPlatform() ? '⇧' : 'Shift'
 
-  const sections: ShortcutSection[] = [
-    {
-      title: '工作台与面板',
-      rows: [
-        { label: '命令面板', keys: [[mod, 'K']] },
-        { label: '快捷键说明', keys: [[mod, '/'], ['?']] },
-        { label: '切换左侧会话栏', keys: [[mod, 'B']] },
-      ],
-    },
-    {
-      title: '工作区与面板',
-      rows: [
-        { label: '切换到第 1–9 个工作区', keys: [['Alt', '1–9']] },
-        { label: '上一个 / 下一个工作区', keys: [[mod, shift, '['], [mod, shift, ']']] },
-        { label: '关闭当前面板', keys: [['Alt', 'W']] },
-        { label: '切换对话 / 终端视图', keys: [[mod, shift, 'M']] },
-      ],
-    },
-    {
-      title: '对话输入与导航',
-      rows: [
-        { label: '发送消息（运行中则加入队列）', keys: [['Enter']] },
-        { label: '运行中立即插话发送 (Steer)', keys: [[mod, 'Enter']] },
-        { label: '换行', keys: [[shift, 'Enter']] },
-        { label: '引用工作区文件', keys: [['@']] },
-        { label: '在本会话中搜索', keys: [[mod, 'F']] },
-        { label: '回溯最近发送的历史消息', keys: [['↑'], ['↓']] },
-        { label: '取消弹层 / 关闭弹窗', keys: [['Esc']] },
-      ],
-    },
-  ]
+  useEffect(() => {
+    if (!open) {
+      setRecordingId(null)
+      setFilter('')
+    }
+  }, [open])
+
+  // Inline keystroke recorder for rebinding any command
+  useEffect(() => {
+    if (!recordingId) return
+    const onKey = (e: KeyboardEvent) => {
+      e.preventDefault()
+      e.stopPropagation()
+      if (e.key === 'Escape' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        setRecordingId(null)
+        return
+      }
+      if (e.key === 'Backspace' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        keybindingsStore.unbindCommand(recordingId)
+        toast('已取消绑定')
+        setRecordingId(null)
+        return
+      }
+      const chords = eventToChords(e)
+      if (!chords) return
+      keybindingsStore.setUserBinding(recordingId, chords.logical)
+      toast.success('快捷键已更新', { description: formatChordForDisplay(chords.logical) })
+      setRecordingId(null)
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [recordingId])
+
+  const sections = useMemo(() => {
+    const resolved = keybindingsStore.listResolved()
+    const q = filter.trim().toLowerCase()
+    const filtered = q
+      ? resolved.filter((r) =>
+          `${r.def.label} ${r.def.id} ${r.def.category} ${r.binding}`.toLowerCase().includes(q),
+        )
+      : resolved
+    const map = new Map<string, ResolvedBinding[]>()
+    for (const r of filtered) {
+      const arr = map.get(r.def.category) || []
+      arr.push(r)
+      map.set(r.def.category, arr)
+    }
+    return Array.from(map.entries()).map(([title, rows]) => ({ title, rows }))
+  }, [kb.version, filter])
+
+  const hasCustom = Object.keys(kb.userOverrides).length > 0
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="gap-0 overflow-hidden p-0 sm:max-w-[560px]">
-        <DialogHeader className="border-b px-5 py-4">
-          <DialogTitle className="flex items-center gap-2 text-[15px]">
-            <Keyboard className="size-4 text-muted-foreground" />
-            <span>快捷键说明</span>
+      <DialogContent className="gap-0 overflow-hidden p-0 sm:max-w-[660px]">
+        <DialogHeader className="border-b px-5 py-3.5">
+          <DialogTitle className="flex items-center justify-between gap-2 text-[15px]">
+            <span className="flex items-center gap-2">
+              <Keyboard className="size-4 text-muted-foreground" />
+              <span>快捷键与按键模式</span>
+            </span>
+            {hasCustom && (
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-7 rounded-full text-xs text-muted-foreground"
+                onClick={() => {
+                  keybindingsStore.resetAllUserBindings()
+                  toast('已恢复全部默认快捷键')
+                }}
+              >
+                <RotateCcw className="size-3" />
+                <span>恢复默认</span>
+              </Button>
+            )}
           </DialogTitle>
           <DialogDescription className="text-xs">
-            键盘优先的工作台导航与会话操作（在终端或输入框内会自动保护输入焦点）
+            三层优先级（默认 &lt; 服务端 &lt; 用户自定义）· 点击任意快捷键即可原地录键改绑，或在命令面板中按 {mod}↵ 改键
           </DialogDescription>
         </DialogHeader>
 
-        <div className="scrollbar-sleek grid max-h-[66vh] grid-cols-1 gap-x-6 gap-y-5 overflow-y-auto px-5 py-4 sm:grid-cols-2">
+        <div className="border-b border-border/50 px-5 py-2">
+          <div className="flex h-8 items-center gap-2 rounded-full bg-foreground/[0.04] px-3">
+            <Search className="size-3.5 text-muted-foreground" />
+            <input
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              placeholder="搜索命令或快捷键…"
+              className="min-w-0 flex-1 bg-transparent text-xs outline-none"
+            />
+          </div>
+        </div>
+
+        <div className="scrollbar-sleek grid max-h-[60vh] grid-cols-1 gap-x-6 gap-y-5 overflow-y-auto px-5 py-4 sm:grid-cols-2">
           {sections.map((section) => (
-            <section
-              key={section.title}
-              className={section.title === '对话输入与导航' ? 'sm:col-span-2' : undefined}
-            >
+            <section key={section.title}>
               <h3 className="mb-2 text-[11px] font-medium tracking-wide text-muted-foreground">
                 {section.title}
               </h3>
               <div className="flex flex-col divide-y divide-border/50">
-                {section.rows.map((row) => (
-                  <div
-                    key={row.label}
-                    className="flex min-h-8 items-center justify-between gap-3 py-1.5"
-                  >
-                    <span className="text-xs text-foreground/90">{row.label}</span>
-                    <span className="flex shrink-0 items-center gap-1.5">
-                      {row.keys.map((combo, idx) => (
-                        <span key={idx} className="inline-flex items-center gap-1.5">
-                          {idx > 0 && (
-                            <span className="text-[10px] text-muted-foreground/70">/</span>
-                          )}
-                          <KeyCombo combo={combo} />
+                {section.rows.map((row) => {
+                  const isRec = recordingId === row.def.id
+                  return (
+                    <div
+                      key={row.def.id}
+                      className="flex min-h-8.5 items-center justify-between gap-2 py-1.5"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <span className="block truncate text-xs text-foreground/90">
+                          {row.def.label}
                         </span>
-                      ))}
-                    </span>
-                  </div>
-                ))}
+                        {row.source !== 'default' && (
+                          <span className="text-[10px] text-[var(--claude)]">
+                            {row.source === 'user' ? '自定义' : '服务端'}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setRecordingId(isRec ? null : row.def.id)}
+                          title="点击录键改绑（Backspace 清除，Esc 取消）"
+                          className={cn(
+                            'inline-flex items-center gap-1 rounded-md px-1 py-0.5 transition-colors hover:bg-foreground/[0.07]',
+                            isRec && 'ring-1 ring-[var(--claude)] bg-[var(--claude)]/10',
+                          )}
+                        >
+                          {isRec ? (
+                            <span className="px-1 font-mono text-[10.5px] font-medium text-[var(--claude)]">
+                              请按键…
+                            </span>
+                          ) : row.binding ? (
+                            <KeyCap>{formatChordForDisplay(row.binding)}</KeyCap>
+                          ) : (
+                            <span className="px-1 text-[10.5px] text-muted-foreground">未绑定</span>
+                          )}
+                        </button>
+                        {row.source === 'user' && (
+                          <button
+                            type="button"
+                            onClick={() => keybindingsStore.resetUserBinding(row.def.id)}
+                            title="恢复默认"
+                            className="text-muted-foreground hover:text-foreground p-0.5"
+                          >
+                            <RotateCcw className="size-3" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )
+                })}
               </div>
             </section>
           ))}
         </div>
 
         <div className="flex items-center justify-between border-t border-border/60 bg-foreground/[0.02] px-5 py-2.5 text-[11px] text-muted-foreground dark:border-white/[0.07] dark:bg-white/[0.02]">
-          <span>在非输入区域按 ? 或 {mod}/ 可随时呼出</span>
+          <span>
+            按住 <KeyCap>Alt</KeyCap> 浮现工作区 1–9 键帽 · 按 <KeyCap>⌃B</KeyCap> 呼出 Which-Key 多键和弦
+          </span>
           <span className="inline-flex items-center gap-1">
             <KeyCap>Esc</KeyCap>
             <span>关闭</span>

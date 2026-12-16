@@ -1,7 +1,9 @@
 import { useSyncExternalStore } from 'react'
-import { kPost } from '@/lib/api'
+import { kLayoutSave, kPost, type LayoutSyncPayload } from '@/lib/api'
+import { keybindingsStore } from '@/lib/keybindings'
 import { nodeName as nodeNameOf, sessName, stripPrefix, type NodeView } from '@/lib/kore'
 import { normalizeProjectPath } from '@/lib/projects'
+import { kwsClientId, kwsSendControl, rexTermSettings } from '@/lib/rex-term-bridge'
 import { isTerminalOnlyProvider } from '@/lib/runtime/client-runtime'
 import {
   getLastSessionView,
@@ -14,6 +16,7 @@ import { normUrl } from '@/lib/wm/web'
 import type { Labels, Session } from '@/lib/types'
 import {
   collectGroupIds,
+  computeGroupRects,
   hasGroup,
   insertGroupSplit,
   listGroupIds,
@@ -22,7 +25,13 @@ import {
 } from './tree'
 import type {
   ChatPaneTab,
+  ChromeVisibility,
+  DockPosition,
   DropZone,
+  FillProgramColorsMode,
+  FloatingCorner,
+  FloatingPaneItem,
+  LayoutDensity,
   MainShellMode,
   NewPaneTab,
   PaneSplitNode,
@@ -49,6 +58,98 @@ const listeners = new Set<() => void>()
 // Short-lived protection for freshly spawned sessions so an in-flight stale roster response
 // doesn't immediately prune the pane before the next cluster scan includes it.
 const protectedSessions = new Map<string, number>()
+
+// Browser-style focus navigation history stack (⌥⌘[ / ⌥⌘])
+interface FocusHistEntry {
+  workspaceId: string
+  groupId: string
+}
+const focusHistory: FocusHistEntry[] = []
+let focusHistoryIdx = -1
+let suppressHistoryPush = false
+
+// Server /api/kore/layout sync state
+let layoutRevision = 0
+let layoutSyncTimer: ReturnType<typeof setTimeout> | null = null
+let applyingRemoteLayout = false
+let floatZCounter = 40
+
+const VALID_DOCKS = new Set<DockPosition>(['left', 'right', 'top', 'bottom'])
+const VALID_VIS = new Set<ChromeVisibility>(['always', 'hover', 'hidden'])
+const VALID_DENSITY = new Set<LayoutDensity>(['comfortable', 'compact'])
+const VALID_FILL = new Set<FillProgramColorsMode>(['off', 'auto', 'always'])
+const VALID_CORNERS = new Set<FloatingCorner>([
+  'top-left',
+  'top-right',
+  'bottom-left',
+  'bottom-right',
+])
+
+function recordFocusHistory(workspaceId: string, groupId: string): void {
+  if (suppressHistoryPush || !workspaceId || !groupId) return
+  const cur = focusHistoryIdx >= 0 ? focusHistory[focusHistoryIdx] : null
+  if (cur && cur.workspaceId === workspaceId && cur.groupId === groupId) return
+  focusHistory.splice(focusHistoryIdx + 1)
+  focusHistory.push({ workspaceId, groupId })
+  if (focusHistory.length > 60) {
+    focusHistory.shift()
+  }
+  focusHistoryIdx = focusHistory.length - 1
+}
+
+function balanceSplitTree(node: PaneSplitNode): PaneSplitNode {
+  if (node.type === 'group') return node
+  return {
+    ...node,
+    ratio: 0.5,
+    a: balanceSplitTree(node.a),
+    b: balanceSplitTree(node.b),
+  }
+}
+
+function findAncestorSplitForGroup(
+  node: PaneSplitNode,
+  groupId: string,
+  wantDir: SplitDir,
+): { splitId: string; ratio: number; inFirstBranch: boolean } | null {
+  if (node.type === 'group') return null
+  const inA = hasGroup(node.a, groupId)
+  const inB = !inA && hasGroup(node.b, groupId)
+  if (!inA && !inB) return null
+  const deeper = findAncestorSplitForGroup(inA ? node.a : node.b, groupId, wantDir)
+  if (deeper) return deeper
+  if (node.dir === wantDir) {
+    return { splitId: node.id, ratio: node.ratio, inFirstBranch: inA }
+  }
+  return null
+}
+
+function sanitizeFloatingPanes(raw: unknown, bump: (id: string) => void): FloatingPaneItem[] {
+  if (!Array.isArray(raw)) return []
+  const out: FloatingPaneItem[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const r = item as Record<string, unknown>
+    const tab = sanitizeTab(r.tab)
+    if (!tab || typeof r.id !== 'string' || !r.id) continue
+    bump(r.id)
+    bump(tab.id)
+    out.push({
+      id: r.id,
+      tab,
+      x: typeof r.x === 'number' && Number.isFinite(r.x) ? r.x : 80,
+      y: typeof r.y === 'number' && Number.isFinite(r.y) ? r.y : 72,
+      w: typeof r.w === 'number' && Number.isFinite(r.w) ? Math.max(320, r.w) : 620,
+      h: typeof r.h === 'number' && Number.isFinite(r.h) ? Math.max(220, r.h) : 420,
+      minimized: r.minimized === true,
+      corner: VALID_CORNERS.has(r.corner as FloatingCorner)
+        ? (r.corner as FloatingCorner)
+        : 'bottom-right',
+      zIndex: typeof r.zIndex === 'number' && Number.isFinite(r.zIndex) ? r.zIndex : ++floatZCounter,
+    })
+  }
+  return out
+}
 
 function uid(prefix: string): string {
   return prefix + seq++
@@ -107,6 +208,14 @@ function createInitialState(): PaneState {
     mainMode: 'workbench',
     leftOpen: true,
     leftWidth: DEFAULT_LEFT_WIDTH,
+    dockPosition: 'left',
+    chromeVisibility: 'always',
+    paneHeaderVisibility: 'always',
+    density: 'comfortable',
+    fillProgramColors: 'auto',
+    fillIncludeHeader: false,
+    floatingPanes: [],
+    pausedHosts: [],
   }
 }
 
@@ -331,6 +440,26 @@ function restoreState(): PaneState {
               typeof d.leftWidth === 'number' && Number.isFinite(d.leftWidth)
                 ? clamp(d.leftWidth, MIN_LEFT_WIDTH, MAX_LEFT_WIDTH)
                 : DEFAULT_LEFT_WIDTH,
+            dockPosition: VALID_DOCKS.has(d.dockPosition as DockPosition)
+              ? (d.dockPosition as DockPosition)
+              : 'left',
+            chromeVisibility: VALID_VIS.has(d.chromeVisibility as ChromeVisibility)
+              ? (d.chromeVisibility as ChromeVisibility)
+              : 'always',
+            paneHeaderVisibility: VALID_VIS.has(d.paneHeaderVisibility as ChromeVisibility)
+              ? (d.paneHeaderVisibility as ChromeVisibility)
+              : 'always',
+            density: VALID_DENSITY.has(d.density as LayoutDensity)
+              ? (d.density as LayoutDensity)
+              : 'comfortable',
+            fillProgramColors: VALID_FILL.has(d.fillProgramColors as FillProgramColorsMode)
+              ? (d.fillProgramColors as FillProgramColorsMode)
+              : 'auto',
+            fillIncludeHeader: d.fillIncludeHeader === true,
+            floatingPanes: sanitizeFloatingPanes(d.floatingPanes, bump),
+            pausedHosts: Array.isArray(d.pausedHosts)
+              ? d.pausedHosts.filter((x): x is string => typeof x === 'string')
+              : [],
           }
         }
       }
@@ -373,6 +502,14 @@ function restoreState(): PaneState {
             typeof d.leftWidth === 'number' && Number.isFinite(d.leftWidth)
               ? clamp(d.leftWidth, MIN_LEFT_WIDTH, MAX_LEFT_WIDTH)
               : DEFAULT_LEFT_WIDTH,
+          dockPosition: 'left',
+          chromeVisibility: 'always',
+          paneHeaderVisibility: 'always',
+          density: 'comfortable',
+          fillProgramColors: 'auto',
+          fillIncludeHeader: false,
+          floatingPanes: [],
+          pausedHosts: [],
         }
       }
     }
@@ -385,13 +522,65 @@ function restoreState(): PaneState {
 
 let state: PaneState = restoreState()
 
-function save() {
+function buildLayoutSyncPayload(s: PaneState): LayoutSyncPayload {
+  return {
+    workspaces: s.workspaces as unknown as Record<string, unknown>,
+    workspaceOrder: s.workspaceOrder,
+    activeWorkspaceId: s.activeWorkspaceId,
+    dockPosition: s.dockPosition,
+    chromeVisibility: s.chromeVisibility,
+    paneHeaderVisibility: s.paneHeaderVisibility,
+    density: s.density,
+    fillProgramColors: s.fillProgramColors,
+    fillIncludeHeader: s.fillIncludeHeader,
+    themeId: rexTermSettings.themeIdGet(),
+    keybindings: keybindingsStore.getSnapshot().userOverrides,
+    pausedHosts: s.pausedHosts,
+  }
+}
+
+function scheduleServerLayoutSync(): void {
+  if (applyingRemoteLayout) return
+  if (layoutSyncTimer) clearTimeout(layoutSyncTimer)
+  layoutSyncTimer = setTimeout(() => {
+    layoutSyncTimer = null
+    const payload = buildLayoutSyncPayload(state)
+    const clientId = kwsClientId()
+    const sentWs = kwsSendControl({
+      t: 'layout_sync',
+      revision: layoutRevision,
+      profile: 'default',
+      payload,
+      ...(clientId ? { client_id: clientId } : {}),
+    })
+    if (sentWs) return
+    void kLayoutSave(payload, layoutRevision, 'default', clientId || undefined)
+      .then((res) => {
+        if (res && typeof res.revision === 'number') {
+          layoutRevision = Math.max(layoutRevision, res.revision)
+        }
+      })
+      .catch(() => {
+        // Older v2 boards without /api/kore/layout stay silently localStorage-backed
+      })
+  }, 900)
+}
+
+function save(opts?: { skipServerSync?: boolean }) {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state))
   } catch {
     /* ignore storage quota / private mode errors */
   }
+  if (!opts?.skipServerSync) {
+    scheduleServerLayoutSync()
+  }
 }
+
+// Keep keybinding overrides synced with /api/kore/layout automatically
+keybindingsStore.onUserOverridesChange(() => {
+  scheduleServerLayoutSync()
+})
 
 function projectWorkspace(next: PaneState, wsId: string): PaneState {
   const ws = next.workspaces[wsId]
@@ -403,7 +592,12 @@ function projectWorkspace(next: PaneState, wsId: string): PaneState {
   }
 }
 
-function commit(next: PaneState, opts?: { skipSyncActive?: boolean }) {
+function commit(
+  next: PaneState,
+  opts?: { skipSyncActive?: boolean; skipServerSync?: boolean },
+) {
+  const prevWs = state.activeWorkspaceId
+  const prevGroup = state.focusedGroupId
   let final = next
   if (!opts?.skipSyncActive) {
     const activeWs = final.workspaces[final.activeWorkspaceId]
@@ -451,9 +645,16 @@ function commit(next: PaneState, opts?: { skipSyncActive?: boolean }) {
       }
     }
   }
+  if (
+    final.activeWorkspaceId &&
+    final.focusedGroupId &&
+    (final.activeWorkspaceId !== prevWs || final.focusedGroupId !== prevGroup || focusHistory.length === 0)
+  ) {
+    recordFocusHistory(final.activeWorkspaceId, final.focusedGroupId)
+  }
   state = final
   version++
-  save()
+  save({ skipServerSync: opts?.skipServerSync })
   for (const fn of listeners) fn()
 }
 
@@ -1738,6 +1939,392 @@ export const paneStore = {
     const next = clamp(w, MIN_LEFT_WIDTH, MAX_LEFT_WIDTH)
     if (state.leftWidth === next) return
     commit({ ...state, leftWidth: next }, { skipSyncActive: true })
+  },
+
+  // ---- REX-42: 4-position chrome, density & Fill-with-program-colors ----
+
+  setDockPosition(pos: DockPosition): void {
+    if (!VALID_DOCKS.has(pos) || state.dockPosition === pos) return
+    commit({ ...state, dockPosition: pos, leftOpen: true }, { skipSyncActive: true })
+  },
+
+  cycleDockPosition(): DockPosition {
+    const order: DockPosition[] = ['left', 'top', 'right', 'bottom']
+    const idx = order.indexOf(state.dockPosition)
+    const next = order[(idx + 1) % order.length]
+    this.setDockPosition(next)
+    return next
+  },
+
+  setChromeVisibility(vis: ChromeVisibility): void {
+    if (!VALID_VIS.has(vis) || state.chromeVisibility === vis) return
+    commit(
+      { ...state, chromeVisibility: vis, leftOpen: vis !== 'hidden' },
+      { skipSyncActive: true },
+    )
+  },
+
+  setPaneHeaderVisibility(vis: ChromeVisibility): void {
+    if (!VALID_VIS.has(vis) || state.paneHeaderVisibility === vis) return
+    commit({ ...state, paneHeaderVisibility: vis }, { skipSyncActive: true })
+  },
+
+  setDensity(density: LayoutDensity): void {
+    if (!VALID_DENSITY.has(density) || state.density === density) return
+    commit({ ...state, density }, { skipSyncActive: true })
+  },
+
+  setFillProgramColors(mode: FillProgramColorsMode): void {
+    if (!VALID_FILL.has(mode) || state.fillProgramColors === mode) return
+    commit({ ...state, fillProgramColors: mode }, { skipSyncActive: true })
+  },
+
+  setFillIncludeHeader(on: boolean): void {
+    if (state.fillIncludeHeader === on) return
+    commit({ ...state, fillIncludeHeader: on }, { skipSyncActive: true })
+  },
+
+  // ---- REX-50: Explicit Pause / Resume Host ----
+
+  toggleHostPaused(nodeIp: string): boolean {
+    if (!nodeIp) return false
+    const exists = state.pausedHosts.includes(nodeIp)
+    const next = exists
+      ? state.pausedHosts.filter((ip) => ip !== nodeIp)
+      : [...state.pausedHosts, nodeIp]
+    commit({ ...state, pausedHosts: next }, { skipSyncActive: true })
+    return !exists
+  },
+
+  isHostPaused(nodeIp: string): boolean {
+    return state.pausedHosts.includes(nodeIp)
+  },
+
+  // ---- REX-43: Keyboard Split Auto, Directional Focus, Ratio Resize, Balance & Focus History ----
+
+  splitAuto(groupId?: string, box?: { w: number; h: number }): string {
+    const targetId = resolveGroupId(state, groupId)
+    const w = box?.w || (typeof window !== 'undefined' ? window.innerWidth - state.leftWidth : 1200)
+    const h = box?.h || (typeof window !== 'undefined' ? window.innerHeight : 800)
+    const { rects } = computeGroupRects(state.root, 0, 0, Math.max(400, w), Math.max(300, h))
+    const rect = rects.find((r) => r.groupId === targetId)
+    const dir: SplitDir = rect ? (rect.w >= rect.h * 1.15 ? 'row' : 'col') : 'row'
+    return this.splitGroup(targetId, dir)
+  },
+
+  focusDirection(
+    dir: 'left' | 'right' | 'up' | 'down',
+    box?: { w: number; h: number },
+  ): string | null {
+    const ids = listGroupIds(state.root)
+    if (ids.length <= 1) return null
+    const w = box?.w || (typeof window !== 'undefined' ? window.innerWidth : 1200)
+    const h = box?.h || (typeof window !== 'undefined' ? window.innerHeight : 800)
+    const { rects } = computeGroupRects(state.root, 0, 0, Math.max(400, w), Math.max(300, h))
+    const curId = resolveGroupId(state)
+    const cur = rects.find((r) => r.groupId === curId)
+    if (!cur) return null
+    const cx = cur.x + cur.w / 2
+    const cy = cur.y + cur.h / 2
+
+    let bestId: string | null = null
+    let bestScore = Infinity
+
+    for (const r of rects) {
+      if (r.groupId === curId) continue
+      const rx = r.x + r.w / 2
+      const ry = r.y + r.h / 2
+      const dx = rx - cx
+      const dy = ry - cy
+      let primary = 0
+      let cross = 0
+      if (dir === 'left') {
+        if (dx >= -4) continue
+        primary = -dx
+        cross = Math.abs(dy)
+      } else if (dir === 'right') {
+        if (dx <= 4) continue
+        primary = dx
+        cross = Math.abs(dy)
+      } else if (dir === 'up') {
+        if (dy >= -4) continue
+        primary = -dy
+        cross = Math.abs(dx)
+      } else {
+        if (dy <= 4) continue
+        primary = dy
+        cross = Math.abs(dx)
+      }
+      const score = primary + cross * 2.2
+      if (score < bestScore) {
+        bestScore = score
+        bestId = r.groupId
+      }
+    }
+
+    if (bestId) {
+      this.focusGroup(bestId)
+    }
+    return bestId
+  },
+
+  resizeFocusedSplit(dir: 'left' | 'right' | 'up' | 'down', step = 0.05): boolean {
+    const curId = resolveGroupId(state)
+    const wantDir: SplitDir = dir === 'left' || dir === 'right' ? 'row' : 'col'
+    const anc = findAncestorSplitForGroup(state.root, curId, wantDir)
+    if (!anc) return false
+    const sign = dir === 'right' || dir === 'down' ? 1 : -1
+    const nextRatio = anc.ratio + sign * step
+    this.setSplitRatio(anc.splitId, nextRatio)
+    return true
+  },
+
+  balanceSplits(): void {
+    if (state.root.type === 'group') return
+    commit({ ...state, root: balanceSplitTree(state.root) })
+  },
+
+  canNavigateBack(): boolean {
+    return focusHistoryIdx > 0
+  },
+
+  canNavigateForward(): boolean {
+    return focusHistoryIdx >= 0 && focusHistoryIdx < focusHistory.length - 1
+  },
+
+  navigateBack(): boolean {
+    while (focusHistoryIdx > 0) {
+      focusHistoryIdx -= 1
+      const entry = focusHistory[focusHistoryIdx]
+      const ws = state.workspaces[entry.workspaceId]
+      if (!ws) continue
+      suppressHistoryPush = true
+      try {
+        this.activateWorkspace(entry.workspaceId)
+        if (state.groups[entry.groupId]) this.focusGroup(entry.groupId)
+      } finally {
+        suppressHistoryPush = false
+      }
+      return true
+    }
+    return false
+  },
+
+  navigateForward(): boolean {
+    while (focusHistoryIdx < focusHistory.length - 1) {
+      focusHistoryIdx += 1
+      const entry = focusHistory[focusHistoryIdx]
+      const ws = state.workspaces[entry.workspaceId]
+      if (!ws) continue
+      suppressHistoryPush = true
+      try {
+        this.activateWorkspace(entry.workspaceId)
+        if (state.groups[entry.groupId]) this.focusGroup(entry.groupId)
+      } finally {
+        suppressHistoryPush = false
+      }
+      return true
+    }
+    return false
+  },
+
+  // ---- REX-46: Floating Panes & Corner Capsules ----
+
+  floatGroup(groupId?: string): string | null {
+    const targetId = resolveGroupId(state, groupId)
+    const g = state.groups[targetId]
+    if (!g || !g.activeTabId) return null
+    const tab = state.tabs[g.activeTabId]
+    if (!tab) return null
+
+    const floatId = uid('flt')
+    const offset = (state.floatingPanes.length % 5) * 24
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 800
+    const w = Math.min(720, Math.max(420, Math.round(vw * 0.48)))
+    const h = Math.min(500, Math.max(300, Math.round(vh * 0.54)))
+    const item: FloatingPaneItem = {
+      id: floatId,
+      tab: { ...tab },
+      x: Math.max(24, Math.round((vw - w) / 2) + offset),
+      y: Math.max(48, Math.round((vh - h) / 2) + offset),
+      w,
+      h,
+      minimized: false,
+      corner: 'bottom-right',
+      zIndex: ++floatZCounter,
+    }
+
+    // Detach from split tree if multi-pane, otherwise leave workspace group empty so user can dock back
+    const ids = listGroupIds(state.root)
+    let nextRoot = state.root
+    const nextGroups = { ...state.groups }
+    const nextTabs = { ...state.tabs }
+    delete nextTabs[tab.id]
+    let nextFocused = state.focusedGroupId
+
+    if (ids.length > 1) {
+      const collapsed = removeGroupFromTree(state.root, targetId)
+      if (collapsed) {
+        nextRoot = collapsed
+        delete nextGroups[targetId]
+        const remaining = listGroupIds(nextRoot)
+        nextFocused = state.focusedGroupId === targetId ? remaining[0] : state.focusedGroupId
+      }
+    } else {
+      nextGroups[targetId] = { ...g, tabIds: [], activeTabId: null }
+    }
+
+    commit({
+      ...state,
+      root: nextRoot,
+      groups: nextGroups,
+      tabs: nextTabs,
+      focusedGroupId: nextFocused,
+      zoomedGroupId: normalizeZoom(nextRoot, state.zoomedGroupId === targetId ? null : state.zoomedGroupId),
+      floatingPanes: [...state.floatingPanes, item],
+    })
+    return floatId
+  },
+
+  openFloatingTab(tabSpec: NewPaneTab): string {
+    const tab = createTab(tabSpec)
+    const floatId = uid('flt')
+    const offset = (state.floatingPanes.length % 5) * 24
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 800
+    const w = Math.min(720, Math.max(420, Math.round(vw * 0.48)))
+    const h = Math.min(500, Math.max(300, Math.round(vh * 0.54)))
+    const item: FloatingPaneItem = {
+      id: floatId,
+      tab,
+      x: Math.max(24, Math.round((vw - w) / 2) + offset),
+      y: Math.max(48, Math.round((vh - h) / 2) + offset),
+      w,
+      h,
+      minimized: false,
+      corner: 'bottom-right',
+      zIndex: ++floatZCounter,
+    }
+    commit(
+      { ...state, floatingPanes: [...state.floatingPanes, item] },
+      { skipSyncActive: true },
+    )
+    return floatId
+  },
+
+  updateFloatingPane(id: string, patch: Partial<Omit<FloatingPaneItem, 'id'>>): void {
+    const idx = state.floatingPanes.findIndex((p) => p.id === id)
+    if (idx < 0) return
+    const next = [...state.floatingPanes]
+    next[idx] = { ...next[idx], ...patch }
+    commit({ ...state, floatingPanes: next }, { skipSyncActive: true })
+  },
+
+  bringFloatingToFront(id: string): void {
+    const idx = state.floatingPanes.findIndex((p) => p.id === id)
+    if (idx < 0) return
+    const item = state.floatingPanes[idx]
+    const maxZ = state.floatingPanes.reduce((m, p) => Math.max(m, p.zIndex), floatZCounter)
+    if (item.zIndex >= maxZ && !item.minimized) return
+    floatZCounter = maxZ + 1
+    const next = [...state.floatingPanes]
+    next[idx] = { ...item, zIndex: floatZCounter, minimized: false }
+    commit({ ...state, floatingPanes: next }, { skipSyncActive: true })
+  },
+
+  toggleMinimizeFloatingPane(id?: string): boolean {
+    if (state.floatingPanes.length === 0) return false
+    const target = id
+      ? state.floatingPanes.find((p) => p.id === id)
+      : [...state.floatingPanes].sort((a, b) => b.zIndex - a.zIndex)[0]
+    if (!target) return false
+    const nextMin = !target.minimized
+    this.updateFloatingPane(target.id, {
+      minimized: nextMin,
+      zIndex: nextMin ? target.zIndex : ++floatZCounter,
+    })
+    return true
+  },
+
+  dockFloatingPane(id: string): void {
+    const item = state.floatingPanes.find((p) => p.id === id)
+    if (!item) return
+    const nextFloating = state.floatingPanes.filter((p) => p.id !== id)
+    const activeGid = resolveGroupId(state)
+    const activeGroup = state.groups[activeGid]
+    const tabSpec = { ...item.tab } as NewPaneTab
+    delete (tabSpec as Record<string, unknown>).id
+
+    commit({ ...state, floatingPanes: nextFloating }, { skipSyncActive: true })
+    if (activeGroup && activeGroup.tabIds.length === 0) {
+      this.openTab(tabSpec, { groupId: activeGid, dedupe: false })
+    } else {
+      this.openTab(tabSpec, { groupId: activeGid, split: 'right', dedupe: false })
+    }
+  },
+
+  closeFloatingPane(id: string): void {
+    const item = state.floatingPanes.find((p) => p.id === id)
+    if (!item) return
+    const nextFloating = state.floatingPanes.filter((p) => p.id !== id)
+    commit({ ...state, floatingPanes: nextFloating }, { skipSyncActive: true })
+    cleanupClosedEphemeralTabs([item.tab], state.workspaces, state.activeWorkspaceId, state.tabs)
+  },
+
+  // ---- REX-48: Bidirectional /api/kore/layout Sync ----
+
+  applyRemoteLayoutSync(
+    payload: LayoutSyncPayload | null | undefined,
+    revision: number,
+    originClientId?: string,
+  ): void {
+    if (!payload || typeof payload !== 'object') return
+    const myId = kwsClientId()
+    if (originClientId && myId && originClientId === myId) {
+      layoutRevision = Math.max(layoutRevision, revision)
+      return
+    }
+    if (revision > 0 && revision <= layoutRevision) return
+    layoutRevision = Math.max(layoutRevision, revision)
+    applyingRemoteLayout = true
+    try {
+      const nextPatch: Partial<PaneState> = {}
+      if (payload.dockPosition && VALID_DOCKS.has(payload.dockPosition)) {
+        nextPatch.dockPosition = payload.dockPosition
+      }
+      if (payload.chromeVisibility && VALID_VIS.has(payload.chromeVisibility)) {
+        nextPatch.chromeVisibility = payload.chromeVisibility
+      }
+      if (payload.paneHeaderVisibility && VALID_VIS.has(payload.paneHeaderVisibility)) {
+        nextPatch.paneHeaderVisibility = payload.paneHeaderVisibility
+      }
+      if (payload.density && VALID_DENSITY.has(payload.density)) {
+        nextPatch.density = payload.density
+      }
+      if (payload.fillProgramColors && VALID_FILL.has(payload.fillProgramColors)) {
+        nextPatch.fillProgramColors = payload.fillProgramColors
+      }
+      if (typeof payload.fillIncludeHeader === 'boolean') {
+        nextPatch.fillIncludeHeader = payload.fillIncludeHeader
+      }
+      if (Array.isArray(payload.pausedHosts)) {
+        nextPatch.pausedHosts = payload.pausedHosts.filter((x): x is string => typeof x === 'string')
+      }
+      if (typeof payload.themeId === 'string' && payload.themeId) {
+        if (rexTermSettings.themeIdGet() !== payload.themeId) {
+          rexTermSettings.themeIdSet(payload.themeId)
+        }
+      }
+      if (payload.keybindings && typeof payload.keybindings === 'object') {
+        keybindingsStore.hydrateUserOverrides(payload.keybindings)
+      }
+      if (Object.keys(nextPatch).length > 0) {
+        commit({ ...state, ...nextPatch }, { skipSyncActive: true, skipServerSync: true })
+      }
+    } finally {
+      applyingRemoteLayout = false
+    }
   },
 }
 

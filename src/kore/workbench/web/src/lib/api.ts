@@ -430,3 +430,211 @@ export const kShareCreate = (b: {
 }) => sharePost<{ ok: boolean; share: Share }>('/api/kore/shares', b).then((d) => d.share)
 
 export const kShareRevoke = (id: string) => sharePost<{ ok: boolean }>('/api/kore/shares/revoke', { id })
+
+// ---- REX Parity v3 REST endpoints (§5 of docs/rex-wire-contract.md) --------------------
+
+export type ActivityState = 'blocked' | 'error' | 'done' | 'working' | 'idle'
+export type ActivityBlockedKind = 'permission' | 'question' | 'auth'
+
+export interface ActivityRecord {
+  session_key: string
+  node_ip: string
+  name: string
+  id: string
+  state: ActivityState
+  kind?: ActivityBlockedKind | ''
+  progress?: number | null
+  app?: string
+  title?: string
+  msg?: string
+  priority: number
+  updated_at: number
+}
+
+export interface UndoableEntry {
+  undo_id: string
+  node_ip: string
+  name: string
+  entity_id?: string
+  label?: string
+  provider?: string
+  cwd?: string
+  closed_at: number
+  expires_at: number
+  undoable_for_secs: number
+}
+
+export interface PortInfo {
+  port: number
+  host: string
+  process: string
+  pid?: number
+}
+
+export interface TunnelRecord {
+  tunnel_id: string
+  node_ip: string
+  direction: 'L' | 'R'
+  bind_host: string
+  bind_port: number
+  target_host: string
+  target_port: number
+  state: 'active' | 'away' | 'orphaned' | 'stopped'
+  created_at: number
+  ephemeral_oauth?: boolean
+}
+
+export interface UiPromptOption {
+  value: string
+  label: string
+  desc?: string
+}
+
+export interface UiPromptFrame {
+  prompt_id: string
+  mode: 'input' | 'pick' | 'confirm'
+  title: string
+  placeholder?: string
+  options?: UiPromptOption[]
+  default_value?: string
+  timeout_s?: number
+  session_key?: string
+  received_at?: number
+}
+
+export interface LayoutSyncPayload {
+  workspaces?: Record<string, unknown>
+  workspaceOrder?: string[]
+  activeWorkspaceId?: string
+  dockPosition?: 'left' | 'right' | 'top' | 'bottom'
+  chromeVisibility?: 'always' | 'hover' | 'hidden'
+  paneHeaderVisibility?: 'always' | 'hover' | 'hidden'
+  density?: 'comfortable' | 'compact'
+  fillProgramColors?: 'off' | 'auto' | 'always'
+  fillIncludeHeader?: boolean
+  themeId?: string
+  keybindings?: Record<string, string>
+  terminalSettings?: Record<string, unknown>
+  pausedHosts?: string[]
+}
+
+async function rexPost<T>(path: string, body: unknown = {}): Promise<T> {
+  const r = await kfetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(body),
+  })
+  const d = await r.json().catch(() => ({ error: 'HTTP ' + r.status }))
+  if (!r.ok) throw new Error((d as any).refused || (d as any).error || 'HTTP ' + r.status)
+  return d as T
+}
+
+export const kLayoutGet = (profile = 'default') =>
+  apiGet<{ ok: boolean; revision: number; payload: LayoutSyncPayload | null }>(
+    `/api/kore/layout?profile=${encodeURIComponent(profile)}`,
+  )
+
+export const kLayoutSave = (
+  payload: LayoutSyncPayload,
+  revision: number,
+  profile = 'default',
+  clientId?: string,
+) =>
+  rexPost<{ ok: boolean; revision: number }>('/api/kore/layout', {
+    profile,
+    revision,
+    payload,
+    ...(clientId ? { client_id: clientId } : {}),
+  })
+
+export const kPortsList = (nodeIp?: string) =>
+  apiGet<{ ok: boolean; node_ip?: string; ports?: PortInfo[]; error?: string }>(
+    '/api/kore/ports' + (nodeIp ? `?node_ip=${encodeURIComponent(nodeIp)}` : ''),
+  )
+
+export const kTunnelsList = () =>
+  apiGet<{ ok: boolean; tunnels?: TunnelRecord[]; error?: string }>('/api/kore/tunnels')
+
+export const kTunnelCreate = (spec: {
+  node_ip: string
+  direction: 'L' | 'R'
+  bind_port: number
+  target_host: string
+  target_port: number
+}) =>
+  rexPost<{ ok: boolean; tunnel?: TunnelRecord; error?: string }>('/api/kore/tunnels', {
+    action: 'create',
+    ...spec,
+  })
+
+export const kTunnelClose = (tunnelId: string) =>
+  rexPost<{ ok: boolean; error?: string }>('/api/kore/tunnels', {
+    action: 'close',
+    tunnel_id: tunnelId,
+  })
+
+export const kUndoCloseList = () =>
+  apiGet<{ ok: boolean; entries?: UndoableEntry[] }>('/api/kore/undo-close')
+
+export const kUndoCloseSoftClose = (nodeIp: string, name: string, undoableForSecs = 60) =>
+  rexPost<{ ok: boolean; entry?: UndoableEntry; error?: string }>('/api/kore/undo-close', {
+    action: 'close',
+    node_ip: nodeIp,
+    name: fullName(name),
+    undoable_for_secs: undoableForSecs,
+    confirm: `undo-close:${nodeIp}:${fullName(name)}`,
+  })
+
+export const kUndoCloseRestore = (undoId: string) =>
+  rexPost<{ ok: boolean; session?: Record<string, unknown>; error?: string }>(
+    '/api/kore/undo-close',
+    { action: 'restore', undo_id: undoId },
+  )
+
+export const kActivityList = () =>
+  apiGet<{ ok: boolean; records?: ActivityRecord[] }>('/api/kore/activity')
+
+export const kActivityAction = (
+  action: 'ack' | 'clear' | 'mute' | 'unmute' | 'mark_unread',
+  sessionKey: string,
+  extra?: string | { id?: string; muted?: boolean; unread?: boolean },
+) => {
+  const fields = typeof extra === 'string' ? (extra ? { id: extra } : {}) : (extra ?? {})
+  return rexPost<{ ok: boolean }>('/api/kore/activity', {
+    action,
+    session_key: sessionKey,
+    ...fields,
+  })
+}
+
+export const kUiPromptReply = (promptId: string, value: string, cancelled = false) =>
+  rexPost<{ ok: boolean }>('/api/kore/ui-prompt', {
+    action: 'reply',
+    prompt_id: promptId,
+    value,
+    cancelled,
+  })
+
+export const kOpenUrl = (nodeIp: string, session: string, url: string) =>
+  rexPost<{ ok: boolean; tunnel_id?: string; open_url?: string }>('/api/kore/open-url', {
+    node_ip: nodeIp,
+    session,
+    url,
+  })
+
+export const kAudioGet = () =>
+  apiGet<{ ok: boolean; enabled: boolean; codec?: string }>('/api/kore/audio')
+
+export const kAudioSet = (enabled: boolean, codec = 'pcm16k_mono') =>
+  rexPost<{ ok: boolean; enabled: boolean; codec?: string }>('/api/kore/audio', {
+    enabled,
+    codec,
+  })
+
+export const kApiHelp = () =>
+  apiGet<{
+    ok: boolean
+    protocol_version: number
+    version: string
+    endpoints?: Array<{ method: string; path: string; summary: string }>
+  }>('/api/help')

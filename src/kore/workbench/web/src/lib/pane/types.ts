@@ -82,6 +82,24 @@ export type PaneSplitNode =
 
 export type MainShellMode = 'workbench' | 'overview'
 
+export type DockPosition = 'left' | 'right' | 'top' | 'bottom'
+export type ChromeVisibility = 'always' | 'hover' | 'hidden'
+export type LayoutDensity = 'comfortable' | 'compact'
+export type FillProgramColorsMode = 'off' | 'auto' | 'always'
+export type FloatingCorner = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right'
+
+export interface FloatingPaneItem {
+  id: string
+  tab: PaneTab
+  x: number
+  y: number
+  w: number
+  h: number
+  minimized: boolean
+  corner: FloatingCorner
+  zIndex: number
+}
+
 export interface WorkspaceLayout {
   root: PaneSplitNode
   groups: Record<string, TabGroup>
@@ -116,8 +134,16 @@ export interface PaneState {
   /** Session keys (`node_ip/name`) explicitly removed from sidebar workspaces (still visible in Overview). */
   dismissedSessions: string[]
 
-  // Shell chrome state (persisted)
+  // Shell chrome state (persisted & synced via /api/kore/layout)
   mainMode: MainShellMode
   leftOpen: boolean
   leftWidth: number
+  dockPosition: DockPosition
+  chromeVisibility: ChromeVisibility
+  paneHeaderVisibility: ChromeVisibility
+  density: LayoutDensity
+  fillProgramColors: FillProgramColorsMode
+  fillIncludeHeader: boolean
+  floatingPanes: FloatingPaneItem[]
+  pausedHosts: string[]
 }

@@ -1,0 +1,623 @@
+// REX-50: Host Manager, SSH Bootstrap Wizard, Reverse Agent & QR Pairing,
+// Explicit Pause/Resume Host Toggle, Active Tunnel Blocks (-L/-R), and Remote Port Drawer.
+
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import {
+  ArrowRightLeft,
+  Check,
+  Copy,
+  ExternalLink,
+  Globe,
+  Loader2,
+  Pause,
+  Play,
+  Plus,
+  QrCode,
+  Radio,
+  RotateCw,
+  Server,
+  Terminal,
+  Trash2,
+} from 'lucide-react'
+import { toast } from 'sonner'
+import { QrCodeSvg } from '@/components/QrCodeSvg'
+import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import { Input } from '@/components/ui/input'
+import {
+  kPortsList,
+  kRemotePair,
+  kTunnelClose,
+  kTunnelCreate,
+  kTunnelsList,
+  type PortInfo,
+  type RemotePairResp,
+  type TunnelRecord,
+} from '@/lib/api'
+import { copyText } from '@/lib/clipboard'
+import { buildNodes, emptyLabels, nodeName, nodeOrder } from '@/lib/kore'
+import { paneStore, usePaneState } from '@/lib/pane/store'
+import { useRosterCtx } from '@/lib/roster-context'
+import { cn } from '@/lib/utils'
+
+type HostTab = 'hosts' | 'tunnels' | 'ports'
+
+export function HostManagerModal({
+  open,
+  onOpenChange,
+  initialTab = 'hosts',
+}: {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  initialTab?: HostTab
+}) {
+  const { roster, refresh } = useRosterCtx()
+  const pane = usePaneState()
+  const [tab, setTab] = useState<HostTab>(initialTab)
+
+  // Add-Host Wizard state
+  const [sshTarget, setSshTarget] = useState('')
+  const [pairResp, setPairResp] = useState<RemotePairResp | null>(null)
+  const [pairBusy, setPairBusy] = useState(false)
+  const [copiedId, setCopiedId] = useState('')
+
+  // Tunnels state
+  const [tunnels, setTunnels] = useState<TunnelRecord[]>([])
+  const [tunnelsLoading, setTunnelsLoading] = useState(false)
+  const [tunNodeIp, setTunNodeIp] = useState('')
+  const [tunDir, setTunDir] = useState<'L' | 'R'>('L')
+  const [tunBindPort, setTunBindPort] = useState('0')
+  const [tunTargetHost, setTunTargetHost] = useState('127.0.0.1')
+  const [tunTargetPort, setTunTargetPort] = useState('3000')
+  const [tunCreating, setTunCreating] = useState(false)
+
+  // Remote Ports state
+  const [portNodeIp, setPortNodeIp] = useState('')
+  const [ports, setPorts] = useState<PortInfo[]>([])
+  const [portsLoading, setPortsLoading] = useState(false)
+
+  const labels = roster?.labels || emptyLabels
+  const nodes = useMemo(() => buildNodes(roster?.nodes || []), [roster])
+  const nodeIps = useMemo(
+    () => Object.keys(nodes).sort((a, b) => (nodeOrder(a, nodes) < nodeOrder(b, nodes) ? -1 : 1)),
+    [nodes],
+  )
+  const selfIp = useMemo(
+    () => Object.values(nodes).find((n) => n.self)?.ip || nodeIps[0] || '',
+    [nodes, nodeIps],
+  )
+
+  useEffect(() => {
+    if (open) {
+      setTab(initialTab)
+      if (!tunNodeIp && selfIp) setTunNodeIp(selfIp)
+      if (!portNodeIp && selfIp) setPortNodeIp(selfIp)
+    }
+  }, [open, initialTab, selfIp, tunNodeIp, portNodeIp])
+
+  const loadTunnels = useCallback(async () => {
+    setTunnelsLoading(true)
+    try {
+      const res = await kTunnelsList()
+      if (res.ok && Array.isArray(res.tunnels)) setTunnels(res.tunnels)
+    } catch {
+      /* v2 server fallback */
+    } finally {
+      setTunnelsLoading(false)
+    }
+  }, [])
+
+  const loadPorts = useCallback(async (ip: string) => {
+    setPortsLoading(true)
+    try {
+      const res = await kPortsList(ip || undefined)
+      if (res.ok && Array.isArray(res.ports)) setPorts(res.ports)
+      else setPorts([])
+    } catch {
+      setPorts([])
+    } finally {
+      setPortsLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!open) return
+    if (tab === 'tunnels') void loadTunnels()
+    if (tab === 'ports') void loadPorts(portNodeIp || selfIp)
+  }, [open, tab, loadTunnels, loadPorts, portNodeIp, selfIp])
+
+  const copyCmd = (id: string, text: string) => {
+    void copyText(text).then((ok) => {
+      if (ok) {
+        setCopiedId(id)
+        toast.success('已复制命令')
+        setTimeout(() => setCopiedId(''), 1500)
+      }
+    })
+  }
+
+  const serverOrigin = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8198'
+  const wsServerUrl = serverOrigin.replace(/^http/, 'ws')
+  const sshPreviewCmd = `kore node add ssh://${sshTarget.trim() || 'user@devbox'} --reverse`
+  const reverseAgentCmd = `kore client --reverse --server ${wsServerUrl} --token "<KORE_AGENT_TOKEN>"`
+
+  const generatePairQr = async () => {
+    setPairBusy(true)
+    try {
+      const res = await kRemotePair(300)
+      setPairResp(res)
+    } catch (e) {
+      toast.error('生成配对二维码失败', { description: (e as Error).message })
+    } finally {
+      setPairBusy(false)
+    }
+  }
+
+  const handleCreateTunnel = async (e: React.FormEvent) => {
+    e.preventDefault()
+    const targetPort = parseInt(tunTargetPort, 10)
+    const bindPort = parseInt(tunBindPort || '0', 10)
+    if (!tunNodeIp || !Number.isFinite(targetPort) || targetPort <= 0) {
+      toast.error('请填写有效的目标主机与端口')
+      return
+    }
+    setTunCreating(true)
+    try {
+      const res = await kTunnelCreate({
+        node_ip: tunNodeIp,
+        direction: tunDir,
+        bind_port: Number.isFinite(bindPort) ? bindPort : 0,
+        target_host: tunTargetHost.trim() || '127.0.0.1',
+        target_port: targetPort,
+      })
+      if (res.ok) {
+        toast.success('隧道块已创建', { description: `-${tunDir} :${targetPort}` })
+        await loadTunnels()
+      }
+    } catch (err) {
+      toast.error('创建隧道失败', { description: (err as Error).message })
+    } finally {
+      setTunCreating(false)
+    }
+  }
+
+  const handleCloseTunnel = async (id: string) => {
+    try {
+      await kTunnelClose(id)
+      toast('已关闭隧道')
+      await loadTunnels()
+    } catch (err) {
+      toast.error('关闭隧道失败', { description: (err as Error).message })
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="gap-0 overflow-hidden p-0 sm:max-w-[680px]">
+        <DialogHeader className="border-b px-5 py-3.5">
+          <DialogTitle className="flex items-center gap-2 text-[15px]">
+            <Server className="size-4 text-[var(--claude)]" />
+            <span>主机、远端端口与隧道管理</span>
+          </DialogTitle>
+          <DialogDescription className="text-xs">
+            添加 `ssh://` 远端自举节点、管理反向 Agent、暂停/恢复主机以及查看跨节点端口与 `-L`/`-R` 隧道块
+          </DialogDescription>
+        </DialogHeader>
+
+        {/* Tabs */}
+        <div className="flex items-center gap-1 border-b border-border/60 bg-foreground/[0.02] px-5 py-2">
+          {(
+            [
+              { id: 'hosts', label: '主机与接入', Icon: Server },
+              { id: 'tunnels', label: 'Tunnel Blocks', Icon: ArrowRightLeft },
+              { id: 'ports', label: '跨节点端口', Icon: Radio },
+            ] as const
+          ).map(({ id, label, Icon }) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setTab(id)}
+              className={cn(
+                'inline-flex h-7.5 items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors',
+                tab === id
+                  ? 'bg-foreground text-background'
+                  : 'text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground',
+              )}
+            >
+              <Icon className="size-3.5" />
+              <span>{label}</span>
+            </button>
+          ))}
+        </div>
+
+        <div className="scrollbar-sleek max-h-[500px] overflow-y-auto p-5">
+          {tab === 'hosts' && (
+            <div className="flex flex-col gap-5">
+              {/* Connected Hosts with Explicit Pause / Resume */}
+              <section className="flex flex-col gap-2">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-medium text-muted-foreground">
+                    集群主机 ({nodeIps.length})
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={refresh}
+                    className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
+                  >
+                    <RotateCw className="size-3" />
+                    <span>刷新</span>
+                  </button>
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  {nodeIps.map((ip) => {
+                    const node = nodes[ip]
+                    const paused = pane.pausedHosts.includes(ip)
+                    const sessCount = (roster?.sessions || []).filter((s) => s.node_ip === ip).length
+                    return (
+                      <div
+                        key={ip}
+                        className={cn(
+                          'flex items-center justify-between gap-3 rounded-[12px] border border-border/65 px-3 py-2.5 transition-opacity',
+                          paused ? 'bg-foreground/[0.02] opacity-60' : 'bg-card/70',
+                        )}
+                      >
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <span
+                            className="size-2 shrink-0 rounded-full"
+                            style={{ background: paused ? 'var(--st-idle)' : node?.color || 'var(--ok)' }}
+                          />
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 text-[13px] font-medium text-foreground">
+                              <span className="truncate">{nodeName(ip, nodes, labels)}</span>
+                              {node?.self && (
+                                <span className="rounded-full bg-foreground/[0.07] px-1.5 py-0.2 text-[10px] font-normal text-muted-foreground">
+                                  本机
+                                </span>
+                              )}
+                              {paused && (
+                                <span className="rounded-full bg-[var(--warn-bg)] px-1.5 py-0.2 text-[10px] font-normal text-[var(--warn)]">
+                                  已暂停连接
+                                </span>
+                              )}
+                            </div>
+                            <div className="font-mono text-[11px] text-muted-foreground">
+                              {ip} · {sessCount} 个活跃会话
+                            </div>
+                          </div>
+                        </div>
+
+                        {!node?.self && (
+                          <Button
+                            size="sm"
+                            variant={paused ? 'default' : 'outline'}
+                            className="h-7 rounded-full text-xs"
+                            onClick={() => {
+                              const next = paneStore.toggleHostPaused(ip)
+                              toast(next ? '已暂停远端主机' : '已恢复主机连接', {
+                                description: `${nodeName(ip, nodes, labels)} (${ip})`,
+                              })
+                            }}
+                          >
+                            {paused ? (
+                              <>
+                                <Play className="size-3" />
+                                <span>恢复连接</span>
+                              </>
+                            ) : (
+                              <>
+                                <Pause className="size-3" />
+                                <span>暂停断开</span>
+                              </>
+                            )}
+                          </Button>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              </section>
+
+              {/* SSH Bootstrap Wizard */}
+              <section className="flex flex-col gap-2.5 rounded-[14px] border border-border/65 bg-foreground/[0.02] p-3.5">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                  <Terminal className="size-3.5 text-[var(--claude)]" />
+                  <span>一键 SSH 自举远端节点 (`ssh://HOST`)</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Input
+                    value={sshTarget}
+                    onChange={(e) => setSshTarget(e.target.value)}
+                    placeholder="例如 user@gpu-box 或 ~/.ssh/config 别名"
+                    className="h-8 font-mono text-xs"
+                  />
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-8 shrink-0 rounded-full text-xs"
+                    onClick={() => copyCmd('ssh', sshPreviewCmd)}
+                  >
+                    {copiedId === 'ssh' ? <Check className="size-3.5 text-emerald-500" /> : <Copy className="size-3.5" />}
+                    <span>复制命令</span>
+                  </Button>
+                </div>
+                <pre className="overflow-x-auto rounded-lg bg-[var(--term-bg)] px-3 py-2 font-mono text-[11px] text-zinc-200">
+                  {sshPreviewCmd}
+                </pre>
+
+                <div className="mt-1 flex items-center justify-between">
+                  <span className="text-[11px] font-medium text-muted-foreground">
+                    NAT / 无入站端口主机：反向出站 Agent 命令
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => copyCmd('rev', reverseAgentCmd)}
+                    className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
+                  >
+                    {copiedId === 'rev' ? <Check className="size-3 text-emerald-500" /> : <Copy className="size-3" />}
+                    <span>复制</span>
+                  </button>
+                </div>
+                <pre className="overflow-x-auto rounded-lg bg-[var(--term-bg)] px-3 py-2 font-mono text-[11px] text-zinc-300">
+                  {reverseAgentCmd}
+                </pre>
+              </section>
+
+              {/* QR Pairing */}
+              <section className="flex items-center justify-between gap-4 rounded-[14px] border border-border/65 bg-foreground/[0.02] p-3.5">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                    <QrCode className="size-3.5 text-[var(--info)]" />
+                    <span>移动端 / 零 VPN 扫码配对</span>
+                  </div>
+                  <p className="mt-1 text-[11.5px] leading-relaxed text-muted-foreground">
+                    生成 5 分钟一次性安全配对码与二维码，手机/平板扫码即可直连当前工作台。
+                  </p>
+                  <div className="mt-2.5 flex items-center gap-2">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={pairBusy}
+                      onClick={() => void generatePairQr()}
+                      className="h-7.5 rounded-full text-xs"
+                    >
+                      {pairBusy ? <Loader2 className="size-3 animate-spin" /> : <QrCode className="size-3" />}
+                      <span>{pairResp ? '重新生成配对码' : '生成配对二维码'}</span>
+                    </Button>
+                    {pairResp?.code && (
+                      <span className="rounded-md bg-foreground/[0.08] px-2 py-0.5 font-mono text-xs font-semibold tracking-widest">
+                        {pairResp.code}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                {pairResp && (
+                  <QrCodeSvg value={pairResp.pair_url || pairResp.lan_pair_url} size={108} className="shrink-0 rounded-lg" />
+                )}
+              </section>
+            </div>
+          )}
+
+          {tab === 'tunnels' && (
+            <div className="flex flex-col gap-4">
+              {/* Create new -L / -R Tunnel Block */}
+              <form
+                onSubmit={(e) => void handleCreateTunnel(e)}
+                className="flex flex-wrap items-end gap-2 rounded-[14px] border border-border/65 bg-foreground/[0.02] p-3"
+              >
+                <label className="flex flex-col gap-1 text-[11px] text-muted-foreground">
+                  <span>方向</span>
+                  <select
+                    value={tunDir}
+                    onChange={(e) => setTunDir(e.target.value === 'R' ? 'R' : 'L')}
+                    className="h-8 rounded-lg border border-border/75 bg-background px-2 font-mono text-xs text-foreground outline-none"
+                  >
+                    <option value="L">-L 本地转发</option>
+                    <option value="R">-R 远端转发</option>
+                  </select>
+                </label>
+                <label className="flex min-w-[120px] flex-1 flex-col gap-1 text-[11px] text-muted-foreground">
+                  <span>主机</span>
+                  <select
+                    value={tunNodeIp}
+                    onChange={(e) => setTunNodeIp(e.target.value)}
+                    className="h-8 rounded-lg border border-border/75 bg-background px-2 text-xs text-foreground outline-none"
+                  >
+                    {nodeIps.map((ip) => (
+                      <option key={ip} value={ip}>
+                        {nodeName(ip, nodes, labels)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="flex w-20 flex-col gap-1 text-[11px] text-muted-foreground">
+                  <span>绑定端口</span>
+                  <Input
+                    value={tunBindPort}
+                    onChange={(e) => setTunBindPort(e.target.value)}
+                    placeholder="0=自动"
+                    className="h-8 font-mono text-xs"
+                  />
+                </label>
+                <label className="flex w-28 flex-col gap-1 text-[11px] text-muted-foreground">
+                  <span>目标地址</span>
+                  <Input
+                    value={tunTargetHost}
+                    onChange={(e) => setTunTargetHost(e.target.value)}
+                    className="h-8 font-mono text-xs"
+                  />
+                </label>
+                <label className="flex w-20 flex-col gap-1 text-[11px] text-muted-foreground">
+                  <span>目标端口</span>
+                  <Input
+                    value={tunTargetPort}
+                    onChange={(e) => setTunTargetPort(e.target.value)}
+                    className="h-8 font-mono text-xs"
+                  />
+                </label>
+                <Button type="submit" size="sm" disabled={tunCreating} className="h-8 rounded-full text-xs">
+                  {tunCreating ? <Loader2 className="size-3 animate-spin" /> : <Plus className="size-3.5" />}
+                  <span>新建隧道</span>
+                </Button>
+              </form>
+
+              {/* Active tunnels list */}
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center justify-between text-xs text-muted-foreground">
+                  <span>活跃 Tunnel Blocks ({tunnels.length})</span>
+                  <button
+                    type="button"
+                    onClick={() => void loadTunnels()}
+                    className="inline-flex items-center gap-1 text-[11px] hover:text-foreground"
+                  >
+                    <RotateCw className={cn('size-3', tunnelsLoading && 'animate-spin')} />
+                    <span>刷新</span>
+                  </button>
+                </div>
+
+                {tunnels.length === 0 ? (
+                  <div className="rounded-[12px] border border-dashed border-border/70 py-8 text-center text-xs text-muted-foreground">
+                    暂无运行中的端口隧道
+                  </div>
+                ) : (
+                  tunnels.map((t) => (
+                    <div
+                      key={t.tunnel_id}
+                      className="flex items-center justify-between gap-3 rounded-[12px] border border-border/65 bg-card/70 px-3 py-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 font-mono">
+                          <span className="rounded bg-foreground/[0.08] px-1.5 py-0.5 text-[10.5px] font-semibold">
+                            -{t.direction}
+                          </span>
+                          <span className="font-medium text-foreground">
+                            {t.bind_host}:{t.bind_port} → {t.target_host}:{t.target_port}
+                          </span>
+                          <span
+                            className={cn(
+                              'rounded-full px-1.5 py-0.2 text-[10px]',
+                              t.state === 'active'
+                                ? 'bg-[var(--ok-bg)] text-[var(--ok)]'
+                                : t.state === 'orphaned'
+                                  ? 'bg-[var(--warn-bg)] text-[var(--warn)]'
+                                  : 'bg-foreground/[0.06] text-muted-foreground',
+                            )}
+                          >
+                            {t.state}
+                          </span>
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-muted-foreground">
+                          节点 {nodeName(t.node_ip, nodes, labels)} ({t.node_ip})
+                          {t.ephemeral_oauth ? ' · OAuth 临时回调隧道' : ''}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleCloseTunnel(t.tunnel_id)}
+                        aria-label="关闭隧道"
+                        className="text-muted-foreground hover:bg-[var(--bad-bg)] hover:text-[var(--bad)] flex size-7 shrink-0 items-center justify-center rounded-full"
+                      >
+                        <Trash2 className="size-3.5" />
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+
+          {tab === 'ports' && (
+            <div className="flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs text-muted-foreground">目标节点</span>
+                  <select
+                    value={portNodeIp}
+                    onChange={(e) => {
+                      setPortNodeIp(e.target.value)
+                      void loadPorts(e.target.value)
+                    }}
+                    className="h-8 rounded-lg border border-border/75 bg-background px-2.5 text-xs text-foreground outline-none"
+                  >
+                    {nodeIps.map((ip) => (
+                      <option key={ip} value={ip}>
+                        {nodeName(ip, nodes, labels)} ({ip})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={portsLoading}
+                  onClick={() => void loadPorts(portNodeIp)}
+                  className="h-7.5 rounded-full text-xs"
+                >
+                  <RotateCw className={cn('size-3', portsLoading && 'animate-spin')} />
+                  <span>重新探测</span>
+                </Button>
+              </div>
+
+              {ports.length === 0 ? (
+                <div className="rounded-[12px] border border-dashed border-border/70 py-10 text-center text-xs text-muted-foreground">
+                  {portsLoading ? '正在探测监听端口…' : '该节点未发现活跃监听服务'}
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {ports.map((p) => {
+                    const targetUrl = `http://${portNodeIp === selfIp ? '127.0.0.1' : portNodeIp}:${p.port}/`
+                    return (
+                      <div
+                        key={`${p.host}:${p.port}`}
+                        className="flex items-center justify-between gap-2 rounded-[12px] border border-border/65 bg-card/70 px-3 py-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 font-mono text-xs font-semibold text-foreground">
+                            <span className="size-1.5 rounded-full bg-emerald-500" />
+                            <span>:{p.port}</span>
+                          </div>
+                          <div className="truncate font-mono text-[11px] text-muted-foreground">
+                            {p.process || p.host}
+                            {p.pid ? ` · pid ${p.pid}` : ''}
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-7 rounded-full px-2.5 text-[11px]"
+                            onClick={() => {
+                              paneStore.setMainMode('workbench')
+                              paneStore.openBrowser(targetUrl, { split: 'right' })
+                              onOpenChange(false)
+                            }}
+                          >
+                            <Globe className="size-3" />
+                            <span>预览</span>
+                          </Button>
+                          <button
+                            type="button"
+                            title="新标签打开"
+                            onClick={() => window.open(targetUrl, '_blank', 'noopener')}
+                            className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full"
+                          >
+                            <ExternalLink className="size-3" />
+                          </button>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </DialogContent>
+    </Dialog>
+  )
+}

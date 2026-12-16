@@ -1,25 +1,58 @@
-// Terminal font + renderer + mouse prefs, same localStorage keys as the old board so they carry over.
+// Terminal settings & preferences (REX-33, REX-40, docs/rex-wire-contract.md §6.5).
+// Preserves all legacy localStorage keys so existing user prefs carry over cleanly.
+
 const FONT_KEY = 'kore.pane.font'
 const RENDERER_KEY = 'kore.pane.renderer'
 const MOUSE_KEY = 'kore.pane.mouse'
+const THEME_ID_KEY = 'kore.term.themeId'
+const FORCE_PALETTE_KEY = 'kore.term.forceThemePalette'
+const MIN_CONTRAST_KEY = 'kore.term.minContrast'
+const CURSOR_SHADER_KEY = 'kore.term.cursorShader'
+const CURSOR_THICKNESS_KEY = 'kore.term.cursorThickness'
+const CURSOR_ROUNDED_KEY = 'kore.term.cursorRounded'
+const COPY_SHEEN_KEY = 'kore.term.copySheen'
+const PREDICTIVE_ECHO_KEY = 'kore.term.predictiveEcho'
+const UNDOABLE_SECS_KEY = 'kore.term.undoableForSecs'
+const SOUND_VOLUME_KEY = 'kore.term.soundVolume'
+const OSC52_POLICY_KEY = 'kore.term.osc52Policy'
+
 const FONT_MIN = 8
 const FONT_MAX = 24
 
 const isTouch = (() => {
   try {
-    return matchMedia('(pointer: coarse)').matches
+    return typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches
   } catch {
     return false
   }
 })()
 
-export function fontGet(): number {
-  let raw = ''
+export function prefersReducedMotion(): boolean {
   try {
-    raw = localStorage.getItem(FONT_KEY) || ''
+    return typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches
+  } catch {
+    return false
+  }
+}
+
+function readStorage(key: string): string | null {
+  try {
+    return localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+function writeStorage(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value)
   } catch {
     /* ignore */
   }
+}
+
+export function fontGet(): number {
+  const raw = readStorage(FONT_KEY) || ''
   const f = parseFloat(raw)
   return Number.isFinite(f)
     ? Math.max(FONT_MIN, Math.min(FONT_MAX, Math.round(f)))
@@ -30,50 +63,249 @@ export function fontGet(): number {
 
 export function fontSet(px: number): number {
   const want = Math.max(FONT_MIN, Math.min(FONT_MAX, Math.round(px)))
-  try {
-    localStorage.setItem(FONT_KEY, String(want))
-  } catch {
-    /* ignore */
-  }
+  writeStorage(FONT_KEY, String(want))
   return want
 }
 
 export type Renderer = 'auto' | 'dom' | 'webgl'
+
 export function rendererGet(): Renderer {
-  try {
-    const v = localStorage.getItem(RENDERER_KEY)
-    if (v === 'dom' || v === 'webgl' || v === 'auto') return v
-  } catch {
-    /* ignore */
-  }
+  const v = readStorage(RENDERER_KEY)
+  if (v === 'dom' || v === 'webgl' || v === 'auto') return v
   return 'auto'
 }
 
-// @xterm/addon-webgl@0.19 with @xterm/xterm@6.0 mis-scales on HiDPI/Retina (dpr >= 2)
-// and blurs on fractional zoom (xterm #2662). Auto enables WebGL only on standard 1x displays
-// and picks the crisp DOM renderer whenever dpr !== 1.
+export function rendererSet(mode: Renderer): Renderer {
+  writeStorage(RENDERER_KEY, mode)
+  if (mode !== 'dom') {
+    webglContextLost = false
+    setBackdropBlurDisabled(false)
+  }
+  return mode
+}
+
+// Track runtime WebGL2 context loss / software fallback (REX-33).
+// When WebGL is unavailable or context is lost, automatically switch to software rendering
+// and disable expensive backdrop-blur styles to keep frames steady.
+let webglContextLost = false
+let cachedWebgl2Supported: boolean | null = null
+
+function probeWebgl2Support(): boolean {
+  if (cachedWebgl2Supported !== null) return cachedWebgl2Supported
+  if (typeof document === 'undefined') {
+    cachedWebgl2Supported = false
+    return false
+  }
+  try {
+    const canvas = document.createElement('canvas')
+    const gl = canvas.getContext('webgl2', {
+      failIfMajorPerformanceCaveat: true,
+      antialias: false,
+      depth: false,
+      stencil: false,
+    })
+    if (!gl) {
+      cachedWebgl2Supported = false
+      return false
+    }
+    const ext = gl.getExtension('WEBGL_lose_context')
+    ext?.loseContext()
+    cachedWebgl2Supported = true
+    return true
+  } catch {
+    cachedWebgl2Supported = false
+    return false
+  }
+}
+
+function setBackdropBlurDisabled(disabled: boolean): void {
+  if (typeof document === 'undefined') return
+  try {
+    document.documentElement.classList.toggle('kore-no-backdrop-blur', disabled)
+    document.documentElement.dataset.koreGpuFallback = disabled ? '1' : '0'
+  } catch {
+    /* ignore */
+  }
+}
+
+export function markWebglContextLost(): void {
+  webglContextLost = true
+  setBackdropBlurDisabled(true)
+}
+
+export function isWebglFallbackActive(): boolean {
+  return webglContextLost
+}
+
+// REX-33: HiDPI GPU rendering fix.
+// No longer unconditionally disables WebGL on dpr >= 2 Retina/4K displays.
+// Uses WebGL2 with proper DPR handling and automatically falls back to DOM + disables
+// backdrop-blur if GPU is unavailable or WebGL context is lost.
 export function wantsWebgl(mode: Renderer = rendererGet()): boolean {
   if (mode === 'dom') return false
+  if (webglContextLost) return false
   if (mode === 'webgl') return true
-  const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
-  return dpr === 1
+  const supported = probeWebgl2Support()
+  if (!supported) {
+    setBackdropBlurDisabled(true)
+    return false
+  }
+  return true
 }
 
 export type MouseMode = 'select' | 'native'
+
 export function mouseModeGet(): MouseMode {
-  try {
-    const v = localStorage.getItem(MOUSE_KEY)
-    if (v === 'native' || v === 'select') return v
-  } catch {
-    /* ignore */
-  }
-  return 'select'
+  const v = readStorage(MOUSE_KEY)
+  if (v === 'native' || v === 'select') return v
+  // REX-38: native TUI mouse by default + Shift-hold bypass for browser text selection.
+  return 'native'
 }
+
 export function mouseModeSet(m: MouseMode): MouseMode {
-  try {
-    localStorage.setItem(MOUSE_KEY, m)
-  } catch {
-    /* ignore */
-  }
+  writeStorage(MOUSE_KEY, m)
   return m
+}
+
+// --- §6.5 Extended Terminal Settings -----------------------------------------------------
+
+export function themeIdGet(): string {
+  return readStorage(THEME_ID_KEY) || 'auto'
+}
+
+export function themeIdSet(id: string): string {
+  const clean = (id || 'auto').trim() || 'auto'
+  writeStorage(THEME_ID_KEY, clean)
+  return clean
+}
+
+export function forceThemePaletteGet(): boolean {
+  return readStorage(FORCE_PALETTE_KEY) === '1'
+}
+
+export function forceThemePaletteSet(on: boolean): boolean {
+  writeStorage(FORCE_PALETTE_KEY, on ? '1' : '0')
+  return !!on
+}
+
+export function minContrastGet(): number {
+  const raw = readStorage(MIN_CONTRAST_KEY)
+  if (raw === null) return 4.5
+  const n = parseFloat(raw)
+  if (!Number.isFinite(n)) return 4.5
+  return Math.max(1, Math.min(21, Math.round(n * 10) / 10))
+}
+
+export function minContrastSet(ratio: number): number {
+  const clamped = Number.isFinite(ratio)
+    ? Math.max(1, Math.min(21, Math.round(ratio * 10) / 10))
+    : 4.5
+  writeStorage(MIN_CONTRAST_KEY, String(clamped))
+  return clamped
+}
+
+export type CursorShaderMode = 'off' | 'warp' | 'sweep' | 'comet' | 'blaze' | 'gradient'
+
+const CURSOR_SHADERS = new Set<CursorShaderMode>([
+  'off',
+  'warp',
+  'sweep',
+  'comet',
+  'blaze',
+  'gradient',
+])
+
+export function cursorShaderGet(): CursorShaderMode {
+  const v = readStorage(CURSOR_SHADER_KEY) as CursorShaderMode | null
+  if (v && CURSOR_SHADERS.has(v)) return v
+  return 'off'
+}
+
+export function cursorShaderSet(mode: CursorShaderMode): CursorShaderMode {
+  const clean: CursorShaderMode = CURSOR_SHADERS.has(mode) ? mode : 'off'
+  writeStorage(CURSOR_SHADER_KEY, clean)
+  return clean
+}
+
+export function cursorThicknessGet(): number {
+  const raw = readStorage(CURSOR_THICKNESS_KEY)
+  const n = raw ? parseFloat(raw) : 2
+  if (!Number.isFinite(n)) return 2
+  return Math.max(0.5, Math.min(3, Math.round(n * 2) / 2))
+}
+
+export function cursorThicknessSet(px: number): number {
+  const clamped = Number.isFinite(px) ? Math.max(0.5, Math.min(3, Math.round(px * 2) / 2)) : 2
+  writeStorage(CURSOR_THICKNESS_KEY, String(clamped))
+  return clamped
+}
+
+export function cursorRoundedGet(): boolean {
+  const raw = readStorage(CURSOR_ROUNDED_KEY)
+  return raw === null ? true : raw === '1'
+}
+
+export function cursorRoundedSet(on: boolean): boolean {
+  writeStorage(CURSOR_ROUNDED_KEY, on ? '1' : '0')
+  return !!on
+}
+
+export function copySheenGet(): boolean {
+  const raw = readStorage(COPY_SHEEN_KEY)
+  return raw === null ? true : raw === '1'
+}
+
+export function copySheenSet(on: boolean): boolean {
+  writeStorage(COPY_SHEEN_KEY, on ? '1' : '0')
+  return !!on
+}
+
+export function predictiveEchoGet(): boolean {
+  return readStorage(PREDICTIVE_ECHO_KEY) === '1'
+}
+
+export function predictiveEchoSet(on: boolean): boolean {
+  writeStorage(PREDICTIVE_ECHO_KEY, on ? '1' : '0')
+  return !!on
+}
+
+export function undoableForSecsGet(): number {
+  const raw = readStorage(UNDOABLE_SECS_KEY)
+  if (raw === null) return 60
+  const n = parseInt(raw, 10)
+  if (!Number.isFinite(n)) return 60
+  return Math.max(0, Math.min(300, n))
+}
+
+export function undoableForSecsSet(secs: number): number {
+  const clamped = Number.isFinite(secs) ? Math.max(0, Math.min(300, Math.round(secs))) : 60
+  writeStorage(UNDOABLE_SECS_KEY, String(clamped))
+  return clamped
+}
+
+export function soundVolumeGet(): number {
+  const raw = readStorage(SOUND_VOLUME_KEY)
+  if (raw === null) return 0.6
+  const n = parseFloat(raw)
+  if (!Number.isFinite(n)) return 0.6
+  return Math.max(0, Math.min(1, Math.round(n * 100) / 100))
+}
+
+export function soundVolumeSet(vol: number): number {
+  const clamped = Number.isFinite(vol) ? Math.max(0, Math.min(1, Math.round(vol * 100) / 100)) : 0.6
+  writeStorage(SOUND_VOLUME_KEY, String(clamped))
+  return clamped
+}
+
+export type Osc52Policy = 'ask' | 'allow' | 'deny'
+
+export function osc52PolicyGet(): Osc52Policy {
+  const v = readStorage(OSC52_POLICY_KEY)
+  if (v === 'ask' || v === 'allow' || v === 'deny') return v
+  return 'ask'
+}
+
+export function osc52PolicySet(policy: Osc52Policy): Osc52Policy {
+  writeStorage(OSC52_POLICY_KEY, policy)
+  return policy
 }

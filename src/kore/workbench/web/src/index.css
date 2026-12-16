@@ -867,9 +867,12 @@
 }
 
 /* Antigravity inset rounded session container: crisp inner hairline overlay via ::after so
-   terminal canvases and scrolled content never bleed over the rounded rim. */
+   terminal canvases and scrolled content never bleed over the rounded rim.
+   Kore Soft Onyx Invariant: unfocused panes ALWAYS stay 100% full brightness (never dimmed);
+   active focus cue uses a uniform 1px currentColor gliding frame. */
 .agy-inset-card {
   position: relative;
+  opacity: 1;
 }
 .agy-inset-card::after {
   content: '';
@@ -879,10 +882,98 @@
   border-radius: inherit;
   box-shadow: inset 0 0 0 1px var(--pane-edge);
   pointer-events: none;
-  transition: box-shadow 150ms ease;
+  transition: box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1), border-color 180ms ease;
 }
 .agy-inset-card[data-focused='true']::after {
-  box-shadow: inset 0 0 0 1px var(--pane-edge-focused);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 32%, transparent);
+}
+.dark .agy-inset-card[data-focused='true']::after {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 28%, transparent);
+}
+
+/* Comfortable (10px-12px card) vs Compact density mode */
+[data-density='comfortable'] .agy-inset-card {
+  border-radius: 10px;
+}
+[data-density='compact'] .agy-inset-card {
+  border-radius: 4px;
+}
+[data-density='compact'] [data-pane-header] {
+  height: 28px !important;
+}
+
+/* REX-40 Selection Copy Sheen sweep animation */
+@keyframes kore-copy-sheen {
+  0% {
+    background-position: -150% 0;
+    opacity: 0.85;
+  }
+  100% {
+    background-position: 200% 0;
+    opacity: 0;
+  }
+}
+.kore-copy-sheen {
+  pointer-events: none;
+  background: linear-gradient(
+    110deg,
+    transparent 20%,
+    rgba(255, 255, 255, 0.24) 50%,
+    transparent 80%
+  );
+  background-size: 200% 100%;
+  animation: kore-copy-sheen 480ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* REX-45 Activity Mode blocked/error bounce & long-message marquee */
+@keyframes kore-activity-bounce {
+  0%, 100% { transform: translateY(0); }
+  40% { transform: translateY(-2.5px); }
+  70% { transform: translateY(0.5px); }
+}
+.kore-activity-bounce {
+  animation: kore-activity-bounce 1.2s ease-in-out infinite;
+}
+
+@keyframes kore-marquee {
+  0%, 15% { transform: translateX(0); }
+  85%, 100% { transform: translateX(-35%); }
+}
+.kore-marquee-wrap {
+  overflow: hidden;
+  white-space: nowrap;
+}
+.kore-marquee-text {
+  animation: kore-marquee 7s linear infinite alternate;
+}
+
+/* REX-45 6-position Toast anchor overrides for Sonner */
+[data-toast-anchor='top-left'] [data-sonner-toaster] {
+  top: 16px !important; bottom: auto !important; left: 16px !important; right: auto !important; transform: none !important;
+}
+[data-toast-anchor='top-center'] [data-sonner-toaster] {
+  top: 16px !important; bottom: auto !important; left: 50% !important; right: auto !important; transform: translateX(-50%) !important;
+}
+[data-toast-anchor='top-right'] [data-sonner-toaster] {
+  top: 16px !important; bottom: auto !important; right: 16px !important; left: auto !important; transform: none !important;
+}
+[data-toast-anchor='bottom-left'] [data-sonner-toaster] {
+  bottom: 16px !important; top: auto !important; left: 16px !important; right: auto !important; transform: none !important;
+}
+[data-toast-anchor='bottom-center'] [data-sonner-toaster] {
+  bottom: 16px !important; top: auto !important; left: 50% !important; right: auto !important; transform: translateX(-50%) !important;
+}
+[data-toast-anchor='bottom-right'] [data-sonner-toaster] {
+  bottom: 16px !important; top: auto !important; right: 16px !important; left: auto !important; transform: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .kore-activity-bounce,
+  .kore-marquee-text,
+  .kore-copy-sheen {
+    animation: none !important;
+    transform: none !important;
+  }
 }
 
 /* Antigravity Onyx segmented control (对话 | 终端) */

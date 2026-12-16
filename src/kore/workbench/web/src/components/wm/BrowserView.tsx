@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
   ArrowRight,
+  ArrowRightLeft,
   Check,
   Clock,
   Copy,
@@ -10,28 +11,37 @@ import {
   Home,
   Loader2,
   Monitor,
+  Plus,
   Radio,
   RotateCcw,
   RotateCw,
+  Server,
   Shield,
   Smartphone,
   Star,
   Tablet,
+  Trash2,
   X,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { Hint } from '@/components/Hint'
-import { apiGet } from '@/lib/api'
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import {
+  kPortsList,
+  kTunnelClose,
+  kTunnelCreate,
+  kTunnelsList,
+  type PortInfo,
+  type TunnelRecord,
+} from '@/lib/api'
 import { copyText } from '@/lib/clipboard'
+import { buildNodes, emptyLabels, nodeName, nodeOrder } from '@/lib/kore'
+import { useRosterCtx } from '@/lib/roster-context'
 import { cn } from '@/lib/utils'
 import { wmStore } from '@/lib/wm/store'
 import { normUrl, proxyUrl } from '@/lib/wm/web'
 
-interface LivePort {
-  port: number
-  host: string
-  process: string
-}
+type LivePort = PortInfo
 
 interface Bookmark {
   url: string
@@ -101,29 +111,64 @@ export function BrowserView({
   const [mode, setMode] = useState<LoadMode>('proxy')
   const [copied, setCopied] = useState(false)
 
+  const { roster } = useRosterCtx()
+  const labels = roster?.labels || emptyLabels
+  const nodes = useMemo(() => buildNodes(roster?.nodes || []), [roster])
+  const nodeIps = useMemo(
+    () => Object.keys(nodes).sort((a, b) => (nodeOrder(a, nodes) < nodeOrder(b, nodes) ? -1 : 1)),
+    [nodes],
+  )
+  const selfIp = useMemo(
+    () => Object.values(nodes).find((n) => n.self)?.ip || nodeIps[0] || '',
+    [nodes, nodeIps],
+  )
+
+  const [selectedNodeIp, setSelectedNodeIp] = useState('')
+  const effectiveNodeIp = selectedNodeIp && nodes[selectedNodeIp] ? selectedNodeIp : selfIp
   const [livePorts, setLivePorts] = useState<LivePort[]>([])
   const [portFilter, setPortFilter] = useState('')
   const [portsLoading, setPortsLoading] = useState(false)
+  const [tunnels, setTunnels] = useState<TunnelRecord[]>([])
+  const [tunnelPopoverOpen, setTunnelPopoverOpen] = useState(false)
   const [bookmarks, setBookmarks] = useState<Bookmark[]>(() => loadJson<Bookmark[]>(BOOKMARKS_KEY, []))
   const [recents, setRecents] = useState<string[]>(() => loadJson<string[]>(RECENTS_KEY, []))
 
-  const fetchPorts = useCallback(async () => {
-    setPortsLoading(true)
-    try {
-      const r = await apiGet<{ ok: boolean; ports?: LivePort[] }>('/api/kore/ports')
-      if (r.ok && Array.isArray(r.ports)) {
-        setLivePorts(r.ports)
+  const fetchPorts = useCallback(
+    async (targetIp?: string) => {
+      const ip = targetIp ?? effectiveNodeIp
+      setPortsLoading(true)
+      try {
+        const r = await kPortsList(ip || undefined)
+        if (r.ok && Array.isArray(r.ports)) {
+          setLivePorts(r.ports)
+        } else {
+          setLivePorts([])
+        }
+      } catch {
+        setLivePorts([])
+      } finally {
+        setPortsLoading(false)
       }
+    },
+    [effectiveNodeIp],
+  )
+
+  const fetchTunnels = useCallback(async () => {
+    try {
+      const r = await kTunnelsList()
+      if (r.ok && Array.isArray(r.tunnels)) setTunnels(r.tunnels)
     } catch {
-      /* ignore */
-    } finally {
-      setPortsLoading(false)
+      /* v2 server fallback */
     }
   }, [])
 
   useEffect(() => {
     if (!url) void fetchPorts()
   }, [url, fetchPorts])
+
+  useEffect(() => {
+    if (tunnelPopoverOpen) void fetchTunnels()
+  }, [tunnelPopoverOpen, fetchTunnels])
 
   // Sync external `url` prop updates
   useEffect(() => {
@@ -474,6 +519,100 @@ export function BrowserView({
             </>
           )}
 
+          <Popover open={tunnelPopoverOpen} onOpenChange={setTunnelPopoverOpen}>
+            <PopoverTrigger asChild>
+              <button
+                type="button"
+                aria-label="端口隧道管理"
+                title="端口隧道 (-L / -R)"
+                className="text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground relative flex size-7 shrink-0 items-center justify-center rounded-lg transition-colors"
+              >
+                <ArrowRightLeft className="size-3.5" />
+                {tunnels.filter((t) => t.state === 'active').length > 0 && (
+                  <span className="absolute top-1 right-1 size-1.5 rounded-full bg-emerald-500" />
+                )}
+              </button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="w-80 p-3">
+              <div className="flex items-center justify-between gap-2 pb-1">
+                <span className="text-xs font-semibold text-foreground">活跃端口隧道</span>
+                <button
+                  type="button"
+                  onClick={() => void fetchTunnels()}
+                  className="text-[11px] text-muted-foreground hover:text-foreground"
+                >
+                  刷新
+                </button>
+              </div>
+              {tunnels.length === 0 ? (
+                <div className="py-3 text-center text-xs text-muted-foreground">暂无活跃隧道</div>
+              ) : (
+                <div className="flex max-h-48 flex-col gap-1.5 overflow-y-auto">
+                  {tunnels.map((t) => (
+                    <div
+                      key={t.tunnel_id}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-foreground/[0.03] px-2.5 py-1.5 text-[11px]"
+                    >
+                      <div className="min-w-0 font-mono">
+                        <div className="truncate font-medium text-foreground">
+                          -{t.direction} :{t.bind_port} → :{t.target_port}
+                        </div>
+                        <div className="truncate text-[10px] text-muted-foreground">
+                          {nodeName(t.node_ip, nodes, labels)} · {t.state}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void kTunnelClose(t.tunnel_id)
+                            .then(() => fetchTunnels())
+                            .catch(() => {})
+                        }}
+                        aria-label="关闭隧道"
+                        className="text-muted-foreground hover:text-[var(--bad)] p-1"
+                      >
+                        <Trash2 className="size-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {livePorts.length > 0 && effectiveNodeIp && (
+                <div className="mt-1 border-t border-border/50 pt-2">
+                  <div className="mb-1 text-[10.5px] text-muted-foreground">快速为发现的端口建 -L 转发：</div>
+                  <div className="flex flex-wrap gap-1">
+                    {livePorts.slice(0, 4).map((p) => (
+                      <button
+                        key={p.port}
+                        type="button"
+                        onClick={() => {
+                          void kTunnelCreate({
+                            node_ip: effectiveNodeIp,
+                            direction: 'L',
+                            bind_port: 0,
+                            target_host: '127.0.0.1',
+                            target_port: p.port,
+                          })
+                            .then(() => {
+                              toast.success(`已建立 -L :${p.port} 转发`)
+                              return fetchTunnels()
+                            })
+                            .catch((e) =>
+                              toast.error('建立隧道失败', { description: (e as Error).message }),
+                            )
+                        }}
+                        className="inline-flex items-center gap-1 rounded-full bg-foreground/[0.06] px-2 py-0.5 font-mono text-[10.5px] hover:bg-foreground/[0.12]"
+                      >
+                        <Plus className="size-2.5" />
+                        <span>:{p.port}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </PopoverContent>
+          </Popover>
+
           <Hint label="新标签打开" side="bottom">
             <button
               type="button"
@@ -540,16 +679,38 @@ export function BrowserView({
               </div>
             </div>
 
-            {/* Live detected ports on this host */}
+            {/* Live detected ports across ANY cluster node */}
             <div className="flex flex-col gap-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-muted-foreground flex items-center gap-1.5 text-[11.5px] font-medium">
-                  <Radio className="size-3 text-emerald-500" />
-                  <span>本机活跃监听服务</span>
-                  {livePorts.length > 0 && (
-                    <span className="text-muted-foreground/60 font-mono">({livePorts.length})</span>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-muted-foreground flex items-center gap-1.5 text-[11.5px] font-medium">
+                    <Radio className="size-3 text-emerald-500" />
+                    <span>活跃监听服务</span>
+                    {livePorts.length > 0 && (
+                      <span className="text-muted-foreground/60 font-mono">({livePorts.length})</span>
+                    )}
+                  </span>
+                  {nodeIps.length > 1 && (
+                    <div className="inline-flex items-center gap-1 rounded-full border border-border/60 bg-foreground/[0.04] px-2 py-0.5 text-[11px]">
+                      <Server className="size-3 text-muted-foreground" />
+                      <select
+                        aria-label="选择扫描端口的节点"
+                        value={effectiveNodeIp}
+                        onChange={(e) => {
+                          setSelectedNodeIp(e.target.value)
+                          void fetchPorts(e.target.value)
+                        }}
+                        className="bg-transparent text-xs text-foreground outline-none"
+                      >
+                        {nodeIps.map((ip) => (
+                          <option key={ip} value={ip} className="bg-popover text-foreground">
+                            {nodeName(ip, nodes, labels)} {nodes[ip]?.self ? '(本机)' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
                   )}
-                </span>
+                </div>
                 <div className="flex items-center gap-2">
                   {livePorts.length > 6 && (
                     <input
@@ -585,25 +746,29 @@ export function BrowserView({
                       return String(p.port).includes(q) || (p.process || '').toLowerCase().includes(q)
                     })
                     .slice(0, 12)
-                    .map((p) => (
-                    <button
-                      key={p.port}
-                      type="button"
-                      onClick={() => navigate(`http://localhost:${p.port}/`)}
-                      className="group bg-foreground/[0.03] hover:bg-foreground/[0.07] border-border/55 flex items-center gap-2 rounded-xl border px-3 py-2 text-left transition-colors"
-                    >
-                      <span className="size-1.5 shrink-0 rounded-full bg-emerald-500" />
-                      <div className="min-w-0 flex-1">
-                        <div className="text-foreground font-mono text-[12.5px] font-medium">
-                          :{p.port}
-                        </div>
-                        <div className="text-muted-foreground/70 truncate font-mono text-[10.5px]">
-                          {p.process || p.host}
-                        </div>
-                      </div>
-                      <ArrowRight className="text-muted-foreground/40 group-hover:text-foreground size-3 shrink-0 transition-colors" />
-                    </button>
-                  ))}
+                    .map((p) => {
+                      const targetHost =
+                        effectiveNodeIp && effectiveNodeIp !== selfIp ? effectiveNodeIp : 'localhost'
+                      return (
+                        <button
+                          key={`${targetHost}:${p.port}`}
+                          type="button"
+                          onClick={() => navigate(`http://${targetHost}:${p.port}/`)}
+                          className="group bg-foreground/[0.03] hover:bg-foreground/[0.07] border-border/55 flex items-center gap-2 rounded-xl border px-3 py-2 text-left transition-colors"
+                        >
+                          <span className="size-1.5 shrink-0 rounded-full bg-emerald-500" />
+                          <div className="min-w-0 flex-1">
+                            <div className="text-foreground font-mono text-[12.5px] font-medium">
+                              :{p.port}
+                            </div>
+                            <div className="text-muted-foreground/70 truncate font-mono text-[10.5px]">
+                              {p.process || p.host}
+                            </div>
+                          </div>
+                          <ArrowRight className="text-muted-foreground/40 group-hover:text-foreground size-3 shrink-0 transition-colors" />
+                        </button>
+                      )
+                    })}
                 </div>
               ) : (
                 <div className="flex flex-wrap gap-1.5">

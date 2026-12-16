@@ -1,9 +1,25 @@
-// One WebSocket multiplexing every terminal's (read-only) byte stream, ported from the old
-// board's kWS. Each frame carries an `id` naming which terminal it belongs to. Reads only:
-// the client sends sub/unsub; the server attaches a `tmux -C attach -r`. Writes go through
-// kPost (Bearer + confirm), never here. Auth = ?token= on the /ws URL (proxied to the board).
+// Multiplexed WebSocket transport (PROTOCOL_VERSION = 3, strictly backward-compatible with v2).
+// Handles RFC 6455 binary frames (12-byte !BBHQ header), hello/welcome reconnect_token + 64-bit
+// BigInt apc_nonce, 15s application-level ping/pong watchdog (10s timeout), instant
+// online/offline/visibilitychange recovery, pipelined WS terminal input, and own_block queue.
 import { TOKEN } from '@/lib/api'
 import { BASE } from '@/lib/base'
+import {
+  FTYPE_TERM_INPUT,
+  encodeUtf8,
+  packFrame,
+  parseNonceBigInt,
+  unpackFrame,
+  type DecodedBinaryFrame,
+} from './binary-wire'
+
+export const PROTOCOL_VERSION = 3
+
+const PING_INTERVAL_MS = 15_000
+const PONG_TIMEOUT_MS = 10_000
+const VISIBILITY_PROBE_TIMEOUT_MS = 4_000
+const BACKOFF_INITIAL_MS = 500
+const BACKOFF_MAX_MS = 8_000
 
 export interface KwsHandlers {
   prime?: (m: any) => void
@@ -12,12 +28,19 @@ export interface KwsHandlers {
   out?: (m: any) => void
   err?: (m: any) => void
   end?: (m: any) => void
-  _down?: () => void
+  seq_gap?: (m: any) => void
+  term_input_ack?: (m: any) => void
+  onBinaryFrame?: (frame: DecodedBinaryFrame) => void
+  getSinceSeq?: () => number
+  binary?: boolean
+  _down?: (reason?: string) => void
   _up?: () => void
+  _offline?: () => void
+  _online?: () => void
   node_ip?: string
   name?: string
-  window?: number // optional tmux window index (undefined = the session's active window)
-  pane?: number // optional tmux pane index within window (undefined = that window's active pane)
+  window?: number
+  pane?: number
 }
 
 export interface KwsChatHandlers {
@@ -43,50 +66,356 @@ export interface KwsControlHandlers {
   _down?: () => void
 }
 
+export type BinaryFrameHandler = (ftype: number, seq: number, payload: Uint8Array) => void
+
+// Full §6.2 KwsV3Api interface consumed by term-ux-eng and ui-layout-eng
+export interface KwsV3Api {
+  clientId(): string
+  protocolVersion(): number
+  pingRttMs(): number | null
+  sendControl(frame: Record<string, unknown>): boolean
+  sendTermInput(
+    id: string,
+    nodeIp: string,
+    name: string,
+    data: string,
+    opts?: { window?: number; pane?: number; clientSeq?: number },
+  ): number
+  ownBlock(
+    nodeIp: string,
+    name: string,
+    action: 'take' | 'request' | 'disown',
+    dims?: { cols: number; rows: number; pixel_w?: number; pixel_h?: number },
+  ): boolean
+  sendBinary(ftype: number, subId: number, seq: number, payload: Uint8Array): boolean
+  onBinary(subId: number, handler: BinaryFrameHandler): () => void
+  forceReconnect(): void
+}
+
 const CHAT_FRAMES = new Set(['chat_event', 'chat_delta', 'chat_err', 'chat_end'])
 const CONTROL_FRAMES = new Set([
   'hello',
+  'welcome',
+  'session.bootstrap_ok',
   'roster_snapshot',
   'roster_update',
   'projection_update',
   'queue_update',
   'command_receipt',
   'capabilities',
+  'activity_update',
+  'own_block_update',
+  'undo_close_update',
+  'ui_prompt',
+  'ui_prompt_resolved',
+  'layout_sync',
+  'open_url',
 ])
+
+function toBase64Utf8(text: string): string {
+  const bytes = encodeUtf8(text)
+  let bin = ''
+  const chunk = 0x8000
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk))
+  }
+  return btoa(bin)
+}
 
 function makeKws() {
   let ws: WebSocket | null = null
   let connected = false
-  let backoff = 500
-  let timer: ReturnType<typeof setTimeout> | null = null
+  let backoff = BACKOFF_INITIAL_MS
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  let pingInterval: ReturnType<typeof setInterval> | null = null
+  let pongTimeout: ReturnType<typeof setTimeout> | null = null
+  let lastPingTs = 0
+  let rttMs: number | null = null
+
+  let negotiatedProto = 2
+  let currentClientId = ''
+  let reconnectToken = ''
+  let currentApcNonce: bigint | null = null
+  let serverCaps: Record<string, boolean> = {}
+  let nextSubNum = 1
+  let nextClientSeq = 1
+  let nextBootstrapReqId = 1
+  let controlBootstrapped = false
+  let controlFallbackTimer: ReturnType<typeof setTimeout> | null = null
+  let browserListenersWired = false
+
   const subs = new Map<string, KwsHandlers>()
+  const idToSubNum = new Map<string, number>()
+  const subNumToId = new Map<number, string>()
   const chatSubs = new Map<string, KwsChatHandlers>()
   const controlSubs = new Map<string, KwsControlHandlers>()
+  const binaryListeners = new Map<number, Set<BinaryFrameHandler>>()
 
-  const wsUrl = () =>
-    (location.protocol === 'https:' ? 'wss:' : 'ws:') +
-    '//' +
-    location.host +
-    BASE +
-    '/ws' +
-    (TOKEN ? '?token=' + encodeURIComponent(TOKEN) : '')
+  function allocSubNum(id: string): number {
+    const existing = idToSubNum.get(id)
+    if (existing !== undefined) return existing
+    for (let tries = 0; tries < 65535; tries++) {
+      const candidate = nextSubNum
+      nextSubNum = nextSubNum >= 65535 ? 1 : nextSubNum + 1
+      if (!subNumToId.has(candidate)) {
+        idToSubNum.set(id, candidate)
+        subNumToId.set(candidate, id)
+        return candidate
+      }
+    }
+    return 0
+  }
+
+  function releaseSubNum(id: string): void {
+    const num = idToSubNum.get(id)
+    if (num !== undefined) {
+      idToSubNum.delete(id)
+      subNumToId.delete(num)
+    }
+  }
+
+  const wsUrl = () => {
+    const params = new URLSearchParams()
+    if (TOKEN) params.set('token', TOKEN)
+    params.set('proto', String(PROTOCOL_VERSION))
+    if (reconnectToken) params.set('reconnect_token', reconnectToken)
+    const qs = params.toString()
+    return (
+      (location.protocol === 'https:' ? 'wss:' : 'ws:') +
+      '//' +
+      location.host +
+      BASE +
+      '/ws' +
+      (qs ? '?' + qs : '')
+    )
+  }
+
+  function clearHeartbeat() {
+    if (pingInterval) {
+      clearInterval(pingInterval)
+      pingInterval = null
+    }
+    if (pongTimeout) {
+      clearTimeout(pongTimeout)
+      pongTimeout = null
+    }
+  }
+
+  function sendPing(timeoutMs: number = PONG_TIMEOUT_MS) {
+    if (!ws || !connected || ws.readyState !== WebSocket.OPEN) return
+    const ts = Date.now()
+    lastPingTs = ts
+    rawsend({ t: 'ping', ts })
+    if (!pongTimeout) {
+      pongTimeout = setTimeout(() => {
+        pongTimeout = null
+        // Half-open TCP socket detected — tear down and trigger immediate reconnect
+        if (ws) {
+          const stale = ws
+          try {
+            stale.close(4000, 'ping timeout')
+          } catch {
+            /* ignore */
+          }
+          // Force dropped path immediately in case onclose is delayed on dead TCP sockets
+          handleDropped(stale, 'Heartbeat timeout')
+        }
+      }, timeoutMs)
+    }
+  }
+
+  function startHeartbeat() {
+    clearHeartbeat()
+    pingInterval = setInterval(() => {
+      sendPing(PONG_TIMEOUT_MS)
+    }, PING_INTERVAL_MS)
+  }
+
+  function wireBrowserNetworkListeners() {
+    if (browserListenersWired || typeof window === 'undefined') return
+    browserListenersWired = true
+
+    window.addEventListener('offline', () => {
+      for (const [, h] of subs) {
+        h._offline?.()
+        h._down?.('No internet connection')
+      }
+      for (const [, h] of chatSubs) h._down?.()
+      for (const [, ch] of controlSubs) ch._down?.()
+    })
+
+    window.addEventListener('online', () => {
+      for (const [, h] of subs) h._online?.()
+      backoff = BACKOFF_INITIAL_MS
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer)
+        reconnectTimer = null
+      }
+      if (!connected) {
+        if (ws) {
+          const stale = ws
+          ws = null
+          try {
+            stale.close()
+          } catch {
+            /* ignore */
+          }
+        }
+        if (subs.size || chatSubs.size || controlSubs.size) connect()
+      } else {
+        // Probe existing socket immediately after network path switch (Wi-Fi <-> 5G)
+        sendPing(VISIBILITY_PROBE_TIMEOUT_MS)
+      }
+    })
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState !== 'visible') return
+        if (!subs.size && !chatSubs.size && !controlSubs.size) return
+        backoff = BACKOFF_INITIAL_MS
+        if (!connected) {
+          if (reconnectTimer) {
+            clearTimeout(reconnectTimer)
+            reconnectTimer = null
+          }
+          connect()
+        } else {
+          sendPing(VISIBILITY_PROBE_TIMEOUT_MS)
+        }
+      })
+    }
+  }
+
+  function dispatchBinaryFrame(buf: ArrayBuffer) {
+    const frame = unpackFrame(buf)
+    if (!frame) return
+
+    const direct = binaryListeners.get(frame.subId)
+    if (direct) {
+      for (const fn of direct) {
+        try {
+          fn(frame.ftype, frame.seq, frame.payload)
+        } catch {
+          /* ignore listener throw */
+        }
+      }
+    }
+    if (frame.subId !== 0) {
+      const wildcard = binaryListeners.get(0)
+      if (wildcard) {
+        for (const fn of wildcard) {
+          try {
+            fn(frame.ftype, frame.seq, frame.payload)
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
+
+    const id = subNumToId.get(frame.subId)
+    if (id) {
+      const h = subs.get(id)
+      if (h?.onBinaryFrame) {
+        try {
+          h.onBinaryFrame(frame)
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+
+  function sendSubFrame(id: string, h: KwsHandlers) {
+    const wantBinary = h.binary !== false
+    const subNum = wantBinary ? allocSubNum(id) : 0
+    const sinceSeq = Math.max(0, Math.floor(h.getSinceSeq?.() ?? 0))
+    rawsend({
+      t: 'sub',
+      id,
+      ...(subNum > 0 ? { sub_num: subNum, binary: true } : {}),
+      node_ip: h.node_ip,
+      name: h.name,
+      window: h.window,
+      pane: h.pane,
+      since_seq: sinceSeq,
+    })
+  }
+
+  function clearControlFallback() {
+    if (controlFallbackTimer) {
+      clearTimeout(controlFallbackTimer)
+      controlFallbackTimer = null
+    }
+  }
+
+  function sendControlSubscribe(useV3Bootstrap: boolean) {
+    if (!ws || !connected || controlSubs.size === 0) return
+    clearControlFallback()
+    let minSeq = 0
+    for (const [, ch] of controlSubs) {
+      const s = ch.getAfterSeq?.() ?? 0
+      if (s > 0 && (minSeq === 0 || s < minSeq)) minSeq = s
+    }
+    if (useV3Bootstrap) {
+      rawsend({
+        t: 'session.bootstrap',
+        req_id: `bs_${nextBootstrapReqId++}`,
+        after_seq: minSeq,
+        want_tickets: 8,
+      })
+    } else {
+      rawsend({ t: 'roster_sub', after_seq: minSeq })
+    }
+    controlBootstrapped = true
+  }
+
+  function handleDropped(sock: WebSocket, reason?: string) {
+    if (ws !== sock) return
+    ws = null
+    connected = false
+    controlBootstrapped = false
+    clearControlFallback()
+    clearHeartbeat()
+    const offline = typeof navigator !== 'undefined' && navigator.onLine === false
+    const why = offline ? 'No internet connection' : reason
+    for (const [, h] of subs) h._down?.(why)
+    for (const [, h] of chatSubs) h._down?.()
+    for (const [, ch] of controlSubs) ch._down?.()
+    schedule()
+  }
 
   function connect() {
+    wireBrowserNetworkListeners()
     if (ws) return
     let sock: WebSocket
     try {
       sock = new WebSocket(wsUrl())
+      sock.binaryType = 'arraybuffer'
     } catch {
       schedule()
       return
     }
     ws = sock
+
     sock.onopen = () => {
       if (ws !== sock) return
       connected = true
-      backoff = 500
+      backoff = BACKOFF_INITIAL_MS
+      startHeartbeat()
+
+      // Negotiate v3 capabilities immediately (v2 servers safely ignore unknown frame types)
+      rawsend({
+        t: 'client_hello',
+        protocol_version: PROTOCOL_VERSION,
+        reconnect_token: reconnectToken || undefined,
+        client_id: currentClientId || undefined,
+        binary: true,
+        zlib: false,
+      })
+
       for (const [id, h] of subs) {
-        rawsend({ t: 'sub', id, node_ip: h.node_ip, name: h.name, window: h.window, pane: h.pane })
+        sendSubFrame(id, h)
         h._up?.()
       }
       for (const [id, h] of chatSubs) {
@@ -104,23 +433,78 @@ function makeKws() {
         h._up?.()
       }
       if (controlSubs.size > 0) {
-        let minSeq = 0
-        for (const [, ch] of controlSubs) {
-          const s = ch.getAfterSeq?.() ?? 0
-          if (s > 0 && (minSeq === 0 || s < minSeq)) minSeq = s
-        }
-        rawsend({ t: 'roster_sub', after_seq: minSeq })
-        for (const [, ch] of controlSubs) ch._up?.()
+        controlBootstrapped = false
+        clearControlFallback()
+        // Wait briefly for server `hello` (sent immediately on upgrade) so v3 servers receive
+        // 1-RTT `session.bootstrap` while legacy v2 servers fall back to `roster_sub`.
+        controlFallbackTimer = setTimeout(() => {
+          controlFallbackTimer = null
+          if (ws === sock && connected && !controlBootstrapped && controlSubs.size > 0) {
+            sendControlSubscribe(negotiatedProto >= 3)
+            for (const [, ch] of controlSubs) ch._up?.()
+          }
+        }, 200)
       }
     }
+
     sock.onmessage = (ev) => {
+      if (ws !== sock) return
+      // Binary WS data plane (RFC 6455 Opcode 0x02)
+      if (ev.data instanceof ArrayBuffer) {
+        dispatchBinaryFrame(ev.data)
+        return
+      }
+      if (typeof Blob !== 'undefined' && ev.data instanceof Blob) {
+        void ev.data.arrayBuffer().then(dispatchBinaryFrame).catch(() => {})
+        return
+      }
+
       let m: any
       try {
         m = JSON.parse(ev.data)
       } catch {
         return
       }
-      if (!m) return
+      if (!m || typeof m !== 'object') return
+
+      // Application-level heartbeat reply
+      if (m.t === 'pong') {
+        if (pongTimeout) {
+          clearTimeout(pongTimeout)
+          pongTimeout = null
+        }
+        const sent = typeof m.ts === 'number' ? m.ts : lastPingTs
+        if (sent > 0) rttMs = Math.max(0, Date.now() - sent)
+        return
+      }
+      if (m.t === 'ping') {
+        rawsend({ t: 'pong', ts: m.ts ?? Date.now() })
+        return
+      }
+
+      // Server handshake metadata (v2 or v3 hello / v3 welcome)
+      if ((m.t === 'hello' || m.t === 'welcome') && typeof m.id !== 'string') {
+        if (typeof m.protocol_version === 'number') negotiatedProto = m.protocol_version
+        if (typeof m.client_id === 'string' && m.client_id) currentClientId = m.client_id
+        if (typeof m.reconnect_token === 'string' && m.reconnect_token) {
+          reconnectToken = m.reconnect_token
+        }
+        if (m.apc_nonce !== undefined && m.apc_nonce !== null) {
+          const parsed = parseNonceBigInt(m.apc_nonce)
+          if (parsed !== null) currentApcNonce = parsed
+        }
+        if (m.server_capabilities && typeof m.server_capabilities === 'object') {
+          serverCaps = { ...serverCaps, ...m.server_capabilities }
+        }
+        if (m.t === 'welcome' && typeof m.binary === 'boolean') {
+          serverCaps.binary_frames = m.binary
+        }
+        if (m.t === 'hello' && controlSubs.size > 0 && !controlBootstrapped) {
+          sendControlSubscribe(negotiatedProto >= 3)
+          for (const [, ch] of controlSubs) ch._up?.()
+        }
+      }
+
       if (CONTROL_FRAMES.has(m.t) && typeof m.id !== 'string') {
         for (const [, ch] of controlSubs) {
           try {
@@ -131,6 +515,7 @@ function makeKws() {
         }
         return
       }
+
       if (typeof m.id !== 'string') return
       if (CHAT_FRAMES.has(m.t)) {
         const ch = chatSubs.get(m.id)
@@ -144,6 +529,7 @@ function makeKws() {
         }
         return
       }
+
       const h = subs.get(m.id)
       const fn = h && (h as any)[m.t]
       if (typeof fn === 'function') {
@@ -154,40 +540,42 @@ function makeKws() {
         }
       }
     }
-    const dropped = () => {
-      if (ws !== sock) return
-      ws = null
-      connected = false
-      for (const [, h] of subs) h._down?.()
-      for (const [, h] of chatSubs) h._down?.()
-      for (const [, ch] of controlSubs) ch._down?.()
-      schedule()
+
+    sock.onclose = (ev) => {
+      const reason =
+        ev.code === 4008
+          ? 'Stream fell behind — resyncing…'
+          : ev.reason || (ev.code !== 1000 ? `Disconnected (${ev.code})` : undefined)
+      handleDropped(sock, reason)
     }
-    sock.onclose = dropped
-    sock.onerror = dropped
+    sock.onerror = () => {
+      handleDropped(sock, 'Connection error')
+    }
   }
 
   function schedule() {
-    if (timer || (!subs.size && !chatSubs.size && !controlSubs.size)) return
-    timer = setTimeout(() => {
-      timer = null
+    if (reconnectTimer || (!subs.size && !chatSubs.size && !controlSubs.size)) return
+    const jitter = Math.floor(Math.random() * 150)
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null
       connect()
-    }, backoff)
-    backoff = Math.min(backoff * 2, 8000)
+    }, backoff + jitter)
+    backoff = Math.min(backoff * 2, BACKOFF_MAX_MS)
   }
 
   function closeIfIdle() {
     if (subs.size || chatSubs.size || controlSubs.size) return
-    if (timer) {
-      clearTimeout(timer)
-      timer = null
+    clearHeartbeat()
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer)
+      reconnectTimer = null
     }
     if (ws) {
       const sock = ws
       ws = null
       connected = false
       try {
-        sock.close()
+        sock.close(1000, 'idle')
       } catch {
         /* ignore */
       }
@@ -195,7 +583,7 @@ function makeKws() {
   }
 
   function rawsend(obj: unknown): boolean {
-    if (ws && connected) {
+    if (ws && connected && ws.readyState === WebSocket.OPEN) {
       try {
         ws.send(JSON.stringify(obj))
         return true
@@ -206,19 +594,163 @@ function makeKws() {
     return false
   }
 
-  return {
+  function sendBinary(ftype: number, subId: number, seq: number, payload: Uint8Array): boolean {
+    if (ws && connected && ws.readyState === WebSocket.OPEN) {
+      try {
+        const frame = packFrame(ftype, subId, seq, payload)
+        ws.send(frame)
+        return true
+      } catch {
+        /* fallthrough */
+      }
+    }
+    return false
+  }
+
+  const api: KwsV3Api & {
+    connected(): boolean
+    apcNonce(): bigint | null
+    isOnline(): boolean
+    hasServerCap(cap: string): boolean
+    subNumFor(id: string): number
+    sub(id: string, node_ip: string, name: string, handlers: KwsHandlers): number
+    unsub(id: string): void
+    subChat(id: string, nodeIp: string, name: string, handlers: KwsChatHandlers): void
+    unsubChat(id: string): void
+    subControl(id: string, handlers: KwsControlHandlers): void
+    unsubControl(id: string): void
+  } = {
     connected: () => connected,
-    sub(id: string, node_ip: string, name: string, handlers: KwsHandlers) {
+    clientId: () => currentClientId,
+    protocolVersion: () => negotiatedProto,
+    pingRttMs: () => rttMs,
+    apcNonce: () => currentApcNonce,
+    isOnline: () => (typeof navigator === 'undefined' ? true : navigator.onLine !== false),
+    hasServerCap: (cap: string) => Boolean(serverCaps[cap]),
+    subNumFor: (id: string) => idToSubNum.get(id) ?? 0,
+
+    sendControl(frame: Record<string, unknown>): boolean {
+      return rawsend(frame)
+    },
+
+    sendTermInput(
+      id: string,
+      nodeIp: string,
+      name: string,
+      data: string,
+      opts?: { window?: number; pane?: number; clientSeq?: number },
+    ): number {
+      const clientSeq = opts?.clientSeq && opts.clientSeq > 0 ? opts.clientSeq : nextClientSeq++
+      if (!ws || !connected || ws.readyState !== WebSocket.OPEN) return 0
+
+      const subNum = idToSubNum.get(id) ?? 0
+      // Prefer zero-overhead binary TERM_INPUT (0x03) when v3 binary frames are negotiated
+      if (negotiatedProto >= 3 && serverCaps.binary_frames && subNum > 0) {
+        const ok = sendBinary(FTYPE_TERM_INPUT, subNum, clientSeq, encodeUtf8(data))
+        return ok ? clientSeq : 0
+      }
+
+      // Otherwise use v3 JSON term_input (still pipelined over WS with client_seq dedup)
+      if (negotiatedProto >= 3 || serverCaps.ws_term_input) {
+        const ok = rawsend({
+          t: 'term_input',
+          id,
+          ...(subNum > 0 ? { sub_num: subNum } : {}),
+          node_ip: nodeIp,
+          name,
+          client_seq: clientSeq,
+          data_b64: toBase64Utf8(data),
+          window: opts?.window ?? null,
+          pane: opts?.pane ?? null,
+        })
+        return ok ? clientSeq : 0
+      }
+
+      return 0
+    },
+
+    ownBlock(
+      nodeIp: string,
+      name: string,
+      action: 'take' | 'request' | 'disown',
+      dims?: { cols: number; rows: number; pixel_w?: number; pixel_h?: number },
+    ): boolean {
+      return rawsend({
+        t: 'own_block',
+        node_ip: nodeIp,
+        name,
+        action,
+        ...(dims
+          ? {
+              cols: dims.cols,
+              rows: dims.rows,
+              ...(dims.pixel_w ? { pixel_w: dims.pixel_w } : {}),
+              ...(dims.pixel_h ? { pixel_h: dims.pixel_h } : {}),
+            }
+          : {}),
+      })
+    },
+
+    sendBinary,
+
+    onBinary(subId: number, handler: BinaryFrameHandler): () => void {
+      let set = binaryListeners.get(subId)
+      if (!set) {
+        set = new Set()
+        binaryListeners.set(subId, set)
+      }
+      set.add(handler)
+      return () => {
+        const s = binaryListeners.get(subId)
+        if (!s) return
+        s.delete(handler)
+        if (s.size === 0) binaryListeners.delete(subId)
+      }
+    },
+
+    forceReconnect() {
+      backoff = BACKOFF_INITIAL_MS
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer)
+        reconnectTimer = null
+      }
+      if (ws) {
+        const old = ws
+        ws = null
+        connected = false
+        clearHeartbeat()
+        try {
+          old.close(4001, 'manual reconnect')
+        } catch {
+          /* ignore */
+        }
+      }
+      if (subs.size || chatSubs.size || controlSubs.size) {
+        connect()
+      }
+    },
+
+    sub(id: string, node_ip: string, name: string, handlers: KwsHandlers): number {
       handlers.node_ip = node_ip
       handlers.name = name
       subs.set(id, handlers)
+      const subNum = handlers.binary !== false ? allocSubNum(id) : 0
       connect()
-      rawsend({ t: 'sub', id, node_ip, name, window: handlers.window, pane: handlers.pane })
+      if (connected) {
+        sendSubFrame(id, handlers)
+      }
+      return subNum
     },
+
     unsub(id: string) {
-      if (subs.delete(id)) rawsend({ t: 'unsub', id })
+      const subNum = idToSubNum.get(id)
+      if (subs.delete(id)) {
+        rawsend({ t: 'unsub', id, ...(subNum ? { sub_num: subNum } : {}) })
+      }
+      releaseSubNum(id)
       closeIfIdle()
     },
+
     subChat(id: string, nodeIp: string, name: string, handlers: KwsChatHandlers) {
       handlers.node_ip = nodeIp
       handlers.name = name
@@ -236,21 +768,24 @@ function makeKws() {
         after_seq: cur?.after_seq ?? handlers.after_seq ?? 0,
       })
     },
+
     unsubChat(id: string) {
       if (chatSubs.delete(id)) rawsend({ t: 'chat_unsub', id })
       closeIfIdle()
     },
+
     subControl(id: string, handlers: KwsControlHandlers) {
       const wasEmpty = controlSubs.size === 0
       controlSubs.set(id, handlers)
       connect()
       if (connected && wasEmpty) {
-        rawsend({ t: 'roster_sub', after_seq: handlers.getAfterSeq?.() ?? 0 })
+        sendControlSubscribe(negotiatedProto >= 3)
         handlers._up?.()
       } else if (connected) {
         handlers._up?.()
       }
     },
+
     unsubControl(id: string) {
       if (controlSubs.delete(id) && controlSubs.size === 0) {
         rawsend({ t: 'roster_unsub' })
@@ -258,6 +793,8 @@ function makeKws() {
       closeIfIdle()
     },
   }
+
+  return api
 }
 
 export const kws = makeKws()

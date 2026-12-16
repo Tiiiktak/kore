@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  BellOff,
   ChevronRight,
   Columns2,
   Folder,
@@ -13,6 +14,7 @@ import {
   MessageSquare,
   MoreHorizontal,
   PanelLeftClose,
+  PanelTop,
   Pencil,
   Pin,
   PinOff,
@@ -20,6 +22,7 @@ import {
   RefreshCw,
   Search,
   Server,
+  Sparkles,
   Terminal,
   Trash2,
   X,
@@ -50,6 +53,7 @@ import { SettingsMenu } from '@/components/SettingsMenu'
 import { isSignalState, StatusDot } from '@/components/StatusDot'
 import { useQuickTerminal } from '@/hooks/useQuickTerminal'
 import { useSysinfo } from '@/hooks/useSysinfo'
+import { useActivityStore } from '@/lib/activity'
 import { kFsRoots, kPost, type NodeMetrics } from '@/lib/api'
 import {
   buildNodes,
@@ -67,7 +71,7 @@ import {
   workspaceOrderedTabs,
   workspaceTitle,
 } from '@/lib/pane/store'
-import type { PaneTab, Workspace } from '@/lib/pane/types'
+import type { DockPosition, PaneTab, Workspace } from '@/lib/pane/types'
 import {
   normalizeProjectPath,
   projectBaseName,
@@ -81,6 +85,7 @@ import type { Session } from '@/lib/types'
 import { openNewSessionDialog, openSettings, setUi } from '@/lib/ui'
 import { cn } from '@/lib/utils'
 import { AddProjectDialog } from './AddProjectDialog'
+import { ProgramIcon, ProgressPie } from './ProgramIcon'
 
 const MIN_W = 228
 const MAX_W = 420
@@ -151,19 +156,30 @@ interface WorkspaceProjectGroup {
 export function SessionSidebar({
   mobile = false,
   mobileHome = false,
+  altHeld = false,
+  dockPosition,
   onAfterSelect,
   onOpenOverview,
   onOpenShortcuts,
+  onOpenActivity,
+  onOpenHostManager,
 }: {
   mobile?: boolean
   mobileHome?: boolean
+  altHeld?: boolean
+  dockPosition?: DockPosition
   onAfterSelect?: () => void
   onOpenOverview?: () => void
   onOpenShortcuts?: () => void
+  onOpenActivity?: () => void
+  onOpenHostManager?: () => void
 }) {
   const pane = usePaneState()
+  const act = useActivityStore()
   const projState = useProjectsState()
   useSeenVersion()
+  const effectiveDock: DockPosition = mobile ? 'left' : (dockPosition ?? pane.dockPosition ?? 'left')
+  const isHorizontal = !mobile && (effectiveDock === 'top' || effectiveDock === 'bottom')
   const { roster, loading, error, refreshing, refresh, fetchedAt } = useRosterCtx()
   const sysinfo = useSysinfo()
   const quickTerm = useQuickTerminal()
@@ -421,11 +437,12 @@ export function SessionSidebar({
     }
   }
 
-  // Smooth horizontal drag resizer
+  // Smooth horizontal drag resizer (adapts direction for left vs right dock)
   useEffect(() => {
     if (!draggingResize) return
     const onMove = (e: PointerEvent) => {
-      const next = Math.max(MIN_W, Math.min(MAX_W, Math.round(startWRef.current + (e.clientX - startXRef.current))))
+      const delta = effectiveDock === 'right' ? startXRef.current - e.clientX : e.clientX - startXRef.current
+      const next = Math.max(MIN_W, Math.min(MAX_W, Math.round(startWRef.current + delta)))
       paneStore.setLeftWidth(next)
     }
     const onUp = () => setDraggingResize(false)
@@ -437,7 +454,7 @@ export function SessionSidebar({
       window.removeEventListener('pointerup', onUp)
       window.removeEventListener('pointercancel', onUp)
     }
-  }, [draggingResize])
+  }, [draggingResize, effectiveDock])
 
   const totalSessions = persistentSessions.length
   const needsYou = persistentSessions.some((s) => effectiveState(s, visible, fetchedAt) === 'waiting')
@@ -533,6 +550,15 @@ export function SessionSidebar({
     const menuId = `${opts.scopeId}:${ws.id}`
     const menuOpen = openMenuKey === menuId
     const isMultiPane = panes.length > 1
+    const wsIndex = pane.workspaceOrder.indexOf(ws.id)
+    const primaryKey =
+      primaryTab && (primaryTab.kind === 'chat' || primaryTab.kind === 'terminal')
+        ? `${primaryTab.node_ip}/${primaryTab.name}`
+        : ''
+    const primaryAct = primaryKey ? act.bySession[primaryKey]?.[0] ?? null : null
+    const isMuted = primaryKey ? act.mutedSessions.includes(primaryKey) : false
+    const isUnread = primaryKey ? act.unreadSessions.includes(primaryKey) : false
+    const primaryProgram = primarySession?.command || primaryAct?.app || primarySession?.provider || (primaryTab && 'provider' in primaryTab ? primaryTab.provider : '') || ''
 
     // Aggregate highest-priority live state across all sessions in this workspace
     let aggState: string | undefined
@@ -587,8 +613,19 @@ export function SessionSidebar({
               : 'text-foreground/78 hover:bg-[var(--onyx-selected)]/65 hover:text-foreground',
         )}
       >
-        <span className="mt-[4px] flex size-3.5 shrink-0 items-center justify-center">
-          {isSignalState(aggState) ? (
+        <span className="mt-[3px] flex size-4 shrink-0 items-center justify-center">
+          {altHeld && wsIndex >= 0 && wsIndex < 9 ? (
+            <kbd className="inline-flex size-4 items-center justify-center rounded border border-foreground/30 bg-foreground text-background font-mono text-[10px] font-bold leading-none shadow-xs">
+              {wsIndex + 1}
+            </kbd>
+          ) : typeof primaryAct?.progress === 'number' &&
+            (primaryAct.state === 'working' || primaryAct.state === 'blocked') ? (
+            <ProgressPie
+              progress={primaryAct.progress}
+              size={14}
+              color={primaryAct.state === 'blocked' ? 'var(--st-waiting)' : 'var(--st-busy)'}
+            />
+          ) : isSignalState(aggState) ? (
             <StatusDot state={aggState!} />
           ) : isMultiPane ? (
             <Layers
@@ -597,6 +634,8 @@ export function SessionSidebar({
                 isActive ? 'text-foreground/80' : 'text-muted-foreground/55',
               )}
             />
+          ) : primaryProgram ? (
+            <ProgramIcon program={primaryProgram} size="xs" />
           ) : primaryTab?.kind === 'chat' ? (
             <MessageSquare
               className={cn(
@@ -635,6 +674,14 @@ export function SessionSidebar({
         <div className="flex min-w-0 flex-1 flex-col gap-1">
           <div className="flex items-center gap-1.5">
             <span className="min-w-0 truncate leading-4.5">{title}</span>
+            {isUnread && (
+              <span
+                className="size-1.5 shrink-0 rounded-full bg-[var(--st-done)]"
+                title="未读"
+                aria-label="未读"
+              />
+            )}
+            {isMuted && <BellOff className="size-2.5 shrink-0 text-muted-foreground/70" />}
             {opts.showNodeMeta && nodeIps.length > 1 && nColor && (
               <span
                 className="size-1.5 shrink-0 rounded-full opacity-75"
@@ -756,6 +803,138 @@ export function SessionSidebar({
     )
   }
 
+  // REX-42: Horizontal toolbar layout when docked to 'top' or 'bottom'
+  if (isHorizontal) {
+    return (
+      <aside
+        aria-label="工作区标签栏"
+        className={cn(
+          'bg-[var(--worktree-sidebar)] flex h-11 w-full shrink-0 items-center gap-2 px-3 select-none',
+          effectiveDock === 'top' ? 'border-b border-border/50' : 'border-t border-border/50',
+        )}
+      >
+        <div className="flex shrink-0 items-center gap-2">
+          <BrandMark animate="hover" className="size-4 shrink-0 text-[var(--claude)]" />
+          <span className="font-mono text-[13px] font-semibold text-foreground">kore</span>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => paneStore.setMainMode(pane.mainMode === 'overview' ? 'workbench' : 'overview')}
+          className={cn(
+            'inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-xs transition-colors',
+            pane.mainMode === 'overview'
+              ? 'bg-[var(--onyx-selected)] text-foreground font-medium'
+              : 'text-muted-foreground hover:bg-[var(--onyx-selected)]/65 hover:text-foreground',
+          )}
+        >
+          <LayoutGrid className="size-3.5" />
+          <span>总览</span>
+        </button>
+
+        {/* Scrollable horizontal workspace pills */}
+        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none]">
+          {allWorkspaces.map((ws, idx) => {
+            const isActive = pane.mainMode === 'workbench' && pane.activeWorkspaceId === ws.id
+            const title = workspaceTitle(ws, labels, prefix)
+            const panes = workspaceOrderedTabs(ws)
+            const primary = panes[0]
+            const primaryKey =
+              primary && (primary.kind === 'chat' || primary.kind === 'terminal')
+                ? `${primary.node_ip}/${primary.name}`
+                : ''
+            const primarySess = primaryKey ? sessionByKey.get(primaryKey) : undefined
+            const prog = primarySess?.command || primarySess?.provider || ''
+            const st = primarySess ? effectiveState(primarySess, visible, fetchedAt) : undefined
+            const unread = primaryKey ? act.unreadSessions.includes(primaryKey) : false
+
+            return (
+              <button
+                key={ws.id}
+                type="button"
+                onClick={() => selectWorkspace(ws)}
+                className={cn(
+                  'inline-flex h-7 max-w-[180px] shrink-0 items-center gap-1.5 rounded-full px-2.5 text-xs transition-colors',
+                  isActive
+                    ? 'bg-[var(--onyx-selected)] text-foreground font-medium ring-1 ring-foreground/[0.08]'
+                    : 'text-foreground/75 hover:bg-[var(--onyx-selected)]/60 hover:text-foreground',
+                )}
+              >
+                {altHeld && idx < 9 ? (
+                  <kbd className="inline-flex size-4 items-center justify-center rounded bg-foreground text-background font-mono text-[10px] font-bold">
+                    {idx + 1}
+                  </kbd>
+                ) : isSignalState(st) ? (
+                  <StatusDot state={st!} />
+                ) : prog ? (
+                  <ProgramIcon program={prog} size="xs" />
+                ) : (
+                  <Terminal className="size-3 text-muted-foreground" />
+                )}
+                <span className="truncate">{title}</span>
+                {unread && <span className="size-1.5 shrink-0 rounded-full bg-[var(--st-done)]" />}
+              </button>
+            )
+          })}
+        </div>
+
+        {/* Right utility actions */}
+        <div className="flex shrink-0 items-center gap-1">
+          {onOpenActivity && (
+            <Hint label="Activity Mode (⌘.)" side={effectiveDock === 'top' ? 'bottom' : 'top'}>
+              <button
+                type="button"
+                onClick={onOpenActivity}
+                aria-label="Activity Mode"
+                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground relative flex h-7 items-center gap-1 rounded-full px-2 text-xs transition-colors"
+              >
+                <Sparkles className="size-3.5 text-[var(--claude)]" />
+                {act.attentionCount > 0 && (
+                  <span className="rounded-full bg-[var(--claude)] px-1.5 py-0.2 font-mono text-[10px] font-semibold text-background">
+                    {act.attentionCount}
+                  </span>
+                )}
+              </button>
+            </Hint>
+          )}
+          {onOpenHostManager && (
+            <Hint label="主机与隧道" side={effectiveDock === 'top' ? 'bottom' : 'top'}>
+              <button
+                type="button"
+                onClick={onOpenHostManager}
+                aria-label="主机与隧道管理"
+                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 items-center justify-center rounded-full"
+              >
+                <Server className="size-3.5" />
+              </button>
+            </Hint>
+          )}
+          <Hint label="切换停靠方位 (⇧⌘S)" side={effectiveDock === 'top' ? 'bottom' : 'top'}>
+            <button
+              type="button"
+              onClick={() => paneStore.cycleDockPosition()}
+              aria-label="切换工作区栏方位"
+              className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 items-center justify-center rounded-full"
+            >
+              <PanelTop className="size-3.5" />
+            </button>
+          </Hint>
+          <Hint label="新建会话" side={effectiveDock === 'top' ? 'bottom' : 'top'}>
+            <button
+              type="button"
+              onClick={() => openNewSessionDialog()}
+              aria-label="新建会话"
+              className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 items-center justify-center rounded-full"
+            >
+              <Plus className="size-3.5" />
+            </button>
+          </Hint>
+          <SettingsMenu placement="topbar" />
+        </div>
+      </aside>
+    )
+  }
+
   return (
     <aside
       aria-label="工作区与项目列表"
@@ -839,16 +1018,28 @@ export function SessionSidebar({
             <span className="text-foreground font-mono text-[14px] font-semibold tracking-tight">kore</span>
           </div>
           {!mobile && (
-            <Hint label="折叠侧栏" shortcut="⌘B" side="bottom">
-              <button
-                type="button"
-                onClick={() => paneStore.setLeftOpen(false)}
-                aria-label="折叠左侧栏"
-                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors"
-              >
-                <PanelLeftClose className="size-4" />
-              </button>
-            </Hint>
+            <div className="flex items-center gap-0.5">
+              <Hint label="切换停靠方位 (⇧⌘S)" side="bottom">
+                <button
+                  type="button"
+                  onClick={() => paneStore.cycleDockPosition()}
+                  aria-label="切换停靠方位"
+                  className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors"
+                >
+                  <PanelTop className="size-3.5" />
+                </button>
+              </Hint>
+              <Hint label="折叠侧栏" shortcut="⌘B" side="bottom">
+                <button
+                  type="button"
+                  onClick={() => paneStore.setLeftOpen(false)}
+                  aria-label="折叠左侧栏"
+                  className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors"
+                >
+                  <PanelLeftClose className="size-4" />
+                </button>
+              </Hint>
+            </div>
           )}
         </div>
       )}
@@ -911,7 +1102,7 @@ export function SessionSidebar({
                 <Hint label="命令面板" shortcut="⌘K" side="bottom">
                   <button
                     type="button"
-                    onClick={openCommandPalette}
+                    onClick={() => openCommandPalette('all')}
                     aria-label="打开命令面板"
                     className="bg-foreground/[0.06] text-muted-foreground/75 hover:bg-foreground/[0.12] hover:text-foreground inline-flex h-[18px] shrink-0 items-center rounded-full px-1.5 font-mono text-[10px] leading-none transition-colors"
                   >
@@ -940,39 +1131,61 @@ export function SessionSidebar({
         </div>
 
         {!mobileHome && (
-          <button
-            type="button"
-            onClick={() => {
-              if (onOpenOverview) {
-                onOpenOverview()
-              } else {
-                paneStore.setMainMode(pane.mainMode === 'overview' ? 'workbench' : 'overview')
-              }
-              if (mobile) onAfterSelect?.()
-            }}
-            aria-pressed={pane.mainMode === 'overview'}
-            className={cn(
-              'flex h-8 w-full items-center gap-2 rounded-[8px] px-2.5 text-[13px] transition-colors',
-              pane.mainMode === 'overview'
-                ? 'bg-[var(--onyx-selected)] text-foreground font-medium'
-                : 'text-muted-foreground hover:bg-[var(--onyx-selected)]/65 hover:text-foreground',
-            )}
-          >
-            <LayoutGrid className="size-3.5 shrink-0" />
-            <span>总览</span>
-            <span className="ml-auto flex items-center gap-1.5">
-              {(needsYou || doneSomewhere) && (
-                <span
-                  className={cn('size-1.5 shrink-0 rounded-full', needsYou && 'kore-blink')}
-                  style={{ background: needsYou ? 'var(--st-waiting)' : 'var(--st-done)' }}
-                  aria-label={needsYou ? '有会话需要你回复' : '有会话刚完成'}
-                />
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => {
+                if (onOpenOverview) {
+                  onOpenOverview()
+                } else {
+                  paneStore.setMainMode(pane.mainMode === 'overview' ? 'workbench' : 'overview')
+                }
+                if (mobile) onAfterSelect?.()
+              }}
+              aria-pressed={pane.mainMode === 'overview'}
+              className={cn(
+                'flex h-8 min-w-0 flex-1 items-center gap-2 rounded-[8px] px-2.5 text-[13px] transition-colors',
+                pane.mainMode === 'overview'
+                  ? 'bg-[var(--onyx-selected)] text-foreground font-medium'
+                  : 'text-muted-foreground hover:bg-[var(--onyx-selected)]/65 hover:text-foreground',
               )}
-              <span className="text-muted-foreground/65 font-mono text-[11px] tabular-nums">
-                {totalSessions}
+            >
+              <LayoutGrid className="size-3.5 shrink-0" />
+              <span>总览</span>
+              <span className="ml-auto flex items-center gap-1.5">
+                {(needsYou || doneSomewhere) && (
+                  <span
+                    className={cn('size-1.5 shrink-0 rounded-full', needsYou && 'kore-blink')}
+                    style={{ background: needsYou ? 'var(--st-waiting)' : 'var(--st-done)' }}
+                    aria-label={needsYou ? '有会话需要你回复' : '有会话刚完成'}
+                  />
+                )}
+                <span className="text-muted-foreground/65 font-mono text-[11px] tabular-nums">
+                  {totalSessions}
+                </span>
               </span>
-            </span>
-          </button>
+            </button>
+            {onOpenActivity && (
+              <Hint label="Activity Mode (⌘.)" side="bottom">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (mobile) onAfterSelect?.()
+                    onOpenActivity()
+                  }}
+                  aria-label="打开 Activity Mode"
+                  className="text-muted-foreground hover:bg-[var(--onyx-selected)]/65 hover:text-foreground relative flex h-8 shrink-0 items-center gap-1 rounded-[8px] px-2 text-xs transition-colors"
+                >
+                  <Sparkles className="size-3.5 text-[var(--claude)]" />
+                  {act.attentionCount > 0 && (
+                    <span className="rounded-full bg-[var(--claude)] px-1.5 py-0.2 font-mono text-[10px] font-semibold text-background">
+                      {act.attentionCount}
+                    </span>
+                  )}
+                </button>
+              </Hint>
+            )}
+          </div>
         )}
 
         {/* Compact grouping toggle (按项目 | 按机器) + machine filter + Add Project */}
@@ -1402,6 +1615,21 @@ export function SessionSidebar({
           )}
         >
         <SettingsMenu placement="footer" />
+        {onOpenHostManager && !mobileHome && (
+          <Hint label="主机、端口与隧道管理" side="top">
+            <button
+              type="button"
+              onClick={() => {
+                if (mobile) onAfterSelect?.()
+                onOpenHostManager()
+              }}
+              aria-label="主机与隧道管理"
+              className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-8 shrink-0 items-center justify-center rounded-lg transition-colors"
+            >
+              <Server className="size-4" />
+            </button>
+          </Hint>
+        )}
         {onOpenShortcuts && !mobileHome && (
           <Hint label="快捷键" shortcut="⌘/" side="top">
             <button
@@ -1430,12 +1658,12 @@ export function SessionSidebar({
         </Hint>
       </div>
 
-      {/* Right-edge smooth 5px drag resizer (desktop only) */}
+      {/* Inner-edge smooth 5px drag resizer (desktop only) */}
       {!mobile && (
         <div
           role="separator"
           aria-orientation="vertical"
-          aria-label="调整左侧栏宽度"
+          aria-label="调整侧栏宽度"
           data-dragging={draggingResize ? 'true' : undefined}
           onPointerDown={(e) => {
             e.preventDefault()
@@ -1445,7 +1673,10 @@ export function SessionSidebar({
           }}
           onDoubleClick={() => paneStore.setLeftWidth(264)}
           title="拖拽调整宽度 · 双击还原"
-          className="shell-sidebar-resizer -right-[2px]"
+          className={cn(
+            'shell-sidebar-resizer',
+            effectiveDock === 'right' ? '-left-[2px]' : '-right-[2px]',
+          )}
         />
       )}
 

@@ -10,7 +10,6 @@ import {
 import { ChatView } from '@/components/chat/ChatView'
 import { Overview, type OpenPayload } from '@/components/overview/Overview'
 import { isSignalState, StatusDot } from '@/components/StatusDot'
-import { TerminalView } from '@/components/terminal/TerminalView'
 import { BrowserView } from '@/components/wm/BrowserView'
 import { FilesView } from '@/components/wm/FilesView'
 import { PaneGrid } from '@/components/wm/PaneGrid'
@@ -19,9 +18,10 @@ import { useQuickTerminal } from '@/hooks/useQuickTerminal'
 import { apiGet } from '@/lib/api'
 import { buildNodes, emptyLabels, nodeName, nodeOrder, sessKey, sessName, type NodeView } from '@/lib/kore'
 import type { TabDragPayload } from '@/lib/pane/dnd'
-import { paneStore, tabTitle } from '@/lib/pane/store'
+import { paneStore, tabTitle, usePaneState } from '@/lib/pane/store'
 import { PANE_GAP, PANE_MIN_H, PANE_MIN_W, type GroupRect } from '@/lib/pane/tree'
 import type { DropZone, PaneTab, TabGroup } from '@/lib/pane/types'
+import { RexTerminalView } from '@/lib/rex-term-bridge'
 import { useRosterCtx } from '@/lib/roster-context'
 import { isTerminalOnlyProvider } from '@/lib/runtime/client-runtime'
 import { effectiveState, useSeenVersion } from '@/lib/seen'
@@ -311,6 +311,7 @@ function RetainedTabBody({
   hidden,
   mobile,
   reloadKeys,
+  onProgramBgChange,
 }: {
   group: TabGroup
   tabs: Record<string, PaneTab>
@@ -318,6 +319,7 @@ function RetainedTabBody({
   hidden: boolean
   mobile: boolean
   reloadKeys: Record<string, number>
+  onProgramBgChange?: (bgHex: string | null) => void
 }) {
   const { roster, refresh } = useRosterCtx()
   const prefix = roster?.prefix || 'kore-'
@@ -500,7 +502,7 @@ function RetainedTabBody({
                       statusBar={statusBar}
                     />
                   ) : (
-                    <TerminalView
+                    <RexTerminalView
                       nodeIp={tab.node_ip}
                       name={tab.name}
                       writable={writable}
@@ -508,6 +510,9 @@ function RetainedTabBody({
                       window={termWindow}
                       pane={termPane}
                       focused={effectiveFocused && isActive && !showChat}
+                      visible={termVisible}
+                      cwd={session?.live_cwd || session?.cwd || tab.cwd}
+                      onProgramBgChange={onProgramBgChange}
                       mobile={mobile}
                       reloadKey={reloadKey}
                       statusBar={statusBar}
@@ -580,13 +585,22 @@ export function TabGroupPanel({
   onTabDragStart,
   onTabDragEnd,
 }: TabGroupPanelProps) {
+  const pane = usePaneState()
   const [reloadKeys, setReloadKeys] = useState<Record<string, number>>({})
+  const [programBg, setProgramBg] = useState<string | null>(null)
 
   const singlePane = groupCount <= 1
   const effectiveFocused = isFocused && !hidden
   const activeTab = group.activeTabId ? tabs[group.activeTabId] ?? null : null
   const canSplitRow = mobile || rect.w >= 2 * PANE_MIN_W + PANE_GAP
   const canSplitCol = mobile || rect.h >= 2 * PANE_MIN_H + PANE_GAP
+
+  const applyProgramBg =
+    activeTab?.kind === 'terminal' &&
+    programBg &&
+    pane.fillProgramColors !== 'off'
+      ? programBg
+      : null
 
   const surfaceClassName =
     activeTab?.kind === 'terminal'
@@ -627,9 +641,10 @@ export function TabGroupPanel({
         onOpenMobileMenu={onOpenMobileMenu}
         mobileHasAlert={mobileHasAlert}
         reserveLeftSpacer={reserveLeftSpacer}
-        compact={!mobile && !zoomed && rect.y > 0}
+        compact={!mobile && (pane.density === 'compact' || (!zoomed && rect.y > 0))}
         canSplitRow={canSplitRow}
         canSplitCol={canSplitCol}
+        programBg={pane.fillIncludeHeader ? applyProgramBg : null}
         onReloadTerminal={handleReloadTerminal}
         onTabDragStart={onTabDragStart}
         onTabDragEnd={onTabDragEnd}
@@ -637,10 +652,14 @@ export function TabGroupPanel({
 
       <div
         data-focused={!mobile && groupCount > 1 && effectiveFocused ? 'true' : undefined}
+        style={applyProgramBg ? { backgroundColor: applyProgramBg } : undefined}
         className={cn(
           'relative flex min-h-0 flex-1 flex-col overflow-hidden',
           surfaceClassName,
-          !mobile && 'agy-inset-card rounded-[12px]',
+          !mobile &&
+            (pane.density === 'compact'
+              ? 'agy-inset-card rounded-[4px]'
+              : 'agy-inset-card rounded-[10px]'),
         )}
       >
         <div className="relative min-h-0 flex-1 overflow-hidden">
@@ -651,6 +670,7 @@ export function TabGroupPanel({
             hidden={hidden}
             mobile={mobile}
             reloadKeys={reloadKeys}
+            onProgramBgChange={setProgramBg}
           />
         </div>
 
