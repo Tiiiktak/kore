@@ -46,12 +46,15 @@ import {
   markWebglContextLost,
   minContrastGet,
   mouseModeGet,
-  osc52PolicyGet,
-  osc52PolicySet,
+  osc52ReadPolicyGet,
+  osc52ReadPolicySet,
+  osc52WritePolicyGet,
+  osc52WritePolicySet,
   predictiveEchoGet,
   themeIdGet,
   wantsWebgl,
 } from './settings'
+import { isMacPlatform, keybindingsStore } from '@/lib/keybindings'
 import {
   remapAnsiToThemePalette,
   resolveXtermTheme,
@@ -111,10 +114,22 @@ export interface CopySheenRect {
   nonce: number
 }
 
+export interface CopyBlockOverlay {
+  x: number
+  y: number
+  width: number
+  height: number
+  cursorX: number | null
+  cursorY: number | null
+  cellW: number
+  cellH: number
+}
+
 export interface KoreTerminalOptions {
   onWaitingState?: (state: WaitingState | null) => void
   onQueuedCount?: (chars: number) => void
   onCopyModeChange?: (state: CopyModeState) => void
+  onCopyBlockOverlay?: (rect: CopyBlockOverlay | null) => void
   onProgramBgChange?: (bgHex: string | null) => void
   onActivityEvent?: (records: ActivityRecord[]) => void
   onOsc52Prompt?: (req: Osc52Request) => void
@@ -151,8 +166,27 @@ export interface KoreTerminal {
 }
 
 // Live terminals, so settings changes (font / renderer / mouse / theme / contrast / cursor)
-// broadcast live to every mounted terminal pane.
+// broadcast live to every mounted terminal pane, and Quick Look (⌘Y) can read xterm selections.
 const registry = new Set<KoreTerminal>()
+let activeFocusedTerminal: KoreTerminal | null = null
+
+export function getActiveTerminalSelection(): string {
+  if (activeFocusedTerminal) {
+    const sel = activeFocusedTerminal.getSelection().trim()
+    if (sel) return sel
+  }
+  for (const t of registry) {
+    const sel = t.getSelection().trim()
+    if (sel) return sel
+  }
+  return ''
+}
+
+if (typeof window !== 'undefined') {
+  ;(window as unknown as { __koreGetTermSelection?: () => string }).__koreGetTermSelection =
+    getActiveTerminalSelection
+}
+
 export function broadcastTerminalSettings() {
   for (const t of registry) {
     t.setFont(fontGet())
@@ -160,6 +194,188 @@ export function broadcastTerminalSettings() {
     t.applyMouseMode()
     t.applyTheme()
   }
+}
+
+// Unicode wcwidth helper for safe canonical predictive echo column tracking (CJK / combining chars)
+function charDisplayWidth(cp: number): number {
+  if (cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f)) return -1
+  // Zero-width / combining marks & format controls
+  if (
+    (cp >= 0x0300 && cp <= 0x036f) ||
+    (cp >= 0x1ab0 && cp <= 0x1aff) ||
+    (cp >= 0x1dc0 && cp <= 0x1dff) ||
+    (cp >= 0x200b && cp <= 0x200f) ||
+    (cp >= 0x2028 && cp <= 0x202e) ||
+    (cp >= 0x2060 && cp <= 0x206f) ||
+    (cp >= 0x20d0 && cp <= 0x20ff) ||
+    (cp >= 0xfe00 && cp <= 0xfe0f) ||
+    (cp >= 0xfe20 && cp <= 0xfe2f) ||
+    cp === 0xfeff ||
+    (cp >= 0xe0100 && cp <= 0xe01ef)
+  ) {
+    return 0
+  }
+  // East Asian Wide / Fullwidth / CJK / Emoji blocks
+  if (
+    cp >= 0x1100 &&
+    (cp <= 0x115f ||
+      cp === 0x2329 ||
+      cp === 0x232a ||
+      (cp >= 0x2e80 && cp <= 0x303e) ||
+      (cp >= 0x3040 && cp <= 0xa4cf) ||
+      (cp >= 0xa960 && cp <= 0xa97f) ||
+      (cp >= 0xac00 && cp <= 0xd7a3) ||
+      (cp >= 0xf900 && cp <= 0xfaff) ||
+      (cp >= 0xfe10 && cp <= 0xfe19) ||
+      (cp >= 0xfe30 && cp <= 0xfe6f) ||
+      (cp >= 0xff00 && cp <= 0xff60) ||
+      (cp >= 0xffe0 && cp <= 0xffe6) ||
+      (cp >= 0x1f300 && cp <= 0x1fbff) ||
+      (cp >= 0x20000 && cp <= 0x3fffd))
+  ) {
+    return 2
+  }
+  return 1
+}
+
+function measureEchoColumns(data: string): number {
+  if (typeof data !== 'string' || !data) return 0
+  let cols = 0
+  for (const ch of data) {
+    const cp = ch.codePointAt(0)
+    if (cp === undefined) return 0
+    const w = charDisplayWidth(cp)
+    // Skip predictive echo for control chars or combining/zero-width clusters
+    if (w <= 0) return 0
+    cols += w
+  }
+  return cols
+}
+
+// Identify global Kore shortcuts that xterm MUST NOT swallow when focused so they bubble to App.tsx.
+function isGlobalKoreShortcut(ev: KeyboardEvent): boolean {
+  // If a multi-key Leader sequence (e.g. ctrl+b>h / ctrl+shift+b>v) or exclusive Key Mode
+  // (e.g. RESIZE MODE) is active, let the follow-up key bubble cleanly to App.tsx.
+  const kb = keybindingsStore.getSnapshot()
+  if (kb.pendingSequence.length > 0 || kb.activeMode !== null) {
+    return true
+  }
+
+  const key = (ev.key || '').toLowerCase()
+  const code = ev.code || ''
+  const mac = isMacPlatform()
+  const mod = mac ? ev.metaKey : ev.ctrlKey || ev.metaKey
+
+  // macOS explicit Ctrl+B leader chord (ctrl+b>...) while preserving Ctrl+K/P/Y/F/D/etc. for shell readline
+  if (mac && ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey) {
+    if (key === 'b' || code === 'KeyB') return true
+    return false
+  }
+
+  // Alt+1..9 workspace jump & Alt+W close pane
+  if (ev.altKey && !ev.metaKey && !ev.ctrlKey && !ev.shiftKey) {
+    if (/^Digit[1-9]$/.test(code) || /^[1-9]$/.test(key)) return true
+    if (key === 'w' || code === 'KeyW') return true
+    return false
+  }
+
+  // Control+Meta+I (macOS ⌃⌘I Path Browser)
+  if (mac && ev.ctrlKey && ev.metaKey && !ev.altKey && !ev.shiftKey) {
+    if (key === 'i' || code === 'KeyI') return true
+    return false
+  }
+
+  // Alt + Mod combinations (directional focus, float, minimize, focus history, peek, unread, Linux Path Browser / split down)
+  if (ev.altKey && mod && !(mac && ev.ctrlKey)) {
+    if (
+      ev.key === 'ArrowLeft' ||
+      ev.key === 'ArrowRight' ||
+      ev.key === 'ArrowUp' ||
+      ev.key === 'ArrowDown' ||
+      key === 'enter' ||
+      code === 'Enter' ||
+      key === 'm' ||
+      code === 'KeyM' ||
+      key === '[' ||
+      key === ']' ||
+      code === 'BracketLeft' ||
+      code === 'BracketRight' ||
+      key === 't' ||
+      code === 'KeyT' ||
+      key === 'u' ||
+      code === 'KeyU' ||
+      key === 'i' ||
+      code === 'KeyI' ||
+      (!mac && (key === 'd' || code === 'KeyD'))
+    ) {
+      return true
+    }
+    return false
+  }
+
+  // Mod + Shift combinations (Copy Mode, Undo Close, Split, Leader chord, Palette, Path Goto, Dock, Zoom, Workspaces)
+  if (mod && ev.shiftKey && !ev.altKey && !(mac && ev.ctrlKey)) {
+    if (
+      key === 'c' ||
+      code === 'KeyC' ||
+      key === 't' ||
+      code === 'KeyT' ||
+      key === 'd' ||
+      code === 'KeyD' ||
+      key === 'b' ||
+      code === 'KeyB' ||
+      key === 'p' ||
+      code === 'KeyP' ||
+      key === 'g' ||
+      code === 'KeyG' ||
+      key === 's' ||
+      code === 'KeyS' ||
+      key === 'm' ||
+      code === 'KeyM' ||
+      key === 'enter' ||
+      code === 'Enter' ||
+      key === '[' ||
+      key === ']' ||
+      code === 'BracketLeft' ||
+      code === 'BracketRight'
+    ) {
+      return true
+    }
+    return false
+  }
+
+  // Mod (no Shift, no Alt) global Kore shortcuts — Meta+* on macOS (preserving Ctrl+K/P/Y/F// readline), Ctrl+* on Linux/Windows
+  if (mod && !ev.shiftKey && !ev.altKey && !(mac && ev.ctrlKey)) {
+    if (
+      key === 'f' ||
+      code === 'KeyF' ||
+      key === 'k' ||
+      code === 'KeyK' ||
+      key === 'p' ||
+      code === 'KeyP' ||
+      key === '.' ||
+      code === 'Period' ||
+      key === '`' ||
+      code === 'Backquote' ||
+      key === 'y' ||
+      code === 'KeyY' ||
+      key === '/' ||
+      code === 'Slash' ||
+      key === 'b' ||
+      code === 'KeyB'
+    ) {
+      return true
+    }
+    // Meta+D (split right on macOS) and Meta+Enter (split auto on macOS);
+    // keep bare Ctrl+D passing through to xterm as shell EOF!
+    if (ev.metaKey && !ev.ctrlKey) {
+      if (key === 'd' || code === 'KeyD' || key === 'enter' || code === 'Enter') {
+        return true
+      }
+    }
+  }
+
+  return false
 }
 
 interface Frame {
@@ -269,7 +485,7 @@ export function createKoreTerminal(
 
   let inputQueue: PendingInput[] = []
   let httpSending = false
-  let predictedEchoLen = 0
+  let predictedEchoCols = 0
   let geomAsked = ''
   let geomBusy = false
   let borrowed = false
@@ -398,8 +614,66 @@ export function createKoreTerminal(
     })
   }
 
-  function fireCopySheen() {
+  function computeCopyBlockOverlay(): CopyBlockOverlay | null {
+    if (disposed || !copyMode.isActive()) return null
+    const range = copyMode.getBlockRange()
+    if (!range) return null
+    const screen = host.querySelector('.xterm-screen') as HTMLElement | null
+    if (!screen || term.cols <= 0 || term.rows <= 0) return null
+    const hostRect = host.getBoundingClientRect()
+    const screenRect = screen.getBoundingClientRect()
+    if (screenRect.width <= 0 || screenRect.height <= 0) return null
+    const cellW = screenRect.width / term.cols
+    const cellH = screenRect.height / term.rows
+    const buf = term.buffer.active
+    const visTop = Math.max(range.topRow, buf.viewportY)
+    const visBot = Math.min(range.botRow, buf.viewportY + term.rows - 1)
+    if (visTop > visBot) return null
+    const offsetX = screenRect.left - hostRect.left
+    const offsetY = screenRect.top - hostRect.top
+    const st = copyMode.getState()
+    const curRelY = st.cursor.row - buf.viewportY
+    const curVisible = curRelY >= 0 && curRelY < term.rows
+    return {
+      x: offsetX + range.leftCol * cellW,
+      y: offsetY + (visTop - buf.viewportY) * cellH,
+      width: (range.rightCol - range.leftCol + 1) * cellW,
+      height: (visBot - visTop + 1) * cellH,
+      cursorX: curVisible ? offsetX + st.cursor.col * cellW : null,
+      cursorY: curVisible ? offsetY + curRelY * cellH : null,
+      cellW,
+      cellH,
+    }
+  }
+
+  let blockOverlayScheduled = false
+  function emitCopyBlockOverlay() {
+    if (disposed || !opts.onCopyBlockOverlay) return
+    if (!copyMode.isActive() || !copyMode.getBlockRange()) {
+      opts.onCopyBlockOverlay(null)
+      return
+    }
+    if (blockOverlayScheduled) return
+    blockOverlayScheduled = true
+    requestAnimationFrame(() => {
+      blockOverlayScheduled = false
+      if (disposed) return
+      opts.onCopyBlockOverlay?.(computeCopyBlockOverlay())
+    })
+  }
+
+  function fireCopySheen(overrideRect?: { x: number; y: number; width: number; height: number } | null) {
     if (!copySheenGet() || !opts.onCopySheen) return
+    if (overrideRect && overrideRect.width > 0 && overrideRect.height > 0) {
+      opts.onCopySheen({
+        x: overrideRect.x,
+        y: overrideRect.y,
+        width: overrideRect.width,
+        height: overrideRect.height,
+        nonce: sheenCounter++,
+      })
+      return
+    }
     const selEl = host.querySelector('.xterm-selection') as HTMLElement | null
     const hostRect = host.getBoundingClientRect()
     let rect: CopySheenRect
@@ -457,13 +731,15 @@ export function createKoreTerminal(
   const copyMode = new VimCopyModeController(term, {
     onChange: (st) => {
       opts.onCopyModeChange?.(st)
+      emitCopyBlockOverlay()
       emitCursorMetric()
     },
     onYank: (text) => {
-      fireCopySheen()
+      fireCopySheen(computeCopyBlockOverlay())
       say(`已复制 ${text.length} 字`)
     },
     onExit: () => {
+      opts.onCopyBlockOverlay?.(null)
       if (focused) {
         try {
           term.focus()
@@ -497,6 +773,7 @@ export function createKoreTerminal(
     const box = boxDims()
     host.classList.toggle('scroll', !!box && (g.cols > box.cols || g.rows > box.rows))
     emitCursorMetric()
+    emitCopyBlockOverlay()
   }
 
   // Remote PTY resize is gated on owner status (focused pane claims 'take' ownership).
@@ -544,12 +821,17 @@ export function createKoreTerminal(
     kPost('resize', { node_ip: s.node_ip, name: s.name, cols: box.cols, rows: box.rows, auto: true, window: s.window }).catch(() => {})
   }
 
-  function writeTerminalOutput(data: Uint8Array | string) {
-    if (predictedEchoLen > 0) {
-      // Reconcile optimistic canonical local echo before authoritative server bytes paint
-      term.write('\b \b'.repeat(predictedEchoLen))
-      predictedEchoLen = 0
+  function reconcilePredictedEcho() {
+    if (predictedEchoCols <= 0) return
+    const eraseCols = Math.min(predictedEchoCols, term.buffer.active.cursorX)
+    if (eraseCols > 0) {
+      term.write('\b \b'.repeat(eraseCols))
     }
+    predictedEchoCols = 0
+  }
+
+  function writeTerminalOutput(data: Uint8Array | string) {
+    reconcilePredictedEcho()
     if (forceThemePaletteGet() && activeThemeMeta) {
       const str = typeof data === 'string' ? data : utf8Decoder.decode(data, { stream: true })
       term.write(remapAnsiToThemePalette(str, activeThemeMeta))
@@ -563,23 +845,44 @@ export function createKoreTerminal(
     if (disposed) return
     far = { cols: snap.cols, rows: snap.rows }
     farSure = true
-    modeBits = snap.modeBits
+
+    // Preserve bit 5 (SNAPSHOT_MODE_CANONICAL_ECHO) in normal cooked mode when backend doesn't
+    // populate bit 5; immediately disable on alt-screen or TUI mouse modes.
+    const isAltOrMouse =
+      (snap.modeBits & (SNAPSHOT_MODE_ALT_SCREEN | SNAPSHOT_MODE_MOUSE_ANY)) !== 0
+    if (isAltOrMouse) {
+      modeBits = snap.modeBits & ~SNAPSHOT_MODE_CANONICAL_ECHO
+      predictedEchoCols = 0
+    } else if ((snap.modeBits & SNAPSHOT_MODE_CANONICAL_ECHO) !== 0) {
+      modeBits = snap.modeBits
+    } else {
+      modeBits = snap.modeBits | SNAPSHOT_MODE_CANONICAL_ECHO
+    }
+
+    // Check fresh-attach reset BEFORE updating lastSeq so manual reload() resets stale buffer
+    const shouldReset = pendingGapReset || (!got && lastSeq === 0)
     if (seq > lastSeq) lastSeq = seq
-    if (pendingGapReset || (!got && lastSeq === 0)) {
+    if (shouldReset) {
       pendingGapReset = false
+      predictedEchoCols = 0
       term.reset()
     }
     setGeom(localGeom())
-    // Viewport-first paint for instant perceived readiness, followed by scrollback if present
+
+    // Write scrollback BEFORE viewport so full history restores cleanly in xterm scrollback buffer
+    if (snap.scrollback.byteLength > 0) {
+      writeTerminalOutput(snap.scrollback)
+      got += snap.scrollback.byteLength
+      if (
+        snap.viewport.byteLength > 0 &&
+        snap.scrollback[snap.scrollback.byteLength - 1] !== 0x0a
+      ) {
+        term.write('\r\n')
+      }
+    }
     if (snap.viewport.byteLength > 0) {
       writeTerminalOutput(snap.viewport)
       got += snap.viewport.byteLength
-    }
-    if (snap.scrollback.byteLength > 0) {
-      got += snap.scrollback.byteLength
-    }
-    if ((snap.modeBits & SNAPSHOT_MODE_ALT_SCREEN) !== 0) {
-      predictedEchoLen = 0
     }
     markReady()
     fitGeom()
@@ -616,14 +919,19 @@ export function createKoreTerminal(
     return true
   }
 
-  function canCanonicalPredictiveEcho(data: string): boolean {
-    if (!predictiveEchoGet()) return false
-    if (wire !== 'bytes') return false
-    if (term.buffer.active.type !== 'normal') return false
-    if ((modeBits & SNAPSHOT_MODE_ALT_SCREEN) !== 0) return false
-    if ((modeBits & SNAPSHOT_MODE_MOUSE_ANY) !== 0) return false
-    if ((modeBits & SNAPSHOT_MODE_CANONICAL_ECHO) === 0) return false
-    return echoable(data) && data.length <= 64
+  function canonicalPredictiveEchoCols(data: string): number {
+    if (!predictiveEchoGet()) return 0
+    if (wire !== 'bytes') return 0
+    if (term.buffer.active.type !== 'normal') return 0
+    if ((modeBits & SNAPSHOT_MODE_ALT_SCREEN) !== 0) return 0
+    if ((modeBits & SNAPSHOT_MODE_MOUSE_ANY) !== 0) return 0
+    if ((modeBits & SNAPSHOT_MODE_CANONICAL_ECHO) === 0) return 0
+    if (data.length > 64) return 0
+    const cols = measureEchoColumns(data)
+    if (cols <= 0) return 0
+    // Never predictively echo across right-edge wrap boundary so backspace reconciliation is exact
+    if (term.buffer.active.cursorX + cols >= term.cols) return 0
+    return cols
   }
 
   function ctrlify(str: string): string {
@@ -691,9 +999,12 @@ export function createKoreTerminal(
     const cps = [...data]
     if (wire === 'screen' && echoable(data) && cps.length <= 256) {
       term.write(data)
-    } else if (canCanonicalPredictiveEcho(data)) {
-      term.write(data)
-      predictedEchoLen += cps.length
+    } else {
+      const predCols = canonicalPredictiveEchoCols(data)
+      if (predCols > 0) {
+        term.write(data)
+        predictedEchoCols += predCols
+      }
     }
 
     inputQueue.push({
@@ -709,10 +1020,7 @@ export function createKoreTerminal(
   function clearInputQueue() {
     if (inputQueue.length === 0) return
     inputQueue = []
-    if (predictedEchoLen > 0) {
-      term.write('\b \b'.repeat(predictedEchoLen))
-      predictedEchoLen = 0
-    }
+    reconcilePredictedEcho()
     emitQueued()
     say('已清空待发按键缓存')
   }
@@ -874,9 +1182,13 @@ export function createKoreTerminal(
         if (syncSnap) {
           applyDecodedSnapshot(syncSnap, frame.seq)
         } else {
-          void decodeSnapshot(frame.payload).then((snap) => {
-            if (snap) applyDecodedSnapshot(snap, frame.seq)
-          })
+          void decodeSnapshot(frame.payload)
+            .then((snap) => {
+              if (snap) applyDecodedSnapshot(snap, frame.seq)
+            })
+            .catch(() => {
+              /* reject corrupt/oversized snapshots safely */
+            })
         }
         break
       }
@@ -899,6 +1211,7 @@ export function createKoreTerminal(
       case FTYPE_TERM_SEQ_GAP: {
         // REX-34: ONLY call term.reset() on TERM_SEQ_GAP!
         pendingGapReset = true
+        predictedEchoCols = 0
         term.reset()
         break
       }
@@ -1202,12 +1515,14 @@ export function createKoreTerminal(
   }
 
   function installTerminalProtocols() {
-    // 1. Custom keyboard handling: Copy Mode, Cmd+C, Cmd+Up/Down OSC 133 prompt jump, Shift tracking
+    // 1. Custom keyboard handling: Copy Mode, global Kore shortcuts, OSC 133 prompt jump, Cmd+C/Ctrl+C, Shift tracking
     term.attachCustomKeyEventHandler((ev) => {
       shiftHeld = ev.shiftKey
       if (copyMode.isActive()) {
-        const consumed = copyMode.handleKeyEvent(ev)
-        return !consumed
+        // Always suppress xterm PTY processing while Copy Mode is active;
+        // un-stopped shortcuts (e.g. ⇧⌘C / Ctrl+Shift+C) bubble cleanly to App.tsx.
+        copyMode.handleKeyEvent(ev)
+        return false
       }
       if (ev.type !== 'keydown') return true
 
@@ -1217,8 +1532,12 @@ export function createKoreTerminal(
         return false
       }
 
-      // REX-38: OSC 133 Prompt Jump (Cmd+ArrowUp / Cmd+ArrowDown, or Ctrl+Alt+ArrowUp/Down)
-      if ((ev.metaKey || (ev.ctrlKey && ev.altKey)) && !ev.shiftKey) {
+      // REX-38: OSC 133 Prompt Jump (Cmd+Up/Down on macOS without Alt, or Ctrl+Shift+Up/Down)
+      // Must NOT steal Alt+Ctrl/Meta+ArrowUp/Down used for directional pane focus!
+      if (
+        (ev.metaKey && !ev.altKey && !ev.ctrlKey && !ev.shiftKey) ||
+        (ev.ctrlKey && ev.shiftKey && !ev.altKey && !ev.metaKey)
+      ) {
         if (ev.key === 'ArrowUp') {
           if (jumpPrompt('prev')) {
             ev.preventDefault()
@@ -1232,9 +1551,21 @@ export function createKoreTerminal(
         }
       }
 
-      // Cmd+C / Ctrl+C copy when selection exists (or Ctrl+Shift+C)
-      if ((ev.key || '').toLowerCase() === 'c' && (ev.ctrlKey || ev.metaKey)) {
-        if (ev.shiftKey || term.hasSelection()) {
+      // Let all global Kore shortcuts (⌘F, ⌘K, ⌘P, ⌘., ⌘`, ⌘Y, ⇧⌘T, ⇧⌘C, Alt+Mod+Arrows/Enter/M/[/],
+      // Meta+D/Shift+D, Ctrl+Shift+D, Ctrl/Meta+Shift+B leader, Ctrl+Alt+I/Control+Meta+I, etc.)
+      // bubble cleanly to App.tsx without xterm swallowing them!
+      if (isGlobalKoreShortcut(ev)) {
+        return false
+      }
+
+      // Bare Cmd+C / Ctrl+C (without Shift) copies when selection exists; otherwise Ctrl+C sends SIGINT
+      if (
+        (ev.key || '').toLowerCase() === 'c' &&
+        (ev.ctrlKey || ev.metaKey) &&
+        !ev.shiftKey &&
+        !ev.altKey
+      ) {
+        if (term.hasSelection()) {
           doCopySelection()
           return false
         }
@@ -1250,14 +1581,26 @@ export function createKoreTerminal(
         if (n === 1049 || n === 1047 || n === 47) {
           if (enable) {
             modeBits |= SNAPSHOT_MODE_ALT_SCREEN
-            predictedEchoLen = 0
+            modeBits &= ~SNAPSHOT_MODE_CANONICAL_ECHO
+            predictedEchoCols = 0
           } else {
             modeBits &= ~SNAPSHOT_MODE_ALT_SCREEN
+            if ((modeBits & SNAPSHOT_MODE_MOUSE_ANY) === 0) {
+              modeBits |= SNAPSHOT_MODE_CANONICAL_ECHO
+            }
           }
         }
         if (MOUSE_MODES.has(n)) {
-          if (enable) modeBits |= SNAPSHOT_MODE_MOUSE_ANY
-          else modeBits &= ~SNAPSHOT_MODE_MOUSE_ANY
+          if (enable) {
+            modeBits |= SNAPSHOT_MODE_MOUSE_ANY
+            modeBits &= ~SNAPSHOT_MODE_CANONICAL_ECHO
+            predictedEchoCols = 0
+          } else {
+            modeBits &= ~SNAPSHOT_MODE_MOUSE_ANY
+            if ((modeBits & SNAPSHOT_MODE_ALT_SCREEN) === 0) {
+              modeBits |= SNAPSHOT_MODE_CANONICAL_ECHO
+            }
+          }
         }
       }
       // In 'native' mode (default per REX-38), pass DEC mouse tracking to fullscreen TUIs;
@@ -1287,15 +1630,16 @@ export function createKoreTerminal(
       return false
     })
 
-    // 4. REX-38: OSC 52 Clipboard Permission Gate (Ask / Allow / Deny)
+    // 4. REX-38 / Sec H-5: Separated OSC 52 Clipboard Permission Gate (write vs read)
+    // Clicking "Always Allow" on a clipboard write NEVER authorizes OSC 52;c;? clipboard reads.
     term.parser.registerOscHandler(52, (data) => {
       const semi = data.indexOf(';')
       if (semi < 0) return true
       const payload = data.slice(semi + 1)
-      const policy = osc52PolicyGet()
-      if (policy === 'deny') return true
 
       if (payload === '?') {
+        const readPolicy = osc52ReadPolicyGet()
+        if (readPolicy === 'deny') return true
         const performRead = async () => {
           try {
             const clip = (await navigator.clipboard?.readText?.()) ?? ''
@@ -1305,16 +1649,13 @@ export function createKoreTerminal(
             /* clipboard read denied by browser */
           }
         }
-        if (policy === 'allow') {
-          void performRead()
-          return true
-        }
+        // Read NEVER supports sticky 'allow' — always prompt when readPolicy === 'ask'
         if (opts.onOsc52Prompt) {
           opts.onOsc52Prompt({
             id: osc52ReqCounter++,
             kind: 'read',
             respond: (allow, remember) => {
-              if (remember) osc52PolicySet(remember)
+              if (remember === 'deny') osc52ReadPolicySet('deny')
               if (allow) void performRead()
             },
           })
@@ -1322,9 +1663,12 @@ export function createKoreTerminal(
         return true
       }
 
+      const writePolicy = osc52WritePolicyGet()
+      if (writePolicy === 'deny') return true
+
       const decoded = decodeBase64Utf8(payload)
       if (decoded === null) return true
-      if (policy === 'allow') {
+      if (writePolicy === 'allow') {
         fireCopySheen()
         void copyText(decoded)
         return true
@@ -1335,7 +1679,9 @@ export function createKoreTerminal(
           kind: 'write',
           preview: decoded.slice(0, 120),
           respond: (allow, remember) => {
-            if (remember) osc52PolicySet(remember)
+            if (remember === 'allow' || remember === 'deny') {
+              osc52WritePolicySet(remember)
+            }
             if (allow) {
               fireCopySheen()
               void copyText(decoded)
@@ -1413,7 +1759,12 @@ export function createKoreTerminal(
 
   term.onData(input)
   const cursorDisp = term.onCursorMove(() => emitCursorMetric())
-  const renderDisp = term.onRender(() => emitCursorMetric())
+  const renderDisp = term.onRender(() => {
+    emitCursorMetric()
+    if (copyMode.isActive() && copyMode.getBlockRange()) {
+      emitCopyBlockOverlay()
+    }
+  })
 
   const core = (term as any)._core
   if (core?.coreService) core.coreService.isCursorInitialized = true
@@ -1484,6 +1835,7 @@ export function createKoreTerminal(
   const ctl: KoreTerminal = {
     focus(domFocus = true) {
       focused = true
+      activeFocusedTerminal = ctl
       term.options.disableStdin = !s.writable
       term.options.cursorBlink = !!s.writable
       if (domFocus) {
@@ -1656,6 +2008,7 @@ export function createKoreTerminal(
     dispose() {
       disposed = true
       registry.delete(ctl)
+      if (activeFocusedTerminal === ctl) activeFocusedTerminal = null
       if (hiddenPauseTimer) {
         clearTimeout(hiddenPauseTimer)
         hiddenPauseTimer = 0

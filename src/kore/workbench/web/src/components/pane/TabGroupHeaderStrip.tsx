@@ -216,6 +216,15 @@ export function TabGroupHeaderStrip({
   const isMuted = activeSessionKey ? act.mutedSessions.includes(activeSessionKey) : false
   const isUnread = activeSessionKey ? act.unreadSessions.includes(activeSessionKey) : false
   const activeProgram = activeSession?.command || activeRecord?.app || activeProvider || ''
+  const showActiveProgress =
+    typeof activeRecord?.progress === 'number' &&
+    (activeRecord.state === 'working' || activeRecord.state === 'blocked') &&
+    activityStore.shouldShowTabBadge(activeRecord.state)
+  const showActiveStatusDot =
+    isSignalState(activeSt) && activityStore.shouldShowTabBadge(activeSt)
+  const bounceActiveBadge =
+    act.matrix.animateBlockedTabs &&
+    (activeRecord?.state === 'blocked' || activeRecord?.state === 'error' || activeSt === 'waiting')
 
   const requestCloseGroup = () => {
     window.dispatchEvent(
@@ -355,7 +364,7 @@ export function TabGroupHeaderStrip({
         </button>
 
         <div className="flex min-w-0 flex-1 items-center gap-2 px-1">
-          {isSignalState(activeSt) && <StatusDot state={activeSt!} className="size-2 shrink-0" />}
+          {showActiveStatusDot && <StatusDot state={activeSt!} className="size-2 shrink-0" />}
           <span className="text-foreground min-w-0 truncate text-[15.5px] font-medium">
             {activeTitle}
           </span>
@@ -390,7 +399,7 @@ export function TabGroupHeaderStrip({
               {activeTab && (
                 <>
                   <DropdownMenuSeparator />
-                  <DropdownMenuItem onSelect={() => paneStore.closeGroup(group.id)}>
+                  <DropdownMenuItem onSelect={requestCloseGroup}>
                     <X className="size-4" /> 关闭当前面板
                   </DropdownMenuItem>
                 </>
@@ -482,16 +491,22 @@ export function TabGroupHeaderStrip({
             {isSessionTab && activeProgram ? (
               <ProgramIcon program={activeProgram} size="xs" />
             ) : (
-              <PaneLeadIcon tab={activeTab} sessionState={activeSt} isEphemeral={isEphemeral} />
-            )}
-            {typeof activeRecord?.progress === 'number' &&
-            (activeRecord.state === 'working' || activeRecord.state === 'blocked') ? (
-              <ProgressPie
-                progress={activeRecord.progress}
-                color={activeRecord.state === 'blocked' ? 'var(--st-waiting)' : 'var(--st-busy)'}
+              <PaneLeadIcon
+                tab={activeTab}
+                sessionState={showActiveStatusDot ? activeSt : undefined}
+                isEphemeral={isEphemeral}
               />
-            ) : isSignalState(activeSt) ? (
-              <StatusDot state={activeSt!} className="size-2 shrink-0" />
+            )}
+            {showActiveProgress ? (
+              <ProgressPie
+                progress={activeRecord!.progress!}
+                color={activeRecord!.state === 'blocked' ? 'var(--st-waiting)' : 'var(--st-busy)'}
+              />
+            ) : showActiveStatusDot ? (
+              <StatusDot
+                state={activeSt!}
+                className={cn('size-2 shrink-0', bounceActiveBadge && 'kore-activity-bounce')}
+              />
             ) : null}
             {isUnread && (
               <span

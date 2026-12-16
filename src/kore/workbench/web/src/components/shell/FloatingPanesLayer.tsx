@@ -48,7 +48,20 @@ function FloatingPaneWindow({ item }: { item: FloatingPaneItem }) {
   const prefix = roster?.prefix || 'kore-'
   const labels = roster?.labels || emptyLabels
   const [dragging, setDragging] = useState<'move' | 'resize' | null>(null)
+  const [focused, setFocused] = useState(false)
+  const winRef = useRef<HTMLDivElement>(null)
   const startRef = useRef({ px: 0, py: 0, x: 0, y: 0, w: 0, h: 0 })
+
+  useEffect(() => {
+    if (!focused) return
+    const onOutsidePointerDown = (e: PointerEvent) => {
+      if (winRef.current && !winRef.current.contains(e.target as Node | null)) {
+        setFocused(false)
+      }
+    }
+    window.addEventListener('pointerdown', onOutsidePointerDown, true)
+    return () => window.removeEventListener('pointerdown', onOutsidePointerDown, true)
+  }, [focused])
 
   useEffect(() => {
     if (!dragging) return
@@ -86,8 +99,19 @@ function FloatingPaneWindow({ item }: { item: FloatingPaneItem }) {
 
   return (
     <div
+      ref={winRef}
       data-floating-pane={item.id}
-      onPointerDownCapture={() => paneStore.bringFloatingToFront(item.id)}
+      data-focused={focused ? 'true' : undefined}
+      onPointerDownCapture={() => {
+        paneStore.bringFloatingToFront(item.id)
+        setFocused(true)
+      }}
+      onFocusCapture={() => setFocused(true)}
+      onBlurCapture={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setFocused(false)
+        }
+      }}
       style={{
         left: item.x,
         top: item.y,
@@ -164,7 +188,7 @@ function FloatingPaneWindow({ item }: { item: FloatingPaneItem }) {
             window={item.tab.window}
             pane={item.tab.pane}
             cwd={item.tab.cwd}
-            focused
+            focused={focused}
             visible
           />
         ) : item.tab.kind === 'chat' ? (
@@ -175,7 +199,7 @@ function FloatingPaneWindow({ item }: { item: FloatingPaneItem }) {
             provider={item.tab.provider}
             runtime={item.tab.runtime}
             pane={item.tab.pane}
-            active
+            active={focused}
             visible
             onSwitchToTerminal={() => {
               const chatTab = item.tab

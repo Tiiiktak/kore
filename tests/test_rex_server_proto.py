@@ -144,6 +144,8 @@ class TestRexServerProto(unittest.TestCase):
                 "KORE_EVENTS_DB_BACKUP",
                 "WB_TOKEN_FILE",
                 "KORE_STATE_HOME",
+                "KORE_RUNTIME_DIR",
+                "KORE_REVERSE_PROXY_URL",
                 "KORE_AGENT_TOKEN",
                 "KORE_SERVER_URL",
                 "KORE_WB_TOKEN",
@@ -151,6 +153,7 @@ class TestRexServerProto(unittest.TestCase):
             )
         }
         os.environ["KORE_STATE_HOME"] = os.path.join(cls._td.name, "state")
+        os.environ["KORE_RUNTIME_DIR"] = os.path.join(cls._td.name, "runtime")
         os.environ["KORE_EVENTS_DB"] = os.path.join(cls._td.name, "events.db")
         os.environ["KORE_EVENTS_DB_BACKUP"] = "0"
         os.environ["WB_TOKEN_FILE"] = os.path.join(cls._td.name, ".token")
@@ -775,7 +778,11 @@ class TestRexServerProto(unittest.TestCase):
 
         # 4) Undo-close soft-close & restore
         st_uc, uc, _ = self._http("POST", "/api/kore/undo-close", {
-            "action": "close", "node_ip": "10.0.0.1", "name": "kore-tmp", "undoable_for_secs": 9999,
+            "action": "close",
+            "node_ip": "10.0.0.1",
+            "name": "kore-tmp",
+            "undoable_for_secs": 9999,
+            "confirm": "undo-close:10.0.0.1:kore-tmp",
         })
         self.assertEqual(st_uc, 200)
         self.assertEqual(uc["entry"]["undoable_for_secs"], 600)  # clamped to 600s hard cap!
@@ -845,6 +852,525 @@ class TestRexServerProto(unittest.TestCase):
             st_rem, rem_body, _ = self._http("POST", "/api/kore/remote/start", {"mode": "ssh_reverse"})
         self.assertEqual(st_rem, 403)
         self.assertIn("symlink", rem_body["refused"])
+
+    # ---- Regression Suite: Server, Broker, EventStore, Chat Manager, Koreops & CLI Fixes ----
+
+    def test_fix_rfc6455_no_data_frames_after_ws_close(self) -> None:
+        self.srv.BROKER.publish_roster({"ok": True, "nodes": [], "sessions": [], "labels": {}}, force=True)
+        ws = _TestWsClient("127.0.0.1", self.port, f"/ws?token={self.srv.TOKEN}")
+        try:
+            _h = ws.recv_json()
+            ws.send_json({"t": "session.bootstrap", "req_id": "close-test"})
+            self.assertEqual(ws.recv_json()["t"], "session.bootstrap_ok")
+            # Send client CLOSE 1000 and concurrently publish broker frames
+            ws.send_close(1000)
+            for i in range(10):
+                self.srv.BROKER.publish_projection("10.0.0.1/kore-close", {"step": i})
+            seen_close = False
+            frames_after_close = 0
+            while True:
+                try:
+                    op, _data = ws.recv_frame(timeout=0.5)
+                except (EOFError, TimeoutError, OSError):
+                    break
+                if op == 0x8:
+                    seen_close = True
+                elif seen_close:
+                    frames_after_close += 1
+            self.assertTrue(seen_close)
+            self.assertEqual(frames_after_close, 0)
+        finally:
+            ws.close()
+
+    def test_fix_utf8_cjk_emoji_no_double_encoding(self) -> None:
+        from kore import cli as cli_mod
+        from kore import koreops as kops
+
+        captured_hex: list[dict] = []
+
+        def fake_agent_call(verb, node_ip, name, clean):
+            captured_hex.append(dict(clean))
+            return {"ok": True, "sent_bytes": len(clean.get("hex", "").split())}
+
+        cjk_text = "echo 中文测试🚀_END\r"
+        with mock.patch.object(kops, "_validate", side_effect=lambda pol, v, ip, nm, p: kops._validate_params(pol, v, p)), \
+             mock.patch.object(kops, "_agent_call", side_effect=fake_agent_call):
+            res = kops.input_raw_bytes("10.0.0.1", "kore-utf8", cjk_text.encode("utf-8"))
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(captured_hex), 1)
+        hx = captured_hex[0]["hex"]
+        self.assertFalse(captured_hex[0].get("raw_bytes"))
+        # Mirror _input_apply decode: MUST reproduce the exact original UTF-8 bytes!
+        decoded = b"".join(chr(int(c, 16)).encode("utf-8") for c in hx.split(" ") if c)
+        self.assertEqual(decoded, cjk_text.encode("utf-8"))
+
+        # Also verify `kore send` encodes codepoints cleanly
+        sent_bodies: list[dict] = []
+
+        def fake_cli_http(method, path, body=None, **kw):
+            sent_bodies.append(body or {})
+            return 200, {"ok": True}
+
+        with mock.patch.object(cli_mod, "_cli_http_json", side_effect=fake_cli_http):
+            rc = cli_mod.main(["send", "10.0.0.1/kore-utf8", "中文🎉", "--submit"])
+        self.assertEqual(rc, 0)
+        cli_hx = sent_bodies[0]["hex"]
+        cli_decoded = b"".join(chr(int(c, 16)).encode("utf-8") for c in cli_hx.split(" ") if c)
+        self.assertEqual(cli_decoded, "中文🎉\r".encode("utf-8"))
+
+    def test_fix_since_seq_resume_pulls_pty_offline_delta(self) -> None:
+        self_ip = self.srv.state_mod.bridge()._local_node_ip()
+        skey = f"{self_ip}/kore-offl"
+        self.srv.TERM_RESUME_BUFFERS.record(skey, 10, b"MARKER_ONE\n", cols=100, rows=30)
+
+        fake_client = mock.Mock()
+        fake_client.events_since.return_value = {
+            "ok": True,
+            "truncated": False,
+            "events": [
+                {"type": "output", "seq": 11, "data_b64": base64.b64encode(b"MARKER_TWO_OFFLINE\n").decode("ascii")},
+            ],
+            "seq": 11,
+        }
+        nr_mock = mock.Mock()
+        nr_mock.pty_has.return_value = True
+
+        with mock.patch.object(self.srv.state_mod.bridge(), "_load_node_runtime", return_value=nr_mock), \
+             mock.patch("kore.backends.native_pty.NativePtyClient", return_value=fake_client):
+            ws = _TestWsClient("127.0.0.1", self.port, f"/ws?token={self.srv.TOKEN}")
+            try:
+                _h = ws.recv_json()
+                meta = json.dumps({"id": "s-offl", "node_ip": self_ip, "name": "kore-offl"}).encode("utf-8")
+                ws.send_binary(self.srv.pack_frame(self.srv.FTYPE_TERM_RESUME_REQ, 9, 10, meta))
+                op1, raw1 = ws.recv_frame()
+                self.assertEqual(op1, 0x2)
+                _v, ft1, sid1, hseq1, _pl1 = self.srv.unpack_frame(raw1)
+                self.assertEqual((ft1, sid1, hseq1), (self.srv.FTYPE_TERM_RESUME_ACK, 9, 11))
+
+                op2, raw2 = ws.recv_frame()
+                self.assertEqual(op2, 0x2)
+                _v, ft2, sid2, sq2, pl2 = self.srv.unpack_frame(raw2)
+                self.assertEqual((ft2, sid2, sq2, pl2), (self.srv.FTYPE_TERM_DATA, 9, 11, b"MARKER_TWO_OFFLINE\n"))
+                ws.send_close(1000)
+            finally:
+                ws.close()
+
+    def test_fix_osc7501_activity_sync_and_lru_cap(self) -> None:
+        self.srv.BROKER.publish_roster({"ok": True, "nodes": [], "sessions": [], "labels": {}}, force=True)
+        ws = _TestWsClient("127.0.0.1", self.port, f"/ws?token={self.srv.TOKEN}")
+        try:
+            _h = ws.recv_json()
+            ws.send_json({"t": "session.bootstrap", "req_id": "act-sync"})
+            self.assertEqual(ws.recv_json()["t"], "session.bootstrap_ok")
+
+            self.srv.ACTIVITY.sync_pty_records("10.0.0.7", "kore-osc", [
+                {"id": "perm1", "state": "blocked", "kind": "permission", "progress": 55, "app": "claude", "title": "UI", "msg": "Approve"},
+            ])
+            ev1 = ws.recv_json()
+            self.assertEqual(ev1["t"], "activity_update")
+            self.assertEqual(ev1["records"][0]["state"], "blocked")
+            self.assertEqual(ev1["records"][0]["progress"], 55)
+
+            # Live OSC 133;A / exit clear pushes empty records immediately
+            self.srv.ACTIVITY.sync_pty_records("10.0.0.7", "kore-osc", [])
+            ev2 = ws.recv_json()
+            self.assertEqual(ev2["t"], "activity_update")
+            self.assertEqual(ev2["records"], [])
+            ws.send_close(1000)
+        finally:
+            ws.close()
+
+        # Verify 256-record per-session LRU cap
+        for i in range(280):
+            self.srv.ACTIVITY.report("10.0.0.8", "kore-lru", record_id=f"r-{i}", state="working", broadcast=False)
+        recs = self.srv.ACTIVITY.list_records(session_key="10.0.0.8/kore-lru", include_idle=True)
+        self.assertLessEqual(len(recs), 256)
+
+    def test_fix_loopback_internal_reverse_agent_proxy_and_url_file(self) -> None:
+        # reverse_proxy.url (mode 0600) and KORE_REVERSE_PROXY_URL published on Server bind
+        expected_url = f"http://127.0.0.1:{self.port}"
+        self.assertEqual(os.environ.get("KORE_REVERSE_PROXY_URL"), expected_url)
+        url_file = os.path.join(os.environ["KORE_RUNTIME_DIR"], "reverse_proxy.url")
+        self.assertTrue(os.path.isfile(url_file))
+        self.assertEqual(os.stat(url_file).st_mode & 0o777, 0o600)
+        with open(url_file, encoding="utf-8") as fh:
+            self.assertEqual(fh.read().strip(), expected_url)
+
+        # WB_TOKEN rejected with 401
+        st_wb, _, _ = self._http("GET", "/_internal/reverse-agent/10.0.0.9/ping", auth=True)
+        self.assertEqual(st_wb, 401)
+
+        fake_hub = mock.Mock()
+        fake_hub.has_node.return_value = True
+        fake_hub.rpc.side_effect = lambda nip, op, params, timeout=15.0: {"ok": True, "op": op, "node_ip": nip, "echo": params}
+
+        with mock.patch.object(self.srv, "_get_reverse_hub", return_value=fake_hub):
+            st_p, body_p, _ = self._http(
+                "GET",
+                "/_internal/reverse-agent/10.0.0.9/ping",
+                headers={"Authorization": f"Bearer {self.srv.KORE_AGENT_TOKEN}"},
+                auth=False,
+            )
+            self.assertEqual(st_p, 200)
+            self.assertTrue(body_p["ok"])
+            self.assertTrue(body_p["reverse"])
+
+            st_e, body_e, _ = self._http(
+                "POST",
+                "/_internal/reverse-agent/10.0.0.9/exec",
+                {"cmd": "echo hi"},
+                headers={"Authorization": f"Bearer {self.srv.KORE_AGENT_TOKEN}"},
+                auth=False,
+            )
+            self.assertEqual(st_e, 200)
+            self.assertEqual(body_e["op"], "exec")
+            self.assertEqual(body_e["echo"]["cmd"], "echo hi")
+
+    def test_fix_provider_alias_command_bridge_modules_codex_timeout_and_event_store(self) -> None:
+        from kore import koreops as kops
+        from kore.chat.event_store import default_db_path
+        from kore.chat.runtime.manager import StructuredSessionManager
+
+        # 1) sys.modules["koreops_bridge"] registered by bridge()
+        br = kops.bridge()
+        self.assertIsNotNone(br)
+        self.assertIn("koreops_bridge", sys.modules)
+
+        # 2) Provider alias "ducx" -> "codex" with binary="ducx" + command allowed
+        pol = kops.policy()
+        clean = kops._validate_params(pol, "start", {
+            "cwd": "/tmp",
+            "provider": "ducx",
+            "runtime": "structured",
+            "command": "sh -c 'exit 42'",
+        })
+        self.assertEqual(clean["provider"], "codex")
+        self.assertEqual(clean["binary"], "ducx")
+        self.assertEqual(clean["command"], "sh -c 'exit 42'")
+
+        # 3) StructuredSessionManager codex_init_timeout defaults to 45.0 and honors env override
+        mgr_rt = os.path.join(self._td.name, "mgr-rt")
+        with mock.patch.dict(os.environ, {"KORE_CODEX_INIT_TIMEOUT": ""}, clear=False):
+            m1 = StructuredSessionManager(runtime_dir=mgr_rt)
+            self.assertEqual(m1._codex_init_timeout, 45.0)
+        with mock.patch.dict(os.environ, {"KORE_CODEX_INIT_TIMEOUT": "60.5"}, clear=False):
+            m2 = StructuredSessionManager(runtime_dir=mgr_rt)
+            self.assertEqual(m2._codex_init_timeout, 60.5)
+
+        # 4) EventStore default_db_path honors explicit isolated KORE_RUNTIME_DIR before DSHOK_HOT_ROOT
+        iso_rt = os.path.join(self._td.name, "iso-rt")
+        hot_dir = os.path.join(self._td.name, "hot-dir")
+        os.makedirs(iso_rt, exist_ok=True)
+        os.makedirs(hot_dir, exist_ok=True)
+        mounts_f = os.path.join(self._td.name, "fake-mounts")
+        with open(mounts_f, "w", encoding="utf-8") as fh:
+            fh.write("/dev/nvme0n1 / ext4 rw 0 0\n")
+        with mock.patch.dict(
+            os.environ,
+            {"KORE_EVENTS_DB": "", "KORE_RUNTIME_DIR": iso_rt, "DSHOK_HOT_ROOT": hot_dir},
+            clear=False,
+        ):
+            self.assertEqual(default_db_path(mounts_path=mounts_f), os.path.join(iso_rt, "events.db"))
+
+    def test_fix_security_device_policy_ws_origin_resume_hijack_upload_deny_and_host_guard(self) -> None:
+        # 1) DNS-Rebinding Host guard rejects arbitrary *.ts.net and empty Host on HTTP/1.1
+        self.assertFalse(self.srv._host_header_allowed("attacker.tail9999.ts.net:8198", require_host=True))
+        self.assertFalse(self.srv._host_header_allowed("", require_host=True))
+        self.assertTrue(self.srv._host_header_allowed("127.0.0.1:8198", require_host=True))
+
+        # 2) WS Origin guard rejects untrusted cross-origin Origin
+        ws_bad_orig = _TestWsClient(
+            "127.0.0.1",
+            self.port,
+            f"/ws?token={self.srv.TOKEN}",
+            extra_headers={"Origin": "https://evil.attacker.example"},
+        )
+        try:
+            self.assertEqual(ws_bad_orig.status_code, 403)
+        finally:
+            ws_bad_orig.close()
+
+        # 3) WS_SESSIONS.resume() refuses hijacking an actively connected session
+        active_ctx = self.srv.WS_SESSIONS.create()
+        r_ctx, r_ok = self.srv.WS_SESSIONS.resume(active_ctx.reconnect_token)
+        self.assertFalse(r_ok)
+        self.assertIsNone(r_ctx)
+
+        # 4) WS sub validates ticket when supplied (bad ticket refused!)
+        ws_t = _TestWsClient("127.0.0.1", self.port, f"/ws?token={self.srv.TOKEN}")
+        try:
+            _h = ws_t.recv_json()
+            ws_t.send_json({
+                "t": "sub",
+                "id": "bad-tkt-sub",
+                "node_ip": "10.0.0.1",
+                "name": "kore-dev",
+                "ticket": "invalid-ticket-val",
+            })
+            err_f = ws_t.recv_json()
+            self.assertEqual(err_f["t"], "err")
+            self.assertIn("ticket", err_f["error"])
+            ws_t.send_close(1000)
+        finally:
+            ws_t.close()
+
+        # 5) POST /api/kore/undo-close with undoable_for_secs=0 REQUIRES confirm
+        st_nc, nc_body, _ = self._http("POST", "/api/kore/undo-close", {
+            "action": "close", "node_ip": "10.0.0.1", "name": "kore-kill", "undoable_for_secs": 0,
+        })
+        self.assertEqual(st_nc, 400)
+        self.assertIn("confirm", nc_body["error"])
+
+        # 6) Upload refuses secret dirs (.ssh) and KORE_FS_DENY
+        ssh_dir = os.path.join(self._td.name, ".ssh")
+        os.makedirs(ssh_dir, exist_ok=True)
+        st_ssh, ssh_body, _ = self._http(
+            "POST",
+            "/api/kore/upload",
+            b"ssh-ed25519 AAAA",
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-Kore-Node-Ip": self.srv.state_mod.bridge()._local_node_ip(),
+                "X-Kore-Cwd": ssh_dir,
+                "X-Kore-Filename": "authorized_keys",
+            },
+        )
+        self.assertEqual(st_ssh, 403)
+        self.assertIn("refused", ssh_body)
+
+        # 7) DevicePolicy enforced on /api/kore/tunnels, /api/kore/open-url, /api/kore/remote/pair, /api/agents/register
+        deny_tunnel_pol = mock.Mock(
+            enforced=True, allow_tunnel=False, allow_remote_access=False,
+            allowed_nodes=("10.0.0.5",), websocket_origins=("https://corp.example",),
+            min_version="", error="",
+        )
+        with mock.patch.object(self.srv, "_load_device_policy", return_value=deny_tunnel_pol):
+            st1, _, _ = self._http("POST", "/api/kore/tunnels", {"action": "create", "target_port": 3000})
+            st2, _, _ = self._http("POST", "/api/kore/open-url", {"url": "https://example.com"})
+            st3, _, _ = self._http("POST", "/api/kore/remote/pair", {})
+            st4, _, _ = self._http(
+                "POST",
+                "/api/agents/register",
+                {"node_ip": "10.0.0.9", "agent_url": "http://10.0.0.9:8199"},
+                headers={"Authorization": f"Bearer {self.srv.KORE_AGENT_TOKEN}"},
+                auth=False,
+            )
+        self.assertEqual((st1, st2, st3, st4), (403, 403, 403, 403))
+
+        # 8) Host pause API (POST /api/kore/host/pause) + chunked HTTP decoder
+        br = self.srv.state_mod.bridge()
+        with mock.patch.object(br, "suspend_node", return_value=True) as m_sus, \
+             mock.patch.object(br, "resume_node", return_value=True) as m_res:
+            st_s, bs, _ = self._http("POST", "/api/kore/host/pause", {"action": "suspend", "node_ip": "10.0.0.4"})
+            st_r, br_d, _ = self._http("POST", "/api/kore/host/pause", {"action": "resume", "node_ip": "10.0.0.4"})
+        self.assertEqual((st_s, st_r), (200, 200))
+        self.assertTrue(bs["changed"])
+        self.assertTrue(br_d["changed"])
+        m_sus.assert_called_once_with("10.0.0.4")
+        m_res.assert_called_once_with("10.0.0.4")
+
+        chunked = b"5\r\nHello\r\n7\r\n, world\r\n0\r\n\r\n"
+        self.assertEqual(self.srv._decode_chunked_http(chunked), b"Hello, world")
+
+    def test_fix_cli_cp_bidi_quoting_client_wss_and_broker_hooks(self) -> None:
+        from kore import cli as cli_mod
+        from kore.orchestration.broker import ProjectionBroker
+
+        # 1) kore cp URL-encodes BiDi/UTF-8 headers without UnicodeEncodeError
+        src_file = os.path.join(self._td.name, "cp-src.bin")
+        with open(src_file, "wb") as fh:
+            fh.write(b"hello-bidi")
+        seen_hdrs: dict[str, str] = {}
+
+        def fake_cp_http(method, path, raw_body=None, extra_headers=None, **kw):
+            seen_hdrs.update(extra_headers or {})
+            return 200, {"ok": True}
+
+        with mock.patch.object(cli_mod, "_cli_http_json", side_effect=fake_cp_http):
+            rc = cli_mod.main(["cp", src_file, "10.0.0.2:/tmp/中文/\u202einv.exe", "--json"])
+        self.assertEqual(rc, 0)
+        # All header values must be pure ASCII (latin-1 encodable!)
+        seen_hdrs["X-Kore-Cwd"].encode("latin-1")
+        seen_hdrs["X-Kore-Filename"].encode("latin-1")
+        self.assertIn("%E2%80%AE", seen_hdrs["X-Kore-Filename"])
+
+        # 2) kore client --reverse --server wss://... preserves wss:// in KORE_BRIDGE_URL
+        recorded_bridge_url: list[str] = []
+
+        def fake_run(_script, _passthrough):
+            recorded_bridge_url.append(os.environ.get("KORE_BRIDGE_URL", ""))
+            return 0
+
+        with mock.patch.object(cli_mod, "_health_url_ok", return_value=True) as m_hlth, \
+             mock.patch.object(cli_mod, "_token_accepted", return_value=True), \
+             mock.patch.object(cli_mod, "_run", side_effect=fake_run):
+            rc_c = cli_mod.main(["client", "--server", "wss://kore.example.com:8443", "--token", "tok123", "--foreground", "--reverse"])
+        self.assertEqual(rc_c, 0)
+        m_hlth.assert_called_once_with("https://kore.example.com:8443")
+        self.assertEqual(recorded_bridge_url[0], "wss://kore.example.com:8443")
+
+        # 3) Broker opt-in user event hooks + UiPromptCoordinator TTL cap
+        brk = ProjectionBroker()
+        hook_dir = os.path.join(self._td.name, "hooks_ok")
+        os.makedirs(hook_dir, mode=0o700, exist_ok=True)
+        os.chmod(hook_dir, 0o700)
+        hook_file = os.path.join(hook_dir, "init_hook.py")
+        with open(hook_file, "w", encoding="utf-8") as fh:
+            fh.write("SEEN = []\ndef on_event(ev):\n    SEEN.append(ev)\n")
+        os.chmod(hook_file, 0o600)
+        # Disabled by default when KORE_ENABLE_EVENT_HOOKS is unset
+        with mock.patch.dict(os.environ, {"KORE_ENABLE_EVENT_HOOKS": "0"}, clear=False):
+            self.assertEqual(brk.load_user_hooks(hook_file), [])
+        # Enabled when forced
+        loaded = brk.load_user_hooks(hook_file, force=True)
+        self.assertEqual(loaded, [os.path.abspath(hook_file)])
+        got_ev = threading.Event()
+        seen_frames: list[dict] = []
+        brk.register_event_hook(lambda fr: (seen_frames.append(fr), got_ev.set()))
+        brk.publish("activity_update", {"session_key": "10.0.0.1/kore-hk", "records": []})
+        self.assertTrue(got_ev.wait(1.0))
+        self.assertEqual(seen_frames[0]["t"], "activity_update")
+
+        # Parent hooks dir with 0o022 (group/world writable) is refused (L-9)
+        bad_dir = os.path.join(self._td.name, "hooks_bad")
+        os.makedirs(bad_dir, exist_ok=True)
+        os.chmod(bad_dir, 0o777)
+        bad_hook = os.path.join(bad_dir, "init.py")
+        with open(bad_hook, "w", encoding="utf-8") as fh:
+            fh.write("def on_event(ev): pass\n")
+        os.chmod(bad_hook, 0o600)
+        self.assertEqual(brk.load_user_hooks(bad_hook, force=True), [])
+
+    def test_fix_pass2_run_quoting_ssh_agent_reverse_ack_ack_fwd_orphan_suspend_and_confirm(self) -> None:
+        from kore import cli as cli_mod
+        from kore import koreops as kops
+
+        # 1) kore run preserves shell quoting (shlex.join) and caps role to <= 200 chars
+        posted: list[dict] = []
+
+        def fake_post(method, path, body=None, **kw):
+            posted.append({"method": method, "path": path, "body": body or {}})
+            return 202, {"ok": True, "id": "j1"}
+
+        long_arg = "x" * 240
+        with mock.patch.object(cli_mod, "_cli_http_json", side_effect=fake_post):
+            rc_r = cli_mod.main(["run", "--name", "qtest", "--json", "--", "sh", "-c", f"echo 'hello world' {long_arg}"])
+        self.assertEqual(rc_r, 0)
+        cmd_sent = posted[0]["body"]["command"]
+        role_sent = posted[0]["body"]["role"]
+        self.assertIn("sh -c", cmd_sent)
+        self.assertIn("hello world", cmd_sent)
+        self.assertLessEqual(len(role_sent), 200)
+        # Validate command + role passes koreops._validate_params cleanly
+        clean_p = kops._validate_params(kops.policy(), "start", {
+            "cwd": "/tmp", "provider": "shell", "runtime": "native-pty",
+            "command": cmd_sent, "role": role_sent,
+        })
+        self.assertEqual(clean_p["command"], cmd_sent)
+
+        # 2) POST /api/kore/ssh-agent + kore forward ssh-agent
+        br = self.srv.state_mod.bridge()
+        with mock.patch.object(
+            br, "node_runtime_call",
+            return_value={"ok": True, "session_key": "10.0.0.5/kore-dev", "virtual_sock": "/tmp/v.sock", "target_sock": "/tmp/a.sock"},
+        ) as m_ssh:
+            st_sa, body_sa, _ = self._http("POST", "/api/kore/ssh-agent", {
+                "node_ip": "10.0.0.5", "session": "dev", "target_sock": "/tmp/a.sock",
+            })
+            self.assertEqual(st_sa, 200)
+            self.assertEqual(body_sa["virtual_sock"], "/tmp/v.sock")
+            m_ssh.assert_called_once()
+            self.assertEqual(m_ssh.call_args[0][1], "ssh_agent_bind")
+
+            buf_fw = io.StringIO()
+            with mock.patch("sys.stdout", buf_fw):
+                rc_fw = cli_mod.main(["forward", "ssh-agent", "10.0.0.5/kore-dev", "--clear", "--json"])
+            self.assertEqual(rc_fw, 0)
+            self.assertTrue(json.loads(buf_fw.getvalue())["ok"])
+
+        # 3) Fast Path 2 reverse tap emits FTYPE_TERM_RESUME_ACK (0x05) on initial 'r' when since_seq > 0
+        def fake_open_tap(node_ip, full, since_seq=0, window=None, pane=None, stop_ev=None):
+            yield ("r", 5, "100x30")
+            yield ("o", 6, base64.b64encode(b"REV_DELTA").decode("ascii"))
+            yield ("e", 6, "done")
+
+        fake_hub = mock.Mock()
+        fake_hub.has_node.side_effect = lambda ip: ip == "10.0.0.6"
+        fake_hub.open_tap.side_effect = fake_open_tap
+        fake_hub.list_nodes.return_value = ["10.0.0.6"]
+
+        with mock.patch.object(self.srv, "_get_reverse_hub", return_value=fake_hub):
+            ws = _TestWsClient("127.0.0.1", self.port, f"/ws?token={self.srv.TOKEN}")
+            try:
+                _h = ws.recv_json()
+                ws.send_json({
+                    "t": "sub", "id": "rev-s1", "node_ip": "10.0.0.6", "name": "kore-rev",
+                    "sub_num": 12, "since_seq": 5, "binary": True,
+                })
+                seen_ftypes: list[int] = []
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and self.srv.FTYPE_TERM_DATA not in seen_ftypes:
+                    op, raw = ws.recv_frame(timeout=1.5)
+                    if op == 0x2:
+                        _v, ft, _sid, _sq, _pl = self.srv.unpack_frame(raw)
+                        seen_ftypes.append(ft)
+                self.assertIn(self.srv.FTYPE_TERM_RESUME_ACK, seen_ftypes)
+                self.assertIn(self.srv.FTYPE_TERM_DATA, seen_ftypes)
+                ws.send_close(1000)
+            finally:
+                ws.close()
+
+        # 4) ACTIVITY.ack() forwards pty_activity_ack to remote node & orphan_session_tunnels runs on stop
+        ack_ev = threading.Event()
+        ack_calls: list[tuple] = []
+
+        def fake_ack_call(nip, op, req):
+            ack_calls.append((nip, op, req))
+            ack_ev.set()
+            return {"ok": True}
+
+        with mock.patch.object(br, "node_runtime_call", side_effect=fake_ack_call):
+            self.srv.ACTIVITY.ack("10.0.0.5/kore-ack", record_id="r1")
+            self.assertTrue(ack_ev.wait(1.5))
+            self.assertEqual(ack_calls[0][1], "pty_activity_ack")
+
+        with mock.patch.object(self.srv.PORT_TUNNELS, "orphan_session_tunnels", create=True) as m_orph, \
+             mock.patch.object(self.srv.koreops, "submit", return_value={"ok": True, "id": "stop1"}):
+            st_st, _, _ = self._http("POST", "/api/kore/stop", {
+                "node_ip": "10.0.0.5", "name": "kore-s1", "confirm": "stop:10.0.0.5:kore-s1",
+            })
+            self.assertEqual(st_st, 202)
+            self.assertGreaterEqual(m_orph.call_count, 1)
+
+        # 5) koreops.alive_ips() excludes suspended nodes (HostRegistry mtime reload)
+        hosts_f = os.path.join(self._td.name, "hosts.json")
+        with open(hosts_f, "w", encoding="utf-8") as fh:
+            json.dump({"suspended_nodes": ["10.0.0.7"]}, fh)
+        with mock.patch.object(kops, "node_liveness", return_value={"alive": ["127.0.0.1", "10.0.0.7", "10.0.0.8"]}), \
+             mock.patch.object(kops.bridge(), "KORE_HOSTS_FILE", hosts_f, create=True):
+            ips_live = kops.alive_ips()
+        self.assertIn("10.0.0.8", ips_live)
+        self.assertNotIn("10.0.0.7", ips_live)
+
+        # 6) H-R1: Remote upload pre-check refuses .ssh BEFORE forwarding to remote node
+        with mock.patch.object(br, "node_runtime_call") as m_rem_up:
+            st_rssh, rssh_b, _ = self._http("POST", "/api/kore/upload", {
+                "node_ip": "10.0.0.9",
+                "name": "kore-rem",
+                "cwd": "/home/user/.ssh",
+                "filename": "authorized_keys",
+                "data_b64": base64.b64encode(b"bad-key").decode("ascii"),
+            })
+        self.assertEqual(st_rssh, 403)
+        self.assertIn("refused", rssh_b)
+        m_rem_up.assert_not_called()
+
+        # 7) M-R1: REST POST /api/kore/undo-close action=close requires confirm even for secs=1
+        st_u1, u1_b, _ = self._http("POST", "/api/kore/undo-close", {
+            "action": "close", "node_ip": "10.0.0.1", "name": "kore-sec1", "undoable_for_secs": 1,
+        })
+        self.assertEqual(st_u1, 400)
+        self.assertIn("confirm", u1_b["error"])
 
 
 if __name__ == "__main__":

@@ -455,15 +455,36 @@ def _client(rest: list) -> int:
     # argparse exits 2 with a usage error if --server/--token are missing — "no default".
     args, passthrough = ap.parse_known_args(rest)
 
-    server = args.server.strip()
-    if "://" in server:
-        server = server.split("://", 1)[1]
-    server = server.rstrip("/")
-    if not server or ":" not in server:
-        sys.stderr.write("kore client: --server must be <ip:port> (e.g. 10.0.0.7:8198)\n")
-        return 2
-    url = f"http://{server}"
-    shost = server.rsplit(":", 1)[0]
+    from urllib.parse import urlsplit as _urlsplit  # noqa: PLC0415
+
+    raw_server = args.server.strip().rstrip("/")
+    orig_scheme = ""
+    if "://" in raw_server:
+        sp = _urlsplit(raw_server)
+        orig_scheme = (sp.scheme or "").lower()
+        if orig_scheme not in ("http", "https", "ws", "wss"):
+            sys.stderr.write(
+                f"kore client: unsupported --server scheme {orig_scheme!r} (expected http/https/ws/wss)\n"
+            )
+            return 2
+        netloc = (sp.netloc or "").strip()
+        if not netloc:
+            sys.stderr.write("kore client: --server must include a host (e.g. 10.0.0.7:8198 or wss://host)\n")
+            return 2
+        shost = (sp.hostname or "").strip()
+        sport = str(sp.port or (443 if orig_scheme in ("https", "wss") else 80))
+        server = netloc
+        http_scheme = "https" if orig_scheme in ("https", "wss") else "http"
+        http_url = f"{http_scheme}://{netloc}"
+        url = f"{orig_scheme}://{netloc}{sp.path or ''}"
+    else:
+        server = raw_server
+        if not server or ":" not in server:
+            sys.stderr.write("kore client: --server must be <ip:port> or http(s)/ws(s)://... (e.g. 10.0.0.7:8198)\n")
+            return 2
+        shost, sport = server.rsplit(":", 1)
+        http_url = f"http://{server}"
+        url = http_url
     if not _env("NODE_IP") and shost in (_detect_node_ip(), "127.0.0.1", "localhost"):
         sys.stdout.write(
             f"This machine is the server ({server}) — it is already a worker node, so "
@@ -471,17 +492,17 @@ def _client(rest: list) -> int:
         return 0
 
     # 1) client -> server: can we reach the dashboard at all?
-    if not _health_url_ok(url):
+    if not _health_url_ok(http_url):
         sys.stderr.write(
-            f"\n✗ cannot reach the kore server at {url} from this machine.\n"
+            f"\n✗ cannot reach the kore server at {http_url} from this machine.\n"
             f"    • is that the server's address as seen from THIS machine?\n"
             f"    • is the server up (`kore status` on the server)?\n"
-            f"    • is port {server.rsplit(':', 1)[1]} open from this machine to the server?\n\n")
+            f"    • is port {sport} open from this machine to the server?\n\n")
         return 1
 
     # 2) is the token right? Checked before touching a client that may already be running
     # here, so a typo never takes a working client down.
-    tok_ok = _token_accepted(url, args.token)
+    tok_ok = _token_accepted(http_url, args.token)
     if tok_ok is False:
         sys.stderr.write(
             f"\n✗ the server at {url} rejected this token.\n"
@@ -1352,10 +1373,17 @@ def _cmd_run(rest: list) -> int:
     ap.add_argument("cmd", nargs=argparse.REMAINDER, help="command to execute (after --)")
     args = ap.parse_args(rest)
 
+    import shlex  # noqa: PLC0415
+
     cmd_parts = list(args.cmd)
     if cmd_parts and cmd_parts[0] == "--":
         cmd_parts = cmd_parts[1:]
-    cmd_str = " ".join(cmd_parts).strip()
+    if len(cmd_parts) == 1:
+        cmd_str = str(cmd_parts[0]).strip()
+    elif len(cmd_parts) > 1:
+        cmd_str = shlex.join(cmd_parts).strip()
+    else:
+        cmd_str = ""
     node_ip = args.node.strip() or _detect_node_ip()
     raw_name = args.name.strip() or f"run-{secrets.token_hex(4)}"
     full = _full_sess_name(raw_name)
@@ -1369,7 +1397,7 @@ def _cmd_run(rest: list) -> int:
         "runtime": args.runtime,
     }
     if cmd_str:
-        payload["role"] = cmd_str
+        payload["role"] = cmd_str[:200]
         payload["command"] = cmd_str
     code, res = _cli_http_json("POST", "/api/kore/start", body=payload)
     skey = f"{node_ip}/{full}"
@@ -1413,10 +1441,12 @@ def _cmd_wait(rest: list) -> int:
         code, res = _cli_http_json("GET", f"/api/kore/status?{qs}")
         if code == 200 and isinstance(res, dict):
             state_str = str(res.get("state") or "").strip().lower()
+            is_live_state = state_str in ("running", "idle", "working", "busy")
             exited = (
                 state_str in ("exited", "dead", "stopped")
-                or (res.get("ok") is True and res.get("tmux") is False and res.get("alive") is not True)
-                or (res.get("exit_code") is not None and state_str != "running")
+                or (res.get("alive") is False)
+                or (res.get("ok") is True and res.get("tmux") is False and res.get("alive") is not True and not is_live_state)
+                or (res.get("exit_code") is not None and not is_live_state)
             )
             if exited:
                 try:
@@ -1480,12 +1510,14 @@ def _cmd_send(rest: list) -> int:
 
     node_ip, name = _split_session_ref(args.session, args.node)
     full = _full_sess_name(name)
-    raw = args.text.encode("utf-8")
-    if b"\n" in raw or b"\r" in raw or len(raw) > 64:
-        raw = b"\x1b[200~" + raw + b"\x1b[201~"
-    if args.submit and (not raw or raw[-1:] not in (b"\r", b"\n")):
-        raw += b"\r"
-    hex_str = " ".join(f"{b:02x}" for b in raw)
+    text = str(args.text or "")
+    raw_len = len(text.encode("utf-8"))
+    if "\n" in text or "\r" in text or raw_len > 64:
+        text = "\x1b[200~" + text + "\x1b[201~"
+    if args.submit and (not text or text[-1] not in ("\r", "\n")):
+        text += "\r"
+    # Encode Unicode codepoints (matching koreops._input_apply's chr(int(c, 16)).encode('utf-8'))
+    hex_str = " ".join(f"{ord(ch):02x}" for ch in text)
     body = {
         "node_ip": node_ip,
         "name": full,
@@ -1562,7 +1594,7 @@ def _cmd_cp(rest: list) -> int:
     args = ap.parse_args(rest)
 
     import base64  # noqa: PLC0415
-    from urllib.parse import urlencode  # noqa: PLC0415
+    from urllib.parse import quote, urlencode  # noqa: PLC0415
 
     src_r = _parse_remote_spec(args.src)
     dst_r = _parse_remote_spec(args.dst)
@@ -1588,8 +1620,8 @@ def _cmd_cp(rest: list) -> int:
             extra_headers={
                 "Content-Type": "application/octet-stream",
                 "X-Kore-Node-Ip": node_ip,
-                "X-Kore-Cwd": cwd,
-                "X-Kore-Filename": fname,
+                "X-Kore-Cwd": quote(cwd, safe="/"),
+                "X-Kore-Filename": quote(fname, safe=""),
             },
             timeout=60.0,
         )
@@ -1770,13 +1802,24 @@ def _cmd_skill(rest: list) -> int:
 
 def _cmd_node(rest: list) -> int:
     ap = argparse.ArgumentParser(prog="kore node", description="Manage remote Kore worker nodes.")
-    ap.add_argument("action", choices=["add"])
-    ap.add_argument("uri", help="ssh://[user@]host[:port]")
+    ap.add_argument("action", choices=["add", "pause", "suspend", "resume"])
+    ap.add_argument("uri", help="ssh://[user@]host[:port] (for add) or <node_ip> (for pause/resume)")
     ap.add_argument("--reverse", action="store_true", default=True, help="use outbound reverse WS agent")
     ap.add_argument("--dry-run", action="store_true", help="preview bootstrap commands without executing")
     ap.add_argument("--tarball", "--tarball-file", dest="tarball", default="", help="offline tarball path")
     ap.add_argument("--json", dest="as_json", action="store_true", help="output JSON")
     args = ap.parse_args(rest)
+
+    if args.action in ("pause", "suspend", "resume"):
+        act = "resume" if args.action == "resume" else "suspend"
+        code, res = _cli_http_json(
+            "POST",
+            "/api/kore/host/pause",
+            body={"action": act, "node_ip": args.uri.strip()},
+        )
+        ok = bool(code == 200 and isinstance(res, dict) and res.get("ok"))
+        _emit_cli(res if isinstance(res, dict) else {"ok": ok, "result": res}, as_json=True if args.as_json else False)
+        return 0 if ok else 1
 
     srv_url = _cli_server_url()
     agent_tok = _env("AGENT_TOKEN") or _load_agent_token()
@@ -1823,12 +1866,36 @@ def _cmd_open(rest: list) -> int:
     return 0 if ok else 1
 
 
+def _cmd_forward(rest: list) -> int:
+    ap = argparse.ArgumentParser(prog="kore forward", description="Manage live forwarding (e.g. virtual SSH_AUTH_SOCK).")
+    ap.add_argument("target", choices=["ssh-agent"], help="forwarding target")
+    ap.add_argument("session", help="session name or <node_ip>/<session>")
+    ap.add_argument("--node", default="", help="target node IP")
+    ap.add_argument("--sock", default="", help="upstream SSH_AUTH_SOCK path to bind")
+    ap.add_argument("--clear", action="store_true", help="unbind upstream socket (fallback to default)")
+    ap.add_argument("--json", dest="as_json", action="store_true", help="output JSON")
+    args = ap.parse_args(rest)
+
+    node_ip, name = _split_session_ref(args.session, args.node)
+    full = _full_sess_name(name)
+    body: dict[str, Any] = {"node_ip": node_ip, "session": full}
+    if args.clear:
+        body["target_sock"] = None
+    elif args.sock:
+        body["target_sock"] = args.sock
+    code, res = _cli_http_json("POST", "/api/kore/ssh-agent", body=body)
+    ok = bool(code == 200 and isinstance(res, dict) and res.get("ok"))
+    _emit_cli(res if isinstance(res, dict) else {"ok": ok, "result": res}, as_json=True if args.as_json else False)
+    return 0 if ok else 1
+
+
 def main(argv=None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     _apply_env_defaults()
     commands = [
         "server", "client", "adopt", "down", "status", "upgrade", "mcp", "ops", "doctor",
         "run", "wait", "capture", "send", "events", "cp", "api", "skill", "node", "open",
+        "forward",
     ]
 
     # Split at the FIRST recognized subcommand: everything before it is kore's own
@@ -1896,6 +1963,8 @@ def main(argv=None) -> int:
         return _cmd_node(rest)
     if command == "open":
         return _cmd_open(rest)
+    if command == "forward":
+        return _cmd_forward(rest)
     return _run(_SCRIPTS[command], rest)
 
 

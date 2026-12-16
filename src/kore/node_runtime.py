@@ -28,7 +28,12 @@ from kore.backends.base import (
     build_provider_command,
     normalize_session_name,
 )
-from kore.backends.native_pty import NativePtyBackend, NativePtyClient, pty_runtime_dir
+from kore.backends.native_pty import (
+    NativePtyBackend,
+    NativePtyClient,
+    default_pty_socket_path,
+    pty_runtime_dir,
+)
 from kore.chat.binding import (
     capture_pane_screen,
     inspect_tmux_pane as inspect_pane_process,
@@ -79,7 +84,7 @@ def get_structured_manager() -> StructuredSessionManager:
 
 
 def _pty_sock_exists() -> bool:
-    return os.path.exists(os.path.join(pty_runtime_dir(runtime_dir()), "daemon.sock"))
+    return os.path.exists(default_pty_socket_path(runtime_dir()))
 
 
 def get_pty_backend() -> NativePtyBackend:
@@ -837,9 +842,34 @@ def pty_create(params: dict[str, Any]) -> dict[str, Any]:
     ephemeral = bool(params.get("ephemeral", False))
     binary = str(params.get("binary") or "").strip()
     extra_args = params.get("extra_args") if isinstance(params.get("extra_args"), list) else None
-    env = params.get("env") if isinstance(params.get("env"), dict) else None
-    cmd = params.get("command")
-    if not cmd:
+    raw_env = params.get("env") if isinstance(params.get("env"), dict) else {}
+    env_dict: dict[str, str] = {str(k): str(v) for k, v in raw_env.items() if str(k)}
+    node_ip = str(params.get("node_ip") or os.environ.get("KORE_NODE_IP") or "").strip()
+    if node_ip and "KORE_NODE_IP" not in env_dict:
+        env_dict["KORE_NODE_IP"] = node_ip
+
+    # Inject virtual SSH_AUTH_SOCK when requested or globally enabled (REX-29)
+    explicit_ssh_sock = str(params.get("ssh_auth_sock") or "").strip()
+    virt_ssh_enabled = bool(params.get("virtual_ssh_agent")) or (
+        os.environ.get("KORE_VIRTUAL_SSH_AGENT", "").strip().lower() in ("1", "true", "yes", "on")
+    )
+    if explicit_ssh_sock:
+        env_dict["SSH_AUTH_SOCK"] = explicit_ssh_sock
+    elif virt_ssh_enabled and "SSH_AUTH_SOCK" not in env_dict:
+        try:
+            from kore.multihost.port_tunnel import get_port_tunnel_manager  # noqa: PLC0415
+            skey = f"{node_ip}/{full}" if node_ip else full
+            env_dict["SSH_AUTH_SOCK"] = get_port_tunnel_manager().virtual_ssh_auth_sock(skey)
+        except Exception:  # noqa: BLE001
+            pass
+
+    raw_cmd = params.get("command")
+    cmd: list[str]
+    if isinstance(raw_cmd, str) and raw_cmd.strip():
+        cmd = ["/bin/sh", "-c", raw_cmd]
+    elif isinstance(raw_cmd, (list, tuple)) and any(str(x) for x in raw_cmd):
+        cmd = [str(x) for x in raw_cmd if str(x)]
+    else:
         cmd = build_provider_command(
             provider,
             resume_id=resume_id,
@@ -856,13 +886,16 @@ def pty_create(params: dict[str, Any]) -> dict[str, Any]:
         cols=cols,
         rows=rows,
         command=list(cmd),
-        env={str(k): str(v) for k, v in env.items()} if env else None,
+        env=env_dict or None,
         resume_id=resume_id,
         ephemeral=ephemeral,
     )
     try:
         meta = get_pty_backend().create(spec)
-        return {"ok": True, "session": meta.to_dict()}
+        meta_dict = meta.to_dict()
+        if node_ip:
+            meta_dict["node_ip"] = node_ip
+        return {"ok": True, "session": meta_dict}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": str(exc)}
 
@@ -1234,6 +1267,110 @@ def pty_events_since(params: dict[str, Any]) -> dict[str, Any]:
     })
 
 
+def pty_snapshot(params: dict[str, Any]) -> dict[str, Any]:
+    """Fetch a viewport-first snapshot (with mode_bits & scrollback) from PtyDaemon."""
+    session = str(params.get("session") or "").strip()
+    if not session:
+        return {"ok": False, "error": "session required"}
+    if not _pty_sock_exists():
+        return {"ok": False, "error": "native-pty daemon not running"}
+    compress = bool(params.get("compress", True))
+    fmt = str(params.get("format") or params.get("fmt") or "wire")
+    try:
+        client = NativePtyClient(runtime_dir=runtime_dir())
+        if hasattr(client, "snapshot"):
+            return client.snapshot(session, compress=compress, fmt=fmt)
+        return _pty_daemon_rpc("snapshot", {"session": session, "compress": compress, "format": fmt})
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def pty_format_slice(params: dict[str, Any]) -> dict[str, Any]:
+    """Format a bounded viewport/scrollback slice from PtyDaemon."""
+    session = str(params.get("session") or "").strip()
+    if not session:
+        return {"ok": False, "error": "session required"}
+    if not _pty_sock_exists():
+        return {"ok": False, "error": "native-pty daemon not running"}
+    mode = str(params.get("mode") or "viewport")
+    lines = max(1, min(10000, int(params.get("lines") or 120)))
+    ansi = bool(params.get("ansi", False))
+    max_bytes = max(4096, min(8 * 1024 * 1024, int(params.get("max_bytes") or 262144)))
+    inline_limit = max(4096, min(8 * 1024 * 1024, int(params.get("inline_limit") or 524288)))
+    try:
+        client = NativePtyClient(runtime_dir=runtime_dir())
+        if hasattr(client, "format_slice"):
+            return client.format_slice(
+                session,
+                mode=mode,
+                lines=lines,
+                ansi=ansi,
+                max_bytes=max_bytes,
+                inline_limit=inline_limit,
+            )
+        return _pty_daemon_rpc("format", {
+            "session": session,
+            "mode": mode,
+            "lines": lines,
+            "ansi": ansi,
+            "max_bytes": max_bytes,
+            "inline_limit": inline_limit,
+        })
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def pty_blob_read(params: dict[str, Any]) -> dict[str, Any]:
+    """Read a UTF-8 boundary-safe chunk from PtyDaemon's BlobStore."""
+    blob_id = str(params.get("blob_id") or "").strip()
+    if not blob_id:
+        return {"ok": False, "error": "blob_id required"}
+    if not _pty_sock_exists():
+        return {"ok": False, "error": "native-pty daemon not running"}
+    offset = max(0, int(params.get("offset") or 0))
+    max_bytes = max(1, min(4 * 1024 * 1024, int(params.get("max_bytes") or 65536)))
+    try:
+        client = NativePtyClient(runtime_dir=runtime_dir())
+        if hasattr(client, "blob_read"):
+            return client.blob_read(blob_id, offset=offset, max_bytes=max_bytes)
+        return _pty_daemon_rpc("blob_read", {"blob_id": blob_id, "offset": offset, "max_bytes": max_bytes})
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def pty_client_disconnect(params: dict[str, Any]) -> dict[str, Any]:
+    """Notify PtyDaemon that a WS client disconnected (starts ownership grace timer)."""
+    client_id = str(params.get("client_id") or "").strip()
+    if not client_id:
+        return {"ok": False, "error": "client_id required"}
+    if not _pty_sock_exists():
+        return {"ok": True, "disconnected": False}
+    grace_s = float(params.get("grace_s") if params.get("grace_s") is not None else 60.0)
+    try:
+        client = NativePtyClient(runtime_dir=runtime_dir())
+        if hasattr(client, "client_disconnect"):
+            return client.client_disconnect(client_id, grace_s=grace_s)
+        return _pty_daemon_rpc("pty_client_disconnect", {"client_id": client_id, "grace_s": grace_s})
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def pty_client_reconnect(params: dict[str, Any]) -> dict[str, Any]:
+    """Notify PtyDaemon that a WS client reconnected (cancels ownership grace timer)."""
+    client_id = str(params.get("client_id") or "").strip()
+    if not client_id:
+        return {"ok": False, "error": "client_id required"}
+    if not _pty_sock_exists():
+        return {"ok": True, "reconnected": False}
+    try:
+        client = NativePtyClient(runtime_dir=runtime_dir())
+        if hasattr(client, "client_reconnect"):
+            return client.client_reconnect(client_id)
+        return _pty_daemon_rpc("pty_client_reconnect", {"client_id": client_id})
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
 # ------------------------------------------------------------------ explicit router
 
 
@@ -1269,6 +1406,11 @@ _DISPATCH_TABLE = {
     "pty_activity": pty_activity,
     "pty_activity_ack": pty_activity_ack,
     "pty_events_since": pty_events_since,
+    "pty_snapshot": pty_snapshot,
+    "pty_format_slice": pty_format_slice,
+    "pty_blob_read": pty_blob_read,
+    "pty_client_disconnect": pty_client_disconnect,
+    "pty_client_reconnect": pty_client_reconnect,
     "list_extra_sessions": list_all_extra_sessions,
     "ports_list": ports_list,
     "upload_chunk": upload_chunk,

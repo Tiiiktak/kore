@@ -24,6 +24,8 @@ DEFAULT_POLICY_PATHS = (
     "/etc/kore/device-policy.jsonc",
 )
 
+DENY_ALL_ORIGIN = "__deny_all__"
+
 _SEMVER_RE = re.compile(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?")
 
 
@@ -306,6 +308,19 @@ def merge_device_policies(policies: Iterable[DevicePolicy]) -> DevicePolicy:
         ws_origins: tuple[str, ...] = ()
     else:
         inter_o = set.intersection(*origin_sets)
+        if not inter_o or inter_o == {DENY_ALL_ORIGIN}:
+            # Disjoint non-empty origin allowlists MUST fail closed — NEVER collapse to () (unrestricted)
+            return DevicePolicy(
+                enforced=True,
+                allow_remote_access=allow_remote,
+                allow_anonymous=False,
+                allow_resume_trust=allow_resume,
+                allow_tunnel=allow_tunnel,
+                min_version=min_ver,
+                allowed_nodes=allowed_nodes,
+                websocket_origins=(DENY_ALL_ORIGIN,),
+                error="disjoint websocket_origins",
+            )
         ws_origins = tuple(sorted(inter_o))
 
     return DevicePolicy(
@@ -356,16 +371,24 @@ def _load_policy_file(path: str, *, require_root_owner: bool | None = None) -> D
     except OSError as exc:
         return _fail_closed(f"failed to open policy file {path}: {exc}")
 
+    fd_owned = True
     try:
         fst = os.fstat(fd)
         if fst.st_ino != st.st_ino or fst.st_dev != st.st_dev:
             return _fail_closed(f"policy file changed during load: {path}")
         if fst.st_size > 256 * 1024:
             return _fail_closed(f"policy file exceeds 256 KiB limit: {path}")
+        fd_owned = False
         with os.fdopen(fd, "r", encoding="utf-8") as fh:
             raw = fh.read()
     except (OSError, UnicodeDecodeError) as exc:
         return _fail_closed(f"failed to read policy file {path}: {exc}")
+    finally:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     try:
         stripped = strip_jsonc_comments(raw)
@@ -381,27 +404,36 @@ def load_device_policy(
     *,
     env: Mapping[str, str] | None = None,
     require_root_owner: bool | None = None,
+    default_paths: Iterable[str] = DEFAULT_POLICY_PATHS,
 ) -> DevicePolicy:
     """Load effective `DevicePolicy` from `/etc/kore/device-policy.json[c]` + env overrides.
 
-    Fail-closed on symlink, group/world-writable mode (`& 0o022`), non-root ownership when
-    enforced, or malformed JSON/JSONC.
+    Always loads and intersects system policy files (`/etc/kore/device-policy.json` and
+    `.jsonc`) even when `KORE_DEVICE_POLICY_PATH` is set. Fails closed if an explicitly
+    requested policy path is missing, a symlink, group/world-writable (`& 0o022`),
+    non-root owned when enforced, or malformed JSON/JSONC.
     """
     eff_env = os.environ if env is None else env
     policies: list[DevicePolicy] = []
 
     if path is not None:
         fp = _load_policy_file(path, require_root_owner=require_root_owner)
-        if fp is not None:
+        if fp is None:
+            policies.append(_fail_closed(f"policy file missing: {path}"))
+        else:
             policies.append(fp)
     else:
-        env_path = str(eff_env.get("KORE_DEVICE_POLICY_PATH", "")).strip()
-        candidates = (env_path,) if env_path else DEFAULT_POLICY_PATHS
-        for cand in candidates:
+        for cand in default_paths:
             fp = _load_policy_file(cand, require_root_owner=require_root_owner)
             if fp is not None:
                 policies.append(fp)
-                break
+        env_path = str(eff_env.get("KORE_DEVICE_POLICY_PATH", "")).strip()
+        if env_path:
+            fp = _load_policy_file(env_path, require_root_owner=require_root_owner)
+            if fp is None:
+                policies.append(_fail_closed(f"policy file missing: {env_path}"))
+            else:
+                policies.append(fp)
 
     ep = _load_env_policy(eff_env)
     if ep is not None:
@@ -479,6 +511,7 @@ def render_systemd_units(
                 "[Unit]\n"
                 "Description=Kore Login Server Broker Socket\n\n"
                 "[Socket]\n"
+                "# World-accessible broker socket: listener MUST authenticate peers via SO_PEERCRED + PAM\n"
                 "ListenStream=/run/kore-login/broker.sock\n"
                 "SocketMode=0666\n"
                 "DirectoryMode=0755\n\n"

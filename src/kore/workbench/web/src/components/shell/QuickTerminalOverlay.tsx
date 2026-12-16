@@ -73,6 +73,13 @@ export function QuickTerminalOverlay({
   const [prefs, setPrefs] = useState<QuickTermPrefs>(loadPrefs)
   const [spawning, setSpawning] = useState(false)
   const [sessionByHost, setSessionByHost] = useState<Record<string, string>>({})
+  const [termFocused, setTermFocused] = useState(false)
+  const [prevOpenMask, setPrevOpenMask] = useState({ open, mask: prefs.privacyMask })
+
+  if (prevOpenMask.open !== open || prevOpenMask.mask !== prefs.privacyMask) {
+    setPrevOpenMask({ open, mask: prefs.privacyMask })
+    setTermFocused(open && !prefs.privacyMask)
+  }
 
   const labels = roster?.labels || emptyLabels
   const nodes = useMemo(() => buildNodes(roster?.nodes || []), [roster])
@@ -162,11 +169,16 @@ export function QuickTerminalOverlay({
     }
   }
 
-  // Escape closes quick terminal
+  // Close Quick Terminal on Shift+Esc anywhere, or bare Esc ONLY when terminal (.xterm) is NOT focused
+  // so Vim / Copy Mode / TUI Escape keys inside Quick Terminal work undisturbed (toggle hotkey ⌘` also works).
   useEffect(() => {
     if (!open) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      if (e.key !== 'Escape' || e.metaKey || e.ctrlKey || e.altKey) return
+      const targetEl = e.target instanceof Element ? e.target : null
+      const inXterm = Boolean(targetEl?.closest('.xterm'))
+      if (e.shiftKey || !inXterm) {
+        e.preventDefault()
         onOpenChange(false)
       }
     }
@@ -328,6 +340,7 @@ export function QuickTerminalOverlay({
             <button
               type="button"
               onClick={() => onOpenChange(false)}
+              title="隐藏 Quick Terminal (Shift+Esc 或 ⌘`)"
               aria-label="隐藏 Quick Terminal"
               className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-6.5 items-center justify-center rounded-full"
             >
@@ -337,14 +350,23 @@ export function QuickTerminalOverlay({
         </div>
 
         {/* Terminal Surface */}
-        <div className="relative min-h-0 flex-1 bg-[var(--term-bg)]">
+        <div
+          className="relative min-h-0 flex-1 bg-[var(--term-bg)]"
+          onPointerDownCapture={() => setTermFocused(true)}
+          onFocusCapture={() => setTermFocused(true)}
+          onBlurCapture={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setTermFocused(false)
+            }
+          }}
+        >
           {boundSessionName && activeNodeIp ? (
             <RexTerminalView
               nodeIp={activeNodeIp}
               name={boundSessionName}
               writable
               winId={`quick-term-${activeNodeIp}-${boundSessionName}`}
-              focused={!prefs.privacyMask}
+              focused={open && !prefs.privacyMask && termFocused}
               visible
             />
           ) : (

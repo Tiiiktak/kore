@@ -21,6 +21,7 @@ dependencies = []   # stdlib only — no third-party runtime dependencies
 
 [project.scripts]
 kore = "kore.cli:main"
+kore-open = "kore.multihost.kore_open:main"
 
 [project.urls]
 Homepage = "https://github.com/Tiiiktak/kore"

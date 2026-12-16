@@ -15,9 +15,12 @@ from __future__ import annotations
 
 import collections
 import hashlib
+import importlib.util
 import json
+import os
 import queue
 import secrets
+import stat
 import threading
 import time
 from typing import Any, Callable
@@ -174,6 +177,7 @@ class _PendingUiPrompt:
         self.spec = spec
         self.timeout_s = max(1.0, float(timeout_s))
         self.created_at = time.time()
+        self.resolved_at = 0.0
         self.event = threading.Event()
         self.resolved = False
         self.winner_client_id = ""
@@ -184,10 +188,40 @@ class _PendingUiPrompt:
 class UiPromptCoordinator:
     """First-winner cross-client `ui_prompt` coordinator backed by a ProjectionBroker."""
 
-    def __init__(self, broker: "ProjectionBroker") -> None:
+    def __init__(
+        self,
+        broker: "ProjectionBroker",
+        *,
+        max_prompts: int = 512,
+        resolved_ttl_s: float = 60.0,
+    ) -> None:
         self._broker = broker
         self._lock = threading.Lock()
         self._prompts: dict[str, _PendingUiPrompt] = {}
+        self._max_prompts = max(16, int(max_prompts))
+        self._resolved_ttl_s = max(5.0, float(resolved_ttl_s))
+
+    def _prune_locked(self, now: float) -> None:
+        for pid, entry in list(self._prompts.items()):
+            if entry.resolved:
+                if entry.resolved_at > 0 and (now - entry.resolved_at) > self._resolved_ttl_s:
+                    self._prompts.pop(pid, None)
+            elif (now - entry.created_at) > (entry.timeout_s + 5.0):
+                entry.resolved = True
+                entry.resolved_at = now
+                entry.cancelled = True
+                entry.event.set()
+                self._prompts.pop(pid, None)
+        if len(self._prompts) > self._max_prompts:
+            # Evict oldest resolved prompts first, then oldest overall
+            ordered = sorted(
+                self._prompts.items(),
+                key=lambda kv: (0 if kv[1].resolved else 1, kv[1].created_at),
+            )
+            excess = len(self._prompts) - self._max_prompts
+            for pid, entry in ordered[:excess]:
+                entry.event.set()
+                self._prompts.pop(pid, None)
 
     def create(
         self,
@@ -230,7 +264,9 @@ class UiPromptCoordinator:
         }
         entry = _PendingUiPrompt(pid, spec, t_s)
         with self._lock:
+            self._prune_locked(time.time())
             self._prompts[pid] = entry
+            self._prune_locked(time.time())
         frame = self._broker.publish("ui_prompt", spec)
         return {**spec, "seq": frame["seq"]}
 
@@ -244,7 +280,9 @@ class UiPromptCoordinator:
     ) -> tuple[bool, dict[str, Any]]:
         """Atomically record the first responder. Later replies are rejected (won=False)."""
         pid = str(prompt_id or "").strip()
+        now = time.time()
         with self._lock:
+            self._prune_locked(now)
             entry = self._prompts.get(pid)
             if entry is None:
                 return False, {"ok": False, "error": "unknown or expired prompt_id", "prompt_id": pid}
@@ -256,6 +294,7 @@ class UiPromptCoordinator:
                     "winner_client_id": entry.winner_client_id,
                 }
             entry.resolved = True
+            entry.resolved_at = now
             entry.winner_client_id = str(client_id or "")
             entry.value = "" if cancelled else ("" if value is None else value)
             entry.cancelled = bool(cancelled)
@@ -312,6 +351,7 @@ class UiPromptCoordinator:
 
     def pending(self) -> list[dict[str, Any]]:
         with self._lock:
+            self._prune_locked(time.time())
             return [dict(e.spec) for e in self._prompts.values() if not e.resolved]
 
 
@@ -340,6 +380,94 @@ class ProjectionBroker:
         self._total_published: int = 0
         self._total_dropped: int = 0
         self.prompts = UiPromptCoordinator(self)
+        self._hooks: list[Callable[[dict[str, Any]], Any]] = []
+        self._hook_q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=512)
+        self._hook_worker_started = False
+        self._loaded_hook_files: list[str] = []
+
+    def _ensure_hook_worker_locked(self) -> None:
+        if self._hook_worker_started:
+            return
+        self._hook_worker_started = True
+
+        def _worker() -> None:
+            while True:
+                frame = self._hook_q.get()
+                with self._lock:
+                    hooks = list(self._hooks)
+                for fn in hooks:
+                    try:
+                        fn(frame)
+                    except Exception:  # noqa: BLE001 - user hook must never crash broker
+                        pass
+
+        threading.Thread(target=_worker, name="kore-broker-hooks", daemon=True).start()
+
+    def register_event_hook(self, fn: Callable[[dict[str, Any]], Any]) -> None:
+        """Register a non-blocking async event hook invoked on every published broker frame."""
+        if not callable(fn):
+            raise TypeError("event hook must be callable")
+        with self._lock:
+            if fn not in self._hooks:
+                self._hooks.append(fn)
+            self._ensure_hook_worker_locked()
+
+    def unregister_event_hook(self, fn: Callable[[dict[str, Any]], Any]) -> None:
+        with self._lock:
+            if fn in self._hooks:
+                self._hooks.remove(fn)
+
+    def load_user_hooks(self, hook_path: str | None = None, *, force: bool = False) -> list[str]:
+        """REX-19 opt-in user event hook loader (`init.py`).
+
+        Disabled unless `force=True` or `KORE_ENABLE_EVENT_HOOKS=1`. Refuses symlinks
+        and group/world-writable hook files (fail-closed security).
+        """
+        enabled = force or (
+            os.environ.get("KORE_ENABLE_EVENT_HOOKS", "").strip().lower() in ("1", "true", "yes")
+        )
+        if not enabled:
+            return []
+        cand = (hook_path or os.environ.get("KORE_EVENT_HOOK_FILE") or "").strip()
+        if not cand:
+            state_home = os.path.abspath(os.path.expanduser(os.environ.get("KORE_STATE_HOME") or "~/.kore"))
+            cand = os.path.join(state_home, "hooks", "init.py")
+        else:
+            cand = os.path.abspath(os.path.expanduser(cand))
+        try:
+            parent_dir = os.path.dirname(cand)
+            pst = os.lstat(parent_dir)
+            if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode) or (pst.st_mode & 0o022):
+                return []
+            st = os.lstat(cand)
+        except OSError:
+            return []
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return []
+        if st.st_mode & 0o022:
+            return []
+        mod_name = f"kore_user_hook_{hashlib.sha256(cand.encode('utf-8')).hexdigest()[:12]}"
+        spec = importlib.util.spec_from_file_location(mod_name, cand)
+        if spec is None or spec.loader is None:
+            return []
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        loaded: list[str] = []
+        reg_fn = getattr(mod, "register", None)
+        if callable(reg_fn):
+            reg_fn(self)
+            loaded.append(cand)
+        on_ev = getattr(mod, "on_event", None)
+        if callable(on_ev):
+            self.register_event_hook(on_ev)
+            if cand not in loaded:
+                loaded.append(cand)
+        if loaded:
+            with self._lock:
+                for p in loaded:
+                    if p not in self._loaded_hook_files:
+                        self._loaded_hook_files.append(p)
+        return loaded
 
     @property
     def current_seq(self) -> int:
@@ -503,6 +631,12 @@ class ProjectionBroker:
 
         for sub, reason in dropped:
             sub.close(reason, notify_drop=True)
+
+        if self._hooks:
+            try:
+                self._hook_q.put_nowait(dict(frame))
+            except queue.Full:
+                pass
 
         # Allow fast in-memory subscribers (not currently inside a slow send_fn) to settle
         # without ever blocking on slow/stalled consumers.

@@ -24,8 +24,9 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { kFsList, kFsReadB, kFsRoots, type FsEntry } from '@/lib/api'
+import { kFsList, kFsReadB, kFsRoots, safeHttpUrl, type FsEntry } from '@/lib/api'
 import { copyText } from '@/lib/clipboard'
+import { isMacPlatform } from '@/lib/keybindings'
 import { buildNodes, emptyLabels, nodeName, nodeOrder } from '@/lib/kore'
 import { paneStore } from '@/lib/pane/store'
 import { useRosterCtx } from '@/lib/roster-context'
@@ -195,7 +196,11 @@ export function PathBrowserDialog({
           <DialogTitle className="flex items-center justify-between gap-2 text-[14.5px]">
             <span className="flex items-center gap-2">
               <Folder className="size-4 text-[var(--info)]" />
-              <span>{mode === 'goto' ? 'Go to Directory (⇧⌘G)' : 'Path Browser (⌃⌘I)'}</span>
+              <span>
+                {mode === 'goto'
+                  ? `Go to Directory (${isMacPlatform() ? '⇧⌘G' : 'Ctrl+Shift+G'})`
+                  : `Path Browser (${isMacPlatform() ? '⌃⌘I' : 'Ctrl+Alt+I'})`}
+              </span>
             </span>
             <div className="flex items-center gap-1 rounded-full bg-foreground/[0.05] px-2 py-0.5 text-[11px] font-normal">
               <Server className="size-3 text-muted-foreground" />
@@ -454,6 +459,8 @@ export function QuickLookModal({
 
   if (!target) return null
 
+  const validatedUrl = target.kind === 'url' ? safeHttpUrl(target.url) : null
+
   return (
     <Dialog open onOpenChange={(v) => !v && onClose()}>
       <DialogContent className="gap-0 overflow-hidden p-0 sm:max-w-[680px]">
@@ -465,32 +472,38 @@ export function QuickLookModal({
               <Eye className="size-4 text-[var(--claude)]" />
             )}
             <span className="min-w-0 flex-1 truncate font-mono text-xs">
-              {target.kind === 'url' ? target.url : target.path}
+              {target.kind === 'url' ? validatedUrl || target.url : target.path}
             </span>
           </DialogTitle>
           <DialogDescription className="sr-only">Quick Look 预览</DialogDescription>
         </DialogHeader>
 
         {target.kind === 'url' ? (
-          <div className="flex flex-col">
-            <iframe
-              src={target.url}
-              title="Quick Look URL Preview"
-              sandbox="allow-scripts allow-forms allow-popups"
-              referrerPolicy="no-referrer"
-              className="h-[440px] w-full bg-white"
-            />
-            <div className="flex items-center justify-end gap-2 border-t border-border/60 px-4 py-2">
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => window.open(target.url, '_blank', 'noopener')}
-              >
-                <ExternalLink className="size-3.5" />
-                新标签打开
-              </Button>
+          validatedUrl ? (
+            <div className="flex flex-col">
+              <iframe
+                src={validatedUrl}
+                title="Quick Look URL Preview"
+                sandbox="allow-scripts allow-forms allow-popups"
+                referrerPolicy="no-referrer"
+                className="h-[440px] w-full bg-white"
+              />
+              <div className="flex items-center justify-end gap-2 border-t border-border/60 px-4 py-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => window.open(validatedUrl, '_blank', 'noopener,noreferrer')}
+                >
+                  <ExternalLink className="size-3.5" />
+                  新标签打开
+                </Button>
+              </div>
             </div>
-          </div>
+          ) : (
+            <div className="py-10 px-6 text-center text-xs text-[var(--bad)]">
+              已拦截不安全的链接协议（Quick Look 仅允许预览 http:// 或 https:// 链接）
+            </div>
+          )
         ) : (
           <div className="scrollbar-sleek max-h-[480px] overflow-auto bg-[var(--term-bg)] p-4">
             {loading ? (

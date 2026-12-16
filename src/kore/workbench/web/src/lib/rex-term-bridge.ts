@@ -132,10 +132,24 @@ const THEME_ID_KEY = 'kore.term.themeId'
 const FORCE_PALETTE_KEY = 'kore.term.forceThemePalette'
 const MIN_CONTRAST_KEY = 'kore.term.minContrast'
 const CURSOR_SHADER_KEY = 'kore.term.cursorShader'
+const CURSOR_THICKNESS_KEY = 'kore.term.cursorThickness'
+const CURSOR_ROUNDED_KEY = 'kore.term.cursorRounded'
 const COPY_SHEEN_KEY = 'kore.term.copySheen'
 const PREDICTIVE_ECHO_KEY = 'kore.term.predictiveEcho'
 const UNDOABLE_SECS_KEY = 'kore.term.undoableForSecs'
 const SOUND_VOL_KEY = 'kore.term.soundVolume'
+const OSC52_POLICY_KEY = 'kore.term.osc52Policy'
+const OSC52_WRITE_POLICY_KEY = 'kore.term.osc52WritePolicy'
+const OSC52_READ_POLICY_KEY = 'kore.term.osc52ReadPolicy'
+
+export type RexOsc52WritePolicy = 'ask' | 'allow' | 'deny'
+export type RexOsc52ReadPolicy = 'deny' | 'ask'
+
+const themeChangeListeners = new Set<(id: string) => void>()
+
+function emitThemeIdChange(id: string): void {
+  for (const fn of themeChangeListeners) fn(id)
+}
 
 export const BUILTIN_TERMINAL_THEMES: RexTerminalThemeMeta[] = [
   { id: 'kore-onyx', name: 'Kore Soft Onyx', mode: 'dark', bg: '#070708', fg: '#e8e9ed', accent: '#e0a080' },
@@ -312,6 +326,11 @@ type SettingsExt = Record<string, ((...args: any[]) => any) | undefined>
 const sExt = termSettings as unknown as SettingsExt
 
 export const rexTermSettings = {
+  onThemeIdChange(fn: (id: string) => void): () => void {
+    themeChangeListeners.add(fn)
+    return () => themeChangeListeners.delete(fn)
+  },
+
   themeIdGet(): string {
     if (typeof sExt.themeIdGet === 'function') return String(sExt.themeIdGet())
     return lsGet(THEME_ID_KEY) || 'kore-onyx'
@@ -320,6 +339,7 @@ export const rexTermSettings = {
     if (typeof sExt.themeIdSet === 'function') {
       const res = String(sExt.themeIdSet(id))
       broadcastTerminalSettings()
+      emitThemeIdChange(res)
       return res
     }
     lsSet(THEME_ID_KEY, id)
@@ -329,6 +349,7 @@ export const rexTermSettings = {
       document.documentElement.style.setProperty('--term-bg', hit.bg)
     }
     broadcastTerminalSettings()
+    emitThemeIdChange(id)
     return id
   },
 
@@ -377,6 +398,100 @@ export const rexTermSettings = {
     lsSet(CURSOR_SHADER_KEY, mode)
     broadcastTerminalSettings()
     return mode
+  },
+
+  cursorThicknessGet(): number {
+    if (typeof sExt.cursorThicknessGet === 'function') return Number(sExt.cursorThicknessGet())
+    const n = parseFloat(lsGet(CURSOR_THICKNESS_KEY) || '2')
+    return Number.isFinite(n) ? Math.max(0.5, Math.min(3, Math.round(n * 2) / 2)) : 2
+  },
+  cursorThicknessSet(px: number): number {
+    const clamped = Number.isFinite(px) ? Math.max(0.5, Math.min(3, Math.round(px * 2) / 2)) : 2
+    if (typeof sExt.cursorThicknessSet === 'function') {
+      const res = Number(sExt.cursorThicknessSet(clamped))
+      broadcastTerminalSettings()
+      return res
+    }
+    lsSet(CURSOR_THICKNESS_KEY, String(clamped))
+    broadcastTerminalSettings()
+    return clamped
+  },
+
+  cursorRoundedGet(): boolean {
+    if (typeof sExt.cursorRoundedGet === 'function') return Boolean(sExt.cursorRoundedGet())
+    const raw = lsGet(CURSOR_ROUNDED_KEY)
+    return raw === null ? true : raw === '1'
+  },
+  cursorRoundedSet(on: boolean): boolean {
+    if (typeof sExt.cursorRoundedSet === 'function') {
+      const res = Boolean(sExt.cursorRoundedSet(on))
+      broadcastTerminalSettings()
+      return res
+    }
+    lsSet(CURSOR_ROUNDED_KEY, on ? '1' : '0')
+    broadcastTerminalSettings()
+    return on
+  },
+
+  osc52WritePolicyGet(): RexOsc52WritePolicy {
+    if (typeof sExt.osc52WritePolicyGet === 'function') {
+      const v = String(sExt.osc52WritePolicyGet())
+      if (v === 'ask' || v === 'allow' || v === 'deny') return v
+    }
+    if (typeof sExt.osc52PolicyGet === 'function') {
+      const v = String(sExt.osc52PolicyGet())
+      if (v === 'ask' || v === 'allow' || v === 'deny') return v
+    }
+    const raw = lsGet(OSC52_WRITE_POLICY_KEY) || lsGet(OSC52_POLICY_KEY)
+    return raw === 'allow' || raw === 'deny' ? raw : 'ask'
+  },
+  osc52WritePolicySet(policy: RexOsc52WritePolicy): RexOsc52WritePolicy {
+    if (typeof sExt.osc52WritePolicySet === 'function') {
+      const res = sExt.osc52WritePolicySet(policy) as RexOsc52WritePolicy
+      broadcastTerminalSettings()
+      return res
+    }
+    if (typeof sExt.osc52PolicySet === 'function') {
+      sExt.osc52PolicySet(policy)
+    }
+    lsSet(OSC52_WRITE_POLICY_KEY, policy)
+    lsSet(OSC52_POLICY_KEY, policy)
+    broadcastTerminalSettings()
+    return policy
+  },
+
+  osc52ReadPolicyGet(): RexOsc52ReadPolicy {
+    if (typeof sExt.osc52ReadPolicyGet === 'function') {
+      const v = String(sExt.osc52ReadPolicyGet())
+      if (v === 'ask' || v === 'deny') return v
+    }
+    const raw = lsGet(OSC52_READ_POLICY_KEY)
+    return raw === 'ask' ? 'ask' : 'deny'
+  },
+  osc52ReadPolicySet(policy: RexOsc52ReadPolicy): RexOsc52ReadPolicy {
+    const clean: RexOsc52ReadPolicy = policy === 'ask' ? 'ask' : 'deny'
+    if (typeof sExt.osc52ReadPolicySet === 'function') {
+      const res = sExt.osc52ReadPolicySet(clean) as RexOsc52ReadPolicy
+      broadcastTerminalSettings()
+      return res
+    }
+    lsSet(OSC52_READ_POLICY_KEY, clean)
+    broadcastTerminalSettings()
+    return clean
+  },
+
+  osc52PolicyReset(): void {
+    if (typeof sExt.osc52PolicyReset === 'function') {
+      sExt.osc52PolicyReset()
+    } else {
+      if (typeof sExt.osc52WritePolicySet === 'function') sExt.osc52WritePolicySet('ask')
+      if (typeof sExt.osc52ReadPolicySet === 'function') sExt.osc52ReadPolicySet('deny')
+      if (typeof sExt.osc52PolicySet === 'function') sExt.osc52PolicySet('ask')
+      lsSet(OSC52_WRITE_POLICY_KEY, 'ask')
+      lsSet(OSC52_READ_POLICY_KEY, 'deny')
+      lsSet(OSC52_POLICY_KEY, 'ask')
+    }
+    broadcastTerminalSettings()
   },
 
   copySheenGet(): boolean {

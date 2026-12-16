@@ -37,6 +37,7 @@ MAX_APP_BYTES = 32
 MAX_TITLE_BYTES = 192
 MAX_MSG_BYTES = 2048
 DEFAULT_MAX_RECORDS = 256
+MAX_PENDING_PROBE_REPLIES = 32
 
 OSC_7501_PROBE_REPLY = b"\x1b]7501;ok\x1b\\"
 
@@ -248,8 +249,14 @@ def parse_osc7501_payload(
 class Osc7501Tracker:
     """Streaming OSC 7501 + OSC 133;A + legacy OSC 9;4 state tracker per terminal."""
 
-    def __init__(self, *, max_records: int = DEFAULT_MAX_RECORDS) -> None:
+    def __init__(
+        self,
+        *,
+        max_records: int = DEFAULT_MAX_RECORDS,
+        max_probe_replies: int = MAX_PENDING_PROBE_REPLIES,
+    ) -> None:
         self._max_records = max(1, int(max_records))
+        self._max_probe_replies = max(1, int(max_probe_replies))
         self._records: OrderedDict[str, Osc7501Record] = OrderedDict()
         self._osc7501_seen: bool = False
         self._probe_count: int = 0
@@ -359,7 +366,8 @@ class Osc7501Tracker:
         if code == "7501":
             if rest.strip() == "?":
                 self._probe_count += 1
-                self._pending_probe_replies.append(OSC_7501_PROBE_REPLY)
+                if len(self._pending_probe_replies) < self._max_probe_replies:
+                    self._pending_probe_replies.append(OSC_7501_PROBE_REPLY)
                 return None
             rec = parse_osc7501_payload(rest, now=now)
             if rec is None:
@@ -371,7 +379,10 @@ class Osc7501Tracker:
             # OSC 133;A marks a fresh shell prompt -> auto-clear working/blocked, preserve done/error.
             mark = rest.split(";", 1)[0].strip()
             if mark == "A":
-                self._clear_transient_states()
+                cleared = self._clear_transient_states()
+                if cleared:
+                    ts = time.time() if now is None else float(now)
+                    return Osc7501Record(id="", state="clear", updated_at=ts)
             return None
 
         if code == "9":
@@ -397,7 +408,9 @@ class Osc7501Tracker:
         ts = time.time() if now is None else float(now)
         if st == "0":
             # Remove progress
-            self._records.pop("__osc9_4__", None)
+            removed = self._records.pop("__osc9_4__", None)
+            if removed is not None:
+                return Osc7501Record(id="__osc9_4__", state="clear", updated_at=ts)
             return None
         if st in ("1", "3"):  # normal / indeterminate progress
             rec = Osc7501Record(
@@ -447,10 +460,13 @@ class Osc7501Tracker:
         return cleared
 
     def on_process_exit(self, exit_code: int) -> list[Osc7501Record]:
-        """Auto-clear working/blocked on child exit while preserving done/error."""
+        """Auto-clear working/blocked on child exit while preserving done/error.
+
+        Returns the list of transient records that were cleared (truthy iff activity
+        state changed so callers can immediately broadcast updated activity).
+        """
         _ = exit_code
-        self._clear_transient_states()
-        return self.records()
+        return self._clear_transient_states()
 
     def clear_ack(self, record_id: str | None = None) -> None:
         """Acknowledge/dismiss done/error records (or a specific record_id subtree)."""

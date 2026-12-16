@@ -15,6 +15,7 @@ import shutil
 import socket
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -1272,6 +1273,952 @@ class TestNodeRuntimePtySeams(unittest.TestCase):
 
         ops = [op for op, _ in captured]
         self.assertEqual(ops, ["write_atomic", "resize", "own_block", "close_session", "list_undoable", "undo_close", "_rpc"])
+
+
+class TestMultihostSecurityAndRegressionFixes(unittest.TestCase):
+    """Regression suite covering every P0/CRIT/HIGH/MED fix across multihost, bridge, agent & runtime."""
+
+    def test_agent_http_pool_rejects_reverse_scheme_and_prunes_idle_sockets(self) -> None:
+        pool = AgentHttpPool(max_per_host=4, idle_ttl_s=0.05)
+        try:
+            with self.assertRaises(ValueError) as ctx:
+                pool._parse_target("reverse://10.0.0.2")
+            self.assertIn("reverse://", str(ctx.exception))
+            with self.assertRaises(ValueError):
+                pool._parse_target("ftp://10.0.0.2:21")
+
+            # Seed an idle socket for a departed host and verify prune_idle closes & removes it
+            closed_flag: list[bool] = []
+
+            class _FakeConn:
+                sock = object()
+                timeout = 5.0
+
+                def close(self) -> None:
+                    closed_flag.append(True)
+
+            pool._release("http", "10.0.1.9", 8199, _FakeConn())  # type: ignore[arg-type]
+            self.assertEqual(pool.stats()["pooled"], 1)
+            time.sleep(0.08)
+            reaped = pool.prune_idle()
+            self.assertEqual(reaped, 1)
+            self.assertEqual(pool.stats()["pooled"], 0)
+            self.assertEqual(closed_flag, [True])
+        finally:
+            pool.close_all()
+
+    def test_kore_bridge_routes_reverse_node_via_loopback_proxy_and_file_fallback(self) -> None:
+        seen_calls: list[tuple[str, str, dict[str, Any]]] = []
+
+        class _ProxyHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                auth = self.headers.get("Authorization", "")
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n).decode("utf-8") or "{}") if n > 0 else {}
+                seen_calls.append((self.path, auth, body))
+                if self.path.endswith("/exec"):
+                    resp = {"stdout": f"proxy-exec:{body.get('cmd')}", "stderr": "", "rc": 0}
+                elif self.path.endswith("/runtime"):
+                    resp = {"ok": True, "op": body.get("op"), "via": "loopback_proxy"}
+                elif self.path.endswith("/ping"):
+                    resp = {"ok": True, "node_ip": "10.0.1.2", "via": "loopback_proxy"}
+                elif self.path.endswith("/ports"):
+                    resp = {"ok": True, "ports": [{"port": 3000}]}
+                else:
+                    resp = {"ok": False}
+                raw = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _ProxyHandler)
+        srv.daemon_threads = True
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                agents_file = os.path.join(td, "agents.json")
+                with open(agents_file, "w", encoding="utf-8") as fh:
+                    json.dump({
+                        "10.0.1.2": {
+                            "agent_url": "reverse://10.0.1.2",
+                            "transport": "reverse_ws",
+                            "last_seen": time.time(),
+                        }
+                    }, fh)
+                # Write fallback reverse_proxy.url file (and unset KORE_REVERSE_PROXY_URL)
+                with open(os.path.join(td, "reverse_proxy.url"), "w", encoding="utf-8") as fh:
+                    fh.write(f"http://127.0.0.1:{port}\n")
+
+                saved_rp = os.environ.pop("KORE_REVERSE_PROXY_URL", None)
+                saved_rd = os.environ.get("KORE_RUNTIME_DIR")
+                os.environ["KORE_RUNTIME_DIR"] = td
+                try:
+                    bridge = _load_script_module(
+                        "t_bridge_proxy_fallback",
+                        "kore-bridge.py",
+                        {
+                            "KORE_NODE_IP": "10.0.0.1",
+                            "KORE_AGENTS_FILE": agents_file,
+                            "KORE_HOSTS_FILE": os.path.join(td, "hosts.json"),
+                            "KORE_AGENT_TOKEN": "tok-proxy-42",
+                            "KORE_RUNTIME_DIR": td,
+                        },
+                    )
+                    out = bridge.sh("10.0.1.2", "echo proxy", timeout=5)
+                    self.assertEqual(out["stdout"], "proxy-exec:echo proxy")
+                    rt = bridge.node_runtime_call("10.0.1.2", "pty_list", {}, timeout=5)
+                    self.assertEqual(rt.get("via"), "loopback_proxy")
+                    pg = bridge.node_ping("10.0.1.2", timeout=5)
+                    self.assertTrue(pg["ok"])
+                    pt = bridge.node_ports("10.0.1.2", timeout=5)
+                    self.assertEqual(pt["ports"][0]["port"], 3000)
+                finally:
+                    if saved_rp is not None:
+                        os.environ["KORE_REVERSE_PROXY_URL"] = saved_rp
+                    if saved_rd is None:
+                        os.environ.pop("KORE_RUNTIME_DIR", None)
+                    else:
+                        os.environ["KORE_RUNTIME_DIR"] = saved_rd
+
+            paths = [p for p, _, _ in seen_calls]
+            self.assertEqual(
+                paths,
+                [
+                    "/_internal/reverse-agent/10.0.1.2/exec",
+                    "/_internal/reverse-agent/10.0.1.2/runtime",
+                    "/_internal/reverse-agent/10.0.1.2/ping",
+                    "/_internal/reverse-agent/10.0.1.2/ports",
+                ],
+            )
+            for _, auth, _ in seen_calls:
+                self.assertEqual(auth, "Bearer tok-proxy-42")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_bridge_kore_read_without_sys_modules_and_start_command_and_exit_code(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            bridge = _load_script_module(
+                "t_bridge_not_in_sys_modules",
+                "kore-bridge.py",
+                {
+                    "KORE_NODE_IP": "10.0.0.1",
+                    "KORE_AGENTS_FILE": os.path.join(td, "agents.json"),
+                    "KORE_HOSTS_FILE": os.path.join(td, "hosts.json"),
+                    "KORE_REGISTRY": os.path.join(td, "sessions.json"),
+                },
+            )
+            # Confirm module is NOT registered in sys.modules (reproduces koreops_bridge bug)
+            self.assertNotIn("t_bridge_not_in_sys_modules", sys.modules)
+
+            captured_pty_create: dict[str, Any] = {}
+
+            def _fake_rt(node_ip: str, op: str, params=None, timeout: int = 30):
+                if op == "pty_create":
+                    captured_pty_create.update(params or {})
+                    return {"ok": True, "session": {"name": "kore-cmd1", "node_ip": node_ip, "status": "running"}}
+                if op == "pty_read":
+                    return {"ok": True, "status": "running", "text": "HELLO_NATIVE_PTY"}
+                if op == "list_extra_sessions":
+                    return {
+                        "ok": True,
+                        "structured": [],
+                        "native_pty": [
+                            {"name": "kore-cmd1", "provider": "shell", "status": "exited", "exit_code": 42}
+                        ],
+                    }
+                return {"ok": False}
+
+            with mock.patch.object(bridge, "node_runtime_call", side_effect=_fake_rt), \
+                 mock.patch.object(bridge, "has_session", return_value=False):
+                # 1. kore_start forwards command through to pty_create
+                st_res = bridge.kore_start(
+                    "10.0.0.1", "cmd1", cwd=td, provider="shell", runtime="native-pty", command="sh -c 'exit 42'"
+                )
+                self.assertTrue(st_res["ok"])
+                self.assertEqual(captured_pty_create.get("command"), "sh -c 'exit 42'")
+
+                # 2. kore_read succeeds without KeyError on sys.modules[__name__]
+                rd = bridge.kore_read("10.0.0.1", "cmd1", lines=50)
+                self.assertTrue(rd["ok"])
+                self.assertEqual(rd["runtime"], "native-pty")
+                self.assertEqual(rd["output"], "HELLO_NATIVE_PTY")
+
+                # 3. kore_status returns alive=False and real exit_code=42
+                ks = bridge.kore_status("10.0.0.1", "cmd1")
+                self.assertTrue(ks["ok"])
+                self.assertEqual(ks["runtime"], "native-pty")
+                self.assertFalse(ks["alive"])
+                self.assertEqual(ks["exit_code"], 42)
+                self.assertEqual(ks["state"], "dead")
+
+    def test_node_runtime_canonical_socket_node_ip_ssh_sock_and_new_rpcs(self) -> None:
+        from unittest import mock
+
+        captured_specs: list[Any] = []
+        captured_calls: list[tuple[str, Any]] = []
+
+        class _FakeMeta:
+            def to_dict(self) -> dict[str, Any]:
+                return {"name": "kore-r1", "node_ip": "127.0.0.1", "status": "running"}
+
+        class _FakeBackend:
+            def create(self, spec: Any) -> _FakeMeta:
+                captured_specs.append(spec)
+                return _FakeMeta()
+
+        class _FakeClient:
+            def __init__(self, runtime_dir: str = "") -> None:
+                self.runtime_dir = runtime_dir
+
+            def snapshot(self, name: str, *, compress: bool = True, fmt: str = "wire") -> dict[str, Any]:
+                captured_calls.append(("snapshot", (name, compress, fmt)))
+                return {"ok": True, "viewport": "", "scrollback": "", "seq": 3, "mode_bits": 0x20}
+
+            def format_slice(self, name: str, **kw: Any) -> dict[str, Any]:
+                captured_calls.append(("format_slice", (name, kw)))
+                return {"ok": True, "text": "slice"}
+
+            def blob_read(self, blob_id: str, *, offset: int = 0, max_bytes: int = 65536) -> dict[str, Any]:
+                captured_calls.append(("blob_read", (blob_id, offset, max_bytes)))
+                return {"ok": True, "data": "abc"}
+
+            def client_disconnect(self, client_id: str, *, grace_s: float = 60.0) -> dict[str, Any]:
+                captured_calls.append(("client_disconnect", (client_id, grace_s)))
+                return {"ok": True}
+
+            def client_reconnect(self, client_id: str) -> dict[str, Any]:
+                captured_calls.append(("client_reconnect", client_id))
+                return {"ok": True}
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as td:
+            ptm = PortTunnelManager(runtime_dir=td, default_ssh_auth_sock="")
+            try:
+                with mock.patch.dict(os.environ, {"KORE_NODE_IP": "10.0.1.5", "KORE_RUNTIME_DIR": td}), \
+                     mock.patch.object(node_runtime, "get_pty_backend", return_value=_FakeBackend()), \
+                     mock.patch.object(node_runtime, "_pty_sock_exists", return_value=True), \
+                     mock.patch.object(node_runtime, "NativePtyClient", _FakeClient), \
+                     mock.patch("kore.multihost.port_tunnel.get_port_tunnel_manager", return_value=ptm):
+                    # pty_create stamps real KORE_NODE_IP, converts string command, injects virtual SSH_AUTH_SOCK
+                    cr = node_runtime.dispatch("pty_create", {
+                        "name": "r1",
+                        "cwd": td,
+                        "command": "echo hi && exit 7",
+                        "virtual_ssh_agent": True,
+                    })
+                    self.assertTrue(cr["ok"])
+                    self.assertEqual(cr["session"]["node_ip"], "10.0.1.5")
+                    self.assertEqual(captured_specs[0].command, ["/bin/sh", "-c", "echo hi && exit 7"])
+                    self.assertTrue(captured_specs[0].env["SSH_AUTH_SOCK"].endswith(".sock"))
+                    self.assertEqual(captured_specs[0].env["KORE_NODE_IP"], "10.0.1.5")
+
+                    # New PtyDaemon dispatch ops
+                    self.assertTrue(node_runtime.dispatch("pty_snapshot", {"session": "kore-r1"})["ok"])
+                    self.assertTrue(node_runtime.dispatch("pty_format_slice", {"session": "kore-r1", "lines": 50})["ok"])
+                    self.assertTrue(node_runtime.dispatch("pty_blob_read", {"blob_id": "b1", "offset": 4})["ok"])
+                    self.assertTrue(node_runtime.dispatch("pty_client_disconnect", {"client_id": "c1", "grace_s": 30})["ok"])
+                    self.assertTrue(node_runtime.dispatch("pty_client_reconnect", {"client_id": "c1"})["ok"])
+            finally:
+                ptm.close_all()
+
+        self.assertEqual(
+            [op for op, _ in captured_calls],
+            ["snapshot", "format_slice", "blob_read", "client_disconnect", "client_reconnect"],
+        )
+
+    def test_device_policy_always_intersects_system_fails_closed_on_missing_disjoint_and_no_fd_leak(self) -> None:
+        from kore.multihost.device_policy import DENY_ALL_ORIGIN
+
+        with tempfile.TemporaryDirectory() as td:
+            sys_pol = os.path.join(td, "etc-policy.json")
+            env_pol = os.path.join(td, "env-policy.json")
+            with open(sys_pol, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "allow_remote_access": False,
+                    "allow_tunnel": True,
+                    "websocket_origins": ["https://corp.example.com"],
+                }, fh)
+            os.chmod(sys_pol, 0o644)
+            with open(env_pol, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "allow_remote_access": True,
+                    "allow_tunnel": False,
+                    "websocket_origins": ["https://corp.example.com"],
+                }, fh)
+            os.chmod(env_pol, 0o644)
+
+            # 1. System policy ALWAYS intersected even when KORE_DEVICE_POLICY_PATH is set
+            pol = load_device_policy(
+                env={"KORE_DEVICE_POLICY_PATH": env_pol},
+                require_root_owner=False,
+                default_paths=(sys_pol,),
+            )
+            self.assertEqual(pol.error, "")
+            self.assertFalse(pol.allow_remote_access)
+            self.assertFalse(pol.allow_tunnel)
+
+            # 2. Missing KORE_DEVICE_POLICY_PATH FAILS CLOSED (never bypasses / fails open!)
+            missing = load_device_policy(
+                env={"KORE_DEVICE_POLICY_PATH": os.path.join(td, "does-not-exist.json")},
+                require_root_owner=False,
+                default_paths=(sys_pol,),
+            )
+            self.assertTrue(missing.is_fail_closed)
+            self.assertIn("missing", missing.error)
+            self.assertFalse(missing.allow_remote_access)
+
+            # 3. Disjoint websocket_origins MUST NOT collapse to () (unrestricted)
+            p_a = DevicePolicy(enforced=True, websocket_origins=("https://a.example.com",))
+            p_b = DevicePolicy(enforced=True, websocket_origins=("https://b.example.com",))
+            disj = merge_device_policies([p_a, p_b])
+            self.assertEqual(disj.websocket_origins, (DENY_ALL_ORIGIN,))
+            self.assertTrue(disj.is_fail_closed)
+            self.assertNotEqual(disj.websocket_origins, ())
+
+            # 4. Oversized policy file fails closed without leaking file descriptors
+            big_path = os.path.join(td, "oversized.json")
+            with open(big_path, "w", encoding="utf-8") as fh:
+                fh.write(" " * (300 * 1024))
+            os.chmod(big_path, 0o644)
+            fd_before = len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else 0
+            for _ in range(10):
+                bp = load_device_policy(big_path, env={}, require_root_owner=False)
+                self.assertTrue(bp.is_fail_closed)
+            if os.path.isdir("/proc/self/fd"):
+                fd_after = len(os.listdir("/proc/self/fd"))
+                self.assertLessEqual(fd_after - fd_before, 1)
+
+    def test_reverse_ws_security_idle_tap_stop_duplicate_hello_and_empty_token_fail_closed(self) -> None:
+        hub = ReverseAgentHub()
+        expected_holder = {"tok": ""}
+
+        class _SecWsHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                if self.path.startswith("/ws/agent"):
+                    handle_agent_ws_upgrade(self, expected_token=expected_holder["tok"], hub=hub)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _SecWsHandler)
+        srv.daemon_threads = True
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            # 1. Empty expected_token FAILS CLOSED with 401
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/ws/agent", headers={"Upgrade": "websocket", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="})
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 401)
+            conn.close()
+
+            # 2. Non-ASCII Authorization token returns 401 cleanly (no TypeError)
+            expected_holder["tok"] = "ascii-secret-token"
+            raw_s = socket.create_connection(("127.0.0.1", port), timeout=5)
+            try:
+                raw_s.sendall(
+                    b"GET /ws/agent HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Upgrade: websocket\r\n"
+                    b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                    + "Authorization: Bearer 密钥token\r\n\r\n".encode("utf-8")
+                )
+                first_line = raw_s.recv(512).split(b"\r\n", 1)[0]
+                self.assertIn(b"401", first_line)
+            finally:
+                raw_s.close()
+
+            # 3. Idle open_tap yields heartbeat and exits immediately when stop_ev is set (no thread leak)
+            stop_client = threading.Event()
+
+            def _quiet_tap(_sid: str, _req: dict[str, Any], _emit, stop_ev: threading.Event) -> None:
+                stop_ev.wait(10.0)
+
+            cli = ReverseAgentClient(
+                f"http://127.0.0.1:{port}",
+                token="ascii-secret-token",
+                node_ip="10.0.2.1",
+                tap_handler=_quiet_tap,
+            )
+            t = threading.Thread(target=cli.run_forever, args=(stop_client,), daemon=True)
+            t.start()
+            try:
+                deadline = time.time() + 5.0
+                while not hub.has_node("10.0.2.1") and time.time() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(hub.has_node("10.0.2.1"))
+
+                tap_stop = threading.Event()
+                gen = hub.open_tap("10.0.2.1", "kore-idle", idle_timeout=0.1, stop_ev=tap_stop)
+                hb = next(gen)
+                self.assertEqual(hb, ("h", 0, ""))
+                tap_stop.set()
+                t0 = time.monotonic()
+                rest = list(gen)
+                self.assertEqual(rest, [])
+                self.assertLess(time.monotonic() - t0, 1.0)
+
+                # 4. Duplicate agent_hello with new node_ip cleans up stale hub entry
+                cli.send_json({"t": "agent_hello", "node_ip": "10.0.2.2", "hostname": "renamed"})
+                deadline = time.time() + 3.0
+                while not hub.has_node("10.0.2.2") and time.time() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(hub.has_node("10.0.2.2"))
+                self.assertFalse(hub.has_node("10.0.2.1"))
+
+                # 5. ReverseTunnelStream RX overflow closes tunnel non-blockingly
+                rconn = hub.get("10.0.2.2")
+                assert rconn is not None
+                from kore.multihost.reverse_ws import ReverseTunnelStream
+                st = ReverseTunnelStream(rconn, "tun_overflow_test")
+                rconn._tunnels["tun_overflow_test"] = st
+                t0 = time.monotonic()
+                for _ in range(300):
+                    st._feed_data(b"X" * 64)
+                self.assertLess(time.monotonic() - t0, 0.5)
+                self.assertTrue(st._closed)
+                self.assertNotIn("tun_overflow_test", rconn._tunnels)
+            finally:
+                stop_client.set()
+                cli.close()
+                t.join(timeout=3.0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_kore_open_upload_id_validation_symlink_refusal_bidi_and_staged_ttl_reap(self) -> None:
+        # U+00AD and U+2060 stripped
+        self.assertEqual(sanitize_filename("re\u00adport\u2060.txt"), "report.txt")
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = AtomicUploadManager(
+                terminal_quota_bytes=1024,
+                min_free_disk_bytes=1,
+                free_disk_fn=lambda _p: 10 * 1024**3,
+                staged_ttl_s=0.05,
+            )
+            # Invalid upload_ids rejected
+            for bad_id in ("../../etc/passwd", "bad/id", "has space", "a" * 65):
+                with self.assertRaises(ValueError):
+                    mgr.upload_chunk(upload_id=bad_id, dest_dir=td, filename="ok.txt", data=b"x")
+
+            # Pre-existing symlink at staging tmp_path MUST fail (O_EXCL | O_NOFOLLOW)
+            target = os.path.join(td, "victim.txt")
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write("ORIGINAL")
+            os.symlink(target, os.path.join(td, ".kore-upload.symtest.tmp"))
+            with self.assertRaises(OSError):
+                mgr.upload_chunk(upload_id="symtest", dest_dir=td, filename="ok.txt", data=b"PWN")
+            with open(target, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "ORIGINAL")
+
+            # Staged upload TTL expiry reaps orphaned tmp file and frees reserved quota
+            r1 = mgr.upload_chunk(dest_dir=td, filename="orphan.bin", data=b"A" * 800, session_key="s1")
+            uid = r1["upload_id"]
+            tmp_file = os.path.join(td, f".kore-upload.{uid}.tmp")
+            self.assertTrue(os.path.exists(tmp_file))
+            self.assertEqual(stat.S_IMODE(os.stat(tmp_file).st_mode), 0o600)
+            # Quota is reserved before commit (second 400B upload exceeds 1024B cap)
+            with self.assertRaises(ValueError):
+                mgr.save_stream(td, "second.bin", b"B" * 400, session_key="s1")
+            time.sleep(0.08)
+            reaped = mgr.reap_expired_staged()
+            self.assertEqual(reaped, 1)
+            self.assertFalse(os.path.exists(tmp_file))
+            # Reserved quota freed after reap
+            ok2 = mgr.save_stream(td, "second.bin", b"B" * 400, session_key="s1")
+            self.assertTrue(ok2["ok"])
+
+    def test_ssh_bootstrap_rejects_injection_and_uses_dash_dash_and_private_staging(self) -> None:
+        # Reject leading '-' even after ssh://
+        for bad_uri in ("ssh://-F.evil", "ssh://-oProxyCommand=id@10.0.0.2", "ssh://user@-host"):
+            with self.assertRaises(ValueError):
+                build_ssh_command(bad_uri)
+        # Reject CR/LF/NUL in server_url / agent_token
+        with self.assertRaises(ValueError):
+            build_bootstrap_plan("ssh://alice@10.0.0.5", server_url="https://x\nKORE_ENV_EOF\nid", agent_token="tok")
+        with self.assertRaises(ValueError):
+            bootstrap_remote_host("ssh://alice@10.0.0.5", server_url="https://x", agent_token="tok\x00bad", dry_run=True)
+
+        # Verify '--' precedes target in ssh argv
+        cmd = build_ssh_command("ssh://alice@10.0.0.5:2222")
+        dd_idx = cmd.index("--")
+        self.assertEqual(cmd[dd_idx + 1], "alice@10.0.0.5")
+
+        # Verify plan stages under private 0700 ~/.kore/staging (not /tmp)
+        plan = build_bootstrap_plan(
+            "ssh://alice@10.0.0.5",
+            server_url="https://kore.example.com",
+            agent_token="tok",
+            offline_tarball="/tmp/kore-offline.tar.gz",
+        )
+        joined = "\n".join(plan)
+        self.assertIn(".kore/staging", joined)
+        self.assertNotIn("-> alice@10.0.0.5:/tmp/", joined)
+
+    def test_port_tunnel_no_umask_reverse_r_tcp_hub_callbacks_and_stopped_ttl(self) -> None:
+        from unittest import mock
+
+        # 1. VirtualSshAgentProxy.start MUST NOT call process-global os.umask
+        with tempfile.TemporaryDirectory(dir="/tmp") as td:
+            ptm = PortTunnelManager(runtime_dir=td, stopped_ttl_s=0.05)
+            try:
+                with mock.patch("os.umask", side_effect=AssertionError("os.umask must not be called")):
+                    vsock = ptm.virtual_ssh_auth_sock("10.0.0.1/kore-umask-test")
+                self.assertEqual(stat.S_IMODE(os.stat(vsock).st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(vsock)).st_mode), 0o700)
+            finally:
+                ptm.close_all()
+
+        # 2. Real -R TCP reverse forwarding over ReverseAgentHub + away/active lifecycle callbacks + stopped TTL
+        local_echo = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        local_echo.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        local_echo.bind(("127.0.0.1", 0))
+        local_echo_port = local_echo.getsockname()[1]
+        local_echo.listen(4)
+        echo_stop = threading.Event()
+
+        def _local_echo_loop() -> None:
+            local_echo.settimeout(0.2)
+            while not echo_stop.is_set():
+                try:
+                    c, _ = local_echo.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    d = c.recv(4096)
+                    if d:
+                        c.sendall(b"REV_R:" + d)
+                finally:
+                    c.close()
+
+        threading.Thread(target=_local_echo_loop, daemon=True).start()
+
+        hub = ReverseAgentHub()
+
+        class _RevRHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, fmt, *args):
+                return
+            def do_GET(self):
+                if self.path.startswith("/ws/agent"):
+                    handle_agent_ws_upgrade(self, expected_token="tok-rev-r", hub=hub)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _RevRHandler)
+        srv.daemon_threads = True
+        ws_port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        ptm = PortTunnelManager(reverse_hub=hub, stopped_ttl_s=0.05)
+        stop_cli = threading.Event()
+        cli = ReverseAgentClient(
+            f"http://127.0.0.1:{ws_port}",
+            token="tok-rev-r",
+            node_ip="10.0.2.7",
+            backoff_base_s=0.05,
+            backoff_max_s=0.1,
+        )
+        ct = threading.Thread(target=cli.run_forever, args=(stop_cli,), daemon=True)
+        ct.start()
+        try:
+            deadline = time.time() + 5.0
+            while not hub.has_node("10.0.2.7") and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(hub.has_node("10.0.2.7"))
+
+            rec = ptm.create_tunnel(
+                "10.0.2.7",
+                direction="R",
+                bind_port=0,
+                target_host="127.0.0.1",
+                target_port=local_echo_port,
+                owner_session="kore-rev-s1",
+            )
+            self.assertGreater(rec.bind_port, 0)
+            with socket.create_connection(("127.0.0.1", rec.bind_port), timeout=5.0) as c:
+                c.sendall(b"hello-r")
+                self.assertEqual(c.recv(1024), b"REV_R:hello-r")
+
+            # Disconnect node -> ReverseAgentHub callback marks tunnel "away", reconnect marks "active"
+            old_conn = hub.get("10.0.2.7")
+            assert old_conn is not None
+            old_conn.close()
+            deadline = time.time() + 3.0
+            while ptm.get_tunnel(rec.tunnel_id).state != "away" and time.time() < deadline:  # type: ignore[union-attr]
+                time.sleep(0.02)
+            self.assertIn(ptm.get_tunnel(rec.tunnel_id).state, ("away", "active"))  # type: ignore[union-attr]
+            # Wait for client auto-reconnect -> back to active
+            deadline = time.time() + 5.0
+            while not (hub.has_node("10.0.2.7") and ptm.get_tunnel(rec.tunnel_id).state == "active") and time.time() < deadline:  # type: ignore[union-attr]
+                time.sleep(0.02)
+            self.assertEqual(ptm.get_tunnel(rec.tunnel_id).state, "active")  # type: ignore[union-attr]
+
+            # Orphan session tunnels helper
+            self.assertEqual(ptm.orphan_session_tunnels("kore-rev-s1"), 1)
+            self.assertEqual(ptm.get_tunnel(rec.tunnel_id).state, "orphaned")  # type: ignore[union-attr]
+
+            # Close & verify TTL eviction
+            ptm.close_tunnel(rec.tunnel_id)
+            time.sleep(0.08)
+            self.assertGreaterEqual(ptm.prune_stopped(), 1)
+            self.assertIsNone(ptm.get_tunnel(rec.tunnel_id))
+        finally:
+            ptm.close_all()
+            stop_cli.set()
+            cli.close()
+            ct.join(timeout=3.0)
+            srv.shutdown()
+            srv.server_close()
+            echo_stop.set()
+            local_echo.close()
+
+    def test_kore_agent_security_guards_content_length_policy_reverse_upload_and_pyproject(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            agent_mod = _load_script_module(
+                "t_agent_sec",
+                "kore-agent.py",
+                {
+                    "KORE_AGENT_TOKEN": "tok-sec-agent",
+                    "KORE_NODE_IP": "10.0.2.8",
+                    "KORE_RUNTIME_DIR": td,
+                },
+            )
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), agent_mod.Handler)
+            srv.daemon_threads = True
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                # 1. Missing Host header on HTTP/1.1 rejected with 403
+                raw_s = socket.create_connection(("127.0.0.1", port), timeout=5)
+                try:
+                    raw_s.sendall(b"GET /ping HTTP/1.1\r\nAuthorization: Bearer tok-sec-agent\r\n\r\n")
+                    line = raw_s.recv(512).split(b"\r\n", 1)[0]
+                    self.assertIn(b"403", line)
+                finally:
+                    raw_s.close()
+
+                # 2. Arbitrary *.ts.net Host rejected with 403
+                c_ts = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c_ts.request("GET", "/ping", headers={"Host": "attacker.tail999.ts.net", "Authorization": "Bearer tok-sec-agent"})
+                r_ts = c_ts.getresponse()
+                r_ts.read()
+                self.assertEqual(r_ts.status, 403)
+                c_ts.close()
+
+                # 3. Non-ASCII Bearer token returns 401 cleanly (no TypeError)
+                raw_s2 = socket.create_connection(("127.0.0.1", port), timeout=5)
+                try:
+                    raw_s2.sendall(
+                        f"GET /ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n".encode("ascii")
+                        + "Authorization: Bearer 令牌\r\n\r\n".encode("utf-8")
+                    )
+                    line2 = raw_s2.recv(512).split(b"\r\n", 1)[0]
+                    self.assertIn(b"401", line2)
+                finally:
+                    raw_s2.close()
+
+                # 4. Oversized Content-Length on /exec rejected with 413
+                c_big = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c_big.putrequest("POST", "/exec")
+                c_big.putheader("Host", f"127.0.0.1:{port}")
+                c_big.putheader("Authorization", "Bearer tok-sec-agent")
+                c_big.putheader("Content-Type", "application/json")
+                c_big.putheader("Content-Length", str(32 * 1024 * 1024))
+                c_big.endheaders()
+                r_big = c_big.getresponse()
+                r_big.read()
+                self.assertEqual(r_big.status, 413)
+                c_big.close()
+
+                # 5. Reverse upload RPC accepts both "session_key" and "session"
+                up_res = agent_mod._reverse_rpc_dispatch("upload", {
+                    "cwd": td,
+                    "filename": "rev_up.bin",
+                    "data_b64": base64.b64encode(b"payload123").decode("ascii"),
+                    "session_key": "10.0.2.8/kore-s1",
+                })
+                self.assertTrue(up_res["ok"])
+                self.assertEqual(up_res["bytes"], 10)
+
+                # 6. DevicePolicy fail-closed blocks HTTP & reverse RPC
+                saved_pol = os.environ.get("KORE_DEVICE_POLICY_PATH")
+                os.environ["KORE_DEVICE_POLICY_PATH"] = os.path.join(td, "missing-policy.json")
+                try:
+                    c_pol = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    c_pol.request("GET", "/ping", headers={"Host": f"127.0.0.1:{port}", "Authorization": "Bearer tok-sec-agent"})
+                    r_pol = c_pol.getresponse()
+                    r_pol.read()
+                    self.assertEqual(r_pol.status, 403)
+                    c_pol.close()
+
+                    rpc_pol = agent_mod._reverse_rpc_dispatch("ping", {})
+                    self.assertFalse(rpc_pol["ok"])
+                    self.assertIn("device policy", rpc_pol["error"])
+                finally:
+                    if saved_pol is None:
+                        os.environ.pop("KORE_DEVICE_POLICY_PATH", None)
+                    else:
+                        os.environ["KORE_DEVICE_POLICY_PATH"] = saved_pol
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+        # 7. pyproject.toml registers kore-open console script
+        pyproject_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "pyproject.toml")
+        with open(pyproject_path, encoding="utf-8") as fh:
+            pyproject_txt = fh.read()
+        self.assertIn('kore-open = "kore.multihost.kore_open:main"', pyproject_txt)
+
+    def test_kore_agent_beat_uses_ssl_context_and_reverse_status_waits_for_connect(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            agent_mod = _load_script_module(
+                "t_agent_tls_status",
+                "kore-agent.py",
+                {
+                    "KORE_AGENT_TOKEN": "tok-tls-stat",
+                    "KORE_NODE_IP": "10.0.2.9",
+                    "KORE_RUNTIME_DIR": td,
+                    "KORE_BRIDGE_URL": "https://127.0.0.1:19999",
+                },
+            )
+            # 1. _register_via_bridge invokes build_ssl_context for https:// bridge URLs
+            ssl_called: list[bool] = []
+            real_mh = agent_mod._load_multihost()
+            real_build = real_mh.build_ssl_context
+
+            def _spy_ssl(*args: Any, **kwargs: Any):
+                ssl_called.append(True)
+                return real_build(*args, **kwargs)
+
+            class _DummyResp:
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return None
+                def read(self) -> bytes:
+                    return b'{"ok":true,"reachable":true}'
+
+            class _DummyOpener:
+                def open(self, _req, timeout=10):
+                    return _DummyResp()
+
+            with mock.patch.object(real_mh, "build_ssl_context", side_effect=_spy_ssl), \
+                 mock.patch("urllib.request.build_opener", return_value=_DummyOpener()):
+                ans = agent_mod._register_via_bridge({"agent_url": "https://10.0.2.9:8199"})
+                self.assertTrue(ans.get("ok"))
+                self.assertTrue(ssl_called)
+
+            # 2. _run_reverse_mode writes ok=False BEFORE connecting, and ok=True ONLY after connect
+            recorded_statuses: list[dict[str, Any]] = []
+            orig_write = agent_mod._write_status
+
+            def _spy_status(**kw: Any) -> None:
+                recorded_statuses.append(dict(kw))
+                orig_write(**kw)
+
+            class _FakeRevClient:
+                def __init__(self, *args: Any, on_connect=None, **kwargs: Any) -> None:
+                    self._on_connect = on_connect
+
+                def run_forever(self, stop: threading.Event, *, on_disconnect=None) -> int:
+                    # Before connect callback fires, status MUST NOT yet be ok=True
+                    assert recorded_statuses and recorded_statuses[-1]["ok"] is False
+                    if self._on_connect:
+                        self._on_connect()
+                    return 0
+
+            with mock.patch.object(agent_mod, "_write_status", side_effect=_spy_status), \
+                 mock.patch.object(agent_mod, "install_hooks", return_value=True), \
+                 mock.patch.object(real_mh, "ReverseAgentClient", _FakeRevClient):
+                rc = agent_mod._run_reverse_mode("http://127.0.0.1:18198", "tok-tls-stat", threading.Event())
+                self.assertEqual(rc, 0)
+            self.assertEqual([s["ok"] for s in recorded_statuses[:2]], [False, True])
+            self.assertEqual(recorded_statuses[0]["state"], "connecting")
+            self.assertEqual(recorded_statuses[1]["state"], "connected")
+
+    def test_pass2_upload_path_denylist_host_registry_reload_roster_entities_and_l6_l7(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1. H-R1: AtomicUploadManager refuses secret/system dirs, KORE_FS_DENY, and sensitive filenames
+            mgr = AtomicUploadManager(
+                terminal_quota_bytes=1024 * 1024,
+                min_free_disk_bytes=1,
+                free_disk_fn=lambda _p: 10 * 1024**3,
+            )
+            for sub in (".ssh", ".aws", ".kore", ".gnupg", os.path.join(".config", "systemd")):
+                d = os.path.join(td, sub)
+                os.makedirs(d, exist_ok=True)
+                with self.assertRaises(PermissionError):
+                    mgr.save_stream(d, "ok.txt", b"data")
+                with self.assertRaises(PermissionError):
+                    mgr.upload_chunk(dest_dir=d, filename="ok.txt", data=b"data")
+            for sys_dir in ("/etc", "/proc", "/sys"):
+                with self.assertRaises(PermissionError):
+                    mgr.save_stream(sys_dir, "ok.txt", b"data")
+            for bad_fname in ("authorized_keys", ".token", "device-policy.json"):
+                with self.assertRaises(PermissionError):
+                    mgr.save_stream(td, bad_fname, b"data")
+            deny_dir = os.path.join(td, "denied_custom")
+            os.makedirs(deny_dir, exist_ok=True)
+            with mock.patch.dict(os.environ, {"KORE_FS_DENY": deny_dir}):
+                with self.assertRaises(PermissionError):
+                    mgr.save_stream(deny_dir, "ok.txt", b"data")
+
+            # Direct HTTP /upload on kore-agent returns 403 for denied destination
+            agent_mod = _load_script_module(
+                "t_agent_deny_upload",
+                "kore-agent.py",
+                {"KORE_AGENT_TOKEN": "tok-deny", "KORE_NODE_IP": "10.0.3.2", "KORE_RUNTIME_DIR": td},
+            )
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), agent_mod.Handler)
+            srv.daemon_threads = True
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                from urllib.parse import quote
+                ssh_dir = os.path.join(td, ".ssh")
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(
+                    "POST",
+                    "/upload",
+                    body=b"ssh-rsa AAA",
+                    headers={
+                        "Host": f"127.0.0.1:{port}",
+                        "Authorization": "Bearer tok-deny",
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": "11",
+                        "X-Kore-Filename": quote("authorized_keys"),
+                        "X-Kore-Cwd": quote(ssh_dir),
+                    },
+                )
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 403)
+                conn.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # 2. P1 HostRegistry auto-reloads on mtime_ns/size change across processes
+            hosts_path = os.path.join(td, "hosts.json")
+            reg_writer = HostRegistry(hosts_path)
+            reg_reader = HostRegistry(hosts_path)
+            reg_writer.put_host("worker-a", ["http://10.0.3.3:8199"], node_ip="10.0.3.3")
+            self.assertFalse(reg_reader.is_suspended("10.0.3.3"))
+            reg_writer.suspend_host("10.0.3.3")
+            self.assertTrue(reg_reader.is_suspended("10.0.3.3"))
+            reg_writer.resume_host("10.0.3.3")
+            self.assertFalse(reg_reader.is_suspended("10.0.3.3"))
+
+            # 3. P2 REX-01: kore_list stamps canonical entity_id & block_type on tmux + structured rows
+            bridge = _load_script_module(
+                "t_bridge_entities",
+                "kore-bridge.py",
+                {
+                    "KORE_NODE_IP": "10.0.3.1",
+                    "KORE_AGENTS_FILE": os.path.join(td, "agents.json"),
+                    "KORE_HOSTS_FILE": hosts_path,
+                    "KORE_REGISTRY": os.path.join(td, "sessions.json"),
+                    "KORE_RUNTIME_DIR": td,
+                },
+            )
+            fake_tmux_out = "kore-t1\t1\t1\tbash\t/tmp\t%1\t1234\ttitle\n"
+            fake_extra = {
+                "ok": True,
+                "structured": [{"name": "kore-s1", "provider": "agy", "cwd": "/tmp", "state": "idle"}],
+                "native_pty": [{"name": "kore-p1", "provider": "shell", "cwd": "/tmp", "status": "running"}],
+            }
+            with mock.patch.object(bridge, "sh", return_value={"stdout": fake_tmux_out, "stderr": "", "rc": 0}), \
+                 mock.patch.object(bridge, "node_hook_states", return_value={}), \
+                 mock.patch.object(bridge, "capture", return_value="$ "), \
+                 mock.patch.object(bridge, "node_runtime_call", return_value=fake_extra):
+                res = bridge.kore_list("10.0.3.1", with_summary=False)
+            by_name = {s["name"]: s for s in res["sessions"]}
+            self.assertTrue(by_name["kore-t1"]["entity_id"].startswith("session:"))
+            self.assertEqual(by_name["kore-t1"]["block_type"], "terminal")
+            self.assertTrue(by_name["kore-s1"]["entity_id"].startswith("session:"))
+            self.assertEqual(by_name["kore-s1"]["block_type"], "chat")
+            self.assertTrue(by_name["kore-p1"]["entity_id"].startswith("session:"))
+            self.assertEqual(by_name["kore-p1"]["block_type"], "terminal")
+
+            # 4. L-6: 2nd agent_hello changing node_ip to a disallowed node is rejected by DevicePolicy
+            pol_file = os.path.join(td, "policy-l6.json")
+            with open(pol_file, "w", encoding="utf-8") as fh:
+                json.dump({"allow_remote_access": True, "allowed_nodes": ["10.0.3.5"]}, fh)
+            os.chmod(pol_file, 0o644)
+            hub = ReverseAgentHub()
+
+            class _L6Handler(BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+                def log_message(self, fmt, *args):
+                    return
+                def do_GET(self):
+                    if self.path.startswith("/ws/agent"):
+                        handle_agent_ws_upgrade(self, expected_token="tok-l6", hub=hub)
+
+            ws_srv = ThreadingHTTPServer(("127.0.0.1", 0), _L6Handler)
+            ws_srv.daemon_threads = True
+            ws_port = ws_srv.server_address[1]
+            threading.Thread(target=ws_srv.serve_forever, daemon=True).start()
+            stop_c = threading.Event()
+            try:
+                with mock.patch.dict(os.environ, {"KORE_DEVICE_POLICY_PATH": pol_file}):
+                    cli = ReverseAgentClient(
+                        f"http://127.0.0.1:{ws_port}",
+                        token="tok-l6",
+                        node_ip="10.0.3.5",
+                        backoff_base_s=5.0,
+                    )
+                    ct = threading.Thread(target=cli.run_forever, args=(stop_c,), daemon=True)
+                    ct.start()
+                    deadline = time.time() + 4.0
+                    while not hub.has_node("10.0.3.5") and time.time() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue(hub.has_node("10.0.3.5"))
+                    # Now send a 2nd agent_hello attempting to switch to disallowed node 10.0.3.6
+                    cli.send_json({"t": "agent_hello", "node_ip": "10.0.3.6", "hostname": "spoof"})
+                    deadline = time.time() + 3.0
+                    while hub.has_node("10.0.3.5") and time.time() < deadline:
+                        time.sleep(0.02)
+                    self.assertFalse(hub.has_node("10.0.3.6"))
+                    self.assertFalse(hub.has_node("10.0.3.5"))
+                    stop_c.set()
+                    cli.close()
+                    ct.join(timeout=3.0)
+            finally:
+                ws_srv.shutdown()
+                ws_srv.server_close()
+
+            # 5. L-7: ssh_bootstrap writes agent log to "$HOME/.kore/agent.log" (never /tmp/kore-agent.log)
+            plan = build_bootstrap_plan(
+                "ssh://alice@10.0.3.4",
+                server_url="https://kore.example.com",
+                agent_token="tok",
+            )
+            joined_plan = "\n".join(plan)
+            self.assertIn('$HOME/.kore/agent.log', joined_plan)
+            self.assertNotIn("/tmp/kore-agent.log", joined_plan)
 
 
 if __name__ == "__main__":

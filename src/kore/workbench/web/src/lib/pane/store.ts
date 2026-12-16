@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react'
-import { kLayoutSave, kPost, type LayoutSyncPayload } from '@/lib/api'
+import { kHostPause, kLayoutSave, kPost, type LayoutSyncPayload } from '@/lib/api'
 import { keybindingsStore } from '@/lib/keybindings'
 import { nodeName as nodeNameOf, sessName, stripPrefix, type NodeView } from '@/lib/kore'
 import { normalizeProjectPath } from '@/lib/projects'
@@ -58,6 +58,15 @@ const listeners = new Set<() => void>()
 // Short-lived protection for freshly spawned sessions so an in-flight stale roster response
 // doesn't immediately prune the pane before the next cluster scan includes it.
 const protectedSessions = new Map<string, number>()
+// Undo-Close protection for soft-closed ephemeral native-pty sessions so closing the pane
+// does not immediately send `stop` while PtyDaemon holds the PTY alive for ⌘⇧T revival.
+const undoProtectedSessions = new Map<string, number>()
+
+function pruneExpiredUndoProtected(now = Date.now()): void {
+  for (const [k, exp] of undoProtectedSessions) {
+    if (exp <= now) undoProtectedSessions.delete(k)
+  }
+}
 
 // Browser-style focus navigation history stack (⌥⌘[ / ⌥⌘])
 interface FocusHistEntry {
@@ -377,6 +386,48 @@ function sanitizeLayout(raw: unknown, bump: (id: string) => void): WorkspaceLayo
   }
 }
 
+function sanitizeWorkspacesPayload(
+  rawWorkspaces: unknown,
+  rawOrderInput: unknown,
+  rawActiveId: unknown,
+  bump: (id: string) => void,
+): {
+  workspaces: Record<string, Workspace>
+  workspaceOrder: string[]
+  activeWorkspaceId: string
+} | null {
+  if (!rawWorkspaces || typeof rawWorkspaces !== 'object' || Array.isArray(rawWorkspaces)) {
+    return null
+  }
+  const rawWs = rawWorkspaces as Record<string, unknown>
+  const workspaces: Record<string, Workspace> = {}
+  const workspaceOrder: string[] = []
+  const rawOrder = Array.isArray(rawOrderInput) ? rawOrderInput : Object.keys(rawWs)
+  for (const wid of rawOrder) {
+    if (typeof wid !== 'string' || !wid || workspaces[wid]) continue
+    const w = rawWs[wid] as Record<string, unknown> | undefined
+    if (!w || typeof w !== 'object' || Array.isArray(w)) continue
+    const layout = sanitizeLayout(w.layout, bump)
+    if (!layout) continue
+    bump(wid)
+    workspaces[wid] = {
+      id: wid,
+      title: typeof w.title === 'string' && w.title.trim() ? w.title.trim() : undefined,
+      node_ip: typeof w.node_ip === 'string' ? w.node_ip : '',
+      cwd: normalizeProjectPath(typeof w.cwd === 'string' ? w.cwd : '~'),
+      pinned: w.pinned === true ? true : undefined,
+      layout,
+      createdAt: typeof w.createdAt === 'number' ? w.createdAt : Date.now(),
+      updatedAt: typeof w.updatedAt === 'number' ? w.updatedAt : Date.now(),
+    }
+    workspaceOrder.push(wid)
+  }
+  if (workspaceOrder.length === 0) return null
+  const activeWorkspaceId =
+    typeof rawActiveId === 'string' && workspaces[rawActiveId] ? rawActiveId : workspaceOrder[0]
+  return { workspaces, workspaceOrder, activeWorkspaceId }
+}
+
 function restoreState(): PaneState {
   let maxNum = 1
   const bump = (id: string) => {
@@ -392,38 +443,15 @@ function restoreState(): PaneState {
     if (rawStr) {
       const d = JSON.parse(rawStr) as Record<string, unknown>
       if (d && typeof d === 'object' && !Array.isArray(d)) {
-        const rawWs =
-          d.workspaces && typeof d.workspaces === 'object' && !Array.isArray(d.workspaces)
-            ? (d.workspaces as Record<string, unknown>)
-            : {}
-        const workspaces: Record<string, Workspace> = {}
-        const workspaceOrder: string[] = []
-        const rawOrder = Array.isArray(d.workspaceOrder) ? d.workspaceOrder : Object.keys(rawWs)
-        for (const wid of rawOrder) {
-          if (typeof wid !== 'string' || !wid || workspaces[wid]) continue
-          const w = rawWs[wid] as Record<string, unknown> | undefined
-          if (!w || typeof w !== 'object') continue
-          const layout = sanitizeLayout(w.layout, bump)
-          if (!layout) continue
-          bump(wid)
-          workspaces[wid] = {
-            id: wid,
-            title: typeof w.title === 'string' && w.title.trim() ? w.title.trim() : undefined,
-            node_ip: typeof w.node_ip === 'string' ? w.node_ip : '',
-            cwd: normalizeProjectPath(typeof w.cwd === 'string' ? w.cwd : '~'),
-            pinned: w.pinned === true ? true : undefined,
-            layout,
-            createdAt: typeof w.createdAt === 'number' ? w.createdAt : Date.now(),
-            updatedAt: typeof w.updatedAt === 'number' ? w.updatedAt : Date.now(),
-          }
-          workspaceOrder.push(wid)
-        }
+        const hydrated = sanitizeWorkspacesPayload(
+          d.workspaces,
+          d.workspaceOrder,
+          d.activeWorkspaceId,
+          bump,
+        )
         seq = maxNum + 1
-        if (workspaceOrder.length > 0) {
-          const activeId =
-            typeof d.activeWorkspaceId === 'string' && workspaces[d.activeWorkspaceId]
-              ? d.activeWorkspaceId
-              : workspaceOrder[0]
+        if (hydrated) {
+          const { workspaces, workspaceOrder, activeWorkspaceId: activeId } = hydrated
           const active = workspaces[activeId]
           const mainMode: MainShellMode = d.mainMode === 'overview' ? 'overview' : 'workbench'
           return {
@@ -577,8 +605,11 @@ function save(opts?: { skipServerSync?: boolean }) {
   }
 }
 
-// Keep keybinding overrides synced with /api/kore/layout automatically
+// Keep keybinding overrides & terminal theme changes synced with /api/kore/layout automatically
 keybindingsStore.onUserOverridesChange(() => {
+  scheduleServerLayoutSync()
+})
+rexTermSettings.onThemeIdChange(() => {
   scheduleServerLayoutSync()
 })
 
@@ -768,12 +799,20 @@ function cleanupClosedEphemeralTabs(
   overrideActiveId?: string,
   overrideActiveTabs?: Record<string, PaneTab>,
 ): void {
+  const now = Date.now()
+  pruneExpiredUndoProtected(now)
   const stillOpen = collectAllOpenSessionKeys(workspaces, overrideActiveId, overrideActiveTabs)
   const killed = new Set<string>()
   for (const t of removed) {
     if (t.kind !== 'terminal' || !t.ephemeral) continue
     const key = `${t.node_ip}/${t.name}`
     if (stillOpen.has(key) || killed.has(key)) continue
+    const undoExp = undoProtectedSessions.get(key)
+    if (undoExp && undoExp > now) {
+      // Soft-closed with active Undo-Close grace window: keep PTY alive in PtyDaemon hold buffer
+      continue
+    }
+    undoProtectedSessions.delete(key)
     killed.add(key)
     protectedSessions.delete(key)
     void kPost('stop', { node_ip: t.node_ip, name: t.name }).catch(() => {
@@ -1661,6 +1700,32 @@ export const paneStore = {
     protectedSessions.set(`${nodeIp}/${fullName}`, Date.now() + ttlMs)
   },
 
+  markUndoProtected(nodeIp: string, name: string, graceSecs: number): void {
+    if (!nodeIp || !name || graceSecs <= 0) return
+    pruneExpiredUndoProtected()
+    undoProtectedSessions.set(`${nodeIp}/${name}`, Date.now() + Math.max(1, graceSecs) * 1000)
+  },
+
+  clearUndoProtected(nodeIp: string, name: string): void {
+    if (!nodeIp || !name) return
+    undoProtectedSessions.delete(`${nodeIp}/${name}`)
+  },
+
+  isUndoProtected(nodeIp: string, name: string): boolean {
+    const key = `${nodeIp}/${name}`
+    const exp = undoProtectedSessions.get(key)
+    if (!exp) return false
+    if (exp <= Date.now()) {
+      undoProtectedSessions.delete(key)
+      return false
+    }
+    return true
+  },
+
+  scheduleLayoutSync(): void {
+    scheduleServerLayoutSync()
+  },
+
   /**
    * Synchronize all workspaces with the latest live cluster roster:
    * 1) Prunes killed sessions across EVERY workspace (respecting protectedSessions).
@@ -1676,6 +1741,7 @@ export const paneStore = {
     nodes: Record<string, NodeView>,
   ): void {
     const now = Date.now()
+    pruneExpiredUndoProtected(now)
     const byKey = new Map<string, Session>()
     for (const s of sessions) byKey.set(`${s.node_ip}/${s.name}`, s)
 
@@ -1989,11 +2055,15 @@ export const paneStore = {
   toggleHostPaused(nodeIp: string): boolean {
     if (!nodeIp) return false
     const exists = state.pausedHosts.includes(nodeIp)
+    const nextPaused = !exists
     const next = exists
       ? state.pausedHosts.filter((ip) => ip !== nodeIp)
       : [...state.pausedHosts, nodeIp]
     commit({ ...state, pausedHosts: next }, { skipSyncActive: true })
-    return !exists
+    void kHostPause(nodeIp, nextPaused ? 'suspend' : 'resume').catch(() => {
+      /* older v2 server without /api/kore/host/pause */
+    })
+    return nextPaused
   },
 
   isHostPaused(nodeIp: string): boolean {
@@ -2290,6 +2360,34 @@ export const paneStore = {
     applyingRemoteLayout = true
     try {
       const nextPatch: Partial<PaneState> = {}
+      if (payload.workspaces && typeof payload.workspaces === 'object') {
+        let maxNum = seq
+        const bump = (id: string) => {
+          const m = /(\d+)$/.exec(id)
+          if (m) {
+            const n = parseInt(m[1], 10)
+            if (n > maxNum) maxNum = n
+          }
+        }
+        const hydrated = sanitizeWorkspacesPayload(
+          payload.workspaces,
+          payload.workspaceOrder,
+          payload.activeWorkspaceId,
+          bump,
+        )
+        if (hydrated) {
+          seq = Math.max(seq, maxNum + 1)
+          const activeWs = hydrated.workspaces[hydrated.activeWorkspaceId]
+          nextPatch.workspaces = hydrated.workspaces
+          nextPatch.workspaceOrder = hydrated.workspaceOrder
+          nextPatch.activeWorkspaceId = hydrated.activeWorkspaceId
+          nextPatch.root = activeWs.layout.root
+          nextPatch.groups = activeWs.layout.groups
+          nextPatch.tabs = activeWs.layout.tabs
+          nextPatch.focusedGroupId = activeWs.layout.focusedGroupId
+          nextPatch.zoomedGroupId = activeWs.layout.zoomedGroupId
+        }
+      }
       if (payload.dockPosition && VALID_DOCKS.has(payload.dockPosition)) {
         nextPatch.dockPosition = payload.dockPosition
       }
@@ -2316,8 +2414,12 @@ export const paneStore = {
           rexTermSettings.themeIdSet(payload.themeId)
         }
       }
-      if (payload.keybindings && typeof payload.keybindings === 'object') {
-        keybindingsStore.hydrateUserOverrides(payload.keybindings)
+      if (payload.keybindings && typeof payload.keybindings === 'object' && !Array.isArray(payload.keybindings)) {
+        const cleanBindings: Record<string, string> = {}
+        for (const [k, v] of Object.entries(payload.keybindings)) {
+          if (typeof v === 'string') cleanBindings[k] = v
+        }
+        keybindingsStore.setServerOverrides(cleanBindings)
       }
       if (Object.keys(nextPatch).length > 0) {
         commit({ ...state, ...nextPatch }, { skipSyncActive: true, skipServerSync: true })

@@ -21,6 +21,7 @@ import http.client
 import json
 import os
 import re
+import secrets
 import shlex
 import socket
 import ssl
@@ -207,17 +208,28 @@ def parse_ssh_config(path: str = "~/.ssh/config") -> dict[str, SshHostConfig]:
     return {alias: _resolve_options_for_alias(alias, blocks) for alias in concrete_aliases}
 
 
+def _validate_no_ctrl(val: str, field_name: str) -> str:
+    s = str(val or "")
+    if any(ch in s for ch in ("\r", "\n", "\x00")):
+        raise ValueError(f"{field_name} must not contain CR, LF, or NUL bytes")
+    return s
+
+
 def parse_ssh_uri(ssh_uri: str) -> tuple[str, str, int | None, str]:
     """Parse `ssh://[USER@]HOST[:PORT][/SOCKET]` or bare `[USER@]HOST` into (user, host, port, sock)."""
     raw = (ssh_uri or "").strip()
     if not raw:
         raise ValueError("empty ssh target")
+    if any(ch in raw for ch in ("\r", "\n", "\x00")):
+        raise ValueError(f"invalid ssh target: {ssh_uri!r}")
     if raw.startswith("ssh://"):
         m = _SSH_URI_RE.match(raw)
         if not m:
             raise ValueError(f"invalid ssh URI: {ssh_uri!r}")
         user = m.group("user") or ""
         host = m.group("host").strip("[]")
+        if not host or host.startswith("-") or user.startswith("-"):
+            raise ValueError(f"invalid ssh URI (leading '-' rejected): {ssh_uri!r}")
         port_s = m.group("port")
         port = int(port_s) if port_s else None
         if port is not None and not (1 <= port <= 65535):
@@ -235,7 +247,7 @@ def parse_ssh_uri(ssh_uri: str) -> tuple[str, str, int | None, str]:
         if p.isdigit():
             rest = h
             port = int(p)
-    if not rest or rest.startswith("-"):
+    if not rest or rest.startswith("-") or user.startswith("-"):
         raise ValueError(f"invalid ssh target: {ssh_uri!r}")
     return user, rest, port, ""
 
@@ -317,6 +329,8 @@ def build_ssh_command(
             "-o", "ControlPath=none",
         ])
 
+    if cfg.hostname.startswith("-") or cfg.user.startswith("-") or cfg.proxy_jump.startswith("-"):
+        raise ValueError("ssh host/user/proxy_jump must not start with '-'")
     if cfg.proxy_jump:
         cmd.extend(["-J", cfg.proxy_jump])
     if cfg.proxy_command:
@@ -327,7 +341,7 @@ def build_ssh_command(
         cmd.extend(["-i", ident])
 
     target = f"{cfg.user}@{cfg.hostname}" if cfg.user else cfg.hostname
-    cmd.append(target)
+    cmd.extend(["--", target])
     if remote_cmd:
         cmd.append(remote_cmd)
     return cmd
@@ -395,7 +409,11 @@ def build_bootstrap_plan(
 
     Token value is kept redacted in preview strings (never printed verbatim in logs/UI).
     """
+    _validate_no_ctrl(server_url, "server_url")
+    _validate_no_ctrl(agent_token, "agent_token")
     cfg = resolve_ssh_host(ssh_uri)
+    if cfg.hostname.startswith("-") or cfg.user.startswith("-"):
+        raise ValueError("ssh host/user must not start with '-'")
     target = f"{cfg.user}@{cfg.hostname}" if cfg.user else cfg.hostname
     q_url = shlex.quote(server_url)
     rev_flag = " --reverse" if reverse else ""
@@ -403,15 +421,15 @@ def build_bootstrap_plan(
 
     steps: list[str] = [
         "python3 -c 'import sys; assert sys.version_info >= (3, 8), sys.version; print(sys.version.split()[0])'",
-        "mkdir -p \"$HOME/.local/share/kore\" \"$HOME/.kore\" \"$HOME/.config/systemd/user\" && chmod 700 \"$HOME/.kore\"",
+        "mkdir -p \"$HOME/.local/share/kore\" \"$HOME/.kore\" \"$HOME/.kore/staging\" \"$HOME/.config/systemd/user\" && chmod 700 \"$HOME/.kore\" \"$HOME/.kore/staging\"",
     ]
     if offline_tarball:
         tb_name = os.path.basename(offline_tarball)
         steps.append(
-            f"# upload local offline tarball {shlex.quote(offline_tarball)} -> {target}:/tmp/{shlex.quote(tb_name)}"
+            f"# upload local offline tarball {shlex.quote(offline_tarball)} -> {target}:~/.kore/staging/{shlex.quote(tb_name)} (mode 0700 dir)"
         )
         steps.append(
-            f"tar -xzf /tmp/{shlex.quote(tb_name)} -C \"$HOME/.local/share/kore\" && rm -f /tmp/{shlex.quote(tb_name)}"
+            f"tar -xzf \"$HOME/.kore/staging/{shlex.quote(tb_name)}\" -C \"$HOME/.local/share/kore\" && rm -f \"$HOME/.kore/staging/{shlex.quote(tb_name)}\""
         )
     else:
         steps.append(
@@ -429,7 +447,7 @@ def build_bootstrap_plan(
         "systemctl --user daemon-reload && systemctl --user enable --now kore-agent.service && "
         "(loginctl enable-linger \"$USER\" 2>/dev/null || true); "
         f"else nohup env KORE_BRIDGE_URL={q_url} KORE_AGENT_REVERSE={'1' if reverse else '0'} "
-        f"python3 \"$HOME/.local/share/kore/kore/kore-agent.py\"{rev_flag} >/tmp/kore-agent.log 2>&1 & fi"
+        f"python3 \"$HOME/.local/share/kore/kore/kore-agent.py\"{rev_flag} >\"$HOME/.kore/agent.log\" 2>&1 & fi"
     )
     return steps
 
@@ -447,7 +465,11 @@ def bootstrap_remote_host(
     mfa_timeout_s: int = 300,
 ) -> dict[str, Any]:
     """Bootstrap a remote host over `ssh://` (or preview commands when `dry_run=True`)."""
+    _validate_no_ctrl(server_url, "server_url")
+    _validate_no_ctrl(agent_token, "agent_token")
     cfg = resolve_ssh_host(ssh_uri, config_path=config_path)
+    if cfg.hostname.startswith("-") or cfg.user.startswith("-") or cfg.proxy_jump.startswith("-"):
+        raise ValueError("ssh host/user/proxy_jump must not start with '-'")
     ctl_sock = short_control_socket(cfg.alias, runtime_dir or tempfile.gettempdir())
     commands = build_bootstrap_plan(
         ssh_uri,
@@ -470,10 +492,26 @@ def bootstrap_remote_host(
             "systemd_unit": unit_text,
         }
 
+    stage_rel = ""
     if offline_tarball:
         if not os.path.isfile(offline_tarball):
             return {"ok": False, "error": f"offline tarball not found: {offline_tarball}"}
         tb_name = os.path.basename(offline_tarball)
+        if not tb_name or tb_name.startswith("-") or any(c in tb_name for c in "\r\n\x00/"):
+            return {"ok": False, "error": f"invalid tarball filename: {tb_name!r}"}
+        stage_tag = f"stage-{secrets.token_hex(8)}"
+        stage_rel = f".kore/staging/{stage_tag}"
+        # Create private 0700 staging directory under $HOME before scp upload
+        mkdir_cmd = build_ssh_command(
+            ssh_uri,
+            config_path=config_path,
+            runtime_dir=runtime_dir,
+            remote_cmd=f'umask 077 && mkdir -p "$HOME/.kore" "$HOME/{stage_rel}" && chmod 700 "$HOME/.kore" "$HOME/.kore/staging" "$HOME/{stage_rel}"',
+        )
+        r_mk = subprocess.run(mkdir_cmd, capture_output=True, text=True, timeout=mfa_timeout_s)
+        if r_mk.returncode != 0:
+            return {"ok": False, "error": f"remote staging dir creation failed: {r_mk.stderr.strip() or r_mk.stdout.strip()}"}
+
         target = f"{cfg.user}@{cfg.hostname}" if cfg.user else cfg.hostname
         scp_cmd = [
             "scp",
@@ -485,12 +523,25 @@ def bootstrap_remote_host(
             scp_cmd.extend(["-P", str(cfg.port)])
         if cfg.proxy_jump:
             scp_cmd.extend(["-J", cfg.proxy_jump])
+        if cfg.proxy_command:
+            scp_cmd.extend(["-o", f"ProxyCommand={cfg.proxy_command}"])
         for ident in cfg.identity_files:
             scp_cmd.extend(["-i", ident])
-        scp_cmd.extend([offline_tarball, f"{target}:/tmp/{tb_name}"])
+        scp_cmd.extend(["--", offline_tarball, f"{target}:{stage_rel}/{tb_name}"])
         r_scp = subprocess.run(scp_cmd, capture_output=True, text=True, timeout=mfa_timeout_s)
         if r_scp.returncode != 0:
             return {"ok": False, "error": f"scp tarball failed: {r_scp.stderr.strip() or r_scp.stdout.strip()}"}
+
+    # Randomized heredoc delimiters + shlex.quote values prevent heredoc breakout & shell injection
+    env_eof = f"KORE_ENV_EOF_{secrets.token_hex(8)}"
+    unit_eof = f"KORE_UNIT_EOF_{secrets.token_hex(8)}"
+    q_url = shlex.quote(server_url)
+    q_tok = shlex.quote(agent_token)
+    extract_step = (
+        f'tar -xzf "$HOME/{stage_rel}/{shlex.quote(os.path.basename(offline_tarball))}" -C "$HOME/.local/share/kore" '
+        f'&& rm -rf "$HOME/{stage_rel}"'
+        if offline_tarball and stage_rel else "true"
+    )
 
     # Run bootstrap script via stdin (avoids putting agent_token in remote argv / ps output!)
     remote_script = "\n".join([
@@ -498,27 +549,23 @@ def bootstrap_remote_host(
         "python3 -c 'import sys; assert sys.version_info >= (3, 8)'",
         'mkdir -p "$HOME/.local/share/kore" "$HOME/.kore" "$HOME/.config/systemd/user"',
         'chmod 700 "$HOME/.kore"',
-        (
-            f'tar -xzf /tmp/{shlex.quote(os.path.basename(offline_tarball))} -C "$HOME/.local/share/kore" '
-            f'&& rm -f /tmp/{shlex.quote(os.path.basename(offline_tarball))}'
-            if offline_tarball else "true"
-        ),
+        extract_step,
         "umask 077",
-        "cat > \"$HOME/.kore/agent.env\" <<'KORE_ENV_EOF'",
-        f"KORE_BRIDGE_URL={server_url}",
-        f"KORE_AGENT_TOKEN={agent_token}",
+        f'cat > "$HOME/.kore/agent.env" <<\'{env_eof}\'',
+        f"KORE_BRIDGE_URL={q_url}",
+        f"KORE_AGENT_TOKEN={q_tok}",
         f"KORE_AGENT_REVERSE={'1' if reverse else '0'}",
-        "KORE_ENV_EOF",
-        "cat > \"$HOME/.config/systemd/user/kore-agent.service\" <<'KORE_UNIT_EOF'",
+        env_eof,
+        f'cat > "$HOME/.config/systemd/user/kore-agent.service" <<\'{unit_eof}\'',
         unit_text.rstrip("\n"),
-        "KORE_UNIT_EOF",
+        unit_eof,
         "if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then",
         "  systemctl --user daemon-reload",
         "  systemctl --user enable --now kore-agent.service",
         '  loginctl enable-linger "$USER" 2>/dev/null || true',
         "else",
         '  set -a; . "$HOME/.kore/agent.env"; set +a',
-        f'  nohup python3 "$HOME/.local/share/kore/kore/kore-agent.py"{" --reverse" if reverse else ""} >/tmp/kore-agent.log 2>&1 &',
+        f'  nohup python3 "$HOME/.local/share/kore/kore/kore-agent.py"{" --reverse" if reverse else ""} >"$HOME/.kore/agent.log" 2>&1 &',
         "fi",
         "echo KORE_BOOTSTRAP_OK",
     ]) + "\n"
@@ -690,18 +737,44 @@ class HostRegistry:
         self._lock = threading.RLock()
         self._hosts: dict[str, HostEntry] = {}
         self._suspended_ips: set[str] = set()
+        self._mtime_ns: int = -1
+        self._size: int = -1
         self._load()
+
+    def _reload_if_changed_locked(self) -> None:
+        """Auto-reload `hosts.json` if another process updated or removed it (mtime_ns / size check)."""
+        if not self.path:
+            return
+        try:
+            st = os.stat(self.path)
+        except FileNotFoundError:
+            if self._mtime_ns != -1:
+                self._hosts.clear()
+                self._suspended_ips.clear()
+                self._mtime_ns = -1
+                self._size = -1
+            return
+        except OSError:
+            return
+        if st.st_mtime_ns != self._mtime_ns or st.st_size != self._size:
+            self._load()
 
     def _load(self) -> None:
         if not self.path or not os.path.isfile(self.path):
+            self._hosts.clear()
+            self._suspended_ips.clear()
+            self._mtime_ns = -1
+            self._size = -1
             return
         try:
+            st = os.stat(self.path)
             with open(self.path, encoding="utf-8") as fh:
                 data = json.load(fh)
         except (OSError, ValueError):
             return
         if not isinstance(data, dict):
             return
+        new_hosts: dict[str, HostEntry] = {}
         hosts = data.get("hosts")
         if isinstance(hosts, dict):
             for k, v in hosts.items():
@@ -709,10 +782,13 @@ class HostRegistry:
                     ent = HostEntry.from_dict(v)
                     if not ent.alias:
                         ent.alias = str(k)
-                    self._hosts[ent.alias] = ent
+                    new_hosts[ent.alias] = ent
         susp = data.get("suspended_nodes")
-        if isinstance(susp, list):
-            self._suspended_ips = {str(x).strip() for x in susp if str(x).strip()}
+        new_susp = {str(x).strip() for x in susp if str(x).strip()} if isinstance(susp, list) else set()
+        self._hosts = new_hosts
+        self._suspended_ips = new_susp
+        self._mtime_ns = st.st_mtime_ns
+        self._size = st.st_size
 
     def _save(self) -> None:
         if not self.path:
@@ -726,6 +802,12 @@ class HostRegistry:
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=2)
         os.replace(tmp, self.path)
+        try:
+            st = os.stat(self.path)
+            self._mtime_ns = st.st_mtime_ns
+            self._size = st.st_size
+        except OSError:
+            pass
 
     def put_host(
         self,
@@ -740,6 +822,7 @@ class HostRegistry:
         if not clean_alias:
             raise ValueError("alias required")
         with self._lock:
+            self._reload_if_changed_locked()
             prev = self._hosts.get(clean_alias)
             ent = HostEntry(
                 alias=clean_alias,
@@ -761,6 +844,7 @@ class HostRegistry:
 
     def remove_host(self, alias: str) -> bool:
         with self._lock:
+            self._reload_if_changed_locked()
             ent = self._hosts.pop(alias, None)
             if ent is None:
                 return False
@@ -775,6 +859,7 @@ class HostRegistry:
         if not clean:
             return False
         with self._lock:
+            self._reload_if_changed_locked()
             changed = False
             if clean in self._hosts:
                 ent = self._hosts[clean]
@@ -801,6 +886,7 @@ class HostRegistry:
         if not clean:
             return False
         with self._lock:
+            self._reload_if_changed_locked()
             changed = False
             if clean in self._hosts:
                 ent = self._hosts[clean]
@@ -828,6 +914,7 @@ class HostRegistry:
         if not clean:
             return False
         with self._lock:
+            self._reload_if_changed_locked()
             if clean in self._suspended_ips:
                 return True
             ent = self._hosts.get(clean)
@@ -846,6 +933,7 @@ class HostRegistry:
         `note = "Same server as <primary>"`.
         """
         with self._lock:
+            self._reload_if_changed_locked()
             seen_sid: dict[str, str] = {}
             out: list[dict[str, Any]] = []
             for alias in sorted(self._hosts):
@@ -866,6 +954,7 @@ class HostRegistry:
     def active_targets(self) -> list[HostEntry]:
         """Return non-suspended, deduplicated primary hosts."""
         with self._lock:
+            self._reload_if_changed_locked()
             seen_sid: set[str] = set()
             result: list[HostEntry] = []
             for alias in sorted(self._hosts):
@@ -887,6 +976,7 @@ class HostRegistry:
         probe_fn: Callable[[str, float], tuple[bool, str]] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
+            self._reload_if_changed_locked()
             ent = self._hosts.get(alias)
             if ent is None:
                 return {"ok": False, "error": f"unknown host {alias!r}"}

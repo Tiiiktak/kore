@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 import errno
 import fcntl
 import json
@@ -81,12 +82,21 @@ except ModuleNotFoundError:
         runtime_dir as _default_kore_runtime_dir,
     )
 
-from kore.protocols.binary_wire import encode_ghostsnp, encode_snapshot
-from kore.protocols.entity_ids import EntityRegistry
+from kore.protocols.binary_wire import (
+    MODE_CANONICAL_ECHO,
+    MODE_CURSOR_VISIBLE,
+    encode_ghostsnp,
+    encode_snapshot,
+)
+from kore.protocols.entity_ids import DEFAULT_BLOCK_REGISTRY, EntityRegistry
 from kore.protocols.machine_id import resolve_sharded_state_dir
 from kore.protocols.osc7501 import Osc7501Tracker
 from kore.protocols.osc7577 import (
+    BUILTIN_TRUST_RULES,
     Osc7577Tracker,
+    ResumeIntent,
+    ResumeTrustRule,
+    evaluate_resume_trust,
     generate_osc7577_token,
     read_pid_start_ticks,
 )
@@ -99,6 +109,7 @@ DEFAULT_OWNERSHIP_GRACE_S = 60.0
 DEFAULT_UNDOABLE_SECS = 60
 MAX_UNDOABLE_SECS = 600
 DEFAULT_STREAM_OUTBUF_MAX = 8 * 1024 * 1024
+MAX_CLIENT_INBUF_BYTES = 4 * 1024 * 1024
 CLIENT_BACKPRESSURE_WATERMARK = 512 * 1024
 CLIENT_BACKPRESSURE_LOW_WATER = 256 * 1024
 DEFAULT_VT_REPLY_MAX_BYTES = 65536
@@ -107,8 +118,33 @@ QUIET_PTY_IDLE_S = 2.0
 DEFAULT_BLOB_TTL_S = 300.0
 DEFAULT_CELL_WIDTH_PX = 8
 DEFAULT_CELL_HEIGHT_PX = 16
-DEFAULT_KITTY_MAX_RAW_BYTES = 32 * 1024 * 1024
+DEFAULT_KITTY_MAX_RAW_BYTES = 8 * 1024 * 1024
+MAX_PENDING_KITTY_JOBS = 16
 MAX_UNIX_SOCK_PATH = 104
+
+_KITTY_FORBIDDEN_COMPONENTS: frozenset[str] = frozenset(
+    {
+        ".ssh",
+        ".aws",
+        ".kore",
+        ".gnupg",
+        ".kube",
+        ".docker",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        ".git-credentials",
+    }
+)
+_KITTY_FORBIDDEN_PREFIXES: tuple[str, ...] = (
+    "/proc",
+    "/etc",
+    "/sys",
+    "/run/secrets",
+    "/var/run",
+)
+_KITTY_EXECUTOR_LOCK = threading.Lock()
+_KITTY_EXECUTOR: ThreadPoolExecutor | None = None
 
 _ANSI_STRIP_RE = re.compile(
     r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])"
@@ -123,11 +159,127 @@ _EV_KIND_EXIT = 3
 _PAGE_EV_HDR = struct.Struct("!QBdHHiHI")
 
 
+def _unix_socket_listening(sock_path: str) -> bool:
+    """Return True if *sock_path* is an actively listening Unix domain socket."""
+    try:
+        st = os.stat(sock_path)
+    except OSError:
+        return False
+    if not stat.S_ISSOCK(st.st_mode):
+        return False
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(0.2)
+    try:
+        sock.connect(sock_path)
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def default_pty_socket_path(runtime_dir: str | None = None) -> str:
+    """Return the canonical PtyDaemon Unix socket path (eliminating runtime_dir split-brain).
+
+    Always resolves to ``<base>/pty/daemon.sock`` where ``<base>`` is *runtime_dir*
+    if given, else ``$KORE_RUNTIME_DIR`` or ``/tmp/kore-<uid>``. Idempotent if
+    *runtime_dir* already ends with ``pty``. If a legacy daemon is already listening
+    at ``<base>/daemon.sock`` (and not at ``<base>/pty/daemon.sock``), preserves
+    compatibility by returning the active legacy socket path.
+    """
+    base = (
+        os.path.abspath(os.path.expanduser(runtime_dir))
+        if runtime_dir
+        else os.path.abspath(_default_kore_runtime_dir())
+    )
+    if os.path.basename(os.path.normpath(base)) == "pty":
+        return os.path.join(base, "daemon.sock")
+    canonical = os.path.join(base, "pty", "daemon.sock")
+    legacy = os.path.join(base, "daemon.sock")
+    if not _unix_socket_listening(canonical) and _unix_socket_listening(legacy):
+        return legacy
+    return canonical
+
+
 def pty_runtime_dir(runtime_dir: str | None = None) -> str:
-    """Resolve the host-local runtime directory for the PTY daemon."""
+    """Resolve the canonical host-local runtime directory for the PTY daemon."""
+    return os.path.dirname(default_pty_socket_path(runtime_dir))
+
+
+def default_pty_state_dir(
+    state_dir: str | None = None,
+    *,
+    runtime_dir: str | None = None,
+    mounts_path: str = "/proc/mounts",
+) -> str:
+    """Resolve persistent state directory with automatic machine-ID sharding (REX-10).
+
+    - Explicit *state_dir*, ``$KORE_PTY_STATE_DIR``, or ``$KORE_STATE_HOME`` is always
+      passed through ``resolve_sharded_state_dir``.
+    - When using the default runtime directory without ``$KORE_RUNTIME_DIR`` isolation,
+      defaults to ``resolve_sharded_state_dir("~/.kore")`` so snapshots/entities survive
+      host reboots while safely sharding on GPFS/NFS.
+    - When an explicit custom *runtime_dir* or ``$KORE_RUNTIME_DIR`` is provided without
+      a separate state dir (e.g. isolated tests), keeps state isolated inside that dir.
+    """
+    if state_dir:
+        return resolve_sharded_state_dir(state_dir, mounts_path=mounts_path)
+    env_state = (
+        os.environ.get("KORE_PTY_STATE_DIR", "").strip()
+        or os.environ.get("KORE_STATE_HOME", "").strip()
+    )
+    if env_state:
+        return resolve_sharded_state_dir(env_state, mounts_path=mounts_path)
+
+    env_rt = os.environ.get("KORE_RUNTIME_DIR", "").strip()
+    default_rt = os.path.abspath(_default_kore_runtime_dir())
     if runtime_dir:
-        return os.path.abspath(runtime_dir)
-    return os.path.join(_default_kore_runtime_dir(), "pty")
+        norm_in = os.path.abspath(os.path.expanduser(runtime_dir))
+        default_pty_rt = os.path.join(default_rt, "pty")
+        if norm_in not in (default_rt, default_pty_rt):
+            return resolve_sharded_state_dir(pty_runtime_dir(norm_in), mounts_path=mounts_path)
+    if env_rt:
+        return resolve_sharded_state_dir(
+            os.path.join(os.path.abspath(os.path.expanduser(env_rt)), "state"),
+            mounts_path=mounts_path,
+        )
+    return resolve_sharded_state_dir(os.path.expanduser("~/.kore"), mounts_path=mounts_path)
+
+
+def default_entity_registry_path(
+    state_dir: str | None = None,
+    *,
+    runtime_dir: str | None = None,
+    mounts_path: str = "/proc/mounts",
+) -> str:
+    """Canonical path to ``entities.json`` shared between ``PtyDaemon`` and ``BackendRouter``."""
+    return os.path.join(
+        default_pty_state_dir(state_dir, runtime_dir=runtime_dir, mounts_path=mounts_path),
+        "entities.json",
+    )
+
+
+def probe_pty_mode_bits(fd: int | None) -> int:
+    """Probe live terminal mode bits from a PTY fd.
+
+    Bit 5 (``0x20``, ``MODE_CANONICAL_ECHO``) is set iff both ``ICANON`` and
+    ``ECHO`` are enabled in the PTY's termios ``lflag`` (password prompts clear
+    ``ECHO``; raw/full-screen TUIs clear ``ICANON``).
+    """
+    bits = MODE_CURSOR_VISIBLE
+    if fd is None or fd < 0:
+        return bits
+    try:
+        attrs = termios.tcgetattr(fd)
+        lflag = int(attrs[3])
+        if (lflag & termios.ICANON) and (lflag & termios.ECHO):
+            bits |= MODE_CANONICAL_ECHO
+    except (termios.error, OSError, ValueError):
+        pass
+    return bits
 
 
 def _set_winsize(
@@ -602,6 +754,22 @@ class EventRing:
             return self.tail_text(lines=100000, ansi=ansi, max_bytes=max_bytes)
         return self.tail_text(lines=lines, ansi=ansi, max_bytes=max_bytes)
 
+    def split_viewport_scrollback(
+        self,
+        rows: int,
+        *,
+        max_scrollback_bytes: int = 4 * 1024 * 1024,
+    ) -> tuple[bytes, bytes]:
+        """Split buffered output into ``(viewport_bytes, scrollback_bytes)`` on newline boundary."""
+        total_raw = self._collect_trailing_bytes(max(8192, int(max_scrollback_bytes)))
+        if not total_raw:
+            return b"", b""
+        want_lines = max(1, int(rows or 36))
+        parts = total_raw.splitlines(keepends=True)
+        if len(parts) <= want_lines:
+            return total_raw, b""
+        return b"".join(parts[-want_lines:]), b"".join(parts[:-want_lines])
+
     def build_viewport_first_snapshot(
         self,
         cols: int,
@@ -615,20 +783,9 @@ class EventRing:
         fmt: str = "wire",
     ) -> bytes:
         """Build a viewport-first binary snapshot (live viewport bytes BEFORE scrollback)."""
-        total_raw = self._collect_trailing_bytes(max(8192, int(max_scrollback_bytes)))
-        if not total_raw:
-            viewport = b""
-            scrollback = b""
-        else:
-            # Split cleanly on newline boundary so viewport holds last `rows` lines.
-            want_lines = max(1, int(rows or 36))
-            parts = total_raw.splitlines(keepends=True)
-            if len(parts) <= want_lines:
-                viewport = total_raw
-                scrollback = b""
-            else:
-                viewport = b"".join(parts[-want_lines:])
-                scrollback = b"".join(parts[:-want_lines])
+        viewport, scrollback = self.split_viewport_scrollback(
+            rows, max_scrollback_bytes=max_scrollback_bytes
+        )
 
         if fmt == "ghostsnp":
             return encode_ghostsnp(
@@ -736,6 +893,10 @@ class MetaEventCoalescer:
             self.coalesced_count += 1
         self._pending[kind] = payload
         return None
+
+    def cancel(self, kind: str) -> None:
+        """Drop any pending coalesced event of *kind* (e.g. before immediate broadcast)."""
+        self._pending.pop(kind, None)
 
     def flush_due(self, *, now: float | None = None) -> list[dict[str, Any]]:
         if not self._pending:
@@ -984,12 +1145,120 @@ class BlockOwnershipQueue:
 # ===================================================================== REX-11 Kitty Graphics Rewriter
 
 
+def _get_kitty_executor() -> ThreadPoolExecutor:
+    global _KITTY_EXECUTOR
+    with _KITTY_EXECUTOR_LOCK:
+        if _KITTY_EXECUTOR is None:
+            _KITTY_EXECUTOR = ThreadPoolExecutor(
+                max_workers=2, thread_name_prefix="kore-kitty"
+            )
+        return _KITTY_EXECUTOR
+
+
+def _default_kitty_allowed_roots() -> tuple[str, ...]:
+    """Return safe temp/image directories allowed for Kitty ``t=f`` reads."""
+    candidates: list[str] = ["/tmp", tempfile.gettempdir()]
+    tmpdir = os.environ.get("TMPDIR", "").strip()
+    if tmpdir:
+        candidates.append(tmpdir)
+    home = os.path.expanduser("~")
+    xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip() or os.path.join(home, ".cache")
+    xdg_pics = os.environ.get("XDG_PICTURES_DIR", "").strip() or os.path.join(home, "Pictures")
+    candidates.extend([xdg_cache, xdg_pics])
+    seen: list[str] = []
+    for raw in candidates:
+        if not raw:
+            continue
+        p = os.path.realpath(raw) if os.path.exists(raw) else os.path.abspath(raw)
+        if p == "/":
+            continue
+        if p not in seen:
+            seen.append(p)
+    return tuple(seen)
+
+
+def _kitty_path_is_forbidden(path: str) -> bool:
+    """Return True if *path* hits a secret dir, system pseudo-FS, or KORE_FS_DENY."""
+    if not path or "\x00" in path:
+        return True
+    norm = os.path.normpath(path)
+    for pfx in _KITTY_FORBIDDEN_PREFIXES:
+        if norm == pfx or norm.startswith(pfx + "/"):
+            return True
+    parts = [p for p in norm.split("/") if p]
+    if any(p in _KITTY_FORBIDDEN_COMPONENTS for p in parts):
+        return True
+    deny_env = os.environ.get("KORE_FS_DENY", "").strip()
+    if deny_env:
+        for entry in deny_env.split(":"):
+            e = entry.strip()
+            if not e:
+                continue
+            real_e = os.path.realpath(os.path.expanduser(e)) if os.path.exists(os.path.expanduser(e)) else os.path.abspath(os.path.expanduser(e))
+            if norm == real_e or norm.startswith(real_e.rstrip("/") + "/"):
+                return True
+    return False
+
+
+def _has_image_magic(data: bytes) -> bool:
+    """Verify known image magic bytes (PNG, JPEG, GIF, WebP, BMP)."""
+    if len(data) < 4:
+        return False
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return True
+    if data.startswith(b"\xff\xd8\xff"):
+        return True
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return True
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return True
+    if data.startswith(b"BM") and len(data) >= 14:
+        return True
+    return False
+
+
+def _is_valid_kitty_image_payload(
+    raw_img: bytes, params: dict[str, str], max_bytes: int
+) -> bool:
+    """Validate that read bytes are a genuine image or exact-sized raw pixel buffer."""
+    if not raw_img or len(raw_img) > max_bytes:
+        return False
+    fmt = params.get("f", "").strip()
+    if fmt == "100":
+        return raw_img.startswith(b"\x89PNG\r\n\x1a\n")
+    if fmt in ("24", "32"):
+        if _has_image_magic(raw_img):
+            return True
+        if params.get("o", "").strip() == "z":
+            return False
+        s_raw = params.get("s", "").strip()
+        v_raw = params.get("v", "").strip()
+        if not (s_raw.isdigit() and v_raw.isdigit()):
+            return False
+        w, h = int(s_raw), int(v_raw)
+        if not (1 <= w <= 16384 and 1 <= h <= 16384):
+            return False
+        bpp = 3 if fmt == "24" else 4
+        expected = w * h * bpp
+        return 0 < expected <= max_bytes and len(raw_img) == expected
+    return _has_image_magic(raw_img)
+
+
 class KittyGraphicsRewriter:
     """Streaming Kitty graphics ``t=f`` / ``t=s`` -> inline zlib ``t=d`` rewriter (REX-11).
 
-    Safely reads local files or POSIX shared memory objects with strict path checks,
-    bounded size (bomb protection), and no SIGBUS-prone blind mmap, then emits
-    zlib-compressed chunked inline Kitty graphics sequences (``t=d,o=z``).
+    Security hardened:
+    - Restricts ``t=f`` strictly to safe temp/image directories (``/tmp``, ``$TMPDIR``,
+      user cache/pictures, or explicit ``allowed_roots``) and rejects secret/system
+      directories (``.ssh``, ``.aws``, ``.kore``, ``/proc``, ``/etc``, ``/sys``,
+      ``KORE_FS_DENY``).
+    - Opens the original path with ``O_RDONLY | O_NOFOLLOW`` BEFORE any stat/realpath
+      check, then verifies the opened fd's canonical path via ``/proc/self/fd/<fd>``
+      (eliminating symlink & intermediate-directory TOCTOU bypasses).
+    - Validates image magic bytes (PNG/JPEG/GIF/WebP/BMP) or exact raw pixel buffer
+      dimensions (``f=24``/``f=32`` with matching ``s*v*bpp``), capped at 8 MiB.
+    - Runs file read + zlib compression on a bounded worker thread so disk I/O never
+      blocks ``PtyDaemon``'s single-threaded selector loop.
     """
 
     def __init__(
@@ -998,10 +1267,29 @@ class KittyGraphicsRewriter:
         max_raw_bytes: int = DEFAULT_KITTY_MAX_RAW_BYTES,
         shm_root: str = "/dev/shm",
         chunk_b64_size: int = 4096,
+        allowed_roots: tuple[str, ...] | list[str] | None = None,
+        executor: ThreadPoolExecutor | None = None,
+        on_async_result: Callable[[bytes], None] | None = None,
+        io_timeout_s: float = 2.0,
+        max_pending_jobs: int = MAX_PENDING_KITTY_JOBS,
     ) -> None:
-        self.max_raw_bytes = max(1024, int(max_raw_bytes))
-        self.shm_root = os.path.realpath(shm_root) if os.path.exists(shm_root) else shm_root
+        self.max_raw_bytes = max(1024, min(DEFAULT_KITTY_MAX_RAW_BYTES, int(max_raw_bytes)))
+        self.shm_root = os.path.realpath(shm_root) if os.path.exists(shm_root) else os.path.abspath(shm_root)
         self.chunk_b64_size = max(256, int(chunk_b64_size))
+        if allowed_roots is not None:
+            self.allowed_roots: tuple[str, ...] = tuple(
+                os.path.realpath(r) if os.path.exists(r) else os.path.abspath(r)
+                for r in allowed_roots
+                if r
+            )
+        else:
+            self.allowed_roots = _default_kitty_allowed_roots()
+        self._executor = executor
+        self._on_async_result = on_async_result
+        self.io_timeout_s = max(0.1, float(io_timeout_s))
+        self.max_pending_jobs = max(1, int(max_pending_jobs))
+        self._jobs_lock = threading.Lock()
+        self._pending_jobs: int = 0
         self.rewritten_count: int = 0
         self.rejected_count: int = 0
         self._buf = bytearray()
@@ -1096,27 +1384,84 @@ class KittyGraphicsRewriter:
             self.rejected_count += 1
             return b""
 
-        if tx == "s":
-            # POSIX shm object name -> resolve strictly inside shm_root
+        is_shm = tx == "s"
+        if is_shm:
+            # POSIX shm object name -> strictly single filename inside shm_root (NO realpath before open!)
             name = target.lstrip("/")
-            if not name or "/" in name or name in (".", ".."):
+            if not name or "/" in name or "\\" in name or name in (".", ".."):
                 self.rejected_count += 1
                 return b""
-            full_path = os.path.realpath(os.path.join(self.shm_root, name))
-            if not full_path.startswith(self.shm_root.rstrip("/") + "/"):
-                self.rejected_count += 1
-                return b""
+            raw_open_path = os.path.join(self.shm_root, name)
         else:
-            if not os.path.isabs(target):
+            if not os.path.isabs(target) or "\\" in target:
                 self.rejected_count += 1
                 return b""
-            full_path = os.path.realpath(target)
+            # Reject explicit traversal segments and forbidden prefixes/components before touching disk
+            if ".." in target.split("/") or _kitty_path_is_forbidden(target):
+                self.rejected_count += 1
+                return b""
+            raw_open_path = target
 
-        # Safe bounded read (no blind mmap -> immune to shm-shrink SIGBUS & size bombs)
-        raw_img = self._safe_read_bounded(full_path, params)
-        if raw_img is None:
+        executor = self._executor or _get_kitty_executor()
+        if self._on_async_result is not None:
+            with self._jobs_lock:
+                if self._pending_jobs >= self.max_pending_jobs:
+                    self.rejected_count += 1
+                    return b""
+                self._pending_jobs += 1
+
+            def _run_async() -> None:
+                try:
+                    rebuilt = self._read_and_encode_worker(
+                        raw_open_path, params, order, is_shm=is_shm
+                    )
+                    if rebuilt:
+                        self.rewritten_count += 1
+                        assert self._on_async_result is not None
+                        self._on_async_result(rebuilt)
+                    else:
+                        self.rejected_count += 1
+                finally:
+                    with self._jobs_lock:
+                        self._pending_jobs = max(0, self._pending_jobs - 1)
+
+            try:
+                executor.submit(_run_async)
+            except RuntimeError:
+                with self._jobs_lock:
+                    self._pending_jobs = max(0, self._pending_jobs - 1)
+                self.rejected_count += 1
+            return b""
+
+        # Synchronous caller (e.g. standalone/unit tests): still execute I/O+zlib on bounded worker thread
+        try:
+            fut = executor.submit(
+                self._read_and_encode_worker, raw_open_path, params, order, is_shm=is_shm
+            )
+            rebuilt = fut.result(timeout=self.io_timeout_s)
+        except (FuturesTimeoutError, RuntimeError):
             self.rejected_count += 1
             return b""
+
+        if not rebuilt:
+            self.rejected_count += 1
+            return b""
+        self.rewritten_count += 1
+        return rebuilt
+
+    def _read_and_encode_worker(
+        self,
+        raw_open_path: str,
+        params: dict[str, str],
+        order: list[str],
+        *,
+        is_shm: bool,
+    ) -> bytes | None:
+        raw_img = self._safe_read_bounded(raw_open_path, params, is_shm=is_shm)
+        if raw_img is None:
+            return None
+        if not _is_valid_kitty_image_payload(raw_img, params, self.max_raw_bytes):
+            return None
 
         compressed = zlib.compress(raw_img, level=6)
         b64_data = base64.b64encode(compressed)
@@ -1143,17 +1488,51 @@ class KittyGraphicsRewriter:
                 rebuilt += b"\x1b_G" + head_ctrl + b",m=" + more + b";" + ch + b"\x1b\\"
             else:
                 rebuilt += b"\x1b_Gm=" + more + b";" + ch + b"\x1b\\"
-        self.rewritten_count += 1
         return bytes(rebuilt)
 
-    def _safe_read_bounded(self, path: str, params: dict[str, str]) -> bytes | None:
+    def _fd_path_allowed(self, fd: int, raw_open_path: str, st: os.stat_result, *, is_shm: bool) -> bool:
+        fd_path = ""
         try:
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            fd_path = os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            # Non-Linux fallback: verify lstat matches opened inode and is not a symlink
+            try:
+                lst = os.lstat(raw_open_path)
+            except OSError:
+                return False
+            if stat.S_ISLNK(lst.st_mode) or lst.st_ino != st.st_ino or lst.st_dev != st.st_dev:
+                return False
+            fd_path = os.path.realpath(raw_open_path)
+
+        if not fd_path or "\x00" in fd_path:
+            return False
+        if _kitty_path_is_forbidden(fd_path):
+            return False
+        if is_shm:
+            root = self.shm_root.rstrip("/") + "/"
+            return fd_path.startswith(root)
+        for root in self.allowed_roots:
+            pfx = root.rstrip("/") + "/"
+            if fd_path.startswith(pfx):
+                return True
+        return False
+
+    def _safe_read_bounded(
+        self, raw_open_path: str, params: dict[str, str], *, is_shm: bool = False
+    ) -> bytes | None:
+        # CRITICAL: Open with O_RDONLY | O_NOFOLLOW FIRST before any stat/realpath check!
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(raw_open_path, flags)
         except OSError:
             return None
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
+                return None
+            if not self._fd_path_allowed(fd, raw_open_path, st, is_shm=is_shm):
+                return None
+            if st.st_size > self.max_raw_bytes:
                 return None
             offset = 0
             if "O" in params and params["O"].isdigit():
@@ -1364,6 +1743,48 @@ class _PtySession:
         }
 
 
+@dataclass
+class _PendingKillJob:
+    """Non-blocking parallel session kill state tracked inside PtyDaemon selector loop."""
+
+    sessions: list[_PtySession]
+    results: dict[str, bool]
+    remove: bool
+    flush_snapshot: bool
+    deadline_mono: float
+    sigkill_sent: bool = False
+    kill_deadline_mono: float = 0.0
+    reply_conn: _ClientConn | None = None
+    reply_builder: Callable[[dict[str, bool]], dict[str, Any]] | None = None
+
+
+def _load_effective_device_policy() -> Any:
+    """Lazily load DevicePolicy (returns permissive fallback if multihost module unavailable)."""
+    try:
+        from kore.multihost.device_policy import load_device_policy
+
+        return load_device_policy()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _detect_kore_bin_dir(extra_env: dict[str, str] | None = None) -> str:
+    """Resolve KORE_BIN_DIR containing kore / kore-open executables."""
+    if isinstance(extra_env, dict):
+        cand = str(extra_env.get("KORE_BIN_DIR") or "").strip()
+        if cand:
+            return cand
+    env_cand = os.environ.get("KORE_BIN_DIR", "").strip()
+    if env_cand:
+        return env_cand
+    for exe in ("kore-open", "kore"):
+        found = shutil.which(exe)
+        if found:
+            return os.path.dirname(os.path.abspath(found))
+    py_bin = os.path.dirname(os.path.abspath(sys.executable or ""))
+    return py_bin or "/usr/local/bin"
+
+
 def _child_preexec() -> None:
     """Configure child session: reset signals and attach slave PTY as CTTY."""
     for sig in (signal.SIGPIPE, signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
@@ -1390,9 +1811,11 @@ class PtyDaemon:
         state_dir: str | None = None,
         mounts_path: str = "/proc/mounts",
         snapshot_debounce_s: float = 1.0,
+        restore_trust_rules: list[ResumeTrustRule] | None = None,
+        auto_restore_resume: bool | None = None,
     ) -> None:
-        self.runtime_dir = pty_runtime_dir(runtime_dir)
-        self.socket_path = os.path.join(self.runtime_dir, "daemon.sock")
+        self.socket_path = default_pty_socket_path(runtime_dir)
+        self.runtime_dir = os.path.dirname(self.socket_path)
         self.pid_path = os.path.join(self.runtime_dir, "daemon.pid")
         self.sessions_dir = os.path.join(self.runtime_dir, "sessions")
         if len(self.socket_path.encode("utf-8")) > MAX_UNIX_SOCK_PATH:
@@ -1409,13 +1832,19 @@ class PtyDaemon:
         # REX-10: Machine-ID sharded persistent state directory for NFS/GPFS safety
         self._state_base_dir = state_dir
         self._mounts_path = mounts_path
-        if state_dir:
-            self.state_dir = resolve_sharded_state_dir(state_dir, mounts_path=mounts_path)
-        else:
-            self.state_dir = self.runtime_dir
+        self.state_dir = default_pty_state_dir(
+            state_dir, runtime_dir=runtime_dir, mounts_path=mounts_path
+        )
         self.snapshot_path = os.path.join(self.state_dir, "snapshot.json")
         self.entities = EntityRegistry(os.path.join(self.state_dir, "entities.json"))
         self._restored_sessions: dict[str, dict[str, Any]] = {}
+        self._restored_intents: dict[str, tuple[ResumeIntent, bool]] = {}
+        self._restore_trust_rules: list[ResumeTrustRule] = list(restore_trust_rules or [])
+        self._auto_restore_resume: bool = (
+            bool(auto_restore_resume)
+            if auto_restore_resume is not None
+            else (os.environ.get("KORE_PTY_AUTO_RESTORE_RESUME") == "1")
+        )
         self._snapshot_dirty_since: float | None = None
         self._last_cwd_probe: float = 0.0
 
@@ -1426,8 +1855,29 @@ class PtyDaemon:
         self._sessions: dict[str, _PtySession] = {}
         self._fd_to_session: dict[int, _PtySession] = {}
         self._clients: dict[int, _ClientConn] = {}
+        self._pending_kills: list[_PendingKillJob] = []
+        self._pending_kill_names: set[str] = set()
         self._stop = False
         self._kill_on_shutdown = True
+
+        # Bounded worker thread pool + selector wakeup pipe for non-blocking Kitty t=f/t=s
+        self._kitty_executor = ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="kore-daemon-kitty"
+        )
+        self._kitty_lock = threading.Lock()
+        self._kitty_ready: deque[tuple[str, bytes]] = deque()
+        self._wakeup_r: int | None = None
+        self._wakeup_w: int | None = None
+        try:
+            r_fd, w_fd = os.pipe()
+            os.set_blocking(r_fd, False)
+            os.set_blocking(w_fd, False)
+            self._wakeup_r = r_fd
+            self._wakeup_w = w_fd
+            self._selector.register(r_fd, selectors.EVENT_READ, ("wakeup", None))
+        except OSError:
+            self._wakeup_r = None
+            self._wakeup_w = None
 
         self._load_snapshot()
 
@@ -1479,8 +1929,27 @@ class PtyDaemon:
         sessions = data.get("sessions")
         if isinstance(sessions, dict):
             for name, rec in sessions.items():
-                if isinstance(rec, dict):
-                    self._restored_sessions[str(name)] = dict(rec)
+                if not isinstance(rec, dict):
+                    continue
+                sname = str(name)
+                public_rec = dict(rec)
+                priv = public_rec.pop("_resume_intent_private", None)
+                self._restored_sessions[sname] = public_rec
+                if isinstance(priv, dict) and priv.get("verified") and isinstance(priv.get("argv"), list):
+                    argv = [str(a) for a in priv["argv"] if isinstance(a, str)]
+                    if argv:
+                        intent = ResumeIntent(
+                            pid=int(priv.get("pid") or 0),
+                            timestamp=int(priv.get("timestamp") or 0),
+                            argv=argv,
+                            cwd=str(priv.get("cwd") or public_rec.get("cwd") or ""),
+                            need=[str(x) for x in (priv.get("need") or []) if x],
+                            pid_start_ticks=int(priv.get("pid_start_ticks") or 0),
+                            verified=True,
+                            clear=False,
+                        )
+                        resumed_once = bool(priv.get("resumed_once", False))
+                        self._restored_intents[sname] = (intent, resumed_once)
 
     def _flush_snapshot_now(self) -> None:
         self._snapshot_dirty_since = None
@@ -1488,7 +1957,7 @@ class PtyDaemon:
         for name, sess in self._sessions.items():
             if sess.status == "undoable":
                 continue
-            snap_sessions[name] = {
+            entry: dict[str, Any] = {
                 "name": sess.name,
                 "entity_id": sess.entity_id,
                 "block_id": sess.block_id,
@@ -1507,6 +1976,20 @@ class PtyDaemon:
                 "resume": sess.osc7577.redacted_summary(),
                 "updated_at": time.time(),
             }
+            # Persist verified argv ONLY inside the 0600 local snapshot file (NEVER broadcast!)
+            intent = sess.osc7577.current_intent
+            if intent is not None and intent.verified and not intent.clear and intent.argv:
+                entry["_resume_intent_private"] = {
+                    "pid": intent.pid,
+                    "timestamp": intent.timestamp,
+                    "argv": list(intent.argv),
+                    "cwd": intent.cwd or sess.resolved_cwd or sess.cwd,
+                    "need": list(intent.need),
+                    "pid_start_ticks": intent.pid_start_ticks,
+                    "verified": True,
+                    "resumed_once": bool(sess.osc7577.resumed_once),
+                }
+            snap_sessions[name] = entry
         payload = {
             "version": 1,
             "node_ip": self.node_ip,
@@ -1520,6 +2003,121 @@ class PtyDaemon:
             )
         except OSError:
             pass
+
+    def _restore_session_from_snapshot(
+        self,
+        name: str,
+        *,
+        trust_rules: list[ResumeTrustRule] | None = None,
+        allow_root: bool = False,
+        spawn_path: str | None = None,
+        euid: int | None = None,
+        require_resolved_binary: bool = True,
+        device_policy: Any = None,
+    ) -> dict[str, Any]:
+        """Opt-in trusted OSC 7577 job restore respecting DevicePolicy.allow_resume_trust."""
+        policy = device_policy if device_policy is not None else _load_effective_device_policy()
+        if policy is not None:
+            if getattr(policy, "is_fail_closed", False):
+                return {
+                    "ok": False,
+                    "allowed": False,
+                    "error": f"resume trust blocked by fail-closed DevicePolicy: {getattr(policy, 'error', '')}",
+                }
+            if not getattr(policy, "allow_resume_trust", True):
+                return {
+                    "ok": False,
+                    "allowed": False,
+                    "error": "resume trust disabled by DevicePolicy.allow_resume_trust",
+                }
+
+        target = str(name or "").strip()
+        rec = self._restored_sessions.get(target)
+        intent_pair = self._restored_intents.get(target)
+        if rec is None:
+            try:
+                norm = normalize_session_name(target)
+                rec = self._restored_sessions.get(norm)
+                intent_pair = self._restored_intents.get(norm)
+                if rec is not None:
+                    target = norm
+            except ValueError:
+                pass
+        if rec is None:
+            return {"ok": False, "allowed": False, "error": f"no saved snapshot for session {name!r}"}
+        if intent_pair is None:
+            return {"ok": False, "allowed": False, "error": f"no verified OSC 7577 intent for {target!r}"}
+
+        intent, already_resumed = intent_pair
+        rules = list(trust_rules) if trust_rules is not None else list(self._restore_trust_rules)
+        allowed, sanitized_argv, reason = evaluate_resume_trust(
+            intent,
+            rules,
+            euid=euid,
+            allow_root=allow_root,
+            spawn_path=spawn_path,
+            already_resumed=already_resumed,
+            require_resolved_binary=require_resolved_binary,
+        )
+        if not allowed:
+            return {"ok": False, "allowed": False, "error": reason}
+
+        create_req: dict[str, Any] = {
+            "name": target,
+            "cwd": intent.cwd or rec.get("cwd") or "~",
+            "provider": rec.get("provider") or "shell",
+            "view": rec.get("default_view") or "terminal",
+            "role": rec.get("role") or "",
+            "block_type": rec.get("block_type") or "terminal",
+            "cols": int(rec.get("cols") or 120),
+            "rows": int(rec.get("rows") or 36),
+            "pixel_w": int(rec.get("pixel_w") or 0),
+            "pixel_h": int(rec.get("pixel_h") or 0),
+            "entity_id": str(rec.get("entity_id") or ""),
+            "ephemeral": bool(rec.get("ephemeral", False)),
+            "command": sanitized_argv,
+        }
+        sess = self._create_session(create_req)
+        sess.osc7577.resumed_once = True
+        self._restored_intents[target] = (intent, True)
+        self._persist_session(sess, immediate_snapshot=True)
+        return {
+            "ok": True,
+            "allowed": True,
+            "reason": reason,
+            "session": sess.to_meta_dict(),
+        }
+
+    def _enqueue_kitty_result(self, session_name: str, data: bytes) -> None:
+        """Called from Kitty worker thread to deliver rewritten inline graphics to selector loop."""
+        if not data:
+            return
+        with self._kitty_lock:
+            self._kitty_ready.append((session_name, data))
+        if self._wakeup_w is not None:
+            try:
+                os.write(self._wakeup_w, b"\x01")
+            except OSError:
+                pass
+
+    def _drain_kitty_results(self) -> None:
+        if self._wakeup_r is not None:
+            while True:
+                try:
+                    if not os.read(self._wakeup_r, 4096):
+                        break
+                except (BlockingIOError, OSError):
+                    break
+        items: list[tuple[str, bytes]] = []
+        with self._kitty_lock:
+            while self._kitty_ready:
+                items.append(self._kitty_ready.popleft())
+        for sname, data in items:
+            sess = self._sessions.get(sname)
+            if sess is None or sess.status == "exited":
+                continue
+            ev = sess.ring.append_output(data)
+            self._broadcast(sess, ev.to_wire(replay=False))
 
     def _tick_housekeeping(self) -> None:
         now_mono = time.monotonic()
@@ -1597,16 +2195,26 @@ class PtyDaemon:
     def serve_forever(self) -> None:
         self._install_signals()
         self._bind_socket()
+        if self._auto_restore_resume and self._restore_trust_rules and self._restored_intents:
+            for sname in list(self._restored_intents.keys()):
+                if sname not in self._sessions:
+                    try:
+                        self._restore_session_from_snapshot(sname)
+                    except Exception:  # noqa: BLE001
+                        pass
         try:
             while not self._stop:
+                select_timeout = 0.01 if self._pending_kills else 0.05
                 try:
-                    events = self._selector.select(timeout=0.05)
+                    events = self._selector.select(timeout=select_timeout)
                 except InterruptedError:
                     continue
                 for key, mask in events:
                     kind, obj = key.data
                     if kind == "accept":
                         self._accept_clients()
+                    elif kind == "wakeup":
+                        self._drain_kitty_results()
                     elif kind == "pty":
                         if mask & selectors.EVENT_READ:
                             self._on_pty_readable(obj)
@@ -1617,6 +2225,7 @@ class PtyDaemon:
                             self._on_client_readable(obj)
                         if mask & selectors.EVENT_WRITE:
                             self._on_client_writable(obj)
+                self._tick_pending_kills()
                 self._reap_children()
                 self._tick_housekeeping()
         finally:
@@ -1643,6 +2252,26 @@ class PtyDaemon:
             except OSError:
                 pass
             self._server_sock = None
+        if self._wakeup_r is not None:
+            try:
+                self._selector.unregister(self._wakeup_r)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                os.close(self._wakeup_r)
+            except OSError:
+                pass
+            self._wakeup_r = None
+        if self._wakeup_w is not None:
+            try:
+                os.close(self._wakeup_w)
+            except OSError:
+                pass
+            self._wakeup_w = None
+        try:
+            self._kitty_executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:  # noqa: BLE001
+            pass
         try:
             self._selector.close()
         except Exception:  # noqa: BLE001
@@ -1804,6 +2433,9 @@ class PtyDaemon:
         if not chunk:
             self._close_client(conn)
             return
+        if len(conn.in_buf) + len(chunk) > MAX_CLIENT_INBUF_BYTES:
+            self._close_client(conn)
+            return
         conn.in_buf += chunk
         while b"\n" in conn.in_buf:
             idx = conn.in_buf.index(b"\n")
@@ -1848,37 +2480,51 @@ class PtyDaemon:
 
     # ------------------------------------------------------------------ PTY I/O
 
+    def _activity_event_payload(self, sess: _PtySession) -> dict[str, Any]:
+        skey = f"{self.node_ip}/{sess.name}"
+        return {
+            "type": "activity",
+            "session": sess.name,
+            "node_ip": self.node_ip,
+            "session_key": skey,
+            "records": [
+                r.to_dict(session_key=skey, node_ip=self.node_ip, name=sess.name)
+                for r in sess.osc7501.records()
+            ],
+        }
+
+    def _broadcast_activity(
+        self, sess: _PtySession, *, immediate: bool = False, now_mono: float | None = None
+    ) -> None:
+        payload = self._activity_event_payload(sess)
+        if immediate:
+            sess.meta_coalescer.cancel("activity")
+            self._broadcast(sess, payload)
+            return
+        ev = sess.meta_coalescer.push(
+            "activity", payload, now=time.monotonic() if now_mono is None else now_mono
+        )
+        if ev is not None:
+            self._broadcast(sess, ev)
+
     def _inspect_pty_output(self, sess: _PtySession, chunk: bytes) -> None:
         """Feed PTY output into OSC 7501, OSC 7577, and 10/s meta-event coalescer."""
         now_mono = time.monotonic()
 
-        # 1. OSC 7501 Program Status + probe replies
+        # 1. OSC 7501 Program Status + probe replies (including OSC 133;A clear signals!)
         recs = sess.osc7501.feed_bytes(chunk)
         for reply in sess.osc7501.consume_probe_replies():
             if sess.vt_reply_queue.enqueue(reply):
                 self._update_pty_events(sess)
         if recs:
-            act_ev = sess.meta_coalescer.push(
-                "activity",
-                {
-                    "type": "activity",
-                    "session": sess.name,
-                    "records": [
-                        r.to_dict(
-                            session_key=f"{self.node_ip}/{sess.name}",
-                            node_ip=self.node_ip,
-                            name=sess.name,
-                        )
-                        for r in sess.osc7501.records()
-                    ],
-                },
-                now=now_mono,
-            )
-            if act_ev is not None:
-                self._broadcast(sess, act_ev)
+            has_clear = any(r.state == "clear" for r in recs)
+            self._broadcast_activity(sess, immediate=has_clear, now_mono=now_mono)
 
         # 2. OSC 7577 Program Resume (token-verified)
-        sess.osc7577.feed_bytes(chunk)
+        intent = sess.osc7577.feed_bytes(chunk)
+        if intent is not None:
+            if self._snapshot_dirty_since is None:
+                self._snapshot_dirty_since = now_mono
 
         # 3. Title changes (OSC 0 / OSC 2) coalesced <=10/s
         if b"\x1b]" in chunk:
@@ -1978,18 +2624,16 @@ class PtyDaemon:
 
     def _handle_pty_eof(self, sess: _PtySession) -> None:
         self._close_master_fd(sess)
-        if sess.status == "exited":
+        if sess.status == "exited" or sess.name in self._pending_kill_names:
             return
         code = sess.proc.poll()
         if code is None:
-            deadline = time.monotonic() + 0.15
-            while code is None and time.monotonic() < deadline:
-                time.sleep(0.01)
-                code = sess.proc.poll()
-        if code is None:
-            code = -1
+            # Non-blocking: let _reap_children() observe the child's actual exit code on next tick.
+            return
         sess.exit_code = int(code)
-        sess.osc7501.on_process_exit(sess.exit_code)
+        cleared_act = sess.osc7501.on_process_exit(sess.exit_code)
+        if cleared_act:
+            self._broadcast_activity(sess, immediate=True)
         if sess.status != "undoable":
             sess.status = "exited"
             ev = sess.ring.append_exit(sess.exit_code)
@@ -1998,7 +2642,7 @@ class PtyDaemon:
 
     def _reap_children(self) -> None:
         for sess in list(self._sessions.values()):
-            if sess.status == "exited":
+            if sess.status == "exited" or sess.name in self._pending_kill_names:
                 continue
             code = sess.proc.poll()
             if code is not None:
@@ -2017,7 +2661,9 @@ class PtyDaemon:
                             self._broadcast(sess, ev.to_wire(replay=False))
                 self._close_master_fd(sess)
                 sess.exit_code = int(code)
-                sess.osc7501.on_process_exit(sess.exit_code)
+                cleared_act = sess.osc7501.on_process_exit(sess.exit_code)
+                if cleared_act:
+                    self._broadcast_activity(sess, immediate=True)
                 if sess.status != "undoable":
                     sess.status = "exited"
                     ev = sess.ring.append_exit(sess.exit_code)
@@ -2029,10 +2675,15 @@ class PtyDaemon:
         expired = [
             s.name
             for s in self._sessions.values()
-            if s.status == "undoable" and s.undo_expires_at > 0 and cur >= s.undo_expires_at
+            if (
+                s.status == "undoable"
+                and s.undo_expires_at > 0
+                and cur >= s.undo_expires_at
+                and s.name not in self._pending_kill_names
+            )
         ]
         if expired:
-            self._kill_sessions_parallel(expired, remove=True)
+            self._start_kill_sessions_parallel(expired, remove=True)
 
     # ------------------------------------------------------------------ RPC operations
 
@@ -2148,19 +2799,51 @@ class PtyDaemon:
                     res = self._soft_close_session(name, undoable_for_secs=undoable)
                     self._queue_json(conn, res)
                 else:
-                    killed = self._kill_session(name, remove=remove)
-                    self._queue_json(conn, {"ok": killed, "name": name, "killed": killed})
+                    self._start_kill_sessions_parallel(
+                        [name],
+                        remove=remove,
+                        reply_conn=conn,
+                        reply_builder=lambda r, n=name: {
+                            "ok": bool(r.get(n, False)),
+                            "name": n,
+                            "killed": bool(r.get(n, False)),
+                        },
+                    )
             elif op == "kill_many":
                 names = [str(n) for n in (req.get("names") or [])]
                 remove = bool(req.get("remove", True))
-                results = self._kill_sessions_parallel(names, remove=remove)
-                self._queue_json(conn, {"ok": True, "results": results})
+                self._start_kill_sessions_parallel(
+                    names,
+                    remove=remove,
+                    reply_conn=conn,
+                    reply_builder=lambda r: {"ok": True, "results": r},
+                )
             elif op in ("close", "pty_close"):
                 name = str(req.get("session") or req.get("name") or "")
                 raw_secs = req.get("undoable_for_secs")
                 secs = DEFAULT_UNDOABLE_SECS if raw_secs is None else int(raw_secs)
-                res = self._soft_close_session(name, undoable_for_secs=secs)
-                self._queue_json(conn, res)
+                clamped = max(0, min(MAX_UNDOABLE_SECS, secs))
+                if clamped == 0:
+                    sess = self._find_session(name)
+                    if sess is None:
+                        self._queue_json(conn, {"ok": False, "error": f"session {name!r} not found"})
+                    else:
+                        sname = sess.name
+                        self._start_kill_sessions_parallel(
+                            [sname],
+                            remove=True,
+                            reply_conn=conn,
+                            reply_builder=lambda r, n=sname: {
+                                "ok": bool(r.get(n, False)),
+                                "name": n,
+                                "killed": bool(r.get(n, False)),
+                                "undoable": False,
+                                "undoable_for_secs": 0,
+                            },
+                        )
+                else:
+                    res = self._soft_close_session(name, undoable_for_secs=clamped)
+                    self._queue_json(conn, res)
             elif op in ("undo_close", "pty_undo_close"):
                 target = str(req.get("undo_id") or req.get("session") or req.get("name") or "")
                 res = self._undo_close_session(target)
@@ -2209,7 +2892,7 @@ class PtyDaemon:
                             "seq": sess.ring.seq,
                         },
                     )
-            elif op == "format":
+            elif op in ("format", "format_slice", "pty_format_slice"):
                 name = str(req.get("name") or req.get("session") or conn.session_name or "")
                 sess = self._find_session(name)
                 if sess is None:
@@ -2247,12 +2930,12 @@ class PtyDaemon:
                                 "seq": sess.ring.seq,
                             },
                         )
-            elif op == "blob_read":
+            elif op in ("blob_read", "pty_blob_read"):
                 blob_id = str(req.get("blob_id") or "")
                 offset = int(req.get("offset") or 0)
                 max_bytes = int(req.get("max_bytes") or 65536)
                 self._queue_json(conn, self.blobs.read(blob_id, offset=offset, max_bytes=max_bytes))
-            elif op == "snapshot":
+            elif op in ("snapshot", "pty_snapshot"):
                 name = str(req.get("name") or req.get("session") or conn.session_name or "")
                 sess = self._find_session(name)
                 if sess is None:
@@ -2260,9 +2943,33 @@ class PtyDaemon:
                 else:
                     compress = bool(req.get("compress", True))
                     fmt = str(req.get("format") or "wire")
-                    snap = sess.ring.build_viewport_first_snapshot(
-                        sess.cols, sess.rows, compress=compress, fmt=fmt
+                    max_sb = int(req.get("max_scrollback_bytes") or (4 * 1024 * 1024))
+                    mode_bits = probe_pty_mode_bits(sess.master_fd)
+                    viewport_b, scrollback_b = sess.ring.split_viewport_scrollback(
+                        sess.rows, max_scrollback_bytes=max_sb
                     )
+                    if fmt == "ghostsnp":
+                        snap = encode_ghostsnp(
+                            sess.cols,
+                            sess.rows,
+                            0,
+                            0,
+                            mode_bits,
+                            viewport_b,
+                            scrollback_b,
+                            compress=compress,
+                        )
+                    else:
+                        snap = encode_snapshot(
+                            sess.cols,
+                            sess.rows,
+                            0,
+                            0,
+                            mode_bits,
+                            viewport_b,
+                            scrollback_b,
+                            compress=compress,
+                        )
                     self._queue_json(
                         conn,
                         {
@@ -2271,8 +2978,14 @@ class PtyDaemon:
                             "seq": sess.ring.seq,
                             "cols": sess.cols,
                             "rows": sess.rows,
+                            "mode_bits": mode_bits,
+                            "canonical_echo": bool(mode_bits & MODE_CANONICAL_ECHO),
                             "format": fmt,
                             "compressed": compress,
+                            "viewport": viewport_b.decode("utf-8", errors="replace"),
+                            "scrollback": scrollback_b.decode("utf-8", errors="replace"),
+                            "viewport_b64": base64.b64encode(viewport_b).decode("ascii"),
+                            "scrollback_b64": base64.b64encode(scrollback_b).decode("ascii"),
                             "snapshot_b64": base64.b64encode(snap).decode("ascii"),
                         },
                     )
@@ -2286,7 +2999,10 @@ class PtyDaemon:
                 if sess is None:
                     self._queue_json(conn, {"ok": False, "error": f"session {name!r} not found"})
                 else:
+                    before_n = len(sess.osc7501.records())
                     sess.osc7501.clear_ack(None if record_id is None else str(record_id))
+                    if len(sess.osc7501.records()) != before_n:
+                        self._broadcast_activity(sess, immediate=True)
                     self._queue_json(conn, {"ok": True})
             elif op in ("resume_intent", "pty_resume_intent"):
                 name = str(req.get("session") or req.get("name") or "")
@@ -2302,6 +3018,23 @@ class PtyDaemon:
                             "resume": sess.osc7577.redacted_summary(),
                         },
                     )
+            elif op in ("restore_session", "pty_restore_session"):
+                name = str(req.get("session") or req.get("name") or "")
+                rule_names = req.get("trust_rules")
+                rules: list[ResumeTrustRule] | None = None
+                if isinstance(rule_names, list):
+                    rules = []
+                    for rname in rule_names:
+                        if isinstance(rname, str) and rname in BUILTIN_TRUST_RULES:
+                            rules.append(BUILTIN_TRUST_RULES[rname])
+                res = self._restore_session_from_snapshot(
+                    name,
+                    trust_rules=rules,
+                    allow_root=bool(req.get("allow_root", False)),
+                    spawn_path=req.get("spawn_path"),
+                    require_resolved_binary=bool(req.get("require_resolved_binary", True)),
+                )
+                self._queue_json(conn, res)
             elif op == "flush_snapshot":
                 self._flush_snapshot_now()
                 self._queue_json(conn, {"ok": True, "snapshot_path": self.snapshot_path})
@@ -2367,7 +3100,9 @@ class PtyDaemon:
         provider: AgentProvider = req.get("provider") or "shell"  # type: ignore[assignment]
         view: SessionView = req.get("view") or "terminal"  # type: ignore[assignment]
         role = str(req.get("role") or "")
-        block_type = str(req.get("block_type") or "terminal")
+        raw_block_type = str(req.get("block_type") or "terminal")
+        bt_spec = DEFAULT_BLOCK_REGISTRY.get(raw_block_type)
+        block_type = bt_spec.type_id if bt_spec is not None else raw_block_type
         cols = max(1, min(500, int(req.get("cols") or 120)))
         rows = max(1, min(300, int(req.get("rows") or 36)))
         pixel_w = int(req.get("pixel_w") or 0)
@@ -2378,8 +3113,12 @@ class PtyDaemon:
         entity_id = str(req.get("entity_id") or "") or self.entities.ensure(
             "session", f"{self.node_ip}/{name}", label=name, block_type=block_type
         )
-        block_id = self.entities.ensure(
-            "block", f"{self.node_ip}/{name}/0", label=name, block_type=block_type
+        block_id = (
+            entity_id
+            if entity_id.startswith("block:")
+            else self.entities.ensure(
+                "block", f"{self.node_ip}/{name}/0", label=name, block_type=block_type
+            )
         )
 
         raw_cmd = req.get("command")
@@ -2390,22 +3129,63 @@ class PtyDaemon:
 
         osc7577_token = generate_osc7577_token()
 
+        extra_env = req.get("env")
+        extra_env_dict = extra_env if isinstance(extra_env, dict) else {}
+
         child_env = dict(os.environ)
         for _k in ("TMUX", "TMUX_PANE"):
             child_env.pop(_k, None)
         child_env["TERM"] = "xterm-256color"
         child_env["COLORTERM"] = "truecolor"
         child_env.setdefault("LANG", "en_US.UTF-8")
+        child_env["BROWSER"] = "kore-open"
         child_env["KORE_SESSION"] = name
         child_env["KORE_ENTITY_ID"] = entity_id
         child_env["KORE_BLOCK"] = block_id
         child_env["KORE_BACKEND"] = "native-pty"
         child_env["OSC7577_TOKEN"] = osc7577_token
         child_env["KORE_OSC7577_TOKEN"] = osc7577_token
+
+        server_url = (
+            str(req.get("server_url") or "").strip()
+            or str(extra_env_dict.get("KORE_SERVER_URL") or "").strip()
+            or str(extra_env_dict.get("KORE_SERVER") or "").strip()
+            or os.environ.get("KORE_SERVER_URL", "").strip()
+            or os.environ.get("KORE_SERVER", "").strip()
+        )
+        if server_url:
+            child_env["KORE_SERVER"] = server_url
+            child_env["KORE_SERVER_URL"] = server_url
+
+        wb_token = (
+            str(req.get("wb_token") or "").strip()
+            or str(extra_env_dict.get("KORE_WB_TOKEN") or "").strip()
+            or os.environ.get("KORE_WB_TOKEN", "").strip()
+            or os.environ.get("WB_TOKEN", "").strip()
+        )
+        if wb_token:
+            child_env["KORE_WB_TOKEN"] = wb_token
+
+        kore_bin_dir = str(req.get("bin_dir") or "").strip() or _detect_kore_bin_dir(extra_env_dict)
+        if kore_bin_dir:
+            child_env["KORE_BIN_DIR"] = kore_bin_dir
+            if os.path.isabs(kore_bin_dir):
+                cur_path = child_env.get("PATH", "")
+                path_parts = [p for p in cur_path.split(":") if p]
+                if kore_bin_dir not in path_parts:
+                    child_env["PATH"] = f"{kore_bin_dir}:{cur_path}" if cur_path else kore_bin_dir
+
+        ssh_auth_sock = (
+            str(req.get("ssh_auth_sock") or "").strip()
+            or str(extra_env_dict.get("SSH_AUTH_SOCK") or "").strip()
+            or os.environ.get("KORE_VIRTUAL_SSH_AUTH_SOCK", "").strip()
+        )
+        if ssh_auth_sock:
+            child_env["SSH_AUTH_SOCK"] = ssh_auth_sock
+
         child_env.update(provider_env_overrides(provider))
-        extra_env = req.get("env")
-        if isinstance(extra_env, dict):
-            for k, v in extra_env.items():
+        if extra_env_dict:
+            for k, v in extra_env_dict.items():
                 child_env[str(k)] = str(v)
 
         # REX-06: Opt-in per-terminal systemd scope cgroup OOM isolation
@@ -2491,6 +3271,11 @@ class PtyDaemon:
             osc7577_token=osc7577_token,
             ephemeral=bool(req.get("ephemeral", False)),
             systemd_scoped=systemd_scoped,
+        )
+        # Offload Kitty t=f/t=s read+zlib compression to bounded daemon worker threads
+        sess.kitty_rewriter = KittyGraphicsRewriter(
+            executor=self._kitty_executor,
+            on_async_result=lambda data, sname=name: self._enqueue_kitty_result(sname, data),
         )
         self._sessions[name] = sess
         self._fd_to_session[master_fd] = sess
@@ -2821,7 +3606,9 @@ class PtyDaemon:
         if sess.status != "exited":
             sess.exit_code = -signal.SIGTERM if code is None else int(code)
             sess.status = "exited"
-            sess.osc7501.on_process_exit(sess.exit_code)
+            cleared_act = sess.osc7501.on_process_exit(sess.exit_code)
+            if cleared_act:
+                self._broadcast_activity(sess, immediate=True)
             ev = sess.ring.append_exit(sess.exit_code)
             self._broadcast(sess, ev.to_wire(replay=False))
 
@@ -2836,24 +3623,39 @@ class PtyDaemon:
         else:
             self._persist_session(sess)
 
-    def _kill_sessions_parallel(
+    def _complete_kill_job(self, job: _PendingKillJob) -> None:
+        for sess in job.sessions:
+            self._pending_kill_names.discard(sess.name)
+            self._finalize_killed_session(sess, remove=job.remove)
+        if job.sessions and job.flush_snapshot:
+            self._flush_snapshot_now()
+        if job.reply_conn is not None and job.reply_builder is not None:
+            if job.reply_conn.fd in self._clients:
+                self._queue_json(job.reply_conn, job.reply_builder(job.results))
+
+    def _start_kill_sessions_parallel(
         self,
         names: list[str],
         *,
         remove: bool = True,
         grace_s: float = 0.35,
         flush_snapshot: bool = True,
+        reply_conn: _ClientConn | None = None,
+        reply_builder: Callable[[dict[str, bool]], dict[str, Any]] | None = None,
     ) -> dict[str, bool]:
-        """Parallel SIGHUP+SIGTERM -> shared grace wait -> parallel SIGKILL (REX-05)."""
+        """Non-blocking parallel SIGHUP+SIGTERM -> deadline-tracked SIGKILL (REX-05)."""
         results: dict[str, bool] = {}
         targets: list[_PtySession] = []
+        seen_names: set[str] = set()
         for raw_name in names:
             sess = self._find_session(raw_name)
             if sess is None:
                 results[raw_name] = False
                 continue
             results[raw_name] = True
-            targets.append(sess)
+            if sess.name not in seen_names:
+                seen_names.add(sess.name)
+                targets.append(sess)
 
         # Phase 1: signal all live process groups in parallel (checking PID+start_time!)
         alive: list[_PtySession] = []
@@ -2866,31 +3668,72 @@ class PtyDaemon:
                         pass
                 alive.append(sess)
 
-        # Phase 2: single shared grace window across all sessions (~0.35s total, NOT N*0.35s)
-        deadline = time.monotonic() + max(0.05, float(grace_s))
-        while alive and time.monotonic() < deadline:
-            alive = [s for s in alive if s.proc.poll() is None]
-            if alive:
-                time.sleep(0.02)
-
-        # Phase 3: parallel SIGKILL for stragglers that trapped/ignored SIGHUP/SIGTERM
-        stragglers = [s for s in alive if s.proc.poll() is None]
-        for sess in stragglers:
-            if is_same_process(sess.pid, sess.pid_start_ticks):
-                try:
-                    os.killpg(sess.pgid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError, OSError):
-                    pass
-        for sess in stragglers:
-            try:
-                sess.proc.wait(timeout=0.5)
-            except Exception:  # noqa: BLE001
-                pass
+        job = _PendingKillJob(
+            sessions=targets,
+            results=results,
+            remove=remove,
+            flush_snapshot=flush_snapshot,
+            deadline_mono=time.monotonic() + max(0.05, float(grace_s)),
+            reply_conn=reply_conn,
+            reply_builder=reply_builder,
+        )
+        # If every target already exited, finalize immediately without queuing.
+        still_alive = [s for s in alive if s.proc.poll() is None]
+        if not still_alive:
+            self._complete_kill_job(job)
+            return results
 
         for sess in targets:
-            self._finalize_killed_session(sess, remove=remove)
-        if targets and flush_snapshot:
-            self._flush_snapshot_now()
+            self._pending_kill_names.add(sess.name)
+        self._pending_kills.append(job)
+        return results
+
+    def _tick_pending_kills(self) -> None:
+        """Advance non-blocking parallel kill deadlines without sleeping in the selector loop."""
+        if not self._pending_kills:
+            return
+        now_mono = time.monotonic()
+        remaining: list[_PendingKillJob] = []
+        for job in self._pending_kills:
+            alive = [s for s in job.sessions if s.proc.poll() is None]
+            if not alive:
+                self._complete_kill_job(job)
+                continue
+            if not job.sigkill_sent:
+                if now_mono >= job.deadline_mono:
+                    for sess in alive:
+                        if is_same_process(sess.pid, sess.pid_start_ticks):
+                            try:
+                                os.killpg(sess.pgid, signal.SIGKILL)
+                            except (ProcessLookupError, PermissionError, OSError):
+                                pass
+                    job.sigkill_sent = True
+                    job.kill_deadline_mono = now_mono + 0.5
+                remaining.append(job)
+            else:
+                if now_mono >= job.kill_deadline_mono:
+                    self._complete_kill_job(job)
+                else:
+                    remaining.append(job)
+        self._pending_kills = remaining
+
+    def _kill_sessions_parallel(
+        self,
+        names: list[str],
+        *,
+        remove: bool = True,
+        grace_s: float = 0.35,
+        flush_snapshot: bool = True,
+    ) -> dict[str, bool]:
+        """Synchronous parallel kill used ONLY during daemon shutdown cleanup()."""
+        results = self._start_kill_sessions_parallel(
+            names, remove=remove, grace_s=grace_s, flush_snapshot=flush_snapshot
+        )
+        # Drain pending kills synchronously when called outside serve_forever() (e.g. cleanup()).
+        while self._pending_kills:
+            self._tick_pending_kills()
+            if self._pending_kills:
+                time.sleep(0.01)
         return results
 
     def _kill_session(self, name: str, *, remove: bool = True) -> bool:
@@ -3135,7 +3978,8 @@ class NativePtyClient:
         resize_lease_ttl: float = DEFAULT_RESIZE_LEASE_TTL,
         state_dir: str | None = None,
     ) -> None:
-        self.runtime_dir = pty_runtime_dir(runtime_dir)
+        self.socket_path_override = default_pty_socket_path(runtime_dir)
+        self.runtime_dir = os.path.dirname(self.socket_path_override)
         self.node_ip = node_ip
         self.auto_start = auto_start
         self.daemon_timeout = float(daemon_timeout)
@@ -3145,7 +3989,7 @@ class NativePtyClient:
 
     @property
     def socket_path(self) -> str:
-        return os.path.join(self.runtime_dir, "daemon.sock")
+        return self.socket_path_override
 
     @property
     def pid_path(self) -> str:
@@ -3315,8 +4159,24 @@ class NativePtyClient:
             req["systemd_scope"] = bool(spec.systemd_scope)
         if spec.command is not None:
             req["command"] = list(spec.command)
-        if spec.env is not None:
-            req["env"] = dict(spec.env)
+        env_map: dict[str, str] = dict(spec.env) if spec.env is not None else {}
+        # Forward caller's server/token/bin/virtual-ssh-agent env if not already specified on spec.env
+        for k in (
+            "KORE_SERVER_URL",
+            "KORE_SERVER",
+            "KORE_WB_TOKEN",
+            "KORE_BIN_DIR",
+        ):
+            if k not in env_map:
+                val = os.environ.get(k, "").strip()
+                if val:
+                    env_map[k] = val
+        if "SSH_AUTH_SOCK" not in env_map:
+            virt_ssh = os.environ.get("KORE_VIRTUAL_SSH_AUTH_SOCK", "").strip()
+            if virt_ssh:
+                env_map["SSH_AUTH_SOCK"] = virt_ssh
+        if env_map:
+            req["env"] = env_map
         res = self._rpc(req, timeout=10.0)
         if not res.get("ok"):
             err = str(res.get("error") or "create failed")
@@ -3419,8 +4279,12 @@ class NativePtyClient:
             {"op": "pty_client_disconnect", "client_id": client_id, "grace_s": float(grace_s)}
         )
 
+    pty_client_disconnect = client_disconnect
+
     def client_reconnect(self, client_id: str) -> dict[str, Any]:
         return self._rpc({"op": "pty_client_reconnect", "client_id": client_id})
+
+    pty_client_reconnect = client_reconnect
 
     def kill(self, name: str, *, remove: bool = True) -> bool:
         res = self._rpc({"op": "kill", "name": name, "remove": bool(remove)}, timeout=10.0)
@@ -3457,11 +4321,49 @@ class NativePtyClient:
     def resume_intent(self, name: str) -> dict[str, Any]:
         return self._rpc({"op": "pty_resume_intent", "session": name}, timeout=5.0)
 
-    def snapshot(self, name: str, *, compress: bool = True, fmt: str = "wire") -> dict[str, Any]:
+    def restore_session(
+        self,
+        name: str,
+        *,
+        trust_rules: list[str] | None = None,
+        allow_root: bool = False,
+        spawn_path: str | None = None,
+        require_resolved_binary: bool = True,
+    ) -> dict[str, Any]:
+        req: dict[str, Any] = {
+            "op": "pty_restore_session",
+            "session": name,
+            "allow_root": bool(allow_root),
+            "require_resolved_binary": bool(require_resolved_binary),
+        }
+        if trust_rules is not None:
+            req["trust_rules"] = list(trust_rules)
+        if spawn_path is not None:
+            req["spawn_path"] = spawn_path
+        return self._rpc(req, timeout=10.0)
+
+    pty_restore_session = restore_session
+
+    def snapshot(
+        self,
+        name: str,
+        *,
+        compress: bool = True,
+        fmt: str = "wire",
+        max_scrollback_bytes: int = 4 * 1024 * 1024,
+    ) -> dict[str, Any]:
         return self._rpc(
-            {"op": "snapshot", "session": name, "compress": bool(compress), "format": fmt},
+            {
+                "op": "pty_snapshot",
+                "session": name,
+                "compress": bool(compress),
+                "format": fmt,
+                "max_scrollback_bytes": int(max_scrollback_bytes),
+            },
             timeout=10.0,
         )
+
+    pty_snapshot = snapshot
 
     def format_slice(
         self,
@@ -3475,7 +4377,7 @@ class NativePtyClient:
     ) -> dict[str, Any]:
         return self._rpc(
             {
-                "op": "format",
+                "op": "pty_format_slice",
                 "session": name,
                 "mode": mode,
                 "lines": int(lines),
@@ -3486,11 +4388,20 @@ class NativePtyClient:
             timeout=10.0,
         )
 
+    pty_format_slice = format_slice
+
     def blob_read(self, blob_id: str, *, offset: int = 0, max_bytes: int = 65536) -> dict[str, Any]:
         return self._rpc(
-            {"op": "blob_read", "blob_id": blob_id, "offset": int(offset), "max_bytes": int(max_bytes)},
+            {
+                "op": "pty_blob_read",
+                "blob_id": blob_id,
+                "offset": int(offset),
+                "max_bytes": int(max_bytes),
+            },
             timeout=5.0,
         )
+
+    pty_blob_read = blob_read
 
     def flush_snapshot(self) -> dict[str, Any]:
         return self._rpc({"op": "flush_snapshot"}, timeout=5.0)
@@ -3681,15 +4592,81 @@ class NativePtyBackend:
         return self.client.list_undoable()
 
     def events_since(self, name: str, *, since_seq: int = 0) -> dict[str, Any]:
-        return self._rpc(
-            {
-                "op": "pty_events_since",
-                "session": name,
-                "name": name,
-                "since_seq": max(0, int(since_seq)),
-            },
-            timeout=5.0,
+        return self.client.events_since(name, since_seq=since_seq)
+
+    def snapshot(
+        self,
+        session_id: str,
+        *,
+        compress: bool = True,
+        fmt: str = "wire",
+        max_scrollback_bytes: int = 4 * 1024 * 1024,
+    ) -> dict[str, Any]:
+        return self.client.snapshot(
+            session_id,
+            compress=compress,
+            fmt=fmt,
+            max_scrollback_bytes=max_scrollback_bytes,
         )
+
+    pty_snapshot = snapshot
+
+    def format_slice(
+        self,
+        session_id: str,
+        *,
+        mode: str = "viewport",
+        lines: int = 120,
+        ansi: bool = False,
+        max_bytes: int = 262144,
+        inline_limit: int = 524288,
+    ) -> dict[str, Any]:
+        return self.client.format_slice(
+            session_id,
+            mode=mode,
+            lines=lines,
+            ansi=ansi,
+            max_bytes=max_bytes,
+            inline_limit=inline_limit,
+        )
+
+    pty_format_slice = format_slice
+
+    def blob_read(self, blob_id: str, *, offset: int = 0, max_bytes: int = 65536) -> dict[str, Any]:
+        return self.client.blob_read(blob_id, offset=offset, max_bytes=max_bytes)
+
+    pty_blob_read = blob_read
+
+    def client_disconnect(
+        self, client_id: str, *, grace_s: float = DEFAULT_OWNERSHIP_GRACE_S
+    ) -> dict[str, Any]:
+        return self.client.client_disconnect(client_id, grace_s=grace_s)
+
+    pty_client_disconnect = client_disconnect
+
+    def client_reconnect(self, client_id: str) -> dict[str, Any]:
+        return self.client.client_reconnect(client_id)
+
+    pty_client_reconnect = client_reconnect
+
+    def restore_session(
+        self,
+        session_id: str,
+        *,
+        trust_rules: list[str] | None = None,
+        allow_root: bool = False,
+        spawn_path: str | None = None,
+        require_resolved_binary: bool = True,
+    ) -> dict[str, Any]:
+        return self.client.restore_session(
+            session_id,
+            trust_rules=trust_rules,
+            allow_root=allow_root,
+            spawn_path=spawn_path,
+            require_resolved_binary=require_resolved_binary,
+        )
+
+    pty_restore_session = restore_session
 
     def read_tail(
         self,
@@ -3818,14 +4795,17 @@ class NativePtyTap:
                     continue
                 with self.lock:
                     if self._queued_bytes + len(chunk) > self.max_bytes:
+                        saved_non_data: list[tuple[str, Any]] = []
                         while self._queue and self._queued_bytes + len(chunk) > self.max_bytes:
                             kind, val = self._queue.popleft()
                             if kind == "data":
                                 self._queued_bytes -= len(val)
                                 self.dropped += len(val)
                             else:
-                                self._queue.appendleft((kind, val))
-                                break
+                                # Preserve the latest non-data item (e.g. geom) while draining stale data
+                                saved_non_data = [(kind, val)]
+                        for item in reversed(saved_non_data):
+                            self._queue.appendleft(item)
                         if len(chunk) > self.max_bytes:
                             trimmed = _trim_front_escape_safe(chunk, self.max_bytes)
                             self.dropped += len(chunk) - len(trimmed)
@@ -3966,6 +4946,7 @@ class NativePtyTap:
                     self._queued_bytes -= len(val)
                     out_parts.append(val)
             dropped, self.dropped = self.dropped, 0
+            seq_gap, self.seq_gap = self.seq_gap, None
             dead = self.dead
             if self._queue:
                 self.ev.set()
@@ -3977,7 +4958,7 @@ class NativePtyTap:
             "dropped": dropped,
             "at": time.time(),
             "seq": self.last_seq,
-            "seq_gap": self.seq_gap,
+            "seq_gap": seq_gap,
         }
 
     def close(self) -> bool:

@@ -36,6 +36,7 @@ import {
   kTunnelClose,
   kTunnelCreate,
   kTunnelsList,
+  safeHttpUrl,
   type PortInfo,
   type RemotePairResp,
   type TunnelRecord,
@@ -45,6 +46,7 @@ import { buildNodes, emptyLabels, nodeName, nodeOrder } from '@/lib/kore'
 import { paneStore, usePaneState } from '@/lib/pane/store'
 import { useRosterCtx } from '@/lib/roster-context'
 import { cn } from '@/lib/utils'
+import { proxyUrl } from '@/lib/wm/web'
 
 type HostTab = 'hosts' | 'tunnels' | 'ports'
 
@@ -140,6 +142,22 @@ export function HostManagerModal({
         setTimeout(() => setCopiedId(''), 1500)
       }
     })
+  }
+
+  const copyForwardUrl = async (id: string, targetUrl: string) => {
+    let urlToCopy = targetUrl
+    try {
+      const proxied = await proxyUrl(targetUrl)
+      urlToCopy = new URL(proxied, window.location.origin).href
+    } catch {
+      /* fallback to direct targetUrl when wview-ticket is unavailable */
+    }
+    const ok = await copyText(urlToCopy)
+    if (ok) {
+      setCopiedId(id)
+      toast.success('已复制转发链接', { description: targetUrl })
+      setTimeout(() => setCopiedId(''), 1500)
+    }
   }
 
   const serverOrigin = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8198'
@@ -302,6 +320,7 @@ export function HostManagerModal({
                               toast(next ? '已暂停远端主机' : '已恢复主机连接', {
                                 description: `${nodeName(ip, nodes, labels)} (${ip})`,
                               })
+                              setTimeout(refresh, 350)
                             }}
                           >
                             {paused ? (
@@ -602,8 +621,24 @@ export function HostManagerModal({
                           </Button>
                           <button
                             type="button"
+                            title="复制转发链接"
+                            aria-label={`复制 :${p.port} 转发链接`}
+                            onClick={() => void copyForwardUrl(`port:${portNodeIp}:${p.port}`, targetUrl)}
+                            className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full"
+                          >
+                            {copiedId === `port:${portNodeIp}:${p.port}` ? (
+                              <Check className="size-3 text-emerald-500" />
+                            ) : (
+                              <Copy className="size-3" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
                             title="新标签打开"
-                            onClick={() => window.open(targetUrl, '_blank', 'noopener')}
+                            onClick={() => {
+                              const safe = safeHttpUrl(targetUrl)
+                              if (safe) window.open(safe, '_blank', 'noopener,noreferrer')
+                            }}
                             className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full"
                           >
                             <ExternalLink className="size-3" />

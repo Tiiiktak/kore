@@ -13,10 +13,12 @@ Implements:
 from __future__ import annotations
 
 import base64
+import fnmatch
 import hashlib
 import http.client
 import json
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -29,6 +31,106 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 DEFAULT_OAUTH_TTL_S = 180.0
 DEFAULT_TERMINAL_QUOTA_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
 MIN_FREE_DISK_BYTES = 2 * 1024 * 1024 * 1024           # 2 GiB
+DEFAULT_STAGED_UPLOAD_TTL_S = 3600.0                   # 1 hour
+_UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+# H-R1: Upload destination path & filename denylist (enforced locally AND on remote agents)
+_DENIED_DIR_SEGMENTS = frozenset({
+    ".ssh",
+    ".aws",
+    ".kore",
+    ".gnupg",
+    ".kube",
+    ".docker",
+})
+_DENIED_SUBPATHS = (
+    (".config", "systemd"),
+)
+_DENIED_SYSTEM_ROOTS = (
+    "/etc",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/boot",
+    "/bin",
+    "/sbin",
+    "/usr/bin",
+    "/usr/sbin",
+    "/lib",
+    "/lib64",
+)
+_DENIED_FILENAMES = frozenset({
+    "authorized_keys",
+    "authorized_keys2",
+    ".token",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    "known_hosts",
+    "dispatch-allowlist.json",
+    "device-policy.json",
+    "device-policy.jsonc",
+})
+
+
+def _parse_fs_deny_patterns() -> list[str]:
+    raw = os.environ.get("KORE_FS_DENY", "").strip()
+    if not raw:
+        return []
+    out: list[str] = []
+    for part in raw.replace(",", ":").split(":"):
+        s = part.strip()
+        if s:
+            out.append(s)
+    return out
+
+
+def validate_upload_destination(dest_dir: str, filename: str = "") -> str:
+    """Enforce upload destination directory & filename denylist (fail-closed on secret/system dirs).
+
+    Returns the canonical resolved `dest_dir` path, or raises `PermissionError` if denied.
+    """
+    raw_dir = os.path.abspath(os.path.expanduser(dest_dir or "."))
+    abs_dir = os.path.realpath(raw_dir)
+    for cand in (raw_dir, abs_dir):
+        norm = os.path.normpath(cand)
+        for root in _DENIED_SYSTEM_ROOTS:
+            if norm == root or norm.startswith(root + os.sep):
+                raise PermissionError(f"upload destination denied (system path): {norm}")
+        parts = [p for p in norm.split(os.sep) if p]
+        lower_parts = [p.lower() for p in parts]
+        for seg in lower_parts:
+            if seg in _DENIED_DIR_SEGMENTS:
+                raise PermissionError(f"upload destination denied (protected directory {seg!r}): {norm}")
+        for sub in _DENIED_SUBPATHS:
+            n_sub = len(sub)
+            for i in range(len(lower_parts) - n_sub + 1):
+                if tuple(lower_parts[i : i + n_sub]) == sub:
+                    raise PermissionError(
+                        f"upload destination denied (protected subpath {'/'.join(sub)!r}): {norm}"
+                    )
+        for pat in _parse_fs_deny_patterns():
+            if any(ch in pat for ch in "*?["):
+                if fnmatch.fnmatch(norm, pat) or any(fnmatch.fnmatch(p, pat) for p in parts):
+                    raise PermissionError(f"upload destination denied by KORE_FS_DENY ({pat!r}): {norm}")
+            else:
+                denied_abs = os.path.realpath(os.path.expanduser(pat))
+                if norm == denied_abs or norm.startswith(denied_abs + os.sep):
+                    raise PermissionError(f"upload destination denied by KORE_FS_DENY: {norm}")
+
+    if filename:
+        # Check both raw basename and sanitized filename (e.g. ".token" strips leading dot on sanitize)
+        raw_base = str(filename).replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+        clean_low = ""
+        try:
+            clean_low = sanitize_filename(filename).lower()
+        except ValueError:
+            pass
+        for fname_cand in (raw_base, clean_low):
+            if fname_cand and fname_cand in _DENIED_FILENAMES:
+                raise PermissionError(f"upload filename denied (sensitive file): {filename!r}")
+    return abs_dir
 
 _LOCALHOST_NAMES = frozenset({"localhost", "127.0.0.1", "::1"})
 _OAUTH_PARAM_PRIORITY = (
@@ -160,6 +262,16 @@ class OAuthTunnelCoordinator:
         self._tm = tunnel_manager
         self.default_ttl_s = float(default_ttl_s)
         self.teardown_delay_s = float(teardown_delay_s)
+        self._timers_lock = threading.Lock()
+        self._teardown_timers: dict[str, threading.Timer] = {}
+
+    def close(self) -> None:
+        """Cancel any tracked OAuth teardown timers."""
+        with self._timers_lock:
+            timers = list(self._teardown_timers.values())
+            self._teardown_timers.clear()
+        for t in timers:
+            t.cancel()
 
     def _manager(self) -> Any:
         if self._tm is not None:
@@ -210,10 +322,24 @@ class OAuthTunnelCoordinator:
             delay = max(0.0, self.teardown_delay_s)
             if delay <= 0:
                 mgr.close_tunnel(rec.tunnel_id)
-            else:
-                t = threading.Timer(delay, mgr.close_tunnel, args=(rec.tunnel_id,))
-                t.daemon = True
-                t.start()
+                return
+            if hasattr(mgr, "schedule_close"):
+                mgr.schedule_close(rec.tunnel_id, delay)
+                return
+
+            def _do_close() -> None:
+                with self._timers_lock:
+                    self._teardown_timers.pop(rec.tunnel_id, None)
+                mgr.close_tunnel(rec.tunnel_id)
+
+            t = threading.Timer(delay, _do_close)
+            t.daemon = True
+            with self._timers_lock:
+                prev = self._teardown_timers.pop(rec.tunnel_id, None)
+                self._teardown_timers[rec.tunnel_id] = t
+            if prev is not None:
+                prev.cancel()
+            t.start()
 
         rec = None
         if prefer_same_port:
@@ -357,6 +483,13 @@ def sanitize_filename(filename: str) -> str:
     return clean
 
 
+def _validate_upload_id(upload_id: str) -> str:
+    uid = str(upload_id or "").strip()
+    if not _UPLOAD_ID_RE.match(uid):
+        raise ValueError(f"invalid upload_id (must match ^[A-Za-z0-9_-]{{1,64}}$): {upload_id!r}")
+    return uid
+
+
 class _StagedUpload:
     def __init__(
         self,
@@ -376,8 +509,11 @@ class _StagedUpload:
         self.mode = mode
         self.mtime = mtime
         self.written = 0
+        self.reserved = 0
         self.hasher = hashlib.sha256()
         self.created_at = time.time()
+        self.updated_at = self.created_at
+        self.lock = threading.Lock()
 
 
 class AtomicUploadManager:
@@ -389,30 +525,79 @@ class AtomicUploadManager:
         terminal_quota_bytes: int = DEFAULT_TERMINAL_QUOTA_BYTES,
         min_free_disk_bytes: int = MIN_FREE_DISK_BYTES,
         free_disk_fn: Callable[[str], int] | None = None,
+        staged_ttl_s: float = DEFAULT_STAGED_UPLOAD_TTL_S,
     ) -> None:
         self.terminal_quota_bytes = int(terminal_quota_bytes)
         self.min_free_disk_bytes = int(min_free_disk_bytes)
+        self.staged_ttl_s = max(0.0, float(staged_ttl_s))
         self._free_disk_fn = free_disk_fn or (lambda p: int(shutil.disk_usage(p).free))
         self._lock = threading.Lock()
         self._session_usage: dict[str, int] = {}
+        self._reserved_usage: dict[str, int] = {}
         self._staged: dict[str, _StagedUpload] = {}
 
-    def _check_disk_and_quota(self, dest_dir: str, session_key: str, incoming_bytes: int) -> None:
+    def _check_disk(self, dest_dir: str, incoming_bytes: int) -> None:
         free_bytes = int(self._free_disk_fn(dest_dir))
         if free_bytes < self.min_free_disk_bytes or (free_bytes - incoming_bytes) < self.min_free_disk_bytes:
             raise OSError(
                 f"insufficient free disk space ({free_bytes} bytes free; minimum {self.min_free_disk_bytes} bytes required)"
             )
-        with self._lock:
-            used = self._session_usage.get(session_key, 0)
-            if used + incoming_bytes > self.terminal_quota_bytes:
-                raise ValueError(
-                    f"per-terminal upload quota exceeded ({used + incoming_bytes} > {self.terminal_quota_bytes} bytes)"
-                )
 
-    def _account_bytes(self, session_key: str, nbytes: int) -> None:
+    def _reserve_quota(self, dest_dir: str, session_key: str, delta_bytes: int) -> None:
+        delta = max(0, int(delta_bytes))
+        self._check_disk(dest_dir, delta)
         with self._lock:
-            self._session_usage[session_key] = self._session_usage.get(session_key, 0) + nbytes
+            used = self._session_usage.get(session_key, 0) + self._reserved_usage.get(session_key, 0)
+            if used + delta > self.terminal_quota_bytes:
+                raise ValueError(
+                    f"per-terminal upload quota exceeded ({used + delta} > {self.terminal_quota_bytes} bytes)"
+                )
+            if delta > 0:
+                self._reserved_usage[session_key] = self._reserved_usage.get(session_key, 0) + delta
+
+    def _commit_reserved(self, session_key: str, nbytes: int) -> None:
+        n = max(0, int(nbytes))
+        with self._lock:
+            rem = self._reserved_usage.get(session_key, 0) - n
+            if rem > 0:
+                self._reserved_usage[session_key] = rem
+            else:
+                self._reserved_usage.pop(session_key, None)
+            self._session_usage[session_key] = self._session_usage.get(session_key, 0) + n
+
+    def _release_reserved(self, session_key: str, nbytes: int) -> None:
+        n = max(0, int(nbytes))
+        if n <= 0:
+            return
+        with self._lock:
+            rem = self._reserved_usage.get(session_key, 0) - n
+            if rem > 0:
+                self._reserved_usage[session_key] = rem
+            else:
+                self._reserved_usage.pop(session_key, None)
+
+    def reap_expired_staged(self, *, now: float | None = None) -> int:
+        """Remove abandoned staged uploads past `staged_ttl_s`, unlink temp files, and release quota."""
+        if self.staged_ttl_s <= 0:
+            return 0
+        ts = time.time() if now is None else float(now)
+        expired: list[_StagedUpload] = []
+        with self._lock:
+            for uid, st in list(self._staged.items()):
+                if ts - st.updated_at >= self.staged_ttl_s:
+                    expired.append(self._staged.pop(uid))
+        for st in expired:
+            with st.lock:
+                res_n = st.reserved
+                st.reserved = 0
+                tmp_path = st.tmp_path
+            self._release_reserved(st.session_key, res_n)
+            try:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
+        return len(expired)
 
     def session_usage(self, session_key: str) -> int:
         with self._lock:
@@ -431,16 +616,20 @@ class AtomicUploadManager:
         chunk_size: int = 65536,
     ) -> dict[str, Any]:
         """Stream a file to a hidden temp file and atomically commit via `os.replace`."""
+        self.reap_expired_staged()
+        abs_dir = validate_upload_destination(dest_dir, filename)
         clean_name = sanitize_filename(filename)
-        abs_dir = os.path.realpath(os.path.expanduser(dest_dir or "."))
         if not os.path.isdir(abs_dir):
             raise FileNotFoundError(f"destination directory does not exist: {abs_dir}")
 
+        reserved = 0
         if isinstance(stream, (bytes, bytearray, memoryview)):
-            raw = bytes(stream)
-            self._check_disk_and_quota(abs_dir, session_key, len(raw))
+            raw: bytes | None = bytes(stream)
+            self._reserve_quota(abs_dir, session_key, len(raw))
+            reserved = len(raw)
         else:
-            self._check_disk_and_quota(abs_dir, session_key, int(expected_size or 0))
+            self._reserve_quota(abs_dir, session_key, int(expected_size or 0))
+            reserved = max(0, int(expected_size or 0))
             raw = None
 
         tmp_name = f".kore-upload.{secrets.token_hex(8)}.tmp"
@@ -448,33 +637,36 @@ class AtomicUploadManager:
         final_path = os.path.join(abs_dir, clean_name)
         hasher = hashlib.sha256()
         total = 0
+        open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
 
         try:
-            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            try:
-                with os.fdopen(fd, "wb") as fh:
-                    if raw is not None:
-                        fh.write(raw)
-                        hasher.update(raw)
-                        total = len(raw)
-                    else:
-                        rem = expected_size
-                        while True:
-                            to_read = chunk_size if rem is None else min(chunk_size, rem)
-                            if to_read <= 0:
-                                break
-                            buf = stream.read(to_read)  # type: ignore[union-attr]
-                            if not buf:
-                                break
-                            self._check_disk_and_quota(abs_dir, session_key, total + len(buf))
-                            fh.write(buf)
-                            hasher.update(buf)
-                            total += len(buf)
-                            if rem is not None:
-                                rem -= len(buf)
-                    fh.flush()
-            except Exception:
-                raise
+            fd = os.open(tmp_path, open_flags, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                if raw is not None:
+                    fh.write(raw)
+                    hasher.update(raw)
+                    total = len(raw)
+                else:
+                    rem = expected_size
+                    while True:
+                        to_read = chunk_size if rem is None else min(chunk_size, rem)
+                        if to_read <= 0:
+                            break
+                        buf = stream.read(to_read)  # type: ignore[union-attr]
+                        if not buf:
+                            break
+                        need_extra = (total + len(buf)) - reserved
+                        if need_extra > 0:
+                            self._reserve_quota(abs_dir, session_key, need_extra)
+                            reserved += need_extra
+                        else:
+                            self._check_disk(abs_dir, len(buf))
+                        fh.write(buf)
+                        hasher.update(buf)
+                        total += len(buf)
+                        if rem is not None:
+                            rem -= len(buf)
+                fh.flush()
 
             if mode is not None:
                 os.chmod(tmp_path, int(mode) & 0o777)
@@ -483,8 +675,13 @@ class AtomicUploadManager:
             if mtime is not None:
                 os.utime(tmp_path, (float(mtime), float(mtime)))
             os.replace(tmp_path, final_path)
-            self._account_bytes(session_key, total)
+            if reserved > total:
+                self._release_reserved(session_key, reserved - total)
+                reserved = total
+            self._commit_reserved(session_key, total)
+            reserved = 0
         except Exception:
+            self._release_reserved(session_key, reserved)
             try:
                 if os.path.exists(tmp_path):
                     os.unlink(tmp_path)
@@ -515,78 +712,130 @@ class AtomicUploadManager:
         mode: int | None = None,
         mtime: float | None = None,
     ) -> dict[str, Any]:
+        self.reap_expired_staged()
         chunk = data if data is not None else (base64.b64decode(data_b64.encode("ascii")) if data_b64 else b"")
+        uid_clean = _validate_upload_id(upload_id) if upload_id else ""
         with self._lock:
-            staged = self._staged.get(upload_id) if upload_id else None
+            staged = self._staged.get(uid_clean) if uid_clean else None
 
         if staged is None:
+            abs_dir = validate_upload_destination(dest_dir, filename)
             clean_name = sanitize_filename(filename)
-            abs_dir = os.path.realpath(os.path.expanduser(dest_dir or "."))
             if not os.path.isdir(abs_dir):
                 raise FileNotFoundError(f"destination directory does not exist: {abs_dir}")
-            uid = upload_id or f"upl_{secrets.token_hex(8)}"
+            uid = uid_clean or f"upl_{secrets.token_hex(8)}"
             tmp_path = os.path.join(abs_dir, f".kore-upload.{uid}.tmp")
-            self._check_disk_and_quota(abs_dir, session_key, len(chunk))
-            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            os.close(fd)
+            self._reserve_quota(abs_dir, session_key, len(chunk))
+            open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                fd = os.open(tmp_path, open_flags, 0o600)
+                with os.fdopen(fd, "wb") as fh:
+                    if chunk:
+                        fh.write(chunk)
+                        fh.flush()
+            except Exception:
+                self._release_reserved(session_key, len(chunk))
+                try:
+                    if os.path.exists(tmp_path):
+                        os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
             staged = _StagedUpload(uid, session_key, abs_dir, clean_name, tmp_path, mode, mtime)
+            staged.written = len(chunk)
+            staged.reserved = len(chunk)
+            if chunk:
+                staged.hasher.update(chunk)
             with self._lock:
+                if uid in self._staged:
+                    self._release_reserved(session_key, len(chunk))
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                    raise ValueError(f"duplicate upload_id: {uid!r}")
                 self._staged[uid] = staged
-        else:
-            self._check_disk_and_quota(staged.dest_dir, staged.session_key, staged.written + len(chunk))
-
-        if chunk:
-            with open(staged.tmp_path, "ab") as fh:
-                fh.write(chunk)
-            staged.written += len(chunk)
-            staged.hasher.update(chunk)
-        return {
-            "ok": True,
-            "upload_id": staged.upload_id,
-            "filename": staged.filename,
-            "written": staged.written,
-        }
-
-    def upload_commit(self, upload_id: str) -> dict[str, Any]:
-        with self._lock:
-            staged = self._staged.pop(upload_id, None)
-        if staged is None:
-            return {"ok": False, "error": f"unknown upload_id {upload_id!r}"}
-        final_path = os.path.join(staged.dest_dir, staged.filename)
-        try:
-            self._check_disk_and_quota(staged.dest_dir, staged.session_key, staged.written)
-            os.chmod(staged.tmp_path, (int(staged.mode) & 0o777) if staged.mode is not None else 0o644)
-            if staged.mtime is not None:
-                os.utime(staged.tmp_path, (float(staged.mtime), float(staged.mtime)))
-            os.replace(staged.tmp_path, final_path)
-            self._account_bytes(staged.session_key, staged.written)
             return {
                 "ok": True,
                 "upload_id": staged.upload_id,
                 "filename": staged.filename,
-                "remote_path": final_path,
-                "escaped_path": shlex.quote(final_path),
-                "bytes": staged.written,
-                "sha256": staged.hasher.hexdigest(),
+                "written": staged.written,
             }
-        except Exception:
+
+        with staged.lock:
+            if chunk:
+                self._reserve_quota(staged.dest_dir, staged.session_key, len(chunk))
+                append_flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+                try:
+                    fd = os.open(staged.tmp_path, append_flags)
+                    with os.fdopen(fd, "ab") as fh:
+                        fh.write(chunk)
+                        fh.flush()
+                except Exception:
+                    self._release_reserved(staged.session_key, len(chunk))
+                    raise
+                staged.written += len(chunk)
+                staged.reserved += len(chunk)
+                staged.hasher.update(chunk)
+            staged.updated_at = time.time()
+            return {
+                "ok": True,
+                "upload_id": staged.upload_id,
+                "filename": staged.filename,
+                "written": staged.written,
+            }
+
+    def upload_commit(self, upload_id: str) -> dict[str, Any]:
+        self.reap_expired_staged()
+        uid = _validate_upload_id(upload_id)
+        with self._lock:
+            staged = self._staged.pop(uid, None)
+        if staged is None:
+            return {"ok": False, "error": f"unknown upload_id {upload_id!r}"}
+        with staged.lock:
+            final_path = os.path.join(staged.dest_dir, staged.filename)
+            try:
+                self._check_disk(staged.dest_dir, 0)
+                os.chmod(staged.tmp_path, (int(staged.mode) & 0o777) if staged.mode is not None else 0o644)
+                if staged.mtime is not None:
+                    os.utime(staged.tmp_path, (float(staged.mtime), float(staged.mtime)))
+                os.replace(staged.tmp_path, final_path)
+                self._commit_reserved(staged.session_key, staged.reserved)
+                staged.reserved = 0
+                return {
+                    "ok": True,
+                    "upload_id": staged.upload_id,
+                    "filename": staged.filename,
+                    "remote_path": final_path,
+                    "escaped_path": shlex.quote(final_path),
+                    "bytes": staged.written,
+                    "sha256": staged.hasher.hexdigest(),
+                }
+            except Exception:
+                self._release_reserved(staged.session_key, staged.reserved)
+                staged.reserved = 0
+                try:
+                    if os.path.exists(staged.tmp_path):
+                        os.unlink(staged.tmp_path)
+                except OSError:
+                    pass
+                raise
+
+    def upload_abort(self, upload_id: str) -> bool:
+        self.reap_expired_staged()
+        uid = _validate_upload_id(upload_id)
+        with self._lock:
+            staged = self._staged.pop(uid, None)
+        if staged is None:
+            return False
+        with staged.lock:
+            self._release_reserved(staged.session_key, staged.reserved)
+            staged.reserved = 0
             try:
                 if os.path.exists(staged.tmp_path):
                     os.unlink(staged.tmp_path)
             except OSError:
                 pass
-            raise
-
-    def upload_abort(self, upload_id: str) -> bool:
-        with self._lock:
-            staged = self._staged.pop(upload_id, None)
-        if staged is None:
-            return False
-        try:
-            if os.path.exists(staged.tmp_path):
-                os.unlink(staged.tmp_path)
-        except OSError:
-            pass
         return True
 
 

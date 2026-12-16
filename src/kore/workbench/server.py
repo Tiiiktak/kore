@@ -1036,12 +1036,57 @@ UPLOAD_MIN_FREE_BYTES = int(os.environ.get("KORE_UPLOAD_MIN_FREE_BYTES", str(2 *
 _inproc_streams_open = 0
 
 _BIDI_AND_ZW_RE = re.compile(
-    r"[\x00-\x1f\x7f\u0080-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]"
+    r"[\x00-\x1f\x7f\u0080-\u009f\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]"
 )
 _OAUTH_LOCAL_RE = re.compile(
     r"(?:redirect_uri|callback|return_to|next)=([^&\s]+)",
     re.IGNORECASE,
 )
+_WS_RPC_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="wb-ws-rpc")
+_OWN_TS_HOST_CACHE: tuple[float, str] = (0.0, "")
+_OWN_TS_HOST_MU = threading.Lock()
+
+
+def _canonical_pty_runtime_dir() -> str:
+    """Resolve the single canonical PtyDaemon runtime directory (no split-brain)."""
+    raw_rt = (os.environ.get("KORE_RUNTIME_DIR") or "").strip() or None
+    try:
+        from kore.backends import native_pty as _npty  # noqa: PLC0415
+        if hasattr(_npty, "default_pty_socket_path"):
+            return os.path.dirname(_npty.default_pty_socket_path(raw_rt))
+    except Exception:  # noqa: BLE001
+        pass
+    if hasattr(koreops, "_canonical_pty_runtime_dir"):
+        return koreops._canonical_pty_runtime_dir()
+    if raw_rt:
+        return os.path.abspath(os.path.expanduser(raw_rt))
+    try:
+        uid = os.getuid()
+    except AttributeError:
+        uid = 0
+    return os.path.join(tempfile.gettempdir(), f"kore-{uid}")
+
+
+def _own_tailscale_hostname() -> str:
+    """Return this host's own Tailscale MagicDNS FQDN (cached 60s), or empty string."""
+    global _OWN_TS_HOST_CACHE
+    now = time.monotonic()
+    with _OWN_TS_HOST_MU:
+        ts_at, cached = _OWN_TS_HOST_CACHE
+        if now - ts_at < 60.0:
+            return cached
+    host = ""
+    try:
+        fn = getattr(tunnel_mod, "_detect_tailscale_url", None)
+        if callable(fn):
+            ts_url = str(fn(PORT) or "").strip()
+            if ts_url:
+                host = (urlsplit(ts_url).hostname or "").strip().lower().rstrip(".")
+    except Exception:  # noqa: BLE001
+        host = ""
+    with _OWN_TS_HOST_MU:
+        _OWN_TS_HOST_CACHE = (now, host)
+    return host
 
 
 def _ws_close_payload(code: int, reason: str = "") -> bytes:
@@ -1049,16 +1094,17 @@ def _ws_close_payload(code: int, reason: str = "") -> bytes:
     return struct.pack("!H", int(code) & 0xFFFF) + body
 
 
-def _host_header_allowed(host_hdr: str) -> bool:
+def _host_header_allowed(host_hdr: str, *, require_host: bool = False) -> bool:
     """REX-24 DNS-Rebinding `Host` header guard.
 
-    Allows loopback, valid IP literals, local hostname / `.local` / `.ts.net`, and
-    explicitly configured `KORE_ALLOWED_HOSTS` / active tunnel hostnames. Rejects
-    arbitrary external attacker domains (e.g. `evil.example:8198`) with HTTP 403.
+    Allows loopback, valid IP literals, local hostname / own `<hostname>.local`, own
+    Tailscale MagicDNS FQDN, and explicitly configured `KORE_ALLOWED_HOSTS` / active
+    tunnel hostnames. Rejects missing `Host` when `require_host=True` (HTTP/1.1) and
+    arbitrary external domains (including other tenants' `*.ts.net`).
     """
     raw = (host_hdr or "").strip()
     if not raw:
-        return True  # HTTP/1.0 health checks
+        return not require_host
     if any(ch in raw for ch in (" ", "\t", "\r", "\n", "@", "/", "\\", ",")):
         return False
     if raw.startswith("["):
@@ -1102,13 +1148,19 @@ def _host_header_allowed(host_hdr: str) -> bool:
         hn = (socket.gethostname() or "").strip().lower().rstrip(".")
         if hn:
             local_hosts.add(hn)
-            local_hosts.add(hn.split(".")[0])
+            short_hn = hn.split(".")[0]
+            local_hosts.add(short_hn)
+            local_hosts.add(f"{short_hn}.local")
         fqdn = (socket.getfqdn() or "").strip().lower().rstrip(".")
         if fqdn:
             local_hosts.add(fqdn)
     except OSError:
         pass
-    if h in local_hosts or h.endswith(".local") or h.endswith(".ts.net"):
+    if h in local_hosts:
+        return True
+
+    own_ts = _own_tailscale_hostname()
+    if own_ts and h == own_ts:
         return True
 
     try:
@@ -1123,8 +1175,92 @@ def _host_header_allowed(host_hdr: str) -> bool:
     return False
 
 
+def _parse_version_tuple(ver: str) -> tuple[int, ...]:
+    nums: list[int] = []
+    for part in re.findall(r"\d+", str(ver or "")):
+        nums.append(int(part))
+    return tuple(nums) if nums else (0,)
+
+
+def _enforce_device_policy(
+    control: str,
+    *,
+    origin: str = "",
+    node_ip: str = "",
+    client_version: str = "",
+) -> str | None:
+    """Central REX-32 DevicePolicy enforcement gate. Returns refusal reason or None."""
+    dpol = _load_device_policy()
+    if dpol is None:
+        return None
+    d_err = str(getattr(dpol, "error", "") or "").strip()
+    if d_err:
+        return d_err
+    if not bool(getattr(dpol, "enforced", False)):
+        return None
+
+    if control == "remote":
+        if not bool(getattr(dpol, "allow_remote_access", True)):
+            return "remote access disabled by device policy"
+    elif control == "tunnel":
+        if not bool(getattr(dpol, "allow_tunnel", True)):
+            return "tunnels disabled by device policy"
+    elif control == "agent":
+        if not bool(getattr(dpol, "allow_remote_access", True)):
+            return "remote agent access disabled by device policy"
+        allowed_nodes = tuple(getattr(dpol, "allowed_nodes", ()) or ())
+        if allowed_nodes and node_ip and node_ip not in allowed_nodes:
+            return f"node {node_ip!r} is not in device policy allowed_nodes"
+    elif control == "ws":
+        min_ver = str(getattr(dpol, "min_version", "") or "").strip()
+        if min_ver:
+            eff_ver = str(client_version or KORE_VERSION).strip()
+            if _parse_version_tuple(eff_ver) < _parse_version_tuple(min_ver):
+                return f"version {eff_ver!r} is below device policy min_version {min_ver!r}"
+        ws_origins = tuple(getattr(dpol, "websocket_origins", ()) or ())
+        if ws_origins:
+            if "__deny_all__" in ws_origins:
+                return "websocket origins denied by device policy"
+            orig = (origin or "").strip().rstrip("/")
+            norm_allowed = {str(o).strip().rstrip("/") for o in ws_origins if str(o).strip()}
+            if "*" not in norm_allowed and orig and orig not in norm_allowed:
+                return f"websocket Origin {orig!r} rejected by device policy"
+            if "*" not in norm_allowed and not orig:
+                return "missing websocket Origin header required by device policy"
+    return None
+
+
+def _ws_origin_allowed(origin_hdr: str, host_hdr: str) -> bool:
+    """Validate browser `Origin` header on `/ws` to prevent Cross-Site WebSocket Hijacking."""
+    orig = (origin_hdr or "").strip()
+    if not orig:
+        return True  # Non-browser CLI / native WS clients omit Origin (DevicePolicy checked separately)
+    try:
+        sp = urlsplit(orig)
+    except ValueError:
+        return False
+    if (sp.scheme or "").lower() not in ("http", "https"):
+        return False
+    if not sp.netloc:
+        return False
+    if host_hdr and sp.netloc.strip().lower() == host_hdr.strip().lower():
+        return True
+    # Also allow explicitly configured DevicePolicy websocket_origins
+    dpol = _load_device_policy()
+    if dpol is not None:
+        ws_origins = tuple(getattr(dpol, "websocket_origins", ()) or ())
+        if orig.rstrip("/") in {str(o).strip().rstrip("/") for o in ws_origins}:
+            return True
+    return _host_header_allowed(sp.netloc, require_host=True)
+
+
 def _sanitize_upload_filename(raw_name: str) -> str:
     """Strip directory traversal, control chars, Unicode BiDi overrides, and ZWSP."""
+    try:
+        from kore.multihost.kore_open import sanitize_filename  # noqa: PLC0415
+        return sanitize_filename(str(raw_name or ""))
+    except Exception:  # noqa: BLE001
+        pass
     cleaned = _BIDI_AND_ZW_RE.sub("", str(raw_name or ""))
     cleaned = cleaned.replace("\\", "/").rsplit("/", 1)[-1].strip()
     cleaned = cleaned.lstrip(".")
@@ -1249,7 +1385,10 @@ class _WsSessionManager:
             if ctx is None:
                 self._by_token.pop(tok, None)
                 return None, False
-            if ctx.state == "lost" and (now - ctx.disconnected_at) > ctx.ttl_s:
+            # Prevent hijacking an actively connected WS session: only "lost" sessions may resume
+            if ctx.state != "lost":
+                return None, False
+            if (now - ctx.disconnected_at) > ctx.ttl_s:
                 self._by_id.pop(cid, None)
                 self._by_token.pop(tok, None)
                 return None, False
@@ -1326,7 +1465,7 @@ class _WsSessionManager:
             rec = self._tickets.pop(raw, None)  # single-use: always burn on first attempt!
         if rec is None or now > float(rec.get("expires_at") or 0):
             return False, 0x01, None
-        if not hmac.compare_digest(str(rec.get("client_id") or ""), str(caller_client_id or "")):
+        if not _ct_eq(str(rec.get("client_id") or ""), str(caller_client_id or "")):
             return False, 0x01, None  # wrong principal -> already burned above!
         return True, 0, rec
 
@@ -1389,20 +1528,37 @@ class _TermResumeBuffer:
 
 
 class _TermResumeStore:
-    def __init__(self) -> None:
+    def __init__(self, *, max_sessions: int = 256, idle_ttl_s: float = 600.0) -> None:
         self._mu = threading.Lock()
         self._bufs: dict[str, _TermResumeBuffer] = {}
+        self._max_sessions = max(16, int(max_sessions))
+        self._idle_ttl_s = max(60.0, float(idle_ttl_s))
+
+    def _prune_locked(self, now: float) -> None:
+        for skey, buf in list(self._bufs.items()):
+            if (now - buf.updated_at) > self._idle_ttl_s:
+                self._bufs.pop(skey, None)
+        if len(self._bufs) > self._max_sessions:
+            oldest = sorted(self._bufs.items(), key=lambda kv: kv[1].updated_at)
+            for skey, _b in oldest[:len(self._bufs) - self._max_sessions]:
+                self._bufs.pop(skey, None)
 
     def get_or_create(self, session_key: str) -> _TermResumeBuffer:
+        now = time.monotonic()
         with self._mu:
+            self._prune_locked(now)
             buf = self._bufs.get(session_key)
             if buf is None:
                 buf = _TermResumeBuffer()
                 self._bufs[session_key] = buf
+            else:
+                buf.updated_at = now
             return buf
 
     def record(self, session_key: str, seq: int, data: bytes, *, cols: int = 0, rows: int = 0) -> int:
+        now = time.monotonic()
         with self._mu:
+            self._prune_locked(now)
             buf = self._bufs.get(session_key)
             if buf is None:
                 buf = _TermResumeBuffer()
@@ -1525,6 +1681,45 @@ class _BlockOwnershipManager:
             "rows": head["rows"] if head else 0,
         }
 
+    @staticmethod
+    def _forward_pty_lifecycle(event_kind: str, client_id: str, st: dict, *, clean_close: bool = False) -> None:
+        """Forward WS client disconnect/reconnect handoff to PtyDaemon and apply new owner geometry."""
+        skey = str(st.get("session_key") or "")
+        if "/" not in skey:
+            return
+        nip, full = skey.split("/", 1)
+        forwarded = False
+        try:
+            br = state_mod.bridge()
+            if nip == br._local_node_ip():
+                if br._load_node_runtime().pty_has(full):
+                    from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
+                    ncli = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir(), auto_start=False)
+                    if event_kind == "disconnect" and hasattr(ncli, "client_disconnect"):
+                        ncli.client_disconnect(client_id, grace_s=0.0 if clean_close else WS_RECONNECT_TTL_S)
+                        forwarded = True
+                    elif event_kind == "reconnect" and hasattr(ncli, "client_reconnect"):
+                        ncli.client_reconnect(client_id)
+                        forwarded = True
+            else:
+                op = "pty_client_disconnect" if event_kind == "disconnect" else "pty_client_reconnect"
+                payload: dict = {"session": full, "client_id": client_id}
+                if event_kind == "disconnect":
+                    payload["grace_s"] = 0.0 if clean_close else WS_RECONNECT_TTL_S
+                    payload["clean_close"] = bool(clean_close)
+                r = br.node_runtime_call(nip, op, payload)
+                if isinstance(r, dict) and r.get("ok"):
+                    forwarded = True
+        except Exception:  # noqa: BLE001
+            forwarded = False
+        if not forwarded and int(st.get("cols") or 0) > 0 and int(st.get("rows") or 0) > 0 and st.get("owner_client_id"):
+            try:
+                koreops.resize_window(
+                    nip, full, cols=int(st["cols"]), rows=int(st["rows"]), who=f"own-handoff:{client_id}",
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
     def on_disconnect(self, client_id: str, *, clean_close: bool) -> None:
         now = time.monotonic()
         changed: list[dict] = []
@@ -1554,6 +1749,12 @@ class _BlockOwnershipManager:
             BROKER.publish_own_block(
                 st["session_key"], st["owner_client_id"], st["queue"], st["cols"], st["rows"]
             )
+            try:
+                _WS_RPC_POOL.submit(
+                    self._forward_pty_lifecycle, "disconnect", client_id, st, clean_close=clean_close
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
     def on_reconnect(self, client_id: str) -> None:
         now = time.monotonic()
@@ -1575,6 +1776,10 @@ class _BlockOwnershipManager:
             BROKER.publish_own_block(
                 st["session_key"], st["owner_client_id"], st["queue"], st["cols"], st["rows"]
             )
+            try:
+                _WS_RPC_POOL.submit(self._forward_pty_lifecycle, "reconnect", client_id, st)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 class _UndoCloseManager:
@@ -1619,7 +1824,7 @@ class _UndoCloseManager:
             br = state_mod.bridge()
             if node_ip == br._local_node_ip():
                 from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
-                client = NativePtyClient(runtime_dir=os.environ.get("KORE_RUNTIME_DIR") or None)
+                client = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir())
                 d_res = client.close_session(full, undoable_for_secs=secs)
                 if isinstance(d_res, dict):
                     daemon_undo_id = str(d_res.get("undo_id") or "")
@@ -1683,7 +1888,7 @@ class _UndoCloseManager:
             br = state_mod.bridge()
             if rec["node_ip"] == br._local_node_ip():
                 from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
-                client = NativePtyClient(runtime_dir=os.environ.get("KORE_RUNTIME_DIR") or None)
+                client = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir())
                 client.undo_close(target_ref)
             else:
                 br.node_runtime_call(
@@ -1707,12 +1912,91 @@ class _UndoCloseManager:
 class _ActivityAggregator:
     """REX-21 Cross-host activity aggregator merging OSC 7501, hooks, and projections."""
 
+    MAX_RECORDS_PER_SESSION = 256
+    MAX_SESSIONS = 512
+
     def __init__(self) -> None:
         self._mu = threading.Lock()
-        # session_key -> {record_id -> ActivityRecord dict}
-        self._records: dict[str, dict[str, dict]] = {}
+        # session_key -> OrderedDict {record_id -> ActivityRecord dict}
+        self._records: collections.OrderedDict[str, collections.OrderedDict[str, dict]] = collections.OrderedDict()
         self._muted: set[str] = set()
         self._unread: set[str] = set()
+
+    def _normalize_rec(self, node_ip: str, full: str, skey: str, raw: dict) -> dict | None:
+        st = str(raw.get("state") or "idle").strip().lower()
+        if st == "clear":
+            return None
+        if st not in ACTIVITY_PRIORITY_RANK:
+            st = "idle"
+        prog = raw.get("progress")
+        try:
+            prog_v = int(prog) if (prog is not None and st in ("working", "blocked")) else None
+        except (TypeError, ValueError):
+            prog_v = None
+        return {
+            "session_key": skey,
+            "node_ip": str(node_ip),
+            "name": full,
+            "id": str(raw.get("id") or "default")[:128],
+            "state": st,
+            "kind": str(raw.get("kind") or "") if st == "blocked" else "",
+            "progress": prog_v,
+            "app": str(raw.get("app") or "")[:32],
+            "title": str(raw.get("title") or "")[:192],
+            "msg": str(raw.get("msg") or "")[:2048],
+            "priority": int(ACTIVITY_PRIORITY_RANK.get(st, 10)),
+            "updated_at": float(raw.get("updated_at") or time.time()),
+        }
+
+    def _touch_bucket_locked(self, skey: str) -> collections.OrderedDict[str, dict]:
+        bucket = self._records.get(skey)
+        if bucket is None:
+            bucket = collections.OrderedDict()
+            self._records[skey] = bucket
+        else:
+            self._records.move_to_end(skey)
+        while len(self._records) > self.MAX_SESSIONS:
+            old_k, _ = self._records.popitem(last=False)
+            self._muted.discard(old_k)
+            self._unread.discard(old_k)
+        return bucket
+
+    def sync_pty_records(
+        self,
+        node_ip: str,
+        name: str,
+        records: list[dict],
+        *,
+        broadcast: bool = True,
+    ) -> list[dict]:
+        """Synchronize live OSC 7501 records from PtyDaemon for one session (handles updates & clears)."""
+        full = koreops.full_name(name)
+        skey = f"{node_ip}/{full}"
+        normed: list[dict] = []
+        for raw in (records or []):
+            if not isinstance(raw, dict):
+                continue
+            item = self._normalize_rec(node_ip, full, skey, raw)
+            if item is not None:
+                normed.append(item)
+        with self._mu:
+            if not normed:
+                bucket = self._records.get(skey)
+                if bucket is not None:
+                    bucket.clear()
+                self._unread.discard(skey)
+                recs_for_session: list[dict] = []
+            else:
+                bucket = self._touch_bucket_locked(skey)
+                bucket.clear()
+                for item in normed[: self.MAX_RECORDS_PER_SESSION]:
+                    bucket[item["id"]] = item
+                    if item["state"] in ("blocked", "error", "done"):
+                        self._unread.add(skey)
+                recs_for_session = self._sorted_records(bucket.values())
+        if broadcast:
+            BROKER.publish_activity(skey, recs_for_session)
+        return recs_for_session
 
     def report(
         self,
@@ -1751,8 +2035,11 @@ class _ActivityAggregator:
             "updated_at": time.time(),
         }
         with self._mu:
-            bucket = self._records.setdefault(skey, {})
+            bucket = self._touch_bucket_locked(skey)
             bucket[rec["id"]] = rec
+            bucket.move_to_end(rec["id"])
+            while len(bucket) > self.MAX_RECORDS_PER_SESSION:
+                bucket.popitem(last=False)
             if st in ("blocked", "error", "done"):
                 self._unread.add(skey)
             recs_for_session = self._sorted_records(bucket.values())
@@ -1767,6 +2054,28 @@ class _ActivityAggregator:
             key=lambda r: (-int(r.get("priority") or 0), -float(r.get("updated_at") or 0.0)),
         )
 
+    @staticmethod
+    def _forward_pty_ack(session_key: str, record_id: str = "") -> None:
+        if "/" not in session_key:
+            return
+        nip, full = session_key.split("/", 1)
+        try:
+            br = state_mod.bridge()
+            if nip == br._local_node_ip():
+                rt_dir = _canonical_pty_runtime_dir()
+                if os.path.exists(os.path.join(rt_dir, "daemon.sock")):
+                    from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
+                    ncli = NativePtyClient(runtime_dir=rt_dir, auto_start=False)
+                    if hasattr(ncli, "activity_ack"):
+                        ncli.activity_ack(full, record_id=(record_id or None))
+            else:
+                req: dict = {"session": full}
+                if record_id:
+                    req["record_id"] = record_id
+                br.node_runtime_call(nip, "pty_activity_ack", req)
+        except Exception:  # noqa: BLE001
+            pass
+
     def ack(self, session_key: str, record_id: str = "") -> None:
         with self._mu:
             self._unread.discard(session_key)
@@ -1779,6 +2088,10 @@ class _ActivityAggregator:
                         if rec.get("state") in ("done", "error"):
                             bucket.pop(rid, None)
             recs = self._sorted_records(bucket.values()) if bucket else []
+        try:
+            _WS_RPC_POOL.submit(self._forward_pty_ack, session_key, record_id)
+        except Exception:  # noqa: BLE001
+            pass
         BROKER.publish_activity(session_key, recs)
 
     def clear(self, session_key: str, record_id: str = "") -> None:
@@ -1790,6 +2103,10 @@ class _ActivityAggregator:
                 else:
                     bucket.clear()
             recs = self._sorted_records(bucket.values()) if bucket else []
+        try:
+            _WS_RPC_POOL.submit(self._forward_pty_ack, session_key, record_id)
+        except Exception:  # noqa: BLE001
+            pass
         BROKER.publish_activity(session_key, recs)
 
     def set_muted(self, session_key: str, muted: bool) -> None:
@@ -1823,6 +2140,77 @@ class _ActivityAggregator:
                     item["unread"] = skey in unread_copy
                     merged.append(item)
                     seen_keys.add((skey, rid))
+        # Poll live OSC 7501 activity from local PtyDaemon (only when socket already exists)
+        try:
+            br = state_mod.bridge()
+            self_ip = br._local_node_ip()
+            rt_dir = _canonical_pty_runtime_dir()
+            sock_path = os.path.join(rt_dir, "daemon.sock")
+            if os.path.exists(sock_path) and (not session_key or session_key.startswith(self_ip + "/")):
+                from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
+                ncli = NativePtyClient(runtime_dir=rt_dir, auto_start=False)
+                target_sess = session_key.split("/", 1)[1] if (session_key and "/" in session_key) else ""
+                pty_res = ncli.activity(target_sess)
+                pty_recs = pty_res.get("records") if isinstance(pty_res, dict) else []
+                for raw in (pty_recs or []):
+                    if not isinstance(raw, dict):
+                        continue
+                    r_name = koreops.full_name(str(raw.get("name") or raw.get("session") or target_sess or ""))
+                    if not r_name:
+                        continue
+                    r_skey = f"{self_ip}/{r_name}"
+                    if session_key and r_skey != session_key:
+                        continue
+                    item = self._normalize_rec(self_ip, r_name, r_skey, raw)
+                    if item is None:
+                        continue
+                    if not include_idle and item["state"] == "idle":
+                        continue
+                    key_pair = (r_skey, item["id"])
+                    if key_pair in seen_keys:
+                        continue
+                    item["muted"] = r_skey in muted_copy
+                    item["unread"] = r_skey in unread_copy
+                    merged.append(item)
+                    seen_keys.add(key_pair)
+        except Exception:  # noqa: BLE001
+            pass
+        # Poll live OSC 7501 activity from reverse-connected remote nodes (best-effort, short timeout)
+        try:
+            hub = _get_reverse_hub()
+            if hub is not None:
+                rem_nodes = list(hub.list_nodes())
+                for rem_ip in rem_nodes:
+                    if session_key and not session_key.startswith(rem_ip + "/"):
+                        continue
+                    rem_sess = session_key.split("/", 1)[1] if (session_key and "/" in session_key) else ""
+                    try:
+                        r_act = hub.rpc(rem_ip, "runtime", {"op": "pty_activity", "session": rem_sess}, timeout=1.5)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    for raw in ((r_act.get("records") if isinstance(r_act, dict) else None) or []):
+                        if not isinstance(raw, dict):
+                            continue
+                        r_name = koreops.full_name(str(raw.get("name") or raw.get("session") or rem_sess or ""))
+                        if not r_name:
+                            continue
+                        r_skey = f"{rem_ip}/{r_name}"
+                        if session_key and r_skey != session_key:
+                            continue
+                        item = self._normalize_rec(rem_ip, r_name, r_skey, raw)
+                        if item is None:
+                            continue
+                        if not include_idle and item["state"] == "idle":
+                            continue
+                        key_pair = (r_skey, item["id"])
+                        if key_pair in seen_keys:
+                            continue
+                        item["muted"] = r_skey in muted_copy
+                        item["unread"] = r_skey in unread_copy
+                        merged.append(item)
+                        seen_keys.add(key_pair)
+        except Exception:  # noqa: BLE001
+            pass
         # Merge durable session projections so busy/waiting sessions surface even without OSC 7501
         try:
             for proj in EVENT_STORE.list_projections(limit=200):
@@ -2012,8 +2400,27 @@ UNDO_MANAGER = _UndoCloseManager()
 ACTIVITY = _ActivityAggregator()
 AUDIO = _AudioRegistry()
 PORT_TUNNELS = _PortTunnelManager() if _PortTunnelManager is not None else _FallbackPortTunnelManager()
+try:
+    _init_hub = _get_reverse_hub()
+    if _init_hub is not None and hasattr(PORT_TUNNELS, "attach_reverse_hub"):
+        PORT_TUNNELS.attach_reverse_hub(_init_hub)
+except Exception:  # noqa: BLE001
+    pass
 _UPLOAD_QUOTA_MU = threading.Lock()
 _UPLOAD_USAGE: dict[str, int] = {}  # session_key -> cumulative bytes uploaded
+
+
+def _orphan_session_tunnels(session_key: str, full_name: str = "") -> None:
+    fn = getattr(PORT_TUNNELS, "orphan_session_tunnels", None)
+    if not callable(fn):
+        return
+    try:
+        if session_key:
+            fn(session_key)
+        if full_name and full_name != session_key:
+            fn(full_name)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _list_tunnels_serialized() -> list[dict]:
@@ -2776,8 +3183,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # we've already closed. http.server does not emit this on its own.
         if self.close_connection:
             self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(out)
+        try:
+            self.end_headers()
+            self.wfile.write(out)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+            return
 
     def _send_static(
         self,
@@ -2797,10 +3208,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             hdrs.update(extra_headers)
         if etag and etag in (self.headers.get("If-None-Match") or ""):
             # 304 不带 body，也就不需要 Content-Length/Content-Encoding。
-            self.send_response(304)
-            self.send_header("ETag", etag)
-            self.send_header("Cache-Control", cache)
-            self.end_headers()
+            try:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", cache)
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
             return
         self._send(200, body, ctype, cache=cache, etag=etag, gz=gz, headers=hdrs or None)
 
@@ -2875,6 +3289,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
             })
         elif path == "/api/kore/audio":
             self._json(200, AUDIO.status())
+        elif path == "/api/kore/pty/format":
+            try:
+                res_fmt = koreops.pty_format_slice(
+                    one("node_ip") or state_mod.bridge()._local_node_ip(),
+                    one("name"),
+                    mode=one("mode") or one("fmt") or "viewport",
+                    lines=_qint(one("lines"), 120, 1, 50000),
+                    ansi=one("ansi", "0") in ("1", "true", "yes"),
+                    max_bytes=_qint(one("max_bytes"), 262144, 4096, 8 * 1024 * 1024),
+                    inline_limit=_qint(one("inline_limit"), 524288, 4096, 8 * 1024 * 1024),
+                )
+                self._json(200, res_fmt)
+            except koreops.KoreOpsError as exc:
+                self._json(403, {"ok": False, "refused": str(exc)})
+        elif path == "/api/kore/pty/blob":
+            try:
+                res_blob = koreops.pty_blob_read(
+                    one("node_ip") or state_mod.bridge()._local_node_ip(),
+                    one("blob_id") or one("id"),
+                    offset=_qint(one("offset"), 0, 0, 1 << 50),
+                    max_bytes=_qint(one("max_bytes") or one("length") or one("len"), 65536, 1, 1048576),
+                )
+                self._json(200, res_blob)
+            except koreops.KoreOpsError as exc:
+                self._json(403, {"ok": False, "refused": str(exc)})
         elif path == "/api/kore/policy":
             dpol_obj = _load_device_policy()
             dpol_dict = None
@@ -3575,10 +4014,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not KORE_AGENT_TOKEN:
             self._json(503, {"ok": False, "error": "agent ws disabled: set KORE_AGENT_TOKEN"})
             return
+        dpol_refuse = _enforce_device_policy("agent")
+        if dpol_refuse:
+            self._json(403, {"ok": False, "refused": dpol_refuse})
+            return
         if _handle_agent_ws_upgrade is not None:
             def _on_reg(info: dict) -> None:
                 nip = str(info.get("node_ip") or "")
                 if _IP_RE.match(nip):
+                    node_refuse = _enforce_device_policy("agent", node_ip=nip)
+                    if node_refuse:
+                        hub_r = _get_reverse_hub()
+                        if hub_r is not None:
+                            conn_r = hub_r.get(nip)
+                            if conn_r is not None:
+                                try:
+                                    conn_r.close()
+                                except Exception:  # noqa: BLE001
+                                    pass
+                        return
                     _agents_register(
                         nip,
                         f"reverse://{nip}",
@@ -3590,6 +4044,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             "hostname": str(info.get("hostname") or "")[:64],
                         },
                     )
+                    if hasattr(koreops, "invalidate_alive_cache"):
+                        koreops.invalidate_alive_cache()
                     _trigger_roster_broadcast(delay_s=0.0, force=True)
 
             _handle_agent_ws_upgrade(
@@ -3670,6 +4126,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         Backward-compatible with v2 clients (plain JSON text frames when binary is not requested).
         """
+        origin_hdr = self.headers.get("Origin", "")
+        host_hdr = self.headers.get("Host", "")
+        qs = parse_qs(query or "")
+        client_ver = (qs.get("version") or [self.headers.get("X-Kore-Version", "")])[0].strip()
+        dpol_refuse = _enforce_device_policy("ws", origin=origin_hdr, client_version=client_ver)
+        if dpol_refuse:
+            self._json(403, {"ok": False, "refused": dpol_refuse})
+            return
+        if not _ws_origin_allowed(origin_hdr, host_hdr):
+            self._json(403, {"ok": False, "error": f"forbidden: WebSocket Origin rejected ({origin_hdr!r})"})
+            return
         key = self.headers.get("Sec-WebSocket-Key", "")
         if self.headers.get("Upgrade", "").lower() != "websocket" or not key:
             self._send(400, b'{"error":"expected a websocket upgrade"}', "application/json")
@@ -3688,7 +4155,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except OSError:
             return
 
-        qs = parse_qs(query or "")
         q_reconnect = (qs.get("reconnect_token") or [""])[0].strip()
         q_proto_raw = (qs.get("proto") or [""])[0].strip()
         try:
@@ -3709,6 +4175,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         shutdown = threading.Event()
         wlock = threading.Lock()
+        ws_closed = [False]
+        ctrl_mu = threading.Lock()
         subs: dict = {}                     # id -> {"child", "stop", "sub_num", "node_ip", "name", "window", "pane", "binary", "inproc"}
         sub_num_map: dict[int, str] = {}    # sub_num -> sid
         subs_mu = threading.Lock()
@@ -3716,15 +4184,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         def ws_send(opcode: int, payload: bytes) -> bool:
             with wlock:
+                # RFC 6455 §5.5.1: NEVER write any data/text/ping/pong frame after CLOSE
+                if ws_closed[0] or shutdown.is_set():
+                    return False
                 try:
                     sock.sendall(_ws_build(opcode, payload))
                     return True
                 except OSError:
+                    ws_closed[0] = True
                     shutdown.set()
                     return False
 
         def ws_close(code: int, reason: str = "") -> None:
             with wlock:
+                if ws_closed[0]:
+                    return
+                ws_closed[0] = True
+                shutdown.set()
                 try:
                     sock.sendall(_ws_build(0x8, _ws_close_payload(code, reason)))
                 except OSError:
@@ -3754,9 +4230,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         def _make_drop_handler():
             def _on_drop(reason: str) -> None:
-                shutdown.set()
                 if reason in ("byte_budget_exceeded", "queue_full"):
                     ws_close(SLOW_CONSUMER_CLOSE_CODE, SLOW_CONSUMER_CLOSE_REASON)
+                else:
+                    shutdown.set()
+                    with wlock:
+                        ws_closed[0] = True
                 try:
                     sock.close()
                 except OSError:
@@ -3770,15 +4249,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         def start_control_sub(after_seq: int = 0) -> None:
             nonlocal control_sub_id
-            if control_sub_id is not None:
-                BROKER.unsubscribe(control_sub_id)
-                control_sub_id = None
-
-            control_sub_id = BROKER.subscribe(
-                _on_control_frame,
-                replay_after_seq=after_seq,
-                on_drop=_make_drop_handler(),
-            )
+            with ctrl_mu:
+                if control_sub_id is not None:
+                    BROKER.unsubscribe(control_sub_id)
+                    control_sub_id = None
+                control_sub_id = BROKER.subscribe(
+                    _on_control_frame,
+                    replay_after_seq=after_seq,
+                    on_drop=_make_drop_handler(),
+                )
             send_json({
                 "t": "capabilities",
                 "seq": BROKER.current_seq,
@@ -3802,14 +4281,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         def handle_session_bootstrap(msg: dict) -> None:
             """REX-13 1-RTT atomic subscribe-before-snapshot bootstrap."""
             nonlocal control_sub_id
+            if shutdown.is_set():
+                return
             req_id = str(msg.get("req_id") or "")
             after_seq = max(0, int(msg.get("after_seq") or 0))
             want_tickets = max(0, min(8, int(msg.get("want_tickets") or 0)))
             profile = str(msg.get("profile") or "default")
 
-            if control_sub_id is not None:
-                BROKER.unsubscribe(control_sub_id)
-                control_sub_id = None
+            with ctrl_mu:
+                if control_sub_id is not None:
+                    BROKER.unsubscribe(control_sub_id)
+                    control_sub_id = None
 
             def _build_snapshot(snap_seq: int) -> dict:
                 roster = BROKER.latest_roster()
@@ -3844,16 +4326,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 on_drop=_make_drop_handler(),
                 defer_start=True,
             )
-            control_sub_id = sub_id
+            with ctrl_mu:
+                if shutdown.is_set():
+                    BROKER.unsubscribe(sub_id)
+                    return
+                control_sub_id = sub_id
             if isinstance(snap, dict):
                 send_json(snap)
             BROKER.start_subscriber(sub_id)
 
         def stop_control_sub() -> None:
             nonlocal control_sub_id
-            if control_sub_id is not None:
-                BROKER.unsubscribe(control_sub_id)
-                control_sub_id = None
+            with ctrl_mu:
+                if control_sub_id is not None:
+                    BROKER.unsubscribe(control_sub_id)
+                    control_sub_id = None
 
         # Per-connection strictly-ordered terminal input worker (REX-16):
         # guarantees inputs on the same WS execute in exact arrival order while never
@@ -3925,12 +4412,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return False
 
         def start_sub(sid, node_ip, name, window=None, pane=None, *, sub_num: int = 0,
-                      since_seq: int = 0, binary: bool = False) -> None:
+                      since_seq: int = 0, binary: bool = False, ticket: str = "") -> None:
             global _streams_open, _inproc_streams_open
             if (not isinstance(sid, str) or not sid or not _IP_RE.match(str(node_ip))
                     or not _WS_NAME_RE.match(str(name))):
                 send_json({"t": "err", "id": sid, "error": "bad subscription"})
                 return
+            if ticket:
+                t_ok, t_code, t_rec = WS_SESSIONS.redeem_ticket(str(ticket), ctx.client_id)
+                want_skey = f"{node_ip}/{koreops.full_name(str(name))}"
+                if not t_ok or not isinstance(t_rec, dict) or (
+                    t_rec.get("session_key") and t_rec.get("session_key") != want_skey
+                ):
+                    send_json({
+                        "t": "err",
+                        "id": sid,
+                        "code": int(t_code or 0x01),
+                        "error": "invalid or expired data ticket",
+                    })
+                    return
 
             def _idx(v):
                 try:
@@ -4090,58 +4590,144 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         "error": "input queue full",
                     })
             elif ftype == FTYPE_TERM_RESUME_REQ:
-                meta: dict = {}
-                if body:
-                    try:
-                        parsed = json.loads(body.decode("utf-8"))
-                        if isinstance(parsed, dict):
-                            meta = parsed
-                    except (UnicodeDecodeError, ValueError):
-                        meta = {}
-                with subs_mu:
-                    sid_m = str(meta.get("id") or sub_num_map.get(sub_id, ""))
-                    sub_rec = subs.get(sid_m) if sid_m else None
-                nip = str(meta.get("node_ip") or (sub_rec["node_ip"] if sub_rec else ""))
-                nm = str(meta.get("name") or (sub_rec["name"] if sub_rec else ""))
-                if not (nip and nm):
-                    return
-                skey = f"{nip}/{koreops.full_name(nm)}"
-                if "received_bytes" in meta and meta.get("received_bytes") is not None:
-                    hit, chunks, base_val, cols, rows = TERM_RESUME_BUFFERS.resume_bytes(
-                        skey, int(meta["received_bytes"])
-                    )
-                else:
-                    hit, chunks, base_val, cols, rows = TERM_RESUME_BUFFERS.resume_seq(skey, seq)
-                head_seq = TERM_RESUME_BUFFERS.head_seq(skey)
-                if hit:
-                    ack = json.dumps({
-                        "resumed": True,
-                        "replayed_from": seq,
-                        "cols": cols,
-                        "rows": rows,
-                    }, separators=(",", ":")).encode("utf-8")
-                    send_binary(FTYPE_TERM_RESUME_ACK, sub_id, head_seq, ack)
-                    for cseq, cdata in chunks:
-                        send_binary(FTYPE_TERM_DATA, sub_id, cseq, cdata)
-                else:
-                    gap = json.dumps({
-                        "requested_seq": seq,
-                        "base_seq": base_val,
-                        "reason": "ring_evicted",
-                    }, separators=(",", ":")).encode("utf-8")
-                    send_binary(FTYPE_TERM_SEQ_GAP, sub_id, base_val, gap)
-                    # Follow with fresh viewport-first snapshot
-                    vp = b""
-                    try:
-                        r = koreops.read_verb("read", nip, nm, who=self._who(), lines=400, ansi=True, screen=False)
-                        if r.get("ok"):
-                            vp = str(r.get("output") or "").encode("utf-8")
-                            cols = int(r.get("cols") or cols or 120)
-                            rows = int(r.get("rows") or rows or 36)
-                    except Exception:  # noqa: BLE001
-                        pass
-                    snap_pl = encode_snapshot(cols, rows, 0, 0, 0x02, vp, b"", compress=ctx.zlib)
-                    send_binary(FTYPE_TERM_SNAPSHOT, sub_id, head_seq, snap_pl)
+                def _run_resume_req() -> None:
+                    if shutdown.is_set():
+                        return
+                    meta: dict = {}
+                    if body:
+                        try:
+                            parsed = json.loads(body.decode("utf-8"))
+                            if isinstance(parsed, dict):
+                                meta = parsed
+                        except (UnicodeDecodeError, ValueError):
+                            meta = {}
+                    with subs_mu:
+                        sid_m = str(meta.get("id") or sub_num_map.get(sub_id, ""))
+                        sub_rec = subs.get(sid_m) if sid_m else None
+                    nip = str(meta.get("node_ip") or (sub_rec["node_ip"] if sub_rec else ""))
+                    nm = str(meta.get("name") or (sub_rec["name"] if sub_rec else ""))
+                    if not (nip and nm):
+                        return
+                    if meta.get("ticket"):
+                        t_ok, _t_code, _t_rec = WS_SESSIONS.redeem_ticket(str(meta["ticket"]), ctx.client_id)
+                        if not t_ok:
+                            send_json({"t": "err", "id": sid_m, "error": "invalid or expired data ticket"})
+                            return
+                    full_nm = koreops.full_name(nm)
+                    skey = f"{nip}/{full_nm}"
+                    by_bytes = "received_bytes" in meta and meta.get("received_bytes") is not None
+                    if by_bytes:
+                        hit, chunks, base_val, cols, rows = TERM_RESUME_BUFFERS.resume_bytes(
+                            skey, int(meta["received_bytes"])
+                        )
+                    else:
+                        hit, chunks, base_val, cols, rows = TERM_RESUME_BUFFERS.resume_seq(skey, seq)
+                    head_seq = TERM_RESUME_BUFFERS.head_seq(skey)
+
+                    # Always check local PtyDaemon for offline delta emitted while 0 WS clients were attached!
+                    pty_gap = False
+                    pty_base = base_val
+                    if not by_bytes and seq > 0:
+                        try:
+                            br_r = state_mod.bridge()
+                            if nip == br_r._local_node_ip() and br_r._load_node_runtime().pty_has(full_nm):
+                                from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
+                                ncli = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir(), auto_start=False)
+                                ask_after = max(seq, head_seq) if hit else seq
+                                ev_res = ncli.events_since(full_nm, since_seq=ask_after)
+                                if isinstance(ev_res, dict) and ev_res.get("ok"):
+                                    if ev_res.get("seq_gap") or ev_res.get("truncated"):
+                                        pty_gap = True
+                                        pty_base = int(ev_res.get("base_seq") or base_val or 0)
+                                        hit = False
+                                    else:
+                                        evs = ev_res.get("events") or []
+                                        for ev in evs:
+                                            if not isinstance(ev, dict):
+                                                continue
+                                            if ev.get("type") in ("output", "data", None):
+                                                b64_ev = ev.get("b64") or ev.get("data_b64") or ""
+                                                if b64_ev:
+                                                    raw_ev = base64.b64decode(b64_ev)
+                                                elif isinstance(ev.get("data"), str):
+                                                    raw_ev = ev["data"].encode("utf-8", "replace")
+                                                else:
+                                                    raw_ev = b""
+                                                ev_seq = int(ev.get("seq") or 0)
+                                                if raw_ev and ev_seq > ask_after:
+                                                    rec_s = TERM_RESUME_BUFFERS.record(
+                                                        skey, ev_seq, raw_ev, cols=cols, rows=rows
+                                                    )
+                                                    chunks.append((rec_s, raw_ev))
+                                                    head_seq = max(head_seq, rec_s)
+                                        if not hit and not pty_gap:
+                                            hit = True
+                                            head_seq = max(head_seq, int(ev_res.get("head_seq") or ev_res.get("last_seq") or seq))
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                    if hit and not pty_gap:
+                        ack = json.dumps({
+                            "resumed": True,
+                            "replayed_from": seq,
+                            "cols": cols,
+                            "rows": rows,
+                        }, separators=(",", ":")).encode("utf-8")
+                        send_binary(FTYPE_TERM_RESUME_ACK, sub_id, head_seq, ack)
+                        for cseq, cdata in chunks:
+                            send_binary(FTYPE_TERM_DATA, sub_id, cseq, cdata)
+                    else:
+                        gap = json.dumps({
+                            "requested_seq": seq,
+                            "base_seq": pty_base,
+                            "reason": "ring_evicted",
+                        }, separators=(",", ":")).encode("utf-8")
+                        send_binary(FTYPE_TERM_SEQ_GAP, sub_id, pty_base, gap)
+                        # Follow with real viewport-first snapshot (preserving scrollback + mode_bits bit 5)
+                        vp = b""
+                        sb = b""
+                        cx, cy, mode_bits = 0, 0, 0x02
+                        got_pty_snap = False
+                        try:
+                            br_s = state_mod.bridge()
+                            if nip == br_s._local_node_ip() and br_s._load_node_runtime().pty_has(full_nm):
+                                from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
+                                ncli = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir(), auto_start=False)
+                                if hasattr(ncli, "snapshot"):
+                                    s_res = ncli.snapshot(full_nm)
+                                    if isinstance(s_res, dict) and s_res.get("ok"):
+                                        vp_b64 = s_res.get("viewport_b64") or ""
+                                        sb_b64 = s_res.get("scrollback_b64") or ""
+                                        vp = base64.b64decode(vp_b64) if vp_b64 else str(s_res.get("viewport") or "").encode("utf-8")
+                                        sb = base64.b64decode(sb_b64) if sb_b64 else str(s_res.get("scrollback") or "").encode("utf-8")
+                                        cols = int(s_res.get("cols") or cols or 120)
+                                        rows = int(s_res.get("rows") or rows or 36)
+                                        cx = int(s_res.get("cx") or s_res.get("cursor_x") or 0)
+                                        cy = int(s_res.get("cy") or s_res.get("cursor_y") or 0)
+                                        mode_bits = int(s_res.get("mode_bits") if s_res.get("mode_bits") is not None else 0x22)
+                                        head_seq = max(head_seq, int(s_res.get("seq") or s_res.get("last_seq") or 0))
+                                        got_pty_snap = True
+                        except Exception:  # noqa: BLE001
+                            got_pty_snap = False
+                        if not got_pty_snap:
+                            try:
+                                r = koreops.read_verb("read", nip, nm, who=self._who(), lines=400, ansi=True, screen=False)
+                                if r.get("ok"):
+                                    vp = str(r.get("output") or "").encode("utf-8")
+                                    cols = int(r.get("cols") or cols or 120)
+                                    rows = int(r.get("rows") or rows or 36)
+                                    cx = int(r.get("cursor_x") or 0)
+                                    cy = int(r.get("cursor_y") or 0)
+                                    mode_bits = (0x01 if r.get("alt") else 0) | (0x02 if r.get("cursor_vis", True) else 0)
+                            except Exception:  # noqa: BLE001
+                                pass
+                        snap_pl = encode_snapshot(cols, rows, cx, cy, mode_bits, vp, sb, compress=ctx.zlib)
+                        send_binary(FTYPE_TERM_SNAPSHOT, sub_id, head_seq, snap_pl)
+
+                try:
+                    _WS_RPC_POOL.submit(_run_resume_req)
+                except Exception:  # noqa: BLE001
+                    _run_resume_req()
             elif ftype == FTYPE_AUDIO_PCM:
                 AUDIO.ingest_frame(sub_id, seq, body)
 
@@ -4236,7 +4822,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                 "binary": ctx.binary,
                             })
                         elif t == "session.bootstrap":
-                            handle_session_bootstrap(m)
+                            try:
+                                _WS_RPC_POOL.submit(handle_session_bootstrap, dict(m))
+                            except Exception:  # noqa: BLE001
+                                handle_session_bootstrap(m)
                         elif t == "sub":
                             start_sub(
                                 m.get("id"),
@@ -4247,6 +4836,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                 sub_num=int(m.get("sub_num") or 0),
                                 since_seq=int(m.get("since_seq") or 0),
                                 binary=bool(m.get("binary", False)),
+                                ticket=str(m.get("ticket") or ""),
                             )
                         elif t == "unsub":
                             stop_sub(m.get("id"))
@@ -4280,37 +4870,39 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                     "error": "input queue full",
                                 })
                         elif t == "own_block":
-                            nip_o = str(m.get("node_ip") or "")
-                            nm_o = str(m.get("name") or "")
-                            if nip_o and nm_o:
+                            def _run_own_block(msg_o: dict, cid_o: str, who_o: str) -> None:
+                                nip_o = str(msg_o.get("node_ip") or "")
+                                nm_o = str(msg_o.get("name") or "")
+                                if not (nip_o and nm_o):
+                                    return
                                 skey_o = f"{nip_o}/{koreops.full_name(nm_o)}"
                                 try:
                                     st_o = OWNERSHIP.apply(
                                         skey_o,
-                                        ctx.client_id,
-                                        str(m.get("action") or "request"),
-                                        cols=int(m.get("cols") or 0),
-                                        rows=int(m.get("rows") or 0),
-                                        pixel_w=int(m.get("pixel_w") or 0),
-                                        pixel_h=int(m.get("pixel_h") or 0),
+                                        cid_o,
+                                        str(msg_o.get("action") or "request"),
+                                        cols=int(msg_o.get("cols") or 0),
+                                        rows=int(msg_o.get("rows") or 0),
+                                        pixel_w=int(msg_o.get("pixel_w") or 0),
+                                        pixel_h=int(msg_o.get("pixel_h") or 0),
                                     )
                                     # Forward own_block (incl. pixel dims) to native-pty daemon or remote runtime
                                     forwarded_pty = False
                                     try:
                                         br_o = state_mod.bridge()
                                         full_o = koreops.full_name(nm_o)
-                                        act_o = str(m.get("action") or "request")
-                                        c_o = int(m.get("cols") or 0)
-                                        r_o = int(m.get("rows") or 0)
-                                        pw_o = int(m.get("pixel_w") or 0)
-                                        ph_o = int(m.get("pixel_h") or 0)
+                                        act_o = str(msg_o.get("action") or "request")
+                                        c_o = int(msg_o.get("cols") or 0)
+                                        r_o = int(msg_o.get("rows") or 0)
+                                        pw_o = int(msg_o.get("pixel_w") or 0)
+                                        ph_o = int(msg_o.get("pixel_h") or 0)
                                         if nip_o == br_o._local_node_ip():
                                             if br_o._load_node_runtime().pty_has(full_o):
                                                 from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
-                                                ncli = NativePtyClient(runtime_dir=os.environ.get("KORE_RUNTIME_DIR") or None)
+                                                ncli = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir())
                                                 ncli.own_block(
                                                     full_o,
-                                                    client_id=ctx.client_id,
+                                                    client_id=cid_o,
                                                     action=act_o,
                                                     cols=c_o,
                                                     rows=r_o,
@@ -4324,7 +4916,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                                 "pty_own_block",
                                                 {
                                                     "session": full_o,
-                                                    "client_id": ctx.client_id,
+                                                    "client_id": cid_o,
                                                     "action": act_o,
                                                     "cols": c_o,
                                                     "rows": r_o,
@@ -4340,7 +4932,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                     # Fallback for tmux sessions when this client is now the owner
                                     if (
                                         not forwarded_pty
-                                        and st_o.get("owner_client_id") == ctx.client_id
+                                        and st_o.get("owner_client_id") == cid_o
                                         and st_o.get("cols", 0) > 0
                                         and st_o.get("rows", 0) > 0
                                     ):
@@ -4349,23 +4941,46 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                                 nip_o, nm_o,
                                                 cols=int(st_o["cols"]),
                                                 rows=int(st_o["rows"]),
-                                                who=self._who(),
+                                                who=who_o,
                                             )
                                         except Exception:  # noqa: BLE001
                                             pass
                                 except ValueError:
                                     pass
+
+                            try:
+                                _WS_RPC_POOL.submit(_run_own_block, dict(m), ctx.client_id, self._who())
+                            except Exception:  # noqa: BLE001
+                                _run_own_block(m, ctx.client_id, self._who())
                         elif t == "undo_close":
-                            act_u = str(m.get("action") or "").strip().lower()
-                            if act_u == "close":
-                                UNDO_MANAGER.soft_close(
-                                    str(m.get("node_ip") or ""),
-                                    str(m.get("name") or ""),
-                                    undoable_for_secs=int(m.get("undoable_for_secs") if m.get("undoable_for_secs") is not None else 60),
-                                    who=self._who(),
-                                )
-                            elif act_u == "restore":
-                                UNDO_MANAGER.restore(str(m.get("undo_id") or ""))
+                            def _run_undo_close(msg_u: dict, who_u: str) -> None:
+                                act_u = str(msg_u.get("action") or "").strip().lower()
+                                if act_u == "close":
+                                    nip_u = str(msg_u.get("node_ip") or "")
+                                    nm_u = str(msg_u.get("name") or "")
+                                    secs_u = int(msg_u.get("undoable_for_secs") if msg_u.get("undoable_for_secs") is not None else 60)
+                                    if secs_u < 5:
+                                        full_u = koreops.full_name(nm_u) if nm_u else ""
+                                        want_uc = (f"undo-close:{nip_u}:{full_u}", f"stop:{nip_u}:{full_u}")
+                                        if str(msg_u.get("confirm") or "") not in want_uc:
+                                            send_json({
+                                                "t": "err",
+                                                "error": f"confirm must equal {want_uc[0]!r} when undoable_for_secs < 5",
+                                            })
+                                            return
+                                    UNDO_MANAGER.soft_close(
+                                        nip_u,
+                                        nm_u,
+                                        undoable_for_secs=secs_u,
+                                        who=who_u,
+                                    )
+                                elif act_u == "restore":
+                                    UNDO_MANAGER.restore(str(msg_u.get("undo_id") or ""))
+
+                            try:
+                                _WS_RPC_POOL.submit(_run_undo_close, dict(m), self._who())
+                            except Exception:  # noqa: BLE001
+                                _run_undo_close(m, self._who())
                         elif t == "ui_prompt_reply":
                             BROKER.prompts.resolve(
                                 str(m.get("prompt_id") or ""),
@@ -4409,6 +5024,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except OSError:
             pass
         finally:
+            with wlock:
+                ws_closed[0] = True
             shutdown.set()
             try:
                 input_q.put_nowait(None)
@@ -4666,10 +5283,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             }))
 
         try:
+            hub = _get_reverse_hub()
+            is_reverse = bool(hub is not None and hub.has_node(node_ip))
             resumed_from_buf = False
+            snapshot_sent = False
+            effective_since = max(0, int(since_seq or 0))
             if use_bin and since_seq > 0:
                 hit, chunks, base_seq, b_cols, b_rows = TERM_RESUME_BUFFERS.resume_seq(skey, since_seq)
-                if hit:
+                if hit and not inproc and not is_reverse:
                     cur_cols, cur_rows = b_cols, b_rows
                     head_s = TERM_RESUME_BUFFERS.head_seq(skey)
                     ack = json.dumps({
@@ -4684,70 +5305,170 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         local_seq = max(local_seq, cseq)
                         if not send_binary(FTYPE_TERM_DATA, sub_num, cseq, cdata):
                             return
+                    effective_since = max(effective_since, local_seq)
                     resumed_from_buf = True
-                elif base_seq > 0:
+                elif hit and (inproc or is_reverse) and chunks:
+                    # Replay any chunks already in buffer, then STILL query authoritative PtyDaemon for offline delta!
+                    cur_cols, cur_rows = b_cols, b_rows
+                    head_s = TERM_RESUME_BUFFERS.head_seq(skey)
+                    ack = json.dumps({
+                        "resumed": True,
+                        "replayed_from": since_seq,
+                        "cols": cur_cols,
+                        "rows": cur_rows,
+                    }, separators=(",", ":")).encode("utf-8")
+                    if not send_binary(FTYPE_TERM_RESUME_ACK, sub_num, head_s, ack):
+                        return
+                    for cseq, cdata in chunks:
+                        local_seq = max(local_seq, cseq)
+                        if not send_binary(FTYPE_TERM_DATA, sub_num, cseq, cdata):
+                            return
+                    effective_since = max(effective_since, local_seq)
+                    resumed_from_buf = True
+                elif not inproc and not is_reverse and base_seq > 0:
                     if not _emit_seq_gap(base_seq, since_seq):
                         return
 
-            if not resumed_from_buf:
-                r = None
+            def _send_pty_snapshot_once() -> bool:
+                """Fetch viewport+scrollback+mode_bits (incl. bit 5 canonical_echo) from local PtyDaemon."""
+                nonlocal cur_cols, cur_rows, local_seq, snapshot_sent, effective_since
                 try:
-                    r = koreops.read_verb("read", node_ip, name, who=self._who(),
-                                          lines=400, ansi=True, screen=True, window=window, pane=pane)
-                except Exception:                    # noqa: BLE001 - prime is best-effort
+                    from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
+                    ncli = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir(), auto_start=False)
+                    if hasattr(ncli, "snapshot"):
+                        s_res = ncli.snapshot(full)
+                        if isinstance(s_res, dict) and s_res.get("ok"):
+                            vp_b64 = s_res.get("viewport_b64") or ""
+                            sb_b64 = s_res.get("scrollback_b64") or ""
+                            vp_b = base64.b64decode(vp_b64) if vp_b64 else str(s_res.get("viewport") or "").encode("utf-8")
+                            sb_b = base64.b64decode(sb_b64) if sb_b64 else str(s_res.get("scrollback") or "").encode("utf-8")
+                            cur_cols = int(s_res.get("cols") or cur_cols)
+                            cur_rows = int(s_res.get("rows") or cur_rows)
+                            cx_i = int(s_res.get("cx") or s_res.get("cursor_x") or 0)
+                            cy_i = int(s_res.get("cy") or s_res.get("cursor_y") or 0)
+                            m_bits = int(s_res.get("mode_bits") if s_res.get("mode_bits") is not None else 0x22)
+                            snap_seq = int(s_res.get("seq") or s_res.get("last_seq") or 0)
+                            if snap_seq > 0:
+                                local_seq = max(local_seq, snap_seq)
+                                effective_since = max(effective_since, snap_seq)
+                            snap_pl = encode_snapshot(
+                                cur_cols, cur_rows, cx_i, cy_i, m_bits, vp_b, sb_b, compress=zlib_on,
+                            )
+                            if not send_binary(FTYPE_TERM_SNAPSHOT, sub_num, local_seq, snap_pl):
+                                return False
+                            snapshot_sent = True
+                            return True
+                except Exception:  # noqa: BLE001
+                    pass
+                return False
+
+            # Skip blocking koreops.read_verb on reverse-connected nodes AND on since_seq > 0 local PtyDaemon resume!
+            if not resumed_from_buf and not is_reverse and not (inproc and since_seq > 0):
+                sent_real_snap = False
+                if inproc and use_bin:
+                    sent_real_snap = _send_pty_snapshot_once()
+                if not sent_real_snap:
                     r = None
-                if r and r.get("ok"):
-                    cur_cols = int(r.get("cols") or cur_cols)
-                    cur_rows = int(r.get("rows") or cur_rows)
-                    if use_bin:
-                        vp_bytes = str(r.get("output") or "").encode("utf-8")
-                        mode_bits = 0
-                        if r.get("alt"):
-                            mode_bits |= 0x01
-                        if r.get("cursor_vis", True):
-                            mode_bits |= 0x02
-                        snap = encode_snapshot(
-                            cur_cols,
-                            cur_rows,
-                            int(r.get("cursor_x") or 0),
-                            int(r.get("cursor_y") or 0),
-                            mode_bits,
-                            vp_bytes,
-                            b"",
-                            compress=zlib_on,
-                        )
-                        if not send_binary(FTYPE_TERM_SNAPSHOT, sub_num, local_seq, snap):
-                            return
-                    else:
-                        send_json({"t": "prime", "id": sid, "text": r.get("output") or "",
-                                   "cols": r.get("cols"), "rows": r.get("rows"),
-                                   "state": r.get("state"), "cx": r.get("cursor_x"),
-                                   "cy": r.get("cursor_y")})
+                    try:
+                        r = koreops.read_verb("read", node_ip, name, who=self._who(),
+                                              lines=400, ansi=True, screen=True, window=window, pane=pane)
+                    except Exception:                    # noqa: BLE001 - prime is best-effort
+                        r = None
+                    if r and r.get("ok"):
+                        cur_cols = int(r.get("cols") or cur_cols)
+                        cur_rows = int(r.get("rows") or cur_rows)
+                        if use_bin:
+                            vp_bytes = str(r.get("output") or "").encode("utf-8")
+                            mode_bits = 0
+                            if r.get("alt"):
+                                mode_bits |= 0x01
+                            if r.get("cursor_vis", True):
+                                mode_bits |= 0x02
+                            if not r.get("alt"):
+                                mode_bits |= 0x20  # preserve canonical_echo hint when not in alt-screen
+                            snap = encode_snapshot(
+                                cur_cols,
+                                cur_rows,
+                                int(r.get("cursor_x") or 0),
+                                int(r.get("cursor_y") or 0),
+                                mode_bits,
+                                vp_bytes,
+                                b"",
+                                compress=zlib_on,
+                            )
+                            if not send_binary(FTYPE_TERM_SNAPSHOT, sub_num, local_seq, snap):
+                                return
+                            snapshot_sent = True
+                        else:
+                            send_json({"t": "prime", "id": sid, "text": r.get("output") or "",
+                                       "cols": r.get("cols"), "rows": r.get("rows"),
+                                       "state": r.get("state"), "cx": r.get("cursor_x"),
+                                       "cy": r.get("cursor_y")})
             if stop.is_set():
                 return
 
             # Fast path 1: In-process NativePtyTap directly against local PtyDaemon (zero child fork, >32 streams)
             if inproc:
+                def _on_pty_event(ev: dict) -> None:
+                    if not isinstance(ev, dict):
+                        return
+                    et = ev.get("type")
+                    if et == "activity":
+                        recs_ev = ev.get("records")
+                        if isinstance(recs_ev, list):
+                            ACTIVITY.sync_pty_records(node_ip, full, recs_ev, broadcast=True)
+                    elif et == "exit":
+                        ACTIVITY.sync_pty_records(node_ip, full, [], broadcast=True)
+
                 try:
                     from kore.backends import native_pty as _npty  # noqa: PLC0415
-                    rt_dir = os.environ.get("KORE_RUNTIME_DIR") or None
+                    rt_dir = _canonical_pty_runtime_dir()
                     if hasattr(_npty, "in_process_tap"):
-                        inproc_tap = _npty.in_process_tap(full, since_seq=since_seq, runtime_dir=rt_dir)
+                        inproc_tap = _call_supported(
+                            _npty.in_process_tap,
+                            full,
+                            since_seq=effective_since,
+                            runtime_dir=rt_dir,
+                            on_event=_on_pty_event,
+                        )
                     else:
                         tap_kw: dict = {"runtime_dir": rt_dir}
-                        if "since_seq" in inspect.signature(_npty.NativePtyTap.__init__).parameters:
-                            tap_kw["since_seq"] = since_seq
+                        sig_t = inspect.signature(_npty.NativePtyTap.__init__).parameters
+                        if "since_seq" in sig_t:
+                            tap_kw["since_seq"] = effective_since
+                        if "on_event" in sig_t:
+                            tap_kw["on_event"] = _on_pty_event
                         inproc_tap = _npty.NativePtyTap(full, **tap_kw)
                     res = inproc_tap.start()
                     if res.get("ok"):
+                        had_gap = False
                         if res.get("seq_gap"):
+                            had_gap = True
                             g = res["seq_gap"] if isinstance(res["seq_gap"], dict) else {}
                             if not _emit_seq_gap(int(g.get("base_seq") or 0), int(g.get("requested_seq") or since_seq)):
                                 return
+                            if use_bin:
+                                _send_pty_snapshot_once()
+                        elif use_bin and since_seq > 0 and not resumed_from_buf:
+                            # Authoritative PtyDaemon resume succeeded with zero gap
+                            cur_cols = int(res.get("cols") or cur_cols)
+                            cur_rows = int(res.get("rows") or cur_rows)
+                            head_s = max(local_seq, int(res.get("seq") or res.get("last_seq") or since_seq))
+                            ack = json.dumps({
+                                "resumed": True,
+                                "replayed_from": since_seq,
+                                "cols": cur_cols,
+                                "rows": cur_rows,
+                            }, separators=(",", ":")).encode("utf-8")
+                            if not send_binary(FTYPE_TERM_RESUME_ACK, sub_num, head_s, ack):
+                                return
                         if not _emit_geom(int(res.get("cols") or cur_cols), int(res.get("rows") or cur_rows), initial=True):
                             return
-                        if res.get("paint") and not resumed_from_buf:
-                            if not _emit_data(bytes(res["paint"])):
+                        # On reconnect (since_seq > 0) ALWAYS emit PtyDaemon's replayed offline delta!
+                        # On fresh attach (since_seq == 0), skip duplicate initial paint when TERM_SNAPSHOT was just sent!
+                        paint_b = bytes(res.get("paint") or b"")
+                        if paint_b and ((since_seq > 0 and not had_gap) or not snapshot_sent):
+                            if not _emit_data(paint_b, seq_hint=res.get("seq") or None):
                                 return
                         while not stop.is_set():
                             got = inproc_tap.pull(0.5)
@@ -4767,6 +5488,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             if got.get("dead"):
                                 msg_dead = str(got["dead"])
                                 _log_tap_end(node_ip, name, msg_dead)
+                                ACTIVITY.sync_pty_records(node_ip, full, [], broadcast=True)
+                                _orphan_session_tunnels(skey, full)
                                 if use_bin:
                                     apc = encode_apc_event(apc_nonce, {"type": "child_exited", "reason": msg_dead})
                                     send_binary(FTYPE_TERM_APC_EVENT, sub_num, local_seq, apc)
@@ -4782,13 +5505,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         inproc_tap = None
 
             # Fast path 2: Reverse-connected remote agent over /ws/agent (REX-23)
-            hub = _get_reverse_hub()
-            if hub is not None and hub.has_node(node_ip):
-                for kind_s, seq_n, payload_s in hub.open_tap(
-                    node_ip, full, since_seq=since_seq, window=window, pane=pane
-                ):
+            if is_reverse and hub is not None:
+                tap_iter = _call_supported(
+                    hub.open_tap,
+                    node_ip,
+                    full,
+                    since_seq=effective_since,
+                    window=window,
+                    pane=pane,
+                    stop_ev=stop,
+                )
+                had_gap_rev = False
+                acked_rev = False
+                for kind_s, seq_n, payload_s in tap_iter:
                     if stop.is_set():
                         break
+                    if kind_s == "h":
+                        continue
                     if kind_s == "o":
                         raw_b = base64.b64decode(payload_s) if payload_s else b""
                         if not _emit_data(raw_b, seq_hint=seq_n or None):
@@ -4796,9 +5529,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     elif kind_s in ("r", "g"):
                         c_s, _, r_s = payload_s.partition("x")
                         if c_s.isdigit() and r_s.isdigit():
+                            if (
+                                kind_s == "r"
+                                and use_bin
+                                and since_seq > 0
+                                and not resumed_from_buf
+                                and not had_gap_rev
+                                and not acked_rev
+                            ):
+                                acked_rev = True
+                                ack_rev = json.dumps({
+                                    "resumed": True,
+                                    "replayed_from": since_seq,
+                                    "cols": int(c_s),
+                                    "rows": int(r_s),
+                                }, separators=(",", ":")).encode("utf-8")
+                                if not send_binary(FTYPE_TERM_RESUME_ACK, sub_num, max(local_seq, seq_n or since_seq), ack_rev):
+                                    break
                             if not _emit_geom(int(c_s), int(r_s), initial=(kind_s == "r")):
                                 break
                     elif kind_s in ("s", "q"):
+                        had_gap_rev = True
                         base_s = 0
                         req_s = since_seq
                         try:
@@ -4816,6 +5567,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             break
                     elif kind_s == "e":
                         _log_tap_end(node_ip, name, payload_s)
+                        _orphan_session_tunnels(skey, full)
                         send_json({"t": "err", "id": sid, "error": payload_s})
                         break
                 return
@@ -4881,6 +5633,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 elif kind == b"e":
                     err_txt = rest.decode("utf8", "replace")
                     _log_tap_end(node_ip, name, err_txt)
+                    _orphan_session_tunnels(skey, full)
                     if use_bin:
                         apc = encode_apc_event(apc_nonce, {"type": "child_exited", "reason": err_txt})
                         send_binary(FTYPE_TERM_APC_EVENT, sub_num, local_seq, apc)
@@ -4984,9 +5737,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if hub is not None and _IP_RE.match(host) and hub.has_node(host):
             sp_o = urlsplit(origin)
             t_port = int(sp_o.port or (443 if sp_o.scheme == "https" else 80))
+            req_path = "/" + tail + (("?" + query) if query else "")
+            if any(c in req_path for c in ("\r", "\n", "\x00")):
+                self._wview_err(400, "bad", "地址包含非法换行或控制字符")
+                return
+            stream = None
             try:
                 stream = hub.open_tcp_tunnel(host, "127.0.0.1", t_port, timeout=10.0)
-                req_path = "/" + tail + (("?" + query) if query else "")
                 raw_req = (
                     f"GET {req_path} HTTP/1.1\r\n"
                     f"Host: 127.0.0.1:{t_port}\r\n"
@@ -5000,20 +5757,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     if not chunk:
                         break
                     buf.extend(chunk)
-                stream.close()
                 head_b, _, body_b = bytes(buf).partition(b"\r\n\r\n")
                 head_lines = head_b.decode("latin-1", "replace").split("\r\n")
                 if head_lines and len(head_lines[0].split(" ", 2)) >= 2:
                     code = int(head_lines[0].split(" ", 2)[1])
                     ct = "application/octet-stream"
+                    is_chunked = False
                     for hln in head_lines[1:]:
                         hk, _, hv = hln.partition(":")
-                        if hk.strip().lower() == "content-type":
+                        lk = hk.strip().lower()
+                        if lk == "content-type":
                             ct = hv.strip()
-                    body = body_b[:WVIEW_MAX]
+                        elif lk == "transfer-encoding" and "chunked" in hv.lower():
+                            is_chunked = True
+                    if is_chunked:
+                        body = _decode_chunked_http(body_b, max_bytes=WVIEW_MAX)
+                    else:
+                        body = body_b[:WVIEW_MAX]
                     proxied_remote = True
             except Exception:  # noqa: BLE001 - fall through to direct HTTP fetch
                 proxied_remote = False
+            finally:
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:  # noqa: BLE001
+                        pass
 
         if not proxied_remote:
             try:
@@ -5056,19 +5825,129 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._send(code, page.encode(), "text/html; charset=utf-8",
                    headers={**WVIEW_HEADERS, "X-Kore-Wview-Error": kind})
 
-    def _check_host_guard(self) -> bool:
+    def _check_host_guard(self, *, allow_empty_http10_health: bool = False) -> bool:
         """REX-24 DNS-Rebinding Host header check."""
         host_hdr = self.headers.get("Host", "")
-        if not _host_header_allowed(host_hdr):
+        is_http11 = str(getattr(self, "request_version", "HTTP/1.1") or "HTTP/1.1").upper() != "HTTP/1.0"
+        require_host = is_http11 or (not allow_empty_http10_health)
+        if not _host_header_allowed(host_hdr, require_host=require_host):
             self._json(403, {"ok": False, "error": f"forbidden: Host header rejected ({host_hdr!r})"})
             return False
         return True
+
+    def _internal_reverse_agent(self, path: str, query: str, raw: bytes = b"") -> None:
+        """Loopback-only internal RPC/tap proxy for koreops child processes to reach ReverseAgentHub.
+
+        Endpoint: `/_internal/reverse-agent/<node_ip>/<op>` (`exec`, `runtime`, `ping`, `ports`, `tap`).
+        Strictly restricted to loopback (`127.0.0.1` / `::1`) AND authenticated by `KORE_AGENT_TOKEN`.
+        """
+        peer = str(self.client_address[0] if self.client_address else "")
+        if peer not in ("127.0.0.1", "::1"):
+            self._json(403, {"ok": False, "error": "forbidden: internal reverse-agent proxy is loopback-only"})
+            return
+        if not KORE_AGENT_TOKEN:
+            self._json(503, {"ok": False, "error": "reverse proxy disabled: KORE_AGENT_TOKEN unset"})
+            return
+        hdr = self.headers.get("Authorization", "")
+        if not (hdr.startswith("Bearer ") and _ct_eq(hdr[7:].strip(), KORE_AGENT_TOKEN)):
+            self._json(401, {"ok": False, "error": "unauthorized: agent token required"})
+            return
+
+        rest = path[len("/_internal/reverse-agent/"):].strip("/")
+        parts = rest.split("/", 1)
+        if len(parts) != 2:
+            self._json(400, {"ok": False, "error": "expected /_internal/reverse-agent/<node_ip>/<op>"})
+            return
+        node_ip, op = parts[0].strip(), parts[1].strip().lower()
+        if not _IP_RE.match(node_ip) or op not in ("exec", "runtime", "ping", "ports", "tap"):
+            self._json(400, {"ok": False, "error": f"bad node_ip or op: {node_ip!r} / {op!r}"})
+            return
+
+        hub = _get_reverse_hub()
+        if hub is None or not hub.has_node(node_ip):
+            self._json(502, {"ok": False, "error": f"reverse agent {node_ip} is not connected"})
+            return
+
+        if op == "ping":
+            self._json(200, {"ok": True, "node_ip": node_ip, "reverse": True})
+            return
+
+        if op == "tap":
+            q = parse_qs(query or "")
+            one = lambda k, d="": (q.get(k) or [d])[0]  # noqa: E731
+            sess = one("session", "").strip()
+            if not sess:
+                self._json(400, {"ok": False, "error": "session required"})
+                return
+            since_s = _qint(one("since_seq", "0"), 0, 0, 1 << 50)
+            win = _qint(one("window"), -1, 0, 999) if one("window") != "" else None
+            pane = _qint(one("pane"), -1, 0, 999) if one("pane") != "" else None
+            self.close_connection = True
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                return
+            stop_ev = threading.Event()
+            try:
+                tap_iter = _call_supported(
+                    hub.open_tap,
+                    node_ip,
+                    sess,
+                    since_seq=since_s,
+                    window=win,
+                    pane=pane,
+                    stop_ev=stop_ev,
+                )
+                for kind_s, seq_n, payload_s in tap_iter:
+                    if kind_s == "o" and seq_n:
+                        line = f"s {int(seq_n)} {payload_s}\n"
+                    else:
+                        line = f"{kind_s} {payload_s}\n" if payload_s else f"{kind_s}\n"
+                    self.wfile.write(line.encode("utf-8"))
+                    self.wfile.flush()
+                    if kind_s == "e":
+                        break
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                stop_ev.set()
+            return
+
+        body: dict = {}
+        if raw:
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+                if isinstance(parsed, dict):
+                    body = parsed
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self._json(400, {"ok": False, "error": f"bad JSON body: {exc}"})
+                return
+
+        if op == "ports":
+            try:
+                res = hub.rpc(node_ip, "ports", body, timeout=15.0)
+                self._json(200, res if isinstance(res, dict) else {"ok": False, "error": "invalid ports response"})
+            except Exception as exc:  # noqa: BLE001
+                self._json(502, {"ok": False, "error": f"reverse ports rpc failed: {exc}"})
+            return
+
+        rpc_timeout = max(5.0, min(300.0, float(body.get("timeout") or 30.0) + 15.0))
+        try:
+            res = hub.rpc(node_ip, op, body, timeout=rpc_timeout)
+            self._json(200, res if isinstance(res, dict) else {"ok": False, "error": f"invalid {op} response"})
+        except Exception as exc:  # noqa: BLE001
+            self._json(502, {"ok": False, "error": f"reverse {op} rpc failed: {exc}"})
 
     def do_GET(self) -> None:  # noqa: N802
         parts = urlsplit(self.path)
         path = parts.path
         try:
-            if not self._check_host_guard():
+            if not self._check_host_guard(allow_empty_http10_health=(path == "/api/health")):
+                return
+            if path.startswith("/_internal/reverse-agent/"):
+                self._internal_reverse_agent(path, parts.query)
                 return
             # Liveness stays open so `service.sh status` needs no secret.
             if path == "/api/health":
@@ -5149,6 +6028,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._send(404, b'{"error":"not found"}', "application/json")
         except koreops.KoreOpsError as exc:
             self._json(403, {"ok": False, "refused": str(exc)})
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
         except Exception:  # noqa: BLE001 - report the fault instead of dropping the connection
             self._fault()
 
@@ -5177,17 +6058,46 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json(404, {"ok": False, "error": f"no PUT endpoint {path!r}"})
         except koreops.KoreOpsError as exc:
             self._json(403, {"ok": False, "refused": str(exc)})
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
         except Exception:  # noqa: BLE001
             self._fault()
 
     def do_POST(self) -> None:  # noqa: N802
-        path = urlsplit(self.path).path
+        parts = urlsplit(self.path)
+        path = parts.path
+        ctype_hdr = (self.headers.get("Content-Type") or "").lower()
+        # Stream binary `/api/kore/upload` directly from self.rfile (bypasses 16 MiB MAX_BODY RAM buffer!)
+        if path == "/api/kore/upload" and "application/json" not in ctype_hdr:
+            try:
+                if not self._check_host_guard():
+                    self.close_connection = True
+                    return
+                if not self._bearer_ok():
+                    self.close_connection = True
+                    self._json(401, {"ok": False,
+                                     "error": "unauthorized: writes require an "
+                                              "Authorization: Bearer header, not ?token="})
+                    return
+                self._upload_stream_endpoint()
+            except koreops.KoreOpsError as exc:
+                self.close_connection = True
+                self._json(403, {"ok": False, "refused": str(exc)})
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
+            except Exception:  # noqa: BLE001
+                self.close_connection = True
+                self._fault()
+            return
         raw = self._read_body()
         try:
             if not self._check_host_guard():
                 return
             if len(raw) > MAX_BODY:
                 self._json(413, {"ok": False, "error": f"body over {MAX_BODY}B"})
+                return
+            if path.startswith("/_internal/reverse-agent/"):
+                self._internal_reverse_agent(path, parts.query, raw)
                 return
             # Agent registration is a DIFFERENT trust domain: it authenticates with the
             # agent token, carries no `confirm`, and is not a WRITE_VERBS member — so it
@@ -5279,6 +6189,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path == "/api/kore/audio":
                 self._audio_endpoint(raw)
                 return
+            if path == "/api/kore/host/pause":
+                self._host_pause_endpoint(raw)
+                return
+            if path == "/api/kore/ssh-agent":
+                self._ssh_agent_endpoint(raw)
+                return
             verb = path.rsplit("/", 1)[1] if path.startswith("/api/kore/") else ""
             if verb not in koreops.WRITE_VERBS:
                 self._json(404, {"ok": False, "error": f"no write endpoint {path!r}"})
@@ -5299,7 +6215,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                  "hint": "a write has to name its own target"})
                 return
             params = {k: v for k, v in body.items()
-                      if k in ("cwd", "role", "message", "key", "wait", "timeout",
+                      if k in ("cwd", "role", "command", "message", "key", "wait", "timeout",
                                "provider", "runtime", "view", "resume_id", "ephemeral",
                                # Custom harness / profile / mode launch parameters
                                "binary", "extra_args", "env", "model", "effort",
@@ -5376,12 +6292,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     _trigger_roster_broadcast(delay_s=0.0, force=True)
                 return
             job_res = koreops.submit(verb, node_ip, name, who=self._who(), **params)
+            if verb == "stop":
+                full_s = koreops.full_name(name) if name else ""
+                if full_s:
+                    _orphan_session_tunnels(f"{node_ip}/{full_s}", full_s)
             self._json(202, job_res)
             if verb in ("start", "stop", "adopt"):
                 _trigger_roster_broadcast(delay_s=0.35, force=True)
         except koreops.KoreOpsError as exc:
             # A refusal is a result: 403 with the reason, never a blank panel.
             self._json(403, {"ok": False, "refused": str(exc)})
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
         except Exception:  # noqa: BLE001
             self._fault()
 
@@ -5425,11 +6347,276 @@ class Handler(http.server.BaseHTTPRequestHandler):
         )
         self._json(200, saved)
 
-    def _upload_endpoint(self, raw: bytes) -> None:
-        """POST /api/kore/upload — streaming binary or JSON base64 atomic file upload (REX-31).
+    def _upload_stream_endpoint(self) -> None:
+        """Streaming binary `POST /api/kore/upload` directly from `self.rfile` (supports >16 MiB up to 2 GiB)."""
+        from urllib.parse import unquote as _unquote  # noqa: PLC0415
 
-        Bypasses 128 KiB `sh -c` MAX_ARG_STRLEN, enforces 2 GiB/terminal quota and
-        <2 GiB free-disk guard, sanitizes BiDi/ZWSP filenames, and writes atomically.
+        try:
+            clen = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self.close_connection = True
+            self._json(400, {"ok": False, "error": "invalid Content-Length"})
+            return
+        if clen < 0:
+            self.close_connection = True
+            self._json(400, {"ok": False, "error": "negative Content-Length"})
+            return
+
+        node_ip = str(self.headers.get("X-Kore-Node-Ip") or "").strip()
+        sess_name = str(self.headers.get("X-Kore-Session") or "").strip()
+        filename = _unquote(str(self.headers.get("X-Kore-Filename") or "")).strip()
+        cwd = _unquote(str(self.headers.get("X-Kore-Cwd") or "")).strip()
+        safe_name = _sanitize_upload_filename(filename)
+
+        br = state_mod.bridge()
+        self_ip = br._local_node_ip()
+        node_ip = node_ip or self_ip
+        skey = f"{node_ip}/{koreops.full_name(sess_name) if sess_name else 'default'}"
+
+        # Atomically reserve quota bytes up front (rolled back on any error)
+        with _UPLOAD_QUOTA_MU:
+            used = _UPLOAD_USAGE.get(skey, 0)
+            if used + clen > UPLOAD_MAX_TERM_BYTES:
+                self.close_connection = True
+                self._json(413, {"ok": False, "error": "terminal upload quota exceeded (2 GiB limit)"})
+                return
+            _UPLOAD_USAGE[skey] = used + clen
+
+        def _rollback_quota() -> None:
+            with _UPLOAD_QUOTA_MU:
+                cur = _UPLOAD_USAGE.get(skey, 0)
+                _UPLOAD_USAGE[skey] = max(0, cur - clen)
+
+        def _iter_rfile(chunk_size: int = 128 * 1024):
+            remaining = clen
+            while remaining > 0:
+                piece = self.rfile.read(min(chunk_size, remaining))
+                if not piece:
+                    break
+                remaining -= len(piece)
+                yield piece
+
+        if node_ip != self_ip:
+            # Pre-validate upload destination path denylist BEFORE forwarding to remote node (H-R1)
+            try:
+                koreops.validate_local_upload_path(cwd or "/tmp", safe_name, check_realpath=False)
+            except koreops.KoreOpsError:
+                _rollback_quota()
+                self.close_connection = True
+                raise
+            hub = _get_reverse_hub()
+            if hub is not None and hub.has_node(node_ip):
+                if clen <= 4 * 1024 * 1024:
+                    data_bytes = b"".join(_iter_rfile(128 * 1024))
+                    try:
+                        res = hub.rpc(
+                            node_ip,
+                            "upload",
+                            {
+                                "filename": safe_name,
+                                "cwd": cwd,
+                                "session": skey,
+                                "session_key": skey,
+                                "data_b64": base64.b64encode(data_bytes).decode("ascii"),
+                            },
+                            timeout=60.0,
+                        )
+                        if res.get("ok"):
+                            rpath = str(res.get("remote_path") or os.path.join(cwd or "/tmp", safe_name))
+                            self._json(200, {
+                                "ok": True,
+                                "remote_path": rpath,
+                                "escaped_path": shlex.quote(rpath),
+                                "filename": safe_name,
+                                "bytes": len(data_bytes),
+                                "sha256": hashlib.sha256(data_bytes).hexdigest(),
+                            })
+                            return
+                        _rollback_quota()
+                        self._json(502, {"ok": False, "error": str(res.get("error") or "remote reverse upload failed")})
+                        return
+                    except Exception as exc:  # noqa: BLE001
+                        _rollback_quota()
+                        self._json(502, {"ok": False, "error": f"remote upload failed: {exc}"})
+                        return
+                # Large (>4 MiB) reverse upload: stream chunked via runtime upload_chunk/upload_commit
+                try:
+                    up_id = f"up_{secrets.token_hex(8)}"
+                    hasher = hashlib.sha256()
+                    written = 0
+                    sent_any = False
+                    for part in _iter_rfile(128 * 1024):
+                        sent_any = True
+                        hasher.update(part)
+                        written += len(part)
+                        r_ch = hub.rpc(node_ip, "runtime", {
+                            "op": "upload_chunk",
+                            "upload_id": up_id,
+                            "cwd": cwd or "/tmp",
+                            "filename": safe_name,
+                            "session": skey,
+                            "session_key": skey,
+                            "data_b64": base64.b64encode(part).decode("ascii"),
+                        }, timeout=30.0)
+                        if not (isinstance(r_ch, dict) and r_ch.get("ok")):
+                            try:
+                                hub.rpc(node_ip, "runtime", {"op": "upload_abort", "upload_id": up_id}, timeout=10.0)
+                            except Exception:  # noqa: BLE001
+                                pass
+                            raise RuntimeError(str((r_ch or {}).get("error") or "upload_chunk failed"))
+                    if not sent_any:
+                        r_ch = hub.rpc(node_ip, "runtime", {
+                            "op": "upload_chunk",
+                            "upload_id": up_id,
+                            "cwd": cwd or "/tmp",
+                            "filename": safe_name,
+                            "session": skey,
+                            "session_key": skey,
+                            "data_b64": "",
+                        }, timeout=30.0)
+                        if not (isinstance(r_ch, dict) and r_ch.get("ok")):
+                            raise RuntimeError(str((r_ch or {}).get("error") or "upload_chunk failed"))
+                    r_com = hub.rpc(node_ip, "runtime", {"op": "upload_commit", "upload_id": up_id}, timeout=30.0)
+                    if not (isinstance(r_com, dict) and r_com.get("ok")):
+                        raise RuntimeError(str((r_com or {}).get("error") or "upload_commit failed"))
+                    rpath = str(r_com.get("remote_path") or os.path.join(cwd or "/tmp", safe_name))
+                    self._json(200, {
+                        "ok": True,
+                        "remote_path": rpath,
+                        "escaped_path": str(r_com.get("escaped_path") or shlex.quote(rpath)),
+                        "filename": safe_name,
+                        "bytes": written,
+                        "sha256": str(r_com.get("sha256") or hasher.hexdigest()),
+                    })
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    _rollback_quota()
+                    self.close_connection = True
+                    self._json(502, {"ok": False, "error": f"remote upload failed for {node_ip}: {exc}"})
+                    return
+
+            # Direct-HTTP remote node: stream chunks directly from rfile without full RAM buffering
+            try:
+                up_id = f"up_{secrets.token_hex(8)}"
+                hasher = hashlib.sha256()
+                written = 0
+                sent_any = False
+                for part in _iter_rfile(128 * 1024):
+                    sent_any = True
+                    hasher.update(part)
+                    written += len(part)
+                    r_ch = br.node_runtime_call(node_ip, "upload_chunk", {
+                        "upload_id": up_id,
+                        "cwd": cwd or "/tmp",
+                        "filename": safe_name,
+                        "session": skey,
+                        "session_key": skey,
+                        "data_b64": base64.b64encode(part).decode("ascii"),
+                    })
+                    if not (isinstance(r_ch, dict) and r_ch.get("ok")):
+                        try:
+                            br.node_runtime_call(node_ip, "upload_abort", {"upload_id": up_id})
+                        except Exception:  # noqa: BLE001
+                            pass
+                        raise RuntimeError(str((r_ch or {}).get("error") or "upload_chunk failed"))
+                if not sent_any:
+                    r_ch = br.node_runtime_call(node_ip, "upload_chunk", {
+                        "upload_id": up_id,
+                        "cwd": cwd or "/tmp",
+                        "filename": safe_name,
+                        "session": skey,
+                        "session_key": skey,
+                        "data_b64": "",
+                    })
+                    if not (isinstance(r_ch, dict) and r_ch.get("ok")):
+                        raise RuntimeError(str((r_ch or {}).get("error") or "upload_chunk failed"))
+                r_com = br.node_runtime_call(node_ip, "upload_commit", {"upload_id": up_id})
+                if not (isinstance(r_com, dict) and r_com.get("ok")):
+                    raise RuntimeError(str((r_com or {}).get("error") or "upload_commit failed"))
+                rpath = str(r_com.get("remote_path") or os.path.join(cwd or "/tmp", safe_name))
+                self._json(200, {
+                    "ok": True,
+                    "remote_path": rpath,
+                    "escaped_path": str(r_com.get("escaped_path") or shlex.quote(rpath)),
+                    "filename": safe_name,
+                    "bytes": written,
+                    "sha256": str(r_com.get("sha256") or hasher.hexdigest()),
+                })
+                return
+            except Exception as exc:  # noqa: BLE001
+                _rollback_quota()
+                self.close_connection = True
+                self._json(502, {"ok": False, "error": f"remote upload failed for {node_ip}: {exc}"})
+                return
+
+        # Local streaming upload with koreops FS write deny policy + O_EXCL|O_NOFOLLOW
+        raw_dest = os.path.abspath(os.path.expanduser(cwd)) if cwd else tempfile.gettempdir()
+        try:
+            dest_dir = koreops.validate_local_upload_path(raw_dest, safe_name)
+        except koreops.KoreOpsError:
+            _rollback_quota()
+            self.close_connection = True
+            raise
+        if not os.path.isdir(dest_dir):
+            _rollback_quota()
+            self.close_connection = True
+            self._json(400, {"ok": False, "error": f"target cwd does not exist: {dest_dir}"})
+            return
+        try:
+            free_bytes = shutil.disk_usage(dest_dir).free
+            if free_bytes - clen < UPLOAD_MIN_FREE_BYTES:
+                _rollback_quota()
+                self.close_connection = True
+                self._json(507, {
+                    "ok": False,
+                    "error": f"insufficient free disk space (< {UPLOAD_MIN_FREE_BYTES} bytes remaining)",
+                })
+                return
+        except OSError:
+            pass
+
+        remote_path = os.path.join(dest_dir, safe_name)
+        tmp_path = os.path.join(dest_dir, f".kore-up.{os.getpid()}.{secrets.token_hex(6)}")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        hasher = hashlib.sha256()
+        written = 0
+        try:
+            fd = os.open(tmp_path, flags, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                for part in _iter_rfile(128 * 1024):
+                    fh.write(part)
+                    hasher.update(part)
+                    written += len(part)
+                fh.flush()
+            os.replace(tmp_path, remote_path)
+        except OSError as exc:
+            _rollback_quota()
+            try:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
+            self.close_connection = True
+            self._json(500, {"ok": False, "error": f"upload write failed: {exc}"})
+            return
+
+        if written != clen:
+            with _UPLOAD_QUOTA_MU:
+                _UPLOAD_USAGE[skey] = max(0, _UPLOAD_USAGE.get(skey, 0) - max(0, clen - written))
+        self._json(200, {
+            "ok": True,
+            "remote_path": remote_path,
+            "escaped_path": shlex.quote(remote_path),
+            "filename": safe_name,
+            "bytes": written,
+            "sha256": hasher.hexdigest(),
+        })
+
+    def _upload_endpoint(self, raw: bytes) -> None:
+        """POST /api/kore/upload — JSON base64 atomic file upload (REX-31).
+
+        Bypasses 128 KiB `sh -c` MAX_ARG_STRLEN, enforces 2 GiB/terminal quota,
+        koreops FS write deny policy, and <2 GiB free-disk guard.
         """
         from urllib.parse import unquote as _unquote  # noqa: PLC0415
 
@@ -5466,15 +6653,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
         node_ip = node_ip or self_ip
         skey = f"{node_ip}/{koreops.full_name(sess_name) if sess_name else 'default'}"
 
-        # Enforce 2 GiB per-terminal quota
+        # Atomically reserve 2 GiB per-terminal quota
         with _UPLOAD_QUOTA_MU:
             used = _UPLOAD_USAGE.get(skey, 0)
             if used + len(data_bytes) > UPLOAD_MAX_TERM_BYTES:
                 self._json(413, {"ok": False, "error": "terminal upload quota exceeded (2 GiB limit)"})
                 return
+            _UPLOAD_USAGE[skey] = used + len(data_bytes)
+
+        def _rollback_quota() -> None:
+            with _UPLOAD_QUOTA_MU:
+                _UPLOAD_USAGE[skey] = max(0, _UPLOAD_USAGE.get(skey, 0) - len(data_bytes))
 
         # Remote node forwarding (NEVER silently write remote uploads onto the local server disk!)
         if node_ip != self_ip:
+            # Pre-validate upload destination path denylist BEFORE forwarding to remote node (H-R1)
+            try:
+                koreops.validate_local_upload_path(cwd or "/tmp", safe_name, check_realpath=False)
+            except koreops.KoreOpsError:
+                _rollback_quota()
+                raise
             hub = _get_reverse_hub()
             if hub is not None and hub.has_node(node_ip):
                 try:
@@ -5484,14 +6682,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         {
                             "filename": safe_name,
                             "cwd": cwd,
+                            "session": skey,
                             "session_key": skey,
                             "data_b64": base64.b64encode(data_bytes).decode("ascii"),
                         },
                         timeout=30.0,
                     )
                     if res.get("ok"):
-                        with _UPLOAD_QUOTA_MU:
-                            _UPLOAD_USAGE[skey] = _UPLOAD_USAGE.get(skey, 0) + len(data_bytes)
                         rpath = str(res.get("remote_path") or os.path.join(cwd or "/tmp", safe_name))
                         self._json(200, {
                             "ok": True,
@@ -5502,9 +6699,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             "sha256": hashlib.sha256(data_bytes).hexdigest(),
                         })
                         return
+                    _rollback_quota()
                     self._json(502, {"ok": False, "error": str(res.get("error") or "remote reverse upload failed")})
                     return
                 except Exception as exc:  # noqa: BLE001
+                    _rollback_quota()
                     self._json(502, {"ok": False, "error": f"remote upload failed: {exc}"})
                     return
             # Direct-HTTP remote node: stream via node_runtime upload_chunk + upload_commit
@@ -5516,6 +6715,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         "upload_id": up_id,
                         "cwd": cwd or "/tmp",
                         "filename": safe_name,
+                        "session": skey,
                         "session_key": skey,
                         "data_b64": "",
                     })
@@ -5528,6 +6728,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             "upload_id": up_id,
                             "cwd": cwd or "/tmp",
                             "filename": safe_name,
+                            "session": skey,
                             "session_key": skey,
                             "data_b64": base64.b64encode(part).decode("ascii"),
                         })
@@ -5540,8 +6741,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 r_com = br.node_runtime_call(node_ip, "upload_commit", {"upload_id": up_id})
                 if not (isinstance(r_com, dict) and r_com.get("ok")):
                     raise RuntimeError(str((r_com or {}).get("error") or "upload_commit failed"))
-                with _UPLOAD_QUOTA_MU:
-                    _UPLOAD_USAGE[skey] = _UPLOAD_USAGE.get(skey, 0) + len(data_bytes)
                 rpath = str(r_com.get("remote_path") or os.path.join(cwd or "/tmp", safe_name))
                 self._json(200, {
                     "ok": True,
@@ -5553,17 +6752,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 })
                 return
             except Exception as exc:  # noqa: BLE001
+                _rollback_quota()
                 self._json(502, {"ok": False, "error": f"remote upload failed for {node_ip}: {exc}"})
                 return
 
-        dest_dir = os.path.abspath(os.path.expanduser(cwd)) if cwd else tempfile.gettempdir()
+        raw_dest = os.path.abspath(os.path.expanduser(cwd)) if cwd else tempfile.gettempdir()
+        try:
+            dest_dir = koreops.validate_local_upload_path(raw_dest, safe_name)
+        except koreops.KoreOpsError:
+            _rollback_quota()
+            raise
         if not os.path.isdir(dest_dir):
+            _rollback_quota()
             self._json(400, {"ok": False, "error": f"target cwd does not exist: {dest_dir}"})
             return
         # Enforce < 2 GiB free-disk refusal guard
         try:
             free_bytes = shutil.disk_usage(dest_dir).free
             if free_bytes - len(data_bytes) < UPLOAD_MIN_FREE_BYTES:
+                _rollback_quota()
                 self._json(507, {
                     "ok": False,
                     "error": f"insufficient free disk space (< {UPLOAD_MIN_FREE_BYTES} bytes remaining)",
@@ -5573,14 +6780,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             pass
 
         remote_path = os.path.join(dest_dir, safe_name)
-        tmp_path = os.path.join(dest_dir, f".kore-up.{os.getpid()}.{secrets.token_hex(4)}")
+        tmp_path = os.path.join(dest_dir, f".kore-up.{os.getpid()}.{secrets.token_hex(6)}")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         try:
-            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            fd = os.open(tmp_path, flags, 0o600)
             with os.fdopen(fd, "wb") as fh:
                 fh.write(data_bytes)
                 fh.flush()
             os.replace(tmp_path, remote_path)
         except OSError as exc:
+            _rollback_quota()
             try:
                 if os.path.exists(tmp_path):
                     os.unlink(tmp_path)
@@ -5589,8 +6798,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json(500, {"ok": False, "error": f"upload write failed: {exc}"})
             return
 
-        with _UPLOAD_QUOTA_MU:
-            _UPLOAD_USAGE[skey] = _UPLOAD_USAGE.get(skey, 0) + len(data_bytes)
         self._json(200, {
             "ok": True,
             "remote_path": remote_path,
@@ -5600,8 +6807,79 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "sha256": hashlib.sha256(data_bytes).hexdigest(),
         })
 
+    def _host_pause_endpoint(self, raw: bytes) -> None:
+        """POST /api/kore/host/pause {action: suspend|resume, node_ip} (REX-26)."""
+        try:
+            body = json.loads(raw.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self._json(400, {"ok": False, "error": f"bad JSON body: {exc}"})
+            return
+        if not isinstance(body, dict):
+            self._json(400, {"ok": False, "error": "body must be a JSON object"})
+            return
+        action = str(body.get("action") or "").strip().lower()
+        node_ip = str(body.get("node_ip") or "").strip()
+        if action not in ("suspend", "resume"):
+            self._json(400, {"ok": False, "error": "action must be 'suspend' or 'resume'"})
+            return
+        if not _IP_RE.match(node_ip):
+            self._json(400, {"ok": False, "error": f"invalid node_ip: {node_ip!r}"})
+            return
+        br = state_mod.bridge()
+        try:
+            if action == "suspend":
+                ok = bool(br.suspend_node(node_ip)) if hasattr(br, "suspend_node") else False
+            else:
+                ok = bool(br.resume_node(node_ip)) if hasattr(br, "resume_node") else False
+        except Exception as exc:  # noqa: BLE001
+            self._json(500, {"ok": False, "error": f"host {action} failed: {exc}"})
+            return
+        if hasattr(koreops, "invalidate_alive_cache"):
+            koreops.invalidate_alive_cache()
+        _trigger_roster_broadcast(delay_s=0.0, force=True)
+        self._json(200, {"ok": True, "action": action, "node_ip": node_ip, "changed": ok})
+
+    def _ssh_agent_endpoint(self, raw: bytes) -> None:
+        """POST /api/kore/ssh-agent {node_ip?, session, target_sock?} (REX-29)."""
+        try:
+            body = json.loads(raw.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self._json(400, {"ok": False, "error": f"bad JSON body: {exc}"})
+            return
+        if not isinstance(body, dict):
+            self._json(400, {"ok": False, "error": "body must be a JSON object"})
+            return
+        br = state_mod.bridge()
+        self_ip = br._local_node_ip()
+        node_ip = str(body.get("node_ip") or self_ip).strip() or self_ip
+        if not _IP_RE.match(node_ip):
+            self._json(400, {"ok": False, "error": f"invalid node_ip: {node_ip!r}"})
+            return
+        raw_sess = str(body.get("session") or body.get("session_key") or body.get("name") or "").strip()
+        if not raw_sess:
+            self._json(400, {"ok": False, "error": "session is required"})
+            return
+        skey = raw_sess if "/" in raw_sess else f"{node_ip}/{koreops.full_name(raw_sess)}"
+        params: dict = {"session_key": skey, "session": skey}
+        if "target_sock" in body:
+            params["target_sock"] = body.get("target_sock")
+        try:
+            if node_ip == self_ip:
+                res = br._load_node_runtime().ssh_agent_bind(params)
+            else:
+                res = br.node_runtime_call(node_ip, "ssh_agent_bind", params)
+        except Exception as exc:  # noqa: BLE001
+            self._json(502, {"ok": False, "error": f"ssh_agent_bind failed: {exc}"})
+            return
+        ok = isinstance(res, dict) and bool(res.get("ok"))
+        self._json(200 if ok else 400, res if isinstance(res, dict) else {"ok": False, "error": "invalid response"})
+
     def _tunnels_endpoint(self, raw: bytes) -> None:
         """POST /api/kore/tunnels {action: create|close, ...}."""
+        dpol_refuse = _enforce_device_policy("tunnel")
+        if dpol_refuse:
+            self._json(403, {"ok": False, "refused": dpol_refuse})
+            return
         try:
             body = json.loads(raw.decode("utf-8") or "{}")
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -5651,11 +6929,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not (nip and nm):
                 self._json(400, {"ok": False, "error": "node_ip and name are required"})
                 return
-            secs = body.get("undoable_for_secs")
+            secs = 60 if body.get("undoable_for_secs") is None else int(body.get("undoable_for_secs"))
+            full = koreops.full_name(nm)
+            want_confirms = (f"undo-close:{nip}:{full}", f"stop:{nip}:{full}")
+            given_confirm = str(body.get("confirm") or "")
+            if given_confirm not in want_confirms:
+                self._json(400, {
+                    "ok": False,
+                    "error": f"confirm must equal {want_confirms[0]!r}",
+                    "hint": "closing a session requires explicit target confirm",
+                })
+                return
             res = UNDO_MANAGER.soft_close(
                 nip,
                 nm,
-                undoable_for_secs=60 if secs is None else int(secs),
+                undoable_for_secs=secs,
                 who=self._who(),
                 meta={k: body.get(k) for k in ("label", "provider", "cwd", "entity_id") if body.get(k)},
             )
@@ -5778,6 +7066,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _open_url_endpoint(self, raw: bytes) -> None:
         """POST /api/kore/open-url — invoked by BROWSER=kore-open (REX-30)."""
+        dpol_refuse = _enforce_device_policy("tunnel")
+        if dpol_refuse:
+            self._json(403, {"ok": False, "refused": dpol_refuse})
+            return
         try:
             body = json.loads(raw.decode("utf-8") or "{}")
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -6559,16 +7851,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json(400, {"ok": False, "error": "body must be a JSON object"})
             return
         action = path.rsplit("/", 1)[1]
-        if action in ("config", "start"):
-            dpol = _load_device_policy()
-            if dpol is not None:
-                d_err = str(getattr(dpol, "error", "") or "")
-                if d_err or not bool(getattr(dpol, "allow_remote_access", True)):
-                    self._json(403, {
-                        "ok": False,
-                        "refused": d_err or "remote access disabled by device policy",
-                    })
-                    return
+        if action in ("config", "start", "pair"):
+            dpol_refuse = _enforce_device_policy("remote")
+            if dpol_refuse:
+                self._json(403, {"ok": False, "refused": dpol_refuse})
+                return
         if action == "config":
             cfg = _config_set({"remote_access": body})
             self._json(200, TUNNEL.status(cfg.get("remote_access") or {}))
@@ -6794,6 +8081,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json(400, {"ok": False,
                              "error": "need node_ip (dotted quad) + http(s) agent_url"})
             return
+        dpol_refuse = _enforce_device_policy("agent", node_ip=node_ip)
+        if dpol_refuse:
+            self._json(403, {"ok": False, "refused": dpol_refuse})
+            return
         reachable, reach_error = _probe_agent(node_ip, agent_url,
                                               f"{body.get('pid')}:{body.get('started_at')}")
         rec = _agents_register(node_ip, agent_url,
@@ -6809,15 +8100,66 @@ class Handler(http.server.BaseHTTPRequestHandler):
         _trigger_roster_broadcast(delay_s=0.0, force=True)
 
     def _fault(self) -> None:
-        """500 的出口：traceback 进 stderr（日志里要看得到），回给调用方的只有一个短编号。
-
-        原来回的是 `{"error": tb[-2000:]}` —— 两千字符的源码路径、行号和上下文，发给任何
-        能触达一个 500 的人。板子绑 0.0.0.0，而且 500 曾经 trivially 可达（`lines=abc`，
-        见 _qint）。编号把两边对得上：日志里那一条以同一个编号开头。
-        （2026-10-12 review 的 #7）"""
+        """500 的出口：traceback 进 stderr（日志里要看得到），回给调用方的只有一个短编号。"""
         ref = secrets.token_hex(4)
         sys.stderr.write(f"[workbench] error ref={ref}\n" + traceback.format_exc())
-        self._json(500, {"error": "internal error", "ref": ref})
+        try:
+            self._json(500, {"error": "internal error", "ref": ref})
+        except OSError:
+            self.close_connection = True
+
+
+def _decode_chunked_http(raw: bytes, *, max_bytes: int = WVIEW_MAX) -> bytes:
+    """Pure-stdlib HTTP/1.1 `Transfer-Encoding: chunked` body decoder."""
+    out = bytearray()
+    pos = 0
+    n = len(raw)
+    while pos < n and len(out) < max_bytes:
+        eol = raw.find(b"\r\n", pos)
+        if eol < 0:
+            break
+        size_line = raw[pos:eol].split(b";", 1)[0].strip()
+        try:
+            chunk_len = int(size_line, 16)
+        except ValueError:
+            break
+        pos = eol + 2
+        if chunk_len == 0:
+            break
+        take = min(chunk_len, max_bytes - len(out))
+        out.extend(raw[pos:pos + take])
+        pos += chunk_len
+        if raw[pos:pos + 2] == b"\r\n":
+            pos += 2
+    return bytes(out)
+
+
+def _publish_reverse_proxy_url(bound_port: int) -> str:
+    """Publish `http://127.0.0.1:<port>` to env and `$KORE_RUNTIME_DIR/reverse_proxy.url` (0600)."""
+    if bound_port <= 0:
+        return ""
+    url = f"http://127.0.0.1:{int(bound_port)}"
+    os.environ["KORE_REVERSE_PROXY_URL"] = url
+    try:
+        uid = os.getuid()
+    except AttributeError:
+        uid = 0
+    rt_dir = (os.environ.get("KORE_RUNTIME_DIR") or "").strip() or os.path.join(
+        tempfile.gettempdir(), f"kore-{uid}"
+    )
+    abs_rt = os.path.abspath(os.path.expanduser(rt_dir))
+    try:
+        os.makedirs(abs_rt, mode=0o700, exist_ok=True)
+        target = os.path.join(abs_rt, "reverse_proxy.url")
+        tmp = os.path.join(abs_rt, f".reverse_proxy.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(url + "\n")
+            fh.flush()
+        os.replace(tmp, target)
+    except OSError:
+        pass
+    return url
 
 
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -6828,6 +8170,19 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     # after 1s/3s/7s, which reads as random multi-second stalls or "Connection timed out".
     request_queue_size = 128
 
+    def server_bind(self) -> None:
+        super().server_bind()
+        try:
+            _publish_reverse_proxy_url(int(self.server_address[1]))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def handle_error(self, request, client_address) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
+
 
 if __name__ == "__main__":
     extra = [p for p in ALSO if p != PORT]
@@ -6835,6 +8190,13 @@ if __name__ == "__main__":
         f"[workbench] listening on http://{HOST}:{PORT} (token auth; token in {TOKEN_FILE})"
         + (f" + also {extra} (same process, same state)\n" if extra else "\n")
     )
+    # Opt-in user event hooks (`KORE_ENABLE_EVENT_HOOKS=1`, `~/.kore/hooks/init.py`)
+    try:
+        _loaded_hooks = BROKER.load_user_hooks()
+        if _loaded_hooks:
+            sys.stderr.write(f"[workbench] loaded user event hooks: {_loaded_hooks}\n")
+    except Exception as _exc:  # noqa: BLE001
+        sys.stderr.write(f"[workbench] user event hook load skipped: {_exc}\n")
     # The server is also a worker: its own host is a routable node the engine runs
     # locally, so it is always in the roster even before any client joins. Name it once
     # at startup so the self row's node_ip is visible in the log.
@@ -6850,11 +8212,15 @@ if __name__ == "__main__":
         name="kore-supervisor",
         daemon=True,
     ).start()
-    # Auto-start managed tunnel if user enabled remote_access.auto_start
+    # Auto-start managed tunnel if user enabled remote_access.auto_start (gated by DevicePolicy!)
     try:
         _rcfg = _config_load().get("remote_access") or {}
         if _rcfg.get("auto_start") and _rcfg.get("mode") in ("ssh_reverse", "cloudflared"):
-            TUNNEL.start(_rcfg)
+            _dpol_ref = _enforce_device_policy("remote")
+            if _dpol_ref:
+                sys.stderr.write(f"[workbench] remote tunnel auto_start blocked by device policy: {_dpol_ref}\n")
+            else:
+                TUNNEL.start(_rcfg)
     except Exception as _exc:  # noqa: BLE001
         sys.stderr.write(f"[workbench] remote tunnel auto_start skipped: {_exc}\n")
     # 副口在守护线程里 serve_forever：主口留在主线程，Ctrl-C / SIGTERM 的行为一个字不变，

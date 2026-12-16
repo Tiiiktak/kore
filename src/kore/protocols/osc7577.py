@@ -21,6 +21,8 @@ import hmac
 import os
 import re
 import secrets
+import shutil
+import stat
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -323,6 +325,62 @@ def _cwd_allowed(cwd: str, allowed_roots: tuple[str, ...]) -> bool:
     return False
 
 
+def _check_binary_safe(
+    resolved_path: str,
+    *,
+    eff_euid: int,
+) -> tuple[bool, str, str]:
+    """Verify *resolved_path* is an executable regular file owned by root or user and not group/world writable.
+
+    Also rejects symlinks resolving to untrusted/writable binaries or files inside
+    group/world-writable directories (such as ``/tmp``).
+    Returns ``(ok, canonical_path, reason)``.
+    """
+    if not resolved_path or not os.path.isabs(resolved_path):
+        return False, "", f"binary path is not absolute: {resolved_path!r}"
+    try:
+        lst = os.lstat(resolved_path)
+    except OSError as exc:
+        return False, "", f"cannot stat binary {resolved_path!r}: {exc}"
+
+    allowed_uids = {0, int(eff_euid), os.geteuid()}
+    parent = os.path.dirname(resolved_path) or "/"
+    try:
+        pst = os.stat(parent)
+    except OSError as exc:
+        return False, "", f"cannot stat binary directory {parent!r}: {exc}"
+    if pst.st_mode & 0o022:
+        return False, "", f"binary directory is group/world-writable: {parent!r}"
+    if pst.st_uid not in allowed_uids:
+        return False, "", f"binary directory has untrusted owner uid={pst.st_uid}: {parent!r}"
+
+    canonical = os.path.realpath(resolved_path) if stat.S_ISLNK(lst.st_mode) else os.path.abspath(resolved_path)
+    if stat.S_ISLNK(lst.st_mode):
+        real_parent = os.path.dirname(canonical) or "/"
+        try:
+            rpst = os.stat(real_parent)
+        except OSError as exc:
+            return False, "", f"cannot stat symlink target directory {real_parent!r}: {exc}"
+        if rpst.st_mode & 0o022:
+            return False, "", f"symlink target directory is group/world-writable: {real_parent!r}"
+        if rpst.st_uid not in allowed_uids:
+            return False, "", f"symlink target directory has untrusted owner uid={rpst.st_uid}: {real_parent!r}"
+
+    try:
+        st = os.stat(canonical)
+    except OSError as exc:
+        return False, "", f"cannot stat canonical binary {canonical!r}: {exc}"
+    if not stat.S_ISREG(st.st_mode):
+        return False, "", f"binary is not a regular file: {canonical!r}"
+    if (st.st_mode & 0o111) == 0:
+        return False, "", f"binary is not executable: {canonical!r}"
+    if st.st_mode & 0o022:
+        return False, "", f"binary is group/world-writable: {canonical!r}"
+    if st.st_uid not in allowed_uids:
+        return False, "", f"binary has untrusted owner uid={st.st_uid}: {canonical!r}"
+    return True, canonical, ""
+
+
 def evaluate_resume_trust(
     intent: ResumeIntent,
     rules: list[ResumeTrustRule],
@@ -333,6 +391,7 @@ def evaluate_resume_trust(
     already_resumed: bool = False,
     config_valid: bool = True,
     verify_lineage: Callable[[int, int], bool] | None = None,
+    require_resolved_binary: bool = False,
 ) -> tuple[bool, list[str], str]:
     """Evaluate a ResumeIntent against default-deny trust rules & security guards.
 
@@ -368,25 +427,70 @@ def evaluate_resume_trust(
     if not rules:
         return False, [], "default-deny: no trust rules configured"
 
-    binary = os.path.basename(intent.argv[0])
-    if not binary or binary in (".", ".."):
+    raw_cmd = str(intent.argv[0] or "")
+    if not raw_cmd or raw_cmd in (".", "..") or "\x00" in raw_cmd:
         return False, [], f"invalid binary name: {intent.argv[0]!r}"
 
-    matched_rule: ResumeTrustRule | None = None
-    for rule in rules:
-        if binary in rule.binaries:
-            if _cwd_allowed(intent.cwd, rule.allowed_cwd_roots):
-                matched_rule = rule
-                break
+    has_sep = ("/" in raw_cmd) or ("\\" in raw_cmd)
+    if has_sep:
+        # Reject ALL relative paths (e.g. ./claude, ../claude) and never match via basename!
+        if not os.path.isabs(raw_cmd) or "\\" in raw_cmd:
+            return False, [], f"relative or malformed binary path rejected: {raw_cmd!r}"
+        norm_cmd = os.path.normpath(raw_cmd)
+        matched_rule: ResumeTrustRule | None = None
+        for rule in rules:
+            # Explicit exact absolute path match ONLY (never os.path.basename!)
+            explicit_abs = {os.path.normpath(b) for b in rule.binaries if os.path.isabs(b)}
+            if norm_cmd in explicit_abs:
+                if _cwd_allowed(intent.cwd, rule.allowed_cwd_roots):
+                    matched_rule = rule
+                    break
+        if matched_rule is None:
+            return False, [], f"default-deny: path-qualified binary {raw_cmd!r} not explicitly allowlisted"
+        if os.path.lexists(norm_cmd) or require_resolved_binary:
+            bin_ok, canonical_bin, bin_reason = _check_binary_safe(norm_cmd, eff_euid=eff_euid)
+            if not bin_ok:
+                return False, [], f"unsafe binary path: {bin_reason}"
+        else:
+            canonical_bin = norm_cmd
+        resolved_argv0 = canonical_bin if require_resolved_binary else raw_cmd
+    else:
+        matched_rule = None
+        for rule in rules:
+            bare_names = {b for b in rule.binaries if "/" not in b and "\\" not in b}
+            if raw_cmd in bare_names:
+                if _cwd_allowed(intent.cwd, rule.allowed_cwd_roots):
+                    matched_rule = rule
+                    break
+        if matched_rule is None:
+            return False, [], f"default-deny: no trust rule matched binary={raw_cmd!r} cwd={intent.cwd!r}"
 
-    if matched_rule is None:
-        return False, [], f"default-deny: no trust rule matched binary={binary!r} cwd={intent.cwd!r}"
+        eff_path = os.environ.get("PATH", "") if spawn_path is None else spawn_path
+        if spawn_path is None and eff_path:
+            # When caller didn't override PATH, still validate PATH before resolving
+            eff_ok, eff_reason = check_path_safe(eff_path)
+            if not eff_ok and require_resolved_binary:
+                return False, [], eff_reason
+            resolved = shutil.which(raw_cmd, path=eff_path) if eff_ok else None
+        else:
+            resolved = shutil.which(raw_cmd, path=eff_path) if eff_path else None
+
+        if resolved is not None:
+            bin_ok, canonical_bin, bin_reason = _check_binary_safe(resolved, eff_euid=eff_euid)
+            if not bin_ok:
+                return False, [], f"unsafe resolved binary for {raw_cmd!r}: {bin_reason}"
+            resolved_argv0 = canonical_bin if require_resolved_binary else raw_cmd
+        elif require_resolved_binary:
+            return False, [], f"binary {raw_cmd!r} not found in safe PATH"
+        else:
+            resolved_argv0 = raw_cmd
 
     denied = _matches_denied_flag(intent.argv, matched_rule.deny_flags)
     if denied is not None:
         return False, [], f"flag {denied!r} denied by rule {matched_rule.name}"
 
     sanitized = _strip_matching_flags(intent.argv, matched_rule.strip_flags)
+    sanitized[0] = resolved_argv0
     return True, sanitized, f"allowed by {matched_rule.name}"
 
 

@@ -31,6 +31,7 @@ import {
   kTunnelClose,
   kTunnelCreate,
   kTunnelsList,
+  safeHttpUrl,
   type PortInfo,
   type TunnelRecord,
 } from '@/lib/api'
@@ -561,18 +562,34 @@ export function BrowserView({
                           {nodeName(t.node_ip, nodes, labels)} · {t.state}
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void kTunnelClose(t.tunnel_id)
-                            .then(() => fetchTunnels())
-                            .catch(() => {})
-                        }}
-                        aria-label="关闭隧道"
-                        className="text-muted-foreground hover:text-[var(--bad)] p-1"
-                      >
-                        <Trash2 className="size-3" />
-                      </button>
+                      <div className="flex shrink-0 items-center gap-0.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const fwd = `http://${t.bind_host === '0.0.0.0' ? '127.0.0.1' : t.bind_host}:${t.bind_port}/`
+                            void copyText(fwd).then(
+                              (ok) => ok && toast.success('已复制转发链接', { description: fwd }),
+                            )
+                          }}
+                          title="复制转发链接"
+                          aria-label="复制转发链接"
+                          className="text-muted-foreground hover:text-foreground p-1"
+                        >
+                          <Copy className="size-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void kTunnelClose(t.tunnel_id)
+                              .then(() => fetchTunnels())
+                              .catch(() => {})
+                          }}
+                          aria-label="关闭隧道"
+                          className="text-muted-foreground hover:text-[var(--bad)] p-1"
+                        >
+                          <Trash2 className="size-3" />
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -616,7 +633,10 @@ export function BrowserView({
           <Hint label="新标签打开" side="bottom">
             <button
               type="button"
-              onClick={() => url && window.open(url, '_blank', 'noopener')}
+              onClick={() => {
+                const safe = safeHttpUrl(url)
+                if (safe) window.open(safe, '_blank', 'noopener,noreferrer')
+              }}
               disabled={!url}
               aria-label="在新标签页打开"
               className="text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground flex size-7 shrink-0 items-center justify-center rounded-lg transition-colors disabled:opacity-30 disabled:pointer-events-none"
@@ -749,24 +769,51 @@ export function BrowserView({
                     .map((p) => {
                       const targetHost =
                         effectiveNodeIp && effectiveNodeIp !== selfIp ? effectiveNodeIp : 'localhost'
+                      const targetUrl = `http://${targetHost}:${p.port}/`
                       return (
-                        <button
+                        <div
                           key={`${targetHost}:${p.port}`}
-                          type="button"
-                          onClick={() => navigate(`http://${targetHost}:${p.port}/`)}
-                          className="group bg-foreground/[0.03] hover:bg-foreground/[0.07] border-border/55 flex items-center gap-2 rounded-xl border px-3 py-2 text-left transition-colors"
+                          className="group bg-foreground/[0.03] hover:bg-foreground/[0.07] border-border/55 flex items-center gap-1.5 rounded-xl border px-3 py-2 text-left transition-colors"
                         >
-                          <span className="size-1.5 shrink-0 rounded-full bg-emerald-500" />
-                          <div className="min-w-0 flex-1">
-                            <div className="text-foreground font-mono text-[12.5px] font-medium">
-                              :{p.port}
+                          <button
+                            type="button"
+                            onClick={() => navigate(targetUrl)}
+                            className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                          >
+                            <span className="size-1.5 shrink-0 rounded-full bg-emerald-500" />
+                            <div className="min-w-0 flex-1">
+                              <div className="text-foreground font-mono text-[12.5px] font-medium">
+                                :{p.port}
+                              </div>
+                              <div className="text-muted-foreground/70 truncate font-mono text-[10.5px]">
+                                {p.process || p.host}
+                              </div>
                             </div>
-                            <div className="text-muted-foreground/70 truncate font-mono text-[10.5px]">
-                              {p.process || p.host}
-                            </div>
-                          </div>
+                          </button>
+                          <button
+                            type="button"
+                            title="复制转发链接"
+                            aria-label={`复制 :${p.port} 转发链接`}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              void (async () => {
+                                let copyVal = targetUrl
+                                try {
+                                  const proxied = await proxyUrl(targetUrl)
+                                  copyVal = new URL(proxied, window.location.origin).href
+                                } catch {
+                                  /* fallback to direct targetUrl */
+                                }
+                                const ok = await copyText(copyVal)
+                                if (ok) toast.success('已复制转发链接', { description: `:${p.port}` })
+                              })()
+                            }}
+                            className="text-muted-foreground/60 hover:bg-foreground/[0.08] hover:text-foreground flex size-6 shrink-0 items-center justify-center rounded-md transition-colors"
+                          >
+                            <Copy className="size-3" />
+                          </button>
                           <ArrowRight className="text-muted-foreground/40 group-hover:text-foreground size-3 shrink-0 transition-colors" />
-                        </button>
+                        </div>
                       )
                     })}
                 </div>
@@ -914,7 +961,7 @@ export function BrowserView({
               onLoad={() => setLoading(false)}
               className="h-full w-full flex-1 bg-white"
               referrerPolicy="no-referrer"
-              sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads"
+              sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads"
               title="浏览器窗口"
             />
           </div>

@@ -15,9 +15,11 @@ import {
   MoreHorizontal,
   PanelLeftClose,
   PanelTop,
+  Pause,
   Pencil,
   Pin,
   PinOff,
+  Play,
   Plus,
   RefreshCw,
   Search,
@@ -53,7 +55,7 @@ import { SettingsMenu } from '@/components/SettingsMenu'
 import { isSignalState, StatusDot } from '@/components/StatusDot'
 import { useQuickTerminal } from '@/hooks/useQuickTerminal'
 import { useSysinfo } from '@/hooks/useSysinfo'
-import { useActivityStore } from '@/lib/activity'
+import { activityStore, useActivityStore } from '@/lib/activity'
 import { kFsRoots, kPost, type NodeMetrics } from '@/lib/api'
 import {
   buildNodes,
@@ -426,6 +428,7 @@ export function SessionSidebar({
     if (!killTarget || killing) return
     setKilling(true)
     try {
+      paneStore.clearUndoProtected(killTarget.session.node_ip, killTarget.session.name)
       await kPost('stop', { node_ip: killTarget.session.node_ip, name: killTarget.session.name })
       toast('已结束会话', { description: killTarget.displayName })
       setKillTarget(null)
@@ -532,6 +535,20 @@ export function SessionSidebar({
     return null
   }
 
+  const pausedSet = useMemo(() => new Set(pane.pausedHosts || []), [pane.pausedHosts])
+  const unreachableSet = useMemo(
+    () => new Set(roster?.unreachable_nodes || []),
+    [roster?.unreachable_nodes],
+  )
+  const resumeHost = useCallback(
+    (ip: string) => {
+      paneStore.toggleHostPaused(ip)
+      toast.success('已恢复主机连接', { description: `${nodeName(ip, nodes, labels)} (${ip})` })
+      setTimeout(refresh, 350)
+    },
+    [labels, nodes, refresh],
+  )
+
   const renderWorkspaceRow = (
     ws: Workspace,
     opts: { scopeId: string; showProjectMeta?: boolean; showNodeMeta?: boolean; indent?: boolean },
@@ -572,6 +589,14 @@ export function SessionSidebar({
 
     const nLabel = ws.node_ip ? nodeName(ws.node_ip, nodes, labels) : ''
     const nColor = ws.node_ip ? nodes[ws.node_ip]?.color : undefined
+    const hostPaused = Boolean(ws.node_ip && pausedSet.has(ws.node_ip))
+    const hostUnreachable = Boolean(ws.node_ip && unreachableSet.has(ws.node_ip))
+    const showPrimaryProgress =
+      typeof primaryAct?.progress === 'number' &&
+      (primaryAct.state === 'working' || primaryAct.state === 'blocked') &&
+      activityStore.shouldShowTabBadge(primaryAct.state)
+    const showAggStatusDot =
+      isSignalState(aggState) && activityStore.shouldShowTabBadge(aggState)
     const projName = projectBaseName(ws.cwd)
     const singleProv =
       !isMultiPane && primaryTab && (primaryTab.kind === 'chat' || primaryTab.kind === 'terminal')
@@ -611,6 +636,7 @@ export function SessionSidebar({
             : menuOpen
               ? 'bg-[var(--onyx-selected)]/75 text-foreground'
               : 'text-foreground/78 hover:bg-[var(--onyx-selected)]/65 hover:text-foreground',
+          (hostPaused || hostUnreachable) && 'opacity-60',
         )}
       >
         <span className="mt-[3px] flex size-4 shrink-0 items-center justify-center">
@@ -618,14 +644,13 @@ export function SessionSidebar({
             <kbd className="inline-flex size-4 items-center justify-center rounded border border-foreground/30 bg-foreground text-background font-mono text-[10px] font-bold leading-none shadow-xs">
               {wsIndex + 1}
             </kbd>
-          ) : typeof primaryAct?.progress === 'number' &&
-            (primaryAct.state === 'working' || primaryAct.state === 'blocked') ? (
+          ) : showPrimaryProgress ? (
             <ProgressPie
-              progress={primaryAct.progress}
+              progress={primaryAct!.progress!}
               size={14}
-              color={primaryAct.state === 'blocked' ? 'var(--st-waiting)' : 'var(--st-busy)'}
+              color={primaryAct!.state === 'blocked' ? 'var(--st-waiting)' : 'var(--st-busy)'}
             />
-          ) : isSignalState(aggState) ? (
+          ) : showAggStatusDot ? (
             <StatusDot state={aggState!} />
           ) : isMultiPane ? (
             <Layers
@@ -674,6 +699,15 @@ export function SessionSidebar({
         <div className="flex min-w-0 flex-1 flex-col gap-1">
           <div className="flex items-center gap-1.5">
             <span className="min-w-0 truncate leading-4.5">{title}</span>
+            {hostPaused ? (
+              <span className="shrink-0 rounded-full bg-[var(--warn-bg)] px-1.5 py-0.2 text-[9.5px] font-normal text-[var(--warn)]">
+                已暂停
+              </span>
+            ) : hostUnreachable ? (
+              <span className="shrink-0 rounded-full bg-[var(--bad-bg)] px-1.5 py-0.2 text-[9.5px] font-normal text-[var(--bad)]">
+                离线
+              </span>
+            ) : null}
             {isUnread && (
               <span
                 className="size-1.5 shrink-0 rounded-full bg-[var(--st-done)]"
@@ -780,8 +814,24 @@ export function SessionSidebar({
                 </DropdownMenuItem>
               </>
             )}
+            {hostPaused && ws.node_ip && (
+              <>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem onSelect={() => resumeHost(ws.node_ip)}>
+                  <Play className="size-3.5" /> 恢复主机连接
+                </DropdownMenuItem>
+              </>
+            )}
             <DropdownMenuSeparator />
-            <DropdownMenuItem onSelect={() => paneStore.closeWorkspace(ws.id)}>
+            <DropdownMenuItem
+              onSelect={() => {
+                window.dispatchEvent(
+                  new CustomEvent('kore:request-close-workspace', {
+                    detail: { workspaceId: ws.id },
+                  }),
+                )
+              }}
+            >
               <X className="size-3.5" /> 从侧栏移除工作区
             </DropdownMenuItem>
             {primarySession && (
@@ -846,6 +896,7 @@ export function SessionSidebar({
             const primarySess = primaryKey ? sessionByKey.get(primaryKey) : undefined
             const prog = primarySess?.command || primarySess?.provider || ''
             const st = primarySess ? effectiveState(primarySess, visible, fetchedAt) : undefined
+            const showHorizDot = isSignalState(st) && activityStore.shouldShowTabBadge(st)
             const unread = primaryKey ? act.unreadSessions.includes(primaryKey) : false
 
             return (
@@ -858,13 +909,14 @@ export function SessionSidebar({
                   isActive
                     ? 'bg-[var(--onyx-selected)] text-foreground font-medium ring-1 ring-foreground/[0.08]'
                     : 'text-foreground/75 hover:bg-[var(--onyx-selected)]/60 hover:text-foreground',
+                  ws.node_ip && (pausedSet.has(ws.node_ip) || unreachableSet.has(ws.node_ip)) && 'opacity-60',
                 )}
               >
                 {altHeld && idx < 9 ? (
                   <kbd className="inline-flex size-4 items-center justify-center rounded bg-foreground text-background font-mono text-[10px] font-bold">
                     {idx + 1}
                   </kbd>
-                ) : isSignalState(st) ? (
+                ) : showHorizDot ? (
                   <StatusDot state={st!} />
                 ) : prog ? (
                   <ProgramIcon program={prog} size="xs" />
@@ -1328,6 +1380,33 @@ export function SessionSidebar({
           </div>
         ) : (
           <div className="flex flex-col gap-3">
+            {/* Paused hosts quick-resume bar */}
+            {pane.pausedHosts.length > 0 && (
+              <div className="flex flex-col gap-1 rounded-[10px] border border-[var(--warn)]/30 bg-[var(--warn-bg)]/60 px-2.5 py-2">
+                <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--warn)]">
+                  <Pause className="size-3 shrink-0" />
+                  <span>已暂停主机 ({pane.pausedHosts.length})</span>
+                </div>
+                <div className="flex flex-col gap-1">
+                  {pane.pausedHosts.map((ip) => (
+                    <div key={ip} className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="min-w-0 truncate text-foreground/85">
+                        {nodeName(ip, nodes, labels)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => resumeHost(ip)}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-full bg-foreground/10 px-2 py-0.5 text-[10.5px] font-medium text-foreground transition-colors hover:bg-foreground/20"
+                      >
+                        <Play className="size-2.5" />
+                        <span>恢复</span>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {/* Pinned Workspaces */}
             {pinnedWorkspaces.length > 0 && (
               <div className="flex flex-col gap-0.5">
@@ -1543,6 +1622,8 @@ export function SessionSidebar({
               nodeGroups.map((group) => {
                 const cKey = `node:${group.ip}`
                 const isCollapsed = !!projState.collapsed[cKey] && !filter.trim()
+                const isHostPaused = pausedSet.has(group.ip)
+                const isHostUnreachable = unreachableSet.has(group.ip)
                 const health = nodeHealthInfo(sysinfo[group.ip])
                 const healthColor = health
                   ? ['var(--ok)', 'var(--warn)', 'var(--bad)'][health.level]
@@ -1550,43 +1631,75 @@ export function SessionSidebar({
 
                 return (
                   <div key={group.ip} className="flex flex-col gap-0.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setOpenMenuKey(null)
-                        projectsStore.toggleCollapse(cKey)
-                      }}
-                      className="text-muted-foreground/80 hover:text-foreground flex h-6.5 w-full items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium tracking-wide transition-colors"
-                    >
-                      <ChevronRight
-                        className={cn(
-                          'size-3 shrink-0 opacity-70 transition-transform duration-150',
-                          !isCollapsed && 'rotate-90',
-                        )}
-                      />
-                      <Server className="size-3.5 shrink-0 opacity-70" />
-                      {nodeIps.length > 1 && (
-                        <span
-                          className="size-1.5 shrink-0 rounded-full"
-                          style={{ background: group.color }}
-                          aria-hidden
-                        />
+                    <div
+                      className={cn(
+                        'flex h-6.5 w-full items-center gap-1 rounded-md px-2 text-[11.5px] font-medium tracking-wide transition-colors',
+                        isHostPaused || isHostUnreachable
+                          ? 'text-muted-foreground/60'
+                          : 'text-muted-foreground/80 hover:text-foreground',
                       )}
-                      <span className="min-w-0 truncate text-left">{group.label}</span>
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpenMenuKey(null)
+                          projectsStore.toggleCollapse(cKey)
+                        }}
+                        className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                      >
+                        <ChevronRight
+                          className={cn(
+                            'size-3 shrink-0 opacity-70 transition-transform duration-150',
+                            !isCollapsed && 'rotate-90',
+                          )}
+                        />
+                        <Server className="size-3.5 shrink-0 opacity-70" />
+                        {nodeIps.length > 1 && (
+                          <span
+                            className="size-1.5 shrink-0 rounded-full"
+                            style={{
+                              background: isHostPaused
+                                ? 'var(--st-idle)'
+                                : isHostUnreachable
+                                  ? 'var(--bad)'
+                                  : group.color,
+                            }}
+                            aria-hidden
+                          />
+                        )}
+                        <span className="min-w-0 truncate">{group.label}</span>
+                      </button>
                       <span className="ml-auto flex shrink-0 items-center gap-1.5">
-                        {health && health.level > 0 && (
+                        {isHostPaused ? (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              resumeHost(group.ip)
+                            }}
+                            title="恢复主机连接"
+                            className="inline-flex items-center gap-0.5 rounded-full bg-[var(--warn-bg)] px-1.5 py-0.2 text-[10px] font-medium text-[var(--warn)] hover:opacity-85"
+                          >
+                            <Play className="size-2.5" />
+                            <span>恢复</span>
+                          </button>
+                        ) : isHostUnreachable ? (
+                          <span className="rounded-full bg-[var(--bad-bg)] px-1.5 py-0.2 text-[10px] text-[var(--bad)]">
+                            离线
+                          </span>
+                        ) : health && health.level > 0 ? (
                           <span
                             title={health.title}
                             className="size-1.5 rounded-full"
                             style={{ background: healthColor }}
                             aria-label={health.title}
                           />
-                        )}
+                        ) : null}
                         <span className="text-muted-foreground/55 font-mono text-[11px] tabular-nums">
                           {group.workspaces.length}
                         </span>
                       </span>
-                    </button>
+                    </div>
 
                     {!isCollapsed && (
                       <div className="flex flex-col gap-0.5">

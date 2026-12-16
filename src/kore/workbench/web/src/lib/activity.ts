@@ -188,16 +188,14 @@ function computeSnapshot(): ActivitySnapshot {
   }
   const sortedAll = sortActivityRecords(flat)
 
-  // Compute attention count for favicon badge & Activity pill
+  // Compute attention count for favicon badge & Activity pill (honors all 4 states incl. working)
   let attention = 0
   const countedSessions = new Set<string>()
   for (const r of sortedAll) {
     if (mutedSet.has(r.session_key)) continue
-    if (r.state === 'blocked' && matrix.blocked.faviconBadge) {
-      countedSessions.add(r.session_key)
-    } else if (r.state === 'error' && matrix.error.faviconBadge) {
-      countedSessions.add(r.session_key)
-    } else if (r.state === 'done' && matrix.done.faviconBadge) {
+    if (r.state === 'idle') continue
+    const cfg = matrix[r.state as NotifiableState]
+    if (cfg?.faviconBadge) {
       countedSessions.add(r.session_key)
     }
   }
@@ -307,7 +305,7 @@ export const activityStore = {
       recordsBySession.set(sessionKey, clean)
       if (notify) {
         const top = sortActivityRecords(clean)[0]
-        if (top && (top.state === 'blocked' || top.state === 'error' || top.state === 'done')) {
+        if (top && top.state !== 'idle') {
           maybeNotifyRecord(top)
         }
       }
@@ -332,12 +330,28 @@ export const activityStore = {
       recordsBySession.set(k, arr)
       if (notify) {
         const top = sortActivityRecords(arr)[0]
-        if (top && (top.state === 'blocked' || top.state === 'error')) {
+        if (top && top.state !== 'idle') {
           maybeNotifyRecord(top)
         }
       }
     }
     emit()
+  },
+
+  shouldShowTabBadge(state: ActivityState | string | undefined): boolean {
+    if (!state) return false
+    const mapped: NotifiableState | null =
+      state === 'waiting' || state === 'blocked'
+        ? 'blocked'
+        : state === 'dead' || state === 'error'
+          ? 'error'
+          : state === 'done'
+            ? 'done'
+            : state === 'busy' || state === 'working'
+              ? 'working'
+              : null
+    if (!mapped) return false
+    return Boolean(matrix[mapped]?.tabBadge)
   },
 
   topRecordForSession(sessionKey: string): ActivityRecord | null {

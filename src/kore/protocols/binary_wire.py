@@ -136,6 +136,23 @@ def encode_snapshot(
     return b"\x00" + body
 
 
+def _safe_zlib_decompress(
+    data: bytes, max_bytes: int, *, label: str = "payload"
+) -> bytes:
+    """Decompress zlib *data* strictly bounded to *max_bytes* (including flush)."""
+    budget = max(0, int(max_bytes))
+    dobj = zlib.decompressobj()
+    out = dobj.decompress(data, budget + 1)
+    if len(out) > budget or dobj.unconsumed_tail:
+        raise ValueError(f"{label} exceeds max_decompressed limit")
+    if not dobj.eof:
+        tail = dobj.flush()
+        if len(out) + len(tail) > budget:
+            raise ValueError(f"{label} exceeds max_decompressed limit")
+        out += tail
+    return out
+
+
 def decode_snapshot(
     payload: bytes, *, max_decompressed: int = DEFAULT_MAX_DECOMPRESSED
 ) -> dict[str, Any]:
@@ -145,12 +162,10 @@ def decode_snapshot(
     flags = payload[0]
     raw_body = payload[1:]
     if flags & SNAPSHOT_FLAG_ZLIB:
-        dobj = zlib.decompressobj()
-        body = dobj.decompress(raw_body, max_decompressed)
-        if dobj.unconsumed_tail:
-            raise ValueError("snapshot exceeds max_decompressed limit")
-        body += dobj.flush()
+        body = _safe_zlib_decompress(raw_body, max_decompressed, label="snapshot")
     else:
+        if len(raw_body) > max(0, int(max_decompressed)):
+            raise ValueError("snapshot exceeds max_decompressed limit")
         body = raw_body
 
     if len(body) < _SNAP_FIXED_SIZE + 4:
@@ -227,6 +242,9 @@ def decode_ghostsnp(
     scrollback = b""
     finished = False
     order: list[int] = []
+    remaining_budget = max(0, int(max_decompressed))
+    seen_viewport = False
+    seen_scrollback = False
 
     while pos < len(raw):
         if pos + 5 > len(raw):
@@ -256,23 +274,31 @@ def decode_ghostsnp(
             cols, rows, cx, cy, mode_bits, comp_flag = struct.unpack_from("!HHHHBB", val, 0)
             compressed = bool(comp_flag)
         elif tag == GHOSTSNP_TAG_VIEWPORT:
+            if seen_viewport:
+                raise ValueError("duplicate GHOSTSNP VIEWPORT tag")
+            seen_viewport = True
             if compressed:
-                dobj = zlib.decompressobj()
-                viewport = dobj.decompress(val, max_decompressed)
-                if dobj.unconsumed_tail:
+                viewport = _safe_zlib_decompress(
+                    val, remaining_budget, label="GHOSTSNP viewport"
+                )
+            else:
+                if len(val) > remaining_budget:
                     raise ValueError("GHOSTSNP viewport exceeds max_decompressed")
-                viewport += dobj.flush()
-            else:
                 viewport = val
+            remaining_budget -= len(viewport)
         elif tag == GHOSTSNP_TAG_SCROLLBACK:
+            if seen_scrollback:
+                raise ValueError("duplicate GHOSTSNP SCROLLBACK tag")
+            seen_scrollback = True
             if compressed:
-                dobj = zlib.decompressobj()
-                scrollback = dobj.decompress(val, max_decompressed)
-                if dobj.unconsumed_tail:
-                    raise ValueError("GHOSTSNP scrollback exceeds max_decompressed")
-                scrollback += dobj.flush()
+                scrollback = _safe_zlib_decompress(
+                    val, remaining_budget, label="GHOSTSNP scrollback"
+                )
             else:
+                if len(val) > remaining_budget:
+                    raise ValueError("GHOSTSNP scrollback exceeds max_decompressed")
                 scrollback = val
+            remaining_budget -= len(scrollback)
         pos = val_end
 
     if not finished:

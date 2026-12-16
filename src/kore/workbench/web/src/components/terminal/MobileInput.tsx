@@ -18,6 +18,7 @@ import {
   SendHorizontal,
   SlidersHorizontal,
   Undo2,
+  Vibrate,
   X,
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
@@ -79,6 +80,17 @@ function saveKeyOrder(ids: string[]): void {
   } catch {
     /* ignore */
   }
+}
+
+function supportsDeviceMotion(): boolean {
+  return typeof window !== 'undefined' && 'DeviceMotionEvent' in window
+}
+
+function getDeviceMotionRequestPermission(): (() => Promise<string>) | null {
+  if (typeof window === 'undefined' || typeof DeviceMotionEvent === 'undefined') return null
+  const fn = (DeviceMotionEvent as unknown as { requestPermission?: () => Promise<string> })
+    .requestPermission
+  return typeof fn === 'function' ? fn : null
 }
 
 function hapticPulse(ms = 8): void {
@@ -250,6 +262,11 @@ export function MobileInput({
   const [visibleKeys, setVisibleKeys] = useState<string[]>(() => loadKeyOrder())
   const [micActive, setMicActive] = useState(false)
   const [micLevel, setMicLevel] = useState(0)
+  const hasMotionSensor = supportsDeviceMotion()
+  const needsMotionPermission = getDeviceMotionRequestPermission() !== null
+  const [shakeEnabled, setShakeEnabled] = useState<boolean>(
+    () => hasMotionSensor && !needsMotionPermission,
+  )
 
   const taRef = useRef<HTMLTextAreaElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -275,7 +292,7 @@ export function MobileInput({
 
   // REX-49: Shake-to-Undo Close via devicemotion sensor -> dispatches `kore:undo-close-trigger`
   useEffect(() => {
-    if (typeof window === 'undefined' || !('DeviceMotionEvent' in window)) return
+    if (!shakeEnabled || !supportsDeviceMotion()) return
     const onMotion = (ev: DeviceMotionEvent) => {
       const acc = ev.accelerationIncludingGravity ?? ev.acceleration
       if (!acc) return
@@ -292,7 +309,34 @@ export function MobileInput({
     }
     window.addEventListener('devicemotion', onMotion)
     return () => window.removeEventListener('devicemotion', onMotion)
-  }, [])
+  }, [shakeEnabled])
+
+  // iOS 13+ requires DeviceMotionEvent.requestPermission() inside a direct user tap gesture
+  const toggleShakeToUndo = async () => {
+    if (shakeEnabled) {
+      setShakeEnabled(false)
+      hapticPulse(6)
+      toast('已关闭摇一摇撤销关闭')
+      return
+    }
+    const reqPerm = getDeviceMotionRequestPermission()
+    if (reqPerm) {
+      try {
+        const res = await reqPerm()
+        if (res !== 'granted') {
+          toast.warning('未授予运动传感器权限，请使用撤销按钮')
+          return
+        }
+      } catch {
+        toast.warning('无法请求运动传感器权限')
+        return
+      }
+    }
+    setShakeEnabled(true)
+    hapticPulse(10)
+    playNotifySound('tap')
+    toast.success('已启用摇一摇撤销关闭')
+  }
 
   const grow = () => {
     const ta = taRef.current
@@ -686,6 +730,28 @@ export function MobileInput({
             </button>
           )
         })}
+
+        {/* Shake-to-Undo arm/toggle button (requests iOS 13+ DeviceMotionEvent permission inside user tap gesture) */}
+        {hasMotionSensor && (
+          <button
+            type="button"
+            onPointerDown={(e) => e.preventDefault()}
+            onClick={() => void toggleShakeToUndo()}
+            aria-pressed={shakeEnabled}
+            aria-label={shakeEnabled ? '关闭摇一摇撤销' : '启用摇一摇撤销'}
+            title={
+              shakeEnabled
+                ? '摇一摇撤销已开启（点击关闭）'
+                : '点击开启摇一摇撤销（iOS 需授权运动传感器）'
+            }
+            className={cn(
+              'flex size-9 shrink-0 items-center justify-center rounded-lg transition-colors',
+              shakeEnabled ? 'bg-[var(--claude)] text-white' : 'bg-secondary text-muted-foreground',
+            )}
+          >
+            <Vibrate className="size-[16px]" />
+          </button>
+        )}
 
         {/* Accessible Undo Close button (complements Shake-to-Undo) */}
         <button

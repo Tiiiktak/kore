@@ -15,6 +15,8 @@ const PREDICTIVE_ECHO_KEY = 'kore.term.predictiveEcho'
 const UNDOABLE_SECS_KEY = 'kore.term.undoableForSecs'
 const SOUND_VOLUME_KEY = 'kore.term.soundVolume'
 const OSC52_POLICY_KEY = 'kore.term.osc52Policy'
+const OSC52_WRITE_POLICY_KEY = 'kore.term.osc52WritePolicy'
+const OSC52_READ_POLICY_KEY = 'kore.term.osc52ReadPolicy'
 
 const FONT_MIN = 8
 const FONT_MAX = 24
@@ -46,6 +48,14 @@ function readStorage(key: string): string | null {
 function writeStorage(key: string, value: string): void {
   try {
     localStorage.setItem(key, value)
+  } catch {
+    /* ignore */
+  }
+}
+
+function removeStorage(key: string): void {
+  try {
+    localStorage.removeItem(key)
   } catch {
     /* ignore */
   }
@@ -297,15 +307,52 @@ export function soundVolumeSet(vol: number): number {
   return clamped
 }
 
-export type Osc52Policy = 'ask' | 'allow' | 'deny'
+export type Osc52WritePolicy = 'ask' | 'allow' | 'deny'
+export type Osc52ReadPolicy = 'deny' | 'ask'
+export type Osc52Policy = Osc52WritePolicy
 
-export function osc52PolicyGet(): Osc52Policy {
-  const v = readStorage(OSC52_POLICY_KEY)
+// REX-38 / Sec H-5: Independent write vs read OSC 52 clipboard policies.
+// Clicking "Always Allow" on a clipboard write MUST NEVER authorize OSC 52;c;? clipboard reads.
+export function osc52WritePolicyGet(): Osc52WritePolicy {
+  const v = readStorage(OSC52_WRITE_POLICY_KEY)
   if (v === 'ask' || v === 'allow' || v === 'deny') return v
+  // One-way legacy migration for write policy only
+  const legacy = readStorage(OSC52_POLICY_KEY)
+  if (legacy === 'ask' || legacy === 'allow' || legacy === 'deny') return legacy
   return 'ask'
 }
 
+export function osc52WritePolicySet(policy: Osc52WritePolicy): Osc52WritePolicy {
+  const safe: Osc52WritePolicy =
+    policy === 'allow' || policy === 'deny' || policy === 'ask' ? policy : 'ask'
+  writeStorage(OSC52_WRITE_POLICY_KEY, safe)
+  return safe
+}
+
+// Read policy NEVER supports sticky 'allow' (default fail-safe: 'deny').
+export function osc52ReadPolicyGet(): Osc52ReadPolicy {
+  const v = readStorage(OSC52_READ_POLICY_KEY)
+  if (v === 'ask' || v === 'deny') return v
+  return 'deny'
+}
+
+export function osc52ReadPolicySet(policy: Osc52ReadPolicy): Osc52ReadPolicy {
+  const safe: Osc52ReadPolicy = policy === 'ask' ? 'ask' : 'deny'
+  writeStorage(OSC52_READ_POLICY_KEY, safe)
+  return safe
+}
+
+export function osc52PolicyReset(): void {
+  writeStorage(OSC52_WRITE_POLICY_KEY, 'ask')
+  writeStorage(OSC52_READ_POLICY_KEY, 'deny')
+  removeStorage(OSC52_POLICY_KEY)
+}
+
+// Legacy aliases routed strictly to write policy for backward compatibility
+export function osc52PolicyGet(): Osc52Policy {
+  return osc52WritePolicyGet()
+}
+
 export function osc52PolicySet(policy: Osc52Policy): Osc52Policy {
-  writeStorage(OSC52_POLICY_KEY, policy)
-  return policy
+  return osc52WritePolicySet(policy)
 }

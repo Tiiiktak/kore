@@ -32,7 +32,9 @@ from kore.protocols.binary_wire import (
     FTYPE_TERM_RESUME_REQ,
     FTYPE_TERM_SEQ_GAP,
     FTYPE_TERM_SNAPSHOT,
+    GHOSTSNP_MAGIC,
     GHOSTSNP_TAG_FINISH,
+    GHOSTSNP_TAG_MODES,
     GHOSTSNP_TAG_SCROLLBACK,
     GHOSTSNP_TAG_VIEWPORT,
     HEADER_SIZE,
@@ -68,6 +70,7 @@ from kore.protocols.machine_id import (
     shared_config_path,
 )
 from kore.protocols.osc7501 import (
+    MAX_PENDING_PROBE_REPLIES,
     OSC_7501_PROBE_REPLY,
     PRIORITY_RANK,
     Osc7501Tracker,
@@ -280,6 +283,40 @@ class TestOsc7501Rex02(unittest.TestCase):
         tr.clear_ack()
         self.assertEqual(tr.records(), [])
 
+    def test_osc133a_and_exit_signal_cleared_changes_and_probe_cap(self) -> None:
+        tr = Osc7501Tracker()
+        # No transient records -> OSC 133;A does not emit spurious clear
+        self.assertEqual(tr.feed_bytes(b"\x1b]133;A\x07"), [])
+
+        # Set blocked + done, then OSC 133;A -> MUST return clear record!
+        tr.feed_bytes(b"\x1b]7501;state=blocked:id=p1:kind=permission\x07")
+        tr.feed_bytes(b"\x1b]7501;state=done:id=d1\x07")
+        cleared_recs = tr.feed_bytes(b"\x1b]133;A\x07")
+        self.assertTrue(cleared_recs)
+        self.assertTrue(any(r.state == "clear" for r in cleared_recs))
+        self.assertEqual([r.id for r in tr.records()], ["d1"])
+
+        # Subsequent OSC 133;A with only done remaining -> returns []
+        self.assertEqual(tr.feed_bytes(b"\x1b]133;A\x07"), [])
+
+        # Process exit clears working/blocked and returns cleared list (truthy!)
+        tr.feed_bytes(b"\x1b]7501;state=working:id=w1\x07")
+        exited_cleared = tr.on_process_exit(0)
+        self.assertEqual(len(exited_cleared), 1)
+        self.assertEqual(exited_cleared[0].id, "w1")
+        self.assertEqual([r.id for r in tr.records()], ["d1"])
+        # Second exit call with no transient records returns []
+        self.assertEqual(tr.on_process_exit(0), [])
+
+        # Probe reply queue is strictly capped at MAX_PENDING_PROBE_REPLIES (32)
+        tr_probe = Osc7501Tracker()
+        tr_probe.feed_bytes(b"\x1b]7501;?\x1b\\" * 100)
+        self.assertEqual(tr_probe.probe_count, 100)
+        replies = tr_probe.consume_probe_replies()
+        self.assertEqual(len(replies), MAX_PENDING_PROBE_REPLIES)
+        self.assertEqual(MAX_PENDING_PROBE_REPLIES, 32)
+        self.assertEqual(tr_probe.consume_probe_replies(), [])
+
 
 class TestOsc7577Rex03(unittest.TestCase):
     def test_suffix_keyed_sha256_not_hmac(self) -> None:
@@ -440,6 +477,128 @@ class TestOsc7577Rex03(unittest.TestCase):
         tr.feed_bytes(f"\x1b]7577;{p2}\x07".encode("utf-8"), now=now + 1)
         self.assertIsNone(tr.current_intent)
 
+    def test_trust_engine_rejects_basename_bypass_relative_and_writable_binaries(self) -> None:
+        token = generate_osc7577_token()
+        now = 1734370200
+        claude_rule = default_claude_trust_rule(allowed_cwd_roots=("/tmp",))
+
+        # 1. Absolute path spoofing basename ("/tmp/evil/claude") MUST BE REJECTED!
+        evil_abs_payload = build_osc7577_payload(
+            pid=os.getpid(),
+            timestamp=now,
+            token=token,
+            argv=["/tmp/evil/claude", "--resume", "s1"],
+            cwd="/tmp",
+        )
+        evil_abs_intent = parse_and_verify_osc7577(evil_abs_payload, token=token, now=now)
+        assert evil_abs_intent is not None
+        ok_abs, argv_abs, reason_abs = evaluate_resume_trust(
+            evil_abs_intent, [claude_rule], euid=1000
+        )
+        self.assertFalse(ok_abs)
+        self.assertEqual(argv_abs, [])
+        self.assertIn("not explicitly allowlisted", reason_abs)
+
+        # 2. Relative paths ("./claude", "../claude") MUST BE REJECTED!
+        for rel in ("./claude", "../claude", "bin/claude"):
+            rel_payload = build_osc7577_payload(
+                pid=os.getpid(), timestamp=now, token=token, argv=[rel], cwd="/tmp"
+            )
+            rel_intent = parse_and_verify_osc7577(rel_payload, token=token, now=now)
+            assert rel_intent is not None
+            ok_rel, _, _ = evaluate_resume_trust(rel_intent, [claude_rule], euid=1000)
+            self.assertFalse(ok_rel)
+
+        # 3. Bare name resolved via safe PATH: safe 0755 binary in 0700 dir passes,
+        #    while group/world-writable binary or symlink to writable target is REJECTED!
+        with tempfile.TemporaryDirectory(prefix="kp-7577-") as td:
+            safe_bin_dir = os.path.join(td, "safebin")
+            os.makedirs(safe_bin_dir, mode=0o700)
+            os.chmod(safe_bin_dir, 0o700)
+            safe_exe = os.path.join(safe_bin_dir, "claude")
+            with open(safe_exe, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexit 0\n")
+            os.chmod(safe_exe, 0o755)
+
+            bare_payload = build_osc7577_payload(
+                pid=os.getpid(),
+                timestamp=now,
+                token=token,
+                argv=["claude", "--dangerously-skip-permissions", "--resume", "s2"],
+                cwd="/tmp",
+            )
+            bare_intent = parse_and_verify_osc7577(bare_payload, token=token, now=now)
+            assert bare_intent is not None
+
+            ok_safe, resolved_argv, _ = evaluate_resume_trust(
+                bare_intent,
+                [claude_rule],
+                euid=os.geteuid() or 1000,
+                allow_root=(os.geteuid() == 0),
+                spawn_path=safe_bin_dir,
+                require_resolved_binary=True,
+            )
+            self.assertTrue(ok_safe)
+            self.assertEqual(resolved_argv, [os.path.abspath(safe_exe), "--resume", "s2"])
+
+            # Make binary world-writable (0o777) -> REJECTED!
+            os.chmod(safe_exe, 0o777)
+            ok_ww, _, reason_ww = evaluate_resume_trust(
+                bare_intent,
+                [claude_rule],
+                euid=os.geteuid() or 1000,
+                allow_root=(os.geteuid() == 0),
+                spawn_path=safe_bin_dir,
+                require_resolved_binary=True,
+            )
+            self.assertFalse(ok_ww)
+            self.assertIn("writable", reason_ww)
+
+            # Symlink pointing to world-writable target -> REJECTED!
+            sym_dir = os.path.join(td, "symbin")
+            os.makedirs(sym_dir, mode=0o700)
+            os.chmod(sym_dir, 0o700)
+            os.symlink(safe_exe, os.path.join(sym_dir, "claude"))
+            ok_sym, _, _ = evaluate_resume_trust(
+                bare_intent,
+                [claude_rule],
+                euid=os.geteuid() or 1000,
+                allow_root=(os.geteuid() == 0),
+                spawn_path=sym_dir,
+                require_resolved_binary=True,
+            )
+            self.assertFalse(ok_sym)
+
+            # Explicit exact absolute path rule allows only that exact safe binary
+            os.chmod(safe_exe, 0o755)
+            explicit_rule = ResumeTrustRule(
+                name="explicit-claude",
+                binaries=(safe_exe,),
+                allowed_cwd_roots=("/tmp",),
+            )
+            exact_payload = build_osc7577_payload(
+                pid=os.getpid(), timestamp=now, token=token, argv=[safe_exe, "--ok"], cwd="/tmp"
+            )
+            exact_intent = parse_and_verify_osc7577(exact_payload, token=token, now=now)
+            assert exact_intent is not None
+            ok_exact, exact_argv, _ = evaluate_resume_trust(
+                exact_intent,
+                [explicit_rule],
+                euid=os.geteuid() or 1000,
+                allow_root=(os.geteuid() == 0),
+                require_resolved_binary=True,
+            )
+            self.assertTrue(ok_exact)
+            self.assertEqual(exact_argv[0], os.path.abspath(safe_exe))
+            # Different absolute path rejected by explicit_rule
+            ok_other, _, _ = evaluate_resume_trust(
+                evil_abs_intent,
+                [explicit_rule],
+                euid=os.geteuid() or 1000,
+                allow_root=(os.geteuid() == 0),
+            )
+            self.assertFalse(ok_other)
+
 
 class TestBinaryWireCodec(unittest.TestCase):
     def test_frame_pack_unpack_all_ftypes(self) -> None:
@@ -505,6 +664,37 @@ class TestBinaryWireCodec(unittest.TestCase):
         corrupted[-6] ^= 0xFF
         with self.assertRaises(ValueError):
             decode_ghostsnp(bytes(corrupted))
+
+    def test_ghostsnp_cumulative_decompression_bomb_budget_and_duplicate_tags(self) -> None:
+        # 1. Cumulative budget across viewport + scrollback:
+        #    viewport=600B (<=1000) and scrollback=600B (<=1000), but total=1200B (>1000) -> MUST FAIL!
+        vp = b"V" * 600
+        sb = b"S" * 600
+        gsnp = encode_ghostsnp(80, 24, 0, 0, 0, vp, sb, compress=True)
+        # Succeeds at exact cumulative size 1200
+        dec_ok = decode_ghostsnp(gsnp, max_decompressed=1200)
+        self.assertEqual(len(dec_ok["viewport"]) + len(dec_ok["scrollback"]), 1200)
+        # Fails when cumulative budget < 1200 (even though each tag alone is <= 1000!)
+        with self.assertRaises(ValueError):
+            decode_ghostsnp(gsnp, max_decompressed=1000)
+
+        # 2. High-ratio zlib bomb inside GHOSTSNP or TERM_SNAPSHOT rejected strictly
+        bomb_vp = b"A" * (2 * 1024 * 1024)
+        bomb_gsnp = encode_ghostsnp(80, 24, 0, 0, 0, bomb_vp, b"", compress=True)
+        with self.assertRaises(ValueError):
+            decode_ghostsnp(bomb_gsnp, max_decompressed=1024)
+
+        # 3. Duplicate VIEWPORT tags in a crafted GHOSTSNP packet MUST be rejected!
+        modes_val = struct.pack("!HHHHBB", 80, 24, 0, 0, 0, 1)
+        vp_z = zlib.compress(b"X" * 400, level=6)
+        crafted = bytearray(GHOSTSNP_MAGIC)
+        crafted += struct.pack("!BI", GHOSTSNP_TAG_MODES, len(modes_val)) + modes_val
+        crafted += struct.pack("!BI", GHOSTSNP_TAG_VIEWPORT, len(vp_z)) + vp_z
+        crafted += struct.pack("!BI", GHOSTSNP_TAG_VIEWPORT, len(vp_z)) + vp_z
+        crc = zlib.crc32(crafted) & 0xFFFFFFFF
+        crafted += struct.pack("!BII", GHOSTSNP_TAG_FINISH, 4, crc)
+        with self.assertRaises(ValueError):
+            decode_ghostsnp(bytes(crafted), max_decompressed=10000)
 
     def test_apc_64bit_nonce_anti_spoof_and_audio_pcm(self) -> None:
         nonce = generate_apc_nonce()

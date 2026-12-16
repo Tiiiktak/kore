@@ -49,6 +49,8 @@ import type { ChromeVisibility, DockPosition, FillProgramColorsMode, LayoutDensi
 import {
   rexTermSettings,
   type RexCursorShader,
+  type RexOsc52ReadPolicy,
+  type RexOsc52WritePolicy,
   type RexTerminalThemeMeta,
 } from '@/lib/rex-term-bridge'
 import { useRosterCtx } from '@/lib/roster-context'
@@ -58,6 +60,7 @@ import {
   mouseModeGet,
   mouseModeSet,
   rendererGet,
+  rendererSet,
   type MouseMode,
   type Renderer,
 } from '@/lib/term/settings'
@@ -552,9 +555,19 @@ export function SettingsDialog() {
   const [cursorShader, setCursorShader] = useState<RexCursorShader>(() =>
     rexTermSettings.cursorShaderGet(),
   )
+  const [cursorThickness, setCursorThickness] = useState(() =>
+    rexTermSettings.cursorThicknessGet(),
+  )
+  const [cursorRounded, setCursorRounded] = useState(() => rexTermSettings.cursorRoundedGet())
   const [copySheen, setCopySheen] = useState(() => rexTermSettings.copySheenGet())
   const [predictiveEcho, setPredictiveEcho] = useState(() => rexTermSettings.predictiveEchoGet())
   const [undoSecs, setUndoSecs] = useState(() => rexTermSettings.undoableForSecsGet())
+  const [osc52WritePolicy, setOsc52WritePolicy] = useState<RexOsc52WritePolicy>(() =>
+    rexTermSettings.osc52WritePolicyGet(),
+  )
+  const [osc52ReadPolicy, setOsc52ReadPolicy] = useState<RexOsc52ReadPolicy>(() =>
+    rexTermSettings.osc52ReadPolicyGet(),
+  )
   const [remoteAudioOn, setRemoteAudioOn] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
@@ -571,9 +584,13 @@ export function SettingsDialog() {
     setForcePalette(rexTermSettings.forceThemePaletteGet())
     setMinContrast(rexTermSettings.minContrastGet())
     setCursorShader(rexTermSettings.cursorShaderGet())
+    setCursorThickness(rexTermSettings.cursorThicknessGet())
+    setCursorRounded(rexTermSettings.cursorRoundedGet())
     setCopySheen(rexTermSettings.copySheenGet())
     setPredictiveEcho(rexTermSettings.predictiveEchoGet())
     setUndoSecs(rexTermSettings.undoableForSecsGet())
+    setOsc52WritePolicy(rexTermSettings.osc52WritePolicyGet())
+    setOsc52ReadPolicy(rexTermSettings.osc52ReadPolicyGet())
     void kAudioGet()
       .then((res) => setRemoteAudioOn(Boolean(res?.enabled)))
       .catch(() => {})
@@ -593,12 +610,8 @@ export function SettingsDialog() {
     setThemeState(v)
   }
   const pickRenderer = (v: Renderer) => {
-    try {
-      localStorage.setItem('kore.pane.renderer', v)
-    } catch {
-      /* ignore */
-    }
-    setRendererState(v)
+    const next = rendererSet(v)
+    setRendererState(next)
     broadcastTerminalSettings()
   }
   const pickMouseMode = (v: MouseMode) => {
@@ -943,6 +956,87 @@ export function SettingsDialog() {
             </option>
           ))}
         </select>
+      </SettingRow>
+
+      <SettingRow
+        label="光标粗细 (0.5–3px)"
+        desc="自定义竖线/下划线光标描边厚度。"
+      >
+        <div className="flex items-center gap-2">
+          <input
+            type="range"
+            aria-label="光标粗细"
+            min={5}
+            max={30}
+            step={5}
+            value={Math.round(cursorThickness * 10)}
+            onChange={(e) =>
+              setCursorThickness(rexTermSettings.cursorThicknessSet(Number(e.target.value) / 10))
+            }
+            className="w-24 accent-[var(--claude)]"
+          />
+          <span className="w-10 text-right font-mono text-xs tabular-nums">
+            {cursorThickness.toFixed(1)}px
+          </span>
+        </div>
+      </SettingRow>
+
+      <SettingRow
+        label="圆角光标 (Rounded Cursor)"
+        desc="为终端光标渲染柔和圆角边缘。"
+      >
+        <Switch
+          checked={cursorRounded}
+          onChange={(v) => setCursorRounded(rexTermSettings.cursorRoundedSet(v))}
+        />
+      </SettingRow>
+
+      <SettingRow
+        label="OSC 52 剪贴板权限"
+        desc="分别控制远端程序写入剪贴板与读取剪贴板的权限，支持一键恢复安全默认值。"
+      >
+        <div className="flex flex-wrap items-center justify-end gap-1.5">
+          <select
+            aria-label="OSC 52 写入权限"
+            value={osc52WritePolicy}
+            onChange={(e) =>
+              setOsc52WritePolicy(
+                rexTermSettings.osc52WritePolicySet(e.target.value as RexOsc52WritePolicy),
+              )
+            }
+            className="h-7.5 rounded-lg border border-border/75 bg-background px-2 text-[11px] outline-none"
+          >
+            <option value="ask">写入：每次询问</option>
+            <option value="allow">写入：始终允许</option>
+            <option value="deny">写入：拒绝</option>
+          </select>
+          <select
+            aria-label="OSC 52 读取权限"
+            value={osc52ReadPolicy}
+            onChange={(e) =>
+              setOsc52ReadPolicy(
+                rexTermSettings.osc52ReadPolicySet(e.target.value as RexOsc52ReadPolicy),
+              )
+            }
+            className="h-7.5 rounded-lg border border-border/75 bg-background px-2 text-[11px] outline-none"
+          >
+            <option value="deny">读取：默认拒绝</option>
+            <option value="ask">读取：每次询问</option>
+          </select>
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-7.5 rounded-full px-2.5 text-[11px]"
+            onClick={() => {
+              rexTermSettings.osc52PolicyReset()
+              setOsc52WritePolicy(rexTermSettings.osc52WritePolicyGet())
+              setOsc52ReadPolicy(rexTermSettings.osc52ReadPolicyGet())
+              toast.success('已重置 OSC 52 剪贴板权限策略')
+            }}
+          >
+            重置
+          </Button>
+        </div>
       </SettingRow>
 
       <SettingRow

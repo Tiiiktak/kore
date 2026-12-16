@@ -58,6 +58,7 @@ from .machine_id import (
 from .osc7501 import (
     DEFAULT_MAX_RECORDS,
     MAX_OSC_RAW_BYTES,
+    MAX_PENDING_PROBE_REPLIES,
     OSC_7501_PROBE_REPLY,
     PRIORITY_RANK,
     Osc7501Record,
@@ -102,6 +103,7 @@ __all__ = [
     "HEADER_FMT",
     "HEADER_SIZE",
     "MAX_OSC_RAW_BYTES",
+    "MAX_PENDING_PROBE_REPLIES",
     "MODE_ALT_SCREEN",
     "MODE_BRACKETED_PASTE",
     "MODE_CANONICAL_ECHO",

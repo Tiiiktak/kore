@@ -631,6 +631,26 @@ export const kAudioSet = (enabled: boolean, codec = 'pcm16k_mono') =>
     codec,
   })
 
+export const kHostPause = (nodeIp: string, action: 'suspend' | 'resume') =>
+  rexPost<{ ok: boolean; node_ip?: string; suspended?: boolean; error?: string }>(
+    '/api/kore/host/pause',
+    { node_ip: nodeIp, action },
+  )
+
+/** Validate that a URL uses strictly http: or https: scheme (rejects javascript:, data:, file:). */
+export function safeHttpUrl(raw: string | null | undefined): string | null {
+  if (!raw || typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    return parsed.href
+  } catch {
+    return null
+  }
+}
+
 export const kApiHelp = () =>
   apiGet<{
     ok: boolean

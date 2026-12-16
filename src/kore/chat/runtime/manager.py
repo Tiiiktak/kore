@@ -217,7 +217,7 @@ class StructuredSessionManager:
         codex_cmd_factory: Callable[..., list[str]] | None = None,
         memory_ring_size: int = 1000,
         acp_init_timeout: float = 15.0,
-        codex_init_timeout: float = 15.0,
+        codex_init_timeout: float | None = None,
         prompt_timeout: float = 600.0,
     ) -> None:
         self.runtime_dir = os.path.abspath(runtime_dir or default_runtime_dir())
@@ -230,7 +230,13 @@ class StructuredSessionManager:
         self._codex_cmd_factory = codex_cmd_factory
         self._ring_size = max(50, int(memory_ring_size))
         self._acp_init_timeout = float(acp_init_timeout)
-        self._codex_init_timeout = float(codex_init_timeout)
+        if codex_init_timeout is None:
+            raw_cit = (os.environ.get("KORE_CODEX_INIT_TIMEOUT") or "").strip()
+            try:
+                codex_init_timeout = float(raw_cit) if raw_cit else 45.0
+            except ValueError:
+                codex_init_timeout = 45.0
+        self._codex_init_timeout = max(5.0, float(codex_init_timeout))
         self._prompt_timeout = float(prompt_timeout)
         self._manager_id = uuid.uuid4().hex
 

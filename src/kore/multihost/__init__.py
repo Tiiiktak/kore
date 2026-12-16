@@ -5,6 +5,7 @@ Pure Python standard library only (`REX-23` .. `REX-32`).
 from __future__ import annotations
 
 from kore.multihost.device_policy import (
+    DENY_ALL_ORIGIN,
     DevicePolicy,
     load_device_policy,
     merge_device_policies,
@@ -24,6 +25,7 @@ from kore.multihost.kore_open import (
     get_upload_manager,
     open_url_remote,
     sanitize_filename,
+    validate_upload_destination,
 )
 from kore.multihost.port_tunnel import (
     PortDiscoveryTracker,
@@ -70,6 +72,7 @@ __all__ = [
     "AtomicUploadManager",
     "DEFAULT_OAUTH_TTL_S",
     "DEFAULT_TERMINAL_QUOTA_BYTES",
+    "DENY_ALL_ORIGIN",
     "DevicePolicy",
     "HostEntry",
     "HostRegistry",
@@ -113,5 +116,6 @@ __all__ = [
     "sanitize_filename",
     "short_control_socket",
     "strip_jsonc_comments",
+    "validate_upload_destination",
     "version_meets_minimum",
 ]

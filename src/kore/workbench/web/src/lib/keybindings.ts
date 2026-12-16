@@ -11,6 +11,7 @@ export interface KeybindingDef {
   label: string
   category: string
   defaultBinding: string // empty string = unbound; e.g. 'mod+k', 'ctrl+b>c', 'alt+mod+[BracketLeft]'
+  nonMacDefaultBinding?: string // optional Linux/Windows default when macOS binding would conflict
   mode?: string // defaults to 'normal'
   allowInInput?: boolean
   description?: string
@@ -58,7 +59,14 @@ export const DEFAULT_KEYBINDINGS: KeybindingDef[] = [
   { id: 'palette.go_to_anything', label: 'Go to Anything 快速跳转', category: '命令与检索', defaultBinding: 'mod+p', allowInInput: true },
   { id: 'activity.toggle', label: 'Activity Mode 跨机注意力面板', category: '命令与检索', defaultBinding: 'mod+.', allowInInput: true },
   { id: 'shortcuts.toggle', label: '快捷键说明', category: '命令与检索', defaultBinding: 'mod+/', allowInInput: true },
-  { id: 'path.insert', label: 'Path Browser 插入路径', category: '命令与检索', defaultBinding: 'ctrl+mod+i', allowInInput: true },
+  {
+    id: 'path.insert',
+    label: 'Path Browser 插入路径',
+    category: '命令与检索',
+    defaultBinding: 'ctrl+mod+i',
+    nonMacDefaultBinding: 'ctrl+alt+i',
+    allowInInput: true,
+  },
   { id: 'path.goto', label: 'Path Browser 跳转目录', category: '命令与检索', defaultBinding: 'mod+shift+g', allowInInput: true },
   { id: 'quicklook.open', label: 'Quick Look 预览文件/链接', category: '命令与检索', defaultBinding: 'mod+y', allowInInput: false },
 
@@ -68,23 +76,58 @@ export const DEFAULT_KEYBINDINGS: KeybindingDef[] = [
   { id: 'chrome.peek', label: '临时偷瞄隐藏的侧栏', category: '界面与布局', defaultBinding: 'alt+mod+t', allowInInput: true },
   { id: 'chrome.peek_header', label: '临时偷瞄隐藏的窗格顶栏', category: '界面与布局', defaultBinding: 'alt+mod+shift+t', allowInInput: true },
   { id: 'quick_terminal.toggle', label: 'Global Quick Terminal', category: '界面与布局', defaultBinding: 'mod+`', allowInInput: true },
-  { id: 'hosts.open', label: '主机与隧道管理器', category: '界面与布局', defaultBinding: 'ctrl+b>h', allowInInput: true },
+  {
+    id: 'hosts.open',
+    label: '主机与隧道管理器',
+    category: '界面与布局',
+    defaultBinding: 'ctrl+b>h',
+    nonMacDefaultBinding: 'ctrl+shift+b>h',
+    allowInInput: true,
+  },
 
   // Pane Splitting & Focus
-  { id: 'pane.split.right', label: '向右分屏', category: '窗格与分屏', defaultBinding: 'mod+d', allowInInput: false },
-  { id: 'pane.split.down', label: '向下分屏', category: '窗格与分屏', defaultBinding: 'mod+shift+d', allowInInput: false },
+  {
+    id: 'pane.split.right',
+    label: '向右分屏',
+    category: '窗格与分屏',
+    defaultBinding: 'mod+d',
+    nonMacDefaultBinding: 'ctrl+shift+d',
+    allowInInput: false,
+  },
+  {
+    id: 'pane.split.down',
+    label: '向下分屏',
+    category: '窗格与分屏',
+    defaultBinding: 'mod+shift+d',
+    nonMacDefaultBinding: 'ctrl+alt+d',
+    allowInInput: false,
+  },
   { id: 'pane.split.auto', label: '智能 Best-Fit 分屏', category: '窗格与分屏', defaultBinding: 'mod+enter', allowInInput: false },
   { id: 'pane.zoom', label: '放大 / 还原当前窗格', category: '窗格与分屏', defaultBinding: 'mod+shift+enter', allowInInput: true },
   { id: 'pane.focus.left', label: '向左切换焦点窗格', category: '窗格与分屏', defaultBinding: 'alt+mod+arrowleft', allowInInput: true },
   { id: 'pane.focus.right', label: '向右切换焦点窗格', category: '窗格与分屏', defaultBinding: 'alt+mod+arrowright', allowInInput: true },
   { id: 'pane.focus.up', label: '向上切换焦点窗格', category: '窗格与分屏', defaultBinding: 'alt+mod+arrowup', allowInInput: true },
   { id: 'pane.focus.down', label: '向下切换焦点窗格', category: '窗格与分屏', defaultBinding: 'alt+mod+arrowdown', allowInInput: true },
-  { id: 'pane.balance', label: '自动均分所有分屏', category: '窗格与分屏', defaultBinding: 'ctrl+b>=', allowInInput: true },
+  {
+    id: 'pane.balance',
+    label: '自动均分所有分屏',
+    category: '窗格与分屏',
+    defaultBinding: 'ctrl+b>=',
+    nonMacDefaultBinding: 'ctrl+shift+b>=',
+    allowInInput: true,
+  },
   { id: 'pane.float', label: '将当前窗格切换为悬浮窗', category: '窗格与分屏', defaultBinding: 'alt+mod+enter', allowInInput: true },
   { id: 'pane.float.minimize', label: '最小化当前悬浮窗为角落胶囊', category: '窗格与分屏', defaultBinding: 'alt+mod+m', allowInInput: true },
   { id: 'pane.close', label: '关闭当前窗格', category: '窗格与分屏', defaultBinding: 'alt+w', allowInInput: true },
   { id: 'pane.undo_close', label: '撤销关闭（恢复活进程）', category: '窗格与分屏', defaultBinding: 'mod+shift+t', allowInInput: true },
-  { id: 'mode.resize', label: '进入分屏比例调整模式 (Resize Mode)', category: '窗格与分屏', defaultBinding: 'ctrl+b>r', allowInInput: true },
+  {
+    id: 'mode.resize',
+    label: '进入分屏比例调整模式 (Resize Mode)',
+    category: '窗格与分屏',
+    defaultBinding: 'ctrl+b>r',
+    nonMacDefaultBinding: 'ctrl+shift+b>r',
+    allowInInput: true,
+  },
 
   // Navigation History & Workspace
   { id: 'nav.back', label: '焦点历史后退', category: '导航与会话', defaultBinding: 'alt+mod+[', allowInInput: true },
@@ -97,13 +140,62 @@ export const DEFAULT_KEYBINDINGS: KeybindingDef[] = [
   // Terminal UX & Leader Key Sequences (tmux-familiar chords)
   { id: 'term.find', label: '在终端中搜索', category: '终端操作', defaultBinding: 'mod+f', allowInInput: true },
   { id: 'term.copy_mode', label: '切换 Vim Copy Mode', category: '终端操作', defaultBinding: 'mod+shift+c', allowInInput: true },
-  { id: 'leader.new_split_right', label: '和弦：右侧分屏 (ctrl+b › v)', category: '多键和弦 (Leader)', defaultBinding: 'ctrl+b>v', allowInInput: true },
-  { id: 'leader.new_split_down', label: '和弦：下方分屏 (ctrl+b › s)', category: '多键和弦 (Leader)', defaultBinding: 'ctrl+b>s', allowInInput: true },
-  { id: 'leader.new_session', label: '和弦：新建会话 (ctrl+b › c)', category: '多键和弦 (Leader)', defaultBinding: 'ctrl+b>c', allowInInput: true },
-  { id: 'leader.zoom', label: '和弦：缩放窗格 (ctrl+b › z)', category: '多键和弦 (Leader)', defaultBinding: 'ctrl+b>z', allowInInput: true },
-  { id: 'leader.close', label: '和弦：关闭窗格 (ctrl+b › x)', category: '多键和弦 (Leader)', defaultBinding: 'ctrl+b>x', allowInInput: true },
-  { id: 'leader.activity', label: '和弦：Activity Mode (ctrl+b › a)', category: '多键和弦 (Leader)', defaultBinding: 'ctrl+b>a', allowInInput: true },
-  { id: 'leader.float', label: '和弦：悬浮窗格 (ctrl+b › f)', category: '多键和弦 (Leader)', defaultBinding: 'ctrl+b>f', allowInInput: true },
+  {
+    id: 'leader.new_split_right',
+    label: '和弦：右侧分屏',
+    category: '多键和弦 (Leader)',
+    defaultBinding: 'ctrl+b>v',
+    nonMacDefaultBinding: 'ctrl+shift+b>v',
+    allowInInput: true,
+  },
+  {
+    id: 'leader.new_split_down',
+    label: '和弦：下方分屏',
+    category: '多键和弦 (Leader)',
+    defaultBinding: 'ctrl+b>s',
+    nonMacDefaultBinding: 'ctrl+shift+b>s',
+    allowInInput: true,
+  },
+  {
+    id: 'leader.new_session',
+    label: '和弦：新建会话',
+    category: '多键和弦 (Leader)',
+    defaultBinding: 'ctrl+b>c',
+    nonMacDefaultBinding: 'ctrl+shift+b>c',
+    allowInInput: true,
+  },
+  {
+    id: 'leader.zoom',
+    label: '和弦：缩放窗格',
+    category: '多键和弦 (Leader)',
+    defaultBinding: 'ctrl+b>z',
+    nonMacDefaultBinding: 'ctrl+shift+b>z',
+    allowInInput: true,
+  },
+  {
+    id: 'leader.close',
+    label: '和弦：关闭窗格',
+    category: '多键和弦 (Leader)',
+    defaultBinding: 'ctrl+b>x',
+    nonMacDefaultBinding: 'ctrl+shift+b>x',
+    allowInInput: true,
+  },
+  {
+    id: 'leader.activity',
+    label: '和弦：Activity Mode',
+    category: '多键和弦 (Leader)',
+    defaultBinding: 'ctrl+b>a',
+    nonMacDefaultBinding: 'ctrl+shift+b>a',
+    allowInInput: true,
+  },
+  {
+    id: 'leader.float',
+    label: '和弦：悬浮窗格',
+    category: '多键和弦 (Leader)',
+    defaultBinding: 'ctrl+b>f',
+    nonMacDefaultBinding: 'ctrl+shift+b>f',
+    allowInInput: true,
+  },
 ]
 
 export const RESIZE_KEY_MODE: KeyModeDef = {
@@ -142,13 +234,15 @@ function normalizeSingleChord(raw: string): string {
   let alt = false
   let shift = false
   let mod = false
+  let meta = false
   let key = ''
   for (const part of parts) {
     const low = part.toLowerCase()
     if (low === 'ctrl' || low === 'control') ctrl = true
     else if (low === 'alt' || low === 'opt' || low === 'option') alt = true
     else if (low === 'shift') shift = true
-    else if (low === 'mod' || low === 'cmd' || low === 'meta' || low === 'super') mod = true
+    else if (low === 'mod') mod = true
+    else if (low === 'cmd' || low === 'meta' || low === 'super') meta = true
     else if (part.startsWith('[') && part.endsWith(']')) key = part // physical key code e.g. [KeyA]
     else key = low
   }
@@ -157,6 +251,7 @@ function normalizeSingleChord(raw: string): string {
   if (ctrl) out.push('ctrl')
   if (alt) out.push('alt')
   if (mod) out.push('mod')
+  if (meta) out.push('meta')
   if (shift) out.push('shift')
   out.push(key)
   return out.join('+')
@@ -171,30 +266,8 @@ export function normalizeBinding(raw: string): string {
     .join('>')
 }
 
-/** Convert a KeyboardEvent into a normalized chord string (and optional physical code variant). */
-export function eventToChords(e: KeyboardEvent): { logical: string; physical: string } | null {
-  const k = e.key
-  if (
-    k === 'Shift' ||
-    k === 'Control' ||
-    k === 'Alt' ||
-    k === 'Meta' ||
-    k === 'CapsLock' ||
-    k === 'Dead'
-  ) {
-    return null
-  }
-  const mac = isMacPlatform()
-  const isMod = mac ? e.metaKey : e.ctrlKey
-  const isCtrl = mac ? e.ctrlKey : false
-
-  const mods: string[] = []
-  if (isCtrl) mods.push('ctrl')
-  if (e.altKey) mods.push('alt')
-  if (isMod) mods.push('mod')
-  if (e.shiftKey) mods.push('shift')
-
-  let logicalKey = k.toLowerCase()
+function resolveEventKey(e: KeyboardEvent): string {
+  let logicalKey = e.key.toLowerCase()
   if (logicalKey === ' ') logicalKey = 'space'
   if (logicalKey === 'escape') logicalKey = 'escape'
   // Handle Option+key producing special glyphs on macOS by falling back to e.code
@@ -216,22 +289,59 @@ export function eventToChords(e: KeyboardEvent): { logical: string; physical: st
     else if (e.code === 'Period') logicalKey = '.'
     else if (e.code === 'Slash') logicalKey = '/'
   }
+  return logicalKey
+}
 
-  // On Linux/Windows, allow explicit `ctrl+b` leader chord even though Ctrl is also `mod`
+/** Convert a KeyboardEvent into a normalized chord string (and optional physical code variant). */
+export function eventToChords(e: KeyboardEvent): { logical: string; physical: string } | null {
+  const k = e.key
+  if (
+    k === 'Shift' ||
+    k === 'Control' ||
+    k === 'Alt' ||
+    k === 'Meta' ||
+    k === 'CapsLock' ||
+    k === 'Dead'
+  ) {
+    return null
+  }
+  const mac = isMacPlatform()
+  const isMod = mac ? e.metaKey : e.ctrlKey
+  const isCtrl = mac ? e.ctrlKey : false
+  const isMeta = mac ? false : e.metaKey
+
+  const mods: string[] = []
+  if (isCtrl) mods.push('ctrl')
+  if (e.altKey) mods.push('alt')
+  if (isMod) mods.push('mod')
+  if (isMeta) mods.push('meta')
+  if (e.shiftKey) mods.push('shift')
+
+  const logicalKey = resolveEventKey(e)
   const logical = [...mods, logicalKey].join('+')
   const physical = e.code ? [...mods, `[${e.code}]`].join('+') : logical
   return { logical, physical }
 }
 
-/** Special helper: also return a `ctrl+...` alias when Control is held on non-Mac so `ctrl+b>c` works everywhere. */
+/**
+ * Return all matching chord forms for a KeyboardEvent while strictly distinguishing
+ * `ctrl` vs `meta`:
+ * - Platform `mod` form (`mod` = Meta on macOS, Ctrl on Linux/Windows)
+ * - Exact physical modifier form (`ctrl` / `meta` explicitly, so `ctrl+b` !== `meta+b`)
+ */
 function eventCandidates(e: KeyboardEvent): string[] {
   const base = eventToChords(e)
   if (!base) return []
   const set = new Set<string>([base.logical, base.physical])
-  if (!isMacPlatform() && e.ctrlKey && !e.metaKey) {
-    // Also match explicit `ctrl+...` bindings on Linux/Windows
-    set.add(base.logical.replace(/\bmod\+/, 'ctrl+'))
-    set.add(base.physical.replace(/\bmod\+/, 'ctrl+'))
+  const exactMods: string[] = []
+  if (e.ctrlKey) exactMods.push('ctrl')
+  if (e.altKey) exactMods.push('alt')
+  if (e.metaKey) exactMods.push('meta')
+  if (e.shiftKey) exactMods.push('shift')
+  const logicalKey = resolveEventKey(e)
+  set.add([...exactMods, logicalKey].join('+'))
+  if (e.code) {
+    set.add([...exactMods, `[${e.code}]`].join('+'))
   }
   return Array.from(set)
 }
@@ -246,6 +356,7 @@ export function formatChordForDisplay(chord: string): string {
         .map((part) => {
           const low = part.toLowerCase()
           if (low === 'mod') return mac ? '⌘' : 'Ctrl'
+          if (low === 'meta') return mac ? '⌘' : 'Super'
           if (low === 'ctrl') return mac ? '⌃' : 'Ctrl'
           if (low === 'alt') return mac ? '⌥' : 'Alt'
           if (low === 'shift') return mac ? '⇧' : 'Shift'
@@ -305,6 +416,13 @@ function clearSeqTimer(): void {
   }
 }
 
+function defaultBindingForPlatform(def: KeybindingDef): string {
+  if (!isMacPlatform() && def.nonMacDefaultBinding !== undefined) {
+    return def.nonMacDefaultBinding
+  }
+  return def.defaultBinding
+}
+
 function getAllResolved(): ResolvedBinding[] {
   return DEFAULT_KEYBINDINGS.map((def) => {
     if (Object.prototype.hasOwnProperty.call(userOverrides, def.id)) {
@@ -313,7 +431,7 @@ function getAllResolved(): ResolvedBinding[] {
     if (Object.prototype.hasOwnProperty.call(serverOverrides, def.id)) {
       return { def, binding: normalizeBinding(serverOverrides[def.id]), source: 'server' as KeyLayer }
     }
-    return { def, binding: normalizeBinding(def.defaultBinding), source: 'default' as KeyLayer }
+    return { def, binding: normalizeBinding(defaultBindingForPlatform(def)), source: 'default' as KeyLayer }
   })
 }
 
@@ -390,7 +508,7 @@ export const keybindingsStore = {
       return normalizeBinding(serverOverrides[commandId])
     }
     const def = DEF_BY_ID.get(commandId)
-    return def ? normalizeBinding(def.defaultBinding) : ''
+    return def ? normalizeBinding(defaultBindingForPlatform(def)) : ''
   },
 
   setServerOverrides(map: Record<string, string>): void {
@@ -537,9 +655,8 @@ export const keybindingsStore = {
       return { matched: true }
     }
 
-    // 3. Normal mode: check exact single-chord match or sequence prefix start
+    // 3. Normal mode: check sequence prefix starts across all candidates first, then exact matches
     for (const cand of candidates) {
-      // Check if it starts a Key Sequence first
       const startsSequence = resolved.some((r) => r.binding.startsWith(cand + '>'))
       if (startsSequence) {
         pendingSequence = [cand]
@@ -548,7 +665,8 @@ export const keybindingsStore = {
         emit()
         return { matched: true, prefix: true }
       }
-
+    }
+    for (const cand of candidates) {
       const exact = resolved.find((r) => r.binding === cand)
       if (exact) {
         if (inEditable && !exact.def.allowInInput) {

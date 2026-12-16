@@ -103,11 +103,15 @@ function PaneSash({ sash, box }: { sash: GroupSash; box: { w: number; h: number 
 export function TabGroupStage({
   onOpenMobileMenu,
   mobileHasAlert = null,
+  chromeVisible,
 }: {
   onOpenMobileMenu?: () => void
   mobileHasAlert?: 'waiting' | 'done' | null
+  chromeVisible?: boolean
 } = {}) {
   const state = usePaneState()
+  const effectiveChromeVisible =
+    chromeVisible ?? (state.chromeVisibility === 'always' && state.leftOpen)
   const { roster } = useRosterCtx()
   const mobile = useIsMobile()
   const kbInset = useKeyboardInset()
@@ -365,7 +369,7 @@ export function TabGroupStage({
     <div
       className={cn(
         'bg-[var(--app-canvas)] absolute inset-0 overflow-hidden pr-2 pb-2',
-        !state.leftOpen && 'pl-2',
+        (!effectiveChromeVisible || state.dockPosition !== 'left') && 'pl-2',
       )}
       onDragEnter={(e) => {
         if (isKoreDragEvent(e.dataTransfer)) {
@@ -399,7 +403,7 @@ export function TabGroupStage({
               groupCount={groupCount}
               zoomed={isZoomed}
               hidden={isHidden}
-              reserveLeftSpacer={!mobile && !state.leftOpen && r.groupId === topLeftGroupId}
+              reserveLeftSpacer={!mobile && !effectiveChromeVisible && r.groupId === topLeftGroupId}
               dragActive={koreDragActive}
               dropZone={dragTarget?.groupId === r.groupId ? dragTarget.zone : null}
               onGroupDragOver={onGroupDragOver}

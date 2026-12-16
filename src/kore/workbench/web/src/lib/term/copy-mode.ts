@@ -12,11 +12,19 @@ export interface BufferPos {
   col: number // 0 .. cols - 1
 }
 
+export interface CopyBlockRange {
+  topRow: number
+  botRow: number
+  leftCol: number
+  rightCol: number
+}
+
 export interface CopyModeState {
   active: boolean
   mode: CopyVisualMode
   cursor: BufferPos
   anchor: BufferPos | null
+  blockRange: CopyBlockRange | null
   countBuffer: string
   pendingOp: '' | 'f' | 'F' | 't' | 'T'
   searchActive: boolean
@@ -72,6 +80,16 @@ export class VimCopyModeController {
     return this.active
   }
 
+  getBlockRange(): CopyBlockRange | null {
+    if (!this.active || this.mode !== 'visual-block' || !this.anchor) return null
+    return {
+      topRow: Math.min(this.anchor.row, this.cursor.row),
+      botRow: Math.max(this.anchor.row, this.cursor.row),
+      leftCol: Math.min(this.anchor.col, this.cursor.col),
+      rightCol: Math.max(this.anchor.col, this.cursor.col),
+    }
+  }
+
   getState(): CopyModeState {
     const buf = this.term.buffer.active
     return {
@@ -79,6 +97,7 @@ export class VimCopyModeController {
       mode: this.mode,
       cursor: { ...this.cursor },
       anchor: this.anchor ? { ...this.anchor } : null,
+      blockRange: this.getBlockRange(),
       countBuffer: this.countBuffer,
       pendingOp: this.pendingOp,
       searchActive: this.searchActive,
@@ -201,8 +220,9 @@ export class VimCopyModeController {
       const rightCol = Math.max(this.anchor.col, this.cursor.col)
       const lines: string[] = []
       for (let r = topRow; r <= botRow; r++) {
-        const line = buf.getLine(r)?.translateToString(false) ?? ''
-        lines.push(line.slice(leftCol, rightCol + 1).replace(/\s+$/, ''))
+        // Use xterm cell-column slicing so wide/CJK glyphs preserve rectangular columns accurately
+        const cellText = buf.getLine(r)?.translateToString(true, leftCol, rightCol + 1) ?? ''
+        lines.push(cellText)
       }
       return lines.join('\n')
     }
@@ -242,18 +262,9 @@ export class VimCopyModeController {
         return
       }
       if (this.mode === 'visual-block') {
-        // xterm native selection is linear; highlight the cursor cell while CopyMode HUD
-        // renders the rectangular block overlay (and yank extracts the exact rectangle).
-        const top = Math.min(this.anchor.row, this.cursor.row)
-        const bot = Math.max(this.anchor.row, this.cursor.row)
-        const left = Math.min(this.anchor.col, this.cursor.col)
-        const right = Math.max(this.anchor.col, this.cursor.col)
-        if (top === bot) {
-          this.term.select(left, top, Math.max(1, right - left + 1))
-        } else {
-          const len = (bot - top) * this.term.cols + (right - left) + 1
-          this.term.select(left, top, Math.max(1, len))
-        }
+        // True rectangular visual block is rendered via CopyBlockOverlay in TerminalView;
+        // clear xterm's linear selection so middle lines aren't falsely highlighted full-width.
+        this.term.clearSelection()
         return
       }
       // visual-char
@@ -412,14 +423,19 @@ export class VimCopyModeController {
     if (!this.active) return false
     if (ev.type !== 'keydown') return true
 
-    // Allow Cmd+C / Ctrl+Shift+C to yank while in copy mode
-    if ((ev.metaKey || (ev.ctrlKey && ev.shiftKey)) && ev.key.toLowerCase() === 'c') {
+    // Let Copy Mode toggle hotkey (⇧⌘C / Ctrl+Shift+C) bubble cleanly to App.tsx so it
+    // toggles Copy Mode off exactly once without double-toggling.
+    if (ev.shiftKey && (ev.metaKey || ev.ctrlKey) && !ev.altKey && ev.key.toLowerCase() === 'c') {
+      return false
+    }
+    // Allow bare Cmd+C (without Shift) to yank selection and exit copy mode cleanly
+    if (ev.metaKey && !ev.shiftKey && !ev.altKey && !ev.ctrlKey && ev.key.toLowerCase() === 'c') {
       ev.preventDefault()
+      ev.stopPropagation()
       this.yankText(this.extractSelectionText())
       return true
     }
-    // Let global meta shortcuts (other than copy mode toggle handled upstream) pass?
-    // Block all terminal-bound keys when active.
+    // Let global meta shortcuts pass up to App.tsx (xterm is suppressed by terminal.ts)
     if (ev.metaKey) return false
 
     ev.preventDefault()

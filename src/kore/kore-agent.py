@@ -526,7 +526,18 @@ def _register_via_bridge(rec: dict) -> dict:
         headers["Authorization"] = "Bearer " + KORE_AGENT_TOKEN
     req = urllib.request.Request(KORE_BRIDGE_URL.rstrip("/") + "/api/agents/register",
                                  data=body, headers=headers, method="POST")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    handlers: list = [urllib.request.ProxyHandler({})]
+    if KORE_BRIDGE_URL.strip().lower().startswith("https://"):
+        mh = _load_multihost()
+        ssl_ctx = mh.build_ssl_context(
+            server_side=False,
+            ca_file=KORE_AGENT_TLS_CA,
+            cert_file=KORE_AGENT_TLS_CERT,
+            key_file=KORE_AGENT_TLS_KEY,
+        )
+        if ssl_ctx is not None:
+            handlers.append(urllib.request.HTTPSHandler(context=ssl_ctx))
+    opener = urllib.request.build_opener(*handlers)
     try:
         with opener.open(req, timeout=10) as resp:
             raw = resp.read()
@@ -560,7 +571,7 @@ def beat(port: int) -> bool:
         log(f"heartbeat to {KORE_BRIDGE_URL} failed: {exc!r}")
         _write_status(ok=False, rejected=False, error=f"{type(exc).__name__}: {exc}")
         return True
-    _write_status(ok=True, agent_url=f"http://{NODE_IP}:{port}",
+    _write_status(ok=True, agent_url=f"{KORE_AGENT_SCHEME}://{NODE_IP}:{port}",
                   reachable=ans.get("reachable"), reach_error=ans.get("reach_error", ""))
     return True
 
@@ -984,6 +995,44 @@ def _make_native_pty_tap(session: str, *, since_seq: int = 0):
         return NativePtyTap(session, runtime_dir=RUNTIME_DIR)
 
 
+_MAX_JSON_BODY = 16 * 1024 * 1024        # 16 MiB cap on /exec & /runtime JSON bodies
+_MAX_JSON_UPLOAD_BODY = 64 * 1024 * 1024  # 64 MiB cap on base64 JSON /upload (use binary stream for larger)
+
+
+def _agent_version() -> str:
+    try:
+        pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if pkg_parent not in sys.path:
+            sys.path.insert(0, pkg_parent)
+        import kore  # noqa: PLC0415
+        return str(getattr(kore, "__version__", "0.9.0") or "0.9.0")
+    except Exception:  # noqa: BLE001
+        return "0.9.0"
+
+
+def _const_eq(a: str, b: str) -> bool:
+    return hmac.compare_digest(str(a).encode("utf-8"), str(b).encode("utf-8"))
+
+
+def _check_agent_device_policy(*, reverse: bool = False, local_only: bool = False) -> str:
+    """Enforce enterprise DevicePolicy on kore-agent; returns empty string when allowed, else refusal reason."""
+    try:
+        mh = _load_multihost()
+        pol = mh.load_device_policy()
+    except Exception:  # noqa: BLE001
+        return ""
+    if pol.is_fail_closed:
+        return f"device policy fail-closed: {pol.error}"
+    if pol.enforced:
+        if not pol.allow_remote_access and (reverse or not local_only):
+            return "device policy forbids remote agent access"
+        if pol.allowed_nodes and NODE_IP not in pol.allowed_nodes:
+            return f"device policy forbids node {NODE_IP}"
+        if pol.min_version and not mh.version_meets_minimum(_agent_version(), pol.min_version):
+            return f"device policy requires kore >= {pol.min_version}"
+    return ""
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -992,8 +1041,11 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- DNS-rebinding Host guard (REX-24) ----------------------------------------
     def _check_host(self) -> bool:
-        host_hdr = self.headers.get("Host", "")
+        host_hdr = (self.headers.get("Host") or "").strip()
         if not host_hdr:
+            if getattr(self, "request_version", "HTTP/1.1") != "HTTP/1.0":
+                self._json(403, {"ok": False, "error": "forbidden: missing Host header on HTTP/1.1"})
+                return False
             return True
         mh = _load_multihost()
         if mh.is_valid_host_header(host_hdr):
@@ -1001,12 +1053,22 @@ class Handler(BaseHTTPRequestHandler):
         self._json(403, {"ok": False, "error": f"forbidden: untrusted Host header {host_hdr!r}"})
         return False
 
+    def _check_policy(self) -> bool:
+        reason = _check_agent_device_policy(
+            reverse=False,
+            local_only=KORE_AGENT_BIND in ("127.0.0.1", "localhost", "::1"),
+        )
+        if reason:
+            self._json(403, {"ok": False, "error": reason})
+            return False
+        return True
+
     # -- auth ---------------------------------------------------------------------
     def _bearer(self) -> bool:
         h = self.headers.get("Authorization", "")
         if not h.startswith("Bearer "):
             return False
-        return hmac.compare_digest(h[7:].strip(), KORE_AGENT_TOKEN)
+        return _const_eq(h[7:].strip(), KORE_AGENT_TOKEN)
 
     def _authed(self, query: dict, *, allow_query: bool) -> bool:
         """Empty token => auth off (startup already refused that off localhost). /exec
@@ -1017,7 +1079,7 @@ class Handler(BaseHTTPRequestHandler):
         if self._bearer():
             return True
         if allow_query:
-            return any(hmac.compare_digest(t, KORE_AGENT_TOKEN) for t in query.get("token", []))
+            return any(_const_eq(t, KORE_AGENT_TOKEN) for t in query.get("token", []))
         return False
 
     def _json(self, code: int, obj) -> None:
@@ -1033,7 +1095,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- GET: /ping /sessions /ports /tap -----------------------------------------
     def do_GET(self):  # noqa: N802
-        if not self._check_host():
+        if not self._check_host() or not self._check_policy():
             return
         parts = urlsplit(self.path)
         q = parse_qs(parts.query)
@@ -1060,7 +1122,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- POST: /exec /runtime /upload ---------------------------------------------
     def do_POST(self):  # noqa: N802
-        if not self._check_host():
+        if not self._check_host() or not self._check_policy():
             return
         parts = urlsplit(self.path)
         if parts.path not in ("/exec", "/runtime", "/upload"):
@@ -1072,7 +1134,11 @@ class Handler(BaseHTTPRequestHandler):
         try:
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
-            n = 0
+            return self._json(400, {"ok": False, "error": "invalid Content-Length"})
+        if n < 0:
+            return self._json(400, {"ok": False, "error": "negative Content-Length"})
+        if n > _MAX_JSON_BODY:
+            return self._json(413, {"ok": False, "error": f"payload exceeds {_MAX_JSON_BODY} bytes"})
         raw = self.rfile.read(n) if n > 0 else b""
         try:
             body = json.loads(raw.decode("utf-8") or "{}")
@@ -1101,22 +1167,28 @@ class Handler(BaseHTTPRequestHandler):
         try:
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
-            n = 0
+            return self._json(400, {"ok": False, "error": "invalid Content-Length"})
+        if n < 0:
+            return self._json(400, {"ok": False, "error": "negative Content-Length"})
         try:
             if ctype == "application/json":
+                if n > _MAX_JSON_UPLOAD_BODY:
+                    return self._json(413, {"ok": False, "error": f"JSON upload exceeds {_MAX_JSON_UPLOAD_BODY} bytes; use binary stream"})
                 raw = self.rfile.read(n) if n > 0 else b""
                 body = json.loads(raw.decode("utf-8") or "{}")
                 if not isinstance(body, dict):
                     return self._json(400, {"ok": False, "error": "JSON object required"})
                 filename = str(body.get("filename") or "")
                 cwd = str(body.get("cwd") or ".")
-                sess = str(body.get("session") or body.get("name") or "default")
+                sess = str(body.get("session_key") or body.get("session") or body.get("name") or "default")
                 mode = int(body["mode"]) if body.get("mode") is not None else None
                 mtime = float(body["mtime"]) if body.get("mtime") is not None else None
                 data = base64.b64decode(str(body.get("data_b64") or "").encode("ascii"))
                 res = mgr.save_stream(cwd, filename, data, session_key=sess, mode=mode, mtime=mtime)
                 return self._json(200, res)
 
+            if n > mgr.terminal_quota_bytes:
+                return self._json(413, {"ok": False, "error": f"upload exceeds quota ({n} > {mgr.terminal_quota_bytes} bytes)"})
             q = parse_qs(parts.query)
             filename = unquote(self.headers.get("X-Kore-Filename") or "") or (q.get("filename") or [""])[0]
             cwd = unquote(self.headers.get("X-Kore-Cwd") or "") or (q.get("cwd") or ["."])[0]
@@ -1135,6 +1207,8 @@ class Handler(BaseHTTPRequestHandler):
                 mtime=mtime,
             )
             return self._json(200, res)
+        except PermissionError as exc:
+            return self._json(403, {"ok": False, "error": str(exc)})
         except ValueError as exc:
             return self._json(400, {"ok": False, "error": str(exc)})
         except OSError as exc:
@@ -1271,6 +1345,18 @@ class _AgentServer(ThreadingHTTPServer):
 
 def _reverse_rpc_dispatch(op: str, params: dict) -> dict:
     """Handle multiplexed RPC requests arriving over outbound `/ws/agent` (REX-23)."""
+    pol_err = _check_agent_device_policy(reverse=True)
+    if pol_err:
+        return {"ok": False, "error": pol_err}
+    if op == "ping":
+        return {
+            "ok": True,
+            "node_ip": NODE_IP,
+            "pid": os.getpid(),
+            "started_at": STARTED_AT,
+            "server_id": SERVER_ID,
+            "sessions": list_kore_sessions(),
+        }
     if op == "exec":
         cmd = str(params.get("cmd") or "")
         timeout = int(params.get("timeout") or 30)
@@ -1290,7 +1376,7 @@ def _reverse_rpc_dispatch(op: str, params: dict) -> dict:
             str(params.get("cwd") or "."),
             str(params.get("filename") or ""),
             raw,
-            session_key=str(params.get("session") or "default"),
+            session_key=str(params.get("session_key") or params.get("session") or "default"),
             mode=int(params["mode"]) if params.get("mode") is not None else None,
             mtime=float(params["mtime"]) if params.get("mtime") is not None else None,
         )
@@ -1399,21 +1485,40 @@ def _run_reverse_mode(server_url: str, token: str, stop: threading.Event) -> int
     mh = _load_multihost()
     install_hooks()
     log(f"starting in --reverse outbound WS mode -> {server_url} (node_ip={NODE_IP}, zero inbound ports)")
+    _write_status(ok=False, mode="reverse_ws", state="connecting", server=server_url, reachable=False)
+
+    def _on_connected() -> None:
+        _write_status(ok=True, mode="reverse_ws", state="connected", server=server_url, reachable=True)
+
+    def _on_disconnected(msg: str) -> None:
+        log(f"reverse WS: {msg}")
+        _write_status(ok=False, mode="reverse_ws", state="reconnecting", server=server_url,
+                      reachable=False, error=msg)
+
+    ssl_ctx = mh.build_ssl_context(
+        server_side=False,
+        ca_file=KORE_AGENT_TLS_CA,
+        cert_file=KORE_AGENT_TLS_CERT,
+        key_file=KORE_AGENT_TLS_KEY,
+    ) if server_url.strip().lower().startswith(("https://", "wss://")) else None
     client = mh.ReverseAgentClient(
         server_url,
         token=token,
         node_ip=NODE_IP,
         hostname=socket.gethostname(),
+        version=_agent_version(),
         server_id=SERVER_ID,
         sessions_fn=list_kore_sessions,
         rpc_handler=_reverse_rpc_dispatch,
         tap_handler=_reverse_tap_dispatch,
+        on_connect=_on_connected,
+        ssl_context=ssl_ctx,
         heartbeat_s=HEARTBEAT_S,
     )
-    _write_status(ok=True, mode="reverse_ws", server=server_url, reachable=True)
-    rc = client.run_forever(stop, on_disconnect=lambda msg: log(f"reverse WS: {msg}"))
+    rc = client.run_forever(stop, on_disconnect=_on_disconnected)
     if rc == 3:
-        _write_status(ok=False, rejected=True, mode="reverse_ws", error="token rejected by server")
+        _write_status(ok=False, rejected=True, mode="reverse_ws", state="rejected",
+                      server=server_url, reachable=False, error="token rejected by server")
     return rc
 
 
@@ -1438,6 +1543,13 @@ def main(argv: list[str] | None = None) -> int:
             "it for you; there is no default and no shared-file fallback.")
         return 2
 
+    local_only = KORE_AGENT_BIND in ("127.0.0.1", "localhost", "::1")
+    pol_err = _check_agent_device_policy(reverse=bool(opts["reverse"]), local_only=local_only)
+    if pol_err:
+        log(f"REFUSING to start: {pol_err}")
+        _write_status(ok=False, rejected=True, error=pol_err)
+        return 2
+
     stop = threading.Event()
 
     def _shutdown(signum, frame):  # noqa: ARG001
@@ -1452,7 +1564,6 @@ def main(argv: list[str] | None = None) -> int:
     if opts["reverse"]:
         return _run_reverse_mode(KORE_BRIDGE_URL, KORE_AGENT_TOKEN, stop)
 
-    local_only = KORE_AGENT_BIND in ("127.0.0.1", "localhost", "::1")
     if not KORE_AGENT_TOKEN and not local_only:
         log(f"REFUSING to start: KORE_AGENT_TOKEN is empty and bind is {KORE_AGENT_BIND!r} "
             f"(/exec would be unauthenticated RCE). Set KORE_AGENT_TOKEN, or bind "

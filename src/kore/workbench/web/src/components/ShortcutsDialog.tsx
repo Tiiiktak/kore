@@ -200,7 +200,8 @@ export function ShortcutsDialog({
 
         <div className="flex items-center justify-between border-t border-border/60 bg-foreground/[0.02] px-5 py-2.5 text-[11px] text-muted-foreground dark:border-white/[0.07] dark:bg-white/[0.02]">
           <span>
-            按住 <KeyCap>Alt</KeyCap> 浮现工作区 1–9 键帽 · 按 <KeyCap>⌃B</KeyCap> 呼出 Which-Key 多键和弦
+            按住 <KeyCap>Alt</KeyCap> 浮现工作区 1–9 键帽 · 按{' '}
+            <KeyCap>{isMacPlatform() ? '⌃B' : 'Ctrl+Shift+B'}</KeyCap> 呼出 Which-Key 多键和弦
           </span>
           <span className="inline-flex items-center gap-1">
             <KeyCap>Esc</KeyCap>

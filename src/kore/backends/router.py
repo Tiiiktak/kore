@@ -19,12 +19,20 @@ import threading
 import time
 from typing import Any, Callable
 
-from kore.protocols.entity_ids import EntityRegistry, new_entity_id
+from kore.protocols.entity_ids import (
+    DEFAULT_BLOCK_REGISTRY,
+    BlockTypeRegistry,
+    BlockTypeSpec,
+    EntityRegistry,
+    new_entity_id,
+)
 
-from .base import SessionRuntime, runtime_dir as _default_runtime_dir
+from .base import SessionRuntime
 from .native_pty import (
+    DEFAULT_OWNERSHIP_GRACE_S,
     DEFAULT_UNDOABLE_SECS,
     NativePtyTap,
+    default_entity_registry_path,
     in_process_tap as _native_in_process_tap,
 )
 
@@ -91,17 +99,30 @@ class BackendRouter:
         cache: RuntimeRouteCache | None = None,
         *,
         entity_registry: EntityRegistry | None = None,
+        block_registry: BlockTypeRegistry | None = None,
     ) -> None:
         self.cache = cache or RuntimeRouteCache()
         self._entity_registry = entity_registry
+        self._entity_registry_path = entity_registry.path if entity_registry is not None else ""
         self._entity_lock = threading.Lock()
+        self.block_registry = block_registry or DEFAULT_BLOCK_REGISTRY
 
     def _get_entity_registry(self) -> EntityRegistry:
         with self._entity_lock:
-            if self._entity_registry is None:
-                path = os.path.join(_default_runtime_dir(), "entities.json")
+            if self._entity_registry is not None and self._entity_registry_path:
+                return self._entity_registry
+            path = default_entity_registry_path()
+            if self._entity_registry is None or self._entity_registry.path != path:
                 self._entity_registry = EntityRegistry(path)
             return self._entity_registry
+
+    def get_block_type(self, type_id_or_canonical: str) -> BlockTypeSpec | None:
+        """Resolve a BlockTypeSpec from the pluggable BlockTypeRegistry."""
+        return self.block_registry.get(type_id_or_canonical)
+
+    def list_block_types(self) -> list[dict[str, Any]]:
+        """List all registered block type descriptors."""
+        return [spec.to_dict() for spec in self.block_registry.list_types()]
 
     def ensure_entity_id(
         self,
@@ -113,10 +134,12 @@ class BackendRouter:
         block_type: str = "terminal",
     ) -> str:
         """Return or mint an immutable UUID entity ID for ``(kind, node_ip/full_name)``."""
+        spec = self.block_registry.get(block_type) if block_type else None
+        norm_bt = spec.type_id if spec is not None else str(block_type or "terminal")
         key = f"{node_ip}/{full_name}"
         try:
             return self._get_entity_registry().ensure(
-                kind, key, label=label or full_name, block_type=block_type
+                kind, key, label=label or full_name, block_type=norm_bt
             )
         except OSError:
             return new_entity_id(kind)
@@ -366,6 +389,108 @@ class BackendRouter:
             "status": str(res.get("status") or "running"),
             "seq": int(res.get("seq") or 0),
         }
+
+    def snapshot_pty(
+        self,
+        br: Any,
+        node_ip: str,
+        full_name: str,
+        *,
+        compress: bool = True,
+        fmt: str = "wire",
+    ) -> dict[str, Any] | None:
+        """Fetch a viewport-first snapshot + live termios mode_bits from native-pty."""
+        if not self.is_native_pty(br, node_ip, full_name):
+            return None
+        res = br.node_runtime_call(
+            node_ip,
+            "pty_snapshot",
+            {"session": full_name, "compress": bool(compress), "format": fmt},
+            timeout=10,
+        )
+        if not res.get("ok"):
+            if "not found" in str(res.get("error") or "").lower():
+                self.cache.invalidate(node_ip, full_name)
+            return None
+        return dict(res)
+
+    def format_slice_pty(
+        self,
+        br: Any,
+        node_ip: str,
+        full_name: str,
+        *,
+        mode: str = "viewport",
+        lines: int = 120,
+        ansi: bool = False,
+        max_bytes: int = 262144,
+        inline_limit: int = 524288,
+    ) -> dict[str, Any] | None:
+        """Fetch a bounded local format slice (or blob_id) from native-pty."""
+        if not self.is_native_pty(br, node_ip, full_name):
+            return None
+        res = br.node_runtime_call(
+            node_ip,
+            "pty_format_slice",
+            {
+                "session": full_name,
+                "mode": mode,
+                "lines": int(lines),
+                "ansi": bool(ansi),
+                "max_bytes": int(max_bytes),
+                "inline_limit": int(inline_limit),
+            },
+            timeout=10,
+        )
+        return dict(res) if res.get("ok") else None
+
+    def blob_read_pty(
+        self,
+        br: Any,
+        node_ip: str,
+        blob_id: str,
+        *,
+        offset: int = 0,
+        max_bytes: int = 65536,
+    ) -> dict[str, Any]:
+        """Read a UTF-8 boundary-safe chunk from PtyDaemon BlobStore."""
+        return dict(
+            br.node_runtime_call(
+                node_ip,
+                "pty_blob_read",
+                {"blob_id": blob_id, "offset": int(offset), "max_bytes": int(max_bytes)},
+                timeout=10,
+            )
+        )
+
+    def client_disconnect(
+        self,
+        br: Any,
+        node_ip: str,
+        client_id: str,
+        *,
+        grace_s: float = DEFAULT_OWNERSHIP_GRACE_S,
+    ) -> dict[str, Any]:
+        """Notify PtyDaemon that a WS client disconnected (starts 60s ownership reclaim)."""
+        return dict(
+            br.node_runtime_call(
+                node_ip,
+                "pty_client_disconnect",
+                {"client_id": client_id, "grace_s": float(grace_s)},
+                timeout=10,
+            )
+        )
+
+    def client_reconnect(self, br: Any, node_ip: str, client_id: str) -> dict[str, Any]:
+        """Notify PtyDaemon that a WS client reconnected (reclaims ownership within grace)."""
+        return dict(
+            br.node_runtime_call(
+                node_ip,
+                "pty_client_reconnect",
+                {"client_id": client_id},
+                timeout=10,
+            )
+        )
 
     def promote_pty(self, br: Any, node_ip: str, full_name: str) -> dict[str, Any]:
         """Promote an ephemeral native-pty session into a persistent sidebar session."""

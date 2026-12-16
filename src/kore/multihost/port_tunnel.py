@@ -275,10 +275,21 @@ class VirtualSshAgentProxy:
         )
         sock_dir = os.path.join(base, "ssh-agent")
         os.makedirs(sock_dir, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(sock_dir, 0o700)
+        except OSError:
+            pass
         digest = hashlib.sha256(session_key.encode("utf-8")).hexdigest()[:16]
         candidate = os.path.join(sock_dir, f"a-{digest}.sock")
         if len(candidate.encode("utf-8")) > 95:
-            candidate = os.path.join("/tmp", f"ksa-{os.getuid()}-{digest}.sock")
+            # Bind inside a private 0700 per-uid dir under /tmp (never directly in world-writable /tmp)
+            short_dir = os.path.join("/tmp", f"ksa-{os.getuid()}")
+            os.makedirs(short_dir, mode=0o700, exist_ok=True)
+            try:
+                os.chmod(short_dir, 0o700)
+            except OSError:
+                pass
+            candidate = os.path.join(short_dir, f"a-{digest[:12]}.sock")
         self.sock_path = candidate
 
         self._lock = threading.Lock()
@@ -304,12 +315,14 @@ class VirtualSshAgentProxy:
                     os.unlink(self.sock_path)
                 except OSError:
                     pass
-            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            old_umask = os.umask(0o177)
+            sock_dir = os.path.dirname(os.path.abspath(self.sock_path))
+            os.makedirs(sock_dir, mode=0o700, exist_ok=True)
             try:
-                srv.bind(self.sock_path)
-            finally:
-                os.umask(old_umask)
+                os.chmod(sock_dir, 0o700)
+            except OSError:
+                pass
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(self.sock_path)
             try:
                 os.chmod(self.sock_path, 0o600)
             except OSError:
@@ -417,6 +430,7 @@ class TunnelRecord:
     owner_session: str = ""
     ttl_s: float = 0.0
     expires_at: float = 0.0
+    stopped_at: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -435,6 +449,7 @@ class TunnelRecord:
             "owner_session": self.owner_session,
             "ttl_s": self.ttl_s,
             "expires_at": self.expires_at,
+            "stopped_at": self.stopped_at,
         }
 
 
@@ -462,9 +477,13 @@ class _LocalForwarder:
                     os.unlink(self.rec.unix_bind_path)
                 except OSError:
                     pass
-            os.makedirs(os.path.dirname(os.path.abspath(self.rec.unix_bind_path)), exist_ok=True)
+            os.makedirs(os.path.dirname(os.path.abspath(self.rec.unix_bind_path)), mode=0o700, exist_ok=True)
             srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             srv.bind(self.rec.unix_bind_path)
+            try:
+                os.chmod(self.rec.unix_bind_path, 0o600)
+            except OSError:
+                pass
             srv.listen(32)
             srv.settimeout(0.5)
             self._srv = srv
@@ -535,6 +554,70 @@ class _LocalForwarder:
                 pass
 
 
+class _ReverseRemoteForwarder:
+    """Handle for a `-R` TCP listener hosted on a reverse-connected remote agent via ReverseAgentHub."""
+
+    def __init__(
+        self,
+        rec: TunnelRecord,
+        *,
+        hub: Any,
+        connector: Callable[[TunnelRecord], Any],
+        on_connection: Callable[[TunnelRecord], None] | None = None,
+    ) -> None:
+        self.rec = rec
+        self._hub = hub
+        self._connector = connector
+        self._on_connection = on_connection
+        self._stop = threading.Event()
+        self._rtun_id = ""
+
+    def start(self) -> int:
+        rtun_id, actual_port = self._hub.open_reverse_tcp_listener(
+            self.rec.node_ip,
+            self.rec.bind_host or "127.0.0.1",
+            int(self.rec.bind_port),
+            on_accept=self._on_remote_accept,
+            timeout=10.0,
+        )
+        self._rtun_id = rtun_id
+        return actual_port
+
+    def _on_remote_accept(self, stream: Any) -> None:
+        if self._stop.is_set():
+            try:
+                stream.close()
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        try:
+            local_sock = self._connector(self.rec)
+        except Exception:  # noqa: BLE001
+            try:
+                stream.close()
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        try:
+            _relay_pair(stream, local_sock, stop_ev=self._stop)
+        finally:
+            if self._on_connection is not None:
+                try:
+                    self._on_connection(self.rec)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def stop(self) -> None:
+        self._stop.set()
+        rtid = self._rtun_id
+        self._rtun_id = ""
+        if rtid:
+            try:
+                self._hub.close_reverse_tcp_listener(self.rec.node_ip, rtid)
+            except Exception:  # noqa: BLE001
+                pass
+
+
 class PortTunnelManager:
     """Manages first-class Tunnel Blocks (`-L`/`-R`, TCP & Unix) and per-session virtual SSH_AUTH_SOCK."""
 
@@ -544,15 +627,36 @@ class PortTunnelManager:
         runtime_dir: str = "",
         reverse_hub: Any = None,
         default_ssh_auth_sock: str | None = None,
+        stopped_ttl_s: float = 300.0,
+        max_stopped: int = 256,
     ) -> None:
         self._runtime_dir = runtime_dir
         self._reverse_hub = reverse_hub
         self._default_ssh_auth_sock = default_ssh_auth_sock
+        self.stopped_ttl_s = max(0.0, float(stopped_ttl_s))
+        self.max_stopped = max(1, int(max_stopped))
         self._lock = threading.RLock()
         self._tunnels: dict[str, TunnelRecord] = {}
-        self._forwarders: dict[str, _LocalForwarder] = {}
+        self._forwarders: dict[str, Any] = {}
         self._ssh_proxies: dict[str, VirtualSshAgentProxy] = {}
         self._ttl_timers: dict[str, threading.Timer] = {}
+        self._attached_hub_ids: set[int] = set()
+        if reverse_hub is not None:
+            self.attach_reverse_hub(reverse_hub)
+
+    def attach_reverse_hub(self, hub: Any) -> None:
+        """Wire ReverseAgentHub disconnect/reconnect lifecycle events into mark_node_away/mark_node_active."""
+        if hub is None or not hasattr(hub, "add_lifecycle_listener"):
+            return
+        hid = id(hub)
+        with self._lock:
+            if hid in self._attached_hub_ids:
+                return
+            self._attached_hub_ids.add(hid)
+        hub.add_lifecycle_listener(
+            on_connect=self.mark_node_active,
+            on_disconnect=self.mark_node_away,
+        )
 
     def _resolve_hub(self) -> Any:
         if self._reverse_hub is not None:
@@ -563,6 +667,17 @@ class PortTunnelManager:
         except Exception:  # noqa: BLE001
             return None
 
+    def _local_target_connector(self, rec: TunnelRecord) -> Any:
+        if rec.unix_target_path:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(10.0)
+            s.connect(rec.unix_target_path)
+            s.settimeout(None)
+            return s
+        s = socket.create_connection((rec.target_host, rec.target_port), timeout=10.0)
+        s.settimeout(None)
+        return s
+
     def _default_connector(self, rec: TunnelRecord) -> Any:
         if rec.unix_target_path:
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -570,12 +685,56 @@ class PortTunnelManager:
             s.connect(rec.unix_target_path)
             s.settimeout(None)
             return s
-        hub = self._resolve_hub()
-        if hub is not None and rec.node_ip and hub.has_node(rec.node_ip):
-            return hub.open_tcp_tunnel(rec.node_ip, rec.target_host, rec.target_port, timeout=10.0)
+        if rec.direction == "L":
+            hub = self._resolve_hub()
+            if hub is not None and rec.node_ip and hub.has_node(rec.node_ip):
+                return hub.open_tcp_tunnel(rec.node_ip, rec.target_host, rec.target_port, timeout=10.0)
         s = socket.create_connection((rec.target_host, rec.target_port), timeout=10.0)
         s.settimeout(None)
         return s
+
+    def _prune_stopped_locked(self, now: float) -> int:
+        evicted = 0
+        stopped: list[tuple[float, str]] = []
+        for tid, rec in list(self._tunnels.items()):
+            if rec.state != "stopped":
+                continue
+            st_at = rec.stopped_at or rec.created_at
+            if self.stopped_ttl_s > 0 and (now - st_at) >= self.stopped_ttl_s:
+                del self._tunnels[tid]
+                evicted += 1
+            else:
+                stopped.append((st_at, tid))
+        if len(stopped) > self.max_stopped:
+            stopped.sort()
+            for _, tid in stopped[: len(stopped) - self.max_stopped]:
+                self._tunnels.pop(tid, None)
+                evicted += 1
+        return evicted
+
+    def prune_stopped(self, *, now: float | None = None) -> int:
+        """Evict stopped tunnels past `stopped_ttl_s` or exceeding `max_stopped`."""
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            return self._prune_stopped_locked(ts)
+
+    def schedule_close(self, tunnel_id: str, delay_s: float) -> bool:
+        """Schedule (and track) an automatic close_tunnel timer cancelled on close_tunnel/close_all."""
+        delay = max(0.0, float(delay_s))
+        if delay <= 0:
+            return self.close_tunnel(tunnel_id)
+        with self._lock:
+            rec = self._tunnels.get(tunnel_id)
+            if rec is None or rec.state == "stopped":
+                return False
+            prev = self._ttl_timers.pop(tunnel_id, None)
+            timer = threading.Timer(delay, self.close_tunnel, args=(tunnel_id,))
+            timer.daemon = True
+            self._ttl_timers[tunnel_id] = timer
+        if prev is not None:
+            prev.cancel()
+        timer.start()
+        return True
 
     def create_tunnel(
         self,
@@ -605,6 +764,7 @@ class PortTunnelManager:
 
         now = time.time()
         with self._lock:
+            self._prune_stopped_locked(now)
             # Orphan adoption: if an orphaned tunnel matches this exact endpoint/bind spec, adopt it!
             for existing in self._tunnels.values():
                 if (
@@ -642,16 +802,39 @@ class PortTunnelManager:
                 expires_at=(now + eff_ttl) if eff_ttl > 0 else 0.0,
             )
 
-            if start_forwarder and (d == "L" or unix_bind_path):
-                fwd = _LocalForwarder(
-                    rec,
-                    connector=connector or self._default_connector,
-                    on_connection=on_connection,
-                )
-                actual_port = fwd.start()
-                if not unix_bind_path:
-                    rec.bind_port = actual_port
-                self._forwarders[tid] = fwd
+            if start_forwarder:
+                if d == "R" and not unix_bind_path:
+                    hub = self._resolve_hub()
+                    if hub is not None and node_ip and hub.has_node(node_ip):
+                        self.attach_reverse_hub(hub)
+                        rfwd = _ReverseRemoteForwarder(
+                            rec,
+                            hub=hub,
+                            connector=connector or self._local_target_connector,
+                            on_connection=on_connection,
+                        )
+                        actual_port = rfwd.start()
+                        rec.bind_port = actual_port
+                        self._forwarders[tid] = rfwd
+                    else:
+                        fwd = _LocalForwarder(
+                            rec,
+                            connector=connector or self._local_target_connector,
+                            on_connection=on_connection,
+                        )
+                        actual_port = fwd.start()
+                        rec.bind_port = actual_port
+                        self._forwarders[tid] = fwd
+                else:
+                    fwd = _LocalForwarder(
+                        rec,
+                        connector=connector or self._default_connector,
+                        on_connection=on_connection,
+                    )
+                    actual_port = fwd.start()
+                    if not unix_bind_path:
+                        rec.bind_port = actual_port
+                    self._forwarders[tid] = fwd
 
             self._tunnels[tid] = rec
             if eff_ttl > 0:
@@ -674,6 +857,19 @@ class PortTunnelManager:
             rec.state = "orphaned"
             return True
 
+    def orphan_session_tunnels(self, owner_session: str) -> int:
+        """Transition all non-stopped tunnels owned by `owner_session` into `orphaned` state."""
+        sess = (owner_session or "").strip()
+        if not sess:
+            return 0
+        changed = 0
+        with self._lock:
+            for rec in self._tunnels.values():
+                if rec.owner_session == sess and rec.state in ("active", "away"):
+                    rec.state = "orphaned"
+                    changed += 1
+        return changed
+
     def mark_node_away(self, node_ip: str) -> int:
         changed = 0
         with self._lock:
@@ -693,13 +889,16 @@ class PortTunnelManager:
         return changed
 
     def close_tunnel(self, tunnel_id: str) -> bool:
+        now = time.time()
         with self._lock:
             rec = self._tunnels.get(tunnel_id)
             if rec is None:
                 return False
             rec.state = "stopped"
+            rec.stopped_at = now
             fwd = self._forwarders.pop(tunnel_id, None)
             timer = self._ttl_timers.pop(tunnel_id, None)
+            self._prune_stopped_locked(now)
         if timer is not None:
             timer.cancel()
         if fwd is not None:
@@ -707,7 +906,9 @@ class PortTunnelManager:
         return True
 
     def list_tunnels(self, *, include_stopped: bool = False) -> list[dict[str, Any]]:
+        now = time.time()
         with self._lock:
+            self._prune_stopped_locked(now)
             return [
                 r.to_dict()
                 for r in self._tunnels.values()
@@ -769,5 +970,11 @@ def get_port_tunnel_manager() -> PortTunnelManager:
     if _DEFAULT_TUN_MGR is None:
         with _DEFAULT_TUN_LOCK:
             if _DEFAULT_TUN_MGR is None:
-                _DEFAULT_TUN_MGR = PortTunnelManager()
+                mgr = PortTunnelManager()
+                try:
+                    from kore.multihost.reverse_ws import get_reverse_hub  # noqa: PLC0415
+                    mgr.attach_reverse_hub(get_reverse_hub())
+                except Exception:  # noqa: BLE001
+                    pass
+                _DEFAULT_TUN_MGR = mgr
     return _DEFAULT_TUN_MGR

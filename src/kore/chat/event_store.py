@@ -21,6 +21,7 @@ import os
 import secrets
 import shutil
 import sqlite3
+import tempfile
 import threading
 import time
 import weakref
@@ -203,14 +204,45 @@ def _state_home_dir() -> str:
 
 
 def default_db_path(*, mounts_path: str = "/proc/mounts") -> str:
-    """Resolve the default SQLite path, preferring host-local SSD over network storage."""
+    """Resolve the default SQLite path, preferring host-local SSD over network storage.
+
+    Precedence:
+    1. Explicit `KORE_EVENTS_DB`.
+    2. Explicit non-default `KORE_RUNTIME_DIR` (e.g. isolated instance/test runtime dir)
+       if host-local & writable.
+    3. `DSHOK_HOT_ROOT/kore/events.db` (host-local SSD hot tier).
+    4. Explicit `KORE_STATE_HOME` (if set and host-local & writable) before host-wide
+       `/ssd1`/`/data` hot dirs.
+    5. Host-local `/ssd1/dshok-hot/kore` or `/data/dshok-hot/kore`.
+    6. `KORE_RUNTIME_DIR/events.db` (including default `/tmp/kore-<uid>`).
+    7. Host-local `/tmp/kore-<uid>/events.db` (never GPFS `~/.kore/events.db` unless
+       `/tmp` is unavailable).
+    """
     explicit = (os.environ.get("KORE_EVENTS_DB") or "").strip()
     if explicit:
         return os.path.abspath(os.path.expanduser(explicit))
 
+    try:
+        uid = os.getuid()
+    except AttributeError:
+        uid = 0
+    default_tmp_dir = os.path.abspath(os.path.join(tempfile.gettempdir(), f"kore-{uid}"))
+
+    runtime_dir = (os.environ.get("KORE_RUNTIME_DIR") or "").strip()
+    abs_runtime = os.path.abspath(os.path.expanduser(runtime_dir)) if runtime_dir else ""
+    if abs_runtime and abs_runtime != default_tmp_dir:
+        if _is_local_writable_dir(abs_runtime, mounts_path=mounts_path):
+            return os.path.join(abs_runtime, "events.db")
+
     hot_root = (os.environ.get("DSHOK_HOT_ROOT") or "").strip()
     if hot_root:
         cand_dir = os.path.abspath(os.path.join(os.path.expanduser(hot_root), "kore"))
+        if _is_local_writable_dir(cand_dir, mounts_path=mounts_path):
+            return os.path.join(cand_dir, "events.db")
+
+    explicit_state_home = (os.environ.get("KORE_STATE_HOME") or "").strip()
+    if explicit_state_home:
+        cand_dir = os.path.abspath(os.path.expanduser(explicit_state_home))
         if _is_local_writable_dir(cand_dir, mounts_path=mounts_path):
             return os.path.join(cand_dir, "events.db")
 
@@ -222,11 +254,11 @@ def default_db_path(*, mounts_path: str = "/proc/mounts") -> str:
         if _is_local_writable_dir(cand_dir, require_root=root_dir, mounts_path=mounts_path):
             return os.path.join(cand_dir, "events.db")
 
-    runtime_dir = (os.environ.get("KORE_RUNTIME_DIR") or "").strip()
-    if runtime_dir:
-        cand_dir = os.path.abspath(os.path.expanduser(runtime_dir))
-        if _is_local_writable_dir(cand_dir, mounts_path=mounts_path):
-            return os.path.join(cand_dir, "events.db")
+    if abs_runtime and _is_local_writable_dir(abs_runtime, mounts_path=mounts_path):
+        return os.path.join(abs_runtime, "events.db")
+
+    if _is_local_writable_dir(default_tmp_dir, mounts_path=mounts_path):
+        return os.path.join(default_tmp_dir, "events.db")
 
     return os.path.join(_state_home_dir(), "events.db")
 

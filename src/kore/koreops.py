@@ -85,6 +85,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import deque
@@ -341,6 +342,7 @@ def bridge():
     if _bridge is None:
         spec = importlib.util.spec_from_file_location("koreops_bridge", KORE_BRIDGE)
         mod = importlib.util.module_from_spec(spec)
+        sys.modules["koreops_bridge"] = mod
         spec.loader.exec_module(mod)
         _bridge = mod
     return _bridge
@@ -355,6 +357,7 @@ def agent_mod():
     if _agent_mod is None:
         spec = importlib.util.spec_from_file_location("koreops_agent", KORE_AGENT)
         mod = importlib.util.module_from_spec(spec)
+        sys.modules["koreops_agent"] = mod
         spec.loader.exec_module(mod)
         _agent_mod = mod
     return _agent_mod
@@ -484,9 +487,63 @@ _read_slots: tuple[int, threading.Semaphore] | None = None
 _read_slots_mu = threading.Lock()
 
 
+def _resolve_reverse_proxy_url() -> str:
+    """Resolve the server's loopback internal reverse-agent proxy URL."""
+    env_url = (os.environ.get("KORE_REVERSE_PROXY_URL") or "").strip().rstrip("/")
+    if env_url:
+        return env_url
+    try:
+        uid = os.getuid()
+    except AttributeError:
+        uid = 0
+    rt_dir = (os.environ.get("KORE_RUNTIME_DIR") or "").strip() or os.path.join(
+        tempfile.gettempdir(), f"kore-{uid}"
+    )
+    url_file = os.path.join(os.path.abspath(os.path.expanduser(rt_dir)), "reverse_proxy.url")
+    try:
+        with open(url_file, encoding="utf-8") as fh:
+            val = fh.read().strip().rstrip("/")
+        if val.startswith(("http://127.0.0.1:", "http://[::1]:", "http://localhost:")):
+            return val
+    except OSError:
+        pass
+    return ""
+
+
+def _canonical_pty_runtime_dir() -> str:
+    """Resolve the single canonical PtyDaemon runtime directory (no split-brain)."""
+    pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if pkg_parent not in sys.path:
+        sys.path.insert(0, pkg_parent)
+    raw_rt = (os.environ.get("KORE_RUNTIME_DIR") or "").strip() or None
+    try:
+        from kore.backends import native_pty as _npty  # noqa: PLC0415
+        if hasattr(_npty, "default_pty_socket_path"):
+            return os.path.dirname(_npty.default_pty_socket_path(raw_rt))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from kore import node_runtime as _nr  # noqa: PLC0415
+        return _nr.runtime_dir()
+    except Exception:  # noqa: BLE001
+        pass
+    if raw_rt:
+        return os.path.abspath(os.path.expanduser(raw_rt))
+    try:
+        uid = os.getuid()
+    except AttributeError:
+        uid = 0
+    return os.path.join(tempfile.gettempdir(), f"kore-{uid}")
+
+
 def _child_env() -> dict[str, str]:
-    """Environment inherited by every resident-agent child — just the parent's own."""
-    return dict(os.environ)
+    """Environment inherited by every resident-agent child — parent env + reverse proxy URL."""
+    env = dict(os.environ)
+    if not env.get("KORE_REVERSE_PROXY_URL"):
+        rp = _resolve_reverse_proxy_url()
+        if rp:
+            env["KORE_REVERSE_PROXY_URL"] = rp
+    return env
 
 
 def _probe_python() -> str:
@@ -3919,7 +3976,10 @@ def _input_apply(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dict[st
     # 线上协议故意不改（浏览器发的仍是码点，一个汉字一个键）：码点才是「一次按键」的单位，
     # 字节只是 tmux 这一层的方言，翻译就该发生在方言的边界上，而不是让浏览器去懂 tmux。
     try:
-        raw = b"".join(chr(int(c, 16)).encode("utf-8") for c in hx.split(" ") if c)
+        if bool(p.get("raw_bytes", False)):
+            raw = bytes(int(c, 16) for c in hx.split(" ") if c)
+        else:
+            raw = b"".join(chr(int(c, 16)).encode("utf-8") for c in hx.split(" ") if c)
     except (ValueError, OverflowError, UnicodeEncodeError) as exc:
         return {"ok": False, "error": f"refused: hex {hx[:40]!r} 翻不成 UTF-8：{exc}"}
     # ROUND10：回执里那一屏现在是**可选的**，默认仍然带（`echo` 不传 = True，所以老的
@@ -4339,24 +4399,37 @@ def _write_agent_child() -> int:
         answer({"rid": rid, "ack": True})    # receipt first: it is what makes retry safe
         try:
             if verb == "start":
+                start_kw: dict[str, Any] = {
+                    "provider": str(p.get("provider") or "claude"),
+                    "runtime": str(p.get("runtime") or "tmux"),
+                    "view": str(p.get("view") or "terminal"),
+                    "resume_id": str(p.get("resume_id") or ""),
+                    "ephemeral": bool(p.get("ephemeral", False)),
+                    "binary": str(p.get("binary") or ""),
+                    "extra_args": p.get("extra_args") if isinstance(p.get("extra_args"), list) else None,
+                    "env": p.get("env") if isinstance(p.get("env"), dict) else None,
+                    "model": str(p.get("model") or ""),
+                    "effort": str(p.get("effort") or ""),
+                    "permission_mode": str(p.get("permission_mode") or ""),
+                    "runtime_mode": str(p.get("runtime_mode") or ""),
+                    "interaction_mode": str(p.get("interaction_mode") or ""),
+                    "service_tier": str(p.get("service_tier") or ""),
+                    "sandbox": str(p.get("sandbox") or ""),
+                    "profile_id": str(p.get("profile_id") or ""),
+                }
+                cmd_val = str(p.get("command") or "")
+                try:
+                    sig_p = inspect.signature(br.kore_start).parameters
+                    if "command" in sig_p or any(
+                        sp.kind == inspect.Parameter.VAR_KEYWORD for sp in sig_p.values()
+                    ):
+                        start_kw["command"] = cmd_val
+                except (TypeError, ValueError):
+                    if cmd_val:
+                        start_kw["command"] = cmd_val
                 res = br.kore_start(
                     ip, name, str(p.get("cwd") or ""), str(p.get("role") or ""),
-                    provider=str(p.get("provider") or "claude"),
-                    runtime=str(p.get("runtime") or "tmux"),
-                    view=str(p.get("view") or "terminal"),
-                    resume_id=str(p.get("resume_id") or ""),
-                    ephemeral=bool(p.get("ephemeral", False)),
-                    binary=str(p.get("binary") or ""),
-                    extra_args=p.get("extra_args") if isinstance(p.get("extra_args"), list) else None,
-                    env=p.get("env") if isinstance(p.get("env"), dict) else None,
-                    model=str(p.get("model") or ""),
-                    effort=str(p.get("effort") or ""),
-                    permission_mode=str(p.get("permission_mode") or ""),
-                    runtime_mode=str(p.get("runtime_mode") or ""),
-                    interaction_mode=str(p.get("interaction_mode") or ""),
-                    service_tier=str(p.get("service_tier") or ""),
-                    sandbox=str(p.get("sandbox") or ""),
-                    profile_id=str(p.get("profile_id") or ""),
+                    **start_kw,
                 )
             elif verb == "stop":
                 res = br.kore_stop(ip, name)
@@ -4538,12 +4611,82 @@ def node_liveness(force: bool = False) -> dict[str, Any]:
             "alive": [str(n["node_ip"]) for n in out if n["live"]], "probe": probe}
 
 
+def invalidate_alive_cache() -> None:
+    """Clear the cached node liveness table (e.g. immediately when a reverse agent joins)."""
+    global _alive_cache
+    _alive_cache = None
+
+
+_hosts_susp_cache: tuple[str, float, set[str]] = ("", -1.0, set())
+
+
+def _suspended_node_ips() -> set[str]:
+    """Return currently suspended node IPs from HostRegistry (mtime-reloaded across processes)."""
+    global _hosts_susp_cache
+    susp: set[str] = set()
+    try:
+        br = bridge()
+        hosts_path = str(getattr(br, "KORE_HOSTS_FILE", "") or "")
+        if hosts_path and os.path.isfile(hosts_path):
+            try:
+                mt = os.path.getmtime(hosts_path)
+            except OSError:
+                mt = -1.0
+            c_path, c_mt, c_set = _hosts_susp_cache
+            if c_path == hosts_path and c_mt == mt and mt >= 0:
+                susp.update(c_set)
+            else:
+                loaded: set[str] = set()
+                try:
+                    with open(hosts_path, encoding="utf-8") as fh:
+                        data = json.load(fh)
+                    if isinstance(data, dict):
+                        for x in data.get("suspended_nodes") or []:
+                            sx = str(x).strip()
+                            if sx:
+                                loaded.add(sx)
+                        hosts = data.get("hosts")
+                        if isinstance(hosts, dict):
+                            for h in hosts.values():
+                                if isinstance(h, dict) and h.get("suspended") and h.get("node_ip"):
+                                    loaded.add(str(h["node_ip"]).strip())
+                except (OSError, ValueError):
+                    pass
+                _hosts_susp_cache = (hosts_path, mt, loaded)
+                susp.update(loaded)
+        # Also consult in-process HostRegistry instance (if mutated without disk flush or mocked)
+        if hasattr(br, "host_registry"):
+            reg = br.host_registry()
+            if reg is not None and hasattr(reg, "_suspended_ips"):
+                susp.update(str(x) for x in getattr(reg, "_suspended_ips", ()) if x)
+    except Exception:  # noqa: BLE001
+        pass
+    return susp
+
+
 def alive_ips(force: bool = False) -> list[str]:
     """IPs that may be written to. `nodes: ["*"]` is bounded by this list.
 
     It is the `node_live` decision over the routable node table (self + fresh client
-    agents), so a node that stops being routable stops being a write target."""
-    return node_liveness(force=force)["alive"]
+    agents + live in-process ReverseAgentHub nodes), excluding explicitly suspended hosts."""
+    ips = list(node_liveness(force=force)["alive"])
+    try:
+        from kore.multihost.reverse_ws import get_reverse_hub  # noqa: PLC0415
+        hub = get_reverse_hub()
+        if hub is not None:
+            for nip in hub.list_nodes():
+                if IP_RE.match(str(nip)) and str(nip) not in ips:
+                    ips.append(str(nip))
+    except Exception:  # noqa: BLE001
+        pass
+    susp = _suspended_node_ips()
+    if susp:
+        try:
+            self_ip = bridge()._local_node_ip()
+        except Exception:  # noqa: BLE001
+            self_ip = ""
+        ips = [ip for ip in ips if ip == self_ip or ip not in susp]
+    return ips
 
 
 def full_name(name: str) -> str:
@@ -4736,9 +4879,28 @@ def _validate_params(pol: dict[str, Any], verb: str, params: dict[str, Any]) -> 
         role = str(params.get("role") or "")
         if not ROLE_RE.match(role):
             raise KoreOpsError("refused: role contains control characters")
-        provider = str(params.get("provider") or "claude").strip().lower()
+        command = str(params.get("command") or "")
+        if len(command) > 8192 or "\x00" in command:
+            raise KoreOpsError("refused: command is too long or contains NUL")
+        raw_provider = str(params.get("provider") or "claude").strip().lower()
+        provider = raw_provider
+        binary = str(params.get("binary") or "").strip()
         if provider not in ("claude", "agy", "codex", "acp", "shell"):
-            raise KoreOpsError(f"refused: unknown provider {provider!r}")
+            resolved_p = ""
+            try:
+                from kore.providers.drivers import create_default_registry  # noqa: PLC0415
+                reg = create_default_registry()
+                drv = reg.get(raw_provider)
+                if drv is not None:
+                    resolved_p = drv.driver_id
+            except Exception:  # noqa: BLE001
+                resolved_p = ""
+            if resolved_p in ("claude", "agy", "codex", "acp", "shell"):
+                provider = resolved_p
+                if not binary and raw_provider == "ducx":
+                    binary = "ducx"
+            else:
+                raise KoreOpsError(f"refused: unknown provider {raw_provider!r}")
         runtime = str(params.get("runtime") or "tmux").strip().lower()
         if runtime not in ("tmux", "structured", "native-pty"):
             raise KoreOpsError(f"refused: unknown runtime {runtime!r}")
@@ -4748,7 +4910,6 @@ def _validate_params(pol: dict[str, Any], verb: str, params: dict[str, Any]) -> 
         resume_id = str(params.get("resume_id") or "").strip()
         if resume_id and not re.match(r"^[A-Za-z0-9_.:-]{1,128}$", resume_id):
             raise KoreOpsError("refused: bad resume_id")
-        binary = str(params.get("binary") or "").strip()
         if binary and (len(binary) > 256 or any(c in binary for c in "\x00\r\n;|&$`<>")):
             raise KoreOpsError("refused: binary contains invalid characters")
         raw_args = params.get("extra_args")
@@ -4785,6 +4946,7 @@ def _validate_params(pol: dict[str, Any], verb: str, params: dict[str, Any]) -> 
         clean = {
             "cwd": cwd,
             "role": role,
+            "command": command,
             "provider": provider,
             "runtime": runtime,
             "view": view,
@@ -4836,10 +4998,15 @@ def _validate_params(pol: dict[str, Any], verb: str, params: dict[str, Any]) -> 
         cap = int(pol.get("max_input_codepoints", 16384))
         if len(cps) > cap:
             raise KoreOpsError(f"refused: {len(cps)} codepoints in one batch, limit is {cap}")
+        raw_bytes_mode = bool(params.get("raw_bytes", False))
         for c in cps:
-            if int(c, 16) > 0x10FFFF:
+            val_c = int(c, 16)
+            if raw_bytes_mode:
+                if val_c > 0xFF:
+                    raise KoreOpsError(f"refused: {c!r} is not a byte value")
+            elif val_c > 0x10FFFF:
                 raise KoreOpsError(f"refused: {c!r} is not a Unicode codepoint")
-        clean = {"hex": hx, "count": len(cps)}
+        clean = {"hex": hx, "count": len(cps), "raw_bytes": raw_bytes_mode}
         # ROUND10: whether the receipt should carry the resulting screen. Default True, so
         # every existing caller keeps the old 200. `False` is a request for LESS — one
         # `tmux send-keys` and nothing else — so it cannot widen anything: the alphabet,
@@ -5599,17 +5766,34 @@ _ENTITY_REG: Any = None
 
 
 def _get_entity_registry() -> Any:
-    """Lazy-load immutable entity ID registry (`kore.protocols.entity_ids` with inline fallback)."""
+    """Lazy-load immutable entity ID registry (`kore.protocols.entity_ids` with inline fallback).
+
+    Routes through `$KORE_RUNTIME_DIR` or `machine_id.resolve_sharded_state_dir` so
+    synchronous JSON writes never contend on unsharded GPFS/NFS `~/.kore/entities.json`.
+    """
     global _ENTITY_REG
     with _ENTITY_REG_MU:
         if _ENTITY_REG is not None:
             return _ENTITY_REG
-        state_home = os.path.expanduser(os.environ.get("KORE_STATE_HOME") or "~/.kore")
-        path = os.path.join(state_home, "entities.json")
+        pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if pkg_parent not in sys.path:
+            sys.path.insert(0, pkg_parent)
+        rt_dir = (os.environ.get("KORE_RUNTIME_DIR") or "").strip()
+        if rt_dir:
+            base_dir = os.path.abspath(os.path.expanduser(rt_dir))
+        else:
+            state_home = os.path.abspath(os.path.expanduser(os.environ.get("KORE_STATE_HOME") or "~/.kore"))
+            try:
+                from kore.protocols.machine_id import resolve_sharded_state_dir  # noqa: PLC0415
+                base_dir = resolve_sharded_state_dir(state_home)
+            except Exception:  # noqa: BLE001
+                try:
+                    uid = os.getuid()
+                except AttributeError:
+                    uid = 0
+                base_dir = os.path.join(tempfile.gettempdir(), f"kore-{uid}")
+        path = os.path.join(base_dir, "entities.json")
         try:
-            pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            if pkg_parent not in sys.path:
-                sys.path.insert(0, pkg_parent)
             from kore.protocols.entity_ids import EntityRegistry  # noqa: PLC0415
             _ENTITY_REG = EntityRegistry(path)
             return _ENTITY_REG
@@ -5690,7 +5874,7 @@ def _dedup_seen_or_record(client_id: str, session_key: str, client_seq: int | No
 def input_keys(node_ip: str, name: str, *, hex_keys: str,
                echo: bool = True, window: int | None = None, pane: int | None = None,
                who: str = "unknown", client_id: str = "", client_seq: int | None = None,
-               submit: bool = False) -> dict[str, Any]:
+               submit: bool = False, raw_bytes: bool = False) -> dict[str, Any]:
     """One batch of keystrokes, typed now, with the resulting screen as the receipt.
 
     Synchronous on purpose (see the section comment): the caller is a terminal waiting to
@@ -5727,7 +5911,9 @@ def input_keys(node_ip: str, name: str, *, hex_keys: str,
         raise KoreOpsError(reason)
 
     try:
-        clean = _validate(pol, "input", node_ip, name, {"hex": eff_hex, "echo": echo, "window": window, "pane": pane})
+        clean = _validate(pol, "input", node_ip, name, {
+            "hex": eff_hex, "echo": echo, "window": window, "pane": pane, "raw_bytes": bool(raw_bytes),
+        })
     except KoreOpsError as exc:
         refuse(str(exc))
         raise  # unreachable; keeps type checkers honest
@@ -5787,7 +5973,13 @@ def input_raw_bytes(
         raw += b"\r"
     if not raw:
         return {"ok": True, "sent_bytes": 0, "node_ip": node_ip, "name": full_name(name)}
-    hex_str = " ".join(f"{b:02x}" for b in raw)
+    try:
+        decoded_text = raw.decode("utf-8")
+        hex_str = " ".join(f"{ord(ch):02x}" for ch in decoded_text)
+        use_raw_bytes = False
+    except UnicodeDecodeError:
+        hex_str = " ".join(f"{b:02x}" for b in raw)
+        use_raw_bytes = True
     return input_keys(
         node_ip,
         name,
@@ -5799,6 +5991,7 @@ def input_raw_bytes(
         client_id=client_id,
         client_seq=client_seq,
         submit=False,
+        raw_bytes=use_raw_bytes,
     )
 
 
@@ -6535,6 +6728,150 @@ def tap_stream(node_ip: str, name: str, *, window: int | None = None, pane: int 
     return _tap_http(br, node_ip, sess, pol, window, pane, since_seq=max(0, int(since_seq or 0)))
 
 
+def validate_local_upload_path(dest_dir: str, filename: str = "", *, check_realpath: bool = True) -> str:
+    """Enforce koreops FS write deny policy (`KORE_FS_DENY`, secret dirs, `cwd_roots`) on uploads.
+
+    Set `check_realpath=False` when pre-validating a remote node path before forwarding.
+    Returns the canonical path of `dest_dir` or raises `KoreOpsError` (403).
+    """
+    for env_name in ("KORE_FS_DENY", "KORE_FS_ROOTS"):
+        for item in (os.environ.get(env_name) or "").split(os.pathsep):
+            if item and not item.startswith("/"):
+                raise KoreOpsError(f"refused: {env_name} contains non-absolute path {item!r}")
+
+    if not dest_dir or not os.path.isabs(dest_dir) or "\x00" in dest_dir:
+        raise KoreOpsError("refused: upload cwd must be an absolute path")
+    if ".." in dest_dir.replace("\\", "/").split("/"):
+        raise KoreOpsError("refused: upload cwd may not contain '..'")
+    real_dir = os.path.realpath(dest_dir) if check_realpath else os.path.normpath(dest_dir)
+
+    def _under(p: str, base: str) -> bool:
+        b = base.rstrip("/") or "/"
+        return p == b or p.startswith(b + "/")
+
+    for sys_dir in ("/proc", "/sys", "/dev", "/etc"):
+        if _under(real_dir, sys_dir):
+            raise KoreOpsError(f"refused: uploads to system directory {sys_dir} are forbidden")
+
+    secret_dir_names = (".ssh", ".kore", ".cc-bridge-dsh", ".gnupg", ".aws")
+    parts = [p for p in real_dir.split("/") if p]
+    if any(p in secret_dir_names for p in parts):
+        raise KoreOpsError("refused: uploads to secret/credential directory are forbidden")
+    if ".config" in parts:
+        idx = parts.index(".config")
+        if idx + 1 < len(parts) and parts[idx + 1] == "systemd":
+            raise KoreOpsError("refused: uploads to .config/systemd are forbidden")
+
+    for deny_raw in (os.environ.get("KORE_FS_DENY") or "").split(os.pathsep):
+        if deny_raw and deny_raw.startswith("/"):
+            if _under(real_dir, os.path.normpath(deny_raw)) or (
+                check_realpath and _under(real_dir, os.path.realpath(deny_raw))
+            ):
+                raise KoreOpsError(f"refused: target directory is denied by KORE_FS_DENY ({deny_raw})")
+
+    pol = policy()
+    roots = pol.get("cwd_roots") or []
+    if roots and not any(
+        _under(real_dir, os.path.normpath(r)) or (check_realpath and _under(real_dir, os.path.realpath(r)))
+        for r in roots
+    ):
+        raise KoreOpsError(f"refused: upload directory {real_dir!r} is outside cwd_roots")
+
+    if filename:
+        target = os.path.join(real_dir, filename)
+        real_target = os.path.realpath(target) if check_realpath else os.path.normpath(target)
+        if not _under(real_target, real_dir):
+            raise KoreOpsError("refused: upload filename escapes target directory")
+        secret_file_re = re.compile(
+            r"^(authorized_keys|id_(rsa|dsa|ecdsa|ed25519).*|.*\.pem|.*\.key|"
+            r"\.?[A-Za-z0-9_-]*\.token|\.netrc|\.git-credentials|\.pgpass)$"
+        )
+        if secret_file_re.match(os.path.basename(real_target)):
+            raise KoreOpsError(f"refused: uploading secret/credential file {filename!r} is forbidden")
+        if check_realpath:
+            for extra_deny in (os.environ.get("WB_TOKEN_FILE") or "", os.path.join(HERE, "workbench", ".token")):
+                if extra_deny and extra_deny.startswith("/"):
+                    if real_target in (os.path.normpath(extra_deny), os.path.realpath(extra_deny)):
+                        raise KoreOpsError("refused: overwriting token file is forbidden")
+
+    return real_dir
+
+
+def pty_format_slice(
+    node_ip: str,
+    name: str,
+    *,
+    mode: str = "viewport",
+    lines: int = 120,
+    ansi: bool = False,
+    max_bytes: int = 262144,
+    inline_limit: int = 524288,
+) -> dict[str, Any]:
+    """REX-04 format a PTY EventRing slice (`viewport|tail|scrollback|full`) locally or remotely."""
+    _read_node_gate(node_ip)
+    if not NAME_RE.match(name or ""):
+        raise KoreOpsError(f"refused: session name {name!r} must match {NAME_RE.pattern}")
+    br = bridge()
+    full = full_name(name)
+    m_clean = str(mode or "viewport").strip().lower()
+    l_clean = max(1, min(50000, int(lines or 120)))
+    mb_clean = max(4096, min(8 * 1024 * 1024, int(max_bytes or 262144)))
+    il_clean = max(4096, int(inline_limit or 524288))
+    if node_ip == br._local_node_ip():
+        from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
+        cli = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir(), auto_start=False)
+        if hasattr(cli, "format_slice"):
+            return cli.format_slice(
+                full,
+                mode=m_clean,
+                lines=l_clean,
+                ansi=bool(ansi),
+                max_bytes=mb_clean,
+                inline_limit=il_clean,
+            )
+        return {"ok": False, "error": "format_slice unsupported"}
+    return br.node_runtime_call(
+        node_ip,
+        "pty_format_slice",
+        {
+            "session": full,
+            "mode": m_clean,
+            "lines": l_clean,
+            "ansi": bool(ansi),
+            "max_bytes": mb_clean,
+            "inline_limit": il_clean,
+        },
+    )
+
+
+def pty_blob_read(
+    node_ip: str,
+    blob_id: str,
+    *,
+    offset: int = 0,
+    max_bytes: int = 65536,
+) -> dict[str, Any]:
+    """REX-04 UTF-8 boundary-safe paginated blob reader locally or remotely."""
+    _read_node_gate(node_ip)
+    bid = str(blob_id or "").strip()
+    if not re.match(r"^[A-Za-z0-9_.:-]{1,128}$", bid):
+        raise KoreOpsError("refused: invalid blob_id")
+    off_clean = max(0, int(offset or 0))
+    mb_clean = max(1, min(1048576, int(max_bytes or 65536)))
+    br = bridge()
+    if node_ip == br._local_node_ip():
+        from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
+        cli = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir(), auto_start=False)
+        if hasattr(cli, "blob_read"):
+            return cli.blob_read(bid, offset=off_clean, max_bytes=mb_clean)
+        return {"ok": False, "error": "blob_read unsupported"}
+    return br.node_runtime_call(
+        node_ip,
+        "pty_blob_read",
+        {"blob_id": bid, "offset": off_clean, "max_bytes": mb_clean},
+    )
+
+
 def _tap_http(br: Any, node_ip: str, sess: str, pol: dict[str, Any], window: int | None = None,
               pane: int | None = None, *, since_seq: int = 0) -> int:
     """HTTP backend: the node's kore-agent holds the `tmux -C` and streams the r/o/g/h/e
@@ -6560,10 +6897,18 @@ def _tap_http(br: Any, node_ip: str, sess: str, pol: dict[str, Any], window: int
     if since_seq and int(since_seq) > 0:
         query["since_seq"] = int(since_seq)
     read_timeout = max(6.0, float(pol.get("tap_pull_wait_s", 2.0)) * 3)
+    tap_path = "/tap"
+    if url.startswith("reverse://"):
+        proxy_url = _resolve_reverse_proxy_url()
+        if not proxy_url:
+            _tap_say("e", f"reverse node {node_ip} 需要 KORE_REVERSE_PROXY_URL 才能 /tap")
+            return 2
+        url = proxy_url
+        tap_path = f"/_internal/reverse-agent/{node_ip}/tap"
     try:
-        resp = br._agent_stream(url, "/tap", query, timeout=read_timeout)
+        resp = br._agent_stream(url, tap_path, query, timeout=read_timeout)
     except Exception as exc:  # noqa: BLE001
-        _tap_say("e", f"连 {url} 的 /tap 没连上：{type(exc).__name__}: {exc}")
+        _tap_say("e", f"连 {url}{tap_path} 没连上：{type(exc).__name__}: {exc}")
         return 2
     try:
         for raw in resp:
@@ -6612,7 +6957,7 @@ def _tap_local(br: Any, node_ip: str, sess: str, pol: dict[str, Any], window: in
         if pkg_parent not in sys.path:
             sys.path.insert(0, pkg_parent)
         from kore.backends.native_pty import NativePtyTap  # noqa: PLC0415
-        tap_kw: dict[str, Any] = {"runtime_dir": os.environ.get("KORE_RUNTIME_DIR") or None}
+        tap_kw: dict[str, Any] = {"runtime_dir": _canonical_pty_runtime_dir()}
         try:
             if "since_seq" in inspect.signature(NativePtyTap.__init__).parameters:
                 tap_kw["since_seq"] = max(0, int(since_seq or 0))

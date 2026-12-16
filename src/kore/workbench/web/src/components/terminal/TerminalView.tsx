@@ -14,6 +14,7 @@ import { toast } from 'sonner'
 import '@xterm/xterm/css/xterm.css'
 import {
   createKoreTerminal,
+  type CopyBlockOverlay,
   type CopySheenRect,
   type CursorMetric,
   type KoreTerminal,
@@ -36,6 +37,7 @@ import { BrandMark } from '@/components/BrandMark'
 import { copyText } from '@/lib/clipboard'
 import { getActiveComposerKey, pushComposerContext } from '@/lib/chat/composer-bridge'
 import { chatKey } from '@/lib/chat/store'
+import { isMacPlatform } from '@/lib/keybindings'
 
 // Exact §6.1 TerminalViewProps seam shared with ui-layout-eng
 export interface TerminalViewProps {
@@ -200,6 +202,7 @@ export function TerminalView({
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchMatch, setSearchMatch] = useState({ resultIndex: -1, resultCount: 0 })
   const [copyModeState, setCopyModeState] = useState<CopyModeState | null>(null)
+  const [copyBlockRect, setCopyBlockRect] = useState<CopyBlockOverlay | null>(null)
   const [osc52Req, setOsc52Req] = useState<Osc52Request | null>(null)
   const [cursorMetric, setCursorMetric] = useState<CursorMetric | null>(null)
   const [sheenRect, setSheenRect] = useState<CopySheenRect | null>(null)
@@ -224,6 +227,7 @@ export function TerminalView({
     setWaiting(null)
     setQueuedChars(0)
     setCopyModeState(null)
+    setCopyBlockRect(null)
     setOsc52Req(null)
 
     const engine = createKoreTerminal(
@@ -238,6 +242,7 @@ export function TerminalView({
         onWaitingState: setWaiting,
         onQueuedCount: setQueuedChars,
         onCopyModeChange: (st) => setCopyModeState(st.active ? st : null),
+        onCopyBlockOverlay: setCopyBlockRect,
         onProgramBgChange,
         onActivityEvent,
         onOsc52Prompt: setOsc52Req,
@@ -249,7 +254,7 @@ export function TerminalView({
           sheenTimerRef.current = setTimeout(() => {
             sheenTimerRef.current = 0
             setSheenRect(null)
-          }, 420)
+          }, 500)
         },
       },
     )
@@ -323,19 +328,19 @@ export function TerminalView({
     }
   }, [winId])
 
-  // Local keyboard shortcuts for ⌘F (search) & ⇧⌘C (Vim Copy Mode) when terminal pane is focused
+  // Local keyboard shortcut for ⌘F / Ctrl+F (search) when terminal pane is focused.
+  // ⇧⌘C / Ctrl+Shift+C (Vim Copy Mode) is emitted exclusively by App.tsx -> kore:term-copy-mode-toggle
+  // to prevent double-toggling on macOS; macOS Ctrl+F stays free for shell readline.
   useEffect(() => {
     if (!focused) return
     const onKeyDown = (ev: KeyboardEvent) => {
-      const mod = ev.metaKey || ev.ctrlKey
-      if (!mod) return
+      const mac = isMacPlatform()
+      const mod = mac ? ev.metaKey : ev.ctrlKey || ev.metaKey
+      if (!mod || (mac && ev.ctrlKey)) return
       const key = ev.key.toLowerCase()
       if (key === 'f' && !ev.shiftKey && !ev.altKey) {
         ev.preventDefault()
         setSearchOpen(true)
-      } else if (key === 'c' && ev.shiftKey && !ev.altKey && ev.metaKey) {
-        ev.preventDefault()
-        engineRef.current?.toggleCopyMode()
       }
     }
     window.addEventListener('keydown', onKeyDown)
@@ -473,6 +478,35 @@ export function TerminalView({
         {/* REX-40: Optional Smooth Interpolated Cursor Trail Overlay */}
         <CursorShaderOverlay cursor={cursorMetric} mode={cursorShaderGet()} />
 
+        {/* REX-39: True rectangular visual-block (Ctrl+V) selection highlight overlay */}
+        {copyBlockRect && (
+          <>
+            <div
+              aria-hidden
+              data-copy-block-overlay="true"
+              className="pointer-events-none absolute z-[3] rounded-[2px] border border-amber-300/75 bg-amber-400/25"
+              style={{
+                left: copyBlockRect.x,
+                top: copyBlockRect.y,
+                width: copyBlockRect.width,
+                height: copyBlockRect.height,
+              }}
+            />
+            {copyBlockRect.cursorX !== null && copyBlockRect.cursorY !== null && (
+              <div
+                aria-hidden
+                className="pointer-events-none absolute z-[3] rounded-[1px] bg-amber-300/60 ring-1 ring-amber-200"
+                style={{
+                  left: copyBlockRect.cursorX,
+                  top: copyBlockRect.cursorY,
+                  width: copyBlockRect.cellW,
+                  height: copyBlockRect.cellH,
+                }}
+              />
+            )}
+          </>
+        )}
+
         {/* REX-40: Selection Copy Sheen animated highlight sweep */}
         {sheenRect && (
           <div
@@ -486,13 +520,7 @@ export function TerminalView({
               height: sheenRect.height,
             }}
           >
-            <div
-              className="size-full animate-pulse rounded-sm"
-              style={{
-                background:
-                  'linear-gradient(105deg, transparent 10%, rgba(255,255,255,0.28) 50%, transparent 90%)',
-              }}
-            />
+            <div className="kore-copy-sheen size-full rounded-sm" />
           </div>
         )}
 
@@ -588,16 +616,18 @@ export function TerminalView({
               >
                 允许一次
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  osc52Req.respond(true, 'allow')
-                  setOsc52Req(null)
-                }}
-                className="rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-zinc-950 hover:bg-zinc-200"
-              >
-                始终允许
-              </button>
+              {osc52Req.kind === 'write' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    osc52Req.respond(true, 'allow')
+                    setOsc52Req(null)
+                  }}
+                  className="rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-zinc-950 hover:bg-zinc-200"
+                >
+                  始终允许
+                </button>
+              )}
             </div>
           </div>
         )}

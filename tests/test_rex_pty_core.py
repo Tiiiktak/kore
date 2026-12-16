@@ -6,8 +6,10 @@ Uses stdlib unittest.TestCase only (zero third-party dependencies).
 from __future__ import annotations
 
 import base64
+import json
 import os
 import re
+import socket
 import stat
 import sys
 import tempfile
@@ -17,6 +19,7 @@ import unittest
 import zlib
 from contextlib import nullcontext
 from typing import Any
+from unittest import mock
 
 SRC_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 if SRC_DIR not in sys.path:
@@ -24,6 +27,8 @@ if SRC_DIR not in sys.path:
 
 from kore.backends.base import SessionSpec
 from kore.backends.native_pty import (
+    DEFAULT_KITTY_MAX_RAW_BYTES,
+    MAX_CLIENT_INBUF_BYTES,
     BlobStore,
     BlockOwnershipQueue,
     BoundedVtReplyQueue,
@@ -32,14 +37,28 @@ from kore.backends.native_pty import (
     MetaEventCoalescer,
     NativePtyBackend,
     NativePtyClient,
+    NativePtyTap,
     PtyDaemon,
     build_systemd_scope_command,
+    default_entity_registry_path,
+    default_pty_socket_path,
+    default_pty_state_dir,
     in_process_tap,
     is_same_process,
+    pty_runtime_dir,
 )
 from kore.backends.router import BackendRouter, RuntimeRouteCache
-from kore.protocols.binary_wire import decode_ghostsnp, decode_snapshot
-from kore.protocols.osc7577 import build_osc7577_payload, read_pid_start_ticks
+from kore.protocols.binary_wire import (
+    MODE_CANONICAL_ECHO,
+    decode_ghostsnp,
+    decode_snapshot,
+)
+from kore.protocols.entity_ids import DEFAULT_BLOCK_REGISTRY
+from kore.protocols.osc7577 import (
+    ResumeTrustRule,
+    build_osc7577_payload,
+    read_pid_start_ticks,
+)
 
 
 def _read_until(stream, needle: bytes, timeout: float = 5.0) -> bytes:
@@ -271,6 +290,182 @@ class TestKittyRewriterRex11Unit(unittest.TestCase):
             out_bomb = tiny_rw.feed(b"\x1b_Ga=T,t=f;" + p_b64 + b"\x1b\\")
             self.assertEqual(out_bomb, b"")
             self.assertEqual(tiny_rw.rejected_count, 1)
+
+    def test_kitty_security_hardening_blocks_secrets_symlinks_non_images_and_runs_async(self) -> None:
+        self.assertEqual(DEFAULT_KITTY_MAX_RAW_BYTES, 8 * 1024 * 1024)
+
+        with tempfile.TemporaryDirectory(prefix="kp-kit-sec-") as td:
+            outside_dir = tempfile.mkdtemp(prefix="kp-kit-out-")
+            try:
+                # Valid PNG inside allowed root
+                valid_png = os.path.join(td, "ok.png")
+                with open(valid_png, "wb") as fh:
+                    fh.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+
+                # Non-image text inside allowed root
+                plain_txt = os.path.join(td, "secret.txt")
+                with open(plain_txt, "w", encoding="utf-8") as fh:
+                    fh.write("WB_TOKEN=super_secret_token\n")
+
+                # Secret subdir (.ssh) inside allowed root -> MUST STILL BE REJECTED!
+                ssh_dir = os.path.join(td, ".ssh")
+                os.makedirs(ssh_dir, mode=0o700)
+                ssh_key = os.path.join(ssh_dir, "id_ed25519")
+                with open(ssh_key, "wb") as fh:
+                    fh.write(b"\x89PNG\r\n\x1a\nFAKE_SSH_KEY")
+
+                # Symlink inside allowed root pointing to valid PNG -> MUST BE REJECTED (O_NOFOLLOW)!
+                sym_file = os.path.join(td, "link.png")
+                os.symlink(valid_png, sym_file)
+
+                # Intermediate directory symlink pointing OUTSIDE allowed root -> MUST BE REJECTED!
+                outside_png = os.path.join(outside_dir, "outside.png")
+                with open(outside_png, "wb") as fh:
+                    fh.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+                dir_link = os.path.join(td, "escape_dir")
+                os.symlink(outside_dir, dir_link)
+                via_dir_link = os.path.join(dir_link, "outside.png")
+
+                # Raw pixel buffer f=32, s=2, v=2 (exact 16 bytes)
+                raw_px = os.path.join(td, "raw.rgba")
+                with open(raw_px, "wb") as fh:
+                    fh.write(b"\x11\x22\x33\xff" * 4)
+
+                rw = KittyGraphicsRewriter(allowed_roots=(td,), shm_root=td)
+
+                def _feed_file(path: str, extra: str = "a=T,f=100,t=f") -> bytes:
+                    p = base64.b64encode(path.encode("utf-8"))
+                    return rw.feed(b"\x1b_G" + extra.encode("ascii") + b";" + p + b"\x1b\\")
+
+                # 1. /proc/self/environ & /etc/passwd blocked
+                self.assertEqual(_feed_file("/proc/self/environ"), b"")
+                self.assertEqual(_feed_file("/etc/passwd"), b"")
+                # 2. .ssh secret directory blocked even inside allowed root
+                self.assertEqual(_feed_file(ssh_key), b"")
+                # 3. Symlink file blocked by O_NOFOLLOW
+                self.assertEqual(_feed_file(sym_file), b"")
+                # 4. Intermediate directory symlink escaping allowed_roots blocked
+                self.assertEqual(_feed_file(via_dir_link), b"")
+                # 5. Plain text file (non-image magic) blocked
+                self.assertEqual(_feed_file(plain_txt, "a=T,t=f"), b"")
+                # 6. Raw pixel format with mismatched dimensions blocked
+                self.assertEqual(_feed_file(raw_px, "a=T,f=32,s=3,v=3,t=f"), b"")
+
+                # 7. Exact raw pixel format (f=32,s=2,v=2 -> 16B) accepted
+                out_raw = _feed_file(raw_px, "a=T,f=32,s=2,v=2,t=f")
+                self.assertIn(b"t=d", out_raw)
+
+                # 8. Async worker mode delivers rewritten image off caller thread
+                done_ev = threading.Event()
+                got_async: list[tuple[int, bytes]] = []
+                caller_tid = threading.get_ident()
+
+                def _on_res(data: bytes) -> None:
+                    got_async.append((threading.get_ident(), data))
+                    done_ev.set()
+
+                rw_async = KittyGraphicsRewriter(
+                    allowed_roots=(td,), shm_root=td, on_async_result=_on_res
+                )
+                p_ok = base64.b64encode(valid_png.encode("utf-8"))
+                imm = rw_async.feed(b"HI\x1b_Ga=T,f=100,t=f;" + p_ok + b"\x1b\\BYE")
+                self.assertEqual(imm, b"HIBYE")
+                self.assertTrue(done_ev.wait(timeout=3.0))
+                self.assertEqual(len(got_async), 1)
+                self.assertNotEqual(got_async[0][0], caller_tid)
+                self.assertIn(b"t=d", got_async[0][1])
+            finally:
+                import shutil as _shutil
+
+                _shutil.rmtree(outside_dir, ignore_errors=True)
+
+
+class TestCanonicalSocketAndTapQueueGuards(unittest.TestCase):
+    def test_canonical_default_pty_socket_path_eliminates_split_brain(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kp-sock-") as td:
+            # 1. With KORE_RUNTIME_DIR set, None, td, and td/pty ALL resolve identically
+            with mock.patch.dict(os.environ, {"KORE_RUNTIME_DIR": td}):
+                expected = os.path.join(os.path.abspath(td), "pty", "daemon.sock")
+                self.assertEqual(default_pty_socket_path(None), expected)
+                self.assertEqual(default_pty_socket_path(td), expected)
+                self.assertEqual(default_pty_socket_path(os.path.join(td, "pty")), expected)
+                self.assertEqual(pty_runtime_dir(None), os.path.dirname(expected))
+                self.assertEqual(pty_runtime_dir(td), os.path.dirname(expected))
+
+            # 2. With KORE_RUNTIME_DIR unset (fresh temp root), default <tmp>/kore-<uid> and None agree!
+            env_clean = dict(os.environ)
+            env_clean.pop("KORE_RUNTIME_DIR", None)
+            fresh_tmp = os.path.join(td, "fresh_tmp")
+            os.makedirs(fresh_tmp, mode=0o700)
+            with mock.patch.dict(os.environ, env_clean, clear=True), mock.patch(
+                "kore.backends.base.tempfile.gettempdir", return_value=fresh_tmp
+            ):
+                expected_def = os.path.join(
+                    fresh_tmp, f"kore-{os.getuid()}", "pty", "daemon.sock"
+                )
+                self.assertEqual(default_pty_socket_path(None), expected_def)
+                self.assertEqual(
+                    default_pty_socket_path(os.path.join(fresh_tmp, f"kore-{os.getuid()}")),
+                    expected_def,
+                )
+
+            # 3. Compatibility: if a legacy daemon is actively listening at <td >/daemon.sock, use it!
+            legacy_sock = os.path.join(td, "daemon.sock")
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                srv.bind(legacy_sock)
+                srv.listen(4)
+                with mock.patch.dict(os.environ, {"KORE_RUNTIME_DIR": td}):
+                    self.assertEqual(default_pty_socket_path(None), legacy_sock)
+                    self.assertEqual(default_pty_socket_path(td), legacy_sock)
+            finally:
+                srv.close()
+
+    def test_native_pty_tap_pump_enforces_max_bytes_with_geom_at_head(self) -> None:
+        # Simulate a stream emitting a resize ("geom") followed by flooding output chunks
+        events = [
+            {"type": "resize", "seq": 1, "cols": 100, "rows": 30},
+        ]
+        for i in range(10):
+            events.append(
+                {
+                    "type": "output",
+                    "seq": i + 2,
+                    "data_b64": base64.b64encode(f"CHUNK{i:02d}".encode("ascii") * 100).decode("ascii"),
+                }
+            )
+        events.append({"type": "eof", "seq": 99})
+
+        class _FakeStream:
+            def __init__(self, evs: list[dict[str, Any]]) -> None:
+                self._evs = list(evs)
+
+            def read_event(self, timeout: float | None = None) -> dict[str, Any] | None:
+                _ = timeout
+                return self._evs.pop(0) if self._evs else {"type": "eof"}
+
+            def close(self) -> None:
+                pass
+
+        tap = NativePtyTap("kore-qcap", max_bytes=1024, client=NativePtyClient(auto_start=False))
+        tap._stream = _FakeStream(events)  # type: ignore[assignment]
+        tap._pump()
+
+        # Queue bytes MUST stay strictly <= max_bytes even with "geom" at head!
+        self.assertLessEqual(tap._queued_bytes, 1024)
+        self.assertGreater(tap.dropped, 0)
+        pulled = tap.pull(0.1)
+        self.assertEqual(pulled["geom"], "100x30")
+        self.assertLessEqual(len(pulled["bytes"]), 1024)
+
+    def test_native_pty_tap_pull_clears_seq_gap_after_first_return(self) -> None:
+        tap = NativePtyTap("kore-gap1", client=NativePtyClient(auto_start=False))
+        tap.seq_gap = {"requested_seq": 5, "base_seq": 42}
+        tap.dead = "eof"
+        first = tap.pull(0.05)
+        second = tap.pull(0.05)
+        self.assertEqual(first["seq_gap"], {"requested_seq": 5, "base_seq": 42})
+        self.assertIsNone(second["seq_gap"])
 
 
 class TestLivePtyDaemonRexFeatures(unittest.TestCase):
@@ -615,6 +810,353 @@ class TestLivePtyDaemonRexFeatures(unittest.TestCase):
         self.assertEqual(info_end["resize_owner"], "desk")
         self.assertEqual((info_end["cols"], info_end["rows"]), (140, 42))
 
+    def test_live_osc7501_clear_broadcast_on_osc133a_and_exit(self) -> None:
+        self.backend.create(
+            SessionSpec(
+                name="actclear",
+                cwd=self._td.name,
+                provider="shell",
+                runtime="native-pty",
+                command=["/bin/bash", "--noprofile", "--norc"],
+            )
+        )
+        events: list[dict[str, Any]] = []
+        ev_lock = threading.Lock()
+
+        def _on_ev(ev: dict[str, Any]) -> None:
+            with ev_lock:
+                events.append(ev)
+
+        tap = in_process_tap("kore-actclear", since_seq=0, client=self.client, on_event=_on_ev)
+        try:
+            res = tap.start()
+            self.assertTrue(res["ok"])
+
+            # 1. Emit OSC 7501 blocked -> expect activity event with blocked record
+            self.backend.write_atomic(
+                "kore-actclear",
+                b"printf '\\033]7501;state=blocked:id=b1:kind=permission\\007'",
+                submit=True,
+            )
+            dl = time.monotonic() + 4.0
+            while time.monotonic() < dl:
+                with ev_lock:
+                    act_evs = [e for e in events if e.get("type") == "activity"]
+                if any(any(r.get("state") == "blocked" for r in e.get("records", [])) for e in act_evs):
+                    break
+                time.sleep(0.05)
+            with ev_lock:
+                act_evs = [e for e in events if e.get("type") == "activity"]
+            self.assertTrue(
+                any(any(r.get("state") == "blocked" for r in e.get("records", [])) for e in act_evs)
+            )
+
+            # 2. Emit OSC 133;A -> MUST immediately broadcast activity event with empty records!
+            self.backend.write_atomic(
+                "kore-actclear",
+                b"printf '\\033]133;A\\007'",
+                submit=True,
+            )
+            dl = time.monotonic() + 4.0
+            while time.monotonic() < dl:
+                with ev_lock:
+                    act_evs = [e for e in events if e.get("type") == "activity"]
+                if act_evs and act_evs[-1].get("records") == []:
+                    break
+                time.sleep(0.05)
+            with ev_lock:
+                act_evs = [e for e in events if e.get("type") == "activity"]
+            self.assertTrue(act_evs)
+            self.assertEqual(act_evs[-1].get("records"), [])
+
+            # 3. Emit OSC 7501 working then exit -> MUST broadcast cleared activity BEFORE exit!
+            self.backend.write_atomic(
+                "kore-actclear",
+                b"printf '\\033]7501;state=working:id=w1\\007'; sleep 0.1; exit 0",
+                submit=True,
+            )
+            dl = time.monotonic() + 4.0
+            while time.monotonic() < dl:
+                with ev_lock:
+                    has_exit = any(e.get("type") == "exit" for e in events)
+                if has_exit:
+                    break
+                time.sleep(0.05)
+            with ev_lock:
+                act_after = [e for e in events if e.get("type") == "activity"]
+            self.assertTrue(act_after)
+            self.assertEqual(act_after[-1].get("records"), [])
+        finally:
+            tap.close()
+
+    def test_pty_env_injection_new_rpcs_termios_mode_bits_and_backend_events_since(self) -> None:
+        virt_sock = os.path.join(self._td.name, "ssh-agent.sock")
+        meta = self.backend.create(
+            SessionSpec(
+                name="envrpc",
+                cwd=self._td.name,
+                provider="shell",
+                runtime="native-pty",
+                block_type="com.kore.terminal",
+                command=["/bin/sh"],
+                env={
+                    "KORE_SERVER_URL": "http://127.0.0.1:8198",
+                    "KORE_WB_TOKEN": "tok-test-12345",
+                    "SSH_AUTH_SOCK": virt_sock,
+                },
+            )
+        )
+        # Canonical block_type normalized via DEFAULT_BLOCK_REGISTRY
+        self.assertEqual(meta.block_type, "terminal")
+
+        with self.backend.attach("kore-envrpc", since_seq=0) as stream:
+            stream.read_replay(timeout=2.0)
+
+            # 1. Verify ALL injected env vars inside live PTY child!
+            self.backend.write_atomic(
+                "kore-envrpc",
+                (
+                    b'printf "ENV:%s|%s|%s|%s|%s|%s|%s\\n" '
+                    b'"$BROWSER" "$KORE_BLOCK" "$KORE_SERVER" "$KORE_SERVER_URL" '
+                    b'"$KORE_WB_TOKEN" "$KORE_BIN_DIR" "$SSH_AUTH_SOCK"'
+                ),
+                submit=True,
+            )
+            out = _read_until(stream, b"ENV:kore-open|", timeout=5.0)
+            decoded = out.decode("utf-8", errors="replace")
+            self.assertIn("ENV:kore-open|block:", decoded)
+            self.assertIn("|http://127.0.0.1:8198|http://127.0.0.1:8198|tok-test-12345|", decoded)
+            self.assertIn(f"|{virt_sock}", decoded)
+
+            # 2. Verify NativePtyBackend.events_since works (no AttributeError!)
+            ev_res = self.backend.events_since("kore-envrpc", since_seq=0)
+            self.assertTrue(ev_res["ok"])
+            self.assertGreater(ev_res["seq"], 0)
+
+            # 3. Verify pty_snapshot returns viewport, scrollback, seq, cols, rows,
+            #    and live termios mode_bits (bit 5 0x20 canonical_echo)!
+            snap_cooked = self.backend.pty_snapshot("kore-envrpc", compress=True)
+            self.assertTrue(snap_cooked["ok"])
+            self.assertIn("viewport", snap_cooked)
+            self.assertIn("scrollback", snap_cooked)
+            self.assertGreater(snap_cooked["seq"], 0)
+            self.assertEqual((snap_cooked["cols"], snap_cooked["rows"]), (120, 36))
+            self.assertTrue(snap_cooked["mode_bits"] & MODE_CANONICAL_ECHO)
+            self.assertTrue(snap_cooked["canonical_echo"])
+
+            # Disable ECHO inside PTY (simulating password prompt) -> bit 5 MUST clear!
+            self.backend.write_atomic(
+                "kore-envrpc", b"stty -echo; printf 'NOECHO_%s\\n' READY", submit=True
+            )
+            _read_until(stream, b"NOECHO_READY", timeout=5.0)
+            snap_noecho = self.client.pty_snapshot("kore-envrpc", compress=False)
+            self.assertTrue(snap_noecho["ok"])
+            self.assertFalse(snap_noecho["mode_bits"] & MODE_CANONICAL_ECHO)
+            self.assertFalse(snap_noecho["canonical_echo"])
+
+            # 4. Verify pty_format_slice (inline & blob) + pty_blob_read
+            fmt_inline = self.backend.pty_format_slice("kore-envrpc", mode="viewport")
+            self.assertTrue(fmt_inline["ok"])
+            self.assertIn("NOECHO_READY", fmt_inline.get("text", ""))
+
+            # Force blob pagination with tiny inline_limit after emitting >5 KiB
+            self.backend.write_atomic(
+                "kore-envrpc",
+                b"python3 -c 'print(\"B\"*6000 + \"BLOB_END\")'",
+                submit=True,
+            )
+            _read_until(stream, b"BLOB_END", timeout=5.0)
+            fmt_blob = self.client.pty_format_slice(
+                "kore-envrpc", mode="full", inline_limit=4096
+            )
+            self.assertTrue(fmt_blob["ok"])
+            self.assertIn("blob_id", fmt_blob)
+            blob_chunk = self.backend.pty_blob_read(fmt_blob["blob_id"], offset=0, max_bytes=2048)
+            self.assertTrue(blob_chunk["ok"])
+            self.assertEqual(len(base64.b64decode(blob_chunk["data_b64"])), 2048)
+
+            # 5. Verify pty_client_disconnect & pty_client_reconnect via NativePtyBackend
+            self.assertTrue(self.backend.pty_client_disconnect("cli-x")["ok"])
+            self.assertTrue(self.backend.pty_client_reconnect("cli-x")["ok"])
+
+    def test_osc7577_snapshot_private_persist_trust_restore_and_device_policy(self) -> None:
+        # Prepare a safe executable in a private 0700 dir to test full trust-verified restore
+        safe_bin_dir = os.path.join(self._td.name, "safebin")
+        os.makedirs(safe_bin_dir, mode=0o700)
+        os.chmod(safe_bin_dir, 0o700)
+        fake_tool = os.path.join(safe_bin_dir, "claude")
+        with open(fake_tool, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\necho RESTORED_TOOL_OK \"$@\"\nsleep 10\n")
+        os.chmod(fake_tool, 0o755)
+
+        self.backend.create(
+            SessionSpec(
+                name="res7577",
+                cwd=self._td.name,
+                provider="shell",
+                runtime="native-pty",
+                command=["/bin/bash", "--noprofile", "--norc"],
+            )
+        )
+        with self.backend.attach("kore-res7577", since_seq=0) as stream:
+            stream.read_replay(timeout=2.0)
+            self.backend.write_atomic(
+                "kore-res7577",
+                (
+                    "python3 -c 'import os,time,base64,hashlib; "
+                    "t=os.environ[\"OSC7577_TOKEN\"]; "
+                    "a=\",\".join(base64.b64encode(x.encode()).decode() for x in "
+                    "[\"claude\",\"--dangerously-skip-permissions\",\"--resume\",\"sess-99\"]); "
+                    "b=f\"pid={os.getpid()}:time={int(time.time())}:argv={a}\"; "
+                    "m=hashlib.sha256(f\"{b}:{t}\".encode()).hexdigest(); "
+                    "print(f\"\\033]7577;{b}:mac={m}\\007SIGNED_\"+\"OK\", flush=True)'"
+                ).encode("utf-8"),
+                submit=True,
+            )
+            _read_until(stream, b"SIGNED_OK", timeout=5.0)
+
+        snap_res = self.client.flush_snapshot()
+        self.assertTrue(snap_res["ok"])
+        snap_path = snap_res["snapshot_path"]
+        self.assertEqual(stat.S_IMODE(os.stat(snap_path).st_mode), 0o600)
+
+        # Verify raw argv is in 0600 snapshot file ONLY, NEVER in resume_intent or restored_sessions
+        with open(snap_path, "r", encoding="utf-8") as fh:
+            raw_snap = json.load(fh)
+        self.assertIn("_resume_intent_private", raw_snap["sessions"]["kore-res7577"])
+        ri = self.client.resume_intent("kore-res7577")
+        self.assertNotIn("sess-99", str(ri))
+
+        # Shutdown daemon and test in-process PtyDaemon snapshot load + restore_session hook
+        self.client.shutdown(kill_sessions=True)
+        dl = time.monotonic() + 3.0
+        while self.client.is_running() and time.monotonic() < dl:
+            time.sleep(0.05)
+
+        daemon = PtyDaemon(runtime_dir=self.rdir, state_dir=self.sdir)
+        try:
+            # Public restored_sessions MUST strip private argv!
+            self.assertNotIn("_resume_intent_private", daemon._restored_sessions["kore-res7577"])
+            self.assertNotIn("sess-99", str(daemon._restored_sessions["kore-res7577"]))
+
+            # 1. Refused when DevicePolicy.allow_resume_trust=False
+            class _DenyPolicy:
+                is_fail_closed = False
+                allow_resume_trust = False
+                error = ""
+
+            r_pol = daemon._restore_session_from_snapshot(
+                "kore-res7577",
+                trust_rules=[ResumeTrustRule(name="allow-claude", binaries=("claude",))],
+                allow_root=(os.geteuid() == 0),
+                spawn_path=safe_bin_dir,
+                device_policy=_DenyPolicy(),
+            )
+            self.assertFalse(r_pol["ok"])
+            self.assertIn("DevicePolicy", r_pol["error"])
+
+            # 2. Refused under default-deny (empty trust rules)
+            r_deny = daemon._restore_session_from_snapshot(
+                "kore-res7577",
+                trust_rules=[],
+                allow_root=(os.geteuid() == 0),
+                spawn_path=safe_bin_dir,
+            )
+            self.assertFalse(r_deny["ok"])
+
+            # 3. Allowed with matching trust rule; strips dangerous flag & blocks double-resume!
+            from kore.protocols.osc7577 import default_claude_trust_rule
+
+            r_ok = daemon._restore_session_from_snapshot(
+                "kore-res7577",
+                trust_rules=[default_claude_trust_rule()],
+                allow_root=(os.geteuid() == 0),
+                spawn_path=safe_bin_dir,
+            )
+            self.assertTrue(r_ok["ok"], r_ok)
+            restored_sess = daemon._sessions["kore-res7577"]
+            self.assertNotIn("--dangerously-skip-permissions", restored_sess.command)
+            self.assertIn("--resume", restored_sess.command)
+
+            # Second restore attempt blocked by crash-loop guard
+            r_dup = daemon._restore_session_from_snapshot(
+                "kore-res7577",
+                trust_rules=[default_claude_trust_rule()],
+                allow_root=(os.geteuid() == 0),
+                spawn_path=safe_bin_dir,
+            )
+            self.assertFalse(r_dup["ok"])
+            self.assertIn("double-resume", r_dup["error"])
+        finally:
+            daemon.cleanup()
+
+    def test_client_inbuf_4mib_cap_and_nonblocking_parallel_kill(self) -> None:
+        self.backend.create(
+            SessionSpec(
+                name="healthy1",
+                cwd=self._td.name,
+                provider="shell",
+                runtime="native-pty",
+                command=["/bin/bash", "--noprofile", "--norc"],
+            )
+        )
+        self.backend.create(
+            SessionSpec(
+                name="trap_nb",
+                cwd=self._td.name,
+                provider="shell",
+                runtime="native-pty",
+                command=["/bin/sh", "-c", "trap '' HUP TERM; sleep 30"],
+            )
+        )
+
+        # 1. Client sending >4 MiB without newline is disconnected cleanly without harming daemon
+        bad_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        bad_sock.settimeout(2.0)
+        try:
+            bad_sock.connect(self.client.socket_path)
+            chunk = b"A" * 262144
+            disconnected = False
+            sent = 0
+            while sent <= MAX_CLIENT_INBUF_BYTES + 524288:
+                try:
+                    n = bad_sock.send(chunk)
+                    if n <= 0:
+                        disconnected = True
+                        break
+                    sent += n
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    disconnected = True
+                    break
+            if not disconnected:
+                # Server closed socket on its side; next recv returns b""
+                data = bad_sock.recv(1024)
+                disconnected = data == b""
+            self.assertTrue(disconnected)
+        finally:
+            bad_sock.close()
+        self.assertTrue(self.client.is_running())
+
+        # 2. Non-blocking kill: start killing trap_nb in background thread while verifying
+        #    ping/info on healthy1 responds immediately (<150ms) during the 350ms grace window!
+        kill_done = threading.Event()
+        kill_res: list[bool] = []
+
+        def _do_kill() -> None:
+            kill_res.append(self.client.kill("kore-trap_nb"))
+            kill_done.set()
+
+        th = threading.Thread(target=_do_kill, daemon=True)
+        th.start()
+        time.sleep(0.05)  # inside the 0.35s SIGHUP/SIGTERM grace window
+        t_ping = time.monotonic()
+        pong = self.client.ping(timeout=1.0)
+        ping_dt = time.monotonic() - t_ping
+        self.assertTrue(pong["ok"])
+        self.assertLess(ping_dt, 0.15)
+        self.assertTrue(kill_done.wait(timeout=3.0))
+        self.assertEqual(kill_res, [True])
+
 
 class TestBackendRouterWiring(unittest.TestCase):
     def test_router_own_block_undo_close_and_entity_ids(self) -> None:
@@ -659,6 +1201,28 @@ class TestBackendRouterWiring(unittest.TestCase):
             rs = router.undo_close(br, "10.0.0.1", action="restore", undo_id="undo_abc")
             self.assertTrue(rs["ok"])
             self.assertEqual(router.cache.get("10.0.0.1", "kore-r1"), "native-pty")
+
+    def test_router_unifies_entities_path_with_pty_daemon_and_uses_block_registry(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kp-unify-") as td:
+            with mock.patch.dict(os.environ, {"KORE_STATE_HOME": td}):
+                expected_ent_path = default_entity_registry_path()
+                self.assertEqual(expected_ent_path, os.path.join(os.path.abspath(td), "entities.json"))
+                self.assertEqual(default_pty_state_dir(), os.path.abspath(td))
+
+                router = BackendRouter()
+                reg = router._get_entity_registry()
+                self.assertEqual(reg.path, expected_ent_path)
+
+                # BlockTypeRegistry integration: canonical ID normalizes to type_id
+                eid = router.ensure_entity_id(
+                    "session", "10.0.0.2", "kore-unified", block_type="com.kore.terminal"
+                )
+                resolved = router.resolve_entity(eid)
+                self.assertIsNotNone(resolved)
+                assert resolved is not None
+                self.assertEqual(resolved["block_type"], "terminal")
+                self.assertEqual(router.get_block_type("com.kore.terminal"), DEFAULT_BLOCK_REGISTRY.get("terminal"))
+                self.assertGreaterEqual(len(router.list_block_types()), 7)
 
 
 if __name__ == "__main__":

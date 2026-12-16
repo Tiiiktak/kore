@@ -132,6 +132,28 @@ export const GHOSTSNP_TAG_VIEWPORT = 1
 export const GHOSTSNP_TAG_SCROLLBACK = 2
 export const GHOSTSNP_TAG_MODES = 3
 export const GHOSTSNP_TAG_FINISH = 6
+export const MAX_DECOMPRESSED_BYTES = 32 * 1024 * 1024 // 32 MiB decompression bomb guard
+
+// Standard IEEE 802.3 CRC32 table matching Python zlib.crc32(data) & 0xFFFFFFFF
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256)
+  for (let i = 0; i < 256; i++) {
+    let c = i
+    for (let j = 0; j < 8; j++) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+    }
+    table[i] = c >>> 0
+  }
+  return table
+})()
+
+export function crc32(data: Uint8Array): number {
+  let crc = 0xffffffff
+  for (let i = 0; i < data.byteLength; i++) {
+    crc = CRC32_TABLE[(crc ^ data[i]) & 0xff] ^ (crc >>> 8)
+  }
+  return (crc ^ 0xffffffff) >>> 0
+}
 
 function hasGhostsnpMagic(buf: Uint8Array): boolean {
   if (buf.byteLength < GHOSTSNP_MAGIC.length) return false
@@ -162,18 +184,21 @@ function scanGhostsnpTlv(buf: Uint8Array): RawGhostsnpParts | null {
   let cy = 0
   let modeBits = SNAPSHOT_MODE_CURSOR_VISIBLE
   let compressed = false
+  let finished = false
   const viewportParts: Uint8Array[] = []
   const scrollbackParts: Uint8Array[] = []
 
   // TLV records: [u8 tag][u32 len BE][val]
   while (off + 5 <= buf.byteLength) {
+    const tagStart = off
     const tag = view.getUint8(off)
     const len = view.getUint32(off + 1, false)
     off += 5
-    if (off + len > buf.byteLength) break
+    if (off + len > buf.byteLength) return null
     const val = buf.subarray(off, off + len)
     off += len
-    if (tag === GHOSTSNP_TAG_MODES && len >= 10) {
+    if (tag === GHOSTSNP_TAG_MODES) {
+      if (len < 10) return null
       // Tag 3: 10-byte !HHHHBB (cols, rows, cx, cy, mode_bits, comp_flag)
       const v = new DataView(val.buffer, val.byteOffset, val.byteLength)
       cols = v.getUint16(0, false)
@@ -187,10 +212,17 @@ function scanGhostsnpTlv(buf: Uint8Array): RawGhostsnpParts | null {
     } else if (tag === GHOSTSNP_TAG_SCROLLBACK) {
       scrollbackParts.push(val)
     } else if (tag === GHOSTSNP_TAG_FINISH) {
-      // Tag 6: FINISH + CRC32
+      // Tag 6: FINISH + 4-byte big-endian CRC32 over all preceding bytes [0 .. tagStart)
+      if (len !== 4) return null
+      const expectedCrc = new DataView(val.buffer, val.byteOffset, val.byteLength).getUint32(0, false)
+      const actualCrc = crc32(buf.subarray(0, tagStart))
+      if (actualCrc !== expectedCrc) return null
+      finished = true
       break
     }
   }
+
+  if (!finished) return null
 
   return {
     cols: Math.max(2, cols),
@@ -209,14 +241,17 @@ function parseGhostsnpTlvSync(buf: Uint8Array): DecodedSnapshot | null {
   if (!parts) return null
   // Compressed tag 1/2 payloads require async zlib inflation via decodeSnapshot()
   if (parts.compressed) return null
+  const viewport = concatBytes(parts.viewportParts)
+  const scrollback = concatBytes(parts.scrollbackParts)
+  if (viewport.byteLength + scrollback.byteLength > MAX_DECOMPRESSED_BYTES) return null
   return {
     cols: parts.cols,
     rows: parts.rows,
     cx: parts.cx,
     cy: parts.cy,
     modeBits: parts.modeBits,
-    viewport: concatBytes(parts.viewportParts),
-    scrollback: concatBytes(parts.scrollbackParts),
+    viewport,
+    scrollback,
     compressed: false,
     format: 'ghostsnp',
   }
@@ -228,29 +263,41 @@ async function parseGhostsnpTlvAsync(buf: Uint8Array): Promise<DecodedSnapshot |
   let vpParts = parts.viewportParts
   let sbParts = parts.scrollbackParts
   if (parts.compressed) {
+    let remaining = MAX_DECOMPRESSED_BYTES
     const inflatedVp: Uint8Array[] = []
-    for (const chunk of vpParts) {
-      const dec = await inflateZlib(chunk)
-      if (!dec) return null
-      inflatedVp.push(dec)
+    try {
+      for (const chunk of vpParts) {
+        const dec = await inflateZlib(chunk, remaining)
+        if (!dec) return null
+        remaining -= dec.byteLength
+        if (remaining < 0) return null
+        inflatedVp.push(dec)
+      }
+      const inflatedSb: Uint8Array[] = []
+      for (const chunk of sbParts) {
+        const dec = await inflateZlib(chunk, remaining)
+        if (!dec) return null
+        remaining -= dec.byteLength
+        if (remaining < 0) return null
+        inflatedSb.push(dec)
+      }
+      vpParts = inflatedVp
+      sbParts = inflatedSb
+    } catch {
+      return null
     }
-    const inflatedSb: Uint8Array[] = []
-    for (const chunk of sbParts) {
-      const dec = await inflateZlib(chunk)
-      if (!dec) return null
-      inflatedSb.push(dec)
-    }
-    vpParts = inflatedVp
-    sbParts = inflatedSb
   }
+  const viewport = concatBytes(vpParts)
+  const scrollback = concatBytes(sbParts)
+  if (viewport.byteLength + scrollback.byteLength > MAX_DECOMPRESSED_BYTES) return null
   return {
     cols: parts.cols,
     rows: parts.rows,
     cx: parts.cx,
     cy: parts.cy,
     modeBits: parts.modeBits,
-    viewport: concatBytes(vpParts),
-    scrollback: concatBytes(sbParts),
+    viewport,
+    scrollback,
     compressed: parts.compressed,
     format: 'ghostsnp',
   }
@@ -306,25 +353,55 @@ function parseKoreSnapshotBody(body: Uint8Array, compressed: boolean): DecodedSn
   }
 }
 
-async function inflateZlib(data: Uint8Array): Promise<Uint8Array | null> {
+export async function inflateZlib(
+  data: Uint8Array,
+  maxBytes: number = MAX_DECOMPRESSED_BYTES,
+): Promise<Uint8Array | null> {
   if (typeof DecompressionStream !== 'function') return null
+  const limit = Math.max(0, maxBytes)
+  const ds = new DecompressionStream('deflate')
+  const writer = ds.writable.getWriter()
+  const reader = ds.readable.getReader()
+  const copy = new Uint8Array(data.byteLength)
+  copy.set(data)
+
+  // Write concurrently while draining readable so large streams cannot deadlock on backpressure
+  const writePromise = writer
+    .write(copy)
+    .then(() => writer.close())
+    .catch(() => {
+      /* handled via reader error or abort */
+    })
+
+  const chunks: Uint8Array[] = []
+  let total = 0
   try {
-    const ds = new DecompressionStream('deflate')
-    const writer = ds.writable.getWriter()
-    const copy = new Uint8Array(data.byteLength)
-    copy.set(data)
-    await writer.write(copy)
-    await writer.close()
-    const reader = ds.readable.getReader()
-    const chunks: Uint8Array[] = []
     for (;;) {
       const { value, done } = await reader.read()
       if (done) break
-      if (value) chunks.push(value)
+      if (value) {
+        total += value.byteLength
+        if (total > limit) {
+          await reader.cancel('decompressed size limit exceeded').catch(() => {})
+          await writer.abort('decompressed size limit exceeded').catch(() => {})
+          throw new RangeError(`inflateZlib output exceeded limit (${limit} bytes)`)
+        }
+        chunks.push(value)
+      }
     }
+    await writePromise
     return concatBytes(chunks)
-  } catch {
-    return null
+  } finally {
+    try {
+      reader.releaseLock()
+    } catch {
+      /* ignore */
+    }
+    try {
+      writer.releaseLock()
+    } catch {
+      /* ignore */
+    }
   }
 }
 
@@ -342,10 +419,14 @@ export async function decodeSnapshot(payload: Uint8Array): Promise<DecodedSnapsh
   const flags = payload[0]
   const body = payload.subarray(1)
   if ((flags & SNAPSHOT_FLAG_ZLIB) !== 0) {
-    const inflated = await inflateZlib(body)
-    if (!inflated) return null
-    if (hasGhostsnpMagic(inflated)) return parseGhostsnpTlvAsync(inflated)
-    return parseKoreSnapshotBody(inflated, true)
+    try {
+      const inflated = await inflateZlib(body, MAX_DECOMPRESSED_BYTES)
+      if (!inflated) return null
+      if (hasGhostsnpMagic(inflated)) return parseGhostsnpTlvAsync(inflated)
+      return parseKoreSnapshotBody(inflated, true)
+    } catch {
+      return null
+    }
   }
   return parseKoreSnapshotBody(body, false)
 }

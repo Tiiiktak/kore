@@ -33,6 +33,7 @@ import { activityStore, type BusyCloseItem } from '@/lib/activity'
 import {
   kUndoCloseRestore,
   kUndoCloseSoftClose,
+  safeHttpUrl,
   type LayoutSyncPayload,
 } from '@/lib/api'
 import { keybindingsStore, RESIZE_KEY_MODE } from '@/lib/keybindings'
@@ -50,11 +51,17 @@ import { effectiveState, seenStore, useSeenVersion } from '@/lib/seen'
 import { openLaunch, openSettings, setUi, useUi } from '@/lib/ui'
 import { cn } from '@/lib/utils'
 
-function isEditableOrTerminalTarget(target: EventTarget | null): boolean {
+function isTerminalTarget(target: EventTarget | null): boolean {
+  return target instanceof Element && Boolean(target.closest('.xterm'))
+}
+
+function isTextInputTarget(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false
+  // xterm renders an internal <textarea class="xterm-helper-textarea">; treat it as terminal, not a form input
+  if (target.closest('.xterm')) return false
   if (
     target.closest(
-      'input, textarea, select, [contenteditable=""], [contenteditable="true"], .xterm',
+      'input, textarea, select, [contenteditable=""], [contenteditable="true"]',
     )
   ) {
     return true
@@ -98,11 +105,21 @@ function Shell() {
   const [pathBrowserMode, setPathBrowserMode] = useState<'insert' | 'goto'>('insert')
   const [quickLookTarget, setQuickLookTarget] = useState<QuickLookTarget | null>(null)
   const [hostManagerOpen, setHostManagerOpen] = useState(false)
-  const [busyCloseState, setBusyCloseState] = useState<{
-    groupId: string
-    title: string
-    items: BusyCloseItem[]
-  } | null>(null)
+  const [busyCloseState, setBusyCloseState] = useState<
+    | {
+        kind: 'group'
+        groupId: string
+        title: string
+        items: BusyCloseItem[]
+      }
+    | {
+        kind: 'workspace'
+        workspaceId: string
+        title: string
+        items: BusyCloseItem[]
+      }
+    | null
+  >(null)
   const [altHeld, setAltHeld] = useState(false)
   const [hoverChromeOpen, setHoverChromeOpen] = useState(false)
   const [peekChrome, setPeekChrome] = useState(false)
@@ -171,14 +188,17 @@ function Shell() {
     activityStore.setJumpHandler(jumpToSessionKey)
   }, [jumpToSessionKey])
 
-  // Perform close group (with optional soft-close into server Undo-Close grace window)
-  const executeCloseGroup = useCallback(
-    (groupId: string) => {
-      const s = paneStore.get()
-      const g = s.groups[groupId]
-      const tab = g?.activeTabId ? s.tabs[g.activeTabId] : null
+  // Soft-close session tabs into server Undo-Close grace window and protect ephemeral PTYs from immediate `stop`
+  const softCloseSessionTabs = useCallback(
+    (tabs: Array<{ node_ip: string; name: string }>) => {
       const graceSecs = rexTermSettings.undoableForSecsGet()
-      if (tab && (tab.kind === 'terminal' || tab.kind === 'chat') && graceSecs > 0) {
+      if (graceSecs <= 0 || tabs.length === 0) return
+      const seen = new Set<string>()
+      for (const tab of tabs) {
+        const key = `${tab.node_ip}/${tab.name}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        paneStore.markUndoProtected(tab.node_ip, tab.name, graceSecs)
         const sentWs = kwsSendControl({
           t: 'undo_close',
           action: 'close',
@@ -192,9 +212,47 @@ function Shell() {
             .catch(() => {})
         }
       }
-      paneStore.closeGroup(groupId)
     },
     [],
+  )
+
+  // Perform close group (with optional soft-close into server Undo-Close grace window)
+  const executeCloseGroup = useCallback(
+    (groupId: string) => {
+      const s = paneStore.get()
+      const g = s.groups[groupId]
+      if (!g) return
+      const sessionTabs: Array<{ node_ip: string; name: string }> = []
+      for (const tid of g.tabIds) {
+        const t = s.tabs[tid]
+        if (t && (t.kind === 'terminal' || t.kind === 'chat')) {
+          sessionTabs.push({ node_ip: t.node_ip, name: t.name })
+        }
+      }
+      softCloseSessionTabs(sessionTabs)
+      paneStore.closeGroup(groupId)
+    },
+    [softCloseSessionTabs],
+  )
+
+  const executeCloseWorkspace = useCallback(
+    (workspaceId: string) => {
+      const s = paneStore.get()
+      const ws = s.workspaces[workspaceId]
+      if (!ws) return
+      const wsTabs = Object.values(
+        workspaceId === s.activeWorkspaceId ? s.tabs : ws.layout.tabs,
+      )
+      const sessionTabs: Array<{ node_ip: string; name: string }> = []
+      for (const t of wsTabs) {
+        if (t && (t.kind === 'terminal' || t.kind === 'chat')) {
+          sessionTabs.push({ node_ip: t.node_ip, name: t.name })
+        }
+      }
+      softCloseSessionTabs(sessionTabs)
+      paneStore.closeWorkspace(workspaceId)
+    },
+    [softCloseSessionTabs],
   )
 
   const requestCloseGroupWithGuard = useCallback(
@@ -212,6 +270,7 @@ function Shell() {
       const busyItems = activityStore.getBusyCloseItems(targets, rosterRef.current?.sessions || [])
       if (busyItems.length > 0) {
         setBusyCloseState({
+          kind: 'group',
           groupId,
           title: '关闭包含活跃任务的窗格？',
           items: busyItems,
@@ -221,6 +280,35 @@ function Shell() {
       executeCloseGroup(groupId)
     },
     [executeCloseGroup],
+  )
+
+  const requestCloseWorkspaceWithGuard = useCallback(
+    (workspaceId: string) => {
+      const s = paneStore.get()
+      const ws = s.workspaces[workspaceId]
+      if (!ws) return
+      const wsTabs = Object.values(
+        workspaceId === s.activeWorkspaceId ? s.tabs : ws.layout.tabs,
+      )
+      const targets: Array<{ node_ip: string; name: string; label?: string }> = []
+      for (const t of wsTabs) {
+        if (t && (t.kind === 'chat' || t.kind === 'terminal')) {
+          targets.push({ node_ip: t.node_ip, name: t.name, label: t.label || t.name })
+        }
+      }
+      const busyItems = activityStore.getBusyCloseItems(targets, rosterRef.current?.sessions || [])
+      if (busyItems.length > 0) {
+        setBusyCloseState({
+          kind: 'workspace',
+          workspaceId,
+          title: '关闭包含活跃任务的工作区？',
+          items: busyItems,
+        })
+        return
+      }
+      executeCloseWorkspace(workspaceId)
+    },
+    [executeCloseWorkspace],
   )
 
   const restoreLatestUndoable = useCallback(
@@ -240,6 +328,7 @@ function Shell() {
         if (!sentWs) {
           await kUndoCloseRestore(target.undo_id)
         }
+        paneStore.clearUndoProtected(target.node_ip, target.name)
         toast.success('已恢复关闭的活进程会话', {
           description: target.label || target.name,
         })
@@ -263,11 +352,20 @@ function Shell() {
     [refresh],
   )
 
-  // Quick Look trigger (⌘Y): preview selected file, browser URL, or highlighted text path/URL
+  // Quick Look trigger (⌘Y): preview selected file, browser URL, or highlighted terminal/DOM path/URL
   const triggerQuickLook = useCallback(() => {
-    const sel = typeof window !== 'undefined' ? window.getSelection()?.toString().trim() || '' : ''
-    if (sel && /^https?:\/\//i.test(sel)) {
-      setQuickLookTarget({ kind: 'url', url: sel })
+    const termSel =
+      typeof window !== 'undefined'
+        ? (
+            window as unknown as { __koreGetTermSelection?: () => string }
+          ).__koreGetTermSelection?.()?.trim() || ''
+        : ''
+    const domSel =
+      typeof window !== 'undefined' ? window.getSelection()?.toString().trim() || '' : ''
+    const sel = termSel || domSel
+    const safeSelUrl = safeHttpUrl(sel)
+    if (safeSelUrl) {
+      setQuickLookTarget({ kind: 'url', url: safeSelUrl })
       return
     }
     const activeTab = paneStore.activeTab()
@@ -284,8 +382,11 @@ function Shell() {
       return
     }
     if (activeTab?.kind === 'browser' && activeTab.url) {
-      setQuickLookTarget({ kind: 'url', url: activeTab.url })
-      return
+      const safeTabUrl = safeHttpUrl(activeTab.url)
+      if (safeTabUrl) {
+        setQuickLookTarget({ kind: 'url', url: safeTabUrl })
+        return
+      }
     }
     // Fallback: open Path Browser so user can pick a file to Quick Look
     setPathBrowserMode('insert')
@@ -332,18 +433,23 @@ function Shell() {
       const detail = (e as CustomEvent<{ groupId?: string }>).detail
       if (detail?.groupId) requestCloseGroupWithGuard(detail.groupId)
     }
+    const onRequestCloseWorkspace = (e: Event) => {
+      const detail = (e as CustomEvent<{ workspaceId?: string }>).detail
+      if (detail?.workspaceId) requestCloseWorkspaceWithGuard(detail.workspaceId)
+    }
     const onJumpSession = (e: Event) => {
       const detail = (e as CustomEvent<{ sessionKey?: string }>).detail
       if (detail?.sessionKey) jumpToSessionKey(detail.sessionKey)
     }
     const onOpenUrl = (e: Event) => {
       const detail = (e as CustomEvent<OpenUrlNotice>).detail
-      if (!detail?.url) return
+      const safeUrl = safeHttpUrl(detail?.url)
+      if (!safeUrl) return
       toast('远端程序请求打开链接 (kore-open)', {
-        description: detail.url,
+        description: safeUrl,
         action: {
           label: '打开',
-          onClick: () => window.open(detail.url, '_blank', 'noopener'),
+          onClick: () => window.open(safeUrl, '_blank', 'noopener,noreferrer'),
         },
         duration: 12_000,
       })
@@ -357,6 +463,7 @@ function Shell() {
     window.addEventListener('kore:open-host-manager', onHostManagerOpen)
     window.addEventListener('kore:undo-close-trigger', onUndoClose)
     window.addEventListener('kore:request-close-group', onRequestCloseGroup)
+    window.addEventListener('kore:request-close-workspace', onRequestCloseWorkspace)
     window.addEventListener('kore:jump-to-session', onJumpSession)
     window.addEventListener('kore:open-url', onOpenUrl)
     window.addEventListener('kore:open-shortcuts-dialog', onOpenShortcuts)
@@ -368,11 +475,12 @@ function Shell() {
       window.removeEventListener('kore:open-host-manager', onHostManagerOpen)
       window.removeEventListener('kore:undo-close-trigger', onUndoClose)
       window.removeEventListener('kore:request-close-group', onRequestCloseGroup)
+      window.removeEventListener('kore:request-close-workspace', onRequestCloseWorkspace)
       window.removeEventListener('kore:jump-to-session', onJumpSession)
       window.removeEventListener('kore:open-url', onOpenUrl)
       window.removeEventListener('kore:open-shortcuts-dialog', onOpenShortcuts)
     }
-  }, [jumpToSessionKey, requestCloseGroupWithGuard, restoreLatestUndoable])
+  }, [jumpToSessionKey, requestCloseGroupWithGuard, requestCloseWorkspaceWithGuard, restoreLatestUndoable])
 
   // Alt-hold workspace number keycaps (1..9) detector
   useEffect(() => {
@@ -573,7 +681,8 @@ function Shell() {
 
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing) return
-      const inEditable = isEditableOrTerminalTarget(e.target)
+      const inTextInput = isTextInputTarget(e.target)
+      const inTerminal = isTerminalTarget(e.target)
 
       // Alt+1..9 quick workspace switch (safe everywhere)
       if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
@@ -595,13 +704,13 @@ function Shell() {
       }
 
       // Bare `?` opens shortcuts cheatsheet outside inputs/xterm
-      if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key === '?' && !inEditable) {
+      if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key === '?' && !inTextInput && !inTerminal) {
         e.preventDefault()
         setShortcutsOpen((v) => !v)
         return
       }
 
-      const res = keybindingsStore.matchKeyEvent(e, inEditable)
+      const res = keybindingsStore.matchKeyEvent(e, inTextInput)
       if (!res.matched) return
 
       // Special guard for `term.find` (⌘F): only intercept if active tab is terminal;
@@ -612,6 +721,7 @@ function Shell() {
       }
 
       e.preventDefault()
+      e.stopPropagation()
       if (res.commandId) {
         executeCommand(res.commandId)
       }
@@ -754,7 +864,11 @@ function Shell() {
         items={busyCloseState?.items || []}
         onCancel={() => setBusyCloseState(null)}
         onConfirmClose={() => {
-          if (busyCloseState) executeCloseGroup(busyCloseState.groupId)
+          if (busyCloseState?.kind === 'group') {
+            executeCloseGroup(busyCloseState.groupId)
+          } else if (busyCloseState?.kind === 'workspace') {
+            executeCloseWorkspace(busyCloseState.workspaceId)
+          }
           setBusyCloseState(null)
         }}
         onJumpToItem={(item) => {
@@ -787,34 +901,36 @@ function Shell() {
       )}
 
       {/* Remote OAuth / open_url persistent action pill if present */}
-      {runtime.lastOpenUrl && (
-        <div className="fixed top-3 right-4 z-45 flex max-w-[380px] items-center gap-2 rounded-full border border-border/80 bg-popover/96 py-1.5 pr-2 pl-3 text-xs shadow-xl backdrop-blur-md">
-          <ExternalLink className="size-3.5 shrink-0 text-[var(--info)]" />
-          <span className="min-w-0 flex-1 truncate font-mono text-[11px]">
-            {runtime.lastOpenUrl.url}
-          </span>
-          <button
-            type="button"
-            onClick={() => {
-              if (runtime.lastOpenUrl) {
-                window.open(runtime.lastOpenUrl.url, '_blank', 'noopener')
+      {(() => {
+        const safeOpenUrl = safeHttpUrl(runtime.lastOpenUrl?.url)
+        if (!safeOpenUrl) return null
+        return (
+          <div className="fixed top-3 right-4 z-45 flex max-w-[380px] items-center gap-2 rounded-full border border-border/80 bg-popover/96 py-1.5 pr-2 pl-3 text-xs shadow-xl backdrop-blur-md">
+            <ExternalLink className="size-3.5 shrink-0 text-[var(--info)]" />
+            <span className="min-w-0 flex-1 truncate font-mono text-[11px]">
+              {safeOpenUrl}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                window.open(safeOpenUrl, '_blank', 'noopener,noreferrer')
                 clientRuntime.clearLastOpenUrl()
-              }
-            }}
-            className="rounded-full bg-[var(--info)] px-2.5 py-0.5 text-[11px] font-medium text-white"
-          >
-            打开
-          </button>
-          <button
-            type="button"
-            onClick={() => clientRuntime.clearLastOpenUrl()}
-            aria-label="关闭链接提示"
-            className="text-muted-foreground hover:text-foreground p-0.5"
-          >
-            <X className="size-3" />
-          </button>
-        </div>
-      )}
+              }}
+              className="rounded-full bg-[var(--info)] px-2.5 py-0.5 text-[11px] font-medium text-white"
+            >
+              打开
+            </button>
+            <button
+              type="button"
+              onClick={() => clientRuntime.clearLastOpenUrl()}
+              aria-label="关闭链接提示"
+              className="text-muted-foreground hover:text-foreground p-0.5"
+            >
+              <X className="size-3" />
+            </button>
+          </div>
+        )
+      })()}
     </>
   )
 
@@ -1031,7 +1147,7 @@ function Shell() {
               </div>
             </>
           ) : (
-            <TabGroupStage />
+            <TabGroupStage chromeVisible={chromeVisible} />
           )}
         </main>
       </div>

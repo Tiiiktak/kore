@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 from typing import Any
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -164,19 +165,96 @@ def _sh_local(node_ip: str, cmd: str, timeout: int = 30) -> dict[str, Any]:
         return {"stdout": "", "stderr": f"command timed out after {timeout}s", "rc": 124}
 
 
+def _resolve_reverse_proxy_url() -> str:
+    """Resolve the loopback internal reverse-agent proxy URL for subprocess callers.
+
+    Reads `KORE_REVERSE_PROXY_URL` first, then falls back to `<runtime_dir>/reverse_proxy.url`
+    written by `server.py`. Only accepts loopback `http://127.0.0.1:...`, `http://[::1]:...`,
+    or `http://localhost:...` URLs.
+    """
+    candidates: list[str] = []
+    env_url = os.environ.get("KORE_REVERSE_PROXY_URL", "").strip().rstrip("/")
+    if env_url:
+        candidates.append(env_url)
+    dirs: list[str] = []
+    for d in (
+        os.environ.get("KORE_RUNTIME_DIR", "").strip(),
+        os.path.dirname(os.path.abspath(KORE_AGENTS_FILE)) if KORE_AGENTS_FILE else "",
+        os.path.join(tempfile.gettempdir(), f"kore-{os.getuid()}"),
+    ):
+        if d:
+            ad = os.path.abspath(os.path.expanduser(d))
+            if ad not in dirs:
+                dirs.append(ad)
+    for d in dirs:
+        url_file = os.path.join(d, "reverse_proxy.url")
+        try:
+            with open(url_file, encoding="utf-8") as fh:
+                val = fh.read().strip().rstrip("/")
+            if val:
+                candidates.append(val)
+        except OSError:
+            continue
+    for cand in candidates:
+        low = cand.lower()
+        if low.startswith(("http://127.0.0.1:", "http://[::1]:", "http://localhost:")):
+            return cand
+    return ""
+
+
+def _is_reverse_node(node_ip: str, url: str = "") -> bool:
+    if str(url or "").strip().lower().startswith("reverse://"):
+        return True
+    rec = agents_load().get(node_ip)
+    if isinstance(rec, dict):
+        if str(rec.get("transport") or "").strip().lower() == "reverse_ws":
+            return True
+        if str(rec.get("agent_url") or "").strip().lower().startswith("reverse://"):
+            return True
+    return False
+
+
+def _reverse_proxy_post(
+    node_ip: str,
+    op: str,
+    body: dict[str, Any] | None = None,
+    timeout: float = 45.0,
+) -> Any:
+    validate_ip(node_ip)
+    proxy_url = _resolve_reverse_proxy_url()
+    if not proxy_url:
+        raise RuntimeError(
+            f"reverse agent {node_ip} is not connected in-process and KORE_REVERSE_PROXY_URL / "
+            f"reverse_proxy.url is unavailable"
+        )
+    return _http_pool().post_json(
+        proxy_url,
+        f"/_internal/reverse-agent/{node_ip}/{op}",
+        body or {},
+        token=KORE_AGENT_TOKEN,
+        timeout=timeout,
+    )
+
+
 def _sh_http(node_ip: str, cmd: str, timeout: int = 30) -> dict[str, Any]:
-    """Remote node command: prefers ReverseAgentHub if outbound-connected, else pooled HTTP/HTTPS /exec."""
+    """Remote node command: prefers ReverseAgentHub, else loopback reverse proxy, else pooled HTTP/HTTPS /exec."""
     validate_ip(node_ip)
     if is_node_suspended(node_ip):
         raise RuntimeError(f"node {node_ip} is explicitly suspended")
     hub = _get_reverse_hub()
-    if hub is not None and hub.has_node(node_ip):
+    if hub is not None and hub.get(node_ip) is not None:
         r = hub.rpc(node_ip, "exec", {"cmd": cmd, "timeout": timeout}, timeout=timeout + 15)
         if not isinstance(r, dict):
             raise RuntimeError(f"reverse agent {node_ip} /exec returned non-JSON-object: {r!r:.120}")
         return {"stdout": r.get("stdout", ""), "stderr": r.get("stderr", ""),
                 "rc": int(r.get("rc", 0))}
     url = resolve_agent_url(node_ip)
+    if _is_reverse_node(node_ip, url):
+        r = _reverse_proxy_post(node_ip, "exec", {"cmd": cmd, "timeout": timeout}, timeout + 15)
+        if not isinstance(r, dict):
+            raise RuntimeError(f"reverse proxy {node_ip} /exec returned non-JSON-object: {r!r:.120}")
+        return {"stdout": r.get("stdout", ""), "stderr": r.get("stderr", ""),
+                "rc": int(r.get("rc", 0))}
     r = _agent_post(url, "/exec", {"cmd": cmd, "timeout": timeout}, timeout + 15)
     if not isinstance(r, dict):
         raise RuntimeError(f"agent {url} /exec returned non-JSON-object: {r!r:.120}")
@@ -279,23 +357,73 @@ def node_runtime_call(
     timeout: int = 30,
 ) -> dict[str, Any]:
     """Invoke a per-node runtime op (chat/structured/native-pty/ports/upload) locally,
-    over ReverseAgentHub, or via pooled HTTP/HTTPS /runtime."""
+    over ReverseAgentHub, via loopback reverse proxy, or via pooled HTTP/HTTPS /runtime."""
     validate_ip(node_ip)
     if node_ip == _local_node_ip():
         return _load_node_runtime().dispatch(op, params or {})
     if is_node_suspended(node_ip):
         return {"ok": False, "error": f"node {node_ip} is explicitly suspended"}
     hub = _get_reverse_hub()
-    if hub is not None and hub.has_node(node_ip):
+    if hub is not None and hub.get(node_ip) is not None:
         r = hub.rpc(node_ip, "runtime", {"op": op, "params": params or {}}, timeout=timeout + 15)
         if not isinstance(r, dict):
             return {"ok": False, "error": f"reverse agent {node_ip} /runtime returned non-JSON-object"}
         return r
     url = resolve_agent_url(node_ip)
+    if _is_reverse_node(node_ip, url):
+        r = _reverse_proxy_post(node_ip, "runtime", {"op": op, "params": params or {}}, timeout + 15)
+        if not isinstance(r, dict):
+            return {"ok": False, "error": f"reverse proxy {node_ip} /runtime returned non-JSON-object"}
+        return r
     r = _agent_post(url, "/runtime", {"op": op, "params": params or {}}, timeout + 15)
     if not isinstance(r, dict):
         return {"ok": False, "error": f"agent {url} /runtime returned non-JSON-object"}
     return r
+
+
+def node_ping(node_ip: str, timeout: float = 10.0) -> dict[str, Any]:
+    """Ping a node locally, over ReverseAgentHub, via loopback reverse proxy, or via HTTP /ping."""
+    validate_ip(node_ip)
+    if node_ip == _local_node_ip():
+        return {"ok": True, "node_ip": node_ip, "self": True}
+    if is_node_suspended(node_ip):
+        return {"ok": False, "error": f"node {node_ip} is explicitly suspended"}
+    hub = _get_reverse_hub()
+    if hub is not None and hub.get(node_ip) is not None:
+        conn = hub.get(node_ip)
+        return {"ok": True, "node_ip": node_ip, "transport": "reverse_ws",
+                **(conn.metadata() if conn is not None else {})}
+    url = resolve_agent_url(node_ip)
+    if _is_reverse_node(node_ip, url):
+        r = _reverse_proxy_post(node_ip, "ping", {}, timeout=timeout)
+        return r if isinstance(r, dict) else {"ok": False, "error": "invalid ping response"}
+    hdrs = {"Authorization": "Bearer " + KORE_AGENT_TOKEN} if KORE_AGENT_TOKEN else {}
+    status, _, data = _http_pool().request(url, "/ping", method="GET", headers=hdrs, timeout=timeout)
+    if status < 200 or status >= 300:
+        raise _load_multihost().AgentHttpError(status, "Error", data)
+    return json.loads(data.decode("utf-8"))
+
+
+def node_ports(node_ip: str, timeout: float = 15.0) -> dict[str, Any]:
+    """List listening ports on a node locally, over ReverseAgentHub, via reverse proxy, or HTTP /ports."""
+    validate_ip(node_ip)
+    if node_ip == _local_node_ip():
+        return _load_node_runtime().dispatch("ports_list", {})
+    if is_node_suspended(node_ip):
+        return {"ok": False, "error": f"node {node_ip} is explicitly suspended", "ports": []}
+    hub = _get_reverse_hub()
+    if hub is not None and hub.get(node_ip) is not None:
+        r = hub.rpc(node_ip, "ports", {}, timeout=timeout)
+        return r if isinstance(r, dict) else {"ok": False, "error": "invalid ports response", "ports": []}
+    url = resolve_agent_url(node_ip)
+    if _is_reverse_node(node_ip, url):
+        r = _reverse_proxy_post(node_ip, "ports", {}, timeout=timeout)
+        return r if isinstance(r, dict) else {"ok": False, "error": "invalid ports response", "ports": []}
+    hdrs = {"Authorization": "Bearer " + KORE_AGENT_TOKEN} if KORE_AGENT_TOKEN else {}
+    status, _, data = _http_pool().request(url, "/ports", method="GET", headers=hdrs, timeout=timeout)
+    if status < 200 or status >= 300:
+        raise _load_multihost().AgentHttpError(status, "Error", data)
+    return json.loads(data.decode("utf-8"))
 
 
 # ----------------------------------------------------------------- HTTP transport (REX-24)
@@ -340,7 +468,14 @@ def _agent_request(url: str, path: str, *, data: bytes | None = None,
 
 
 def _agent_post(url: str, path: str, body: dict[str, Any], timeout: float = 45.0) -> Any:
-    """POST a JSON body to an agent over the keep-alive pool and return parsed JSON."""
+    """POST a JSON body to an agent over the keep-alive pool (or reverse hub/proxy for reverse://)."""
+    if str(url or "").strip().lower().startswith("reverse://"):
+        ip = str(url).strip()[len("reverse://"):].split("/", 1)[0]
+        op = path.lstrip("/").split("/", 1)[0] or "exec"
+        hub = _get_reverse_hub()
+        if hub is not None and hub.get(ip) is not None:
+            return hub.rpc(ip, op, body, timeout=timeout)
+        return _reverse_proxy_post(ip, op, body, timeout=timeout)
     return _http_pool().post_json(
         url, path, body, token=KORE_AGENT_TOKEN, timeout=timeout
     )
@@ -949,10 +1084,15 @@ def job_map(force: bool = False) -> dict[str, dict[str, Any]]:
         rec = rev_map.get(ip) or reg.get(ip) or {}
         host = (socket.gethostname() if is_self
                 else str(rec.get("hostname") or ""))
+        is_rev = (
+            ip in rev_map
+            or str(rec.get("transport") or "").strip().lower() == "reverse_ws"
+            or str(rec.get("agent_url") or "").strip().lower().startswith("reverse://")
+        )
         out[ip] = {"job_name": "", "job_id": "", "user": "", "gpus": 0, "nnode": 0,
                    "status": "", "alive": True, "cpus": 0,
                    "self": is_self, "hostname": host,
-                   "transport": "local" if is_self else ("reverse_ws" if ip in rev_map else "http"),
+                   "transport": "local" if is_self else ("reverse_ws" if is_rev else "http"),
                    "server_id": str(rec.get("server_id") or ""),
                    "suspended": False,
                    "agent_started": rec.get("started_at") or rec.get("connected_at"),
@@ -972,6 +1112,43 @@ def kore_cluster() -> dict[str, Any]:
     jm = job_map()
     nodes = [{"node_ip": ip, **facts} for ip, facts in sorted(jm.items())]
     return {"ok": True, "node_count": len(nodes), "nodes": nodes}
+
+
+_entity_reg_lock = threading.Lock()
+_entity_reg_instance = None
+_entity_reg_path = ""
+
+
+def _stamp_session_entity(row: dict[str, Any], node_ip: str, full_name: str, runtime: str) -> None:
+    """Stamp canonical `entity_id` and `block_type` on cluster roster rows (REX-01)."""
+    global _entity_reg_instance, _entity_reg_path
+    bt_default = "chat" if runtime == "structured" else "terminal"
+    bt = str(row.get("block_type") or bt_default).strip().lower() or bt_default
+    try:
+        pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if pkg_parent not in sys.path:
+            sys.path.insert(0, pkg_parent)
+        from kore.protocols.entity_ids import (  # noqa: PLC0415
+            DEFAULT_BLOCK_REGISTRY,
+            EntityRegistry,
+        )
+        spec = DEFAULT_BLOCK_REGISTRY.get(bt)
+        row["block_type"] = spec.type_id if spec is not None else bt
+        if not row.get("entity_id"):
+            try:
+                from kore.backends.native_pty import default_entity_registry_path  # noqa: PLC0415
+                path = default_entity_registry_path()
+            except Exception:  # noqa: BLE001
+                rt = os.environ.get("KORE_RUNTIME_DIR") or os.path.join(tempfile.gettempdir(), f"kore-{os.getuid()}")
+                path = os.path.join(rt, "entities.json")
+            with _entity_reg_lock:
+                if _entity_reg_instance is None or _entity_reg_path != path:
+                    _entity_reg_instance = EntityRegistry(path)
+                    _entity_reg_path = path
+                reg_inst = _entity_reg_instance
+            row["entity_id"] = reg_inst.ensure("session", f"{node_ip}/{full_name}", block_type=row["block_type"])
+    except Exception:  # noqa: BLE001
+        row.setdefault("block_type", bt)
 
 
 def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str, Any]:
@@ -1185,6 +1362,7 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
                     entry["pane_id"] = resolved_pane_id
                 if with_summary:
                     entry["summary"] = summarize(ip, name)
+                _stamp_session_entity(entry, ip, name, "tmux")
                 sessions.append(entry)
 
         # Merge node-local Structured (ACP / Claude stream-json) and Native PTY sessions
@@ -1204,7 +1382,7 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
                     continue
                 seen_names.add(full)
                 reg_rec = reg.get(full) or {}
-                sessions.append({
+                s_row: dict[str, Any] = {
                     "name": full,
                     "node_ip": ip,
                     "job_name": facts.get("job_name", ""),
@@ -1223,7 +1401,13 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
                     "provider_session_id": str(sr.get("provider_session_id") or ""),
                     "has_transcript": True,
                     "chat_capable": True,
-                })
+                }
+                if sr.get("entity_id"):
+                    s_row["entity_id"] = str(sr["entity_id"])
+                if sr.get("block_type"):
+                    s_row["block_type"] = str(sr["block_type"])
+                _stamp_session_entity(s_row, ip, full, "structured")
+                sessions.append(s_row)
             pty_names_on_node: set[str] = set()
             for pr in extra.get("native_pty") or []:
                 pname = str(pr.get("name") or "").strip()
@@ -1268,6 +1452,11 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
                     "chat_capable": prov in ("claude", "agy", "codex", "acp"),
                     "ephemeral": is_ephemeral,
                 }
+                if pr.get("entity_id"):
+                    row_obj["entity_id"] = str(pr["entity_id"])
+                if pr.get("block_type"):
+                    row_obj["block_type"] = str(pr["block_type"])
+                _stamp_session_entity(row_obj, ip, full, "native-pty")
                 if summary_text:
                     row_obj["summary"] = summary_text
                 sessions.append(row_obj)
@@ -1403,6 +1592,7 @@ def kore_start(
     service_tier: str = "",
     sandbox: str = "",
     profile_id: str = "",
+    command: str | list[str] | None = None,
 ) -> dict[str, Any]:
     validate_ip(node_ip)
     name = norm_name(name)
@@ -1465,19 +1655,23 @@ def kore_start(
             }
 
         if runtime == "native-pty":
+            pty_params: dict[str, Any] = {
+                "name": name,
+                "provider": provider,
+                "cwd": target,
+                "role": role,
+                "view": view,
+                "resume_id": resume_id,
+                "ephemeral": bool(ephemeral),
+                "binary": clean_binary,
+                "extra_args": clean_args,
+                "env": clean_env,
+                "node_ip": node_ip,
+            }
+            if command:
+                pty_params["command"] = command
             try:
-                res = node_runtime_call(node_ip, "pty_create", {
-                    "name": name,
-                    "provider": provider,
-                    "cwd": target,
-                    "role": role,
-                    "view": view,
-                    "resume_id": resume_id,
-                    "ephemeral": bool(ephemeral),
-                    "binary": clean_binary,
-                    "extra_args": clean_args,
-                    "env": clean_env,
-                }, timeout=30)
+                res = node_runtime_call(node_ip, "pty_create", pty_params, timeout=30)
             except Exception as exc:  # noqa: BLE001
                 if _is_http_404(exc):
                     if provider == "shell":
@@ -1570,6 +1764,13 @@ def kore_start(
                 inner = f"cd {quote_path(target)} && {env_prefix}" + " ".join(shlex.quote(a) for a in clean_args)
             else:
                 inner = f"cd {quote_path(target)} && {env_prefix}acp"
+        elif command:
+            if isinstance(command, (list, tuple)):
+                cmd_str = " ".join(shlex.quote(str(x)) for x in command if str(x))
+            else:
+                cmd_str = str(command).strip()
+            if cmd_str:
+                inner = f"cd {quote_path(target)} && {env_prefix}{cmd_str}"
         elif clean_binary or clean_env:
             # Custom shell / CLI command with optional env vars
             if clean_binary:
@@ -1642,12 +1843,27 @@ def kore_send(node_ip: str, name: str, message: str, wait: bool = True, timeout:
                 "output": clean(last)}
 
 
+def _self_bridge_handle():
+    """Return a module/object handle for `default_router` even if `__name__` is absent from `sys.modules`."""
+    mod = sys.modules.get(__name__)
+    if mod is not None:
+        return mod
+    return types.SimpleNamespace(
+        node_runtime_call=node_runtime_call,
+        sh=sh,
+        has_session=has_session,
+        capture=capture,
+        send_keys=send_keys,
+        norm_name=norm_name,
+    )
+
+
 def kore_read(node_ip: str, name: str, lines: int = 120) -> dict[str, Any]:
     validate_ip(node_ip)
     name = norm_name(name)
     try:
         from kore.backends.router import default_router  # noqa: PLC0415
-        pty_res = default_router.read_pty(sys.modules[__name__], node_ip, name, lines=lines, ansi=False)
+        pty_res = default_router.read_pty(_self_bridge_handle(), node_ip, name, lines=lines, ansi=False)
         if pty_res is not None:
             st = "idle" if pty_res.get("status") == "running" else "dead"
             return {"ok": True, "name": name, "runtime": "native-pty", "state": st,
@@ -1688,10 +1904,19 @@ def kore_status(node_ip: str, name: str) -> dict[str, Any]:
                 for pr in extra.get("native_pty") or []:
                     pn = str(pr.get("name") or "")
                     if pn == name or (TMUX_PREFIX + pn) == name:
-                        st = "idle" if pr.get("status") == "running" else "dead"
-                        return {"ok": True, "name": name, "tmux": False, "runtime": "native-pty",
-                                "provider": pr.get("provider", "shell"), "claude": pr.get("provider") == "claude",
-                                "state": st}
+                        alive = bool(pr.get("alive")) if "alive" in pr else (pr.get("status") == "running")
+                        st = "idle" if alive else "dead"
+                        return {
+                            "ok": True,
+                            "name": name,
+                            "tmux": False,
+                            "runtime": "native-pty",
+                            "provider": pr.get("provider", "shell"),
+                            "claude": pr.get("provider") == "claude",
+                            "alive": alive,
+                            "exit_code": pr.get("exit_code"),
+                            "state": st,
+                        }
         except Exception:  # noqa: BLE001
             pass
         return {"ok": True, "name": name, "tmux": False, "claude": False, "state": "dead"}

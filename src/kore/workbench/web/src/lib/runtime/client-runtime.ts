@@ -18,6 +18,7 @@ import {
   kLayoutGet,
   kTunnelsList,
   kUndoCloseList,
+  safeHttpUrl,
   setKorePrefix,
   TOKEN,
   type ActivityRecord,
@@ -693,7 +694,7 @@ function handleControlFrame(rawFrame: ControlServerFrame | Record<string, unknow
     }
 
     case 'open_url': {
-      const url = typeof f.url === 'string' ? f.url : ''
+      const url = safeHttpUrl(typeof f.url === 'string' ? f.url : '')
       if (!url) return
       const notice: OpenUrlNotice = {
         url,

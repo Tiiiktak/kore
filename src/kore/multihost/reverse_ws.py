@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import collections
+import errno
 import hashlib
 import hmac
 import http.client
@@ -139,11 +140,15 @@ def is_valid_host_header(
     if local_hn and host in (local_hn, local_hn.split(".", 1)[0]):
         return True
     allowed: set[str] = set()
-    env_raw = os.environ.get("KORE_AGENT_ALLOWED_HOSTS", "")
-    for item in env_raw.split(","):
-        s = item.strip().lower()
-        if s:
-            allowed.add(s)
+    for env_key in ("KORE_AGENT_ALLOWED_HOSTS", "KORE_ALLOWED_HOSTS"):
+        env_raw = os.environ.get(env_key, "")
+        for item in env_raw.split(","):
+            s = item.strip().lower()
+            if s:
+                allowed.add(s)
+    ts_fqdn = (os.environ.get("KORE_TAILSCALE_FQDN") or "").strip().lower().rstrip(".")
+    if ts_fqdn:
+        allowed.add(ts_fqdn)
     if allowed_hosts:
         for item in allowed_hosts:
             s = str(item or "").strip().lower()
@@ -186,13 +191,49 @@ def ws_encode_frame(opcode: int, payload: bytes = b"", *, masked: bool = False, 
     return head + payload
 
 
-def _read_exact(reader: Any, n: int) -> bytes:
+def _set_sock_timeouts(
+    sock: socket.socket,
+    *,
+    rcv_timeout_s: float | None = None,
+    snd_timeout_s: float | None = None,
+    keepalive: bool = True,
+) -> None:
+    """Configure SO_KEEPALIVE, SO_RCVTIMEO, and SO_SNDTIMEO safely (best-effort across OSes)."""
+    if keepalive:
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        except OSError:
+            pass
+    for opt_name, val in (("SO_RCVTIMEO", rcv_timeout_s), ("SO_SNDTIMEO", snd_timeout_s)):
+        if val is None or val <= 0:
+            continue
+        opt = getattr(socket, opt_name, None)
+        if opt is None:
+            continue
+        sec = int(val)
+        usec = int((val - sec) * 1_000_000)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, opt, struct.pack("ll", sec, usec))
+        except (OSError, struct.error):
+            pass
+
+
+def _read_exact(reader: Any, n: int, *, allow_idle_timeout: bool = False) -> bytes:
     if n <= 0:
         return b""
     buf = bytearray()
     is_sock = hasattr(reader, "recv")
     while len(buf) < n:
-        chunk = reader.recv(n - len(buf)) if is_sock else reader.read(n - len(buf))
+        try:
+            chunk = reader.recv(n - len(buf)) if is_sock else reader.read(n - len(buf))
+        except (socket.timeout, TimeoutError):
+            if allow_idle_timeout and not buf:
+                raise socket.timeout("ws idle read timeout")
+            return b""
+        except OSError as exc:
+            if allow_idle_timeout and not buf and exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                raise socket.timeout("ws idle read timeout")
+            raise
         if not chunk:
             return b""
         buf.extend(chunk)
@@ -204,9 +245,10 @@ def ws_read_frame(
     *,
     expect_masked: bool,
     max_msg: int = _WS_MAX_MSG,
+    allow_idle_timeout: bool = False,
 ) -> tuple[bool, int, bytes] | None:
     """Read one RFC 6455 frame from a socket or buffered file object."""
-    h = _read_exact(reader, 2)
+    h = _read_exact(reader, 2, allow_idle_timeout=allow_idle_timeout)
     if len(h) < 2:
         return None
     b0, b1 = h[0], h[1]
@@ -281,9 +323,29 @@ class ReverseTunnelStream:
         if not data or self._closed:
             return
         try:
-            self._rx.put(data, timeout=5.0)
+            self._rx.put_nowait(data)
         except queue.Full:
-            self.close()
+            # Never block serve_loop or acquire _send_lock inline (prevents HOL blocking & deadlock)
+            self._close_from_reader()
+
+    def _close_from_reader(self) -> None:
+        with self._lock:
+            already = self._closed
+            self._closed = True
+        if not already:
+            self._conn._drop_tunnel(self.tun_id)
+            self._conn._send_json_async({"t": "tunnel_close", "tun_id": self.tun_id})
+        try:
+            self._rx.put_nowait(None)
+        except queue.Full:
+            try:
+                self._rx.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._rx.put_nowait(None)
+            except queue.Full:
+                pass
 
     def _feed_eof(self) -> None:
         with self._lock:
@@ -291,7 +353,14 @@ class ReverseTunnelStream:
         try:
             self._rx.put_nowait(None)
         except queue.Full:
-            pass
+            try:
+                self._rx.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._rx.put_nowait(None)
+            except queue.Full:
+                pass
 
     def read(self, size: int = 65536, *, timeout: float | None = 30.0) -> bytes:
         if self._buf:
@@ -340,20 +409,26 @@ class ReverseTunnelStream:
         self.write(data)
 
     def close(self) -> None:
-        already = False
         with self._lock:
             already = self._closed
             self._closed = True
         if not already:
+            self._conn._drop_tunnel(self.tun_id)
             try:
                 self._conn.send_json({"t": "tunnel_close", "tun_id": self.tun_id})
             except Exception:  # noqa: BLE001
                 pass
-            self._conn._drop_tunnel(self.tun_id)
         try:
             self._rx.put_nowait(None)
         except queue.Full:
-            pass
+            try:
+                self._rx.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._rx.put_nowait(None)
+            except queue.Full:
+                pass
 
     def __enter__(self) -> "ReverseTunnelStream":
         return self
@@ -380,11 +455,14 @@ class ReverseAgentConn:
         server_id: str = "",
         sessions: list[str] | None = None,
         hub: "ReverseAgentHub | None" = None,
+        rcv_timeout_s: float | None = None,
+        snd_timeout_s: float = 5.0,
     ) -> None:
         self.sock = sock
         self._rfile = rfile if rfile is not None else sock
         self._wfile = wfile
         self.node_ip = node_ip
+        self._registered_node_ip = ""
         self.hostname = hostname
         self.version = version
         self.server_id = server_id
@@ -392,6 +470,15 @@ class ReverseAgentConn:
         self.connected_at = time.time()
         self.last_seen = self.connected_at
         self._hub = hub
+        if rcv_timeout_s is None:
+            try:
+                rcv_timeout_s = float(os.environ.get("KORE_REVERSE_RCV_TIMEOUT_S", "30.0"))
+            except ValueError:
+                rcv_timeout_s = 30.0
+        self._rcv_timeout_s = max(0.05, float(rcv_timeout_s))
+        self._liveness_timeout_s = max(self._rcv_timeout_s * 2.5, self._rcv_timeout_s + 0.1)
+        self._snd_timeout_s = max(0.5, float(snd_timeout_s))
+        _set_sock_timeouts(self.sock, rcv_timeout_s=self._rcv_timeout_s, snd_timeout_s=self._snd_timeout_s)
 
         self._send_lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -399,6 +486,8 @@ class ReverseAgentConn:
         self._pending_rpc: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
         self._taps: dict[str, queue.Queue[tuple[str, int, str] | None]] = {}
         self._tunnels: dict[str, ReverseTunnelStream] = {}
+        self._rtunnels: dict[str, Callable[[ReverseTunnelStream], None]] = {}
+        self._pending_rtunnel_bind: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
         self._hello_ev = threading.Event()
         if node_ip:
             self._hello_ev.set()
@@ -437,6 +526,17 @@ class ReverseAgentConn:
     def send_json(self, obj: dict[str, Any]) -> bool:
         raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         return self._raw_send(ws_encode_frame(OP_TEXT, raw, masked=False))
+
+    def _send_json_async(self, obj: dict[str, Any]) -> None:
+        """Fire-and-forget send off the reader thread so serve_loop never blocks on _send_lock."""
+        if self._closed:
+            return
+        threading.Thread(target=self.send_json, args=(obj,), daemon=True).start()
+
+    def _raw_send_async(self, frame: bytes) -> None:
+        if self._closed:
+            return
+        threading.Thread(target=self._raw_send, args=(frame,), daemon=True).start()
 
     def send_ping(self, payload: bytes = b"kore") -> bool:
         return self._raw_send(ws_encode_frame(OP_PING, payload[:125], masked=False))
@@ -483,7 +583,8 @@ class ReverseAgentConn:
         pane: int | None = None,
         hist: int = 400,
         max_bytes: int = 262144,
-        idle_timeout: float = 10.0,
+        idle_timeout: float = 0.5,
+        stop_ev: threading.Event | None = None,
     ) -> Iterator[tuple[str, int, str]]:
         if self._closed:
             raise ConnectionError(f"reverse agent {self.node_ip} is closed")
@@ -508,15 +609,22 @@ class ReverseAgentConn:
                 self._taps.pop(stream_id, None)
             raise ConnectionError(f"failed to open reverse tap on {self.node_ip}")
 
+        poll_s = max(0.05, min(0.5, float(idle_timeout)))
+
         def _gen() -> Iterator[tuple[str, int, str]]:
             try:
                 while True:
+                    if stop_ev is not None and stop_ev.is_set():
+                        return
                     try:
-                        item = q.get(timeout=idle_timeout)
+                        item = q.get(timeout=poll_s)
                     except queue.Empty:
+                        if stop_ev is not None and stop_ev.is_set():
+                            return
                         if self._closed:
                             yield ("e", 0, "reverse agent disconnected")
                             return
+                        yield ("h", 0, "")
                         continue
                     if item is None:
                         return
@@ -530,6 +638,53 @@ class ReverseAgentConn:
                     self.send_json({"t": "tap_close", "stream_id": stream_id})
 
         return _gen()
+
+    def open_reverse_tcp_listener(
+        self,
+        bind_host: str,
+        bind_port: int,
+        *,
+        on_accept: Callable[[ReverseTunnelStream], None],
+        timeout: float = 10.0,
+    ) -> tuple[str, int]:
+        """Request the remote reverse agent to bind a TCP listener (`-R`) and forward accepted streams back."""
+        if self._closed:
+            raise ConnectionError(f"reverse agent {self.node_ip} is closed")
+        rtun_id = f"rtun_{secrets.token_hex(8)}"
+        ev = threading.Event()
+        holder: dict[str, Any] = {}
+        with self._state_lock:
+            if self._closed:
+                raise ConnectionError(f"reverse agent {self.node_ip} is closed")
+            self._rtunnels[rtun_id] = on_accept
+            self._pending_rtunnel_bind[rtun_id] = (ev, holder)
+        try:
+            ok = self.send_json({
+                "t": "rtunnel_bind",
+                "rtun_id": rtun_id,
+                "bind_host": bind_host or "127.0.0.1",
+                "bind_port": int(bind_port),
+            })
+            if not ok:
+                raise ConnectionError(f"failed to send rtunnel_bind to {self.node_ip}")
+            if not ev.wait(timeout):
+                raise TimeoutError(f"reverse -R listener bind timed out on {self.node_ip}")
+            if not holder.get("ok"):
+                raise OSError(str(holder.get("error") or "remote rtunnel_bind failed"))
+            return rtun_id, int(holder.get("bind_port") or bind_port)
+        except Exception:
+            with self._state_lock:
+                self._rtunnels.pop(rtun_id, None)
+            raise
+        finally:
+            with self._state_lock:
+                self._pending_rtunnel_bind.pop(rtun_id, None)
+
+    def close_reverse_tcp_listener(self, rtun_id: str) -> None:
+        with self._state_lock:
+            existed = self._rtunnels.pop(rtun_id, None) is not None
+        if existed and not self._closed:
+            self.send_json({"t": "rtunnel_unbind", "rtun_id": rtun_id})
 
     def open_tcp_tunnel(self, target_host: str, target_port: int, *, timeout: float = 10.0) -> ReverseTunnelStream:
         if self._closed:
@@ -557,21 +712,36 @@ class ReverseAgentConn:
             self._tunnels.pop(tun_id, None)
 
     def serve_loop(self) -> None:
-        """Blocking read loop for server-side `/ws/agent` connection."""
+        """Blocking read loop for server-side `/ws/agent` connection with NAT liveness probe."""
         frag_op: int | None = None
         frag_buf = bytearray()
+        ping_sent_at = 0.0
         try:
             while not self._closed:
-                frame = ws_read_frame(self._rfile, expect_masked=True)
+                try:
+                    frame = ws_read_frame(
+                        self._rfile,
+                        expect_masked=True,
+                        allow_idle_timeout=True,
+                    )
+                except (socket.timeout, TimeoutError):
+                    now = time.time()
+                    idle = now - self.last_seen
+                    if idle >= self._liveness_timeout_s:
+                        break
+                    if ping_sent_at <= self.last_seen:
+                        ping_sent_at = now
+                        self._raw_send_async(ws_encode_frame(OP_PING, b"kore-ping", masked=False))
+                    continue
                 if frame is None:
                     break
                 fin, opcode, payload = frame
                 self.last_seen = time.time()
                 if opcode == OP_CLOSE:
-                    self._raw_send(ws_encode_frame(OP_CLOSE, b"", masked=False))
+                    self._raw_send_async(ws_encode_frame(OP_CLOSE, b"", masked=False))
                     break
                 if opcode == OP_PING:
-                    self._raw_send(ws_encode_frame(OP_PONG, payload[:125], masked=False))
+                    self._raw_send_async(ws_encode_frame(OP_PONG, payload[:125], masked=False))
                     continue
                 if opcode == OP_PONG:
                     continue
@@ -607,8 +777,24 @@ class ReverseAgentConn:
     def _handle_msg(self, msg: dict[str, Any]) -> None:
         mtype = str(msg.get("t") or "")
         if mtype == "agent_hello":
+            prev_ip = ""
+            nip = str(msg.get("node_ip") or self.node_ip or "").strip()
+            # L-6: Re-check DevicePolicy.allowed_nodes whenever agent_hello registers or changes node_ip
+            try:
+                from kore.multihost.device_policy import load_device_policy  # noqa: PLC0415
+                pol = load_device_policy()
+            except Exception:  # noqa: BLE001
+                pol = None
+            if pol is not None and (
+                pol.is_fail_closed
+                or (pol.enforced and pol.allowed_nodes and nip and nip not in pol.allowed_nodes)
+            ):
+                err_reason = pol.error or f"device policy forbids node {nip}"
+                self._send_json_async({"t": "agent_welcome", "ok": False, "error": err_reason})
+                self.close()
+                return
             with self._state_lock:
-                nip = str(msg.get("node_ip") or self.node_ip or "").strip()
+                prev_ip = self._registered_node_ip or self.node_ip
                 if nip:
                     self.node_ip = nip
                 self.hostname = str(msg.get("hostname") or self.hostname or "")
@@ -618,10 +804,15 @@ class ReverseAgentConn:
                 if isinstance(sess, list):
                     self.sessions = [str(x) for x in sess]
                 self.last_seen = time.time()
+                cur_ip = self.node_ip
+                self._registered_node_ip = cur_ip
             self._hello_ev.set()
-            if self._hub is not None and self.node_ip:
-                self._hub.register_connection(self.node_ip, self)
-            self.send_json({"t": "agent_welcome", "ok": True, "node_ip": self.node_ip})
+            if self._hub is not None:
+                if prev_ip and prev_ip != cur_ip:
+                    self._hub.unregister_connection(prev_ip, self)
+                if cur_ip:
+                    self._hub.register_connection(cur_ip, self)
+            self._send_json_async({"t": "agent_welcome", "ok": True, "node_ip": self.node_ip})
             return
 
         if mtype == "agent_heartbeat":
@@ -697,6 +888,37 @@ class ReverseAgentConn:
                 st = self._tunnels.pop(tun_id, None)
             if st is not None:
                 st._feed_eof()
+            return
+
+        if mtype == "rtunnel_bind_ack":
+            rtun_id = str(msg.get("rtun_id") or "")
+            with self._state_lock:
+                entry = self._pending_rtunnel_bind.get(rtun_id)
+            if entry is not None:
+                ev, holder = entry
+                holder["ok"] = bool(msg.get("ok", False))
+                holder["bind_port"] = int(msg.get("bind_port") or 0)
+                holder["error"] = str(msg.get("error") or "")
+                ev.set()
+            return
+
+        if mtype == "rtunnel_accept":
+            rtun_id = str(msg.get("rtun_id") or "")
+            tun_id = str(msg.get("tun_id") or "")
+            if not tun_id:
+                return
+            with self._state_lock:
+                cb = self._rtunnels.get(rtun_id)
+                if cb is None or self._closed:
+                    cb = None
+                else:
+                    st = ReverseTunnelStream(self, tun_id)
+                    st._on_open_ack(True)
+                    self._tunnels[tun_id] = st
+            if cb is None:
+                self._send_json_async({"t": "tunnel_close", "tun_id": tun_id})
+                return
+            threading.Thread(target=cb, args=(st,), daemon=True).start()
 
     def close(self) -> None:
         with self._state_lock:
@@ -705,14 +927,21 @@ class ReverseAgentConn:
             self._closed = True
             pending = list(self._pending_rpc.values())
             self._pending_rpc.clear()
+            pending_rt = list(self._pending_rtunnel_bind.values())
+            self._pending_rtunnel_bind.clear()
+            self._rtunnels.clear()
             taps = list(self._taps.values())
             self._taps.clear()
             tunnels = list(self._tunnels.values())
             self._tunnels.clear()
-            node_ip = self.node_ip
+            ips = {ip for ip in (self.node_ip, self._registered_node_ip) if ip}
 
         for ev, holder in pending:
             holder["_disconnected"] = True
+            ev.set()
+        for ev, holder in pending_rt:
+            holder["ok"] = False
+            holder["error"] = "reverse agent disconnected"
             ev.set()
         for q in taps:
             try:
@@ -721,8 +950,9 @@ class ReverseAgentConn:
                 pass
         for st in tunnels:
             st._feed_eof()
-        if self._hub is not None and node_ip:
-            self._hub.unregister_connection(node_ip, self)
+        if self._hub is not None:
+            for nip in ips:
+                self._hub.unregister_connection(nip, self)
         try:
             self.sock.shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -739,23 +969,63 @@ class ReverseAgentHub:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._conns: dict[str, ReverseAgentConn] = {}
+        self._listeners: list[tuple[Callable[[str], None] | None, Callable[[str], None] | None]] = []
+
+    def add_lifecycle_listener(
+        self,
+        *,
+        on_connect: Callable[[str], None] | None = None,
+        on_disconnect: Callable[[str], None] | None = None,
+    ) -> None:
+        pair = (on_connect, on_disconnect)
+        with self._lock:
+            if pair not in self._listeners:
+                self._listeners.append(pair)
+
+    def remove_lifecycle_listener(
+        self,
+        *,
+        on_connect: Callable[[str], None] | None = None,
+        on_disconnect: Callable[[str], None] | None = None,
+    ) -> None:
+        pair = (on_connect, on_disconnect)
+        with self._lock:
+            if pair in self._listeners:
+                self._listeners.remove(pair)
 
     def register_connection(self, node_ip: str, conn: ReverseAgentConn) -> None:
         old: ReverseAgentConn | None = None
         with self._lock:
             old = self._conns.get(node_ip)
             self._conns[node_ip] = conn
+            listeners = list(self._listeners)
         if old is not None and old is not conn:
             try:
                 old.close()
             except Exception:  # noqa: BLE001
                 pass
+        for on_conn, _ in listeners:
+            if on_conn is not None:
+                try:
+                    on_conn(node_ip)
+                except Exception:  # noqa: BLE001
+                    pass
 
     def unregister_connection(self, node_ip: str, conn: ReverseAgentConn) -> None:
+        removed = False
         with self._lock:
             cur = self._conns.get(node_ip)
             if cur is conn:
                 del self._conns[node_ip]
+                removed = True
+            listeners = list(self._listeners)
+        if removed:
+            for _, on_disc in listeners:
+                if on_disc is not None:
+                    try:
+                        on_disc(node_ip)
+                    except Exception:  # noqa: BLE001
+                        pass
 
     def get_connection(self, node_ip: str) -> ReverseAgentConn | None:
         with self._lock:
@@ -764,6 +1034,26 @@ class ReverseAgentHub:
                 del self._conns[node_ip]
                 return None
             return conn
+
+    # Alias used by server/bridge callers
+    get = get_connection
+
+    def reap_stale(self, max_idle_s: float = 90.0) -> list[str]:
+        """Close and unregister any reverse connections silent longer than `max_idle_s`."""
+        now = time.time()
+        stale: list[tuple[str, ReverseAgentConn]] = []
+        with self._lock:
+            for ip, conn in list(self._conns.items()):
+                if not conn.is_alive or (now - conn.last_seen) > max_idle_s:
+                    stale.append((ip, conn))
+        reaped: list[str] = []
+        for ip, conn in stale:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            reaped.append(ip)
+        return reaped
 
     def has_node(self, node_ip: str) -> bool:
         return self.get_connection(node_ip) is not None
@@ -796,11 +1086,20 @@ class ReverseAgentHub:
         since_seq: int = 0,
         window: int | None = None,
         pane: int | None = None,
+        idle_timeout: float = 0.5,
+        stop_ev: threading.Event | None = None,
     ) -> Iterator[tuple[str, int, str]]:
         conn = self.get_connection(node_ip)
         if conn is None:
             raise ConnectionError(f"no reverse agent connected for node {node_ip}")
-        return conn.open_tap(session, since_seq=since_seq, window=window, pane=pane)
+        return conn.open_tap(
+            session,
+            since_seq=since_seq,
+            window=window,
+            pane=pane,
+            idle_timeout=idle_timeout,
+            stop_ev=stop_ev,
+        )
 
     def open_tcp_tunnel(
         self,
@@ -814,6 +1113,25 @@ class ReverseAgentHub:
         if conn is None:
             raise ConnectionError(f"no reverse agent connected for node {node_ip}")
         return conn.open_tcp_tunnel(target_host, target_port, timeout=timeout)
+
+    def open_reverse_tcp_listener(
+        self,
+        node_ip: str,
+        bind_host: str,
+        bind_port: int,
+        *,
+        on_accept: Callable[[ReverseTunnelStream], None],
+        timeout: float = 10.0,
+    ) -> tuple[str, int]:
+        conn = self.get_connection(node_ip)
+        if conn is None:
+            raise ConnectionError(f"no reverse agent connected for node {node_ip}")
+        return conn.open_reverse_tcp_listener(bind_host, bind_port, on_accept=on_accept, timeout=timeout)
+
+    def close_reverse_tcp_listener(self, node_ip: str, rtun_id: str) -> None:
+        conn = self.get_connection(node_ip)
+        if conn is not None:
+            conn.close_reverse_tcp_listener(rtun_id)
 
 
 _HUB_LOCK = threading.Lock()
@@ -844,17 +1162,21 @@ def handle_agent_ws_upgrade(
     """
     auth = str(handler.headers.get("Authorization") or "")
     tok = auth[7:].strip() if auth.startswith("Bearer ") else ""
-    if expected_token:
-        if not tok or not hmac.compare_digest(tok, expected_token):
-            body = json.dumps({"ok": False, "error": "unauthorized: KORE_AGENT_TOKEN required"}).encode("utf-8")
-            handler.send_response(401)
-            handler.send_header("Content-Type", "application/json")
-            handler.send_header("Content-Length", str(len(body)))
-            handler.send_header("Connection", "close")
-            handler.end_headers()
-            handler.wfile.write(body)
-            handler.close_connection = True
-            return False
+    exp = str(expected_token or "")
+    if not exp or not tok or not hmac.compare_digest(tok.encode("utf-8"), exp.encode("utf-8")):
+        err_msg = (
+            "unauthorized: KORE_AGENT_TOKEN not configured"
+            if not exp else "unauthorized: KORE_AGENT_TOKEN required"
+        )
+        body = json.dumps({"ok": False, "error": err_msg}).encode("utf-8")
+        handler.send_response(401)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        handler.wfile.write(body)
+        handler.close_connection = True
+        return False
 
     ws_key = str(handler.headers.get("Sec-WebSocket-Key") or "").strip()
     upgrade = str(handler.headers.get("Upgrade") or "").strip().lower()
@@ -905,6 +1227,65 @@ class ReverseAuthRejected(RuntimeError):
     """Server rejected `KORE_AGENT_TOKEN` during `/ws/agent` handshake (401/403)."""
 
 
+class _ClientTunnel:
+    """Per-tunnel bounded send queue + writer thread so `_read_loop` never blocks on local TCP writes."""
+
+    def __init__(self, tun_id: str, sock: socket.socket, on_error: Callable[[str], None]) -> None:
+        self.tun_id = tun_id
+        self.sock = sock
+        self._on_error = on_error
+        self._tx: queue.Queue[bytes | None] = queue.Queue(maxsize=256)
+        self._closed = False
+        self._lock = threading.Lock()
+        _set_sock_timeouts(sock, snd_timeout_s=5.0)
+        self._writer = threading.Thread(target=self._write_loop, daemon=True, name=f"kore-ctun-w-{tun_id[:10]}")
+        self._writer.start()
+
+    def enqueue(self, data: bytes) -> bool:
+        if self._closed or not data:
+            return not self._closed
+        try:
+            self._tx.put_nowait(data)
+            return True
+        except queue.Full:
+            return False
+
+    def _write_loop(self) -> None:
+        try:
+            while True:
+                chunk = self._tx.get()
+                if chunk is None:
+                    return
+                self.sock.sendall(chunk)
+        except OSError:
+            self._on_error(self.tun_id)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        try:
+            self._tx.put_nowait(None)
+        except queue.Full:
+            try:
+                self._tx.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._tx.put_nowait(None)
+            except queue.Full:
+                pass
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
 class ReverseAgentClient:
     """Pure-stdlib outbound RFC 6455 WS client connecting a NAT/firewalled node to `/ws/agent`."""
 
@@ -920,6 +1301,7 @@ class ReverseAgentClient:
         sessions_fn: Callable[[], list[str]] | None = None,
         rpc_handler: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
         tap_handler: Callable[[str, dict[str, Any], Callable[[str, int, str], bool], threading.Event], None] | None = None,
+        on_connect: Callable[[], None] | None = None,
         ssl_context: ssl.SSLContext | None = None,
         heartbeat_s: float = 15.0,
         backoff_base_s: float = 1.0,
@@ -934,6 +1316,7 @@ class ReverseAgentClient:
         self._sessions_fn = sessions_fn or (lambda: [])
         self._rpc_handler = rpc_handler
         self._tap_handler = tap_handler
+        self._on_connect = on_connect
         self._ssl_context = ssl_context
         self.heartbeat_s = heartbeat_s
         self.backoff_base_s = backoff_base_s
@@ -942,7 +1325,8 @@ class ReverseAgentClient:
         self._sock: socket.socket | None = None
         self._send_lock = threading.Lock()
         self._active_taps: dict[str, threading.Event] = {}
-        self._active_tunnels: dict[str, socket.socket] = {}
+        self._active_tunnels: dict[str, _ClientTunnel] = {}
+        self._active_rtunnels: dict[str, tuple[socket.socket, threading.Event]] = {}
         self._res_lock = threading.Lock()
         self._connected_ev = threading.Event()
 
@@ -1026,6 +1410,7 @@ class ReverseAgentClient:
 
             with self._send_lock:
                 self._sock = sock
+            _set_sock_timeouts(sock, snd_timeout_s=5.0)
             self._connected_ev.set()
 
             self.send_json({
@@ -1036,6 +1421,11 @@ class ReverseAgentClient:
                 "server_id": self.server_id,
                 "sessions": self._sessions_fn(),
             })
+            if self._on_connect is not None:
+                try:
+                    self._on_connect()
+                except Exception:  # noqa: BLE001
+                    pass
 
             local_stop = threading.Event()
             hb_thread = threading.Thread(
@@ -1137,16 +1527,20 @@ class ReverseAgentClient:
         elif mtype == "tunnel_data":
             tid = str(msg.get("tun_id") or "")
             with self._res_lock:
-                tsock = self._active_tunnels.get(tid)
-            if tsock is not None:
+                ctun = self._active_tunnels.get(tid)
+            if ctun is not None:
                 try:
                     raw = base64.b64decode(str(msg.get("b64") or "").encode("ascii"))
-                    if raw:
-                        tsock.sendall(raw)
                 except Exception:  # noqa: BLE001
-                    self._close_local_tunnel(tid)
+                    raw = b""
+                if raw and not ctun.enqueue(raw):
+                    threading.Thread(target=self._abort_local_tunnel, args=(tid,), daemon=True).start()
         elif mtype == "tunnel_close":
             self._close_local_tunnel(str(msg.get("tun_id") or ""))
+        elif mtype == "rtunnel_bind":
+            threading.Thread(target=self._handle_rtunnel_bind, args=(msg,), daemon=True).start()
+        elif mtype == "rtunnel_unbind":
+            self._close_rtunnel(str(msg.get("rtun_id") or ""))
 
     def _handle_rpc(self, msg: dict[str, Any]) -> None:
         req_id = str(msg.get("req_id") or "")
@@ -1198,12 +1592,17 @@ class ReverseAgentClient:
         port = int(msg.get("target_port") or 0)
         try:
             tsock = socket.create_connection((host, port), timeout=10.0)
+            tsock.settimeout(None)
         except OSError as exc:
             self.send_json({"t": "tunnel_open_ack", "tun_id": tun_id, "ok": False, "error": str(exc)})
             return
+        ctun = _ClientTunnel(tun_id, tsock, self._abort_local_tunnel)
         with self._res_lock:
-            self._active_tunnels[tun_id] = tsock
+            self._active_tunnels[tun_id] = ctun
         self.send_json({"t": "tunnel_open_ack", "tun_id": tun_id, "ok": True})
+        self._pump_client_tunnel(tun_id, tsock)
+
+    def _pump_client_tunnel(self, tun_id: str, tsock: socket.socket) -> None:
         try:
             while True:
                 data = tsock.recv(32768)
@@ -1222,18 +1621,67 @@ class ReverseAgentClient:
             self._close_local_tunnel(tun_id)
             self.send_json({"t": "tunnel_close", "tun_id": tun_id})
 
+    def _abort_local_tunnel(self, tun_id: str) -> None:
+        self._close_local_tunnel(tun_id)
+        self.send_json({"t": "tunnel_close", "tun_id": tun_id})
+
+    def _handle_rtunnel_bind(self, msg: dict[str, Any]) -> None:
+        rtun_id = str(msg.get("rtun_id") or "")
+        bind_host = str(msg.get("bind_host") or "127.0.0.1")
+        bind_port = int(msg.get("bind_port") or 0)
+        try:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind((bind_host, bind_port))
+            srv.listen(32)
+            srv.settimeout(0.5)
+            actual_port = int(srv.getsockname()[1])
+        except OSError as exc:
+            self.send_json({"t": "rtunnel_bind_ack", "rtun_id": rtun_id, "ok": False, "error": str(exc)})
+            return
+        stop_ev = threading.Event()
+        with self._res_lock:
+            self._active_rtunnels[rtun_id] = (srv, stop_ev)
+        self.send_json({"t": "rtunnel_bind_ack", "rtun_id": rtun_id, "ok": True, "bind_port": actual_port})
+        try:
+            while not stop_ev.is_set():
+                try:
+                    cli, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                tun_id = f"rt_{secrets.token_hex(8)}"
+                ctun = _ClientTunnel(tun_id, cli, self._abort_local_tunnel)
+                with self._res_lock:
+                    self._active_tunnels[tun_id] = ctun
+                if not self.send_json({"t": "rtunnel_accept", "rtun_id": rtun_id, "tun_id": tun_id}):
+                    self._close_local_tunnel(tun_id)
+                    break
+                threading.Thread(
+                    target=self._pump_client_tunnel,
+                    args=(tun_id, cli),
+                    daemon=True,
+                ).start()
+        finally:
+            self._close_rtunnel(rtun_id)
+
+    def _close_rtunnel(self, rtun_id: str) -> None:
+        with self._res_lock:
+            entry = self._active_rtunnels.pop(rtun_id, None)
+        if entry is not None:
+            srv, ev = entry
+            ev.set()
+            try:
+                srv.close()
+            except OSError:
+                pass
+
     def _close_local_tunnel(self, tun_id: str) -> None:
         with self._res_lock:
-            tsock = self._active_tunnels.pop(tun_id, None)
-        if tsock is not None:
-            try:
-                tsock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                tsock.close()
-            except OSError:
-                pass
+            ctun = self._active_tunnels.pop(tun_id, None)
+        if ctun is not None:
+            ctun.close()
 
     def _cleanup_resources(self) -> None:
         with self._res_lock:
@@ -1241,11 +1689,16 @@ class ReverseAgentClient:
             self._active_taps.clear()
             tunnels = list(self._active_tunnels.values())
             self._active_tunnels.clear()
+            rtunnels = list(self._active_rtunnels.values())
+            self._active_rtunnels.clear()
         for ev in taps:
             ev.set()
-        for tsock in tunnels:
+        for ctun in tunnels:
+            ctun.close()
+        for srv, ev in rtunnels:
+            ev.set()
             try:
-                tsock.close()
+                srv.close()
             except OSError:
                 pass
 
@@ -1335,6 +1788,7 @@ class AgentHttpPool:
         self._pools: dict[tuple[str, str, int], collections.deque[_PooledConn]] = {}
         self._created_count = 0
         self._reused_count = 0
+        self._last_prune = time.monotonic()
 
     def stats(self) -> dict[str, int]:
         with self._lock:
@@ -1345,10 +1799,47 @@ class AgentHttpPool:
                 "pooled": pooled,
             }
 
+    def _prune_expired_locked(self, now: float) -> list[http.client.HTTPConnection]:
+        expired: list[http.client.HTTPConnection] = []
+        for key in list(self._pools.keys()):
+            q = self._pools[key]
+            kept: collections.deque[_PooledConn] = collections.deque()
+            while q:
+                entry = q.popleft()
+                if now - entry.last_used > self.idle_ttl_s or entry.conn.sock is None:
+                    expired.append(entry.conn)
+                else:
+                    kept.append(entry)
+            if kept:
+                self._pools[key] = kept
+            else:
+                del self._pools[key]
+        self._last_prune = now
+        return expired
+
+    def prune_idle(self, *, now: float | None = None) -> int:
+        """Close and remove expired idle sockets across all hosts."""
+        ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            expired = self._prune_expired_locked(ts)
+        for conn in expired:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+        return len(expired)
+
     def _parse_target(self, url: str) -> tuple[str, str, int, str]:
-        u = urlsplit(url)
-        scheme = (u.scheme or "http").lower()
-        host = u.hostname or "127.0.0.1"
+        raw = (url or "").strip()
+        u = urlsplit(raw)
+        scheme = (u.scheme or "").lower()
+        if scheme == "reverse":
+            raise ValueError("reverse:// requires ReverseAgentHub or loopback reverse proxy")
+        if scheme not in ("http", "https"):
+            raise ValueError(f"unsupported agent URL scheme {scheme!r}: {url!r}")
+        host = u.hostname or ""
+        if not host:
+            raise ValueError(f"agent URL missing hostname: {url!r}")
         port = u.port or (443 if scheme == "https" else 80)
         base_path = (u.path or "").rstrip("/")
         return scheme, host, port, base_path
@@ -1364,28 +1855,37 @@ class AgentHttpPool:
     def _acquire(self, scheme: str, host: str, port: int, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
         key = (scheme, host, port)
         now = time.monotonic()
+        expired_other: list[http.client.HTTPConnection] = []
+        prune_interval = min(30.0, max(0.5, self.idle_ttl_s))
         with self._lock:
+            if now - self._last_prune >= prune_interval:
+                expired_other = self._prune_expired_locked(now)
             q = self._pools.get(key)
             while q:
                 entry = q.pop()
                 if now - entry.last_used > self.idle_ttl_s or entry.conn.sock is None:
-                    try:
-                        entry.conn.close()
-                    except Exception:  # noqa: BLE001
-                        pass
+                    expired_other.append(entry.conn)
                     continue
                 self._reused_count += 1
                 if entry.conn.sock is not None:
                     try:
                         entry.conn.sock.settimeout(timeout)
                     except OSError:
-                        try:
-                            entry.conn.close()
-                        except Exception:  # noqa: BLE001
-                            pass
+                        expired_other.append(entry.conn)
                         continue
                 entry.conn.timeout = timeout
-                return entry.conn, True
+                if not q:
+                    self._pools.pop(key, None)
+                break
+            else:
+                entry = None
+        for c in expired_other:
+            try:
+                c.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if entry is not None:
+            return entry.conn, True
         return self._make_conn(scheme, host, port, timeout), False
 
     def _release(self, scheme: str, host: str, port: int, conn: http.client.HTTPConnection) -> None:
@@ -1396,15 +1896,28 @@ class AgentHttpPool:
             except Exception:  # noqa: BLE001
                 pass
             return
+        now = time.monotonic()
+        expired_other: list[http.client.HTTPConnection] = []
+        prune_interval = min(30.0, max(0.5, self.idle_ttl_s))
+        close_cur = False
         with self._lock:
+            if now - self._last_prune >= prune_interval:
+                expired_other = self._prune_expired_locked(now)
             q = self._pools.setdefault(key, collections.deque())
             if len(q) >= self.max_per_host:
-                try:
-                    conn.close()
-                except Exception:  # noqa: BLE001
-                    pass
-                return
-            q.append(_PooledConn(conn))
+                close_cur = True
+            else:
+                q.append(_PooledConn(conn))
+        if close_cur:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+        for c in expired_other:
+            try:
+                c.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     def request(
         self,
