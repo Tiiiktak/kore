@@ -307,6 +307,196 @@ class TestStdlibVtEngine(unittest.TestCase):
         self.assertEqual(sb0, "中")
         self.assertEqual(vt.get_viewport_lines(), ["L2", "L3"])
 
+    def test_wire_snapshot_scrollback_push_exact_fidelity_and_alt_preservation(self) -> None:
+        from kore.protocols.vt_engine import DEFAULT_MAX_SCROLLBACK
+
+        self.assertEqual(DEFAULT_MAX_SCROLLBACK, 10000)
+        rows = 12
+        for k in (1, 5, 11, 12, 13, 40):
+            vt1 = StdlibVtEngine(cols=40, rows=rows)
+            # Emit k + rows lines so exactly k lines scroll into vt1._scrollback
+            total = k + rows
+            for i in range(total):
+                end = "\r\n" if i < total - 1 else ""
+                vt1.feed(f"SB_LINE_{i:04d}{end}".encode("utf-8"))
+            self.assertEqual(vt1.scrollback_len, k, f"setup mismatch for k={k}")
+
+            viewport_b, scrollback_b = vt1.serialize_viewport_and_scrollback()
+            self.assertTrue(scrollback_b)
+
+            # Replicate exact frontend applyDecodedSnapshot() sequence:
+            # prefix + scrollback + \x1b[0m + (rows - 1) * \r\n + viewport
+            vt2 = StdlibVtEngine(cols=40, rows=rows)
+            vt2.feed(b"\x1b[?25l\x1b[0m\x1b[r\x1b[?6l\x1b[?7l\x1b[?1049l\x1b[2J\x1b[3J\x1b[H")
+            vt2.feed(scrollback_b)
+            vt2.feed(b"\x1b[0m" + b"\r\n" * (rows - 1))
+            vt2.feed(viewport_b)
+
+            self.assertEqual(
+                vt2.get_scrollback_lines(),
+                vt1.get_scrollback_lines(),
+                f"scrollback mismatch for k={k}",
+            )
+            self.assertEqual(
+                vt2.get_viewport_lines(),
+                vt1.get_viewport_lines(),
+                f"viewport mismatch for k={k}",
+            )
+
+        # Entering alt-screen MUST still emit primary scrollback so quitting vim/less preserves history
+        vt_alt = StdlibVtEngine(cols=40, rows=rows)
+        for i in range(rows + 8):
+            vt_alt.feed(f"PRIMARY_{i:03d}\r\n".encode("utf-8"))
+        vt_alt.feed(b"\x1b[?1049h\x1b[1;1HALT_SCREEN_BODY")
+        vp_alt, sb_alt = vt_alt.serialize_viewport_and_scrollback()
+        self.assertTrue(sb_alt)
+
+        vt_alt2 = StdlibVtEngine(cols=40, rows=rows)
+        vt_alt2.feed(b"\x1b[?25l\x1b[0m\x1b[r\x1b[?6l\x1b[?7l\x1b[?1049l\x1b[2J\x1b[3J\x1b[H")
+        vt_alt2.feed(sb_alt)
+        vt_alt2.feed(b"\x1b[0m" + b"\r\n" * (rows - 1))
+        vt_alt2.feed(vp_alt)
+        self.assertTrue(vt_alt2.in_alt_screen)
+        self.assertEqual(vt_alt2.get_viewport_lines()[0], "ALT_SCREEN_BODY")
+        vt_alt2.feed(b"\x1b[?1049l")
+        self.assertEqual(vt_alt2.get_scrollback_lines(), vt_alt.get_scrollback_lines())
+
+    def test_alt_screen_viewport_and_scrollback_preserves_primary_viewport_and_cursor(self) -> None:
+        rows = 8
+        vt1 = StdlibVtEngine(cols=40, rows=rows)
+        for i in range(rows + 4):
+            vt1.feed(f"PRIM_{i:02d}\r\n".encode("utf-8"))
+        # Write visible primary viewport line and place primary cursor at (7, 4)
+        vt1.feed(b"\x1b[5;1HPRIMARY_ROW4_TEXT\x1b[5;8H")
+        self.assertEqual(vt1.cursor, (7, 4))
+        expected_prim_vp = vt1.get_viewport_lines()
+        expected_prim_sb = vt1.get_scrollback_lines()
+
+        # Enter alt screen (?1049h) as vim/less would
+        vt1.feed(b"\x1b[?1049h\x1b[1;1HVIM_ALT_HEADER\x1b[3;4H")
+        self.assertTrue(vt1.in_alt_screen)
+        self.assertEqual(vt1.cursor, (3, 2))
+
+        vp_b, sb_b = vt1.serialize_viewport_and_scrollback()
+        self.assertTrue(sb_b)
+        self.assertNotIn(b"\x1b[3J", vp_b)
+
+        # Replay onto fresh emulator (exact frontend applyDecodedSnapshot sequence)
+        vt2 = StdlibVtEngine(cols=40, rows=rows)
+        vt2.feed(b"\x1b[?25l\x1b[0m\x1b[r\x1b[?6l\x1b[?7l\x1b[?1049l\x1b[2J\x1b[3J\x1b[H")
+        vt2.feed(sb_b)
+        vt2.feed(b"\x1b[0m" + b"\r\n" * (rows - 1))
+        vt2.feed(vp_b)
+        self.assertTrue(vt2.in_alt_screen)
+        self.assertEqual(vt2.get_viewport_lines()[0], "VIM_ALT_HEADER")
+        self.assertEqual(vt2.cursor, (3, 2))
+
+        # Exiting alt screen (?1049l) MUST restore primary scrollback, primary viewport, AND primary cursor!
+        vt2.feed(b"\x1b[?1049l")
+        self.assertFalse(vt2.in_alt_screen)
+        self.assertEqual(vt2.get_scrollback_lines(), expected_prim_sb)
+        self.assertEqual(vt2.get_viewport_lines(), expected_prim_vp)
+        self.assertEqual(vt2.cursor, (7, 4))
+
+    def test_modes_mouse_disable_before_enable_and_kitty_stack_always_cleared(self) -> None:
+        from kore.protocols.vt_engine import MAX_KITTY_STACK_DEPTH
+
+        pop_all = f"\x1b[<{MAX_KITTY_STACK_DEPTH}u".encode("ascii")
+
+        # Server has mouse_mode=1000, mouse_sgr=True, and EMPTY kitty stack
+        srv = StdlibVtEngine(cols=40, rows=6)
+        srv.feed(b"\x1b[?1000h\x1b[?1006h")
+        rec_snap = srv.serialize_vt_snapshot(include_scrollback=False)
+
+        # Disabled mouse 'l' modes MUST appear BEFORE active '?1000h'
+        idx_1000h = rec_snap.index(b"\x1b[?1000h")
+        idx_1002l = rec_snap.index(b"\x1b[?1002l")
+        idx_1003l = rec_snap.index(b"\x1b[?1003l")
+        self.assertLess(idx_1002l, idx_1000h)
+        self.assertLess(idx_1003l, idx_1000h)
+
+        # Kitty stack pop MUST be emitted even when server stack is empty
+        self.assertIn(pop_all, rec_snap)
+
+        # Client stranded in Kitty CSI u mode & mouse 1003 converges cleanly after recovery_paint
+        cli = StdlibVtEngine(cols=40, rows=6)
+        cli.feed(b"\x1b[>5u\x1b[>3u\x1b[?1003h")
+        self.assertEqual(cli.kitty_kb_flags, 3)
+        cli.feed(rec_snap)
+        self.assertEqual(cli.kitty_kb_flags, 0)
+        self.assertEqual(cli.mouse_mode, 1000)
+        self.assertTrue(cli.mouse_sgr)
+
+        # When server has non-empty kitty stack [1, 5], pop_all precedes pushes and stack converges exactly
+        srv.feed(b"\x1b[>1u\x1b[>5u")
+        snap2 = srv.serialize_vt_snapshot(include_scrollback=False)
+        self.assertLess(snap2.index(pop_all), snap2.index(b"\x1b[>1u\x1b[>5u"))
+        cli.feed(b"\x1b[>7u\x1b[>2u")
+        cli.feed(snap2)
+        self.assertEqual(cli.kitty_kb_flags, 5)
+        cli.feed(b"\x1b[<1u")
+        self.assertEqual(cli.kitty_kb_flags, 1)
+        cli.feed(b"\x1b[<1u")
+        self.assertEqual(cli.kitty_kb_flags, 0)
+
+    def test_wide_cjk_orphaned_halves_cleaned_in_el_dch_ich_ech(self) -> None:
+        def _assert_wide_invariant(vt: StdlibVtEngine, y: int = 0) -> None:
+            for x in range(vt.cols):
+                _, _, w = vt.get_cell(x, y)
+                if w == 2:
+                    self.assertLess(x + 1, vt.cols, f"orphaned w==2 at right edge col={x}")
+                    self.assertEqual(vt.get_cell(x + 1, y)[2], 0, f"w==2 missing w==0 at col={x+1}")
+                elif w == 0:
+                    self.assertGreater(x, 0, "orphaned w==0 at col=0")
+                    self.assertEqual(vt.get_cell(x - 1, y)[2], 2, f"w==0 missing w==2 at col={x-1}")
+
+        # 1. EL mode 0 starting on continuation half (col 2 of "A中文B" -> A@0, 中@1..2, 文@3..4, B@5)
+        vt = StdlibVtEngine(cols=8, rows=2)
+        vt.feed("A中文B".encode("utf-8"))
+        vt.feed(b"\x1b[1;3H\x1b[0K")  # cx=2 (right half of '中')
+        _assert_wide_invariant(vt)
+        self.assertEqual(vt.get_cell(1, 0)[0], " ")
+        self.assertEqual(vt.get_viewport_lines()[0], "A")
+
+        # 2. EL mode 1 ending on lead half (col 3 = '文')
+        vt = StdlibVtEngine(cols=8, rows=2)
+        vt.feed("A中文B".encode("utf-8"))
+        vt.feed(b"\x1b[1;4H\x1b[1K")  # cx=3 (lead half of '文')
+        _assert_wide_invariant(vt)
+        self.assertEqual(vt.get_cell(4, 0)[0], " ")
+        self.assertEqual(vt.get_viewport_lines()[0], "     B")
+
+        # 3. ECH spanning across both '中' right half (cx=2) and '文' lead half (cx=3)
+        vt = StdlibVtEngine(cols=8, rows=2)
+        vt.feed("A中文B".encode("utf-8"))
+        vt.feed(b"\x1b[1;3H\x1b[2X")  # erase cols 2..3
+        _assert_wide_invariant(vt)
+        self.assertEqual(vt.get_cell(1, 0)[0], " ")
+        self.assertEqual(vt.get_cell(4, 0)[0], " ")
+        self.assertEqual(vt.get_viewport_lines()[0], "A    B")
+
+        # 4. DCH cutting both '中' right half (cx=2) and '文' lead half (cx=3)
+        vt = StdlibVtEngine(cols=8, rows=2)
+        vt.feed("A中文B".encode("utf-8"))
+        vt.feed(b"\x1b[1;3H\x1b[2P")  # delete cols 2..3
+        _assert_wide_invariant(vt)
+        self.assertEqual(vt.get_cell(1, 0)[0], " ")
+        self.assertEqual(vt.get_cell(2, 0)[0], " ")
+        self.assertEqual(vt.get_viewport_lines()[0], "A  B")
+
+        # 5. ICH on continuation half (cx=2) AND ICH pushing wide char across right edge cols-1
+        vt = StdlibVtEngine(cols=6, rows=2)
+        vt.feed("A中文".encode("utf-8"))  # A@0, 中@1..2, 文@3..4, blank@5
+        vt.feed(b"\x1b[1;3H\x1b[1@")  # insert 1 at cx=2 (right half of '中') -> splits '中' AND pushes '文' to 4..5
+        _assert_wide_invariant(vt)
+        self.assertEqual(vt.get_cell(1, 0)[0], " ")
+        self.assertEqual(vt.get_cell(3, 0)[0], " ")
+
+        # Now insert 1 more at col 0 so '文' (at 4..5) shifts to col 5 (cols - 1) -> orphaned w==2 MUST be cleared!
+        vt.feed(b"\x1b[1;1H\x1b[1@")
+        _assert_wide_invariant(vt)
+        self.assertEqual(vt.get_cell(5, 0), (" ", (0, None, None), 1))
+
     def test_factory_falls_back_cleanly_to_stdlib(self) -> None:
         eng = create_vt_engine(cols=80, rows=24, prefer_ghostty=True)
         self.assertEqual((eng.cols, eng.rows), (80, 24))

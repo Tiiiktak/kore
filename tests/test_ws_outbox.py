@@ -439,6 +439,74 @@ class TestWsOutbox(unittest.TestCase):
             gate.set()
             ob2.abort()
 
+    def test_large_snapshot_does_not_trigger_false_backpressure_on_next_term_data(self) -> None:
+        gate = threading.Event()
+        parked = threading.Event()
+        sent: list[tuple[int, bytes]] = []
+
+        def gated_send(wire: bytes) -> None:
+            op, payload = _decode_wire_frame(wire)
+            if not parked.is_set():
+                parked.set()
+                gate.wait(5.0)
+            sent.append((op, payload))
+
+        ob = WsOutbox(
+            send_fn=gated_send,
+            term_sub_high_water=4096,
+            term_sub_low_water=1024,
+            total_term_budget=8192,
+        )
+        try:
+            ob.enqueue_json({"t": "hello"}, priority=PRIO_CRITICAL)
+            self.assertTrue(parked.wait(2.0))
+
+            # Queue a 16 KiB scrollback snapshot (4x term_sub_high_water and 2x total_term_budget)
+            self.assertTrue(ob.enqueue_term("sub-big", b"S" * 16384, opcode=0x2, is_snapshot=True))
+            # Immediately queue a 1-byte live TERM_DATA -> MUST NOT falsely trigger needs_recovery!
+            self.assertTrue(ob.enqueue_term("sub-big", b"x", opcode=0x2))
+            self.assertFalse(ob.needs_recovery("sub-big"))
+            self.assertEqual(ob.stats()["recovery_triggers"], 0)
+
+            gate.set()
+            self.assertTrue(ob.flush(timeout=2.0))
+            bin_payloads = [pl for op, pl in sent if op == 0x2]
+            self.assertEqual(bin_payloads, [b"S" * 16384, b"x"])
+        finally:
+            ob.abort()
+
+    def test_prio_critical_allows_single_large_frame_when_empty_and_tracks_term_bytes(self) -> None:
+        gate = threading.Event()
+        parked = threading.Event()
+        sent: list[tuple[int, bytes]] = []
+
+        def gated_send(wire: bytes) -> None:
+            op, payload = _decode_wire_frame(wire)
+            if not parked.is_set():
+                parked.set()
+                gate.wait(5.0)
+            sent.append((op, payload))
+
+        # critical_max_bytes=1024, but a single >1024B frame (e.g. session.bootstrap_ok) when q0 is empty MUST succeed
+        ob = WsOutbox(send_fn=gated_send, critical_max_frames=8, critical_max_bytes=1024)
+        try:
+            ob.enqueue_json({"t": "hello"}, priority=PRIO_CRITICAL)
+            self.assertTrue(parked.wait(2.0))
+            # q0 is currently empty because hello was already popped by writer
+            self.assertTrue(ob.enqueue_json({"t": "session.bootstrap_ok", "pad": "Z" * 2048}, priority=PRIO_CRITICAL))
+            self.assertFalse(ob.closed)
+
+            # enqueue_frame with PRIO_FOCUSED_TERM tracks _term_bytes accurately
+            self.assertTrue(ob.enqueue_frame(0x2, b"TERM-RAW", priority=PRIO_FOCUSED_TERM))
+            self.assertGreater(ob._term_bytes, 0)
+
+            # A SECOND queued P0 frame while q0 is non-empty and over critical_max_bytes MUST overflow
+            self.assertFalse(ob.enqueue_json({"t": "term_input_ack", "seq": 1}, priority=PRIO_CRITICAL))
+            self.assertTrue(ob.closed)
+        finally:
+            gate.set()
+            ob.abort()
+
 
 if __name__ == "__main__":
     unittest.main()

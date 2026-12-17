@@ -189,6 +189,7 @@ function FloatingPaneWindow({
     ? effectiveSessionProvider(liveSession)
     : sessionTab?.provider
   const effectiveRuntime = liveSession?.runtime || sessionTab?.runtime
+  const effectiveWritable = liveSession ? liveSession.writable : Boolean(sessionTab?.writable)
   const canToggleMode =
     sessionTab !== null &&
     effectiveRuntime !== 'structured' &&
@@ -204,7 +205,7 @@ function FloatingPaneWindow({
               kind: 'chat',
               node_ip: sessionTab.node_ip,
               name: sessionTab.name,
-              writable: sessionTab.writable,
+              writable: effectiveWritable,
               label: sessionTab.label,
               node: sessionTab.node,
               provider: effectiveProvider,
@@ -217,7 +218,7 @@ function FloatingPaneWindow({
               kind: 'terminal',
               node_ip: sessionTab.node_ip,
               name: sessionTab.name,
-              writable: sessionTab.writable,
+              writable: effectiveWritable,
               label: sessionTab.label,
               node: sessionTab.node,
               provider: effectiveProvider,
@@ -374,7 +375,7 @@ function FloatingPaneWindow({
           <TerminalView
             nodeIp={item.tab.node_ip}
             name={item.tab.name}
-            writable={item.tab.writable}
+            writable={effectiveWritable}
             winId={`flt-${item.id}`}
             window={item.tab.window}
             pane={item.tab.pane}
@@ -387,7 +388,7 @@ function FloatingPaneWindow({
           <ChatView
             nodeIp={item.tab.node_ip}
             name={item.tab.name}
-            writable={item.tab.writable}
+            writable={effectiveWritable}
             provider={effectiveProvider}
             runtime={effectiveRuntime}
             pane={liveSession?.pane_id || item.tab.pane}

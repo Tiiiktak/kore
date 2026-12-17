@@ -21,19 +21,25 @@ from typing import Any, Callable
 
 from kore.protocols.entity_ids import (
     DEFAULT_BLOCK_REGISTRY,
+    AsyncEntityMirror,
     BlockTypeRegistry,
     BlockTypeSpec,
     EntityRegistry,
+    default_local_entity_registry_path,
     new_entity_id,
+    open_local_entity_registry,
 )
 
 from .base import SessionRuntime
 from .native_pty import (
+    DEFAULT_ATTACH_REPLAY_MAX_BYTES,
     DEFAULT_OWNERSHIP_GRACE_S,
     DEFAULT_UNDOABLE_SECS,
     NativePtyTap,
+    _resolve_pty_state_dir_and_shared,
     default_entity_registry_path,
     in_process_tap as _native_in_process_tap,
+    pty_runtime_dir,
 )
 
 _DEFAULT_CACHE_TTL_S = 20.0
@@ -100,10 +106,21 @@ class BackendRouter:
         *,
         entity_registry: EntityRegistry | None = None,
         block_registry: BlockTypeRegistry | None = None,
+        runtime_dir: str | None = None,
+        mounts_path: str = "/proc/mounts",
+        entity_mirror: AsyncEntityMirror | None = None,
     ) -> None:
         self.cache = cache or RuntimeRouteCache()
         self._entity_registry = entity_registry
         self._entity_registry_path = entity_registry.path if entity_registry is not None else ""
+        self._entity_registry_key: tuple[str, str] = (
+            (self._entity_registry_path, self._entity_registry_path)
+            if self._entity_registry_path
+            else ("", "")
+        )
+        self._runtime_dir = runtime_dir
+        self._mounts_path = mounts_path
+        self._entity_mirror = entity_mirror
         self._entity_lock = threading.Lock()
         self.block_registry = block_registry or DEFAULT_BLOCK_REGISTRY
 
@@ -111,9 +128,28 @@ class BackendRouter:
         with self._entity_lock:
             if self._entity_registry is not None and self._entity_registry_path:
                 return self._entity_registry
-            path = default_entity_registry_path()
-            if self._entity_registry is None or self._entity_registry.path != path:
-                self._entity_registry = EntityRegistry(path)
+            durable_dir, on_shared = _resolve_pty_state_dir_and_shared(
+                runtime_dir=self._runtime_dir,
+                mounts_path=self._mounts_path,
+            )
+            durable_path = os.path.join(durable_dir, "entities.json")
+            if on_shared:
+                local_path = default_local_entity_registry_path(
+                    pty_runtime_dir(self._runtime_dir)
+                )
+                cache_key = (local_path, durable_path)
+                if self._entity_registry is None or self._entity_registry_key != cache_key:
+                    self._entity_registry = open_local_entity_registry(
+                        local_path,
+                        durable_path=durable_path,
+                        mirror=self._entity_mirror,
+                    )
+                    self._entity_registry_key = cache_key
+            else:
+                cache_key = (durable_path, durable_path)
+                if self._entity_registry is None or self._entity_registry_key != cache_key:
+                    self._entity_registry = EntityRegistry(durable_path)
+                    self._entity_registry_key = cache_key
             return self._entity_registry
 
     def get_block_type(self, type_id_or_canonical: str) -> BlockTypeSpec | None:
@@ -184,7 +220,7 @@ class BackendRouter:
         client_id: str = "",
         on_event: Callable[[dict[str, Any]], None] | None = None,
         hist_lines: int = 400,
-        max_bytes: int = 262144,
+        max_bytes: int = DEFAULT_ATTACH_REPLAY_MAX_BYTES,
     ) -> NativePtyTap:
         """Open a zero-subprocess in-process tap directly against local PtyDaemon (REX-07)."""
         return _native_in_process_tap(

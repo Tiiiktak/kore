@@ -85,7 +85,7 @@ _CODEX_SESSIONS_FD_RE = re.compile(
     re.IGNORECASE,
 )
 _ACP_FD_RE = re.compile(
-    r"/(\.local/share/opencode|\.opencode|\.kiro|\.pi|\.muse)/.+?\.(?:jsonl|db|sqlite)$",
+    r"/(\.local/share/opencode|\.opencode|\.kiro|\.pi|\.muse|\.aider)/.+?\.(?:jsonl|db|sqlite)$",
     re.IGNORECASE,
 )
 
@@ -274,6 +274,75 @@ def _proc_homes(
     return [*local_homes, *net_homes]
 
 
+def collect_explicit_provider_roots(
+    provider: str,
+    extra_roots: Sequence[str] | None = None,
+    *,
+    pids: Sequence[int] = (),
+    proc_root: str = "/proc",
+    claude_home: str = "",
+    fd_targets: Sequence[str] = (),
+) -> list[str]:
+    """Collect ONLY explicit transcript roots (caller extra_roots, env/proc homes, open FDs).
+
+    Unlike `normalize_provider_extra_roots`, this excludes implicit `DSHOK_GPFS_HOME` fallbacks
+    so SQLite home selection can still distinguish explicit GPFS overrides from fallback homes.
+    """
+    norm = (provider or "").strip().lower()
+    if norm in ("ducx", "ducxmax", "ducx-max", "openai-codex", "@openai/codex"):
+        norm = "codex"
+    elif norm in ("antigravity", "antigravity-cli"):
+        norm = "agy"
+    elif norm in ("claude-code", "claude_code", "@anthropic-ai/claude-code"):
+        norm = "claude"
+    elif norm in ("opencode", "kiro", "kiro-cli", "pi", "muse", "aider"):
+        norm = "acp"
+
+    roots: list[str] = list(extra_roots or [])
+
+    if norm in ("", "claude"):
+        if claude_home:
+            roots.append(os.path.join(os.path.expanduser(claude_home), "projects"))
+        env_cc = (os.environ.get("CLAUDE_CONFIG_DIR") or "").strip()
+        if env_cc and os.path.isabs(env_cc):
+            roots.append(os.path.join(env_cc, "projects"))
+        for pid in pids:
+            env = read_proc_environ(pid, proc_root=proc_root)
+            pcc = env.get("CLAUDE_CONFIG_DIR", "").strip()
+            if pcc and os.path.isabs(pcc):
+                roots.append(os.path.join(pcc, "projects"))
+
+    if norm in ("", "codex"):
+        for k in ("CODEX_HOME", "DUCX_HOME"):
+            val = (os.environ.get(k) or "").strip()
+            if val and os.path.isabs(val):
+                roots.append(os.path.join(val, "sessions"))
+        for pid in pids:
+            env = read_proc_environ(pid, proc_root=proc_root)
+            for k in ("CODEX_HOME", "DUCX_HOME"):
+                val = env.get(k, "").strip()
+                if val and os.path.isabs(val):
+                    roots.append(os.path.join(val, "sessions"))
+        for target in fd_targets:
+            t_norm = target.replace("\\", "/")
+            m_lock = _CODEX_LOCK_RE.match(t_norm)
+            if m_lock:
+                roots.append(os.path.join(m_lock.group(1), "sessions"))
+                continue
+            m_sess = _CODEX_SESSIONS_FD_RE.match(t_norm)
+            if m_sess:
+                roots.append(m_sess.group(1))
+
+    if norm in ("", "agy"):
+        for target in fd_targets:
+            t_norm = target.replace("\\", "/")
+            m_home = _AGY_HOME_FROM_FD_RE.match(t_norm)
+            if m_home:
+                roots.append(os.path.join(m_home.group(1), "brain"))
+
+    return _dedupe_paths(roots)
+
+
 def normalize_provider_extra_roots(
     provider: str,
     extra_roots: Sequence[str] | None = None,
@@ -291,57 +360,40 @@ def normalize_provider_extra_roots(
         norm = "agy"
     elif norm in ("claude-code", "claude_code", "@anthropic-ai/claude-code"):
         norm = "claude"
+    elif norm in ("opencode", "kiro", "kiro-cli", "pi", "muse", "aider"):
+        norm = "acp"
 
-    roots: list[str] = list(extra_roots or [])
+    roots: list[str] = collect_explicit_provider_roots(
+        norm,
+        extra_roots,
+        pids=pids,
+        proc_root=proc_root,
+        claude_home=claude_home,
+        fd_targets=fd_targets,
+    )
     homes = _proc_homes(pids, proc_root=proc_root)
 
     if norm in ("", "claude"):
-        if claude_home:
-            roots.append(os.path.join(os.path.expanduser(claude_home), "projects"))
-        env_cc = (os.environ.get("CLAUDE_CONFIG_DIR") or "").strip()
-        if env_cc and os.path.isabs(env_cc):
-            roots.append(os.path.join(env_cc, "projects"))
-        for pid in pids:
-            env = read_proc_environ(pid, proc_root=proc_root)
-            pcc = env.get("CLAUDE_CONFIG_DIR", "").strip()
-            if pcc and os.path.isabs(pcc):
-                roots.append(os.path.join(pcc, "projects"))
         for h in homes:
             roots.append(os.path.join(h, ".claude", "projects"))
 
     if norm in ("", "codex"):
-        for k in ("CODEX_HOME", "DUCX_HOME"):
-            val = (os.environ.get(k) or "").strip()
-            if val and os.path.isabs(val):
-                roots.append(os.path.join(val, "sessions"))
-        for pid in pids:
-            env = read_proc_environ(pid, proc_root=proc_root)
-            for k in ("CODEX_HOME", "DUCX_HOME"):
-                val = env.get(k, "").strip()
-                if val and os.path.isabs(val):
-                    roots.append(os.path.join(val, "sessions"))
         for h in homes:
             roots.append(os.path.join(h, ".codex", "sessions"))
             roots.append(os.path.join(h, ".ducx", "sessions"))
-        for target in fd_targets:
-            t_norm = target.replace("\\", "/")
-            m_lock = _CODEX_LOCK_RE.match(t_norm)
-            if m_lock:
-                roots.append(os.path.join(m_lock.group(1), "sessions"))
-                continue
-            m_sess = _CODEX_SESSIONS_FD_RE.match(t_norm)
-            if m_sess:
-                roots.append(m_sess.group(1))
 
     if norm in ("", "agy"):
         for h in homes:
             roots.append(os.path.join(h, ".gemini", "antigravity-cli", "brain"))
-        for target in fd_targets:
-            t_norm = target.replace("\\", "/")
-            m_home = _AGY_HOME_FROM_FD_RE.match(t_norm)
-            if m_home:
-                cand_brain = os.path.join(m_home.group(1), "brain")
-                roots.append(cand_brain)
+
+    if norm in ("", "acp"):
+        for h in homes:
+            roots.append(os.path.join(h, ".local", "share", "opencode"))
+            roots.append(os.path.join(h, ".opencode"))
+            roots.append(os.path.join(h, ".kiro"))
+            roots.append(os.path.join(h, ".pi"))
+            roots.append(os.path.join(h, ".muse"))
+            roots.append(os.path.join(h, ".aider"))
 
     return _dedupe_paths(roots)
 
@@ -541,14 +593,21 @@ def _select_home_dirs_for_sqlite(
     db_filename: str,
     *,
     explicit_home: str = "",
+    explicit_dirs: Sequence[str] = (),
     transcript_path: str = "",
     for_sqlite: bool = False,
     mounts_path: str = "/proc/mounts",
 ) -> list[str]:
-    """Order candidate home dirs strictly local-SSD-first and avoid scanning GPFS DBs unnecessarily."""
+    """Order candidate home dirs strictly local-SSD-first while never dropping explicit overrides."""
     local_dirs, net_dirs = _partition_local_first(raw_dirs, mounts_path=mounts_path)
     if not for_sqlite:
         return [*local_dirs, *net_dirs]
+
+    explicit_list = list(explicit_dirs or ())
+    if explicit_home:
+        explicit_list.append(explicit_home)
+    explicit_set = set(_dedupe_paths(explicit_list))
+    explicit_net = [d for d in net_dirs if d in explicit_set]
 
     # If the target transcript explicitly lives on a network/GPFS mount, keep its exact home first.
     if transcript_path and is_network_filesystem(transcript_path, mounts_path=mounts_path):
@@ -558,13 +617,14 @@ def _select_home_dirs_for_sqlite(
             return [real_exp, *rest]
         return [*local_dirs, *net_dirs]
 
-    # If the target transcript is on a local filesystem, never scan GPFS/network SQLite DBs.
+    # If the target transcript is on a local filesystem, keep local dirs + explicit overrides only.
     if transcript_path:
-        return local_dirs
+        return [*local_dirs, *explicit_net]
 
-    # If a local SSD SQLite DB already exists, skip scanning GPFS/network SQLite DBs altogether.
+    # If a local SSD SQLite DB already exists, skip implicit GPFS fallback DBs,
+    # but NEVER drop explicit CODEX_HOME / DUCX_HOME / extra_roots directories!
     if any(os.path.isfile(os.path.join(d, db_filename)) for d in local_dirs):
-        return local_dirs
+        return [*local_dirs, *explicit_net]
 
     return [*local_dirs, *net_dirs]
 
@@ -579,6 +639,7 @@ def _codex_home_dirs(
     mounts_path: str = "/proc/mounts",
 ) -> list[str]:
     raw: list[str] = []
+    explicit_dirs: list[str] = []
     explicit_home = ""
     if transcript_path:
         norm = transcript_path.replace("\\", "/")
@@ -586,24 +647,26 @@ def _codex_home_dirs(
         if idx > 0:
             explicit_home = norm[:idx]
             raw.append(explicit_home)
+            explicit_dirs.append(explicit_home)
     for k in ("CODEX_HOME", "DUCX_HOME"):
         val = (os.environ.get(k) or "").strip()
         if val and os.path.isabs(val):
             raw.append(val)
+            explicit_dirs.append(val)
     for pid in pids:
         env = read_proc_environ(pid, proc_root=proc_root)
         for k in ("CODEX_HOME", "DUCX_HOME"):
             val = env.get(k, "").strip()
             if val and os.path.isabs(val):
                 raw.append(val)
+                explicit_dirs.append(val)
     for r in extra_roots or ():
         if not r:
             continue
         rp = os.path.realpath(os.path.expanduser(r))
-        if os.path.basename(rp) == "sessions":
-            raw.append(os.path.dirname(rp))
-        else:
-            raw.append(rp)
+        target = os.path.dirname(rp) if os.path.basename(rp) == "sessions" else rp
+        raw.append(target)
+        explicit_dirs.append(target)
     for h in _proc_homes(pids, proc_root=proc_root, mounts_path=mounts_path):
         raw.append(os.path.join(h, ".codex"))
         raw.append(os.path.join(h, ".ducx"))
@@ -611,6 +674,7 @@ def _codex_home_dirs(
         raw,
         "state_5.sqlite",
         explicit_home=explicit_home,
+        explicit_dirs=explicit_dirs,
         transcript_path=transcript_path,
         for_sqlite=for_sqlite,
         mounts_path=mounts_path,
@@ -703,6 +767,7 @@ def _agy_home_dirs(
     mounts_path: str = "/proc/mounts",
 ) -> list[str]:
     raw: list[str] = []
+    explicit_dirs: list[str] = []
     explicit_home = ""
     if transcript_path:
         norm = transcript_path.replace("\\", "/")
@@ -710,20 +775,21 @@ def _agy_home_dirs(
         if idx > 0:
             explicit_home = norm[:idx]
             raw.append(explicit_home)
+            explicit_dirs.append(explicit_home)
     for r in extra_roots or ():
         if not r:
             continue
         rp = os.path.realpath(os.path.expanduser(r))
-        if os.path.basename(rp) == "brain":
-            raw.append(os.path.dirname(rp))
-        else:
-            raw.append(rp)
+        target = os.path.dirname(rp) if os.path.basename(rp) == "brain" else rp
+        raw.append(target)
+        explicit_dirs.append(target)
     for h in _proc_homes(pids, proc_root=proc_root, mounts_path=mounts_path):
         raw.append(os.path.join(h, ".gemini", "antigravity-cli"))
     return _select_home_dirs_for_sqlite(
         raw,
         "conversation_summaries.db",
         explicit_home=explicit_home,
+        explicit_dirs=explicit_dirs,
         transcript_path=transcript_path,
         for_sqlite=for_sqlite,
         mounts_path=mounts_path,
@@ -1241,11 +1307,9 @@ class ClaudeDriver(ProviderDriver):
                     cand = clean_prompt_preview(str(rec.get("content") or ""))
                     if cand:
                         queue_fallback = cand
-            if first_prompt and native_title:
-                break
 
-        # Scan the last 16 KiB tail for late-appended custom-title/ai-title in long sessions.
-        if not native_title and file_size > _PROMPT_HEAD_SCAN_BYTES:
+        # Always scan the last 16 KiB tail in long sessions so the latest custom-title/ai-title wins.
+        if file_size > _PROMPT_HEAD_SCAN_BYTES:
             tail_start = max(_PROMPT_HEAD_SCAN_BYTES, file_size - _PROMPT_TAIL_SCAN_BYTES)
             try:
                 with open(transcript_path, "rb") as fh:
@@ -1383,6 +1447,8 @@ class CodexDriver(ProviderDriver):
                 j = i + 1
                 while j < n:
                     cand = tokens[j]
+                    if cand in ("--last", "-l", "--all") or cand.startswith("--last="):
+                        break
                     if cand.startswith("-"):
                         j += 2 if (cand in ("-m", "--model", "-c", "--config") and j + 1 < n) else 1
                         continue
@@ -1587,7 +1653,7 @@ class CodexDriver(ProviderDriver):
         )
         roots = allowed_transcript_roots(provider="codex", extra_roots=eff_extra)
         homes = _codex_home_dirs(
-            pids=agent_pids, proc_root=proc_root, extra_roots=eff_extra, for_sqlite=True
+            pids=agent_pids, proc_root=proc_root, extra_roots=extra_roots, for_sqlite=True
         )
         for pid in agent_pids:
             argv = snapshot.descendant_commands.get(pid)
@@ -1631,7 +1697,7 @@ class CodexDriver(ProviderDriver):
                         tpath = validate_transcript_path(found, provider="codex", extra_roots=eff_extra)
                     except ValueError:
                         tpath = ""
-            if tpath or sid:
+            if tpath:
                 ticks = (
                     snapshot.descendant_start_ticks.get(pid, 0)
                     or read_pid_start_ticks(pid, proc_root=proc_root)
@@ -1666,7 +1732,7 @@ class CodexDriver(ProviderDriver):
             return []
         claimed = claimed_keys or set()
         eff_extra = normalize_provider_extra_roots("codex", extra_roots)
-        homes = _codex_home_dirs(extra_roots=eff_extra, for_sqlite=True)
+        homes = _codex_home_dirs(extra_roots=extra_roots, for_sqlite=True)
         now = time.time()
         norm_cwd = cwd.rstrip("/") or "/"
         real_cwd = os.path.realpath(cwd).rstrip("/") or "/"
@@ -2221,7 +2287,7 @@ class AgyDriver(ProviderDriver):
             if not cid:
                 continue
             tp = resolve_provider_transcript("agy", session_id=cid, extra_roots=eff_extra) or ""
-            if tp and is_agy_subagent_transcript(tp):
+            if not tp or is_agy_subagent_transcript(tp):
                 continue
             fp, nt = self.extract_prompt_and_title(tp, session_id=cid, extra_roots=eff_extra)
             ticks = (
@@ -2258,7 +2324,7 @@ class AgyDriver(ProviderDriver):
             return []
         claimed = claimed_keys or set()
         eff_extra = normalize_provider_extra_roots("agy", extra_roots)
-        homes = _agy_home_dirs(extra_roots=eff_extra, for_sqlite=True)
+        homes = _agy_home_dirs(extra_roots=extra_roots, for_sqlite=True)
         now = time.time()
         seen_cids: set[str] = set()
         out: list[TranscriptCandidate] = []

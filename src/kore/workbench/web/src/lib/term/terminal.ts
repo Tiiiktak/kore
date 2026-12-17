@@ -48,6 +48,7 @@ import {
   cursorStyleGet,
   cursorThicknessGet,
   fontGet,
+  fontSet,
   forceThemePaletteGet,
   lineHeightGet,
   minContrastGet,
@@ -64,8 +65,9 @@ import {
   themeIdGet,
   wantsWebgl,
   type CursorShaderMode,
+  type CursorStyle,
 } from './settings'
-import { isMacPlatform, keybindingsStore } from '@/lib/keybindings'
+import { keybindingsStore } from '@/lib/keybindings'
 import {
   relativeLuminance,
   remapAnsiToThemePalette,
@@ -154,6 +156,8 @@ export interface CursorMetric {
   thickness: number
   rounded: boolean
   shader: CursorShaderMode
+  style: CursorStyle
+  blink: boolean
 }
 
 export interface CursorMetricChannel {
@@ -254,8 +258,45 @@ export interface KoreTerminal {
 // Live terminals, so settings changes (font / renderer / mouse / theme / contrast / cursor)
 // broadcast live to every mounted terminal pane, and Quick Look (⌘Y) can read xterm selections.
 const registry = new Set<KoreTerminal>()
+const webglModelResetters = new Set<() => void>()
 let activeFocusedTerminal: KoreTerminal | null = null
 let lastFocusedTerminalWinId: string | null = null
+
+let sharedWebglSyncRaf = 0
+function scheduleAllWebglModelResets(): void {
+  if (sharedWebglSyncRaf) return
+  sharedWebglSyncRaf = requestAnimationFrame(() => {
+    sharedWebglSyncRaf = 0
+    for (const resetModel of webglModelResetters) {
+      try {
+        resetModel()
+      } catch {
+        /* ignore */
+      }
+    }
+  })
+}
+
+let fontsReadyHooked = false
+function ensureFontsReadyHook(): void {
+  if (fontsReadyHooked) return
+  fontsReadyHooked = true
+  if (typeof document === 'undefined' || !document.fonts?.ready) return
+  // Only refresh once when webfonts actually transition from loading -> loaded.
+  // Never fire per-pane on split when fonts are already loaded (which previously called
+  // clearTextureAtlas() on @xterm/addon-webgl's shared TextureAtlas singleton and garbled sibling panes!).
+  if (document.fonts.status === 'loaded') return
+  void document.fonts.ready.then(() => {
+    for (const ctl of registry) {
+      try {
+        ctl.fit()
+      } catch {
+        /* ignore */
+      }
+    }
+    scheduleAllWebglModelResets()
+  })
+}
 
 // WebGL2 LRU Pool (MAX_WEBGL_PANES = 4): prevents Chromium's 16-context limit exhaustion
 // across multi-pane workbenches without ever poisoning global GPU rendering / backdrop-blur.
@@ -444,13 +485,6 @@ function measureEchoColumns(data: string): number {
 
 // Identify global Kore shortcuts that xterm MUST NOT swallow when focused so they bubble to App.tsx.
 function isGlobalKoreShortcut(ev: KeyboardEvent): boolean {
-  // If a multi-key Leader sequence (e.g. ctrl+b>h / ctrl+shift+b>v) or exclusive Key Mode
-  // (e.g. RESIZE MODE) is active, let the follow-up key bubble cleanly to App.tsx.
-  const kb = keybindingsStore.getSnapshot()
-  if (kb.pendingSequence.length > 0 || kb.activeMode !== null) {
-    return true
-  }
-
   // Allow Shift+Escape to bubble out of xterm so QuickTerminalOverlay closes cleanly.
   if (
     ev.shiftKey &&
@@ -462,121 +496,14 @@ function isGlobalKoreShortcut(ev: KeyboardEvent): boolean {
     return true
   }
 
-  const key = (ev.key || '').toLowerCase()
-  const code = ev.code || ''
-  const mac = isMacPlatform()
-  const mod = mac ? ev.metaKey : ev.ctrlKey || ev.metaKey
-
-  // macOS explicit Ctrl+B leader chord (ctrl+b>...) while preserving Ctrl+K/P/Y/F/D/etc. for shell readline
-  if (mac && ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey) {
-    if (key === 'b' || code === 'KeyB') return true
-    return false
-  }
-
-  // Alt+1..9 workspace jump & Alt+W close pane
+  // Alt+1..9 quick workspace switch (handled directly by App.tsx outside keybindingsStore)
   if (ev.altKey && !ev.metaKey && !ev.ctrlKey && !ev.shiftKey) {
+    const key = (ev.key || '').toLowerCase()
+    const code = ev.code || ''
     if (/^Digit[1-9]$/.test(code) || /^[1-9]$/.test(key)) return true
-    if (key === 'w' || code === 'KeyW') return true
-    return false
   }
 
-  // Control+Meta+I (macOS ⌃⌘I Path Browser)
-  if (mac && ev.ctrlKey && ev.metaKey && !ev.altKey && !ev.shiftKey) {
-    if (key === 'i' || code === 'KeyI') return true
-    return false
-  }
-
-  // Alt + Mod combinations (directional focus, float, minimize, focus history, peek, unread, Linux Path Browser / split down)
-  if (ev.altKey && mod && !(mac && ev.ctrlKey)) {
-    if (
-      ev.key === 'ArrowLeft' ||
-      ev.key === 'ArrowRight' ||
-      ev.key === 'ArrowUp' ||
-      ev.key === 'ArrowDown' ||
-      key === 'enter' ||
-      code === 'Enter' ||
-      key === 'm' ||
-      code === 'KeyM' ||
-      key === '[' ||
-      key === ']' ||
-      code === 'BracketLeft' ||
-      code === 'BracketRight' ||
-      key === 't' ||
-      code === 'KeyT' ||
-      key === 'u' ||
-      code === 'KeyU' ||
-      key === 'i' ||
-      code === 'KeyI' ||
-      (!mac && (key === 'd' || code === 'KeyD'))
-    ) {
-      return true
-    }
-    return false
-  }
-
-  // Mod + Shift combinations (Copy Mode, Undo Close, Split, Leader chord, Palette, Path Goto, Dock, Zoom, Workspaces)
-  if (mod && ev.shiftKey && !ev.altKey && !(mac && ev.ctrlKey)) {
-    if (
-      key === 'c' ||
-      code === 'KeyC' ||
-      key === 't' ||
-      code === 'KeyT' ||
-      key === 'd' ||
-      code === 'KeyD' ||
-      key === 'b' ||
-      code === 'KeyB' ||
-      key === 'p' ||
-      code === 'KeyP' ||
-      key === 'g' ||
-      code === 'KeyG' ||
-      key === 's' ||
-      code === 'KeyS' ||
-      key === 'm' ||
-      code === 'KeyM' ||
-      key === 'enter' ||
-      code === 'Enter' ||
-      key === '[' ||
-      key === ']' ||
-      code === 'BracketLeft' ||
-      code === 'BracketRight'
-    ) {
-      return true
-    }
-    return false
-  }
-
-  // Mod (no Shift, no Alt) global Kore shortcuts — Meta+* on macOS (preserving Ctrl+K/P/Y/F// readline), Ctrl+* on Linux/Windows
-  if (mod && !ev.shiftKey && !ev.altKey && !(mac && ev.ctrlKey)) {
-    if (
-      key === 'f' ||
-      code === 'KeyF' ||
-      key === 'k' ||
-      code === 'KeyK' ||
-      key === 'p' ||
-      code === 'KeyP' ||
-      key === '.' ||
-      code === 'Period' ||
-      key === '`' ||
-      code === 'Backquote' ||
-      key === 'y' ||
-      code === 'KeyY' ||
-      key === '/' ||
-      code === 'Slash' ||
-      key === 'b' ||
-      code === 'KeyB'
-    ) {
-      return true
-    }
-    // Meta+D (split right on macOS) and Meta+Enter (split auto on macOS);
-    // keep bare Ctrl+D passing through to xterm as shell EOF!
-    if (ev.metaKey && !ev.ctrlKey) {
-      if (key === 'd' || code === 'KeyD' || key === 'enter' || code === 'Enter') {
-        return true
-      }
-    }
-  }
-
-  return false
+  return keybindingsStore.wouldMatchEvent(ev, false)
 }
 
 interface Frame {
@@ -662,7 +589,9 @@ export function createKoreTerminal(
   let tapFresh = false
   let pendingGapReset = false
   let lastSeq = 0
-  let modeBits = SNAPSHOT_MODE_CANONICAL_ECHO | SNAPSHOT_MODE_CURSOR_VISIBLE
+  let modeBits = SNAPSHOT_MODE_CURSOR_VISIBLE
+  const activeMouseTrackingModes = new Set<number>()
+  let pendingSnapshotScrollToBottom = false
   let cursorVisible = true
   let decckmActive = false
   let bracketedPasteActive = false
@@ -921,6 +850,8 @@ export function createKoreTerminal(
       thickness: cursorThicknessGet(),
       rounded: cursorRoundedGet(),
       shader: cursorShaderGet(),
+      style: cursorStyleGet(),
+      blink: isWritable && cursorBlinkGet(),
     }
   }
 
@@ -953,7 +884,9 @@ export function createKoreTerminal(
         prev.color === m.color &&
         prev.thickness === m.thickness &&
         prev.rounded === m.rounded &&
-        prev.shader === m.shader
+        prev.shader === m.shader &&
+        prev.style === m.style &&
+        prev.blink === m.blink
       ) {
         return
       }
@@ -1415,14 +1348,16 @@ export function createKoreTerminal(
     syncOutput.reset()
     pausedRenderChunks = []
     pausedRenderBytes = 0
+    pendingSnapshotScrollToBottom = false
     kittyKeyboard.reset()
     utf8Decoder = new TextDecoder('utf-8', { fatal: false })
     predictedEchoCols = 0
     cursorVisible = true
     decckmActive = false
     bracketedPasteActive = false
+    activeMouseTrackingModes.clear()
     modeBits |= SNAPSHOT_MODE_CURSOR_VISIBLE
-    modeBits &= ~SNAPSHOT_MODE_BRACKETED_PASTE
+    modeBits &= ~(SNAPSHOT_MODE_BRACKETED_PASTE | SNAPSHOT_MODE_MOUSE_ANY)
     term.reset()
     emitCursorMetric(true)
     notifyMobileState()
@@ -1453,7 +1388,6 @@ export function createKoreTerminal(
     for (const chunk of chunks) {
       syncOutput.feed(chunk)
     }
-    syncOutput.flush()
   }
 
   function writeTerminalString(str: string) {
@@ -1471,22 +1405,25 @@ export function createKoreTerminal(
 
   function applyDecodedSnapshot(snap: DecodedSnapshot, seq: number) {
     if (disposed) return
+    const myGen = subGen
     far = { cols: snap.cols, rows: snap.rows }
     farSure = true
+    geomAsked = ''
     cursorVisible = (snap.modeBits & SNAPSHOT_MODE_CURSOR_VISIBLE) !== 0
     bracketedPasteActive = (snap.modeBits & SNAPSHOT_MODE_BRACKETED_PASTE) !== 0
+    if ((snap.modeBits & SNAPSHOT_MODE_MOUSE_ANY) === 0) {
+      activeMouseTrackingModes.clear()
+    }
 
-    // Preserve bit 5 (SNAPSHOT_MODE_CANONICAL_ECHO) in normal cooked mode when backend doesn't
-    // populate bit 5; immediately disable on alt-screen or TUI mouse modes.
+    // Trust backend `snap.modeBits` for SNAPSHOT_MODE_CANONICAL_ECHO so sudo/ssh no-echo
+    // password prompts NEVER echo locally; immediately disable on alt-screen or TUI mouse modes.
     const isAltOrMouse =
       (snap.modeBits & (SNAPSHOT_MODE_ALT_SCREEN | SNAPSHOT_MODE_MOUSE_ANY)) !== 0
     if (isAltOrMouse) {
       modeBits = snap.modeBits & ~SNAPSHOT_MODE_CANONICAL_ECHO
       predictedEchoCols = 0
-    } else if ((snap.modeBits & SNAPSHOT_MODE_CANONICAL_ECHO) !== 0) {
-      modeBits = snap.modeBits
     } else {
-      modeBits = snap.modeBits | SNAPSHOT_MODE_CANONICAL_ECHO
+      modeBits = snap.modeBits
     }
 
     // Check fresh-attach reset BEFORE updating lastSeq so manual reload() resets stale buffer
@@ -1497,33 +1434,68 @@ export function createKoreTerminal(
       resetTerminalState()
       cursorVisible = (snap.modeBits & SNAPSHOT_MODE_CURSOR_VISIBLE) !== 0
       bracketedPasteActive = (snap.modeBits & SNAPSHOT_MODE_BRACKETED_PASTE) !== 0
+      if (isAltOrMouse) {
+        modeBits = snap.modeBits & ~SNAPSHOT_MODE_CANONICAL_ECHO
+      } else {
+        modeBits = snap.modeBits
+      }
     }
     // Paint snapshot at its exact authored `far` dimensions BEFORE claiming local owner resize
     setGeom(far)
 
-    // Write scrollback BEFORE viewport so full history restores cleanly in xterm scrollback buffer
+    // Write scrollback BEFORE viewport so full history restores cleanly in xterm scrollback buffer.
+    // Note: snap.viewport begins with `\x1b[2J\x1b[H` (ED2 erases the primary viewport in-place
+    // WITHOUT pushing rows into scrollback). After writing K complete `\r\n`-terminated scrollback
+    // lines on a fresh primary screen of R rows, only max(0, K - (R - 1)) lines have scrolled off
+    // top while min(K, R - 1) lines still sit on the viewport. Emitting exactly (R - 1) additional
+    // `\r\n` pushes ALL K lines into xterm's scrollback buffer with 0 lost lines and 0 blank gaps!
     if (snap.scrollback.byteLength > 0) {
+      const sbPrefix = new TextEncoder().encode(
+        '\x1b[?25l\x1b[0m\x1b[r\x1b[?6l\x1b[?7l\x1b[?1049l\x1b[2J\x1b[3J\x1b[H',
+      )
+      feedPtyBytes(sbPrefix)
       feedPtyBytes(snap.scrollback)
       got += snap.scrollback.byteLength
-      if (
-        snap.viewport.byteLength > 0 &&
+      const needsTrailingCrlf =
         snap.scrollback[snap.scrollback.byteLength - 1] !== 0x0a
-      ) {
-        feedPtyBytes(new Uint8Array([0x0d, 0x0a]))
+      if (snap.viewport.byteLength > 0) {
+        const pushCount = Math.max(0, term.rows - 1) + (needsTrailingCrlf ? 1 : 0)
+        const pushStr = '\x1b[0m' + '\r\n'.repeat(pushCount)
+        feedPtyBytes(new TextEncoder().encode(pushStr))
+      } else {
+        const tailStr = (needsTrailingCrlf ? '\r\n' : '') + '\x1b[?7h\x1b[?25h'
+        feedPtyBytes(new TextEncoder().encode(tailStr))
       }
     }
     if (snap.viewport.byteLength > 0) {
       feedPtyBytes(snap.viewport)
       got += snap.viewport.byteLength
     }
-    if (!renderingPaused) syncOutput.flush()
-    markReady()
-    fitGeom()
-    emitCursorMetric(true)
-    notifyMobileState()
+    if (renderingPaused) {
+      if (shouldReset && snap.scrollback.byteLength > 0) {
+        pendingSnapshotScrollToBottom = true
+      }
+      markReady()
+      notifyMobileState()
+      return
+    }
+    syncOutput.flush()
+    // P0-1: Write-completion barrier so xterm's async WriteBuffer finishes painting the `far`-authored
+    // snapshot & scrollback push BEFORE scrollToBottom() and fitGeom() / term.resize(box) run!
+    term.write('', () => {
+      if (disposed || subGen !== myGen) return
+      if (shouldReset && snap.scrollback.byteLength > 0) {
+        term.scrollToBottom()
+      }
+      markReady()
+      fitGeom()
+      emitCursorMetric(true)
+      notifyMobileState()
+    })
   }
 
   function applyTerm(f: Frame) {
+    const myGen = subGen
     const cols = Math.max(2, f.cols | 0)
     const rows = Math.max(2, f.rows | 0)
     far = { cols, rows }
@@ -1543,10 +1515,13 @@ export function createKoreTerminal(
     }
     out += `\x1b[m\x1b[${(f.cy | 0) + 1};${(f.cx | 0) + 1}H`
     writeTerminalString(out + (f.cvis ? '\x1b[?25h' : ''))
-    if (f.kind === 'full') fitGeom()
     say(f.state || '')
-    if (!f.prime) markReady()
-    emitCursorMetric(true)
+    term.write('', () => {
+      if (disposed || subGen !== myGen) return
+      if (f.kind === 'full') fitGeom()
+      if (!f.prime) markReady()
+      emitCursorMetric(true)
+    })
   }
 
   const echoable = (d: string) => {
@@ -1815,6 +1790,7 @@ export function createKoreTerminal(
       if (cols >= 2 && rows >= 2) {
         far = { cols, rows }
         farSure = true
+        geomAsked = ''
         setGeom(localGeom())
         notifyMobileState()
       }
@@ -1856,6 +1832,9 @@ export function createKoreTerminal(
 
     switch (frame.ftype) {
       case FTYPE_TERM_DATA: {
+        if (frame.seq > 0 && frame.seq < lastSeq) {
+          break
+        }
         if (frame.seq > lastSeq) lastSeq = frame.seq
         if (pendingGapReset) {
           pendingGapReset = false
@@ -2385,6 +2364,7 @@ export function createKoreTerminal(
     })
 
     // 2. DEC private mode tracking (DECCKM ?1, DECTCEM ?25, Bracketed Paste ?2004, mouse modes, alt-screen)
+    const MOUSE_TRACKING_MODES = new Set([1000, 1001, 1002, 1003])
     const MOUSE_MODES = new Set([1000, 1001, 1002, 1003, 1005, 1006, 1015, 1016])
     const handleDecMode = (enable: boolean) => (params: (number | number[])[]) => {
       let mobileStateDirty = false
@@ -2412,21 +2392,19 @@ export function createKoreTerminal(
             predictedEchoCols = 0
           } else {
             modeBits &= ~SNAPSHOT_MODE_ALT_SCREEN
-            if ((modeBits & SNAPSHOT_MODE_MOUSE_ANY) === 0) {
-              modeBits |= SNAPSHOT_MODE_CANONICAL_ECHO
-            }
           }
           mobileStateDirty = true
         }
-        if (MOUSE_MODES.has(n)) {
+        if (MOUSE_TRACKING_MODES.has(n)) {
           if (enable) {
+            activeMouseTrackingModes.add(n)
             modeBits |= SNAPSHOT_MODE_MOUSE_ANY
             modeBits &= ~SNAPSHOT_MODE_CANONICAL_ECHO
             predictedEchoCols = 0
           } else {
-            modeBits &= ~SNAPSHOT_MODE_MOUSE_ANY
-            if ((modeBits & SNAPSHOT_MODE_ALT_SCREEN) === 0) {
-              modeBits |= SNAPSHOT_MODE_CANONICAL_ECHO
+            activeMouseTrackingModes.delete(n)
+            if (activeMouseTrackingModes.size === 0) {
+              modeBits &= ~SNAPSHOT_MODE_MOUSE_ANY
             }
           }
         }
@@ -2470,6 +2448,7 @@ export function createKoreTerminal(
     term.parser.registerOscHandler(52, (data) => {
       const semi = data.indexOf(';')
       if (semi < 0) return true
+      const sel = data.slice(0, semi) || 'c'
       const payload = data.slice(semi + 1)
 
       if (payload === '?') {
@@ -2479,7 +2458,9 @@ export function createKoreTerminal(
           try {
             const clip = (await navigator.clipboard?.readText?.()) ?? ''
             const b64 = encodeBase64Utf8(clip)
-            input(`\x1b]52;c;${b64}\x07`)
+            if (isWritable && !disposed) {
+              enqueueInputPayload(`\x1b]52;${sel};${b64}\x07`)
+            }
           } catch {
             /* clipboard read denied by browser */
           }
@@ -2646,6 +2627,10 @@ export function createKoreTerminal(
         if (mobileDisplayMode === 'fit') fitGeom()
         notifyMobileState()
       }
+      if (committed) {
+        fontSet(clamped)
+        broadcastTerminalSettings()
+      }
       opts.onPinchZoomBadge?.(committed ? null : clamped)
     },
     onTapTerminal: () => {
@@ -2656,7 +2641,27 @@ export function createKoreTerminal(
     },
     sendRaw: sendRawToPty,
   })
-  // Live DPR (`window.matchMedia`) and webfont (`document.fonts.ready`) refit + texture atlas refresh
+  // Reset ONLY this pane's WebGL render model + redraw viewport WITHOUT clearing the
+  // shared @xterm/addon-webgl TextureAtlas singleton (clearing the shared atlas from one
+  // pane leaves sibling split panes with stale UV coordinates -> garbled glyphs!).
+  const resetLocalWebglModel = () => {
+    if (disposed) return
+    cachedCellMetrics = null
+    lastEmittedCursor = null
+    try {
+      const renderer = (term as any)._core?._renderService?._renderer?.value
+      if (renderer && typeof renderer.clear === 'function') {
+        renderer.clear()
+      }
+      term.refresh(0, Math.max(0, term.rows - 1))
+    } catch {
+      /* ignore */
+    }
+    emitCursorMetric(true)
+  }
+  webglModelResetters.add(resetLocalWebglModel)
+
+  // Live DPR (`window.matchMedia`) refit + coordinated shared-atlas refresh across all split panes
   let dprMq: MediaQueryList | null = null
   const refreshAtlasAndRefit = () => {
     if (disposed) return
@@ -2672,6 +2677,8 @@ export function createKoreTerminal(
     } catch {
       /* ignore */
     }
+    // Synchronize all sibling WebGL panes whose render models share the same TextureAtlas!
+    scheduleAllWebglModelResets()
     setGeom(localGeom())
     if (focused) fitGeom()
     emitCursorMetric(true)
@@ -2692,14 +2699,10 @@ export function createKoreTerminal(
     dprMq.addEventListener('change', onDprChange)
   }
   bindDprListener()
-
-  if (typeof document !== 'undefined' && document.fonts?.ready) {
-    void document.fonts.ready.then(() => {
-      refreshAtlasAndRefit()
-    })
-  }
+  ensureFontsReadyHook()
 
   const teardownDom = () => {
+    webglModelResetters.delete(resetLocalWebglModel)
     window.removeEventListener('keydown', onShiftKey)
     window.removeEventListener('keyup', onShiftKey)
     window.removeEventListener('blur', onWindowBlur)
@@ -2828,8 +2831,14 @@ export function createKoreTerminal(
         cachedCellMetrics = null
         emitCursorMetric(true)
       })
+      // Guard against @xterm/addon-webgl's shared TextureAtlas page evictions/rebuilds
+      // leaving sibling split panes with stale UV coordinates!
+      gl.onChangeTextureAtlas(() => scheduleAllWebglModelResets())
+      gl.onRemoveTextureAtlasCanvas(() => scheduleAllWebglModelResets())
       term.loadAddon(gl)
       webgl = gl
+      // Ensure any sibling WebGL panes redraw cleanly if mounting mutated the shared atlas
+      scheduleAllWebglModelResets()
     } catch {
       webglPoolRemove(id)
       webgl = null
@@ -2948,12 +2957,14 @@ export function createKoreTerminal(
     },
     setFontSize(px: number) {
       const clamped = clampMobileFontSize(px)
+      fontSet(clamped)
       if (term.options.fontSize !== clamped) {
         term.options.fontSize = clamped
         setGeom(localGeom())
         if (mobileDisplayMode === 'fit') fitGeom()
         notifyMobileState()
       }
+      broadcastTerminalSettings()
     },
     setModifierState(key: 'ctrl' | 'alt', state: ModifierState) {
       if (imeBridge) {
@@ -3003,6 +3014,7 @@ export function createKoreTerminal(
     },
     blur() {
       focused = false
+      geomAsked = ''
       term.options.disableStdin = true
       term.options.cursorBlink = false
       if (resizeDebounceTimer) {
@@ -3032,6 +3044,7 @@ export function createKoreTerminal(
           pumpInput()
         }
       }
+      emitCursorMetric(true)
     },
     // P0-4: Update live mobile flag when viewport crosses mobile breakpoint, re-sync IME attributes & geometry
     setMobile(nextMobile: boolean) {
@@ -3086,9 +3099,18 @@ export function createKoreTerminal(
         if (wantsWebglForPane() && (focused || webglPool.size < MAX_WEBGL_PANES)) {
           mountWebgl()
         }
-        setGeom(localGeom())
-        if (focused) fitGeom()
-        emitCursorMetric(true)
+        const myGen = subGen
+        // P0-1: Wait for xterm's async WriteBuffer to paint flushed paused chunks before resizing!
+        term.write('', () => {
+          if (disposed || subGen !== myGen || !visible) return
+          if (pendingSnapshotScrollToBottom) {
+            pendingSnapshotScrollToBottom = false
+            term.scrollToBottom()
+          }
+          setGeom(localGeom())
+          if (focused) fitGeom()
+          emitCursorMetric(true)
+        })
       }
     },
     send(data: string) {

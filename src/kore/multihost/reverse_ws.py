@@ -457,6 +457,7 @@ class ReverseAgentConn:
         hub: "ReverseAgentHub | None" = None,
         rcv_timeout_s: float | None = None,
         snd_timeout_s: float = 5.0,
+        on_heartbeat: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.sock = sock
         self._rfile = rfile if rfile is not None else sock
@@ -470,6 +471,7 @@ class ReverseAgentConn:
         self.connected_at = time.time()
         self.last_seen = self.connected_at
         self._hub = hub
+        self._on_heartbeat = on_heartbeat
         if rcv_timeout_s is None:
             try:
                 rcv_timeout_s = float(os.environ.get("KORE_REVERSE_RCV_TIMEOUT_S", "30.0"))
@@ -821,6 +823,28 @@ class ReverseAgentConn:
                 if isinstance(sess, list):
                     self.sessions = [str(x) for x in sess]
                 self.last_seen = time.time()
+                hb_cb = self._on_heartbeat
+                meta_snap = (
+                    {
+                        "node_ip": self.node_ip,
+                        "hostname": self.hostname,
+                        "version": self.version,
+                        "server_id": self.server_id,
+                        "sessions": list(self.sessions),
+                        "connected_at": self.connected_at,
+                        "last_seen": self.last_seen,
+                        "transport": "reverse_ws",
+                    }
+                    if (hb_cb is not None and self.node_ip)
+                    else None
+                )
+            if hb_cb is not None and meta_snap is not None:
+                def _fire_hb(cb=hb_cb, info=meta_snap) -> None:
+                    try:
+                        cb(info)
+                    except Exception:  # noqa: BLE001
+                        pass
+                threading.Thread(target=_fire_hb, daemon=True, name="kore-rev-hb").start()
             return
 
         if mtype == "rpc_res":
@@ -1153,6 +1177,7 @@ def handle_agent_ws_upgrade(
     expected_token: str,
     hub: ReverseAgentHub | None = None,
     on_register: Callable[[dict[str, Any]], None] | None = None,
+    on_heartbeat: Callable[[dict[str, Any]], None] | None = None,
 ) -> bool:
     """Upgrade a BaseHTTPRequestHandler GET `/ws/agent` to a ReverseAgentConn.
 
@@ -1201,11 +1226,13 @@ def handle_agent_ws_upgrade(
     handler.close_connection = True
 
     target_hub = hub if hub is not None else get_reverse_hub()
+    eff_on_heartbeat = on_heartbeat if on_heartbeat is not None else on_register
     conn = ReverseAgentConn(
         handler.connection,
         rfile=handler.rfile,
         wfile=handler.wfile,
         hub=target_hub,
+        on_heartbeat=eff_on_heartbeat,
     )
     if on_register is not None:
         def _notify_once() -> None:

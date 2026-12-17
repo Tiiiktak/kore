@@ -44,6 +44,7 @@ from .base import (
 )
 from .drivers import (
     ProviderRegistry,
+    collect_explicit_provider_roots,
     get_default_registry,
     normalize_provider_extra_roots,
 )
@@ -51,7 +52,7 @@ from .drivers import (
 # ------------------------------------------------------------------ constants & helpers
 
 _PROMPT_CACHE_LOCK = threading.Lock()
-_PROMPT_CACHE: OrderedDict[tuple[str, str, int, int, str], tuple[str, str, float]] = OrderedDict()
+_PROMPT_CACHE: OrderedDict[tuple[str, str, int, int, str, tuple[str, ...]], tuple[str, str, float]] = OrderedDict()
 _PROMPT_CACHE_MAX = 512
 _PROMPT_EMPTY_TITLE_TTL_S = 5.0
 
@@ -355,7 +356,8 @@ def extract_prompt_and_title(
         except OSError:
             real_path = ""
 
-    cache_key = (norm_prov, real_path, mtime_ns, size, session_id.strip())
+    extra_key = tuple(str(r) for r in (extra_roots or ()) if r)
+    cache_key = (norm_prov, real_path, mtime_ns, size, session_id.strip(), extra_key)
     now_mono = time.monotonic()
     if real_path:
         with _PROMPT_CACHE_LOCK:
@@ -867,17 +869,24 @@ class SessionBinder:
                     break
 
         # Compute clean fg_process / fg_pid for ProgramIcon.
-        fg_pid = snap.fg_pid or (agent_pids[0] if agent_pids else snap.root_pid)
-        fg_process = snap.fg_process.strip()
-        if not fg_process:
-            if fg_pid and fg_pid in snap.descendant_commands:
-                fg_process = normalize_fg_process(snap.descendant_commands[fg_pid], snap.command)
-            elif agent_pids and agent_pids[0] in snap.descendant_commands:
-                fg_process = normalize_fg_process(snap.descendant_commands[agent_pids[0]], snap.command)
-            elif snap.command:
-                fg_process = normalize_fg_process([snap.command], snap.command)
+        # Prefer agent_pids[0] when a live AI agent is detected so child MCP/LSP/Bash subprocesses
+        # never overshadow the agent itself.
+        if detected and agent_pids:
+            fg_pid = agent_pids[0]
+            if fg_pid in snap.descendant_commands:
+                fg_process = normalize_fg_process(snap.descendant_commands[fg_pid], detected)
             else:
-                fg_process = detected or "shell"
+                fg_process = snap.fg_process.strip() or detected
+        else:
+            fg_pid = snap.fg_pid or snap.root_pid
+            fg_process = snap.fg_process.strip()
+            if not fg_process:
+                if fg_pid and fg_pid in snap.descendant_commands:
+                    fg_process = normalize_fg_process(snap.descendant_commands[fg_pid], snap.command)
+                elif snap.command:
+                    fg_process = normalize_fg_process([snap.command], snap.command)
+                else:
+                    fg_process = detected or "shell"
 
         return (detected or "shell"), (agent_pids or ordered_pids), fg_process, fg_pid
 
@@ -1294,7 +1303,7 @@ class SessionBinder:
                 if driver is None:
                     continue
                 claimed_keys = self.claims.claimed_keys_except(ek) | ext_claimed
-                eff_extra = normalize_provider_extra_roots(
+                eff_extra = collect_explicit_provider_roots(
                     detected,
                     extra_roots,
                     pids=m["agent_pids"],
@@ -1455,11 +1464,18 @@ class SessionBinder:
             first_prompt = hit.first_prompt if hit else ""
             native_title = hit.native_title if hit else ""
             if (bound_tp or bound_sid) and (not first_prompt or not native_title):
+                eff_extra = collect_explicit_provider_roots(
+                    detected,
+                    extra_roots,
+                    pids=m["agent_pids"],
+                    proc_root=proc_root,
+                    claude_home=claude_home,
+                )
                 fp_ext, nt_ext = extract_prompt_and_title(
                     detected,
                     bound_tp,
                     session_id=bound_sid,
-                    extra_roots=extra_roots,
+                    extra_roots=eff_extra,
                     registry=self.registry,
                 )
                 first_prompt = first_prompt or fp_ext

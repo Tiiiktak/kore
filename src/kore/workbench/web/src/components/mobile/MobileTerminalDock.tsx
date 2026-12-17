@@ -787,6 +787,10 @@ export function MobileTerminalDock({
 
   // Swipe-up on dock handle opens full REX Compose Drawer; swipe-down closes it.
   const onHandleTouchStart = (e: ReactTouchEvent<HTMLDivElement>) => {
+    if ((e.target as Element | null)?.closest('textarea, input, button')) {
+      swipeOriginRef.current = null
+      return
+    }
     if (e.touches.length === 1) {
       swipeOriginRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY }
     } else {
@@ -1384,12 +1388,12 @@ export function MobileTerminalDock({
 
       {/* REX Swipe-Up Expanded Compose Drawer */}
       {composeOpen && (
-        <div
-          onTouchStart={onHandleTouchStart}
-          onTouchEnd={onHandleTouchEnd}
-          className="sheet-slide-up border-border/75 bg-card/98 dark:border-white/[0.09] dark:bg-[#111116]/98 flex flex-col gap-2 border-b pt-1.5 pb-2.5 pr-[max(10px,env(safe-area-inset-right,0px))] pl-[max(10px,env(safe-area-inset-left,0px))]"
-        >
-          <div className="flex items-center justify-between">
+        <div className="sheet-slide-up border-border/75 bg-card/98 dark:border-white/[0.09] dark:bg-[#111116]/98 flex flex-col gap-2 border-b pt-1.5 pb-2.5 pr-[max(10px,env(safe-area-inset-right,0px))] pl-[max(10px,env(safe-area-inset-left,0px))]">
+          <div
+            onTouchStart={onHandleTouchStart}
+            onTouchEnd={onHandleTouchEnd}
+            className="flex items-center justify-between"
+          >
             <div className="flex items-center gap-2">
               <span className="bg-muted-foreground/35 inline-block h-1 w-8 rounded-full" />
               <span className="text-muted-foreground text-[11px] font-medium">

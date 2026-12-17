@@ -61,7 +61,7 @@ Cell = tuple[str, SgrStyle, int]
 DEFAULT_STYLE: SgrStyle = (0, None, None)
 BLANK_CELL: Cell = (" ", DEFAULT_STYLE, 1)
 
-DEFAULT_MAX_SCROLLBACK = 2000
+DEFAULT_MAX_SCROLLBACK = 10000
 MAX_KITTY_STACK_DEPTH = 16
 MAX_PENDING_DEVICE_REPLIES = 64
 
@@ -1103,6 +1103,7 @@ class StdlibVtEngine(VtEngine):
             n = min(p(0, 1), self._cols - self._cx)
             row = self._grid[self._cy]
             blank = self._blank_cell()
+            self._clean_wide_span_boundaries(row, self._cx, self._cx + n, blank)
             del row[self._cx : self._cx + n]
             row.extend([blank] * n)
         elif final == "@":  # ICH
@@ -1110,14 +1111,21 @@ class StdlibVtEngine(VtEngine):
             n = min(p(0, 1), self._cols - self._cx)
             row = self._grid[self._cy]
             blank = self._blank_cell()
+            if n > 0 and 0 < self._cx < self._cols and row[self._cx][2] == 0:
+                row[self._cx - 1] = blank
+                row[self._cx] = blank
             row[self._cx : self._cx] = [blank] * n
             del row[self._cols :]
+            if self._cols > 0 and row[self._cols - 1][2] == 2:
+                row[self._cols - 1] = blank
         elif final == "X":  # ECH
             self._pending_wrap = False
             n = min(p(0, 1), self._cols - self._cx)
             row = self._grid[self._cy]
             blank = self._blank_cell()
-            for x in range(self._cx, self._cx + n):
+            end = self._cx + n
+            self._clean_wide_span_boundaries(row, self._cx, end, blank)
+            for x in range(self._cx, end):
                 row[x] = blank
         elif final == "S":  # SU
             self._scroll_up(p(0, 1))
@@ -1171,14 +1179,30 @@ class StdlibVtEngine(VtEngine):
             if not self._in_alt:
                 self._scrollback.clear()
 
+    @staticmethod
+    def _clean_wide_span_boundaries(
+        row: list[Cell], start: int, end: int, blank: Cell
+    ) -> None:
+        """Clear orphaned wide-char halves (w==2 / w==0) on affected [start, end) boundaries."""
+        cols = len(row)
+        if start >= end or cols <= 0:
+            return
+        if 0 < start < cols and (row[start][2] == 0 or row[start - 1][2] == 2):
+            row[start - 1] = blank
+        if 0 < end < cols and (row[end][2] == 0 or row[end - 1][2] == 2):
+            row[end] = blank
+
     def _erase_line(self, mode: int) -> None:
         row = self._grid[self._cy]
         blank = self._blank_cell()
         if mode == 0:
+            self._clean_wide_span_boundaries(row, self._cx, self._cols, blank)
             for x in range(self._cx, self._cols):
                 row[x] = blank
         elif mode == 1:
-            for x in range(0, min(self._cx + 1, self._cols)):
+            end = min(self._cx + 1, self._cols)
+            self._clean_wide_span_boundaries(row, 0, end, blank)
+            for x in range(0, end):
                 row[x] = blank
         elif mode == 2:
             self._grid[self._cy] = [blank] * self._cols
@@ -1467,16 +1491,20 @@ class StdlibVtEngine(VtEngine):
         out.append("\x1b[?1004h" if self._focus_reporting else "\x1b[?1004l")
         out.append("\x1b[?2027h" if self._mode_2027 else "\x1b[?2027l")
 
-        # Mouse tracking modes
+        # Mouse tracking modes: emit disabled 'l' modes BEFORE the active 'h' mode
+        # so terminals sharing one mouse-mode slot (e.g. xterm.js) don't clear it.
         for m in (1000, 1002, 1003):
-            out.append(f"\x1b[?{m}h" if self._mouse_mode == m else f"\x1b[?{m}l")
+            if self._mouse_mode != m:
+                out.append(f"\x1b[?{m}l")
+        if self._mouse_mode in (1000, 1002, 1003):
+            out.append(f"\x1b[?{self._mouse_mode}h")
         out.append("\x1b[?1006h" if self._mouse_sgr else "\x1b[?1006l")
 
-        # Kitty keyboard stack for active screen
-        stack = self._kitty_stack
-        if stack:
-            for flags in stack:
-                out.append(f"\x1b[>{flags}u")
+        # Kitty keyboard stack for active screen: ALWAYS clear client stack first
+        # (even when empty) so clients are never stranded in Kitty CSI u mode.
+        out.append(f"\x1b[<{MAX_KITTY_STACK_DEPTH}u")
+        for flags in self._kitty_stack:
+            out.append(f"\x1b[>{flags}u")
 
         # Window title
         if self._title:
@@ -1523,10 +1551,14 @@ class StdlibVtEngine(VtEngine):
                 if idx < last_idx:
                     out.append("\r\n")
             if self._in_alt:
-                # Restore primary saved cursor before entering alt screen
+                # Restore primary saved cursor/pen/wrap before entering alt screen
                 s = self._alt_saved_primary_cursor
+                if s.style != DEFAULT_STYLE:
+                    out.append(_emit_sgr_transition(DEFAULT_STYLE, s.style))
+                if s.auto_wrap:
+                    out.append("\x1b[?7h")
                 out.append(f"\x1b[{s.cy + 1};{s.cx + 1}H")
-                out.append("\x1b[?1049h\x1b[2J\x1b[H")
+                out.append("\x1b[?1049h\x1b[0m\x1b[?7l\x1b[2J\x1b[H")
                 for y, row in enumerate(self._alt):
                     line = _serialize_row(row)
                     if line:
@@ -1534,14 +1566,31 @@ class StdlibVtEngine(VtEngine):
         else:
             # Viewport-only recovery: never clear scrollback (no CSI 3 J!)
             if self._in_alt:
-                out.append("\x1b[?1049h\x1b[2J\x1b[H")
+                # Paint primary viewport + saved primary cursor BEFORE entering alt-screen
+                # so refreshing/recovering inside vim/less restores BOTH primary scrollback
+                # AND primary viewport/cursor when exiting alt-screen (?1049l).
+                out.append("\x1b[?1049l\x1b[2J\x1b[H")
+                for y, row in enumerate(self._primary):
+                    line = _serialize_row(row)
+                    if line:
+                        out.append(f"\x1b[{y + 1};1H{line}")
+                s = self._alt_saved_primary_cursor
+                if s.style != DEFAULT_STYLE:
+                    out.append(_emit_sgr_transition(DEFAULT_STYLE, s.style))
+                if s.auto_wrap:
+                    out.append("\x1b[?7h")
+                out.append(f"\x1b[{s.cy + 1};{s.cx + 1}H")
+                out.append("\x1b[?1049h\x1b[0m\x1b[?7l\x1b[2J\x1b[H")
+                for y, row in enumerate(self._alt):
+                    line = _serialize_row(row)
+                    if line:
+                        out.append(f"\x1b[{y + 1};1H{line}")
             else:
                 out.append("\x1b[?1049l\x1b[2J\x1b[H")
-            grid = self._grid
-            for y, row in enumerate(grid):
-                line = _serialize_row(row)
-                if line:
-                    out.append(f"\x1b[{y + 1};1H{line}")
+                for y, row in enumerate(self._primary):
+                    line = _serialize_row(row)
+                    if line:
+                        out.append(f"\x1b[{y + 1};1H{line}")
 
         self._emit_modes_and_cursor(out)
         # End atomic Mode 2026 frame
@@ -1558,7 +1607,7 @@ class StdlibVtEngine(VtEngine):
         ``viewport_bytes`` immediately for viewport-first hydration.
         """
         viewport_b = self.serialize_vt_snapshot(include_scrollback=False)
-        if self._in_alt or not self._scrollback or max_scrollback_bytes <= 0:
+        if not self._scrollback or max_scrollback_bytes <= 0:
             return viewport_b, b""
 
         sb_chunks: list[bytes] = []

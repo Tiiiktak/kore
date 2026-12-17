@@ -793,55 +793,56 @@ class TestRexServerProto(unittest.TestCase):
         self.assertTrue(ur["ok"])
 
         # 5) Tunnels create/list/close & OAuth open-url detection
-        st_tc, tc, _ = self._http("POST", "/api/kore/tunnels", {
-            "action": "create", "node_ip": "10.0.0.2", "direction": "L", "bind_port": 0, "target_port": 3000,
-        })
-        self.assertEqual(st_tc, 200)
-        tid = tc["tunnel"]["tunnel_id"]
-        st_tl, tl, _ = self._http("GET", "/api/kore/tunnels")
-        self.assertEqual(st_tl, 200)
-        self.assertTrue(any(t["tunnel_id"] == tid for t in tl["tunnels"]))
-        st_tx, tx, _ = self._http("POST", "/api/kore/tunnels", {"action": "close", "tunnel_id": tid})
-        self.assertEqual(st_tx, 200)
-        self.assertTrue(tx["ok"])
+        with mock.patch.object(self.srv.koreops, "alive_ips", return_value=[local_ip_uc, "10.0.0.2", "10.0.0.9"]):
+            st_tc, tc, _ = self._http("POST", "/api/kore/tunnels", {
+                "action": "create", "node_ip": "10.0.0.2", "direction": "L", "bind_port": 0, "target_port": 3000,
+            })
+            self.assertEqual(st_tc, 200)
+            tid = tc["tunnel"]["tunnel_id"]
+            st_tl, tl, _ = self._http("GET", "/api/kore/tunnels")
+            self.assertEqual(st_tl, 200)
+            self.assertTrue(any(t["tunnel_id"] == tid for t in tl["tunnels"]))
+            st_tx, tx, _ = self._http("POST", "/api/kore/tunnels", {"action": "close", "tunnel_id": tid})
+            self.assertEqual(st_tx, 200)
+            self.assertTrue(tx["ok"])
 
-        st_ou, ou, _ = self._http("POST", "/api/kore/open-url", {
-            "node_ip": "10.0.0.2",
-            "session": "kore-auth",
-            "url": "https://auth.example.com/login?redirect_uri=http%3A%2F%2F127.0.0.1%3A43210%2Fcb",
-        })
-        self.assertEqual(st_ou, 200)
-        self.assertGreater(ou["local_port"], 0)
-        self.assertTrue(bool(ou["tunnel_id"]))
-        self._http("POST", "/api/kore/tunnels", {"action": "close", "tunnel_id": ou["tunnel_id"]})
+            st_ou, ou, _ = self._http("POST", "/api/kore/open-url", {
+                "node_ip": "10.0.0.2",
+                "session": "kore-auth",
+                "url": "https://auth.example.com/login?redirect_uri=http%3A%2F%2F127.0.0.1%3A43210%2Fcb",
+            })
+            self.assertEqual(st_ou, 200)
+            self.assertGreater(ou["local_port"], 0)
+            self.assertTrue(bool(ou["tunnel_id"]))
+            self._http("POST", "/api/kore/tunnels", {"action": "close", "tunnel_id": ou["tunnel_id"]})
 
-        # 6) Remote direct-HTTP upload MUST forward via node_runtime_call (never silently write locally!)
-        rt_calls: list[tuple[str, str, dict]] = []
+            # 6) Remote direct-HTTP upload MUST forward via node_runtime_call (never silently write locally!)
+            rt_calls: list[tuple[str, str, dict]] = []
 
-        def fake_rt_call(node_ip, op, params):
-            rt_calls.append((node_ip, op, params))
-            if op == "upload_chunk":
-                return {"ok": True, "upload_id": params["upload_id"]}
-            if op == "upload_commit":
-                return {"ok": True, "remote_path": "/tmp/remote-ok.bin", "escaped_path": "'/tmp/remote-ok.bin'"}
-            return {"ok": False}
+            def fake_rt_call(node_ip, op, params):
+                rt_calls.append((node_ip, op, params))
+                if op == "upload_chunk":
+                    return {"ok": True, "upload_id": params["upload_id"]}
+                if op == "upload_commit":
+                    return {"ok": True, "remote_path": "/tmp/remote-ok.bin", "escaped_path": "'/tmp/remote-ok.bin'"}
+                return {"ok": False}
 
-        br_inst = self.srv.state_mod.bridge()
-        with mock.patch.object(br_inst, "node_runtime_call", side_effect=fake_rt_call):
-            st_ru, ru, _ = self._http(
-                "POST",
-                "/api/kore/upload",
-                {
-                    "node_ip": "10.0.0.9",
-                    "name": "kore-rem",
-                    "cwd": "/tmp",
-                    "filename": "remote-ok.bin",
-                    "data_b64": base64.b64encode(b"remote-payload").decode("ascii"),
-                },
-            )
-        self.assertEqual(st_ru, 200)
-        self.assertEqual(ru["remote_path"], "/tmp/remote-ok.bin")
-        self.assertEqual([c[1] for c in rt_calls], ["upload_chunk", "upload_commit"])
+            br_inst = self.srv.state_mod.bridge()
+            with mock.patch.object(br_inst, "node_runtime_call", side_effect=fake_rt_call):
+                st_ru, ru, _ = self._http(
+                    "POST",
+                    "/api/kore/upload",
+                    {
+                        "node_ip": "10.0.0.9",
+                        "name": "kore-rem",
+                        "cwd": "/tmp",
+                        "filename": "remote-ok.bin",
+                        "data_b64": base64.b64encode(b"remote-payload").decode("ascii"),
+                    },
+                )
+            self.assertEqual(st_ru, 200)
+            self.assertEqual(ru["remote_path"], "/tmp/remote-ok.bin")
+            self.assertEqual([c[1] for c in rt_calls], ["upload_chunk", "upload_commit"])
 
         # 7) DevicePolicy surfaced in /api/kore/policy and fail-closed enforced on /api/kore/remote/start
         st_pol, pol_body, _ = self._http("GET", "/api/kore/policy")
@@ -1271,7 +1272,8 @@ class TestRexServerProto(unittest.TestCase):
 
         # 2) POST /api/kore/ssh-agent + kore forward ssh-agent
         br = self.srv.state_mod.bridge()
-        with mock.patch.object(
+        with mock.patch.object(self.srv.koreops, "alive_ips", return_value=[br._local_node_ip(), "10.0.0.5"]), \
+             mock.patch.object(
             br, "node_runtime_call",
             return_value={"ok": True, "session_key": "10.0.0.5/kore-dev", "virtual_sock": "/tmp/v.sock", "target_sock": "/tmp/a.sock"},
         ) as m_ssh:
@@ -1452,11 +1454,11 @@ class TestRexServerProto(unittest.TestCase):
         self.assertTrue(clr_body["ok"])
         self.assertNotIn("10.0.0.1/kore-t-a1b2c3d4", self.srv._session_titles_load())
 
-        # Verify tmux viewport snapshot normalizes bare LF -> CRLF and wraps in Mode-2026
+        # Verify tmux viewport snapshot normalizes bare LF -> CRLF, resets modes, and wraps in Mode-2026
         vp_tmux = self.srv._format_tmux_viewport_snapshot("row1\nrow2\r\nrow3", cx=4, cy=2)
-        self.assertTrue(vp_tmux.startswith(b"\x1b[?2026h\x1b[H\x1b[2J"))
+        self.assertTrue(vp_tmux.startswith(b"\x1b[?2026h\x1b[?25l\x1b[0m\x1b[r\x1b[?6l\x1b[?1049l\x1b[H\x1b[2J"))
         self.assertIn(b"row1\r\nrow2\r\nrow3", vp_tmux)
-        self.assertTrue(vp_tmux.endswith(b"\x1b[3;5H\x1b[?2026l"))
+        self.assertTrue(vp_tmux.endswith(b"\x1b[0m\x1b[3;5H\x1b[?25h\x1b[?2026l"))
 
     def test_v42_split_ws_aliases_and_term_pause_resume(self) -> None:
         # 1) /ws/control & /ws/data aliases handshake and announce api_revision == 42
@@ -1648,7 +1650,8 @@ class TestRexServerProto(unittest.TestCase):
             resize_calls.append((nip, nm, cols, rows))
             return {"ok": True}
 
-        with mock.patch.object(br, "node_runtime_call") as m_rt_call, \
+        with mock.patch.object(self.srv.koreops, "alive_ips", return_value=[br._local_node_ip(), "10.0.0.2"]), \
+             mock.patch.object(br, "node_runtime_call") as m_rt_call, \
              mock.patch.object(self.srv.koreops, "resize_window", side_effect=fake_resize):
             ws = _TestWsClient("127.0.0.1", self.port, f"/ws?token={self.srv.TOKEN}")
             try:
@@ -1954,7 +1957,8 @@ class TestRexServerProto(unittest.TestCase):
             rev_calls.append(payload)
             return {"ok": True, "remote_path": os.path.join(payload["cwd"], payload["filename"])}
         fake_hub.rpc.side_effect = _fake_rpc
-        with mock.patch.object(self.srv, "_get_reverse_hub", return_value=fake_hub):
+        with mock.patch.object(self.srv, "_get_reverse_hub", return_value=fake_hub), \
+             mock.patch.object(kops, "alive_ips", return_value=[self_ip, "10.7.7.7"]):
             st_rcwd, b_rcwd, _ = self._http("POST", "/api/kore/upload", {
                 "node_ip": "10.7.7.7", "name": "kore-u", "cwd": "",
                 "filename": "b.txt", "data_b64": base64.b64encode(b"ok").decode("ascii"),
@@ -1965,7 +1969,19 @@ class TestRexServerProto(unittest.TestCase):
         self.srv._prune_upload_usage("10.7.7.7/kore-u", "kore-u")
         self.assertNotIn("10.7.7.7/kore-u", self.srv._UPLOAD_USAGE)
 
-        # 3) Session titles strict user > llm hierarchy & icon-only POST /api/labels preserves titles
+        # 3) Session titles strict user > llm hierarchy & _labels_set clearing semantics
+        skey_llm_only = f"{self_ip}/kore-t-llmonly"
+        st_lo, _, _ = self._http("POST", "/api/kore/session/title", {
+            "session_key": skey_llm_only, "title": "LLM Only", "source": "llm",
+        })
+        self.assertEqual(st_lo, 200)
+        # Icon-only POST /api/labels when no prior user name existed MUST preserve llm_title
+        st_ic_lo, _, _ = self._http("POST", "/api/labels", {
+            "kind": "session", "key": skey_llm_only, "name": "", "icon": "rocket",
+        })
+        self.assertEqual(st_ic_lo, 200)
+        self.assertEqual(self.srv._session_titles_load()[skey_llm_only]["title"], "LLM Only")
+
         skey_t = f"{self_ip}/kore-t-hier"
         st_u, bu, _ = self._http("POST", "/api/kore/session/title", {
             "session_key": skey_t, "title": "User Wins", "source": "user",
@@ -1978,13 +1994,14 @@ class TestRexServerProto(unittest.TestCase):
         self.assertEqual(st_l, 200)
         self.assertEqual(bl["title"], "User Wins")
         self.assertEqual(bl["title_source"], "user")
-        # Icon-only POST /api/labels MUST NOT wipe session_titles.json
+        # Clearing a previously non-empty label name to "" EVEN WITH icon set clears user_title -> falls back to LLM!
         st_ic, _, _ = self._http("POST", "/api/labels", {
             "kind": "session", "key": skey_t, "name": "", "icon": "rocket",
         })
         self.assertEqual(st_ic, 200)
-        self.assertEqual(self.srv._session_titles_load()[skey_t]["title"], "User Wins")
-        # Clearing user title falls back to preserved LLM title
+        self.assertEqual(self.srv._session_titles_load()[skey_t]["title"], "LLM Subtitle")
+        self.assertEqual(self.srv._session_titles_load()[skey_t]["source"], "llm")
+        # Explicit /api/kore/session/title clear also preserves LLM title
         st_cu, bcu, _ = self._http("POST", "/api/kore/session/title", {
             "session_key": skey_t, "title": "", "source": "user",
         })
@@ -2045,7 +2062,8 @@ class TestRexServerProto(unittest.TestCase):
         def _fake_start(verb, nip, nm, **kw):
             captured_start.append(kw)
             return {"ok": True, "id": "j-st", "node_ip": nip, "name": kops.full_name(nm)}
-        with mock.patch.object(kops, "submit", side_effect=_fake_start):
+        with mock.patch.object(kops, "submit", side_effect=_fake_start), \
+             mock.patch.object(self.srv, "_trigger_roster_broadcast"):
             st_sv, _, _ = self._http("POST", "/api/kore/start", {
                 "node_ip": self_ip, "name": "kore-tier", "cwd": "~",
                 "service_tier": "priority", "confirm": f"start:{self_ip}:kore-tier",
@@ -2088,8 +2106,11 @@ class TestRexServerProto(unittest.TestCase):
         self.assertEqual(r_sm["runtime"], "native-pty")
         self.assertEqual(r_cp["runtime"], "native-pty")
         self.assertEqual(r_st["runtime"], "native-pty")
-        writes = [base64.b64decode(p["data_b64"]) for op, p in rt_calls if op == "pty_write"]
-        self.assertEqual(writes, [b"/model opus", b"/compact focus", b"\x1bstop now"])
+        pty_calls = [p for op, p in rt_calls if op == "pty_write"]
+        writes = [base64.b64decode(p["data_b64"]) for p in pty_calls]
+        self.assertEqual(writes, [b"/model opus", b"/compact focus", b"\x1b", b"stop now"])
+        self.assertTrue(pty_calls[-1].get("bracketed_paste"))
+        self.assertTrue(pty_calls[-1].get("submit"))
 
         # 4) resize_window preserves owner through _validate
         seen_clean: list[dict] = []
@@ -2129,6 +2150,563 @@ class TestRexServerProto(unittest.TestCase):
         with mock.patch.object(agent, "PaneTap", return_value=_FakeTap()):
             agent._reverse_tap_dispatch("s1", {"session": "kore-g1", "since_seq": 1}, lambda k, s, p: (emitted_rev.append((k, s, p)) or True), stop_rev)
         self.assertEqual(emitted_rev[0][0], "q")
+
+    def test_pr_fix_kore_agent_hook_pid_ancestor_and_pane_tap_close_order(self) -> None:
+        agent = self.srv.koreops.agent_mod()
+        # 1) _resolve_hook_ancestor_pid walks /proc/<pid>/stat skipping sh/bash/dash/zsh wrappers
+        with tempfile.TemporaryDirectory() as td:
+            def _write_stat(pid: int, comm: str, ppid: int, ticks: int) -> None:
+                pdir = os.path.join(td, str(pid))
+                os.makedirs(pdir, exist_ok=True)
+                # /proc/<pid>/stat: pid (comm) state ppid + 17 filler fields + field22 starttime
+                rest = ["S", str(ppid)] + ["0"] * 17 + [str(ticks)]
+                with open(os.path.join(pdir, "stat"), "w", encoding="utf-8") as fh:
+                    fh.write(f"{pid} ({comm}) " + " ".join(rest) + "\n")
+
+            _write_stat(2000, "claude", 1, 987654)
+            _write_stat(2001, "sh", 2000, 987700)
+            _write_stat(2002, "-bash", 2001, 987710)
+            _write_stat(2003, "dash", 2002, 987720)
+            pid_res, ticks_res = agent._resolve_hook_ancestor_pid(2003, proc_root=td)
+            self.assertEqual((pid_res, ticks_res), (2000, 987654))
+
+        # 2) PaneTap.close() waits on proc & joins _pump BEFORE closing stdout (zero FD-reuse race)
+        tap = agent.PaneTap("kore-t", 100, 65536)
+        events: list[str] = []
+
+        class _FakePipe:
+            def __init__(self, name: str) -> None:
+                self.name = name
+                self.closed = False
+
+            def close(self) -> None:
+                if not self.closed:
+                    self.closed = True
+                    events.append(f"close:{self.name}")
+
+        class _FakeProc:
+            def __init__(self) -> None:
+                self.stdin = _FakePipe("stdin")
+                self.stdout = _FakePipe("stdout")
+
+            def terminate(self) -> None:
+                events.append("terminate")
+
+            def wait(self, timeout: float = 0.5) -> int:
+                events.append("wait")
+                return 0
+
+            def kill(self) -> None:
+                events.append("kill")
+
+        pump_done = threading.Event()
+
+        def _fake_pump() -> None:
+            time.sleep(0.05)
+            events.append("pump_exit")
+            tap.proc_stdout_ref.close()
+            pump_done.set()
+
+        fake_proc = _FakeProc()
+        tap.proc = fake_proc
+        tap.proc_stdout_ref = fake_proc.stdout
+        t_pump = threading.Thread(target=_fake_pump, daemon=True)
+        tap._pump_thread = t_pump
+        t_pump.start()
+        tap.close()
+        self.assertTrue(pump_done.is_set())
+        self.assertLess(events.index("wait"), events.index("close:stdout"))
+        self.assertLess(events.index("pump_exit"), events.index("close:stdout"))
+
+    def test_pr_fix_koreops_deadlock_policy_ttl_fs_security_and_inflight_dedup(self) -> None:
+        import subprocess
+        kops = self.srv.koreops
+        br = self.srv.state_mod.bridge()
+        self_ip = br._local_node_ip()
+
+        # 1) _chat_write_exec MUST NOT deadlock on non-reentrant session_lock for cancel/steer/handoff
+        sent_keys: list[tuple] = []
+        delivered: list[tuple] = []
+        started_calls: list[tuple] = []
+
+        class _FakeBridge:
+            def validate_ip(self, ip: str) -> str:
+                return ip
+
+            def norm_name(self, name: str) -> str:
+                return name if name.startswith("kore-") else f"kore-{name}"
+
+            def session_lock(self, nip: str, nm: str) -> threading.Lock:
+                return br.session_lock(nip, nm)
+
+            def has_session(self, nip: str, nm: str) -> bool:
+                return True
+
+            def send_keys(self, nip: str, tgt: str, literal=None, key=None) -> None:
+                sent_keys.append((nip, tgt, key))
+
+            def kore_keys(self, *args, **kwargs):
+                raise AssertionError("kore_keys must NOT be called inside session_lock!")
+
+            def kore_start(self, nip: str, target_full: str, *args, **kwargs) -> dict:
+                # Re-acquiring session_lock(nip, target_full) proves caller released it!
+                lock = self.session_lock(nip, target_full)
+                acquired = lock.acquire(blocking=False)
+                if not acquired:
+                    raise AssertionError("session_lock was NOT released before kore_start!")
+                lock.release()
+                started_calls.append((nip, target_full, kwargs))
+                return {"ok": True}
+
+        fbr = _FakeBridge()
+        with mock.patch.object(kops, "_runtime_call", side_effect=lambda _b, _ip, op, p, timeout=10: (
+            {"structured": [], "native_pty": []}
+            if op == "list_extra_sessions"
+            else {"ok": True, "cwd": "/tmp", "provider": "claude", "provider_session_id": "ps1"}
+        )), mock.patch.object(kops, "_tmux_deliver_chat_text", side_effect=lambda _b, ip, nm, txt, pane="": (
+            delivered.append((nm, txt, pane)) or {"ok": True, "runtime": "tmux"}
+        )):
+            rc_c = kops._chat_write_exec(fbr, self_ip, "kore-dl", {"op": "cancel", "pane": "%7"})
+            self.assertTrue(rc_c["ok"])
+            rc_s = kops._chat_write_exec(fbr, self_ip, "kore-dl", {
+                "op": "steer", "text": "go", "interrupt": True, "pane": "%7",
+                "attachments": [{"path": "/tmp/a.png"}],
+            })
+            self.assertTrue(rc_s["ok"])
+            rc_h = kops._chat_write_exec(fbr, self_ip, "kore-dl", {
+                "op": "handoff", "target_runtime": "tmux", "new_name": "kore-dl",
+            })
+            self.assertTrue(rc_h["ok"])
+        self.assertEqual(sent_keys, [(self_ip, "%7", "C-c"), (self_ip, "%7", "Escape")])
+        self.assertEqual(delivered[0], ("kore-dl", "go\n/tmp/a.png", "%7"))
+        self.assertEqual(len(started_calls), 1)
+
+        # 2) policy() checks TTL under _POLICY_CACHE_MU BEFORE calling os.stat(path)
+        kops._POLICY_CACHE = None
+        _ = kops.policy()
+        with mock.patch.object(os, "stat", side_effect=AssertionError("os.stat must not be called within TTL!")):
+            p_cached = kops.policy()
+        self.assertTrue(isinstance(p_cached, dict))
+
+        # 3) _default_audit_dir defaults to host-local KORE_RUNTIME_DIR/ccops
+        with mock.patch.dict(os.environ, {"KORE_RUNTIME_DIR": "/tmp/kore-host-test"}, clear=False):
+            env_clean = {k: v for k, v in os.environ.items() if k not in ("KORE_AUDIT_DIR", "RSI_CCOPS_STATE")}
+            with mock.patch.dict(os.environ, env_clean, clear=True):
+                self.assertEqual(kops._default_audit_dir(), "/tmp/kore-host-test/ccops")
+
+        # 4) validate_node_gate enforces enabled, strict IPv4 0..255, deny_nodes, nodes, alive_ips
+        base_pol = kops.policy()
+        with self.assertRaises(kops.KoreOpsError):
+            kops.validate_node_gate({**base_pol, "enabled": False}, self_ip)
+        with self.assertRaises(kops.KoreOpsError):
+            kops.validate_node_gate(base_pol, "999.0.0.1")
+        with self.assertRaises(kops.KoreOpsError):
+            kops.validate_node_gate({**base_pol, "deny_nodes": [self_ip]}, self_ip)
+        with self.assertRaises(kops.KoreOpsError):
+            kops.validate_node_gate({**base_pol, "nodes": ["10.1.2.3"]}, self_ip)
+
+        # 5) _FS_SCRIPT & _FS_WRITE_SCRIPT security: unconditional SECRET_DIR_NAMES, contains_denied, symlink delete
+        with tempfile.TemporaryDirectory() as td_fs:
+            sub_ssh = os.path.join(td_fs, "proj", ".ssh")
+            os.makedirs(sub_ssh, exist_ok=True)
+            with open(os.path.join(sub_ssh, "secret.txt"), "w", encoding="utf-8") as fh:
+                fh.write("topsecret")
+            target_dir = os.path.join(td_fs, "real_target")
+            os.makedirs(target_dir, exist_ok=True)
+            marker = os.path.join(target_dir, "keep.txt")
+            with open(marker, "w", encoding="utf-8") as fh:
+                fh.write("alive")
+            link_p = os.path.join(td_fs, "link_to_target")
+            os.symlink(target_dir, link_p)
+            tok_dir = os.path.join(td_fs, "holder")
+            os.makedirs(tok_dir, exist_ok=True)
+            tok_file = os.path.join(tok_dir, "secret.tok")
+            with open(tok_file, "w", encoding="utf-8") as fh:
+                fh.write("tok")
+
+            env_fs = {**os.environ, "HOME": td_fs, "KORE_FS_ROOTS": td_fs}
+
+            def _run_fs(script: str, req: dict) -> dict:
+                arg = base64.b64encode(json.dumps(req).encode("utf-8")).decode("ascii")
+                p = subprocess.run([sys.executable, "-I", "-c", script, arg], capture_output=True, text=True, env=env_fs, timeout=10)
+                return kops._fs_parse(p.stdout) or {"ok": False, "stderr": p.stderr}
+
+            # Unconditional SECRET_DIR_NAMES block even with cwd_pick=False
+            r_ssh = _run_fs(kops._FS_SCRIPT, {"op": "read", "path": os.path.join(sub_ssh, "secret.txt"), "cwd_pick": False})
+            self.assertFalse(r_ssh.get("ok"))
+            self.assertIn("refused", r_ssh)
+
+            # Refuse delete/rename of directory containing DENY_FILES
+            r_ren = _run_fs(kops._FS_WRITE_SCRIPT, {
+                "op": "rename", "path": tok_dir, "dst": os.path.join(td_fs, "holder2"),
+                "deny_extra": [tok_file],
+            })
+            self.assertFalse(r_ren.get("ok"))
+            self.assertIn("refused", r_ren)
+            r_del_d = _run_fs(kops._FS_WRITE_SCRIPT, {
+                "op": "delete", "path": tok_dir, "deny_extra": [tok_file],
+            })
+            self.assertFalse(r_del_d.get("ok"))
+            self.assertIn("refused", r_del_d)
+
+            # Deleting a symlink unlinks ONLY the symlink; target_dir & marker MUST survive!
+            r_del_l = _run_fs(kops._FS_WRITE_SCRIPT, {"op": "delete", "path": link_p})
+            self.assertTrue(r_del_l.get("ok"), r_del_l)
+            self.assertEqual(r_del_l.get("deleted"), "link")
+            self.assertFalse(os.path.lexists(link_p))
+            self.assertTrue(os.path.isfile(marker))
+
+        # 6) Atomic in-flight reservation in input_keys blocks concurrent duplicates & releases on failure
+        entered_call = threading.Event()
+        release_call = threading.Event()
+        call_count = [0]
+
+        def _slow_agent_call(*args, **kwargs):
+            call_count[0] += 1
+            entered_call.set()
+            release_call.wait(3.0)
+            return {"ok": True, "sent_bytes": 1}
+
+        cid_inf = f"cli-inf-{secrets.token_hex(4)}"
+        res_holder: list[dict] = []
+        with mock.patch.object(kops, "_input_rate_ok", return_value=(True, 0)), \
+             mock.patch.object(kops, "_agent_call", side_effect=_slow_agent_call), \
+             mock.patch.object(kops, "_audit_input"):
+            t1 = threading.Thread(
+                target=lambda: res_holder.append(
+                    kops.input_keys(self_ip, "kore-inf", hex_keys="61", client_id=cid_inf, client_seq=77, who="t")
+                ),
+                daemon=True,
+            )
+            t1.start()
+            self.assertTrue(entered_call.wait(2.0))
+            # Concurrent duplicate while t1 is in flight MUST dedup immediately!
+            r_dup = kops.input_keys(self_ip, "kore-inf", hex_keys="61", client_id=cid_inf, client_seq=77, who="t")
+            self.assertTrue(r_dup.get("dedup"))
+            release_call.set()
+            t1.join(timeout=2.0)
+        self.assertEqual(call_count[0], 1)
+
+        # Failed write releases reservation so retry succeeds
+        cid_rel = f"cli-rel-{secrets.token_hex(4)}"
+        with mock.patch.object(kops, "_input_rate_ok", return_value=(True, 0)), \
+             mock.patch.object(kops, "_agent_call", return_value={"ok": False, "error": "boom"}), \
+             mock.patch.object(kops, "_audit_input"):
+            r_fail = kops.input_keys(self_ip, "kore-inf", hex_keys="61", client_id=cid_rel, client_seq=88, who="t")
+            self.assertFalse(r_fail.get("ok"))
+        self.assertFalse(kops._dedup_is_seen(cid_rel, f"{self_ip}/kore-inf", 88))
+
+    def test_pr_fix_reverse_ws_heartbeat_and_event_store_hardening(self) -> None:
+        import sqlite3
+        from kore.chat.event_store import EventStore
+        from kore.multihost.reverse_ws import ReverseAgentConn
+
+        # 1) ReverseAgentConn agent_heartbeat fires on_heartbeat callback refreshing agents.json
+        hb_events: list[dict] = []
+        hb_done = threading.Event()
+        s1, s2 = socket.socketpair()
+        try:
+            conn = ReverseAgentConn(
+                s1,
+                node_ip="10.0.0.7",
+                on_heartbeat=lambda info: (hb_events.append(info), hb_done.set()),
+            )
+            conn._handle_msg({"t": "agent_heartbeat", "sessions": ["kore-live1"]})
+            self.assertTrue(hb_done.wait(2.0))
+            self.assertEqual(hb_events[0]["node_ip"], "10.0.0.7")
+            self.assertEqual(hb_events[0]["sessions"], ["kore-live1"])
+        finally:
+            s1.close()
+            s2.close()
+
+        # 2) EventStore: dirty-flag _write_gen prevents lost updates, failure backoff prevents storm, close() guards _connect()
+        with tempfile.TemporaryDirectory() as td:
+            db_p = os.path.join(td, "events.db")
+            bak_p = os.path.join(td, "events.db.bak")
+            es = EventStore(db_p, backup_path=bak_p, backup_interval_s=60.0)
+            es.ingest_batch("10.0.0.1", "kore-e1", [{"id": "e1", "type": "assistant", "text": "hi"}])
+            # Simulate a concurrent write occurring during backup_to() after snapshot step
+            orig_qc = self.srv.EVENT_STORE.__class__.__module__
+            import kore.chat.event_store as es_mod
+            real_qc = es_mod._quick_check_db
+            bumped = [False]
+
+            def _qc_with_write(p: str) -> bool:
+                if not bumped[0]:
+                    bumped[0] = True
+                    es._mark_dirty()
+                return real_qc(p)
+
+            with mock.patch.object(es_mod, "_quick_check_db", side_effect=_qc_with_write):
+                self.assertTrue(es.backup_to(bak_p))
+            # Because a write happened after snapshot, _dirty MUST remain True!
+            self.assertTrue(es._dirty)
+
+            # Failure backoff: failed backup increments failures & prevents immediate retry storm
+            es._backup_fail_backoff_s = 60.0
+            with mock.patch.object(es_mod, "_quick_check_db", return_value=False):
+                self.assertFalse(es.backup_to(bak_p))
+            self.assertGreaterEqual(es._backup_consecutive_failures, 1)
+            with mock.patch.object(threading, "Thread", side_effect=AssertionError("must not spawn storm thread during backoff!")):
+                es._mark_dirty()
+
+            # Post-close _connect() MUST raise ProgrammingError instead of leaking a new connection
+            es.close()
+            with self.assertRaises(sqlite3.ProgrammingError):
+                es._connect()
+
+    def test_pr_fix_server_terminal_security_activity_wview_and_orchestrator(self) -> None:
+        kops = self.srv.koreops
+        br = self.srv.state_mod.bridge()
+        self_ip = br._local_node_ip()
+
+        # 1) _ActivityAggregator.list_records() extracts node_ip from hub.list_nodes() dicts & sends params dict
+        rpc_seen: list[tuple] = []
+        fake_hub = mock.Mock()
+        fake_hub.list_nodes.return_value = [{"node_ip": "10.9.8.7", "sessions": ["kore-r1"]}]
+        fake_hub.rpc.side_effect = lambda ip, op, body, timeout=1.5: (
+            rpc_seen.append((ip, op, body))
+            or {"ok": True, "records": [{"id": "rec1", "name": "kore-r1", "state": "working", "title": "Building"}]}
+        )
+        with mock.patch.object(self.srv, "_get_reverse_hub", return_value=fake_hub):
+            recs = self.srv.ACTIVITY.list_records(session_key="10.9.8.7/kore-r1")
+        self.assertEqual(len(rpc_seen), 1)
+        self.assertEqual(rpc_seen[0], ("10.9.8.7", "runtime", {"op": "pty_activity", "params": {"session": "kore-r1"}}))
+        self.assertTrue(any(r["session_key"] == "10.9.8.7/kore-r1" and r["title"] == "Building" for r in recs))
+
+        # 2) _format_tmux_viewport_snapshot alt=True/cursor_vis=False & mode_bits 0x20 on non-alt tmux resume snapshot
+        vp_alt = self.srv._format_tmux_viewport_snapshot("screen", cx=1, cy=2, alt=True, cursor_vis=False)
+        self.assertIn(b"\x1b[?25l\x1b[0m\x1b[r\x1b[?6l\x1b[?1049h\x1b[H\x1b[2J", vp_alt)
+        self.assertTrue(vp_alt.endswith(b"\x1b[0m\x1b[3;2H\x1b[?25l\x1b[?2026l"))
+
+        # 3) Security P0-2: /api/kore/upload enforces fs.enabled/fs.ops.put; /api/kore/ports & /api/kore/host/pause enforce gate
+        base_pol = kops.policy()
+        no_put_pol = {**base_pol, "fs": {"enabled": True, "ops": {"put": False}}}
+        with mock.patch.object(kops, "policy", return_value=no_put_pol):
+            st_np, b_np, _ = self._http("POST", "/api/kore/upload", {
+                "node_ip": self_ip, "name": "kore-u", "cwd": "/tmp",
+                "filename": "x.txt", "data_b64": base64.b64encode(b"hi").decode("ascii"),
+            })
+        self.assertEqual(st_np, 403)
+        self.assertIn("refused", b_np)
+
+        deny_self_pol = {**base_pol, "deny_nodes": [self_ip]}
+        with mock.patch.object(kops, "policy", return_value=deny_self_pol):
+            st_pt, _, _ = self._http("GET", f"/api/kore/ports?node_ip={self_ip}")
+            st_hp, _, _ = self._http("POST", "/api/kore/host/pause", {"action": "suspend", "node_ip": self_ip})
+            st_sa, _, _ = self._http("POST", "/api/kore/ssh-agent", {"node_ip": self_ip, "session": "kore-a"})
+            st_tn, _, _ = self._http("POST", "/api/kore/tunnels", {"action": "create", "node_ip": self_ip, "target_port": 3000})
+            st_ou, _, _ = self._http("POST", "/api/kore/open-url", {"node_ip": self_ip, "url": "https://example.com"})
+        self.assertEqual((st_pt, st_hp, st_sa, st_tn, st_ou), (403, 403, 403, 403, 403))
+
+        # 4) Security P0-4: _fs_search_files filters .ssh/.kore/KORE_FS_DENY & secret files
+        with tempfile.TemporaryDirectory() as td_s:
+            os.makedirs(os.path.join(td_s, ".ssh"), exist_ok=True)
+            with open(os.path.join(td_s, ".ssh", "id_rsa"), "w", encoding="utf-8") as fh:
+                fh.write("priv")
+            os.makedirs(os.path.join(td_s, "blocked"), exist_ok=True)
+            with open(os.path.join(td_s, "blocked", "notes.txt"), "w", encoding="utf-8") as fh:
+                fh.write("no")
+            with open(os.path.join(td_s, "safe.txt"), "w", encoding="utf-8") as fh:
+                fh.write("ok")
+            with open(os.path.join(td_s, "server.key"), "w", encoding="utf-8") as fh:
+                fh.write("key")
+            with mock.patch.object(kops, "fs_list", return_value={"ok": True, "entries": []}), \
+                 mock.patch.dict(os.environ, {"KORE_FS_DENY": os.path.join(td_s, "blocked")}, clear=False):
+                res_s = self.srv._fs_search_files(self_ip, td_s, "", limit=50)
+            names = {it["name"] for it in res_s["items"]}
+            self.assertIn("safe.txt", names)
+            self.assertNotIn("id_rsa", names)
+            self.assertNotIn("server.key", names)
+            self.assertNotIn("notes.txt", names)
+
+        # 5) Security P2-1: _wview enforces deny_nodes before open_tcp_tunnel AND canonicalizes <base href> b64
+        ticket = self.srv._wview_ticket()
+        raw_origin = "http://10.0.0.8:3000"
+        deny_b64 = base64.urlsafe_b64encode(raw_origin.encode("utf-8")).decode("ascii").rstrip("=")
+        wv_hub = mock.Mock()
+        wv_hub.has_node.side_effect = lambda ip: ip == "10.0.0.8"
+        with mock.patch.object(self.srv, "_get_reverse_hub", return_value=wv_hub), \
+             mock.patch.object(kops, "policy", return_value={**base_pol, "deny_nodes": ["10.0.0.8"]}):
+            st_wv, _, _ = self._http("GET", f"/api/kore/wview/{ticket}/{deny_b64}/index.html", auth=False)
+        self.assertEqual(st_wv, 403)
+        wv_hub.open_tcp_tunnel.assert_not_called()
+
+        # Canonical <base href> test (no injected characters)
+        html_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        html_srv.bind(("127.0.0.1", 0))
+        html_srv.listen(1)
+        hport = html_srv.getsockname()[1]
+
+        def _serve_one_html() -> None:
+            c, _ = html_srv.accept()
+            try:
+                c.recv(4096)
+                body_h = b"<html><head><title>x</title></head><body>ok</body></html>"
+                c.sendall(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+                    + f"Content-Length: {len(body_h)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                    + body_h
+                )
+            finally:
+                c.close()
+
+        t_h = threading.Thread(target=_serve_one_html, daemon=True)
+        t_h.start()
+        try:
+            lo_origin = f"http://127.0.0.1:{hport}"
+            canon_b64 = base64.urlsafe_b64encode(lo_origin.encode("utf-8")).decode("ascii").rstrip("=")
+            injected_b64 = canon_b64 + '"><script>alert(1)</script>'
+            # Send via raw path containing extra characters that urlsafe_b64decode ignores
+            raw_b64_dirty = canon_b64 + "%22%3E"
+            # Note: unquoted URL path keeps %22%3E literally; test raw unencoded non-b64 chars like '!'
+            dirty_path_b64 = canon_b64 + "!"
+            st_h, body_res, _ = self._http("GET", f"/api/kore/wview/{ticket}/{dirty_path_b64}/", auth=False)
+            self.assertEqual(st_h, 200)
+            self.assertIn(f'<base href="/api/kore/wview/{ticket}/{canon_b64}/">', body_res)
+            self.assertNotIn("!", body_res)
+        finally:
+            t_h.join(timeout=2.0)
+            html_srv.close()
+
+        # 6) _orchestrator_execute forwards all params (pane, provider, binary, extra_args, env, attachments)
+        seen_ho: list[dict] = []
+        seen_st: list[dict] = []
+        with mock.patch.object(kops, "chat_handoff", side_effect=lambda *a, **kw: (seen_ho.append(kw) or {"ok": True})), \
+             mock.patch.object(kops, "chat_steer", side_effect=lambda *a, **kw: (seen_st.append(kw) or {"ok": True})):
+            self.srv._orchestrator_execute("chat.handoff", self_ip, "kore-o", {
+                "target_runtime": "structured", "mode": "fork", "new_name": "kore-o2",
+                "pane": "%3", "provider": "agy", "binary": "/bin/agy",
+                "extra_args": ["--fast"], "env": {"FOO": "1"},
+            }, who="t")
+            self.srv._orchestrator_execute("chat.steer", self_ip, "kore-o", {
+                "text": "pivot", "interrupt": True, "pane": "%3",
+                "attachments": [{"path": "/tmp/img.png"}],
+            }, who="t")
+        self.assertEqual(seen_ho[0]["pane"], "%3")
+        self.assertEqual(seen_ho[0]["provider"], "agy")
+        self.assertEqual(seen_ho[0]["binary"], "/bin/agy")
+        self.assertEqual(seen_ho[0]["extra_args"], ["--fast"])
+        self.assertEqual(seen_ho[0]["env"], {"FOO": "1"})
+        self.assertEqual(seen_st[0]["attachments"], [{"path": "/tmp/img.png"}])
+        self.assertEqual(seen_st[0]["pane"], "%3")
+
+    def test_pr_fix_ws_sub_snap_seq_zero_dropped_gap_v2_slice_and_tmux_mode_bits(self) -> None:
+        from kore.backends import native_pty as npty
+
+        self_ip = self.srv.state_mod.bridge()._local_node_ip()
+
+        # 1) Terminal P0-2 + P1-5: brand-new native-pty with snapshot seq==0 MUST emit initial paint_b,
+        #    and inproc_tap dropped>0 MUST trigger FTYPE_TERM_SEQ_GAP + recovery snapshot!
+        pull_calls = [0]
+
+        class _FakeInprocTap:
+            def start(self) -> dict:
+                return {"ok": True, "cols": 100, "rows": 30, "paint": b"$ initial-prompt ", "seq": 1}
+
+            def pull(self, _timeout: float = 0.3) -> dict:
+                pull_calls[0] += 1
+                if pull_calls[0] == 1:
+                    return {"bytes": b"stale", "seq": 1, "dropped": 1024}
+                return {"dead": "done"}
+
+            def close(self) -> None:
+                pass
+
+        snap_call = [0]
+
+        class _FakePtyClient:
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            def snapshot(self, _full: str) -> dict:
+                snap_call[0] += 1
+                if snap_call[0] == 1:
+                    # Brand-new PTY: seq == 0!
+                    return {"ok": True, "cols": 100, "rows": 30, "cx": 0, "cy": 0, "mode_bits": 0x22, "seq": 0, "viewport": "", "scrollback": ""}
+                return {"ok": True, "cols": 100, "rows": 30, "cx": 0, "cy": 0, "mode_bits": 0x22, "seq": 5, "viewport": "RECOVERED", "scrollback": ""}
+
+        emitted_bin: list[tuple[int, int, bytes]] = []
+        emitted_json: list[dict] = []
+        stop_ev = threading.Event()
+        subs_d: dict = {}
+        subs_mu = threading.Lock()
+        handler_stub = object.__new__(self.srv.Handler)
+        handler_stub._who = lambda: "test"  # type: ignore[attr-defined]
+
+        def _cap_bin(ftype, sub_num, seq_val, payload, **kw) -> bool:
+            emitted_bin.append((ftype, seq_val, payload))
+            return True
+
+        with mock.patch.object(npty, "NativePtyClient", _FakePtyClient), \
+             mock.patch.object(npty, "in_process_tap", return_value=_FakeInprocTap()):
+            handler_stub._ws_sub(
+                "s-zero", self_ip, "kore-z0", None, None, stop_ev, subs_d, subs_mu,
+                lambda obj, **kw: (emitted_json.append(obj) or True),
+                sub_num=7, since_seq=0, binary=True, zlib_on=False, apc_nonce=123,
+                send_binary=_cap_bin, inproc=True,
+            )
+
+        data_payloads = [pl for ft, _sq, pl in emitted_bin if ft == self.srv.FTYPE_TERM_DATA]
+        self.assertIn(b"$ initial-prompt ", data_payloads)
+        gap_frames = [pl for ft, _sq, pl in emitted_bin if ft == self.srv.FTYPE_TERM_SEQ_GAP]
+        self.assertGreaterEqual(len(gap_frames), 1)
+        self.assertIn(b"inproc_ring_dropped", gap_frames[0])
+        snap_frames = [pl for ft, _sq, pl in emitted_bin if ft == self.srv.FTYPE_TERM_SNAPSHOT]
+        self.assertGreaterEqual(len(snap_frames), 2)
+
+        # 2) Concurrency P1-8: v2 JSON `out` payloads > 64 KiB raw are sliced to <= 64 KiB raw per frame
+        big_raw = b"A" * (140 * 1024)
+        fake_stdout = io.BytesIO(
+            b"r 100x30\n"
+            + b"o " + base64.b64encode(big_raw) + b"\n"
+            + b"e done\n"
+        )
+        fake_child = mock.Mock()
+        fake_child.stdout = fake_stdout
+        fake_child.poll.return_value = 0
+        v2_frames: list[dict] = []
+        stop_v2 = threading.Event()
+        subs_v2: dict = {"s-v2": {"child": None}}
+        with mock.patch.object(self.srv.koreops, "tap_spawn", return_value=fake_child), \
+             mock.patch.object(self.srv, "_get_reverse_hub", return_value=None):
+            handler_stub._ws_sub(
+                "s-v2", self_ip, "kore-v2", None, None, stop_v2, subs_v2, subs_mu,
+                lambda obj, **kw: (v2_frames.append(obj) or True),
+                sub_num=0, since_seq=0, binary=False, inproc=False,
+            )
+        out_chunks = [base64.b64decode(f["b64"]) for f in v2_frames if f.get("t") == "out"]
+        self.assertGreaterEqual(len(out_chunks), 3)
+        self.assertTrue(all(len(c) <= 65536 for c in out_chunks))
+        self.assertEqual(b"".join(out_chunks), big_raw)
+
+        # 3) Terminal P1-8: tmux FTYPE_TERM_RESUME_REQ snapshot sets mode_bits 0x20 on non-alt
+        skey_tm = f"{self_ip}/kore-tm-mb"
+        ws = _TestWsClient("127.0.0.1", self.port, f"/ws?token={self.srv.TOKEN}")
+        try:
+            _h = ws.recv_json()
+            with mock.patch.object(self.srv, "_is_session_native_pty", return_value=False), \
+                 mock.patch.object(
+                     self.srv.koreops, "read_verb",
+                     return_value={"ok": True, "cols": 90, "rows": 28, "cursor_x": 3, "cursor_y": 4, "alt": False, "cursor_vis": True, "output": "hi"},
+                 ):
+                req_body = json.dumps({"id": "tm-1", "node_ip": self_ip, "name": "kore-tm-mb"}).encode("utf-8")
+                ws.send_binary(self.srv.pack_frame(self.srv.FTYPE_TERM_RESUME_REQ, 19, 999, req_body))
+                snap_dec = None
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    op, raw_f = ws.recv_frame(timeout=1.5)
+                    if op == 0x2:
+                        _v, ft, _sid, _sq, pl = self.srv.unpack_frame(raw_f)
+                        if ft == self.srv.FTYPE_TERM_SNAPSHOT:
+                            snap_dec = self.srv.decode_snapshot(pl)
+                            break
+                self.assertIsNotNone(snap_dec)
+                self.assertEqual(snap_dec["mode_bits"] & 0x20, 0x20)
+                self.assertEqual(snap_dec["mode_bits"] & 0x02, 0x02)
+            ws.send_close(1000)
+        finally:
+            ws.close()
 
 
 if __name__ == "__main__":

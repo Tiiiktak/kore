@@ -251,6 +251,7 @@ class WsOutbox:
 
         # Per-subscription terminal backpressure, pause, focus, and recovery state
         self._sub_bytes: dict[str, int] = {}
+        self._sub_term_data_bytes: dict[str, int] = {}
         self._sub_focused: set[str] = set()
         self._sub_paused: set[str] = set()
         self._sub_needs_recovery: set[str] = set()
@@ -261,6 +262,7 @@ class WsOutbox:
         self._writer_in_flight = False
         self._critical_bytes = 0
         self._term_bytes = 0
+        self._term_data_bytes = 0
         self._control_bytes = 0
 
         # Observability counters
@@ -320,7 +322,7 @@ class WsOutbox:
                 # Explicit user resume is not writer-stalled; allow immediate recovery once below low-water.
                 self._sub_recovery_gen[sub_key] = -1
                 self._sub_last_recovery_ts.pop(sub_key, None)
-                if self._sub_bytes.get(sub_key, 0) <= self._term_sub_low:
+                if self._sub_term_data_bytes.get(sub_key, 0) <= self._term_sub_low:
                     self._sub_recovery_ready.add(sub_key)
             return needs
 
@@ -335,7 +337,7 @@ class WsOutbox:
     def _can_mark_recovery_ready_locked(self, sub_key: str, now: float) -> bool:
         if sub_key in self._sub_paused or sub_key not in self._sub_needs_recovery:
             return False
-        if self._sub_bytes.get(sub_key, 0) > self._term_sub_low:
+        if self._sub_term_data_bytes.get(sub_key, 0) > self._term_sub_low:
             return False
         req_gen = self._sub_recovery_gen.get(sub_key, -1)
         if req_gen >= 0 and self._drain_gen <= req_gen:
@@ -385,8 +387,12 @@ class WsOutbox:
             if purge:
                 self._purge_sub_term_data_locked(sub_key, include_snapshots=True)
                 self._sub_bytes.pop(sub_key, None)
-            elif self._sub_bytes.get(sub_key, 0) <= 0:
-                self._sub_bytes.pop(sub_key, None)
+                self._sub_term_data_bytes.pop(sub_key, None)
+            else:
+                if self._sub_bytes.get(sub_key, 0) <= 0:
+                    self._sub_bytes.pop(sub_key, None)
+                if self._sub_term_data_bytes.get(sub_key, 0) <= 0:
+                    self._sub_term_data_bytes.pop(sub_key, None)
             self._sub_focused.discard(sub_key)
             self._sub_paused.discard(sub_key)
             self._sub_needs_recovery.discard(sub_key)
@@ -414,6 +420,13 @@ class WsOutbox:
                         self._sub_bytes[sub_key] = cur
                     else:
                         self._sub_bytes.pop(sub_key, None)
+                    if item.is_term_data:
+                        self._term_data_bytes = max(0, self._term_data_bytes - n)
+                        cur_d = self._sub_term_data_bytes.get(sub_key, 0) - n
+                        if cur_d > 0:
+                            self._sub_term_data_bytes[sub_key] = cur_d
+                        else:
+                            self._sub_term_data_bytes.pop(sub_key, None)
                     dropped += 1
                 else:
                     kept.append(item)
@@ -457,7 +470,7 @@ class WsOutbox:
                     q0.extend(kept0)
                 if (
                     len(q0) >= self._critical_max_frames
-                    or (self._critical_bytes + len(wire) > self._critical_max_bytes)
+                    or (len(q0) > 0 and self._critical_bytes + len(wire) > self._critical_max_bytes)
                 ):
                     self._last_error = "critical outbox overflow"
                     self._closing = True
@@ -467,8 +480,10 @@ class WsOutbox:
                         q.clear()
                     self._critical_bytes = 0
                     self._term_bytes = 0
+                    self._term_data_bytes = 0
                     self._control_bytes = 0
                     self._sub_bytes.clear()
+                    self._sub_term_data_bytes.clear()
                     self._shutdown.set()
                     self._close_done.set()
                     self._cv.notify_all()
@@ -492,6 +507,8 @@ class WsOutbox:
                         self._control_bytes = max(0, self._control_bytes - len(old.wire))
                         self._dropped_control_frames += 1
                     self._control_bytes += len(wire)
+                elif prio in (PRIO_FOCUSED_TERM, PRIO_BACKGROUND_TERM):
+                    self._term_bytes += len(wire)
                 self._queues[prio].append(_OutboxItem(prio, wire))
                 self._cv.notify()
                 return True
@@ -564,10 +581,10 @@ class WsOutbox:
                 if sub_key in self._sub_needs_recovery:
                     self._dropped_term_frames += 1
                     return True
-                cur_sub = self._sub_bytes.get(sub_key, 0)
+                cur_sub_data = self._sub_term_data_bytes.get(sub_key, 0)
                 if (
-                    cur_sub + wire_len > self._term_sub_high
-                    or self._term_bytes + wire_len > self._total_term_budget
+                    cur_sub_data + wire_len > self._term_sub_high
+                    or self._term_data_bytes + wire_len > self._total_term_budget
                 ):
                     self._purge_sub_term_data_locked(sub_key)
                     self._sub_needs_recovery.add(sub_key)
@@ -587,8 +604,10 @@ class WsOutbox:
                     self._queues[prio].append(
                         _OutboxItem(prio, wire, sub_key=sub_key, is_term_data=True)
                     )
-                    self._sub_bytes[sub_key] = cur_sub + wire_len
+                    self._sub_bytes[sub_key] = self._sub_bytes.get(sub_key, 0) + wire_len
+                    self._sub_term_data_bytes[sub_key] = cur_sub_data + wire_len
                     self._term_bytes += wire_len
+                    self._term_data_bytes += wire_len
                     self._cv.notify()
                     return True
             else:
@@ -640,8 +659,10 @@ class WsOutbox:
                     q.clear()
                 self._critical_bytes = 0
                 self._term_bytes = 0
+                self._term_data_bytes = 0
                 self._control_bytes = 0
                 self._sub_bytes.clear()
+                self._sub_term_data_bytes.clear()
                 if self._thread is not None and self._thread.is_alive():
                     self._critical_bytes = len(wire)
                     self._queues[PRIO_CRITICAL].append(
@@ -683,8 +704,10 @@ class WsOutbox:
                 q.clear()
             self._critical_bytes = 0
             self._term_bytes = 0
+            self._term_data_bytes = 0
             self._control_bytes = 0
             self._sub_bytes.clear()
+            self._sub_term_data_bytes.clear()
             self._shutdown.set()
             self._close_done.set()
             self._cv.notify_all()
@@ -702,12 +725,20 @@ class WsOutbox:
                     self._critical_bytes = max(0, self._critical_bytes - n)
                 elif prio in (PRIO_FOCUSED_TERM, PRIO_BACKGROUND_TERM):
                     self._term_bytes = max(0, self._term_bytes - n)
+                    if item.is_term_data:
+                        self._term_data_bytes = max(0, self._term_data_bytes - n)
                     if item.sub_key:
                         cur = self._sub_bytes.get(item.sub_key, 0) - n
                         if cur > 0:
                             self._sub_bytes[item.sub_key] = cur
                         else:
                             self._sub_bytes.pop(item.sub_key, None)
+                        if item.is_term_data:
+                            cur_d = self._sub_term_data_bytes.get(item.sub_key, 0) - n
+                            if cur_d > 0:
+                                self._sub_term_data_bytes[item.sub_key] = cur_d
+                            else:
+                                self._sub_term_data_bytes.pop(item.sub_key, None)
                 elif prio == PRIO_CONTROL_EVENTS:
                     self._control_bytes = max(0, self._control_bytes - n)
                 return item
@@ -746,8 +777,10 @@ class WsOutbox:
                             q.clear()
                         self._critical_bytes = 0
                         self._term_bytes = 0
+                        self._term_data_bytes = 0
                         self._control_bytes = 0
                         self._sub_bytes.clear()
+                        self._sub_term_data_bytes.clear()
                         self._shutdown.set()
                         self._close_done.set()
                         self._cv.notify_all()

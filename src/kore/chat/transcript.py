@@ -24,6 +24,14 @@ _PROVIDER_RELATIVE_ROOTS: dict[str, tuple[str, ...]] = {
         os.path.join(".codex", "sessions"),
         os.path.join(".ducx", "sessions"),
     ),
+    "acp": (
+        os.path.join(".local", "share", "opencode"),
+        ".opencode",
+        ".kiro",
+        ".pi",
+        ".muse",
+        ".aider",
+    ),
 }
 
 _PROVIDER_ALIASES: dict[str, str] = {
@@ -36,6 +44,13 @@ _PROVIDER_ALIASES: dict[str, str] = {
     "openai-codex": "codex",
     "ducx": "codex",
     "ducxmax": "codex",
+    "acp": "acp",
+    "opencode": "acp",
+    "kiro": "acp",
+    "kiro-cli": "acp",
+    "pi": "acp",
+    "muse": "acp",
+    "aider": "acp",
 }
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")

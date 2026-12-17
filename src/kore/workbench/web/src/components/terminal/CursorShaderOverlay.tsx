@@ -30,6 +30,7 @@ interface Point2D {
 
 const FRAME_BUDGET_MS = 1000 / 30 // 30 FPS cap for ambient trail fade (REX-33 / REX-40)
 const TRAIL_TTL_MS = 220
+const BLINK_INTERVAL_MS = 530
 
 // Andrew's Monotone Chain 2D convex hull of 2 rects' 8 corners -> always a clean non-inverted ribbon
 function rectPairConvexHull(
@@ -78,6 +79,8 @@ export function CursorShaderOverlay({ channel, cursor, mode }: CursorShaderOverl
   const rafRef = useRef<number>(0)
   const lastDrawRef = useRef<number>(0)
   const reducedRef = useRef<boolean>(prefersReducedMotion())
+  const blinkVisibleRef = useRef<boolean>(true)
+  const blinkTimerRef = useRef<ReturnType<typeof setInterval> | 0>(0)
   const modeOverrideRef = useRef<CursorShaderMode | undefined>(mode)
   const pushMetricRef = useRef<(next: CursorMetric | null) => void>(() => {})
 
@@ -91,6 +94,36 @@ export function CursorShaderOverlay({ channel, cursor, mode }: CursorShaderOverl
       if (!c) return
       const ctx = c.getContext('2d')
       ctx?.clearRect(0, 0, c.width, c.height)
+    }
+
+    const stopBlinkTimer = () => {
+      if (blinkTimerRef.current) {
+        clearInterval(blinkTimerRef.current)
+        blinkTimerRef.current = 0
+      }
+      blinkVisibleRef.current = true
+    }
+
+    const syncBlinkTimer = (shouldBlink: boolean, resetPhase = false) => {
+      if (!shouldBlink) {
+        stopBlinkTimer()
+        return
+      }
+      if (resetPhase && blinkTimerRef.current) {
+        clearInterval(blinkTimerRef.current)
+        blinkTimerRef.current = 0
+      }
+      if (resetPhase) {
+        blinkVisibleRef.current = true
+      }
+      if (!blinkTimerRef.current) {
+        blinkTimerRef.current = setInterval(() => {
+          blinkVisibleRef.current = !blinkVisibleRef.current
+          if (!rafRef.current) {
+            rafRef.current = requestAnimationFrame((ts) => drawFrame(ts, true))
+          }
+        }, BLINK_INTERVAL_MS)
+      }
     }
 
     const syncNativeCursorSuppression = (suppress: boolean) => {
@@ -238,21 +271,41 @@ export function CursorShaderOverlay({ channel, cursor, mode }: CursorShaderOverl
       }
 
       // 2. Persistent crisp cursor head whenever custom thickness/rounded is active (even idle & shader='off'!)
-      //    or while a shader trail is active.
-      if (hasCustomCursor || (trailEnabled && alive.length > 0)) {
-        const inset = Math.min(thickness / 2, cur.w / 4, cur.h / 4)
-        ctx.globalAlpha = hasCustomCursor ? 0.92 : 0.55
-        ctx.strokeStyle = color
-        ctx.lineWidth = thickness
-        drawRoundedRect(
-          ctx,
-          cur.x + inset,
-          cur.y + inset,
-          Math.max(1, cur.w - inset * 2),
-          Math.max(1, cur.h - inset * 2),
-          radius,
-        )
-        ctx.stroke()
+      //    or while a shader trail is active. Honors `style` ('block' | 'bar' | 'underline') and 530ms blink.
+      const blinkActive = Boolean(target.blink && !reducedRef.current)
+      const headVisible = !blinkActive || blinkVisibleRef.current
+      if (headVisible && (hasCustomCursor || (trailEnabled && alive.length > 0))) {
+        const style = target.style || 'block'
+        const alpha = hasCustomCursor ? 0.92 : 0.55
+        if (style === 'bar') {
+          const barW = Math.max(1, Math.min(cur.w, thickness))
+          const barR = target.rounded ? Math.min(radius, barW / 2) : 0
+          ctx.globalAlpha = alpha
+          ctx.fillStyle = color
+          drawRoundedRect(ctx, cur.x, cur.y, barW, Math.max(1, cur.h), barR)
+          ctx.fill()
+        } else if (style === 'underline') {
+          const ulH = Math.max(1, Math.min(cur.h, thickness))
+          const ulR = target.rounded ? Math.min(radius, ulH / 2) : 0
+          ctx.globalAlpha = alpha
+          ctx.fillStyle = color
+          drawRoundedRect(ctx, cur.x, cur.y + cur.h - ulH, Math.max(1, cur.w), ulH, ulR)
+          ctx.fill()
+        } else {
+          const inset = Math.min(thickness / 2, cur.w / 4, cur.h / 4)
+          ctx.globalAlpha = alpha
+          ctx.strokeStyle = color
+          ctx.lineWidth = thickness
+          drawRoundedRect(
+            ctx,
+            cur.x + inset,
+            cur.y + inset,
+            Math.max(1, cur.w - inset * 2),
+            Math.max(1, cur.h - inset * 2),
+            radius,
+          )
+          ctx.stroke()
+        }
       }
 
       ctx.restore()
@@ -275,6 +328,7 @@ export function CursorShaderOverlay({ channel, cursor, mode }: CursorShaderOverl
       syncNativeCursorSuppression(hasCustomCursor)
 
       if (!next || !next.visible || next.cursorVisible === false) {
+        stopBlinkTimer()
         trailRef.current = []
         if (rafRef.current) {
           cancelAnimationFrame(rafRef.current)
@@ -288,6 +342,7 @@ export function CursorShaderOverlay({ channel, cursor, mode }: CursorShaderOverl
       const trailEnabled = activeMode !== 'off' && !reducedRef.current
 
       if (!trailEnabled && !hasCustomCursor) {
+        stopBlinkTimer()
         trailRef.current = []
         if (rafRef.current) {
           cancelAnimationFrame(rafRef.current)
@@ -327,6 +382,8 @@ export function CursorShaderOverlay({ channel, cursor, mode }: CursorShaderOverl
           }
         }
       }
+
+      syncBlinkTimer(Boolean(next.blink && hasCustomCursor && !reducedRef.current), moved || sizeChanged)
 
       if (trailEnabled && moved) {
         if (!rafRef.current) {
@@ -382,11 +439,16 @@ export function CursorShaderOverlay({ channel, cursor, mode }: CursorShaderOverl
       if (!mq) return
       reducedRef.current = mq.matches
       if (mq.matches) {
+        stopBlinkTimer()
         trailRef.current = []
         if (rafRef.current) {
           cancelAnimationFrame(rafRef.current)
           rafRef.current = 0
         }
+      } else {
+        const curTarget = targetRef.current
+        const hasCustom = Boolean(curTarget && (curTarget.thickness !== 2 || curTarget.rounded))
+        syncBlinkTimer(Boolean(curTarget && curTarget.visible && curTarget.cursorVisible !== false && curTarget.blink && hasCustom), true)
       }
       drawFrame(performance.now(), true)
     }
@@ -396,6 +458,7 @@ export function CursorShaderOverlay({ channel, cursor, mode }: CursorShaderOverl
     }
 
     return () => {
+      stopBlinkTimer()
       syncNativeCursorSuppression(false)
       unsubChannel?.()
       ro?.disconnect()

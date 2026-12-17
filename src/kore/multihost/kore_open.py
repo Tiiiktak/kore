@@ -25,7 +25,7 @@ import shutil
 import sys
 import threading
 import time
-from typing import Any, BinaryIO, Callable
+from typing import Any, BinaryIO, Callable, Sequence
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 DEFAULT_OAUTH_TTL_S = 180.0
@@ -35,10 +35,12 @@ DEFAULT_STAGED_UPLOAD_TTL_S = 3600.0                   # 1 hour
 _UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 # H-R1: Upload destination path & filename denylist (enforced locally AND on remote agents)
+_DEFAULT_UPLOAD_CWD_ROOTS = ("/data", "/root", "/tmp", "/home")
 _DENIED_DIR_SEGMENTS = frozenset({
     ".ssh",
     ".aws",
     ".kore",
+    ".cc-bridge-dsh",
     ".gnupg",
     ".kube",
     ".docker",
@@ -63,40 +65,126 @@ _DENIED_FILENAMES = frozenset({
     "authorized_keys",
     "authorized_keys2",
     ".token",
+    "wb.token",
     "id_rsa",
     "id_ed25519",
     "id_ecdsa",
     "id_dsa",
     "known_hosts",
+    ".netrc",
+    ".git-credentials",
+    ".pgpass",
     "dispatch-allowlist.json",
     "device-policy.json",
     "device-policy.jsonc",
 })
+_SECRET_FILE_RE = re.compile(
+    r"^(authorized_keys2?|id_(rsa|dsa|ecdsa|ed25519).*|.*\.pem|.*\.key|"
+    r"\.?[A-Za-z0-9_-]*\.token|\.netrc|\.git-credentials|\.pgpass|"
+    r"known_hosts|dispatch-allowlist\.json|device-policy\.jsonc?)$",
+    re.IGNORECASE,
+)
+
+
+def _path_under(path: str, base: str) -> bool:
+    b = os.path.normpath(base).rstrip(os.sep) or os.sep
+    p = os.path.normpath(path)
+    return p == b or p.startswith(b + os.sep)
 
 
 def _parse_fs_deny_patterns() -> list[str]:
+    """Parse `KORE_FS_DENY` strictly fail-closed (every non-empty entry must be absolute)."""
     raw = os.environ.get("KORE_FS_DENY", "").strip()
     if not raw:
         return []
     out: list[str] = []
-    for part in raw.replace(",", ":").split(":"):
+    for part in raw.split(os.pathsep):
         s = part.strip()
-        if s:
-            out.append(s)
+        if not s:
+            continue
+        if not os.path.isabs(s):
+            raise PermissionError(f"upload denied (KORE_FS_DENY contains non-absolute path {s!r})")
+        out.append(s)
     return out
 
 
-def validate_upload_destination(dest_dir: str, filename: str = "") -> str:
+def _resolve_upload_cwd_roots(cwd_roots: Sequence[str] | None = None) -> tuple[str, ...]:
+    """Resolve allowed `cwd_roots` on the target host (env -> allowlist -> safe defaults)."""
+    if cwd_roots is not None:
+        out = tuple(str(r).strip() for r in cwd_roots if str(r).strip())
+        for r in out:
+            if not os.path.isabs(r):
+                raise PermissionError(f"upload denied (cwd_roots contains non-absolute path {r!r})")
+        return out
+
+    for env_name in ("KORE_FS_ROOTS", "KORE_CWD_ROOTS"):
+        raw_env = os.environ.get(env_name, "").strip()
+        if raw_env:
+            items: list[str] = []
+            for part in raw_env.split(os.pathsep):
+                s = part.strip()
+                if not s:
+                    continue
+                if not os.path.isabs(s):
+                    raise PermissionError(f"upload denied ({env_name} contains non-absolute path {s!r})")
+                items.append(s)
+            if items:
+                return tuple(items)
+
+    allowlist_path = os.environ.get("RSI_DISPATCH_ALLOWLIST", "").strip() or os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "dispatch-allowlist.json",
+    )
+    if allowlist_path and os.path.isfile(allowlist_path):
+        try:
+            with open(allowlist_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            kore_cfg = data.get("kore") if isinstance(data, dict) else None
+            roots = kore_cfg.get("cwd_roots") if isinstance(kore_cfg, dict) else None
+            if isinstance(roots, list) and roots:
+                parsed = [str(r).strip() for r in roots if isinstance(r, str) and str(r).strip()]
+                if parsed:
+                    for r in parsed:
+                        if not os.path.isabs(r):
+                            raise PermissionError(
+                                f"upload denied (allowlist cwd_roots contains non-absolute path {r!r})"
+                            )
+                    return tuple(parsed)
+        except PermissionError:
+            raise
+        except (OSError, ValueError):
+            pass
+
+    return _DEFAULT_UPLOAD_CWD_ROOTS
+
+
+def validate_upload_destination(
+    dest_dir: str,
+    filename: str = "",
+    *,
+    cwd_roots: Sequence[str] | None = None,
+) -> str:
     """Enforce upload destination directory & filename denylist (fail-closed on secret/system dirs).
 
+    Enforces `cwd_roots`, fail-closed `KORE_FS_DENY`, protected credential directories
+    (including `.cc-bridge-dsh`), and `_SECRET_FILE_RE` on the target host.
     Returns the canonical resolved `dest_dir` path, or raises `PermissionError` if denied.
     """
+    if "\x00" in str(dest_dir or "") or "\x00" in str(filename or ""):
+        raise PermissionError("upload destination denied (null byte in path)")
+    if ".." in str(dest_dir or "").replace("\\", "/").split("/"):
+        raise PermissionError(f"upload destination denied (traversal '..'): {dest_dir!r}")
+
+    # Validate KORE_FS_DENY & cwd_roots fail-closed before accepting any destination.
+    deny_patterns = _parse_fs_deny_patterns()
+    allowed_roots = _resolve_upload_cwd_roots(cwd_roots)
+
     raw_dir = os.path.abspath(os.path.expanduser(dest_dir or "."))
     abs_dir = os.path.realpath(raw_dir)
     for cand in (raw_dir, abs_dir):
         norm = os.path.normpath(cand)
         for root in _DENIED_SYSTEM_ROOTS:
-            if norm == root or norm.startswith(root + os.sep):
+            if _path_under(norm, root):
                 raise PermissionError(f"upload destination denied (system path): {norm}")
         parts = [p for p in norm.split(os.sep) if p]
         lower_parts = [p.lower() for p in parts]
@@ -110,26 +198,45 @@ def validate_upload_destination(dest_dir: str, filename: str = "") -> str:
                     raise PermissionError(
                         f"upload destination denied (protected subpath {'/'.join(sub)!r}): {norm}"
                     )
-        for pat in _parse_fs_deny_patterns():
+        for pat in deny_patterns:
             if any(ch in pat for ch in "*?["):
                 if fnmatch.fnmatch(norm, pat) or any(fnmatch.fnmatch(p, pat) for p in parts):
                     raise PermissionError(f"upload destination denied by KORE_FS_DENY ({pat!r}): {norm}")
             else:
-                denied_abs = os.path.realpath(os.path.expanduser(pat))
-                if norm == denied_abs or norm.startswith(denied_abs + os.sep):
+                denied_norm = os.path.normpath(pat)
+                denied_real = os.path.realpath(pat)
+                if _path_under(norm, denied_norm) or _path_under(norm, denied_real):
                     raise PermissionError(f"upload destination denied by KORE_FS_DENY: {norm}")
 
+    if allowed_roots and not any(
+        _path_under(abs_dir, os.path.normpath(r)) or _path_under(abs_dir, os.path.realpath(r))
+        for r in allowed_roots
+    ):
+        raise PermissionError(f"upload destination denied (outside cwd_roots): {abs_dir}")
+
     if filename:
-        # Check both raw basename and sanitized filename (e.g. ".token" strips leading dot on sanitize)
-        raw_base = str(filename).replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+        # Check both raw basename and sanitized filename (e.g. ".token"/".netrc" strip leading dots on sanitize)
+        raw_base = str(filename).replace("\\", "/").rsplit("/", 1)[-1].strip()
+        raw_low = raw_base.lower()
+        clean_name = ""
         clean_low = ""
         try:
-            clean_low = sanitize_filename(filename).lower()
+            clean_name = sanitize_filename(filename)
+            clean_low = clean_name.lower()
         except ValueError:
             pass
-        for fname_cand in (raw_base, clean_low):
-            if fname_cand and fname_cand in _DENIED_FILENAMES:
+        for fname_cand in (raw_low, clean_low):
+            if fname_cand and (fname_cand in _DENIED_FILENAMES or _SECRET_FILE_RE.match(fname_cand)):
                 raise PermissionError(f"upload filename denied (sensitive file): {filename!r}")
+        wb_tok = (os.environ.get("WB_TOKEN_FILE") or "").strip()
+        if wb_tok and os.path.isabs(wb_tok):
+            wb_paths = {os.path.normpath(wb_tok), os.path.realpath(wb_tok)}
+            for nm in (raw_base, clean_name):
+                if not nm:
+                    continue
+                tgt = os.path.join(abs_dir, nm)
+                if os.path.normpath(tgt) in wb_paths or os.path.realpath(tgt) in wb_paths:
+                    raise PermissionError(f"upload filename denied (overwriting WB_TOKEN_FILE): {filename!r}")
     return abs_dir
 
 _LOCALHOST_NAMES = frozenset({"localhost", "127.0.0.1", "::1"})

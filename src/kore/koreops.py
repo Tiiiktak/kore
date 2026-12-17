@@ -94,11 +94,27 @@ from typing import Any
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ALLOWLIST = os.environ.get("RSI_DISPATCH_ALLOWLIST", os.path.join(HERE, "dispatch-allowlist.json"))
-AUDIT_DIR = os.environ.get("RSI_CCOPS_STATE", os.path.join(HERE, "state", "ccops"))
+
+
+def _default_audit_dir() -> str:
+    explicit = (os.environ.get("KORE_AUDIT_DIR") or os.environ.get("RSI_CCOPS_STATE") or "").strip()
+    if explicit:
+        return os.path.abspath(os.path.expanduser(explicit))
+    rt = (os.environ.get("KORE_RUNTIME_DIR") or "").strip()
+    if rt:
+        base = os.path.abspath(os.path.expanduser(rt))
+    else:
+        try:
+            uid = os.getuid()
+        except AttributeError:
+            uid = 0
+        base = os.path.join(tempfile.gettempdir(), f"kore-{uid}")
+    return os.path.join(base, "ccops")
+
+
+AUDIT_DIR = _default_audit_dir()
 AUDIT_LOG = os.path.join(AUDIT_DIR, "log.jsonl")
-# ROUND8: keystrokes get their own ledger. See DEFAULT_POLICY["input_log_max_bytes"] for
-# why they are not in log.jsonl (keyboard-rate rows would push real writes out of
-# `_rate_ok`'s 400-row window and make the 20-writes-a-minute limit looser, not tighter).
+# ROUND8: keystrokes get their own ledger.
 INPUT_LOG = os.path.join(AUDIT_DIR, "input.jsonl")
 KORE_BRIDGE = os.environ.get("KORE_BRIDGE_PATH", os.path.join(HERE, "kore-bridge.py"))
 # Only loaded to tap the SERVER'S OWN node in-process, for kore-agent's PaneTap class
@@ -382,13 +398,22 @@ def _policy_copy(pol: dict[str, Any]) -> dict[str, Any]:
 def policy() -> dict[str, Any]:
     """Merge the allowlist's `kore` section over the defaults. Missing file = defaults.
 
-    Cached for 2.0s keyed by `(ALLOWLIST, st_mtime_ns, st_size)` so hot paths like
-    keystroke/audit loops avoid re-opening and re-parsing JSON on every call while still
-    reflecting config edits immediately.
+    Cached for 2.0s under `_POLICY_CACHE_MU` BEFORE calling `os.stat(path)` so hot paths
+    (keystrokes, reads, audits) incur zero GPFS/NFS stat syscalls inside the TTL window.
     """
     global _POLICY_CACHE
     path = ALLOWLIST
     now = time.monotonic()
+
+    with _POLICY_CACHE_MU:
+        cached = _POLICY_CACHE
+        if (
+            cached is not None
+            and cached[0] == path
+            and (now - cached[1]) < _POLICY_CACHE_TTL_S
+        ):
+            return _policy_copy(cached[3])
+
     stat_sig: tuple[int, int] | None = None
     try:
         st = os.stat(path)
@@ -398,12 +423,8 @@ def policy() -> dict[str, Any]:
 
     with _POLICY_CACHE_MU:
         cached = _POLICY_CACHE
-        if (
-            cached is not None
-            and cached[0] == path
-            and cached[2] == stat_sig
-            and (now - cached[1]) < _POLICY_CACHE_TTL_S
-        ):
+        if cached is not None and cached[0] == path and cached[2] == stat_sig:
+            _POLICY_CACHE = (path, now, stat_sig, cached[3])
             return _policy_copy(cached[3])
 
     out = dict(DEFAULT_POLICY)
@@ -468,16 +489,20 @@ def read_audit(limit: int = 20) -> list[dict[str, Any]]:
     return out
 
 
+_write_hits: list[float] = []
+_write_rate_mu = threading.Lock()
+
+
 def _rate_ok(max_per_minute: int) -> tuple[bool, int]:
-    """Count accepted writes in the last 60s. Reads and refusals do not count."""
-    now = time.time()
-    recent = [
-        r for r in read_audit(400)
-        if r.get("verb") in WRITE_VERBS
-        and r.get("action") == "accepted"
-        and now - float(r.get("at_epoch", 0) or 0) < 60
-    ]
-    return len(recent) < max_per_minute, len(recent)
+    """Lock-protected monotonic in-memory 60s sliding window shared by submit() and chat_* writes."""
+    now = time.monotonic()
+    with _write_rate_mu:
+        _write_hits[:] = [t for t in _write_hits if now - t < 60.0]
+        n = len(_write_hits)
+        if n >= max_per_minute:
+            return False, n
+        _write_hits.append(now)
+        return True, n
 
 
 # ------------------------------------------------------------- read isolation
@@ -971,9 +996,8 @@ def denied(p):
     for b in SECRET_DIRS:
         if under(p, b):
             return "这个目录存放密钥或凭据（~/.ssh、~/.kore 等），不允许浏览"
-    # cwd_pick opens whole cwd_roots (/home, /data, ...), which hold OTHER users' homes and
-    # project trees: SECRET_DIRS only names this user's $HOME, so match by directory name.
-    if A.get("cwd_pick") and any(c in SECRET_DIR_NAMES for c in p.split("/")):
+    # Match secret directory names unconditionally at any depth (home, session cwds, cwd_roots).
+    if any(c in SECRET_DIR_NAMES for c in p.split("/")):
         return "这个目录存放密钥或凭据（.ssh、.kore 等），不允许浏览"
     if p in DENY_FILES or SECRET_NAME.match(os.path.basename(p)):
         return "疑似密钥或令牌文件，不允许读取"
@@ -1328,6 +1352,7 @@ for f in A.get("deny_extra") or []:
         DENY_FILES.update((os.path.normpath(f), os.path.realpath(f)))
 SECRET_NAME = re.compile(r"^(id_(rsa|dsa|ecdsa|ed25519).*|.*\.pem|.*\.key|\.?[A-Za-z0-9_-]*\.token"
                          r"|\.netrc|\.git-credentials|\.pgpass)$")
+SECRET_DIR_NAMES = (".ssh", ".kore", ".cc-bridge-dsh", ".gnupg", ".aws")
 def denied(p):
     for b in SYS_DIRS:
         if under(p, b):
@@ -1335,8 +1360,18 @@ def denied(p):
     for b in SECRET_DIRS:
         if under(p, b):
             return "这个目录存放密钥或凭据（~/.ssh、~/.kore 等），不允许写"
+    if any(c in SECRET_DIR_NAMES for c in p.split("/")):
+        return "这个目录存放密钥或凭据（.ssh、.kore 等），不允许写"
     if p in DENY_FILES or SECRET_NAME.match(os.path.basename(p)):
         return "疑似密钥或令牌文件，不允许写"
+    return None
+def contains_denied(rp):
+    for d in SECRET_DIRS:
+        if under(d, rp):
+            return "目标目录包含受保护的密钥或凭据目录，不允许操作"
+    for f in DENY_FILES:
+        if under(f, rp):
+            return "目标目录包含受保护的凭据文件，不允许操作"
     return None
 def roots():
     pre = A.get("prefix") or ""
@@ -1395,6 +1430,9 @@ def do_rename():
     dp, _ = resolve(A.get("dst"))
     if rp in rset:
         refuse("不能重命名根目录")
+    why_sub = contains_denied(rp)
+    if why_sub:
+        refuse(why_sub)
     if not os.path.lexists(rp):
         err("源不存在：" + u(rp))
     if os.path.lexists(dp):
@@ -1407,26 +1445,56 @@ def do_rename():
         err("重命名失败：" + u(e.strerror or str(e)))
     out({"ok": True, "op": "rename", "path": u(rp), "dst": u(dp)})
 def do_delete():
-    rp, rset = resolve(A.get("path"))
-    if rp in rset:
+    raw = A.get("path")
+    if not isinstance(raw, str) or not raw.startswith("/") or "\x00" in raw or len(raw) > 4096:
+        refuse("路径必须是绝对路径")
+    norm_raw = os.path.normpath(raw)
+    if norm_raw == "/":
         refuse("不能删除根目录")
-    if not os.path.lexists(rp):
-        err("路径不存在：" + u(rp))
+    parent_rp = os.path.realpath(os.path.dirname(norm_raw))
+    leaf = os.path.basename(norm_raw)
+    lp = os.path.join(parent_rp, leaf)
+    for c in (norm_raw, lp):
+        why = denied(c)
+        if why:
+            refuse(why)
+    R = roots()
+    rset = set(R)
+    hits = [r for r in R if os.path.commonpath([r, lp]) == r]
+    if not hits:
+        refuse("这个路径不在任何 session 的工作目录或主目录之下")
+    if lp in rset:
+        refuse("不能删除根目录")
+    if not os.path.lexists(lp):
+        err("路径不存在：" + u(lp))
     try:
-        st = os.lstat(rp)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            os.remove(rp)
-            kind = "file"
+        st = os.lstat(lp)
+        if stat.S_ISLNK(st.st_mode):
+            os.unlink(lp)
+            kind = "link"
         else:
-            try:
-                os.rmdir(rp)
-                kind = "dir"
-            except OSError:
-                shutil.rmtree(rp)   # hard rm of a non-empty tree (owner's choice)
-                kind = "tree"
+            rp = os.path.realpath(lp)
+            why_rp = denied(rp)
+            if why_rp:
+                refuse(why_rp)
+            if rp in rset:
+                refuse("不能删除根目录")
+            why_sub = contains_denied(rp)
+            if why_sub:
+                refuse(why_sub)
+            if not stat.S_ISDIR(st.st_mode):
+                os.remove(lp)
+                kind = "file"
+            else:
+                try:
+                    os.rmdir(lp)
+                    kind = "dir"
+                except OSError:
+                    shutil.rmtree(lp)   # hard rm of a non-empty tree (owner's choice)
+                    kind = "tree"
     except OSError as e:
         err("删除失败：" + u(e.strerror or str(e)))
-    out({"ok": True, "op": "delete", "path": u(rp), "deleted": kind})
+    out({"ok": True, "op": "delete", "path": u(lp), "deleted": kind})
 def do_put():
     rp, _rs = resolve(A.get("path"))
     parent = os.path.dirname(rp)
@@ -3639,24 +3707,48 @@ READ = _Role("read-agent", READ_AGENT_LOG, "读代理", PROBE_SENTINEL,
              "read_agent_log_max_bytes")
 
 
-def _agent_log_write(role: _Role, line: str) -> None:
-    """Capped by truncation, not rotation-forever: this file exists to explain a dead
-    agent, so the recent tail is what matters and an unbounded log is precisely the bug
-    being avoided (09-23: 55.8G). One .1 generation is kept, nothing older."""
+_AGENT_LOG_Q: "deque[tuple[_Role, str]]" = deque(maxlen=1024)
+_AGENT_LOG_MU = threading.Lock()
+_AGENT_LOG_CV = threading.Condition(_AGENT_LOG_MU)
+_AGENT_LOG_THREAD: threading.Thread | None = None
+
+
+def _agent_log_flush_one(role: _Role, formatted: str) -> None:
     cap = int(policy().get(role.log_cap_key, 1048576))
+    log_dir = os.path.dirname(role.log) or AUDIT_DIR
     try:
-        os.makedirs(AUDIT_DIR, exist_ok=True)
+        os.makedirs(log_dir, exist_ok=True)
         if os.path.getsize(role.log) > cap:
             os.replace(role.log, role.log + ".1")
     except OSError:
         pass
     try:
         with open(role.log, "a", encoding="utf-8") as f:
-            # A time on every line: without it, a retire/SIGKILL burst cannot be lined up
-            # with the board log or the tap ledger.
-            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + line.rstrip("\n") + "\n")
+            f.write(formatted)
     except OSError:
-        pass        # a log write must never be the reason a job fails
+        pass
+
+
+def _agent_log_worker() -> None:
+    while True:
+        with _AGENT_LOG_CV:
+            while not _AGENT_LOG_Q:
+                _AGENT_LOG_CV.wait(timeout=1.0)
+            role, formatted = _AGENT_LOG_Q.popleft()
+        _agent_log_flush_one(role, formatted)
+
+
+def _agent_log_write(role: _Role, line: str) -> None:
+    """Host-local, non-blocking capped agent log writer (bounded ring; never stalls callers)."""
+    global _AGENT_LOG_THREAD
+    formatted = time.strftime("%Y-%m-%d %H:%M:%S ") + line.rstrip("\n") + "\n"
+    with _AGENT_LOG_CV:
+        if _AGENT_LOG_THREAD is None or not _AGENT_LOG_THREAD.is_alive():
+            t = threading.Thread(target=_agent_log_worker, daemon=True, name="koreops-agent-log")
+            _AGENT_LOG_THREAD = t
+            t.start()
+        _AGENT_LOG_Q.append((role, formatted))
+        _AGENT_LOG_CV.notify()
 
 
 def _agent_death_reason(a: _Agent, rc: int | None) -> str:
@@ -3709,16 +3801,26 @@ def _agent_reader(a: _Agent) -> None:
             slot["ev"].set()
     except (OSError, ValueError):
         pass
-    rc = a.proc.wait()
-    a.dead = _agent_death_reason(a, rc)
-    with a.mu:
-        waiting = list(a.pending.items())
-        a.pending.clear()
-    for _rid, slot in waiting:
-        slot["res"] = {"ok": False, "error": a.dead, "agent_died": True}
-        slot["ev"].set()
-    _agent_log_write(a.role,
-                     f"[agent] generation {a.gen} pid {a.proc.pid} exited: {a.dead}")
+    finally:
+        try:
+            if a.proc.stdout is not None:
+                a.proc.stdout.close()
+        except (OSError, ValueError):
+            pass
+        try:
+            rc = a.proc.wait(timeout=5.0)
+        except (subprocess.TimeoutExpired, OSError):
+            rc = a.proc.poll()
+        death_msg = _agent_death_reason(a, rc)
+        with a.mu:
+            a.dead = death_msg
+            waiting = list(a.pending.items())
+            a.pending.clear()
+        for _rid, slot in waiting:
+            slot["res"] = {"ok": False, "error": death_msg, "agent_died": True}
+            slot["ev"].set()
+        _agent_log_write(a.role,
+                         f"[agent] generation {a.gen} pid {a.proc.pid} exited: {death_msg}")
 
 
 def _agent_stderr(a: _Agent) -> None:
@@ -3730,6 +3832,12 @@ def _agent_stderr(a: _Agent) -> None:
             _agent_log_write(a.role, "[stderr] " + raw.rstrip())
     except (OSError, ValueError):
         pass
+    finally:
+        try:
+            if a.proc.stderr is not None:
+                a.proc.stderr.close()
+        except (OSError, ValueError):
+            pass
 
 
 def _agent_spawn(role: _Role) -> _Agent:
@@ -3758,7 +3866,8 @@ def _agent_ensure(role: _Role) -> _Agent:
 
 
 def _agent_kill(a: _Agent, why: str) -> None:
-    """Retire a generation. Kills the whole process group, closes pipes, and reaps the child."""
+    """Retire a generation. SIGKILL pgrp + wait() FIRST so stdout/stderr hit EOF cleanly,
+    then mark dead and close stdin ONLY under `a.mu` (zero FD-reuse or ValueError races)."""
     _agent_log_write(a.role,
                      f"[agent] generation {a.gen} pid {a.proc.pid} retired: {why}")
     with a.role.mu:
@@ -3771,16 +3880,18 @@ def _agent_kill(a: _Agent, why: str) -> None:
             a.proc.kill()
         except OSError:
             pass
-    for pipe in (a.proc.stdin, a.proc.stdout, a.proc.stderr):
-        if pipe is not None:
-            try:
-                pipe.close()
-            except (OSError, ValueError):
-                pass
     try:
         a.proc.wait(timeout=2.0)
     except (subprocess.TimeoutExpired, OSError):
         pass
+    with a.mu:
+        if not a.dead:
+            a.dead = f"{a.role.label}已回收：{why}"
+        if a.proc.stdin is not None:
+            try:
+                a.proc.stdin.close()
+            except (OSError, ValueError):
+                pass
 
 
 def _agent_timeout(verb: str, clean: dict[str, Any]) -> float:
@@ -3831,7 +3942,7 @@ def _agent_call(verb: str, node_ip: str, name: str, clean: dict[str, Any]) -> di
                 a.proc.stdin.write(                       # type: ignore[union-attr]
                     json.dumps({**req, "rid": rid}, ensure_ascii=False) + "\n")
                 a.proc.stdin.flush()                      # type: ignore[union-attr]
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 a.pending.pop(rid, None)
                 why = f"写代理递不进去：{type(exc).__name__}: {exc}"
         if why:
@@ -3904,7 +4015,7 @@ def _read_call(kind: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
                         json.dumps({"rid": rid, "kind": kind, "args": args or {}},
                                    ensure_ascii=False) + "\n")
                     a.proc.stdin.flush()                  # type: ignore[union-attr]
-                except OSError as exc:
+                except (OSError, ValueError) as exc:
                     a.pending.pop(rid, None)
                     why = f"读代理递不进去：{type(exc).__name__}: {exc}"
             if why:
@@ -4241,11 +4352,98 @@ def _tmux_deliver_chat_text(br: Any, node_ip: str, full: str, text: str, pane: s
     return {"ok": True, "runtime": "tmux", "sent_bytes": len(raw)}
 
 
+def _append_attachment_paths(text: str, attachments: list[dict[str, Any]] | None) -> str:
+    if not attachments:
+        return text
+    att_paths = [str(a.get("path") or a.get("url") or "") for a in attachments if isinstance(a, dict)]
+    att_paths = [ap for ap in att_paths if ap]
+    if not att_paths:
+        return text
+    suffix = " ".join(att_paths)
+    return f"{text}\n{suffix}".strip() if text else suffix
+
+
 def _chat_write_exec(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dict[str, Any]:
     """Execute one validated chat write op inside the resident write agent."""
     br.validate_ip(node_ip)
     full = br.norm_name(name)
     op = str(p.get("op") or "")
+    if op == "handoff":
+        target_runtime = str(p.get("target_runtime") or "structured")
+        mode = str(p.get("mode") or "resume")
+        new_name = str(p.get("new_name") or "").strip()
+        if target_runtime == "structured":
+            with br.session_lock(node_ip, full):
+                target_full = br.norm_name(new_name) if new_name else br.norm_name(f"{name}-chat")
+                ho_payload: dict[str, Any] = {
+                    "source_session": full,
+                    "new_name": target_full,
+                    "mode": mode,
+                }
+                for k in ("pane", "provider", "binary", "extra_args", "env"):
+                    if p.get(k):
+                        ho_payload[k] = p[k]
+                res = _runtime_call(br, node_ip, "chat_handoff_to_structured", ho_payload, timeout=30)
+                if not res.get("ok"):
+                    return res
+                srec = res.get("session") or {}
+                br.register(target_full, node_ip, str(srec.get("cwd") or "~"),
+                            str(srec.get("role") or ""),
+                            provider=str(srec.get("provider") or "agy"),
+                            runtime="structured", view="chat")
+                return {
+                    "ok": True,
+                    "name": target_full,
+                    "runtime": "structured",
+                    "provider": srec.get("provider", "agy"),
+                    "provider_session_id": srec.get("provider_session_id", ""),
+                }
+        if target_runtime in ("tmux", "native-pty"):
+            term_payload: dict[str, Any] = {
+                "source_session": full,
+                "mode": mode,
+            }
+            if p.get("pane"):
+                term_payload["pane"] = str(p["pane"])
+            with br.session_lock(node_ip, full):
+                info = _runtime_call(br, node_ip, "chat_handoff_to_terminal", term_payload, timeout=20)
+            if not info.get("ok"):
+                return info
+            # Release session_lock(node_ip, full) BEFORE calling br.kore_start() to prevent
+            # self-deadlock when target_full == full or nested session locking occurs.
+            target_full = br.norm_name(new_name) if new_name else br.norm_name(f"{name}-term")
+            started = br.kore_start(
+                node_ip,
+                target_full,
+                str(info.get("cwd") or "~"),
+                "",
+                provider=str(p.get("provider") or info.get("provider") or "claude"),
+                runtime=target_runtime,
+                view="terminal",
+                resume_id=str(info.get("provider_session_id") or ""),
+                binary=str(p.get("binary") or info.get("binary") or ""),
+                extra_args=(
+                    p.get("extra_args")
+                    if isinstance(p.get("extra_args"), list)
+                    else (info.get("extra_args") if isinstance(info.get("extra_args"), list) else None)
+                ),
+                env=(
+                    p.get("env")
+                    if isinstance(p.get("env"), dict)
+                    else (info.get("env") if isinstance(info.get("env"), dict) else None)
+                ),
+            )
+            if not started.get("ok"):
+                return started
+            return {
+                "ok": True,
+                "name": target_full,
+                "runtime": target_runtime,
+                "provider": p.get("provider") or info.get("provider", "claude"),
+                "provider_session_id": info.get("provider_session_id", ""),
+            }
+        return {"ok": False, "error": f"unsupported target_runtime {target_runtime!r}"}
+
     with br.session_lock(node_ip, full):
         if op == "send":
             text = str(p.get("text") or "")
@@ -4263,13 +4461,7 @@ def _chat_write_exec(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dic
                     if p.get(k):
                         send_payload[k] = str(p[k])
                 return _runtime_call(br, node_ip, "chat_send", send_payload, timeout=30)
-            tmux_text = text
-            if attachments:
-                att_paths = [str(a.get("path") or a.get("url") or "") for a in attachments if isinstance(a, dict)]
-                att_paths = [ap for ap in att_paths if ap]
-                if att_paths:
-                    suffix = " ".join(att_paths)
-                    tmux_text = f"{tmux_text}\n{suffix}".strip() if tmux_text else suffix
+            tmux_text = _append_attachment_paths(text, attachments)
             if full in pty_names:
                 payload = tmux_text.encode("utf-8")
                 wr = _runtime_call(
@@ -4291,6 +4483,7 @@ def _chat_write_exec(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dic
 
         if op == "cancel":
             force = bool(p.get("force", False))
+            pane = str(p.get("pane") or "")
             extra = _runtime_call(br, node_ip, "list_extra_sessions", {}, timeout=10)
             struct_names = {str(s.get("name") or "") for s in (extra.get("structured") or [])}
             pty_names = {str(s.get("name") or "") for s in (extra.get("native_pty") or [])}
@@ -4303,7 +4496,9 @@ def _chat_write_exec(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dic
                     timeout=15,
                 )
             if br.has_session(node_ip, full):
-                return br.kore_keys(node_ip, full, "C-c")
+                tgt = pane if (pane and re.match(r"^%[0-9]{1,8}$", pane)) else full
+                br.send_keys(node_ip, tgt, key="C-c")
+                return {"ok": True, "name": full, "runtime": "tmux", "sent_key": "C-c"}
             return {"ok": False, "error": f"session {full!r} not found on {node_ip}"}
 
         if op == "permission":
@@ -4428,21 +4623,32 @@ def _chat_write_exec(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dic
                 if attachments:
                     steer_payload["attachments"] = attachments
                 return _runtime_call(br, node_ip, "chat_steer", steer_payload, timeout=30)
+            steer_text = _append_attachment_paths(text, attachments)
             if full in pty_names:
-                pty_text = text
-                if attachments:
-                    att_paths = [str(a.get("path") or a.get("url") or "") for a in attachments if isinstance(a, dict)]
-                    att_paths = [ap for ap in att_paths if ap]
-                    if att_paths:
-                        suffix = " ".join(att_paths)
-                        pty_text = f"{pty_text}\n{suffix}".strip() if pty_text else suffix
-                payload = (b"\x1b" + pty_text.encode("utf-8")) if interrupt else pty_text.encode("utf-8")
+                if interrupt:
+                    esc_wr = _runtime_call(
+                        br, node_ip, "pty_write",
+                        {
+                            "session": full,
+                            "data_b64": base64.b64encode(b"\x1b").decode("ascii"),
+                        },
+                        timeout=15,
+                    )
+                    if not esc_wr.get("ok"):
+                        return {
+                            "ok": False,
+                            "runtime": "native-pty",
+                            "error": str(esc_wr.get("error") or "pty interrupt write failed"),
+                            "sent_bytes": 0,
+                        }
+                    time.sleep(0.08)
+                payload = steer_text.encode("utf-8")
                 wr = _runtime_call(
                     br, node_ip, "pty_write",
                     {
                         "session": full,
                         "data_b64": base64.b64encode(payload).decode("ascii"),
-                        "bracketed_paste": not interrupt,
+                        "bracketed_paste": True,
                         "submit": True,
                     },
                     timeout=20,
@@ -4455,70 +4661,11 @@ def _chat_write_exec(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dic
                 }
             if br.has_session(node_ip, full):
                 if interrupt:
-                    br.kore_keys(node_ip, full, "Escape")
-                return _tmux_deliver_chat_text(br, node_ip, full, text, pane=pane)
+                    tgt = pane if (pane and re.match(r"^%[0-9]{1,8}$", pane)) else full
+                    br.send_keys(node_ip, tgt, key="Escape")
+                    time.sleep(0.08)
+                return _tmux_deliver_chat_text(br, node_ip, full, steer_text, pane=pane)
             return {"ok": False, "error": f"session {full!r} not found on {node_ip}"}
-
-        if op == "handoff":
-            target_runtime = str(p.get("target_runtime") or "structured")
-            mode = str(p.get("mode") or "resume")
-            new_name = str(p.get("new_name") or "").strip()
-            if target_runtime == "structured":
-                target_full = br.norm_name(new_name) if new_name else br.norm_name(f"{name}-chat")
-                ho_payload: dict[str, Any] = {
-                    "source_session": full,
-                    "new_name": target_full,
-                    "mode": mode,
-                }
-                for k in ("pane", "provider", "binary", "extra_args", "env"):
-                    if p.get(k):
-                        ho_payload[k] = p[k]
-                res = _runtime_call(br, node_ip, "chat_handoff_to_structured", ho_payload, timeout=30)
-                if not res.get("ok"):
-                    return res
-                srec = res.get("session") or {}
-                br.register(target_full, node_ip, str(srec.get("cwd") or "~"),
-                            str(srec.get("role") or ""),
-                            provider=str(srec.get("provider") or "agy"),
-                            runtime="structured", view="chat")
-                return {
-                    "ok": True,
-                    "name": target_full,
-                    "runtime": "structured",
-                    "provider": srec.get("provider", "agy"),
-                    "provider_session_id": srec.get("provider_session_id", ""),
-                }
-            if target_runtime in ("tmux", "native-pty"):
-                info = _runtime_call(br, node_ip, "chat_handoff_to_terminal", {
-                    "source_session": full,
-                    "mode": mode,
-                }, timeout=20)
-                if not info.get("ok"):
-                    return info
-                target_full = br.norm_name(new_name) if new_name else br.norm_name(f"{name}-term")
-                started = br.kore_start(
-                    node_ip,
-                    target_full,
-                    str(info.get("cwd") or "~"),
-                    "",
-                    provider=str(info.get("provider") or "claude"),
-                    runtime=target_runtime,
-                    view="terminal",
-                    resume_id=str(info.get("provider_session_id") or ""),
-                    binary=str(info.get("binary") or ""),
-                    extra_args=info.get("extra_args") if isinstance(info.get("extra_args"), list) else None,
-                    env=info.get("env") if isinstance(info.get("env"), dict) else None,
-                )
-                if not started.get("ok"):
-                    return started
-                return {
-                    "ok": True,
-                    "name": target_full,
-                    "runtime": target_runtime,
-                    "provider": info.get("provider", "claude"),
-                    "provider_session_id": info.get("provider_session_id", ""),
-                }
-            return {"ok": False, "error": f"unsupported target_runtime {target_runtime!r}"}
 
         return {"ok": False, "error": f"unknown chat write op {op!r}"}
 
@@ -4819,9 +4966,10 @@ def alive_ips(force: bool = False) -> list[str]:
         from kore.multihost.reverse_ws import get_reverse_hub  # noqa: PLC0415
         hub = get_reverse_hub()
         if hub is not None:
-            for nip in hub.list_nodes():
-                if IP_RE.match(str(nip)) and str(nip) not in ips:
-                    ips.append(str(nip))
+            for rec in hub.list_nodes():
+                nip = str(rec.get("node_ip") or "") if isinstance(rec, dict) else str(rec or "")
+                if IP_RE.match(nip) and nip not in ips:
+                    ips.append(nip)
     except Exception:  # noqa: BLE001
         pass
     susp = _suspended_node_ips()
@@ -5444,16 +5592,36 @@ def _read_cache_put(key: tuple, res: dict[str, Any]) -> None:
                 _read_cache.pop(k, None)
 
 
-def _read_node_gate(node_ip: str) -> None:
-    """The node gate every node-wide read (no session name) goes through: IPv4, not in
-    deny_nodes, currently routable. Raises KoreOpsError (-> 403)."""
-    pol = policy()
+def validate_node_gate(
+    pol: dict[str, Any] | None,
+    node_ip: str,
+    *,
+    require_routable: bool = True,
+    direct_liveness: bool = False,
+) -> str:
+    """Unified node policy gate enforcing `enabled`, strict IPv4 (`0..255`), `deny_nodes`,
+    `nodes` allowlist, and `alive_ips()` routability. Raises KoreOpsError (-> 403)."""
+    eff_pol = policy() if pol is None else pol
+    if not eff_pol.get("enabled", True):
+        raise KoreOpsError("refused: kore operations are disabled in the allowlist")
     if not IP_RE.match(node_ip or "") or not all(0 <= int(p) <= 255 for p in node_ip.split(".")):
         raise KoreOpsError(f"refused: {node_ip!r} is not an IPv4 address")
-    if node_ip in (pol.get("deny_nodes") or []):
+    if node_ip in (eff_pol.get("deny_nodes") or []):
         raise KoreOpsError(f"refused: {node_ip} is in deny_nodes (a node this board must never drive)")
-    if node_ip not in alive_ips():
-        raise KoreOpsError(f"refused: {node_ip} is not a routable node")
+    allowed = eff_pol.get("nodes") or []
+    if "*" not in allowed and node_ip not in allowed:
+        raise KoreOpsError(f"refused: {node_ip} is not in kore.nodes. allowed: {', '.join(allowed)}")
+    if require_routable:
+        live = _alive_ips_direct(bridge()) if direct_liveness else alive_ips()
+        if node_ip not in live:
+            raise KoreOpsError(f"refused: {node_ip} is not a routable node. routable: {', '.join(live)}")
+    return node_ip
+
+
+def _read_node_gate(node_ip: str) -> None:
+    """The node gate every node-wide read/write (no session name) goes through: enabled,
+    IPv4, deny_nodes, nodes allowlist, and currently routable. Raises KoreOpsError (-> 403)."""
+    validate_node_gate(policy(), node_ip, require_routable=True)
 
 
 def unmanaged(node_ip: str) -> dict[str, Any]:
@@ -5923,9 +6091,9 @@ def _resize_rate_ok(max_per_minute: int) -> tuple[bool, int]:
 
 
 def _window_ok(hits: list[float], max_per_minute: int) -> tuple[bool, int]:
-    now = time.time()
+    now = time.monotonic()
     with _input_mu:
-        hits[:] = [t for t in hits if now - t < 60]
+        hits[:] = [t for t in hits if now - t < 60.0]
         n = len(hits)
         if n >= max_per_minute:
             return False, n
@@ -5961,6 +6129,7 @@ def _audit_input(record: dict[str, Any]) -> dict[str, Any]:
 
 _INPUT_DEDUP_MU = threading.Lock()
 _INPUT_DEDUP_RING: dict[tuple[str, str], deque[int]] = {}
+_INPUT_DEDUP_INFLIGHT: set[tuple[str, str, int]] = set()
 _INPUT_DEDUP_MAX = 64
 _INPUT_DEDUP_MAX_KEYS = 512
 
@@ -6056,16 +6225,53 @@ def resolve_entity_id(entity_id: str) -> dict[str, Any] | None:
 
 
 def _dedup_is_seen(client_id: str, session_key: str, client_seq: int | None) -> bool:
-    """Return True if `(client_id, session_key, client_seq)` was already accepted in the 64-entry ring."""
+    """Return True if `(client_id, session_key, client_seq)` was already accepted or is in flight."""
     if not client_id or client_seq is None:
         return False
     seq_i = int(client_seq)
     if seq_i <= 0:
         return False
     key = (str(client_id), str(session_key))
+    fkey = (key[0], key[1], seq_i)
     with _INPUT_DEDUP_MU:
+        if fkey in _INPUT_DEDUP_INFLIGHT:
+            return True
         ring = _INPUT_DEDUP_RING.get(key)
         return bool(ring is not None and seq_i in ring)
+
+
+def _dedup_try_reserve(client_id: str, session_key: str, client_seq: int | None) -> bool:
+    """Atomically check & reserve `(client_id, session_key, client_seq)` as in-flight.
+
+    Returns True if ALREADY seen or currently in-flight (duplicate -> caller must NOT execute).
+    Returns False if freshly reserved (caller owns the reservation and MUST call either
+    `_dedup_commit` on success or `_dedup_release` on failure/refusal).
+    """
+    if not client_id or client_seq is None:
+        return False
+    seq_i = int(client_seq)
+    if seq_i <= 0:
+        return False
+    key = (str(client_id), str(session_key))
+    fkey = (key[0], key[1], seq_i)
+    with _INPUT_DEDUP_MU:
+        ring = _INPUT_DEDUP_RING.get(key)
+        if (ring is not None and seq_i in ring) or fkey in _INPUT_DEDUP_INFLIGHT:
+            return True
+        _INPUT_DEDUP_INFLIGHT.add(fkey)
+        return False
+
+
+def _dedup_release(client_id: str, session_key: str, client_seq: int | None) -> None:
+    """Release an in-flight reservation after a failed/refused write so retries can proceed."""
+    if not client_id or client_seq is None:
+        return
+    seq_i = int(client_seq)
+    if seq_i <= 0:
+        return
+    fkey = (str(client_id), str(session_key), seq_i)
+    with _INPUT_DEDUP_MU:
+        _INPUT_DEDUP_INFLIGHT.discard(fkey)
 
 
 def _dedup_record(client_id: str, session_key: str, client_seq: int | None) -> None:
@@ -6076,7 +6282,9 @@ def _dedup_record(client_id: str, session_key: str, client_seq: int | None) -> N
     if seq_i <= 0:
         return
     key = (str(client_id), str(session_key))
+    fkey = (key[0], key[1], seq_i)
     with _INPUT_DEDUP_MU:
+        _INPUT_DEDUP_INFLIGHT.discard(fkey)
         ring = _INPUT_DEDUP_RING.get(key)
         if ring is None:
             if len(_INPUT_DEDUP_RING) >= _INPUT_DEDUP_MAX_KEYS:
@@ -6086,6 +6294,9 @@ def _dedup_record(client_id: str, session_key: str, client_seq: int | None) -> N
             _INPUT_DEDUP_RING[key] = ring
         if seq_i not in ring:
             ring.append(seq_i)
+
+
+_dedup_commit = _dedup_record
 
 
 def _dedup_seen_or_record(client_id: str, session_key: str, client_seq: int | None) -> bool:
@@ -6158,7 +6369,7 @@ def input_keys(node_ip: str, name: str, *, hex_keys: str,
         raise  # unreachable; keeps type checkers honest
 
     skey = f"{node_ip}/{sess_name}"
-    if _dedup_is_seen(client_id, skey, client_seq):
+    if _dedup_try_reserve(client_id, skey, client_seq):
         _audit_input({**base, "action": "dedup", "ok": True})
         return {
             "ok": True,
@@ -6171,12 +6382,18 @@ def input_keys(node_ip: str, name: str, *, hex_keys: str,
             "name": full_name(name),
         }
 
-    ok, recent = _input_rate_ok(int(pol.get("max_input_per_minute", 2400)))
-    if not ok:
-        refuse(f"refused: input rate limit — {recent} keystroke batches in the last 60s")
-    res = _agent_call("input", node_ip, name, clean)
-    if res.get("ok"):
-        _dedup_record(client_id, skey, client_seq)
+    committed = False
+    try:
+        ok, recent = _input_rate_ok(int(pol.get("max_input_per_minute", 2400)))
+        if not ok:
+            refuse(f"refused: input rate limit — {recent} keystroke batches in the last 60s")
+        res = _agent_call("input", node_ip, name, clean)
+        if res.get("ok"):
+            _dedup_commit(client_id, skey, client_seq)
+            committed = True
+    finally:
+        if not committed:
+            _dedup_release(client_id, skey, client_seq)
     _audit_input({**base, "action": "accepted", "ok": bool(res.get("ok")),
                   "error": str(res.get("error") or "")[:200],
                   "bytes": res.get("sent_bytes"),
@@ -6644,11 +6861,18 @@ def chat_cancel(
     name: str,
     *,
     force: bool = False,
+    pane: str = "",
     who: str = "unknown",
 ) -> dict[str, Any]:
     pol = policy()
     full = _validate_chat_node_session(pol, node_ip, name, write=True)
-    res = _agent_call("chat", node_ip, name, {"op": "cancel", "force": bool(force)})
+    ok, recent = _rate_ok(int(pol.get("max_per_minute", 120)))
+    if not ok:
+        raise KoreOpsError(f"refused: rate limit — {recent} writes in the last 60s")
+    payload: dict[str, Any] = {"op": "cancel", "force": bool(force)}
+    if pane:
+        payload["pane"] = str(pane)[:32]
+    res = _agent_call("chat", node_ip, name, payload)
     _audit_input({
         "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "at_epoch": time.time(),
         "verb": "chat-cancel", "who": who, "node_ip": node_ip, "name": full,
@@ -6676,6 +6900,9 @@ def chat_permission(
         raise KoreOpsError("refused: invalid request_id")
     if decision not in _ALLOWED_PERMISSION_DECISIONS:
         raise KoreOpsError(f"refused: invalid permission decision {decision!r}")
+    ok, recent = _rate_ok(int(pol.get("max_per_minute", 120)))
+    if not ok:
+        raise KoreOpsError(f"refused: rate limit — {recent} writes in the last 60s")
     payload: dict[str, Any] = {
         "op": "permission",
         "request_id": request_id,
@@ -6716,6 +6943,9 @@ def chat_set_mode(
         raise KoreOpsError("refused: runtime_mode or interaction_mode is required")
     if len(rt) > 64 or len(inter) > 32:
         raise KoreOpsError("refused: invalid mode value")
+    ok, recent = _rate_ok(int(pol.get("max_per_minute", 120)))
+    if not ok:
+        raise KoreOpsError(f"refused: rate limit — {recent} writes in the last 60s")
     res = _agent_call("chat", node_ip, name, {
         "op": "set_mode",
         "runtime_mode": rt,
@@ -6749,6 +6979,9 @@ def chat_set_model(
         raise KoreOpsError("refused: model, effort, or service_tier is required")
     if len(m) > 128 or len(eff) > 32 or len(tier) > 32:
         raise KoreOpsError("refused: invalid model parameter")
+    ok, recent = _rate_ok(int(pol.get("max_per_minute", 120)))
+    if not ok:
+        raise KoreOpsError(f"refused: rate limit — {recent} writes in the last 60s")
     res = _agent_call("chat", node_ip, name, {
         "op": "set_model",
         "model": m,
@@ -6775,6 +7008,9 @@ def chat_compact(
 ) -> dict[str, Any]:
     pol = policy()
     full = _validate_chat_node_session(pol, node_ip, name, write=True)
+    ok, recent = _rate_ok(int(pol.get("max_per_minute", 120)))
+    if not ok:
+        raise KoreOpsError(f"refused: rate limit — {recent} writes in the last 60s")
     inst = str(instructions or "").strip()[:4096]
     res = _agent_call("chat", node_ip, name, {
         "op": "compact",
@@ -6807,6 +7043,9 @@ def chat_steer(
     cap = max(int(pol.get("max_message_bytes", 2097152)), 4 * 1024 * 1024)
     if nbytes > cap:
         raise KoreOpsError(f"refused: steer message is {nbytes}B, limit is {cap}B")
+    ok, recent = _rate_ok(int(pol.get("max_per_minute", 120)))
+    if not ok:
+        raise KoreOpsError(f"refused: rate limit — {recent} writes in the last 60s")
     payload: dict[str, Any] = {
         "op": "steer",
         "text": text,
@@ -6863,6 +7102,9 @@ def chat_handoff(
         raise KoreOpsError(f"refused: unknown handoff mode {mode!r}")
     if new_name and not NAME_RE.match(new_name):
         raise KoreOpsError(f"refused: new_name {new_name!r} must match {NAME_RE.pattern}")
+    ok, recent = _rate_ok(int(pol.get("max_per_minute", 120)))
+    if not ok:
+        raise KoreOpsError(f"refused: rate limit — {recent} writes in the last 60s")
     ho_payload: dict[str, Any] = {
         "op": "handoff",
         "target_runtime": target_runtime,

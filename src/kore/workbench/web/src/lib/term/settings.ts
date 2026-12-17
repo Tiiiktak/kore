@@ -1,5 +1,6 @@
 // Terminal settings & preferences — single reactive source of truth (REX-33, REX-40, §6.5).
 // Preserves all legacy localStorage keys so existing user prefs carry over cleanly.
+import { useSyncExternalStore } from 'react'
 import {
   readStringStorage,
   removeStringStorage,
@@ -226,6 +227,10 @@ export function autoTitleModeSet(v: AutoTitleMode): AutoTitleMode {
   writeStringStorage(AUTO_TITLE_MODE_KEY, clean)
   notifyTermSettings()
   return clean
+}
+
+export function useAutoTitleMode(): AutoTitleMode {
+  return useSyncExternalStore(subscribeTermSettings, autoTitleModeGet, autoTitleModeGet)
 }
 
 // --- Renderer & GPU Fallback -------------------------------------------------------------

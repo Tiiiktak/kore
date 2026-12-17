@@ -43,7 +43,6 @@ import { BrandMark } from '@/components/BrandMark'
 import { copyText } from '@/lib/clipboard'
 import { getActiveComposerKey, pushComposerContext } from '@/lib/chat/composer-bridge'
 import { chatKey } from '@/lib/chat/store'
-import { isMacPlatform } from '@/lib/keybindings'
 
 // Exact §6.1 TerminalViewProps seam shared with ui-layout-eng
 export interface TerminalViewProps {
@@ -415,25 +414,6 @@ export function TerminalView({
       window.removeEventListener('kore:term-insert-text', onInsertText)
     }
   }, [winId])
-
-  // Local keyboard shortcut for ⌘F / Ctrl+F (search) when terminal pane is focused.
-  // ⇧⌘C / Ctrl+Shift+C (Vim Copy Mode) is emitted exclusively by App.tsx -> kore:term-copy-mode-toggle
-  // to prevent double-toggling on macOS; macOS Ctrl+F stays free for shell readline.
-  useEffect(() => {
-    if (!focused) return
-    const onKeyDown = (ev: KeyboardEvent) => {
-      const mac = isMacPlatform()
-      const mod = mac ? ev.metaKey : ev.ctrlKey || ev.metaKey
-      if (!mod || (mac && ev.ctrlKey)) return
-      const key = ev.key.toLowerCase()
-      if (key === 'f' && !ev.shiftKey && !ev.altKey) {
-        ev.preventDefault()
-        setSearchOpen(true)
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [focused])
 
   // REX-41: Parallel multi-file upload to `/api/kore/upload` preserving deterministic index order
   const uploadFiles = useCallback(

@@ -83,7 +83,7 @@ SESSION_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 TMUX_KEY_RE = re.compile(r"^[A-Za-z0-9-]{1,16}$")
 
 _stdout_lock = threading.Lock()
-_session_locks: dict[str, threading.Lock] = {}
+_session_locks: dict[str, threading.RLock] = {}
 _session_locks_guard = threading.Lock()
 
 
@@ -129,13 +129,13 @@ def validate_key(key: str) -> str:
     return key
 
 
-def session_lock(node_ip: str, name: str) -> threading.Lock:
+def session_lock(node_ip: str, name: str) -> threading.RLock:
     """Serialize commands per session so concurrent sends cannot interleave keystrokes."""
     key = f"{node_ip}/{name}"
     with _session_locks_guard:
         lock = _session_locks.get(key)
         if lock is None:
-            lock = threading.Lock()
+            lock = threading.RLock()
             _session_locks[key] = lock
         return lock
 
@@ -1202,12 +1202,10 @@ def _stamp_session_entity(row: dict[str, Any], node_ip: str, full_name: str, run
         spec = DEFAULT_BLOCK_REGISTRY.get(bt)
         row["block_type"] = spec.type_id if spec is not None else bt
         if not row.get("entity_id"):
-            try:
-                from kore.backends.native_pty import default_entity_registry_path  # noqa: PLC0415
-                path = default_entity_registry_path()
-            except Exception:  # noqa: BLE001
-                rt = os.environ.get("KORE_RUNTIME_DIR") or os.path.join(tempfile.gettempdir(), f"kore-{os.getuid()}")
-                path = os.path.join(rt, "entities.json")
+            rt = os.environ.get("KORE_RUNTIME_DIR") or os.path.join(
+                tempfile.gettempdir(), f"kore-{os.getuid()}"
+            )
+            path = os.path.join(os.path.abspath(os.path.expanduser(rt)), "state", "entities.json")
             with _entity_reg_lock:
                 if _entity_reg_instance is None or _entity_reg_path != path:
                     _entity_reg_instance = EntityRegistry(path)
@@ -1331,112 +1329,30 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
             except Exception:  # noqa: BLE001
                 chat_binding = None
 
-            # Run ONE batch SessionBinder pass across all tmux panes on the node (local OR remote!).
+            # Run ONE unified full-universe SessionBinder pass (tmux + native-pty + structured
+            # external_claimed) on the target node (local OR remote!) via `list_bound_terminals`.
             bound_by_name: dict[str, dict[str, Any]] = {}
-            if is_local_ip and sb_mod is not None and chat_binding is not None:
-                try:
-                    local_proc_children = chat_binding.scan_proc_children()
-                    from kore.providers.base import (  # noqa: PLC0415
-                        TerminalProcessSnapshot,
-                        normalize_fg_process,
-                        read_pid_start_ticks,
-                        read_proc_boot_time,
-                        read_proc_start_epoch,
-                    )
-                    btime = read_proc_boot_time()
-                    snaps: list[TerminalProcessSnapshot] = []
-                    hooks_batch: dict[str, dict[str, Any]] = {}
-                    screens_batch: dict[str, str] = {}
-                    for item in parsed_tmux:
-                        nm = item["name"]
-                        ppid = item["pane_pid"]
-                        desc_pids, desc_cmds = (
-                            chat_binding.collect_descendant_processes(
-                                ppid, children_map=local_proc_children
-                            )
-                            if ppid > 0
-                            else ((), {})
-                        )
-                        ticks_map: dict[int, int] = {}
-                        epoch_map: dict[int, float] = {}
-                        for dpid in desc_pids:
-                            t = read_pid_start_ticks(dpid)
-                            if t > 0:
-                                ticks_map[dpid] = t
-                                if btime > 0.0:
-                                    ep = read_proc_start_epoch(dpid, btime=btime)
-                                    if ep > 0.0:
-                                        epoch_map[dpid] = ep
-                        fg_pid = desc_pids[-1] if desc_pids else ppid
-                        fg_proc = (
-                            normalize_fg_process(desc_cmds.get(fg_pid), item["command"])
-                            if fg_pid in desc_cmds
-                            else normalize_fg_process([item["command"]], item["command"])
-                        )
-                        ekey = f"tmux:{nm}"
-                        snaps.append(
-                            TerminalProcessSnapshot(
-                                session=nm,
-                                runtime="tmux",
-                                entity_id=ekey,
-                                root_pid=ppid,
-                                fg_pid=fg_pid,
-                                fg_process=fg_proc,
-                                live_cwd=item["live_cwd"],
-                                pane_id=item["pane_id"],
-                                title=item["title"],
-                                command=item["command"],
-                                descendant_pids=desc_pids,
-                                descendant_commands=desc_cmds,
-                                descendant_start_ticks=ticks_map,
-                                descendant_start_epoch=epoch_map,
-                            )
-                        )
-                        if isinstance(item["rec"], dict):
-                            hooks_batch[ekey] = item["rec"]
-                            hooks_batch[nm] = item["rec"]
-                        if item["pane_cap"]:
-                            screens_batch[ekey] = item["pane_cap"]
-                            screens_batch[nm] = item["pane_cap"]
-                    binder = sb_mod.get_node_session_binder()
-                    resolved_batch = binder.resolve_batch(
-                        snaps,
-                        hooks=hooks_batch,
-                        screen_texts=screens_batch,
-                        full_universe=False,
-                    )
-                    for binfo in resolved_batch.values():
-                        bound_by_name[binfo.session] = {
-                            "detected_provider": binfo.detected_provider,
-                            "fg_process": binfo.fg_process,
-                            "fg_pid": binfo.fg_pid or None,
-                            "bound_session_id": binfo.bound_session_id,
-                            "bound_transcript_path": binfo.bound_transcript_path,
-                            "binding_confidence": binfo.binding_confidence,
-                            "binding_source": binfo.binding_source,
-                            "binding_verified": binfo.binding_verified,
-                            "first_prompt": binfo.first_prompt,
-                            "generated_title": binfo.generated_title,
-                            "title_source": binfo.title_source,
-                            "has_transcript": binfo.has_transcript,
-                            "chat_capable": binfo.chat_capable,
-                            "pane_id": binfo.pane_id,
-                            "live_cwd": binfo.live_cwd,
-                        }
-                except Exception:  # noqa: BLE001
-                    bound_by_name = {}
-            elif not is_local_ip:
-                try:
-                    remote_bound = node_runtime_call(
-                        ip,
-                        "list_bound_terminals",
-                        {"include_tmux": True, "include_pty": False, "prefix": TMUX_PREFIX},
-                        timeout=8,
-                    )
-                    if isinstance(remote_bound, dict) and remote_bound.get("ok") and isinstance(remote_bound.get("tmux"), dict):
-                        bound_by_name = remote_bound["tmux"]
-                except Exception:  # noqa: BLE001 - older client agents without list_bound_terminals
-                    bound_by_name = {}
+            screens_batch: dict[str, str] = {}
+            for item in parsed_tmux:
+                if item["pane_cap"]:
+                    screens_batch[item["name"]] = item["pane_cap"]
+                    screens_batch[f"tmux:{item['name']}"] = item["pane_cap"]
+            try:
+                bound_res = node_runtime_call(
+                    ip,
+                    "list_bound_terminals",
+                    {
+                        "include_tmux": True,
+                        "include_pty": True,
+                        "prefix": TMUX_PREFIX,
+                        **({"screen_texts": screens_batch} if screens_batch else {}),
+                    },
+                    timeout=8,
+                )
+                if isinstance(bound_res, dict) and bound_res.get("ok") and isinstance(bound_res.get("tmux"), dict):
+                    bound_by_name = bound_res["tmux"]
+            except Exception:  # noqa: BLE001 - older client agents without list_bound_terminals
+                bound_by_name = {}
 
             for item in parsed_tmux:
                 name = item["name"]
@@ -2234,35 +2150,35 @@ def kore_send(node_ip: str, name: str, message: str, wait: bool = True, timeout:
         send_keys(node_ip, name, key="Enter")
         mark_busy(node_ip, name)   # optimistic: the turn is starting (UserPromptSubmit confirms)
 
-        if not wait:
-            time.sleep(3)
-            return {"ok": True, "name": name, "state": "sent", "output": clean(capture(node_ip, name, 120))}
+    if not wait:
+        time.sleep(3)
+        return {"ok": True, "name": name, "state": "sent", "output": clean(capture(node_ip, name, 120))}
 
-        deadline = time.time() + timeout
-        idle_streak = 0
-        last = ""
-        time.sleep(2)  # let Claude Code register the input before the first busy check
-        while time.time() < deadline:
-            pane = capture(node_ip, name, 200)
-            last = pane
-            st = session_state(node_ip, name, pane)
-            if st == "busy":
-                idle_streak = 0
-            elif st == "waiting":
-                # Claude stopped on a permission / choice prompt: nothing settles until
-                # someone answers, so hand back now instead of burning the timeout.
-                return {"ok": True, "name": name, "state": "waiting", "output": clean(pane)}
-            else:
-                idle_streak += 1
-                # Two consecutive idle reads: Claude Code pauses between tool calls, so a
-                # single quiet sample is not settlement.
-                if idle_streak >= 2:
-                    return {"ok": True, "name": name, "state": "idle", "output": clean(pane)}
-            time.sleep(2)
+    deadline = time.time() + timeout
+    idle_streak = 0
+    last = ""
+    time.sleep(2)  # let Claude Code register the input before the first busy check
+    while time.time() < deadline:
+        pane = capture(node_ip, name, 200)
+        last = pane
+        st = session_state(node_ip, name, pane)
+        if st == "busy":
+            idle_streak = 0
+        elif st == "waiting":
+            # Claude stopped on a permission / choice prompt: nothing settles until
+            # someone answers, so hand back now instead of burning the timeout.
+            return {"ok": True, "name": name, "state": "waiting", "output": clean(pane)}
+        else:
+            idle_streak += 1
+            # Two consecutive idle reads: Claude Code pauses between tool calls, so a
+            # single quiet sample is not settlement.
+            if idle_streak >= 2:
+                return {"ok": True, "name": name, "state": "idle", "output": clean(pane)}
+        time.sleep(2)
 
-        return {"ok": True, "name": name, "state": "timeout",
-                "note": f"still busy after {timeout}s; output is partial and work continues",
-                "output": clean(last)}
+    return {"ok": True, "name": name, "state": "timeout",
+            "note": f"still busy after {timeout}s; output is partial and work continues",
+            "output": clean(last)}
 
 
 def _self_bridge_handle():

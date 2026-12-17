@@ -361,12 +361,38 @@ class TestKittyRewriterRex11Unit(unittest.TestCase):
                 self.assertEqual(_feed_file(via_dir_link), b"")
                 # 5. Plain text file (non-image magic) blocked
                 self.assertEqual(_feed_file(plain_txt, "a=T,t=f"), b"")
-                # 6. Raw pixel format with mismatched dimensions blocked
+                # 6. Raw pixel format (f=24/f=32) on t=f MUST BE REJECTED (prevents arbitrary /tmp byte slicing!)
                 self.assertEqual(_feed_file(raw_px, "a=T,f=32,s=3,v=3,t=f"), b"")
+                self.assertEqual(_feed_file(raw_px, "a=T,f=32,s=2,v=2,t=f"), b"")
+                self.assertEqual(_feed_file(plain_txt, "a=T,f=32,s=2,v=2,O=0,S=16,t=f"), b"")
+                self.assertEqual(_feed_file(plain_txt, "a=T,f=24,s=2,v=2,O=0,S=12,t=f"), b"")
 
-                # 7. Exact raw pixel format (f=32,s=2,v=2 -> 16B) accepted
-                out_raw = _feed_file(raw_px, "a=T,f=32,s=2,v=2,t=f")
-                self.assertIn(b"t=d", out_raw)
+                # 7. Exact raw pixel format (f=32,s=2,v=2 -> 16B) IS accepted via POSIX shm (t=s)
+                shm_px = base64.b64encode(b"raw.rgba")
+                out_shm_raw = rw.feed(b"\x1b_Ga=T,f=32,s=2,v=2,t=s;" + shm_px + b"\x1b\\")
+                self.assertIn(b"t=d", out_shm_raw)
+
+                # 7b. KORE_RUNTIME_DIR, WB_TOKEN_FILE, *token files, and non-absolute KORE_FS_DENY blocked
+                rt_sub = os.path.join(td, "rt_secret")
+                os.makedirs(rt_sub, mode=0o700)
+                rt_png = os.path.join(rt_sub, "inside_rt.png")
+                with open(rt_png, "wb") as fh:
+                    fh.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+                tok_named = os.path.join(td, "wb.token")
+                with open(tok_named, "wb") as fh:
+                    fh.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+                wb_tok_custom = os.path.join(td, "secret_cred.png")
+                with open(wb_tok_custom, "wb") as fh:
+                    fh.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+
+                self.assertEqual(_feed_file(tok_named), b"")
+                with mock.patch.dict(os.environ, {"KORE_RUNTIME_DIR": rt_sub}):
+                    self.assertEqual(_feed_file(rt_png), b"")
+                with mock.patch.dict(os.environ, {"WB_TOKEN_FILE": wb_tok_custom}):
+                    self.assertEqual(_feed_file(wb_tok_custom), b"")
+                with mock.patch.dict(os.environ, {"KORE_FS_DENY": "relative/not_abs"}):
+                    # Non-absolute KORE_FS_DENY MUST fail closed even for a valid PNG!
+                    self.assertEqual(_feed_file(valid_png), b"")
 
                 # 8. Async worker mode delivers rewritten image off caller thread
                 done_ev = threading.Event()
@@ -2480,6 +2506,428 @@ class TestPtyDaemonRegressionFixes(unittest.TestCase):
                     cli.shutdown(kill_sessions=True)
                 except Exception:  # noqa: BLE001
                     pass
+
+    def test_pr_fix_attach_client_ready_always_before_resize_on_reclaim(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kp-pr-att-") as td:
+            daemon = PtyDaemon(runtime_dir=os.path.join(td, "r"), state_dir=os.path.join(td, "s"))
+            s_srv1, s_cli1 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            s_srv2, s_cli2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                daemon._ensure_state_loaded()
+                sess = daemon._create_session(
+                    {
+                        "name": "reclaimord",
+                        "cwd": td,
+                        "cols": 80,
+                        "rows": 24,
+                        "command": ["/bin/sh", "-c", "sleep 15"],
+                    }
+                )
+                # Desktop takes ownership at 140x42, then disconnects (starts 60s grace)
+                daemon._own_block(sess.name, client_id="desk-1", action="take", cols=140, rows=42)
+                daemon._client_disconnect("desk-1", grace_s=60.0)
+                # Mobile attaches and resizes to 80x24
+                s_srv1.setblocking(False)
+                mob_conn = _ClientConn(s_srv1)
+                daemon._clients[mob_conn.fd] = mob_conn
+                daemon._selector.register(s_srv1, 1, ("client", mob_conn))
+                daemon._attach_client(mob_conn, {"name": sess.name, "client_id": "mob-1", "since_seq": 0})
+                mob_conn.out_buf.clear()
+                daemon._own_block(sess.name, client_id="mob-1", action="request", cols=80, rows=24)
+                mob_conn.out_buf.clear()
+
+                # Desktop reconnects via _attach_client -> triggers reclaim resize to 140x42!
+                s_srv2.setblocking(False)
+                desk_conn = _ClientConn(s_srv2)
+                daemon._clients[desk_conn.fd] = desk_conn
+                daemon._selector.register(s_srv2, 1, ("client", desk_conn))
+                daemon._attach_client(desk_conn, {"name": sess.name, "client_id": "desk-1", "since_seq": 0})
+
+                desk_lines = [
+                    json.loads(line.decode("utf-8"))
+                    for line in bytes(desk_conn.out_buf).splitlines()
+                    if line.strip()
+                ]
+                self.assertTrue(desk_lines)
+                # CRITICAL: `ready` MUST ALWAYS be the very first message (never `resize` before `ready`)!
+                self.assertEqual(desk_lines[0]["type"], "ready")
+                self.assertEqual((desk_lines[0]["cols"], desk_lines[0]["rows"]), (140, 42))
+                self.assertEqual(desk_lines[-1]["type"], "replay_done")
+                # Already-attached mobile subscriber still received the live resize broadcast
+                mob_lines = [
+                    json.loads(line.decode("utf-8"))
+                    for line in bytes(mob_conn.out_buf).splitlines()
+                    if line.strip()
+                ]
+                self.assertTrue(any(ev.get("type") == "resize" and ev.get("cols") == 140 for ev in mob_lines))
+            finally:
+                for sk in (s_cli1, s_cli2):
+                    try:
+                        sk.close()
+                    except OSError:
+                        pass
+                daemon.cleanup()
+
+    def test_pr_fix_tap_start_trim_sets_truncated_and_since_seq_gt_ring_seq_resets_last_seq(self) -> None:
+        # 1. Default in_process_tap & BackendRouter.in_process_tap max_bytes == 4 MiB
+        t_default = in_process_tap("kore-dummy", client=NativePtyClient(auto_start=False))
+        self.assertEqual(t_default.max_bytes, DEFAULT_ATTACH_REPLAY_MAX_BYTES)
+        r_tap = BackendRouter().in_process_tap("kore-dummy")
+        self.assertEqual(r_tap.max_bytes, DEFAULT_ATTACH_REPLAY_MAX_BYTES)
+
+        # 2. EventRing.events_since(since_seq > self.seq) MUST set truncated=True
+        ring = EventRing(max_bytes=65536)
+        ring.append_output(b"hello")
+        ring.append_output(b"world")
+        self.assertEqual(ring.seq, 2)
+        evs, trunc = ring.events_since(500)
+        self.assertEqual(evs, [])
+        self.assertTrue(trunc)
+        evs2, trunc2 = ring.events_since(500, max_wire_bytes=65536)
+        self.assertEqual(evs2, [])
+        self.assertTrue(trunc2)
+
+        # 3. NativePtyTap.start() with len(paint) > max_bytes sets truncated=True & seq_gap
+        s_a, s_b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            ready = {
+                "type": "ready",
+                "ok": True,
+                "name": "kore-trim",
+                "cols": 80,
+                "rows": 24,
+                "seq": 2,
+                "base_seq": 0,
+                "truncated": False,
+                "client_id": "c-trim",
+            }
+            stream = PtyStream(s_a, ready)
+            big = b"Z" * 8192
+            s_b.sendall(
+                (
+                    json.dumps({"type": "output", "seq": 2, "data_b64": base64.b64encode(big).decode("ascii")})
+                    + "\n"
+                    + json.dumps({"type": "replay_done", "seq": 2})
+                    + "\n"
+                ).encode("utf-8")
+            )
+            cli = NativePtyClient(auto_start=False)
+            with mock.patch.object(cli, "open_stream", return_value=stream):
+                tap = NativePtyTap("kore-trim", max_bytes=2048, client=cli)
+                res = tap.start()
+                self.assertTrue(res["ok"])
+                self.assertLessEqual(len(res["paint"]), 2048)
+                self.assertTrue(res["truncated"])
+                self.assertIsNotNone(res["seq_gap"])
+                tap.close()
+        finally:
+            for sk in (s_a, s_b):
+                try:
+                    sk.close()
+                except OSError:
+                    pass
+
+        # 4. NativePtyTap.start() with since_seq > ready.seq (recreated session) resets last_seq to ready.seq
+        s_c, s_d = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            ready_re = {
+                "type": "ready",
+                "ok": True,
+                "name": "kore-recreated",
+                "cols": 80,
+                "rows": 24,
+                "seq": 3,
+                "base_seq": 3,
+                "truncated": True,
+                "client_id": "c-re",
+            }
+            stream_re = PtyStream(s_c, ready_re)
+            s_d.sendall(
+                (
+                    json.dumps({"type": "seq_gap", "requested_seq": 5000, "base_seq": 3, "seq": 3})
+                    + "\n"
+                    + json.dumps({"type": "replay_done", "seq": 3})
+                    + "\n"
+                ).encode("utf-8")
+            )
+            cli_re = NativePtyClient(auto_start=False)
+            with mock.patch.object(cli_re, "open_stream", return_value=stream_re):
+                tap_re = NativePtyTap("kore-recreated", since_seq=5000, client=cli_re)
+                res_re = tap_re.start()
+                self.assertTrue(res_re["ok"])
+                self.assertTrue(res_re["truncated"])
+                self.assertEqual(res_re["seq"], 3)
+                self.assertEqual(tap_re.last_seq, 3)
+                tap_re.close()
+        finally:
+            for sk in (s_c, s_d):
+                try:
+                    sk.close()
+                except OSError:
+                    pass
+
+    def test_pr_fix_startup_bind_before_gpfs_seed_and_cached_kore_bin_dir(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kp-pr-start-") as td:
+            rdir = os.path.join(td, "rt")
+            gpfs_dir = os.path.join(td, "gpfs_home")
+            os.makedirs(gpfs_dir, mode=0o700)
+            mounts_file = os.path.join(td, "fake_mounts")
+            with open(mounts_file, "w", encoding="utf-8") as fh:
+                fh.write(f"gpfs_dev {os.path.realpath(gpfs_dir)} gpfs rw 0 0\n")
+
+            # 1. serve_forever() MUST run acquire_lock -> bind_socket -> load_state strictly in order!
+            daemon = PtyDaemon(
+                runtime_dir=rdir,
+                state_dir=gpfs_dir,
+                mounts_path=mounts_file,
+                gpfs_seed_timeout_s=0.05,
+            )
+            try:
+                order: list[str] = []
+                orig_acq = daemon._acquire_daemon_lock
+                orig_bind = daemon._bind_socket
+                orig_load = daemon._ensure_state_loaded
+
+                def _t_acq() -> None:
+                    order.append("acquire_lock")
+                    orig_acq()
+
+                def _t_bind() -> None:
+                    order.append("bind_socket")
+                    orig_bind()
+
+                def _t_load() -> None:
+                    order.append("load_state")
+                    orig_load()
+                    daemon._stop = True
+
+                with (
+                    mock.patch.object(daemon, "_acquire_daemon_lock", side_effect=_t_acq),
+                    mock.patch.object(daemon, "_bind_socket", side_effect=_t_bind),
+                    mock.patch.object(daemon, "_ensure_state_loaded", side_effect=_t_load),
+                ):
+                    daemon.serve_forever()
+                self.assertEqual(order[:3], ["acquire_lock", "bind_socket", "load_state"])
+            finally:
+                daemon.cleanup()
+
+            # 2. Stalled GPFS cold-start seed MUST NOT block _ensure_state_loaded() past gpfs_seed_timeout_s!
+            from kore.protocols import entity_ids as _eids
+
+            unblock = threading.Event()
+
+            def _stalled_read(_path: str, *, timeout_s: float = 0.25) -> bytes | None:
+                unblock.wait(timeout=timeout_s)
+                return None
+
+            daemon2 = PtyDaemon(
+                runtime_dir=os.path.join(td, "rt2"),
+                state_dir=gpfs_dir,
+                mounts_path=mounts_file,
+                gpfs_seed_timeout_s=0.05,
+            )
+            try:
+                from kore.backends import native_pty as _npty
+
+                with (
+                    mock.patch.object(_eids, "_read_bytes_bounded", side_effect=_stalled_read),
+                    mock.patch.object(_npty, "_read_bytes_bounded", side_effect=_stalled_read),
+                ):
+                    t0 = time.monotonic()
+                    daemon2._ensure_state_loaded()
+                    dt = time.monotonic() - t0
+                self.assertLess(dt, 0.5)
+
+                # 3. _create_session() MUST NOT call shutil.which() per session (cached at startup!)
+                with mock.patch("shutil.which", side_effect=AssertionError("shutil.which called per session!")):
+                    with mock.patch.dict(os.environ, {}, clear=False):
+                        os.environ.pop("KORE_BIN_DIR", None)
+                        sess = daemon2._create_session(
+                            {"name": "cachedbin", "cwd": td, "command": ["/bin/sh", "-c", "sleep 5"]}
+                        )
+                        self.assertEqual(sess.name, "kore-cachedbin")
+            finally:
+                unblock.set()
+                daemon2.cleanup()
+
+    def test_pr_fix_duplicate_kill_dedup_identity_check_and_exited_subscriber_close(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kp-pr-kill-") as td:
+            daemon = PtyDaemon(runtime_dir=os.path.join(td, "r"), state_dir=os.path.join(td, "s"))
+            s_a1, s_a2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            s_b1, s_b2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            s_sub1, s_sub2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                daemon._ensure_state_loaded()
+                # 1. Duplicate concurrent kills deduplicate & deliver replies to BOTH callers!
+                sess = daemon._create_session(
+                    {
+                        "name": "dupkeep",
+                        "cwd": td,
+                        "command": [
+                            "/bin/sh",
+                            "-c",
+                            "trap '' HUP TERM; echo TRAP_READY; sleep 20",
+                        ],
+                    }
+                )
+                # Wait until child has actually installed its HUP/TERM traps before killing!
+                dl_ready = time.monotonic() + 3.0
+                got_ready = b""
+                while time.monotonic() < dl_ready and b"TRAP_READY" not in got_ready:
+                    assert sess.master_fd is not None
+                    try:
+                        chunk = os.read(sess.master_fd, 4096)
+                        if chunk:
+                            got_ready += chunk
+                    except BlockingIOError:
+                        time.sleep(0.01)
+                self.assertIn(b"TRAP_READY", got_ready)
+                s_a1.setblocking(False)
+                s_b1.setblocking(False)
+                conn_a = _ClientConn(s_a1)
+                conn_b = _ClientConn(s_b1)
+                daemon._clients[conn_a.fd] = conn_a
+                daemon._clients[conn_b.fd] = conn_b
+                daemon._selector.register(s_a1, 1, ("client", conn_a))
+                daemon._selector.register(s_b1, 1, ("client", conn_b))
+
+                daemon._start_kill_sessions_parallel(
+                    [sess.name],
+                    remove=True,
+                    grace_s=0.1,
+                    reply_conn=conn_a,
+                    reply_builder=lambda r, n=sess.name: {"ok": bool(r.get(n)), "caller": "A"},
+                )
+                daemon._start_kill_sessions_parallel(
+                    [sess.name],
+                    remove=True,
+                    grace_s=0.1,
+                    reply_conn=conn_b,
+                    reply_builder=lambda r, n=sess.name: {"ok": bool(r.get(n)), "caller": "B"},
+                )
+                # MUST be deduplicated into a single pending kill job!
+                self.assertEqual(len(daemon._pending_kills), 1)
+                self.assertEqual(len(daemon._pending_kills[0].waiters), 2)
+
+                dl = time.monotonic() + 3.0
+                while daemon._pending_kills and time.monotonic() < dl:
+                    daemon._tick_pending_kills()
+                    time.sleep(0.01)
+                self.assertFalse(daemon._pending_kills)
+                reply_a = json.loads(bytes(conn_a.out_buf).decode("utf-8").strip())
+                reply_b = json.loads(bytes(conn_b.out_buf).decode("utf-8").strip())
+                self.assertEqual(reply_a, {"ok": True, "caller": "A"})
+                self.assertEqual(reply_b, {"ok": True, "caller": "B"})
+
+                # 2. Identity check in _finalize_killed_session() NEVER pops a replaced session!
+                import signal as _signal
+
+                old_s = daemon._create_session(
+                    {"name": "reused", "cwd": td, "command": ["/bin/sh", "-c", "sleep 10"]}
+                )
+                try:
+                    sentinel_obj = object()
+                    daemon._sessions[old_s.name] = sentinel_obj  # type: ignore[assignment]
+                    daemon._finalize_killed_session(old_s, remove=True)
+                    self.assertIs(daemon._sessions.get(old_s.name), sentinel_obj)
+                    daemon._sessions.pop(old_s.name, None)
+                finally:
+                    try:
+                        os.killpg(old_s.pgid, _signal.SIGKILL)
+                    except OSError:
+                        pass
+                    try:
+                        old_s.proc.wait(timeout=1.0)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+                # 3. Exited subscriber with empty out_buf MUST be closed immediately (no FD leak!)
+                ex_s = daemon._create_session(
+                    {"name": "exitedsub", "cwd": td, "command": ["/bin/sh", "-c", "exit 0"]}
+                )
+                ex_s.proc.wait(timeout=2.0)
+                ex_s.status = "exited"
+                s_sub1.setblocking(False)
+                sub_conn = _ClientConn(s_sub1)
+                daemon._clients[sub_conn.fd] = sub_conn
+                daemon._selector.register(s_sub1, 1, ("client", sub_conn))
+                ex_s.subscribers.append(sub_conn)
+                self.assertEqual(len(sub_conn.out_buf), 0)
+                daemon._finalize_killed_session(ex_s, remove=True)
+                self.assertNotIn(sub_conn.fd, daemon._clients)
+            finally:
+                for sk in (s_a1, s_a2, s_b1, s_b2, s_sub1, s_sub2):
+                    try:
+                        sk.close()
+                    except OSError:
+                        pass
+                daemon.cleanup()
+
+    def test_pr_fix_router_host_local_entity_registry_with_async_gpfs_mirror(self) -> None:
+        from kore.protocols.entity_ids import (
+            AsyncEntityMirror,
+            EntityRegistry,
+            default_local_entity_registry_path,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="kp-pr-ent-") as td:
+            rdir = os.path.join(td, "rt")
+            gpfs_dir = os.path.join(td, "gpfs_home")
+            os.makedirs(gpfs_dir, mode=0o700)
+            mounts_file = os.path.join(td, "fake_mounts")
+            with open(mounts_file, "w", encoding="utf-8") as fh:
+                fh.write(f"gpfs_dev {os.path.realpath(gpfs_dir)} gpfs rw 0 0\n")
+
+            mirror = AsyncEntityMirror()
+            try:
+                with mock.patch.dict(os.environ, {"KORE_STATE_HOME": gpfs_dir}):
+                    router = BackendRouter(
+                        runtime_dir=rdir, mounts_path=mounts_file, entity_mirror=mirror
+                    )
+                    reg = router._get_entity_registry()
+                    expected_local = default_local_entity_registry_path(pty_runtime_dir(rdir))
+                    self.assertEqual(reg.path, expected_local)
+                    self.assertFalse(reg.path.startswith(gpfs_dir))
+
+                    # Verify PtyDaemon resolves the EXACT same host-local entities.json path!
+                    daemon = PtyDaemon(runtime_dir=rdir, state_dir=gpfs_dir, mounts_path=mounts_file)
+                    try:
+                        daemon._ensure_state_loaded()
+                        self.assertEqual(daemon._hot_entities_path, expected_local)
+                    finally:
+                        daemon.cleanup()
+
+                    # Verify hot ensure_entity_id() never blocks on slow GPFS mirror!
+                    orig_merge = EntityRegistry.merge_entries_to_file
+                    mirror_started = threading.Event()
+                    allow_mirror = threading.Event()
+
+                    def _slow_merge(path: str, entries: dict[str, Any]) -> None:
+                        mirror_started.set()
+                        allow_mirror.wait(timeout=3.0)
+                        orig_merge(path, entries)
+
+                    with mock.patch.object(
+                        EntityRegistry, "merge_entries_to_file", side_effect=_slow_merge
+                    ):
+                        t0 = time.monotonic()
+                        eid = router.ensure_entity_id("session", "10.0.0.5", "kore-fast")
+                        dt = time.monotonic() - t0
+                        self.assertLess(dt, 0.25)
+                        self.assertTrue(eid.startswith("session:"))
+                        self.assertTrue(os.path.isfile(expected_local))
+                        self.assertTrue(mirror_started.wait(timeout=2.0))
+                        allow_mirror.set()
+                        self.assertTrue(mirror.flush(timeout=2.0))
+
+                    # Verify entity was durably mirrored to sharded GPFS entities.json
+                    durable_dir = daemon.state_dir
+                    durable_ent = os.path.join(durable_dir, "entities.json")
+                    self.assertTrue(os.path.isfile(durable_ent))
+                    durable_reg = EntityRegistry(durable_ent)
+                    self.assertEqual(durable_reg.key_to_id("session", "10.0.0.5/kore-fast"), eid)
+            finally:
+                mirror.stop(flush=False)
 
 
 if __name__ == "__main__":

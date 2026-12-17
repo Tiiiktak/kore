@@ -100,6 +100,7 @@ import {
   openProjectFiles,
 } from '@/lib/session-actions'
 import type { Session } from '@/lib/types'
+import { useAutoTitleMode } from '@/lib/term/settings'
 import { openSettings, setUi } from '@/lib/ui'
 import { cn } from '@/lib/utils'
 import { NewTabPopover } from '@/components/pane/NewTabPopover'
@@ -163,6 +164,7 @@ export function SessionSidebar({
   const projState = useProjectsState()
   useKeybindings()
   useSeenVersion()
+  const autoTitleMode = useAutoTitleMode()
   const effectiveDock: DockPosition = mobile ? 'left' : (dockPosition ?? pane.dockPosition ?? 'left')
   const isHorizontal = !mobile && (effectiveDock === 'top' || effectiveDock === 'bottom')
   const { roster, loading, error, refreshing, refresh, fetchedAt } = useRosterCtx()
@@ -283,7 +285,9 @@ export function SessionSidebar({
       const hay = `${title} ${nLabel} ${ws.node_ip} ${pName} ${liveCwd} ${tabParts.join(' ')}`.toLowerCase()
       return hay.includes(q)
     },
-    [effectiveNodeFilter, labels, prefix, nodes, sessionByKey, workspaceEffectiveCwd, workspacePrimarySession],
+    // `autoTitleMode` triggers re-evaluation when sessionDisplayTitle strategy changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [effectiveNodeFilter, labels, prefix, nodes, sessionByKey, workspaceEffectiveCwd, workspacePrimarySession, autoTitleMode],
   )
 
   const filteredWorkspaces = useMemo(() => {
@@ -1069,7 +1073,14 @@ export function SessionSidebar({
               {flt.minimized ? '展开悬浮窗' : '最小化悬浮窗'}
             </DropdownMenuItem>
             <DropdownMenuSeparator />
-            <DropdownMenuItem variant="destructive" onSelect={() => paneStore.closeFloatingPane(flt.id)}>
+            <DropdownMenuItem
+              variant="destructive"
+              onSelect={() => {
+                window.dispatchEvent(
+                  new CustomEvent('kore:request-close-floating', { detail: { floatingId: flt.id } }),
+                )
+              }}
+            >
               <X className="size-3.5" /> 关闭悬浮窗
             </DropdownMenuItem>
           </DropdownMenuContent>

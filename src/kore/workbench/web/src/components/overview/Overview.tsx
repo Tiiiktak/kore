@@ -56,6 +56,7 @@ import {
   type NodeHealthItem,
 } from '@/lib/session-actions'
 import { setUi } from '@/lib/ui'
+import { useAutoTitleMode } from '@/lib/term/settings'
 import {
   STATE_LABEL,
   buildNodes,
@@ -189,6 +190,7 @@ export function Overview({
   const { stars, toggle } = useStars()
   useSeenVersion()
   usePaneVersion()
+  useAutoTitleMode()
   const visible = paneStore.visibleSessionKeys()
   const [filter, setFilter] = useState('') // '' = all machines, else node_ip
   const [stFilter, setStFilter] = useState<StFilter>('')

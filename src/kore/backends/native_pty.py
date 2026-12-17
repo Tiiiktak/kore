@@ -92,11 +92,19 @@ from kore.protocols.binary_wire import (
     encode_ghostsnp,
     encode_snapshot,
 )
-from kore.protocols.entity_ids import DEFAULT_BLOCK_REGISTRY, EntityRegistry
+from kore.protocols.entity_ids import (
+    DEFAULT_BLOCK_REGISTRY,
+    AsyncEntityMirror,
+    EntityRegistry,
+    _read_bytes_bounded,
+    default_local_entity_registry_path,
+    open_local_entity_registry,
+)
 from kore.protocols.machine_id import (
     _SHARED_FSTYPES,
     _SHARED_PREFIXES,
     _unescape_mount_field,
+    get_machine_id,
     is_shared_filesystem,
     resolve_sharded_state_dir,
 )
@@ -231,6 +239,53 @@ def pty_runtime_dir(runtime_dir: str | None = None) -> str:
     return os.path.dirname(default_pty_socket_path(runtime_dir))
 
 
+def _raw_pty_state_base_dir(
+    state_dir: str | None = None,
+    *,
+    runtime_dir: str | None = None,
+) -> str:
+    """Resolve unsharded durable state root without performing shared-FS syscalls."""
+    if state_dir:
+        return os.path.abspath(os.path.expanduser(state_dir))
+    env_state = (
+        os.environ.get("KORE_PTY_STATE_DIR", "").strip()
+        or os.environ.get("KORE_STATE_HOME", "").strip()
+    )
+    if env_state:
+        return os.path.abspath(os.path.expanduser(env_state))
+
+    env_rt = os.environ.get("KORE_RUNTIME_DIR", "").strip()
+    default_rt = os.path.abspath(_default_kore_runtime_dir())
+    if runtime_dir:
+        norm_in = os.path.abspath(os.path.expanduser(runtime_dir))
+        default_pty_rt = os.path.join(default_rt, "pty")
+        if norm_in not in (default_rt, default_pty_rt):
+            return os.path.abspath(pty_runtime_dir(norm_in))
+    if env_rt:
+        return os.path.join(os.path.abspath(os.path.expanduser(env_rt)), "state")
+    return os.path.abspath(os.path.expanduser("~/.kore"))
+
+
+def _resolve_pty_state_dir_and_shared(
+    state_dir: str | None = None,
+    *,
+    runtime_dir: str | None = None,
+    mounts_path: str = "/proc/mounts",
+) -> tuple[str, bool]:
+    """Resolve ``(durable_state_dir, is_shared_fs)`` without blocking on GPFS/NFS syscalls.
+
+    When the target path sits lexically on a shared mount (from ``/proc/mounts``),
+    computes the machine-ID sharded path purely in memory (zero ``stat``/``mkdir``
+    on GPFS) so hot paths and daemon startup never stall on a hung shared FS.
+    """
+    raw_base = _raw_pty_state_base_dir(state_dir, runtime_dir=runtime_dir)
+    if _path_is_on_shared_mount(raw_base, mounts_path=mounts_path):
+        return os.path.join(raw_base, "machines", get_machine_id()), True
+    if is_shared_filesystem(raw_base, mounts_path=mounts_path):
+        return os.path.join(raw_base, "machines", get_machine_id()), True
+    return resolve_sharded_state_dir(raw_base, mounts_path=mounts_path), False
+
+
 def default_pty_state_dir(
     state_dir: str | None = None,
     *,
@@ -247,28 +302,8 @@ def default_pty_state_dir(
     - When an explicit custom *runtime_dir* or ``$KORE_RUNTIME_DIR`` is provided without
       a separate state dir (e.g. isolated tests), keeps state isolated inside that dir.
     """
-    if state_dir:
-        return resolve_sharded_state_dir(state_dir, mounts_path=mounts_path)
-    env_state = (
-        os.environ.get("KORE_PTY_STATE_DIR", "").strip()
-        or os.environ.get("KORE_STATE_HOME", "").strip()
-    )
-    if env_state:
-        return resolve_sharded_state_dir(env_state, mounts_path=mounts_path)
-
-    env_rt = os.environ.get("KORE_RUNTIME_DIR", "").strip()
-    default_rt = os.path.abspath(_default_kore_runtime_dir())
-    if runtime_dir:
-        norm_in = os.path.abspath(os.path.expanduser(runtime_dir))
-        default_pty_rt = os.path.join(default_rt, "pty")
-        if norm_in not in (default_rt, default_pty_rt):
-            return resolve_sharded_state_dir(pty_runtime_dir(norm_in), mounts_path=mounts_path)
-    if env_rt:
-        return resolve_sharded_state_dir(
-            os.path.join(os.path.abspath(os.path.expanduser(env_rt)), "state"),
-            mounts_path=mounts_path,
-        )
-    return resolve_sharded_state_dir(os.path.expanduser("~/.kore"), mounts_path=mounts_path)
+    raw_base = _raw_pty_state_base_dir(state_dir, runtime_dir=runtime_dir)
+    return resolve_sharded_state_dir(raw_base, mounts_path=mounts_path)
 
 
 def default_entity_registry_path(
@@ -1132,7 +1167,7 @@ class EventRing:
         *max_wire_bytes*, setting ``truncated = True`` if older events were omitted.
         """
         since = max(0, int(since_seq))
-        truncated = since > 0 and since < self.base_seq
+        truncated = since > 0 and (since < self.base_seq or since > self.seq)
         if max_wire_bytes is None:
             out: list[dict[str, Any]] = []
             for page in self._pages:
@@ -1670,7 +1705,7 @@ def _get_kitty_executor() -> ThreadPoolExecutor:
         return _KITTY_EXECUTOR
 
 
-def _default_kitty_allowed_roots() -> tuple[str, ...]:
+def _default_kitty_allowed_roots(*, mounts_path: str = "/proc/mounts") -> tuple[str, ...]:
     """Return safe temp/image directories allowed for Kitty ``t=f`` reads."""
     candidates: list[str] = ["/tmp", tempfile.gettempdir()]
     tmpdir = os.environ.get("TMPDIR", "").strip()
@@ -1684,7 +1719,11 @@ def _default_kitty_allowed_roots() -> tuple[str, ...]:
     for raw in candidates:
         if not raw:
             continue
-        p = os.path.realpath(raw) if os.path.exists(raw) else os.path.abspath(raw)
+        abs_raw = os.path.abspath(raw)
+        if _path_is_on_shared_mount(abs_raw, mounts_path=mounts_path):
+            p = abs_raw
+        else:
+            p = os.path.realpath(abs_raw) if os.path.exists(abs_raw) else abs_raw
         if p == "/":
             continue
         if p not in seen:
@@ -1693,7 +1732,7 @@ def _default_kitty_allowed_roots() -> tuple[str, ...]:
 
 
 def _kitty_path_is_forbidden(path: str) -> bool:
-    """Return True if *path* hits a secret dir, system pseudo-FS, or KORE_FS_DENY."""
+    """Return True if *path* hits a secret dir/file, runtime dir, system pseudo-FS, or KORE_FS_DENY."""
     if not path or "\x00" in path:
         return True
     norm = os.path.normpath(path)
@@ -1703,14 +1742,46 @@ def _kitty_path_is_forbidden(path: str) -> bool:
     parts = [p for p in norm.split("/") if p]
     if any(p in _KITTY_FORBIDDEN_COMPONENTS for p in parts):
         return True
+    if parts and parts[-1].lower().endswith("token"):
+        return True
+
+    def _matches_denied(raw_entry: str, *, fail_closed_relative: bool = False) -> bool:
+        expanded = os.path.expanduser(raw_entry)
+        if not os.path.isabs(expanded):
+            if fail_closed_relative:
+                return True
+            expanded = os.path.abspath(expanded)
+        abs_e = os.path.normpath(expanded)
+        if norm == abs_e or norm.startswith(abs_e.rstrip("/") + "/"):
+            return True
+        if not _path_is_on_shared_mount(abs_e) and os.path.exists(abs_e):
+            real_e = os.path.normpath(os.path.realpath(abs_e))
+            if norm == real_e or norm.startswith(real_e.rstrip("/") + "/"):
+                return True
+        return False
+
+    # Always forbid KORE_RUNTIME_DIR (and default runtime dir) even though they live under /tmp.
+    for rt_cand in (
+        os.environ.get("KORE_RUNTIME_DIR", "").strip(),
+        _default_kore_runtime_dir(),
+    ):
+        if rt_cand and _matches_denied(rt_cand):
+            return True
+
+    # Always forbid explicit WB_TOKEN_FILE / KORE_WB_TOKEN_FILE targets.
+    for tok_env in ("WB_TOKEN_FILE", "KORE_WB_TOKEN_FILE"):
+        tok_file = os.environ.get(tok_env, "").strip()
+        if tok_file and _matches_denied(tok_file):
+            return True
+
     deny_env = os.environ.get("KORE_FS_DENY", "").strip()
     if deny_env:
         for entry in deny_env.split(":"):
             e = entry.strip()
             if not e:
                 continue
-            real_e = os.path.realpath(os.path.expanduser(e)) if os.path.exists(os.path.expanduser(e)) else os.path.abspath(os.path.expanduser(e))
-            if norm == real_e or norm.startswith(real_e.rstrip("/") + "/"):
+            # Fail closed on non-absolute KORE_FS_DENY entries so misconfiguration never fails open.
+            if _matches_denied(e, fail_closed_relative=True):
                 return True
     return False
 
@@ -1733,14 +1804,21 @@ def _has_image_magic(data: bytes) -> bool:
 
 
 def _is_valid_kitty_image_payload(
-    raw_img: bytes, params: dict[str, str], max_bytes: int
+    raw_img: bytes,
+    params: dict[str, str],
+    max_bytes: int,
+    *,
+    is_shm: bool = False,
 ) -> bool:
-    """Validate that read bytes are a genuine image or exact-sized raw pixel buffer."""
+    """Validate read bytes: t=f strictly requires image magic; t=s also allows exact raw pixel buffers."""
     if not raw_img or len(raw_img) > max_bytes:
         return False
     fmt = params.get("f", "").strip()
     if fmt == "100":
         return raw_img.startswith(b"\x89PNG\r\n\x1a\n")
+    if not is_shm:
+        # Security: disallow raw f=24/f=32 byte slicing on general /tmp files via t=f!
+        return _has_image_magic(raw_img)
     if fmt in ("24", "32"):
         if _has_image_magic(raw_img):
             return True
@@ -1975,7 +2053,7 @@ class KittyGraphicsRewriter:
         raw_img = self._safe_read_bounded(raw_open_path, params, is_shm=is_shm)
         if raw_img is None:
             return None
-        if not _is_valid_kitty_image_payload(raw_img, params, self.max_raw_bytes):
+        if not _is_valid_kitty_image_payload(raw_img, params, self.max_raw_bytes, is_shm=is_shm):
             return None
 
         compressed = zlib.compress(raw_img, level=6)
@@ -2298,6 +2376,16 @@ class _PtySession:
 
 
 @dataclass
+class _KillReplyWaiter:
+    """Deferred RPC reply waiter attached to one or more in-flight _PendingKillJob instances."""
+
+    conn: _ClientConn
+    builder: Callable[[dict[str, bool]], dict[str, Any]]
+    results: dict[str, bool]
+    pending_jobs: int = 1
+
+
+@dataclass
 class _PendingKillJob:
     """Non-blocking parallel session kill state tracked inside PtyDaemon selector loop."""
 
@@ -2310,6 +2398,7 @@ class _PendingKillJob:
     kill_deadline_mono: float = 0.0
     reply_conn: _ClientConn | None = None
     reply_builder: Callable[[dict[str, bool]], dict[str, Any]] | None = None
+    waiters: list[_KillReplyWaiter] = field(default_factory=list)
     session_pgids: dict[str, dict[int, int]] = field(default_factory=dict)
     session_pids: dict[str, dict[int, int]] = field(default_factory=dict)
 
@@ -2469,6 +2558,7 @@ class PtyDaemon:
         restore_trust_rules: list[ResumeTrustRule] | None = None,
         auto_restore_resume: bool | None = None,
         backpressure_evict_s: float = CLIENT_BACKPRESSURE_EVICT_S,
+        gpfs_seed_timeout_s: float = 0.25,
     ) -> None:
         self._runtime_dir_arg = runtime_dir
         self.socket_path = default_pty_socket_path(runtime_dir)
@@ -2490,10 +2580,11 @@ class PtyDaemon:
         self.started_at = time.time()
         self.snapshot_debounce_s = max(0.05, float(snapshot_debounce_s))
         self.backpressure_evict_s = max(0.05, float(backpressure_evict_s))
+        self._gpfs_seed_timeout_s = max(0.02, float(gpfs_seed_timeout_s))
 
         # REX-10 / P0-2: Defer ALL persistent state_dir / GPFS disk I/O until AFTER
-        # _acquire_daemon_lock() runs inside serve_forever() so a GPFS stall can never
-        # leave a spawn window without daemon.lock.
+        # _acquire_daemon_lock() + _bind_socket() run inside serve_forever() so a GPFS stall
+        # can never leave a spawn window without daemon.lock or delay socket binding.
         self._state_base_dir = state_dir
         self._mounts_path = mounts_path
         self.state_dir: str = ""
@@ -2507,6 +2598,7 @@ class PtyDaemon:
         self.entities: EntityRegistry | None = None
         self._bg_writer = _CoalescingFileWriter()
         self._kitty_allowed_roots: tuple[str, ...] | None = None
+        self._cached_kore_bin_dir: str | None = None
 
         self._restored_sessions: dict[str, dict[str, Any]] = {}
         self._restored_intents: dict[str, tuple[ResumeIntent, bool]] = {}
@@ -2565,24 +2657,22 @@ class PtyDaemon:
     def _ensure_state_loaded(self) -> None:
         """Resolve state_dir, initialize EntityRegistry, and load snapshot.json.
 
-        Called strictly AFTER _acquire_daemon_lock() in serve_forever() (or lazily by
-        in-process unit test callers). When state_dir sits on a shared FS (GPFS/NFS),
-        hot persistence stays host-local under runtime_dir/state and durable writes are
-        mirrored asynchronously via self._bg_writer so the selector loop never stalls.
+        Called strictly AFTER _acquire_daemon_lock() and _bind_socket() in serve_forever()
+        (or lazily by in-process unit test callers). When state_dir sits on a shared FS
+        (GPFS/NFS), hot persistence stays host-local under runtime_dir/state, cold-start
+        GPFS seed reads are strictly time-bounded, and durable writes mirror asynchronously
+        via self._bg_writer so the selector loop never stalls.
         """
         if self._state_loaded:
             return
         self._state_loaded = True
-        self.state_dir = default_pty_state_dir(
+        self.state_dir, self._state_on_shared_fs = _resolve_pty_state_dir_and_shared(
             self._state_base_dir,
             runtime_dir=self._runtime_dir_arg,
             mounts_path=self._mounts_path,
         )
         self.snapshot_path = os.path.join(self.state_dir, "snapshot.json")
         self._durable_entities_path = os.path.join(self.state_dir, "entities.json")
-        self._state_on_shared_fs = is_shared_filesystem(
-            self.state_dir, mounts_path=self._mounts_path
-        )
         if self._state_on_shared_fs:
             self._hot_state_dir = self._local_state_dir
             os.makedirs(self._hot_state_dir, mode=0o700, exist_ok=True)
@@ -2591,23 +2681,16 @@ class PtyDaemon:
             except OSError:
                 pass
             self._hot_snapshot_path = os.path.join(self._hot_state_dir, "snapshot.json")
-            self._hot_entities_path = os.path.join(self._hot_state_dir, "entities.json")
-            # Seed host-local entities from durable shared FS on cold start (e.g. post-reboot)
-            if not os.path.isfile(self._hot_entities_path) and os.path.isfile(
-                self._durable_entities_path
-            ):
-                try:
-                    with open(self._durable_entities_path, "rb") as fh:
-                        _write_file_atomic_0600(self._hot_entities_path, fh.read())
-                except OSError:
-                    pass
+            self._hot_entities_path = default_local_entity_registry_path(self.runtime_dir)
             durable_ent_path = self._durable_entities_path
-            self.entities = EntityRegistry(
+            self.entities = open_local_entity_registry(
                 self._hot_entities_path,
+                durable_path=durable_ent_path,
                 on_persist=lambda entries, dp=durable_ent_path: self._bg_writer.submit_fn(
                     f"entities:{dp}",
                     lambda e=entries, p=dp: EntityRegistry.merge_entries_to_file(p, e),
                 ),
+                seed_timeout_s=self._gpfs_seed_timeout_s,
             )
         else:
             self._hot_state_dir = self.state_dir
@@ -2620,9 +2703,11 @@ class PtyDaemon:
             self._hot_entities_path = self._durable_entities_path
             self.entities = EntityRegistry(self._hot_entities_path)
 
-        # Cache Kitty allowed roots once after lock acquisition so _create_session never
-        # stats $HOME/.cache or $HOME/Pictures on GPFS per session.
-        self._kitty_allowed_roots = _default_kitty_allowed_roots()
+        # Cache Kitty allowed roots and KORE_BIN_DIR once at startup so _create_session()
+        # never stats GPFS $HOME dirs or runs shutil.which() per session.
+        self._kitty_allowed_roots = _default_kitty_allowed_roots(mounts_path=self._mounts_path)
+        if self._cached_kore_bin_dir is None:
+            self._cached_kore_bin_dir = _detect_kore_bin_dir()
         self._load_snapshot()
 
     def _write_pidfile(self) -> None:
@@ -2649,27 +2734,48 @@ class PtyDaemon:
             pass
 
     def _load_snapshot(self) -> None:
-        candidates: list[str] = []
-        if self._hot_snapshot_path:
-            candidates.append(self._hot_snapshot_path)
-        if self.snapshot_path and self.snapshot_path not in candidates:
-            candidates.append(self.snapshot_path)
         best_data: dict[str, Any] | None = None
         best_updated = -1.0
-        for path in candidates:
-            if not path or not os.path.isfile(path):
-                continue
+
+        def _consider_json(raw_bytes: bytes | None) -> None:
+            nonlocal best_data, best_updated
+            if not raw_bytes:
+                return
             try:
-                with open(path, "r", encoding="utf-8") as fh:
-                    data = json.load(fh)
-            except (OSError, ValueError):
-                continue
+                data = json.loads(raw_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                return
             if not isinstance(data, dict):
-                continue
+                return
             upd = float(data.get("updated_at") or 0.0)
             if best_data is None or upd > best_updated:
                 best_data = data
                 best_updated = upd
+
+        # 1. Always read host-local hot snapshot first (fast, zero GPFS I/O).
+        if self._hot_snapshot_path and os.path.isfile(self._hot_snapshot_path):
+            try:
+                with open(self._hot_snapshot_path, "rb") as fh:
+                    _consider_json(fh.read())
+            except OSError:
+                pass
+
+        # 2. Read durable snapshot: on shared FS (GPFS/NFS), only perform a bounded
+        #    cold-start seed when no host-local snapshot exists yet so startup never stalls.
+        if self.snapshot_path and self.snapshot_path != self._hot_snapshot_path:
+            if self._state_on_shared_fs:
+                if best_data is None:
+                    _consider_json(
+                        _read_bytes_bounded(
+                            self.snapshot_path, timeout_s=self._gpfs_seed_timeout_s
+                        )
+                    )
+            elif os.path.isfile(self.snapshot_path):
+                try:
+                    with open(self.snapshot_path, "rb") as fh:
+                        _consider_json(fh.read())
+                except OSError:
+                    pass
         if best_data is None:
             return
         sessions = best_data.get("sessions")
@@ -3104,7 +3210,8 @@ class PtyDaemon:
                 pass
 
     def _bind_socket(self) -> None:
-        self._acquire_daemon_lock()
+        if not (self._owns_daemon_lock and self._lock_fd is not None):
+            self._acquire_daemon_lock()
         if os.path.exists(self.socket_path):
             try:
                 os.unlink(self.socket_path)
@@ -3137,12 +3244,12 @@ class PtyDaemon:
     def serve_forever(self) -> None:
         self._install_signals()
         try:
-            # P0-2 & P2-5: Acquire host-local daemon.lock FIRST (before any GPFS/disk
-            # state load) and keep _bind_socket() inside try: so cleanup() always frees
-            # selector/pipe/executor FDs on PtyDaemonAlreadyRunningError.
+            # P0-2 & P2-5: Acquire host-local daemon.lock and bind Unix socket FIRST
+            # (before any non-critical GPFS seed reads) and keep inside try: so cleanup()
+            # always frees selector/pipe/executor FDs on PtyDaemonAlreadyRunningError.
             self._acquire_daemon_lock()
-            self._ensure_state_loaded()
             self._bind_socket()
+            self._ensure_state_loaded()
             if self._auto_restore_resume and self._restore_trust_rules and self._restored_intents:
                 for sname in list(self._restored_intents.keys()):
                     if sname not in self._sessions:
@@ -4278,7 +4385,13 @@ class PtyDaemon:
         if wb_token:
             child_env["KORE_WB_TOKEN"] = wb_token
 
-        kore_bin_dir = str(req.get("bin_dir") or "").strip() or _detect_kore_bin_dir(extra_env_dict)
+        kore_bin_dir = (
+            str(req.get("bin_dir") or "").strip()
+            or str(extra_env_dict.get("KORE_BIN_DIR") or "").strip()
+            or os.environ.get("KORE_BIN_DIR", "").strip()
+            or self._cached_kore_bin_dir
+            or ""
+        )
         if kore_bin_dir:
             child_env["KORE_BIN_DIR"] = kore_bin_dir
             if os.path.isabs(kore_bin_dir):
@@ -4740,16 +4853,21 @@ class PtyDaemon:
             self._broadcast(sess, ev.to_wire(replay=False))
 
         for conn in list(sess.subscribers):
-            conn.close_after_flush = True
-            self._update_client_events(conn)
+            if not conn.out_buf:
+                self._close_client(conn)
+            else:
+                conn.close_after_flush = True
+                self._update_client_events(conn)
         sess.subscribers.clear()
 
         if remove:
             sess.vt.close()
-            self._sessions.pop(sess.name, None)
-            self._remove_session_file(sess.name)
+            if self._sessions.get(sess.name) is sess:
+                self._sessions.pop(sess.name, None)
+                self._remove_session_file(sess.name)
         else:
-            self._persist_session(sess)
+            if self._sessions.get(sess.name) is sess:
+                self._persist_session(sess)
 
     def _complete_kill_job(self, job: _PendingKillJob) -> None:
         for sess in job.sessions:
@@ -4760,6 +4878,10 @@ class PtyDaemon:
         if job.reply_conn is not None and job.reply_builder is not None:
             if job.reply_conn.fd in self._clients:
                 self._queue_json(job.reply_conn, job.reply_builder(job.results))
+        for waiter in job.waiters:
+            waiter.pending_jobs -= 1
+            if waiter.pending_jobs <= 0 and waiter.conn.fd in self._clients:
+                self._queue_json(waiter.conn, waiter.builder(waiter.results))
 
     def _collect_session_kill_targets(
         self,
@@ -4904,6 +5026,13 @@ class PtyDaemon:
                     return True
         return False
 
+    def _find_pending_kill_job(self, session_name: str) -> _PendingKillJob | None:
+        for job in self._pending_kills:
+            for s in job.sessions:
+                if s.name == session_name:
+                    return job
+        return None
+
     def _start_kill_sessions_parallel(
         self,
         names: list[str],
@@ -4918,15 +5047,33 @@ class PtyDaemon:
         results: dict[str, bool] = {}
         targets: list[_PtySession] = []
         seen_names: set[str] = set()
+        attached_jobs: list[_PendingKillJob] = []
+        attached_job_ids: set[int] = set()
+
         for raw_name in names:
             sess = self._find_session(raw_name)
             if sess is None:
                 results[raw_name] = False
                 continue
             results[raw_name] = True
-            if sess.name not in seen_names:
-                seen_names.add(sess.name)
-                targets.append(sess)
+            if sess.name in seen_names:
+                continue
+            seen_names.add(sess.name)
+            # Deduplicate sessions already being killed: attach reply waiter to existing job!
+            if sess.name in self._pending_kill_names:
+                existing_job = self._find_pending_kill_job(sess.name)
+                if existing_job is not None:
+                    if remove:
+                        existing_job.remove = True
+                    if flush_snapshot:
+                        existing_job.flush_snapshot = True
+                    jid = id(existing_job)
+                    if jid not in attached_job_ids:
+                        attached_job_ids.add(jid)
+                        attached_jobs.append(existing_job)
+                    continue
+                self._pending_kill_names.discard(sess.name)
+            targets.append(sess)
 
         # Phase 1: collect ALL session pgids (root + tcgetpgrp + /proc descendants) BEFORE
         # closing master_fd, verify is_same_process, and signal in parallel.
@@ -4940,30 +5087,47 @@ class PtyDaemon:
             if self._signal_session_targets(sess, pgids, pids, (signal.SIGHUP, signal.SIGTERM)):
                 any_signaled = True
 
-        job = _PendingKillJob(
-            sessions=targets,
-            results=results,
-            remove=remove,
-            flush_snapshot=flush_snapshot,
-            deadline_mono=time.monotonic() + max(0.05, float(grace_s)),
-            reply_conn=reply_conn,
-            reply_builder=reply_builder,
-            session_pgids=session_pgids,
-            session_pids=session_pids,
-        )
-        # If every root AND every verified job-control descendant already exited, finalize immediately.
-        still_alive = [
-            s
-            for s in targets
-            if self._session_has_live_targets(s, session_pids.get(s.name, {}))
-        ]
-        if not any_signaled or not still_alive:
-            self._complete_kill_job(job)
-            return results
+        new_pending_job: _PendingKillJob | None = None
+        if targets:
+            job = _PendingKillJob(
+                sessions=targets,
+                results=results,
+                remove=remove,
+                flush_snapshot=flush_snapshot,
+                deadline_mono=time.monotonic() + max(0.05, float(grace_s)),
+                session_pgids=session_pgids,
+                session_pids=session_pids,
+            )
+            still_alive = [
+                s
+                for s in targets
+                if self._session_has_live_targets(s, session_pids.get(s.name, {}))
+            ]
+            if not any_signaled or not still_alive:
+                self._complete_kill_job(job)
+            else:
+                for sess in targets:
+                    self._pending_kill_names.add(sess.name)
+                self._pending_kills.append(job)
+                new_pending_job = job
 
-        for sess in targets:
-            self._pending_kill_names.add(sess.name)
-        self._pending_kills.append(job)
+        pending_for_reply: list[_PendingKillJob] = list(attached_jobs)
+        if new_pending_job is not None:
+            pending_for_reply.append(new_pending_job)
+
+        if reply_conn is not None and reply_builder is not None:
+            if pending_for_reply:
+                waiter = _KillReplyWaiter(
+                    conn=reply_conn,
+                    builder=reply_builder,
+                    results=results,
+                    pending_jobs=len(pending_for_reply),
+                )
+                for pjob in pending_for_reply:
+                    pjob.waiters.append(waiter)
+            elif reply_conn.fd in self._clients:
+                self._queue_json(reply_conn, reply_builder(results))
+
         return results
 
     def _tick_pending_kills(self) -> None:
@@ -5042,13 +5206,10 @@ class PtyDaemon:
         conn.mode = "stream"
         conn.session_name = sess.name
         conn.client_id = client_id
-        if conn not in sess.subscribers:
-            sess.subscribers.append(conn)
 
-        # REX-05: New healthy client immediately resumes a backpressured PTY!
-        self._refresh_session_backpressure(sess)
-
-        # REX-08: Automatic reclaim if previous owner reconnects within 60s grace window
+        # REX-08: Automatic reclaim if previous owner reconnects within 60s grace window.
+        # Run BEFORE appending conn to sess.subscribers so broadcast `resize` is NEVER
+        # queued ahead of `ready`!
         reclaim_state = sess.ownership.on_reconnect(client_id)
         if reclaim_state.get("reclaimed") and reclaim_state.get("cols") and reclaim_state.get("rows"):
             sess.resize_owner = client_id
@@ -5113,6 +5274,11 @@ class PtyDaemon:
             self._queue_json(conn, ev)
         if conn.fd in self._clients:
             self._queue_json(conn, {"type": "replay_done", "seq": sess.ring.seq})
+        if conn.fd in self._clients:
+            if conn not in sess.subscribers:
+                sess.subscribers.append(conn)
+            # REX-05: New healthy client immediately resumes a backpressured PTY!
+            self._refresh_session_backpressure(sess)
 
 
 def run_daemon(
@@ -6230,7 +6396,7 @@ class NativePtyTap:
         self,
         session: str,
         hist_lines: int = 400,
-        max_bytes: int = 262144,
+        max_bytes: int = DEFAULT_ATTACH_REPLAY_MAX_BYTES,
         *,
         client: NativePtyClient | None = None,
         runtime_dir: str | None = None,
@@ -6402,13 +6568,16 @@ class NativePtyTap:
         cols = int(ready.get("cols") or 120)
         rows = int(ready.get("rows") or 36)
         pid = int(ready.get("pid") or 0)
+        ready_seq = int(ready.get("seq") or 0)
+        ready_base_seq = int(ready.get("base_seq") or 0)
         self.pane = str(ready.get("name") or self.session)
         self.geom = f"{cols}x{rows}"
         self.truncated = bool(ready.get("truncated", False))
         if self.truncated:
+            self.last_seq = ready_seq
             self.seq_gap = {
                 "requested_seq": self.since_seq,
-                "base_seq": int(ready.get("base_seq") or 0),
+                "base_seq": ready_base_seq,
             }
 
         try:
@@ -6417,10 +6586,13 @@ class NativePtyTap:
             self.dead = f"pty stream error: {type(exc).__name__}: {exc}"
             replay = []
         paint_buf = bytearray()
+        replay_max_seq = 0
         for ev in replay:
             if "seq" in ev:
                 try:
-                    self.last_seq = max(self.last_seq, int(ev["seq"]))
+                    ev_s = int(ev["seq"])
+                    if ev_s > replay_max_seq:
+                        replay_max_seq = ev_s
                 except (TypeError, ValueError):
                     pass
             etype = ev.get("type")
@@ -6428,7 +6600,7 @@ class NativePtyTap:
                 self.truncated = True
                 self.seq_gap = {
                     "requested_seq": int(ev.get("requested_seq") or self.since_seq),
-                    "base_seq": int(ev.get("base_seq") or 0),
+                    "base_seq": int(ev.get("base_seq") or ready_base_seq),
                 }
             elif etype == "output":
                 b64 = ev.get("data_b64") or ""
@@ -6451,8 +6623,17 @@ class NativePtyTap:
         paint = bytes(paint_buf)
         if len(paint) > self.max_bytes:
             paint = _trim_front_escape_safe(paint, self.max_bytes)
+            self.truncated = True
+            if self.seq_gap is None:
+                self.seq_gap = {
+                    "requested_seq": self.since_seq,
+                    "base_seq": ready_base_seq,
+                }
 
-        self.last_seq = max(self.last_seq, int(ready.get("seq") or 0))
+        if self.truncated:
+            self.last_seq = max(ready_seq, replay_max_seq)
+        else:
+            self.last_seq = max(self.last_seq, ready_seq, replay_max_seq)
         if not self.dead:
             self._thread = threading.Thread(
                 target=self._pump, daemon=True, name=f"kore-pty-tap-{self.pane}"
@@ -6621,7 +6802,7 @@ def in_process_tap(
     client_id: str = "",
     on_event: Callable[[dict[str, Any]], None] | None = None,
     hist_lines: int = 400,
-    max_bytes: int = 262144,
+    max_bytes: int = DEFAULT_ATTACH_REPLAY_MAX_BYTES,
 ) -> NativePtyTap:
     """Attach directly to local PtyDaemon Unix socket in-process (zero subprocess fork, REX-07)."""
     if client is None:

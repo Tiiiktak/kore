@@ -45,6 +45,7 @@ import {
 } from '@/lib/runtime/client-runtime'
 import { effectiveState, useSeenVersion } from '@/lib/seen'
 import { openProjectFiles } from '@/lib/session-actions'
+import { useAutoTitleMode } from '@/lib/term/settings'
 import type { Session } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { normUrl } from '@/lib/wm/web'
@@ -98,6 +99,7 @@ export function NewTabPopover({
   onAfterAction,
 }: NewTabPopoverProps) {
   useSeenVersion()
+  const autoTitleMode = useAutoTitleMode()
   const { roster, fetchedAt } = useRosterCtx()
   const projState = useProjectsState()
   const allProfiles = useAgentProfiles()
@@ -287,7 +289,8 @@ export function NewTabPopover({
       const nb = nodeOrder(b.node_ip, nodes)
       return na < nb ? -1 : na > nb ? 1 : 0
     })
-  }, [sessions, query, labels, nodes, effectiveNodeIp, activeSession])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessions, query, labels, nodes, effectiveNodeIp, activeSession, autoTitleMode])
 
   const resolvedGroupId = groupId || paneStore.activeGroupId()
 

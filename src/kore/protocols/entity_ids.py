@@ -412,6 +412,168 @@ class EntityRegistry:
             ]
 
 
+def default_local_entity_registry_path(runtime_dir: str | None = None) -> str:
+    """Return the canonical host-local ``<runtime_dir>/state/entities.json`` path.
+
+    Shared by ``PtyDaemon``, ``BackendRouter``, ``kore-bridge``, and ``koreops`` so
+    hot entity lookups/mutations stay on host-local disk and never block on GPFS/NFS
+    ``flock``.
+    """
+    if runtime_dir:
+        base = os.path.abspath(os.path.expanduser(runtime_dir))
+    else:
+        env_rt = os.environ.get("KORE_RUNTIME_DIR", "").strip()
+        if env_rt:
+            base = os.path.abspath(os.path.expanduser(env_rt))
+        else:
+            base = os.path.join("/tmp", f"kore-{os.getuid()}")
+    return os.path.join(base, "state", "entities.json")
+
+
+def _read_bytes_bounded(path: str, *, timeout_s: float = 0.25) -> bytes | None:
+    """Read *path* in a daemon thread with a strict wall-clock timeout (GPFS stall guard)."""
+    result: list[bytes | None] = [None]
+    done = threading.Event()
+
+    def _worker() -> None:
+        try:
+            if os.path.isfile(path):
+                with open(path, "rb") as fh:
+                    result[0] = fh.read()
+        except OSError:
+            result[0] = None
+        finally:
+            done.set()
+
+    th = threading.Thread(target=_worker, daemon=True, name="kore-entity-seed")
+    th.start()
+    if not done.wait(timeout=max(0.01, float(timeout_s))):
+        return None
+    return result[0]
+
+
+class AsyncEntityMirror:
+    """Coalescing background daemon thread that mirrors entity snapshots to durable storage."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._pending: dict[str, dict[str, dict[str, Any]]] = {}
+        self._stopped = False
+        self._thread: threading.Thread | None = None
+        self._in_flight = False
+        self._gen = 0
+        self._done_gen = 0
+
+    def _ensure_started_locked(self) -> None:
+        if self._thread is None and not self._stopped:
+            self._thread = threading.Thread(
+                target=self._run, daemon=True, name="kore-entity-mirror"
+            )
+            self._thread.start()
+
+    def submit(self, durable_path: str, entries: dict[str, dict[str, Any]]) -> None:
+        with self._cond:
+            if self._stopped:
+                return
+            self._pending[durable_path] = entries
+            self._gen += 1
+            self._ensure_started_locked()
+            self._cond.notify_all()
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while not self._pending and not self._stopped:
+                    self._cond.wait()
+                if not self._pending and self._stopped:
+                    return
+                batch = list(self._pending.items())
+                self._pending.clear()
+                batch_gen = self._gen
+                self._in_flight = True
+            for target_path, entries in batch:
+                try:
+                    EntityRegistry.merge_entries_to_file(target_path, entries)
+                except Exception:  # noqa: BLE001
+                    pass
+            with self._cond:
+                self._in_flight = False
+                self._done_gen = max(self._done_gen, batch_gen)
+                self._cond.notify_all()
+
+    def flush(self, timeout: float = 2.0) -> bool:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._cond:
+            target = self._gen
+            while self._done_gen < target or self._in_flight or self._pending:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                self._cond.wait(timeout=rem)
+            return True
+
+    def stop(self, *, flush: bool = True, timeout: float = 2.0) -> None:
+        if flush:
+            self.flush(timeout=timeout)
+        with self._cond:
+            self._stopped = True
+            self._cond.notify_all()
+            th = self._thread
+        if th is not None and th.is_alive():
+            th.join(timeout=max(0.1, min(1.0, timeout)))
+
+
+_DEFAULT_ENTITY_MIRROR = AsyncEntityMirror()
+
+
+def open_local_entity_registry(
+    local_path: str,
+    *,
+    durable_path: str | None = None,
+    on_persist: Callable[[dict[str, dict[str, Any]]], None] | None = None,
+    mirror: AsyncEntityMirror | None = None,
+    seed_timeout_s: float = 0.25,
+) -> EntityRegistry:
+    """Open a host-local ``EntityRegistry`` with optional bounded cold-start seed & async mirror.
+
+    Hot ``flock`` and atomic write operations stay strictly on *local_path* while
+    durable updates coalesce asynchronously to *durable_path* when they differ.
+    """
+    norm_local = os.path.abspath(os.path.expanduser(local_path))
+    EntityRegistry._ensure_parent_dir(norm_local)
+    norm_durable = os.path.abspath(os.path.expanduser(durable_path)) if durable_path else ""
+    eff_on_persist = on_persist
+    if norm_durable and norm_durable != norm_local:
+        if not os.path.isfile(norm_local):
+            raw = _read_bytes_bounded(norm_durable, timeout_s=seed_timeout_s)
+            if raw:
+                try:
+                    parsed = json.loads(raw.decode("utf-8"))
+                    if isinstance(parsed, dict) and isinstance(parsed.get("entities"), dict):
+                        tmp = f"{norm_local}.seed.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+                        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                        try:
+                            with os.fdopen(fd, "wb") as fh:
+                                fh.write(raw)
+                            os.replace(tmp, norm_local)
+                            try:
+                                os.chmod(norm_local, 0o600)
+                            except OSError:
+                                pass
+                        except OSError:
+                            try:
+                                if os.path.exists(tmp):
+                                    os.unlink(tmp)
+                            except OSError:
+                                pass
+                except (ValueError, UnicodeDecodeError, OSError):
+                    pass
+        if eff_on_persist is None:
+            eff_mirror = mirror if mirror is not None else _DEFAULT_ENTITY_MIRROR
+            eff_on_persist = lambda entries, dp=norm_durable, m=eff_mirror: m.submit(dp, entries)
+    return EntityRegistry(norm_local, on_persist=eff_on_persist)
+
+
 # ------------------------------------------------------------------ Pluggable Block Type Registry
 
 

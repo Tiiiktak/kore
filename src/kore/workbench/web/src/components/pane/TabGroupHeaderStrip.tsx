@@ -62,6 +62,7 @@ import { useRosterCtx } from '@/lib/roster-context'
 import { resolveProviderCapabilities } from '@/lib/runtime/client-runtime'
 import { effectiveState, useSeenVersion } from '@/lib/seen'
 import { activityToSignal, openProjectFiles as openProjectFilesAction, promoteSession } from '@/lib/session-actions'
+import { useAutoTitleMode } from '@/lib/term/settings'
 import { relativeLuminance } from '@/lib/term/themes'
 import { setUi } from '@/lib/ui'
 import { cn } from '@/lib/utils'
@@ -196,6 +197,7 @@ export function TabGroupHeaderStrip({
   onTabDragEnd,
 }: TabGroupHeaderStripProps) {
   useSeenVersion()
+  useAutoTitleMode()
   const pane = usePaneState()
   const act = useActivityStore()
   const { roster, fetchedAt, refresh } = useRosterCtx()

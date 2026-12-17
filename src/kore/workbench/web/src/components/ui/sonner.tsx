@@ -3,16 +3,18 @@
 import { Toaster as Sonner, type ToasterProps } from "sonner"
 import { CircleCheckIcon, InfoIcon, TriangleAlertIcon, OctagonXIcon, Loader2Icon } from "lucide-react"
 import { useIsMobile } from "@/hooks/useIsMobile"
+import { useActivityStore } from "@/lib/activity"
 import { useResolvedTheme } from "@/lib/theme"
 
 const Toaster = ({ ...props }: ToasterProps) => {
   const theme = useResolvedTheme()
   const mobile = useIsMobile()
+  const { matrix } = useActivityStore()
 
   return (
     <Sonner
       theme={theme}
-      position={mobile ? "top-center" : "bottom-right"}
+      position={mobile ? "top-center" : matrix.toastAnchor}
       className="toaster group"
       icons={{
         success: (

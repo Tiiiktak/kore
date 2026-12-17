@@ -62,7 +62,7 @@ import {
 import { effectiveState, seenStore, useSeenVersion } from '@/lib/seen'
 import { getSessionPref, sessionPrefKey } from '@/lib/session-prefs'
 import { kws } from '@/lib/term/kws'
-import { undoableForSecsGet } from '@/lib/term/settings'
+import { undoableForSecsGet, useAutoTitleMode } from '@/lib/term/settings'
 import { openLaunch, openSettings, setUi, useUi } from '@/lib/ui'
 import { cn } from '@/lib/utils'
 
@@ -219,6 +219,7 @@ function Shell() {
   useKeybindings()
   const runtime = useClientRuntime()
   useSeenVersion()
+  const autoTitleMode = useAutoTitleMode()
   const ui = useUi()
   const { roster, error, fetchedAt, refresh } = useRosterCtx()
   const mobile = useIsMobile()
@@ -942,6 +943,7 @@ function Shell() {
           setQuickTermOpen((v) => !v)
           return
         case 'hosts.open':
+          setHostManagerTab('hosts')
           setHostManagerOpen(true)
           return
         case 'pane.split.right':
@@ -1128,15 +1130,16 @@ function Shell() {
     return () => document.removeEventListener('keydown', onKey)
   }, [requestCloseGroupWithGuard, restoreLatestUndoable, triggerQuickLook])
 
-  // Sync live cluster roster into workspaces
+  // Sync live cluster roster into workspaces (re-runs when autoTitleMode changes)
   useEffect(() => {
+    void autoTitleMode
     if (!roster || roster.ok === false) return
     const prefix = roster.prefix || 'kore-'
     const labels = roster.labels || emptyLabels
     const nodes = buildNodes(roster.nodes || [])
     const reachable = new Set((roster.nodes || []).map((n) => n.node_ip))
     paneStore.syncRoster(roster.sessions || [], reachable, labels, prefix, nodes)
-  }, [roster])
+  }, [roster, autoTitleMode])
 
   // Deep link `?session=<node_ip>/<name>`
   const deepLinkHandledRef = useRef(false)
@@ -1406,7 +1409,10 @@ function Shell() {
                   onOpenOverview={() => setMobileHomeTab('overview')}
                   onOpenShortcuts={() => setShortcutsOpen(true)}
                   onOpenActivity={() => setActivityOpen(true)}
-                  onOpenHostManager={() => setHostManagerOpen(true)}
+                  onOpenHostManager={() => {
+                    setHostManagerTab('hosts')
+                    setHostManagerOpen(true)
+                  }}
                 />
               )
             ) : (
@@ -1440,7 +1446,10 @@ function Shell() {
                   }}
                   onOpenShortcuts={() => setShortcutsOpen(true)}
                   onOpenActivity={() => setActivityOpen(true)}
-                  onOpenHostManager={() => setHostManagerOpen(true)}
+                  onOpenHostManager={() => {
+                    setHostManagerTab('hosts')
+                    setHostManagerOpen(true)
+                  }}
                 />
                 <button
                   type="button"
@@ -1480,7 +1489,10 @@ function Shell() {
         dockPosition={dock}
         onOpenShortcuts={() => setShortcutsOpen(true)}
         onOpenActivity={() => setActivityOpen(true)}
-        onOpenHostManager={() => setHostManagerOpen(true)}
+        onOpenHostManager={() => {
+                    setHostManagerTab('hosts')
+                    setHostManagerOpen(true)
+                  }}
       />
     </div>
   ) : null
@@ -1520,7 +1532,10 @@ function Shell() {
         dockPosition={dock}
         onOpenShortcuts={() => setShortcutsOpen(true)}
         onOpenActivity={() => setActivityOpen(true)}
-        onOpenHostManager={() => setHostManagerOpen(true)}
+        onOpenHostManager={() => {
+                    setHostManagerTab('hosts')
+                    setHostManagerOpen(true)
+                  }}
       />
     </div>
   ) : null

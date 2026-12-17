@@ -1104,26 +1104,6 @@ html.kore-mobile-shell .tw-host .xterm {
   animation: kore-marquee 7s linear infinite alternate;
 }
 
-/* REX-45 6-position Toast anchor overrides for Sonner */
-[data-toast-anchor='top-left'] [data-sonner-toaster] {
-  top: 16px !important; bottom: auto !important; left: 16px !important; right: auto !important; transform: none !important;
-}
-[data-toast-anchor='top-center'] [data-sonner-toaster] {
-  top: 16px !important; bottom: auto !important; left: 50% !important; right: auto !important; transform: translateX(-50%) !important;
-}
-[data-toast-anchor='top-right'] [data-sonner-toaster] {
-  top: 16px !important; bottom: auto !important; right: 16px !important; left: auto !important; transform: none !important;
-}
-[data-toast-anchor='bottom-left'] [data-sonner-toaster] {
-  bottom: 16px !important; top: auto !important; left: 16px !important; right: auto !important; transform: none !important;
-}
-[data-toast-anchor='bottom-center'] [data-sonner-toaster] {
-  bottom: 16px !important; top: auto !important; left: 50% !important; right: auto !important; transform: translateX(-50%) !important;
-}
-[data-toast-anchor='bottom-right'] [data-sonner-toaster] {
-  bottom: 16px !important; top: auto !important; right: 16px !important; left: auto !important; transform: none !important;
-}
-
 /* Mobile top-center toast override: keeps toasts completely clear of MobileTerminalDock & safe areas */
 html.kore-mobile-shell [data-sonner-toaster],
 html.kore-mobile-shell[data-toast-anchor] [data-sonner-toaster] {

@@ -230,6 +230,7 @@ class PaneTap:
         self.lock = threading.Lock()
         self.ev = threading.Event()
         self.proc = None
+        self._pump_thread = None
         self.pane = ""
         self.geom = ""
         self.dead = ""
@@ -401,25 +402,37 @@ class PaneTap:
         saying why, so every exit path writes `self.dead` first."""
         import os as _os
 
+        proc = self.proc
+        stdout = proc.stdout if proc is not None else None
+        if stdout is None:
+            self.dead = self.dead or "tmux -C stdout 未打开"
+            self.ev.set()
+            return
         rest = b""
-        fd = self.proc.stdout.fileno()
-        while True:
-            try:
-                chunk = _os.read(fd, 65536)
-            except Exception as exc:  # noqa: BLE001
-                self.dead = f"读 tmux -C 的管子炸了: {type(exc).__name__}: {exc}"
-                break
-            if not chunk:
-                self.dead = self.dead or "tmux -C 的管子到头了（对面 detach 或 tmux 退了）"
-                break
-            rest += chunk
-            while b"\n" in rest:
-                line, rest = rest.split(b"\n", 1)
+        try:
+            fd = stdout.fileno()
+            while True:
                 try:
-                    self._line(line.rstrip(b"\r"))
+                    chunk = _os.read(fd, 65536)
                 except Exception as exc:  # noqa: BLE001
-                    self.dead = f"这行控制模式没看懂: {type(exc).__name__}: {exc}"
-        self.ev.set()
+                    self.dead = f"读 tmux -C 的管子炸了: {type(exc).__name__}: {exc}"
+                    break
+                if not chunk:
+                    self.dead = self.dead or "tmux -C 的管子到头了（对面 detach 或 tmux 退了）"
+                    break
+                rest += chunk
+                while b"\n" in rest:
+                    line, rest = rest.split(b"\n", 1)
+                    try:
+                        self._line(line.rstrip(b"\r"))
+                    except Exception as exc:  # noqa: BLE001
+                        self.dead = f"这行控制模式没看懂: {type(exc).__name__}: {exc}"
+        finally:
+            try:
+                stdout.close()
+            except (OSError, ValueError):
+                pass
+            self.ev.set()
 
     def start(self):
         """Attach, then paint, then throw away whatever arrived in between.
@@ -451,7 +464,9 @@ class PaneTap:
             with self.lock:
                 self._capturing = True
                 self._attach_chunks = []
-            threading.Thread(target=self._pump, daemon=True).start()
+            pump_t = threading.Thread(target=self._pump, daemon=True)
+            self._pump_thread = pump_t
+            pump_t.start()
             pr = self._probe() or pr
             self.pane, self.geom = pr["pane"], f"{pr['cols']}x{pr['rows']}"
             t_before = time.monotonic()
@@ -523,16 +538,20 @@ class PaneTap:
 
     def close(self):
         import subprocess
+        import threading
 
         proc = self.proc
         self.proc = None
+        pump_t = self._pump_thread
+        self._pump_thread = None
         if proc is not None:
-            for pipe in (proc.stdin, proc.stdout):
-                if pipe is not None:
-                    try:
-                        pipe.close()
-                    except (OSError, ValueError):
-                        pass
+            # Close stdin first (detaches control client) and terminate/reap proc BEFORE
+            # touching stdout so `_pump` hits clean EOF instead of racing a reused FD.
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except (OSError, ValueError):
+                    pass
             try:
                 proc.terminate()
             except OSError:
@@ -547,6 +566,13 @@ class PaneTap:
                 try:
                     proc.wait(timeout=1.0)
                 except (subprocess.TimeoutExpired, OSError):
+                    pass
+            if pump_t is not None and pump_t.is_alive() and pump_t is not threading.current_thread():
+                pump_t.join(timeout=1.0)
+            if proc.stdout is not None and (pump_t is None or not pump_t.is_alive()):
+                try:
+                    proc.stdout.close()
+                except (OSError, ValueError):
                     pass
         self.dead = self.dead or "closed"
         self.ev.set()
@@ -757,22 +783,68 @@ def _resolve_tmux_context() -> tuple[str, str, int | None, int | None]:
     return "", pane, None, None
 
 
-def _read_pid_start_ticks(pid: int, proc_root: str = "/proc") -> int:
-    """Read Linux process starttime ticks (field 22 of /proc/<pid>/stat), or 0."""
+_HOOK_SHELL_WRAPPERS = frozenset({"sh", "bash", "dash", "zsh"})
+
+
+def _read_proc_stat_info(pid: int, proc_root: str = "/proc") -> tuple[str, int, int]:
+    """Read `(comm, ppid, start_ticks)` from Linux `/proc/<pid>/stat`, or `("", 0, 0)`."""
     if not isinstance(pid, int) or pid <= 0 or not proc_root:
-        return 0
+        return "", 0, 0
     try:
         with open(os.path.join(proc_root, str(pid), "stat"), "r", encoding="utf-8", errors="replace") as fh:
             raw = fh.read(1024)
+        lparen = raw.find("(")
         rparen = raw.rfind(")")
-        if rparen == -1:
-            return 0
+        if lparen == -1 or rparen == -1 or rparen <= lparen:
+            return "", 0, 0
+        comm = raw[lparen + 1:rparen]
         fields = raw[rparen + 1:].split()
-        if len(fields) >= 20 and fields[19].isdigit():
-            return int(fields[19])
+        ppid = int(fields[1]) if len(fields) >= 2 and fields[1].isdigit() else 0
+        start_ticks = int(fields[19]) if len(fields) >= 20 and fields[19].isdigit() else 0
+        return comm, ppid, start_ticks
     except OSError:
-        pass
-    return 0
+        return "", 0, 0
+
+
+def _read_pid_start_ticks(pid: int, proc_root: str = "/proc") -> int:
+    """Read Linux process starttime ticks (field 22 of /proc/<pid>/stat), or 0."""
+    _, _, ticks = _read_proc_stat_info(pid, proc_root=proc_root)
+    return ticks
+
+
+def _resolve_hook_ancestor_pid(
+    start_pid: int | None = None,
+    *,
+    proc_root: str = "/proc",
+    max_hops: int = 8,
+) -> tuple[int, int]:
+    """Walk `/proc/<pid>/stat` PPID upward skipping transient shell wrappers (`sh`/`bash`/`dash`/`zsh`).
+
+    Returns `(ancestor_pid, start_ticks)` for the live ancestor agent process so hook PID
+    verification never pins on the transient `/bin/sh -c` wrapper that exits right after the hook.
+    """
+    cur = os.getppid() if start_pid is None else int(start_pid)
+    if cur <= 0:
+        return 0, 0
+    last_pid = cur
+    last_ticks = 0
+    seen: set[int] = set()
+    for _ in range(max(1, int(max_hops))):
+        if cur <= 1 or cur in seen:
+            break
+        seen.add(cur)
+        comm, ppid, ticks = _read_proc_stat_info(cur, proc_root=proc_root)
+        if not comm:
+            break
+        last_pid = cur
+        last_ticks = ticks
+        base_comm = comm.lstrip("-").strip().lower()
+        if base_comm not in _HOOK_SHELL_WRAPPERS:
+            return cur, ticks
+        if ppid <= 1 or ppid in seen:
+            break
+        cur = ppid
+    return last_pid, last_ticks
 
 
 def _resolve_hook_context() -> tuple[str, str, int | None, int | None, str, str]:
@@ -1007,8 +1079,7 @@ def _hook_work(event: str) -> None:
         transcript_path = str(payload.get("transcript_path") or payload.get("transcriptPath") or "").strip()
         cwd = str(payload.get("cwd") or "").strip()
         agent = _infer_hook_agent(payload, transcript_path)
-        hook_pid = os.getppid()
-        hook_pid_start_ticks = _read_pid_start_ticks(hook_pid)
+        hook_pid, hook_pid_start_ticks = _resolve_hook_ancestor_pid()
         write_state(
             session,
             state,

@@ -221,8 +221,9 @@ export function SettingsDialog() {
 
       {mobile && open && (
         <div
+          data-overlay-modal="true"
           className="fixed inset-0 z-50 flex items-end bg-black/60 backdrop-blur-[2px]"
-          onMouseDown={(e) => {
+          onPointerDown={(e) => {
             if (e.target === e.currentTarget) setOpen(false)
           }}
         >

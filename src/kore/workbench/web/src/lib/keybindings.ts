@@ -583,6 +583,59 @@ export const keybindingsStore = {
   },
 
   /**
+   * Pure read-only predicate: returns true if `matchKeyEvent(e, inEditable)` would consume
+   * this KeyboardEvent (active Key Mode, pending Key Sequence, sequence prefix, or bound command).
+   * Never mutates store state or timers.
+   */
+  wouldMatchEvent(e: KeyboardEvent, inEditable: boolean): boolean {
+    if (e.isComposing) return false
+
+    // Escape cancels pending sequence or pops active Key Mode
+    if (e.key === 'Escape' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      return pendingSequence.length > 0 || modeStack.length > 0
+    }
+
+    const candidates = eventCandidates(e)
+    if (candidates.length === 0) return false
+
+    // 1. Active Key Mode (exclusive or overlay)
+    const activeMode = modeStack.length > 0 ? modeStack[modeStack.length - 1] : null
+    if (activeMode) {
+      if (e.key === 'Enter' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        return true
+      }
+      for (const c of candidates) {
+        if (activeMode.bindings[c]) return true
+      }
+      if (activeMode.exclusive) return true
+    }
+
+    // 2. Continue pending Key Sequence
+    if (pendingSequence.length > 0) {
+      return true
+    }
+
+    // 3. Normal mode: sequence prefix starts first, then exact resolved binding
+    const resolved = getAllResolved()
+    for (const cand of candidates) {
+      if (resolved.some((r) => r.binding.startsWith(cand + '>'))) {
+        return true
+      }
+    }
+    for (const cand of candidates) {
+      const exact = resolved.find((r) => r.binding === cand)
+      if (exact) {
+        if (inEditable && !exact.def.allowInInput) {
+          return false
+        }
+        return true
+      }
+    }
+
+    return false
+  },
+
+  /**
    * Process a KeyboardEvent against active Key Modes, pending Key Sequences, and 3-layer bindings.
    * Returns `{ matched: true, commandId }` if a command should fire, `{ matched: true, prefix: true }`
    * if a prefix chord was consumed (showing Which-Key HUD), or `{ matched: false }`.

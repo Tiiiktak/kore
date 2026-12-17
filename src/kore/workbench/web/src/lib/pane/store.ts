@@ -1346,6 +1346,7 @@ export const paneStore = {
             node: tabSpec.node ?? prevTab.node,
             provider: tabSpec.provider ?? prevTab.provider,
             runtime: tabSpec.runtime ?? prevTab.runtime,
+            chatCapable: tabSpec.chatCapable ?? prevTab.chatCapable,
             cwd: tabSpec.cwd ?? prevTab.cwd,
           }
           const merged: PaneTab =
@@ -1952,10 +1953,12 @@ export const paneStore = {
           tab.node !== liveNode ||
           tab.provider !== liveProvider ||
           tab.runtime !== live.runtime ||
+          Boolean(tab.writable) !== Boolean(live.writable) ||
           Boolean(tab.chatCapable) !== liveChatCapable
         ) {
           nextTabs[tab.id] = {
             ...tab,
+            writable: live.writable,
             cwd: liveCwd,
             label: liveLabel,
             node: liveNode,
@@ -2048,12 +2051,14 @@ export const paneStore = {
           flt.tab.node !== liveNode ||
           flt.tab.provider !== liveProvider ||
           flt.tab.runtime !== live.runtime ||
+          Boolean(flt.tab.writable) !== Boolean(live.writable) ||
           Boolean(flt.tab.chatCapable) !== liveChatCapable
         ) {
           nextFloatingPanes.push({
             ...flt,
             tab: {
               ...flt.tab,
+              writable: live.writable,
               cwd: liveCwd,
               label: liveLabel,
               node: liveNode,

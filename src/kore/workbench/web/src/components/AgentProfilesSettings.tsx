@@ -114,7 +114,9 @@ export function AgentProfilesSettings() {
   const profiles = useAgentProfiles()
   const [expandedId, setExpandedId] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
-  const [drafts, setDrafts] = useState<Record<string, { argsText: string; envRows: Array<{ k: string; v: string }> }>>({})
+  const [drafts, setDrafts] = useState<
+    Record<string, { name: string; binary: string; argsText: string; envRows: Array<{ k: string; v: string }> }>
+  >({})
   const [autoTitleMode, setAutoTitleModeState] = useState<AutoTitleMode>(autoTitleModeGet)
   const [iconColorMode, setIconColorModeState] = useState<IconColorMode>(iconColorModeGet)
 
@@ -135,6 +137,8 @@ export function AgentProfilesSettings() {
     setDrafts((prev) => ({
       ...prev,
       [p.id]: {
+        name: p.name,
+        binary: p.binary,
         argsText: formatArgsText(p.args),
         envRows: Object.entries(p.env || {}).map(([k, v]) => ({ k, v })),
       },
@@ -171,7 +175,12 @@ export function AgentProfilesSettings() {
     await persist(next, `已添加 ${created.name}`)
     setDrafts((prev) => ({
       ...prev,
-      [id]: { argsText: formatArgsText(created.args), envRows: Object.entries(created.env).map(([k, v]) => ({ k, v })) },
+      [id]: {
+        name: created.name,
+        binary: created.binary,
+        argsText: formatArgsText(created.args),
+        envRows: Object.entries(created.env).map(([k, v]) => ({ k, v })),
+      },
     }))
     setExpandedId(id)
   }
@@ -194,11 +203,19 @@ export function AgentProfilesSettings() {
       }
       nextEnv[k] = row.v
     }
+    const nextName = d.name.trim() || p.name
+    const nextBinary = d.binary.trim()
     const nextArgs = parseArgsText(d.argsText)
     const next = profiles.map((item) =>
-      item.id === p.id ? { ...item, args: nextArgs, env: nextEnv } : item,
+      item.id === p.id
+        ? { ...item, name: nextName, binary: nextBinary, args: nextArgs, env: nextEnv }
+        : item,
     )
-    await persist(next, `已保存 ${p.name} 配置`)
+    setDrafts((prev) => ({
+      ...prev,
+      [p.id]: { ...d, name: nextName, binary: nextBinary },
+    }))
+    await persist(next, `已保存 ${nextName} 配置`)
   }
 
   const removeProfile = async (p: AgentProfile) => {
@@ -268,6 +285,8 @@ export function AgentProfilesSettings() {
           const isOpen = expandedId === p.id
           const envCount = Object.keys(p.env || {}).length
           const d = drafts[p.id] || {
+            name: p.name,
+            binary: p.binary,
             argsText: formatArgsText(p.args),
             envRows: Object.entries(p.env || {}).map(([k, v]) => ({ k, v })),
           }
@@ -347,8 +366,25 @@ export function AgentProfilesSettings() {
                     <label className="flex min-w-0 flex-col gap-1">
                       <span className="text-[11px] font-medium text-muted-foreground">显示名称</span>
                       <Input
-                        value={p.name}
-                        onChange={(e) => updateProfileField(p.id, { name: e.target.value })}
+                        value={d.name}
+                        onChange={(e) =>
+                          setDrafts((prev) => ({
+                            ...prev,
+                            [p.id]: { ...d, name: e.target.value },
+                          }))
+                        }
+                        onBlur={() => {
+                          const clean = d.name.trim() || p.name
+                          if (clean !== d.name) {
+                            setDrafts((prev) => ({
+                              ...prev,
+                              [p.id]: { ...d, name: clean },
+                            }))
+                          }
+                          if (clean !== p.name) {
+                            updateProfileField(p.id, { name: clean })
+                          }
+                        }}
                         placeholder="例如 OpenCode (ACP) 或 Claude (自定义)"
                         className="h-8 text-xs"
                       />
@@ -390,8 +426,25 @@ export function AgentProfilesSettings() {
                         可执行文件路径 / 命令（Binary）
                       </span>
                       <Input
-                        value={p.binary}
-                        onChange={(e) => updateProfileField(p.id, { binary: e.target.value })}
+                        value={d.binary}
+                        onChange={(e) =>
+                          setDrafts((prev) => ({
+                            ...prev,
+                            [p.id]: { ...d, binary: e.target.value },
+                          }))
+                        }
+                        onBlur={() => {
+                          const clean = d.binary.trim()
+                          if (clean !== d.binary) {
+                            setDrafts((prev) => ({
+                              ...prev,
+                              [p.id]: { ...d, binary: clean },
+                            }))
+                          }
+                          if (clean !== p.binary) {
+                            updateProfileField(p.id, { binary: clean })
+                          }
+                        }}
                         placeholder={
                           p.driver === 'acp'
                             ? 'opencode / kiro / 或自定义 ACP CLI 路径'

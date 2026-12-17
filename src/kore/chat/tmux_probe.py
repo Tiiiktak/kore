@@ -34,6 +34,22 @@ ALLOWED_TMUX_KEYS = frozenset({
     "Escape", "Enter", "Up", "Down", "Left", "Right", "Tab", "BTab", "C-c",
 })
 
+TMUX_SEMANTIC_DECISION_KEYS: dict[str, str] = {
+    "accept": "1",
+    "acceptForSession": "2",
+    "acceptAlways": "2",
+    "decline": "Escape",
+    "cancel": "Escape",
+    "allow": "1",
+    "approve": "1",
+    "allow_once": "1",
+    "allow_always": "2",
+    "deny": "Escape",
+    "reject": "Escape",
+    "reject_once": "Escape",
+    "reject_always": "Escape",
+}
+
 
 def _tmux_run(args: list[str], timeout: float = 5.0) -> subprocess.CompletedProcess[str] | None:
     try:
@@ -315,7 +331,8 @@ def send_tmux_screen_action(session: str, option_id: str, pane_id: str = "") -> 
     if act == "clear-draft":
         ok = clear_tmux_draft(session, pane_id)
         return {"ok": ok, "action": "clear-draft"}
-    if act in ALLOWED_TMUX_KEYS:
-        r = _tmux_run(["send-keys", "-t", tgt, act], timeout=3.0)
-        return {"ok": bool(r and r.returncode == 0), "key": act}
+    key = TMUX_SEMANTIC_DECISION_KEYS.get(act, act)
+    if key in ALLOWED_TMUX_KEYS:
+        r = _tmux_run(["send-keys", "-t", tgt, key], timeout=3.0)
+        return {"ok": bool(r and r.returncode == 0), "key": key, "action": act}
     return {"ok": False, "error": f"unsupported tmux screen action {act!r}"}

@@ -404,7 +404,12 @@ class EventStore:
         self._backup_mu = threading.Lock()
         self._backup_running = False
         self._dirty = False
+        self._write_gen = 0
+        self._closed = False
         self._last_backup_at = time.monotonic()
+        self._last_backup_attempt_at = self._last_backup_at
+        self._backup_consecutive_failures = 0
+        self._backup_fail_backoff_s = 60.0
         self._conn: sqlite3.Connection | None = None
 
         self._maybe_restore_from_backup()
@@ -451,32 +456,35 @@ class EventStore:
                 pass
 
     def _connect(self) -> sqlite3.Connection:
-        if self._conn is not None:
-            return self._conn
-        parent = os.path.dirname(self.db_path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        conn = sqlite3.connect(
-            self.db_path,
-            timeout=10.0,
-            isolation_level=None,  # explicit BEGIN IMMEDIATE transactions
-            check_same_thread=False,
-        )
-        conn.row_factory = sqlite3.Row
-        if self.is_network_fs:
-            # Avoid WAL -shm mmap corruption on NFSv3/GPFS/Lustre/CIFS mounts
-            conn.execute("PRAGMA journal_mode=TRUNCATE")
-            conn.execute("PRAGMA synchronous=FULL")
-            conn.execute("PRAGMA busy_timeout=10000")
-            self.journal_mode = "TRUNCATE"
-        else:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA busy_timeout=5000")
-            self.journal_mode = "WAL"
-        conn.execute("PRAGMA temp_store=MEMORY")
-        self._conn = conn
-        return conn
+        with self._lock:
+            if self._closed:
+                raise sqlite3.ProgrammingError("Cannot operate on a closed EventStore.")
+            if self._conn is not None:
+                return self._conn
+            parent = os.path.dirname(self.db_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            conn = sqlite3.connect(
+                self.db_path,
+                timeout=10.0,
+                isolation_level=None,  # explicit BEGIN IMMEDIATE transactions
+                check_same_thread=False,
+            )
+            conn.row_factory = sqlite3.Row
+            if self.is_network_fs:
+                # Avoid WAL -shm mmap corruption on NFSv3/GPFS/Lustre/CIFS mounts
+                conn.execute("PRAGMA journal_mode=TRUNCATE")
+                conn.execute("PRAGMA synchronous=FULL")
+                conn.execute("PRAGMA busy_timeout=10000")
+                self.journal_mode = "TRUNCATE"
+            else:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA busy_timeout=5000")
+                self.journal_mode = "WAL"
+            conn.execute("PRAGMA temp_store=MEMORY")
+            self._conn = conn
+            return conn
 
     def _init_db(self) -> None:
         with self._lock:
@@ -751,9 +759,13 @@ class EventStore:
         )
         remote_tmp = ""
         dst: sqlite3.Connection | None = None
+        succeeded = False
+        snap_gen = 0
         try:
             # 1. Host-local SQLite online backup (ONLY step holding self._lock)
             with self._lock:
+                if self._closed:
+                    return False
                 src = self._connect()
                 dst = sqlite3.connect(local_tmp, timeout=10.0)
                 try:
@@ -761,6 +773,8 @@ class EventStore:
                 finally:
                     dst.close()
                     dst = None
+                with self._backup_mu:
+                    snap_gen = self._write_gen
 
             # 2. Verify staged local backup OUTSIDE self._lock
             if not _quick_check_db(local_tmp):
@@ -789,9 +803,14 @@ class EventStore:
                 os.replace(remote_tmp, eff_target)
                 remote_tmp = ""
 
+            succeeded = True
             with self._backup_mu:
-                self._last_backup_at = time.monotonic()
-                self._dirty = False
+                now = time.monotonic()
+                self._last_backup_at = now
+                self._last_backup_attempt_at = now
+                self._backup_consecutive_failures = 0
+                if self._write_gen == snap_gen:
+                    self._dirty = False
             return True
         except (sqlite3.Error, OSError):
             if dst is not None:
@@ -801,6 +820,10 @@ class EventStore:
                     pass
             return False
         finally:
+            if not succeeded:
+                with self._backup_mu:
+                    self._last_backup_attempt_at = time.monotonic()
+                    self._backup_consecutive_failures += 1
             for p in (local_tmp, remote_tmp):
                 if p:
                     try:
@@ -813,31 +836,43 @@ class EventStore:
         """Flush a verified backup snapshot to `self.backup_path` if dirty (or forced)."""
         if not self.backup_path:
             return False
+        with self._lock:
+            if self._closed or self._conn is None:
+                return False
         with self._backup_mu:
             if not force and not self._dirty:
                 return False
-        if self._conn is None:
-            return False
         return self.backup_to(self.backup_path)
 
     def _mark_dirty(self) -> None:
         if not self.backup_path:
             return
+        with self._lock:
+            if self._closed:
+                return
         should_spawn = False
         with self._backup_mu:
+            self._write_gen += 1
             self._dirty = True
             now = time.monotonic()
+            if self._backup_consecutive_failures > 0:
+                min_interval = max(self.backup_interval_s, self._backup_fail_backoff_s)
+                elapsed = now - self._last_backup_attempt_at
+            else:
+                min_interval = self.backup_interval_s
+                elapsed = now - self._last_backup_at
             if (
                 self.backup_interval_s > 0
                 and not self._backup_running
-                and (now - self._last_backup_at) >= self.backup_interval_s
+                and elapsed >= min_interval
             ):
                 self._backup_running = True
                 should_spawn = True
         if should_spawn:
             def _bg_backup() -> None:
                 try:
-                    self.flush_backup(force=True)
+                    if not self._closed:
+                        self.flush_backup(force=True)
                 finally:
                     with self._backup_mu:
                         self._backup_running = False
@@ -854,6 +889,7 @@ class EventStore:
         except Exception:  # noqa: BLE001
             pass
         with self._lock:
+            self._closed = True
             if self._conn is not None:
                 try:
                     self._conn.close()

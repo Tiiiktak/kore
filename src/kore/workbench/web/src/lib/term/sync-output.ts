@@ -152,17 +152,16 @@ export class SyncOutputCoalescer {
     this.clearSyncTimer()
     this.clearCarryTimer()
     if (!this.inSync && this.syncChunks.length === 0) return
-    if (this.tailCarry && this.tailCarry.byteLength > 0) {
-      this.syncChunks.push(this.tailCarry)
-      this.syncBytes += this.tailCarry.byteLength
-      this.tailCarry = null
-    }
-    // Append synthetic ESU so xterm.js exits its internal Mode 2026 deferral immediately.
-    this.syncChunks.push(ESU_BYTES)
+    // Emit raw accumulated body without `tailCarry` (keep any partial escape prefix
+    // for the next chunk) and without `BSU` or synthetic `ESU` so mid-CSI chunks
+    // never print escape fragments.
     const merged = concatBytes(this.syncChunks)
     this.syncChunks = []
     this.syncBytes = 0
     this.inSync = false
+    if (this.tailCarry && this.tailCarry.byteLength > 0) {
+      this.armCarryTimer()
+    }
     if (merged.byteLength > 0) {
       this.onFlush(merged, {
         synchronized: true,
@@ -198,8 +197,8 @@ export class SyncOutputCoalescer {
             })
           }
           this.inSync = true
-          this.syncChunks = [BSU_BYTES]
-          this.syncBytes = BSU_BYTES.byteLength
+          this.syncChunks = []
+          this.syncBytes = 0
           this.armSyncTimer()
           cursor = bsuIdx + BSU_BYTES.byteLength
           continue
@@ -225,12 +224,14 @@ export class SyncOutputCoalescer {
       // Currently inside BSU..ESU synchronized block
       const esuIdx = indexOfBytes(buf, ESU_BYTES, cursor)
       if (esuIdx >= 0) {
-        const end = esuIdx + ESU_BYTES.byteLength
-        this.syncChunks.push(buf.slice(cursor, end))
-        this.syncBytes += end - cursor
+        if (esuIdx > cursor) {
+          const bodyTail = buf.slice(cursor, esuIdx)
+          this.syncChunks.push(bodyTail)
+          this.syncBytes += bodyTail.byteLength
+        }
         this.clearSyncTimer()
         this.inSync = false
-        const merged = concatBytes(this.syncChunks)
+        const merged = concatBytes([BSU_BYTES, ...this.syncChunks, ESU_BYTES])
         this.syncChunks = []
         this.syncBytes = 0
         this.onFlush(merged, {
@@ -238,7 +239,7 @@ export class SyncOutputCoalescer {
           hasEd2: containsEd2Bytes(merged),
           forcedFlush: false,
         })
-        cursor = end
+        cursor = esuIdx + ESU_BYTES.byteLength
         continue
       }
 

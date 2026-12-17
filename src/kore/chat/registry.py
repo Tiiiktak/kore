@@ -18,6 +18,7 @@ from .binding import (
     collect_claimed_transcripts,
     resolve_pane_binding,
 )
+from .events import make_event, stable_event_id
 from .providers import (
     AgyTranscriptAdapter,
     ClaudeTranscriptAdapter,
@@ -35,6 +36,253 @@ from kore.providers.drivers import (
     normalize_provider_extra_roots,
 )
 
+
+def _extract_acp_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, list):
+        parts: list[str] = []
+        for blk in value:
+            if isinstance(blk, str) and blk.strip():
+                parts.append(blk.strip())
+            elif isinstance(blk, dict):
+                btype = str(blk.get("type") or "").strip().lower()
+                if btype in ("", "text", "input_text", "output_text", "markdown"):
+                    t = blk.get("text") or blk.get("content") or ""
+                    if isinstance(t, str) and t.strip():
+                        parts.append(t.strip())
+        return "\n".join(parts).strip()
+    if isinstance(value, dict):
+        t = value.get("text") or value.get("content") or value.get("message") or ""
+        return _extract_acp_text(t)
+    return ""
+
+
+class AcpTranscriptAdapter(TranscriptAdapter):
+    """Generic JSONL transcript adapter for ACP-compatible CLIs (opencode/kiro/pi/muse/aider)."""
+
+    provider = "acp"
+
+    def _parse_record(
+        self,
+        record: dict[str, Any],
+        *,
+        session_id: str = "",
+    ) -> list[dict[str, Any]]:
+        events: list[dict[str, Any]] = []
+        ts = record.get("ts") or record.get("timestamp") or record.get("created_at")
+        raw_id = str(record.get("id") or record.get("uuid") or "").strip()
+
+        msg_obj = record.get("message") if isinstance(record.get("message"), dict) else None
+        role = str(record.get("role") or (msg_obj.get("role") if msg_obj else "") or "").strip().lower()
+        rtype = str(record.get("type") or "").strip().lower()
+        content = (
+            msg_obj.get("content")
+            if (msg_obj is not None and "content" in msg_obj)
+            else (record.get("content") if "content" in record else None)
+        )
+        if content is None:
+            content = record.get("text") or record.get("prompt") or record.get("message")
+
+        if rtype in ("user_message", "user", "user_input", "prompt") or (
+            role == "user" and rtype not in ("tool_result", "error", "thinking", "status", "notice")
+        ):
+            text = _extract_acp_text(content)
+            if text:
+                seq = self._next_seq()
+                eid = raw_id or stable_event_id("acp", session_id, seq, "user", text[:64])
+                events.append(
+                    make_event(
+                        "user_message",
+                        session_id=session_id,
+                        seq=seq,
+                        event_id=eid,
+                        ts=ts,
+                        provider="acp",
+                        text=text,
+                    )
+                )
+            return events
+
+        if rtype in ("thinking", "reasoning"):
+            text = _extract_acp_text(record.get("thinking") or content)
+            if text:
+                seq = self._next_seq()
+                eid = raw_id or stable_event_id("acp", session_id, seq, "thinking", text[:64])
+                events.append(
+                    make_event(
+                        "thinking",
+                        session_id=session_id,
+                        seq=seq,
+                        event_id=eid,
+                        ts=ts,
+                        provider="acp",
+                        text=text,
+                    )
+                )
+            return events
+
+        if rtype in ("tool_start", "tool_call", "tool_use"):
+            seq = self._next_seq()
+            tool_id = str(record.get("tool_id") or record.get("call_id") or raw_id or f"acp-tool-{seq}")
+            tool_name = str(record.get("tool_name") or record.get("name") or "tool")
+            eid = raw_id or stable_event_id("acp", session_id, seq, "tool_start", tool_id, tool_name)
+            events.append(
+                make_event(
+                    "tool_start",
+                    session_id=session_id,
+                    seq=seq,
+                    event_id=eid,
+                    ts=ts,
+                    provider="acp",
+                    tool_id=tool_id,
+                    tool_name=tool_name,
+                    input=record.get("input") if isinstance(record.get("input"), dict) else record.get("arguments"),
+                )
+            )
+            return events
+
+        if rtype == "tool_result":
+            seq = self._next_seq()
+            tool_id = str(record.get("tool_id") or record.get("call_id") or raw_id or f"acp-tool-{seq}")
+            out_text = _extract_acp_text(record.get("output") if "output" in record else content)
+            eid = raw_id or stable_event_id("acp", session_id, seq, "tool_result", tool_id)
+            events.append(
+                make_event(
+                    "tool_result",
+                    session_id=session_id,
+                    seq=seq,
+                    event_id=eid,
+                    ts=ts,
+                    provider="acp",
+                    tool_id=tool_id,
+                    output=out_text,
+                    is_error=bool(record.get("is_error", False)),
+                )
+            )
+            return events
+
+        if rtype == "error":
+            err_msg = _extract_acp_text(record.get("error") or record.get("message") or content)
+            if err_msg:
+                seq = self._next_seq()
+                eid = raw_id or stable_event_id("acp", session_id, seq, "error", err_msg[:64])
+                events.append(
+                    make_event(
+                        "error",
+                        session_id=session_id,
+                        seq=seq,
+                        event_id=eid,
+                        ts=ts,
+                        provider="acp",
+                        message=err_msg,
+                    )
+                )
+            return events
+
+        if rtype in ("notice", "status"):
+            txt = _extract_acp_text(content)
+            if txt:
+                seq = self._next_seq()
+                eid = raw_id or stable_event_id("acp", session_id, seq, rtype, txt[:64])
+                events.append(
+                    make_event(
+                        rtype,
+                        session_id=session_id,
+                        seq=seq,
+                        event_id=eid,
+                        ts=ts,
+                        provider="acp",
+                        text=txt,
+                    )
+                )
+            return events
+
+        if rtype in ("assistant_message", "assistant", "assistant_delta", "message", "response") or role == "assistant":
+            if isinstance(content, list):
+                text_parts: list[str] = []
+                for idx, blk in enumerate(content):
+                    if isinstance(blk, str) and blk.strip():
+                        text_parts.append(blk.strip())
+                        continue
+                    if not isinstance(blk, dict):
+                        continue
+                    btype = str(blk.get("type") or "").strip().lower()
+                    if btype in ("thinking", "reasoning"):
+                        th = _extract_acp_text(blk.get("thinking") or blk.get("text") or blk.get("content"))
+                        if th:
+                            seq = self._next_seq()
+                            eid = stable_event_id("acp", session_id, seq, raw_id, "thinking", idx)
+                            events.append(
+                                make_event(
+                                    "thinking",
+                                    session_id=session_id,
+                                    seq=seq,
+                                    event_id=eid,
+                                    ts=ts,
+                                    provider="acp",
+                                    text=th,
+                                )
+                            )
+                    elif btype in ("tool_use", "tool_call"):
+                        seq = self._next_seq()
+                        tid = str(blk.get("id") or blk.get("tool_id") or f"acp-tool-{seq}")
+                        tname = str(blk.get("name") or blk.get("tool_name") or "tool")
+                        eid = stable_event_id("acp", session_id, seq, raw_id, "tool_start", tid)
+                        events.append(
+                            make_event(
+                                "tool_start",
+                                session_id=session_id,
+                                seq=seq,
+                                event_id=eid,
+                                ts=ts,
+                                provider="acp",
+                                tool_id=tid,
+                                tool_name=tname,
+                                input=blk.get("input") if isinstance(blk.get("input"), dict) else blk.get("arguments"),
+                            )
+                        )
+                    elif btype in ("", "text", "output_text", "markdown"):
+                        t = blk.get("text") or blk.get("content") or ""
+                        if isinstance(t, str) and t.strip():
+                            text_parts.append(t.strip())
+                joined = "\n".join(text_parts).strip()
+                if joined:
+                    seq = self._next_seq()
+                    eid = raw_id or stable_event_id("acp", session_id, seq, "assistant", joined[:64])
+                    events.append(
+                        make_event(
+                            "assistant_message",
+                            session_id=session_id,
+                            seq=seq,
+                            event_id=eid,
+                            ts=ts,
+                            provider="acp",
+                            text=joined,
+                        )
+                    )
+                return events
+
+            text = _extract_acp_text(content)
+            if text:
+                seq = self._next_seq()
+                eid = raw_id or stable_event_id("acp", session_id, seq, "assistant", text[:64])
+                events.append(
+                    make_event(
+                        "assistant_message",
+                        session_id=session_id,
+                        seq=seq,
+                        event_id=eid,
+                        ts=ts,
+                        provider="acp",
+                        text=text,
+                    )
+                )
+            return events
+
+        return events
+
+
 _PROVIDER_MAP: dict[str, type[TranscriptAdapter]] = {
     "claude": ClaudeTranscriptAdapter,
     "claude-code": ClaudeTranscriptAdapter,
@@ -49,6 +297,13 @@ _PROVIDER_MAP: dict[str, type[TranscriptAdapter]] = {
     "ducx": CodexTranscriptAdapter,
     "ducxmax": CodexTranscriptAdapter,
     "ducx-max": CodexTranscriptAdapter,
+    "acp": AcpTranscriptAdapter,
+    "opencode": AcpTranscriptAdapter,
+    "kiro": AcpTranscriptAdapter,
+    "kiro-cli": AcpTranscriptAdapter,
+    "pi": AcpTranscriptAdapter,
+    "muse": AcpTranscriptAdapter,
+    "aider": AcpTranscriptAdapter,
 }
 
 _CLAUDE_RE = re.compile(r"(?:^|[\s/\\])claude(?:-code)?(?:$|[\s])", re.IGNORECASE)

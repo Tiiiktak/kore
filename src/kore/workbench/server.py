@@ -687,6 +687,8 @@ def _labels_set(kind: str, key: str, name: str, icon: str, *, _sync_titles: bool
     with _labels_mu:
         labels = _labels_load()
         table = labels["nodes" if kind == "node" else "sessions"]
+        prev_rec = table.get(key)
+        prev_name = str(prev_rec.get("name") or "").strip() if isinstance(prev_rec, dict) else ""
         if name or icon:
             table[key] = {k: v for k, v in (("name", name), ("icon", icon)) if v}
         else:
@@ -700,9 +702,10 @@ def _labels_set(kind: str, key: str, name: str, icon: str, *, _sync_titles: bool
     if _sync_titles and kind == "session":
         if name:
             _session_titles_write(key, name, source="user")
-        elif not icon:
-            # Explicit full label reset (both name and icon empty): clear user title, preserving any llm_title.
-            # Icon-only updates (name == "" and icon != "") MUST NOT wipe session_titles.json!
+        elif prev_name or not icon:
+            # Clear user_title whenever a previously non-empty name is cleared to ""
+            # (even if icon is set) OR on a full label reset, preserving any llm_title.
+            # Pure icon-only additions when no user name existed keep session_titles intact.
             _session_titles_write(key, "", source="user")
     return json.loads(json.dumps(labels))
 
@@ -941,16 +944,30 @@ def _log_tap_end(node_ip: str, name: str, reason: str) -> None:
     sys.stderr.flush()
 
 
-def _format_tmux_viewport_snapshot(raw_text: str, cx: int = 0, cy: int = 0) -> bytes:
+def _format_tmux_viewport_snapshot(
+    raw_text: str,
+    cx: int = 0,
+    cy: int = 0,
+    *,
+    alt: bool = False,
+    cursor_vis: bool = True,
+) -> bytes:
     """Normalize tmux capture-pane bare LF -> CRLF and wrap in an atomic Mode-2026 viewport paint.
 
-    Uses `CSI H` + `CSI 2 J` (preserving client scrollback) + CRLF lines + exact cursor CUP
-    so `convertEol: false` frontends never staircase on tmux gap/recovery snapshots.
+    Resets cursor visibility, SGR, scroll margins, origin mode, and alternate screen state
+    before painting with `CSI H` + `CSI 2 J` (preserving client scrollback), CRLF lines,
+    exact cursor CUP, and final cursor visibility so `convertEol: false` frontends never
+    staircase or stay stuck in stale TUI modes on tmux gap/recovery snapshots.
     """
     norm = str(raw_text or "").replace("\r\n", "\n").replace("\n", "\r\n")
     cx_i = max(0, int(cx or 0))
     cy_i = max(0, int(cy or 0))
-    return f"\x1b[?2026h\x1b[H\x1b[2J{norm}\x1b[{cy_i + 1};{cx_i + 1}H\x1b[?2026l".encode("utf-8")
+    alt_seq = "\x1b[?1049h" if alt else "\x1b[?1049l"
+    cvis_seq = "\x1b[?25h" if cursor_vis else "\x1b[?25l"
+    return (
+        f"\x1b[?2026h\x1b[?25l\x1b[0m\x1b[r\x1b[?6l{alt_seq}\x1b[H\x1b[2J"
+        f"{norm}\x1b[0m\x1b[{cy_i + 1};{cx_i + 1}H{cvis_seq}\x1b[?2026l"
+    ).encode("utf-8")
 
 
 def _log_ws(event: str, **fields) -> None:
@@ -1994,7 +2011,11 @@ class _UndoCloseManager:
     ) -> dict:
         secs = _qint(undoable_for_secs, 60, 0, 600)
         full = koreops.full_name(name) if name else ""
-        koreops._validate(koreops.policy(), "stop", node_ip, full, {})
+        pol_uc = koreops.policy()
+        koreops._validate(pol_uc, "stop", node_ip, full, {})
+        ok_rate, recent_rate = koreops._rate_ok(int(pol_uc.get("max_per_minute", 120)))
+        if not ok_rate:
+            raise koreops.KoreOpsError(f"refused: rate limit — {recent_rate} kore writes in the last 60s")
         if secs == 0:
             try:
                 koreops.submit("stop", node_ip, full, who=who or "undo-close")
@@ -2011,7 +2032,7 @@ class _UndoCloseManager:
             br = state_mod.bridge()
             if node_ip == br._local_node_ip():
                 from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
-                client = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir())
+                client = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir(), auto_start=False)
                 d_res = client.close_session(full, undoable_for_secs=secs)
                 if isinstance(d_res, dict):
                     daemon_undo_id = str(d_res.get("undo_id") or "")
@@ -2065,6 +2086,12 @@ class _UndoCloseManager:
     def restore(self, undo_id: str) -> dict:
         uid = str(undo_id or "").strip()
         with self._mu:
+            rec_peek = self._entries.get(uid)
+        if rec_peek is None:
+            return {"ok": False, "error": "undo entry not found or expired", "undo_id": uid}
+        pol_r = koreops.policy()
+        koreops.validate_node_gate(pol_r, str(rec_peek["node_ip"]))
+        with self._mu:
             rec = self._entries.pop(uid, None)
             t = self._timers.pop(uid, None)
         if t is not None:
@@ -2076,7 +2103,7 @@ class _UndoCloseManager:
             br = state_mod.bridge()
             if rec["node_ip"] == br._local_node_ip():
                 from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
-                client = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir())
+                client = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir(), auto_start=False)
                 client.undo_close(target_ref)
             else:
                 br.node_runtime_call(
@@ -2368,12 +2395,20 @@ class _ActivityAggregator:
             hub = _get_reverse_hub()
             if hub is not None:
                 rem_nodes = list(hub.list_nodes())
-                for rem_ip in rem_nodes:
+                for rec in rem_nodes:
+                    rem_ip = str(rec.get("node_ip") or "") if isinstance(rec, dict) else str(rec or "")
+                    if not rem_ip:
+                        continue
                     if session_key and not session_key.startswith(rem_ip + "/"):
                         continue
                     rem_sess = session_key.split("/", 1)[1] if (session_key and "/" in session_key) else ""
                     try:
-                        r_act = hub.rpc(rem_ip, "runtime", {"op": "pty_activity", "session": rem_sess}, timeout=1.5)
+                        r_act = hub.rpc(
+                            rem_ip,
+                            "runtime",
+                            {"op": "pty_activity", "params": {"session": rem_sess}},
+                            timeout=1.5,
+                        )
                     except Exception:  # noqa: BLE001
                         continue
                     for raw in ((r_act.get("records") if isinstance(r_act, dict) else None) or []):
@@ -2610,17 +2645,14 @@ def _prune_upload_usage(session_key: str, full_name: str = "") -> None:
 
 
 def _validate_upload_node(node_ip: str) -> None:
-    """Enforce koreops node-write policy on `/api/kore/upload` before touching disk or forwarding."""
-    if not _IP_RE.match(node_ip or "") or not all(0 <= int(p) <= 255 for p in node_ip.split(".")):
-        raise koreops.KoreOpsError(f"refused: {node_ip!r} is not an IPv4 address")
+    """Enforce koreops node-write + fs.put policy on `/api/kore/upload` before touching disk or forwarding."""
     pol = koreops.policy()
-    if not pol.get("enabled", True):
-        raise koreops.KoreOpsError("refused: kore operations are disabled in the allowlist")
-    if node_ip in (pol.get("deny_nodes") or []):
-        raise koreops.KoreOpsError(f"refused: {node_ip} is in deny_nodes (a node this board must never drive)")
-    allowed = pol.get("nodes") or []
-    if "*" not in allowed and node_ip not in allowed:
-        raise koreops.KoreOpsError(f"refused: {node_ip} is not in kore.nodes. allowed: {', '.join(allowed)}")
+    koreops.validate_node_gate(pol, node_ip)
+    fs = pol.get("fs") or {}
+    if not fs.get("enabled", True):
+        raise koreops.KoreOpsError("refused: 文件写操作在 allowlist 里被关掉了（kore.fs.enabled=false）")
+    if not (fs.get("ops") or {}).get("put", False):
+        raise koreops.KoreOpsError("refused: 文件写操作 'put' 在 allowlist 里被关掉了")
 
 
 def _orphan_session_tunnels(session_key: str, full_name: str = "") -> None:
@@ -2654,6 +2686,7 @@ def _list_ports_for_node(node_ip: str = "") -> dict:
     br = state_mod.bridge()
     self_ip = br._local_node_ip()
     target = (node_ip or "").strip() or self_ip
+    koreops.validate_node_gate(koreops.policy(), target)
     if target == self_ip:
         return {"ok": True, "node_ip": self_ip, "ports": _list_local_listening_ports()}
     hub = _get_reverse_hub()
@@ -2757,6 +2790,7 @@ def _orchestrator_execute(
             node_ip,
             name,
             force=bool(payload.get("force", False)),
+            pane=str(payload.get("pane") or ""),
             who=who,
         )
     if command_type == "chat.permission":
@@ -2781,6 +2815,11 @@ def _orchestrator_execute(
             str(payload.get("target_runtime") or "structured"),
             mode=str(payload.get("mode") or "resume"),
             new_name=str(payload.get("new_name") or ""),
+            pane=str(payload.get("pane") or ""),
+            provider=str(payload.get("provider") or ""),
+            binary=str(payload.get("binary") or ""),
+            extra_args=payload.get("extra_args") if isinstance(payload.get("extra_args"), list) else None,
+            env=payload.get("env") if isinstance(payload.get("env"), dict) else None,
             who=who,
         )
     if command_type == "chat.set_mode":
@@ -2805,6 +2844,7 @@ def _orchestrator_execute(
                 model=str(payload.get("model") or ""),
                 effort=str(payload.get("effort") or ""),
                 service_tier=str(payload.get("service_tier") or ""),
+                pane=str(payload.get("pane") or ""),
                 who=who,
             )
         return _chat_agent_fallback(node_ip, name, "set_model", payload, who=who)
@@ -2816,6 +2856,7 @@ def _orchestrator_execute(
                 node_ip,
                 name,
                 instructions=str(payload.get("instructions") or ""),
+                pane=str(payload.get("pane") or ""),
                 who=who,
             )
         return _chat_agent_fallback(node_ip, name, "compact", payload, who=who)
@@ -2828,12 +2869,19 @@ def _orchestrator_execute(
                 name,
                 str(payload.get("text") or ""),
                 interrupt=bool(payload.get("interrupt", False)),
+                attachments=payload.get("attachments"),
                 pane=str(payload.get("pane") or ""),
                 who=who,
             )
         if payload.get("interrupt"):
             try:
-                _call_supported(koreops.chat_cancel, node_ip, name, who=who)
+                _call_supported(
+                    koreops.chat_cancel,
+                    node_ip,
+                    name,
+                    pane=str(payload.get("pane") or ""),
+                    who=who,
+                )
                 time.sleep(0.35)
             except Exception:  # noqa: BLE001
                 pass
@@ -2842,6 +2890,7 @@ def _orchestrator_execute(
             node_ip,
             name,
             str(payload.get("text") or ""),
+            attachments=payload.get("attachments"),
             pane=str(payload.get("pane") or ""),
             who=who,
         )
@@ -2869,23 +2918,42 @@ _REMOTE_NO_PTY_OWN_BLOCK: dict[str, float] = {}
 _REMOTE_NO_PTY_OWN_BLOCK_TTL_S = 300.0
 
 
-def _is_known_tmux_session(node_ip: str, full_nm: str) -> bool:
-    """Fast check against the latest cached roster so `own_block` skips wasted `/runtime` RPCs on tmux."""
+def _is_session_native_pty(
+    node_ip: str,
+    full_nm: str,
+    *,
+    window: int | None = None,
+    pane: int | None = None,
+) -> bool | None:
+    """Return True if `(node_ip, full_nm)` is known `native-pty`, False if known `tmux`, None if unknown."""
+    if window is not None or pane is not None:
+        return False
     try:
-        roster = BROKER.latest_roster()
-        if not isinstance(roster, dict):
-            return False
-        for s in roster.get("sessions") or ():
-            if not isinstance(s, dict):
-                continue
-            if str(s.get("node_ip") or "") == node_ip and str(s.get("name") or "") == full_nm:
-                rt = str(s.get("runtime") or "").strip().lower()
-                if rt and rt != "native-pty":
-                    return True
-                return False
+        br = state_mod.bridge()
+        if node_ip == br._local_node_ip():
+            return bool(br._load_node_runtime().pty_has(full_nm))
     except Exception:  # noqa: BLE001
         pass
-    return False
+    try:
+        roster = BROKER.latest_roster()
+        if isinstance(roster, dict):
+            for s in roster.get("sessions") or ():
+                if not isinstance(s, dict):
+                    continue
+                if str(s.get("node_ip") or "") == node_ip and str(s.get("name") or "") == full_nm:
+                    rt = str(s.get("runtime") or "").strip().lower()
+                    if rt == "native-pty":
+                        return True
+                    if rt:
+                        return False
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _is_known_tmux_session(node_ip: str, full_nm: str) -> bool:
+    """Fast check against the latest cached roster so `own_block` skips wasted `/runtime` RPCs on tmux."""
+    return _is_session_native_pty(node_ip, full_nm) is False
 
 
 def _build_roster_snapshot(scan: str = "cluster", force: bool = False) -> dict:
@@ -2927,7 +2995,54 @@ _SEARCH_SKIP_DIRS = frozenset({
     ".git", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache",
     ".mypy_cache", ".ruff_cache", "dist", "build", ".next", ".turbo", ".cache",
     ".kore-uploads", "target", ".hg", ".svn",
+    ".ssh", ".kore", ".cc-bridge-dsh", ".gnupg", ".aws",
 })
+_SEARCH_SECRET_DIR_NAMES = frozenset({".ssh", ".kore", ".cc-bridge-dsh", ".gnupg", ".aws"})
+_SEARCH_SECRET_FILE_RE = re.compile(
+    r"^(id_(rsa|dsa|ecdsa|ed25519).*|.*\.pem|.*\.key|\.?[A-Za-z0-9_-]*\.token"
+    r"|\.netrc|\.git-credentials|\.pgpass)$"
+)
+
+
+def _search_deny_prefixes() -> tuple[list[str], set[str]]:
+    dirs: list[str] = []
+    for raw in (os.environ.get("KORE_FS_DENY") or "").split(os.pathsep):
+        p = raw.strip()
+        if p.startswith("/"):
+            dirs.append(os.path.normpath(p))
+            try:
+                dirs.append(os.path.realpath(p))
+            except OSError:
+                pass
+    files: set[str] = set()
+    for p in (os.environ.get("WB_TOKEN_FILE") or "", os.path.join(HERE, ".token")):
+        if p and p.startswith("/"):
+            files.add(os.path.normpath(p))
+            try:
+                files.add(os.path.realpath(p))
+            except OSError:
+                pass
+    return dirs, files
+
+
+def _search_path_denied(abs_path: str, deny_dirs: list[str], deny_files: set[str]) -> bool:
+    norm_p = os.path.normpath(abs_path)
+    cands = [norm_p]
+    try:
+        rp = os.path.realpath(norm_p)
+        if rp != norm_p:
+            cands.append(rp)
+    except OSError:
+        pass
+    for c in cands:
+        if any(part in _SEARCH_SECRET_DIR_NAMES for part in c.split("/")):
+            return True
+        if c in deny_files or _SEARCH_SECRET_FILE_RE.match(os.path.basename(c)):
+            return True
+        for d in deny_dirs:
+            if c == d or c.startswith(d.rstrip("/") + "/"):
+                return True
+    return False
 
 
 def _ingest_chat_response(node_ip: str, name: str, resp: dict | None) -> dict:
@@ -2987,6 +3102,7 @@ def _fs_search_files(node_ip: str, root: str, query: str, limit: int = 30) -> di
         return root_res
 
     clean_root = os.path.normpath(root)
+    deny_dirs, deny_files = _search_deny_prefixes()
     matches: list[tuple[int, str, dict]] = []
 
     def _score(rel_path: str, base: str) -> int | None:
@@ -3011,6 +3127,7 @@ def _fs_search_files(node_ip: str, root: str, query: str, limit: int = 30) -> di
     br = state_mod.bridge()
     is_local = node_ip == br._local_node_ip()
     if is_local and os.path.isdir(clean_root):
+        real_root = os.path.realpath(clean_root)
         deadline = time.monotonic() + 1.2
         scanned = 0
         queue_dirs: list[tuple[str, str, int]] = [(clean_root, "", 0)]
@@ -3023,12 +3140,24 @@ def _fs_search_files(node_ip: str, root: str, query: str, limit: int = 30) -> di
                         if scanned > 2500:
                             break
                         ename = entry.name
+                        if ename in _SEARCH_SECRET_DIR_NAMES:
+                            continue
                         if ename.startswith(".") and not q.startswith("."):
                             continue
+                        if _search_path_denied(entry.path, deny_dirs, deny_files):
+                            continue
                         try:
+                            is_link = entry.is_symlink()
                             is_dir = entry.is_dir(follow_symlinks=False)
                         except OSError:
                             continue
+                        if is_link:
+                            try:
+                                target_rp = os.path.realpath(entry.path)
+                                if os.path.commonpath([real_root, target_rp]) != real_root:
+                                    continue
+                            except (OSError, ValueError):
+                                continue
                         if is_dir and ename in _SEARCH_SKIP_DIRS:
                             continue
                         rel = f"{cur_rel}/{ename}" if cur_rel else ename
@@ -3057,12 +3186,14 @@ def _fs_search_files(node_ip: str, root: str, query: str, limit: int = 30) -> di
                 continue
             ename = str(e.get("name") or "")
             ekind = str(e.get("kind") or "file")
-            if not ename or (ename.startswith(".") and not q.startswith(".")):
+            if not ename or ename in _SEARCH_SECRET_DIR_NAMES or (ename.startswith(".") and not q.startswith(".")):
                 continue
             if ekind == "dir" and ename in _SEARCH_SKIP_DIRS:
                 continue
-            sc = _score(ename, ename)
             full_p = clean_root.rstrip("/") + "/" + ename
+            if _search_path_denied(full_p, deny_dirs, deny_files):
+                continue
+            sc = _score(ename, ename)
             if sc is not None:
                 matches.append((sc, ename, {"path": full_p, "rel": ename, "name": ename, "kind": ekind}))
             if ekind == "dir" and len(subdirs) < 12:
@@ -3078,7 +3209,10 @@ def _fs_search_files(node_ip: str, root: str, query: str, limit: int = 30) -> di
                         continue
                     ename = str(e.get("name") or "")
                     ekind = str(e.get("kind") or "file")
-                    if not ename or (ekind == "dir" and ename in _SEARCH_SKIP_DIRS):
+                    if not ename or ename in _SEARCH_SECRET_DIR_NAMES or (ekind == "dir" and ename in _SEARCH_SKIP_DIRS):
+                        continue
+                    cand_p = sub_abs + "/" + ename
+                    if _search_path_denied(cand_p, deny_dirs, deny_files):
                         continue
                     rel = f"{sd}/{ename}"
                     sc = _score(rel, ename)
@@ -3086,7 +3220,7 @@ def _fs_search_files(node_ip: str, root: str, query: str, limit: int = 30) -> di
                         matches.append((
                             sc,
                             rel,
-                            {"path": sub_abs + "/" + ename, "rel": rel, "name": ename, "kind": ekind},
+                            {"path": cand_p, "rel": rel, "name": ename, "kind": ekind},
                         ))
 
     # Prefer files over directories on equal score, then shorter paths
@@ -3094,14 +3228,81 @@ def _fs_search_files(node_ip: str, root: str, query: str, limit: int = 30) -> di
     return {"ok": True, "node_ip": node_ip, "root": clean_root, "items": [m[2] for m in matches[:lim]]}
 
 
+def _refresh_reverse_node_registration(info: dict, *, check_policy: bool = True) -> bool:
+    """Refresh one live reverse-WS node's `agents.json` record (`last_seen` + `sessions`).
+
+    Returns True iff node membership/sessions changed.
+    """
+    nip = str(info.get("node_ip") or "").strip()
+    if not _IP_RE.match(nip):
+        return False
+    if check_policy:
+        node_refuse = _enforce_device_policy("agent", node_ip=nip)
+        if node_refuse:
+            hub_r = _get_reverse_hub()
+            if hub_r is not None:
+                conn_r = hub_r.get(nip)
+                if conn_r is not None:
+                    try:
+                        conn_r.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+            return False
+    _rec_reg, changed_reg = _agents_register_with_diff(
+        nip,
+        f"reverse://{nip}",
+        info.get("sessions") if isinstance(info.get("sessions"), list) else [],
+        {
+            "reachable": True,
+            "reach_error": "",
+            "reverse": True,
+            "hostname": str(info.get("hostname") or "")[:64],
+            "server_id": str(info.get("server_id") or "")[:64],
+            "pid": info.get("pid"),
+            "started_at": info.get("started_at"),
+        },
+    )
+    if changed_reg:
+        if hasattr(koreops, "invalidate_alive_cache"):
+            koreops.invalidate_alive_cache()
+        _trigger_roster_broadcast(delay_s=0.0, force=True)
+    return changed_reg
+
+
+def _refresh_all_reverse_nodes() -> int:
+    """Refresh `agents.json` (`last_seen` + `sessions`) for every live reverse-WS connection."""
+    hub = _get_reverse_hub()
+    if hub is None:
+        return 0
+    count = 0
+    for rec in hub.list_nodes():
+        if isinstance(rec, dict) and rec.get("node_ip"):
+            try:
+                _refresh_reverse_node_registration(rec, check_policy=True)
+                count += 1
+            except Exception:  # noqa: BLE001
+                continue
+    return count
+
+
 def _background_supervisor_loop() -> None:
     """Background daemon that dispatches pending queued messages when sessions become idle,
-    broadcasts live cluster roster projections over WS, and evaluates offline notifications."""
+    keeps live reverse-WS nodes fresh in agents.json, broadcasts live cluster roster
+    projections over WS, and evaluates offline notifications."""
     last_roster_push = 0.0
     last_notify_poll = 0.0
+    last_reverse_refresh = 0.0
     cursors: dict[str, tuple[int, int, int]] = {}  # session_key -> (offset, inode, after_seq)
     while True:
         time.sleep(1.5)
+        # 0) Keep live reverse-WS client nodes fresh in agents.json every ~10s (< KORE_AGENT_TTL 45s)
+        now_rev = time.monotonic()
+        if now_rev - last_reverse_refresh >= 10.0:
+            last_reverse_refresh = now_rev
+            try:
+                _refresh_all_reverse_nodes()
+            except Exception:  # noqa: BLE001
+                pass
         # 1) Auto-dispatch server-side queued messages via Orchestrator when target session settles
         try:
             pending_sessions = EVENT_STORE.list_sessions_with_pending_queue()
@@ -3522,7 +3723,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 endpoint_filter=one("endpoint", ""),
             ))
         elif path == "/api/kore/ports":
-            self._json(200, _list_ports_for_node(one("node_ip") or one("node")))
+            try:
+                self._json(200, _list_ports_for_node(one("node_ip") or one("node")))
+            except koreops.KoreOpsError as exc:
+                self._json(403, {"ok": False, "refused": str(exc)})
         elif path == "/api/kore/layout":
             prof = one("profile", "default") or "default"
             lay = EVENT_STORE.get_layout(prof)
@@ -4209,6 +4413,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         child.kill()
                     except OSError:
                         pass
+                    try:
+                        child.wait(timeout=2.0)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                try:
+                    if child.stdout is not None:
+                        child.stdout.close()
+                except (OSError, ValueError):
+                    pass
             with _stream_mu:
                 _streams_open -= 1
 
@@ -4273,43 +4486,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if _handle_agent_ws_upgrade is not None:
             def _on_reg(info: dict) -> None:
-                nip = str(info.get("node_ip") or "")
-                if _IP_RE.match(nip):
-                    node_refuse = _enforce_device_policy("agent", node_ip=nip)
-                    if node_refuse:
-                        hub_r = _get_reverse_hub()
-                        if hub_r is not None:
-                            conn_r = hub_r.get(nip)
-                            if conn_r is not None:
-                                try:
-                                    conn_r.close()
-                                except Exception:  # noqa: BLE001
-                                    pass
-                        return
-                    _rec_reg, changed_reg = _agents_register_with_diff(
-                        nip,
-                        f"reverse://{nip}",
-                        info.get("sessions") if isinstance(info.get("sessions"), list) else [],
-                        {
-                            "reachable": True,
-                            "reach_error": "",
-                            "reverse": True,
-                            "hostname": str(info.get("hostname") or "")[:64],
-                            "server_id": str(info.get("server_id") or "")[:64],
-                            "pid": info.get("pid"),
-                            "started_at": info.get("started_at"),
-                        },
-                    )
-                    if changed_reg:
-                        if hasattr(koreops, "invalidate_alive_cache"):
-                            koreops.invalidate_alive_cache()
-                        _trigger_roster_broadcast(delay_s=0.0, force=True)
+                _refresh_reverse_node_registration(info, check_policy=True)
 
-            _handle_agent_ws_upgrade(
+            _call_supported(
+                _handle_agent_ws_upgrade,
                 self,
                 expected_token=KORE_AGENT_TOKEN,
                 hub=_get_reverse_hub(),
                 on_register=_on_reg,
+                on_heartbeat=_on_reg,
             )
             return
         hdr = self.headers.get("Authorization", "")
@@ -4704,12 +4889,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     pass
                 raise koreops.KoreOpsError(reason)
 
-            if not pol.get("enabled", True):
-                _refuse_direct("refused: kore operations are disabled in the allowlist")
+            try:
+                koreops.validate_node_gate(pol, nip_i, require_routable=False)
+            except koreops.KoreOpsError as exc:
+                _refuse_direct(str(exc))
             if not (pol.get("verbs") or {}).get("input", False):
                 _refuse_direct("refused: verb 'input' is disabled in the allowlist")
-            if nip_i in (pol.get("deny_nodes") or []):
-                _refuse_direct(f"refused: {nip_i} is in deny_nodes (a node this board must never drive)")
             if not koreops.NAME_RE.match(nm_i or ""):
                 _refuse_direct(f"refused: session name {nm_i!r} must match {koreops.NAME_RE.pattern}")
             full_nm = koreops.full_name(nm_i)
@@ -4718,15 +4903,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     f"refused: {full_nm!r} is in protected_sessions — somebody is working "
                     f"in it, so input from this workbench is never allowed (reads still are)"
                 )
-            allowed = pol.get("nodes") or []
-            if "*" not in allowed and nip_i not in allowed:
-                _refuse_direct(f"refused: {nip_i} is not in kore.nodes. allowed: {', '.join(allowed)}")
             max_cp = int(pol.get("max_input_codepoints", 4096))
             if cp_count > max_cp:
                 _refuse_direct(f"refused: input batch has {cp_count} codepoints (max {max_cp})")
+            try:
+                koreops.validate_node_gate(pol, nip_i, require_routable=True)
+            except koreops.KoreOpsError as exc:
+                _refuse_direct(str(exc))
 
             skey_i = f"{nip_i}/{full_nm}"
-            if koreops._dedup_is_seen(cid_i, skey_i, cseq_i):
+            if koreops._dedup_try_reserve(cid_i, skey_i, cseq_i):
                 return {
                     "ok": True,
                     "dedup": True,
@@ -4735,26 +4921,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "node_ip": nip_i,
                     "name": full_nm,
                 }
-            ok_r, recent_r = koreops._input_rate_ok(int(pol.get("max_input_per_minute", 2400)))
-            if not ok_r:
-                _refuse_direct(
-                    f"refused: input rate limit — {recent_r} keystroke batches in the last 60s"
-                )
-            if not raw_b and not submit_i:
-                return {"ok": True, "dedup": False, "sent_bytes": 0, "node_ip": nip_i, "name": full_nm}
+            committed_direct = False
             try:
-                from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
-                ncli = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir(), auto_start=False)
-                written = ncli.write_atomic(
-                    full_nm,
-                    raw_b,
-                    submit=bool(submit_i),
-                    bracketed_paste=False,
-                )
-            except Exception:  # noqa: BLE001
-                return None
+                ok_r, recent_r = koreops._input_rate_ok(int(pol.get("max_input_per_minute", 2400)))
+                if not ok_r:
+                    _refuse_direct(
+                        f"refused: input rate limit — {recent_r} keystroke batches in the last 60s"
+                    )
+                if not raw_b and not submit_i:
+                    koreops._dedup_commit(cid_i, skey_i, cseq_i)
+                    committed_direct = True
+                    return {"ok": True, "dedup": False, "sent_bytes": 0, "node_ip": nip_i, "name": full_nm}
+                try:
+                    from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
+                    ncli = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir(), auto_start=False)
+                    written = ncli.write_atomic(
+                        full_nm,
+                        raw_b,
+                        submit=bool(submit_i),
+                        bracketed_paste=False,
+                    )
+                except Exception:  # noqa: BLE001
+                    return None
 
-            koreops._dedup_record(cid_i, skey_i, cseq_i)
+                koreops._dedup_commit(cid_i, skey_i, cseq_i)
+                committed_direct = True
+            finally:
+                if not committed_direct:
+                    koreops._dedup_release(cid_i, skey_i, cseq_i)
 
             audit_rec = {
                 **base_audit,
@@ -5147,45 +5341,59 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         hit, chunks, base_val, cols, rows = TERM_RESUME_BUFFERS.resume_seq(skey, seq)
                     head_seq = TERM_RESUME_BUFFERS.head_seq(skey)
 
-                    # Always check local PtyDaemon for offline delta emitted while 0 WS clients were attached!
+                    # Check authoritative PtyDaemon for offline delta emitted while 0 WS clients were attached
+                    # (routed by actual runtime `is_native_pty`, both local and remote!).
+                    req_rt_pty = _is_session_native_pty(
+                        nip,
+                        full_nm,
+                        window=(sub_rec.get("window") if sub_rec else None),
+                        pane=(sub_rec.get("pane") if sub_rec else None),
+                    )
                     pty_gap = False
                     pty_base = base_val
-                    if not by_bytes and seq > 0:
+                    if not by_bytes and seq > 0 and req_rt_pty is True:
                         try:
                             br_r = state_mod.bridge()
-                            if nip == br_r._local_node_ip() and br_r._load_node_runtime().pty_has(full_nm):
+                            ask_after = max(seq, head_seq) if hit else seq
+                            ev_res = None
+                            if nip == br_r._local_node_ip():
                                 from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
                                 ncli = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir(), auto_start=False)
-                                ask_after = max(seq, head_seq) if hit else seq
                                 ev_res = ncli.events_since(full_nm, since_seq=ask_after)
-                                if isinstance(ev_res, dict) and ev_res.get("ok"):
-                                    if ev_res.get("seq_gap") or ev_res.get("truncated"):
-                                        pty_gap = True
-                                        pty_base = int(ev_res.get("base_seq") or base_val or 0)
-                                        hit = False
-                                    else:
-                                        evs = ev_res.get("events") or []
-                                        for ev in evs:
-                                            if not isinstance(ev, dict):
-                                                continue
-                                            if ev.get("type") in ("output", "data", None):
-                                                b64_ev = ev.get("b64") or ev.get("data_b64") or ""
-                                                if b64_ev:
-                                                    raw_ev = base64.b64decode(b64_ev)
-                                                elif isinstance(ev.get("data"), str):
-                                                    raw_ev = ev["data"].encode("utf-8", "replace")
-                                                else:
-                                                    raw_ev = b""
-                                                ev_seq = int(ev.get("seq") or 0)
-                                                if raw_ev and ev_seq > ask_after:
-                                                    rec_s = TERM_RESUME_BUFFERS.record(
-                                                        skey, ev_seq, raw_ev, cols=cols, rows=rows
-                                                    )
-                                                    chunks.append((rec_s, raw_ev))
-                                                    head_seq = max(head_seq, rec_s)
-                                        if not hit and not pty_gap:
-                                            hit = True
-                                            head_seq = max(head_seq, int(ev_res.get("head_seq") or ev_res.get("last_seq") or seq))
+                            else:
+                                ev_res = br_r.node_runtime_call(
+                                    nip,
+                                    "pty_events_since",
+                                    {"session": full_nm, "since_seq": ask_after},
+                                )
+                            if isinstance(ev_res, dict) and ev_res.get("ok"):
+                                if ev_res.get("seq_gap") or ev_res.get("truncated"):
+                                    pty_gap = True
+                                    pty_base = int(ev_res.get("base_seq") or base_val or 0)
+                                    hit = False
+                                else:
+                                    evs = ev_res.get("events") or []
+                                    for ev in evs:
+                                        if not isinstance(ev, dict):
+                                            continue
+                                        if ev.get("type") in ("output", "data", None):
+                                            b64_ev = ev.get("b64") or ev.get("data_b64") or ""
+                                            if b64_ev:
+                                                raw_ev = base64.b64decode(b64_ev)
+                                            elif isinstance(ev.get("data"), str):
+                                                raw_ev = ev["data"].encode("utf-8", "replace")
+                                            else:
+                                                raw_ev = b""
+                                            ev_seq = int(ev.get("seq") or 0)
+                                            if raw_ev and ev_seq > ask_after:
+                                                rec_s = TERM_RESUME_BUFFERS.record(
+                                                    skey, ev_seq, raw_ev, cols=cols, rows=rows
+                                                )
+                                                chunks.append((rec_s, raw_ev))
+                                                head_seq = max(head_seq, rec_s)
+                                    if not hit and not pty_gap:
+                                        hit = True
+                                        head_seq = max(head_seq, int(ev_res.get("head_seq") or ev_res.get("last_seq") or seq))
                         except Exception:  # noqa: BLE001
                             pass
 
@@ -5209,29 +5417,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         # Follow with real viewport-first snapshot (preserving scrollback + mode_bits bit 5)
                         vp = b""
                         sb = b""
-                        cx, cy, mode_bits = 0, 0, 0x02
+                        cx, cy, mode_bits = 0, 0, 0x22
                         got_pty_snap = False
-                        try:
-                            br_s = state_mod.bridge()
-                            if nip == br_s._local_node_ip() and br_s._load_node_runtime().pty_has(full_nm):
-                                from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
-                                ncli = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir(), auto_start=False)
-                                if hasattr(ncli, "snapshot"):
-                                    s_res = ncli.snapshot(full_nm)
-                                    if isinstance(s_res, dict) and s_res.get("ok"):
-                                        vp_b64 = s_res.get("viewport_b64") or ""
-                                        sb_b64 = s_res.get("scrollback_b64") or ""
-                                        vp = base64.b64decode(vp_b64) if vp_b64 else str(s_res.get("viewport") or "").encode("utf-8")
-                                        sb = base64.b64decode(sb_b64) if sb_b64 else str(s_res.get("scrollback") or "").encode("utf-8")
-                                        cols = int(s_res.get("cols") or cols or 120)
-                                        rows = int(s_res.get("rows") or rows or 36)
-                                        cx = int(s_res.get("cx") or s_res.get("cursor_x") or 0)
-                                        cy = int(s_res.get("cy") or s_res.get("cursor_y") or 0)
-                                        mode_bits = int(s_res.get("mode_bits") if s_res.get("mode_bits") is not None else 0x22)
-                                        head_seq = max(head_seq, int(s_res.get("seq") or s_res.get("last_seq") or 0))
-                                        got_pty_snap = True
-                        except Exception:  # noqa: BLE001
-                            got_pty_snap = False
+                        if req_rt_pty is True:
+                            try:
+                                br_s = state_mod.bridge()
+                                s_res = None
+                                if nip == br_s._local_node_ip():
+                                    from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
+                                    ncli = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir(), auto_start=False)
+                                    if hasattr(ncli, "snapshot"):
+                                        s_res = ncli.snapshot(full_nm)
+                                else:
+                                    s_res = br_s.node_runtime_call(nip, "pty_snapshot", {"session": full_nm})
+                                if isinstance(s_res, dict) and s_res.get("ok"):
+                                    vp_b64 = s_res.get("viewport_b64") or ""
+                                    sb_b64 = s_res.get("scrollback_b64") or ""
+                                    vp = base64.b64decode(vp_b64) if vp_b64 else str(s_res.get("viewport") or "").encode("utf-8")
+                                    sb = base64.b64decode(sb_b64) if sb_b64 else str(s_res.get("scrollback") or "").encode("utf-8")
+                                    cols = int(s_res.get("cols") or cols or 120)
+                                    rows = int(s_res.get("rows") or rows or 36)
+                                    cx = int(s_res.get("cx") or s_res.get("cursor_x") or 0)
+                                    cy = int(s_res.get("cy") or s_res.get("cursor_y") or 0)
+                                    mode_bits = int(s_res.get("mode_bits") if s_res.get("mode_bits") is not None else 0x22)
+                                    head_seq = max(head_seq, int(s_res.get("seq") or s_res.get("last_seq") or 0))
+                                    got_pty_snap = True
+                            except Exception:  # noqa: BLE001
+                                got_pty_snap = False
                         if not got_pty_snap:
                             try:
                                 r = koreops.read_verb("read", nip, nm, who=self._who(), lines=400, ansi=True, screen=False)
@@ -5240,8 +5452,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                     rows = int(r.get("rows") or rows or 36)
                                     cx = int(r.get("cursor_x") or 0)
                                     cy = int(r.get("cursor_y") or 0)
-                                    vp = _format_tmux_viewport_snapshot(str(r.get("output") or ""), cx, cy)
-                                    mode_bits = (0x01 if r.get("alt") else 0) | (0x02 if r.get("cursor_vis", True) else 0)
+                                    is_alt = bool(r.get("alt"))
+                                    c_vis = bool(r.get("cursor_vis", True))
+                                    vp = _format_tmux_viewport_snapshot(
+                                        str(r.get("output") or ""),
+                                        cx,
+                                        cy,
+                                        alt=is_alt,
+                                        cursor_vis=c_vis,
+                                    )
+                                    mode_bits = (0x01 if is_alt else 0x20) | (0x02 if c_vis else 0)
                             except Exception:  # noqa: BLE001
                                 pass
                         snap_pl = encode_snapshot(cols, rows, cx, cy, mode_bits, vp, sb, compress=ctx.zlib)
@@ -5436,21 +5656,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                     return
                                 full_o = koreops.full_name(nm_o)
                                 pol_o = koreops.policy()
-                                if not pol_o.get("enabled", True):
-                                    send_json({"t": "err", "error": "refused: kore operations are disabled in the allowlist"}, priority=PRIO_CRITICAL)
+                                try:
+                                    koreops.validate_node_gate(pol_o, nip_o, require_routable=False)
+                                except koreops.KoreOpsError as exc:
+                                    send_json({"t": "err", "error": str(exc)}, priority=PRIO_CRITICAL)
                                     return
                                 if not (pol_o.get("verbs") or {}).get("resize", False):
                                     send_json({"t": "err", "error": "refused: verb 'resize' is disabled in the allowlist"}, priority=PRIO_CRITICAL)
                                     return
-                                if not _IP_RE.match(nip_o) or nip_o in (pol_o.get("deny_nodes") or []):
-                                    send_json({"t": "err", "error": f"refused: {nip_o} is in deny_nodes or invalid"}, priority=PRIO_CRITICAL)
-                                    return
                                 if full_o in (pol_o.get("protected_sessions") or []):
                                     send_json({"t": "err", "error": f"refused: {full_o!r} is in protected_sessions"}, priority=PRIO_CRITICAL)
                                     return
-                                allowed_o = pol_o.get("nodes") or []
-                                if "*" not in allowed_o and nip_o not in allowed_o:
-                                    send_json({"t": "err", "error": f"refused: {nip_o} is not in kore.nodes"}, priority=PRIO_CRITICAL)
+                                try:
+                                    koreops.validate_node_gate(pol_o, nip_o, require_routable=True)
+                                except koreops.KoreOpsError as exc:
+                                    send_json({"t": "err", "error": str(exc)}, priority=PRIO_CRITICAL)
+                                    return
+                                ok_rz, recent_rz = koreops._resize_rate_ok(int(pol_o.get("max_resize_per_minute", 240)))
+                                if not ok_rz:
+                                    send_json({"t": "err", "error": f"refused: resize rate limit — {recent_rz} resizes in the last 60s"}, priority=PRIO_CRITICAL)
                                     return
                                 skey_o = f"{nip_o}/{full_o}"
                                 act_o = str(msg_o.get("action") or "request").strip().lower()
@@ -5478,7 +5702,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                         if nip_o == br_o._local_node_ip():
                                             if br_o._load_node_runtime().pty_has(full_o):
                                                 from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
-                                                ncli = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir())
+                                                ncli = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir(), auto_start=False)
                                                 ncli.own_block(
                                                     full_o,
                                                     client_id=cid_o,
@@ -5567,7 +5791,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                             "error": str(exc),
                                         }, priority=PRIO_CRITICAL)
                                 elif act_u == "restore":
-                                    UNDO_MANAGER.restore(str(msg_u.get("undo_id") or ""))
+                                    try:
+                                        UNDO_MANAGER.restore(str(msg_u.get("undo_id") or ""))
+                                    except koreops.KoreOpsError as exc:
+                                        send_json({"t": "err", "error": str(exc)}, priority=PRIO_CRITICAL)
 
                             try:
                                 _WS_RPC_POOL.submit(_run_undo_close, dict(m), self._who())
@@ -5817,10 +6044,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 child.kill()
             except OSError:
                 pass
+            try:
+                child.wait(timeout=2.0)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
         try:
             if child.stdout is not None:
                 child.stdout.close()
-        except OSError:
+        except (OSError, ValueError):
             pass
 
     def _ws_sub(
@@ -5859,6 +6090,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         local_seq = max(0, int(since_seq or 0))
         cur_cols, cur_rows = 120, 36
         resume_ev = sub_rec.get("resume_ev") if isinstance(sub_rec, dict) else None
+        recovery_mu = threading.RLock()
+        snap_seq_captured = 0
+        snap_seq_known = False
 
         def _send_bin(
             ftype: int,
@@ -5887,30 +6121,44 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return False
             if not raw_bytes:
                 return True
-            eff_seq = TERM_RESUME_BUFFERS.record(
-                skey,
-                int(seq_hint) if (seq_hint is not None and int(seq_hint) > 0) else 0,
-                raw_bytes,
-                cols=cur_cols,
-                rows=cur_rows,
-            )
-            local_seq = eff_seq
-            if use_bin:
-                # Slice to <= 64 KiB chunks so P0/P1 frames interleave cleanly in WsOutbox
+            with recovery_mu:
+                if stop.is_set():
+                    return False
+                if not is_snapshot and seq_hint is not None:
+                    sh_i = int(seq_hint)
+                    if 0 < sh_i <= snap_seq_captured:
+                        return True
+                eff_seq = TERM_RESUME_BUFFERS.record(
+                    skey,
+                    int(seq_hint) if (seq_hint is not None and int(seq_hint) > 0) else 0,
+                    raw_bytes,
+                    cols=cur_cols,
+                    rows=cur_rows,
+                )
+                local_seq = max(local_seq, eff_seq)
                 chunk_max = 65536
-                if len(raw_bytes) <= chunk_max:
-                    return _send_bin(FTYPE_TERM_DATA, eff_seq, raw_bytes, is_snapshot=is_snapshot)
+                if use_bin:
+                    # Slice to <= 64 KiB chunks so P0/P1 frames interleave cleanly in WsOutbox
+                    if len(raw_bytes) <= chunk_max:
+                        return _send_bin(FTYPE_TERM_DATA, eff_seq, raw_bytes, is_snapshot=is_snapshot)
+                    for off in range(0, len(raw_bytes), chunk_max):
+                        if not _send_bin(FTYPE_TERM_DATA, eff_seq, raw_bytes[off:off + chunk_max], is_snapshot=is_snapshot):
+                            return False
+                    return True
+                # Slice v2 JSON `out` payloads to <= 64 KiB raw so P0/P1 frames interleave cleanly
                 for off in range(0, len(raw_bytes), chunk_max):
-                    if not _send_bin(FTYPE_TERM_DATA, eff_seq, raw_bytes[off:off + chunk_max], is_snapshot=is_snapshot):
+                    part = raw_bytes[off:off + chunk_max]
+                    b64_part = base64.b64encode(part).decode("ascii")
+                    if outbox is not None:
+                        payload_j = json.dumps(
+                            {"t": "out", "id": sid, "b64": b64_part},
+                            ensure_ascii=False,
+                        ).encode("utf-8")
+                        if not outbox.enqueue_term(sid, payload_j, opcode=0x1, is_snapshot=is_snapshot):
+                            return False
+                    elif not send_json({"t": "out", "id": sid, "b64": b64_part}):
                         return False
                 return True
-            if outbox is not None:
-                payload_j = json.dumps(
-                    {"t": "out", "id": sid, "b64": base64.b64encode(raw_bytes).decode("ascii")},
-                    ensure_ascii=False,
-                ).encode("utf-8")
-                return outbox.enqueue_term(sid, payload_j, opcode=0x1, is_snapshot=is_snapshot)
-            return bool(send_json({"t": "out", "id": sid, "b64": base64.b64encode(raw_bytes).decode("ascii")}))
 
         def _emit_geom(cols: int, rows: int, *, initial: bool = False) -> bool:
             nonlocal cur_cols, cur_rows
@@ -5944,12 +6192,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             hub = _get_reverse_hub()
             is_reverse = bool(hub is not None and hub.has_node(node_ip))
+            rt_is_pty = True if inproc else _is_session_native_pty(node_ip, full, window=window, pane=pane)
+            is_native_pty = bool(rt_is_pty is True)
             resumed_from_buf = False
             snapshot_sent = False
-            snap_seq_captured = 0
             effective_since = max(0, int(since_seq or 0))
             if use_bin and since_seq > 0:
-                if not inproc and not is_reverse:
+                if rt_is_pty is False or (not is_native_pty and not is_reverse):
                     # tmux PaneTap does NOT honor since_seq from an authoritative byte ring:
                     # NEVER emit a false RESUME_ACK (which causes PaneTap._paint(hist=True) to
                     # append 2000 duplicate lines!). Signal SEQ_GAP so client resets cleanly once.
@@ -5978,43 +6227,60 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
             def _fetch_pty_snapshot(*, recovery: bool = False) -> dict | None:
                 try:
-                    from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
-                    ncli = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir(), auto_start=False)
-                    if recovery and hasattr(ncli, "recovery_snapshot"):
-                        s_res = ncli.recovery_snapshot(full)
+                    if inproc:
+                        from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
+                        ncli = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir(), auto_start=False)
+                        if recovery and hasattr(ncli, "recovery_snapshot"):
+                            s_res = ncli.recovery_snapshot(full)
+                            if isinstance(s_res, dict) and s_res.get("ok"):
+                                return s_res
+                        if hasattr(ncli, "snapshot"):
+                            s_res = ncli.snapshot(full)
+                            if isinstance(s_res, dict) and s_res.get("ok"):
+                                return s_res
+                    elif is_native_pty:
+                        br_sp = state_mod.bridge()
+                        op_sp = "pty_recovery_snapshot" if recovery else "pty_snapshot"
+                        s_res = br_sp.node_runtime_call(node_ip, op_sp, {"session": full})
                         if isinstance(s_res, dict) and s_res.get("ok"):
                             return s_res
-                    if hasattr(ncli, "snapshot"):
-                        s_res = ncli.snapshot(full)
-                        if isinstance(s_res, dict) and s_res.get("ok"):
-                            return s_res
+                        if recovery:
+                            s_res = br_sp.node_runtime_call(node_ip, "pty_snapshot", {"session": full})
+                            if isinstance(s_res, dict) and s_res.get("ok"):
+                                return s_res
                 except Exception:  # noqa: BLE001
                     pass
                 return None
 
             def _emit_pty_snapshot_res(s_res: dict) -> tuple[bool, int]:
-                nonlocal cur_cols, cur_rows, local_seq, snapshot_sent, effective_since, snap_seq_captured
-                vp_b64 = s_res.get("viewport_b64") or ""
-                sb_b64 = s_res.get("scrollback_b64") or ""
-                vp_b = base64.b64decode(vp_b64) if vp_b64 else str(s_res.get("viewport") or "").encode("utf-8")
-                sb_b = base64.b64decode(sb_b64) if sb_b64 else str(s_res.get("scrollback") or "").encode("utf-8")
-                cur_cols = int(s_res.get("cols") or cur_cols)
-                cur_rows = int(s_res.get("rows") or cur_rows)
-                cx_i = int(s_res.get("cx") or s_res.get("cursor_x") or 0)
-                cy_i = int(s_res.get("cy") or s_res.get("cursor_y") or 0)
-                m_bits = int(s_res.get("mode_bits") if s_res.get("mode_bits") is not None else 0x22)
-                snap_seq = int(s_res.get("seq") or s_res.get("last_seq") or 0)
-                if snap_seq > 0:
-                    local_seq = max(local_seq, snap_seq)
-                    effective_since = max(effective_since, snap_seq)
-                    snap_seq_captured = max(snap_seq_captured, snap_seq)
-                snap_pl = encode_snapshot(
-                    cur_cols, cur_rows, cx_i, cy_i, m_bits, vp_b, sb_b, compress=zlib_on,
-                )
-                if not _send_bin(FTYPE_TERM_SNAPSHOT, local_seq, snap_pl, is_snapshot=True):
-                    return False, snap_seq
-                snapshot_sent = True
-                return True, snap_seq
+                nonlocal cur_cols, cur_rows, local_seq, snapshot_sent, effective_since
+                nonlocal snap_seq_captured, snap_seq_known
+                with recovery_mu:
+                    vp_b64 = s_res.get("viewport_b64") or ""
+                    sb_b64 = s_res.get("scrollback_b64") or ""
+                    vp_b = base64.b64decode(vp_b64) if vp_b64 else str(s_res.get("viewport") or "").encode("utf-8")
+                    sb_b = base64.b64decode(sb_b64) if sb_b64 else str(s_res.get("scrollback") or "").encode("utf-8")
+                    cur_cols = int(s_res.get("cols") or cur_cols)
+                    cur_rows = int(s_res.get("rows") or cur_rows)
+                    cx_i = int(s_res.get("cx") or s_res.get("cursor_x") or 0)
+                    cy_i = int(s_res.get("cy") or s_res.get("cursor_y") or 0)
+                    m_bits = int(s_res.get("mode_bits") if s_res.get("mode_bits") is not None else 0x22)
+                    has_seq = (s_res.get("seq") is not None or s_res.get("last_seq") is not None)
+                    raw_seq = s_res.get("seq") if s_res.get("seq") is not None else s_res.get("last_seq")
+                    snap_seq = int(raw_seq or 0)
+                    if has_seq:
+                        snap_seq_known = True
+                        if snap_seq > 0:
+                            local_seq = max(local_seq, snap_seq)
+                            effective_since = max(effective_since, snap_seq)
+                            snap_seq_captured = max(snap_seq_captured, snap_seq)
+                    snap_pl = encode_snapshot(
+                        cur_cols, cur_rows, cx_i, cy_i, m_bits, vp_b, sb_b, compress=zlib_on,
+                    )
+                    if not _send_bin(FTYPE_TERM_SNAPSHOT, local_seq, snap_pl, is_snapshot=True):
+                        return False, snap_seq
+                    snapshot_sent = True
+                    return True, snap_seq
 
             def _drain_inproc_up_to(seq_floor: int) -> None:
                 if inproc_tap is not None and int(seq_floor or 0) > 0:
@@ -6033,8 +6299,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     _drain_inproc_up_to(seq_s)
                 return ok_s
 
-            recovery_mu = threading.Lock()
-
             def _maybe_emit_recovery_paint(*, for_inproc: bool) -> bool:
                 """Emit atomic viewport-only `recovery_paint` without wiping client scrollback."""
                 nonlocal cur_cols, cur_rows
@@ -6043,27 +6307,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 with recovery_mu:
                     if stop.is_set() or not outbox.is_recovery_ready(sid):
                         return not stop.is_set()
-                    if for_inproc:
+                    if for_inproc or is_native_pty:
                         s_res = _fetch_pty_snapshot(recovery=True)
                         if s_res is None:
-                            return True
-                        # Wait for parser ground state when PtyDaemon VtEngine reports it
-                        if s_res.get("ground_state") is False:
-                            return True
-                        outbox.clear_recovery(sid)
-                        snap_seq = int(s_res.get("seq") or s_res.get("last_seq") or 0)
-                        if use_bin:
-                            ok_s, seq_s = _emit_pty_snapshot_res(s_res)
-                            if ok_s:
-                                _drain_inproc_up_to(seq_s or snap_seq)
-                            return ok_s
-                        vp_b64 = s_res.get("viewport_b64") or ""
-                        vp_b = base64.b64decode(vp_b64) if vp_b64 else str(s_res.get("viewport") or "").encode("utf-8")
-                        ok_e = _emit_data(b"\x1b[H\x1b[2J" + vp_b, seq_hint=snap_seq or None, is_snapshot=True)
-                        if ok_e:
-                            _drain_inproc_up_to(snap_seq)
-                        return ok_e
-                    outbox.clear_recovery(sid)
+                            if for_inproc:
+                                return True
+                        else:
+                            # Wait for parser ground state when PtyDaemon VtEngine reports it
+                            if s_res.get("ground_state") is False:
+                                return True
+                            snap_seq = int(s_res.get("seq") or s_res.get("last_seq") or 0)
+                            if use_bin:
+                                ok_s, seq_s = _emit_pty_snapshot_res(s_res)
+                                if ok_s:
+                                    outbox.clear_recovery(sid)
+                                    _drain_inproc_up_to(seq_s or snap_seq)
+                                return ok_s
+                            vp_b64 = s_res.get("viewport_b64") or ""
+                            vp_b = base64.b64decode(vp_b64) if vp_b64 else str(s_res.get("viewport") or "").encode("utf-8")
+                            ok_e = _emit_data(b"\x1b[H\x1b[2J" + vp_b, seq_hint=snap_seq or None, is_snapshot=True)
+                            if ok_e:
+                                outbox.clear_recovery(sid)
+                                _drain_inproc_up_to(snap_seq)
+                            return ok_e
                     try:
                         r = koreops.read_verb("read", node_ip, name, who=self._who(),
                                               lines=400, ansi=True, screen=True, window=window, pane=pane)
@@ -6072,18 +6338,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             cur_rows = int(r.get("rows") or cur_rows)
                             cx_r = int(r.get("cursor_x") or 0)
                             cy_r = int(r.get("cursor_y") or 0)
-                            vp_bytes = _format_tmux_viewport_snapshot(str(r.get("output") or ""), cx_r, cy_r)
+                            is_alt_r = bool(r.get("alt"))
+                            c_vis_r = bool(r.get("cursor_vis", True))
+                            vp_bytes = _format_tmux_viewport_snapshot(
+                                str(r.get("output") or ""),
+                                cx_r,
+                                cy_r,
+                                alt=is_alt_r,
+                                cursor_vis=c_vis_r,
+                            )
                             if use_bin:
-                                m_bits = (0x01 if r.get("alt") else 0) | (0x02 if r.get("cursor_vis", True) else 0)
-                                if not r.get("alt"):
-                                    m_bits |= 0x20
+                                m_bits = (0x01 if is_alt_r else 0x20) | (0x02 if c_vis_r else 0)
                                 snap_pl = encode_snapshot(
                                     cur_cols, cur_rows,
                                     cx_r, cy_r,
                                     m_bits, vp_bytes, b"", compress=zlib_on,
                                 )
-                                return _send_bin(FTYPE_TERM_SNAPSHOT, local_seq, snap_pl, is_snapshot=True)
-                            return _emit_data(vp_bytes, is_snapshot=True)
+                                ok_sent = _send_bin(FTYPE_TERM_SNAPSHOT, local_seq, snap_pl, is_snapshot=True)
+                            else:
+                                ok_sent = _emit_data(vp_bytes, is_snapshot=True)
+                            if ok_sent:
+                                outbox.clear_recovery(sid)
+                            return ok_sent
                     except Exception:  # noqa: BLE001
                         pass
                     return True
@@ -6174,14 +6450,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             return
                         # Emit post-snapshot delta seamlessly:
                         # - Reconnect (since_seq > 0, no gap): emit PtyDaemon replayed delta
-                        # - Fresh attach with snapshot (snap_seq_captured > 0): emit exact delta produced
-                        #   between snapshot(T1) and tap.start(since_seq=snap_seq)(T2) (ZERO byte loss!)
+                        # - Fresh attach with snapshot (snap_seq_known, incl. seq == 0 on brand-new PTY!):
+                        #   emit exact delta produced between snapshot(T1) and tap.start(T2) (ZERO byte loss!)
                         # - Fresh attach without snapshot: emit full initial paint
                         paint_b = bytes(res.get("paint") or b"")
                         if paint_b and (
                             (since_seq > 0 and not had_gap)
                             or not snapshot_sent
-                            or (snapshot_sent and snap_seq_captured > 0 and not had_gap)
+                            or (snapshot_sent and snap_seq_known and not had_gap)
                         ):
                             if not _emit_data(paint_b, seq_hint=res.get("seq") or None):
                                 return
@@ -6191,19 +6467,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             if not _maybe_emit_recovery_paint(for_inproc=True):
                                 break
                             got = inproc_tap.pull(0.3)
+                            did_drop_snap = False
                             if got.get("seq_gap"):
                                 g = got["seq_gap"] if isinstance(got["seq_gap"], dict) else {}
                                 if not _emit_seq_gap(int(g.get("base_seq") or 0), int(g.get("requested_seq") or since_seq)):
                                     break
                                 if use_bin:
                                     _send_pty_snapshot_once()
+                            elif int(got.get("dropped") or 0) > 0:
+                                if not _emit_seq_gap(local_seq, local_seq, reason="inproc_ring_dropped"):
+                                    break
+                                if use_bin:
+                                    did_drop_snap = _send_pty_snapshot_once()
+                                else:
+                                    s_drop = _fetch_pty_snapshot()
+                                    if s_drop is not None:
+                                        vp_b64 = s_drop.get("viewport_b64") or ""
+                                        vp_b = base64.b64decode(vp_b64) if vp_b64 else str(s_drop.get("viewport") or "").encode("utf-8")
+                                        s_seq = int(s_drop.get("seq") or s_drop.get("last_seq") or 0)
+                                        did_drop_snap = _emit_data(b"\x1b[H\x1b[2J" + vp_b, seq_hint=s_seq or None, is_snapshot=True)
                             if got.get("geom"):
                                 c_s, _, r_s = str(got["geom"]).partition("x")
                                 if c_s.isdigit() and r_s.isdigit():
                                     if not _emit_geom(int(c_s), int(r_s), initial=False):
                                         break
                             data = got.get("bytes") or b""
-                            if data:
+                            if data and not did_drop_snap:
                                 if not _emit_data(data, seq_hint=got.get("seq")):
                                     break
                             if got.get("dead"):
@@ -6261,15 +6550,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                 and not had_gap_rev
                                 and not acked_rev
                             ):
-                                acked_rev = True
-                                ack_rev = json.dumps({
-                                    "resumed": True,
-                                    "replayed_from": since_seq,
-                                    "cols": int(c_s),
-                                    "rows": int(r_s),
-                                }, separators=(",", ":")).encode("utf-8")
-                                if not _send_bin(FTYPE_TERM_RESUME_ACK, max(local_seq, seq_n or since_seq), ack_rev, is_control_meta=True):
-                                    break
+                                # Only acknowledge resume when remote session is actually native-pty
+                                # (or carried a real nonzero PtyDaemon sequence); remote tmux must get SEQ_GAP.
+                                if rt_is_pty is not False and (is_native_pty or seq_n > 0):
+                                    acked_rev = True
+                                    ack_rev = json.dumps({
+                                        "resumed": True,
+                                        "replayed_from": since_seq,
+                                        "cols": int(c_s),
+                                        "rows": int(r_s),
+                                    }, separators=(",", ":")).encode("utf-8")
+                                    if not _send_bin(FTYPE_TERM_RESUME_ACK, max(local_seq, seq_n or since_seq), ack_rev, is_control_meta=True):
+                                        break
+                                else:
+                                    had_gap_rev = True
+                                    if not _emit_seq_gap(0, since_seq, reason="tmux_full_repaint"):
+                                        break
                             if not _emit_geom(int(c_s), int(r_s), initial=(kind_s == "r")):
                                 break
                     elif kind_s in ("s", "q"):
@@ -6319,41 +6615,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     break
                 kind, _, rest = raw.rstrip(b"\r\n").partition(b" ")
                 if kind == b"o":
-                    if use_bin:
-                        try:
-                            raw_b = base64.b64decode(rest)
-                        except Exception:  # noqa: BLE001
-                            raw_b = b""
-                        if not _emit_data(raw_b):
-                            break
-                    else:
-                        if outbox is not None:
-                            pl_j = json.dumps(
-                                {"t": "out", "id": sid, "b64": rest.decode("ascii", "replace")},
-                                ensure_ascii=False,
-                            ).encode("utf-8")
-                            if not outbox.enqueue_term(sid, pl_j, opcode=0x1):
-                                break
-                        elif not send_json({"t": "out", "id": sid,
-                                            "b64": rest.decode("ascii", "replace")}):
-                            break
+                    try:
+                        raw_b = base64.b64decode(rest)
+                    except Exception:  # noqa: BLE001
+                        raw_b = b""
+                    if not _emit_data(raw_b):
+                        break
                 elif kind == b"s":
                     seq_b, _, b64_b = rest.partition(b" ")
                     try:
                         seq_val = int(seq_b)
                     except ValueError:
                         seq_val = None
-                    if use_bin:
-                        try:
-                            raw_b = base64.b64decode(b64_b)
-                        except Exception:  # noqa: BLE001
-                            raw_b = b""
-                        if not _emit_data(raw_b, seq_hint=seq_val):
-                            break
-                    else:
-                        if not send_json({"t": "out", "id": sid,
-                                          "b64": b64_b.decode("ascii", "replace")}):
-                            break
+                    try:
+                        raw_b = base64.b64decode(b64_b)
+                    except Exception:  # noqa: BLE001
+                        raw_b = b""
+                    if not _emit_data(raw_b, seq_hint=seq_val):
+                        break
                 elif kind == b"q":
                     b_s, _, r_s = rest.decode("ascii", "replace").partition(":")
                     try:
@@ -6459,6 +6738,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         m = re.match(r"^(https?)://([^/@]+)$", origin)
         if not m:
             self._wview_err(400, "bad", "地址格式不对"); return
+        safe_b64 = base64.urlsafe_b64encode(origin.encode("utf-8")).decode("ascii").rstrip("=")
         hostport = m.group(2)
         host = hostport[1:hostport.index("]")] if hostport.startswith("[") and "]" in hostport \
             else hostport.rsplit(":", 1)[0]
@@ -6489,6 +6769,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         proxied_remote = False
         hub = _get_reverse_hub()
         if hub is not None and _IP_RE.match(host) and hub.has_node(host):
+            pol_wv = koreops.policy()
+            allowed_wv = pol_wv.get("nodes") or []
+            if (
+                not pol_wv.get("enabled", True)
+                or host in (pol_wv.get("deny_nodes") or [])
+                or ("*" not in allowed_wv and host not in allowed_wv)
+            ):
+                self._wview_err(403, "blocked", f"不允许访问这个节点（{host} 受 allowlist 限制）")
+                return
             sp_o = urlsplit(origin)
             t_port = int(sp_o.port or (443 if sp_o.scheme == "https" else 80))
             req_path = "/" + tail + (("?" + query) if query else "")
@@ -6555,12 +6844,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 html = body.decode(cs.group(1) if cs else "utf-8", "replace")
             except LookupError:
                 html = body.decode("utf-8", "replace")
-            prefix = f"/api/kore/wview/{ticket}/{b64}/"
+            prefix = f"/api/kore/wview/{ticket}/{safe_b64}/"
+            # root-relative src/href/action="/x" -> proxy prefix (not protocol-relative //host)
+            # Rewrite BEFORE injecting <base href="..."> so the injected base href is not rewritten twice.
+            html = re.sub(r'((?:src|href|action)\s*=\s*["\'])/(?!/)', lambda mo: mo.group(1) + prefix, html, flags=re.I)
             base = f'<base href="{prefix}">'
             html = (re.sub(r"(<head[^>]*>)", lambda mo: mo.group(1) + base, html, count=1, flags=re.I)
                     if re.search(r"<head[^>]*>", html, re.I) else base + html)
-            # root-relative src/href/action="/x" -> proxy prefix (not protocol-relative //host)
-            html = re.sub(r'((?:src|href|action)\s*=\s*["\'])/(?!/)', lambda mo: mo.group(1) + prefix, html, flags=re.I)
             body, ct = html.encode("utf-8"), "text/html; charset=utf-8"
         # Re-served with NO X-Frame-Options / frame-ancestors (never copied) -> framable.
         # The target's real status is kept (a 404 is a 404, not a fake 200).
@@ -7117,9 +7407,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if full_s:
                     _orphan_session_tunnels(f"{node_ip}/{full_s}", full_s)
                     _prune_upload_usage(f"{node_ip}/{full_s}", full_s)
-            self._json(202, job_res)
             if verb in ("start", "stop", "adopt"):
                 _trigger_roster_broadcast(delay_s=0.35, force=True)
+            self._json(202, job_res)
         except koreops.KoreOpsError as exc:
             # A refusal is a result: 403 with the reason, never a blank panel.
             self._json(403, {"ok": False, "refused": str(exc)})
@@ -7647,8 +7937,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if action not in ("suspend", "resume"):
             self._json(400, {"ok": False, "error": "action must be 'suspend' or 'resume'"})
             return
-        if not _IP_RE.match(node_ip):
-            self._json(400, {"ok": False, "error": f"invalid node_ip: {node_ip!r}"})
+        try:
+            koreops.validate_node_gate(koreops.policy(), node_ip, require_routable=False)
+        except koreops.KoreOpsError as exc:
+            self._json(403, {"ok": False, "refused": str(exc)})
             return
         br = state_mod.bridge()
         try:
@@ -7677,8 +7969,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         br = state_mod.bridge()
         self_ip = br._local_node_ip()
         node_ip = str(body.get("node_ip") or self_ip).strip() or self_ip
-        if not _IP_RE.match(node_ip):
-            self._json(400, {"ok": False, "error": f"invalid node_ip: {node_ip!r}"})
+        try:
+            koreops.validate_node_gate(koreops.policy(), node_ip)
+        except koreops.KoreOpsError as exc:
+            self._json(403, {"ok": False, "refused": str(exc)})
             return
         raw_sess = str(body.get("session") or body.get("session_key") or body.get("name") or "").strip()
         if not raw_sess:
@@ -7720,9 +8014,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json(200 if ok else 404, {"ok": ok, "tunnel_id": tid, "tunnels": _list_tunnels_serialized()})
             return
         if action == "create":
+            target_node_ip = str(body.get("node_ip") or state_mod.bridge()._local_node_ip()).strip()
+            try:
+                koreops.validate_node_gate(koreops.policy(), target_node_ip)
+            except koreops.KoreOpsError as exc:
+                self._json(403, {"ok": False, "refused": str(exc)})
+                return
             try:
                 rec = PORT_TUNNELS.create_tunnel(
-                    str(body.get("node_ip") or state_mod.bridge()._local_node_ip()),
+                    target_node_ip,
                     direction=str(body.get("direction") or "L"),
                     bind_port=int(body.get("bind_port") or 0),
                     target_host=str(body.get("target_host") or "127.0.0.1"),
@@ -7912,6 +8212,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json(400, {"ok": False, "error": "url must start with http:// or https://"})
             return
         node_ip = str(body.get("node_ip") or state_mod.bridge()._local_node_ip()).strip()
+        try:
+            koreops.validate_node_gate(koreops.policy(), node_ip)
+        except koreops.KoreOpsError as exc:
+            self._json(403, {"ok": False, "refused": str(exc)})
+            return
         sess = str(body.get("session") or body.get("name") or "").strip()
         full_sess = koreops.full_name(sess) if sess else ""
         skey = f"{node_ip}/{full_sess}" if full_sess else ""
