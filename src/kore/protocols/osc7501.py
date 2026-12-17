@@ -39,7 +39,9 @@ MAX_MSG_BYTES = 2048
 DEFAULT_MAX_RECORDS = 256
 MAX_PENDING_PROBE_REPLIES = 32
 
-OSC_7501_PROBE_REPLY = b"\x1b]7501;ok\x1b\\"
+OSC_7501_PROBE_REPLY = (
+    b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\"
+)
 
 # Unicode BiDi formatting / override codepoints to strip.
 _BIDI_CODEPOINTS: frozenset[int] = frozenset(

@@ -7,19 +7,129 @@ without duplicating bridge internals.
 
 from __future__ import annotations
 
+import os
 import shlex
 import time
-from typing import Any
+from typing import Any, Mapping
+
+from kore.protocols.entity_ids import EntityRegistry
+from kore.protocols.osc7577 import generate_osc7577_token
 
 from .base import (
     AgentProvider,
     SessionMeta,
     SessionSpec,
+    build_kore_terminal_env,
     build_provider_shell_cmd,
     quote_path,
+    runtime_dir,
 )
 
 _HEX_CHUNK_BYTES = 256
+_SENSITIVE_TMUX_KEYS = frozenset({"KORE_WB_TOKEN", "OSC7577_TOKEN", "KORE_OSC7577_TOKEN"})
+# tmux >= 3.2 unconditionally overwrites these in the child pane environment
+# after applying `-e` / session environment, so we restore them via `exec env`
+# in the initial pane shell launch command (never touching secret tokens).
+_TMUX_OVERRIDDEN_ENV_KEYS = ("TERM_PROGRAM", "TERM_PROGRAM_VERSION")
+
+
+def _build_tmux_pane_shell_cmd(protected_pairs: list[tuple[str, str]]) -> str:
+    """Build a shell-quoted initial pane command preserving tmux-overwritten env vars."""
+    if not protected_pairs:
+        return ""
+    assigns = " ".join(f"{k}={shlex.quote(v)}" for k, v in protected_pairs)
+    inner_sh = (
+        '_kore_sh="${SHELL:-/bin/sh}"; '
+        'command -v "$_kore_sh" >/dev/null 2>&1 || _kore_sh=/bin/sh; '
+        f'exec env {assigns} "$_kore_sh"'
+    )
+    return shlex.quote(inner_sh)
+
+
+def _mint_tmux_entity_ids(
+    node_ip: str,
+    full_name: str,
+    *,
+    entity_id: str = "",
+    block_type: str = "terminal",
+    rt_dir: str | None = None,
+) -> tuple[str, str]:
+    """Mint or retrieve immutable `session:` and `block:` entity IDs for a tmux session."""
+    base_rt = os.path.abspath(os.path.expanduser(rt_dir or runtime_dir()))
+    reg_path = os.path.join(base_rt, "state", "entities.json")
+    reg = EntityRegistry(reg_path)
+    sid = str(entity_id or "").strip() or reg.ensure(
+        "session", f"{node_ip}/{full_name}", label=full_name, block_type=block_type
+    )
+    bid = (
+        sid
+        if sid.startswith("block:")
+        else reg.ensure(
+            "block", f"{node_ip}/{full_name}/0", label=full_name, block_type=block_type
+        )
+    )
+    return sid, bid
+
+
+def build_tmux_new_session_cmd(
+    full_name: str,
+    target_cwd: str,
+    term_env: Mapping[str, str],
+    *,
+    cols: int | None = None,
+    rows: int | None = None,
+    inner: str = "",
+    auto_enter: bool = False,
+) -> str:
+    """Build a POSIX shell command creating a tmux session with clean KORE_* env injection.
+
+    Uses `tmux new-session -e K=V` (tmux >= 3.2) and automatically falls back on older tmux
+    to `tmux new-session` + `tmux set-environment` + `tmux respawn-pane -k` so tokens are
+    NEVER echoed into pane scrollback.
+    """
+    geom = ""
+    if cols is not None and rows is not None:
+        geom = f" -x {int(cols)} -y {int(rows)}"
+    base_new = f"tmux new-session -d -s {full_name}{geom} -c {quote_path(target_cwd)}"
+
+    clean_pairs = [
+        (str(k), str(v))
+        for k, v in term_env.items()
+        if str(k) and "=" not in str(k) and "\x00" not in str(k) and "\x00" not in str(v)
+    ]
+    protected_pairs = [
+        (k, v)
+        for k, v in clean_pairs
+        if k in _TMUX_OVERRIDDEN_ENV_KEYS and k not in _SENSITIVE_TMUX_KEYS
+    ]
+    pane_cmd = _build_tmux_pane_shell_cmd(protected_pairs)
+    pane_suffix = f" {pane_cmd}" if pane_cmd else ""
+
+    if clean_pairs:
+        e_flags = " ".join(f"-e {shlex.quote(f'{k}={v}')}" for k, v in clean_pairs)
+        set_env_cmds = " && ".join(
+            f"tmux set-environment -t {full_name} {shlex.quote(k)} {shlex.quote(v)}"
+            for k, v in clean_pairs
+        )
+        # Try `-e` first (tmux >= 3.2); if rejected on tmux < 3.2, fall back to
+        # `set-environment` + `respawn-pane -k` (restarts pane shell with env, zero echo!).
+        # Also apply `set-environment` on the `-e` path so subsequent windows/panes inherit KORE_*.
+        # Launch the initial pane shell via `exec env TERM_PROGRAM=...` so tmux >= 3.2 cannot
+        # overwrite TERM_PROGRAM / TERM_PROGRAM_VERSION back to "tmux".
+        create_part = (
+            f"(({base_new} {e_flags}{pane_suffix} 2>/dev/null && {set_env_cmds}) || "
+            f"({base_new} && {set_env_cmds} && tmux respawn-pane -k -t {full_name}{pane_suffix}))"
+        )
+    else:
+        create_part = base_new
+
+    parts = [create_part]
+    if inner:
+        parts.append(f"tmux send-keys -t {full_name} {shlex.quote(inner)}")
+        if auto_enter:
+            parts.append(f"tmux send-keys -t {full_name} Enter")
+    parts.append("echo OK")
+    return " && ".join(parts)
 
 
 def _infer_provider(command: str, fallback: AgentProvider = "claude") -> AgentProvider:
@@ -129,11 +239,37 @@ class TmuxBackend:
             if self._bridge.has_session(ip, full_name):
                 raise FileExistsError(f"session {full_name!r} already exists on {ip}")
 
-            env_prefix = ""
-            if spec.env:
-                env_prefix = "".join(
-                    f"{k}={shlex.quote(str(v))} " for k, v in spec.env.items()
-                )
+            entity_id, block_id = _mint_tmux_entity_ids(
+                ip,
+                full_name,
+                entity_id=spec.entity_id,
+                block_type=spec.block_type or "terminal",
+            )
+            osc7577_token = generate_osc7577_token()
+            term_env = build_kore_terminal_env(
+                session_name=full_name,
+                block_id=block_id,
+                entity_id=entity_id,
+                backend="tmux",
+                node_ip=ip,
+                osc7577_token=osc7577_token,
+                provider=spec.provider,
+                base_env=os.environ,
+                extra_env=spec.env,
+                include_base=False,
+                strip_tmux=False,
+            )
+
+            # Non-sensitive caller overrides are already in tmux session env; avoid ever
+            # echoing tokens (KORE_WB_TOKEN / OSC7577_TOKEN) into pane scrollback.
+            visible_env = {
+                str(k): str(v)
+                for k, v in (spec.env or {}).items()
+                if str(k) and str(k) not in _SENSITIVE_TMUX_KEYS
+            }
+            env_prefix = "".join(
+                f"{k}={shlex.quote(v)} " for k, v in visible_env.items()
+            )
 
             inner = ""
             if spec.command:
@@ -154,16 +290,17 @@ class TmuxBackend:
                     else:
                         inner = f"{env_prefix}{inner}"
 
-            parts = [
-                f"tmux new-session -d -s {full_name} -x {cols} -y {rows} -c {quote_path(target_cwd)}"
-            ]
-            if inner:
-                parts.append(f"tmux send-keys -t {full_name} {shlex.quote(inner)}")
-                if auto_enter:
-                    parts.append(f"tmux send-keys -t {full_name} Enter")
-            parts.append("echo OK")
+            cmd = build_tmux_new_session_cmd(
+                full_name,
+                target_cwd,
+                term_env,
+                cols=cols,
+                rows=rows,
+                inner=inner,
+                auto_enter=auto_enter,
+            )
 
-            r = self._bridge.sh(ip, " && ".join(parts), 30)
+            r = self._bridge.sh(ip, cmd, 30)
             if "OK" not in (r.get("stdout") or ""):
                 err = (r.get("stderr") or r.get("stdout") or "tmux new-session failed").strip()
                 raise RuntimeError(err)
@@ -185,6 +322,8 @@ class TmuxBackend:
             created_at=time.time(),
             role=spec.role,
             default_view=spec.view,
+            entity_id=entity_id,
+            block_type=spec.block_type or "terminal",
         )
 
     def write(self, session_id: str, data: bytes) -> None:

@@ -539,24 +539,29 @@ class TestRexServerProto(unittest.TestCase):
         self.assertEqual(parsed["protocol_version"], 3)
 
         # 2) kore wait forwards exact non-zero exit code!
-        with mock.patch.object(
-            self.srv.koreops, "read_verb", return_value={"ok": True, "state": "exited", "exit_code": 42, "tmux": False}
-        ):
-            buf2 = io.StringIO()
-            with mock.patch("sys.stdout", buf2):
-                rc_wait = cli_mod.main(["wait", "10.0.0.1/kore-job", "--json"])
-            self.assertEqual(rc_wait, 42)
-            self.assertEqual(json.loads(buf2.getvalue())["exit_code"], 42)
+        fake_job_roster = {
+            "sessions": [{"node_ip": "10.0.0.1", "name": "kore-job", "session_key": "10.0.0.1/kore-job"}],
+            "nodes": [{"node_ip": "10.0.0.1"}],
+        }
+        with mock.patch.object(self.srv.BROKER, "latest_roster", return_value=fake_job_roster):
+            with mock.patch.object(
+                self.srv.koreops, "read_verb", return_value={"ok": True, "state": "exited", "exit_code": 42, "tmux": False}
+            ):
+                buf2 = io.StringIO()
+                with mock.patch("sys.stdout", buf2):
+                    rc_wait = cli_mod.main(["wait", "10.0.0.1/kore-job", "--json"])
+                self.assertEqual(rc_wait, 42)
+                self.assertEqual(json.loads(buf2.getvalue())["exit_code"], 42)
 
-        # 3) kore capture
-        with mock.patch.object(
-            self.srv.koreops, "read_verb", return_value={"ok": True, "output": "captured-line-1", "cols": 80, "rows": 24}
-        ):
-            buf3 = io.StringIO()
-            with mock.patch("sys.stdout", buf3):
-                rc_cap = cli_mod.main(["capture", "10.0.0.1/kore-job", "--lines", "50", "--json"])
-            self.assertEqual(rc_cap, 0)
-            self.assertEqual(json.loads(buf3.getvalue())["output"], "captured-line-1")
+            # 3) kore capture
+            with mock.patch.object(
+                self.srv.koreops, "read_verb", return_value={"ok": True, "output": "captured-line-1", "cols": 80, "rows": 24}
+            ):
+                buf3 = io.StringIO()
+                with mock.patch("sys.stdout", buf3):
+                    rc_cap = cli_mod.main(["capture", "10.0.0.1/kore-job", "--lines", "50", "--json"])
+                self.assertEqual(rc_cap, 0)
+                self.assertEqual(json.loads(buf3.getvalue())["output"], "captured-line-1")
 
         # 4) kore skill setup --dry-run --json
         buf4 = io.StringIO()
@@ -565,7 +570,11 @@ class TestRexServerProto(unittest.TestCase):
         self.assertEqual(rc_sk, 0)
         sk_out = json.loads(buf4.getvalue())
         self.assertTrue(sk_out["ok"])
-        self.assertEqual({a["agent"] for a in sk_out["agents"]}, {"claude", "codex", "opencode", "pi", "agy"})
+        self.assertEqual(
+            set(sk_out["agents"].keys()),
+            {"claude", "codex", "ducx", "agy", "gemini", "opencode", "cursor", "pi"},
+        )
+        self.assertTrue(all(v.get("session_naming") is True for v in sk_out["agents"].values()))
 
         # 5) kore node add ssh://devbox --dry-run --json
         buf5 = io.StringIO()
@@ -1272,7 +1281,12 @@ class TestRexServerProto(unittest.TestCase):
 
         # 2) POST /api/kore/ssh-agent + kore forward ssh-agent
         br = self.srv.state_mod.bridge()
+        fake_dev_roster = {
+            "sessions": [{"node_ip": "10.0.0.5", "name": "kore-dev", "session_key": "10.0.0.5/kore-dev"}],
+            "nodes": [{"node_ip": "10.0.0.5"}],
+        }
         with mock.patch.object(self.srv.koreops, "alive_ips", return_value=[br._local_node_ip(), "10.0.0.5"]), \
+             mock.patch.object(self.srv.BROKER, "latest_roster", return_value=fake_dev_roster), \
              mock.patch.object(
             br, "node_runtime_call",
             return_value={"ok": True, "session_key": "10.0.0.5/kore-dev", "virtual_sock": "/tmp/v.sock", "target_sock": "/tmp/a.sock"},
@@ -1461,7 +1475,7 @@ class TestRexServerProto(unittest.TestCase):
         self.assertTrue(vp_tmux.endswith(b"\x1b[0m\x1b[3;5H\x1b[?25h\x1b[?2026l"))
 
     def test_v42_split_ws_aliases_and_term_pause_resume(self) -> None:
-        # 1) /ws/control & /ws/data aliases handshake and announce api_revision == 42
+        # 1) /ws/control & /ws/data aliases handshake and announce api_revision == 43 + client_action cap
         ws_ctrl = _TestWsClient("127.0.0.1", self.port, f"/ws/control?token={self.srv.TOKEN}")
         ws_data = _TestWsClient("127.0.0.1", self.port, f"/ws/data?token={self.srv.TOKEN}")
         try:
@@ -1469,10 +1483,12 @@ class TestRexServerProto(unittest.TestCase):
             hd = ws_data.recv_json()
             self.assertEqual(hc["t"], "hello")
             self.assertEqual(hc["channel"], "control")
-            self.assertEqual(hc["api_revision"], 42)
+            self.assertEqual(hc["api_revision"], 43)
+            self.assertTrue(hc["server_capabilities"]["client_action"])
             self.assertEqual(hd["t"], "hello")
             self.assertEqual(hd["channel"], "data")
-            self.assertEqual(hd["api_revision"], 42)
+            self.assertEqual(hd["api_revision"], 43)
+            self.assertTrue(hd["server_capabilities"]["client_action"])
 
             # 2) term_pause / term_resume on an inproc native-pty subscription emits viewport-only
             #    atomic snapshot (NO TERM_SEQ_GAP so client scrollback is preserved!) and calls drain_up_to(seq)

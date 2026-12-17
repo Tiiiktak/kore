@@ -60,9 +60,12 @@ try:
         SessionMeta,
         SessionSpec,
         SessionView,
+        build_kore_terminal_env,
         build_provider_command,
         normalize_session_name,
         provider_env_overrides,
+        render_shell_init,
+        resolve_kore_bin_dir,
         runtime_dir as _default_kore_runtime_dir,
     )
 except ModuleNotFoundError:
@@ -76,9 +79,12 @@ except ModuleNotFoundError:
         SessionMeta,
         SessionSpec,
         SessionView,
+        build_kore_terminal_env,
         build_provider_command,
         normalize_session_name,
         provider_env_overrides,
+        render_shell_init,
+        resolve_kore_bin_dir,
         runtime_dir as _default_kore_runtime_dir,
     )
 
@@ -2415,19 +2421,87 @@ def _load_effective_device_policy() -> Any:
 
 def _detect_kore_bin_dir(extra_env: dict[str, str] | None = None) -> str:
     """Resolve KORE_BIN_DIR containing kore / kore-open executables."""
-    if isinstance(extra_env, dict):
-        cand = str(extra_env.get("KORE_BIN_DIR") or "").strip()
-        if cand:
-            return cand
-    env_cand = os.environ.get("KORE_BIN_DIR", "").strip()
-    if env_cand:
-        return env_cand
-    for exe in ("kore-open", "kore"):
-        found = shutil.which(exe)
-        if found:
-            return os.path.dirname(os.path.abspath(found))
-    py_bin = os.path.dirname(os.path.abspath(sys.executable or ""))
-    return py_bin or "/usr/local/bin"
+    return resolve_kore_bin_dir(extra_env)
+
+
+def _prepare_shell_integration_wrapper(
+    argv: list[str],
+    child_env: dict[str, str],
+    runtime_base: str,
+) -> list[str]:
+    """Opt-in clean temp rcfile/ZDOTDIR wrapper when KORE_SHELL_INTEGRATION=1 on interactive shell."""
+    if not argv:
+        return argv
+    flag = str(child_env.get("KORE_SHELL_INTEGRATION") or "").strip().lower()
+    if flag not in ("1", "true", "yes", "on"):
+        return argv
+    shell_bin = argv[0]
+    base = os.path.basename(shell_bin).lower()
+    is_login = "-l" in argv[1:] or "--login" in argv[1:]
+    try:
+        init_root = os.path.join(runtime_base, "shell-init")
+        os.makedirs(init_root, mode=0o700, exist_ok=True)
+        if base == "bash":
+            rc_path = os.path.join(init_root, f"kore-rc-{os.getpid()}-{secrets.token_hex(6)}.bash")
+            snippet = render_shell_init("bash")
+            login_block = (
+                "if [ -r /etc/profile ]; then . /etc/profile; fi\n"
+                "if [ -r \"$HOME/.bash_profile\" ]; then . \"$HOME/.bash_profile\"\n"
+                "elif [ -r \"$HOME/.bash_login\" ]; then . \"$HOME/.bash_login\"\n"
+                "elif [ -r \"$HOME/.profile\" ]; then . \"$HOME/.profile\"; fi\n"
+                if is_login
+                else "if [ -r \"$HOME/.bashrc\" ]; then . \"$HOME/.bashrc\"; fi\n"
+            )
+            rc_text = (
+                f"rm -f {json.dumps(rc_path)} 2>/dev/null || true\n"
+                + login_block
+                + snippet
+            )
+            fd = os.open(rc_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(rc_text)
+            return [shell_bin, "--rcfile", rc_path]
+        if base == "zsh":
+            zdir = os.path.join(init_root, f"kore-zdot-{os.getpid()}-{secrets.token_hex(6)}")
+            os.makedirs(zdir, mode=0o700, exist_ok=True)
+            orig_zdot = child_env.get("ZDOTDIR", "")
+            if orig_zdot:
+                child_env["_KORE_ORIG_ZDOTDIR"] = orig_zdot
+            else:
+                child_env.pop("_KORE_ORIG_ZDOTDIR", None)
+            zshenv_body = (
+                'if [[ -n "${_KORE_ORIG_ZDOTDIR-}" && -r "${_KORE_ORIG_ZDOTDIR}/.zshenv" ]]; then\n'
+                '  builtin source "${_KORE_ORIG_ZDOTDIR}/.zshenv"\n'
+                'elif [[ -z "${_KORE_ORIG_ZDOTDIR-}" && -r "${HOME}/.zshenv" ]]; then\n'
+                '  builtin source "${HOME}/.zshenv"\n'
+                'fi\n'
+            )
+            zshrc_body = (
+                'if [[ -n "${_KORE_ORIG_ZDOTDIR-}" ]]; then\n'
+                '  export ZDOTDIR="${_KORE_ORIG_ZDOTDIR}"\n'
+                '  unset _KORE_ORIG_ZDOTDIR\n'
+                'else\n'
+                '  unset ZDOTDIR\n'
+                'fi\n'
+                f'rm -rf {json.dumps(zdir)} 2>/dev/null || true\n'
+                'if [[ -r "${ZDOTDIR:-$HOME}/.zshrc" ]]; then\n'
+                '  builtin source "${ZDOTDIR:-$HOME}/.zshrc"\n'
+                'fi\n'
+                + render_shell_init("zsh")
+            )
+            for fname, body in ((".zshenv", zshenv_body), (".zshrc", zshrc_body)):
+                fpath = os.path.join(zdir, fname)
+                fd = os.open(fpath, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(body)
+            child_env["ZDOTDIR"] = zdir
+            return argv
+        if base == "fish":
+            snippet = render_shell_init("fish")
+            return [*argv, "-C", snippet]
+    except OSError:
+        return argv
+    return argv
 
 
 def _child_preexec() -> None:
@@ -4349,42 +4423,6 @@ class PtyDaemon:
         extra_env = req.get("env")
         extra_env_dict = extra_env if isinstance(extra_env, dict) else {}
 
-        child_env = dict(os.environ)
-        for _k in ("TMUX", "TMUX_PANE"):
-            child_env.pop(_k, None)
-        child_env["TERM"] = "xterm-256color"
-        child_env["COLORTERM"] = "truecolor"
-        child_env.setdefault("LANG", "en_US.UTF-8")
-        child_env["BROWSER"] = "kore-open"
-        child_env["KORE_PTY_NAME"] = name
-        child_env["KORE_SESSION"] = name
-        child_env["KORE_SESSION_ID"] = entity_id
-        child_env["KORE_ENTITY_ID"] = entity_id
-        child_env["KORE_BLOCK"] = block_id
-        child_env["KORE_BACKEND"] = "native-pty"
-        child_env["OSC7577_TOKEN"] = osc7577_token
-        child_env["KORE_OSC7577_TOKEN"] = osc7577_token
-
-        server_url = (
-            str(req.get("server_url") or "").strip()
-            or str(extra_env_dict.get("KORE_SERVER_URL") or "").strip()
-            or str(extra_env_dict.get("KORE_SERVER") or "").strip()
-            or os.environ.get("KORE_SERVER_URL", "").strip()
-            or os.environ.get("KORE_SERVER", "").strip()
-        )
-        if server_url:
-            child_env["KORE_SERVER"] = server_url
-            child_env["KORE_SERVER_URL"] = server_url
-
-        wb_token = (
-            str(req.get("wb_token") or "").strip()
-            or str(extra_env_dict.get("KORE_WB_TOKEN") or "").strip()
-            or os.environ.get("KORE_WB_TOKEN", "").strip()
-            or os.environ.get("WB_TOKEN", "").strip()
-        )
-        if wb_token:
-            child_env["KORE_WB_TOKEN"] = wb_token
-
         kore_bin_dir = (
             str(req.get("bin_dir") or "").strip()
             or str(extra_env_dict.get("KORE_BIN_DIR") or "").strip()
@@ -4392,26 +4430,29 @@ class PtyDaemon:
             or self._cached_kore_bin_dir
             or ""
         )
-        if kore_bin_dir:
-            child_env["KORE_BIN_DIR"] = kore_bin_dir
-            if os.path.isabs(kore_bin_dir):
-                cur_path = child_env.get("PATH", "")
-                path_parts = [p for p in cur_path.split(":") if p]
-                if kore_bin_dir not in path_parts:
-                    child_env["PATH"] = f"{kore_bin_dir}:{cur_path}" if cur_path else kore_bin_dir
-
-        ssh_auth_sock = (
-            str(req.get("ssh_auth_sock") or "").strip()
-            or str(extra_env_dict.get("SSH_AUTH_SOCK") or "").strip()
-            or os.environ.get("KORE_VIRTUAL_SSH_AUTH_SOCK", "").strip()
+        child_env = build_kore_terminal_env(
+            session_name=name,
+            block_id=block_id,
+            entity_id=entity_id,
+            backend="native-pty",
+            node_ip=self.node_ip,
+            node_label=str(req.get("node_label") or ""),
+            server_url=str(req.get("server_url") or ""),
+            wb_token=str(req.get("wb_token") or ""),
+            osc7577_token=osc7577_token,
+            bin_dir=kore_bin_dir,
+            ssh_auth_sock=str(req.get("ssh_auth_sock") or ""),
+            hosts_hint=str(req.get("hosts_hint") or ""),
+            provider=provider,
+            base_env=os.environ,
+            extra_env=extra_env_dict,
+            include_base=True,
+            strip_tmux=True,
         )
-        if ssh_auth_sock:
-            child_env["SSH_AUTH_SOCK"] = ssh_auth_sock
 
-        child_env.update(provider_env_overrides(provider))
-        if extra_env_dict:
-            for k, v in extra_env_dict.items():
-                child_env[str(k)] = str(v)
+        # Opt-in lightweight OSC 7 + OSC 133 shell integration without touching user rc files
+        if not raw_cmd and provider == "shell":
+            argv = _prepare_shell_integration_wrapper(argv, child_env, self.runtime_dir)
 
         # REX-06: Opt-in per-terminal systemd scope cgroup OOM isolation
         systemd_scope_opt = req.get("systemd_scope")

@@ -26,7 +26,7 @@ import sys
 import threading
 import time
 from typing import Any, BinaryIO, Callable, Sequence
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 DEFAULT_OAUTH_TTL_S = 180.0
 DEFAULT_TERMINAL_QUOTA_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
@@ -497,20 +497,88 @@ class OAuthTunnelCoordinator:
         }
 
 
-def open_url_remote(
-    url: str,
+_SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*):")
+
+
+def is_browser_open_disabled(env: dict[str, str] | None = None) -> bool:
+    """Return True when `KORE_BROWSER=off` (or 0/false/no/disabled) opts out of browser open."""
+    src = os.environ if env is None else env
+    val = str(src.get("KORE_BROWSER") or "").strip().lower()
+    return val in ("off", "0", "false", "no", "disabled")
+
+
+def classify_open_target(target: str) -> dict[str, Any]:
+    """Validate and classify a single `kore-open` target as a URL or local file."""
+    raw = str(target or "").strip()
+    if not raw:
+        raise ValueError("empty open target")
+    if "\x00" in raw or "\r" in raw or "\n" in raw:
+        raise ValueError(f"invalid control character in open target: {raw!r}")
+    low = raw.lower()
+    if low.startswith(("http://", "https://")):
+        u = urlsplit(raw)
+        if not u.hostname:
+            raise ValueError(f"invalid URL (missing host): {raw!r}")
+        return {"kind": "url", "target": raw, "url": raw}
+    if low.startswith("file://"):
+        u = urlsplit(raw)
+        fpath = unquote(u.path or "")
+        if not fpath:
+            raise ValueError(f"invalid file:// URL (missing path): {raw!r}")
+        abs_path = os.path.abspath(os.path.expanduser(fpath))
+        if not os.path.exists(abs_path):
+            raise FileNotFoundError(f"local file not found: {abs_path!r}")
+        return {
+            "kind": "file",
+            "target": raw,
+            "path": abs_path,
+            "is_dir": os.path.isdir(abs_path),
+        }
+    m_scheme = _SCHEME_RE.match(raw)
+    if m_scheme and ("://" in raw or m_scheme.group(1).lower() in ("javascript", "data", "vbscript", "mailto")):
+        raise ValueError(f"unsupported URL scheme: {m_scheme.group(1)!r}")
+
+    abs_path = os.path.abspath(os.path.expanduser(raw))
+    if not os.path.exists(abs_path):
+        raise FileNotFoundError(f"local file not found: {raw!r}")
+    return {
+        "kind": "file",
+        "target": raw,
+        "path": abs_path,
+        "is_dir": os.path.isdir(abs_path),
+    }
+
+
+def validate_open_targets(targets: Sequence[str]) -> list[dict[str, Any]]:
+    """Atomically pre-validate all targets before opening any of them."""
+    if not targets:
+        raise ValueError("at least one URL or file path is required")
+    validated: list[dict[str, Any]] = []
+    errors: list[str] = []
+    for raw in targets:
+        try:
+            validated.append(classify_open_target(raw))
+        except (ValueError, FileNotFoundError) as exc:
+            errors.append(str(exc))
+    if errors:
+        raise ValueError("; ".join(errors))
+    return validated
+
+
+def _post_open_payload(
+    payload: dict[str, Any],
     *,
     server_url: str = "",
     wb_token: str = "",
-    node_ip: str = "",
-    session: str = "",
     timeout: float = 10.0,
 ) -> dict[str, Any]:
-    """Client-side `BROWSER=kore-open` call to server `POST /api/kore/open-url`."""
-    srv = (server_url or os.environ.get("KORE_SERVER_URL") or "").strip().rstrip("/")
+    srv = (
+        server_url
+        or os.environ.get("KORE_SERVER_URL")
+        or os.environ.get("KORE_SERVER")
+        or ""
+    ).strip().rstrip("/")
     tok = (wb_token or os.environ.get("KORE_WB_TOKEN") or "").strip()
-    nip = (node_ip or os.environ.get("KORE_NODE_IP") or "").strip()
-    sess = (session or os.environ.get("KORE_SESSION") or "").strip()
     if not srv:
         return {"ok": False, "error": "KORE_SERVER_URL is not set"}
 
@@ -519,7 +587,7 @@ def open_url_remote(
     host = u.hostname or "127.0.0.1"
     port = u.port or (443 if scheme == "https" else 80)
     path = (u.path or "").rstrip("/") + "/api/kore/open-url"
-    body = json.dumps({"node_ip": nip, "session": sess, "url": url}).encode("utf-8")
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = {"Content-Type": "application/json", "Content-Length": str(len(body))}
     if tok:
         headers["Authorization"] = f"Bearer {tok}"
@@ -541,17 +609,172 @@ def open_url_remote(
         conn.close()
 
 
+def open_url_remote(
+    url: str,
+    *,
+    server_url: str = "",
+    wb_token: str = "",
+    node_ip: str = "",
+    session: str = "",
+    client_id: str = "",
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Client-side `BROWSER=kore-open` call to server `POST /api/kore/open-url`."""
+    if is_browser_open_disabled():
+        return {"ok": False, "disabled": True, "error": "browser open disabled (KORE_BROWSER=off)"}
+    nip = (node_ip or os.environ.get("KORE_NODE_IP") or os.environ.get("KORE_NODE") or "").strip()
+    sess = (session or os.environ.get("KORE_SESSION") or "").strip()
+    payload: dict[str, Any] = {"node_ip": nip, "session": sess, "url": url}
+    if client_id:
+        payload["client_id"] = str(client_id).strip()
+    return _post_open_payload(payload, server_url=server_url, wb_token=wb_token, timeout=timeout)
+
+
+def open_file_remote(
+    path: str,
+    *,
+    server_url: str = "",
+    wb_token: str = "",
+    node_ip: str = "",
+    session: str = "",
+    client_id: str = "",
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Open a validated local file path via server `POST /api/kore/open-url` (`kind='file'`)."""
+    if is_browser_open_disabled():
+        return {"ok": False, "disabled": True, "error": "browser open disabled (KORE_BROWSER=off)"}
+    info = classify_open_target(path)
+    if info["kind"] != "file":
+        return open_url_remote(
+            info["url"],
+            server_url=server_url,
+            wb_token=wb_token,
+            node_ip=node_ip,
+            session=session,
+            client_id=client_id,
+            timeout=timeout,
+        )
+    nip = (node_ip or os.environ.get("KORE_NODE_IP") or os.environ.get("KORE_NODE") or "").strip()
+    sess = (session or os.environ.get("KORE_SESSION") or "").strip()
+    payload: dict[str, Any] = {
+        "kind": "file",
+        "node_ip": nip,
+        "session": sess,
+        "path": info["path"],
+        "is_dir": bool(info.get("is_dir", False)),
+    }
+    if client_id:
+        payload["client_id"] = str(client_id).strip()
+    return _post_open_payload(payload, server_url=server_url, wb_token=wb_token, timeout=timeout)
+
+
+def open_targets(
+    targets: Sequence[str],
+    *,
+    server_url: str = "",
+    wb_token: str = "",
+    node_ip: str = "",
+    session: str = "",
+    client_id: str = "",
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Atomically pre-validate all URL/file targets, then open each one."""
+    if is_browser_open_disabled():
+        return {"ok": False, "disabled": True, "error": "browser open disabled (KORE_BROWSER=off)"}
+    try:
+        validated = validate_open_targets(targets)
+    except ValueError as exc:
+        return {"ok": False, "validation_error": True, "error": str(exc)}
+
+    results: list[dict[str, Any]] = []
+    all_ok = True
+    for item in validated:
+        if item["kind"] == "url":
+            res = open_url_remote(
+                item["url"],
+                server_url=server_url,
+                wb_token=wb_token,
+                node_ip=node_ip,
+                session=session,
+                client_id=client_id,
+                timeout=timeout,
+            )
+        else:
+            res = open_file_remote(
+                item["path"],
+                server_url=server_url,
+                wb_token=wb_token,
+                node_ip=node_ip,
+                session=session,
+                client_id=client_id,
+                timeout=timeout,
+            )
+        if not res.get("ok"):
+            all_ok = False
+        results.append({"target": item["target"], "kind": item["kind"], **res})
+    return {"ok": all_ok, "count": len(results), "results": results}
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if not args or args[0] in ("-h", "--help"):
-        print("usage: kore-open <url>", file=sys.stderr)
+        print("usage: kore-open [-C CLIENT] <url|file> [<url|file> ...]", file=sys.stderr)
         return 2
-    url = args[0]
-    res = open_url_remote(url)
-    if not res.get("ok"):
-        print(f"[kore-open] failed: {res.get('error', 'unknown error')}", file=sys.stderr)
+    client_id = ""
+    targets: list[str] = []
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok in ("-C", "--client"):
+            if i + 1 >= len(args):
+                print("[kore-open] missing value for --client", file=sys.stderr)
+                return 2
+            client_id = args[i + 1]
+            i += 2
+        elif tok.startswith("--client="):
+            client_id = tok.split("=", 1)[1]
+            i += 1
+        elif tok == "--":
+            targets.extend(args[i + 1 :])
+            break
+        elif tok.startswith("-"):
+            print(f"[kore-open] unknown option: {tok}", file=sys.stderr)
+            return 2
+        else:
+            targets.append(tok)
+            i += 1
+
+    if not targets:
+        print("usage: kore-open [-C CLIENT] <url|file> [<url|file> ...]", file=sys.stderr)
+        return 2
+    if is_browser_open_disabled():
+        print("[kore-open] disabled: KORE_BROWSER=off", file=sys.stderr)
         return 1
-    print(json.dumps(res, ensure_ascii=False))
+    try:
+        validate_open_targets(targets)
+    except ValueError as exc:
+        print(f"[kore-open] validation failed (nothing opened): {exc}", file=sys.stderr)
+        return 2
+
+    if len(targets) == 1:
+        item = classify_open_target(targets[0])
+        res = (
+            open_url_remote(item["url"], client_id=client_id)
+            if item["kind"] == "url"
+            else open_file_remote(item["path"], client_id=client_id)
+        )
+        if not res.get("ok"):
+            print(f"[kore-open] failed: {res.get('error', 'unknown error')}", file=sys.stderr)
+            return 1
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+
+    res_multi = open_targets(targets, client_id=client_id)
+    if not res_multi.get("ok"):
+        print(f"[kore-open] failed: {res_multi.get('error', 'one or more targets failed')}", file=sys.stderr)
+        print(json.dumps(res_multi, ensure_ascii=False))
+        return 1
+    print(json.dumps(res_multi, ensure_ascii=False))
     return 0
 
 

@@ -32,12 +32,18 @@ MAX_TIME_SKEW_SECS = 60
 MIN_TOKEN_LEN = 16
 
 _MAC_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_TOKEN_VALID_RE = re.compile(r"^[A-Za-z0-9_-]{22,64}$")
 _ALLOWED_KEYS: frozenset[str] = frozenset({"pid", "time", "mac", "argv", "clear", "cwd", "need"})
 
 
 def generate_osc7577_token() -> str:
     """Generate a >=128-bit (192-bit) per-pane random hex token for OSC7577_TOKEN."""
     return secrets.token_hex(24)
+
+
+def is_valid_osc7577_token(token: str) -> bool:
+    """Validate OSC7577_TOKEN (22..64 chars in base64url/hex charset [A-Za-z0-9_-])."""
+    return bool(token and _TOKEN_VALID_RE.match(token))
 
 
 def compute_osc7577_mac(body_before_mac: str, token: str) -> str:
@@ -139,9 +145,23 @@ BUILTIN_TRUST_RULES: dict[str, ResumeTrustRule] = {
         binaries=("codex",),
         strip_flags=("--dangerously-bypass-approvals-and-sandbox", "--yolo"),
     ),
-    "opencode": ResumeTrustRule(name="resume.trust.opencode", binaries=("opencode",)),
-    "pi": ResumeTrustRule(name="resume.trust.pi", binaries=("pi",)),
+    "ducx": ResumeTrustRule(
+        name="resume.trust.ducx",
+        binaries=("ducx", "ducxmax", "ducxMax-current"),
+        strip_flags=("--dangerously-bypass-approvals-and-sandbox", "--yolo"),
+    ),
     "agy": ResumeTrustRule(name="resume.trust.agy", binaries=("agy",)),
+    "gemini": ResumeTrustRule(
+        name="resume.trust.gemini",
+        binaries=("gemini",),
+        strip_flags=("--yolo",),
+    ),
+    "opencode": ResumeTrustRule(name="resume.trust.opencode", binaries=("opencode",)),
+    "copilot": ResumeTrustRule(name="resume.trust.copilot", binaries=("copilot",)),
+    "crush": ResumeTrustRule(name="resume.trust.crush", binaries=("crush",)),
+    "pi": ResumeTrustRule(name="resume.trust.pi", binaries=("pi",)),
+    "vibe": ResumeTrustRule(name="resume.trust.vibe", binaries=("vibe",)),
+    "cursor": ResumeTrustRule(name="resume.trust.cursor", binaries=("cursor", "cursor-agent")),
     "vim": ResumeTrustRule(name="resume.trust.vim", binaries=("vim", "nvim")),
     "less": ResumeTrustRule(name="resume.trust.less", binaries=("less",)),
 }
@@ -173,6 +193,66 @@ def build_osc7577_payload(
     body_before_mac = ":".join(parts)
     mac = compute_osc7577_mac(body_before_mac, token)
     return f"{body_before_mac}:mac={mac}"
+
+
+def relay_osc7577_to_tty(
+    pid: int,
+    argv: list[str],
+    token: str,
+    tty_path: str = "/dev/tty",
+    *,
+    cwd: str = "",
+    need: list[str] | None = None,
+    timestamp: int | None = None,
+) -> bool:
+    """Emit a signed OSC 7577 resume sequence directly to a controlling TTY.
+
+    Uses REX's exact wire format ``\\x1b]7577;<body>:mac=<lower_hex(SHA256(body+':'+token))>\\x1b\\\\``.
+    Opens *tty_path* non-blocking with ``O_NOCTTY`` so hooks never hang or steal CTTY.
+    Returns ``True`` if the full sequence was written, ``False`` otherwise.
+    """
+    if pid <= 0 or not argv or len(argv) > 64 or not is_valid_osc7577_token(token):
+        return False
+    clean_argv = [str(a) for a in argv if a is not None and "\x00" not in str(a)]
+    if not clean_argv or not clean_argv[0]:
+        return False
+    ts = int(time.time()) if timestamp is None else int(timestamp)
+    if ts <= 0:
+        return False
+    clean_cwd = str(cwd or "")
+    if clean_cwd and not os.path.isabs(clean_cwd):
+        clean_cwd = ""
+    payload = build_osc7577_payload(
+        pid=int(pid),
+        timestamp=ts,
+        token=token,
+        argv=clean_argv,
+        cwd=clean_cwd,
+        need=need,
+    )
+    seq = f"\x1b]7577;{payload}\x1b\\".encode("utf-8")
+    if len(seq) > MAX_OSC7577_RAW_BYTES:
+        return False
+    flags = os.O_WRONLY | getattr(os, "O_NOCTTY", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd: int | None = None
+    try:
+        fd = os.open(tty_path, flags)
+        view = memoryview(seq)
+        written = 0
+        while written < len(seq):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                return False
+            written += n
+        return True
+    except OSError:
+        return False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def parse_and_verify_osc7577(

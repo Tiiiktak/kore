@@ -37,6 +37,11 @@ import {
   type LayoutSyncPayload,
 } from '@/lib/api'
 import {
+  registerClientActionOverride,
+  registerClientActionRosterProvider,
+  wireKwsClientActions,
+} from '@/lib/client-actions'
+import {
   formatChordForDisplay,
   formatCommandShortcut,
   keybindingsStore,
@@ -254,8 +259,16 @@ function Shell() {
   // REX overlay states
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
   const [activityOpen, setActivityOpen] = useState(false)
+  const activityOpenRef = useRef(activityOpen)
   const [activityFilter, setActivityFilter] = useState<'all' | 'blocked' | 'done'>('all')
   const [quickTermOpen, setQuickTermOpen] = useState(false)
+  const quickTermOpenRef = useRef(quickTermOpen)
+  useEffect(() => {
+    activityOpenRef.current = activityOpen
+  }, [activityOpen])
+  useEffect(() => {
+    quickTermOpenRef.current = quickTermOpen
+  }, [quickTermOpen])
   const [quickTermNodeIp, setQuickTermNodeIp] = useState<string | undefined>(undefined)
   const [pathBrowserOpen, setPathBrowserOpen] = useState(false)
   const [pathBrowserMode, setPathBrowserMode] = useState<'insert' | 'goto'>('insert')
@@ -631,6 +644,266 @@ function Shell() {
     },
     [executeCloseWorkspace],
   )
+
+  // Register browser UI hooks into the unified WS v3 ClientActionRegistry on mount
+  // (for `kore -C CLIENT do ...`) and cleanly unregister on unmount.
+  useEffect(() => {
+    wireKwsClientActions()
+
+    const parseBool = (v: unknown): boolean | undefined => {
+      if (typeof v === 'boolean') return v
+      if (typeof v === 'string') {
+        const low = v.trim().toLowerCase()
+        if (low === 'true' || low === '1' || low === 'on' || low === 'yes') return true
+        if (low === 'false' || low === '0' || low === 'off' || low === 'no') return false
+      }
+      return undefined
+    }
+
+    const unsubs: Array<() => void> = [
+      registerClientActionRosterProvider(() => rosterRef.current),
+
+      registerClientActionOverride('chrome.toggle_sidebar', (args) => {
+        const s = paneStore.get()
+        const explicit = parseBool(args.open)
+        setPeekChrome(false)
+        setHoverChromeOpen(false)
+        if (explicit !== undefined) {
+          if (explicit && s.mainMode === 'overview') paneStore.setMainMode('workbench')
+          paneStore.setLeftOpen(explicit)
+        } else if (s.mainMode === 'overview') {
+          paneStore.setMainMode('workbench')
+          paneStore.setLeftOpen(true)
+        } else {
+          paneStore.toggleLeft()
+        }
+        const next = paneStore.get()
+        return { ok: true, result: { left_open: next.leftOpen, main_mode: next.mainMode } }
+      }),
+
+      registerClientActionOverride('activity.toggle', (args) => {
+        const rawFilter = typeof args.filter === 'string' ? args.filter.trim().toLowerCase() : ''
+        const filter =
+          rawFilter === 'blocked' || rawFilter === 'done' || rawFilter === 'all'
+            ? rawFilter
+            : undefined
+        if (filter) setActivityFilter(filter)
+        const explicit = parseBool(args.open)
+        const nextOpen = explicit !== undefined ? explicit : filter ? true : !activityOpenRef.current
+        activityOpenRef.current = nextOpen
+        setActivityOpen(nextOpen)
+        return { ok: true, result: { open: nextOpen, filter: filter || null } }
+      }),
+
+      registerClientActionOverride('palette.open', (args) => {
+        const mode = typeof args.mode === 'string' && args.mode.trim().toLowerCase() === 'go' ? 'go' : 'all'
+        if (mode === 'go') openGoToAnything()
+        else openCommandPalette('all')
+        return { ok: true, result: { mode } }
+      }),
+
+      registerClientActionOverride('quick_terminal.toggle', (args) => {
+        const nodeIp =
+          (typeof args.node_ip === 'string' && args.node_ip.trim()) ||
+          (typeof args.nodeIp === 'string' && args.nodeIp.trim()) ||
+          undefined
+        if (nodeIp) setQuickTermNodeIp(nodeIp)
+        const explicit = parseBool(args.open)
+        const nextOpen = explicit !== undefined ? explicit : !quickTermOpenRef.current
+        quickTermOpenRef.current = nextOpen
+        setQuickTermOpen(nextOpen)
+        return { ok: true, result: { open: nextOpen, node_ip: nodeIp || null } }
+      }),
+
+      registerClientActionOverride('session.select', (args, meta) => {
+        const curRoster = rosterRef.current
+        const prefix = curRoster?.prefix || 'kore-'
+        const labels = curRoster?.labels || emptyLabels
+        const nodes = buildNodes(curRoster?.nodes || [])
+        const sessions = curRoster?.sessions || []
+
+        const reqSessionKey =
+          (typeof args.session_key === 'string' && args.session_key.trim()) ||
+          (typeof args.sessionKey === 'string' && args.sessionKey.trim()) ||
+          meta.session_key ||
+          ''
+        const reqBlockId =
+          (typeof args.block_id === 'string' && args.block_id.trim()) ||
+          (typeof args.blockId === 'string' && args.blockId.trim()) ||
+          meta.block_id ||
+          ''
+        const reqName = typeof args.name === 'string' ? args.name.trim() : ''
+        const reqNodeIp =
+          (typeof args.node_ip === 'string' && args.node_ip.trim()) ||
+          (typeof args.nodeIp === 'string' && args.nodeIp.trim()) ||
+          ''
+        const reqKind =
+          args.kind === 'chat' || args.kind === 'terminal' ? args.kind : undefined
+
+        let live = reqSessionKey
+          ? sessions.find((s) => `${s.node_ip}/${s.name}` === reqSessionKey)
+          : undefined
+        if (!live && reqBlockId) {
+          live = sessions.find((s) => {
+            const rec = s as unknown as Record<string, unknown>
+            return (
+              s.entity_id === reqBlockId ||
+              s.pane_id === reqBlockId ||
+              rec.block_id === reqBlockId ||
+              rec.session_id === reqBlockId ||
+              `${s.node_ip}/${s.name}` === reqBlockId
+            )
+          })
+        }
+        if (!live && reqName) {
+          const prefixed = reqName.startsWith(prefix) ? reqName : `${prefix}${reqName}`
+          live = sessions.find((s) => {
+            if (reqNodeIp && s.node_ip !== reqNodeIp) return false
+            if (s.name === reqName || s.name === prefixed) return true
+            const lbl = labels.sessions?.[`${s.node_ip}/${s.name}`]?.name
+            return Boolean(lbl && lbl.toLowerCase() === reqName.toLowerCase())
+          })
+        }
+
+        if (live) {
+          const sk = `${live.node_ip}/${live.name}`
+          activityStore.markRead(sk)
+          paneStore.setMainMode('workbench')
+          paneStore.openSession({
+            node_ip: live.node_ip,
+            name: live.name,
+            writable: live.writable,
+            label: labels.sessions?.[sk]?.name || sessName(live, labels, prefix),
+            node: nodeNameOf(live.node_ip, nodes, labels),
+            provider: effectiveSessionProvider(live),
+            runtime: live.runtime,
+            chatCapable: sessionSupportsChatToggle(live),
+            cwd: live.live_cwd || live.cwd,
+            kind: reqKind,
+            defaultKind: live.default_view,
+          })
+          const next = paneStore.get()
+          return {
+            ok: true,
+            result: {
+              session_key: sk,
+              active_workspace_id: next.activeWorkspaceId,
+              focused_group_id: next.focusedGroupId,
+            },
+          }
+        }
+
+        if (reqSessionKey && reqSessionKey.includes('/')) {
+          jumpToSessionKey(reqSessionKey)
+          const next = paneStore.get()
+          return {
+            ok: true,
+            result: {
+              session_key: reqSessionKey,
+              active_workspace_id: next.activeWorkspaceId,
+              focused_group_id: next.focusedGroupId,
+            },
+          }
+        }
+
+        if (reqNodeIp && reqName) {
+          const sk = `${reqNodeIp}/${reqName}`
+          jumpToSessionKey(sk)
+          const next = paneStore.get()
+          return {
+            ok: true,
+            result: {
+              session_key: sk,
+              active_workspace_id: next.activeWorkspaceId,
+              focused_group_id: next.focusedGroupId,
+            },
+          }
+        }
+
+        return { ok: false, error: 'Session not found (pass session_key, block_id, or name)' }
+      }),
+
+      registerClientActionOverride('pane.close', (args, meta) => {
+        const s = paneStore.get()
+        const explicitGid =
+          (typeof args.group_id === 'string' && args.group_id.trim()) ||
+          (typeof args.groupId === 'string' && args.groupId.trim()) ||
+          ''
+        const blockId =
+          (typeof args.block_id === 'string' && args.block_id.trim()) ||
+          (typeof args.blockId === 'string' && args.blockId.trim()) ||
+          meta.block_id ||
+          ''
+        let gid = explicitGid && s.groups[explicitGid] ? explicitGid : ''
+        if (!gid && blockId) {
+          if (s.groups[blockId]) {
+            gid = blockId
+          } else {
+            const live = (rosterRef.current?.sessions || []).find((sess) => {
+              const rec = sess as unknown as Record<string, unknown>
+              return sess.entity_id === blockId || sess.pane_id === blockId || rec.block_id === blockId
+            })
+            if (live) {
+              for (const [id, g] of Object.entries(s.groups)) {
+                if (
+                  g.tabIds.some((tid) => {
+                    const t = s.tabs[tid]
+                    return t && (t.kind === 'chat' || t.kind === 'terminal') && t.node_ip === live.node_ip && t.name === live.name
+                  })
+                ) {
+                  gid = id
+                  break
+                }
+              }
+            }
+          }
+        }
+        if (!gid) gid = paneStore.activeGroupId()
+        if (!gid || !s.groups[gid]) return { ok: false, error: 'Target pane not found' }
+        if (parseBool(args.guard) === true) {
+          requestCloseGroupWithGuard(gid)
+        } else {
+          executeCloseGroup(gid)
+        }
+        const next = paneStore.get()
+        return {
+          ok: true,
+          result: {
+            closed_group_id: gid,
+            active_workspace_id: next.activeWorkspaceId,
+            focused_group_id: next.focusedGroupId,
+          },
+        }
+      }),
+
+      registerClientActionOverride('window.close', (args) => {
+        const s = paneStore.get()
+        const reqWsId =
+          (typeof args.workspace_id === 'string' && args.workspace_id.trim()) ||
+          (typeof args.workspaceId === 'string' && args.workspaceId.trim()) ||
+          s.activeWorkspaceId
+        if (!s.workspaces[reqWsId]) return { ok: false, error: 'Target workspace not found' }
+        executeCloseWorkspace(reqWsId)
+        const next = paneStore.get()
+        return {
+          ok: true,
+          result: {
+            closed_workspace_id: reqWsId,
+            active_workspace_id: next.activeWorkspaceId,
+            focused_group_id: next.focusedGroupId,
+          },
+        }
+      }),
+    ]
+
+    if (kws.connected()) {
+      kws.announceClientCaps()
+    }
+
+    return () => {
+      for (const fn of unsubs) fn()
+    }
+  }, [executeCloseGroup, executeCloseWorkspace, jumpToSessionKey, requestCloseGroupWithGuard])
 
   const executeCloseFloating = useCallback(
     (floatingId: string) => {

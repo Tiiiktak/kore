@@ -66,6 +66,7 @@ import hmac
 import http.server
 import importlib.util
 import inspect
+import io
 import ipaddress
 import json
 import os
@@ -80,12 +81,13 @@ import socketserver
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 import traceback
 import zlib
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 HOST = os.environ.get("WB_HOST", "127.0.0.1")
 PORT = int(os.environ.get("WB_PORT", "8198"))
@@ -118,6 +120,7 @@ from kore.orchestration.broker import (  # noqa: E402
 )
 from kore.providers import create_default_registry  # noqa: E402
 from kore.workbench import help_schema as help_schema_mod  # noqa: E402
+from kore.workbench import layout_ops as layout_ops_mod  # noqa: E402
 from kore.workbench.ws_outbox import (  # noqa: E402
     PRIO_BACKGROUND_TERM,
     PRIO_CONTROL_EVENTS,
@@ -1468,12 +1471,22 @@ class _WsClientCtx:
         "apc_nonce",
         "state",
         "connected_at",
+        "connected_at_wall",
+        "last_seen",
         "disconnected_at",
         "ttl_s",
         "binary",
         "zlib",
         "protocol_version",
         "conn_gen",
+        "kind",
+        "label",
+        "ip",
+        "active_workspace_id",
+        "focused_group_id",
+        "actions",
+        "control_subscribed",
+        "send_fn",
     )
 
     def __init__(
@@ -1486,18 +1499,48 @@ class _WsClientCtx:
         binary: bool = False,
         zlib_on: bool = False,
         protocol_version: int = PROTOCOL_VERSION,
+        kind: str = "browser",
+        label: str = "",
+        ip: str = "",
     ) -> None:
         self.client_id = client_id
         self.reconnect_token = reconnect_token
         self.apc_nonce = int(apc_nonce)
         self.state = "connected"
         self.connected_at = time.monotonic()
+        now_wall = time.time()
+        self.connected_at_wall = now_wall
+        self.last_seen = now_wall
         self.disconnected_at = 0.0
         self.ttl_s = float(ttl_s)
         self.binary = bool(binary)
         self.zlib = bool(zlib_on)
         self.protocol_version = int(protocol_version)
         self.conn_gen = 1
+        self.kind = str(kind or "browser").strip().lower() or "browser"
+        self.label = str(label or "").strip()[:120]
+        self.ip = str(ip or "").strip()
+        self.active_workspace_id = ""
+        self.focused_group_id = ""
+        self.actions: list[str] = []
+        self.control_subscribed = False
+        self.send_fn = None
+
+    def to_public_dict(self) -> dict:
+        return {
+            "client_id": self.client_id,
+            "kind": self.kind,
+            "label": self.label,
+            "state": self.state,
+            "ip": self.ip,
+            "protocol_version": self.protocol_version,
+            "binary": self.binary,
+            "connected_at": self.connected_at_wall,
+            "last_seen": self.last_seen,
+            "active_workspace_id": self.active_workspace_id,
+            "focused_group_id": self.focused_group_id,
+            "actions": list(self.actions),
+        }
 
 
 class _WsSessionManager:
@@ -1526,6 +1569,9 @@ class _WsSessionManager:
         zlib_on: bool = False,
         protocol_version: int = PROTOCOL_VERSION,
         ttl_s: float | None = None,
+        kind: str = "browser",
+        label: str = "",
+        ip: str = "",
     ) -> _WsClientCtx:
         now = time.monotonic()
         cid = f"cli_{secrets.token_hex(8)}"
@@ -1539,6 +1585,9 @@ class _WsSessionManager:
             binary=binary,
             zlib_on=zlib_on,
             protocol_version=protocol_version,
+            kind=kind,
+            label=label,
+            ip=ip,
         )
         with self._mu:
             self._prune_locked(now)
@@ -1574,6 +1623,7 @@ class _WsSessionManager:
             ctx.reconnect_token = new_tok
             ctx.state = "connected"
             ctx.connected_at = now
+            ctx.last_seen = time.time()
             ctx.disconnected_at = 0.0
             ctx.conn_gen += 1
             self._by_token[new_tok] = cid
@@ -1589,6 +1639,8 @@ class _WsSessionManager:
                 return False
             if expected_gen is not None and ctx.conn_gen != expected_gen:
                 return False
+            ctx.send_fn = None
+            ctx.control_subscribed = False
             if clean_close:
                 self._by_id.pop(client_id, None)
                 self._by_token.pop(ctx.reconnect_token, None)
@@ -1596,6 +1648,84 @@ class _WsSessionManager:
                 ctx.state = "lost"
                 ctx.disconnected_at = now
             return True
+
+    def update_meta(
+        self,
+        client_id: str,
+        *,
+        kind: str | None = None,
+        label: str | None = None,
+        ip: str | None = None,
+        active_workspace_id: str | None = None,
+        focused_group_id: str | None = None,
+        actions: list | None = None,
+    ) -> None:
+        with self._mu:
+            ctx = self._by_id.get(client_id)
+            if ctx is None:
+                return
+            ctx.last_seen = time.time()
+            if kind is not None and str(kind).strip():
+                ctx.kind = str(kind).strip().lower()[:32]
+            if label is not None:
+                ctx.label = str(label).strip()[:120]
+            if ip is not None and str(ip).strip():
+                ctx.ip = str(ip).strip()
+            if active_workspace_id is not None:
+                ctx.active_workspace_id = str(active_workspace_id).strip()[:64]
+            if focused_group_id is not None:
+                ctx.focused_group_id = str(focused_group_id).strip()[:64]
+            if isinstance(actions, list):
+                cleaned: list[str] = []
+                seen: set[str] = set()
+                for item in actions[:128]:
+                    aid = str(item.get("id") if isinstance(item, dict) else item or "").strip()
+                    if aid and aid not in seen:
+                        seen.add(aid)
+                        cleaned.append(aid)
+                ctx.actions = cleaned
+
+    def touch(self, client_id: str) -> None:
+        with self._mu:
+            ctx = self._by_id.get(client_id)
+            if ctx is not None:
+                ctx.last_seen = time.time()
+
+    def list_clients(self, *, include_lost: bool = True) -> list[dict]:
+        now = time.monotonic()
+        with self._mu:
+            self._prune_locked(now)
+            out = []
+            for ctx in self._by_id.values():
+                if not include_lost and ctx.state != "connected":
+                    continue
+                out.append(ctx.to_public_dict())
+            out.sort(key=lambda c: (0 if c["state"] == "connected" else 1, -float(c.get("last_seen") or 0.0)))
+            return out
+
+    def pick_target_client(self, target: str = "") -> _WsClientCtx | None:
+        """Resolve an explicit client_id/label/suffix or pick the most-recently-active browser client."""
+        now = time.monotonic()
+        want = str(target or "").strip()
+        with self._mu:
+            self._prune_locked(now)
+            live = [c for c in self._by_id.values() if c.state == "connected"]
+            if not live:
+                return None
+            if want:
+                if want in self._by_id and self._by_id[want].state == "connected":
+                    return self._by_id[want]
+                by_label = [c for c in live if c.label and c.label.lower() == want.lower()]
+                if len(by_label) == 1:
+                    return by_label[0]
+                by_suffix = [c for c in live if c.client_id.endswith(want)]
+                if len(by_suffix) == 1:
+                    return by_suffix[0]
+                return None
+            browsers = [c for c in live if c.kind == "browser"]
+            pool = browsers if browsers else live
+            pool.sort(key=lambda c: (1 if c.actions else 0, c.last_seen, c.connected_at), reverse=True)
+            return pool[0]
 
     def get(self, client_id: str) -> _WsClientCtx | None:
         now = time.monotonic()
@@ -1983,6 +2113,30 @@ class _BlockOwnershipManager:
             except Exception:  # noqa: BLE001
                 pass
 
+    def owned_blocks_by_client(self) -> dict[str, list[dict]]:
+        """Return `{client_id: [{session_key, is_owner, mode, cols, rows, pixel_w, pixel_h}]}`."""
+        now = time.monotonic()
+        out: dict[str, list[dict]] = {}
+        with self._mu:
+            self._prune_locked(now)
+            for skey, q in self._queues.items():
+                active = [s for s in q if not s.get("lost_at")]
+                head_cid = active[0]["client_id"] if active else ""
+                for slot in q:
+                    cid = str(slot.get("client_id") or "")
+                    if not cid:
+                        continue
+                    out.setdefault(cid, []).append({
+                        "session_key": skey,
+                        "is_owner": (cid == head_cid and not slot.get("lost_at")),
+                        "mode": str(slot.get("mode") or "request"),
+                        "cols": int(slot.get("cols") or 0),
+                        "rows": int(slot.get("rows") or 0),
+                        "pixel_w": int(slot.get("pixel_w") or 0),
+                        "pixel_h": int(slot.get("pixel_h") or 0),
+                    })
+        return out
+
 
 class _UndoCloseManager:
     """REX-09/12 Server coordinator for live-PTY undo-close grace window (0..600s, default 60s)."""
@@ -2047,16 +2201,19 @@ class _UndoCloseManager:
         uid = daemon_undo_id or f"undo_{secrets.token_hex(6)}"
         m = meta if isinstance(meta, dict) else {}
         entry = {
+            "id": uid,
             "undo_id": uid,
             "daemon_undo_id": daemon_undo_id,
             "node_ip": str(node_ip),
             "name": full,
+            "session_key": f"{node_ip}/{full}",
             "entity_id": str(m.get("entity_id") or koreops.ensure_entity_id("session", f"{node_ip}/{full}")),
             "label": str(m.get("label") or ""),
             "provider": str(m.get("provider") or ""),
             "cwd": str(m.get("cwd") or ""),
             "closed_at": now,
             "expires_at": now + secs,
+            "ttl_remaining": secs,
             "undoable_for_secs": secs,
         }
 
@@ -2121,7 +2278,15 @@ class _UndoCloseManager:
         now = time.time()
         with self._mu:
             self._prune_locked(now)
-            return [dict(v) for v in sorted(self._entries.values(), key=lambda x: -float(x["closed_at"]))]
+            out: list[dict] = []
+            for v in sorted(self._entries.values(), key=lambda x: -float(x["closed_at"])):
+                rec = dict(v)
+                rec.setdefault("id", rec.get("undo_id") or "")
+                if rec.get("node_ip") and rec.get("name"):
+                    rec.setdefault("session_key", f"{rec['node_ip']}/{rec['name']}")
+                rec["ttl_remaining"] = max(0, int(round(float(rec.get("expires_at") or now) - now)))
+                out.append(rec)
+            return out
 
 
 class _ActivityAggregator:
@@ -2631,6 +2796,1317 @@ except Exception:  # noqa: BLE001
     pass
 _UPLOAD_QUOTA_MU = threading.Lock()
 _UPLOAD_USAGE: dict[str, int] = {}  # session_key -> cumulative bytes uploaded
+_LAYOUT_OP_MU = threading.Lock()
+
+_SERVER_ID_MU = threading.Lock()
+_SERVER_ID_CACHE: str = ""
+_ENTITY_REG_MU = threading.Lock()
+_ENTITY_REG_CACHE: tuple[str, int, int, object] | None = None
+
+
+def _get_server_id() -> str:
+    global _SERVER_ID_CACHE
+    with _SERVER_ID_MU:
+        if _SERVER_ID_CACHE:
+            return _SERVER_ID_CACHE
+        state_home = os.path.expanduser(os.environ.get("KORE_STATE_HOME") or _STATE_HOME or "~/.kore")
+        sid_path = os.path.join(state_home, "server_id")
+        try:
+            if os.path.isfile(sid_path):
+                val = open(sid_path, encoding="utf-8").read().strip()
+                if val:
+                    _SERVER_ID_CACHE = val
+                    return val
+        except OSError:
+            pass
+        val = f"srv_{secrets.token_hex(8)}"
+        try:
+            os.makedirs(state_home, exist_ok=True)
+            tmp = f"{sid_path}.tmp.{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(val + "\n")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, sid_path)
+        except OSError:
+            pass
+        _SERVER_ID_CACHE = val
+        return val
+
+
+def _get_entity_registry():
+    """Load/reload the host-local EntityRegistry (mtime-checked so cross-process writes are visible)."""
+    global _ENTITY_REG_CACHE
+    from kore.protocols.entity_ids import (  # noqa: PLC0415
+        EntityRegistry,
+        default_local_entity_registry_path,
+    )
+    path = default_local_entity_registry_path()
+    try:
+        st = os.stat(path)
+        mtime_ns, size = st.st_mtime_ns, st.st_size
+    except OSError:
+        mtime_ns, size = -1, -1
+    with _ENTITY_REG_MU:
+        if _ENTITY_REG_CACHE is not None:
+            c_path, c_mtime, c_size, c_reg = _ENTITY_REG_CACHE
+            if c_path == path and c_mtime == mtime_ns and c_size == size:
+                return c_reg
+        reg = EntityRegistry(path)
+        _ENTITY_REG_CACHE = (path, mtime_ns, size, reg)
+        return reg
+
+
+_SERVER_ACTIONS_CATALOG: tuple[dict, ...] = (
+    {
+        "id": "layout.split",
+        "scope": "server",
+        "summary": "Split an anchor pane in the workspace layout and sync live to browsers.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "direction": {"type": "string", "enum": ["right", "left", "above", "below"]},
+                "ratio": {"type": "number"},
+                "anchor_group_id": {"type": "string"},
+                "anchor_block_id": {"type": "string"},
+                "tab": {"type": "object"},
+                "focus": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "id": "layout.focus",
+        "scope": "server",
+        "summary": "Focus a pane by direction, index, group_id, block_id, or session_key.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "direction": {"type": "string", "enum": ["left", "right", "up", "down", "next", "prev"]},
+                "group_id": {"type": "string"},
+                "block_id": {"type": "string"},
+                "session_key": {"type": "string"},
+                "index": {"type": "integer"},
+                "wrap": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "id": "layout.zoom",
+        "scope": "server",
+        "summary": "Toggle or explicitly set pane zoom state.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "group_id": {"type": "string"},
+                "block_id": {"type": "string"},
+                "mode": {"type": "string", "enum": ["toggle", "on", "off"]},
+            },
+        },
+    },
+    {
+        "id": "layout.move",
+        "scope": "server",
+        "summary": "Move a pane beside an anchor pane without restarting its process.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "source_group_id": {"type": "string"},
+                "source_block_id": {"type": "string"},
+                "direction": {"type": "string", "enum": ["right", "left", "above", "below"]},
+                "anchor_group_id": {"type": "string"},
+                "anchor_block_id": {"type": "string"},
+                "ratio": {"type": "number"},
+            },
+        },
+    },
+    {
+        "id": "layout.swap",
+        "scope": "server",
+        "summary": "Swap two panes in place.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "a_group_id": {"type": "string"},
+                "a_block_id": {"type": "string"},
+                "b_group_id": {"type": "string"},
+                "b_block_id": {"type": "string"},
+            },
+        },
+    },
+    {
+        "id": "layout.resize",
+        "scope": "server",
+        "summary": "Resize a pane's split ratio by explicit ratio, delta, or direction+step.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "group_id": {"type": "string"},
+                "block_id": {"type": "string"},
+                "ratio": {"type": "number"},
+                "delta": {"type": "number"},
+                "direction": {"type": "string", "enum": ["left", "right", "up", "down"]},
+                "step": {"type": "number"},
+            },
+        },
+    },
+    {
+        "id": "layout.balance",
+        "scope": "server",
+        "summary": "Equalize split ratios across the active workspace.",
+        "schema": {"type": "object", "properties": {"force": {"type": "boolean"}, "workspace_id": {"type": "string"}}},
+    },
+    {
+        "id": "layout.close_group",
+        "scope": "server",
+        "summary": "Close a pane group in the active workspace.",
+        "schema": {"type": "object", "properties": {"group_id": {"type": "string"}, "block_id": {"type": "string"}}},
+    },
+    {
+        "id": "layout.window.new",
+        "scope": "server",
+        "summary": "Create a new workspace/window tab.",
+        "schema": {"type": "object", "properties": {"label": {"type": "string"}, "tab": {"type": "object"}, "focus": {"type": "boolean"}}},
+    },
+    {
+        "id": "layout.window.close",
+        "scope": "server",
+        "summary": "Close a workspace/window tab.",
+        "schema": {"type": "object", "properties": {"workspace_id": {"type": "string"}, "index": {"type": "integer"}, "label": {"type": "string"}}},
+    },
+    {
+        "id": "layout.window.rename",
+        "scope": "server",
+        "summary": "Rename a workspace/window tab.",
+        "schema": {
+            "type": "object",
+            "properties": {"workspace_id": {"type": "string"}, "index": {"type": "integer"}, "label": {"type": "string"}},
+            "required": ["label"],
+        },
+    },
+    {
+        "id": "layout.window.move",
+        "scope": "server",
+        "summary": "Reorder a workspace/window tab.",
+        "schema": {"type": "object", "properties": {"workspace_id": {"type": "string"}, "index": {"type": "integer"}, "before": {"type": "string"}, "after": {"type": "string"}}},
+    },
+    {
+        "id": "layout.window.focus",
+        "scope": "server",
+        "summary": "Switch active workspace/window tab.",
+        "schema": {"type": "object", "properties": {"workspace_id": {"type": "string"}, "index": {"type": "integer"}, "label": {"type": "string"}, "direction": {"type": "string"}}},
+    },
+    {
+        "id": "session.list",
+        "scope": "server",
+        "summary": "List managed sessions across the cluster.",
+        "schema": {"type": "object", "properties": {"scan": {"type": "string", "enum": ["registry", "cluster"]}}},
+    },
+    {
+        "id": "session.status",
+        "scope": "server",
+        "summary": "Inspect live status of one session.",
+        "schema": {"type": "object", "properties": {"node_ip": {"type": "string"}, "name": {"type": "string"}}},
+    },
+    {
+        "id": "session.rename",
+        "scope": "server",
+        "summary": "Set user display title for a session.",
+        "schema": {"type": "object", "properties": {"session_key": {"type": "string"}, "label": {"type": "string"}}, "required": ["label"]},
+    },
+    {
+        "id": "cluster.status",
+        "scope": "server",
+        "summary": "Cluster roster and host system metrics snapshot.",
+        "schema": {"type": "object", "properties": {}},
+    },
+    {
+        "id": "cluster.hosts",
+        "scope": "server",
+        "summary": "Merged cluster worker nodes and saved HostRegistry entries.",
+        "schema": {"type": "object", "properties": {}},
+    },
+    {
+        "id": "ui.prompt",
+        "scope": "server",
+        "summary": "Broadcast cross-client interactive modal prompt (input|pick|confirm).",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["input", "pick", "confirm"]},
+                "title": {"type": "string"},
+                "options": {"type": "array"},
+                "timeout_s": {"type": "number"},
+            },
+            "required": ["title"],
+        },
+    },
+)
+
+_BLOCK_METHODS_CATALOG: tuple[dict, ...] = (
+    {
+        "id": "terminal.clear",
+        "scope": "block",
+        "summary": "Clear terminal viewport and scrollback.",
+        "schema": {"type": "object", "properties": {}},
+    },
+    {
+        "id": "terminal.reset",
+        "scope": "block",
+        "summary": "Send full terminal reset (RIS).",
+        "schema": {"type": "object", "properties": {}},
+    },
+    {
+        "id": "terminal.process",
+        "scope": "block",
+        "summary": "Inspect foreground process name and PID of a terminal block.",
+        "schema": {"type": "object", "properties": {}},
+    },
+    {
+        "id": "terminal.ports",
+        "scope": "block",
+        "summary": "List listening TCP ports on the terminal block's host.",
+        "schema": {"type": "object", "properties": {}},
+    },
+    {
+        "id": "terminal.modes",
+        "scope": "block",
+        "summary": "Inspect terminal dimensions and alt-screen/cursor/bracketed-paste modes.",
+        "schema": {"type": "object", "properties": {}},
+    },
+    {
+        "id": "terminal.format",
+        "scope": "block",
+        "summary": "Capture formatted terminal output (viewport/plain/ansi/html/json).",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["viewport", "plain", "ansi", "html", "json"]},
+                "lines": {"type": "integer"},
+                "ansi": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "id": "terminal.program_status",
+        "scope": "block",
+        "summary": "Inspect OSC 7501/hook activity and agent program status for a terminal block.",
+        "schema": {"type": "object", "properties": {}},
+    },
+    {
+        "id": "terminal.pwd",
+        "scope": "block",
+        "summary": "Inspect live working directory (OSC 7 / procfs) of a terminal block.",
+        "schema": {"type": "object", "properties": {}},
+    },
+)
+
+_DEFAULT_CLIENT_ACTIONS_CATALOG: tuple[dict, ...] = (
+    {"id": "session.select", "scope": "client", "summary": "Select a session in the browser workbench.", "schema": {"type": "object", "properties": {"session_key": {"type": "string"}, "node_ip": {"type": "string"}, "name": {"type": "string"}}}},
+    {"id": "pane.split.right", "scope": "client", "summary": "Split focused pane horizontally to the right.", "schema": {"type": "object", "properties": {"ratio": {"type": "number"}}}},
+    {"id": "pane.split.down", "scope": "client", "summary": "Split focused pane vertically downward.", "schema": {"type": "object", "properties": {"ratio": {"type": "number"}}}},
+    {"id": "pane.split.auto", "scope": "client", "summary": "Auto-split focused pane along its longer axis.", "schema": {"type": "object", "properties": {}}},
+    {"id": "pane.zoom", "scope": "client", "summary": "Toggle or set zoom on a browser pane.", "schema": {"type": "object", "properties": {"group_id": {"type": "string"}, "mode": {"type": "string", "enum": ["toggle", "on", "off"]}}}},
+    {"id": "pane.float", "scope": "client", "summary": "Pop focused pane out into a floating overlay.", "schema": {"type": "object", "properties": {"group_id": {"type": "string"}}}},
+    {"id": "pane.balance", "scope": "client", "summary": "Balance split sizes in the active browser workspace.", "schema": {"type": "object", "properties": {}}},
+    {"id": "pane.focus", "scope": "client", "summary": "Focus a pane by direction or group_id in the browser.", "schema": {"type": "object", "properties": {"direction": {"type": "string"}, "group_id": {"type": "string"}}}},
+    {"id": "pane.close", "scope": "client", "summary": "Close a pane in the browser workbench.", "schema": {"type": "object", "properties": {"group_id": {"type": "string"}}}},
+    {"id": "pane.swap", "scope": "client", "summary": "Swap two browser panes.", "schema": {"type": "object", "properties": {"a": {"type": "string"}, "b": {"type": "string"}}}},
+    {"id": "pane.move", "scope": "client", "summary": "Move a browser pane relative to an anchor.", "schema": {"type": "object", "properties": {"source": {"type": "string"}, "direction": {"type": "string"}, "anchor": {"type": "string"}, "ratio": {"type": "number"}}}},
+    {"id": "chrome.toggle_sidebar", "scope": "client", "summary": "Toggle the browser workbench left sidebar.", "schema": {"type": "object", "properties": {"open": {"type": "boolean"}}}},
+    {"id": "activity.toggle", "scope": "client", "summary": "Toggle the activity drawer in the browser.", "schema": {"type": "object", "properties": {}}},
+    {"id": "palette.open", "scope": "client", "summary": "Open the command palette in the browser.", "schema": {"type": "object", "properties": {"query": {"type": "string"}}}},
+    {"id": "client.url.open", "scope": "client", "summary": "Open a URL in the browser client.", "schema": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}},
+    {"id": "quick_terminal.toggle", "scope": "client", "summary": "Toggle quick terminal drawer.", "schema": {"type": "object", "properties": {}}},
+    {"id": "nav.back", "scope": "client", "summary": "Navigate back in focus history.", "schema": {"type": "object", "properties": {}}},
+    {"id": "nav.forward", "scope": "client", "summary": "Navigate forward in focus history.", "schema": {"type": "object", "properties": {}}},
+)
+
+
+def _local_pty_socket_path() -> str:
+    try:
+        from kore.backends.native_pty import default_pty_socket_path  # noqa: PLC0415
+        return default_pty_socket_path(_canonical_pty_runtime_dir())
+    except Exception:  # noqa: BLE001
+        return os.path.join(_canonical_pty_runtime_dir(), "pty-daemon.sock")
+
+
+def _local_pty_list_sessions() -> list[dict]:
+    """Fast read of live local PtyDaemon sessions without ever auto-starting the daemon."""
+    sock_p = _local_pty_socket_path()
+    if not sock_p or not os.path.exists(sock_p):
+        return []
+    try:
+        from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
+        client = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir(), auto_start=False)
+        rows = client.list_sessions()
+        return [r for r in rows if isinstance(r, dict)]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _local_pty_session_info(name: str) -> dict | None:
+    """Fast read of a single local PtyDaemon session's live metadata (never auto-starts)."""
+    nm = str(name or "").strip()
+    if not nm:
+        return None
+    sock_p = _local_pty_socket_path()
+    if not sock_p or not os.path.exists(sock_p):
+        return None
+    try:
+        from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
+        client = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir(), auto_start=False)
+        info = client.info(nm)
+        return info if isinstance(info, dict) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _upsert_session_into_roster_cache(session_rec: dict) -> None:
+    """Optimistically insert/update a newly started session in BROKER's roster cache (zero-lag)."""
+    nip = str(session_rec.get("node_ip") or "").strip()
+    nm = str(session_rec.get("name") or "").strip()
+    if not (nip and nm):
+        return
+    try:
+        cur = BROKER.latest_roster()
+        if not isinstance(cur, dict):
+            cur = {"ok": True, "nodes": [{"node_ip": nip}], "sessions": [], "labels": _labels_load()}
+        existing = [dict(s) for s in (cur.get("sessions") or []) if isinstance(s, dict)]
+        skey = f"{nip}/{nm}"
+        merged_entry = {
+            "node_ip": nip,
+            "name": nm,
+            "session_key": skey,
+            "entity_id": str(session_rec.get("session_id") or session_rec.get("entity_id") or ""),
+            "session_id": str(session_rec.get("session_id") or session_rec.get("entity_id") or ""),
+            "block_id": str(session_rec.get("block_id") or ""),
+            "provider": str(session_rec.get("provider") or "shell"),
+            "runtime": str(session_rec.get("runtime") or "native-pty"),
+            "cwd": str(session_rec.get("cwd") or "~"),
+            "alive": True,
+            "state": "running",
+        }
+        replaced = False
+        for i, s in enumerate(existing):
+            if str(s.get("node_ip") or "") == nip and str(s.get("name") or "") == nm:
+                existing[i] = {**s, **{k: v for k, v in merged_entry.items() if v != ""}}
+                replaced = True
+                break
+        if not replaced:
+            existing.append(merged_entry)
+        BROKER.publish_roster({**cur, "sessions": existing}, force=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _enrich_layout_op_params(params: dict) -> dict:
+    """Pre-resolve block:/session:/name targets to canonical (session_key, block_id, session_id)
+    and stamp block_id/session_id onto newly created tabs before invoking layout_ops."""
+    out = dict(params) if isinstance(params, dict) else {}
+
+    target_slots = (
+        (("anchor_group_id", "anchor_block_id", "anchor_session_key", "anchor_session", "anchor_session_id"),
+         "anchor_block_id", "anchor_session_key", "anchor_session_id"),
+        (("group_id", "target", "block_id", "session_key", "session_id"),
+         "block_id", "session_key", "session_id"),
+        (("source_group_id", "source_block_id", "source_session_key", "source_session_id"),
+         "source_block_id", "source_session_key", "source_session_id"),
+        (("target_group_id", "target_block_id", "target_session_key", "target_session_id"),
+         "target_block_id", "target_session_key", "target_session_id"),
+        (("a_group_id", "a", "a_block_id", "a_session_key", "a_session_id"),
+         "a_block_id", "a_session_key", "a_session_id"),
+        (("b_group_id", "b", "b_block_id", "b_session_key", "b_session_id"),
+         "b_block_id", "b_session_key", "b_session_id"),
+    )
+
+    for probe_keys, dst_blk, dst_skey, dst_sid in target_slots:
+        if out.get(dst_skey) and out.get(dst_blk) and out.get(dst_sid):
+            continue
+        query = ""
+        for pk in probe_keys:
+            val = str(out.get(pk) or "").strip()
+            if val:
+                query = val
+                break
+        if not query:
+            continue
+        try:
+            st_r, r_doc = _resolve_targets([query])
+        except Exception:  # noqa: BLE001
+            continue
+        if st_r == 200 and isinstance(r_doc, dict) and r_doc.get("resolved"):
+            hit = r_doc["resolved"][0]
+            if hit.get("session_key") and not out.get(dst_skey):
+                out[dst_skey] = str(hit["session_key"])
+            if hit.get("block_id") and not out.get(dst_blk):
+                out[dst_blk] = str(hit["block_id"])
+            if hit.get("session_id") and not out.get(dst_sid):
+                out[dst_sid] = str(hit["session_id"])
+
+    # Stamp block_id / session_id / entity_id onto tab created by split / window.new
+    tab = out.get("tab")
+    if isinstance(tab, dict):
+        tab_copy = dict(tab)
+        t_skey = str(tab_copy.get("session_key") or "").strip()
+        t_nip = str(tab_copy.get("node_ip") or "").strip()
+        t_nm = str(tab_copy.get("name") or "").strip()
+        if t_skey and "/" in t_skey and not (t_nip and t_nm):
+            p_nip, p_nm = t_skey.split("/", 1)
+            t_nip = t_nip or p_nip
+            t_nm = t_nm or p_nm
+            tab_copy["node_ip"] = t_nip
+            tab_copy["name"] = t_nm
+        if t_nip and t_nm:
+            full_t = koreops.full_name(t_nm) if koreops.NAME_RE.match(t_nm) else t_nm
+            tab_copy["name"] = full_t
+            skey_t = f"{t_nip}/{full_t}"
+            if not tab_copy.get("block_id") or not tab_copy.get("session_id"):
+                ereg = _get_entity_registry()
+                sid = str(tab_copy.get("session_id") or tab_copy.get("entity_id") or ereg.key_to_id("session", skey_t) or "")
+                bid = str(
+                    tab_copy.get("block_id")
+                    or ereg.key_to_id("block", f"{skey_t}/0")
+                    or ereg.key_to_id("block", skey_t)
+                    or ""
+                )
+                if (not sid or not bid) and t_nip == str(state_mod.bridge()._local_node_ip() or ""):
+                    pinfo = _local_pty_session_info(full_t)
+                    if isinstance(pinfo, dict):
+                        sid = sid or str(pinfo.get("entity_id") or "")
+                        bid = bid or str(pinfo.get("block_id") or "")
+                if sid:
+                    tab_copy["session_id"] = sid
+                    tab_copy.setdefault("entity_id", sid)
+                if bid:
+                    tab_copy["block_id"] = bid
+        out["tab"] = tab_copy
+    return out
+
+
+def _apply_layout_op_atomic(
+    op: str,
+    params: dict | None = None,
+    *,
+    profile: str = "default",
+    origin_client_id: str = "",
+) -> dict:
+    """Serialize layout read -> apply_layout_op -> save -> publish_layout_sync atomically."""
+    prof = str(profile or "default").strip() or "default"
+    enriched_params = _enrich_layout_op_params(params or {})
+    with _LAYOUT_OP_MU:
+        cur = EVENT_STORE.get_layout(prof)
+        cur_payload = cur.get("payload") if isinstance(cur, dict) and isinstance(cur.get("payload"), dict) else {}
+        sessions: list[dict] = []
+        if not cur_payload or not isinstance(cur_payload.get("workspaces"), dict) or not cur_payload.get("workspaces"):
+            roster = BROKER.latest_roster()
+            if not isinstance(roster, dict):
+                try:
+                    roster = _build_roster_snapshot(scan="registry", force=False)
+                except Exception:  # noqa: BLE001
+                    roster = {}
+            seen_skeys: set[str] = set()
+            ereg = _get_entity_registry()
+            if isinstance(roster, dict) and isinstance(roster.get("sessions"), list):
+                for s in roster["sessions"]:
+                    if not isinstance(s, dict):
+                        continue
+                    snip = str(s.get("node_ip") or "").strip()
+                    snm = str(s.get("name") or "").strip()
+                    if not (snip and snm):
+                        continue
+                    skey = f"{snip}/{snm}"
+                    seen_skeys.add(skey)
+                    sc = dict(s)
+                    if not sc.get("session_id"):
+                        sc["session_id"] = str(sc.get("entity_id") or ereg.key_to_id("session", skey) or "")
+                    if not sc.get("block_id"):
+                        sc["block_id"] = str(ereg.key_to_id("block", f"{skey}/0") or ereg.key_to_id("block", skey) or "")
+                    sessions.append(sc)
+            local_ip = str(state_mod.bridge()._local_node_ip() or "127.0.0.1")
+            for ps in _local_pty_list_sessions():
+                pnm = str(ps.get("name") or "").strip()
+                pnip = str(ps.get("node_ip") or local_ip).strip() or local_ip
+                if not pnm:
+                    continue
+                skey = f"{pnip}/{pnm}"
+                if skey in seen_skeys:
+                    continue
+                seen_skeys.add(skey)
+                sessions.append({
+                    "node_ip": pnip,
+                    "name": pnm,
+                    "entity_id": str(ps.get("entity_id") or ""),
+                    "session_id": str(ps.get("entity_id") or ""),
+                    "block_id": str(ps.get("block_id") or ""),
+                    "provider": str(ps.get("provider") or "shell"),
+                    "runtime": "native-pty",
+                    "cwd": str(ps.get("live_cwd") or ps.get("cwd") or "~"),
+                    "label": str(ps.get("label") or ps.get("title") or pnm),
+                })
+        new_payload, meta = layout_ops_mod.apply_layout_op(
+            cur_payload,
+            op,
+            enriched_params,
+            sessions=sessions,
+        )
+        saved = EVENT_STORE.save_layout(
+            new_payload,
+            profile=prof,
+            updated_by=origin_client_id or "server",
+        )
+    if saved.get("ok"):
+        BROKER.publish_layout_sync(
+            saved["profile"],
+            saved["revision"],
+            saved["payload"],
+            origin_client_id=origin_client_id,
+        )
+    return {
+        "ok": bool(saved.get("ok", True)),
+        "revision": int(saved.get("revision") or 0),
+        "profile": str(saved.get("profile") or prof),
+        **meta,
+        "payload": saved.get("payload", new_payload),
+    }
+
+
+def _merge_hosts_view() -> list[dict]:
+    """Merge HostRegistry + live cluster worker nodes + labels with server_id deduplication."""
+    br = state_mod.bridge()
+    self_ip = str(br._local_node_ip() or "127.0.0.1")
+    self_sid = _get_server_id()
+    labels = _labels_load().get("nodes") or {}
+    hreg = br.host_registry() if hasattr(br, "host_registry") else None
+    reg_entries = hreg.deduplicated_view() if hreg is not None else []
+    agents = br.agents_load() if hasattr(br, "agents_load") else {}
+    if not isinstance(agents, dict):
+        agents = {}
+    roster = BROKER.latest_roster()
+    sess_counts: dict[str, int] = {}
+    if isinstance(roster, dict):
+        for s in roster.get("sessions") or []:
+            if isinstance(s, dict) and s.get("node_ip"):
+                nip = str(s["node_ip"])
+                sess_counts[nip] = sess_counts.get(nip, 0) + 1
+
+    rows_by_key: dict[str, dict] = {}
+    ip_to_alias: dict[str, str] = {}
+
+    # 1. Saved HostRegistry entries
+    for ent in reg_entries:
+        alias = str(ent.get("alias") or "").strip()
+        if not alias:
+            continue
+        nip = str(ent.get("node_ip") or "").strip()
+        lbl_rec = labels.get(nip) if nip else None
+        lbl_name = str(lbl_rec.get("name") or "") if isinstance(lbl_rec, dict) else ""
+        row = {
+            "alias": alias,
+            "label": lbl_name or alias,
+            "node_ip": nip,
+            "endpoints": list(ent.get("endpoints") or []),
+            "server_id": str(ent.get("server_id") or ""),
+            "source": "registry",
+            "online": bool(nip and (nip == self_ip or nip in agents)),
+            "suspended": bool(ent.get("suspended", False)),
+            "last_endpoint": str(ent.get("last_endpoint") or ""),
+            "duplicate_of": str(ent.get("duplicate_of") or ""),
+            "note": str(ent.get("note") or ""),
+            "sessions_count": sess_counts.get(nip, 0) if nip else 0,
+            "updated_at": float(ent.get("updated_at") or 0.0),
+        }
+        rows_by_key[alias] = row
+        if nip and nip not in ip_to_alias:
+            ip_to_alias[nip] = alias
+
+    # 2. Local node + live cluster worker agents
+    cluster_ips = [self_ip] + [ip for ip in sorted(agents.keys()) if ip != self_ip]
+    for nip in cluster_ips:
+        ag = agents.get(nip) if isinstance(agents.get(nip), dict) else {}
+        lbl_rec = labels.get(nip) if isinstance(labels.get(nip), dict) else {}
+        lbl_name = str(lbl_rec.get("name") or "").strip()
+        is_local = nip == self_ip
+        susp = bool(hreg.is_suspended(nip)) if hreg is not None else False
+        ag_url = str(ag.get("agent_url") or "")
+        ag_sessions = ag.get("sessions") if isinstance(ag.get("sessions"), list) else None
+        scount = len(ag_sessions) if ag_sessions is not None else sess_counts.get(nip, 0)
+        if nip in ip_to_alias:
+            existing = rows_by_key[ip_to_alias[nip]]
+            existing["source"] = "local+registry" if is_local else "cluster+registry"
+            existing["online"] = not susp
+            existing["suspended"] = existing["suspended"] or susp
+            existing["sessions_count"] = scount
+            if is_local and not existing["server_id"]:
+                existing["server_id"] = self_sid
+            if ag_url and ag_url not in existing["endpoints"]:
+                existing["endpoints"].append(ag_url)
+            if lbl_name:
+                existing["label"] = lbl_name
+            continue
+        alias = lbl_name or ("local" if is_local else nip)
+        if alias in rows_by_key:
+            alias = nip
+        eps = [f"http://{self_ip}:{PORT}"] if is_local else ([ag_url] if ag_url else [])
+        rows_by_key[alias] = {
+            "alias": alias,
+            "label": lbl_name or (socket.gethostname() if is_local else nip),
+            "node_ip": nip,
+            "endpoints": eps,
+            "server_id": self_sid if is_local else str(ag.get("server_id") or ""),
+            "source": "local" if is_local else "cluster",
+            "online": not susp,
+            "suspended": susp,
+            "last_endpoint": eps[0] if eps else "",
+            "duplicate_of": "",
+            "note": "",
+            "sessions_count": scount,
+            "updated_at": float(ag.get("last_seen") or time.time()),
+        }
+        ip_to_alias[nip] = alias
+
+    # 3. Cross-source server_id deduplication
+    seen_sid: dict[str, str] = {}
+    ordered = sorted(
+        rows_by_key.values(),
+        key=lambda r: (0 if r["node_ip"] == self_ip else 1, 0 if r["online"] else 1, r["alias"]),
+    )
+    for row in ordered:
+        sid = str(row.get("server_id") or "").strip()
+        if not sid:
+            continue
+        primary = seen_sid.get(sid)
+        if primary is None:
+            seen_sid[sid] = row["alias"]
+            row["duplicate_of"] = ""
+            row["note"] = ""
+        elif primary != row["alias"]:
+            row["duplicate_of"] = primary
+            row["note"] = f"Same server as {primary}"
+    return ordered
+
+
+def _resolve_targets(
+    queries: list[str],
+    *,
+    kinds: list[str] | None = None,
+    context: dict | None = None,
+    roster: dict | None = None,
+) -> tuple[int, dict]:
+    """Polymorphic target resolver for `POST /api/kore/resolve`."""
+    ctx = context if isinstance(context, dict) else {}
+    ctx_node = str(ctx.get("node_ip") or "").strip()
+    want_kinds = {str(k).strip().lower() for k in (kinds or []) if str(k).strip()}
+
+    if roster is None:
+        roster = BROKER.latest_roster()
+        if not isinstance(roster, dict):
+            try:
+                roster = _build_roster_snapshot(scan="registry", force=False)
+            except Exception:  # noqa: BLE001
+                roster = {"sessions": [], "nodes": [], "labels": _labels_load()}
+
+    sessions_raw = [s for s in (roster.get("sessions") or []) if isinstance(s, dict)]
+    labels_all = _labels_load()
+    sess_labels = labels_all.get("sessions") or {}
+    node_labels = labels_all.get("nodes") or {}
+    sess_titles = _session_titles_load()
+    ereg = _get_entity_registry()
+    entities = ereg.list_entities()
+
+    # Load saved layout for workspace/window lookup and block->window mapping
+    lay_doc = EVENT_STORE.get_layout("default")
+    lay_payload = lay_doc.get("payload") if isinstance(lay_doc, dict) and isinstance(lay_doc.get("payload"), dict) else {}
+    workspaces = lay_payload.get("workspaces") if isinstance(lay_payload.get("workspaces"), dict) else {}
+
+    # Map session_key -> window_id (workspace_id) from layout
+    skey_to_wid: dict[str, str] = {}
+    block_to_wid: dict[str, str] = {}
+    for wid, ws in workspaces.items():
+        if not isinstance(ws, dict):
+            continue
+        wlay = ws.get("layout") if isinstance(ws.get("layout"), dict) else {}
+        for tab in (wlay.get("tabs") or {}).values():
+            if not isinstance(tab, dict):
+                continue
+            tnip = str(tab.get("node_ip") or "")
+            tnm = str(tab.get("name") or "")
+            if tnip and tnm:
+                skey_to_wid.setdefault(f"{tnip}/{tnm}", str(wid))
+            for bk in ("block_id", "entity_id"):
+                if tab.get(bk):
+                    block_to_wid.setdefault(str(tab[bk]), str(wid))
+
+    # Build canonical session records keyed by session_key
+    by_skey: dict[str, dict] = {}
+    for s in sessions_raw:
+        nip = str(s.get("node_ip") or "").strip()
+        nm = str(s.get("name") or "").strip()
+        if not (nip and nm):
+            continue
+        skey = f"{nip}/{nm}"
+        lbl_r = sess_labels.get(skey) if isinstance(sess_labels.get(skey), dict) else {}
+        tit_r = sess_titles.get(skey) if isinstance(sess_titles.get(skey), dict) else {}
+        label = str(lbl_r.get("name") or tit_r.get("title") or s.get("label") or s.get("title") or nm)
+        sess_eid = str(s.get("session_id") or s.get("entity_id") or ereg.key_to_id("session", skey) or "")
+        blk_eid = str(
+            s.get("block_id")
+            or ereg.key_to_id("block", f"{skey}/0")
+            or ereg.key_to_id("block", skey)
+            or ereg.key_to_id("block", nm)
+            or ""
+        )
+        by_skey[skey] = {
+            "kind": "session",
+            "id": sess_eid or skey,
+            "entity_id": sess_eid,
+            "session_id": sess_eid,
+            "block_id": blk_eid,
+            "window_id": skey_to_wid.get(skey) or block_to_wid.get(blk_eid, ""),
+            "node_ip": nip,
+            "name": nm,
+            "session_key": skey,
+            "label": label,
+            "backend": str(s.get("runtime") or s.get("backend") or ""),
+            "provider": str(s.get("provider") or ""),
+        }
+
+    # Merge live local NativePtyBackend sessions for zero-lag resolution before roster poll
+    local_ip = str(state_mod.bridge()._local_node_ip() or "127.0.0.1")
+    for ps in _local_pty_list_sessions():
+        p_nm = str(ps.get("name") or "").strip()
+        if not p_nm:
+            continue
+        p_nip = str(ps.get("node_ip") or "").strip()
+        if not p_nip or (p_nip == "127.0.0.1" and local_ip != "127.0.0.1" and f"{local_ip}/{p_nm}" in by_skey):
+            p_nip = local_ip
+        elif not p_nip:
+            p_nip = local_ip
+        skey = f"{p_nip}/{p_nm}"
+        p_eid = str(ps.get("entity_id") or ereg.key_to_id("session", skey) or "")
+        p_bid = str(
+            ps.get("block_id")
+            or ereg.key_to_id("block", f"{skey}/0")
+            or ereg.key_to_id("block", skey)
+            or ""
+        )
+        if skey in by_skey:
+            cur_rec = by_skey[skey]
+            if p_eid and not cur_rec["session_id"]:
+                cur_rec["session_id"] = p_eid
+                cur_rec["entity_id"] = p_eid
+                cur_rec["id"] = p_eid
+            if p_bid and not cur_rec["block_id"]:
+                cur_rec["block_id"] = p_bid
+            if not cur_rec["backend"]:
+                cur_rec["backend"] = "native-pty"
+            if not cur_rec["provider"] and ps.get("provider"):
+                cur_rec["provider"] = str(ps["provider"])
+        else:
+            lbl_r = sess_labels.get(skey) if isinstance(sess_labels.get(skey), dict) else {}
+            tit_r = sess_titles.get(skey) if isinstance(sess_titles.get(skey), dict) else {}
+            label = str(lbl_r.get("name") or tit_r.get("title") or ps.get("label") or ps.get("title") or p_nm)
+            by_skey[skey] = {
+                "kind": "session",
+                "id": p_eid or skey,
+                "entity_id": p_eid,
+                "session_id": p_eid,
+                "block_id": p_bid,
+                "window_id": skey_to_wid.get(skey) or block_to_wid.get(p_bid, ""),
+                "node_ip": p_nip,
+                "name": p_nm,
+                "session_key": skey,
+                "label": label,
+                "backend": "native-pty",
+                "provider": str(ps.get("provider") or "shell"),
+            }
+
+    # Index EntityRegistry records (including block:<hex>, session:<hex>, window:<hex>, node:<hex>)
+    ent_by_id: dict[str, dict] = {}
+    for rec in entities:
+        eid = str(rec.get("entity_id") or "")
+        if not eid:
+            continue
+        ekind = str(rec.get("kind") or "")
+        ekey = str(rec.get("key") or "")
+        emeta = rec.get("meta") if isinstance(rec.get("meta"), dict) else {}
+        elabel = str(rec.get("label") or ekey)
+        # Try to link entity to owning session (handling both `<node_ip>/<name>` and `<node_ip>/<name>/<pane>`)
+        skey = ""
+        nip = str(emeta.get("node_ip") or "")
+        nm = str(emeta.get("name") or emeta.get("session") or "")
+        if "/" in ekey:
+            parts = ekey.split("/")
+            if len(parts) >= 2 and parts[0] and parts[1]:
+                p_nip, p_nm = parts[0], parts[1]
+                skey = f"{p_nip}/{p_nm}"
+                nip = nip or p_nip
+                nm = nm or p_nm
+            else:
+                skey = ekey
+                p_nip, p_nm = ekey.split("/", 1)
+                nip = nip or p_nip
+                nm = nm or p_nm
+        elif emeta.get("session_key"):
+            skey = str(emeta["session_key"])
+            if "/" in skey:
+                parts = skey.split("/")
+                p_nip, p_nm = parts[0], parts[1]
+                skey = f"{p_nip}/{p_nm}"
+                nip = nip or p_nip
+                nm = nm or p_nm
+        elif nm and nip:
+            skey = f"{nip}/{nm}"
+        else:
+            # Match by session name alone if unique in roster
+            name_hits = [k for k, v in by_skey.items() if v["name"] == ekey or v["name"] == nm]
+            if len(name_hits) == 1:
+                skey = name_hits[0]
+                nip = by_skey[skey]["node_ip"]
+                nm = by_skey[skey]["name"]
+
+        owner = by_skey.get(skey) if skey else None
+        if owner is not None:
+            if ekind == "block" and not owner["block_id"]:
+                owner["block_id"] = eid
+            elif ekind == "session" and not owner["session_id"]:
+                owner["session_id"] = eid
+                owner["entity_id"] = eid
+                owner["id"] = eid
+
+        sess_id_resolved = (
+            owner["session_id"]
+            if owner is not None
+            else (eid if ekind == "session" else str(emeta.get("session_id") or (ereg.key_to_id("session", skey) if skey else "") or ""))
+        )
+        blk_id_resolved = (
+            eid
+            if ekind == "block"
+            else (
+                owner["block_id"]
+                if owner is not None
+                else str(
+                    emeta.get("block_id")
+                    or (ereg.key_to_id("block", f"{skey}/0") if skey else "")
+                    or (ereg.key_to_id("block", skey) if skey else "")
+                    or ""
+                )
+            )
+        )
+        win_id_resolved = (
+            eid
+            if ekind == "window"
+            else (block_to_wid.get(blk_id_resolved) or (skey_to_wid.get(skey) if skey else "") or str(emeta.get("window_id") or ""))
+        )
+        ent_by_id[eid] = {
+            "kind": ekind,
+            "id": eid,
+            "entity_id": eid,
+            "session_id": sess_id_resolved,
+            "block_id": blk_id_resolved,
+            "window_id": win_id_resolved,
+            "node_ip": owner["node_ip"] if owner is not None else nip,
+            "name": owner["name"] if owner is not None else nm,
+            "session_key": skey,
+            "label": owner["label"] if (owner is not None and owner["label"]) else elabel,
+            "backend": owner["backend"] if owner is not None else str(emeta.get("backend") or emeta.get("runtime") or ""),
+            "provider": owner["provider"] if owner is not None else str(emeta.get("provider") or ""),
+        }
+
+    # Window records from layout workspaces
+    win_records: dict[str, dict] = {}
+    for wid, ws in workspaces.items():
+        if not isinstance(ws, dict):
+            continue
+        win_records[str(wid)] = {
+            "kind": "window",
+            "id": str(wid),
+            "entity_id": str(wid),
+            "session_id": "",
+            "block_id": "",
+            "window_id": str(wid),
+            "node_ip": str(ws.get("node_ip") or ""),
+            "name": str(ws.get("title") or wid),
+            "session_key": "",
+            "label": str(ws.get("title") or wid),
+            "backend": "",
+            "provider": "",
+        }
+
+    def _dedup_candidates(cands: list[dict]) -> list[dict]:
+        seen_keys: set[tuple[str, str]] = set()
+        out: list[dict] = []
+        for c in cands:
+            dk = (str(c.get("session_key") or c.get("id") or ""), str(c.get("block_id") or c.get("window_id") or c.get("id") or ""))
+            if dk not in seen_keys:
+                seen_keys.add(dk)
+                out.append(c)
+        return out
+
+    def _resolve_one(raw_q: str) -> tuple[str, list[dict]]:
+        q = str(raw_q or "").strip()
+        if not q:
+            return "not_found", []
+        q_low = q.lower()
+
+        # 1. Exact full entity_id (block:<hex>, session:<hex>, window:<hex>, node:<hex>)
+        if ":" in q and q in ent_by_id:
+            rec = dict(ent_by_id[q])
+            # Full block:<hex> ALWAYS resolves its owning session even when kinds=["session"]!
+            if rec["kind"] == "block" and want_kinds and "block" not in want_kinds and "session" in want_kinds:
+                if rec.get("session_key") or rec.get("session_id"):
+                    rec = {**rec, "resolved_from": "block", "kind": "session", "id": rec.get("session_id") or rec.get("session_key") or rec["id"]}
+                else:
+                    return "not_found", []
+            # Full session:<hex> ALSO resolves its primary block/pane when kinds=["block"]!
+            elif rec["kind"] == "session" and want_kinds and "session" not in want_kinds and "block" in want_kinds:
+                if rec.get("block_id") or rec.get("session_key"):
+                    rec = {**rec, "resolved_from": "session", "kind": "block", "id": rec.get("block_id") or rec["id"]}
+                else:
+                    return "not_found", []
+            elif want_kinds and rec["kind"] not in want_kinds:
+                return "not_found", []
+            return "exact_entity_id", [rec]
+
+        # 2. Exact workspace/window ID (e.g. ws-1)
+        if q in win_records and (not want_kinds or "window" in want_kinds):
+            return "exact_window_id", [dict(win_records[q])]
+
+        # 3. Exact <node_ip>/<name> (or <node_ip>/<short_name> -> kore-<short_name>)
+        if "/" in q and (not want_kinds or "session" in want_kinds or "block" in want_kinds):
+            q_nip, q_nm = q.split("/", 1)
+            q_full = koreops.full_name(q_nm) if q_nm else ""
+            for cand_key in (q, f"{q_nip}/{q_full}"):
+                if cand_key in by_skey:
+                    return "exact_session_key", [dict(by_skey[cand_key])]
+            # Check EntityRegistry keys too
+            for rec in ent_by_id.values():
+                if rec["session_key"] in (q, f"{q_nip}/{q_full}"):
+                    if not want_kinds or rec["kind"] in want_kinds or (
+                        rec["kind"] in ("session", "block") and ("session" in want_kinds or "block" in want_kinds)
+                    ):
+                        return "exact_session_key", [dict(rec)]
+
+        # 4. Exact full name or short name (`api` -> `kore-api`)
+        if not want_kinds or "session" in want_kinds or "block" in want_kinds:
+            prefixed = koreops.full_name(q) if koreops.NAME_RE.match(q) else q
+            name_hits = [
+                dict(v)
+                for v in by_skey.values()
+                if v["name"] == q or v["name"] == prefixed
+            ]
+            if len(name_hits) > 1 and ctx_node:
+                local_hits = [h for h in name_hits if h["node_ip"] == ctx_node]
+                if len(local_hits) == 1:
+                    return "name_context_node", local_hits
+            if len(name_hits) == 1:
+                return "exact_name", name_hits
+            if len(name_hits) > 1:
+                return "ambiguous", _dedup_candidates(name_hits)
+
+        # 5. Label / title match (sessions, entities, windows)
+        label_hits: list[dict] = []
+        if not want_kinds or "session" in want_kinds or "block" in want_kinds:
+            for v in by_skey.values():
+                if v["label"].strip().lower() == q_low:
+                    label_hits.append(dict(v))
+        if not want_kinds or "window" in want_kinds:
+            for w in win_records.values():
+                if w["label"].strip().lower() == q_low:
+                    label_hits.append(dict(w))
+        for rec in ent_by_id.values():
+            if want_kinds and rec["kind"] not in want_kinds:
+                continue
+            if rec["label"].strip().lower() == q_low:
+                label_hits.append(dict(rec))
+        label_hits = _dedup_candidates(label_hits)
+        if len(label_hits) > 1 and ctx_node:
+            local_hits = [h for h in label_hits if h["node_ip"] == ctx_node]
+            if len(local_hits) == 1:
+                return "label_context_node", local_hits
+        if len(label_hits) == 1:
+            return "label", label_hits
+        if len(label_hits) > 1:
+            return "ambiguous", label_hits
+
+        # 6. Node label / IP match when kind includes node
+        if not want_kinds or "node" in want_kinds:
+            for nip, lrec in node_labels.items():
+                lname = str(lrec.get("name") or "").strip().lower() if isinstance(lrec, dict) else ""
+                if q == nip or (lname and q_low == lname):
+                    return "node", [{
+                        "kind": "node",
+                        "id": ereg.key_to_id("node", nip) or nip,
+                        "entity_id": ereg.key_to_id("node", nip) or "",
+                        "session_id": "",
+                        "block_id": "",
+                        "window_id": "",
+                        "node_ip": nip,
+                        "name": lname or nip,
+                        "session_key": "",
+                        "label": lname or nip,
+                        "backend": "",
+                        "provider": "",
+                    }]
+
+        # 7. Unambiguous hex suffix (>= 4 hex chars, optional `kind:` prefix)
+        suf_kind = ""
+        suf_hex = q_low
+        if ":" in q_low:
+            suf_kind, suf_hex = q_low.split(":", 1)
+        if len(suf_hex) >= 4 and re.fullmatch(r"[0-9a-f]+", suf_hex):
+            suf_hits: list[dict] = []
+            for eid, rec in ent_by_id.items():
+                ek, ebody = eid.split(":", 1)
+                if suf_kind and ek != suf_kind:
+                    continue
+                if want_kinds and ek not in want_kinds:
+                    if not (
+                        (ek == "block" and suf_kind == "block" and "session" in want_kinds)
+                        or (ek == "session" and suf_kind == "session" and "block" in want_kinds)
+                    ):
+                        continue
+                if ebody.endswith(suf_hex):
+                    suf_hits.append(dict(rec))
+            suf_hits = _dedup_candidates(suf_hits)
+            if len(suf_hits) == 1:
+                return "hex_suffix", suf_hits
+            if len(suf_hits) > 1:
+                return "ambiguous", suf_hits
+
+        return "not_found", []
+
+    resolved: list[dict] = []
+    for raw_q in queries:
+        mtype, cands = _resolve_one(raw_q)
+        if mtype == "not_found" or not cands:
+            return 404, {
+                "ok": False,
+                "code": "not_found",
+                "query": str(raw_q),
+                "error": f"target not found: {raw_q!r}",
+                "candidates": [],
+            }
+        if mtype == "ambiguous" or len(cands) > 1:
+            return 409, {
+                "ok": False,
+                "code": "ambiguous",
+                "query": str(raw_q),
+                "error": f"ambiguous target {raw_q!r} ({len(cands)} matches)",
+                "candidates": cands,
+            }
+        resolved.append({"query": str(raw_q), "match_type": mtype, **cands[0]})
+    return 200, {"ok": True, "resolved": resolved}
+
+
+_TAR_MAX_MEMBERS = 20000
+_TAR_MAX_BYTES = 256 * 1024 * 1024  # 256 MiB uncompressed archive cap
+
+
+def _build_tar_bytes(src_path: str, *, use_gzip: bool = True) -> tuple[bytes, int]:
+    """Create an in-memory tar (or tar.gz) archive of a local file or directory safely."""
+    from kore.multihost.kore_open import validate_upload_destination  # noqa: PLC0415
+
+    raw_src = os.path.abspath(os.path.expanduser(str(src_path or "").strip()))
+    if not os.path.exists(raw_src):
+        raise FileNotFoundError(f"path not found: {src_path!r}")
+    real_src = os.path.realpath(raw_src)
+    check_dir = real_src if os.path.isdir(real_src) else os.path.dirname(real_src)
+    check_file = "" if os.path.isdir(real_src) else os.path.basename(real_src)
+    validate_upload_destination(check_dir, check_file)
+
+    bio = io.BytesIO()
+    mode = "w:gz" if use_gzip else "w"
+    count = 0
+    total_sz = 0
+    with tarfile.open(fileobj=bio, mode=mode) as tf:
+        if os.path.isfile(real_src):
+            tf.add(real_src, arcname=os.path.basename(real_src), recursive=False)
+            count = 1
+        else:
+            root_real = real_src
+            for dirpath, dirnames, filenames in os.walk(root_real, followlinks=False):
+                # Never archive protected credential directories
+                dirnames[:] = sorted(
+                    d for d in dirnames
+                    if d.lower() not in (".ssh", ".aws", ".kore", ".cc-bridge-dsh", ".gnupg", ".kube", ".docker")
+                )
+                rel_dir = os.path.relpath(dirpath, root_real)
+                if rel_dir != ".":
+                    count += 1
+                    if count > _TAR_MAX_MEMBERS:
+                        raise ValueError("tar archive exceeds max member count")
+                    tf.add(dirpath, arcname=rel_dir, recursive=False)
+                for fn in sorted(filenames):
+                    full_p = os.path.join(dirpath, fn)
+                    rel_p = os.path.relpath(full_p, root_real)
+                    try:
+                        st = os.lstat(full_p)
+                    except OSError:
+                        continue
+                    if os.path.islink(full_p):
+                        link_target = os.path.realpath(full_p)
+                        if not (link_target == root_real or link_target.startswith(root_real + os.sep)):
+                            continue  # skip symlinks escaping root
+                    else:
+                        total_sz += int(st.st_size)
+                        if total_sz > _TAR_MAX_BYTES:
+                            raise ValueError("tar archive exceeds 256 MiB uncompressed limit")
+                    count += 1
+                    if count > _TAR_MAX_MEMBERS:
+                        raise ValueError("tar archive exceeds max member count")
+                    tf.add(full_p, arcname=rel_p, recursive=False)
+    return bio.getvalue(), count
+
+
+def _validate_tar_members(
+    tf: tarfile.TarFile,
+    real_dest: str,
+) -> tuple[list[tuple[tarfile.TarInfo, str]], int]:
+    """Strictly validate EVERY tar member BEFORE extracting a single byte."""
+    from kore.multihost.kore_open import validate_upload_destination  # noqa: PLC0415
+
+    members = tf.getmembers()
+    if len(members) > _TAR_MAX_MEMBERS:
+        raise ValueError(f"tar archive has too many entries ({len(members)} > {_TAR_MAX_MEMBERS})")
+
+    dest_norm = os.path.normpath(real_dest)
+    validated: list[tuple[tarfile.TarInfo, str]] = []
+    symlink_paths: set[str] = set()
+    total_bytes = 0
+
+    def _under_dest(cand: str) -> bool:
+        c = os.path.normpath(cand)
+        return c == dest_norm or c.startswith(dest_norm + os.sep)
+
+    for m in members:
+        raw_name = str(m.name or "")
+        if "\x00" in raw_name:
+            raise PermissionError("tar entry rejected: null byte in path")
+        if raw_name.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", raw_name):
+            raise PermissionError(f"tar entry rejected (absolute path): {raw_name!r}")
+        if m.isdev() or m.ischr() or m.isblk() or m.isfifo():
+            raise PermissionError(f"tar entry rejected (special device/fifo node): {raw_name!r}")
+        if not (m.isreg() or m.isdir() or m.issym() or m.islnk()):
+            raise PermissionError(f"tar entry rejected (unsupported member type): {raw_name!r}")
+
+        parts = [seg for seg in raw_name.replace("\\", "/").split("/") if seg and seg != "."]
+        if any(seg == ".." for seg in parts):
+            raise PermissionError(f"tar entry rejected (path traversal '..'): {raw_name!r}")
+        if not parts:
+            continue
+
+        # Prevent symlink-chain traversal through an earlier symlink directory entry
+        for k in range(1, len(parts)):
+            if os.path.join(*parts[:k]) in symlink_paths:
+                raise PermissionError(f"tar entry rejected (traverses symlink): {raw_name!r}")
+
+        rel_clean = os.path.join(*parts)
+        target_path = os.path.normpath(os.path.join(dest_norm, rel_clean))
+        if not _under_dest(target_path):
+            raise PermissionError(f"tar entry rejected (escapes destination): {raw_name!r}")
+
+        # Enforce Kore protected dir & sensitive filename denylist on every member
+        if m.isdir():
+            validate_upload_destination(target_path)
+        else:
+            validate_upload_destination(os.path.dirname(target_path), os.path.basename(target_path))
+
+        if m.issym():
+            lname = str(m.linkname or "")
+            if "\x00" in lname or lname.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", lname):
+                raise PermissionError(f"tar symlink rejected (absolute target): {raw_name!r} -> {lname!r}")
+            resolved_link = os.path.normpath(os.path.join(os.path.dirname(target_path), lname))
+            if not _under_dest(resolved_link):
+                raise PermissionError(f"tar symlink rejected (escapes destination): {raw_name!r} -> {lname!r}")
+            symlink_paths.add(rel_clean)
+        elif m.islnk():
+            lname = str(m.linkname or "")
+            if "\x00" in lname or lname.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", lname):
+                raise PermissionError(f"tar hardlink rejected (absolute target): {raw_name!r} -> {lname!r}")
+            lparts = [seg for seg in lname.replace("\\", "/").split("/") if seg and seg != "."]
+            if any(seg == ".." for seg in lparts):
+                raise PermissionError(f"tar hardlink rejected (traversal '..'): {raw_name!r} -> {lname!r}")
+            resolved_link = os.path.normpath(os.path.join(dest_norm, *lparts)) if lparts else dest_norm
+            if not _under_dest(resolved_link):
+                raise PermissionError(f"tar hardlink rejected (escapes destination): {raw_name!r} -> {lname!r}")
+
+        if m.isreg():
+            total_bytes += max(0, int(m.size))
+            if total_bytes > _TAR_MAX_BYTES:
+                raise ValueError("tar archive exceeds 256 MiB uncompressed limit")
+
+        validated.append((m, rel_clean))
+    return validated, total_bytes
+
+
+def _extract_tar_atomic(raw_bytes: bytes, dest_dir: str) -> dict:
+    """Validate all tar entries first, stage into a temp dir, then atomically commit into dest_dir."""
+    from kore.multihost.kore_open import validate_upload_destination  # noqa: PLC0415
+
+    abs_dest = validate_upload_destination(dest_dir)
+    os.makedirs(abs_dest, exist_ok=True)
+    real_dest = os.path.realpath(abs_dest)
+
+    bio = io.BytesIO(raw_bytes)
+    with tarfile.open(fileobj=bio, mode="r:*") as tf:
+        validated, total_bytes = _validate_tar_members(tf, real_dest)
+        # Stage extraction inside a private hidden directory under real_dest
+        stage_dir = os.path.join(real_dest, f".kore-tar-stage.{secrets.token_hex(8)}")
+        os.makedirs(stage_dir, mode=0o700, exist_ok=False)
+        extracted_files: list[str] = []
+        try:
+            for member, rel_clean in validated:
+                st_target = os.path.join(stage_dir, rel_clean)
+                if member.isdir():
+                    os.makedirs(st_target, exist_ok=True)
+                elif member.isreg():
+                    os.makedirs(os.path.dirname(st_target), exist_ok=True)
+                    src_f = tf.extractfile(member)
+                    if src_f is None:
+                        continue
+                    with open(st_target, "wb") as out_f:
+                        shutil.copyfileobj(src_f, out_f, 65536)
+                    os.chmod(st_target, (int(member.mode) & 0o777) or 0o644)
+                    extracted_files.append(rel_clean)
+                elif member.issym():
+                    os.makedirs(os.path.dirname(st_target), exist_ok=True)
+                    if os.path.lexists(st_target):
+                        os.unlink(st_target)
+                    os.symlink(member.linkname, st_target)
+                    extracted_files.append(rel_clean)
+                elif member.islnk():
+                    os.makedirs(os.path.dirname(st_target), exist_ok=True)
+                    lparts = [seg for seg in member.linkname.replace("\\", "/").split("/") if seg and seg != "."]
+                    link_src = os.path.join(stage_dir, *lparts)
+                    if os.path.exists(link_src):
+                        if os.path.lexists(st_target):
+                            os.unlink(st_target)
+                        os.link(link_src, st_target)
+                        extracted_files.append(rel_clean)
+
+            # Commit staged tree into real_dest atomically per file
+            for dirpath, dirnames, filenames in os.walk(stage_dir):
+                rel_d = os.path.relpath(dirpath, stage_dir)
+                dst_d = real_dest if rel_d == "." else os.path.join(real_dest, rel_d)
+                os.makedirs(dst_d, exist_ok=True)
+                for fn in filenames:
+                    s_file = os.path.join(dirpath, fn)
+                    d_file = os.path.join(dst_d, fn)
+                    os.replace(s_file, d_file)
+                for dn in dirnames:
+                    s_sub = os.path.join(dirpath, dn)
+                    if os.path.islink(s_sub):
+                        d_sub = os.path.join(dst_d, dn)
+                        os.replace(s_sub, d_sub)
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+
+    return {
+        "ok": True,
+        "dest": real_dest,
+        "extracted": len(validated),
+        "files": extracted_files,
+        "bytes": total_bytes,
+    }
 
 
 def _prune_upload_usage(session_key: str, full_name: str = "") -> None:
@@ -3731,6 +5207,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             prof = one("profile", "default") or "default"
             lay = EVENT_STORE.get_layout(prof)
             self._json(200, {"ok": True, **lay})
+        elif path == "/api/kore/whoami":
+            self._whoami_endpoint(one)
+        elif path == "/api/kore/hosts":
+            self._hosts_get_endpoint()
+        elif path == "/api/kore/clients":
+            self._clients_endpoint(one)
+        elif path == "/api/kore/entities":
+            self._entities_endpoint(one)
+        elif path == "/api/kore/actions":
+            self._actions_endpoint(one)
+        elif path == "/api/kore/fs/tar":
+            self._fs_tar_get_endpoint(one)
         elif path == "/api/kore/tunnels":
             self._json(200, {"ok": True, "tunnels": _list_tunnels_serialized()})
         elif path == "/api/kore/undo-close":
@@ -3942,18 +5430,53 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json(200, TUNNEL.status(cfg.get("remote_access") or {}))
         elif path in ("/api/kore/read", "/api/kore/status"):
             verb = path.rsplit("/", 1)[1]
-            kw = {"lines": _qint(one("lines"), 120, 1, 5000),
-                  # ROUND8: same read verb, ANSI left in (capture-pane -e) plus the
-                  # geometry and cursor the emulator needs. Here so the exact payload the
-                  # stream pushes can be fetched once, by hand, with curl — a frame shape
-                  # you can only see by holding an SSE connection open is a frame shape
-                  # nobody checks.
-                  "ansi": one("ansi", "") in ("1", "true", "yes"),
-                  "screen": one("screen", "") in ("1", "true", "yes"),
-                  "window": one("window"), "pane": one("pane")} \
-                if verb == "read" else {}
-            self._json(200, koreops.read_verb(verb, one("node_ip"), one("name"),
-                                            who=self._who(), **kw))
+            req_nip = one("node_ip")
+            req_name = one("name")
+            if verb == "read":
+                kw = {
+                    "lines": _qint(one("lines"), 120, 1, 5000),
+                    # ROUND8: same read verb, ANSI left in (capture-pane -e) plus the
+                    # geometry and cursor the emulator needs. Here so the exact payload the
+                    # stream pushes can be fetched once, by hand, with curl — a frame shape
+                    # you can only see by holding an SSE connection open is a frame shape
+                    # nobody checks.
+                    "ansi": one("ansi", "") in ("1", "true", "yes"),
+                    "screen": one("screen", "") in ("1", "true", "yes"),
+                    "window": one("window"),
+                    "pane": one("pane"),
+                }
+            else:
+                kw = {"max_age": 0.0} if one("fresh", "") in ("1", "true", "yes") else {}
+            res = koreops.read_verb(verb, req_nip, req_name, who=self._who(), **kw)
+            # Zero-lag live exit_code & alive enrichment from local NativePtyDaemon
+            if (
+                verb == "status"
+                and isinstance(res, dict)
+                and res.get("ok") is True
+                and res.get("exit_code") is None
+            ):
+                try:
+                    local_ip = str(state_mod.bridge()._local_node_ip() or "")
+                    if req_nip == local_ip and req_name:
+                        full_nm = koreops.full_name(req_name)
+                        pinfo = _local_pty_session_info(full_nm)
+                        if isinstance(pinfo, dict):
+                            p_status = str(pinfo.get("status") or "").strip().lower()
+                            p_alive = p_status == "running"
+                            p_rc = pinfo.get("exit_code")
+                            res = {
+                                **res,
+                                "runtime": "native-pty",
+                                "tmux": False,
+                                "alive": p_alive,
+                                "exit_code": p_rc,
+                                "state": "exited" if (not p_alive or p_rc is not None) else (res.get("state") or "running"),
+                                "entity_id": str(pinfo.get("entity_id") or res.get("entity_id") or ""),
+                                "block_id": str(pinfo.get("block_id") or res.get("block_id") or ""),
+                            }
+                except Exception:  # noqa: BLE001
+                    pass
+            self._json(200, res)
         elif path == "/api/kore/windows":
             # Read-only: the tmux windows of one session, for the window switcher. Same
             # node_ip + name addressing as /api/kore/read; no `session=` vocabulary.
@@ -4036,6 +5559,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                              "agent_port": 8199, "ttl_s": int(ttl), "clients": clients})
         elif path == "/api/kore/jobs":
             self._json(200, {"ok": True, "jobs": koreops.jobs(_qint(one("limit"), 30, 1, 500))})
+        elif path.startswith("/api/kore/jobs/"):
+            jid = path[len("/api/kore/jobs/"):].strip()
+            j = koreops.job(jid) if jid else None
+            self._json(200 if j else 404, j or {"ok": False, "error": "no such job"})
         elif path == "/api/kore/job":
             j = koreops.job(one("id"))
             self._json(200 if j else 404, j or {"ok": False, "error": "no such job"})
@@ -4601,6 +6128,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         q_reconnect = (qs.get("reconnect_token") or [""])[0].strip()
+        q_kind = (qs.get("kind") or ["browser"])[0].strip().lower() or "browser"
+        q_label = (qs.get("label") or [""])[0].strip()
         q_proto_raw = (qs.get("proto") or [""])[0].strip()
         try:
             req_proto = int(q_proto_raw) if q_proto_raw else PROTOCOL_VERSION
@@ -4608,15 +6137,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
             req_proto = PROTOCOL_VERSION
         negotiated_proto = 2 if req_proto == 2 else PROTOCOL_VERSION
 
+        peer_ip = str(self.client_address[0]) if self.client_address else "unknown"
         ctx = None
         resumed_via_query = False
         if q_reconnect:
             ctx, _resumed_q = WS_SESSIONS.resume(q_reconnect)
             if ctx is not None:
                 resumed_via_query = bool(_resumed_q)
+                WS_SESSIONS.update_meta(ctx.client_id, ip=peer_ip)
                 OWNERSHIP.on_reconnect(ctx.client_id)
         if ctx is None:
-            ctx = WS_SESSIONS.create(protocol_version=negotiated_proto)
+            ctx = WS_SESSIONS.create(
+                protocol_version=negotiated_proto,
+                kind=q_kind,
+                label=q_label,
+                ip=peer_ip,
+            )
         conn_gen = ctx.conn_gen
 
         shutdown = threading.Event()
@@ -4660,6 +6196,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         def send_json(obj, *, priority: int | None = None) -> bool:
             return outbox.enqueue_json(obj, priority=priority)
+
+        ctx.send_fn = lambda obj: send_json(obj, priority=PRIO_CRITICAL)
 
         def send_binary(
             ftype: int,
@@ -4727,6 +6265,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         def _on_control_frame(frame: dict) -> bool:
             if shutdown.is_set() or outbox.closed:
                 return False
+            if isinstance(frame, dict) and frame.get("t") == "client_action":
+                target_cid = str(frame.get("target_client_id") or "").strip()
+                if target_cid and target_cid != ctx.client_id:
+                    return True
+                return send_json(frame, priority=PRIO_CRITICAL)
             return send_json(frame)
 
         def start_control_sub(after_seq: int = 0) -> None:
@@ -4740,6 +6283,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     replay_after_seq=after_seq,
                     on_drop=_make_drop_handler(),
                 )
+                ctx.control_subscribed = True
             send_json({
                 "t": "capabilities",
                 "seq": BROKER.current_seq,
@@ -4813,6 +6357,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     BROKER.unsubscribe(sub_id)
                     return
                 control_sub_id = sub_id
+                ctx.control_subscribed = True
             if isinstance(snap, dict):
                 send_json(snap, priority=PRIO_CRITICAL)
             BROKER.start_subscriber(sub_id)
@@ -4823,6 +6368,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if control_sub_id is not None:
                     BROKER.unsubscribe(control_sub_id)
                     control_sub_id = None
+                ctx.control_subscribed = False
 
         def _can_use_inproc_pty(node_ip: str, name: str, win: int | None, pane_i: int | None) -> bool:
             if win is not None or pane_i is not None:
@@ -5523,6 +7069,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     except (UnicodeDecodeError, ValueError):
                         m = None
                     if isinstance(m, dict):
+                        ctx.last_seen = time.time()
                         t = m.get("t")
                         if t == "ping":
                             # P0 critical heartbeat: preempts all terminal stdout bursts!
@@ -5544,6 +7091,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                     if old_cid != r_ctx.client_id:
                                         WS_SESSIONS.on_disconnect(old_cid, clean_close=True)
                                     ctx = r_ctx
+                                    ctx.send_fn = lambda obj: send_json(obj, priority=PRIO_CRITICAL)
+                                    ctx.control_subscribed = bool(control_sub_id)
                                     conn_gen = ctx.conn_gen
                                     resumed = True
                                     OWNERSHIP.on_reconnect(ctx.client_id)
@@ -5553,6 +7102,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                 ctx.zlib = bool(m.get("zlib"))
                             if m.get("protocol_version") in (2, 3):
                                 ctx.protocol_version = int(m["protocol_version"])
+                            raw_acts = m.get("actions") if isinstance(m.get("actions"), list) else (
+                                m.get("client_actions") if isinstance(m.get("client_actions"), list) else None
+                            )
+                            WS_SESSIONS.update_meta(
+                                ctx.client_id,
+                                kind=m.get("kind") if "kind" in m else None,
+                                label=m.get("label") if "label" in m else None,
+                                ip=peer_ip,
+                                active_workspace_id=(
+                                    m.get("active_workspace_id") if "active_workspace_id" in m else None
+                                ),
+                                focused_group_id=(
+                                    m.get("focused_group_id") if "focused_group_id" in m else None
+                                ),
+                                actions=raw_acts,
+                            )
                             send_json({
                                 "t": "welcome",
                                 "protocol_version": ctx.protocol_version,
@@ -5564,6 +7129,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                 "apc_nonce": str(ctx.apc_nonce),
                                 "binary": ctx.binary,
                             }, priority=PRIO_CRITICAL)
+                        elif t == "client_caps":
+                            raw_acts = m.get("actions") if isinstance(m.get("actions"), list) else (
+                                m.get("client_actions") if isinstance(m.get("client_actions"), list) else None
+                            )
+                            WS_SESSIONS.update_meta(
+                                ctx.client_id,
+                                kind=m.get("kind") if "kind" in m else None,
+                                label=m.get("label") if "label" in m else None,
+                                active_workspace_id=(
+                                    m.get("active_workspace_id") if "active_workspace_id" in m else None
+                                ),
+                                focused_group_id=(
+                                    m.get("focused_group_id") if "focused_group_id" in m else None
+                                ),
+                                actions=raw_acts,
+                            )
+                        elif t == "client_action_reply":
+                            BROKER.submit_client_action_reply(
+                                str(m.get("call_id") or ""),
+                                bool(m.get("ok", False)),
+                                result=m.get("result"),
+                                error=str(m.get("error") or ""),
+                                client_id=ctx.client_id,
+                            )
                         elif t == "session.bootstrap":
                             try:
                                 _WS_RPC_POOL.submit(handle_session_bootstrap, dict(m))
@@ -5835,9 +7424,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             )
                         elif t == "chat_unsub":
                             stop_chat_sub(m.get("id"))
-                        elif t == "roster_sub":
-                            start_control_sub(int(m.get("after_seq") or 0))
-                        elif t == "roster_unsub":
+                        elif t in ("roster_sub", "subscribe"):
+                            start_control_sub(int(m.get("after_seq") or m.get("since_seq") or 0))
+                        elif t in ("roster_unsub", "unsubscribe"):
                             stop_control_sub()
                 msg_op, msg_buf = 0, bytearray()
         except OSError as exc:
@@ -7123,6 +8712,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except Exception:  # noqa: BLE001
             self._fault()
 
+    def do_DELETE(self) -> None:  # noqa: N802
+        parts = urlsplit(self.path)
+        path = parts.path
+        raw = self._read_body()
+        try:
+            if not self._check_host_guard():
+                return
+            if len(raw) > MAX_BODY:
+                self._json(413, {"ok": False, "error": f"body over {MAX_BODY}B"})
+                return
+            if not self._bearer_ok():
+                self._json(401, {"ok": False,
+                                 "error": "unauthorized: writes require an "
+                                          "Authorization: Bearer header, not ?token="})
+                return
+            if path == "/api/kore/hosts":
+                self._hosts_delete_endpoint(parts.query, raw)
+                return
+            self._json(404, {"ok": False, "error": f"no DELETE endpoint {path!r}"})
+        except koreops.KoreOpsError as exc:
+            self._json(403, {"ok": False, "refused": str(exc)})
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+        except Exception:  # noqa: BLE001
+            self._fault()
+
     def do_POST(self) -> None:  # noqa: N802
         parts = urlsplit(self.path)
         path = parts.path
@@ -7171,6 +8786,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path.startswith("/api/share/"):
                 self._share_post(path, raw)
                 return
+            # Read-only polymorphic target resolver (wb_read: accepts Bearer header or ?token=)
+            if path == "/api/kore/resolve":
+                if not self._authorized(parts.query):
+                    self._json(401, {"ok": False, "error": "unauthorized"})
+                    return
+                self._resolve_endpoint(raw)
+                return
             # Deliberately NOT self._authorized(): a write token must never be
             # accepted from the query string. See the module docstring.
             if not self._bearer_ok():
@@ -7205,6 +8827,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         "/api/kore/remote/stop", "/api/kore/remote/pair"):
                 self._remote_post_endpoint(path, raw)
                 return
+            if path == "/api/kore/fs/tar":
+                self._fs_tar_post_endpoint(parts.query, raw)
+                return
             if path.startswith("/api/kore/fs/"):
                 # File-browser WRITES (mkdir/rename/delete/upload). A separate door from the
                 # tmux WRITE_VERBS below: the target is a PATH, not a session, so the gate
@@ -7231,6 +8856,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             if path == "/api/kore/layout":
                 self._layout_endpoint(raw)
+                return
+            if path == "/api/kore/layout/op":
+                self._layout_op_endpoint(raw)
+                return
+            if path == "/api/kore/hosts":
+                self._hosts_post_endpoint(raw)
+                return
+            if path == "/api/kore/client/perform":
+                self._client_perform_endpoint(raw)
                 return
             if path == "/api/kore/upload":
                 self._upload_endpoint(raw)
@@ -7391,25 +9025,101 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if res.get("ok"):
                     _trigger_roster_broadcast(delay_s=0.0, force=True)
                 return
+            wait_ready = bool(body.get("wait_ready", False)) if verb == "start" else False
+            wait_ready_timeout_s = 5.0
+            if wait_ready:
+                try:
+                    wait_ready_timeout_s = max(0.1, min(15.0, float(body.get("wait_ready_timeout_s") or 5.0)))
+                except (TypeError, ValueError):
+                    wait_ready_timeout_s = 5.0
             job_res = koreops.submit(verb, node_ip, name, who=self._who(), **params)
+            status_code = 202
             if verb == "start" and isinstance(job_res, dict):
+                eff_nip = str(job_res.get("node_ip") or node_ip)
+                eff_full = str(job_res.get("name") or (koreops.full_name(name) if name else ""))
+                eff_runtime = str(params.get("runtime") or ("native-pty" if auto_named else "tmux"))
+                eff_provider = str(params.get("provider") or ("shell" if auto_named else "claude"))
+                eff_cwd = str(params.get("cwd") or "~")
+
+                if wait_ready and job_res.get("id"):
+                    jid = str(job_res["id"])
+                    deadline = time.monotonic() + wait_ready_timeout_s
+                    while time.monotonic() < deadline:
+                        cur_j = koreops.job(jid)
+                        if cur_j is None:
+                            break
+                        if cur_j.get("state") in ("done", "failed"):
+                            job_res = {**job_res, **cur_j}
+                            break
+                        time.sleep(0.04)
+
+                res_inner = job_res.get("result") if isinstance(job_res.get("result"), dict) else {}
+                sess_inner = res_inner.get("session") if isinstance(res_inner.get("session"), dict) else {}
+                skey = f"{eff_nip}/{eff_full}" if (eff_nip and eff_full) else ""
+                session_id = str(
+                    sess_inner.get("entity_id")
+                    or sess_inner.get("session_id")
+                    or res_inner.get("entity_id")
+                    or res_inner.get("session_id")
+                    or job_res.get("session_id")
+                    or job_res.get("entity_id")
+                    or ""
+                )
+                block_id = str(
+                    sess_inner.get("block_id")
+                    or res_inner.get("block_id")
+                    or job_res.get("block_id")
+                    or ""
+                )
+                if (not session_id or not block_id) and eff_full:
+                    try:
+                        local_ip = str(state_mod.bridge()._local_node_ip() or "")
+                        if eff_nip == local_ip and eff_runtime == "native-pty":
+                            pinfo = _local_pty_session_info(eff_full)
+                            if isinstance(pinfo, dict):
+                                session_id = session_id or str(pinfo.get("entity_id") or "")
+                                block_id = block_id or str(pinfo.get("block_id") or "")
+                    except Exception:  # noqa: BLE001
+                        pass
+                if (not session_id or not block_id) and skey:
+                    try:
+                        ereg = _get_entity_registry()
+                        session_id = session_id or str(ereg.key_to_id("session", skey) or "")
+                        block_id = block_id or str(
+                            ereg.key_to_id("block", f"{skey}/0")
+                            or ereg.key_to_id("block", skey)
+                            or ""
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+
                 job_res = {
                     **job_res,
-                    "node_ip": job_res.get("node_ip") or node_ip,
-                    "name": job_res.get("name") or (koreops.full_name(name) if name else ""),
+                    "node_ip": eff_nip,
+                    "name": eff_full,
                     "short_name": name,
-                    "cwd": params.get("cwd") or "~",
-                    "runtime": params.get("runtime") or ("native-pty" if auto_named else "tmux"),
-                    "provider": params.get("provider") or ("shell" if auto_named else "claude"),
+                    "session_key": skey,
+                    "session_id": session_id,
+                    "entity_id": session_id,
+                    "block_id": block_id,
+                    "cwd": eff_cwd,
+                    "runtime": eff_runtime,
+                    "provider": eff_provider,
                 }
+                if wait_ready:
+                    if job_res.get("state") == "failed" or job_res.get("ok") is False:
+                        status_code = 500
+                    elif job_res.get("state") == "done":
+                        status_code = 200
+                        _upsert_session_into_roster_cache(job_res)
             if verb == "stop":
                 full_s = koreops.full_name(name) if name else ""
                 if full_s:
                     _orphan_session_tunnels(f"{node_ip}/{full_s}", full_s)
                     _prune_upload_usage(f"{node_ip}/{full_s}", full_s)
             if verb in ("start", "stop", "adopt"):
-                _trigger_roster_broadcast(delay_s=0.35, force=True)
-            self._json(202, job_res)
+                _trigger_roster_broadcast(delay_s=0.0 if wait_ready else 0.35, force=True)
+            self._json(status_code, job_res)
         except koreops.KoreOpsError as exc:
             # A refusal is a result: 403 with the reason, never a blank panel.
             self._json(403, {"ok": False, "refused": str(exc)})
@@ -8054,7 +9764,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not (nip and nm):
                 self._json(400, {"ok": False, "error": "node_ip and name are required"})
                 return
-            secs = _qint(body.get("undoable_for_secs"), 60, 0, 600)
+            raw_secs = body.get("undoable_for_secs")
+            if raw_secs is None:
+                raw_secs = body.get("ttl_secs")
+            secs = _qint(raw_secs, 60, 0, 600)
             full = koreops.full_name(nm)
             want_confirms = (f"undo-close:{nip}:{full}", f"stop:{nip}:{full}")
             given_confirm = str(body.get("confirm") or "")
@@ -8079,7 +9792,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json(200, res)
             return
         if action == "restore":
-            res = UNDO_MANAGER.restore(str(body.get("undo_id") or ""))
+            res = UNDO_MANAGER.restore(str(body.get("undo_id") or body.get("id") or ""))
             self._json(200 if res.get("ok") else 404, res)
             return
         self._json(400, {"ok": False, "error": "action must be 'close' or 'restore'"})
@@ -8207,10 +9920,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not isinstance(body, dict):
             self._json(400, {"ok": False, "error": "body must be a JSON object"})
             return
-        url = str(body.get("url") or "").strip()
-        if not url.startswith(("http://", "https://")):
-            self._json(400, {"ok": False, "error": "url must start with http:// or https://"})
-            return
+        kind = str(body.get("kind") or "url").strip().lower()
         node_ip = str(body.get("node_ip") or state_mod.bridge()._local_node_ip()).strip()
         try:
             koreops.validate_node_gate(koreops.policy(), node_ip)
@@ -8220,6 +9930,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
         sess = str(body.get("session") or body.get("name") or "").strip()
         full_sess = koreops.full_name(sess) if sess else ""
         skey = f"{node_ip}/{full_sess}" if full_sess else ""
+
+        if kind == "file":
+            fpath = str(body.get("path") or "").strip()
+            if not fpath:
+                self._json(400, {"ok": False, "error": "path is required when kind='file'"})
+                return
+            read_url = f"/api/kore/fs/readb?node_ip={quote(node_ip)}&path={quote(fpath)}"
+            BROKER.publish_open_url(
+                read_url,
+                tunnel_id="",
+                local_port=0,
+                node_ip=node_ip,
+                session_key=skey,
+            )
+            self._json(200, {
+                "ok": True,
+                "kind": "file",
+                "path": fpath,
+                "open_url": read_url,
+                "node_ip": node_ip,
+                "session_key": skey,
+            })
+            return
+
+        url = str(body.get("url") or "").strip()
+        if not url.startswith(("http://", "https://")):
+            self._json(400, {"ok": False, "error": "url must start with http:// or https://"})
+            return
         open_url = url
         tunnel_id = ""
         local_port = 0
@@ -8290,7 +10028,827 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         self._json(200, res)
 
-    # -- share links (see shares.py) -------------------------------------------------------
+    # -- Phase 2 Multiplexer Control-Plane Endpoints (API_REVISION = 43) -------------------
+
+    def _whoami_endpoint(self, one) -> None:
+        """GET /api/kore/whoami?block=&session=&node_ip= (wb_read)."""
+        br = state_mod.bridge()
+        self_ip = str(br._local_node_ip() or "127.0.0.1")
+        q_block = str(one("block", "") or "").strip()
+        q_session = str(one("session", "") or "").strip()
+        q_node_ip = str(one("node_ip", "") or "").strip()
+
+        roster = BROKER.latest_roster()
+        if not isinstance(roster, dict):
+            try:
+                roster = _build_roster_snapshot(scan="registry", force=False)
+            except Exception:  # noqa: BLE001
+                roster = {"sessions": [], "nodes": [], "labels": _labels_load()}
+
+        in_kore_terminal = bool(q_block or q_session)
+        pane_known = False
+        session_id = ""
+        window_id = ""
+        block_id = ""
+        session_key = ""
+        session_name = ""
+        backend = ""
+        provider = ""
+        target_node_ip = q_node_ip or self_ip
+
+        if q_block:
+            st_r, r_doc = _resolve_targets([q_block], context={"node_ip": q_node_ip}, roster=roster)
+            if st_r == 200 and r_doc.get("resolved"):
+                hit = r_doc["resolved"][0]
+                pane_known = True
+                block_id = str(hit.get("block_id") or (q_block if q_block.startswith("block:") else ""))
+                session_id = str(hit.get("session_id") or "")
+                window_id = str(hit.get("window_id") or "")
+                session_key = str(hit.get("session_key") or "")
+                session_name = str(hit.get("name") or "")
+                backend = str(hit.get("backend") or "")
+                provider = str(hit.get("provider") or "")
+                if hit.get("node_ip"):
+                    target_node_ip = str(hit["node_ip"])
+
+        if not pane_known and q_session:
+            st_r, r_doc = _resolve_targets([q_session], context={"node_ip": q_node_ip}, roster=roster)
+            if st_r == 200 and r_doc.get("resolved"):
+                hit = r_doc["resolved"][0]
+                pane_known = True
+                block_id = str(hit.get("block_id") or q_block)
+                session_id = str(hit.get("session_id") or "")
+                window_id = str(hit.get("window_id") or "")
+                session_key = str(hit.get("session_key") or "")
+                session_name = str(hit.get("name") or "")
+                backend = str(hit.get("backend") or "")
+                provider = str(hit.get("provider") or "")
+                if hit.get("node_ip"):
+                    target_node_ip = str(hit["node_ip"])
+
+        # Build cluster nodes summary
+        hosts_view = _merge_hosts_view()
+        cluster_nodes: list[dict] = []
+        seen_ips: set[str] = set()
+        for h in hosts_view:
+            nip = str(h.get("node_ip") or "").strip()
+            if not nip or nip in seen_ips:
+                continue
+            if h.get("source") not in ("local", "cluster", "local+registry", "cluster+registry"):
+                continue
+            seen_ips.add(nip)
+            cluster_nodes.append({
+                "ip": nip,
+                "label": str(h.get("label") or h.get("alias") or nip),
+                "online": bool(h.get("online", False)),
+                "suspended": bool(h.get("suspended", False)),
+                "sessions": int(h.get("sessions_count") or 0),
+                "local": nip == self_ip,
+            })
+        if self_ip not in seen_ips:
+            lbls = _labels_load().get("nodes") or {}
+            lrec = lbls.get(self_ip) if isinstance(lbls.get(self_ip), dict) else {}
+            cluster_nodes.insert(0, {
+                "ip": self_ip,
+                "label": str(lrec.get("name") or socket.gethostname()),
+                "online": True,
+                "suspended": False,
+                "sessions": sum(1 for s in (roster.get("sessions") or []) if isinstance(s, dict) and s.get("node_ip") == self_ip),
+                "local": True,
+            })
+
+        labels_nodes = _labels_load().get("nodes") or {}
+        t_lrec = labels_nodes.get(target_node_ip) if isinstance(labels_nodes.get(target_node_ip), dict) else {}
+        hostname = socket.gethostname()
+        node_label = str(t_lrec.get("name") or (hostname if target_node_ip == self_ip else target_node_ip))
+
+        host_hdr = str(self.headers.get("Host") or "").strip()
+        if host_hdr:
+            server_url = f"http://{host_hdr}"
+        else:
+            server_url = (os.environ.get("KORE_SERVER_URL") or f"http://{self_ip}:{PORT}").rstrip("/")
+
+        self._json(200, {
+            "ok": True,
+            "server_url": server_url,
+            "server_id": _get_server_id(),
+            "version": KORE_VERSION,
+            "protocol_version": PROTOCOL_VERSION,
+            "api_revision": API_REVISION,
+            "local_node_ip": self_ip,
+            "target_node_ip": target_node_ip,
+            "node_label": node_label,
+            "hostname": hostname,
+            "principal": self._who(),
+            "in_kore_terminal": in_kore_terminal,
+            "pane_known": pane_known,
+            "session_id": session_id,
+            "window_id": window_id,
+            "block_id": block_id,
+            "session_key": session_key,
+            "session_name": session_name,
+            "backend": backend,
+            "provider": provider,
+            "cluster_nodes_online": sum(1 for n in cluster_nodes if n.get("online")),
+            "cluster_nodes": cluster_nodes,
+        })
+
+    def _resolve_endpoint(self, raw: bytes) -> None:
+        """POST /api/kore/resolve {queries: [...], kinds?: [...], context?: {...}} (wb_read)."""
+        try:
+            body = json.loads(raw.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self._json(400, {"ok": False, "error": f"bad JSON body: {exc}"})
+            return
+        if not isinstance(body, dict):
+            self._json(400, {"ok": False, "error": "body must be a JSON object"})
+            return
+        raw_queries = body.get("queries")
+        if raw_queries is None and body.get("query") is not None:
+            raw_queries = [body.get("query")]
+        if not isinstance(raw_queries, list) or not raw_queries:
+            self._json(400, {"ok": False, "error": "queries must be a non-empty array"})
+            return
+        queries = [str(q) for q in raw_queries[:128]]
+        kinds = body.get("kinds") if isinstance(body.get("kinds"), list) else None
+        context = body.get("context") if isinstance(body.get("context"), dict) else None
+        status_code, payload = _resolve_targets(queries, kinds=kinds, context=context)
+        self._json(status_code, payload)
+
+    def _hosts_get_endpoint(self) -> None:
+        """GET /api/kore/hosts — merged HostRegistry + live cluster worker nodes (wb_read)."""
+        br = state_mod.bridge()
+        self._json(200, {
+            "ok": True,
+            "server_id": _get_server_id(),
+            "local_node_ip": str(br._local_node_ip() or "127.0.0.1"),
+            "hosts": _merge_hosts_view(),
+        })
+
+    def _hosts_post_endpoint(self, raw: bytes) -> None:
+        """POST /api/kore/hosts {op: add|edit|remove|check|pause|resume, ...} (wb_bearer)."""
+        try:
+            body = json.loads(raw.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self._json(400, {"ok": False, "error": f"bad JSON body: {exc}"})
+            return
+        if not isinstance(body, dict):
+            self._json(400, {"ok": False, "error": "body must be a JSON object"})
+            return
+        op = str(body.get("op") or body.get("action") or "").strip().lower()
+        br = state_mod.bridge()
+        hreg = br.host_registry()
+
+        if op in ("add", "edit"):
+            alias = str(body.get("alias") or body.get("label") or body.get("name") or "").strip()
+            if not alias:
+                self._json(400, {"ok": False, "error": "alias is required"})
+                return
+            raw_eps = body.get("endpoints")
+            if isinstance(raw_eps, list):
+                endpoints = [str(e).strip() for e in raw_eps if str(e).strip()]
+            elif body.get("endpoint"):
+                endpoints = [str(body["endpoint"]).strip()]
+            else:
+                endpoints = []
+            if op == "add" and not endpoints and not body.get("node_ip"):
+                self._json(400, {"ok": False, "error": "endpoints or node_ip is required for add"})
+                return
+            try:
+                ent = hreg.put_host(
+                    alias,
+                    endpoints,
+                    node_ip=str(body.get("node_ip") or "").strip(),
+                    server_id=str(body.get("server_id") or "").strip(),
+                    suspended=body.get("suspended") if "suspended" in body else None,
+                )
+            except ValueError as exc:
+                self._json(400, {"ok": False, "error": str(exc)})
+                return
+            self._json(200, {"ok": True, "op": op, "host": ent.to_dict(), "hosts": _merge_hosts_view()})
+            return
+
+        if op == "remove":
+            alias = str(body.get("alias") or body.get("label") or body.get("target") or "").strip()
+            if not alias:
+                self._json(400, {"ok": False, "error": "alias is required for remove"})
+                return
+            removed = bool(hreg.remove_host(alias))
+            self._json(200 if removed else 404, {"ok": removed, "op": "remove", "alias": alias, "removed": removed})
+            return
+
+        if op in ("pause", "suspend", "resume"):
+            target = str(body.get("target") or body.get("alias") or body.get("node_ip") or "").strip()
+            if not target:
+                self._json(400, {"ok": False, "error": f"target/alias/node_ip is required for {op}"})
+                return
+            if op in ("pause", "suspend"):
+                changed = bool(hreg.suspend_host(target))
+            else:
+                changed = bool(hreg.resume_host(target))
+            if hasattr(koreops, "invalidate_alive_cache"):
+                koreops.invalidate_alive_cache()
+            _trigger_roster_broadcast(delay_s=0.0, force=True)
+            self._json(200, {
+                "ok": True,
+                "op": "pause" if op in ("pause", "suspend") else "resume",
+                "target": target,
+                "changed": changed,
+                "hosts": _merge_hosts_view(),
+            })
+            return
+
+        if op == "check":
+            from kore.multihost.ssh_bootstrap import resolve_best_endpoint  # noqa: PLC0415
+
+            wanted = body.get("aliases")
+            if isinstance(wanted, list):
+                filter_set = {str(a).strip() for a in wanted if str(a).strip()}
+            elif body.get("alias"):
+                filter_set = {str(body["alias"]).strip()}
+            else:
+                filter_set = set()
+            timeout_s = max(0.2, min(15.0, float(body.get("timeout_s") or 2.0)))
+            hosts = _merge_hosts_view()
+            targets = [h for h in hosts if not filter_set or h["alias"] in filter_set or h["node_ip"] in filter_set]
+
+            def _probe_one(hrow: dict) -> dict:
+                if hrow.get("suspended"):
+                    return {"alias": hrow["alias"], "node_ip": hrow["node_ip"], "ok": False, "suspended": True, "endpoint": "", "attempts": []}
+                if hrow.get("source") in ("local", "local+registry"):
+                    ep = (hrow.get("endpoints") or [f"http://{hrow['node_ip']}:{PORT}"])[0]
+                    return {"alias": hrow["alias"], "node_ip": hrow["node_ip"], "ok": True, "endpoint": ep, "attempts": [{"endpoint": ep, "ok": True, "detail": "local"}]}
+                eps = list(hrow.get("endpoints") or [])
+                if not eps:
+                    return {"alias": hrow["alias"], "node_ip": hrow["node_ip"], "ok": bool(hrow.get("online")), "endpoint": "", "attempts": []}
+                best, attempts = resolve_best_endpoint(eps, timeout=timeout_s)
+                if best and hrow["alias"] in getattr(hreg, "_hosts", {}):
+                    try:
+                        with hreg._lock:
+                            ent_u = hreg._hosts.get(hrow["alias"])
+                            if ent_u is not None:
+                                ent_u.last_endpoint = best
+                                ent_u.updated_at = time.time()
+                                hreg._save()
+                    except Exception:  # noqa: BLE001
+                        pass
+                return {
+                    "alias": hrow["alias"],
+                    "node_ip": hrow["node_ip"],
+                    "ok": best is not None,
+                    "endpoint": best or "",
+                    "attempts": attempts,
+                }
+
+            results: list[dict] = []
+            if targets:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+                    results = list(pool.map(_probe_one, targets))
+            self._json(200, {"ok": True, "op": "check", "results": results})
+            return
+
+        self._json(400, {"ok": False, "error": f"unsupported hosts op: {op!r} (expected add|edit|remove|check|pause|resume)"})
+
+    def _hosts_delete_endpoint(self, query: str, raw: bytes) -> None:
+        """DELETE /api/kore/hosts?alias=... (or JSON {alias}) (wb_bearer)."""
+        qs = parse_qs(query or "")
+        alias = str((qs.get("alias") or qs.get("label") or [""])[0] or "").strip()
+        if not alias and raw:
+            try:
+                body = json.loads(raw.decode("utf-8") or "{}")
+                if isinstance(body, dict):
+                    alias = str(body.get("alias") or body.get("label") or "").strip()
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                pass
+        if not alias:
+            self._json(400, {"ok": False, "error": "alias is required"})
+            return
+        removed = bool(state_mod.bridge().host_registry().remove_host(alias))
+        self._json(200 if removed else 404, {"ok": removed, "alias": alias, "removed": removed})
+
+    def _clients_endpoint(self, one) -> None:
+        """GET /api/kore/clients?session=&all=1 — live + 60s-grace clients (wb_read)."""
+        include_lost = str(one("all", "1") or "1").strip().lower() not in ("0", "false", "no")
+        sess_filter = str(one("session", "") or "").strip()
+        owned_map = OWNERSHIP.owned_blocks_by_client()
+        raw_clients = WS_SESSIONS.list_clients(include_lost=include_lost)
+        out: list[dict] = []
+        for cli in raw_clients:
+            cid = cli["client_id"]
+            own_list = owned_map.get(cid, [])
+            owned_keys = [o["session_key"] for o in own_list]
+            if sess_filter:
+                matched = any(
+                    k == sess_filter or k.endswith(f"/{sess_filter}") or k.endswith(f"/{koreops.full_name(sess_filter)}")
+                    for k in owned_keys
+                )
+                if not matched:
+                    continue
+            out.append({
+                **cli,
+                "owned_blocks": owned_keys,
+                "ownership": own_list,
+            })
+        self._json(200, {"ok": True, "clients": out, "count": len(out)})
+
+    def _entities_endpoint(self, one) -> None:
+        """GET /api/kore/entities?kind=&node_ip= — query EntityRegistry (wb_read)."""
+        kind = str(one("kind", "") or "").strip().lower() or None
+        node_ip = str(one("node_ip", "") or "").strip()
+        ereg = _get_entity_registry()
+        items = ereg.list_entities(kind=kind)
+        if node_ip:
+            filtered: list[dict] = []
+            for rec in items:
+                k = str(rec.get("key") or "")
+                meta = rec.get("meta") if isinstance(rec.get("meta"), dict) else {}
+                if k == node_ip or k.startswith(f"{node_ip}/") or str(meta.get("node_ip") or "") == node_ip:
+                    filtered.append(rec)
+            items = filtered
+        self._json(200, {"ok": True, "entities": items, "count": len(items)})
+
+    def _layout_op_endpoint(self, raw: bytes) -> None:
+        """POST /api/kore/layout/op {op, params?, profile?, client_id?, ...} (wb_bearer)."""
+        try:
+            body = json.loads(raw.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self._json(400, {"ok": False, "error": f"bad JSON body: {exc}"})
+            return
+        if not isinstance(body, dict):
+            self._json(400, {"ok": False, "error": "body must be a JSON object"})
+            return
+        op = str(body.get("op") or "").strip()
+        if not op:
+            self._json(400, {"ok": False, "error": "op is required"})
+            return
+        prof = str(body.get("profile") or "default").strip() or "default"
+        origin_cid = str(body.get("client_id") or body.get("origin_client_id") or self._who())
+        params = dict(body.get("params")) if isinstance(body.get("params"), dict) else {}
+        for k, v in body.items():
+            if k not in ("op", "params", "profile", "client_id", "origin_client_id") and k not in params:
+                params[k] = v
+        try:
+            res = _apply_layout_op_atomic(op, params, profile=prof, origin_client_id=origin_cid)
+        except ValueError as exc:
+            self._json(400, {"ok": False, "error": str(exc)})
+            return
+        self._json(200, res)
+
+    def _actions_endpoint(self, one) -> None:
+        """GET /api/kore/actions?client_id= — self-describing action & block method catalog (wb_read)."""
+        req_cid = str(one("client_id", "") or "").strip()
+        target_ctx = WS_SESSIONS.pick_target_client(req_cid) if req_cid else WS_SESSIONS.pick_target_client("")
+        client_actions = [dict(a) for a in _DEFAULT_CLIENT_ACTIONS_CATALOG]
+        known_ids = {a["id"] for a in client_actions}
+        resolved_cid = target_ctx.client_id if target_ctx is not None else ""
+        if target_ctx is not None and target_ctx.actions:
+            for adv in target_ctx.actions:
+                if adv not in known_ids:
+                    known_ids.add(adv)
+                    client_actions.append({
+                        "id": adv,
+                        "scope": "client",
+                        "summary": f"Client-advertised action {adv!r}.",
+                        "schema": {"type": "object", "properties": {}},
+                        "advertised": True,
+                    })
+        self._json(200, {
+            "ok": True,
+            "server_actions": [dict(a) for a in _SERVER_ACTIONS_CATALOG],
+            "block_methods": [dict(a) for a in _BLOCK_METHODS_CATALOG],
+            "client_actions": client_actions,
+            "client_id": resolved_cid,
+        })
+
+    def _resolve_session_for_action(self, *, session_key: str, block_id: str, args: dict) -> tuple[str, str]:
+        """Resolve `(node_ip, full_name)` from block_id / session_key / args."""
+        br = state_mod.bridge()
+        self_ip = str(br._local_node_ip() or "127.0.0.1")
+        if args.get("node_ip") and args.get("name"):
+            return str(args["node_ip"]).strip(), koreops.full_name(str(args["name"]).strip())
+        for cand in (block_id, session_key, str(args.get("session_key") or ""), str(args.get("block_id") or "")):
+            c = str(cand or "").strip()
+            if not c:
+                continue
+            if "/" in c and not c.startswith(("block:", "session:", "window:")):
+                nip, nm = c.split("/", 1)
+                return nip.strip(), koreops.full_name(nm.strip())
+            st_r, r_doc = _resolve_targets([c])
+            if st_r == 200 and r_doc.get("resolved"):
+                hit = r_doc["resolved"][0]
+                if hit.get("node_ip") and hit.get("name"):
+                    return str(hit["node_ip"]), koreops.full_name(str(hit["name"]))
+        if args.get("name"):
+            return self_ip, koreops.full_name(str(args["name"]).strip())
+        return "", ""
+
+    def _client_perform_endpoint(self, raw: bytes) -> None:
+        """POST /api/kore/client/perform {client_id?, action, args?, session_key?, block_id?, timeout_ms?} (wb_bearer)."""
+        try:
+            body = json.loads(raw.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self._json(400, {"ok": False, "error": f"bad JSON body: {exc}"})
+            return
+        if not isinstance(body, dict):
+            self._json(400, {"ok": False, "error": "body must be a JSON object"})
+            return
+        action = str(body.get("action") or "").strip()
+        if not action:
+            self._json(400, {"ok": False, "error": "action is required"})
+            return
+        args = body.get("args") if isinstance(body.get("args"), dict) else {}
+        client_id = str(body.get("client_id") or "").strip()
+        session_key = str(body.get("session_key") or "").strip()
+        block_id = str(body.get("block_id") or "").strip()
+        timeout_ms = int(body.get("timeout_ms") or 15000)
+        timeout_s = max(0.1, min(300.0, timeout_ms / 1000.0))
+        act_low = action.lower()
+
+        # 1. Server actions: layout.*, session.*, cluster.*, ui.prompt
+        if act_low.startswith("layout."):
+            sub_op = act_low[len("layout."):]
+            try:
+                res = _apply_layout_op_atomic(
+                    sub_op,
+                    args,
+                    profile=str(args.get("profile") or "default"),
+                    origin_client_id=client_id or self._who(),
+                )
+            except ValueError as exc:
+                self._json(400, {"ok": False, "error": str(exc)})
+                return
+            self._json(200, {"ok": True, "scope": "server", "action": action, "performed_by": "server", "result": res})
+            return
+
+        if act_low in ("session.list", "session.status", "session.rename", "session.start", "session.stop"):
+            if act_low == "session.list":
+                scan = str(args.get("scan") or "registry")
+                res = _build_roster_snapshot(scan=scan, force=bool(args.get("force", False)))
+                self._json(200, {"ok": True, "scope": "server", "action": action, "performed_by": "server", "result": res})
+                return
+            nip, full_nm = self._resolve_session_for_action(session_key=session_key, block_id=block_id, args=args)
+            if act_low == "session.status":
+                if not (nip and full_nm):
+                    self._json(400, {"ok": False, "error": "session target (session_key/block_id/node_ip+name) required"})
+                    return
+                res = koreops.read_verb("status", nip, full_nm, who=self._who())
+                self._json(200, {"ok": True, "scope": "server", "action": action, "performed_by": "server", "result": res})
+                return
+            if act_low == "session.rename":
+                label = str(args.get("label") or args.get("title") or "").strip()
+                if not (nip and full_nm and label):
+                    self._json(400, {"ok": False, "error": "session target and non-empty label are required"})
+                    return
+                try:
+                    res = _session_title_set(f"{nip}/{full_nm}", label, source="user")
+                except ValueError as exc:
+                    self._json(400, {"ok": False, "error": str(exc)})
+                    return
+                _trigger_roster_broadcast(delay_s=0.0, force=True)
+                self._json(200, {"ok": True, "scope": "server", "action": action, "performed_by": "server", "result": res})
+                return
+            if act_low in ("session.start", "session.stop"):
+                verb = "start" if act_low == "session.start" else "stop"
+                if verb == "start":
+                    nip = nip or str(state_mod.bridge()._local_node_ip() or "127.0.0.1")
+                    full_nm = full_nm or koreops.mint_session_name()
+                if not (nip and full_nm):
+                    self._json(400, {"ok": False, "error": "session target required"})
+                    return
+                pass_args = {k: v for k, v in args.items() if k not in ("node_ip", "name")}
+                try:
+                    job_res = koreops.submit(verb, nip, full_nm, who=self._who(), **pass_args)
+                except koreops.KoreOpsError as exc:
+                    self._json(403, {"ok": False, "refused": str(exc)})
+                    return
+                _trigger_roster_broadcast(delay_s=0.35, force=True)
+                self._json(200, {"ok": True, "scope": "server", "action": action, "performed_by": "server", "result": job_res})
+                return
+
+        if act_low == "cluster.status":
+            res = {
+                "roster": _build_roster_snapshot(scan="cluster", force=False),
+                "sysinfo": _sysinfo(force=False),
+            }
+            self._json(200, {"ok": True, "scope": "server", "action": action, "performed_by": "server", "result": res})
+            return
+
+        if act_low == "cluster.hosts":
+            self._json(200, {
+                "ok": True,
+                "scope": "server",
+                "action": action,
+                "performed_by": "server",
+                "result": {"hosts": _merge_hosts_view()},
+            })
+            return
+
+        if act_low == "ui.prompt":
+            try:
+                spec = BROKER.prompts.create(
+                    mode=str(args.get("mode") or "input"),
+                    title=str(args.get("title") or "Input required"),
+                    placeholder=str(args.get("placeholder") or ""),
+                    options=args.get("options") if isinstance(args.get("options"), list) else None,
+                    default_value=str(args.get("default_value") or ""),
+                    timeout_s=float(args.get("timeout_s") or timeout_s),
+                    session_key=session_key or str(args.get("session_key") or ""),
+                )
+            except ValueError as exc:
+                self._json(400, {"ok": False, "error": str(exc)})
+                return
+            if args.get("wait") is False:
+                self._json(202, {"ok": True, "scope": "server", "action": action, "performed_by": "server", "result": spec})
+                return
+            res = BROKER.prompts.wait(spec["prompt_id"], timeout_s=float(spec["timeout_s"]))
+            self._json(200 if res.get("ok") else 408, {"ok": bool(res.get("ok")), "scope": "server", "action": action, "performed_by": "server", "result": res})
+            return
+
+        # 2. Block methods: terminal.*
+        if act_low in (
+            "terminal.clear",
+            "terminal.reset",
+            "terminal.process",
+            "terminal.ports",
+            "terminal.modes",
+            "terminal.format",
+            "terminal.program_status",
+            "terminal.pwd",
+        ):
+            nip, full_nm = self._resolve_session_for_action(session_key=session_key, block_id=block_id, args=args)
+            if not (nip and full_nm):
+                if act_low == "terminal.ports":
+                    nip = nip or str(state_mod.bridge()._local_node_ip() or "127.0.0.1")
+                else:
+                    self._json(400, {"ok": False, "error": f"{action} requires session_key, block_id, or node_ip+name"})
+                    return
+            skey = f"{nip}/{full_nm}" if full_nm else ""
+            try:
+                if act_low == "terminal.ports":
+                    res = _list_ports_for_node(nip)
+                elif act_low == "terminal.clear":
+                    res = koreops.input_keys(nip, full_nm, who=self._who(), hex_keys="0c", echo=False)
+                elif act_low == "terminal.reset":
+                    res = koreops.input_keys(nip, full_nm, who=self._who(), hex_keys="1b 63", echo=False)
+                elif act_low == "terminal.format":
+                    fmt_mode = str(args.get("mode") or args.get("fmt") or "viewport")
+                    lines_n = _qint(args.get("lines"), 120, 1, 50000)
+                    ansi_on = bool(args.get("ansi", False))
+                    try:
+                        res = koreops.pty_format_slice(nip, full_nm, mode=fmt_mode, lines=lines_n, ansi=ansi_on)
+                    except Exception:  # noqa: BLE001
+                        res = koreops.read_verb("read", nip, full_nm, who=self._who(), lines=lines_n, ansi=ansi_on)
+                else:
+                    st_info = koreops.read_verb("status", nip, full_nm, who=self._who())
+                    proj = EVENT_STORE.get_projection(skey) if hasattr(EVENT_STORE, "get_projection") else None
+                    proj_d = proj if isinstance(proj, dict) else {}
+                    acts = ACTIVITY.list_records(session_key=skey, include_idle=True)
+                    if act_low == "terminal.process":
+                        res = {
+                            "ok": True,
+                            "session_key": skey,
+                            "fg_process": proj_d.get("fg_process") or st_info.get("fg_process") or "",
+                            "fg_pid": proj_d.get("fg_pid") if proj_d.get("fg_pid") is not None else st_info.get("fg_pid"),
+                            "state": st_info.get("state") or ("running" if st_info.get("tmux") else "exited"),
+                            "backend": st_info.get("backend") or proj_d.get("runtime") or "",
+                        }
+                    elif act_low == "terminal.pwd":
+                        cwd_val = proj_d.get("live_cwd") or st_info.get("live_cwd") or st_info.get("cwd") or proj_d.get("cwd") or ""
+                        res = {"ok": True, "session_key": skey, "pwd": cwd_val, "live_cwd": cwd_val}
+                    elif act_low == "terminal.modes":
+                        res = {
+                            "ok": True,
+                            "session_key": skey,
+                            "cols": int(st_info.get("cols") or 0),
+                            "rows": int(st_info.get("rows") or 0),
+                            "alt_screen": bool(st_info.get("alt", False)),
+                            "cursor_visible": bool(st_info.get("cursor_vis", True)),
+                            "backend": st_info.get("backend") or "",
+                        }
+                    else:  # terminal.program_status
+                        res = {
+                            "ok": True,
+                            "session_key": skey,
+                            "provider": proj_d.get("detected_provider") or proj_d.get("provider") or st_info.get("provider") or "",
+                            "state": acts[0]["state"] if acts else (st_info.get("state") or "idle"),
+                            "activities": acts,
+                        }
+            except koreops.KoreOpsError as exc:
+                self._json(403, {"ok": False, "refused": str(exc)})
+                return
+            self._json(200, {"ok": True, "scope": "block", "action": action, "performed_by": "server", "result": res})
+            return
+
+        # 3. Browser client actions via WS client_action -> client_action_reply RPC
+        target_ctx = WS_SESSIONS.pick_target_client(client_id)
+        if target_ctx is None:
+            msg = (
+                f"target client {client_id!r} not connected"
+                if client_id
+                else "no connected browser client available to perform client action"
+            )
+            self._json(404, {"ok": False, "code": "no_client", "error": msg})
+            return
+
+        try:
+            created = BROKER.publish_client_action(
+                target_ctx.client_id,
+                action,
+                args,
+                session_key=session_key,
+                block_id=block_id,
+                timeout_s=timeout_s,
+            )
+        except ValueError as exc:
+            self._json(400, {"ok": False, "error": str(exc)})
+            return
+
+        # If client connected via /ws without control subscription yet, deliver directly once.
+        if not target_ctx.control_subscribed and callable(target_ctx.send_fn):
+            try:
+                target_ctx.send_fn({"t": "client_action", **created})
+            except Exception:  # noqa: BLE001
+                pass
+
+        res = BROKER.wait_client_action(created["call_id"], timeout_s=timeout_s)
+        if res.get("timed_out"):
+            self._json(504, {**res, "scope": "client", "action": action})
+            return
+        self._json(200 if res.get("ok") else 400, {**res, "scope": "client", "action": action})
+
+    def _fs_tar_get_endpoint(self, one) -> None:
+        """GET /api/kore/fs/tar?path=&node_ip=&gzip=1 — recursive tar download (wb_read)."""
+        br = state_mod.bridge()
+        self_ip = str(br._local_node_ip() or "127.0.0.1")
+        node_ip = str(one("node_ip") or self_ip).strip() or self_ip
+        src_path = str(one("path") or "").strip()
+        use_gzip = str(one("gzip", "1") or "1").strip().lower() not in ("0", "false", "no")
+        if not src_path:
+            self._json(400, {"ok": False, "error": "path is required"})
+            return
+        try:
+            koreops.validate_node_gate(koreops.policy(), node_ip)
+        except koreops.KoreOpsError as exc:
+            self._json(403, {"ok": False, "refused": str(exc)})
+            return
+
+        try:
+            if node_ip == self_ip:
+                tar_bytes, count = _build_tar_bytes(src_path, use_gzip=use_gzip)
+            else:
+                # Remote node: pack via existing read-only koreops.fs_list + fs_readb
+                bio = io.BytesIO()
+                mode = "w:gz" if use_gzip else "w"
+                count = 0
+                total_sz = 0
+                with tarfile.open(fileobj=bio, mode=mode) as tf:
+                    def _walk_remote(cur_path: str, rel_prefix: str) -> None:
+                        nonlocal count, total_sz
+                        lst = koreops.fs_list(node_ip, cur_path, hidden=True)
+                        if not isinstance(lst, dict) or not lst.get("ok"):
+                            raise FileNotFoundError(str((lst or {}).get("error") or f"cannot list {cur_path}"))
+                        for ent in lst.get("entries") or []:
+                            ename = str(ent.get("name") or "")
+                            if not ename or ename in (".", ".."):
+                                continue
+                            epath = f"{cur_path.rstrip('/')}/{ename}"
+                            erel = f"{rel_prefix}/{ename}" if rel_prefix else ename
+                            if ent.get("type") == "dir" or ent.get("is_dir"):
+                                ti = tarfile.TarInfo(name=erel)
+                                ti.type = tarfile.DIRTYPE
+                                ti.mode = 0o755
+                                tf.addfile(ti)
+                                count += 1
+                                if count > _TAR_MAX_MEMBERS:
+                                    raise ValueError("tar archive exceeds max member count")
+                                _walk_remote(epath, erel)
+                            else:
+                                chunks = bytearray()
+                                off = 0
+                                while True:
+                                    rd = koreops.fs_readb(node_ip, epath, offset=off, length=262144)
+                                    if not isinstance(rd, dict) or not rd.get("ok"):
+                                        break
+                                    b64 = rd.get("b64") or rd.get("data_b64") or ""
+                                    part = base64.b64decode(b64) if b64 else b""
+                                    if not part:
+                                        break
+                                    chunks.extend(part)
+                                    off += len(part)
+                                    if rd.get("eof") or len(part) < 262144:
+                                        break
+                                total_sz += len(chunks)
+                                if total_sz > _TAR_MAX_BYTES:
+                                    raise ValueError("tar archive exceeds 256 MiB limit")
+                                ti = tarfile.TarInfo(name=erel)
+                                ti.size = len(chunks)
+                                ti.mode = 0o644
+                                tf.addfile(ti, io.BytesIO(bytes(chunks)))
+                                count += 1
+                                if count > _TAR_MAX_MEMBERS:
+                                    raise ValueError("tar archive exceeds max member count")
+
+                    _walk_remote(src_path, "")
+                tar_bytes = bio.getvalue()
+        except PermissionError as exc:
+            self._json(403, {"ok": False, "error": str(exc)})
+            return
+        except FileNotFoundError as exc:
+            self._json(404, {"ok": False, "error": str(exc)})
+            return
+        except (ValueError, OSError, tarfile.TarError) as exc:
+            self._json(400, {"ok": False, "error": str(exc)})
+            return
+
+        ctype = "application/gzip" if use_gzip else "application/x-tar"
+        self._send(200, tar_bytes, ctype, {"X-Kore-Tar-Members": str(count)})
+
+    def _fs_tar_post_endpoint(self, query: str, raw: bytes) -> None:
+        """POST /api/kore/fs/tar?dest=&node_ip= — atomic validated tar upload & extract (wb_bearer)."""
+        qs = parse_qs(query or "")
+        dest = str((qs.get("dest") or [self.headers.get("X-Kore-Dest", "")])[0] or "").strip()
+        node_ip = str((qs.get("node_ip") or [self.headers.get("X-Kore-Node-Ip", "")])[0] or "").strip()
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        tar_bytes = raw
+
+        if "application/json" in ctype:
+            try:
+                body = json.loads(raw.decode("utf-8") or "{}")
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self._json(400, {"ok": False, "error": f"bad JSON body: {exc}"})
+                return
+            if not isinstance(body, dict):
+                self._json(400, {"ok": False, "error": "body must be a JSON object"})
+                return
+            dest = str(body.get("dest") or dest).strip()
+            node_ip = str(body.get("node_ip") or node_ip).strip()
+            b64 = str(body.get("tar_b64") or body.get("data_b64") or "").strip()
+            if not b64:
+                self._json(400, {"ok": False, "error": "tar_b64 is required for JSON tar upload"})
+                return
+            try:
+                tar_bytes = base64.b64decode(b64)
+            except Exception as exc:  # noqa: BLE001
+                self._json(400, {"ok": False, "error": f"invalid base64 tar payload: {exc}"})
+                return
+
+        if not dest:
+            self._json(400, {"ok": False, "error": "dest query parameter or JSON field is required"})
+            return
+        if not tar_bytes:
+            self._json(400, {"ok": False, "error": "empty tar archive body"})
+            return
+
+        br = state_mod.bridge()
+        self_ip = str(br._local_node_ip() or "127.0.0.1")
+        node_ip = node_ip or self_ip
+        try:
+            koreops.validate_node_gate(koreops.policy(), node_ip)
+        except koreops.KoreOpsError as exc:
+            self._json(403, {"ok": False, "refused": str(exc)})
+            return
+
+        try:
+            if node_ip == self_ip:
+                res = _extract_tar_atomic(tar_bytes, dest)
+            else:
+                # Validate tar members strictly in memory BEFORE uploading any entry to remote node
+                from kore.multihost.kore_open import validate_upload_destination  # noqa: PLC0415
+
+                clean_dest = validate_upload_destination(dest)
+                bio = io.BytesIO(tar_bytes)
+                extracted_files: list[str] = []
+                with tarfile.open(fileobj=bio, mode="r:*") as tf:
+                    validated, total_bytes = _validate_tar_members(tf, clean_dest)
+                    for member, rel_clean in validated:
+                        target_p = f"{clean_dest.rstrip('/')}/{rel_clean}"
+                        if member.isdir():
+                            koreops.fs_write(node_ip, "mkdir", {"path": target_p}, who=self._who())
+                        elif member.isreg():
+                            src_f = tf.extractfile(member)
+                            data_b = src_f.read() if src_f is not None else b""
+                            koreops.fs_write(
+                                node_ip,
+                                "upload",
+                                {"path": target_p, "data": base64.b64encode(data_b).decode("ascii"), "append": False},
+                                who=self._who(),
+                            )
+                            extracted_files.append(rel_clean)
+                res = {
+                    "ok": True,
+                    "dest": clean_dest,
+                    "extracted": len(validated),
+                    "files": extracted_files,
+                    "bytes": total_bytes,
+                }
+        except PermissionError as exc:
+            self._json(403, {"ok": False, "code": "tar_rejected", "error": str(exc)})
+            return
+        except (ValueError, tarfile.TarError, OSError) as exc:
+            self._json(400, {"ok": False, "error": f"invalid tar archive: {exc}"})
+            return
+
+        self._json(200, res)
 
     def _shares_owner_post(self, path: str, raw: bytes) -> None:
         """POST /api/kore/shares {node_ip, name, scope, ttl_s, label} -> the new share, with

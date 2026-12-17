@@ -355,6 +355,204 @@ class UiPromptCoordinator:
             return [dict(e.spec) for e in self._prompts.values() if not e.resolved]
 
 
+class _PendingClientAction:
+    """One in-flight targeted `client_action` RPC waiting for `client_action_reply`."""
+
+    def __init__(
+        self,
+        call_id: str,
+        spec: dict[str, Any],
+        timeout_s: float,
+    ) -> None:
+        self.call_id = call_id
+        self.spec = spec
+        self.target_client_id = str(spec.get("target_client_id") or "")
+        self.timeout_s = max(0.05, float(timeout_s))
+        self.created_at = time.time()
+        self.resolved_at = 0.0
+        self.event = threading.Event()
+        self.resolved = False
+        self.ok = False
+        self.result: Any = None
+        self.error = ""
+        self.responder_client_id = ""
+
+
+class ClientActionCoordinator:
+    """Thread-safe request-reply coordinator for targeted WS `client_action` RPCs."""
+
+    def __init__(
+        self,
+        broker: "ProjectionBroker",
+        *,
+        max_calls: int = 512,
+        resolved_ttl_s: float = 30.0,
+    ) -> None:
+        self._broker = broker
+        self._lock = threading.Lock()
+        self._calls: dict[str, _PendingClientAction] = {}
+        self._max_calls = max(16, int(max_calls))
+        self._resolved_ttl_s = max(5.0, float(resolved_ttl_s))
+
+    def _prune_locked(self, now: float) -> None:
+        for cid, entry in list(self._calls.items()):
+            if entry.resolved:
+                if entry.resolved_at > 0 and (now - entry.resolved_at) > self._resolved_ttl_s:
+                    self._calls.pop(cid, None)
+            elif (now - entry.created_at) > (entry.timeout_s + 5.0):
+                entry.resolved = True
+                entry.resolved_at = now
+                entry.ok = False
+                entry.error = "client_action expired"
+                entry.event.set()
+                self._calls.pop(cid, None)
+        if len(self._calls) > self._max_calls:
+            ordered = sorted(
+                self._calls.items(),
+                key=lambda kv: (0 if kv[1].resolved else 1, kv[1].created_at),
+            )
+            excess = len(self._calls) - self._max_calls
+            for cid, entry in ordered[:excess]:
+                entry.event.set()
+                self._calls.pop(cid, None)
+
+    def create(
+        self,
+        target_client_id: str,
+        action: str,
+        args: dict[str, Any] | None = None,
+        *,
+        session_key: str = "",
+        block_id: str = "",
+        timeout_s: float = 15.0,
+        call_id: str = "",
+    ) -> dict[str, Any]:
+        clean_action = str(action or "").strip()
+        if not clean_action:
+            raise ValueError("client_action requires a non-empty action")
+        cid = str(call_id or "").strip() or f"act_{secrets.token_hex(8)}"
+        t_s = max(0.05, min(300.0, float(timeout_s or 15.0)))
+        clean_args = dict(args) if isinstance(args, dict) else {}
+        spec: dict[str, Any] = {
+            "call_id": cid,
+            "target_client_id": str(target_client_id or "").strip(),
+            "action": clean_action,
+            "args": clean_args,
+        }
+        if session_key:
+            spec["session_key"] = str(session_key)
+        if block_id:
+            spec["block_id"] = str(block_id)
+        entry = _PendingClientAction(cid, spec, t_s)
+        now = time.time()
+        with self._lock:
+            self._prune_locked(now)
+            self._calls[cid] = entry
+            self._prune_locked(now)
+        # Never record imperative client actions in the reconnect replay ring.
+        frame = self._broker.publish("client_action", spec, record=False)
+        return {**spec, "seq": frame["seq"]}
+
+    def resolve(
+        self,
+        call_id: str,
+        *,
+        ok: bool,
+        result: Any = None,
+        error: str = "",
+        client_id: str = "",
+    ) -> tuple[bool, dict[str, Any]]:
+        cid = str(call_id or "").strip()
+        now = time.time()
+        with self._lock:
+            self._prune_locked(now)
+            entry = self._calls.get(cid)
+            if entry is None:
+                return False, {"ok": False, "error": "unknown or expired call_id", "call_id": cid}
+            if entry.resolved:
+                return False, {
+                    "ok": False,
+                    "already_resolved": True,
+                    "call_id": cid,
+                    "performed_by": entry.responder_client_id,
+                }
+            if entry.target_client_id and client_id and client_id != entry.target_client_id:
+                return False, {
+                    "ok": False,
+                    "error": "reply from non-target client_id",
+                    "call_id": cid,
+                }
+            entry.resolved = True
+            entry.resolved_at = now
+            entry.ok = bool(ok)
+            entry.result = result
+            entry.error = str(error or "")
+            entry.responder_client_id = str(client_id or entry.target_client_id or "")
+            entry.event.set()
+        return True, {
+            "ok": entry.ok,
+            "call_id": cid,
+            "result": entry.result,
+            "error": entry.error,
+            "performed_by": entry.responder_client_id,
+        }
+
+    def wait(self, call_id: str, *, timeout_s: float | None = None) -> dict[str, Any]:
+        cid = str(call_id or "").strip()
+        with self._lock:
+            entry = self._calls.get(cid)
+        if entry is None:
+            return {"ok": False, "error": "unknown call_id", "call_id": cid}
+        wait_s = entry.timeout_s if timeout_s is None else max(0.05, float(timeout_s))
+        signaled = entry.event.wait(wait_s)
+        with self._lock:
+            self._calls.pop(cid, None)
+        if not signaled:
+            return {
+                "ok": False,
+                "timed_out": True,
+                "call_id": cid,
+                "performed_by": entry.target_client_id,
+                "error": f"client_action {entry.spec.get('action')!r} timed out after {wait_s:.2f}s",
+            }
+        out: dict[str, Any] = {
+            "ok": entry.ok,
+            "call_id": cid,
+            "performed_by": entry.responder_client_id or entry.target_client_id,
+            "result": entry.result,
+        }
+        if entry.error:
+            out["error"] = entry.error
+        return out
+
+    def perform(
+        self,
+        target_client_id: str,
+        action: str,
+        args: dict[str, Any] | None = None,
+        *,
+        session_key: str = "",
+        block_id: str = "",
+        timeout_s: float = 15.0,
+        call_id: str = "",
+    ) -> dict[str, Any]:
+        created = self.create(
+            target_client_id,
+            action,
+            args,
+            session_key=session_key,
+            block_id=block_id,
+            timeout_s=timeout_s,
+            call_id=call_id,
+        )
+        return self.wait(created["call_id"], timeout_s=timeout_s)
+
+    def pending(self) -> list[dict[str, Any]]:
+        with self._lock:
+            self._prune_locked(time.time())
+            return [dict(e.spec) for e in self._calls.values() if not e.resolved]
+
+
 class ProjectionBroker:
     """Thread-safe non-blocking broadcast hub with monotonic seq and replay ring buffer."""
 
@@ -380,6 +578,7 @@ class ProjectionBroker:
         self._total_published: int = 0
         self._total_dropped: int = 0
         self.prompts = UiPromptCoordinator(self)
+        self.client_actions = ClientActionCoordinator(self)
         self._hooks: list[Callable[[dict[str, Any]], Any]] = []
         self._hook_q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=512)
         self._hook_worker_started = False
@@ -766,6 +965,53 @@ class ProjectionBroker:
                 "session_key": str(session_key or ""),
             },
         )
+
+    def publish_client_action(
+        self,
+        target_client_id: str,
+        action: str,
+        args: dict[str, Any] | None = None,
+        session_key: str = "",
+        block_id: str = "",
+        *,
+        timeout_s: float = 15.0,
+        call_id: str = "",
+    ) -> dict[str, Any]:
+        return self.client_actions.create(
+            target_client_id,
+            action,
+            args,
+            session_key=session_key,
+            block_id=block_id,
+            timeout_s=timeout_s,
+            call_id=call_id,
+        )
+
+    def submit_client_action_reply(
+        self,
+        call_id: str,
+        ok: bool,
+        result: Any = None,
+        error: str = "",
+        *,
+        client_id: str = "",
+    ) -> bool:
+        won, _ = self.client_actions.resolve(
+            call_id,
+            ok=ok,
+            result=result,
+            error=error,
+            client_id=client_id,
+        )
+        return won
+
+    def wait_client_action(
+        self,
+        call_id: str,
+        *,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        return self.client_actions.wait(call_id, timeout_s=timeout_s)
 
     def replay_since(self, after_seq: int, *, limit: int = 100) -> list[dict[str, Any]]:
         """Return recorded frames strictly after *after_seq* for reconnect catch-up."""

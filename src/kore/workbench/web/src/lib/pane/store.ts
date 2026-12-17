@@ -128,17 +128,86 @@ function recordFocusHistory(workspaceId: string, groupId: string): void {
 function findAncestorSplitForGroup(
   node: PaneSplitNode,
   groupId: string,
-  wantDir: SplitDir,
-): { splitId: string; ratio: number; inFirstBranch: boolean } | null {
+  wantDir?: SplitDir,
+): { splitId: string; ratio: number; inFirstBranch: boolean; dir: SplitDir } | null {
   if (node.type === 'group') return null
   const inA = hasGroup(node.a, groupId)
   const inB = !inA && hasGroup(node.b, groupId)
   if (!inA && !inB) return null
   const deeper = findAncestorSplitForGroup(inA ? node.a : node.b, groupId, wantDir)
   if (deeper) return deeper
-  if (node.dir === wantDir) {
-    return { splitId: node.id, ratio: node.ratio, inFirstBranch: inA }
+  if (!wantDir || node.dir === wantDir) {
+    return { splitId: node.id, ratio: node.ratio, inFirstBranch: inA, dir: node.dir }
   }
+  return null
+}
+
+function swapGroupsInTree(
+  node: PaneSplitNode,
+  groupIdA: string,
+  groupIdB: string,
+): PaneSplitNode {
+  if (node.type === 'group') {
+    if (node.groupId === groupIdA) return { type: 'group', groupId: groupIdB }
+    if (node.groupId === groupIdB) return { type: 'group', groupId: groupIdA }
+    return node
+  }
+  const nextA = swapGroupsInTree(node.a, groupIdA, groupIdB)
+  const nextB = swapGroupsInTree(node.b, groupIdA, groupIdB)
+  if (nextA === node.a && nextB === node.b) return node
+  return { ...node, a: nextA, b: nextB }
+}
+
+function insertGroupSplitWithRatio(
+  root: PaneSplitNode,
+  targetGroupId: string,
+  dir: SplitDir,
+  place: SplitPlace,
+  newGroupId: string,
+  splitId: string,
+  ratio = 0.5,
+  manualRatio?: boolean,
+): PaneSplitNode | null {
+  if (root.type === 'group') {
+    if (root.groupId !== targetGroupId) return null
+    const existing: PaneSplitNode = { type: 'group', groupId: root.groupId }
+    const added: PaneSplitNode = { type: 'group', groupId: newGroupId }
+    const clampedRatio =
+      typeof ratio === 'number' && Number.isFinite(ratio)
+        ? Math.max(0.08, Math.min(0.92, ratio))
+        : 0.5
+    return {
+      type: 'split',
+      id: splitId,
+      dir,
+      ratio: clampedRatio,
+      ...(manualRatio ? { manualRatio: true } : {}),
+      a: place === 'before' ? added : existing,
+      b: place === 'before' ? existing : added,
+    }
+  }
+  const nextA = insertGroupSplitWithRatio(
+    root.a,
+    targetGroupId,
+    dir,
+    place,
+    newGroupId,
+    splitId,
+    ratio,
+    manualRatio,
+  )
+  if (nextA) return { ...root, a: nextA }
+  const nextB = insertGroupSplitWithRatio(
+    root.b,
+    targetGroupId,
+    dir,
+    place,
+    newGroupId,
+    splitId,
+    ratio,
+    manualRatio,
+  )
+  if (nextB) return { ...root, b: nextB }
   return null
 }
 
@@ -325,6 +394,7 @@ function sanitizeTab(raw: unknown): PaneTab | null {
         node: typeof r.node === 'string' ? r.node : undefined,
         provider: typeof r.provider === 'string' ? r.provider : undefined,
         runtime: typeof r.runtime === 'string' ? r.runtime : undefined,
+        chatCapable: typeof r.chatCapable === 'boolean' ? r.chatCapable : undefined,
         writable: r.writable !== false,
         pane: typeof r.pane === 'string' ? r.pane : undefined,
         cwd: typeof r.cwd === 'string' ? r.cwd : undefined,
@@ -340,6 +410,7 @@ function sanitizeTab(raw: unknown): PaneTab | null {
         node: typeof r.node === 'string' ? r.node : undefined,
         provider: typeof r.provider === 'string' ? r.provider : undefined,
         runtime: typeof r.runtime === 'string' ? r.runtime : undefined,
+        chatCapable: typeof r.chatCapable === 'boolean' ? r.chatCapable : undefined,
         writable: r.writable !== false,
         window: typeof r.window === 'number' ? r.window : undefined,
         pane: typeof r.pane === 'number' ? r.pane : undefined,
@@ -458,13 +529,17 @@ function sanitizeLayout(raw: unknown, bump: (id: string) => void): WorkspaceLayo
     typeof d.focusedGroupId === 'string' && groups[d.focusedGroupId]
       ? d.focusedGroupId
       : groupList[0]
+  const zoomedGroupId =
+    typeof d.zoomedGroupId === 'string' && groups[d.zoomedGroupId] && groupList.length > 1
+      ? d.zoomedGroupId
+      : null
 
   return {
     root,
     groups,
     tabs,
     focusedGroupId,
-    zoomedGroupId: null,
+    zoomedGroupId,
   }
 }
 
@@ -1135,6 +1210,48 @@ export const paneStore = {
     )
   },
 
+  createWorkspace(opts?: {
+    title?: string
+    node_ip?: string
+    cwd?: string
+    pinned?: boolean
+  }): string {
+    const ws = createEmptyWorkspace(opts?.node_ip || '', opts?.cwd || '~', opts?.title?.trim() || undefined)
+    if (opts?.pinned) ws.pinned = true
+    const curWs = state.workspaces[state.activeWorkspaceId]
+    const nextWorkspaces: Record<string, Workspace> = {
+      ...state.workspaces,
+      ...(curWs
+        ? {
+            [curWs.id]: {
+              ...curWs,
+              layout: {
+                root: state.root,
+                groups: state.groups,
+                tabs: state.tabs,
+                focusedGroupId: state.focusedGroupId,
+                zoomedGroupId: state.zoomedGroupId,
+              },
+            },
+          }
+        : {}),
+      [ws.id]: ws,
+    }
+    commit(
+      projectWorkspace(
+        {
+          ...state,
+          workspaces: nextWorkspaces,
+          workspaceOrder: [...state.workspaceOrder, ws.id],
+          mainMode: 'workbench',
+        },
+        ws.id,
+      ),
+      { skipSyncActive: true },
+    )
+    return ws.id
+  },
+
   createWorkspaceWithTab(
     tabSpec: NewPaneTab,
     meta: { node_ip: string; cwd?: string; title?: string; pinned?: boolean },
@@ -1734,12 +1851,29 @@ export const paneStore = {
     })
   },
 
-  splitGroup(groupId: string, dir: SplitDir, initialTab?: NewPaneTab): string {
+  splitGroup(
+    groupId: string,
+    dir: SplitDir,
+    initialTab?: NewPaneTab,
+    opts?: { place?: SplitPlace; ratio?: number },
+  ): string {
     const targetGroupId = resolveGroupId(state, groupId)
     const newGroupId = uid('g')
-    const inserted = insertGroupSplit(state.root, targetGroupId, dir, 'after', newGroupId, uid('s'))
+    const place: SplitPlace = opts?.place === 'before' ? 'before' : 'after'
+    const hasCustomRatio = typeof opts?.ratio === 'number' && Number.isFinite(opts.ratio)
+    const inserted = insertGroupSplitWithRatio(
+      state.root,
+      targetGroupId,
+      dir,
+      place,
+      newGroupId,
+      uid('s'),
+      hasCustomRatio ? opts!.ratio : 0.5,
+      hasCustomRatio,
+    )
     if (!inserted) return targetGroupId
-    const nextRoot = state.autoBalance ? balanceSplitTree(inserted, { force: false }) : inserted
+    const nextRoot =
+      !hasCustomRatio && state.autoBalance ? balanceSplitTree(inserted, { force: false }) : inserted
 
     const nextTabs = { ...state.tabs }
     let tabIds: string[] = []
@@ -1764,6 +1898,71 @@ export const paneStore = {
       mainMode: 'workbench',
     })
     return newGroupId
+  },
+
+  /**
+   * Swap two leaf group positions in the active workspace's binary split tree.
+   * Preserves each group's ID, tabs, and live terminal instances (zero unmount/restart).
+   */
+  swapGroups(groupIdA: string, groupIdB: string): boolean {
+    if (!groupIdA || !groupIdB || groupIdA === groupIdB) return false
+    if (!state.groups[groupIdA] || !state.groups[groupIdB]) return false
+    if (!hasGroup(state.root, groupIdA) || !hasGroup(state.root, groupIdB)) return false
+    const nextRoot = swapGroupsInTree(state.root, groupIdA, groupIdB)
+    if (nextRoot === state.root) return false
+    commit({
+      ...state,
+      root: nextRoot,
+      zoomedGroupId: normalizeZoom(nextRoot, state.zoomedGroupId),
+      mainMode: 'workbench',
+    })
+    return true
+  },
+
+  /**
+   * Remove `sourceGroupId` from its current split branch (pruning its empty parent)
+   * and re-insert the SAME group beside `anchorGroupId` in `direction` with `ratio` (default 0.5).
+   * Keeps `sourceGroupId` and its tabs intact so live terminals are never unmounted.
+   */
+  moveGroupRelative(
+    sourceGroupId: string,
+    direction: 'left' | 'right' | 'above' | 'below',
+    anchorGroupId: string,
+    ratio?: number,
+  ): boolean {
+    if (!sourceGroupId || !anchorGroupId || sourceGroupId === anchorGroupId) return false
+    if (!state.groups[sourceGroupId] || !state.groups[anchorGroupId]) return false
+    if (!hasGroup(state.root, sourceGroupId) || !hasGroup(state.root, anchorGroupId)) return false
+
+    const pruned = removeGroupFromTree(state.root, sourceGroupId)
+    if (!pruned || !hasGroup(pruned, anchorGroupId)) return false
+
+    const dir: SplitDir = direction === 'left' || direction === 'right' ? 'row' : 'col'
+    const place: SplitPlace = direction === 'left' || direction === 'above' ? 'before' : 'after'
+    const hasCustomRatio = typeof ratio === 'number' && Number.isFinite(ratio)
+    const inserted = insertGroupSplitWithRatio(
+      pruned,
+      anchorGroupId,
+      dir,
+      place,
+      sourceGroupId,
+      uid('s'),
+      hasCustomRatio ? ratio : 0.5,
+      hasCustomRatio,
+    )
+    if (!inserted) return false
+
+    const nextRoot =
+      !hasCustomRatio && state.autoBalance ? balanceSplitTree(inserted, { force: false }) : inserted
+
+    commit({
+      ...state,
+      root: nextRoot,
+      focusedGroupId: sourceGroupId,
+      zoomedGroupId: null,
+      mainMode: 'workbench',
+    })
+    return true
   },
 
   closeGroup(groupId: string): void {
@@ -1835,14 +2034,49 @@ export const paneStore = {
     flushPendingPersist()
   },
 
-  toggleZoom(groupId: string): void {
+  setZoom(groupId: string | null, mode: 'toggle' | 'on' | 'off' = 'toggle'): string | null {
     const ids = listGroupIds(state.root)
-    if (state.zoomedGroupId === groupId) {
-      commit({ ...state, zoomedGroupId: null })
-      return
+    if (mode === 'off' || (groupId === null && mode !== 'on')) {
+      if (state.zoomedGroupId !== null) {
+        commit({ ...state, zoomedGroupId: null })
+      }
+      return null
     }
-    if (ids.length <= 1 || !ids.includes(groupId)) return
-    commit({ ...state, zoomedGroupId: groupId, focusedGroupId: groupId })
+    const targetId =
+      groupId !== null
+        ? state.groups[groupId] && ids.includes(groupId)
+          ? groupId
+          : null
+        : resolveGroupId(state)
+
+    if (!targetId) return normalizeZoom(state.root, state.zoomedGroupId)
+
+    if (mode === 'toggle' && state.zoomedGroupId === targetId) {
+      commit({ ...state, zoomedGroupId: null })
+      return null
+    }
+
+    if (ids.length <= 1) {
+      if (state.zoomedGroupId !== null) {
+        commit({ ...state, zoomedGroupId: null })
+      }
+      return null
+    }
+
+    if (state.zoomedGroupId === targetId && state.focusedGroupId === targetId && state.mainMode === 'workbench') {
+      return targetId
+    }
+    commit({
+      ...state,
+      zoomedGroupId: targetId,
+      focusedGroupId: targetId,
+      mainMode: 'workbench',
+    })
+    return targetId
+  },
+
+  toggleZoom(groupId: string): void {
+    this.setZoom(groupId, 'toggle')
   },
 
   zoomedGroupId(): string | null {
@@ -2372,12 +2606,37 @@ export const paneStore = {
   },
 
   resizeFocusedSplit(dir: 'left' | 'right' | 'up' | 'down', step = 0.05): boolean {
-    const curId = resolveGroupId(state)
-    const wantDir: SplitDir = dir === 'left' || dir === 'right' ? 'row' : 'col'
-    const anc = findAncestorSplitForGroup(state.root, curId, wantDir)
+    return this.resizeGroup({ direction: dir, delta: step })
+  },
+
+  resizeGroup(opts: {
+    groupId?: string
+    direction?: 'left' | 'right' | 'up' | 'down'
+    delta?: number
+    ratio?: number
+  }): boolean {
+    const targetId = resolveGroupId(state, opts.groupId)
+    const wantDir: SplitDir | undefined = opts.direction
+      ? opts.direction === 'left' || opts.direction === 'right'
+        ? 'row'
+        : 'col'
+      : undefined
+    const anc = findAncestorSplitForGroup(state.root, targetId, wantDir)
     if (!anc) return false
-    const sign = dir === 'right' || dir === 'down' ? 1 : -1
-    const nextRatio = anc.ratio + sign * step
+
+    if (typeof opts.ratio === 'number' && Number.isFinite(opts.ratio)) {
+      const normalized = opts.ratio > 1 && opts.ratio <= 100 ? opts.ratio / 100 : opts.ratio
+      const nextRatio = anc.inFirstBranch ? normalized : 1 - normalized
+      this.setSplitRatio(anc.splitId, nextRatio, { manual: true, persistNow: true })
+      return true
+    }
+
+    const rawDelta = typeof opts.delta === 'number' && Number.isFinite(opts.delta) ? opts.delta : 0.05
+    const step = Math.abs(rawDelta) > 1 && Math.abs(rawDelta) <= 100 ? rawDelta / 100 : rawDelta
+    const signedDelta = opts.direction
+      ? (opts.direction === 'right' || opts.direction === 'down' ? 1 : -1) * Math.abs(step)
+      : step
+    const nextRatio = anc.ratio + signedDelta
     this.setSplitRatio(anc.splitId, nextRatio, { manual: true, persistNow: true })
     return true
   },
@@ -2657,6 +2916,50 @@ export const paneStore = {
         )
         if (hydrated) {
           seq = Math.max(seq, maxNum + 1)
+          // Preserve live local tab metadata (label/node/provider/runtime/chatCapable/cwd/window/pane)
+          // when server-generated layout ops omit optional UI fields, avoiding unnecessary TerminalView resets.
+          const localTabBySession = new Map<string, ChatPaneTab | TerminalPaneTab>()
+          for (const ws of Object.values(state.workspaces)) {
+            const wsTabs = ws.id === state.activeWorkspaceId ? state.tabs : ws.layout.tabs
+            for (const t of Object.values(wsTabs)) {
+              if (t.kind === 'chat' || t.kind === 'terminal') {
+                const k = `${t.node_ip}/${t.name}`
+                if (!localTabBySession.has(k)) localTabBySession.set(k, t)
+              }
+            }
+          }
+          if (localTabBySession.size > 0) {
+            for (const ws of Object.values(hydrated.workspaces)) {
+              for (const [tid, tab] of Object.entries(ws.layout.tabs)) {
+                if (tab.kind !== 'chat' && tab.kind !== 'terminal') continue
+                const prev = localTabBySession.get(`${tab.node_ip}/${tab.name}`)
+                if (!prev) continue
+                const mergedBase = {
+                  ...tab,
+                  label: tab.label ?? prev.label,
+                  node: tab.node ?? prev.node,
+                  provider: tab.provider ?? prev.provider,
+                  runtime: tab.runtime ?? prev.runtime,
+                  chatCapable: tab.chatCapable ?? prev.chatCapable,
+                  cwd: tab.cwd ?? prev.cwd,
+                }
+                ws.layout.tabs[tid] =
+                  tab.kind === 'terminal'
+                    ? {
+                        ...mergedBase,
+                        kind: 'terminal',
+                        window: tab.window ?? (prev.kind === 'terminal' ? prev.window : undefined),
+                        pane: tab.pane ?? (prev.kind === 'terminal' ? prev.pane : undefined),
+                        ephemeral: tab.ephemeral ?? (prev.kind === 'terminal' ? prev.ephemeral : undefined),
+                      }
+                    : {
+                        ...mergedBase,
+                        kind: 'chat',
+                        pane: tab.pane ?? (prev.kind === 'chat' ? prev.pane : undefined),
+                      }
+              }
+            }
+          }
           const activeWs = hydrated.workspaces[hydrated.activeWorkspaceId]
           nextPatch.workspaces = hydrated.workspaces
           nextPatch.workspaceOrder = hydrated.workspaceOrder
@@ -2666,6 +2969,9 @@ export const paneStore = {
           nextPatch.tabs = activeWs.layout.tabs
           nextPatch.focusedGroupId = activeWs.layout.focusedGroupId
           nextPatch.zoomedGroupId = activeWs.layout.zoomedGroupId
+          if (originClientId && originClientId.startsWith('cli:') && state.mainMode === 'overview') {
+            nextPatch.mainMode = 'workbench'
+          }
         }
       }
       if (payload.dockPosition && VALID_DOCKS.has(payload.dockPosition)) {

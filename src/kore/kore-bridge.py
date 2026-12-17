@@ -1793,6 +1793,91 @@ def tmux_manage(node_ip: str, name: str, action: str, window: int | None = None,
             "error": "" if rc == 0 else (r.get("stdout") or "").strip()[:200]}
 
 
+def _resolve_node_label_for_spawn(node_ip: str) -> str:
+    """Resolve a friendly node label for *node_ip* (labels.json > agent hostname > local hostname)."""
+    import socket  # noqa: PLC0415
+
+    # Check KORE_LABELS_FILE or host-local / ~/.kore labels if present without blocking
+    labels_path = os.environ.get("KORE_LABELS_FILE", "").strip()
+    if labels_path:
+        try:
+            with open(os.path.expanduser(labels_path), "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                val = str(data.get(node_ip) or "").strip()
+                if val:
+                    return val
+        except (OSError, ValueError):
+            pass
+    try:
+        rec = agents_load().get(node_ip)
+        if isinstance(rec, dict):
+            lbl = str(rec.get("label") or rec.get("hostname") or "").strip()
+            if lbl:
+                return lbl.split(".")[0]
+    except Exception:  # noqa: BLE001
+        pass
+    if node_ip == _local_node_ip():
+        env_lbl = os.environ.get("KORE_NODE_LABEL", "").strip()
+        if env_lbl:
+            return env_lbl
+        return (socket.gethostname() or "host").split(".")[0]
+    return node_ip
+
+
+def _build_propagated_cluster_env(node_ip: str, clean_env: dict[str, str]) -> dict[str, str]:
+    """Propagate KORE_SERVER_URL, KORE_WB_TOKEN, KORE_NODE, KORE_NODE_LABEL for local & remote spawns."""
+    out = dict(clean_env)
+    server_url = (
+        str(out.get("KORE_SERVER_URL") or "").strip()
+        or str(out.get("KORE_SERVER") or "").strip()
+        or os.environ.get("KORE_SERVER_URL", "").strip()
+        or os.environ.get("KORE_SERVER", "").strip()
+        or os.environ.get("KORE_BRIDGE_URL", "").strip()
+    )
+    if server_url:
+        out.setdefault("KORE_SERVER_URL", server_url)
+        out.setdefault("KORE_SERVER", server_url)
+    wb_token = (
+        str(out.get("KORE_WB_TOKEN") or "").strip()
+        or os.environ.get("KORE_WB_TOKEN", "").strip()
+        or os.environ.get("WB_TOKEN", "").strip()
+    )
+    if wb_token:
+        out.setdefault("KORE_WB_TOKEN", wb_token)
+    out.setdefault("KORE_NODE", node_ip)
+    out.setdefault("KORE_NODE_IP", node_ip)
+    node_label = str(out.get("KORE_NODE_LABEL") or "").strip() or _resolve_node_label_for_spawn(node_ip)
+    if node_label:
+        out.setdefault("KORE_NODE_LABEL", node_label)
+    return out
+
+
+def _ensure_tmux_entity_ids(node_ip: str, full_name: str, block_type: str = "terminal") -> tuple[str, str]:
+    """Mint or retrieve persistent session & block EntityRegistry IDs for a tmux spawn."""
+    global _entity_reg_instance, _entity_reg_path
+    try:
+        pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if pkg_parent not in sys.path:
+            sys.path.insert(0, pkg_parent)
+        from kore.protocols.entity_ids import EntityRegistry  # noqa: PLC0415
+
+        rt = os.environ.get("KORE_RUNTIME_DIR") or os.path.join(
+            tempfile.gettempdir(), f"kore-{os.getuid()}"
+        )
+        path = os.path.join(os.path.abspath(os.path.expanduser(rt)), "state", "entities.json")
+        with _entity_reg_lock:
+            if _entity_reg_instance is None or _entity_reg_path != path:
+                _entity_reg_instance = EntityRegistry(path)
+                _entity_reg_path = path
+            reg_inst = _entity_reg_instance
+        sid = reg_inst.ensure("session", f"{node_ip}/{full_name}", label=full_name, block_type=block_type)
+        bid = reg_inst.ensure("block", f"{node_ip}/{full_name}/0", label=full_name, block_type=block_type)
+        return sid, bid
+    except Exception:  # noqa: BLE001
+        return "", ""
+
+
 def kore_start(
     node_ip: str,
     name: str,
@@ -1827,6 +1912,7 @@ def kore_start(
     clean_binary = str(binary or "").strip()
     clean_args = [str(a) for a in (extra_args or []) if str(a)]
     clean_env = {str(k): str(v) for k, v in (env or {}).items() if str(k)}
+    propagated_env = _build_propagated_cluster_env(node_ip, clean_env)
     clean_model = str(model or "").strip()
     clean_effort = str(effort or "").strip()
     clean_perm = str(permission_mode or "").strip()
@@ -1848,7 +1934,7 @@ def kore_start(
                     "resume_id": resume_id,
                     "binary": clean_binary,
                     "extra_args": clean_args,
-                    "env": clean_env,
+                    "env": propagated_env,
                     "model": clean_model,
                     "effort": clean_effort,
                     "permission_mode": clean_perm,
@@ -1889,8 +1975,11 @@ def kore_start(
                 "ephemeral": bool(ephemeral),
                 "binary": clean_binary,
                 "extra_args": clean_args,
-                "env": clean_env,
+                "env": propagated_env,
                 "node_ip": node_ip,
+                "node_label": propagated_env.get("KORE_NODE_LABEL", ""),
+                "server_url": propagated_env.get("KORE_SERVER_URL", ""),
+                "wb_token": propagated_env.get("KORE_WB_TOKEN", ""),
             }
             if command:
                 pty_params["command"] = command
@@ -1933,12 +2022,49 @@ def kore_start(
         if has_session(node_ip, name):
             return {"ok": False, "error": f"session {name!r} already exists on {node_ip}", "name": name}
 
+        # Mint persistent session & block entity IDs and build convergent KORE_* env for tmux.
+        entity_id, block_id = _ensure_tmux_entity_ids(node_ip, name, block_type="terminal")
+        tmux_term_env: dict[str, str] = {}
+        build_tmux_cmd_fn = None
+        try:
+            pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            if pkg_parent not in sys.path:
+                sys.path.insert(0, pkg_parent)
+            from kore.backends.base import build_kore_terminal_env  # noqa: PLC0415
+            from kore.backends.tmux import build_tmux_new_session_cmd  # noqa: PLC0415
+            from kore.protocols.osc7577 import generate_osc7577_token  # noqa: PLC0415
+
+            osc7577_token = generate_osc7577_token()
+            tmux_term_env = build_kore_terminal_env(
+                session_name=name,
+                block_id=block_id or name,
+                entity_id=entity_id or name,
+                backend="tmux",
+                node_ip=node_ip,
+                node_label=propagated_env.get("KORE_NODE_LABEL", ""),
+                server_url=propagated_env.get("KORE_SERVER_URL", ""),
+                wb_token=propagated_env.get("KORE_WB_TOKEN", ""),
+                osc7577_token=osc7577_token,
+                provider=provider,
+                base_env=os.environ,
+                extra_env=propagated_env,
+                include_base=False,
+                strip_tmux=False,
+            )
+            build_tmux_cmd_fn = build_tmux_new_session_cmd
+        except Exception:  # noqa: BLE001
+            tmux_term_env = dict(propagated_env)
+
+        # Never echo secret tokens into scrollback via send-keys; they travel only in tmux env.
+        _secret_keys = {"KORE_WB_TOKEN", "OSC7577_TOKEN", "KORE_OSC7577_TOKEN"}
         env_pairs: dict[str, str] = {}
         if provider == "claude":
             # IS_SANDBOX=1 is what lets Claude Code run as root with --dangerously-skip-permissions;
             # worker nodes are expected to be isolated containers.
             env_pairs["IS_SANDBOX"] = "1"
-        env_pairs.update(clean_env)
+        for k, v in clean_env.items():
+            if k not in _secret_keys:
+                env_pairs[k] = v
         env_prefix = "".join(f"{k}={shlex.quote(v)} " for k, v in env_pairs.items())
         args_suffix = (" " + " ".join(shlex.quote(a) for a in clean_args)) if clean_args else ""
 
@@ -1995,8 +2121,8 @@ def kore_start(
                 cmd_str = str(command).strip()
             if cmd_str:
                 inner = f"cd {quote_path(target)} && {env_prefix}{cmd_str}"
-        elif clean_binary or clean_env:
-            # Custom shell / CLI command with optional env vars
+        elif clean_binary or env_pairs:
+            # Custom shell / CLI command with optional non-secret env vars
             if clean_binary:
                 inner = f"cd {quote_path(target)} && {env_prefix}{shlex.quote(clean_binary)}{args_suffix}"
             else:
@@ -2004,8 +2130,16 @@ def kore_start(
                     f"export {k}={shlex.quote(v)};" for k, v in env_pairs.items()
                 )
 
-        if inner:
-            # Only TYPE the launch command into the pane — do NOT press Enter.
+        if build_tmux_cmd_fn is not None:
+            # Only TYPE the launch command into the pane (auto_enter=False); env injected cleanly via tmux -e / set-environment.
+            cmd = build_tmux_cmd_fn(
+                name,
+                target,
+                tmux_term_env,
+                inner=inner,
+                auto_enter=False,
+            )
+        elif inner:
             cmd = (
                 f"tmux new-session -d -s {name} -c {quote_path(target)} && "
                 f"tmux send-keys -t {name} {shlex.quote(inner)} && echo OK"
@@ -2017,10 +2151,23 @@ def kore_start(
             return {"ok": False, "error": (r["stderr"] or r["stdout"] or "tmux new-session failed").strip()}
 
         register(name, node_ip, cwd, role, provider=provider, runtime="tmux", view=view)
-        return {"ok": True, "name": name, "node_ip": node_ip, "cwd": cwd, "role": role,
-                "provider": provider, "runtime": "tmux", "default_view": view,
-                "state": "created",
-                "note": "启动命令已输入 tmux 会话但未回车；在终端里按 Enter 即可启动" if inner else "Shell 会话已创建"}
+        out_res: dict[str, Any] = {
+            "ok": True,
+            "name": name,
+            "node_ip": node_ip,
+            "cwd": cwd,
+            "role": role,
+            "provider": provider,
+            "runtime": "tmux",
+            "default_view": view,
+            "state": "created",
+            "note": "启动命令已输入 tmux 会话但未回车；在终端里按 Enter 即可启动" if inner else "Shell 会话已创建",
+        }
+        if entity_id:
+            out_res["entity_id"] = entity_id
+        if block_id:
+            out_res["block_id"] = block_id
+        return out_res
 
 
 _TMUX_KEY_TO_BYTES: dict[str, bytes] = {

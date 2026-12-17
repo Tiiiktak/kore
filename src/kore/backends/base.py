@@ -8,9 +8,12 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import shutil
+import socket
+import sys
 import tempfile
 from dataclasses import asdict, dataclass
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Mapping, Protocol, runtime_checkable
 
 AgentProvider = Literal["claude", "agy", "codex", "acp", "shell"]
 SessionRuntime = Literal["tmux", "native-pty", "structured"]
@@ -235,6 +238,407 @@ def build_provider_shell_cmd(
     env_prefix = "".join(f"{k}={shlex.quote(v)} " for k, v in env_map.items())
     cmd_part = " ".join(shlex.quote(arg) for arg in argv)
     return f"cd {quote_path(target)} && {env_prefix}{cmd_part}"
+
+
+# ------------------------------------------------------------------ Convergent terminal env & shell init
+
+MAX_KORE_HOSTS_BYTES = 1024
+_FALSEY_ENV = frozenset({"0", "false", "no", "off"})
+
+
+def _kore_version() -> str:
+    try:
+        from kore import __version__ as _ver  # noqa: PLC0415
+
+        return str(_ver or "0.8.0")
+    except Exception:  # noqa: BLE001
+        return "0.8.0"
+
+
+def resolve_kore_bin_dir(extra_env: Mapping[str, str] | None = None) -> str:
+    """Resolve the directory containing `kore` / `kore-open` executables."""
+    if isinstance(extra_env, Mapping):
+        cand = str(extra_env.get("KORE_BIN_DIR") or "").strip()
+        if cand:
+            return cand
+    env_cand = os.environ.get("KORE_BIN_DIR", "").strip()
+    if env_cand:
+        return env_cand
+    for exe in ("kore-open", "kore"):
+        found = shutil.which(exe)
+        if found:
+            return os.path.dirname(os.path.abspath(found))
+    py_bin = os.path.dirname(os.path.abspath(sys.executable or ""))
+    return py_bin or "/usr/local/bin"
+
+
+def _kore_open_exists(bin_dir: str, path_env: str = "") -> bool:
+    """Return True if an executable `kore-open` exists in *bin_dir* or *path_env*."""
+    if bin_dir:
+        cand = os.path.join(bin_dir, "kore-open")
+        try:
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return True
+        except OSError:
+            pass
+    try:
+        found = shutil.which("kore-open", path=path_env if path_env else None)
+        if found:
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _xterm_kore_terminfo_installed(env: Mapping[str, str] | None = None) -> bool:
+    """Check whether compiled `xterm-kore` terminfo exists in standard search paths."""
+    eff_env = os.environ if env is None else env
+    home = os.path.expanduser(str(eff_env.get("HOME") or "~"))
+    dirs: list[str] = []
+    t_env = str(eff_env.get("TERMINFO") or "").strip()
+    if t_env:
+        dirs.append(t_env)
+    dirs.append(os.path.join(home, ".terminfo"))
+    t_dirs = str(eff_env.get("TERMINFO_DIRS") or "").strip()
+    if t_dirs:
+        for entry in t_dirs.split(":"):
+            dirs.append(entry or "/usr/share/terminfo")
+    dirs.extend(["/etc/terminfo", "/lib/terminfo", "/usr/share/terminfo"])
+    for base in dirs:
+        if not base:
+            continue
+        for sub in ("x", "78"):
+            if os.path.isfile(os.path.join(base, sub, "xterm-kore")):
+                return True
+    return False
+
+
+def _ssh_term_guard_installed(env: Mapping[str, str] | None = None) -> bool:
+    """Check whether an OpenSSH downgrade guard for `xterm-kore` is present."""
+    eff_env = os.environ if env is None else env
+    home = os.path.expanduser(str(eff_env.get("HOME") or "~"))
+    candidates = (
+        "/etc/ssh/ssh_config.d/50-kore.conf",
+        os.path.join(home, ".ssh", "config.d", "50-kore.conf"),
+        os.path.join(home, ".ssh", "config"),
+    )
+    for path in candidates:
+        try:
+            if not os.path.isfile(path):
+                continue
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                content = fh.read(65536)
+            if "xterm-kore" in content and "xterm-256color" in content:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _xterm_kore_ready(env: Mapping[str, str] | None = None) -> bool:
+    """Return True only when BOTH `xterm-kore` terminfo and OpenSSH guard are verified."""
+    return _xterm_kore_terminfo_installed(env) and _ssh_term_guard_installed(env)
+
+
+def _cap_kore_hosts(raw_hosts: str, max_bytes: int = MAX_KORE_HOSTS_BYTES) -> str:
+    """Cap comma-separated KORE_HOSTS cleanly at <= max_bytes without splitting a token."""
+    cleaned = [h.strip() for h in str(raw_hosts or "").split(",") if h.strip()]
+    if not cleaned:
+        return ""
+    kept: list[str] = []
+    total = 0
+    for item in cleaned:
+        item_bytes = len(item.encode("utf-8"))
+        sep = 1 if kept else 0
+        if total + sep + item_bytes > max_bytes:
+            break
+        kept.append(item)
+        total += sep + item_bytes
+    return ",".join(kept)
+
+
+def build_kore_terminal_env(
+    *,
+    session_name: str,
+    block_id: str,
+    entity_id: str = "",
+    backend: str = "native-pty",
+    node_ip: str = "",
+    node_label: str = "",
+    server_url: str = "",
+    wb_token: str = "",
+    osc7577_token: str = "",
+    bin_dir: str = "",
+    ssh_auth_sock: str = "",
+    hosts_hint: str = "",
+    provider: str = "",
+    base_env: Mapping[str, str] | None = None,
+    extra_env: Mapping[str, str] | None = None,
+    include_base: bool = True,
+    strip_tmux: bool = True,
+) -> dict[str, str]:
+    """Build the canonical Kore terminal environment for BOTH `native-pty` and `tmux`.
+
+    When *include_base* is True (e.g. `native-pty` child Popen), returns a complete child
+    environment inheriting from *base_env* (default `os.environ`) with `TMUX`/`TMUX_PANE`
+    stripped if *strip_tmux* is True.
+    When *include_base* is False (e.g. `tmux new-session -e` / `set-environment`), returns
+    ONLY the Kore-managed and caller-supplied variables to inject cleanly into tmux.
+    """
+    src_base: Mapping[str, str] = os.environ if base_env is None else base_env
+    extra: dict[str, str] = (
+        {str(k): str(v) for k, v in extra_env.items() if str(k)}
+        if isinstance(extra_env, Mapping)
+        else {}
+    )
+
+    out: dict[str, str] = dict(src_base) if include_base else {}
+    if include_base and strip_tmux:
+        out.pop("TMUX", None)
+        out.pop("TMUX_PANE", None)
+
+    eff_entity = str(entity_id or "").strip() or str(block_id or session_name)
+    eff_block = str(block_id or "").strip() or eff_entity
+    eff_backend = str(backend or "native-pty").strip() or "native-pty"
+
+    eff_node_ip = (
+        str(node_ip or "").strip()
+        or str(extra.get("KORE_NODE_IP") or "").strip()
+        or str(extra.get("KORE_NODE") or "").strip()
+        or str(src_base.get("KORE_NODE_IP") or "").strip()
+        or str(src_base.get("KORE_NODE") or "").strip()
+    )
+    eff_node_label = (
+        str(node_label or "").strip()
+        or str(extra.get("KORE_NODE_LABEL") or "").strip()
+        or str(src_base.get("KORE_NODE_LABEL") or "").strip()
+        or (socket.gethostname() or "host").split(".")[0]
+    )
+    eff_server_url = (
+        str(server_url or "").strip()
+        or str(extra.get("KORE_SERVER_URL") or "").strip()
+        or str(extra.get("KORE_SERVER") or "").strip()
+        or str(src_base.get("KORE_SERVER_URL") or "").strip()
+        or str(src_base.get("KORE_SERVER") or "").strip()
+        or str(src_base.get("KORE_BRIDGE_URL") or "").strip()
+    )
+    eff_wb_token = (
+        str(wb_token or "").strip()
+        or str(extra.get("KORE_WB_TOKEN") or "").strip()
+        or str(src_base.get("KORE_WB_TOKEN") or "").strip()
+        or str(src_base.get("WB_TOKEN") or "").strip()
+    )
+    eff_bin_dir = (
+        str(bin_dir or "").strip()
+        or str(extra.get("KORE_BIN_DIR") or "").strip()
+        or resolve_kore_bin_dir(extra)
+    )
+    eff_ssh_sock = (
+        str(ssh_auth_sock or "").strip()
+        or str(extra.get("SSH_AUTH_SOCK") or "").strip()
+        or str(src_base.get("KORE_VIRTUAL_SSH_AUTH_SOCK") or "").strip()
+    )
+    eff_hosts = _cap_kore_hosts(
+        str(hosts_hint or "").strip()
+        or str(extra.get("KORE_HOSTS") or "").strip()
+        or str(src_base.get("KORE_HOSTS") or "").strip()
+    )
+
+    # Terminal identification & capabilities
+    kore_term = (
+        str(extra.get("KORE_TERM") or "").strip()
+        or str(src_base.get("KORE_TERM") or "").strip()
+    )
+    if kore_term:
+        out["TERM"] = kore_term
+    elif _xterm_kore_ready(src_base):
+        out["TERM"] = "xterm-kore"
+    else:
+        out["TERM"] = "xterm-256color"
+    out["COLORTERM"] = "truecolor"
+    out["TERM_PROGRAM"] = "kore"
+    out["TERM_PROGRAM_VERSION"] = _kore_version()
+    if include_base:
+        out.setdefault("LANG", "en_US.UTF-8")
+
+    # Identity & routing anchors
+    if eff_backend == "native-pty":
+        out["KORE_PTY_NAME"] = session_name
+    out["KORE_SESSION"] = session_name
+    out["KORE_SESSION_ID"] = eff_entity
+    out["KORE_ENTITY_ID"] = eff_entity
+    out["KORE_BLOCK"] = eff_block
+    out["KORE_BACKEND"] = eff_backend
+
+    if eff_node_ip:
+        out["KORE_NODE"] = eff_node_ip
+        out["KORE_NODE_IP"] = eff_node_ip
+    if eff_node_label:
+        out["KORE_NODE_LABEL"] = eff_node_label
+    if eff_server_url:
+        out["KORE_SERVER"] = eff_server_url
+        out["KORE_SERVER_URL"] = eff_server_url
+    if eff_wb_token:
+        out["KORE_WB_TOKEN"] = eff_wb_token
+    if osc7577_token:
+        out["OSC7577_TOKEN"] = osc7577_token
+        out["KORE_OSC7577_TOKEN"] = osc7577_token
+    if eff_ssh_sock:
+        out["SSH_AUTH_SOCK"] = eff_ssh_sock
+    if eff_hosts:
+        out["KORE_HOSTS"] = eff_hosts
+
+    # Prepend KORE_BIN_DIR to PATH so `kore` / `kore-open` always resolve cleanly.
+    cur_path = str(extra.get("PATH") or src_base.get("PATH") or "")
+    eff_path = cur_path
+    if eff_bin_dir:
+        out["KORE_BIN_DIR"] = eff_bin_dir
+        if os.path.isabs(eff_bin_dir):
+            path_parts = [p for p in cur_path.split(":") if p]
+            if eff_bin_dir not in path_parts:
+                eff_path = f"{eff_bin_dir}:{cur_path}" if cur_path else eff_bin_dir
+                out["PATH"] = eff_path
+            elif include_base and cur_path:
+                out["PATH"] = cur_path
+
+    # BROWSER=kore-open only if unset, KORE_BROWSER != off, and kore-open exists.
+    kore_browser_opt = (
+        str(extra.get("KORE_BROWSER") or "").strip().lower()
+        or str(src_base.get("KORE_BROWSER") or "").strip().lower()
+    )
+    if kore_browser_opt in _FALSEY_ENV:
+        if include_base and "BROWSER" not in extra and out.get("BROWSER") == "kore-open":
+            out.pop("BROWSER", None)
+    else:
+        existing_browser = (
+            str(extra.get("BROWSER") or "").strip()
+            or str(src_base.get("BROWSER") or "").strip()
+        )
+        if not existing_browser and _kore_open_exists(eff_bin_dir, eff_path):
+            out["BROWSER"] = "kore-open"
+
+    if provider:
+        out.update(provider_env_overrides(provider))
+
+    # Apply explicit caller overrides last (preserving KORE_HOSTS byte cap and PATH prepend).
+    for k, v in extra.items():
+        if k == "KORE_HOSTS":
+            capped = _cap_kore_hosts(v)
+            if capped:
+                out["KORE_HOSTS"] = capped
+        elif k == "PATH" and eff_bin_dir and os.path.isabs(eff_bin_dir):
+            parts = [p for p in v.split(":") if p]
+            out["PATH"] = v if eff_bin_dir in parts else (f"{eff_bin_dir}:{v}" if v else eff_bin_dir)
+        else:
+            out[k] = v
+
+    return out
+
+
+_SHELL_INIT_BASH = r'''# Kore lightweight shell integration (OSC 7 CWD + OSC 133 prompt marks)
+[[ $- == *i* ]] || return 0
+[ "${KORE_SHELL_INTEGRATION:-1}" = "0" ] && return 0
+[ -n "${VSCODE_SHELL_INTEGRATION-}${GHOSTTY_RESOURCES_DIR-}${KITTY_SHELL_INTEGRATION-}${__KORE_SHELL_INIT-}" ] && return 0
+__KORE_SHELL_INIT=1
+__kore_cmd_ran=0
+__kore_osc7() {
+  local host="${HOSTNAME:-$(hostname 2>/dev/null)}"
+  local pwd_enc="${PWD//%/%25}"
+  pwd_enc="${pwd_enc// /%20}"
+  printf '\033]7;file://%s%s\007' "$host" "$pwd_enc"
+}
+__kore_precmd() {
+  local rc=$?
+  if [ "$__kore_cmd_ran" = "1" ]; then
+    printf '\033]133;D;%s\007' "$rc"
+    __kore_cmd_ran=0
+  fi
+  __kore_osc7
+  printf '\033]133;A\007'
+  return "$rc"
+}
+if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) )); then
+  PS0="${PS0-}\[\033]133;C\007\]"
+fi
+__kore_debug_trap() {
+  [ -n "${COMP_LINE-}" ] && return
+  [ "${BASH_COMMAND-}" = "__kore_precmd" ] && return
+  if [ "$__kore_cmd_ran" = "0" ]; then
+    __kore_cmd_ran=1
+    if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
+      printf '\033]133;C\007'
+    fi
+  fi
+}
+trap '__kore_debug_trap' DEBUG
+PS1="${PS1-}\[\033]133;B\007\]"
+if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
+  PROMPT_COMMAND+=(__kore_precmd)
+else
+  PROMPT_COMMAND="__kore_precmd${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
+fi
+'''
+
+_SHELL_INIT_ZSH = r'''# Kore lightweight shell integration (OSC 7 CWD + OSC 133 prompt marks)
+[[ -o interactive ]] || return 0
+[[ "${KORE_SHELL_INTEGRATION:-1}" == "0" ]] && return 0
+[[ -n "${VSCODE_SHELL_INTEGRATION-}${GHOSTTY_RESOURCES_DIR-}${KITTY_SHELL_INTEGRATION-}${__KORE_SHELL_INIT-}" ]] && return 0
+__KORE_SHELL_INIT=1
+__kore_cmd_ran=0
+autoload -Uz add-zsh-hook
+__kore_precmd() {
+  local rc=$?
+  if (( __kore_cmd_ran )); then
+    printf '\033]133;D;%s\007' "$rc"
+    __kore_cmd_ran=0
+  fi
+  local pwd_enc="${PWD//%/%25}"
+  pwd_enc="${pwd_enc// /%20}"
+  printf '\033]7;file://%s%s\007' "${HOST:-$(hostname 2>/dev/null)}" "$pwd_enc"
+  printf '\033]133;A\007'
+  return "$rc"
+}
+__kore_preexec() {
+  __kore_cmd_ran=1
+  printf '\033]133;C\007'
+}
+PROMPT="${PROMPT}%{\033]133;B\007%}"
+add-zsh-hook precmd __kore_precmd
+add-zsh-hook preexec __kore_preexec
+'''
+
+_SHELL_INIT_FISH = r'''# Kore lightweight shell integration (OSC 7 CWD + OSC 133 prompt marks)
+status is-interactive; or exit 0
+test "$KORE_SHELL_INTEGRATION" = "0"; and exit 0
+if set -q VSCODE_SHELL_INTEGRATION; or set -q GHOSTTY_RESOURCES_DIR; or set -q KITTY_SHELL_INTEGRATION; or set -q __KORE_SHELL_INIT
+  exit 0
+end
+set -g __KORE_SHELL_INIT 1
+function __kore_postexec --on-event fish_postexec
+  printf '\033]133;D;%s\007' $status
+end
+function __kore_preexec --on-event fish_preexec
+  printf '\033]133;C\007'
+end
+function __kore_prompt --on-event fish_prompt
+  set -l pwd_enc (string replace -a '%' '%25' -- "$PWD" | string replace -a ' ' '%20')
+  printf '\033]7;file://%s%s\007' "$hostname" "$pwd_enc"
+  printf '\033]133;A\007'
+  printf '\033]133;B\007'
+end
+'''
+
+
+def render_shell_init(shell: str) -> str:
+    """Return lightweight guarded OSC 7 + OSC 133 shell integration snippet for bash/zsh/fish."""
+    norm = os.path.basename(str(shell or "").strip()).lower()
+    if norm == "bash":
+        return _SHELL_INIT_BASH
+    if norm == "zsh":
+        return _SHELL_INIT_ZSH
+    if norm == "fish":
+        return _SHELL_INIT_FISH
+    raise ValueError(f"unsupported shell {shell!r}; expected one of: bash, zsh, fish")
 
 
 @runtime_checkable

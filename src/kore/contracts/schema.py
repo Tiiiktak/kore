@@ -11,7 +11,7 @@ from typing import Any
 
 PROTOCOL_VERSION = 3
 SUPPORTED_PROTOCOL_VERSIONS: tuple[int, ...] = (2, 3)
-API_REVISION = 42
+API_REVISION = 43
 BINARY_WIRE_VERSION = 1
 
 BINARY_FRAME_TYPES: dict[str, int] = {
@@ -169,6 +169,9 @@ CONTROL_FRAME_TYPES: tuple[str, ...] = (
     # v42 frames (credit/pause flow control without subscription teardown)
     "term_pause",
     "term_resume",
+    # v43 frames (remote client action RPC)
+    "client_action",
+    "client_action_reply",
 )
 
 
@@ -259,6 +262,7 @@ class ServerCapabilities:
     ui_prompt: bool = True
     audio_pcm: bool = True
     zlib_snapshot: bool = True
+    client_action: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -784,6 +788,7 @@ export interface ServerCapabilities {{
   ui_prompt: boolean
   audio_pcm: boolean
   zlib_snapshot: boolean
+  client_action: boolean
 }}
 
 export interface ActivityRecord {{
@@ -1011,6 +1016,25 @@ export interface WsTermResumeFrame {{
   sub_num?: number
 }}
 
+export interface WsClientActionFrame {{
+  t: 'client_action'
+  seq: number
+  call_id: string
+  target_client_id?: string
+  action: string
+  args: Record<string, unknown>
+  session_key?: string
+  block_id?: string
+}}
+
+export interface WsClientActionReplyFrame {{
+  t: 'client_action_reply'
+  call_id: string
+  ok: boolean
+  result?: unknown
+  error?: string
+}}
+
 export type ControlServerFrame =
   | WsHelloFrame
   | WsWelcomeFrame
@@ -1025,6 +1049,7 @@ export type ControlServerFrame =
   | WsUiPromptResolvedFrame
   | WsLayoutSyncFrame
   | WsOpenUrlFrame
+  | WsClientActionFrame
   | WsRosterFrame
   | WsProjectionUpdateFrame
   | WsQueueUpdateFrame

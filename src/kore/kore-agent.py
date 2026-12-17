@@ -1051,6 +1051,15 @@ def hook_main(event: str) -> int:
     return 0
 
 
+def _load_agent_integration():
+    """Lazy loader for kore.agent_integration (works under `python3 -I` and run-by-path)."""
+    pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if pkg_parent not in sys.path:
+        sys.path.insert(0, pkg_parent)
+    from kore import agent_integration as _ai  # noqa: PLC0415
+    return _ai
+
+
 def _hook_work(event: str) -> None:
     try:
         raw = sys.stdin.read()
@@ -1062,41 +1071,56 @@ def _hook_work(event: str) -> None:
             payload = {}
     except Exception:  # noqa: BLE001
         payload = {}
+    norm_event = event or str(payload.get("hook_event_name") or "")
     try:
         session, pane_id, window_index, pane_index, entity_id, backend = _resolve_hook_context()
-        if not session:
-            return
-        if backend == "native-pty":
-            if TMUX_PREFIX and not session.startswith(TMUX_PREFIX):
-                session = TMUX_PREFIX + session
-        elif not session.startswith(TMUX_PREFIX):
-            # Only record kore-managed tmux sessions; a plain external tmux session stays untouched.
-            return
-        state, detail = classify_hook(event, payload, _read_state(session, pane_id))
-        if state is None:
-            return
-        provider_session_id = str(payload.get("session_id") or payload.get("sessionId") or "").strip()
-        transcript_path = str(payload.get("transcript_path") or payload.get("transcriptPath") or "").strip()
-        cwd = str(payload.get("cwd") or "").strip()
-        agent = _infer_hook_agent(payload, transcript_path)
-        hook_pid, hook_pid_start_ticks = _resolve_hook_ancestor_pid()
-        write_state(
-            session,
-            state,
-            event or str(payload.get("hook_event_name") or ""),
-            detail,
-            pane_id=pane_id,
-            window_index=window_index,
-            pane_index=pane_index,
-            provider_session_id=provider_session_id,
-            transcript_path=transcript_path,
-            cwd=cwd,
-            agent=agent,
-            entity_id=entity_id,
-            backend=backend,
-            hook_pid=hook_pid,
-            hook_pid_start_ticks=hook_pid_start_ticks,
-        )
+        if session:
+            if backend == "native-pty":
+                if TMUX_PREFIX and not session.startswith(TMUX_PREFIX):
+                    session = TMUX_PREFIX + session
+                valid_session = True
+            else:
+                # Only record kore-managed tmux sessions; a plain external tmux session stays untouched.
+                valid_session = session.startswith(TMUX_PREFIX)
+            if valid_session:
+                state, detail = classify_hook(event, payload, _read_state(session, pane_id))
+                if state is not None:
+                    provider_session_id = str(payload.get("session_id") or payload.get("sessionId") or "").strip()
+                    transcript_path = str(payload.get("transcript_path") or payload.get("transcriptPath") or "").strip()
+                    cwd = str(payload.get("cwd") or "").strip()
+                    agent = _infer_hook_agent(payload, transcript_path)
+                    hook_pid, hook_pid_start_ticks = _resolve_hook_ancestor_pid()
+                    write_state(
+                        session,
+                        state,
+                        norm_event,
+                        detail,
+                        pane_id=pane_id,
+                        window_index=window_index,
+                        pane_index=pane_index,
+                        provider_session_id=provider_session_id,
+                        transcript_path=transcript_path,
+                        cwd=cwd,
+                        agent=agent,
+                        entity_id=entity_id,
+                        backend=backend,
+                        hook_pid=hook_pid,
+                        hook_pid_start_ticks=hook_pid_start_ticks,
+                    )
+        if norm_event == "SessionStart":
+            # Delegate context injection + signed OSC 7577 relay to unified agent_integration.
+            ai = _load_agent_integration()
+            inferred_agent = _infer_hook_agent(
+                payload, str(payload.get("transcript_path") or payload.get("transcriptPath") or "")
+            )
+            _rc, ctx_out = ai.run_session_start(
+                agent=inferred_agent,
+                session_naming=False,
+                stdin_data=raw,
+            )
+            if ctx_out:
+                sys.stdout.write(ctx_out)
+                sys.stdout.flush()
     except Exception:  # noqa: BLE001 - a hook must never surface an error to Claude
         pass
 
@@ -1105,63 +1129,36 @@ _HOOK_SIG = "kore-agent.py hook "   # how we recognize (and replace) our own hoo
 
 
 def install_hooks() -> bool:
-    """Idempotently register our lifecycle hooks in ~/.claude/settings.json. Merges with the
-    user's existing hooks, replaces only our own marked entries, and refuses to touch a file
-    it cannot parse. Opt out with KORE_NO_HOOKS=1. Returns True if hooks are in place."""
+    """Idempotently register Kore lifecycle hooks across detected harnesses via agent_integration.
+
+    Preserves user settings & unrelated hooks, cleans legacy `kore-agent.py hook` entries,
+    and refuses to touch unreadable JSON. Opt out with KORE_NO_HOOKS=1.
+    """
     if os.environ.get("KORE_NO_HOOKS"):
         return False
-    agent = os.path.abspath(__file__)
-    # Claude Code starts hooks with ITS environment, not ours: pin the runtime dir so the
-    # hook writes where this agent (and the board) reads. `-I` (isolated): no PYTHONPATH,
-    # no user site, no cwd on sys.path. The hook runs in Claude's cwd — often an NFS project
-    # dir — and a PYTHONPATH with an empty entry (e.g. ":/x") puts that cwd first, so every
-    # stdlib import stat()ed NFS before our code ran; a stall there held the user's prompt
-    # until Claude's 30s hook timeout. The hook only needs the stdlib.
-    command = (f"KORE_RUNTIME_DIR={shlex.quote(RUNTIME_DIR)} "
-               f"{shlex.quote(sys.executable or 'python3')} -I {shlex.quote(agent)} hook")
+    prev_override = os.environ.get("KORE_CLAUDE_SETTINGS")
+    default_claude = os.path.expanduser("~/.claude/settings.json")
+    custom_claude = bool(CLAUDE_SETTINGS and os.path.abspath(CLAUDE_SETTINGS) != os.path.abspath(default_claude))
     try:
-        data: dict = {}
-        if os.path.exists(CLAUDE_SETTINGS):
-            try:
-                with open(CLAUDE_SETTINGS) as f:
-                    data = json.load(f)
-            except Exception as exc:  # noqa: BLE001
-                log(f"NOT installing hooks: {CLAUDE_SETTINGS} is unreadable/invalid ({exc})")
-                return False
-            if not isinstance(data, dict):
-                log(f"NOT installing hooks: {CLAUDE_SETTINGS} is not a JSON object")
-                return False
-        hooks = data.get("hooks")
-        if not isinstance(hooks, dict):
-            hooks = {}
-        changed = False
-        for ev in HOOK_EVENTS:
-            groups = hooks.get(ev)
-            groups = list(groups) if isinstance(groups, list) else []
-            kept = [g for g in groups if not _is_our_group(g)]
-            # Guarded: settings.json often lives on a shared home that outlives this install
-            # (a reimaged machine keeps ~/.claude but loses a local install). A missing
-            # script makes python exit 2, and exit 2 from UserPromptSubmit BLOCKS the user's
-            # prompt — so a missing file is a silent no-op, and the hook always exits 0.
-            # `timeout`: Claude's own cap (default 30s) — our hook is done in ~0.1s.
-            kept.append({"hooks": [{"type": "command", "timeout": 5,
-                                    "command": f"[ -f {shlex.quote(agent)} ] && {command} {ev}; exit 0"}]})
-            if kept != groups:
-                changed = True
-            hooks[ev] = kept
-        if not changed:
-            return True
-        data["hooks"] = hooks
-        os.makedirs(os.path.dirname(CLAUDE_SETTINGS), exist_ok=True)
-        tmp = f"{CLAUDE_SETTINGS}.tmp.{os.getpid()}"
-        with open(tmp, "w") as f:
-            json.dump(data, f, indent=2)
-        os.replace(tmp, CLAUDE_SETTINGS)
-        log(f"installed kore status hooks into {CLAUDE_SETTINGS}")
-        return True
+        if custom_claude:
+            os.environ["KORE_CLAUDE_SETTINGS"] = CLAUDE_SETTINGS
+        ai = _load_agent_integration()
+        res = ai.skill_setup(agents=["claude"] if custom_claude else None)
+        ok = bool(res.get("ok"))
+        if ok:
+            log(f"installed kore status hooks via agent_integration (agents={list(res.get('agents', {}).keys())})")
+        else:
+            log(f"NOT installing hooks cleanly: {res.get('conflicts')}")
+        return ok
     except Exception as exc:  # noqa: BLE001
         log(f"hook install failed (non-fatal): {exc!r}")
         return False
+    finally:
+        if custom_claude:
+            if prev_override is None:
+                os.environ.pop("KORE_CLAUDE_SETTINGS", None)
+            else:
+                os.environ["KORE_CLAUDE_SETTINGS"] = prev_override
 
 
 def _is_our_group(group: object) -> bool:

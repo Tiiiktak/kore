@@ -5,6 +5,7 @@
 // `term_pause`/`term_resume` flow control, pipelined WS terminal input, and own_block queue.
 import { TOKEN } from '@/lib/api'
 import { BASE } from '@/lib/base'
+import type { WsClientActionFrame, WsClientActionReplyFrame } from '@/lib/contracts.generated'
 import {
   FTYPE_TERM_INPUT,
   encodeUtf8,
@@ -73,12 +74,33 @@ export interface KwsControlHandlers {
 
 export type BinaryFrameHandler = (ftype: number, seq: number, payload: Uint8Array) => void
 
+export interface ClientCapabilitiesMeta {
+  kind?: string
+  label?: string
+  client_actions?: string[]
+  active_workspace_id?: string
+  focused_group_id?: string
+}
+
+export interface ClientActionExecResult {
+  ok: boolean
+  result?: unknown
+  error?: string
+}
+
+export type ClientActionHandler = (
+  frame: WsClientActionFrame,
+) => Promise<ClientActionExecResult> | ClientActionExecResult
+
 // Full §6.2 KwsV3Api interface consumed by term-ux-eng and ui-layout-eng
 export interface KwsV3Api {
   clientId(): string
   protocolVersion(): number
   pingRttMs(): number | null
   sendControl(frame: Record<string, unknown>): boolean
+  announceClientCaps(): boolean
+  setClientMetaProvider(provider: () => ClientCapabilitiesMeta): () => void
+  setClientActionHandler(handler: ClientActionHandler): () => void
   sendTermInput(
     id: string,
     nodeIp: string,
@@ -117,6 +139,7 @@ const CONTROL_FRAMES = new Set([
   'ui_prompt_resolved',
   'layout_sync',
   'open_url',
+  'client_action',
 ])
 
 function toBase64Utf8(text: string): string {
@@ -153,6 +176,66 @@ function makeKws() {
   let controlBootstrapped = false
   let controlFallbackTimer: ReturnType<typeof setTimeout> | null = null
   let browserListenersWired = false
+  let clientMetaProvider: (() => ClientCapabilitiesMeta) | null = null
+  let clientActionHandler: ClientActionHandler | null = null
+
+  function buildClientMetaPayload(): Record<string, unknown> {
+    let meta: ClientCapabilitiesMeta = {}
+    if (clientMetaProvider) {
+      try {
+        meta = clientMetaProvider() || {}
+      } catch {
+        meta = {}
+      }
+    }
+    const actions = Array.isArray(meta.client_actions) ? meta.client_actions : []
+    return {
+      kind: meta.kind || 'browser',
+      ...(meta.label ? { label: meta.label } : {}),
+      client_actions: actions,
+      actions,
+      ...(meta.active_workspace_id ? { active_workspace_id: meta.active_workspace_id } : {}),
+      ...(meta.focused_group_id ? { focused_group_id: meta.focused_group_id } : {}),
+    }
+  }
+
+  function sendClientCaps(): boolean {
+    return rawsend({
+      t: 'client_caps',
+      ...buildClientMetaPayload(),
+    })
+  }
+
+  function handleIncomingClientAction(frame: WsClientActionFrame) {
+    const callId = typeof frame.call_id === 'string' ? frame.call_id : ''
+    if (!callId) return
+    const sendReply = (res: ClientActionExecResult) => {
+      const reply: WsClientActionReplyFrame = {
+        t: 'client_action_reply',
+        call_id: callId,
+        ok: Boolean(res.ok),
+        ...(res.result !== undefined ? { result: res.result } : {}),
+        ...(res.error ? { error: String(res.error) } : {}),
+      }
+      rawsend(reply)
+    }
+    const handler = clientActionHandler
+    if (!handler) {
+      sendReply({ ok: false, error: 'Browser client_action dispatcher not initialized' })
+      return
+    }
+    Promise.resolve()
+      .then(() => handler(frame))
+      .then(
+        (res) => {
+          sendReply(res && typeof res === 'object' ? res : { ok: true, result: res })
+        },
+        (err) => {
+          const msg = err instanceof Error ? err.message : String(err || 'client_action failed')
+          sendReply({ ok: false, error: msg })
+        },
+      )
+  }
 
   const subs = new Map<string, KwsHandlers>()
   const pausedSubs = new Set<string>()
@@ -546,6 +629,7 @@ function makeKws() {
         client_id: currentClientId || undefined,
         binary: true,
         zlib: false,
+        ...buildClientMetaPayload(),
       })
 
       for (const [id, h] of subs) {
@@ -644,9 +728,19 @@ function makeKws() {
         if (m.t === 'welcome' && typeof m.binary === 'boolean') {
           serverCaps.binary_frames = m.binary
         }
-        if (m.t === 'hello' && controlSubs.size > 0 && !controlBootstrapped) {
-          sendControlSubscribe(negotiatedProto >= 3)
-          for (const [, ch] of controlSubs) ch._up?.()
+        if (m.t === 'hello') {
+          sendClientCaps()
+          if (controlSubs.size > 0 && !controlBootstrapped) {
+            sendControlSubscribe(negotiatedProto >= 3)
+            for (const [, ch] of controlSubs) ch._up?.()
+          }
+        }
+      }
+
+      if (m.t === 'client_action' && typeof m.id !== 'string') {
+        const targetId = typeof m.target_client_id === 'string' ? m.target_client_id : ''
+        if (!targetId || !currentClientId || targetId === currentClientId) {
+          handleIncomingClientAction(m as WsClientActionFrame)
         }
       }
 
@@ -777,6 +871,24 @@ function makeKws() {
 
     sendControl(frame: Record<string, unknown>): boolean {
       return rawsend(frame)
+    },
+
+    announceClientCaps(): boolean {
+      return sendClientCaps()
+    },
+
+    setClientMetaProvider(provider: () => ClientCapabilitiesMeta): () => void {
+      clientMetaProvider = provider
+      return () => {
+        if (clientMetaProvider === provider) clientMetaProvider = null
+      }
+    },
+
+    setClientActionHandler(handler: ClientActionHandler): () => void {
+      clientActionHandler = handler
+      return () => {
+        if (clientActionHandler === handler) clientActionHandler = null
+      }
     },
 
     sendTermInput(

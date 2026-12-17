@@ -6,7 +6,7 @@ import type { Roster } from '@/lib/types'
 
 export const PROTOCOL_VERSION = 3 as const
 
-export const API_REVISION = 42 as const
+export const API_REVISION = 43 as const
 
 export const BINARY_WIRE_VERSION = 1 as const
 
@@ -49,7 +49,7 @@ export type CommandStatus = 'accepted' | 'running' | 'completed' | 'failed' | 'r
 
 export type EffectStatus = 'pending' | 'running' | 'completed' | 'failed' | 'retired'
 
-export type ControlFrameType = 'hello' | 'roster_snapshot' | 'roster_update' | 'projection_update' | 'queue_update' | 'command_receipt' | 'capabilities' | 'welcome' | 'pong' | 'session.bootstrap_ok' | 'term_input_ack' | 'seq_gap' | 'own_block_update' | 'undo_close_update' | 'activity_update' | 'ui_prompt' | 'ui_prompt_resolved' | 'layout_sync' | 'open_url' | 'term_pause' | 'term_resume'
+export type ControlFrameType = 'hello' | 'roster_snapshot' | 'roster_update' | 'projection_update' | 'queue_update' | 'command_receipt' | 'capabilities' | 'welcome' | 'pong' | 'session.bootstrap_ok' | 'term_input_ack' | 'seq_gap' | 'own_block_update' | 'undo_close_update' | 'activity_update' | 'ui_prompt' | 'ui_prompt_resolved' | 'layout_sync' | 'open_url' | 'term_pause' | 'term_resume' | 'client_action' | 'client_action_reply'
 
 export interface SlashCommandSpec {
   cmd: string
@@ -150,6 +150,7 @@ export interface ServerCapabilities {
   ui_prompt: boolean
   audio_pcm: boolean
   zlib_snapshot: boolean
+  client_action: boolean
 }
 
 export interface ActivityRecord {
@@ -377,6 +378,25 @@ export interface WsTermResumeFrame {
   sub_num?: number
 }
 
+export interface WsClientActionFrame {
+  t: 'client_action'
+  seq: number
+  call_id: string
+  target_client_id?: string
+  action: string
+  args: Record<string, unknown>
+  session_key?: string
+  block_id?: string
+}
+
+export interface WsClientActionReplyFrame {
+  t: 'client_action_reply'
+  call_id: string
+  ok: boolean
+  result?: unknown
+  error?: string
+}
+
 export type ControlServerFrame =
   | WsHelloFrame
   | WsWelcomeFrame
@@ -391,6 +411,7 @@ export type ControlServerFrame =
   | WsUiPromptResolvedFrame
   | WsLayoutSyncFrame
   | WsOpenUrlFrame
+  | WsClientActionFrame
   | WsRosterFrame
   | WsProjectionUpdateFrame
   | WsQueueUpdateFrame
