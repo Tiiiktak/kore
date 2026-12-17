@@ -66,6 +66,58 @@ def restart_live(cur: str, bindir: str, py: str) -> bool:
     return False
 
 
+def reload_live_pty_daemon(cur: str, py: str) -> None:
+    """Safely hot-reload PtyDaemon ONLY when the live daemon supports shim + hot-reload.
+
+    Legacy pre-Immortal daemons (without `supports_reload` / `daemon_shim_mode`) are left
+    untouched so active windows are never killed unexpectedly during a workbench deploy.
+    """
+    env = {**os.environ}
+    try:
+        st = subprocess.run(
+            [py, os.path.join(cur, "kore"), "daemon", "status", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if st.returncode != 0 or not st.stdout.strip():
+            return
+        info = json.loads(st.stdout)
+        if not isinstance(info, dict):
+            return
+    except Exception as exc:  # noqa: BLE001
+        say(f"pty daemon status probe skipped: {exc}")
+        return
+    if not info.get("running"):
+        return
+    if not info.get("supports_reload") or not info.get("daemon_shim_mode"):
+        say(
+            f"live PtyDaemon (pid {info.get('pid') or '?'}) is legacy or non-shim; "
+            "skipping daemon reload to protect active windows"
+        )
+        return
+    say(f"hot-reloading PtyDaemon (pid {info.get('pid') or '?'}) in place")
+    try:
+        rl = subprocess.run(
+            [py, os.path.join(cur, "kore"), "daemon", "reload", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if rl.returncode == 0 and rl.stdout.strip():
+            res = json.loads(rl.stdout)
+            if isinstance(res, dict):
+                say(f"PtyDaemon reloaded: pid {res.get('old_pid')} -> {res.get('new_pid')}")
+            else:
+                say("PtyDaemon reloaded")
+        else:
+            say("PtyDaemon reload warning: " + (rl.stdout + rl.stderr)[-300:])
+    except Exception as exc:  # noqa: BLE001
+        say(f"PtyDaemon reload warning: {exc}")
+
+
 def switch(installdir: str, target: str) -> None:
     tmp = os.path.join(installdir, ".current.new")
     if os.path.lexists(tmp):
@@ -138,6 +190,7 @@ def main() -> int:
             "src/kore/workbench/index.html",
             "src/kore/koreops.py",
             "src/kore/multihost/kore_open.py",
+            "src/kore/backends/shim/kore_pty_shim.c",
         ):
             if not os.path.exists(os.path.join(build, must)):
                 die(f"export is missing {must}")
@@ -197,6 +250,7 @@ def main() -> int:
     )
     ok = restart_live(os.path.join(inst, "current"), a.bin_dir, py)
     if ok:
+        reload_live_pty_daemon(os.path.join(inst, "current"), py)
         try:
             tok = open(os.path.expanduser(os.environ.get("WB_TOKEN_FILE", "~/.kore/wb.token"))).read().strip()
             rq = urllib.request.Request(f"http://127.0.0.1:{live_port()}/api/kore/roster?force=1",

@@ -126,6 +126,14 @@ function MobileStatusIndicator({
       />
     )
   }
+  if (state === 'dormant') {
+    return (
+      <span
+        className="inline-block size-2.5 shrink-0 rounded-full border-2 border-[var(--st-dormant)] bg-transparent"
+        aria-label="休眠 · 待唤醒"
+      />
+    )
+  }
   if (isTerminalOnlyProvider(provider)) {
     return <Terminal className="size-3.5 shrink-0 text-muted-foreground/75" aria-label="终端" />
   }
@@ -153,8 +161,10 @@ function overviewStateRank(st?: string): number {
       return 3
     case 'done':
       return 4
-    default:
+    case 'dormant':
       return 5
+    default:
+      return 6
   }
 }
 
@@ -166,11 +176,12 @@ export interface OpenPayload {
 }
 
 // The KPI tiles double as the state filter. '' = all states.
-type StFilter = '' | 'waiting' | 'busy' | 'done' | 'error' | 'dead'
+type StFilter = '' | 'waiting' | 'busy' | 'done' | 'error' | 'dead' | 'dormant'
 const ST_TILES: Array<{ st: Exclude<StFilter, ''>; label: string; tone: string; optional?: boolean }> = [
   { st: 'waiting', label: STATE_LABEL.waiting, tone: 'text-st-waiting' },
   { st: 'busy', label: STATE_LABEL.busy, tone: 'text-st-busy' },
   { st: 'done', label: STATE_LABEL.done, tone: 'text-st-done' },
+  { st: 'dormant', label: STATE_LABEL.dormant, tone: 'text-st-dormant', optional: true },
   { st: 'error', label: STATE_LABEL.error, tone: 'text-st-dead', optional: true },
   { st: 'dead', label: STATE_LABEL.dead, tone: 'text-st-dead', optional: true },
 ]
@@ -466,7 +477,7 @@ export function Overview({
               </DropdownMenuContent>
             </DropdownMenu>
 
-            {(stateCounts.waiting > 0 || stateCounts.busy > 0 || stateCounts.done > 0 || stateCounts.error > 0 || stateCounts.dead > 0 || stFilter) && (
+            {(stateCounts.waiting > 0 || stateCounts.busy > 0 || stateCounts.done > 0 || stateCounts.dormant > 0 || stateCounts.error > 0 || stateCounts.dead > 0 || stFilter) && (
               <>
                 <button
                   type="button"
@@ -1054,8 +1065,12 @@ function OverviewSessionCard({
       <div className="flex items-center gap-2">
         <span className="relative flex shrink-0 items-center justify-center">
           <ProgramIcon program={prog} size="sm" />
-          {isSignalState(st) && (
-            <span className="bg-card absolute -right-0.5 -bottom-0.5 flex items-center justify-center rounded-full p-[1px]">
+          {(isSignalState(st) || st === 'dormant') && (
+            <span
+              data-state={st}
+              aria-label={st === 'dormant' ? '休眠 · 待唤醒' : undefined}
+              className="bg-card absolute -right-0.5 -bottom-0.5 flex items-center justify-center rounded-full p-[1px]"
+            >
               <StatusDot state={st} className="size-1.5" />
             </span>
           )}

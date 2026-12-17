@@ -481,6 +481,16 @@ function RetainedTabBody({
               />
             ) : null
 
+          const handleWake = session
+            ? async () => {
+                await kPost('wake', {
+                  node_ip: session.node_ip,
+                  name: session.name,
+                })
+                refresh()
+              }
+            : undefined
+
           content = (
             <>
               {mountChat && (
@@ -497,6 +507,9 @@ function RetainedTabBody({
                     provider={provider}
                     runtime={runtime}
                     pane={chatPane}
+                    sessionState={session?.state}
+                    boundSessionId={session?.bound_session_id}
+                    onWake={handleWake}
                     active={effectiveFocused && isActive && showChat}
                     visible={chatVisible}
                     onSwitchToTerminal={() => paneStore.setTabMode(tab.id, 'terminal')}
@@ -571,17 +584,7 @@ function RetainedTabBody({
                       sessionState={session?.state}
                       provider={session?.detected_provider || session?.provider}
                       boundSessionId={session?.bound_session_id}
-                      onWake={
-                        session
-                          ? async () => {
-                              await kPost('wake', {
-                                node_ip: session.node_ip,
-                                name: session.name,
-                              })
-                              refresh()
-                            }
-                          : undefined
-                      }
+                      onWake={handleWake}
                       onProgramBgChange={(bg) => onProgramBgChange?.(tab.id, bg)}
                       mobile={mobile}
                       reloadKey={reloadKey}

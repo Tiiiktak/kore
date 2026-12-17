@@ -10715,13 +10715,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self_ip = str(state_mod.bridge()._local_node_ip() or "")
         except Exception:  # noqa: BLE001
             self_ip = ""
+        raw_node_ip = body.get("node_ip")
+        if raw_node_ip is not None and not isinstance(raw_node_ip, str):
+            self._json(400, {"ok": False, "error": "node_ip must be a string"})
+            return
+        target_ip = str(raw_node_ip or "").strip()
+        is_remote = bool(target_ip and target_ip != self_ip)
         audit_base = {
             "at": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(audit_at)),
             "at_epoch": audit_at,
             "verb": "daemon",
             "op": "reload",
             "who": who,
-            "node_ip": self_ip,
+            "node_ip": target_ip or self_ip,
         }
 
         def _audit(action: str, **extra: object) -> None:
@@ -10730,7 +10736,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except Exception:  # noqa: BLE001
                 pass
 
-        # Local-only control plane: reload acts on THIS host's PtyDaemon.
         pol = koreops.policy()
         na = pol.get("node_actions")
         verbs = pol.get("verbs")
@@ -10744,6 +10749,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json(403, {"ok": False, "refused": "refused: policy disables writes/node actions",
                              "error": "refused: policy disables writes/node actions"})
             return
+        if is_remote:
+            if not koreops._is_valid_ip(target_ip):
+                _audit("refused", ok=False, reason=f"refused: invalid node_ip {target_ip!r}")
+                self._json(400, {"ok": False, "error": f"invalid node_ip: {target_ip!r}"})
+                return
+            if target_ip in (pol.get("deny_nodes") or []):
+                reason = f"refused: {target_ip} is in deny_nodes"
+                _audit("refused", ok=False, reason=reason)
+                self._json(403, {"ok": False, "refused": reason, "error": reason})
+                return
+            try:
+                koreops.validate_node_gate(pol, target_ip)
+                susp = koreops._suspended_node_ips()
+                if susp and target_ip in susp:
+                    raise koreops.KoreOpsError(f"refused: {target_ip} is suspended")
+            except koreops.KoreOpsError as exc:
+                _audit("refused", ok=False, reason=str(exc))
+                self._json(403, {"ok": False, "refused": str(exc), "error": str(exc)})
+                return
         _audit("accepted")
         raw_timeout = body.get("timeout")
         timeout = 10.0
@@ -10755,6 +10779,40 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not math.isfinite(timeout):
             timeout = 10.0
         timeout = max(1.0, min(30.0, timeout))
+        if is_remote:
+            try:
+                res = state_mod.bridge().node_runtime_call(
+                    target_ip, "pty_reload", {"timeout": timeout}, timeout=timeout + 2.0
+                )
+                if not isinstance(res, dict):
+                    res = {"ok": False, "error": "unexpected response from remote node"}
+                explicit_fail = res.get("ok") is False
+                ok_remote = (not explicit_fail) and (bool(res.get("ok")) or bool(res.get("reloading")))
+                err_msg = str(res.get("error") or "")[:500]
+                if not ok_remote and not err_msg:
+                    err_msg = "remote daemon reload failed"
+                _audit(
+                    "done",
+                    ok=ok_remote,
+                    old_pid=res.get("old_pid"),
+                    new_pid=res.get("new_pid"),
+                    **({"error": err_msg} if not ok_remote else {}),
+                )
+                resp_payload: dict[str, object] = {
+                    "ok": ok_remote,
+                    "node_ip": target_ip,
+                    "old_pid": res.get("old_pid"),
+                    "new_pid": res.get("new_pid"),
+                    "reloading": bool(res.get("reloading", ok_remote)) if ok_remote else False,
+                    "result": res,
+                }
+                if not ok_remote:
+                    resp_payload["error"] = err_msg
+                self._json(200 if ok_remote else 500, resp_payload)
+            except Exception as exc:  # noqa: BLE001
+                _audit("failed", ok=False, error=f"{type(exc).__name__}: {exc}")
+                self._json(500, {"ok": False, "node_ip": target_ip, "error": f"{type(exc).__name__}: {exc}"})
+            return
         try:
             old_pid = None
             try:

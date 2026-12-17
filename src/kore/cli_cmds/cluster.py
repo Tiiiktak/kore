@@ -598,17 +598,22 @@ def _daemon_status_info() -> dict[str, Any]:
         pass
     socket_exists = os.path.exists(sock_path)
     sessions: list[dict[str, Any]] = []
+    ping_res: dict[str, Any] = {}
     if socket_exists:
         try:
             client = _local_pty_client(auto_start=False)
-            sessions = [r for r in client.list_sessions() if isinstance(r, dict)]
-            if not alive:
-                try:
-                    if client.ping(timeout=0.6).get("ok"):
+            try:
+                pr = client.ping(timeout=0.6)
+                if isinstance(pr, dict) and pr.get("ok"):
+                    ping_res = pr
+                    if not alive:
                         alive = True
                         probe_reason = "ping"
-                except Exception:  # noqa: BLE001
-                    pass
+                    if pid is None and pr.get("pid"):
+                        pid = int(pr["pid"])
+            except Exception:  # noqa: BLE001
+                pass
+            sessions = [r for r in client.list_sessions() if isinstance(r, dict)]
         except Exception:  # noqa: BLE001
             sessions = []
     if pid is None:
@@ -676,6 +681,8 @@ def _daemon_status_info() -> dict[str, Any]:
         "lock_path": lock_path,
         "lock_held": bool(alive and probe_reason in ("flock", "pidfile", "ping")),
         "reloading": bool(reloading),
+        "supports_reload": bool(ping_res.get("supports_reload", False)),
+        "daemon_shim_mode": bool(ping_res.get("shim_mode", False)) if ping_res else False,
         "sessions_total": len(sessions),
         "sessions_active": active,
         "sessions_dormant": dormant,

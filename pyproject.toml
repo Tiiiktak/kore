@@ -36,6 +36,7 @@ packages = ["src/kore"]
 # the dashboard HTML, the pinned xterm vendor tree, the write policy, and the
 # hyphenated / extension-less entry scripts (loaded by path, not imported).
 artifacts = [
+    "**/*.c",
     "**/*.html",
     "**/*.css",
     "**/*.js",

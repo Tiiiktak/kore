@@ -81,6 +81,7 @@ import {
   useSessionProjection,
 } from '@/lib/runtime/client-runtime'
 import { sessionPrefKey, setSessionPref, useSessionPref } from '@/lib/session-prefs'
+import { kPost } from '@/lib/api'
 import { useRosterCtx } from '@/lib/roster-context'
 import { copyText } from '@/lib/clipboard'
 import { cn } from '@/lib/utils'
@@ -124,6 +125,9 @@ export interface ChatViewProps {
   provider?: string
   runtime?: string
   pane?: string
+  sessionState?: string
+  boundSessionId?: string
+  onWake?: () => Promise<void> | void
   active: boolean
   visible?: boolean
   onSwitchToTerminal: () => void
@@ -322,6 +326,9 @@ export function ChatView({
   provider: propProvider,
   runtime: propRuntime,
   pane,
+  sessionState,
+  boundSessionId,
+  onWake,
   active,
   visible = true,
   onSwitchToTerminal,
@@ -332,7 +339,7 @@ export function ChatView({
   const prefKey = sessionPrefKey(nodeIp, name)
   const session = useChatSession(key)
   const prefs = useSessionPref(prefKey)
-  const { roster } = useRosterCtx()
+  const { roster, refresh } = useRosterCtx()
 
   const scrollRef = useRef<HTMLDivElement>(null)
   const contentRef = useRef<HTMLDivElement>(null)
@@ -349,6 +356,10 @@ export function ChatView({
   const [cancelling, setCancelling] = useState(false)
   const [compacting, setCompacting] = useState(false)
   const [handoffing, setHandoffing] = useState(false)
+  const [waking, setWaking] = useState(false)
+  const [wakeSending, setWakeSending] = useState(false)
+  const [wokenLocally, setWokenLocally] = useState(false)
+  const wakeSendingRef = useRef(false)
   const [resolvingReqId, setResolvingReqId] = useState<string | null>(null)
   const [draftActionBusy, setDraftActionBusy] = useState<'send' | 'pull' | 'clear' | null>(null)
   const [promptSubmitting, setPromptSubmitting] = useState(false)
@@ -700,8 +711,47 @@ export function ChatView({
   const providerLabel = providerCaps.label || (effectiveProvider || undefined)
   const runtimeLabel = RUNTIME_LABELS[effectiveRuntime] ?? (effectiveRuntime || undefined)
   const effectiveProviderSessionId =
-    session.providerSessionId || rosterSession?.provider_session_id || ''
+    session.providerSessionId || boundSessionId || rosterSession?.bound_session_id || rosterSession?.provider_session_id || ''
   const isTerminalOnly = !providerCaps.supports_structured && providerCaps.default_view === 'terminal'
+  const rawDormantState = sessionState ?? rosterSession?.state
+  const isRosterDormant = rawDormantState === 'dormant' || Boolean(rosterSession?.dormant)
+  const isDormant = isRosterDormant && !wokenLocally
+
+  useEffect(() => {
+    setWaking(false)
+    setWakeSending(false)
+    setWokenLocally(false)
+    wakeSendingRef.current = false
+  }, [key])
+
+  useEffect(() => {
+    if (!isRosterDormant && wokenLocally) {
+      setWokenLocally(false)
+    }
+  }, [isRosterDormant, wokenLocally])
+
+  const handleWakeSession = useCallback(async (): Promise<boolean> => {
+    if (!writable || waking) return false
+    setWaking(true)
+    try {
+      if (onWake) {
+        await onWake()
+      } else {
+        await kPost('wake', { node_ip: nodeIp, name })
+        refresh()
+      }
+      setWokenLocally(true)
+      void loadInitialHistory(false)
+      return true
+    } catch (err) {
+      toast.error('唤醒失败', {
+        description: err instanceof Error ? err.message : String(err),
+      })
+      return false
+    } finally {
+      setWaking(false)
+    }
+  }, [writable, waking, onWake, nodeIp, name, refresh, loadInitialHistory])
 
   const projMeta = sessionProjection?.meta || {}
   const effectiveRuntimeMode: RuntimeMode | '' =
@@ -738,6 +788,26 @@ export function ChatView({
       : null)
 
   const handleSend = async (text: string, attachments?: ChatAttachmentPayload[]) => {
+    if (wakeSendingRef.current) return
+    if (isDormant) {
+      if (!writable) {
+        toast.error('会话处于休眠只读状态', {
+          description: '当前为只读模式，无法唤醒并发送消息',
+        })
+        return
+      }
+      wakeSendingRef.current = true
+      setWakeSending(true)
+      try {
+        const woke = await handleWakeSession()
+        if (!woke) return
+        // Brief pause so the woken process attaches its PTY/stdin before message delivery.
+        await new Promise((resolve) => setTimeout(resolve, 600))
+      } finally {
+        wakeSendingRef.current = false
+        setWakeSending(false)
+      }
+    }
     setDraft(key, '')
     const displayPending =
       text.trim() ||
@@ -2224,6 +2294,52 @@ export function ChatView({
         )}
       </div>
 
+      {/* Non-destructive dormant banner (ChatView counterpart to TerminalView) */}
+      {isDormant && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="mx-auto mb-2 flex w-full max-w-[820px] items-center justify-between gap-3 rounded-xl border border-st-dormant/30 bg-st-dormant-bg/95 px-3.5 py-2 text-xs shadow-sm backdrop-blur-md"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-background/80 px-2 py-0.5 text-[10.5px] font-semibold text-st-dormant">
+              <span className="inline-block size-2 rounded-full border-2 border-[var(--st-dormant)] bg-transparent" />
+              已休眠
+            </span>
+            <span className="min-w-0 truncate text-chat-foreground">
+              {effectiveProviderSessionId
+                ? `宿主重启或守护进程回收后已持久化上下文，唤醒将通过 ${providerLabel || 'Agent'} 原地续接 (${effectiveProviderSessionId.slice(0, 8)})`
+                : '会话已休眠，唤醒后将原地恢复并在下方继续对话'}
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {!isTerminalOnly && effectiveRuntime !== 'structured' && (
+              <button
+                type="button"
+                onClick={onSwitchToTerminal}
+                className="inline-flex min-h-[26px] items-center gap-1 rounded-full border border-border/70 bg-background/70 px-2.5 py-1 text-[11px] font-medium text-chat-foreground transition-colors hover:bg-accent"
+              >
+                <Terminal className="size-3" />
+                <span>查看终端</span>
+              </button>
+            )}
+            {writable ? (
+              <button
+                type="button"
+                disabled={waking || wakeSending}
+                onClick={() => void handleWakeSession()}
+                className="inline-flex min-h-[26px] items-center gap-1.5 rounded-full bg-st-dormant px-3 py-1 text-[11px] font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-70"
+              >
+                {waking ? <Loader2 className="size-3 animate-spin" /> : <RotateCw className="size-3" />}
+                <span>{waking ? '正在唤醒…' : '唤醒会话'}</span>
+              </button>
+            ) : (
+              <span className="text-[11px] text-chat-foreground-faint">只读模式</span>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Docked floating composer */}
       <ChatComposer
         sessionKey={key}
@@ -2239,7 +2355,7 @@ export function ChatView({
         writable={writable}
         busy={isBusy}
         waiting={isWaiting}
-        sending={session.sending}
+        sending={session.sending || waking || wakeSending}
         cancelling={cancelling}
         provider={effectiveProvider}
         runtime={effectiveRuntime}

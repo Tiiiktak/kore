@@ -4145,12 +4145,53 @@ class PtyDaemon:
         except OSError:
             pass
 
+    def _resolve_reload_script(self) -> str:
+        """Resolve the daemon script path for hot reload, preferring `current` over pinned `versions/<sha>`."""
+        here = os.path.abspath(__file__)
+        real_here = os.path.realpath(here)
+        marker = f"{os.sep}versions{os.sep}"
+        if marker in real_here:
+            idx = real_here.rfind(marker)
+            base_dir = real_here[:idx]
+            rest = real_here[idx + len(marker) :]
+            parts = rest.split(os.sep, 1)
+            if len(parts) == 2 and parts[1]:
+                cur_link = os.path.join(base_dir, "current")
+                cand = os.path.join(cur_link, parts[1])
+                try:
+                    allowed_uids = (0, os.geteuid())
+                    st_base = os.stat(base_dir)
+                    st_link = os.lstat(cur_link)
+                    if (
+                        st_base.st_uid not in allowed_uids
+                        or (st_base.st_mode & 0o022) != 0
+                        or st_link.st_uid not in allowed_uids
+                        or (not stat.S_ISLNK(st_link.st_mode) and (st_link.st_mode & 0o022) != 0)
+                    ):
+                        return here
+                    real_versions = os.path.realpath(os.path.join(base_dir, "versions"))
+                    real_cand = os.path.realpath(cand)
+                    if (
+                        os.path.commonpath([real_versions, real_cand]) == real_versions
+                        and real_cand != real_versions
+                    ):
+                        st_cand = os.lstat(real_cand)
+                        if (
+                            stat.S_ISREG(st_cand.st_mode)
+                            and st_cand.st_uid in allowed_uids
+                            and (st_cand.st_mode & 0o022) == 0
+                        ):
+                            return cand
+                except (OSError, ValueError):
+                    pass
+        return here
+
     def _spawn_replacement_daemon(self) -> bool:
         """Spawn the replacement PtyDaemon after releasing daemon.lock and unlinking our socket."""
         cmd = [
             sys.executable or "python3",
             "-I",
-            os.path.abspath(__file__),
+            self._resolve_reload_script(),
             "--daemon",
             "--runtime-dir",
             self.runtime_dir,
@@ -5044,6 +5085,7 @@ class PtyDaemon:
                         "quiet_sessions": quiet_n,
                         "restored_sessions": len(self._restored_sessions),
                         "shim_mode": self._should_use_shim(),
+                        "supports_reload": True,
                         "runtime_dir": self.runtime_dir,
                         "state_dir": self.state_dir,
                     },
