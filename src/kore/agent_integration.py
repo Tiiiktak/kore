@@ -828,7 +828,7 @@ def _atomic_write_text(
     configs containing API tokens to ``0644``); *enforce_max_mode* can further
     tighten permissions (e.g. ``0o600`` for Codex/DUCX hooks.json).
     """
-    target = os.path.realpath(path) if os.path.islink(path) else path
+    target = os.path.realpath(path)
     parent = os.path.dirname(target)
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -1398,7 +1398,15 @@ def skill_setup(
                     else ("would_install" if dry_run else ("updated" if st["status"] != "missing" else "installed"))
                 )
                 if not dry_run:
-                    _atomic_write_text(sp, desired_stub, mode=0o644)
+                    try:
+                        _atomic_write_text(sp, desired_stub, mode=0o644)
+                    except OSError as exc:
+                        msg = f"{aid}: failed writing skill {sp} ({exc})"
+                        conflicts.append(msg)
+                        all_ok = False
+                        written_skill_paths[sp] = "error"
+                        skill_actions.append({"path": sp, "action": "error", "error": msg})
+                        continue
                 written_skill_paths[sp] = act
                 skill_actions.append({"path": sp, "action": act})
 
@@ -1446,13 +1454,26 @@ def skill_setup(
                         else ("would_install" if dry_run else ("updated" if os.path.exists(hook_path) else "installed"))
                     )
                     if not dry_run:
-                        _atomic_write_json(
-                            hook_path,
-                            merged,
-                            orig_raw,
-                            mode=spec.hook_mode,
-                            enforce_max_mode=(0o600 if spec.hook_mode == 0o600 else None),
-                        )
+                        try:
+                            _atomic_write_json(
+                                hook_path,
+                                merged,
+                                orig_raw,
+                                mode=spec.hook_mode,
+                                enforce_max_mode=(0o600 if spec.hook_mode == 0o600 else None),
+                            )
+                        except OSError as exc:
+                            msg = f"{aid}: failed writing hook config {hook_path} ({exc})"
+                            conflicts.append(msg)
+                            all_ok = False
+                            hook_res = {"path": hook_path, "action": "error", "error": msg}
+                            agents_out[aid] = {
+                                "detected": detected,
+                                "skills": skill_actions,
+                                "hooks": hook_res,
+                                "legacy_cleaned": legacy_cleaned,
+                            }
+                            continue
                     hook_res = {"path": hook_path, "action": act}
                     if spec.approval_note and spec.approval_note not in notes:
                         notes.append(spec.approval_note)
