@@ -9,7 +9,7 @@
 // - Drag-drop multi-file upload & ⌘V screenshot paste to /api/kore/upload with progress capsule
 // - Preserves Kore Soft Onyx full-brightness unfocused panes & "引用到对话" composer quote pill
 import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from 'react'
-import { Copy, MessageSquareQuote, ShieldAlert, Upload, X } from 'lucide-react'
+import { Copy, Loader2, MessageSquareQuote, Moon, Play, ShieldAlert, Upload, X } from 'lucide-react'
 import { toast } from 'sonner'
 import '@xterm/xterm/css/xterm.css'
 import {
@@ -19,6 +19,7 @@ import {
   type CopyBlockOverlay,
   type CopySheenRect,
   type CursorMetricChannel,
+  type DormantState,
   type KoreTerminal,
   type Osc52Request,
   type WaitingState,
@@ -28,8 +29,9 @@ import type { CopyModeState } from '@/lib/term/copy-mode'
 import type { TerminalMobileHandle } from '@/lib/term/mobile-display'
 import { initAudioBridge } from '@/lib/term/audio-bridge'
 import { kws } from '@/lib/term/kws'
-import { TOKEN } from '@/lib/api'
+import { kPost, TOKEN } from '@/lib/api'
 import { withBase } from '@/lib/base'
+import type { SessionState } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import {
   MobileTerminalDock,
@@ -60,11 +62,29 @@ export interface TerminalViewProps {
   reloadKey?: number
   statusBar?: ReactNode
   cwd?: string
+  sessionState?: SessionState
+  provider?: string
+  boundSessionId?: string
+  onWake?: () => Promise<void> | void
   onProgramBgChange?: (bgHex: string | null) => void
   onActivityEvent?: (records: ActivityRecord[]) => void
 }
 
-const SUPPRESSED_TERM_STATES = new Set(['idle', 'busy', 'waiting', 'done'])
+const SUPPRESSED_TERM_STATES = new Set(['idle', 'busy', 'waiting', 'done', 'dormant'])
+
+const DORMANT_PROVIDER_LABELS: Record<string, string> = {
+  claude: 'Claude',
+  'claude-code': 'Claude',
+  codex: 'Codex',
+  ducx: 'Codex',
+  agy: 'AGY',
+  antigravity: 'AGY',
+  opencode: 'OpenCode',
+  kiro: 'Kiro',
+  gemini: 'Gemini',
+  aider: 'Aider',
+  acp: 'ACP',
+}
 
 function formatTermStatus(msg: string): string {
   const text = msg.trim()
@@ -191,6 +211,10 @@ export function TerminalView({
   reloadKey = 0,
   statusBar,
   cwd,
+  sessionState,
+  provider,
+  boundSessionId,
+  onWake,
   onProgramBgChange,
   onActivityEvent,
 }: TerminalViewProps) {
@@ -202,6 +226,10 @@ export function TerminalView({
   writableRef.current = writable
   const onMobileHandleRef = useRef(onMobileHandle)
   onMobileHandleRef.current = onMobileHandle
+  const onWakeRef = useRef(onWake)
+  onWakeRef.current = onWake
+  const dormantRef = useRef<DormantState | null>(null)
+  const wakingRef = useRef(false)
 
   const [status, setStatus] = useState('')
   const [ctrlArmed, setCtrlArmed] = useState(false)
@@ -209,6 +237,8 @@ export function TerminalView({
   const [ready, setReady] = useState(false)
   const [selectedText, setSelectedText] = useState('')
   const [waiting, setWaiting] = useState<WaitingState | null>(null)
+  const [dormant, setDormant] = useState<DormantState | null>(null)
+  const [waking, setWaking] = useState(false)
   const [queuedChars, setQueuedChars] = useState(0)
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchMatch, setSearchMatch] = useState({ resultIndex: -1, resultCount: 0 })
@@ -238,6 +268,33 @@ export function TerminalView({
   const pinchBadgeTimerRef = useRef<ReturnType<typeof setTimeout> | 0>(0)
   const dragDepthRef = useRef(0)
 
+  // Non-destructive wake: explicit `onWake` when wired by TabGroupPanel, otherwise a built-in
+  // POST /api/kore/wake fallback so PaneGrid / FloatingPanes / QuickTerminal work seamlessly.
+  const wakeUp = async () => {
+    if (wakingRef.current) return
+    wakingRef.current = true
+    setWaking(true)
+    setDormant((prev) => (prev ? { ...prev, waking: true } : prev))
+    try {
+      if (onWakeRef.current) {
+        await onWakeRef.current()
+      } else {
+        await kPost('wake', { node_ip: nodeIp, name })
+      }
+    } catch (err) {
+      toast.error('唤醒失败', {
+        description: err instanceof Error ? err.message : String(err),
+      })
+    } finally {
+      wakingRef.current = false
+      setWaking(false)
+      setDormant((prev) => (prev ? { ...prev, waking: false } : prev))
+      requestAnimationFrame(() => engineRef.current?.focus(!mobile))
+    }
+  }
+  const wakeUpRef = useRef(wakeUp)
+  wakeUpRef.current = wakeUp
+
   // Wire global `kore:notify-sound` Web Audio listener once
   useEffect(() => {
     initAudioBridge()
@@ -250,6 +307,10 @@ export function TerminalView({
     setReady(false)
     setSelectedText('')
     setWaiting(null)
+    setDormant(null)
+    setWaking(false)
+    dormantRef.current = null
+    wakingRef.current = false
     setQueuedChars(0)
     setCopyModeState(null)
     setCopyBlockRect(null)
@@ -270,6 +331,17 @@ export function TerminalView({
         mobile,
         visible,
         onWaitingState: setWaiting,
+        onDormantChange: (st) => {
+          dormantRef.current = st
+          setDormant(st)
+          if (!st) {
+            wakingRef.current = false
+            setWaking(false)
+          }
+        },
+        onRequestWake: () => {
+          void wakeUpRef.current()
+        },
         onQueuedCount: setQueuedChars,
         onCopyModeChange: (st) => setCopyModeState(st.active ? st : null),
         onCopyBlockOverlay: setCopyBlockRect,
@@ -374,6 +446,26 @@ export function TerminalView({
   useEffect(() => {
     engineRef.current?.setMobile(mobile)
   }, [mobile])
+
+  // Sync roster-declared dormancy into the engine (covers PaneGrid/QuickTerminal and initial paint
+  // before the stream's `session_dormant` APC event arrives).
+  useEffect(() => {
+    const e = engineRef.current
+    if (!e?.setDormant) return
+    if (sessionState === 'dormant') {
+      if (!dormantRef.current?.active) {
+        e.setDormant({
+          active: true,
+          provider: provider || undefined,
+          boundSessionId: boundSessionId || undefined,
+          cwd: cwd || undefined,
+        })
+      }
+    } else if (sessionState && sessionState !== 'dormant') {
+      if (dormantRef.current?.active) e.setDormant(null)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionState, provider, boundSessionId, cwd, reloadKey])
 
   // §6.3 Cross-Pane CustomEvents: search, copy mode, insert-text (works in docked, Floating, & QuickTerminal!)
   useEffect(() => {
@@ -550,6 +642,18 @@ export function TerminalView({
     }
   }
 
+  const isDormant = Boolean(dormant?.active || sessionState === 'dormant')
+  const wakingNow = waking || Boolean(dormant?.waking)
+  const dormantProviderRaw = String(dormant?.provider || provider || '').trim().toLowerCase()
+  const dormantIsShell = !dormantProviderRaw || dormantProviderRaw === 'shell'
+  const dormantCwd = (dormant?.cwd || cwd || '').trim()
+  const dormantProviderLabel = DORMANT_PROVIDER_LABELS[dormantProviderRaw] || dormantProviderRaw
+  const dormantHint = dormantIsShell
+    ? `Shell${dormantCwd ? ` · ${dormantCwd}` : ''}`
+    : dormant?.boundSessionId || boundSessionId
+      ? `${dormantProviderLabel} · 可恢复对话`
+      : `${dormantProviderLabel} · 可恢复会话`
+
   return (
     <div
       className={cn(
@@ -642,8 +746,8 @@ export function TerminalView({
           </div>
         )}
 
-        {/* Initial Connecting Overlay */}
-        {!ready && !waiting?.visible && (
+        {/* Initial Connecting Overlay (suppressed while dormant — scrollback stays visible) */}
+        {!ready && !waiting?.visible && !isDormant && (
           <div
             aria-hidden
             className="pointer-events-none absolute inset-0 z-[1] flex flex-col items-center justify-center gap-4 [animation:termLoadIn_.2s_ease_.3s_both]"
@@ -664,7 +768,7 @@ export function TerminalView({
 
         {/* REX-36: Non-destructive Waiting Cover (keeps scrollback 100% scrollable) */}
         <WaitingCover
-          state={waiting}
+          state={isDormant ? null : waiting}
           queuedChars={queuedChars}
           onRetry={() => engineRef.current?.retryConnection()}
           onClearQueue={() => engineRef.current?.clearInputQueue()}
@@ -890,7 +994,49 @@ export function TerminalView({
           </div>
         )}
 
-        {status && !waiting?.visible && (
+        {/* Immortal dormancy: non-destructive bottom divider banner. The wrapper is pointer-events-none
+            so the full preserved scrollback/selection above stays usable; only the capsule opts in. */}
+        {isDormant && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-3 z-[5] flex justify-center px-3">
+            <div
+              role="status"
+              aria-live="polite"
+              className="border-border/80 bg-popover/95 text-popover-foreground dark:border-white/[0.12] pointer-events-auto flex max-w-full items-center gap-2 rounded-full border py-1 pr-1 pl-2.5 text-[11.5px] shadow-xl backdrop-blur-md"
+            >
+              <span className="text-st-dormant bg-st-dormant-bg inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold">
+                <Moon className="size-3 shrink-0" aria-hidden />
+                <span>已休眠</span>
+              </span>
+              <span className="text-muted-foreground hidden shrink-0 sm:inline">历史已保留</span>
+              <span aria-hidden className="bg-border/80 hidden h-3.5 w-px shrink-0 sm:inline-block" />
+              <span className="text-foreground/85 hidden min-w-0 truncate font-mono text-[11px] md:inline">
+                {dormantHint}
+              </span>
+              <button
+                type="button"
+                disabled={wakingNow}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  void wakeUpRef.current()
+                }}
+                onMouseDown={(e) => e.preventDefault()}
+                className="bg-st-dormant text-background hover:opacity-90 disabled:opacity-70 inline-flex min-h-[26px] shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium transition-opacity touch:min-h-[34px]"
+              >
+                {wakingNow ? (
+                  <Loader2 className="size-3 shrink-0 animate-spin" aria-hidden />
+                ) : (
+                  <Play className="size-3 shrink-0 fill-current" aria-hidden />
+                )}
+                <span className="sm:hidden">{wakingNow ? '正在唤醒…' : '点击唤醒'}</span>
+                <span className="hidden sm:inline">
+                  {wakingNow ? '正在唤醒…' : '按 Enter 或点击唤醒'}
+                </span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {status && !waiting?.visible && !isDormant && (
           <div
             aria-live="polite"
             className="border-border/70 bg-popover/90 text-muted-foreground pointer-events-none absolute right-3 bottom-2 z-[2] max-w-[calc(100%-24px)] truncate rounded-md border px-2 py-0.5 font-mono text-[10px] shadow-sm backdrop-blur-xs"

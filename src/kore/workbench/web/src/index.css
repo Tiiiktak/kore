@@ -56,10 +56,12 @@
     --color-st-idle: var(--st-idle);
     --color-st-dead: var(--st-dead);
     --color-st-tmux: var(--st-tmux);
+    --color-st-dormant: var(--st-dormant);
     --color-st-busy-bg: var(--st-busy-bg);
     --color-st-waiting-bg: var(--st-waiting-bg);
     --color-st-done-bg: var(--st-done-bg);
     --color-st-dead-bg: var(--st-dead-bg);
+    --color-st-dormant-bg: var(--st-dormant-bg);
 
     /* Recessed app canvas & sidebar surfaces */
     --color-app-canvas: var(--app-canvas);
@@ -233,6 +235,8 @@
     --st-waiting-bg: #fdf4e0;
     --st-done-bg: #e9f2fd;
     --st-dead-bg: #fcebec;
+    --st-dormant: #4f5d95;
+    --st-dormant-bg: #eef0f8;
 
     /* brand */
     --claude: #d77757;
@@ -355,6 +359,8 @@
     --st-waiting-bg: #2a2111;
     --st-done-bg: #10203a;
     --st-dead-bg: #2b1416;
+    --st-dormant: #8f9fe8;
+    --st-dormant-bg: #1a1d2e;
 
     --claude: #e0a080;
     --brand: #a371f7;

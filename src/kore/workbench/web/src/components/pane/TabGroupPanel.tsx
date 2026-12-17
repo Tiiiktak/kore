@@ -32,6 +32,7 @@ import { paneStore, tabTitle, usePaneState } from '@/lib/pane/store'
 import { PANE_COMPACT_GAP, PANE_GAP, PANE_MIN_H, PANE_MIN_W, PANE_TABLET_MIN_W, type GroupRect } from '@/lib/pane/tree'
 import type { DropZone, PaneTab, TabGroup } from '@/lib/pane/types'
 import { useRosterCtx } from '@/lib/roster-context'
+import { kPost } from '@/lib/api'
 import { effectiveState, useSeenVersion } from '@/lib/seen'
 import { openProjectFiles } from '@/lib/session-actions'
 import { onThemeIdChange } from '@/lib/term/settings'
@@ -567,6 +568,20 @@ function RetainedTabBody({
                       focused={effectiveFocused && isActive && !showChat}
                       visible={termVisible}
                       cwd={session?.live_cwd || session?.cwd || tab.cwd}
+                      sessionState={session?.state}
+                      provider={session?.detected_provider || session?.provider}
+                      boundSessionId={session?.bound_session_id}
+                      onWake={
+                        session
+                          ? async () => {
+                              await kPost('wake', {
+                                node_ip: session.node_ip,
+                                name: session.name,
+                              })
+                              refresh()
+                            }
+                          : undefined
+                      }
                       onProgramBgChange={(bg) => onProgramBgChange?.(tab.id, bg)}
                       mobile={mobile}
                       reloadKey={reloadKey}
