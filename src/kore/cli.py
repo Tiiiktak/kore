@@ -709,6 +709,15 @@ def _down(rest: list) -> int:
     return 0
 
 
+def _emit_daemon_health() -> None:
+    """Print a compact native-pty daemon health line for `kore status`."""
+    try:
+        from kore.cli_cmds.cluster import _daemon_status_info, _daemon_status_line  # noqa: PLC0415
+        sys.stdout.write(_daemon_status_line(_daemon_status_info()) + "\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _status(_rest: list) -> int:
     pid, cpid = _read_pid(), _read_client_pid()
     if not pid and not cpid:
@@ -716,6 +725,7 @@ def _status(_rest: list) -> int:
             "kore is NOT running on this machine.  Start the server with:  kore\n"
             "  (or join a server:  kore client --server <ip:port> --token <tok>)\n"
         )
+        _emit_daemon_health()
         return 1
     rc = 0
     if pid:
@@ -743,6 +753,7 @@ def _status(_rest: list) -> int:
             f"kore client running  —  pid {cpid}, server {st.get('server', '?')}\n"
             f"    {state}\n    log: {CLIENT_LOGFILE}\n\n"
         )
+    _emit_daemon_health()
     return rc
 
 
@@ -946,6 +957,32 @@ def _doctor(rest: list) -> int:
         "terminal env",
         f"KORE_BLOCK={os.environ.get('KORE_BLOCK') or '(outside kore terminal)'}",
     )
+
+    # Immortal native-PTY health: PtyDaemon, kore-pty-shim, vt_store, libghostty-vt
+    try:
+        from kore.cli_cmds.cluster import _daemon_status_info  # noqa: PLC0415
+        dinfo = _daemon_status_info()
+        if dinfo.get("running"):
+            add("PASS", "PtyDaemon", f"running pid={dinfo.get('pid') or '?'} ({dinfo.get('probe')}) "
+                                     f"active={dinfo.get('sessions_active', 0)} dormant={dinfo.get('sessions_dormant', 0)}")
+        else:
+            add("WARN", "PtyDaemon", f"not running (socket {dinfo.get('socket_path')})")
+        shim_mode = str(dinfo.get("shim_mode") or "")
+        shim_bin = str(dinfo.get("shim_binary") or "")
+        if shim_mode == "c99":
+            add("PASS", "kore-pty-shim", f"C99 binary {shim_bin}")
+        elif shim_mode == "disabled":
+            add("PASS", "kore-pty-shim", "disabled (KORE_PTY_SHIM=0, direct PTY mode)")
+        else:
+            cc = dinfo.get("shim_compiler") or ""
+            add("WARN", "kore-pty-shim", "Python fallback" + (f" (compiler available: {cc})" if cc else " (no C compiler)"))
+        if dinfo.get("libghostty_vt"):
+            add("PASS", "libghostty-vt", str(dinfo.get("libghostty_vt_path") or "available"))
+        else:
+            add("WARN", "libghostty-vt", "not found — stdlib VtEngine fallback active")
+        add("PASS", "vt_store", f"{dinfo.get('vt_store_checkpoints', 0)} checkpoint(s) at {dinfo.get('vt_store_dir')}")
+    except Exception as exc:  # noqa: BLE001
+        add("WARN", "native-pty health", f"unavailable: {exc}")
 
     width = max(len(label) for _, label, _ in rows)
     worst = 0
@@ -1251,6 +1288,10 @@ def main(argv: list[str] | None = None) -> int:
 
         command = tail[0]
         rest = tail[1:]
+
+        if command == "daemon":
+            from kore.cli_cmds import cluster as _cluster_cmds  # noqa: PLC0415
+            return _cluster_cmds.cmd_daemon(rest, CliContext(opts))
 
         if command not in ALL_COMMANDS:
             st = Style.for_stderr(opts)

@@ -1693,9 +1693,9 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
                         session_name=full,
                     )
                 pty_state = (
-                    "dead"
-                    if pstatus != "running"
-                    else str(pr.get("state") or ("idle" if detected_prov == "shell" else "idle"))
+                    "dormant"
+                    if (pstatus == "dormant" or bool(pr.get("dormant")))
+                    else ("dead" if pstatus != "running" else str(pr.get("state") or ("idle" if detected_prov == "shell" else "idle")))
                 )
                 pty_title = str(pr.get("title") or gen_title or f"{detected_prov} pty")
                 summary_text = ""
@@ -1738,6 +1738,14 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
                     "chat_capable": chat_cap,
                     "ephemeral": is_ephemeral,
                 }
+                if pty_state == "dormant":
+                    row_obj["dormant"] = True
+                    row_obj["status"] = "dormant"
+                    row_obj["alive"] = False
+                    if pr.get("bound_transcript_path"):
+                        row_obj["bound_transcript_path"] = str(pr.get("bound_transcript_path"))
+                    if pr.get("resume_binary"):
+                        row_obj["resume_binary"] = str(pr.get("resume_binary"))
                 if bound_sid:
                     row_obj["provider_session_id"] = bound_sid
                 if pr.get("state_since") is not None:
@@ -1946,6 +1954,53 @@ def _ensure_tmux_entity_ids(node_ip: str, full_name: str, block_type: str = "ter
         return "", ""
 
 
+def _driver_start_command(
+    *,
+    provider: str,
+    target: str,
+    env_prefix: str,
+    binary: str,
+    resume_id: str,
+    extra_args: list[str],
+    model: str,
+    permission_mode: str,
+    command: str | list[str] | None,
+) -> str:
+    """Build the tmux launch inner command via the unified ProviderDriver when available.
+
+    Falls back to ``""`` (caller keeps its legacy per-provider builder) when Slice-1
+    ``build_resume_argv`` is not present or raises.
+    """
+    if provider not in ("claude", "agy", "codex", "acp"):
+        return ""
+    try:
+        pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if pkg_parent not in sys.path:
+            sys.path.insert(0, pkg_parent)
+        from kore.providers.drivers import get_default_registry  # noqa: PLC0415
+        driver = get_default_registry().get(provider)
+        fn = getattr(driver, "build_resume_argv", None)
+        if not callable(fn):
+            return ""
+        kwargs = {
+            "session_id": resume_id,
+            "binary": binary,
+            "extra_args": list(extra_args or []),
+            "model": model,
+            "permission_mode": permission_mode,
+        }
+        try:
+            argv = fn(**kwargs)
+        except TypeError:
+            argv = fn(session_id=resume_id)
+        argv = [str(a) for a in (argv or []) if str(a)]
+        if not argv:
+            return ""
+        return f"cd {quote_path(target)} && {env_prefix}" + " ".join(shlex.quote(a) for a in argv)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def kore_start(
     node_ip: str,
     name: str,
@@ -2134,8 +2189,18 @@ def kore_start(
         env_prefix = "IS_SANDBOX=1 " if provider == "claude" else ""
         args_suffix = (" " + " ".join(shlex.quote(a) for a in clean_args)) if clean_args else ""
 
-        inner = ""
-        if provider == "claude":
+        inner = _driver_start_command(
+            provider=provider,
+            target=target,
+            env_prefix=env_prefix,
+            binary=clean_binary or (claude_path if provider == "claude" else ""),
+            resume_id=resume_id,
+            extra_args=clean_args,
+            model=clean_model,
+            permission_mode=(clean_rt_mode or clean_perm),
+            command=command,
+        )
+        if not inner and provider == "claude":
             bin_cmd = clean_binary or claude_path or "claude"
             eff_pm = clean_rt_mode or clean_perm
             pm_low = eff_pm.lower().replace("_", "-")
@@ -2159,13 +2224,13 @@ def kore_start(
             if resume_id:
                 inner += f" --resume {shlex.quote(resume_id)}"
             inner += args_suffix
-        elif provider == "agy":
+        elif not inner and provider == "agy":
             bin_cmd = clean_binary or "agy"
             inner = f"cd {quote_path(target)} && {env_prefix}{shlex.quote(bin_cmd)}"
             if resume_id:
                 inner += f" --resume {shlex.quote(resume_id)}"
             inner += args_suffix
-        elif provider == "codex":
+        elif not inner and provider == "codex":
             bin_cmd = clean_binary or "codex"
             inner = f"cd {quote_path(target)} && {env_prefix}{shlex.quote(bin_cmd)}"
             if resume_id:
@@ -2173,21 +2238,21 @@ def kore_start(
             if clean_model:
                 inner += f" --model {shlex.quote(clean_model)}"
             inner += args_suffix
-        elif provider == "acp":
+        elif not inner and provider == "acp":
             if clean_binary:
                 inner = f"cd {quote_path(target)} && {env_prefix}{shlex.quote(clean_binary)}{args_suffix}"
             elif clean_args:
                 inner = f"cd {quote_path(target)} && {env_prefix}" + " ".join(shlex.quote(a) for a in clean_args)
             else:
                 inner = f"cd {quote_path(target)} && {env_prefix}acp"
-        elif command:
+        elif not inner and command:
             if isinstance(command, (list, tuple)):
                 cmd_str = " ".join(shlex.quote(str(x)) for x in command if str(x))
             else:
                 cmd_str = str(command).strip()
             if cmd_str:
                 inner = f"cd {quote_path(target)} && {env_prefix}{cmd_str}"
-        elif clean_binary:
+        elif not inner and clean_binary:
             # Custom shell / CLI command
             inner = f"cd {quote_path(target)} && {env_prefix}{shlex.quote(clean_binary)}{args_suffix}"
 
@@ -2432,11 +2497,13 @@ def kore_read(node_ip: str, name: str, lines: int = 120) -> dict[str, Any]:
                     "error": str(pty_res.get("error") or f"pty read failed for {name!r}"),
                 }
             raw_text = str(pty_res.get("text") or "")
-            st = (
-                session_state(node_ip, name, raw_text)
-                if pty_res.get("status") == "running"
-                else "dead"
-            )
+            p_status = str(pty_res.get("status") or "").strip().lower()
+            if p_status == "dormant":
+                st = "dormant"
+            elif p_status == "running":
+                st = session_state(node_ip, name, raw_text)
+            else:
+                st = "dead"
             return {
                 "ok": True,
                 "name": name,
@@ -2508,7 +2575,14 @@ def kore_status(node_ip: str, name: str) -> dict[str, Any]:
                     if pn == name or (TMUX_PREFIX + pn) == name:
                         alive = bool(pr.get("alive")) if "alive" in pr else (pr.get("status") == "running")
                         prov = str(pr.get("detected_provider") or pr.get("provider") or "shell")
-                        if not alive:
+                        is_dormant = (
+                            str(pr.get("status") or "").strip().lower() == "dormant"
+                            or bool(pr.get("dormant"))
+                        )
+                        if is_dormant:
+                            alive = False
+                            st = "dormant"
+                        elif not alive:
                             st = "dead"
                         else:
                             reported_st = str(pr.get("state") or "").strip().lower()
@@ -2527,7 +2601,7 @@ def kore_status(node_ip: str, name: str) -> dict[str, Any]:
                                     st = reported_st
                             else:
                                 st = reported_st if reported_st in ("busy", "waiting", "idle") else "idle"
-                        return {
+                        st_row = {
                             "ok": True,
                             "name": name,
                             "tmux": False,
@@ -2538,6 +2612,17 @@ def kore_status(node_ip: str, name: str) -> dict[str, Any]:
                             "exit_code": pr.get("exit_code"),
                             "state": st,
                         }
+                        if is_dormant:
+                            st_row.update({
+                                "dormant": True,
+                                "status": "dormant",
+                                "bound_session_id": str(pr.get("bound_session_id") or ""),
+                                "bound_transcript_path": str(pr.get("bound_transcript_path") or ""),
+                                "cwd": str(pr.get("cwd") or pr.get("live_cwd") or ""),
+                                "first_prompt": str(pr.get("first_prompt") or ""),
+                                "generated_title": str(pr.get("generated_title") or ""),
+                            })
+                        return st_row
         except Exception:  # noqa: BLE001
             pass
         return {"ok": True, "name": name, "tmux": False, "claude": False, "state": "dead"}

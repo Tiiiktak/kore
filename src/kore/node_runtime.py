@@ -124,6 +124,32 @@ def _pty_sock_exists() -> bool:
     return os.path.exists(default_pty_socket_path(runtime_dir()))
 
 
+def _pty_daemon_reloading(*, max_age_s: float = 15.0) -> bool:
+    """Return True while a daemon reload marker is fresh (< max_age_s)."""
+    try:
+        marker = os.path.join(pty_runtime_dir(runtime_dir()), "daemon.reloading")
+        st = os.stat(marker)
+    except OSError:
+        return False
+    try:
+        return (time.time() - float(st.st_mtime)) < float(max_age_s)
+    except (TypeError, ValueError):
+        return False
+
+
+def _pty_daemon_alive_on_host() -> bool:
+    """Authoritative lock/pidfile probe via Slice-2 native_pty helper when available."""
+    try:
+        from kore.backends import native_pty as _npty  # noqa: PLC0415
+        probe = getattr(_npty, "_probe_existing_daemon", None)
+        if callable(probe):
+            alive, _pid, _reason = probe(pty_runtime_dir(runtime_dir()))
+            return bool(alive)
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
 def _pty_client(*, auto_start: bool = False) -> NativePtyClient:
     """Create a NativePtyClient defaulting to `auto_start=False` for all non-create ops."""
     local_ip = detect_local_node_ip()
@@ -319,12 +345,13 @@ def inspect_pty_session(
     if not isinstance(info, dict) or not info:
         return None
     status = str(info.get("status") or "running").strip().lower()
-    if status not in ("running", "alive", "active", ""):
+    is_dormant = status == "dormant" or bool(info.get("dormant"))
+    if status not in ("running", "alive", "active", "", "dormant") and not is_dormant:
         return None
 
     name = str(info.get("name") or session).strip()
-    root_pid = _safe_int(info.get("pid") or info.get("root_pid") or 0)
-    fg_pid = _safe_int(info.get("fg_pid") or 0) or root_pid
+    root_pid = 0 if is_dormant else _safe_int(info.get("pid") or info.get("root_pid") or 0)
+    fg_pid = 0 if is_dormant else (_safe_int(info.get("fg_pid") or 0) or root_pid)
     desc_pids, desc_cmds = (
         collect_descendant_processes(root_pid, proc_root=proc_root, children_map=children_map)
         if root_pid > 0
@@ -336,8 +363,8 @@ def inspect_pty_session(
     live_cwd = str(
         info.get("live_cwd")
         or info.get("resolved_cwd")
-        or _read_proc_cwd_safe(fg_pid, proc_root)
-        or _read_proc_cwd_safe(root_pid, proc_root)
+        or ("" if is_dormant else _read_proc_cwd_safe(fg_pid, proc_root))
+        or ("" if is_dormant else _read_proc_cwd_safe(root_pid, proc_root))
         or info.get("cwd")
         or ""
     ).strip()
@@ -348,7 +375,9 @@ def inspect_pty_session(
         elif root_pid and root_pid in desc_cmds:
             fg_proc = normalize_fg_process(desc_cmds[root_pid])
         else:
-            fg_proc = str(info.get("provider") or "shell").strip()
+            fg_proc = str(
+                info.get("detected_provider") or info.get("provider") or "shell"
+            ).strip()
 
     return TerminalProcessSnapshot(
         session=name,
@@ -1376,12 +1405,19 @@ def chat_handoff_to_terminal(params: dict[str, Any]) -> dict[str, Any]:
 
 def pty_list(_params: dict[str, Any] | None = None) -> dict[str, Any]:
     if not _pty_sock_exists():
+        # During a PtyDaemon reload (socket briefly unlinked while the owner flips over),
+        # report a transient error instead of an empty `ok=True` roster, so upper layers
+        # (BackendRouter.RuntimeRouteCache, roster) never cache "no sessions" across reload.
+        if _pty_daemon_reloading() or _pty_daemon_alive_on_host():
+            return {"ok": False, "sessions": [], "error": "daemon_reloading"}
         return {"ok": True, "sessions": []}
     try:
         client = _pty_client(auto_start=False)
         rows = client.list_sessions()
         return {"ok": True, "sessions": rows}
     except Exception as exc:  # noqa: BLE001
+        if _pty_daemon_reloading():
+            return {"ok": False, "sessions": [], "error": "daemon_reloading"}
         return {"ok": False, "sessions": [], "error": f"{type(exc).__name__}: {exc}"}
 
 
@@ -1394,6 +1430,134 @@ def pty_has(session: str) -> bool:
         return bool(info)
     except Exception:  # noqa: BLE001
         return False
+
+
+_DORMANT_PASSTHROUGH_FIELDS = (
+    "status",
+    "dormant",
+    "bound_session_id",
+    "bound_transcript_path",
+    "binding_confidence",
+    "detected_provider",
+    "provider",
+    "first_prompt",
+    "generated_title",
+    "title_source",
+    "fg_process",
+    "fg_pid",
+    "cwd",
+    "live_cwd",
+    "resolved_cwd",
+    "role",
+    "provider_session_id",
+    "has_transcript",
+    "chat_capable",
+    "entity_id",
+    "block_id",
+    "block_type",
+    "title",
+    "resume_binary",
+)
+
+
+def pty_wake(params: dict[str, Any]) -> dict[str, Any]:
+    """Wake a dormant native-pty session (persisted VtStore checkpoint -> resumed PTY)."""
+    session = str(params.get("session") or params.get("name") or "").strip()
+    if not session:
+        return {"ok": False, "error": "session required"}
+    if not _pty_sock_exists():
+        if _pty_daemon_reloading() or _pty_daemon_alive_on_host():
+            return {"ok": False, "error": "daemon_reloading", "session": session}
+        return {"ok": False, "error": f"session {session!r} not found", "session": session}
+    payload: dict[str, Any] = {"session": session, "name": session}
+    for k in ("command", "cwd", "provider", "resume_id", "auto_wake", "cols", "rows"):
+        if params.get(k) is not None:
+            payload[k] = params[k]
+    try:
+        client = _pty_client(auto_start=False)
+        wake_fn = getattr(client, "wake", None)
+        if callable(wake_fn):
+            kw: dict[str, Any] = {}
+            if params.get("command") is not None:
+                kw["command"] = params["command"]
+            for k in ("cwd", "provider", "resume_id", "auto_wake", "cols", "rows"):
+                if params.get(k) is not None:
+                    kw[k] = params[k]
+            try:
+                res = wake_fn(session, **kw)
+            except TypeError:
+                res = wake_fn(session)
+            return res if isinstance(res, dict) else {"ok": True, "session": session, "result": res}
+        return _pty_daemon_rpc("wake", payload)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "session": session}
+
+
+def pty_reload(params: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Reload the local PtyDaemon with zero dropped shims/sessions."""
+    p = params or {}
+    timeout = max(1.0, float(p.get("timeout") or 10.0))
+    try:
+        client = _pty_client(auto_start=False)
+        reload_fn = getattr(client, "reload", None)
+        if callable(reload_fn):
+            try:
+                res = reload_fn(timeout=timeout)
+            except TypeError:
+                res = reload_fn()
+            return res if isinstance(res, dict) else {"ok": True, "reloading": True}
+        return _pty_daemon_rpc("reload", {"timeout": timeout}, timeout=timeout)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+_BINDING_FIELDS = (
+    "detected_provider",
+    "provider",
+    "bound_session_id",
+    "provider_session_id",
+    "bound_transcript_path",
+    "binding_confidence",
+    "binding_source",
+    "binding_verified",
+    "first_prompt",
+    "generated_title",
+    "title_source",
+    "fg_process",
+    "resume_binary",
+    "resume_argv",
+    "cwd",
+    "live_cwd",
+    "title",
+)
+
+
+def pty_update_binding(params: dict[str, Any]) -> dict[str, Any]:
+    """Persist SessionBinder results onto the local PtyDaemon session/VtStore checkpoint."""
+    session = str(params.get("session") or params.get("name") or "").strip()
+    if not session:
+        return {"ok": False, "error": "session required"}
+    if not _pty_sock_exists():
+        if _pty_daemon_reloading() or _pty_daemon_alive_on_host():
+            return {"ok": False, "error": "daemon_reloading", "session": session}
+        return {"ok": False, "error": "native-pty daemon not running", "session": session}
+    payload: dict[str, Any] = {"session": session, "name": session}
+    for k in _BINDING_FIELDS:
+        if params.get(k) is not None:
+            payload[k] = params[k]
+    try:
+        client = _pty_client(auto_start=False)
+        upd_fn = getattr(client, "update_binding", None)
+        if callable(upd_fn):
+            kw = {k: v for k, v in payload.items() if k not in ("session", "name")}
+            try:
+                res = upd_fn(session, **kw)
+            except TypeError:
+                res = upd_fn(session, kw)
+            return res if isinstance(res, dict) else {"ok": True, "session": session}
+        return _pty_daemon_rpc("update_binding", payload)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "session": session}
 
 
 def pty_info(params: dict[str, Any]) -> dict[str, Any]:
@@ -1858,6 +2022,8 @@ def list_bound_terminals(params: dict[str, Any] | None = None) -> dict[str, Any]
         if cached:
             return cached
         if s.runtime == "native-pty":
+            if _safe_int(s.root_pid or 0) <= 0:
+                return ""
             rd = pty_read({"session": s.session, "lines": 60, "ansi": False})
             return str(rd.get("text") or "") if isinstance(rd, dict) and rd.get("ok") else ""
         return capture_pane_screen(s.session, s.pane_id, lines=60)
@@ -1947,37 +2113,71 @@ def list_all_extra_sessions(_params: dict[str, Any] | None = None) -> dict[str, 
                 continue
             row = dict(pr)
             pname = str(row.get("name") or "").strip()
+            is_dormant = (
+                str(row.get("status") or "").strip().lower() == "dormant"
+                or bool(row.get("dormant"))
+            )
+            if is_dormant:
+                row["status"] = "dormant"
+                row["dormant"] = True
+                row["state"] = "dormant"
+                row["alive"] = False
+                for k in _DORMANT_PASSTHROUGH_FIELDS:
+                    if k in pr and pr.get(k) is not None:
+                        row[k] = pr[k]
             info = by_pty_name.get(pname)
             if isinstance(info, dict):
-                row["live_cwd"] = str(info.get("live_cwd") or row.get("resolved_cwd") or row.get("cwd") or "")
-                row["resolved_cwd"] = row["live_cwd"]
-                row["fg_pid"] = info.get("fg_pid") or None
-                row["fg_process"] = str(info.get("fg_process") or "")
-                det_prov = str(info.get("detected_provider") or "shell")
-                row["detected_provider"] = det_prov
-                row["provider"] = det_prov
-                bsid = str(info.get("bound_session_id") or "")
-                row["bound_session_id"] = bsid
-                row["provider_session_id"] = bsid
-                row["bound_transcript_path"] = str(info.get("bound_transcript_path") or "")
-                row["binding_confidence"] = str(info.get("binding_confidence") or "none")
-                row["binding_source"] = str(info.get("binding_source") or "unbound")
-                row["binding_verified"] = bool(info.get("binding_verified", False))
-                row["first_prompt"] = str(info.get("first_prompt") or "")
-                row["generated_title"] = str(info.get("generated_title") or "")
-                row["title_source"] = str(info.get("title_source") or "cwd")
-                row["has_transcript"] = bool(info.get("has_transcript", False))
-                row["chat_capable"] = bool(info.get("chat_capable", False))
-                row["state"] = str(info.get("state") or "idle")
-                if info.get("state_since") is not None:
-                    row["state_since"] = info["state_since"]
-                if info.get("state_detail"):
-                    row["state_detail"] = info["state_detail"]
+                if is_dormant:
+                    # Daemon checkpoint metadata is authoritative for dormant sessions;
+                    # only fill gaps from SessionBinder (no live screen/proc to probe).
+                    for k in (
+                        "live_cwd", "resolved_cwd", "fg_pid", "fg_process",
+                        "detected_provider", "provider", "bound_session_id",
+                        "provider_session_id", "bound_transcript_path",
+                        "binding_confidence", "binding_source", "binding_verified",
+                        "first_prompt", "generated_title", "title_source",
+                        "has_transcript", "chat_capable",
+                    ):
+                        v = info.get(k)
+                        if v not in (None, "") and not row.get(k):
+                            row[k] = v
+                    row["status"] = "dormant"
+                    row["dormant"] = True
+                    row["state"] = "dormant"
+                    row["alive"] = False
+                    row.setdefault("live_cwd", row.get("resolved_cwd") or row.get("cwd") or "")
+                    row.setdefault("resolved_cwd", row["live_cwd"])
+                else:
+                    row["live_cwd"] = str(info.get("live_cwd") or row.get("resolved_cwd") or row.get("cwd") or "")
+                    row["resolved_cwd"] = row["live_cwd"]
+                    row["fg_pid"] = info.get("fg_pid") or None
+                    row["fg_process"] = str(info.get("fg_process") or "")
+                    det_prov = str(info.get("detected_provider") or "shell")
+                    row["detected_provider"] = det_prov
+                    row["provider"] = det_prov
+                    bsid = str(info.get("bound_session_id") or "")
+                    row["bound_session_id"] = bsid
+                    row["provider_session_id"] = bsid
+                    row["bound_transcript_path"] = str(info.get("bound_transcript_path") or "")
+                    row["binding_confidence"] = str(info.get("binding_confidence") or "none")
+                    row["binding_source"] = str(info.get("binding_source") or "unbound")
+                    row["binding_verified"] = bool(info.get("binding_verified", False))
+                    row["first_prompt"] = str(info.get("first_prompt") or "")
+                    row["generated_title"] = str(info.get("generated_title") or "")
+                    row["title_source"] = str(info.get("title_source") or "cwd")
+                    row["has_transcript"] = bool(info.get("has_transcript", False))
+                    row["chat_capable"] = bool(info.get("chat_capable", False))
+                    row["state"] = str(info.get("state") or "idle")
+                    if info.get("state_since") is not None:
+                        row["state_since"] = info["state_since"]
+                    if info.get("state_detail"):
+                        row["state_detail"] = info["state_detail"]
             else:
                 prov = str(row.get("provider") or "shell")
                 lcwd = str(row.get("live_cwd") or row.get("resolved_cwd") or row.get("cwd") or "")
                 gen_title, title_src = resolve_display_title(cwd=lcwd, session_name=pname)
                 row.setdefault("live_cwd", lcwd)
+                row.setdefault("resolved_cwd", lcwd)
                 row.setdefault("fg_pid", None)
                 row.setdefault("fg_process", str(row.get("fg_process") or prov))
                 row.setdefault("detected_provider", prov)
@@ -1992,6 +2192,11 @@ def list_all_extra_sessions(_params: dict[str, Any] | None = None) -> dict[str, 
                 row.setdefault("title_source", title_src)
                 row.setdefault("has_transcript", False)
                 row.setdefault("chat_capable", prov in ("claude", "codex", "agy", "acp"))
+                if is_dormant:
+                    row["status"] = "dormant"
+                    row["dormant"] = True
+                    row["state"] = "dormant"
+                    row["alive"] = False
             enriched_pty.append(row)
 
     return {
@@ -2144,15 +2349,23 @@ def tunnel_close(params: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
-def _pty_daemon_rpc(op: str, payload: dict[str, Any]) -> dict[str, Any]:
+def _pty_daemon_rpc(
+    op: str, payload: dict[str, Any], *, timeout: float = 5.0
+) -> dict[str, Any]:
     """Direct bridge to PtyDaemon ops (`own_block`, `close`, `undo_close`, `events_since`)."""
     if not _pty_sock_exists():
+        if _pty_daemon_reloading() or _pty_daemon_alive_on_host():
+            return {"ok": False, "error": "daemon_reloading"}
         return {"ok": False, "error": "native-pty daemon not running"}
     try:
         client = _pty_client(auto_start=False)
         rpc_fn = getattr(client, "_rpc", None)
         if callable(rpc_fn):
-            res = rpc_fn({"op": op, **payload})
+            req = {"op": op, **payload}
+            try:
+                res = rpc_fn(req, timeout=timeout)
+            except TypeError:
+                res = rpc_fn(req)
             return res if isinstance(res, dict) else {"ok": True, "result": res}
         return {"ok": False, "error": f"NativePtyClient does not support op {op!r}"}
     except Exception as exc:  # noqa: BLE001
@@ -2441,6 +2654,9 @@ _DISPATCH_TABLE = {
     "pty_promote": pty_promote,
     "pty_kill": pty_kill,
     "pty_kill_many": pty_kill_many,
+    "pty_wake": pty_wake,
+    "pty_reload": pty_reload,
+    "pty_update_binding": pty_update_binding,
     "pty_close": pty_close,
     "pty_own_block": pty_own_block,
     "pty_undo_close": pty_undo_close,
