@@ -2166,6 +2166,105 @@ def _child_preexec() -> None:
         pass
 
 
+class PtyDaemonAlreadyRunningError(RuntimeError):
+    """Raised when another PtyDaemon already owns runtime_dir/daemon.lock."""
+
+
+class PtyDaemonBusyError(TimeoutError):
+    """Raised when an existing live PtyDaemon is busy/unresponsive to ping."""
+
+
+def _read_pidfile_int(path: str) -> int | None:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read(64).strip().splitlines()
+        if not raw:
+            return None
+        pid = int(raw[0].strip())
+        return pid if pid > 1 else None
+    except (OSError, ValueError):
+        return None
+
+
+def _is_live_pty_daemon_pid(pid: int) -> bool:
+    """Return True if ``pid`` is a live, non-zombie ``native_pty.py --daemon`` process."""
+    if not isinstance(pid, int) or pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    stat_path = f"/proc/{pid}/stat"
+    try:
+        with open(stat_path, "r", encoding="utf-8", errors="replace") as fh:
+            stat_txt = fh.read()
+        rparen = stat_txt.rfind(")")
+        if rparen != -1:
+            fields = stat_txt[rparen + 1 :].split()
+            if fields and fields[0] == "Z":
+                return False
+    except OSError:
+        pass
+    cmdline_path = f"/proc/{pid}/cmdline"
+    try:
+        with open(cmdline_path, "rb") as fh:
+            raw_cmd = fh.read(4096)
+        if raw_cmd:
+            argv = [part.decode("utf-8", errors="replace") for part in raw_cmd.split(b"\x00") if part]
+            joined = " ".join(argv)
+            if "native_pty" not in joined or "--daemon" not in argv:
+                return False
+    except OSError:
+        pass
+    return True
+
+
+def _probe_existing_daemon(runtime_dir: str) -> tuple[bool, int | None, str]:
+    """Authoritatively detect whether a live PtyDaemon already owns ``runtime_dir``.
+
+    Checks:
+      1. Kernel-enforced persistent ``flock`` on ``daemon.lock`` (held for the entire
+         lifetime of PtyDaemon and released automatically by the kernel on exit/SIGKILL).
+      2. Fallback ``daemon.pid`` check for backward compatibility with pre-upgrade daemons
+         that did not yet hold a persistent ``daemon.lock``.
+    """
+    lock_path = os.path.join(runtime_dir, "daemon.lock")
+    pid_path = os.path.join(runtime_dir, "daemon.pid")
+    if os.path.exists(lock_path):
+        fd: int | None = None
+        try:
+            flags = os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
+            fd = os.open(lock_path, flags)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                    holder = _read_pidfile_int(lock_path) or _read_pidfile_int(pid_path)
+                    return True, holder, "flock"
+                raise
+            else:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    pid = _read_pidfile_int(pid_path)
+    if pid is not None and _is_live_pty_daemon_pid(pid):
+        return True, pid, "pidfile"
+    return False, None, "none"
+
+
 class PtyDaemon:
     """Independent per-node PTY daemon multiplexed by selectors.DefaultSelector."""
 
@@ -2185,7 +2284,10 @@ class PtyDaemon:
         self.socket_path = default_pty_socket_path(runtime_dir)
         self.runtime_dir = os.path.dirname(self.socket_path)
         self.pid_path = os.path.join(self.runtime_dir, "daemon.pid")
+        self.lock_path = os.path.join(self.runtime_dir, "daemon.lock")
         self.sessions_dir = os.path.join(self.runtime_dir, "sessions")
+        self._lock_fd: int | None = None
+        self._owns_daemon_lock: bool = False
         if len(self.socket_path.encode("utf-8")) > MAX_UNIX_SOCK_PATH:
             raise ValueError(
                 f"Unix socket path too long ({len(self.socket_path)} bytes > {MAX_UNIX_SOCK_PATH}): "
@@ -2604,8 +2706,84 @@ class PtyDaemon:
         # 4. Evict expired blobs
         self.blobs.evict_expired(now_wall)
 
-    def _bind_socket(self) -> None:
+    def _acquire_daemon_lock(self) -> None:
+        """Acquire a process-lifetime exclusive flock on ``daemon.lock``.
+
+        Guarantees that a second PtyDaemon can NEVER unlink or hijack a live daemon's
+        ``daemon.sock``. The FD is marked O_CLOEXEC so forked PTY child shells never
+        inherit the lock; the kernel releases it automatically even on SIGKILL.
+        """
+        if self._owns_daemon_lock and self._lock_fd is not None:
+            return
         self._prepare_runtime_dir()
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(self.lock_path, flags, 0o600)
+        try:
+            try:
+                os.set_inheritable(fd, False)
+            except OSError:
+                pass
+            try:
+                os.chmod(self.lock_path, 0o600)
+            except OSError:
+                pass
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                    holder = _read_pidfile_int(self.lock_path) or _read_pidfile_int(self.pid_path)
+                    raise PtyDaemonAlreadyRunningError(
+                        f"PtyDaemon already running for {self.runtime_dir} (lock held by pid={holder})"
+                    ) from exc
+                raise
+
+            # Backward-compat guard: refuse to hijack a live pre-upgrade PtyDaemon that
+            # wrote daemon.pid before persistent flock support existed.
+            existing_pid = _read_pidfile_int(self.pid_path)
+            if (
+                existing_pid is not None
+                and existing_pid != os.getpid()
+                and _is_live_pty_daemon_pid(existing_pid)
+            ):
+                raise PtyDaemonAlreadyRunningError(
+                    f"PtyDaemon already running for {self.runtime_dir} (live pidfile pid={existing_pid})"
+                )
+
+            try:
+                os.ftruncate(fd, 0)
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, f"{os.getpid()}\n".encode("utf-8"))
+            except OSError:
+                pass
+            self._lock_fd = fd
+            self._owns_daemon_lock = True
+        except BaseException:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+
+    def _release_daemon_lock(self) -> None:
+        fd = self._lock_fd
+        self._lock_fd = None
+        self._owns_daemon_lock = False
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def _bind_socket(self) -> None:
+        self._acquire_daemon_lock()
         if os.path.exists(self.socket_path):
             try:
                 os.unlink(self.socket_path)
@@ -2719,12 +2897,18 @@ class PtyDaemon:
             self._selector.close()
         except Exception:  # noqa: BLE001
             pass
-        for path in (self.socket_path, self.pid_path):
-            try:
-                if os.path.exists(path):
-                    os.unlink(path)
-            except OSError:
-                pass
+        if self._owns_daemon_lock:
+            for path in (self.socket_path, self.pid_path):
+                try:
+                    if path == self.pid_path:
+                        recorded = _read_pidfile_int(path)
+                        if recorded is not None and recorded != os.getpid():
+                            continue
+                    if os.path.exists(path):
+                        os.unlink(path)
+                except OSError:
+                    pass
+        self._release_daemon_lock()
 
     # ------------------------------------------------------------------ selector helpers & backpressure
 
@@ -4390,7 +4574,15 @@ def run_daemon(
         resize_lease_ttl=resize_lease_ttl,
         state_dir=state_dir,
     )
-    daemon.serve_forever()
+    try:
+        daemon.serve_forever()
+    except PtyDaemonAlreadyRunningError as exc:
+        try:
+            sys.stderr.write(f"[native_pty] {exc}; refusing to split-brain\n")
+            sys.stderr.flush()
+        except OSError:
+            pass
+        return 0
     return 0
 
 
@@ -4566,6 +4758,10 @@ class NativePtyClient:
     def lock_path(self) -> str:
         return os.path.join(self.runtime_dir, "daemon.lock")
 
+    @property
+    def spawn_lock_path(self) -> str:
+        return os.path.join(self.runtime_dir, "daemon.spawn.lock")
+
     def _raw_rpc(self, req: dict[str, Any], timeout: float = 5.0) -> dict[str, Any]:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(timeout)
@@ -4608,24 +4804,62 @@ class NativePtyClient:
             return False
 
     def ensure_daemon(self) -> dict[str, Any]:
-        """Ensure the detached PtyDaemon is running for this runtime_dir."""
+        """Ensure the detached PtyDaemon is running for this runtime_dir.
+
+        Split-brain safety: NEVER unlinks ``daemon.sock`` or spawns a second daemon
+        when ``daemon.lock`` (persistent flock) or ``daemon.pid`` indicates an existing
+        PtyDaemon process is still alive. Under high host load, retries ``ping`` with
+        backoff and raises ``PtyDaemonBusyError`` if still unresponsive.
+        """
         try:
-            res = self.ping(timeout=1.0)
+            res = self.ping(timeout=1.5)
             if res.get("ok"):
                 return res
         except Exception:  # noqa: BLE001
             pass
 
         os.makedirs(self.runtime_dir, mode=0o700, exist_ok=True)
-        with open(self.lock_path, "w", encoding="utf-8") as lock_f:
+        with open(self.spawn_lock_path, "a+", encoding="utf-8") as lock_f:
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
             try:
                 try:
-                    res = self.ping(timeout=1.0)
+                    res = self.ping(timeout=1.5)
                     if res.get("ok"):
                         return res
                 except Exception:  # noqa: BLE001
                     pass
+
+                # Authoritative liveness check BEFORE touching daemon.sock!
+                alive, existing_pid, reason = _probe_existing_daemon(self.runtime_dir)
+                if alive:
+                    busy_budget = max(0.5, float(self.daemon_timeout))
+                    busy_deadline = time.monotonic() + busy_budget
+                    attempt = 0
+                    last_err = ""
+                    while time.monotonic() < busy_deadline:
+                        attempt += 1
+                        remaining = busy_deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        ping_t = min(remaining, min(4.0, 1.5 + 0.5 * attempt))
+                        try:
+                            res = self.ping(timeout=max(0.2, ping_t))
+                            if res.get("ok"):
+                                return res
+                        except Exception as exc:  # noqa: BLE001
+                            last_err = f"{type(exc).__name__}: {exc}"
+                        alive, existing_pid, reason = _probe_existing_daemon(self.runtime_dir)
+                        if not alive:
+                            break
+                        sleep_s = min(0.5, max(0.05, busy_deadline - time.monotonic()))
+                        if sleep_s > 0:
+                            time.sleep(sleep_s)
+                    if alive:
+                        raise PtyDaemonBusyError(
+                            f"PtyDaemon pid={existing_pid} ({reason}) is still alive at "
+                            f"{self.socket_path} but unresponsive after {busy_budget:.1f}s "
+                            f"(last_err={last_err!r}); refusing to unlink socket / split-brain"
+                        )
 
                 if os.path.exists(self.socket_path):
                     try:
@@ -4663,7 +4897,7 @@ class NativePtyClient:
                 last_err = ""
                 while time.monotonic() < deadline:
                     try:
-                        res = self.ping(timeout=0.5)
+                        res = self.ping(timeout=1.0)
                         if res.get("ok"):
                             return res
                     except Exception as exc:  # noqa: BLE001
@@ -5100,7 +5334,7 @@ class NativePtyClient:
             raise
 
     def shutdown(self, *, kill_sessions: bool = True) -> bool:
-        if not self.is_running():
+        if not os.path.exists(self.socket_path):
             return False
         try:
             res = self._raw_rpc(
@@ -5108,7 +5342,7 @@ class NativePtyClient:
             )
             return bool(res.get("ok"))
         except OSError:
-            return True
+            return False
 
 
 # ===================================================================== NativePtyBackend

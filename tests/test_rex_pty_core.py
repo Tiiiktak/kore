@@ -39,6 +39,9 @@ from kore.backends.native_pty import (
     NativePtyClient,
     NativePtyTap,
     PtyDaemon,
+    PtyDaemonAlreadyRunningError,
+    PtyDaemonBusyError,
+    _probe_existing_daemon,
     build_systemd_scope_command,
     default_entity_registry_path,
     default_pty_socket_path,
@@ -547,6 +550,12 @@ class TestLivePtyDaemonRexFeatures(unittest.TestCase):
         self.backend = NativePtyBackend(client=self.client)
 
     def tearDown(self) -> None:
+        pid_before: int | None = None
+        try:
+            with open(self.client.pid_path, "r", encoding="utf-8") as fh:
+                pid_before = int(fh.read().strip())
+        except (OSError, ValueError):
+            pid_before = None
         try:
             self.client.shutdown(kill_sessions=True)
         except Exception:  # noqa: BLE001
@@ -554,6 +563,17 @@ class TestLivePtyDaemonRexFeatures(unittest.TestCase):
         deadline = time.monotonic() + 3.0
         while self.client.is_running() and time.monotonic() < deadline:
             time.sleep(0.05)
+        if pid_before is not None and _pid_alive(pid_before):
+            for sig in (15, 9):
+                try:
+                    os.kill(pid_before, sig)
+                except OSError:
+                    break
+                dl2 = time.monotonic() + 1.0
+                while _pid_alive(pid_before) and time.monotonic() < dl2:
+                    time.sleep(0.03)
+                if not _pid_alive(pid_before):
+                    break
         self._td.cleanup()
 
     def test_in_process_tap_64_streams_and_seq_gap_rex07(self) -> None:
@@ -1523,6 +1543,116 @@ class TestLivePtyDaemonRexFeatures(unittest.TestCase):
             stop_ev.set()
             srv.close()
             th.join(timeout=2.0)
+
+    def test_persistent_daemon_lock_prevents_second_daemon_split_brain(self) -> None:
+        # 1. Start primary daemon + live session
+        meta = self.backend.create(
+            SessionSpec(
+                name="lock1",
+                cwd=self._td.name,
+                provider="shell",
+                runtime="native-pty",
+                command=["/bin/bash", "--noprofile", "--norc"],
+            )
+        )
+        self.assertTrue(meta.pid and _pid_alive(meta.pid))
+        orig_sock_ino = os.stat(self.client.socket_path).st_ino
+        with open(self.client.pid_path, "r", encoding="utf-8") as fh:
+            orig_daemon_pid = int(fh.read().strip())
+
+        # Persistent flock MUST be actively held by the live PtyDaemon!
+        alive, holder_pid, reason = _probe_existing_daemon(self.client.runtime_dir)
+        self.assertTrue(alive)
+        self.assertEqual(reason, "flock")
+        self.assertEqual(holder_pid, orig_daemon_pid)
+
+        # 2. Attempting to bind a second PtyDaemon on the SAME runtime_dir MUST fail
+        #    with PtyDaemonAlreadyRunningError and MUST NOT unlink daemon.sock or daemon.pid!
+        dup = PtyDaemon(runtime_dir=self.rdir, state_dir=self.sdir, node_ip="127.0.0.1")
+        with self.assertRaises(PtyDaemonAlreadyRunningError):
+            dup.serve_forever()
+
+        # Verify socket inode, daemon.pid, and live session are 100% intact!
+        self.assertEqual(os.stat(self.client.socket_path).st_ino, orig_sock_ino)
+        with open(self.client.pid_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(int(fh.read().strip()), orig_daemon_pid)
+        self.backend.write_atomic("kore-lock1", b"echo LOCK_SURVIVED_OK", submit=True)
+        time.sleep(0.25)
+        tail = self.backend.read_tail("kore-lock1", lines=20)
+        self.assertIn("LOCK_SURVIVED_OK", tail.get("text", ""))
+
+    def test_ensure_daemon_never_unlinks_or_spawns_when_live_daemon_ping_times_out(self) -> None:
+        # Start live daemon
+        res = self.client.ensure_daemon()
+        self.assertTrue(res.get("ok"))
+        orig_sock_ino = os.stat(self.client.socket_path).st_ino
+        with open(self.client.pid_path, "r", encoding="utf-8") as fh:
+            orig_pid = int(fh.read().strip())
+
+        # Case A: ping fails consistently (simulating busy CPU spike) -> MUST raise PtyDaemonBusyError,
+        # NEVER unlink daemon.sock, and NEVER call subprocess.Popen!
+        busy_cli = NativePtyClient(
+            runtime_dir=self.rdir, state_dir=self.sdir, node_ip="127.0.0.1", daemon_timeout=0.8
+        )
+        with (
+            mock.patch.object(busy_cli, "ping", side_effect=socket.timeout("busy")),
+            mock.patch("kore.backends.native_pty.subprocess.Popen") as mock_popen,
+        ):
+            with self.assertRaises(PtyDaemonBusyError):
+                busy_cli.ensure_daemon()
+            mock_popen.assert_not_called()
+        self.assertEqual(os.stat(self.client.socket_path).st_ino, orig_sock_ino)
+        with open(self.client.pid_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(int(fh.read().strip()), orig_pid)
+
+        # Case B: ping times out three times then recovers on retry -> returns ok without spawning!
+        real_ping = busy_cli.ping
+        calls = {"n": 0}
+
+        def flaky_ping(timeout: float = 2.0) -> dict[str, Any]:
+            calls["n"] += 1
+            if calls["n"] <= 3:
+                raise socket.timeout("transient load spike")
+            return real_ping(timeout=timeout)
+
+        with (
+            mock.patch.object(busy_cli, "ping", side_effect=flaky_ping),
+            mock.patch("kore.backends.native_pty.subprocess.Popen") as mock_popen,
+        ):
+            recovered = busy_cli.ensure_daemon()
+            self.assertTrue(recovered.get("ok"))
+            mock_popen.assert_not_called()
+        self.assertEqual(os.stat(self.client.socket_path).st_ino, orig_sock_ino)
+
+    def test_daemon_lock_not_inherited_by_pty_child_shell(self) -> None:
+        # Spawn a PTY child shell, then shut down daemon with kill_sessions=False so the child
+        # outlives the daemon briefly; daemon.lock MUST immediately unlock (O_CLOEXEC!).
+        meta = self.backend.create(
+            SessionSpec(
+                name="cloexec1",
+                cwd=self._td.name,
+                provider="shell",
+                runtime="native-pty",
+                command=["/bin/sh", "-c", "sleep 20"],
+            )
+        )
+        child_pid = meta.pid
+        assert child_pid is not None
+        try:
+            self.assertTrue(self.client.shutdown(kill_sessions=False))
+            dl = time.monotonic() + 3.0
+            while time.monotonic() < dl:
+                alive, _, _ = _probe_existing_daemon(self.client.runtime_dir)
+                if not alive:
+                    break
+                time.sleep(0.05)
+            alive, _, reason = _probe_existing_daemon(self.client.runtime_dir)
+            self.assertFalse(alive, f"lock leaked to child process! reason={reason}")
+        finally:
+            try:
+                os.kill(child_pid, 9)
+            except OSError:
+                pass
 
 
 class TestBackendRouterWiring(unittest.TestCase):

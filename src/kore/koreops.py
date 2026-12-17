@@ -6787,6 +6787,13 @@ def tap_stream(node_ip: str, name: str, *, window: int | None = None, pane: int 
         return 2
     except (_TapStop, KeyboardInterrupt):
         return 0
+    finally:
+        # Restore default SIGTERM before interpreter/threading._shutdown() runs, so a
+        # late SIGTERM during process teardown never raises `_TapStop` into stderr.
+        try:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        except (ValueError, OSError):
+            pass
 
 
 def validate_local_upload_path(dest_dir: str, filename: str = "", *, check_realpath: bool = True) -> str:
