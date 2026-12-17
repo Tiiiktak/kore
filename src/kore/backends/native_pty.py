@@ -105,6 +105,7 @@ from kore.backends.shim_client import (
     discover_live_shims,
     ensure_shim_binary,
     kill_shim_socket,
+    probe_shim_meta,
     spawn_shim,
 )
 from kore.protocols.binary_wire import (
@@ -3525,6 +3526,17 @@ class PtyDaemon:
         checkpoints = self.vt_store.load_all()
         ckpt_by_name: dict[str, VtCheckpoint] = {c.name: c for c in checkpoints}
         ckpt_by_sock: dict[str, VtCheckpoint] = {c.shim_sock: c for c in checkpoints if c.shim_sock}
+        discovered_socks: set[str] = {
+            str(s.get("sock_path") or "") for s in live_shims if s.get("sock_path")
+        }
+        for ckpt in checkpoints:
+            sp = str(ckpt.shim_sock or "")
+            if not sp or sp in discovered_socks:
+                continue
+            discovered_socks.add(sp)
+            info = probe_shim_meta(sp, timeout=0.6)
+            if info is not None:
+                live_shims.append(info)
         recovered_names: set[str] = set()
 
         # 1. Re-attach every live shim, hydrate VT from VtStore, and replay missed byte delta
@@ -3541,13 +3553,20 @@ class PtyDaemon:
                 continue
 
             shim_child_pid = int(shim_info.get("child_pid") or 0)
+            shim_start_ticks = int(shim_info.get("child_start_ticks") or 0)
             ckpt_matches_child = (
                 ckpt is not None
                 and (ckpt.child_pid == 0 or shim_child_pid == 0 or ckpt.child_pid == shim_child_pid)
+                and (
+                    ckpt.child_start_ticks == 0
+                    or shim_start_ticks == 0
+                    or ckpt.child_start_ticks == shim_start_ticks
+                )
             )
+            has_vt_payload = bool(ckpt is not None and (ckpt.viewport or ckpt.scrollback))
             since_byte_seq = (
                 int(ckpt.checkpoint_byte_seq)
-                if (ckpt is not None and ckpt_matches_child)
+                if (ckpt is not None and ckpt_matches_child and has_vt_payload)
                 else 0
             )
             try:
@@ -4126,7 +4145,7 @@ class PtyDaemon:
         except OSError:
             pass
 
-    def _spawn_replacement_daemon(self) -> None:
+    def _spawn_replacement_daemon(self) -> bool:
         """Spawn the replacement PtyDaemon after releasing daemon.lock and unlinking our socket."""
         cmd = [
             sys.executable or "python3",
@@ -4157,8 +4176,15 @@ class PtyDaemon:
                     start_new_session=True,
                     close_fds=True,
                 )
+            return True
         except Exception as exc:  # noqa: BLE001
             self._log_daemon_error("_spawn_replacement_daemon", exc)
+            try:
+                if os.path.exists(self.reloading_marker_path):
+                    os.unlink(self.reloading_marker_path)
+            except OSError:
+                pass
+            return False
 
     def cleanup(self) -> None:
         # Always flush VtStore checkpoints & snapshot before exit (never clobbering if we didn't win lock).
@@ -4239,6 +4265,8 @@ class PtyDaemon:
             self._selector.close()
         except Exception:  # noqa: BLE001
             pass
+        should_respawn = self._reload_respawn
+        self._reload_respawn = False
         if self._owns_daemon_lock:
             # Inode-checked socket unlink: an exiting old daemon can NEVER unlink a newly bound replacement's socket!
             try:
@@ -4254,8 +4282,12 @@ class PtyDaemon:
                     os.unlink(self.pid_path)
             except OSError:
                 pass
-        should_respawn = self._reload_respawn
-        self._reload_respawn = False
+            if not should_respawn:
+                try:
+                    if os.path.exists(self.reloading_marker_path):
+                        os.unlink(self.reloading_marker_path)
+                except OSError:
+                    pass
         self._release_daemon_lock()
         if should_respawn:
             self._spawn_replacement_daemon()
@@ -4632,8 +4664,6 @@ class PtyDaemon:
             self._inspect_pty_output(sess, chunk)
             ev = sess.ring.append_output(chunk)
             self._broadcast(sess, ev.to_wire(replay=False))
-            if sess.backpressured:
-                break
         if eof:
             self._handle_pty_eof(sess, exit_code=exit_code)
 
@@ -4643,7 +4673,11 @@ class PtyDaemon:
         if fd is None or transport is None:
             return
         if isinstance(transport, ShimTransport) and transport.has_pending_write():
-            transport.flush_writes()
+            try:
+                transport.flush_writes()
+            except OSError:
+                self._handle_pty_eof(sess)
+                return
         if not sess.write_buf and sess.vt_reply_queue.buffered_bytes > 0:
             sess.write_buf += sess.vt_reply_queue.drain(65536)
         if sess.write_buf:
@@ -4710,6 +4744,61 @@ class PtyDaemon:
             self._persist_session(sess)
             self.vt_store.remove(sess.name)
 
+    def _reattach_live_shim(self, sess: _PtySession) -> bool:
+        """Attempt immediate re-attach to a live shim socket after unexpected EOF/disconnect."""
+        if not sess.shim_sock:
+            return False
+        try:
+            transport, replay_chunks, ack = attach_shim(
+                sess.shim_sock, since_byte_seq=sess.byte_seq, timeout=1.5
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._log_daemon_error(f"_reattach_live_shim({sess.name})", exc)
+            return False
+
+        if sess.master_fd is not None:
+            self._close_master_fd(sess)
+        sess.transport = transport
+        sess.master_fd = transport.io_fd
+        if transport.pid > 0:
+            sess.pid = int(transport.pid)
+        if transport.pgid > 0:
+            sess.pgid = int(transport.pgid)
+        if transport.pid_start_ticks > 0:
+            sess.pid_start_ticks = int(transport.pid_start_ticks)
+        if transport.shim_pid > 0:
+            sess.shim_pid = int(transport.shim_pid)
+
+        for end_seq, chunk in replay_chunks:
+            sess.byte_seq = max(sess.byte_seq, int(end_seq))
+            if not chunk:
+                continue
+            sess.last_io_mono = time.monotonic()
+            sess.quiet = False
+            sess._vt_dirty = True
+            rewritten = sess.kitty_rewriter.feed(chunk)
+            if not rewritten:
+                continue
+            self._inspect_pty_output(sess, rewritten)
+            ev = sess.ring.append_output(rewritten)
+            self._broadcast(sess, ev.to_wire(replay=False))
+
+        sess.byte_seq = max(
+            sess.byte_seq,
+            int(transport.byte_seq),
+            int(ack.get("head_byte_seq") or 0),
+        )
+
+        if not ack.get("alive", True):
+            ec = ack.get("exit_code")
+            self._finalize_session_exit(sess, 0 if ec is None else int(ec))
+            return True
+
+        if sess.master_fd is not None:
+            self._fd_to_session[sess.master_fd] = sess
+            self._update_pty_events(sess)
+        return True
+
     def _handle_pty_eof(self, sess: _PtySession, *, exit_code: int | None = None) -> None:
         if sess._reaped or sess.status in ("exited", "dormant") or sess.name in self._pending_kill_names:
             self._close_master_fd(sess)
@@ -4720,16 +4809,29 @@ class PtyDaemon:
         if code is None and sess.proc is not None:
             code = sess.proc.poll()
         if code is None:
+            was_shim = isinstance(sess.transport, ShimTransport)
             self._close_master_fd(sess)
-            if isinstance(sess.transport, ShimTransport) and not is_same_process(
-                sess.pid, sess.pid_start_ticks
-            ):
-                self._finalize_session_exit(sess, -signal.SIGKILL)
+            if was_shim:
+                meta = probe_shim_meta(sess.shim_sock, timeout=0.5) if sess.shim_sock else None
+                child_alive = is_same_process(sess.pid, sess.pid_start_ticks)
+                if sess.shim_sock and (meta is not None or child_alive):
+                    if self._reattach_live_shim(sess):
+                        return
+                    meta = probe_shim_meta(sess.shim_sock, timeout=0.5)
+                    child_alive = is_same_process(sess.pid, sess.pid_start_ticks)
+                if meta is not None and not meta.get("alive", True):
+                    ec = meta.get("exit_code")
+                    self._finalize_session_exit(sess, 0 if ec is None else int(ec))
+                    return
+                if not child_alive:
+                    self._finalize_session_exit(sess, -signal.SIGKILL)
+                    return
             # Non-blocking: let _reap_children() observe the child's actual exit code on next tick.
             return
         self._finalize_session_exit(sess, int(code))
 
     def _reap_children(self) -> None:
+        now_mono = time.monotonic()
         for sess in list(self._sessions.values()):
             if (
                 sess._reaped
@@ -4757,6 +4859,22 @@ class PtyDaemon:
                             ev = sess.ring.append_output(chunk)
                             self._broadcast(sess, ev.to_wire(replay=False))
                 self._finalize_session_exit(sess, int(code))
+            elif (
+                sess.status == "running"
+                and (sess.shim_sock or isinstance(sess.transport, ShimTransport))
+                and (sess.transport is None or sess.master_fd is None)
+            ):
+                last_probe = float(getattr(sess, "_last_reattach_probe_mono", 0.0))
+                if (now_mono - last_probe) < 0.25:
+                    continue
+                sess._last_reattach_probe_mono = now_mono  # type: ignore[attr-defined]
+                meta = probe_shim_meta(sess.shim_sock, timeout=0.3) if sess.shim_sock else None
+                if meta is not None:
+                    if not self._reattach_live_shim(sess) and not meta.get("alive", True):
+                        ec = meta.get("exit_code")
+                        self._finalize_session_exit(sess, 0 if ec is None else int(ec))
+                elif not is_same_process(sess.pid, sess.pid_start_ticks):
+                    self._finalize_session_exit(sess, -signal.SIGKILL)
 
     def _reap_undoable(self, now: float | None = None) -> None:
         cur = time.time() if now is None else float(now)
@@ -4844,6 +4962,10 @@ class PtyDaemon:
                 "name": sess.name,
                 "status": sess.status,
                 "dormant": sess.status == "dormant",
+                "provider": sess.provider,
+                "detected_provider": sess.detected_provider,
+                "bound_session_id": sess.provider_session_id,
+                "cwd": sess.live_cwd or sess.cwd,
                 "seq": sess.ring.seq,
                 "cols": sess.cols,
                 "rows": sess.rows,
@@ -5125,15 +5247,26 @@ class PtyDaemon:
                     max_bytes = max(4096, min(2 * 1024 * 1024, int(req.get("max_bytes") or 262144)))
                     text = sess.ring.tail_text(lines=lines, ansi=ansi, max_bytes=max_bytes)
                     if not text and sess.ring.raw_bytes == 0:
-                        vp_b, sb_b = sess.vt.serialize_viewport_and_scrollback(
-                            max_scrollback_bytes=max_bytes
-                        )
-                        raw_vt = (sb_b + (b"\n" if sb_b and not sb_b.endswith(b"\n") else b"") + vp_b)
-                        if raw_vt:
-                            vt_txt = raw_vt.decode("utf-8", errors="replace").replace("\r\n", "\n")
-                            if not ansi:
-                                vt_txt = _ANSI_STRIP_RE.sub("", vt_txt)
-                            text = "\n".join(vt_txt.split("\n")[-lines:])
+                        if not ansi:
+                            vt_lines = sess.vt.get_scrollback_lines() + sess.vt.get_viewport_lines()
+                            while vt_lines and not vt_lines[-1]:
+                                vt_lines.pop()
+                            text = "\n".join(vt_lines[-lines:])
+                            encoded_vt = text.encode("utf-8")
+                            if len(encoded_vt) > max_bytes:
+                                text = _trim_front_escape_safe(encoded_vt, max_bytes).decode(
+                                    "utf-8", errors="replace"
+                                )
+                        else:
+                            vp_b, sb_b = sess.vt.serialize_viewport_and_scrollback(
+                                max_scrollback_bytes=max_bytes
+                            )
+                            raw_vt = (
+                                sb_b + (b"\n" if sb_b and not sb_b.endswith(b"\n") else b"") + vp_b
+                            )
+                            if raw_vt:
+                                vt_txt = raw_vt.decode("utf-8", errors="replace").replace("\r\n", "\n")
+                                text = "\n".join(vt_txt.split("\n")[-lines:])
                     self._queue_json(
                         conn,
                         {
@@ -5352,7 +5485,9 @@ class PtyDaemon:
             return {"ok": False, "error": f"session {name!r} not found"}
 
         if req.get("detected_provider") is not None:
-            sess.detected_provider = str(req.get("detected_provider") or "").strip().lower()
+            val = str(req.get("detected_provider") or "").strip().lower()
+            if val:
+                sess.detected_provider = val
         if req.get("provider") is not None:
             prov_in = str(req.get("provider") or "").strip().lower()
             if prov_in:
@@ -5361,34 +5496,57 @@ class PtyDaemon:
         if bsid is None:
             bsid = req.get("provider_session_id")
         if bsid is not None:
-            sess.provider_session_id = str(bsid or "").strip()
+            val = str(bsid or "").strip()
+            if val:
+                sess.provider_session_id = val
         btr = req.get("bound_transcript_path")
         if btr is None:
             btr = req.get("transcript_path")
         if btr is not None:
-            sess.transcript_path = str(btr or "").strip()
+            val = str(btr or "").strip()
+            if val:
+                sess.transcript_path = val
         if req.get("binding_confidence") is not None:
-            sess.binding_confidence = str(req.get("binding_confidence") or "").strip()
+            val = str(req.get("binding_confidence") or "").strip()
+            if val:
+                sess.binding_confidence = val
         if req.get("first_prompt") is not None:
-            sess.first_prompt = str(req.get("first_prompt") or "")
+            val = str(req.get("first_prompt") or "")
+            if val:
+                sess.first_prompt = val
         if req.get("generated_title") is not None:
-            sess.generated_title = str(req.get("generated_title") or "")
+            val = str(req.get("generated_title") or "")
+            if val:
+                sess.generated_title = val
         if req.get("title_source") is not None:
-            sess.title_source = str(req.get("title_source") or "")
+            val = str(req.get("title_source") or "")
+            if val:
+                sess.title_source = val
         if req.get("fg_process"):
-            sess.fg_process = str(req.get("fg_process") or "")
+            val = str(req.get("fg_process") or "").strip()
+            if val:
+                sess.fg_process = val
         if req.get("resume_binary") is not None:
-            sess.resume_binary = str(req.get("resume_binary") or "")
+            val = str(req.get("resume_binary") or "").strip()
+            if val:
+                sess.resume_binary = val
         if isinstance(req.get("resume_argv"), list):
-            sess.resume_argv = [str(a) for a in req["resume_argv"] if isinstance(a, str)]
+            new_argv = [str(a) for a in req["resume_argv"] if isinstance(a, str) and a]
+            if new_argv:
+                sess.resume_argv = new_argv
         if req.get("title"):
-            sess.title = str(req.get("title") or "")
+            val = str(req.get("title") or "")
+            if val:
+                sess.title = val
         if req.get("live_cwd"):
-            lc = str(req.get("live_cwd") or "")
-            sess.live_cwd = lc
-            sess.resolved_cwd = lc
+            lc = str(req.get("live_cwd") or "").strip()
+            if lc:
+                sess.live_cwd = lc
+                sess.resolved_cwd = lc
         elif req.get("cwd") and not sess.live_cwd:
-            sess.live_cwd = str(req.get("cwd") or "")
+            c = str(req.get("cwd") or "").strip()
+            if c:
+                sess.live_cwd = c
 
         self._save_session_checkpoint(sess, force=True)
         self._persist_session(sess)
@@ -5414,7 +5572,11 @@ class PtyDaemon:
 
         # 1. Explicit command override
         raw_cmd = req.get("command")
-        if isinstance(raw_cmd, list) and raw_cmd:
+        if isinstance(raw_cmd, str) and raw_cmd.strip():
+            parsed_cmd = shlex.split(raw_cmd)
+            if parsed_cmd:
+                return parsed_cmd, prov, True
+        if isinstance(raw_cmd, (list, tuple)) and raw_cmd:
             return [str(a) for a in raw_cmd], prov, True
 
         # 2. Verified OSC 7577 intent (if trusted)
@@ -5564,77 +5726,158 @@ class PtyDaemon:
             meta=shim_meta,
         )
 
-        # Write subtle dim divider directly onto the SAME VtEngine & monotonic EventRing
-        # (NEVER clearing or resetting prior scrollback!)
-        divider = f"\r\n\x1b[2m─── session resumed ({prov_label}) ───\x1b[0m\r\n".encode("utf-8")
-        sess.vt.feed(divider)
-        div_ev = sess.ring.append_output(divider)
-        self._broadcast(sess, div_ev.to_wire(replay=False))
+        io_fd = transport.io_fd
+        prev_state = (
+            sess.transport,
+            sess.proc,
+            sess.master_fd,
+            sess.pid,
+            sess.root_pid,
+            sess.pgid,
+            sess.pid_start_ticks,
+            sess.fg_pid,
+            sess.fg_pgid,
+            sess.fg_start_ticks,
+            sess.shim_sock,
+            sess.shim_pid,
+            sess.byte_seq,
+            list(sess.command),
+            sess.resolved_cwd,
+            sess.live_cwd,
+            sess.status,
+            sess._reaped,
+            sess.exit_code,
+            sess.systemd_scoped,
+            sess.quiet,
+        )
+        try:
+            # P2-2: Exit alt-screen (and reset mouse/kitty keyboard modes) before divider
+            # so a dormant TUI session wakes cleanly onto the primary screen.
+            if sess.vt.in_alt_screen:
+                alt_exit = b"\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[<16u"
+                sess.vt.feed(alt_exit)
+                alt_ev = sess.ring.append_output(alt_exit)
+                self._broadcast(sess, alt_ev.to_wire(replay=False))
 
-        # Attach new live transport onto the SAME _PtySession
-        sess.transport = transport
-        sess.proc = getattr(transport, "proc", None)
-        sess.master_fd = transport.io_fd
-        sess.pid = int(transport.pid)
-        sess.root_pid = sess.pid
-        sess.pgid = int(transport.pgid or sess.pid)
-        sess.pid_start_ticks = int(transport.pid_start_ticks or read_pid_start_ticks(sess.pid))
-        sess.fg_pid = sess.pid
-        sess.fg_pgid = sess.pgid
-        sess.fg_start_ticks = sess.pid_start_ticks
-        sess.shim_sock = str(transport.shim_sock or "")
-        sess.shim_pid = int(transport.shim_pid or 0)
-        sess.byte_seq = int(transport.byte_seq or 0)
-        sess.command = list(argv)
-        sess.resolved_cwd = resolved_cwd
-        sess.live_cwd = resolved_cwd
-        sess.status = "running"
-        sess._reaped = False
-        sess.exit_code = None
-        sess.systemd_scoped = systemd_scoped
-        sess.last_io_mono = time.monotonic()
-        sess.quiet = False
-        sess._vt_dirty = True
+            # Write subtle dim divider directly onto the SAME VtEngine & monotonic EventRing
+            # (NEVER clearing or resetting prior scrollback!)
+            divider = f"\r\n\x1b[2m─── session resumed ({prov_label}) ───\x1b[0m\r\n".encode("utf-8")
+            sess.vt.feed(divider)
+            div_ev = sess.ring.append_output(divider)
+            self._broadcast(sess, div_ev.to_wire(replay=False))
 
-        # Process any initial bytes produced during shim startup
-        for end_seq, chunk in initial_replay:
-            sess.byte_seq = max(sess.byte_seq, int(end_seq))
-            if not chunk:
-                continue
-            rewritten = sess.kitty_rewriter.feed(chunk)
-            if rewritten:
-                self._inspect_pty_output(sess, rewritten)
-                ev = sess.ring.append_output(rewritten)
-                self._broadcast(sess, ev.to_wire(replay=False))
+            # Attach new live transport onto the SAME _PtySession
+            sess.transport = transport
+            sess.proc = getattr(transport, "proc", None)
+            sess.master_fd = io_fd
+            sess.pid = int(transport.pid)
+            sess.root_pid = sess.pid
+            sess.pgid = int(transport.pgid or sess.pid)
+            sess.pid_start_ticks = int(transport.pid_start_ticks or read_pid_start_ticks(sess.pid))
+            sess.fg_pid = sess.pid
+            sess.fg_pgid = sess.pgid
+            sess.fg_start_ticks = sess.pid_start_ticks
+            sess.shim_sock = str(transport.shim_sock or "")
+            sess.shim_pid = int(transport.shim_pid or 0)
+            sess.byte_seq = int(transport.byte_seq or 0)
+            sess.command = list(argv)
+            sess.resolved_cwd = resolved_cwd
+            sess.live_cwd = resolved_cwd
+            sess.status = "running"
+            sess._reaped = False
+            sess.exit_code = None
+            sess.systemd_scoped = systemd_scoped
+            sess.last_io_mono = time.monotonic()
+            sess.quiet = False
+            sess._vt_dirty = True
 
-        if not ack.get("alive", True):
-            self._finalize_session_exit(sess, int(ack.get("exit_code") or 0))
-        elif sess.master_fd is not None:
-            self._fd_to_session[sess.master_fd] = sess
-            self._selector.register(sess.master_fd, selectors.EVENT_READ, ("pty", sess))
+            # Process any initial bytes produced during shim startup
+            for end_seq, chunk in initial_replay:
+                sess.byte_seq = max(sess.byte_seq, int(end_seq))
+                if not chunk:
+                    continue
+                rewritten = sess.kitty_rewriter.feed(chunk)
+                if rewritten:
+                    self._inspect_pty_output(sess, rewritten)
+                    ev = sess.ring.append_output(rewritten)
+                    self._broadcast(sess, ev.to_wire(replay=False))
 
-        self._save_session_checkpoint(sess, force=True)
-        self._persist_session(sess, immediate_snapshot=True)
-        self._broadcast(
-            sess,
-            {
-                "type": "session_woken",
-                "session": sess.name,
+            if not ack.get("alive", True):
+                self._finalize_session_exit(sess, int(ack.get("exit_code") or 0))
+            elif sess.master_fd is not None:
+                self._fd_to_session[sess.master_fd] = sess
+                self._selector.register(sess.master_fd, selectors.EVENT_READ, ("pty", sess))
+
+            self._save_session_checkpoint(sess, force=True)
+            self._persist_session(sess, immediate_snapshot=True)
+            self._broadcast(
+                sess,
+                {
+                    "type": "session_woken",
+                    "session": sess.name,
+                    "pid": sess.pid,
+                    "resumed": True,
+                    "resumed_provider": resumed_provider,
+                    "seq": sess.ring.seq,
+                },
+            )
+            return {
+                "ok": True,
+                "session": sess.to_meta_dict(),
+                "woken": True,
                 "pid": sess.pid,
                 "resumed": True,
                 "resumed_provider": resumed_provider,
-                "seq": sess.ring.seq,
-            },
-        )
-        return {
-            "ok": True,
-            "session": sess.to_meta_dict(),
-            "woken": True,
-            "pid": sess.pid,
-            "resumed": True,
-            "resumed_provider": resumed_provider,
-            "command": list(argv),
-        }
+                "command": list(argv),
+            }
+        except BaseException:
+            if io_fd is not None:
+                self._fd_to_session.pop(io_fd, None)
+                try:
+                    self._selector.unregister(io_fd)
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                transport.kill_and_close(grace_ms=200)
+            except Exception:  # noqa: BLE001
+                pass
+            proc = getattr(transport, "proc", None)
+            if proc is not None:
+                try:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=0.5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=0.5)
+                except Exception:  # noqa: BLE001
+                    pass
+            (
+                sess.transport,
+                sess.proc,
+                sess.master_fd,
+                sess.pid,
+                sess.root_pid,
+                sess.pgid,
+                sess.pid_start_ticks,
+                sess.fg_pid,
+                sess.fg_pgid,
+                sess.fg_start_ticks,
+                sess.shim_sock,
+                sess.shim_pid,
+                sess.byte_seq,
+                sess.command,
+                sess.resolved_cwd,
+                sess.live_cwd,
+                sess.status,
+                sess._reaped,
+                sess.exit_code,
+                sess.systemd_scoped,
+                sess.quiet,
+            ) = prev_state
+            sess.status = "dormant"
+            raise
 
     def _handle_reload(self, conn: _ClientConn) -> None:
         """Hot-reload PtyDaemon with zero dropped shims, zero byte loss, and stream notification."""
@@ -7644,7 +7887,7 @@ class NativePtyClient:
         self,
         name: str,
         *,
-        command: list[str] | None = None,
+        command: list[str] | tuple[str, ...] | str | None = None,
         cwd: str | None = None,
         provider: str | None = None,
         resume_id: str | None = None,
@@ -7654,7 +7897,14 @@ class NativePtyClient:
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"op": "wake", "name": name, "session": name}
         if command is not None:
-            payload["command"] = list(command)
+            if isinstance(command, str):
+                parsed = shlex.split(command)
+                if parsed:
+                    payload["command"] = parsed
+            elif isinstance(command, (list, tuple)):
+                payload["command"] = [str(x) for x in command]
+            else:
+                payload["command"] = [str(command)]
         if cwd is not None:
             payload["cwd"] = str(cwd)
         if provider is not None:
@@ -8020,7 +8270,7 @@ class NativePtyBackend:
         self,
         session_id: str,
         *,
-        command: list[str] | None = None,
+        command: list[str] | tuple[str, ...] | str | None = None,
         cwd: str | None = None,
         provider: str | None = None,
         resume_id: str | None = None,
@@ -8162,7 +8412,9 @@ class NativePtyTap:
 
     def _reconnect_stream(self, *, old_pid: int = 0, max_wait_s: float = 5.0) -> PtyStream | None:
         """Reconnect to a reloaded/restarted PtyDaemon with since_seq=self.last_seq."""
-        old = self._stream
+        with self.lock:
+            old = self._stream
+            self._stream = None
         if old is not None:
             try:
                 old.close()
@@ -8170,8 +8422,9 @@ class NativePtyTap:
                 pass
         deadline = time.monotonic() + max(0.2, float(max_wait_s))
         while time.monotonic() < deadline:
-            if self._closed_by_user or self.dead:
-                return None
+            with self.lock:
+                if self._closed_by_user or self.dead:
+                    return None
             if old_pid > 0:
                 try:
                     p = self._client.ping(timeout=0.5)
@@ -8191,163 +8444,207 @@ class NativePtyTap:
                     client_id=self.client_id,
                     timeout=1.5,
                 )
-                self._stream = new_stream
-                ready = new_stream.ready
-                r_seq = int(ready.get("seq") or 0)
-                if r_seq > 0:
-                    with self.lock:
-                        self.last_seq = max(self.last_seq, r_seq)
-                self.dormant = ready.get("status") == "dormant"
+                with self.lock:
+                    if self._closed_by_user or self.dead:
+                        try:
+                            new_stream.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        return None
+                    self._stream = new_stream
+                    ready = new_stream.ready
+                    self.dormant = bool(ready.get("dormant") or ready.get("status") == "dormant")
                 return new_stream
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                msg = str(exc).lower()
+                if "not found" in msg or "no such session" in msg:
+                    return None
                 time.sleep(0.1)
         return None
 
     def _pump(self) -> None:
         assert self._stream is not None
         stream = self._stream
-        while True:
-            try:
-                ev = stream.read_event(timeout=0.5)
-            except Exception as exc:  # noqa: BLE001
-                if self._closed_by_user:
-                    return
-                if is_daemon_reloading(self._client.runtime_dir):
-                    reconn = self._reconnect_stream(max_wait_s=5.0)
-                    if reconn is not None:
-                        stream = reconn
-                        continue
-                with self.lock:
-                    if not self.dead:
-                        self.dead = f"pty stream error: {type(exc).__name__}: {exc}"
-                self.ev.set()
-                return
-            if ev is None:
-                if self.dead or self._closed_by_user:
-                    return
-                continue
-            etype = ev.get("type")
-            ev_seq = 0
-            if "seq" in ev:
+        has_pending_exit = False
+        pending_exit_code: Any = None
+        try:
+            while True:
                 try:
-                    ev_seq = int(ev["seq"])
-                except (TypeError, ValueError):
-                    ev_seq = 0
-            if ev_seq > 0:
-                with self.lock:
-                    self.last_seq = max(self.last_seq, ev_seq)
-            if etype == "output":
-                data_b64 = ev.get("data_b64") or ""
-                if not data_b64:
-                    continue
-                chunk = base64.b64decode(data_b64.encode("ascii"))
-                if not chunk:
-                    continue
-                with self.lock:
-                    if self._min_seq > 0 and ev_seq > 0 and ev_seq <= self._min_seq:
-                        continue
-                    if self._queued_bytes + len(chunk) > self.max_bytes:
-                        saved_non_data: list[tuple[str, int, Any]] = []
-                        while self._queue and self._queued_bytes + len(chunk) > self.max_bytes:
-                            kind, item_seq, val = self._queue.popleft()
-                            if kind == "data":
-                                self._queued_bytes -= len(val)
-                                self.dropped += len(val)
+                    ev = stream.read_event(timeout=0.5)
+                except Exception as exc:  # noqa: BLE001
+                    if self._closed_by_user:
+                        return
+                    if is_daemon_reloading(self._client.runtime_dir):
+                        reconn = self._reconnect_stream(max_wait_s=5.0)
+                        if reconn is not None:
+                            stream = reconn
+                            if stream.ready.get("status") == "exited":
+                                has_pending_exit = True
+                                pending_exit_code = stream.ready.get("exit_code")
                             else:
-                                # Preserve the latest non-data item (e.g. geom) while draining stale data
-                                saved_non_data = [(kind, item_seq, val)]
-                        for item in reversed(saved_non_data):
-                            self._queue.appendleft(item)
-                        if len(chunk) > self.max_bytes:
-                            trimmed = _trim_front_escape_safe(chunk, self.max_bytes)
-                            self.dropped += len(chunk) - len(trimmed)
-                            chunk = trimmed
-                    self._queue.append(("data", ev_seq, chunk))
-                    self._queued_bytes += len(chunk)
-                    cb_seq = ev_seq or self.last_seq
-                self._emit_callback({"type": "output", "seq": cb_seq, "bytes": chunk})
-                self.ev.set()
-            elif etype == "resize":
-                cols = int(ev.get("cols") or 0)
-                rows = int(ev.get("rows") or 0)
-                if cols > 0 and rows > 0:
-                    g = f"{cols}x{rows}"
+                                has_pending_exit = False
+                                pending_exit_code = None
+                            continue
                     with self.lock:
-                        self.geom = g
-                        self._queue.append(("geom", ev_seq, g))
-                        cb_seq = ev_seq or self.last_seq
-                    self._emit_callback({"type": "resize", "seq": cb_seq, "cols": cols, "rows": rows})
+                        if not self.dead:
+                            self.dead = f"pty stream error: {type(exc).__name__}: {exc}"
                     self.ev.set()
-            elif etype == "seq_gap":
-                gap = {
-                    "requested_seq": int(ev.get("requested_seq") or self.since_seq),
-                    "base_seq": int(ev.get("base_seq") or 0),
-                }
-                with self.lock:
-                    self.truncated = True
-                    self.seq_gap = gap
-                self._emit_callback({"type": "seq_gap", **gap})
-            elif etype == "replay_done":
-                continue
-            elif etype == "session_dormant":
-                with self.lock:
-                    self.dormant = True
-                self._emit_callback(ev)
-            elif etype == "session_woken":
-                with self.lock:
-                    self.dormant = False
-                self._emit_callback(ev)
-            elif etype == "daemon_reloading":
-                old_pid = int(ev.get("old_pid") or 0)
-                self._emit_callback(ev)
-                reconn = self._reconnect_stream(old_pid=old_pid, max_wait_s=5.0)
-                if reconn is not None:
-                    stream = reconn
-                    if stream.ready.get("status") == "exited":
-                        ec = stream.ready.get("exit_code")
+                    return
+                if ev is None:
+                    if self.dead or self._closed_by_user:
+                        return
+                    continue
+                etype = ev.get("type")
+                ev_seq = 0
+                if "seq" in ev:
+                    try:
+                        ev_seq = int(ev["seq"])
+                    except (TypeError, ValueError):
+                        ev_seq = 0
+                if ev_seq > 0:
+                    with self.lock:
+                        self.last_seq = max(self.last_seq, ev_seq)
+                if etype == "output":
+                    data_b64 = ev.get("data_b64") or ""
+                    if not data_b64:
+                        continue
+                    chunk = base64.b64decode(data_b64.encode("ascii"))
+                    if not chunk:
+                        continue
+                    with self.lock:
+                        if self._min_seq > 0 and ev_seq > 0 and ev_seq <= self._min_seq:
+                            continue
+                        if self._queued_bytes + len(chunk) > self.max_bytes:
+                            saved_non_data: list[tuple[str, int, Any]] = []
+                            while self._queue and self._queued_bytes + len(chunk) > self.max_bytes:
+                                kind, item_seq, val = self._queue.popleft()
+                                if kind == "data":
+                                    self._queued_bytes -= len(val)
+                                    self.dropped += len(val)
+                                else:
+                                    # Preserve the latest non-data item (e.g. geom) while draining stale data
+                                    saved_non_data = [(kind, item_seq, val)]
+                            for item in reversed(saved_non_data):
+                                self._queue.appendleft(item)
+                            if len(chunk) > self.max_bytes:
+                                trimmed = _trim_front_escape_safe(chunk, self.max_bytes)
+                                self.dropped += len(chunk) - len(trimmed)
+                                chunk = trimmed
+                        self._queue.append(("data", ev_seq, chunk))
+                        self._queued_bytes += len(chunk)
+                        cb_seq = ev_seq or self.last_seq
+                    self._emit_callback({"type": "output", "seq": cb_seq, "bytes": chunk})
+                    self.ev.set()
+                elif etype == "resize":
+                    cols = int(ev.get("cols") or 0)
+                    rows = int(ev.get("rows") or 0)
+                    if cols > 0 and rows > 0:
+                        g = f"{cols}x{rows}"
+                        with self.lock:
+                            self.geom = g
+                            self._queue.append(("geom", ev_seq, g))
+                            cb_seq = ev_seq or self.last_seq
+                        self._emit_callback(
+                            {"type": "resize", "seq": cb_seq, "cols": cols, "rows": rows}
+                        )
+                        self.ev.set()
+                elif etype == "seq_gap":
+                    gap = {
+                        "requested_seq": int(ev.get("requested_seq") or self.since_seq),
+                        "base_seq": int(ev.get("base_seq") or 0),
+                    }
+                    with self.lock:
+                        self.truncated = True
+                        self.seq_gap = gap
+                    self._emit_callback({"type": "seq_gap", **gap})
+                elif etype == "replay_done":
+                    if has_pending_exit:
+                        ec = pending_exit_code
                         with self.lock:
                             self.dead = self.dead or f"process exited (code={ec})"
                         self._emit_callback({"type": "exit", "seq": self.last_seq, "code": ec})
                         self.ev.set()
                         return
                     continue
-                with self.lock:
-                    self.dead = self.dead or "daemon_reloading timeout"
-                self._emit_callback({"type": "eof", "seq": self.last_seq})
-                self.ev.set()
-                return
-            elif etype in ("activity", "meta"):
-                self._emit_callback(ev)
-            elif etype == "exit":
-                code = ev.get("code")
-                with self.lock:
-                    self.dead = self.dead or f"process exited (code={code})"
-                self._emit_callback({"type": "exit", "seq": self.last_seq, "code": code})
-                self.ev.set()
-                return
-            elif etype == "eof":
-                if self._closed_by_user:
-                    return
-                should_retry = is_daemon_reloading(self._client.runtime_dir) or _probe_existing_daemon(
-                    self._client.runtime_dir
-                )[0]
-                if should_retry:
-                    reconn = self._reconnect_stream(max_wait_s=5.0)
+                elif etype == "session_dormant":
+                    with self.lock:
+                        self.dormant = True
+                    self._emit_callback(ev)
+                elif etype == "session_woken":
+                    with self.lock:
+                        self.dormant = False
+                    self._emit_callback(ev)
+                elif etype == "daemon_reloading":
+                    old_pid = int(ev.get("old_pid") or 0)
+                    self._emit_callback(ev)
+                    reconn = self._reconnect_stream(old_pid=old_pid, max_wait_s=5.0)
                     if reconn is not None:
                         stream = reconn
                         if stream.ready.get("status") == "exited":
-                            ec = stream.ready.get("exit_code")
-                            with self.lock:
-                                self.dead = self.dead or f"process exited (code={ec})"
-                            self._emit_callback({"type": "exit", "seq": self.last_seq, "code": ec})
-                            self.ev.set()
-                            return
+                            has_pending_exit = True
+                            pending_exit_code = stream.ready.get("exit_code")
+                        else:
+                            has_pending_exit = False
+                            pending_exit_code = None
                         continue
-                with self.lock:
-                    self.dead = self.dead or "pty stream closed"
-                self._emit_callback({"type": "eof", "seq": self.last_seq})
-                self.ev.set()
-                return
+                    with self.lock:
+                        self.dead = self.dead or "daemon_reloading timeout"
+                    self._emit_callback({"type": "eof", "seq": self.last_seq})
+                    self.ev.set()
+                    return
+                elif etype in ("activity", "meta"):
+                    self._emit_callback(ev)
+                elif etype == "exit":
+                    has_pending_exit = False
+                    code = ev.get("code")
+                    with self.lock:
+                        self.dead = self.dead or f"process exited (code={code})"
+                    self._emit_callback({"type": "exit", "seq": self.last_seq, "code": code})
+                    self.ev.set()
+                    return
+                elif etype == "eof":
+                    if self._closed_by_user:
+                        return
+                    if has_pending_exit:
+                        ec = pending_exit_code
+                        with self.lock:
+                            self.dead = self.dead or f"process exited (code={ec})"
+                        self._emit_callback({"type": "exit", "seq": self.last_seq, "code": ec})
+                        self.ev.set()
+                        return
+                    should_retry = is_daemon_reloading(
+                        self._client.runtime_dir
+                    ) or _probe_existing_daemon(self._client.runtime_dir)[0]
+                    if should_retry:
+                        reconn = self._reconnect_stream(max_wait_s=5.0)
+                        if reconn is not None:
+                            stream = reconn
+                            if stream.ready.get("status") == "exited":
+                                has_pending_exit = True
+                                pending_exit_code = stream.ready.get("exit_code")
+                            else:
+                                has_pending_exit = False
+                                pending_exit_code = None
+                            continue
+                    with self.lock:
+                        self.dead = self.dead or "pty stream closed"
+                    self._emit_callback({"type": "eof", "seq": self.last_seq})
+                    self.ev.set()
+                    return
+        finally:
+            try:
+                stream.close()
+            except Exception:  # noqa: BLE001
+                pass
+            with self.lock:
+                cur_stream = self._stream
+                if cur_stream is stream:
+                    self._stream = None
+            if cur_stream is not None and cur_stream is not stream:
+                try:
+                    cur_stream.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
     def start(self) -> dict[str, Any]:
         try:
@@ -8506,10 +8803,11 @@ class NativePtyTap:
         with self.lock:
             self._closed_by_user = True
             self.dead = self.dead or "closed"
+            stream = self._stream
         self.ev.set()
-        if self._stream is not None:
+        if stream is not None:
             try:
-                self._stream.close()
+                stream.close()
             except Exception:  # noqa: BLE001
                 pass
         if self._thread is not None and self._thread.is_alive():
