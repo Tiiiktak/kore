@@ -1675,6 +1675,8 @@ class StdlibVtEngine(VtEngine):
         c = max(2, int(cols))
         r = max(1, int(rows))
         self.reset()
+        self._scrollback.clear()
+        self._title = ""
         self.resize(c, r)
         if scrollback:
             self.feed(b"\x1b[?25l\x1b[0m\x1b[r\x1b[?6l\x1b[?7l\x1b[?1049l\x1b[2J\x1b[3J\x1b[H")
@@ -1686,6 +1688,8 @@ class StdlibVtEngine(VtEngine):
         if viewport:
             self.feed(viewport)
         else:
+            self._auto_wrap = True
+            self._cursor_visible = True
             if cx is not None and cy is not None:
                 self._cx = max(0, min(self._cols - 1, int(cx)))
                 self._cy = max(0, min(self._rows - 1, int(cy)))

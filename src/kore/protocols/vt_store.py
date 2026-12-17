@@ -107,17 +107,17 @@ def _write_atomic_0600(path: str, data: bytes) -> None:
     tmp = f"{path}.tmp.{os.getpid()}.{time.monotonic_ns()}"
     fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
     try:
-        os.write(fd, data)
-        os.close(fd)
-        fd = -1
+        try:
+            fh = os.fdopen(fd, "wb")
+        except Exception:
+            os.close(fd)
+            raise
+        with fh:
+            fh.write(data)
+            fh.flush()
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
     except Exception:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
         try:
             os.unlink(tmp)
         except OSError:
@@ -134,17 +134,59 @@ class VtStore:
 
     def __init__(self, vt_dir: str) -> None:
         self.vt_dir = os.path.abspath(os.path.expanduser(vt_dir))
+        self._gen_seq = 0
+
+    def _next_gen(self) -> str:
+        self._gen_seq += 1
+        return f"{time.monotonic_ns():x}-{os.getpid():x}-{self._gen_seq:x}"
+
+    def _resolve_snap_path_from_meta(self, meta: dict[str, Any], legacy_snap_path: str) -> str:
+        snap_file = meta.get("snap_file")
+        if isinstance(snap_file, str) and snap_file:
+            if os.path.basename(snap_file) == snap_file and snap_file.endswith(".ghostsnp"):
+                return os.path.join(self.vt_dir, snap_file)
+            return ""
+        return legacy_snap_path
 
     def _paths(self, name: str) -> tuple[str, str]:
         h = _session_key_hash(name)
-        return (
-            os.path.join(self.vt_dir, f"{h}.meta.json"),
-            os.path.join(self.vt_dir, f"{h}.ghostsnp"),
-        )
+        meta_path = os.path.join(self.vt_dir, f"{h}.meta.json")
+        legacy_snap = os.path.join(self.vt_dir, f"{h}.ghostsnp")
+        if os.path.isfile(meta_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8") as fh:
+                    meta = json.load(fh)
+                if isinstance(meta, dict):
+                    resolved = self._resolve_snap_path_from_meta(meta, legacy_snap)
+                    if resolved:
+                        return (meta_path, resolved)
+            except (OSError, ValueError):
+                pass
+        return (meta_path, legacy_snap)
+
+    def _cleanup_old_snaps(self, h: str, *, keep_filename: str | None = None) -> None:
+        try:
+            entries = os.listdir(self.vt_dir)
+        except OSError:
+            return
+        legacy_name = f"{h}.ghostsnp"
+        prefix = f"{h}."
+        for fn in entries:
+            if fn == keep_filename:
+                continue
+            if fn == legacy_name or (fn.startswith(prefix) and fn.endswith(".ghostsnp")):
+                try:
+                    os.unlink(os.path.join(self.vt_dir, fn))
+                except OSError:
+                    pass
 
     def save(self, ckpt: VtCheckpoint, *, compress: bool = True) -> None:
         os.makedirs(self.vt_dir, mode=0o700, exist_ok=True)
-        meta_path, snap_path = self._paths(ckpt.name)
+        h = _session_key_hash(ckpt.name)
+        meta_path = os.path.join(self.vt_dir, f"{h}.meta.json")
+        gen = self._next_gen()
+        snap_filename = f"{h}.{gen}.ghostsnp"
+        snap_path = os.path.join(self.vt_dir, snap_filename)
         ckpt.saved_at = ckpt.saved_at or time.time()
         snap_bytes = encode_ghostsnp(
             max(2, int(ckpt.cols)),
@@ -156,12 +198,16 @@ class VtStore:
             bytes(ckpt.scrollback or b""),
             compress=compress,
         )
-        meta_bytes = json.dumps(ckpt.to_meta_dict(), ensure_ascii=False, sort_keys=True).encode("utf-8")
-        # Write GHOSTSNP first, then meta.json (commit point)
+        meta_dict = ckpt.to_meta_dict()
+        meta_dict["snap_file"] = snap_filename
+        meta_bytes = json.dumps(meta_dict, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        # Write new generation GHOSTSNP first, then atomically replace meta.json (commit point),
+        # then clean up any previous GHOSTSNP generations for this session hash.
         _write_atomic_0600(snap_path, snap_bytes)
         _write_atomic_0600(meta_path, meta_bytes)
+        self._cleanup_old_snaps(h, keep_filename=snap_filename)
 
-    def _load_pair(self, meta_path: str, snap_path: str) -> VtCheckpoint | None:
+    def _load_pair(self, meta_path: str, legacy_snap_path: str) -> VtCheckpoint | None:
         try:
             with open(meta_path, "r", encoding="utf-8") as fh:
                 meta = json.load(fh)
@@ -170,6 +216,7 @@ class VtStore:
         except (OSError, ValueError):
             return None
 
+        snap_path = self._resolve_snap_path_from_meta(meta, legacy_snap_path)
         viewport = b""
         scrollback = b""
         cols = int(meta.get("cols") or 120)
@@ -177,7 +224,7 @@ class VtStore:
         cx = 0
         cy = 0
         mode_bits = 0
-        if os.path.isfile(snap_path):
+        if snap_path and os.path.isfile(snap_path):
             try:
                 with open(snap_path, "rb") as fh:
                     raw = fh.read()
@@ -239,8 +286,10 @@ class VtStore:
         )
 
     def load(self, name: str) -> VtCheckpoint | None:
-        meta_path, snap_path = self._paths(name)
-        return self._load_pair(meta_path, snap_path)
+        h = _session_key_hash(name)
+        meta_path = os.path.join(self.vt_dir, f"{h}.meta.json")
+        legacy_snap = os.path.join(self.vt_dir, f"{h}.ghostsnp")
+        return self._load_pair(meta_path, legacy_snap)
 
     def load_all(self) -> list[VtCheckpoint]:
         out: list[VtCheckpoint] = []
@@ -263,9 +312,10 @@ class VtStore:
         return out
 
     def remove(self, name: str) -> None:
-        meta_path, snap_path = self._paths(name)
-        for p in (meta_path, snap_path):
-            try:
-                os.unlink(p)
-            except OSError:
-                pass
+        h = _session_key_hash(name)
+        meta_path = os.path.join(self.vt_dir, f"{h}.meta.json")
+        try:
+            os.unlink(meta_path)
+        except OSError:
+            pass
+        self._cleanup_old_snaps(h, keep_filename=None)

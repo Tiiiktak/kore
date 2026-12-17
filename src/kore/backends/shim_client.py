@@ -24,9 +24,11 @@ import selectors
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 from typing import Any
@@ -59,28 +61,99 @@ _SHIM_SOURCE_PATH = os.path.join(
 )
 _CACHED_SHIM_BIN: str | None = None
 _CACHED_SHIM_CHECKED: bool = False
+_CACHED_SHIM_FROM_ENV: bool = False
+_FALLBACK_SOCK_DIR: str | None = None
+_FALLBACK_CACHE_DIR: str | None = None
+
+
+def _is_safe_private_dir(path: str) -> bool:
+    """Return True iff *path* is an existing non-symlink 0700 dir owned by euid."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return False
+    if st.st_uid != os.geteuid():
+        return False
+    if (st.st_mode & 0o077) != 0:
+        return False
+    return True
+
+
+def _is_safe_executable(path: str) -> bool:
+    """Return True iff *path* is a non-symlink regular file owned by euid, not g/o-writable, and +x."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return False
+    if st.st_uid != os.geteuid():
+        return False
+    if (st.st_mode & 0o022) != 0:
+        return False
+    return os.access(path, os.X_OK)
+
+
+def _ensure_safe_dir(preferred: str, *, fallback_prefix: str) -> str:
+    """Return *preferred* if it passes private-dir lstat checks, else a fresh 0700 mkdtemp."""
+    if not os.path.lexists(preferred):
+        try:
+            os.makedirs(preferred, mode=0o700, exist_ok=True)
+        except OSError:
+            pass
+    if _is_safe_private_dir(preferred):
+        return preferred
+    d = tempfile.mkdtemp(prefix=fallback_prefix)
+    os.chmod(d, 0o700)
+    return d
 
 
 def shim_socket_path(shims_dir: str, session_name: str) -> str:
     """Return a short deterministic Unix socket path <= 104 bytes."""
+    global _FALLBACK_SOCK_DIR
     digest = hashlib.sha256(session_name.encode("utf-8")).hexdigest()[:12]
     path = os.path.join(os.path.abspath(shims_dir), f"{digest}.sock")
     if len(path.encode("utf-8")) > MAX_UNIX_SOCK_PATH:
-        # Fallback to /tmp/ks-<uid> if runtime_dir is deeply nested
-        alt_dir = f"/tmp/ks-{os.getuid()}"
-        os.makedirs(alt_dir, mode=0o700, exist_ok=True)
-        path = os.path.join(alt_dir, f"{digest}.sock")
+        # Fallback to /tmp/ks-<euid> if runtime_dir is deeply nested; validate via lstat
+        euid = os.geteuid()
+        alt_dir = f"/tmp/ks-{euid}"
+        if not os.path.lexists(alt_dir):
+            try:
+                os.makedirs(alt_dir, mode=0o700, exist_ok=True)
+            except OSError:
+                pass
+        if _is_safe_private_dir(alt_dir):
+            chosen_dir = alt_dir
+        else:
+            if not (_FALLBACK_SOCK_DIR and _is_safe_private_dir(_FALLBACK_SOCK_DIR)):
+                _FALLBACK_SOCK_DIR = tempfile.mkdtemp(prefix=f"ks-{euid}-")
+                os.chmod(_FALLBACK_SOCK_DIR, 0o700)
+            chosen_dir = _FALLBACK_SOCK_DIR
+        path = os.path.join(chosen_dir, f"{digest}.sock")
     return path
 
 
 def _shim_cache_dir() -> str:
+    global _FALLBACK_CACHE_DIR
+    euid = os.geteuid()
     hot_root = os.environ.get("DSHOK_HOT_ROOT", "").strip()
     if hot_root and os.path.isdir(hot_root):
-        d = os.path.join(hot_root, "kore", "bin")
+        preferred = os.path.join(hot_root, "kore", "bin")
     else:
-        d = f"/tmp/kore-shim-cache-{os.getuid()}"
-    os.makedirs(d, mode=0o700, exist_ok=True)
-    return d
+        preferred = f"/tmp/kore-shim-cache-{euid}"
+    if not os.path.lexists(preferred):
+        try:
+            os.makedirs(preferred, mode=0o700, exist_ok=True)
+        except OSError:
+            pass
+    if _is_safe_private_dir(preferred):
+        return preferred
+    if not (_FALLBACK_CACHE_DIR and _is_safe_private_dir(_FALLBACK_CACHE_DIR)):
+        _FALLBACK_CACHE_DIR = tempfile.mkdtemp(prefix=f"kore-shim-cache-{euid}-")
+        os.chmod(_FALLBACK_CACHE_DIR, 0o700)
+    return _FALLBACK_CACHE_DIR
 
 
 def ensure_shim_binary(*, force_rebuild: bool = False) -> str | None:
@@ -89,10 +162,14 @@ def ensure_shim_binary(*, force_rebuild: bool = False) -> str | None:
     Returns the executable path on success, or ``None`` if ``gcc`` / source is
     unavailable (caller transparently falls back to pure-Python shim).
     """
-    global _CACHED_SHIM_BIN, _CACHED_SHIM_CHECKED
+    global _CACHED_SHIM_BIN, _CACHED_SHIM_CHECKED, _CACHED_SHIM_FROM_ENV
     if _CACHED_SHIM_CHECKED and not force_rebuild:
-        if _CACHED_SHIM_BIN and os.path.isfile(_CACHED_SHIM_BIN) and os.access(_CACHED_SHIM_BIN, os.X_OK):
-            return _CACHED_SHIM_BIN
+        if _CACHED_SHIM_BIN:
+            if _CACHED_SHIM_FROM_ENV:
+                if os.path.isfile(_CACHED_SHIM_BIN) and os.access(_CACHED_SHIM_BIN, os.X_OK):
+                    return _CACHED_SHIM_BIN
+            elif _is_safe_executable(_CACHED_SHIM_BIN):
+                return _CACHED_SHIM_BIN
         if _CACHED_SHIM_BIN is None:
             return None
 
@@ -100,11 +177,13 @@ def ensure_shim_binary(*, force_rebuild: bool = False) -> str | None:
     if env_bin and os.path.isfile(env_bin) and os.access(env_bin, os.X_OK):
         _CACHED_SHIM_BIN = env_bin
         _CACHED_SHIM_CHECKED = True
+        _CACHED_SHIM_FROM_ENV = True
         return env_bin
 
     if not os.path.isfile(_SHIM_SOURCE_PATH):
         _CACHED_SHIM_BIN = None
         _CACHED_SHIM_CHECKED = True
+        _CACHED_SHIM_FROM_ENV = False
         return None
 
     try:
@@ -113,29 +192,42 @@ def ensure_shim_binary(*, force_rebuild: bool = False) -> str | None:
     except OSError:
         _CACHED_SHIM_BIN = None
         _CACHED_SHIM_CHECKED = True
+        _CACHED_SHIM_FROM_ENV = False
         return None
 
     cache_dir = _shim_cache_dir()
+    if not _is_safe_private_dir(cache_dir):
+        cache_dir = tempfile.mkdtemp(prefix=f"kore-shim-cache-{os.geteuid()}-")
+        os.chmod(cache_dir, 0o700)
     out_path = os.path.join(cache_dir, f"kore-pty-shim-{src_hash}")
-    if not force_rebuild and os.path.isfile(out_path) and os.access(out_path, os.X_OK):
+    if not force_rebuild and _is_safe_executable(out_path):
         _CACHED_SHIM_BIN = out_path
         _CACHED_SHIM_CHECKED = True
+        _CACHED_SHIM_FROM_ENV = False
         return out_path
+    if os.path.lexists(out_path) and not _is_safe_executable(out_path):
+        # Never trust or overwrite an untrusted pre-planted file/symlink in place
+        cache_dir = tempfile.mkdtemp(prefix=f"kore-shim-cache-{os.geteuid()}-")
+        os.chmod(cache_dir, 0o700)
+        out_path = os.path.join(cache_dir, f"kore-pty-shim-{src_hash}")
 
     cc = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
     if not cc:
         _CACHED_SHIM_BIN = None
         _CACHED_SHIM_CHECKED = True
+        _CACHED_SHIM_FROM_ENV = False
         return None
 
     lock_path = os.path.join(cache_dir, f".build-{src_hash}.lock")
     try:
-        with open(lock_path, "a+", encoding="utf-8") as lf:
+        lfd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(lfd, "r+", encoding="utf-8") as lf:
             fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
             try:
-                if not force_rebuild and os.path.isfile(out_path) and os.access(out_path, os.X_OK):
+                if not force_rebuild and _is_safe_executable(out_path):
                     _CACHED_SHIM_BIN = out_path
                     _CACHED_SHIM_CHECKED = True
+                    _CACHED_SHIM_FROM_ENV = False
                     return out_path
                 tmp_out = f"{out_path}.tmp.{os.getpid()}"
                 cmd = [
@@ -157,17 +249,25 @@ def ensure_shim_binary(*, force_rebuild: bool = False) -> str | None:
                         pass
                     _CACHED_SHIM_BIN = None
                     _CACHED_SHIM_CHECKED = True
+                    _CACHED_SHIM_FROM_ENV = False
                     return None
-                os.chmod(tmp_out, 0o755)
+                os.chmod(tmp_out, 0o700)
                 os.replace(tmp_out, out_path)
+                if not _is_safe_executable(out_path):
+                    _CACHED_SHIM_BIN = None
+                    _CACHED_SHIM_CHECKED = True
+                    _CACHED_SHIM_FROM_ENV = False
+                    return None
                 _CACHED_SHIM_BIN = out_path
                 _CACHED_SHIM_CHECKED = True
+                _CACHED_SHIM_FROM_ENV = False
                 return out_path
             finally:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
     except Exception:  # noqa: BLE001
         _CACHED_SHIM_BIN = None
         _CACHED_SHIM_CHECKED = True
+        _CACHED_SHIM_FROM_ENV = False
         return None
 
 
@@ -571,6 +671,7 @@ class ShimTransport(PtyTransport):
         self._exit_code: int | None = exit_code
         self._in_buf = bytearray(initial_in_buf)
         self._out_buf = bytearray()
+        self._broken: bool = False
         self._last_meta_probe = 0.0
 
     @property
@@ -612,18 +713,26 @@ class ShimTransport(PtyTransport):
         return self._base_byte_seq
 
     def has_pending_write(self) -> bool:
-        return len(self._out_buf) > 0
+        return not self._broken and len(self._out_buf) > 0
 
     def _queue_frame(self, ftype: int, payload: bytes = b"") -> bool:
-        if self._sock is None:
-            return False
+        if self._sock is None or self._broken:
+            raise BrokenPipeError(errno.EPIPE, "shim socket closed")
         frame = pack_frame(ftype, payload)
         self._out_buf += frame
         self.flush_writes()
         return True
 
     def flush_writes(self) -> bool:
-        """Flush queued framed writes to the shim socket non-blockingly."""
+        """Flush queued framed writes to the shim socket non-blockingly.
+
+        Returns ``True`` when flushed, ``False`` on transient ``BlockingIOError``,
+        and raises ``OSError`` on fatal socket errors (clearing pending writes and
+        marking the transport broken so ``has_pending_write()`` becomes ``False``).
+        """
+        if self._broken:
+            self._out_buf.clear()
+            raise BrokenPipeError(errno.EPIPE, "shim socket broken")
         if self._sock is None or not self._out_buf:
             return True
         while self._out_buf:
@@ -632,16 +741,20 @@ class ShimTransport(PtyTransport):
             except BlockingIOError:
                 return False
             except OSError:
-                return False
+                self._out_buf.clear()
+                self._broken = True
+                raise
             if sent <= 0:
-                return False
+                self._out_buf.clear()
+                self._broken = True
+                raise BrokenPipeError(errno.EPIPE, "shim socket closed")
             del self._out_buf[:sent]
         return True
 
     def read_chunks(self, max_bytes: int = 262144) -> tuple[list[tuple[int, bytes]], bool, int | None]:
         chunks: list[tuple[int, bytes]] = []
-        eof = False
-        if self._sock is not None:
+        eof = self._broken
+        if self._sock is not None and not self._broken:
             total = 0
             while total < max_bytes:
                 try:
@@ -650,6 +763,7 @@ class ShimTransport(PtyTransport):
                     break
                 except OSError:
                     eof = True
+                    self._broken = True
                     break
                 if not raw:
                     eof = True
@@ -696,6 +810,8 @@ class ShimTransport(PtyTransport):
         return chunks, eof, self._exit_code
 
     def write_bytes(self, data: bytes) -> int:
+        if self._broken:
+            raise BrokenPipeError(errno.EPIPE, "shim socket broken")
         if self._sock is None or not data:
             return 0
         if len(self._out_buf) > MAX_FRAME_PAYLOAD:
@@ -745,36 +861,60 @@ class ShimTransport(PtyTransport):
         return None
 
     def signal_group(self, sig: int) -> None:
-        self._queue_frame(C2S_SIGNAL, struct.pack("<iB", int(sig), 1))
+        try:
+            self._queue_frame(C2S_SIGNAL, struct.pack("<iB", int(sig), 1))
+        except OSError:
+            pass
 
     def detach(self) -> None:
         sock = self._sock
         self._sock = None
         if sock is not None:
-            try:
-                sock.setblocking(True)
-                sock.settimeout(0.1)
-                if self._out_buf:
-                    sock.sendall(self._out_buf)
+            if not self._broken:
+                try:
+                    sock.setblocking(True)
+                    sock.settimeout(0.1)
+                    if self._out_buf:
+                        sock.sendall(self._out_buf)
+                        self._out_buf.clear()
+                    sock.sendall(pack_frame(C2S_DETACH))
+                except OSError:
+                    self._broken = True
                     self._out_buf.clear()
-                sock.sendall(pack_frame(C2S_DETACH))
-            except OSError:
-                pass
+            else:
+                self._out_buf.clear()
             try:
                 sock.close()
             except OSError:
                 pass
 
     def ack_exit(self) -> None:
-        if self._sock is not None:
+        sent = False
+        if self._sock is not None and not self._broken:
             try:
                 self._sock.setblocking(True)
                 self._sock.settimeout(0.2)
+                if self._out_buf:
+                    self._sock.sendall(self._out_buf)
+                    self._out_buf.clear()
                 self._sock.sendall(pack_frame(C2S_ACK_EXIT))
+                sent = True
             except OSError:
-                pass
-        else:
-            # Best-effort short probe ack
+                self._broken = True
+                self._out_buf.clear()
+                try:
+                    self._sock.close()
+                except OSError:
+                    pass
+                self._sock = None
+            finally:
+                if self._sock is not None:
+                    try:
+                        self._sock.setblocking(False)
+                    except OSError:
+                        pass
+        if not sent:
+            # Best-effort short probe ack over a fresh Unix socket
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             s.settimeout(0.2)
             try:
@@ -790,19 +930,27 @@ class ShimTransport(PtyTransport):
 
     def kill_and_close(self, grace_ms: int = 350) -> None:
         sent = False
-        if self._sock is not None:
+        sock = self._sock
+        self._sock = None
+        if sock is not None:
+            if not self._broken:
+                try:
+                    sock.setblocking(True)
+                    sock.settimeout(0.2)
+                    if self._out_buf:
+                        sock.sendall(self._out_buf)
+                        self._out_buf.clear()
+                    sock.sendall(pack_frame(C2S_KILL_AND_EXIT, struct.pack("<I", max(0, int(grace_ms)))))
+                    sent = True
+                except OSError:
+                    self._broken = True
+                    self._out_buf.clear()
+            else:
+                self._out_buf.clear()
             try:
-                self._sock.setblocking(True)
-                self._sock.settimeout(0.2)
-                self._sock.sendall(pack_frame(C2S_KILL_AND_EXIT, struct.pack("<I", max(0, int(grace_ms)))))
-                sent = True
+                sock.close()
             except OSError:
                 pass
-            try:
-                self._sock.close()
-            except OSError:
-                pass
-            self._sock = None
         if not sent:
             kill_shim_socket(self._sock_path, grace_ms=grace_ms, timeout=0.3)
 
@@ -972,16 +1120,28 @@ def spawn_shim(
             pass
 
     if b"\n" not in ready_line:
-        err_txt = ""
-        try:
-            if proc.stderr is not None:
-                err_txt = proc.stderr.read(2048).decode("utf-8", errors="replace")
-        except OSError:
-            pass
         try:
             proc.kill()
         except OSError:
             pass
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:  # noqa: BLE001
+            pass
+        err_txt = ""
+        if proc.stderr is not None:
+            try:
+                fd_err = proc.stderr.fileno()
+                r, _, _ = select.select([fd_err], [], [], 0.05)
+                if r:
+                    err_txt = os.read(fd_err, 2048).decode("utf-8", errors="replace")
+            except OSError:
+                pass
+            finally:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
         raise RuntimeError(f"kore-pty-shim failed to start: {err_txt or ready_line!r}")
 
     try:
@@ -995,11 +1155,20 @@ def spawn_shim(
         pass
 
     first_line = ready_line.split(b"\n", 1)[0].decode("utf-8", errors="replace")
-    ready_info = json.loads(first_line)
+    try:
+        ready_info = json.loads(first_line)
+    except ValueError as exc:
+        kill_shim_socket(sock_path, grace_ms=100)
+        raise RuntimeError(f"kore-pty-shim invalid handshake JSON: {first_line!r}") from exc
     if not isinstance(ready_info, dict) or not ready_info.get("ok"):
+        kill_shim_socket(sock_path, grace_ms=100)
         raise RuntimeError(f"kore-pty-shim handshake rejected: {ready_info!r}")
 
-    transport, replay, ack = attach_shim(sock_path, since_byte_seq=0, timeout=3.0)
+    try:
+        transport, replay, ack = attach_shim(sock_path, since_byte_seq=0, timeout=3.0)
+    except Exception:
+        kill_shim_socket(sock_path, grace_ms=100)
+        raise
     ack["shim_pid"] = int(ready_info.get("shim_pid") or ack.get("shim_pid") or proc.pid)
     ack["child_pid"] = int(ready_info.get("child_pid") or ack.get("child_pid") or 0)
     ack["child_start_ticks"] = int(ready_info.get("child_start_ticks") or ack.get("child_start_ticks") or 0)
@@ -1047,7 +1216,7 @@ def _run_python_fallback_shim(argv: list[str]) -> int:
             cwd = argv[i + 1]
             i += 2
         elif a == "--ring-bytes" and i + 1 < len(argv):
-            ring_cap = max(65536, int(argv[i + 1]))
+            ring_cap = max(65536, min(64 * 1024 * 1024, int(argv[i + 1])))
             i += 2
         elif a == "--meta-json" and i + 1 < len(argv):
             meta_json = argv[i + 1]
@@ -1081,122 +1250,52 @@ def _run_python_fallback_shim(argv: list[str]) -> int:
     os.setsid()
 
     signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    try:
+        parsed_meta = json.loads(meta_json) if meta_json else {}
+        if not isinstance(parsed_meta, dict):
+            parsed_meta = {}
+    except (ValueError, TypeError):
+        parsed_meta = {}
+
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    if os.path.exists(sock_path):
+    if os.path.lexists(sock_path):
         try:
             os.unlink(sock_path)
         except OSError:
             pass
-    srv.bind(sock_path)
+    prev_umask = os.umask(0o077)
+    try:
+        srv.bind(sock_path)
+    finally:
+        os.umask(prev_umask)
     os.chmod(sock_path, 0o600)
+    bound_dev: int | None = None
+    bound_ino: int | None = None
+    try:
+        bst = os.lstat(sock_path)
+        bound_dev = bst.st_dev
+        bound_ino = bst.st_ino
+    except OSError:
+        pass
+
+    def _unlink_owned_socket() -> None:
+        if bound_dev is None or bound_ino is None:
+            return
+        try:
+            cst = os.lstat(sock_path)
+            if cst.st_dev == bound_dev and cst.st_ino == bound_ino:
+                os.unlink(sock_path)
+        except OSError:
+            pass
+
     srv.listen(16)
     srv.setblocking(False)
     os.set_inheritable(srv.fileno(), False)
 
-    master_fd, slave_fd = pty.openpty()
-    os.set_inheritable(master_fd, False)
-    try:
-        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, px_w, px_h))
-    except OSError:
-        pass
-
-    pid = os.fork()
-    if pid == 0:
-        os.close(master_fd)
-        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
-        os.setsid()
-        try:
-            fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
-        except OSError:
-            pass
-        os.dup2(slave_fd, 0)
-        os.dup2(slave_fd, 1)
-        os.dup2(slave_fd, 2)
-        if slave_fd > 2:
-            os.close(slave_fd)
-        if cwd:
-            try:
-                os.chdir(cwd)
-            except OSError:
-                pass
-        try:
-            os.execvp(cmd[0], cmd)
-        except OSError:
-            os._exit(127)
-
-    os.close(slave_fd)
-    os.set_blocking(master_fd, False)
-    child_ticks = _read_pid_start_ticks(pid)
-
-    ready = json.dumps(
-        {
-            "ok": True,
-            "shim_pid": os.getpid(),
-            "child_pid": pid,
-            "child_start_ticks": child_ticks,
-            "sock": sock_path,
-        }
-    )
-    os.write(w_fd, (ready + "\n").encode("utf-8"))
-    os.close(w_fd)
-    devnull = os.open("/dev/null", os.O_RDWR)
-    os.dup2(devnull, 0)
-    os.dup2(devnull, 1)
-    os.dup2(devnull, 2)
-    if devnull > 2:
-        os.close(devnull)
-
-    sel = selectors.DefaultSelector()
-    sel.register(srv, selectors.EVENT_READ, ("accept", None))
-    sel.register(master_fd, selectors.EVENT_READ, ("pty", None))
-
-    ring = bytearray()
-    base_seq = 0
-    head_seq = 0
-    child_alive = True
-    exit_code = 0
-    exited_at = 0.0
-    killing = False
-    kill_deadline = 0.0
-    should_exit = False
-    pty_out = bytearray()
+    master_fd = -1
+    sel: selectors.BaseSelector | None = None
     clients: dict[int, dict[str, Any]] = {}
     attached_fd: int | None = None
-
-    def _mode_bits() -> int:
-        if master_fd < 0:
-            return 0
-        try:
-            lf = int(termios.tcgetattr(master_fd)[3])
-            return MODE_CANONICAL_ECHO if ((lf & termios.ICANON) and (lf & termios.ECHO)) else 0
-        except (OSError, termios.error):
-            return 0
-
-    def _fg_pgid() -> int:
-        if master_fd >= 0:
-            try:
-                fg = os.tcgetpgrp(master_fd)
-                if fg > 0:
-                    return fg
-            except OSError:
-                pass
-        return pid
-
-    def _meta_bin(gap: int = 0) -> bytes:
-        return META_BIN_STRUCT.pack(
-            base_seq,
-            head_seq,
-            pid,
-            pid,
-            _fg_pgid(),
-            cols,
-            rows,
-            _mode_bits(),
-            1 if child_alive else 0,
-            exit_code,
-            gap,
-            0,
-        )
 
     def _close_c(fd: int) -> None:
         nonlocal attached_fd
@@ -1205,38 +1304,212 @@ def _run_python_fallback_shim(argv: list[str]) -> int:
             return
         if attached_fd == fd:
             attached_fd = None
-        try:
-            sel.unregister(rec["sock"])
-        except Exception:  # noqa: BLE001
-            pass
+        if sel is not None:
+            try:
+                sel.unregister(rec["sock"])
+            except Exception:  # noqa: BLE001
+                pass
         try:
             rec["sock"].close()
         except OSError:
             pass
 
-    def _queue_c(fd: int, data: bytes) -> None:
-        rec = clients.get(fd)
-        if not rec:
-            return
-        rec["out"] += data
-        if len(rec["out"]) > 8 * 1024 * 1024:
-            _close_c(fd)
-            return
+    try:
+        master_fd, slave_fd = pty.openpty()
+        os.set_inheritable(master_fd, False)
         try:
-            sel.modify(rec["sock"], selectors.EVENT_READ | selectors.EVENT_WRITE, ("client", fd))
-        except Exception:  # noqa: BLE001
+            fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, px_w, px_h))
+        except OSError:
             pass
 
-    def _append_ring(chunk: bytes) -> None:
-        nonlocal ring, base_seq, head_seq
-        ring += chunk
-        head_seq += len(chunk)
-        if len(ring) > ring_cap:
-            drop = len(ring) - ring_cap
-            del ring[:drop]
-            base_seq += drop
+        pid = os.fork()
+        if pid == 0:
+            os.close(master_fd)
+            signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+            os.setsid()
+            try:
+                fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+            except OSError:
+                pass
+            os.dup2(slave_fd, 0)
+            os.dup2(slave_fd, 1)
+            os.dup2(slave_fd, 2)
+            if slave_fd > 2:
+                os.close(slave_fd)
+            if cwd:
+                try:
+                    os.chdir(cwd)
+                except OSError:
+                    pass
+            try:
+                os.execvp(cmd[0], cmd)
+            except OSError:
+                os._exit(127)
 
-    try:
+        os.close(slave_fd)
+        os.set_blocking(master_fd, False)
+        child_ticks = _read_pid_start_ticks(pid)
+
+        ready = json.dumps(
+            {
+                "ok": True,
+                "shim_pid": os.getpid(),
+                "child_pid": pid,
+                "child_start_ticks": child_ticks,
+                "sock": sock_path,
+            }
+        )
+        os.write(w_fd, (ready + "\n").encode("utf-8"))
+        os.close(w_fd)
+        devnull = os.open("/dev/null", os.O_RDWR)
+        os.dup2(devnull, 0)
+        os.dup2(devnull, 1)
+        os.dup2(devnull, 2)
+        if devnull > 2:
+            os.close(devnull)
+
+        sel = selectors.DefaultSelector()
+        sel.register(srv, selectors.EVENT_READ, ("accept", None))
+        sel.register(master_fd, selectors.EVENT_READ, ("pty", None))
+
+        ring = bytearray()
+        base_seq = 0
+        head_seq = 0
+        child_alive = True
+        exit_code = 0
+        exited_at = 0.0
+        killing = False
+        kill_deadline = 0.0
+        should_exit = False
+        pty_out = bytearray()
+        max_pty_out = 4 * 1024 * 1024
+        max_client_in = MAX_FRAME_PAYLOAD + FRAME_HDR_STRUCT.size
+        replay_low_water = 2 * 1024 * 1024
+
+        def _mode_bits() -> int:
+            if master_fd < 0:
+                return 0
+            try:
+                lf = int(termios.tcgetattr(master_fd)[3])
+                return MODE_CANONICAL_ECHO if ((lf & termios.ICANON) and (lf & termios.ECHO)) else 0
+            except (OSError, termios.error):
+                return 0
+
+        def _fg_pgid() -> int:
+            if master_fd >= 0:
+                try:
+                    fg = os.tcgetpgrp(master_fd)
+                    if fg > 0:
+                        return fg
+                except OSError:
+                    pass
+            return pid
+
+        def _signal_child(sig_num: int, to_pg: bool) -> None:
+            if pid <= 1 or not (0 < sig_num < 64):
+                return
+            if to_pg:
+                fg = _fg_pgid()
+                if fg > 1 and fg != pid:
+                    try:
+                        os.killpg(fg, sig_num)
+                    except OSError:
+                        pass
+                try:
+                    os.killpg(pid, sig_num)
+                except OSError:
+                    pass
+            else:
+                try:
+                    os.kill(pid, sig_num)
+                except OSError:
+                    pass
+
+        def _meta_bin(gap: int = 0) -> bytes:
+            return META_BIN_STRUCT.pack(
+                base_seq,
+                head_seq,
+                pid,
+                pid,
+                _fg_pgid(),
+                cols,
+                rows,
+                _mode_bits(),
+                1 if child_alive else 0,
+                exit_code,
+                gap,
+                0,
+            )
+
+        def _update_client_sel(fd: int) -> None:
+            rec = clients.get(fd)
+            if not rec or sel is None:
+                return
+            mask = selectors.EVENT_READ
+            if rec["out"] or rec["replaying"]:
+                mask |= selectors.EVENT_WRITE
+            try:
+                sel.modify(rec["sock"], mask, ("client", fd))
+            except Exception:  # noqa: BLE001
+                pass
+
+        def _queue_c(fd: int, data: bytes) -> bool:
+            rec = clients.get(fd)
+            if not rec:
+                return False
+            if len(rec["out"]) + len(data) > 8 * 1024 * 1024:
+                _close_c(fd)
+                return False
+            rec["out"] += data
+            _update_client_sel(fd)
+            return True
+
+        def _pump_replay(fd: int) -> None:
+            rec = clients.get(fd)
+            while rec is not None and rec["replaying"] and len(rec["out"]) < replay_low_water:
+                if rec["replay_cur_seq"] < base_seq:
+                    rec["replay_cur_seq"] = base_seq
+                rec["replay_end_seq"] = head_seq
+                if rec["replay_cur_seq"] < head_seq:
+                    off = rec["replay_cur_seq"] - base_seq
+                    part = bytes(ring[off : off + 65536])
+                    if not part:
+                        break
+                    rec["replay_cur_seq"] += len(part)
+                    if not _queue_c(fd, pack_frame(S2C_DATA, struct.pack("<Q", rec["replay_cur_seq"]) + part)):
+                        return
+                    rec = clients.get(fd)
+                else:
+                    if not _queue_c(fd, pack_frame(S2C_REPLAY_DONE, struct.pack("<Q", head_seq))):
+                        return
+                    rec = clients.get(fd)
+                    if rec is None:
+                        return
+                    rec["replaying"] = False
+                    if not child_alive or rec["replay_send_exited"]:
+                        rec["replay_send_exited"] = False
+                        _queue_c(fd, pack_frame(S2C_EXITED, struct.pack("<iQ", exit_code, head_seq)))
+                    break
+
+        def _append_ring(chunk: bytes) -> None:
+            nonlocal ring, base_seq, head_seq
+            ring += chunk
+            head_seq += len(chunk)
+            if len(ring) > ring_cap:
+                drop = len(ring) - ring_cap
+                del ring[:drop]
+                base_seq += drop
+
+        def _deliver_pty_chunk(chunk: bytes) -> None:
+            _append_ring(chunk)
+            if attached_fd is not None and attached_fd in clients:
+                arec = clients[attached_fd]
+                if arec["replaying"]:
+                    arec["replay_end_seq"] = head_seq
+                    _pump_replay(attached_fd)
+                else:
+                    _queue_c(attached_fd, pack_frame(S2C_DATA, struct.pack("<Q", head_seq) + chunk))
+
         while not should_exit:
             events = sel.select(timeout=0.05)
             for key, mask in events:
@@ -1249,11 +1522,21 @@ def _run_python_fallback_shim(argv: list[str]) -> int:
                             break
                         cs.setblocking(False)
                         cfd = cs.fileno()
-                        clients[cfd] = {"sock": cs, "in": bytearray(), "out": bytearray()}
+                        clients[cfd] = {
+                            "sock": cs,
+                            "in": bytearray(),
+                            "out": bytearray(),
+                            "close_after_flush": False,
+                            "replaying": False,
+                            "replay_cur_seq": 0,
+                            "replay_end_seq": 0,
+                            "replay_send_exited": False,
+                        }
                         sel.register(cs, selectors.EVENT_READ, ("client", cfd))
                 elif kind == "pty":
                     if mask & selectors.EVENT_READ and master_fd >= 0:
-                        while True:
+                        drained = 0
+                        while drained < 262144:
                             try:
                                 chunk = os.read(master_fd, 65536)
                             except BlockingIOError:
@@ -1268,9 +1551,8 @@ def _run_python_fallback_shim(argv: list[str]) -> int:
                                 os.close(master_fd)
                                 master_fd = -1
                                 break
-                            _append_ring(chunk)
-                            if attached_fd is not None and attached_fd in clients:
-                                _queue_c(attached_fd, pack_frame(S2C_DATA, struct.pack("<Q", head_seq) + chunk))
+                            drained += len(chunk)
+                            _deliver_pty_chunk(chunk)
                     if mask & selectors.EVENT_WRITE and master_fd >= 0 and pty_out:
                         try:
                             w = os.write(master_fd, pty_out)
@@ -1290,16 +1572,20 @@ def _run_python_fallback_shim(argv: list[str]) -> int:
                     if not rec:
                         continue
                     if mask & selectors.EVENT_READ:
+                        peer_eof = False
+                        avail_in = max_client_in - len(rec["in"])
+                        if avail_in <= 0:
+                            _close_c(cfd)
+                            continue
                         try:
-                            data = rec["sock"].recv(65536)
+                            data = rec["sock"].recv(min(65536, avail_in))
                         except BlockingIOError:
                             data = None
                         except OSError:
                             data = b""
                         if data == b"":
-                            _close_c(cfd)
-                            continue
-                        if data:
+                            peer_eof = True
+                        elif data:
                             rec["in"] += data
                         while cfd in clients and len(rec["in"]) >= FRAME_HDR_STRUCT.size:
                             ft, _fl, _r, plen = FRAME_HDR_STRUCT.unpack_from(rec["in"], 0)
@@ -1317,51 +1603,43 @@ def _run_python_fallback_shim(argv: list[str]) -> int:
                                 attached_fd = cfd
                                 gap = 1 if (since < base_seq or since > head_seq) else 0
                                 replay_from = base_seq if gap else since
-                                _queue_c(cfd, pack_frame(S2C_ATTACH_ACK, _meta_bin(gap)))
-                                off = replay_from - base_seq
-                                cur_seq = replay_from
-                                while off < len(ring):
-                                    part = bytes(ring[off : off + 65536])
-                                    off += len(part)
-                                    cur_seq += len(part)
-                                    _queue_c(cfd, pack_frame(S2C_DATA, struct.pack("<Q", cur_seq) + part))
-                                _queue_c(cfd, pack_frame(S2C_REPLAY_DONE, struct.pack("<Q", head_seq)))
-                                if not child_alive:
-                                    _queue_c(cfd, pack_frame(S2C_EXITED, struct.pack("<iQ", exit_code, head_seq)))
+                                if _queue_c(cfd, pack_frame(S2C_ATTACH_ACK, _meta_bin(gap))):
+                                    rec["replaying"] = True
+                                    rec["replay_cur_seq"] = replay_from
+                                    rec["replay_end_seq"] = head_seq
+                                    rec["replay_send_exited"] = not child_alive
+                                    _pump_replay(cfd)
                             elif ft == C2S_INPUT and master_fd >= 0 and pl:
-                                pty_out += pl
-                                try:
-                                    sel.modify(master_fd, selectors.EVENT_READ | selectors.EVENT_WRITE, ("pty", None))
-                                except Exception:  # noqa: BLE001
-                                    pass
+                                if len(pty_out) + len(pl) <= max_pty_out:
+                                    pty_out += pl
+                                    try:
+                                        sel.modify(
+                                            master_fd, selectors.EVENT_READ | selectors.EVENT_WRITE, ("pty", None)
+                                        )
+                                    except Exception:  # noqa: BLE001
+                                        pass
                             elif ft == C2S_RESIZE and len(pl) >= 8:
-                                cols, rows, px_w, px_h = struct.unpack_from("<HHHH", pl, 0)
+                                r_cols, r_rows, px_w, px_h = struct.unpack_from("<HHHH", pl, 0)
+                                cols = max(2, r_cols)
+                                rows = max(1, r_rows)
                                 if master_fd >= 0:
                                     try:
-                                        fcntl.ioctl(master_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, px_w, px_h))
-                                        fg = _fg_pgid()
-                                        if fg > 1:
-                                            os.killpg(fg, signal.SIGWINCH)
-                                        if pid > 1 and fg != pid:
-                                            os.killpg(pid, signal.SIGWINCH)
+                                        fcntl.ioctl(
+                                            master_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, px_w, px_h)
+                                        )
+                                        _signal_child(signal.SIGWINCH, True)
                                     except OSError:
                                         pass
                             elif ft == C2S_SIGNAL and len(pl) >= 5:
                                 sig_num, to_pg = struct.unpack_from("<iB", pl, 0)
-                                try:
-                                    if to_pg:
-                                        os.killpg(pid, sig_num)
-                                    else:
-                                        os.kill(pid, sig_num)
-                                except OSError:
-                                    pass
+                                _signal_child(sig_num, bool(to_pg))
                             elif ft == C2S_GET_META:
                                 tail = json.dumps(
                                     {
                                         "shim_pid": os.getpid(),
                                         "child_pid": pid,
                                         "child_start_ticks": child_ticks,
-                                        "meta": json.loads(meta_json) if meta_json else {},
+                                        "meta": parsed_meta,
                                     }
                                 ).encode("utf-8")
                                 _queue_c(cfd, pack_frame(S2C_META, _meta_bin(0) + tail))
@@ -1370,18 +1648,23 @@ def _run_python_fallback_shim(argv: list[str]) -> int:
                                 break
                             elif ft == C2S_KILL_AND_EXIT:
                                 grace = struct.unpack_from("<I", pl, 0)[0] if len(pl) >= 4 else 350
+                                grace = min(5000, grace)
                                 if not child_alive:
                                     should_exit = True
                                 else:
                                     killing = True
-                                    kill_deadline = time.monotonic() + (grace / 1000.0)
-                                    for s_num in (signal.SIGHUP, signal.SIGTERM):
-                                        try:
-                                            os.killpg(pid, s_num)
-                                        except OSError:
-                                            pass
+                                    kill_deadline = time.monotonic() + ((grace if grace > 0 else 350) / 1000.0)
+                                    _signal_child(signal.SIGHUP, True)
+                                    _signal_child(signal.SIGTERM, True)
                             elif ft == C2S_ACK_EXIT and not child_alive:
                                 should_exit = True
+                        if peer_eof and cfd in clients:
+                            if rec["out"] or rec["replaying"]:
+                                rec["close_after_flush"] = True
+                                _update_client_sel(cfd)
+                            else:
+                                _close_c(cfd)
+                            continue
                     if mask & selectors.EVENT_WRITE and cfd in clients:
                         rec = clients[cfd]
                         if rec["out"]:
@@ -1394,11 +1677,13 @@ def _run_python_fallback_shim(argv: list[str]) -> int:
                             except OSError:
                                 _close_c(cfd)
                                 continue
-                        if cfd in clients and not rec["out"]:
-                            try:
-                                sel.modify(rec["sock"], selectors.EVENT_READ, ("client", cfd))
-                            except Exception:  # noqa: BLE001
-                                pass
+                        if cfd in clients and rec["replaying"]:
+                            _pump_replay(cfd)
+                        if cfd in clients:
+                            if not rec["out"] and not rec["replaying"] and rec["close_after_flush"]:
+                                _close_c(cfd)
+                            else:
+                                _update_client_sel(cfd)
 
             if child_alive:
                 try:
@@ -1407,16 +1692,16 @@ def _run_python_fallback_shim(argv: list[str]) -> int:
                     wp, wstat = pid, 0
                 if wp == pid:
                     if master_fd >= 0:
-                        while True:
+                        final_drained = 0
+                        while final_drained < 524288:
                             try:
                                 ch = os.read(master_fd, 65536)
                             except OSError:
                                 break
                             if not ch:
                                 break
-                            _append_ring(ch)
-                            if attached_fd is not None and attached_fd in clients:
-                                _queue_c(attached_fd, pack_frame(S2C_DATA, struct.pack("<Q", head_seq) + ch))
+                            final_drained += len(ch)
+                            _deliver_pty_chunk(ch)
                         try:
                             sel.unregister(master_fd)
                         except Exception:  # noqa: BLE001
@@ -1427,19 +1712,23 @@ def _run_python_fallback_shim(argv: list[str]) -> int:
                             pass
                         master_fd = -1
                     child_alive = False
-                    exit_code = os.WEXITSTATUS(wstat) if os.WIFEXITED(wstat) else (
-                        -os.WTERMSIG(wstat) if os.WIFSIGNALED(wstat) else 0
+                    exit_code = (
+                        os.WEXITSTATUS(wstat)
+                        if os.WIFEXITED(wstat)
+                        else (-os.WTERMSIG(wstat) if os.WIFSIGNALED(wstat) else 0)
                     )
                     exited_at = time.monotonic()
                     if attached_fd is not None and attached_fd in clients:
-                        _queue_c(attached_fd, pack_frame(S2C_EXITED, struct.pack("<iQ", exit_code, head_seq)))
+                        arec = clients[attached_fd]
+                        if arec["replaying"]:
+                            arec["replay_send_exited"] = True
+                            _pump_replay(attached_fd)
+                        else:
+                            _queue_c(attached_fd, pack_frame(S2C_EXITED, struct.pack("<iQ", exit_code, head_seq)))
                     if killing:
                         should_exit = True
                 elif killing and time.monotonic() >= kill_deadline:
-                    try:
-                        os.killpg(pid, signal.SIGKILL)
-                    except OSError:
-                        pass
+                    _signal_child(signal.SIGKILL, True)
                     kill_deadline = time.monotonic() + 0.25
             else:
                 if killing or (time.monotonic() - exited_at >= 120.0):
@@ -1456,14 +1745,12 @@ def _run_python_fallback_shim(argv: list[str]) -> int:
             srv.close()
         except OSError:
             pass
-        try:
-            sel.close()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            os.unlink(sock_path)
-        except OSError:
-            pass
+        if sel is not None:
+            try:
+                sel.close()
+            except Exception:  # noqa: BLE001
+                pass
+        _unlink_owned_socket()
     return 0
 
 

@@ -60,6 +60,7 @@
 #define MAX_PTY_OUTBUF     (4 * 1024 * 1024)
 #define MAX_CLIENTS        16
 #define REPLAY_CHUNK_SIZE  65536
+#define REPLAY_LOW_WATER   (2 * 1024 * 1024)
 #define EXIT_RETAIN_MS     120000
 
 /* Mode bits (matching Kore binary_wire.py: bit 5 = CANONICAL_ECHO) */
@@ -199,6 +200,10 @@ typedef struct Client {
     int fd;
     bool attached;
     bool close_after_flush;
+    bool replaying;
+    uint64_t replay_cur_seq;
+    uint64_t replay_end_seq;
+    bool replay_send_exited;
     ByteBuf in_buf;
     ByteBuf out_buf;
 } Client;
@@ -222,6 +227,9 @@ typedef struct {
     uint16_t px_h;
 
     char sock_path[128];
+    dev_t bound_dev;
+    ino_t bound_ino;
+    bool has_bound_inode;
     char meta_json[4096];
 
     uint8_t *ring;
@@ -234,6 +242,58 @@ typedef struct {
     Client clients[MAX_CLIENTS];
     Client *attached_client;
 } ShimState;
+
+static void unlink_owned_socket(const ShimState *st) {
+    if (!st->has_bound_inode || !st->sock_path[0]) return;
+    struct stat cur;
+    if (lstat(st->sock_path, &cur) == 0 &&
+        cur.st_dev == st->bound_dev &&
+        cur.st_ino == st->bound_ino) {
+        unlink(st->sock_path);
+    }
+}
+
+static size_t json_escape_str(const char *src, char *dst, size_t dst_cap) {
+    if (dst_cap == 0) return 0;
+    size_t out = 0;
+    for (const unsigned char *p = (const unsigned char *)src; *p; p++) {
+        unsigned char c = *p;
+        if (c == '"' || c == '\\') {
+            if (out + 2 >= dst_cap) break;
+            dst[out++] = '\\';
+            dst[out++] = (char)c;
+        } else if (c == '\b') {
+            if (out + 2 >= dst_cap) break;
+            dst[out++] = '\\';
+            dst[out++] = 'b';
+        } else if (c == '\f') {
+            if (out + 2 >= dst_cap) break;
+            dst[out++] = '\\';
+            dst[out++] = 'f';
+        } else if (c == '\n') {
+            if (out + 2 >= dst_cap) break;
+            dst[out++] = '\\';
+            dst[out++] = 'n';
+        } else if (c == '\r') {
+            if (out + 2 >= dst_cap) break;
+            dst[out++] = '\\';
+            dst[out++] = 'r';
+        } else if (c == '\t') {
+            if (out + 2 >= dst_cap) break;
+            dst[out++] = '\\';
+            dst[out++] = 't';
+        } else if (c < 0x20) {
+            if (out + 6 >= dst_cap) break;
+            snprintf(dst + out, dst_cap - out, "\\u%04x", (unsigned int)c);
+            out += 6;
+        } else {
+            if (out + 1 >= dst_cap) break;
+            dst[out++] = (char)c;
+        }
+    }
+    dst[out] = '\0';
+    return out;
+}
 
 static void epoll_mod_fd(int ep_fd, int fd, uint32_t events, void *ptr) {
     struct epoll_event ev;
@@ -248,7 +308,7 @@ static void epoll_mod_fd(int ep_fd, int fd, uint32_t events, void *ptr) {
 static void update_client_events(ShimState *st, Client *c) {
     if (c->fd < 0) return;
     uint32_t ev = EPOLLIN | EPOLLRDHUP;
-    if (buf_avail(&c->out_buf) > 0) ev |= EPOLLOUT;
+    if (buf_avail(&c->out_buf) > 0 || c->replaying) ev |= EPOLLOUT;
     epoll_mod_fd(st->ep_fd, c->fd, ev, c);
 }
 
@@ -269,6 +329,10 @@ static void close_client(ShimState *st, Client *c) {
     }
     c->attached = false;
     c->close_after_flush = false;
+    c->replaying = false;
+    c->replay_cur_seq = 0;
+    c->replay_end_seq = 0;
+    c->replay_send_exited = false;
     buf_free(&c->in_buf);
     buf_free(&c->out_buf);
 }
@@ -389,6 +453,41 @@ static void send_exited_frame(ShimState *st, Client *c) {
     send_frame(st, c, S2C_EXITED, 0, pl, sizeof(pl));
 }
 
+static void pump_client_replay(ShimState *st, Client *c) {
+    uint8_t tmp[REPLAY_CHUNK_SIZE];
+    while (c != NULL && c->fd >= 0 && c->replaying &&
+           buf_avail(&c->out_buf) < REPLAY_LOW_WATER) {
+        if (c->replay_cur_seq < st->base_seq) {
+            c->replay_cur_seq = st->base_seq;
+        }
+        c->replay_end_seq = st->head_seq;
+        if (c->replay_cur_seq < st->head_seq) {
+            uint64_t rem = st->head_seq - c->replay_cur_seq;
+            size_t take = (rem > REPLAY_CHUNK_SIZE) ? REPLAY_CHUNK_SIZE : (size_t)rem;
+            size_t pos = (size_t)(c->replay_cur_seq % st->ring_cap);
+            size_t first = st->ring_cap - pos;
+            if (take <= first) {
+                memcpy(tmp, st->ring + pos, take);
+            } else {
+                memcpy(tmp, st->ring + pos, first);
+                memcpy(tmp + first, st->ring, take - first);
+            }
+            c->replay_cur_seq += (uint64_t)take;
+            if (!send_data_frame(st, c, c->replay_cur_seq, tmp, take)) return;
+        } else {
+            uint8_t done_pl[8];
+            put_u64_le(done_pl, st->head_seq);
+            if (!send_frame(st, c, S2C_REPLAY_DONE, 0, done_pl, sizeof(done_pl))) return;
+            c->replaying = false;
+            if (!st->child_alive || c->replay_send_exited) {
+                c->replay_send_exited = false;
+                send_exited_frame(st, c);
+            }
+            break;
+        }
+    }
+}
+
 static void handle_attach(ShimState *st, Client *c, uint64_t since_seq) {
     /* Replace any stale attached client cleanly */
     if (st->attached_client != NULL && st->attached_client != c) {
@@ -408,36 +507,18 @@ static void handle_attach(ShimState *st, Client *c, uint64_t since_seq) {
     pack_meta_bin(st, ack, gap);
     if (!send_frame(st, c, S2C_ATTACH_ACK, 0, ack, sizeof(ack))) return;
 
-    /* Replay buffered ring bytes in chunks */
-    uint8_t tmp[REPLAY_CHUNK_SIZE];
-    uint64_t cur = replay_from;
-    while (cur < st->head_seq && c->fd >= 0) {
-        uint64_t rem = st->head_seq - cur;
-        size_t take = (rem > REPLAY_CHUNK_SIZE) ? REPLAY_CHUNK_SIZE : (size_t)rem;
-        size_t pos = (size_t)(cur % st->ring_cap);
-        size_t first = st->ring_cap - pos;
-        if (take <= first) {
-            memcpy(tmp, st->ring + pos, take);
-        } else {
-            memcpy(tmp, st->ring + pos, first);
-            memcpy(tmp + first, st->ring, take - first);
-        }
-        cur += (uint64_t)take;
-        if (!send_data_frame(st, c, cur, tmp, take)) return;
-    }
-
-    uint8_t done_pl[8];
-    put_u64_le(done_pl, st->head_seq);
-    if (!send_frame(st, c, S2C_REPLAY_DONE, 0, done_pl, sizeof(done_pl))) return;
-
-    if (!st->child_alive) {
-        send_exited_frame(st, c);
-    }
+    /* Start incremental EPOLLOUT-driven streaming replay */
+    c->replaying = true;
+    c->replay_cur_seq = replay_from;
+    c->replay_end_seq = st->head_seq;
+    c->replay_send_exited = !st->child_alive;
+    pump_client_replay(st, c);
 }
 
 static void handle_get_meta(ShimState *st, Client *c) {
     uint8_t buf[META_BIN_LEN + 4608];
     pack_meta_bin(st, buf, 0);
+    const char *meta_str = st->meta_json[0] ? st->meta_json : "{}";
     int jlen = snprintf(
         (char *)(buf + META_BIN_LEN),
         sizeof(buf) - META_BIN_LEN,
@@ -445,11 +526,18 @@ static void handle_get_meta(ShimState *st, Client *c) {
         (int)getpid(),
         (int)st->child_pid,
         st->child_start_ticks,
-        st->meta_json[0] ? st->meta_json : "{}"
+        meta_str
     );
-    if (jlen < 0) jlen = 0;
-    if ((size_t)jlen >= sizeof(buf) - META_BIN_LEN) {
-        jlen = (int)(sizeof(buf) - META_BIN_LEN - 1);
+    if (jlen < 0 || (size_t)jlen >= sizeof(buf) - META_BIN_LEN) {
+        jlen = snprintf(
+            (char *)(buf + META_BIN_LEN),
+            sizeof(buf) - META_BIN_LEN,
+            "{\"shim_pid\":%d,\"child_pid\":%d,\"child_start_ticks\":%" PRIu64 ",\"meta\":{}}",
+            (int)getpid(),
+            (int)st->child_pid,
+            st->child_start_ticks
+        );
+        if (jlen < 0) jlen = 0;
     }
     send_frame(st, c, S2C_META, 0, buf, (uint32_t)(META_BIN_LEN + jlen));
 }
@@ -556,27 +644,7 @@ static void dispatch_client_frame(ShimState *st, Client *c, uint8_t ftype,
     }
 }
 
-static void on_client_readable(ShimState *st, Client *c) {
-    uint8_t tmp[65536];
-    bool peer_eof = false;
-    for (;;) {
-        ssize_t n = read(c->fd, tmp, sizeof(tmp));
-        if (n > 0) {
-            if (!buf_append(&c->in_buf, tmp, (size_t)n, MAX_FRAME_PAYLOAD + FRAME_HDR_LEN)) {
-                close_client(st, c);
-                return;
-            }
-        } else if (n == 0) {
-            peer_eof = true;
-            break;
-        } else {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-            if (errno == EINTR) continue;
-            peer_eof = true;
-            break;
-        }
-    }
-
+static void parse_client_frames(ShimState *st, Client *c) {
     while (c->fd >= 0 && buf_avail(&c->in_buf) >= FRAME_HDR_LEN) {
         const uint8_t *p = c->in_buf.data + c->in_buf.head;
         uint8_t ftype = p[0];
@@ -600,9 +668,41 @@ static void on_client_readable(ShimState *st, Client *c) {
         dispatch_client_frame(st, c, ftype, pl_copy, plen);
         free(pl_copy);
     }
+}
+
+static void on_client_readable(ShimState *st, Client *c) {
+    uint8_t tmp[65536];
+    bool peer_eof = false;
+    size_t total_read = 0;
+    const size_t max_read_per_tick = 1024 * 1024;
+    const size_t max_inbuf = MAX_FRAME_PAYLOAD + FRAME_HDR_LEN + sizeof(tmp);
+    while (c->fd >= 0 && total_read < max_read_per_tick) {
+        ssize_t n = read(c->fd, tmp, sizeof(tmp));
+        if (n > 0) {
+            total_read += (size_t)n;
+            if (!buf_append(&c->in_buf, tmp, (size_t)n, max_inbuf)) {
+                close_client(st, c);
+                return;
+            }
+            parse_client_frames(st, c);
+            if (c->fd < 0) return;
+        } else if (n == 0) {
+            peer_eof = true;
+            break;
+        } else {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            if (errno == EINTR) continue;
+            peer_eof = true;
+            break;
+        }
+    }
+
+    if (c->fd >= 0) {
+        parse_client_frames(st, c);
+    }
 
     if (peer_eof && c->fd >= 0) {
-        if (buf_avail(&c->out_buf) > 0) {
+        if (buf_avail(&c->out_buf) > 0 || c->replaying) {
             c->close_after_flush = true;
             update_client_events(st, c);
         } else {
@@ -626,8 +726,11 @@ static void on_client_writable(ShimState *st, Client *c) {
             return;
         }
     }
+    if (c->fd >= 0 && c->replaying) {
+        pump_client_replay(st, c);
+    }
     if (c->fd >= 0) {
-        if (buf_avail(&c->out_buf) == 0 && c->close_after_flush) {
+        if (buf_avail(&c->out_buf) == 0 && !c->replaying && c->close_after_flush) {
             close_client(st, c);
         } else {
             update_client_events(st, c);
@@ -681,7 +784,12 @@ static void drain_pty_master(ShimState *st, bool is_final_drain) {
             total += (size_t)n;
             ring_append(st, buf, (size_t)n);
             if (st->attached_client != NULL && st->attached_client->fd >= 0) {
-                send_data_frame(st, st->attached_client, st->head_seq, buf, (size_t)n);
+                if (st->attached_client->replaying) {
+                    st->attached_client->replay_end_seq = st->head_seq;
+                    pump_client_replay(st, st->attached_client);
+                } else {
+                    send_data_frame(st, st->attached_client, st->head_seq, buf, (size_t)n);
+                }
             }
         } else if (n == 0) {
             epoll_ctl(st->ep_fd, EPOLL_CTL_DEL, st->master_fd, NULL);
@@ -741,7 +849,12 @@ static void reap_child(ShimState *st) {
         }
         st->exited_at_ms = monotonic_ms();
         if (st->attached_client != NULL && st->attached_client->fd >= 0) {
-            send_exited_frame(st, st->attached_client);
+            if (st->attached_client->replaying) {
+                st->attached_client->replay_send_exited = true;
+                pump_client_replay(st, st->attached_client);
+            } else {
+                send_exited_frame(st, st->attached_client);
+            }
         }
         if (st->killing) {
             st->should_exit = true;
@@ -787,7 +900,20 @@ int main(int argc, char **argv) {
             long rb = atol(argv[++i]);
             if (rb >= 65536 && rb <= 64 * 1024 * 1024) st.ring_cap = (size_t)rb;
         } else if (strcmp(argv[i], "--meta-json") == 0 && i + 1 < argc) {
-            snprintf(st.meta_json, sizeof(st.meta_json), "%s", argv[++i]);
+            const char *mj = argv[++i];
+            while (*mj == ' ' || *mj == '\t' || *mj == '\r' || *mj == '\n') mj++;
+            size_t mlen = strlen(mj);
+            while (mlen > 0 && (mj[mlen - 1] == ' ' || mj[mlen - 1] == '\t' ||
+                                mj[mlen - 1] == '\r' || mj[mlen - 1] == '\n')) {
+                mlen--;
+            }
+            if (mlen >= 2 && mlen < sizeof(st.meta_json) &&
+                mj[0] == '{' && mj[mlen - 1] == '}') {
+                memcpy(st.meta_json, mj, mlen);
+                st.meta_json[mlen] = '\0';
+            } else {
+                snprintf(st.meta_json, sizeof(st.meta_json), "{}");
+            }
         }
     }
 
@@ -855,21 +981,32 @@ int main(int argc, char **argv) {
     }
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", st.sock_path);
     unlink(st.sock_path);
-    if (bind(st.listen_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+    mode_t prev_umask = umask(0077);
+    int bind_rc = bind(st.listen_fd, (struct sockaddr *)&addr, sizeof(addr));
+    int bind_err = errno;
+    umask(prev_umask);
+    if (bind_rc != 0) {
+        errno = bind_err;
         perror("bind");
         return 1;
     }
     chmod(st.sock_path, 0600);
+    struct stat bound_st;
+    if (lstat(st.sock_path, &bound_st) == 0) {
+        st.bound_dev = bound_st.st_dev;
+        st.bound_ino = bound_st.st_ino;
+        st.has_bound_inode = true;
+    }
     if (listen(st.listen_fd, 16) != 0) {
         perror("listen");
-        unlink(st.sock_path);
+        unlink_owned_socket(&st);
         return 1;
     }
 
     st.ring = (uint8_t *)malloc(st.ring_cap);
     if (!st.ring) {
         perror("malloc ring");
-        unlink(st.sock_path);
+        unlink_owned_socket(&st);
         return 1;
     }
 
@@ -884,7 +1021,7 @@ int main(int argc, char **argv) {
     int slave_fd = -1;
     if (openpty(&st.master_fd, &slave_fd, NULL, NULL, &ws) != 0) {
         perror("openpty");
-        unlink(st.sock_path);
+        unlink_owned_socket(&st);
         return 1;
     }
     fcntl(st.master_fd, F_SETFD, FD_CLOEXEC);
@@ -896,7 +1033,7 @@ int main(int argc, char **argv) {
         perror("fork");
         close(slave_fd);
         close(st.master_fd);
-        unlink(st.sock_path);
+        unlink_owned_socket(&st);
         return 1;
     }
     if (pid == 0) {
@@ -935,14 +1072,16 @@ int main(int argc, char **argv) {
     st.child_start_ticks = read_pid_start_ticks(pid);
 
     /* Emit 1-line JSON readiness handshake on ready pipe, then detach stdio to /dev/null */
-    char ready_msg[1024];
+    char esc_sock[sizeof(st.sock_path) * 6 + 1];
+    json_escape_str(st.sock_path, esc_sock, sizeof(esc_sock));
+    char ready_msg[2048];
     int rlen = snprintf(
         ready_msg,
         sizeof(ready_msg),
         "{\"ok\":true,\"shim_pid\":%d,\"child_pid\":%d,\"child_start_ticks\":%" PRIu64 ",\"sock\":\"%s\"}\n",
-        (int)getpid(), (int)st.child_pid, st.child_start_ticks, st.sock_path
+        (int)getpid(), (int)st.child_pid, st.child_start_ticks, esc_sock
     );
-    if (rlen > 0) {
+    if (rlen > 0 && (size_t)rlen < sizeof(ready_msg)) {
         ssize_t wr = write(rpipe[1], ready_msg, (size_t)rlen);
         (void)wr;
     }
@@ -959,7 +1098,7 @@ int main(int argc, char **argv) {
     /* Set up epoll */
     st.ep_fd = epoll_create1(EPOLL_CLOEXEC);
     if (st.ep_fd < 0) {
-        unlink(st.sock_path);
+        unlink_owned_socket(&st);
         return 1;
     }
     epoll_mod_fd(st.ep_fd, st.listen_fd, EPOLLIN, &st.listen_fd);
@@ -1025,7 +1164,7 @@ int main(int argc, char **argv) {
     if (st.ep_fd >= 0) close(st.ep_fd);
     if (g_sig_pipe[0] >= 0) close(g_sig_pipe[0]);
     if (g_sig_pipe[1] >= 0) close(g_sig_pipe[1]);
-    unlink(st.sock_path);
+    unlink_owned_socket(&st);
     free(st.ring);
     buf_free(&st.pty_out);
     return 0;
