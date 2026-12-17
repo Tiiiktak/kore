@@ -164,10 +164,19 @@ def build_provider_command(
         raise ValueError(
             f"unknown agent provider {provider!r}; expected one of {AGENT_PROVIDERS}"
         )
+    eff_binary = str(binary or "").strip()
+    if not eff_binary and prov.lower() in {
+        "ducx", "ducxmax", "ducx-max",
+        "opencode", "kiro", "kiro-cli", "pi", "muse", "aider",
+        "antigravity", "antigravity-cli",
+    }:
+        # Preserve the concrete provider alias as the executable (e.g. `ducx`/`ducxmax`
+        # must NOT be rewritten to `codex` by the Codex driver's default binary).
+        eff_binary = prov
     remaining_extra = [str(a) for a in (extra_args or []) if str(a)]
     return driver.build_resume_argv(
         session_id=str(resume_id or ""),
-        binary=str(binary or ""),
+        binary=eff_binary,
         extra_args=remaining_extra,
         model=str(model or ""),
         permission_mode=str(permission_mode or ""),

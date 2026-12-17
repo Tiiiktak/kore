@@ -1470,7 +1470,22 @@ def pty_wake(params: dict[str, Any]) -> dict[str, Any]:
             return {"ok": False, "error": "daemon_reloading", "session": session}
         return {"ok": False, "error": f"session {session!r} not found", "session": session}
     payload: dict[str, Any] = {"session": session, "name": session}
-    for k in ("command", "cwd", "provider", "resume_id", "auto_wake", "cols", "rows"):
+    raw_cmd = params.get("command")
+    norm_cmd: str | list[str] | None = None
+    if raw_cmd is not None:
+        if isinstance(raw_cmd, str):
+            if "\x00" in raw_cmd:
+                return {"ok": False, "error": "command contains NUL", "session": session}
+            norm_cmd = raw_cmd
+        elif isinstance(raw_cmd, (list, tuple)):
+            items = [str(x) for x in raw_cmd if x is not None and str(x)]
+            if any("\x00" in x for x in items):
+                return {"ok": False, "error": "command contains NUL", "session": session}
+            norm_cmd = items
+        else:
+            return {"ok": False, "error": "command must be a string or list of strings", "session": session}
+        payload["command"] = norm_cmd
+    for k in ("cwd", "provider", "resume_id", "auto_wake", "cols", "rows"):
         if params.get(k) is not None:
             payload[k] = params[k]
     try:
@@ -1478,8 +1493,8 @@ def pty_wake(params: dict[str, Any]) -> dict[str, Any]:
         wake_fn = getattr(client, "wake", None)
         if callable(wake_fn):
             kw: dict[str, Any] = {}
-            if params.get("command") is not None:
-                kw["command"] = params["command"]
+            if norm_cmd is not None:
+                kw["command"] = norm_cmd
             for k in ("cwd", "provider", "resume_id", "auto_wake", "cols", "rows"):
                 if params.get(k) is not None:
                     kw[k] = params[k]
@@ -1543,8 +1558,13 @@ def pty_update_binding(params: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "error": "native-pty daemon not running", "session": session}
     payload: dict[str, Any] = {"session": session, "name": session}
     for k in _BINDING_FIELDS:
-        if params.get(k) is not None:
-            payload[k] = params[k]
+        val = params.get(k)
+        if val is None:
+            continue
+        # Empty strings never overwrite persisted valid bindings (partial binder refreshes).
+        if isinstance(val, str) and val == "":
+            continue
+        payload[k] = val
     try:
         client = _pty_client(auto_start=False)
         upd_fn = getattr(client, "update_binding", None)

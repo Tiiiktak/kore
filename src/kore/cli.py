@@ -1289,10 +1289,6 @@ def main(argv: list[str] | None = None) -> int:
         command = tail[0]
         rest = tail[1:]
 
-        if command == "daemon":
-            from kore.cli_cmds import cluster as _cluster_cmds  # noqa: PLC0415
-            return _cluster_cmds.cmd_daemon(rest, CliContext(opts))
-
         if command not in ALL_COMMANDS:
             st = Style.for_stderr(opts)
             if command.startswith("-"):

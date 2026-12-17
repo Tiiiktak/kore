@@ -8077,58 +8077,241 @@ def pty_blob_read(
     )
 
 
+def validate_wake_cwd(pol: dict[str, Any], cwd: Any) -> str:
+    """Validate an optional wake ``cwd`` against CWD_RE / ``..`` / ``cwd_roots``.
+
+    Raises ``ValueError`` (-> HTTP 400) on malformed or out-of-root paths.
+    """
+    if cwd is None:
+        return ""
+    if not isinstance(cwd, str):
+        raise ValueError("cwd must be a string")
+    cwd_s = cwd.strip()
+    if not cwd_s:
+        return ""
+    home = bool(HOME_CWD_RE.match(cwd_s))
+    if not home and not CWD_RE.match(cwd_s):
+        raise ValueError(f"cwd {cwd_s!r} must be an absolute path or ~ / ~/<path>")
+    if ".." in cwd_s.split("/"):
+        raise ValueError("cwd may not contain '..'")
+    roots = pol.get("cwd_roots") or []
+    if not home and roots and not any(
+        cwd_s == str(r) or cwd_s.startswith(str(r).rstrip("/") + "/") for r in roots
+    ):
+        raise ValueError(f"cwd {cwd_s!r} is outside cwd_roots {roots}")
+    return cwd_s
+
+
+def validate_wake_resume_id(resume_id: Any) -> str:
+    """Validate an optional wake ``resume_id`` via the shared provider validator (ValueError on invalid)."""
+    if resume_id is None:
+        return ""
+    if not isinstance(resume_id, str):
+        raise ValueError(f"invalid resume_id: {resume_id!r}")
+    rid = resume_id.strip()
+    if not rid:
+        return ""
+    try:
+        from kore.providers.base import validate_resume_session_id  # noqa: PLC0415
+
+        return validate_resume_session_id(rid)
+    except ValueError:
+        raise ValueError(f"unsafe resume_id: {resume_id!r}") from None
+
+
+def wake_policy_gate(
+    pol: dict[str, Any],
+    node_ip: str,
+    name: str,
+    *,
+    local_ip: str = "",
+) -> str:
+    """Full write-policy gate for waking a dormant session. Raises ``KoreOpsError`` (-> 403)."""
+    if not pol.get("enabled", True):
+        raise KoreOpsError("refused: kore operations are disabled in the allowlist")
+    verbs = pol.get("verbs") or {}
+    if not (verbs.get("start") or verbs.get("send")):
+        raise KoreOpsError("refused: wake requires verbs.start or verbs.send in the allowlist")
+    if not _is_valid_ip(node_ip):
+        raise KoreOpsError(f"refused: {node_ip!r} is not an IPv4 address")
+    if node_ip in (pol.get("deny_nodes") or []):
+        raise KoreOpsError(f"refused: {node_ip} is in deny_nodes (a node this board must never drive)")
+    if not _is_valid_name(name):
+        raise KoreOpsError(f"refused: session name {name!r} must match {NAME_RE.pattern}")
+    full = full_name(name)
+    protected = pol.get("protected_sessions") or []
+    if full in protected or name in protected:
+        raise KoreOpsError(
+            f"refused: {full!r} is in protected_sessions — somebody is working in it"
+        )
+    validate_node_gate(pol, node_ip)
+    try:
+        susp = _suspended_node_ips()
+    except Exception:  # noqa: BLE001
+        susp = set()
+    if susp and node_ip in susp and node_ip != local_ip:
+        raise KoreOpsError(f"refused: {node_ip} is suspended")
+    return full
+
+
 def wake_session(
     node_ip: str,
     name: str,
     *,
-    command: str | None = None,
+    command: str | list[str] | None = None,
     cwd: str = "",
     provider: str = "",
     resume_id: str = "",
     timeout: float = 25.0,
+    who: str = "unknown",
+    record_audit: bool = True,
 ) -> dict[str, Any]:
-    """Wake a dormant native-pty session locally (in-process PtyDaemon) or on a remote node."""
-    if not _is_valid_name(name):
-        raise KoreOpsError(f"refused: session name {name!r} must match {NAME_RE.pattern}")
+    """Wake a dormant native-pty session locally (in-process PtyDaemon) or on a remote node.
+
+    Enforces the full write policy (``enabled``, ``verbs.start|send``, node gate,
+    ``protected_sessions``, suspended nodes) and records audit rows. Internal ``command``
+    may be a ``list[str]`` and is never coerced to its ``repr``.
+    """
+    pol = policy()
     br = bridge()
-    full = full_name(name)
+    try:
+        self_ip = str(br._local_node_ip() or "")
+    except Exception:  # noqa: BLE001
+        self_ip = ""
+    at = time.time()
+    audit_base: dict[str, Any] = {
+        "at": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(at)),
+        "at_epoch": at,
+        "verb": "wake",
+        "who": who,
+        "node_ip": node_ip,
+        "name": full_name(name) if _is_valid_name(name) else str(name)[:64],
+    }
+
+    def _refuse(reason: str) -> None:
+        if record_audit:
+            try:
+                _audit({**audit_base, "action": "refused", "ok": False, "reason": reason[:500]})
+            except OSError:
+                pass
+        raise KoreOpsError(reason)
+
+    try:
+        full = wake_policy_gate(pol, node_ip, name, local_ip=self_ip)
+    except KoreOpsError as exc:
+        _refuse(str(exc))
+
+    try:
+        cwd_s = validate_wake_cwd(pol, cwd)
+        resume_s = validate_wake_resume_id(resume_id)
+    except ValueError as exc:
+        _refuse(f"refused: {exc}")
+
+    prov_s = str(provider or "").strip()
+    if prov_s and (len(prov_s) > 64 or any(ord(c) < 0x20 or ord(c) == 0x7F for c in prov_s)):
+        _refuse("refused: invalid provider")
+    if prov_s:
+        try:
+            from kore.providers.drivers import create_default_registry  # noqa: PLC0415
+
+            if create_default_registry().get(prov_s) is None and prov_s.lower() not in ("shell",):
+                # Keep forward compatibility with custom profile ids but reject control/injection.
+                if any(c in prov_s for c in "\x00\r\n;|&$`<>"):
+                    _refuse("refused: invalid provider")
+        except Exception:  # noqa: BLE001
+            pass
+
+    cmd_val: str | list[str] | None
+    if command is None:
+        cmd_val = None
+    elif isinstance(command, str):
+        if "\x00" in command or len(command) > 8192:
+            _refuse("refused: command is too long or contains NUL")
+        cmd_val = command
+    elif isinstance(command, (list, tuple)):
+        items: list[str] = []
+        for part in command:
+            s = "" if part is None else str(part)
+            if not s:
+                continue
+            if "\x00" in s or len(s) > 8192:
+                _refuse("refused: command contains NUL or is too long")
+            items.append(s)
+        cmd_val = items
+    else:
+        _refuse("refused: command must be a string or list of strings")
+
     payload: dict[str, Any] = {"session": full, "name": full}
-    if command is not None:
-        payload["command"] = command
-    if cwd:
-        payload["cwd"] = cwd
-    if provider:
-        payload["provider"] = provider
-    if resume_id:
-        payload["resume_id"] = resume_id
-    if node_ip == br._local_node_ip():
-        from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
-        cli = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir(), auto_start=False)
-        wake_fn = getattr(cli, "wake", None)
-        if callable(wake_fn):
-            kw: dict[str, Any] = {}
-            if command is not None:
-                kw["command"] = command
-            if cwd:
-                kw["cwd"] = cwd
-            if provider:
-                kw["provider"] = provider
-            if resume_id:
-                kw["resume_id"] = resume_id
-            try:
-                res = wake_fn(full, **kw)
-            except TypeError:
-                res = wake_fn(full)
-            return res if isinstance(res, dict) else {"ok": True, "session": full, "result": res}
-        rpc_fn = getattr(cli, "_rpc", None)
-        if callable(rpc_fn):
-            try:
-                res = rpc_fn({"op": "wake", **payload}, timeout=float(timeout))
-            except TypeError:
-                res = rpc_fn({"op": "wake", **payload})
-            return res if isinstance(res, dict) else {"ok": True, "session": full, "result": res}
-        return {"ok": False, "error": "NativePtyClient does not support wake"}
-    return _runtime_call(br, node_ip, "pty_wake", payload, timeout=int(max(1.0, float(timeout))))
+    if cmd_val is not None:
+        payload["command"] = cmd_val
+    if cwd_s:
+        payload["cwd"] = cwd_s
+    if prov_s:
+        payload["provider"] = prov_s
+    if resume_s:
+        payload["resume_id"] = resume_s
+    if record_audit:
+        try:
+            _audit({
+                **audit_base,
+                "action": "accepted",
+                "cwd": cwd_s,
+                "provider": prov_s,
+                "resume_id": resume_s,
+                "has_command": cmd_val is not None,
+            })
+        except OSError:
+            pass
+
+    res: dict[str, Any] = {"ok": False, "error": "wake did not run", "session": full}
+    try:
+        if node_ip == self_ip:
+            from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
+            cli = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir(), auto_start=False)
+            wake_fn = getattr(cli, "wake", None)
+            if callable(wake_fn):
+                kw: dict[str, Any] = {}
+                if cmd_val is not None:
+                    kw["command"] = cmd_val
+                if cwd_s:
+                    kw["cwd"] = cwd_s
+                if prov_s:
+                    kw["provider"] = prov_s
+                if resume_s:
+                    kw["resume_id"] = resume_s
+                try:
+                    res = wake_fn(full, **kw)
+                except TypeError:
+                    res = wake_fn(full)
+                res = res if isinstance(res, dict) else {"ok": True, "session": full, "result": res}
+            else:
+                rpc_fn = getattr(cli, "_rpc", None)
+                if callable(rpc_fn):
+                    try:
+                        res = rpc_fn({"op": "wake", **payload}, timeout=float(timeout))
+                    except TypeError:
+                        res = rpc_fn({"op": "wake", **payload})
+                    res = res if isinstance(res, dict) else {"ok": True, "session": full, "result": res}
+                else:
+                    res = {"ok": False, "error": "NativePtyClient does not support wake", "session": full}
+        else:
+            res = _runtime_call(br, node_ip, "pty_wake", payload, timeout=int(max(1.0, float(timeout))))
+            if not isinstance(res, dict):
+                res = {"ok": False, "error": "invalid wake response", "session": full}
+    except Exception as exc:  # noqa: BLE001
+        res = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "session": full}
+    ok = bool(res.get("ok"))
+    if record_audit:
+        try:
+            _audit({
+                **audit_base,
+                "action": "finished",
+                "ok": ok,
+                "error": "" if ok else str(res.get("error") or "")[:500],
+            })
+        except OSError:
+            pass
+    return res if isinstance(res, dict) else {"ok": ok, "session": full, "result": res}
 
 
 def _tap_http(br: Any, node_ip: str, sess: str, pol: dict[str, Any], window: int | None = None,
@@ -8231,6 +8414,29 @@ def _tap_local(br: Any, node_ip: str, sess: str, pol: dict[str, Any], window: in
                 use_pty = bool(ncli.info(sess))
             except Exception:  # noqa: BLE001
                 use_pty = False
+    tap_events: list[dict[str, Any]] = []
+    tap_ev_lock = threading.Lock()
+
+    def _on_tap_event(ev: dict[str, Any]) -> None:
+        if isinstance(ev, dict) and ev.get("type") in (
+            "session_dormant", "session_woken", "daemon_reloading"
+        ):
+            with tap_ev_lock:
+                tap_events.append(dict(ev))
+
+    def _emit_tap_events() -> bool:
+        with tap_ev_lock:
+            evs = list(tap_events)
+            tap_events.clear()
+        for ev in evs:
+            try:
+                raw_ev = json.dumps(ev, separators=(",", ":"))
+            except (TypeError, ValueError):
+                continue
+            if not _tap_say("v", raw_ev):
+                return False
+        return True
+
     if use_pty:
         pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         if pkg_parent not in sys.path:
@@ -8247,6 +8453,8 @@ def _tap_local(br: Any, node_ip: str, sess: str, pol: dict[str, Any], window: in
                 tap_kw["hist_lines"] = hist_lines
             if "max_bytes" in sig_params:
                 tap_kw["max_bytes"] = max_bytes
+            if "on_event" in sig_params:
+                tap_kw["on_event"] = _on_tap_event
         except (TypeError, ValueError):
             pass
         tap = NativePtyTap(sess, **tap_kw)
@@ -8267,8 +8475,12 @@ def _tap_local(br: Any, node_ip: str, sess: str, pol: dict[str, Any], window: in
         if res.get("paint") and not _tap_say(
                 "o", base64.b64encode(res["paint"]).decode("ascii")):
             return 0
+        if not _emit_tap_events():
+            return 0
         while True:
             got = tap.pull(wait)
+            if not _emit_tap_events():
+                return 0
             if got.get("seq_gap"):
                 gap = got["seq_gap"] if isinstance(got["seq_gap"], dict) else {}
                 _tap_say("q", f"{int(gap.get('base_seq') or 0)}:{int(gap.get('requested_seq') or since_seq)}")

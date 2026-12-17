@@ -715,17 +715,26 @@ def _daemon_pid_now(rt_dir: str) -> int | None:
         return None
 
 
-def _wait_daemon_ready(client: Any, timeout: float) -> tuple[bool, int | None]:
+def _wait_daemon_ready(
+    client: Any,
+    timeout: float,
+    exclude_pid: int | None = None,
+) -> tuple[bool, int | None]:
     deadline = time.monotonic() + max(0.5, float(timeout))
     last_pid: int | None = None
     while time.monotonic() < deadline:
         try:
             res = client.ping(timeout=0.8)
-            if res.get("ok"):
+            if isinstance(res, dict) and res.get("ok"):
                 pid = res.get("pid")
-                if isinstance(pid, int):
+                if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+                    if exclude_pid is not None and pid == exclude_pid:
+                        time.sleep(0.1)
+                        continue
                     last_pid = pid
-                return True, last_pid
+                    return True, last_pid
+                if exclude_pid is None:
+                    return True, last_pid
         except Exception:  # noqa: BLE001
             pass
         time.sleep(0.1)
@@ -766,13 +775,16 @@ def cmd_daemon(argv: Sequence[str], ctx: CliContext) -> int:
             return EXIT_OK if info.get("running") else 1
         sys.stdout.write(_daemon_status_line(info) + "\n")
         sys.stdout.write(
-            f"  runtime: {info.get('runtime_dir')}  pid_file: {info.get('pid_path')}\n"
-            f"  lock: {'held' if info.get('lock_held') else 'free'} ({info.get('probe')})"
-            f"  reloading: {'yes' if info.get('reloading') else 'no'}\n"
-            f"  kore-pty-shim: mode={info.get('shim_mode')} binary={info.get('shim_binary') or '-'}"
-            f" compiler={info.get('shim_compiler') or '-'}\n"
-            f"  libghostty-vt: {'available' if info.get('libghostty_vt') else 'fallback'} "
-            f"{info.get('libghostty_vt_path') or ''}\n".rstrip()
+            (
+                f"  runtime: {info.get('runtime_dir')}  pid_file: {info.get('pid_path')}\n"
+                f"  lock: {'held' if info.get('lock_held') else 'free'} ({info.get('probe')})"
+                f"  reloading: {'yes' if info.get('reloading') else 'no'}\n"
+                f"  kore-pty-shim: mode={info.get('shim_mode')} binary={info.get('shim_binary') or '-'}"
+                f" compiler={info.get('shim_compiler') or '-'}\n"
+                f"  libghostty-vt: {'available' if info.get('libghostty_vt') else 'fallback'} "
+                f"{info.get('libghostty_vt_path') or ''}"
+            ).rstrip()
+            + "\n"
         )
         return EXIT_OK if info.get("running") else 1
 
@@ -809,7 +821,9 @@ def cmd_daemon(argv: Sequence[str], ctx: CliContext) -> int:
         new_pid = _daemon_pid_now(info["runtime_dir"])
         after = before
         if ok:
-            ready, ping_pid = _wait_daemon_ready(client, float(args.timeout))
+            ready, ping_pid = _wait_daemon_ready(
+                client, float(args.timeout), exclude_pid=old_pid
+            )
             if ping_pid is not None:
                 new_pid = ping_pid
             if not new_pid or new_pid == old_pid:
@@ -892,10 +906,15 @@ def cmd_daemon(argv: Sequence[str], ctx: CliContext) -> int:
         shutdown_fn = getattr(client, "shutdown", None)
         if callable(shutdown_fn):
             try:
-                shutdown_fn(kill_sessions=bool(args.kill_sessions))
-                res = {"ok": True}
+                ret = shutdown_fn(kill_sessions=bool(args.kill_sessions))
             except TypeError:
-                res = {"ok": bool(shutdown_fn())}
+                ret = shutdown_fn()
+            if isinstance(ret, dict):
+                res = ret
+            else:
+                res = {"ok": bool(ret)}
+                if not res["ok"]:
+                    res["error"] = "PtyDaemon shutdown refused"
         else:
             rpc_fn = getattr(client, "_raw_rpc", None) or getattr(client, "_rpc", None)
             res = rpc_fn({"op": "shutdown", "kill_sessions": bool(args.kill_sessions)}, timeout=5.0) if callable(rpc_fn) else {"ok": False}

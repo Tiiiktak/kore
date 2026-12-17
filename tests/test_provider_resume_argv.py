@@ -187,6 +187,48 @@ class TestClaudeDriverResumeArgv(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.drv.build_resume_argv(session_id=sid)
 
+    def test_original_argv_skips_runtime_and_shell_wrappers(self) -> None:
+        for argv in (
+            ["node", "/x/claude.js"],
+            ["npx", "claude"],
+            ["python3", "claude"],
+            ["bash", "-c", "claude"],
+            ["sh", "-c", "claude"],
+            ["env", "FOO=1", "node", "/x/claude.js"],
+            ["-weird", "/opt/bin/claude"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(
+                    self.drv.build_resume_argv(
+                        original_argv=argv,
+                        session_id="s",
+                        permission_mode="preserve",
+                    ),
+                    ["claude", "--resume", "s"],
+                )
+        # Wrappers/env assignments are unwrapped and the real executable is adopted.
+        self.assertEqual(
+            self.drv.build_resume_argv(
+                original_argv=["env", "FOO=1", "/opt/bin/claude"],
+                session_id="s",
+                permission_mode="preserve",
+            ),
+            ["/opt/bin/claude", "--resume", "s"],
+        )
+
+    def test_rejects_unsafe_binary_and_flag_values(self) -> None:
+        for bad_bin in ("-es", "--evil", "foo bar", "a\tb", "a\x00b", "a\nb"):
+            with self.subTest(binary=bad_bin):
+                with self.assertRaises(ValueError):
+                    self.drv.build_resume_argv(binary=bad_bin)
+        for field in ("model", "permission_mode"):
+            for bad in ("-rf", "--x", "a\x00b", "a\nb", "a\rb"):
+                with self.subTest(field=field, bad=bad):
+                    with self.assertRaises(ValueError):
+                        self.drv.build_resume_argv(**{field: bad})
+        with self.assertRaises(ValueError):
+            self.drv.build_resume_argv(extra_args=["--ok", "bad\x00arg"])
+
 
 class TestCodexDriverResumeArgv(unittest.TestCase):
     def setUp(self) -> None:
@@ -239,6 +281,18 @@ class TestCodexDriverResumeArgv(unittest.TestCase):
             self.drv.build_resume_argv(session_id="bad;codex")
         with self.assertRaises(ValueError):
             self.drv.build_resume_argv(session_id="-l")
+
+    def test_rejects_unsafe_binary_flags_and_nul_extra_args(self) -> None:
+        for bad_bin in ("-es", "foo bar", "a\x00b"):
+            with self.subTest(binary=bad_bin):
+                with self.assertRaises(ValueError):
+                    self.drv.build_resume_argv(binary=bad_bin)
+        with self.assertRaises(ValueError):
+            self.drv.build_resume_argv(model="--model")
+        with self.assertRaises(ValueError):
+            self.drv.build_resume_argv(permission_mode="bad\nmode")
+        with self.assertRaises(ValueError):
+            self.drv.build_resume_argv(extra_args=["a\x00b"])
 
 
 class TestAgyDriverResumeArgv(unittest.TestCase):
@@ -328,15 +382,64 @@ class TestAcpDriverResumeArgv(unittest.TestCase):
                 binary="/usr/local/bin/opencode",
                 extra_args=["acp", "--port", "0"],
             ),
-            ["/usr/local/bin/opencode", "--resume", "sess-1", "acp", "--port", "0"],
+            ["/usr/local/bin/opencode", "--session", "sess-1", "acp", "--port", "0"],
         )
         self.assertEqual(
             self.drv.build_resume_argv(
                 session_id="sess-1",
                 extra_args=["opencode", "acp"],
             ),
-            ["opencode", "--resume", "sess-1", "acp"],
+            ["opencode", "--session", "sess-1", "acp"],
         )
+
+    def test_opencode_pi_crush_use_session_flag(self) -> None:
+        for binary in ("opencode", "pi", "crush", "/opt/bin/opencode", "/usr/bin/pi"):
+            with self.subTest(binary=binary):
+                self.assertEqual(
+                    self.drv.build_resume_argv(session_id="sess-1", binary=binary),
+                    [binary, "--session", "sess-1"],
+                )
+        self.assertEqual(
+            self.drv.build_resume_argv(session_id="sess-1", binary="kiro-cli"),
+            ["kiro-cli", "--resume", "sess-1"],
+        )
+
+    def test_does_not_misinterpret_flag_values_as_executable(self) -> None:
+        self.assertEqual(
+            self.drv.build_resume_argv(extra_args=["--config", "/tmp/a.json"]),
+            ["acp", "--config", "/tmp/a.json"],
+        )
+        self.assertEqual(
+            self.drv.build_resume_argv(
+                session_id="sess-1", extra_args=["--config", "/tmp/a.json"]
+            ),
+            ["acp", "--resume", "sess-1", "--config", "/tmp/a.json"],
+        )
+        self.assertEqual(
+            self.drv.build_resume_argv(extra_args=["--verbose", "kiro-cli", "acp"]),
+            ["acp", "--verbose", "kiro-cli", "acp"],
+        )
+        self.assertEqual(
+            self.drv.build_resume_argv(
+                session_id="sess-1",
+                binary="opencode",
+                extra_args=["--config", "/tmp/a.json"],
+            ),
+            ["opencode", "--session", "sess-1", "--config", "/tmp/a.json"],
+        )
+
+    def test_rejects_unsafe_binary_flags_and_nul_extra_args(self) -> None:
+        for bad_bin in ("-es", "--evil", "foo bar", "a\tb", "a\x00b", "a\nb"):
+            with self.subTest(binary=bad_bin):
+                with self.assertRaises(ValueError):
+                    self.drv.build_resume_argv(binary=bad_bin)
+        for field in ("model", "permission_mode"):
+            for bad in ("-rf", "--resume", "a\x00b", "a\nb", "a\rb"):
+                with self.subTest(field=field, bad=bad):
+                    with self.assertRaises(ValueError):
+                        self.drv.build_resume_argv(**{field: bad})
+        with self.assertRaises(ValueError):
+            self.drv.build_resume_argv(extra_args=["--ok", "bad\x00arg"])
 
     def test_existing_resume_flag_not_duplicated(self) -> None:
         self.assertEqual(
@@ -432,10 +535,29 @@ class TestResumeArgvConvergence(unittest.TestCase):
             build_provider_command("agy", resume_id="conv-9"),
             ["agy", "--resume", "conv-9"],
         )
-        self.assertEqual(build_provider_command("codex"), ["codex"])
+        self.assertEqual(
+            build_provider_command("codex"),
+            ["codex"],
+        )
         self.assertEqual(
             build_provider_command("codex", resume_id="thr-9", model="gpt-5.3-codex"),
             ["codex", "resume", "thr-9", "--model", "gpt-5.3-codex"],
+        )
+        self.assertEqual(
+            build_provider_command("ducx", resume_id="thr-9"),
+            ["ducx", "resume", "thr-9"],
+        )
+        self.assertEqual(
+            build_provider_command("ducxmax", resume_id="thr-9"),
+            ["ducxmax", "resume", "thr-9"],
+        )
+        self.assertEqual(
+            build_provider_command("ducx-max", resume_id="thr-9"),
+            ["ducx-max", "resume", "thr-9"],
+        )
+        self.assertEqual(
+            build_provider_command("opencode", resume_id="sess-9"),
+            ["opencode", "--session", "sess-9"],
         )
         self.assertEqual(
             build_provider_command("acp", binary="opencode", extra_args=["acp"]),
@@ -512,7 +634,15 @@ class TestAgentIntegrationHookConvergence(unittest.TestCase):
         )
         self.assertEqual(
             hook("opencode", "sess-1", ["opencode"]),
-            ["opencode", "--resume", "sess-1"],
+            ["opencode", "--session", "sess-1"],
+        )
+        self.assertEqual(
+            hook("pi", "sess-1", ["pi"]),
+            ["pi", "--session", "sess-1"],
+        )
+        self.assertEqual(
+            hook("crush", "sess-1", ["crush"]),
+            ["crush", "--session", "sess-1"],
         )
 
     def test_hook_suppresses_non_session_and_invalid(self) -> None:
