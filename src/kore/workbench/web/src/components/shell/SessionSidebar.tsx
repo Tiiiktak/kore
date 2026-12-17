@@ -120,6 +120,8 @@ function stateRank(st?: string): number {
       return 2
     case 'done':
       return 3
+    case 'dormant':
+      return 5
     default:
       return 4
   }
@@ -697,6 +699,7 @@ export function SessionSidebar({
     const showPrimaryProgress = Boolean(aggProgress)
     const showAggStatusDot =
       isSignalState(aggState) && activityStore.shouldShowTabBadge(aggState)
+    const isDormant = aggState === 'dormant'
     const projName = projectBaseName(liveCwd)
     const liveStatusText = primarySession
       ? sessionLiveStatusLabel(primarySession, aggState)
@@ -747,7 +750,12 @@ export function SessionSidebar({
             opts.indent ? (mobileHome ? 'pl-6' : 'pl-5') : 'pl-2.5',
           )}
         >
-        <span className="relative mt-[2px] flex size-[18px] shrink-0 items-center justify-center">
+        <span
+          className={cn(
+            'relative mt-[2px] flex size-[18px] shrink-0 items-center justify-center',
+            isDormant && 'opacity-75',
+          )}
+        >
           {altHeld && wsIndex >= 0 && wsIndex < 9 ? (
             <kbd className="inline-flex size-4 items-center justify-center rounded border border-foreground/30 bg-foreground text-background font-mono text-[10px] font-bold leading-none shadow-xs">
               {wsIndex + 1}
@@ -813,6 +821,10 @@ export function SessionSidebar({
             ) : hostUnreachable ? (
               <span className="shrink-0 rounded-full bg-[var(--bad-bg)] px-1.5 py-0.2 text-[9.5px] font-normal text-[var(--bad)]">
                 离线
+              </span>
+            ) : isDormant ? (
+              <span className="text-st-dormant bg-st-dormant-bg shrink-0 rounded-full px-1.5 py-0.2 text-[9.5px] font-normal">
+                休眠
               </span>
             ) : null}
             {isUnread && (
@@ -979,6 +991,7 @@ export function SessionSidebar({
       (rec.state === 'working' || rec.state === 'blocked') &&
       activityStore.shouldShowTabBadge(rec.state)
     const showDot = isSignalState(st) && activityStore.shouldShowTabBadge(st)
+    const isDormant = st === 'dormant'
     const prog = sess
       ? effectiveSessionProgram(sess, rec?.app)
       : rec?.app || (isSession ? tab.provider : '') || ''
@@ -1014,7 +1027,12 @@ export function SessionSidebar({
             opts.indent ? (mobileHome ? 'pl-6' : 'pl-5') : 'pl-2.5',
           )}
         >
-          <span className="relative mt-[2px] flex size-[18px] shrink-0 items-center justify-center">
+          <span
+            className={cn(
+              'relative mt-[2px] flex size-[18px] shrink-0 items-center justify-center',
+              isDormant && 'opacity-75',
+            )}
+          >
             {showProgress && rec ? (
               <ProgressPie
                 progress={rec.progress!}
@@ -1035,6 +1053,11 @@ export function SessionSidebar({
           <div className="flex min-w-0 flex-1 flex-col gap-0.5">
             <div className="flex items-center gap-1.5">
               <span className="min-w-0 truncate leading-4.5">{title}</span>
+              {isDormant && (
+                <span className="text-st-dormant bg-st-dormant-bg shrink-0 rounded-full px-1.5 py-0.2 text-[9.5px] font-normal">
+                  休眠
+                </span>
+              )}
               <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-foreground/[0.07] px-1.5 py-0.2 text-[9.5px] font-medium text-muted-foreground">
                 <PictureInPicture2 className="size-2.5" />
                 <span>{flt.minimized ? '已最小化' : '悬浮'}</span>
@@ -1206,6 +1229,7 @@ export function SessionSidebar({
                 }
               }
               const showHorizDot = isSignalState(aggState) && activityStore.shouldShowTabBadge(aggState)
+              const isHorizDormant = aggState === 'dormant'
 
               return (
                 <button
@@ -1231,7 +1255,12 @@ export function SessionSidebar({
                       color={aggProg.state === 'blocked' ? 'var(--st-waiting)' : 'var(--st-busy)'}
                     />
                   ) : (
-                    <span className="relative flex shrink-0 items-center justify-center">
+                    <span
+                      className={cn(
+                        'relative flex shrink-0 items-center justify-center',
+                        isHorizDormant && 'opacity-75',
+                      )}
+                    >
                       {prog ? (
                         <ProgramIcon program={prog} size="xs" />
                       ) : (
@@ -1245,6 +1274,11 @@ export function SessionSidebar({
                     </span>
                   )}
                   <span className="truncate">{title}</span>
+                  {isHorizDormant && (
+                    <span className="text-st-dormant bg-st-dormant-bg shrink-0 rounded-full px-1.5 py-0.2 text-[9.5px] font-normal">
+                      休眠
+                    </span>
+                  )}
                   {unread && <span className="size-1.5 shrink-0 rounded-full bg-[var(--st-done)]" />}
                 </button>
               )
@@ -1267,6 +1301,7 @@ export function SessionSidebar({
                 (rec.state === 'working' || rec.state === 'blocked') &&
                 activityStore.shouldShowTabBadge(rec.state)
               const showDot = isSignalState(st) && activityStore.shouldShowTabBadge(st)
+              const isFltDormant = st === 'dormant'
               return (
                 <button
                   key={`flt:${flt.id}`}
@@ -1275,18 +1310,30 @@ export function SessionSidebar({
                   title={`${title} · 悬浮窗`}
                   className="text-foreground/75 hover:bg-[var(--onyx-selected)]/60 hover:text-foreground inline-flex h-7 max-w-[180px] shrink-0 items-center gap-1.5 rounded-full border border-border/50 px-2.5 text-xs transition-colors"
                 >
-                  {showProgress && rec ? (
-                    <ProgressPie
-                      progress={rec.progress!}
-                      size={13}
-                      color={rec.state === 'blocked' ? 'var(--st-waiting)' : 'var(--st-busy)'}
-                    />
-                  ) : showDot ? (
-                    <StatusDot state={st!} />
-                  ) : (
-                    <PictureInPicture2 className="size-3 shrink-0 text-muted-foreground" />
-                  )}
+                  <span
+                    className={cn(
+                      'flex shrink-0 items-center',
+                      isFltDormant && 'opacity-75',
+                    )}
+                  >
+                    {showProgress && rec ? (
+                      <ProgressPie
+                        progress={rec.progress!}
+                        size={13}
+                        color={rec.state === 'blocked' ? 'var(--st-waiting)' : 'var(--st-busy)'}
+                      />
+                    ) : showDot ? (
+                      <StatusDot state={st!} />
+                    ) : (
+                      <PictureInPicture2 className="size-3 shrink-0 text-muted-foreground" />
+                    )}
+                  </span>
                   <span className="truncate">{title}</span>
+                  {isFltDormant && (
+                    <span className="text-st-dormant bg-st-dormant-bg shrink-0 rounded-full px-1.5 py-0.2 text-[9.5px] font-normal">
+                      休眠
+                    </span>
+                  )}
                 </button>
               )
             })}

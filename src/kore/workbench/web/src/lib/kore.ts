@@ -11,6 +11,7 @@ export const STATE_LABEL: Record<string, string> = {
   tmux_only: 'Claude 未运行',
   error: '异常',
   dead: '已断开',
+  dormant: '休眠',
 }
 export const stateLabel = (st: string) => STATE_LABEL[st] || st || ''
 
@@ -270,10 +271,13 @@ export function sessionLiveStatusLabel(
         return `${agent} · 异常`
       case 'dead':
         return `${agent} · 已断开`
+      case 'dormant':
+        return `${agent} · 待唤醒`
       default:
         return `${agent} · 就绪`
     }
   }
+  if (st === 'dormant') return 'shell · 待唤醒'
   const fg = cleanForegroundProcess(s.fg_process || s.command)
   return fg && fg.toLowerCase() !== 'shell' ? fg : 'shell'
 }

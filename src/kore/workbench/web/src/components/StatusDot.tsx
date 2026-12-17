@@ -16,6 +16,7 @@ const MAP: Record<string, { color: string; pulse?: boolean; blink?: boolean; hol
   error: { color: 'var(--st-dead)' },
   dead: { color: 'var(--st-dead)' },
   tmux_only: { color: 'var(--st-tmux)', hollow: true },
+  dormant: { color: 'var(--st-dormant)', hollow: true },
 }
 
 // The text-tag counterpart of the dot (card state label): same token, tinted background.
@@ -25,6 +26,7 @@ export const STATE_TAG: Record<string, string> = {
   done: 'text-st-done bg-st-done-bg font-medium',
   error: 'text-st-dead bg-st-dead-bg font-medium',
   dead: 'text-st-dead bg-st-dead-bg',
+  dormant: 'text-st-dormant bg-st-dormant-bg',
 }
 
 // Active states that deserve a glowing/blinking visual signal in compact chrome

@@ -138,6 +138,15 @@ export interface WaitingState {
   canRetry: boolean
 }
 
+export interface DormantState {
+  active: boolean
+  provider?: string
+  boundSessionId?: string
+  cwd?: string
+  reason?: string
+  waking?: boolean
+}
+
 export interface Osc52Request {
   id: number
   kind: 'read' | 'write'
@@ -211,6 +220,8 @@ export interface KoreTerminalOptions {
   mobile?: boolean
   visible?: boolean
   onWaitingState?: (state: WaitingState | null) => void
+  onDormantChange?: (state: DormantState | null) => void
+  onRequestWake?: () => void
   onQueuedCount?: (chars: number) => void
   onCopyModeChange?: (state: CopyModeState) => void
   onCopyBlockOverlay?: (rect: CopyBlockOverlay | null) => void
@@ -231,6 +242,7 @@ export interface KoreTerminal {
   setVisible(visible: boolean): void
   setMobile(mobile: boolean): void
   setWritable(writable: boolean): void
+  setDormant?: (state: DormantState | null) => void
   setFont(px: number): void
   applyRenderer(): void
   applyMouseMode(): void
@@ -664,7 +676,13 @@ export function createKoreTerminal(
   let lastMouseMotionKey = ''
   let shiftHeld = false
 
+  // Immortal dormant session state (non-destructive: preserved scrollback stays scrollable)
+  let dormantState: DormantState | null = null
+
   const emitWaiting = (state: WaitingState | null) => {
+    // While dormant, never raise a WaitingCover (connecting/reconnecting/offline/degraded):
+    // the preserved scrollback stays fully visible and the dormant divider banner carries state.
+    if (state && dormantState?.active) return
     try {
       opts.onWaitingState?.(state)
     } catch {
@@ -688,6 +706,29 @@ export function createKoreTerminal(
     emitCursorMetric(true)
     try {
       onReady()
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const applyDormantState = (next: DormantState | null) => {
+    const normalized = next && next.active !== false ? { ...next, active: true } : null
+    if (normalized === null) {
+      if (dormantState === null) return
+      dormantState = null
+      try {
+        opts.onDormantChange?.(null)
+      } catch {
+        /* ignore */
+      }
+      return
+    }
+    dormantState = normalized
+    // Never let a WaitingCover / Connecting overlay obscure preserved scrollback while dormant.
+    emitWaiting(null)
+    markReady()
+    try {
+      opts.onDormantChange?.(dormantState)
     } catch {
       /* ignore */
     }
@@ -1620,6 +1661,8 @@ export function createKoreTerminal(
   }
 
   function enqueueInputPayload(data: string) {
+    // Defense in depth: a dormant session must never send bytes into the dead PTY.
+    if (dormantState?.active) return
     markActed(s.node_ip + '/' + s.name)
     if (!isProtocolReportOnly(data)) {
       dispatchUserInputEvent()
@@ -1649,6 +1692,11 @@ export function createKoreTerminal(
   function input(data: string) {
     if (!focused || !isWritable || typeof data !== 'string' || !data) return
     if (copyMode.isActive()) return
+    if (dormantState?.active) {
+      // Never queue stray input into a dormant PTY; bare Enter (e.g. mobile IME) wakes instead.
+      if (data === '\r') opts.onRequestWake?.()
+      return
+    }
     if (shouldDropDuplicateReport(data)) return
     if (imeBridge?.shouldSuppressDuplicateData(data)) return
 
@@ -1672,7 +1720,7 @@ export function createKoreTerminal(
 
   // Insert text into a writable terminal even if a modal (e.g. PathBrowserDialog) temporarily borrowed focus.
   function insertText(data: string): boolean {
-    if (disposed || !isWritable || typeof data !== 'string' || !data) return false
+    if (disposed || !isWritable || dormantState?.active || typeof data !== 'string' || !data) return false
     if (copyMode.isActive()) copyMode.exit()
     enqueueInputPayload(data)
     return true
@@ -1810,6 +1858,23 @@ export function createKoreTerminal(
     } else if (kind === 'child_exited') {
       const code = typeof ev.exit_code === 'number' ? ev.exit_code : null
       say(code !== null ? `进程已退出 (code ${code})` : '进程已退出')
+    } else if (kind === 'session_dormant') {
+      // Non-destructive dormancy: NEVER reset/clear scrollback or selection.
+      applyDormantState({
+        active: true,
+        provider: typeof ev.provider === 'string' ? ev.provider : undefined,
+        boundSessionId:
+          typeof ev.bound_session_id === 'string' ? ev.bound_session_id : undefined,
+        cwd: typeof ev.cwd === 'string' ? ev.cwd : undefined,
+        reason: typeof ev.reason === 'string' ? ev.reason : undefined,
+      })
+    } else if (kind === 'session_woken') {
+      // Wake continues on the same monotonic seq stream: live frames append directly below
+      // preserved scrollback with pendingGapReset === false (ZERO scrollback wipe).
+      pendingGapReset = false
+      applyDormantState(null)
+      emitWaiting(null)
+      say('')
     }
   }
 
@@ -1985,6 +2050,11 @@ export function createKoreTerminal(
     }
     const degradeToScreen = (msg: string) => {
       seen()
+      if (dormantState?.active) {
+        // Keep the binary WS stream open while dormant so `session_woken` still arrives live;
+        // never downgrade to grab-screen or raise a WaitingCover over preserved scrollback.
+        return
+      }
       kws.unsub(id)
       stream = null
       emitWaiting({
@@ -2001,7 +2071,7 @@ export function createKoreTerminal(
 
     // Raised initial attach watchdog to 12_000ms (eliminates false SSE degradation on slow remote nodes)
     wdog = setTimeout(() => {
-      if (!got && stream && (stream as any).id === id && !pausedForHidden) {
+      if (!got && stream && (stream as any).id === id && !pausedForHidden && !dormantState?.active) {
         degradeToScreen('实时流响应较慢，临时切换抓屏')
       }
     }, ATTACH_WATCHDOG_MS)
@@ -2081,7 +2151,7 @@ export function createKoreTerminal(
       err: (m) => {
         if (!(stream && (stream as any).id === id)) return
         const errMsg = String(m.error || '实时流中断')
-        if (!got) {
+        if (!got && !dormantState?.active) {
           degradeToScreen('字节流起不来，临时抓屏（自动恢复中）：' + errMsg)
           return
         }
@@ -2106,7 +2176,7 @@ export function createKoreTerminal(
       },
       end: () => {
         if (!(stream && (stream as any).id === id)) return
-        if (!got) {
+        if (!got && !dormantState?.active) {
           degradeToScreen('字节流中断，临时抓屏（自动恢复中）')
           return
         }
@@ -2299,6 +2369,33 @@ export function createKoreTerminal(
         return false
       }
       if (ev.type !== 'keydown') return true
+
+      // Immortal dormant mode: wheel / PageUp / PageDown / Copy Mode scrolling and selection copy
+      // stay 100% functional; bare Enter requests wake; stray printable keys never reach the dead PTY.
+      if (dormantState?.active) {
+        if (isGlobalKoreShortcut(ev)) return false
+        if (
+          (ev.key || '').toLowerCase() === 'c' &&
+          (ev.ctrlKey || ev.metaKey) &&
+          !ev.shiftKey &&
+          !ev.altKey
+        ) {
+          if (term.hasSelection()) doCopySelection()
+          return false
+        }
+        if (ev.key === 'PageUp' || ev.key === 'PageDown') {
+          // Let xterm scroll the preserved viewport directly (never sends data in normal buffer).
+          return true
+        }
+        if (ev.key === 'Enter' && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey) {
+          ev.preventDefault()
+          opts.onRequestWake?.()
+          return false
+        }
+        // Block everything else (including IME composing) from queuing stray input.
+        ev.preventDefault()
+        return false
+      }
 
       // CJK / IME safety gate (`xterm#6112` safe): NEVER intercept ANY IME composing event!
       if (isImeComposingEvent(ev)) {
@@ -2597,6 +2694,10 @@ export function createKoreTerminal(
   const sendRawToPty = (data: string, sendOpts?: { bypassModifiers?: boolean }) => {
     if (disposed || !isWritable || typeof data !== 'string' || !data) return
     if (copyMode.isActive()) return
+    if (dormantState?.active) {
+      if (data === '\r') opts.onRequestWake?.()
+      return
+    }
     if (data === '\x1b' && !kws.connected() && inputQueue.length > 0) {
       clearInputQueue()
       return
@@ -3051,6 +3152,9 @@ export function createKoreTerminal(
         }
       }
       emitCursorMetric(true)
+    },
+    setDormant(nextDormant: DormantState | null) {
+      applyDormantState(nextDormant)
     },
     // P0-4: Update live mobile flag when viewport crosses mobile breakpoint, re-sync IME attributes & geometry
     setMobile(nextMobile: boolean) {

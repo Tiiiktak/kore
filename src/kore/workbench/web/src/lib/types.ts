@@ -1,6 +1,6 @@
 // Shapes returned by the kore board backend (/api/kore/roster etc.).
 
-export type SessionState = 'busy' | 'waiting' | 'idle' | 'tmux_only' | 'dead' | string
+export type SessionState = 'busy' | 'waiting' | 'idle' | 'tmux_only' | 'dead' | 'dormant' | string
 export type Provider = 'claude' | 'agy' | 'codex' | 'acp' | 'shell'
 
 export type BindingConfidence = 'hook' | 'fd' | 'cmdline' | 'correlated' | 'none'
@@ -48,6 +48,9 @@ export interface Session {
   chat_capable?: boolean
   pane_id?: string
   ephemeral?: boolean
+  // immortal dormant session metadata
+  dormant?: boolean
+  resume_capable?: boolean
 }
 
 export interface NodeInfo {
