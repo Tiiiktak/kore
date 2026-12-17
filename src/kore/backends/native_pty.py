@@ -5608,14 +5608,29 @@ class PtyDaemon:
         eff_sid = str(req.get("resume_id") or sess.provider_session_id or "").strip()
         if eff_sid and prov != "shell":
             try:
+                from kore.providers.base import (  # noqa: PLC0415
+                    resolve_provider_alias_binary,
+                    resolve_resume_binary,
+                )
                 from kore.providers.drivers import get_default_registry  # noqa: PLC0415
 
                 reg = get_default_registry()
                 driver = reg.get(prov)
                 if driver is not None:
+                    eff_binary = sess.resume_binary
+                    if not eff_binary:
+                        alias_bin = resolve_provider_alias_binary(
+                            prov, fg_process=sess.fg_process
+                        )
+                        if alias_bin:
+                            eff_binary = resolve_resume_binary(
+                                "",
+                                sess.resume_argv or None,
+                                default_binary=alias_bin,
+                            )
                     cand = driver.build_resume_argv(
                         session_id=eff_sid,
-                        binary=sess.resume_binary,
+                        binary=eff_binary,
                         original_argv=sess.resume_argv or None,
                     )
                     if cand and _resolve_executable(cand[0], path_env) is not None:

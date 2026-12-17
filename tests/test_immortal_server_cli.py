@@ -651,9 +651,9 @@ class TestDormantAndReloadPropagation(unittest.TestCase):
             wb_server._PTY_BIND_FWD_TIMER = None
             wb_server._forward_pty_bindings_to_daemon(sessions)
             timer_mock.assert_called_once()
-        self.assertIn("kore-live1", wb_server._PTY_BIND_FWD_PENDING)
-        self.assertNotIn("kore-dorm1", wb_server._PTY_BIND_FWD_PENDING)
-        rec = wb_server._PTY_BIND_FWD_PENDING["kore-live1"]
+        self.assertIn("10.0.0.1/kore-live1", wb_server._PTY_BIND_FWD_PENDING)
+        self.assertNotIn("10.0.0.1/kore-dorm1", wb_server._PTY_BIND_FWD_PENDING)
+        rec = wb_server._PTY_BIND_FWD_PENDING["10.0.0.1/kore-live1"]
         self.assertEqual(rec["detected_provider"], "claude")
         self.assertEqual(rec["bound_session_id"], "sid-live-1")
         self.assertEqual(rec["first_prompt"], "fix it")
@@ -825,7 +825,7 @@ class TestFixCSecurityAndCliFixes(unittest.TestCase):
              mock.patch.object(wb_server.threading, "Timer") as timer_mock:
             wb_server._forward_pty_bindings_to_daemon(sessions)
             timer_mock.assert_called_once()
-        rec = wb_server._PTY_BIND_FWD_PENDING["kore-p1"]
+        rec = wb_server._PTY_BIND_FWD_PENDING["10.0.0.1/kore-p1"]
         self.assertEqual(rec["bound_session_id"], "sid-prov-1")
         with mock.patch("kore.backends.native_pty.NativePtyClient", _FailCli):
             wb_server._pty_bind_fwd_flush()
@@ -837,7 +837,7 @@ class TestFixCSecurityAndCliFixes(unittest.TestCase):
              mock.patch.object(wb_server.threading, "Timer") as timer_mock:
             wb_server._forward_pty_bindings_to_daemon(sessions)
             timer_mock.assert_called_once()
-            self.assertIn("kore-p1", wb_server._PTY_BIND_FWD_PENDING)
+            self.assertIn("10.0.0.1/kore-p1", wb_server._PTY_BIND_FWD_PENDING)
             with mock.patch("kore.backends.native_pty.NativePtyClient", _OkCli):
                 wb_server._pty_bind_fwd_flush()
         # After a successful RPC identical bindings are not re-sent.
@@ -868,6 +868,56 @@ class TestFixCSecurityAndCliFixes(unittest.TestCase):
         self.assertEqual(br2.rt_calls[0][1], "pty_update_binding")
         self.assertEqual(br2.rt_calls[0][2]["session"], "kore-r1")
         self.assertEqual(br2.rt_calls[0][2]["bound_session_id"], "sid-r1")
+
+        # Multi-node same session name must NOT collide across nodes.
+        wb_server._PTY_BIND_FWD_PENDING.clear()
+        wb_server._PTY_BIND_FWD_LAST.clear()
+        wb_server._PTY_BIND_FWD_LOCAL.clear()
+        wb_server._PTY_BIND_FWD_TIMER = None
+        sent_multi: list[tuple] = []
+
+        class _MultiOkCli:
+            def __init__(self, **kw):
+                pass
+
+            def update_binding(self, name, **kw):
+                sent_multi.append((name, kw))
+                return {"ok": True}
+
+        br3 = _Br("10.0.0.1")
+        same_name_sessions = [
+            {
+                "name": "kore-shared", "node_ip": "10.0.0.1", "runtime": "native-pty",
+                "status": "running", "detected_provider": "claude",
+                "bound_session_id": "sid-local-shared",
+            },
+            {
+                "name": "kore-shared", "node_ip": "10.0.0.2", "runtime": "native-pty",
+                "status": "running", "detected_provider": "codex",
+                "bound_session_id": "sid-remote-shared",
+            },
+        ]
+        with mock.patch.object(wb_server.state_mod, "bridge", return_value=br3), \
+             mock.patch.object(wb_server.threading, "Timer"):
+            wb_server._forward_pty_bindings_to_daemon(same_name_sessions)
+        self.assertIn("10.0.0.1/kore-shared", wb_server._PTY_BIND_FWD_PENDING)
+        self.assertIn("10.0.0.2/kore-shared", wb_server._PTY_BIND_FWD_PENDING)
+        with mock.patch.object(wb_server.state_mod, "bridge", return_value=br3), \
+             mock.patch("kore.backends.native_pty.NativePtyClient", _MultiOkCli):
+            wb_server._pty_bind_fwd_flush()
+        self.assertEqual(len(sent_multi), 1)
+        self.assertEqual(sent_multi[0][0], "kore-shared")
+        self.assertEqual(sent_multi[0][1]["bound_session_id"], "sid-local-shared")
+        self.assertEqual(len(br3.rt_calls), 1)
+        self.assertEqual(br3.rt_calls[0][0], "10.0.0.2")
+        self.assertEqual(br3.rt_calls[0][2]["session"], "kore-shared")
+        self.assertEqual(br3.rt_calls[0][2]["bound_session_id"], "sid-remote-shared")
+        # Both fingerprints cached independently -> second poll is a no-op.
+        wb_server._PTY_BIND_FWD_TIMER = None
+        with mock.patch.object(wb_server.state_mod, "bridge", return_value=br3), \
+             mock.patch.object(wb_server.threading, "Timer") as timer_mock2:
+            wb_server._forward_pty_bindings_to_daemon(same_name_sessions)
+            timer_mock2.assert_not_called()
 
     def test_node_runtime_pty_update_binding_ignores_empty_strings(self) -> None:
         from kore import node_runtime as nr

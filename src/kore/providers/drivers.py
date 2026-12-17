@@ -312,7 +312,7 @@ def collect_explicit_provider_roots(
         norm = "agy"
     elif norm in ("claude-code", "claude_code", "@anthropic-ai/claude-code"):
         norm = "claude"
-    elif norm in ("opencode", "kiro", "kiro-cli", "pi", "muse", "aider"):
+    elif norm in ("opencode", "kiro", "kiro-cli", "pi", "crush", "muse", "aider"):
         norm = "acp"
 
     roots: list[str] = list(extra_roots or [])
@@ -377,7 +377,7 @@ def normalize_provider_extra_roots(
         norm = "agy"
     elif norm in ("claude-code", "claude_code", "@anthropic-ai/claude-code"):
         norm = "claude"
-    elif norm in ("opencode", "kiro", "kiro-cli", "pi", "muse", "aider"):
+    elif norm in ("opencode", "kiro", "kiro-cli", "pi", "crush", "muse", "aider"):
         norm = "acp"
 
     roots: list[str] = collect_explicit_provider_roots(
@@ -2638,7 +2638,7 @@ class AcpDriver(ProviderDriver):
     driver_id = "acp"
     default_binary = ""
     detect_pattern = re.compile(
-        r"^(?:opencode|kiro(?:-cli)?|pi|muse|aider|acp)$",
+        r"^(?:opencode|kiro(?:-cli)?|pi|crush|muse|aider|acp)$",
         re.IGNORECASE,
     )
 
@@ -2646,7 +2646,7 @@ class AcpDriver(ProviderDriver):
         return ProviderCapabilities(
             id="acp",
             label="ACP Agent",
-            aliases=("opencode", "kiro", "kiro-cli", "pi", "muse", "aider"),
+            aliases=("opencode", "kiro", "kiro-cli", "pi", "crush", "muse", "aider"),
             supports_structured=True,
             supports_tmux=True,
             supports_native_pty=True,
@@ -2722,7 +2722,7 @@ class AcpDriver(ProviderDriver):
         idx, _cmd, base, low = unwrap_argv(argv)
         if idx < 0:
             return False
-        acp_names = ("opencode", "kiro", "kiro-cli", "pi", "muse", "aider", "acp")
+        acp_names = ("opencode", "kiro", "kiro-cli", "pi", "crush", "muse", "aider", "acp")
         if base in acp_names:
             return True
         if any(f"/{n}/" in low for n in ("opencode", "kiro", "muse", "aider")):

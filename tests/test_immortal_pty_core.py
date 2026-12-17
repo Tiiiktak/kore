@@ -1283,6 +1283,68 @@ class TestImmortalPtyCore(unittest.TestCase):
             if ext_shim_pid > 1:
                 _kill_pid_force(ext_shim_pid)
 
+    def test_10_resolve_wake_argv_preserves_provider_binary_aliases(self) -> None:
+        """Round-2c P1-2: dormant wake preserves ducx/opencode/pi/crush/kiro when resume_binary is empty."""
+        fake_bin = os.path.join(self._td, "alias_bins")
+        os.makedirs(fake_bin, mode=0o755, exist_ok=True)
+        for name in ("ducx", "ducxmax", "opencode", "pi", "crush", "kiro", "antigravity"):
+            p = os.path.join(fake_bin, name)
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexit 0\n")
+            os.chmod(p, 0o755)
+
+        d_alias = PtyDaemon(
+            runtime_dir=os.path.join(self._td, "alias_rt"),
+            state_dir=os.path.join(self._td, "alias_st"),
+            use_shim=False,
+        )
+        try:
+            cases = [
+                ("ducx", "", ["ducx", "resume", "sid-ducx"]),
+                ("ducxmax", "", ["ducxmax", "resume", "sid-ducxmax"]),
+                ("opencode", "", ["opencode", "--session", "sid-oc"]),
+                ("pi", "", ["pi", "--session", "sid-pi"]),
+                ("crush", "", ["crush", "--session", "sid-cr"]),
+                ("kiro", "", ["kiro", "--resume", "sid-kr"]),
+                ("acp", "opencode", ["opencode", "--session", "sid-acp-oc"]),
+                ("acp", "crush", ["crush", "--session", "sid-acp-cr"]),
+            ]
+            for prov, fg_proc, expected in cases:
+                with self.subTest(provider=prov, fg_process=fg_proc):
+                    sess = _PtySession(
+                        name=f"kore-alias-{prov}-{fg_proc or 'none'}",
+                        entity_id="session:al",
+                        block_id="block:al",
+                        block_type="terminal",
+                        provider=prov,
+                        cwd=self._td,
+                        resolved_cwd=self._td,
+                        cols=80,
+                        rows=24,
+                        pixel_w=0,
+                        pixel_h=0,
+                        role="",
+                        default_view="terminal",
+                        node_ip="127.0.0.1",
+                        command=[],
+                        transport=None,
+                        status="dormant",
+                        ring_max_bytes=65536,
+                        resize_lease_ttl=30.0,
+                        osc7577_token="tok",
+                    )
+                    sess.provider_session_id = expected[-1]
+                    sess.fg_process = fg_proc
+                    sess.resume_binary = ""
+                    sess.resume_argv = []
+                    argv, _p, resumed = d_alias._resolve_wake_argv(
+                        sess, {}, {"PATH": fake_bin}
+                    )
+                    self.assertTrue(resumed, f"Expected resumed=True for {prov}/{fg_proc}, got {argv}")
+                    self.assertEqual(argv, expected)
+        finally:
+            d_alias.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

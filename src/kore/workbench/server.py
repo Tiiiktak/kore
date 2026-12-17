@@ -4995,14 +4995,17 @@ def _pty_bind_fwd_flush() -> None:
                 return False
             return True
 
-        for name, rec_raw in pending.items():
+        for skey, rec_raw in pending.items():
             if not isinstance(rec_raw, dict):
                 continue
             rec = dict(rec_raw)
+            name = str(rec.get("name") or rec.get("session") or "").strip()
+            if not name:
+                name = skey.split("/", 1)[-1]
             node_ip = str(rec.pop("node_ip", "") or "")
             fingerprint = json.dumps(rec_raw, sort_keys=True, default=str)
             with _PTY_BIND_FWD_LOCK:
-                is_local = _PTY_BIND_FWD_LOCAL.pop(name, None)
+                is_local = _PTY_BIND_FWD_LOCAL.pop(skey, None)
             if is_local is None:
                 is_local = (not node_ip) or (not local_ip) or (node_ip == local_ip)
             ok = False
@@ -5049,7 +5052,7 @@ def _pty_bind_fwd_flush() -> None:
                 ok = False
             if ok:
                 with _PTY_BIND_FWD_LOCK:
-                    _PTY_BIND_FWD_LAST[name] = fingerprint
+                    _PTY_BIND_FWD_LAST[skey] = fingerprint
     except Exception:  # noqa: BLE001
         pass
 
@@ -5071,6 +5074,7 @@ def _forward_pty_bindings_to_daemon(sessions: list) -> None:
             name = str(s.get("name") or "").strip()
             if not name:
                 continue
+            skey = f"{nip}/{name}"
             prov = str(s.get("detected_provider") or s.get("provider") or "").strip().lower()
             bsid = str(s.get("bound_session_id") or s.get("provider_session_id") or "")
             fp = str(s.get("first_prompt") or "")
@@ -5096,15 +5100,15 @@ def _forward_pty_bindings_to_daemon(sessions: list) -> None:
             fingerprint = json.dumps(rec, sort_keys=True, default=str)
             is_local = (not nip) or (not local_ip) or (nip == local_ip)
             with _PTY_BIND_FWD_LOCK:
-                if _PTY_BIND_FWD_LAST.get(name) == fingerprint:
+                if _PTY_BIND_FWD_LAST.get(skey) == fingerprint:
                     continue
-                updates[name] = rec
-                _PTY_BIND_FWD_LOCAL[name] = bool(is_local)
+                updates[skey] = rec
+                _PTY_BIND_FWD_LOCAL[skey] = bool(is_local)
         if not updates:
             return
         with _PTY_BIND_FWD_LOCK:
-            for name, rec in updates.items():
-                _PTY_BIND_FWD_PENDING[name] = rec
+            for skey, rec in updates.items():
+                _PTY_BIND_FWD_PENDING[skey] = rec
             if _PTY_BIND_FWD_TIMER is None:
                 t = threading.Timer(0.8, _pty_bind_fwd_flush)
                 t.daemon = True

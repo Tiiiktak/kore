@@ -562,6 +562,37 @@ def resolve_resume_binary(
     return validate_resume_binary(default_binary)
 
 
+PROVIDER_ALIAS_BINARIES: frozenset[str] = frozenset({
+    "ducx", "ducxmax", "ducx-max",
+    "opencode", "kiro", "kiro-cli", "pi", "crush", "muse", "aider",
+    "antigravity", "antigravity-cli",
+})
+
+
+def resolve_provider_alias_binary(
+    provider: str,
+    binary: str = "",
+    *,
+    fg_process: str = "",
+) -> str:
+    """Return explicit *binary*, or preserve a concrete provider alias / safe fg_process.
+
+    Prevents alias providers such as ``ducx``/``ducxmax`` or ACP sub-agents
+    (``opencode``, ``pi``, ``crush``, ``kiro``, ``aider``, ``muse``) from
+    degrading to their parent driver's generic default (``codex`` / ``acp``).
+    """
+    eff = str(binary or "").strip()
+    if eff:
+        return eff
+    prov = str(provider or "").strip()
+    if prov.lower() in PROVIDER_ALIAS_BINARIES:
+        return prov
+    fg = str(fg_process or "").strip()
+    if fg.lower() in PROVIDER_ALIAS_BINARIES:
+        return fg
+    return ""
+
+
 def clean_extra_args(extra_args: Sequence[str] | None) -> list[str]:
     """Normalize optional extra args to a list of non-empty, NUL-free strings."""
     out: list[str] = []
