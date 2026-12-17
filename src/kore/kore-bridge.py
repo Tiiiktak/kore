@@ -78,9 +78,10 @@ CHROME_MARKERS = (
 )
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07|\x1b[()][AB012]")
-IP_RE = re.compile(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$")
-SESSION_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
-TMUX_KEY_RE = re.compile(r"^[A-Za-z0-9-]{1,16}$")
+IP_RE = re.compile(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\Z")
+SESSION_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}\Z")
+TMUX_KEY_RE = re.compile(r"^[A-Za-z0-9-]{1,16}\Z")
+ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
 
 _stdout_lock = threading.Lock()
 _session_locks: dict[str, threading.RLock] = {}
@@ -92,7 +93,7 @@ def log(msg: str) -> None:
 
 
 def validate_ip(ip: str) -> str:
-    if not IP_RE.match(ip or ""):
+    if not isinstance(ip, str) or "\n" in ip or "\r" in ip or not IP_RE.match(ip):
         raise ValueError(f"invalid node IP: {ip!r}")
     if not all(0 <= int(p) <= 255 for p in ip.split(".")):
         raise ValueError(f"IP octets out of range: {ip!r}")
@@ -100,6 +101,8 @@ def validate_ip(ip: str) -> str:
 
 
 def norm_name(name: str) -> str:
+    if not isinstance(name, str) or "\n" in name or "\r" in name:
+        raise ValueError(f"invalid session name: {name!r} (alphanumeric, - and _ only, <=64 chars)")
     raw = name if name.startswith(TMUX_PREFIX) else TMUX_PREFIX + name
     if not SESSION_NAME_RE.match(raw):
         raise ValueError(f"invalid session name: {name!r} (alphanumeric, - and _ only, <=64 chars)")
@@ -124,9 +127,25 @@ def validate_key(key: str) -> str:
     """tmux key names only. `key` is interpolated into a remote command, and every
     real tmux key (Enter, Escape, C-c, M-x, PageUp, F1, BSpace…) fits this shape, so
     anything else is a caller trying to append a second command."""
-    if not TMUX_KEY_RE.match(key or ""):
+    if not isinstance(key, str) or "\n" in key or "\r" in key or not TMUX_KEY_RE.match(key):
         raise ValueError(f"invalid tmux key: {key!r} (letters, digits and - only, <=16 chars)")
     return key
+
+
+def validate_env_map(env: dict[str, Any] | None) -> dict[str, str]:
+    """Strictly validate caller env keys and reject NUL/CR/LF in values."""
+    if not env:
+        return {}
+    out: dict[str, str] = {}
+    for raw_k, raw_v in env.items():
+        k = str(raw_k)
+        v = str(raw_v)
+        if not ENV_KEY_RE.match(k):
+            raise ValueError(f"invalid environment variable name: {raw_k!r}")
+        if "\x00" in v or "\r" in v or "\n" in v:
+            raise ValueError(f"invalid control character in environment variable value for {k!r}")
+        out[k] = v
+    return out
 
 
 def session_lock(node_ip: str, name: str) -> threading.RLock:
@@ -159,12 +178,20 @@ def _sh_local(node_ip: str, cmd: str, timeout: int = 30) -> dict[str, Any]:
     import signal  # noqa: PLC0415
     import subprocess  # noqa: PLC0415 - kept local to the backend that uses it
 
+    # Strip inherited TMUX/TMUX_PANE so local Kore tmux commands never leak into an
+    # unrelated outer tmux socket (while preserving TMUX_TMPDIR for isolated tests).
+    child_env = dict(os.environ)
+    child_env.pop("TMUX", None)
+    child_env.pop("TMUX_PANE", None)
+
     proc = subprocess.Popen(
         cmd,
         shell=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        errors="replace",
+        env=child_env,
         start_new_session=True,
     )
     try:
@@ -186,13 +213,24 @@ def _sh_local(node_ip: str, cmd: str, timeout: int = 30) -> dict[str, Any]:
                 proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 pass
+        return {"stdout": "", "stderr": f"command timed out after {timeout}s", "rc": 124}
+    except BaseException:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:  # noqa: BLE001
+            pass
+        raise
+    finally:
         for stream in (proc.stdout, proc.stderr):
             if stream is not None:
                 try:
                     stream.close()
                 except OSError:
                     pass
-        return {"stdout": "", "stderr": f"command timed out after {timeout}s", "rc": 124}
 
 
 def _resolve_reverse_proxy_url() -> str:
@@ -298,6 +336,14 @@ def _load_node_runtime():
         sys.path.insert(0, pkg_parent)
     from kore import node_runtime as _nr  # noqa: PLC0415
     return _nr
+
+
+def _load_router():
+    pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if pkg_parent not in sys.path:
+        sys.path.insert(0, pkg_parent)
+    from kore.backends.router import default_router  # noqa: PLC0415
+    return default_router
 
 
 def _load_multihost():
@@ -615,6 +661,7 @@ def is_busy(pane: str) -> bool:
 # so a client still running an older agent keeps reporting until it is upgraded.
 _HOOK_STATE_DIR = ('d="${KORE_RUNTIME_DIR:-/tmp/kore-$(id -u)}/agent-state"; '
                    '[ -d "$d" ] || d="$HOME/.kore/agent-state"; ')
+_HOOK_STATE_WRITE_DIR = 'd="${KORE_RUNTIME_DIR:-/tmp/kore-$(id -u)}/agent-state"; '
 
 
 def node_hook_states(node_ip: str) -> dict[str, dict]:
@@ -754,7 +801,7 @@ def mark_busy(node_ip: str, name: str) -> None:
     hook file so Chat View never loses its transcript binding mid-turn."""
     try:
         sh(node_ip,
-           _HOOK_STATE_DIR + f'''python3 -I -c '
+           _HOOK_STATE_WRITE_DIR + f'''python3 -I -c '
 import json, os, sys, time
 p = os.path.join(sys.argv[1], sys.argv[2] + ".json")
 os.makedirs(sys.argv[1], mode=0o700, exist_ok=True)
@@ -788,15 +835,17 @@ def has_session(node_ip: str, name: str) -> bool:
 
 
 def capture(node_ip: str, name: str, lines: int = 120) -> str:
-    return sh(node_ip, f"tmux capture-pane -t {name} -p -S -{lines}", 20)["stdout"]
+    return sh(node_ip, f"tmux capture-pane -t ={name}: -p -S -{int(lines)}", 20)["stdout"]
 
 
 def send_keys(node_ip: str, name: str, literal: str | None = None, key: str | None = None) -> None:
     if key:
-        sh(node_ip, f"tmux send-keys -t {name} {validate_key(key)}", 20)
+        r = sh(node_ip, f"tmux send-keys -t ={name}: {validate_key(key)}", 20)
     else:
-        escaped = (literal or "").replace("'", "'\\''")
-        sh(node_ip, f"tmux send-keys -t {name} '{escaped}'", 20)
+        r = sh(node_ip, f"tmux send-keys -t ={name}: -l -- {shlex.quote(literal or '')}", 20)
+    if int(r.get("rc") or 0) != 0:
+        err = (r.get("stderr") or r.get("stdout") or f"tmux send-keys failed (rc={r.get('rc')})").strip()
+        raise RuntimeError(err)
 
 
 def summarize(node_ip: str, name: str) -> str:
@@ -849,11 +898,14 @@ REGISTRY_FIRST_WAIT_S = 10.0   # wait for the first load (no copy yet)
 REGISTRY_STUCK_S = 30.0        # a refresh older than this is presumed wedged on a dead mount
 _reg_mu = threading.Lock()
 _reg_cache: dict[str, Any] = {"data": None, "sig": None, "checked": 0.0, "thread": None,
-                              "started": 0.0}
+                              "started": 0.0, "gen": 0}
 
 
-def _registry_refresh() -> None:
+def _registry_refresh(start_gen: int | None = None) -> None:
     try:
+        if start_gen is None:
+            with _reg_mu:
+                start_gen = int(_reg_cache.get("gen", 0))
         try:
             st = os.stat(REGISTRY_FILE)
             sig: Any = (st.st_mtime_ns, st.st_size)
@@ -875,7 +927,11 @@ def _registry_refresh() -> None:
                 data = None                     # torn/unreadable: keep the old copy
         if data is not None:
             with _reg_mu:
-                _reg_cache["data"], _reg_cache["sig"] = data, sig
+                if (
+                    _reg_cache["thread"] is threading.current_thread()
+                    and int(_reg_cache.get("gen", 0)) == start_gen
+                ):
+                    _reg_cache["data"], _reg_cache["sig"] = data, sig
     finally:
         with _reg_mu:
             # Only the refresh that is still the current one clears the slot: a wedged
@@ -898,7 +954,8 @@ def load_registry() -> dict[str, Any]:
             t = None
         if not fresh and t is None:
             _reg_cache["checked"] = _reg_cache["started"] = time.monotonic()
-            t = threading.Thread(target=_registry_refresh, daemon=True, name="kore-registry")
+            gen_snap = int(_reg_cache.get("gen", 0))
+            t = threading.Thread(target=_registry_refresh, args=(gen_snap,), daemon=True, name="kore-registry")
             _reg_cache["thread"] = t
             t.start()
     if not fresh and t is not None:
@@ -929,6 +986,7 @@ def _write_registry_locked(reg: dict[str, Any]) -> None:
     with _reg_mu:
         # This process sees its own write at once. sig=None makes the next re-check
         # read the file again, which also picks up the new mtime.
+        _reg_cache["gen"] = int(_reg_cache.get("gen", 0)) + 1
         _reg_cache["data"], _reg_cache["sig"] = dict(reg), None
 
 
@@ -1198,20 +1256,20 @@ def _stamp_session_entity(row: dict[str, Any], node_ip: str, full_name: str, run
         from kore.protocols.entity_ids import (  # noqa: PLC0415
             DEFAULT_BLOCK_REGISTRY,
             EntityRegistry,
+            default_local_entity_registry_path,
+            normalize_node_ip,
         )
         spec = DEFAULT_BLOCK_REGISTRY.get(bt)
         row["block_type"] = spec.type_id if spec is not None else bt
         if not row.get("entity_id"):
-            rt = os.environ.get("KORE_RUNTIME_DIR") or os.path.join(
-                tempfile.gettempdir(), f"kore-{os.getuid()}"
-            )
-            path = os.path.join(os.path.abspath(os.path.expanduser(rt)), "state", "entities.json")
+            path = default_local_entity_registry_path()
             with _entity_reg_lock:
                 if _entity_reg_instance is None or _entity_reg_path != path:
                     _entity_reg_instance = EntityRegistry(path)
                     _entity_reg_path = path
                 reg_inst = _entity_reg_instance
-            row["entity_id"] = reg_inst.ensure("session", f"{node_ip}/{full_name}", block_type=row["block_type"])
+            norm_ip = normalize_node_ip(node_ip)
+            row["entity_id"] = reg_inst.ensure("session", f"{norm_ip}/{full_name}", block_type=row["block_type"])
     except Exception:  # noqa: BLE001
         row.setdefault("block_type", bt)
 
@@ -1234,12 +1292,16 @@ def _load_provider_registry():
 
 def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str, Any]:
     targets = [validate_ip(node_ip)] if node_ip else None
+    reg = load_registry()
     if targets is None:
-        reg = load_registry()
-        targets = sorted({v["node_ip"] for v in reg.values()}) or alive_ips()
+        reg_ips = {
+            str(v.get("node_ip") or "")
+            for v in reg.values()
+            if isinstance(v, dict) and IP_RE.match(str(v.get("node_ip") or ""))
+        }
+        targets = sorted(set(alive_ips()) | reg_ips)
 
     jm = job_map()
-    reg = load_registry()
     sessions: list[dict[str, Any]] = []
     unreachable: list[str] = []
 
@@ -1261,16 +1323,20 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
                  "#{pane_id}\t#{pane_pid}\t#{pane_title}")
     for ip in targets:
         try:
-            r = sh(ip, f"tmux list-sessions -F '{_LIST_FMT}' 2>/dev/null | grep '^{TMUX_PREFIX}' || echo NONE", 20)
+            r = sh(ip, f"tmux list-sessions -F '{_LIST_FMT}' 2>/dev/null || true", 20)
         except Exception as exc:  # noqa: BLE001 - one bad node must not hide the rest
             unreachable.append(ip)
             log(f"list: {ip} unreachable: {exc!r}")
             continue
         is_local_ip = ip == _local_node_ip()
-        if "NONE" not in r["stdout"]:
+        raw_out = (r.get("stdout") or "").strip()
+        raw_lines = [
+            ln for ln in raw_out.splitlines()
+            if ln.strip() and ln.split("\t", 1)[0].strip().startswith(TMUX_PREFIX)
+        ] if raw_out and raw_out != "NONE" else []
+        if raw_lines:
             facts = jm.get(ip, {})
             states = node_hook_states(ip)   # one round-trip; hook records for all this node's sessions
-            raw_lines = [ln for ln in r["stdout"].strip().splitlines() if ln.strip()]
             parsed_tmux: list[dict[str, Any]] = []
             for line in raw_lines:
                 parts = line.split("\t")
@@ -1517,6 +1583,7 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
         if isinstance(extra, dict) and extra.get("ok"):
             facts = jm.get(ip, {})
             seen_names = {s["name"] for s in sessions if s["node_ip"] == ip}
+            structured_names_on_node: set[str] = set()
             for sr in extra.get("structured") or []:
                 sname = str(sr.get("name") or "").strip()
                 if not sname or str(sr.get("state") or "").strip().lower() == "ended":
@@ -1525,6 +1592,7 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
                 if full in seen_names:
                     continue
                 seen_names.add(full)
+                structured_names_on_node.add(full)
                 reg_rec = reg.get(full) or {}
                 s_prov = str(sr.get("detected_provider") or sr.get("provider") or "agy")
                 s_sid = str(sr.get("bound_session_id") or sr.get("provider_session_id") or "")
@@ -1582,9 +1650,9 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
                 if not pname:
                     continue
                 full = pname if pname.startswith(TMUX_PREFIX) else TMUX_PREFIX + pname
-                pty_names_on_node.add(full)
                 if full in seen_names:
                     continue
+                pty_names_on_node.add(full)
                 seen_names.add(full)
                 reg_rec = reg.get(full) or {}
                 detected_prov = str(
@@ -1684,12 +1752,10 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
                 if summary_text:
                     row_obj["summary"] = summary_text
                 sessions.append(row_obj)
-            if pty_names_on_node:
-                try:
-                    from kore.backends.router import default_router  # noqa: PLC0415
-                    default_router.cache.seed_node(ip, pty_names_on_node)
-                except Exception:  # noqa: BLE001
-                    pass
+            try:
+                _load_router().cache.seed_node(ip, pty_names_on_node, structured_names_on_node)
+            except Exception:  # noqa: BLE001
+                pass
 
     result: dict[str, Any] = {"ok": True, "session_count": len(sessions), "sessions": sessions}
     if unreachable:
@@ -1702,11 +1768,11 @@ def list_windows(node_ip: str, name: str) -> dict[str, Any]:
     ip = validate_ip(node_ip)
     full = norm_name(name)
     fmt = "#{window_index}\t#{window_name}\t#{window_active}\t#{window_panes}"
-    r = sh(ip, f"tmux list-windows -t {full} -F '{fmt}' 2>/dev/null || echo NONE", 20)
-    out = r["stdout"]
+    r = sh(ip, f"tmux list-windows -t ={full} -F '{fmt}' 2>/dev/null", 20)
+    out = (r.get("stdout") or "").strip()
     wins: list[dict[str, Any]] = []
-    if "NONE" not in out:
-        for line in out.strip().splitlines():
+    if int(r.get("rc") or 0) == 0 and out and out != "NONE":
+        for line in out.splitlines():
             p = line.split("\t")
             if len(p) < 4 or not p[0].isdigit():
                 continue
@@ -1726,14 +1792,14 @@ def list_panes(node_ip: str, name: str, window: int) -> dict[str, Any]:
     # the numeric geometry fields.
     fmt = ("#{pane_index}\t#{pane_active}\t#{pane_left}\t#{pane_top}\t#{pane_width}\t"
            "#{pane_height}\t#{window_width}\t#{window_height}\t#{pane_current_command}\t#{pane_title}")
-    r = sh(ip, f"tmux list-panes -t {full}:{w:d} -F '{fmt}' 2>/dev/null || echo NONE", 20)
-    out = r["stdout"]
+    r = sh(ip, f"tmux list-panes -t ={full}:{w:d} -F '{fmt}' 2>/dev/null", 20)
+    out = (r.get("stdout") or "").strip()
     panes: list[dict[str, Any]] = []
     win_cols = win_rows = 0
     def _int(s: str) -> int:
         return int(s) if s.lstrip("-").isdigit() else 0
-    if "NONE" not in out:
-        for line in out.strip().splitlines():
+    if int(r.get("rc") or 0) == 0 and out and out != "NONE":
+        for line in out.splitlines():
             p = line.split("\t")
             if len(p) < 8 or not p[0].isdigit():
                 continue
@@ -1746,7 +1812,7 @@ def list_panes(node_ip: str, name: str, window: int) -> dict[str, Any]:
             "win_cols": win_cols, "win_rows": win_rows, "panes": panes}
 
 
-_WIN_NAME_RE = re.compile(r"^[A-Za-z0-9_.\- ]{1,40}$")
+_WIN_NAME_RE = re.compile(r"^[A-Za-z0-9_.\- ]{1,40}\Z")
 
 
 def tmux_manage(node_ip: str, name: str, action: str, window: int | None = None,
@@ -1754,23 +1820,23 @@ def tmux_manage(node_ip: str, name: str, action: str, window: int | None = None,
                 cols: int | None = None, rows: int | None = None) -> dict[str, Any]:
     """Run ONE allowlisted tmux window/pane management command. Targets are built from the
     NAME-checked session plus integer window/pane (via %d), and a window name is char-checked
-    and single-quoted — nothing caller-supplied reaches the shell unquoted or unchecked."""
+    and shell-quoted — nothing caller-supplied reaches the shell unquoted or unchecked."""
     ip = validate_ip(node_ip)
     full = norm_name(name)
-    wt = f"{full}:{int(window)}" if window is not None else full
-    pt = f"{full}:{int(window)}.{int(pane)}" if (window is not None and pane is not None) else wt
+    wt = f"={full}:{int(window)}" if window is not None else f"={full}:"
+    pt = f"={full}:{int(window)}.{int(pane)}" if (window is not None and pane is not None) else wt
     if action == "new-window":
-        cmd = f"tmux new-window -t {full}"
+        cmd = f"tmux new-window -t ={full}"
         if title:
-            if not _WIN_NAME_RE.match(title):
+            if not isinstance(title, str) or "\n" in title or "\r" in title or not _WIN_NAME_RE.match(title):
                 return {"ok": False, "error": f"bad window name {title!r}"}
-            cmd += f" -n '{title}'"
+            cmd += f" -n {shlex.quote(title)}"
     elif action == "kill-window":
         cmd = f"tmux kill-window -t {wt}"
     elif action == "rename-window":
-        if not _WIN_NAME_RE.match(title):
+        if not isinstance(title, str) or "\n" in title or "\r" in title or not _WIN_NAME_RE.match(title):
             return {"ok": False, "error": f"bad window name {title!r}"}
-        cmd = f"tmux rename-window -t {wt} '{title}'"
+        cmd = f"tmux rename-window -t {wt} -- {shlex.quote(title)}"
     elif action == "split-window":
         flag = "-v" if direction == "v" else "-h"
         cmd = f"tmux split-window {flag} -t {pt}"
@@ -1860,19 +1926,21 @@ def _ensure_tmux_entity_ids(node_ip: str, full_name: str, block_type: str = "ter
         pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         if pkg_parent not in sys.path:
             sys.path.insert(0, pkg_parent)
-        from kore.protocols.entity_ids import EntityRegistry  # noqa: PLC0415
-
-        rt = os.environ.get("KORE_RUNTIME_DIR") or os.path.join(
-            tempfile.gettempdir(), f"kore-{os.getuid()}"
+        from kore.protocols.entity_ids import (  # noqa: PLC0415
+            EntityRegistry,
+            default_local_entity_registry_path,
+            normalize_node_ip,
         )
-        path = os.path.join(os.path.abspath(os.path.expanduser(rt)), "state", "entities.json")
+
+        path = default_local_entity_registry_path()
         with _entity_reg_lock:
             if _entity_reg_instance is None or _entity_reg_path != path:
                 _entity_reg_instance = EntityRegistry(path)
                 _entity_reg_path = path
             reg_inst = _entity_reg_instance
-        sid = reg_inst.ensure("session", f"{node_ip}/{full_name}", label=full_name, block_type=block_type)
-        bid = reg_inst.ensure("block", f"{node_ip}/{full_name}/0", label=full_name, block_type=block_type)
+        norm_ip = normalize_node_ip(node_ip)
+        sid = reg_inst.ensure("session", f"{norm_ip}/{full_name}", label=full_name, block_type=block_type)
+        bid = reg_inst.ensure("block", f"{norm_ip}/{full_name}/0", label=full_name, block_type=block_type)
         return sid, bid
     except Exception:  # noqa: BLE001
         return "", ""
@@ -1908,11 +1976,12 @@ def kore_start(
     provider = (provider or "claude").strip().lower()
     runtime = (runtime or "tmux").strip().lower()
     view = (view or ("chat" if runtime == "structured" else "terminal")).strip().lower()
-    target = cwd if cwd == "~" or cwd.startswith("/") else f"~/{cwd}"
+    raw_cwd = (cwd or "~").strip() or "~"
+    target = raw_cwd if raw_cwd == "~" or raw_cwd.startswith(("/", "~/")) else f"~/{raw_cwd}"
     clean_binary = str(binary or "").strip()
     clean_args = [str(a) for a in (extra_args or []) if str(a)]
-    clean_env = {str(k): str(v) for k, v in (env or {}).items() if str(k)}
-    propagated_env = _build_propagated_cluster_env(node_ip, clean_env)
+    clean_env = validate_env_map(env)
+    propagated_env = validate_env_map(_build_propagated_cluster_env(node_ip, clean_env))
     clean_model = str(model or "").strip()
     clean_effort = str(effort or "").strip()
     clean_perm = str(permission_mode or "").strip()
@@ -1951,6 +2020,10 @@ def kore_start(
             if not res.get("ok"):
                 return {"ok": False, "error": str(res.get("error") or "structured session create failed"), "name": name}
             register(name, node_ip, cwd, role, provider=struct_prov, runtime="structured", view="chat")
+            try:
+                _load_router().remember(node_ip, name, "structured")
+            except Exception:  # noqa: BLE001
+                pass
             return {
                 "ok": True,
                 "name": name,
@@ -2001,8 +2074,7 @@ def kore_start(
                 if not ephemeral:
                     register(name, node_ip, cwd, role, provider=provider, runtime="native-pty", view=view)
                 try:
-                    from kore.backends.router import default_router  # noqa: PLC0415
-                    default_router.remember(node_ip, name, "native-pty")
+                    _load_router().remember(node_ip, name, "native-pty")
                 except Exception:  # noqa: BLE001
                     pass
                 return {
@@ -2055,17 +2127,11 @@ def kore_start(
         except Exception:  # noqa: BLE001
             tmux_term_env = dict(propagated_env)
 
-        # Never echo secret tokens into scrollback via send-keys; they travel only in tmux env.
-        _secret_keys = {"KORE_WB_TOKEN", "OSC7577_TOKEN", "KORE_OSC7577_TOKEN"}
-        env_pairs: dict[str, str] = {}
+        # All validated caller env vars (and secrets) travel cleanly via tmux `-e` / `set-environment`;
+        # NEVER echo caller env vars into pane scrollback via `send-keys`.
         if provider == "claude":
-            # IS_SANDBOX=1 is what lets Claude Code run as root with --dangerously-skip-permissions;
-            # worker nodes are expected to be isolated containers.
-            env_pairs["IS_SANDBOX"] = "1"
-        for k, v in clean_env.items():
-            if k not in _secret_keys:
-                env_pairs[k] = v
-        env_prefix = "".join(f"{k}={shlex.quote(v)} " for k, v in env_pairs.items())
+            tmux_term_env.setdefault("IS_SANDBOX", "1")
+        env_prefix = "IS_SANDBOX=1 " if provider == "claude" else ""
         args_suffix = (" " + " ".join(shlex.quote(a) for a in clean_args)) if clean_args else ""
 
         inner = ""
@@ -2121,14 +2187,9 @@ def kore_start(
                 cmd_str = str(command).strip()
             if cmd_str:
                 inner = f"cd {quote_path(target)} && {env_prefix}{cmd_str}"
-        elif clean_binary or env_pairs:
-            # Custom shell / CLI command with optional non-secret env vars
-            if clean_binary:
-                inner = f"cd {quote_path(target)} && {env_prefix}{shlex.quote(clean_binary)}{args_suffix}"
-            else:
-                inner = f"cd {quote_path(target)} && " + " ".join(
-                    f"export {k}={shlex.quote(v)};" for k, v in env_pairs.items()
-                )
+        elif clean_binary:
+            # Custom shell / CLI command
+            inner = f"cd {quote_path(target)} && {env_prefix}{shlex.quote(clean_binary)}{args_suffix}"
 
         if build_tmux_cmd_fn is not None:
             # Only TYPE the launch command into the pane (auto_enter=False); env injected cleanly via tmux -e / set-environment.
@@ -2142,7 +2203,7 @@ def kore_start(
         elif inner:
             cmd = (
                 f"tmux new-session -d -s {name} -c {quote_path(target)} && "
-                f"tmux send-keys -t {name} {shlex.quote(inner)} && echo OK"
+                f"tmux send-keys -t ={name}: -l -- {shlex.quote(inner)} && echo OK"
             )
         else:
             cmd = f"tmux new-session -d -s {name} -c {quote_path(target)} && echo OK"
@@ -2151,6 +2212,10 @@ def kore_start(
             return {"ok": False, "error": (r["stderr"] or r["stdout"] or "tmux new-session failed").strip()}
 
         register(name, node_ip, cwd, role, provider=provider, runtime="tmux", view=view)
+        try:
+            _load_router().remember(node_ip, name, "tmux")
+        except Exception:  # noqa: BLE001
+            pass
         out_res: dict[str, Any] = {
             "ok": True,
             "name": name,
@@ -2227,8 +2292,7 @@ def kore_send(node_ip: str, name: str, message: str, wait: bool = True, timeout:
     br = _self_bridge_handle()
     router = None
     try:
-        from kore.backends.router import default_router  # noqa: PLC0415
-        router = default_router
+        router = _load_router()
         raw = (message or "").encode("utf-8")
         pty_write_res = router.write_pty_input(
             br,
@@ -2246,18 +2310,21 @@ def kore_send(node_ip: str, name: str, message: str, wait: bool = True, timeout:
             return {"ok": False, "error": str(pty_write_res.get("error") or f"pty write failed for {name!r}")}
         mark_busy(node_ip, name)
 
-        def _pty_capture(lines: int) -> str:
+        def _pty_capture(lines: int) -> tuple[bool, str]:
             pr = router.read_pty(br, node_ip, name, lines=lines, ansi=False) if router is not None else None
-            return str((pr or {}).get("text") or "")
+            if pr is None or not pr.get("ok"):
+                return False, ""
+            return True, str(pr.get("text") or "")
 
         if not wait:
             time.sleep(3)
+            _, cap_out = _pty_capture(120)
             return {
                 "ok": True,
                 "name": name,
                 "runtime": "native-pty",
                 "state": "sent",
-                "output": clean(_pty_capture(120)),
+                "output": clean(cap_out),
             }
 
         deadline = time.time() + timeout
@@ -2265,7 +2332,11 @@ def kore_send(node_ip: str, name: str, message: str, wait: bool = True, timeout:
         last = ""
         time.sleep(2)
         while time.time() < deadline:
-            pane = _pty_capture(200)
+            ok_read, pane = _pty_capture(200)
+            if not ok_read:
+                # Transient read_pty failure must never look like an idle pane.
+                time.sleep(2)
+                continue
             last = pane
             st = session_state(node_ip, name, pane)
             if st == "busy":
@@ -2291,10 +2362,13 @@ def kore_send(node_ip: str, name: str, message: str, wait: bool = True, timeout:
         if not has_session(node_ip, name):
             return {"ok": False, "error": f"session {name!r} not found on {node_ip}"}
 
-        if message:
-            send_keys(node_ip, name, literal=message)
-            time.sleep(0.3)
-        send_keys(node_ip, name, key="Enter")
+        try:
+            if message:
+                send_keys(node_ip, name, literal=message)
+                time.sleep(0.3)
+            send_keys(node_ip, name, key="Enter")
+        except RuntimeError as exc:
+            return {"ok": False, "error": str(exc)}
         mark_busy(node_ip, name)   # optimistic: the turn is starting (UserPromptSubmit confirms)
 
     if not wait:
@@ -2348,12 +2422,28 @@ def kore_read(node_ip: str, name: str, lines: int = 120) -> dict[str, Any]:
     validate_ip(node_ip)
     name = norm_name(name)
     try:
-        from kore.backends.router import default_router  # noqa: PLC0415
-        pty_res = default_router.read_pty(_self_bridge_handle(), node_ip, name, lines=lines, ansi=False)
+        pty_res = _load_router().read_pty(_self_bridge_handle(), node_ip, name, lines=lines, ansi=False)
         if pty_res is not None:
-            st = "idle" if pty_res.get("status") == "running" else "dead"
-            return {"ok": True, "name": name, "runtime": "native-pty", "state": st,
-                    "output": str(pty_res.get("text") or "")}
+            if not pty_res.get("ok"):
+                return {
+                    "ok": False,
+                    "name": name,
+                    "runtime": "native-pty",
+                    "error": str(pty_res.get("error") or f"pty read failed for {name!r}"),
+                }
+            raw_text = str(pty_res.get("text") or "")
+            st = (
+                session_state(node_ip, name, raw_text)
+                if pty_res.get("status") == "running"
+                else "dead"
+            )
+            return {
+                "ok": True,
+                "name": name,
+                "runtime": "native-pty",
+                "state": st,
+                "output": clean(raw_text),
+            }
     except Exception:  # noqa: BLE001
         pass
     if not has_session(node_ip, name):
@@ -2372,8 +2462,7 @@ def kore_keys(node_ip: str, name: str, key: str) -> dict[str, Any]:
     br = _self_bridge_handle()
     router = None
     try:
-        from kore.backends.router import default_router  # noqa: PLC0415
-        router = default_router
+        router = _load_router()
         if router.is_native_pty(br, node_ip, name):
             raw = _key_name_to_pty_bytes(key)
             pty_write_res = router.write_pty_input(br, node_ip, name, raw, len(key))
@@ -2387,13 +2476,16 @@ def kore_keys(node_ip: str, name: str, key: str) -> dict[str, Any]:
             return {"ok": False, "error": str(pty_write_res.get("error") or f"pty key write failed for {name!r}")}
         time.sleep(1.5)
         pr = router.read_pty(br, node_ip, name, lines=60, ansi=False) if router is not None else None
-        out = clean(str((pr or {}).get("text") or ""))
+        out = clean(str((pr or {}).get("text") or "")) if (pr and pr.get("ok")) else ""
         return {"ok": True, "name": name, "runtime": "native-pty", "sent_key": key, "output": out}
 
     with session_lock(node_ip, name):
         if not has_session(node_ip, name):
             return {"ok": False, "error": f"session {name!r} not found on {node_ip}"}
-        send_keys(node_ip, name, key=key)
+        try:
+            send_keys(node_ip, name, key=key)
+        except RuntimeError as exc:
+            return {"ok": False, "error": str(exc)}
         time.sleep(1.5)
         return {"ok": True, "name": name, "sent_key": key, "output": clean(capture(node_ip, name, 60))}
 
@@ -2415,14 +2507,33 @@ def kore_status(node_ip: str, name: str) -> dict[str, Any]:
                     pn = str(pr.get("name") or "")
                     if pn == name or (TMUX_PREFIX + pn) == name:
                         alive = bool(pr.get("alive")) if "alive" in pr else (pr.get("status") == "running")
-                        st = "idle" if alive else "dead"
+                        prov = str(pr.get("detected_provider") or pr.get("provider") or "shell")
+                        if not alive:
+                            st = "dead"
+                        else:
+                            reported_st = str(pr.get("state") or "").strip().lower()
+                            pane_text = ""
+                            if prov != "shell":
+                                try:
+                                    rd = node_runtime_call(
+                                        node_ip, "pty_read", {"session": name, "lines": 40, "ansi": False}, timeout=5
+                                    )
+                                    if isinstance(rd, dict) and rd.get("ok"):
+                                        pane_text = str(rd.get("text") or "")
+                                except Exception:  # noqa: BLE001
+                                    pane_text = ""
+                                st = session_state(node_ip, name, pane_text)
+                                if st == "idle" and reported_st in ("busy", "waiting"):
+                                    st = reported_st
+                            else:
+                                st = reported_st if reported_st in ("busy", "waiting", "idle") else "idle"
                         return {
                             "ok": True,
                             "name": name,
                             "tmux": False,
                             "runtime": "native-pty",
-                            "provider": pr.get("provider", "shell"),
-                            "claude": pr.get("provider") == "claude",
+                            "provider": prov,
+                            "claude": prov == "claude",
                             "alive": alive,
                             "exit_code": pr.get("exit_code"),
                             "state": st,
@@ -2432,7 +2543,7 @@ def kore_status(node_ip: str, name: str) -> dict[str, Any]:
         return {"ok": True, "name": name, "tmux": False, "claude": False, "state": "dead"}
     r = sh(
         node_ip,
-        f"tmux list-panes -t {name} -F '#{{pane_pid}}\t#{{pane_current_command}}' | head -1 | "
+        f"tmux list-panes -t ={name}: -F '#{{pane_pid}}\t#{{pane_current_command}}' | head -1 | "
         f"while IFS=$(printf '\\t') read -r pid cmd; do "
         f"echo \"CMD:$cmd\"; "
         f"pgrep -P \"$pid\" -a 2>/dev/null || true; "
@@ -2519,17 +2630,33 @@ def kore_adopt(node_ip: str, name: str) -> dict[str, Any]:
     running and attached clients stay attached. `-t =name` matches the name exactly, so a
     session called `work` can never be confused with `work2`."""
     validate_ip(node_ip)
-    if not SESSION_NAME_RE.match(name or "") or name.startswith(TMUX_PREFIX):
+    if (
+        not isinstance(name, str)
+        or "\n" in name
+        or "\r" in name
+        or not SESSION_NAME_RE.match(name)
+        or name.startswith(TMUX_PREFIX)
+    ):
         return {"ok": False, "error": f"cannot adopt {name!r}: needs an unprefixed name "
                                       f"of letters, digits, - and _"}
     full = TMUX_PREFIX + name
+    if not SESSION_NAME_RE.match(full) or len(full) > 48:
+        return {"ok": False, "error": f"cannot adopt {name!r}: prefixed name {full!r} exceeds 48 chars"}
     with session_lock(node_ip, full):
         r = sh(node_ip,
                f"if ! tmux has-session -t ={name} 2>/dev/null; then echo NOSUCH; "
                f"elif tmux has-session -t ={full} 2>/dev/null; then echo EXISTS; "
-               f"else tmux rename-session -t ={name} {full} && echo OK; fi", 20)
+               f"else tmux rename-session -t ={name} -- {full} && echo OK; fi", 20)
     out = r["stdout"]
     if "OK" in out:
+        try:
+            register(full, node_ip, "", "", runtime="tmux", view="terminal")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            _load_router().remember(node_ip, full, "tmux")
+        except Exception:  # noqa: BLE001
+            pass
         return {"ok": True, "name": full, "from": name, "action": "adopted"}
     if "NOSUCH" in out:
         return {"ok": False, "error": f"no tmux session named {name!r} on {node_ip}"}
@@ -2541,22 +2668,31 @@ def kore_adopt(node_ip: str, name: str) -> dict[str, Any]:
 def kore_stop(node_ip: str, name: str) -> dict[str, Any]:
     validate_ip(node_ip)
     name = norm_name(name)
+    def _forget() -> None:
+        try:
+            _load_router().forget(node_ip, name)
+        except Exception:  # noqa: BLE001
+            pass
     with session_lock(node_ip, name):
         if has_session(node_ip, name):
-            r = sh(node_ip, f"tmux kill-session -t {name} 2>&1 && echo OK || echo FAIL", 20)
+            r = sh(node_ip, f"tmux kill-session -t ={name} 2>&1 && echo OK || echo FAIL", 20)
             if "OK" in r["stdout"]:
                 unregister(name)
+                _forget()
                 return {"ok": True, "name": name, "action": "stopped"}
             return {"ok": False, "error": (r["stdout"] or "kill-session failed").strip()}
         # Try stopping structured or native-pty session if not in tmux
         sr = node_runtime_call(node_ip, "chat_stop", {"session": name, "remove": True}, timeout=15)
         if sr.get("ok"):
             unregister(name)
+            _forget()
             return {"ok": True, "name": name, "action": "stopped", "runtime": "structured"}
         pr = node_runtime_call(node_ip, "pty_kill", {"session": name}, timeout=15)
         if pr.get("ok"):
             unregister(name)
+            _forget()
             return {"ok": True, "name": name, "action": "stopped", "runtime": "native-pty"}
+        _forget()
         return {"ok": False, "error": f"session {name!r} not found on {node_ip}"}
 
 
@@ -2569,8 +2705,9 @@ def node_run(node_ip: str, command: str, timeout: int = 120) -> dict[str, Any]:
 
 def node_read(node_ip: str, path: str, tail: int = 0) -> dict[str, Any]:
     validate_ip(node_ip)
-    quoted = "'" + path.replace("'", "'\\''") + "'"
-    cmd = f"tail -n {int(tail)} {quoted}" if tail else f"cat {quoted}"
+    quoted = shlex.quote(str(path or ""))
+    n_tail = max(0, int(tail or 0))
+    cmd = f"tail -n {n_tail} -- {quoted}" if n_tail else f"cat -- {quoted}"
     r = sh(node_ip, cmd, 60)
     if r["rc"] != 0:
         return {"ok": False, "error": clean(r["stderr"]) or f"could not read {path}"}
@@ -2839,11 +2976,15 @@ def main() -> None:
         except json.JSONDecodeError:
             log(f"ignoring non-JSON input: {line[:120]}")
             continue
+        if not isinstance(msg, dict):
+            send({"jsonrpc": "2.0", "id": None,
+                  "error": {"code": -32600, "message": "Invalid Request: expected JSON object"}})
+            continue
         try:
             handle(msg)
         except Exception as exc:  # noqa: BLE001 - keep serving after any fault
             log(f"handler error: {exc!r}")
-            if msg.get("id") is not None:
+            if isinstance(msg, dict) and msg.get("id") is not None:
                 send({"jsonrpc": "2.0", "id": msg["id"],
                       "error": {"code": -32603, "message": f"internal error: {exc}"}})
 

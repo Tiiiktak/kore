@@ -213,7 +213,7 @@ def test_tmux_backend_adapter_protocol():
     assert len(listed) == 1 and listed[0].name == "kore-worker1"
 
     tb.write("worker1", b"hi\r")
-    assert any("tmux send-keys -t kore-worker1 -H 68 69 0d" in c for c in br.cmds)
+    assert any("tmux send-keys -t =kore-worker1 -H 68 69 0d" in c for c in br.cmds)
 
     rz = tb.resize("worker1", 140, 44, owner="tab1")
     assert rz["ok"] is True and rz["cols"] == 140 and rz["rows"] == 44

@@ -27,6 +27,7 @@ DEFAULT_POLICY_PATHS = (
 DENY_ALL_ORIGIN = "__deny_all__"
 
 _SEMVER_RE = re.compile(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?")
+_STRICT_SEMVER_RE = re.compile(r"^v?\d+(?:\.\d+){0,2}\Z")
 
 
 @dataclass(frozen=True)
@@ -165,9 +166,15 @@ def _semver_key(v: str) -> tuple[int, int, int]:
 
 
 def version_meets_minimum(current: str, minimum: str) -> bool:
-    if not (minimum or "").strip():
+    min_clean = (minimum or "").strip()
+    if not min_clean:
         return True
-    return _semver_key(current) >= _semver_key(minimum)
+    if not _STRICT_SEMVER_RE.match(min_clean):
+        return False
+    cur_clean = (current or "").strip()
+    if not cur_clean or not _SEMVER_RE.match(cur_clean):
+        return False
+    return _semver_key(cur_clean) >= _semver_key(min_clean)
 
 
 def _parse_bool_strict(data: Mapping[str, Any], key: str, default: bool) -> bool:
@@ -202,6 +209,8 @@ def parse_policy_dict(data: Any) -> DevicePolicy:
             min_ver = ""
         elif isinstance(min_ver_raw, str):
             min_ver = min_ver_raw.strip()
+            if min_ver and not _STRICT_SEMVER_RE.match(min_ver):
+                raise ValueError(f"invalid policy min_version: {min_ver!r}")
         else:
             raise ValueError("policy field 'min_version' must be a string")
         allowed_nodes = _parse_str_list_strict(data, "allowed_nodes")
@@ -250,6 +259,8 @@ def _load_env_policy(env: Mapping[str, str]) -> DevicePolicy | None:
         allow_resume = _env_bool("KORE_POLICY_ALLOW_RESUME_TRUST", True)
         allow_tunnel = _env_bool("KORE_POLICY_ALLOW_TUNNEL", True)
         min_ver = str(env.get("KORE_POLICY_MIN_VERSION", "")).strip()
+        if min_ver and not _STRICT_SEMVER_RE.match(min_ver):
+            raise ValueError(f"invalid KORE_POLICY_MIN_VERSION: {min_ver!r}")
         nodes = tuple(
             dict.fromkeys(x.strip() for x in str(env.get("KORE_POLICY_ALLOWED_NODES", "")).split(",") if x.strip())
         )
@@ -300,8 +311,8 @@ def merge_device_policies(policies: Iterable[DevicePolicy]) -> DevicePolicy:
         inter = set.intersection(*node_sets)
         allowed_nodes = tuple(sorted(inter))
         if not allowed_nodes:
-            # Disjoint allowlists => strictest intersection permits zero remote nodes
-            allow_remote = False
+            # Disjoint allowlists => fail closed with explicit error so callers never treat () as unrestricted
+            return _fail_closed("disjoint allowed_nodes")
 
     origin_sets = [set(p.websocket_origins) for p in items if p.websocket_origins]
     if not origin_sets:

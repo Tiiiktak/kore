@@ -379,6 +379,12 @@ export function focusActiveTerminal(): boolean {
   return true
 }
 
+export function sendToFocusedTerminal(data: string): boolean {
+  if (!data || !activeFocusedTerminal) return false
+  activeFocusedTerminal.send(data)
+  return true
+}
+
 export function getActiveTerminalSelection(): string {
   if (activeFocusedTerminal) {
     const sel = activeFocusedTerminal.getSelection().trim()
@@ -3226,6 +3232,7 @@ export function createKoreTerminal(
     setFont(px: number) {
       if (term.options.fontSize !== px) {
         term.options.fontSize = px
+        if (webgl) scheduleAllWebglModelResets()
         setGeom(localGeom())
         fitGeom()
         notifyMobileState()
@@ -3254,6 +3261,7 @@ export function createKoreTerminal(
       term.options.cursorStyle = cursorStyleGet()
       term.options.cursorWidth = Math.max(1, Math.round(cursorThicknessGet()))
       term.options.cursorBlink = focused && isWritable && cursorBlinkGet() && !hasCustomPersistentCursor()
+      if (webgl) scheduleAllWebglModelResets()
       syncViewportTransparency()
       emitCursorMetric(true)
     },
@@ -3295,6 +3303,8 @@ export function createKoreTerminal(
         } catch {
           /* ignore */
         }
+        // Synchronize all sibling WebGL panes sharing @xterm/addon-webgl's singleton TextureAtlas
+        scheduleAllWebglModelResets()
         setGeom(localGeom())
         fitGeom()
         notifyMobileState()

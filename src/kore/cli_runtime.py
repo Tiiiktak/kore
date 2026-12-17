@@ -29,6 +29,8 @@ import ssl
 import struct
 import sys
 import tempfile
+import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -229,19 +231,338 @@ def short_id(val: str, *, short: bool = True, width: int = 8) -> str:
     return s
 
 
-def use_color(color_opt: str = "auto", *, stream: Any = None) -> bool:
-    mode = (color_opt or "auto").strip().lower()
-    if mode == "always":
+_ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+
+_GREEN_STATES = frozenset({
+    "online", "working", "busy", "running", "current", "ok",
+    "active", "connected", "reachable", "done", "installed", "pass", "ready",
+})
+_YELLOW_STATES = frozenset({
+    "blocked", "waiting", "outdated", "paused", "suspended",
+    "grace", "away", "orphaned", "warn", "tmux_only",
+})
+_RED_STATES = frozenset({
+    "offline", "error", "foreign", "failed", "dead", "down",
+    "unreadable", "fail", "refused",
+})
+_DIM_STATES = frozenset({
+    "idle", "missing", "unsupported", "stopped", "exited", "-", "",
+})
+
+
+def strip_ansi(text: str) -> str:
+    """Remove ANSI CSI and OSC escape sequences from text."""
+    return _ANSI_ESCAPE_RE.sub("", str(text or ""))
+
+
+def display_width(text: str) -> int:
+    """Compute terminal column width of text, ignoring ANSI escapes and counting CJK W/F as 2."""
+    plain = strip_ansi(text)
+    total = 0
+    for ch in plain:
+        if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+            continue
+        eaw = unicodedata.east_asian_width(ch)
+        total += 2 if eaw in ("W", "F") else 1
+    return total
+
+
+def pad_right(text: str, width: int) -> str:
+    """Pad `text` on the right with ASCII spaces to reach `width` display columns."""
+    s = str(text)
+    return s + (" " * max(0, int(width) - display_width(s)))
+
+
+def truncate_display(text: str, max_width: int, *, ellipsis: str = "…") -> str:
+    """Truncate `text` cleanly to at most `max_width` display columns without splitting wide CJK glyphs."""
+    s = strip_ansi(text)
+    if max_width <= 0:
+        return ""
+    if display_width(s) <= max_width:
+        return s
+    ell_w = display_width(ellipsis)
+    if max_width <= ell_w:
+        out: list[str] = []
+        w = 0
+        for ch in s:
+            if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+                continue
+            cw = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+            if w + cw > max_width:
+                break
+            out.append(ch)
+            w += cw
+        return "".join(out)
+    budget = max_width - ell_w
+    out = []
+    w = 0
+    for ch in s:
+        if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+            if out:
+                out.append(ch)
+            continue
+        cw = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if w + cw > budget:
+            break
+        out.append(ch)
+        w += cw
+    return "".join(out) + ellipsis
+
+
+def use_color(
+    target: str | GlobalOptions | CliContext = "auto",
+    stream: Any = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Determine whether ANSI color should be emitted for `target` and `stream`."""
+    eff_env = env
+    if hasattr(target, "opts") and hasattr(target, "env"):
+        mode = str(getattr(target.opts, "color", "auto") or "auto")
+        if eff_env is None:
+            eff_env = target.env
+    elif hasattr(target, "color"):
+        mode = str(getattr(target, "color", "auto") or "auto")
+    else:
+        mode = str(target or "auto")
+
+    norm = mode.strip().lower()
+    if norm == "always":
         return True
-    if mode == "never":
+    if norm == "never":
         return False
-    if os.environ.get("NO_COLOR"):
+
+    env_map = os.environ if eff_env is None else eff_env
+    if env_map.get("NO_COLOR", "") != "":
+        return False
+    if env_map.get("FORCE_COLOR", "").strip().lower() not in ("", "0", "false"):
+        return True
+    if env_map.get("TERM", "").strip().lower() == "dumb":
         return False
     st = sys.stdout if stream is None else stream
     try:
         return bool(st.isatty())
     except Exception:
         return False
+
+
+def colorize_state(state: Any, enabled: bool = True) -> str:
+    """Apply semantic ANSI color to a status/state token when `enabled` is True."""
+    s = "" if state is None else str(state)
+    if not enabled or not s:
+        return s
+    low = s.strip().lower()
+    if low in _GREEN_STATES:
+        return f"\x1b[32m{s}\x1b[0m"
+    if low in _YELLOW_STATES:
+        return f"\x1b[33m{s}\x1b[0m"
+    if low in _RED_STATES:
+        return f"\x1b[31m{s}\x1b[0m"
+    if low in _DIM_STATES:
+        return f"\x1b[2m{s}\x1b[0m"
+    return s
+
+
+@dataclass(frozen=True)
+class Style:
+    """REX-aligned ANSI SGR styling helper."""
+
+    enabled: bool = False
+
+    @classmethod
+    def for_ctx(
+        cls,
+        ctx_or_opts: CliContext | GlobalOptions | str = "auto",
+        *,
+        stream: Any = None,
+    ) -> "Style":
+        return cls(enabled=use_color(ctx_or_opts, stream=stream))
+
+    @classmethod
+    def for_stderr(cls, ctx_or_opts: CliContext | GlobalOptions | str = "auto") -> "Style":
+        return cls(enabled=use_color(ctx_or_opts, stream=sys.stderr))
+
+    def wrap(self, code: str, text: Any) -> str:
+        s = "" if text is None else str(text)
+        return f"{code}{s}\x1b[0m" if (self.enabled and s) else s
+
+    def bold(self, text: Any) -> str:
+        return self.wrap("\x1b[1m", text)
+
+    def dim(self, text: Any) -> str:
+        return self.wrap("\x1b[2m", text)
+
+    def red(self, text: Any) -> str:
+        return self.wrap("\x1b[31m", text)
+
+    def green(self, text: Any) -> str:
+        return self.wrap("\x1b[32m", text)
+
+    def yellow(self, text: Any) -> str:
+        return self.wrap("\x1b[33m", text)
+
+    def cyan(self, text: Any) -> str:
+        return self.wrap("\x1b[36m", text)
+
+    def state(self, value: Any) -> str:
+        return colorize_state(value, self.enabled)
+
+
+def compact_path(
+    path: str,
+    *,
+    max_width: int | None = None,
+    max_len: int | None = None,
+    home: str | None = None,
+    full: bool | None = None,
+    long: bool | None = None,
+) -> str:
+    """Compact a filesystem path with `$HOME -> ~` and middle-ellipsis preservation."""
+    raw = "" if path is None else str(path)
+    if not raw or raw == "-":
+        return raw
+    eff_full = bool(full) if full is not None else bool(long)
+    if eff_full:
+        return raw
+    eff_max = max_width if max_width is not None else (max_len if max_len is not None else 40)
+    s = "/" if raw == "/" else raw.rstrip("/")
+
+    home_dir = (home if home is not None else (os.environ.get("HOME") or os.path.expanduser("~"))).rstrip("/")
+    if home_dir:
+        if s == home_dir:
+            s = "~"
+        elif s.startswith(home_dir + "/"):
+            s = "~/" + s[len(home_dir) + 1 :]
+
+    if display_width(s) <= eff_max:
+        return s
+
+    if s.startswith("~/"):
+        prefix = "~"
+        parts = [p for p in s[2:].split("/") if p]
+    elif s.startswith("/"):
+        segs = [p for p in s.lstrip("/").split("/") if p]
+        if not segs:
+            return "/"
+        prefix = "/" + segs[0]
+        parts = segs[1:]
+    else:
+        segs = [p for p in s.split("/") if p]
+        if not segs:
+            return s
+        prefix = segs[0]
+        parts = segs[1:]
+
+    if not parts:
+        return truncate_display(s, eff_max)
+
+    for idx in range(len(parts)):
+        cand = f"{prefix}/…/{'/'.join(parts[idx:])}"
+        if display_width(cand) <= eff_max:
+            return cand
+
+    last = parts[-1]
+    cand_last = f"…/{last}"
+    if display_width(cand_last) <= eff_max:
+        return cand_last
+    if eff_max >= 4:
+        return f"…/{truncate_display(last, eff_max - 2)}"
+    return truncate_display(s, eff_max)
+
+
+_compact_path = compact_path
+
+
+def resolve_node_label(
+    node_ip: str,
+    labels: Mapping[str, Any] | None = None,
+    nodes: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    fallback: str = "",
+) -> str:
+    """Resolve friendly node label across nested `labels['nodes']`, flat dicts, and node metadata."""
+    nip = str(node_ip or "").strip()
+    lbl_map = labels if isinstance(labels, Mapping) else {}
+
+    nodes_bucket = lbl_map.get("nodes")
+    if isinstance(nodes_bucket, Mapping) and nip:
+        rec = nodes_bucket.get(nip)
+        if isinstance(rec, Mapping):
+            name = str(rec.get("name") or rec.get("label") or "").strip()
+            if name:
+                return name
+        elif isinstance(rec, str) and rec.strip():
+            return rec.strip()
+
+    if nip and nip not in ("nodes", "sessions") and nip in lbl_map:
+        rec = lbl_map.get(nip)
+        if isinstance(rec, str) and rec.strip():
+            return rec.strip()
+        if isinstance(rec, Mapping):
+            name = str(rec.get("name") or rec.get("label") or "").strip()
+            if name:
+                return name
+
+    fb = str(fallback or "").strip()
+    if fb and fb != nip:
+        return fb
+
+    for n in nodes or ():
+        if not isinstance(n, Mapping):
+            continue
+        n_ip = str(n.get("node_ip") or n.get("ip") or "").strip()
+        if nip and n_ip == nip:
+            lbl = str(n.get("label") or n.get("alias") or n.get("hostname") or "").strip()
+            if lbl:
+                return lbl
+
+    return fb or nip or "-"
+
+
+def wait_for_job(
+    ctx_or_client: Any,
+    job_id: str,
+    *,
+    timeout: float | None = None,
+    interval: float = 0.08,
+) -> dict[str, Any]:
+    """Synchronously poll `/api/kore/jobs/<id>` (falling back to `/api/kore/job?id=<id>`) until terminal."""
+    client = getattr(ctx_or_client, "client", ctx_or_client)
+    if timeout is None:
+        opts = getattr(ctx_or_client, "opts", None)
+        timeout_s = float(getattr(opts, "timeout", None) or getattr(client, "timeout", 15.0) or 15.0)
+    else:
+        timeout_s = float(timeout)
+    jid = urllib.parse.quote(str(job_id or "").strip(), safe="")
+    if not jid:
+        return {"ok": False, "id": job_id, "state": "failed", "error": "empty job_id"}
+    deadline = time.monotonic() + max(0.05, timeout_s)
+    use_query = False
+    while True:
+        path = f"/api/kore/job?id={jid}" if use_query else f"/api/kore/jobs/{jid}"
+        code, doc = client.request("GET", path)
+        if code == 404 and not use_query:
+            use_query = True
+            path = f"/api/kore/job?id={jid}"
+            code, doc = client.request("GET", path)
+        if code in (0, 401, 403, 502, 503, 504):
+            client._check_response(code, doc, path)
+        if code == 200 and isinstance(doc, dict):
+            state = str(doc.get("state") or "").strip().lower()
+            if state not in ("queued", "running"):
+                return dict(doc)
+        elif code >= 400:
+            err = doc.get("error") if isinstance(doc, dict) else f"HTTP {code}"
+            return {"ok": False, "id": job_id, "state": "failed", "error": str(err or f"HTTP {code}")}
+        if time.monotonic() >= deadline:
+            return {
+                "ok": False,
+                "id": job_id,
+                "state": "timeout",
+                "timed_out": True,
+                "error": f"timed out waiting for job {job_id}",
+            }
+        time.sleep(max(0.01, float(interval)))
 
 
 def emit_json(obj: Any, *, stream: Any = None, compact: bool | None = None) -> None:
@@ -280,29 +601,42 @@ def emit_table(
     *,
     stream: Any = None,
     empty_message: str = "",
+    style: Style | None = None,
 ) -> None:
-    st = sys.stdout if stream is None else stream
+    st_out = sys.stdout if stream is None else stream
     if not rows:
         if empty_message:
-            st.write(empty_message.rstrip("\n") + "\n")
+            msg = empty_message.rstrip("\n")
+            if style is not None and style.enabled:
+                msg = style.dim(msg)
+            st_out.write(msg + "\n")
         return
     str_headers = [str(h) for h in headers]
     str_rows = [[str("" if c is None else c) for c in r] for r in rows]
-    widths = [len(h) for h in str_headers]
+    widths = [display_width(h) for h in str_headers]
     for r in str_rows:
         for i, cell in enumerate(r):
+            w = display_width(cell)
             if i < len(widths):
-                widths[i] = max(widths[i], len(cell))
+                widths[i] = max(widths[i], w)
             else:
-                widths.append(len(cell))
-    hdr_line = "  ".join(h.ljust(widths[i]) for i, h in enumerate(str_headers)).rstrip()
-    st.write(hdr_line + "\n")
+                widths.append(w)
+    hdr_cells = [
+        (style.dim(h) if (style is not None and style.enabled) else h)
+        for h in str_headers
+    ]
+    hdr_line = "  ".join(
+        pad_right(hdr_cells[i], widths[i]) if i < len(hdr_cells) - 1 else hdr_cells[i]
+        for i in range(len(hdr_cells))
+    ).rstrip()
+    st_out.write(hdr_line + "\n")
     for r in str_rows:
+        cells = [r[i] if i < len(r) else "" for i in range(len(str_headers))]
         line = "  ".join(
-            (r[i] if i < len(r) else "").ljust(widths[i]) if i < len(str_headers) - 1 else (r[i] if i < len(r) else "")
-            for i in range(len(str_headers))
+            pad_right(cells[i], widths[i]) if i < len(cells) - 1 else cells[i]
+            for i in range(len(cells))
         ).rstrip()
-        st.write(line + "\n")
+        st_out.write(line + "\n")
 
 
 # ----------------------------------------------------------------- Global Persistent Flags
@@ -338,13 +672,12 @@ class GlobalOptions:
                 timeout = parse_duration(raw_to, default=15.0)
             except UsageError:
                 timeout = 15.0
-        color = "never" if os.environ.get("NO_COLOR") else "auto"
         return cls(
             host=(os.environ.get("KORE_HOST") or "").strip(),
             client=(os.environ.get("KORE_CLIENT") or "").strip(),
             as_json=as_json,
             timeout=timeout,
-            color=color,
+            color="auto",
         )
 
 
@@ -357,12 +690,26 @@ def _parse_bool_flag_value(raw: str, flag: str) -> bool:
     raise UsageError(f"invalid boolean value for {flag}: {raw!r}")
 
 
+_SUBCOMMAND_VALUE_FLAGS: frozenset[str] = frozenset({
+    "-c", "--cwd", "--provider", "--runtime", "--model", "--shell", "--env",
+    "--window", "--node", "--split", "--ratio", "--label", "--name",
+    "--lines", "-n", "--format", "--action", "--bind", "--port", "-p",
+    "--agent", "--sock", "--args", "--before", "--after", "--index", "--to",
+    "--delta", "--cols", "--rows", "--icon", "--endpoint", "--tarball",
+    "--tarball-file", "--mode", "--user", "--after-seq", "--types", "--limit",
+    "--max-events", "--for", "--state", "--interval", "--title", "--message",
+    "--default", "--option", "--category", "--platform", "--version", "--ref",
+    "--server", "--token", "-L", "--local", "-R", "--remote",
+})
+
+
 def extract_global_flags(
     argv: Sequence[str],
     *,
     base: GlobalOptions | None = None,
     stop_at_positional: bool = False,
     skip_flags: frozenset[str] = frozenset(),
+    value_flags: frozenset[str] = frozenset(),
 ) -> tuple[GlobalOptions, list[str]]:
     """Extract global persistent flags from `argv`, returning `(opts, remaining_argv)`.
 
@@ -376,6 +723,9 @@ def extract_global_flags(
     rem: list[str] = []
     i = 0
     n = len(argv)
+    eff_value_flags = _SUBCOMMAND_VALUE_FLAGS | value_flags | (
+        (skip_flags & frozenset({"-b", "-w", "-S", "-s", "-C", "--host", "--server", "--session", "--block", "--window", "--client"}))
+    )
 
     def _take_val(flag: str, inline: str | None) -> str:
         nonlocal i
@@ -406,7 +756,11 @@ def extract_global_flags(
 
         if flag in skip_flags:
             rem.append(tok)
-            i += 1
+            if inline is None and flag in eff_value_flags and i + 1 < n:
+                rem.append(argv[i + 1])
+                i += 2
+            else:
+                i += 1
             continue
 
         # Host / server
@@ -485,7 +839,11 @@ def extract_global_flags(
             continue
 
         rem.append(tok)
-        i += 1
+        if inline is None and flag in eff_value_flags and i + 1 < n:
+            rem.append(argv[i + 1])
+            i += 2
+        else:
+            i += 1
 
     return opts, rem
 
@@ -615,6 +973,14 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
 # ----------------------------------------------------------------- RFC6455 Pure-Stdlib WS Client
 
 
+def _ssh_unsupported_error(target: str) -> CliError:
+    return CliError(
+        f"SSH server target {target!r} cannot be queried directly over HTTP/WS; "
+        "run `kore node add <ssh://...>` to join it as a cluster worker host, "
+        "or pass an http(s):// / unix:// Kore server URL (or SSH-tunneled 127.0.0.1:<port>)."
+    )
+
+
 class KoreWsClient:
     """Minimal pure-stdlib RFC6455 WebSocket client for `/ws/control` and `/ws`."""
 
@@ -622,6 +988,8 @@ class KoreWsClient:
         self._sock = sock
         self._buf = bytearray()
         self._closed = False
+        self._frag_opcode: int | None = None
+        self._frag_parts: list[bytes] = []
 
     @classmethod
     def connect(
@@ -632,6 +1000,8 @@ class KoreWsClient:
         token: str = "",
         timeout: float = 10.0,
     ) -> "KoreWsClient":
+        if base_url.startswith("ssh://"):
+            raise _ssh_unsupported_error(base_url)
         if base_url.startswith("unix://"):
             sock_path = base_url[len("unix://") :]
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -649,7 +1019,7 @@ class KoreWsClient:
                 sock = ctx.wrap_socket(raw_sock, server_hostname=host)
             else:
                 sock = raw_sock
-            host_hdr = f"{host}:{port}"
+            host_hdr = f"[{host}]:{port}" if ":" in host and not host.startswith("[") else f"{host}:{port}"
 
         req_path = path if path.startswith("/") else "/" + path
         if token and "token=" not in req_path:
@@ -692,7 +1062,8 @@ class KoreWsClient:
         head_text = bytes(buf[:head_end]).decode("latin-1")
         lines = head_text.split("\r\n")
         status_line = lines[0] if lines else ""
-        if " 101 " not in status_line:
+        status_parts = status_line.split(None, 2)
+        if len(status_parts) < 2 or status_parts[1] != "101":
             sock.close()
             raise UnreachableError(f"WebSocket upgrade rejected: {status_line}")
         hdr_map: dict[str, str] = {}
@@ -709,17 +1080,46 @@ class KoreWsClient:
             client._buf.extend(buf[head_end:])
         return client
 
-    def _read_exact(self, n: int, timeout: float | None = None) -> bytes:
-        if timeout is not None:
-            self._sock.settimeout(timeout)
-        while len(self._buf) < n:
-            chunk = self._sock.recv(max(4096, n - len(self._buf)))
+    def _fill_buf(self, need: int, deadline: float | None) -> None:
+        while len(self._buf) < need:
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise socket.timeout("timed out")
+                self._sock.settimeout(rem)
+            chunk = self._sock.recv(max(4096, need - len(self._buf)))
             if not chunk:
                 raise EOFError("WebSocket connection closed")
             self._buf.extend(chunk)
-        out = bytes(self._buf[:n])
-        del self._buf[:n]
-        return out
+
+    def _read_single_frame(self, deadline: float | None) -> tuple[bool, int, bytes]:
+        self._fill_buf(2, deadline)
+        b1 = self._buf[0]
+        b2 = self._buf[1]
+        fin = bool(b1 & 0x80)
+        opcode = b1 & 0x0F
+        masked = bool(b2 & 0x80)
+        length = b2 & 0x7F
+        offset = 2
+        if length == 126:
+            self._fill_buf(offset + 2, deadline)
+            length = struct.unpack("!H", bytes(self._buf[offset : offset + 2]))[0]
+            offset += 2
+        elif length == 127:
+            self._fill_buf(offset + 8, deadline)
+            length = struct.unpack("!Q", bytes(self._buf[offset : offset + 8]))[0]
+            offset += 8
+        mask_bytes = b""
+        if masked:
+            self._fill_buf(offset + 4, deadline)
+            mask_bytes = bytes(self._buf[offset : offset + 4])
+            offset += 4
+        self._fill_buf(offset + length, deadline)
+        data = bytes(self._buf[offset : offset + length]) if length else b""
+        del self._buf[: offset + length]
+        if masked and data:
+            data = bytes(b ^ mask_bytes[i & 3] for i, b in enumerate(data))
+        return fin, opcode, data
 
     def send_frame(self, opcode: int, payload: bytes) -> None:
         if self._closed:
@@ -743,22 +1143,14 @@ class KoreWsClient:
         self.send_frame(0x1, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
 
     def recv_frame(self, timeout: float | None = None) -> tuple[int, bytes] | None:
-        """Read next data frame `(opcode, payload)`. Returns `None` on socket timeout."""
+        """Read next complete data message `(opcode, payload)`. Returns `None` on socket timeout."""
+        deadline = None if timeout is None else (time.monotonic() + max(0.0, float(timeout)))
+        if timeout is None:
+            self._sock.settimeout(None)
         try:
             while True:
-                b1, b2 = self._read_exact(2, timeout=timeout)
-                opcode = b1 & 0x0F
-                masked = bool(b2 & 0x80)
-                length = b2 & 0x7F
-                if length == 126:
-                    length = struct.unpack("!H", self._read_exact(2, timeout=timeout))[0]
-                elif length == 127:
-                    length = struct.unpack("!Q", self._read_exact(8, timeout=timeout))[0]
-                mask = self._read_exact(4, timeout=timeout) if masked else b""
-                data = self._read_exact(length, timeout=timeout) if length else b""
-                if masked:
-                    data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
-                if opcode == 0x9:  # ping -> pong
+                fin, opcode, data = self._read_single_frame(deadline)
+                if opcode == 0x9:  # ping -> pong (allowed interleaved inside fragmented frames)
                     try:
                         self.send_frame(0xA, data)
                     except OSError:
@@ -769,6 +1161,25 @@ class KoreWsClient:
                 if opcode == 0x8:  # close
                     self._closed = True
                     raise EOFError("WebSocket closed by server")
+                if opcode in (0x1, 0x2):
+                    if fin:
+                        self._frag_opcode = None
+                        self._frag_parts.clear()
+                        return opcode, data
+                    self._frag_opcode = opcode
+                    self._frag_parts = [data]
+                    continue
+                if opcode == 0x0:  # continuation frame
+                    if self._frag_opcode is None:
+                        continue
+                    self._frag_parts.append(data)
+                    if fin:
+                        full_op = self._frag_opcode
+                        full_data = b"".join(self._frag_parts)
+                        self._frag_opcode = None
+                        self._frag_parts.clear()
+                        return full_op, full_data
+                    continue
                 return opcode, data
         except socket.timeout:
             return None
@@ -790,11 +1201,11 @@ class KoreWsClient:
 
     def close(self) -> None:
         if not self._closed:
-            self._closed = True
             try:
-                self.send_frame(0x8, b"")
+                self.send_frame(0x8, struct.pack("!H", 1000))
             except OSError:
                 pass
+            self._closed = True
         try:
             self._sock.close()
         except OSError:
@@ -861,6 +1272,9 @@ class KoreApiClient:
                 headers[str(k)] = str(v)
 
         self._trace(f"{method.upper()} {self.base_url}{norm_path}")
+
+        if self.base_url.startswith("ssh://"):
+            raise _ssh_unsupported_error(self.base_url)
 
         if self.base_url.startswith("unix://"):
             sock_path = self.base_url[len("unix://") :]
@@ -980,9 +1394,16 @@ class KoreApiClient:
         tmo = self.timeout if timeout is None else float(timeout)
         try:
             return KoreWsClient.connect(self.base_url, path, token=self.token, timeout=tmo)
+        except CliError:
+            raise
         except Exception as first_exc:
             if path == "/ws/control":
-                return KoreWsClient.connect(self.base_url, "/ws", token=self.token, timeout=tmo)
+                try:
+                    return KoreWsClient.connect(self.base_url, "/ws", token=self.token, timeout=tmo)
+                except CliError:
+                    raise
+                except Exception as second_exc:
+                    raise UnreachableError(f"WebSocket connection failed: {second_exc}") from second_exc
             raise UnreachableError(f"WebSocket connection failed: {first_exc}") from first_exc
 
 
@@ -1073,13 +1494,19 @@ class CliContext:
         self.remote_host_explicit = True
 
         if _looks_like_external_server(host_arg):
-            self.client.base_url = discover_server_url(host_arg)
+            resolved_url = discover_server_url(host_arg)
+            if resolved_url.startswith("ssh://"):
+                raise _ssh_unsupported_error(resolved_url)
+            self.client.base_url = resolved_url
             return
 
         # Resolve host alias / hostname / IP via /api/kore/hosts and /api/kore/roster
         resolved_ip, external_url = self._lookup_host(host_arg)
         if external_url:
-            self.client.base_url = discover_server_url(external_url)
+            resolved_url = discover_server_url(external_url)
+            if resolved_url.startswith("ssh://"):
+                raise _ssh_unsupported_error(resolved_url)
+            self.client.base_url = resolved_url
             return
         if resolved_ip:
             self.target_node_ip = resolved_ip
@@ -1103,6 +1530,7 @@ class CliContext:
                     if not isinstance(h, dict):
                         continue
                     cands = [
+                        str(h.get("alias") or ""),
                         str(h.get("label") or ""),
                         str(h.get("name") or ""),
                         str(h.get("hostname") or ""),
@@ -1114,7 +1542,7 @@ class CliContext:
                         nip = str(h.get("node_ip") or h.get("ip") or "").strip()
                         kind = str(h.get("kind") or h.get("source") or "").lower()
                         endpoints = h.get("endpoints") or []
-                        if nip and kind in ("worker", "cluster", "local", "node", ""):
+                        if nip and kind in ("worker", "cluster", "local", "node", "local+registry", "cluster+registry", ""):
                             return nip, ""
                         if isinstance(endpoints, list) and endpoints:
                             ep = str(endpoints[0]).strip()
@@ -1130,8 +1558,16 @@ class CliContext:
         code2, ros = self.client.request("GET", "/api/kore/roster?scan=cluster")
         if code2 == 200 and isinstance(ros, dict):
             labels = ros.get("labels") if isinstance(ros.get("labels"), dict) else {}
+            node_labels = labels.get("nodes") if isinstance(labels.get("nodes"), dict) else {}
+            for nip, rec in node_labels.items():
+                lbl = rec.get("name") or rec.get("label") if isinstance(rec, dict) else rec
+                if (lbl and str(lbl).strip().lower() == ql) or str(nip).strip().lower() == ql:
+                    return str(nip).strip(), ""
             for nip, lbl in labels.items():
-                if str(lbl).strip().lower() == ql or str(nip).strip().lower() == ql:
+                if nip in ("nodes", "sessions") and isinstance(lbl, dict):
+                    continue
+                val = lbl.get("name") or lbl.get("label") if isinstance(lbl, dict) else lbl
+                if (val and str(val).strip().lower() == ql) or str(nip).strip().lower() == ql:
                     return str(nip).strip(), ""
             for node in ros.get("nodes") or []:
                 if not isinstance(node, dict):
@@ -1139,6 +1575,7 @@ class CliContext:
                 nip = str(node.get("node_ip") or node.get("ip") or "").strip()
                 cands = [
                     nip,
+                    str(node.get("alias") or ""),
                     str(node.get("label") or ""),
                     str(node.get("hostname") or ""),
                     str(node.get("name") or ""),
@@ -1316,7 +1753,12 @@ class CliContext:
             if isinstance(res, dict) and (res.get("code") == "not_found" or "not found" in str(res.get("error", "")).lower()):
                 raise NotFoundError(str(res.get("error") or f"target not found in {cleaned}"), payload=res)
         elif code == 409 or (isinstance(res, dict) and res.get("code") == "ambiguous"):
-            raise CliError(str(res.get("error") or f"ambiguous target in {cleaned}"), code=EXIT_ERR, payload=res)
+            msg = res.get("error") if isinstance(res, dict) else None
+            raise CliError(
+                str(msg or f"ambiguous target in {cleaned}"),
+                code=EXIT_ERR,
+                payload=res if isinstance(res, dict) else None,
+            )
         elif code in (401, 403):
             raise UnreachableError(f"authentication rejected ({code})")
         elif code == 0:

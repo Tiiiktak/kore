@@ -32,6 +32,7 @@ import re
 import shlex
 import signal
 import socket
+import ssl
 import sys
 import tempfile
 import threading
@@ -90,8 +91,9 @@ CLAUDE_SETTINGS = os.path.expanduser(
 HOOK_EVENTS = ("Notification", "Stop", "UserPromptSubmit",
                "SessionStart", "SessionEnd", "SubagentStop")
 
-IP_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
-SESSION_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+IP_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}\Z")
+SESSION_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}\Z")
+_SAFE_HOOK_SESSION_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}\Z")
 
 STARTED_AT = time.time()
 
@@ -877,11 +879,30 @@ def _pane_state_filename(session: str, pane_id: str) -> str:
     return f"{session}__p{clean}.json" if clean else f"{session}.json"
 
 
+def _safe_hook_state_path(session: str, pane_id: str = "") -> str | None:
+    """Resolve an agent-state JSON path safely inside ``AGENT_STATE_DIR`` (no traversal)."""
+    if not isinstance(session, str) or not session or "/" in session or "\\" in session or ".." in session:
+        return None
+    if not _SAFE_HOOK_SESSION_RE.match(session):
+        return None
+    fname = _pane_state_filename(session, pane_id) if pane_id else f"{session}.json"
+    base_real = os.path.realpath(AGENT_STATE_DIR)
+    cand = os.path.join(AGENT_STATE_DIR, fname)
+    cand_real = os.path.realpath(cand)
+    if cand_real != base_real and not cand_real.startswith(base_real + os.sep):
+        return None
+    return cand
+
+
 def _read_state(session: str, pane_id: str = "") -> dict | None:
-    candidates = []
+    candidates: list[str] = []
     if pane_id:
-        candidates.append(os.path.join(AGENT_STATE_DIR, _pane_state_filename(session, pane_id)))
-    candidates.append(os.path.join(AGENT_STATE_DIR, session + ".json"))
+        p = _safe_hook_state_path(session, pane_id)
+        if p:
+            candidates.append(p)
+    p_base = _safe_hook_state_path(session)
+    if p_base:
+        candidates.append(p_base)
     for p in candidates:
         try:
             with open(p) as f:
@@ -942,7 +963,9 @@ def write_state(
     hook_pid_start_ticks: int = 0,
 ) -> None:
     os.makedirs(AGENT_STATE_DIR, mode=0o700, exist_ok=True)
-    path = os.path.join(AGENT_STATE_DIR, session + ".json")
+    path = _safe_hook_state_path(session)
+    if path is None:
+        return
     now = time.time()
     prev_session = _read_state(session)
     prev_pane = _read_state(session, pane_id) if pane_id else prev_session
@@ -1030,11 +1053,12 @@ def write_state(
     os.replace(tmp, path)
 
     if pane_id:
-        ppath = os.path.join(AGENT_STATE_DIR, _pane_state_filename(session, pane_id))
-        ptmp = f"{ppath}.tmp.{os.getpid()}"
-        with open(ptmp, "w") as f:
-            json.dump(pane_entry, f)
-        os.replace(ptmp, ppath)
+        ppath = _safe_hook_state_path(session, pane_id)
+        if ppath is not None:
+            ptmp = f"{ppath}.tmp.{os.getpid()}"
+            with open(ptmp, "w") as f:
+                json.dump(pane_entry, f)
+            os.replace(ptmp, ppath)
 
 
 def hook_main(event: str) -> int:
@@ -1273,7 +1297,9 @@ def _check_agent_device_policy(*, reverse: bool = False, local_only: bool = Fals
     try:
         mh = _load_multihost()
         pol = mh.load_device_policy()
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        if os.path.exists("/etc/kore/device-policy.json") or os.path.exists("/etc/kore/device-policy.d"):
+            return f"device policy fail-closed: loader error ({type(exc).__name__})"
         return ""
     if pol.is_fail_closed:
         return f"device policy fail-closed: {pol.error}"
@@ -1411,7 +1437,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not isinstance(body, dict) or not isinstance(body.get("cmd"), str):
             return self._json(400, {"ok": False, "error": "body needs a string 'cmd'"})
-        timeout = int(body.get("timeout") or 30)
+        try:
+            timeout = max(1, min(3600, int(body.get("timeout") or 30)))
+        except (TypeError, ValueError):
+            return self._json(400, {"ok": False, "error": "invalid 'timeout'"})
         self._json(200, _exec(body["cmd"], timeout))
 
     def _handle_upload(self, parts) -> None:
@@ -1477,8 +1506,11 @@ class Handler(BaseHTTPRequestHandler):
         if not SESSION_NAME_RE.match(session):
             return self._json(400, {"ok": False,
                                     "error": f"bad session name {session!r}"})
-        hist = int((q.get("hist") or ["400"])[0] or "400")
-        max_bytes = int((q.get("max_bytes") or ["262144"])[0] or "262144")
+        try:
+            hist = max(0, min(50000, int((q.get("hist") or ["400"])[0] or "400")))
+            max_bytes = max(4096, min(8 * 1024 * 1024, int((q.get("max_bytes") or ["262144"])[0] or "262144")))
+        except ValueError:
+            return self._json(400, {"ok": False, "error": "invalid numeric tap parameter"})
         win_raw = (q.get("window") or [""])[0]
         window = int(win_raw) if win_raw.isdigit() else None
         pane_raw = (q.get("pane") or [""])[0]
@@ -1598,6 +1630,20 @@ class _AgentServer(ThreadingHTTPServer):
     # listen() backlog (stdlib default 5): several taps + /exec arriving together must not
     # overflow it, or the kernel drops SYNs and the server's call waits out a retry.
     request_queue_size = 128
+    tls_handshake_timeout = 10.0
+
+    def process_request_thread(self, request, client_address):
+        """Run TLS handshake inside the per-connection worker thread (never on accept thread)."""
+        if isinstance(request, ssl.SSLSocket):
+            try:
+                request.settimeout(self.tls_handshake_timeout)
+                request.do_handshake()
+                request.settimeout(None)
+            except (ssl.SSLError, OSError, TimeoutError) as exc:
+                log(f"TLS handshake failed from {client_address}: {exc}")
+                self.shutdown_request(request)
+                return
+        super().process_request_thread(request, client_address)
 
 
 def _reverse_rpc_dispatch(op: str, params: dict) -> dict:
@@ -1646,14 +1692,19 @@ def _reverse_tap_dispatch(_stream_id: str, req: dict, emit, stop_ev: threading.E
     if not SESSION_NAME_RE.match(session):
         emit("e", 0, f"bad session name {session!r}")
         return
-    hist = int(req.get("hist") or 400)
-    max_bytes = int(req.get("max_bytes") or 262144)
+    try:
+        hist = max(0, min(50000, int(req.get("hist") or 400)))
+        max_bytes = max(4096, min(8 * 1024 * 1024, int(req.get("max_bytes") or 262144)))
+        since_seq = max(0, int(req.get("since_seq") or 0))
+    except (TypeError, ValueError):
+        emit("e", 0, "invalid numeric tap parameter")
+        return
     window = req.get("window")
     pane = req.get("pane")
-    since_seq = int(req.get("since_seq") or 0)
 
-    use_pty = False
-    if window is None and pane is None:
+    backend = str(req.get("backend") or "").strip()
+    use_pty = backend == "native-pty"
+    if not use_pty and window is None and pane is None:
         try:
             use_pty = _load_node_runtime().pty_has(session)
         except Exception:  # noqa: BLE001
@@ -1691,7 +1742,8 @@ def _reverse_tap_dispatch(_stream_id: str, req: dict, emit, stop_ev: threading.E
                     return
             data = got.get("bytes") or b""
             if data:
-                seq = int(got.get("seq") or (seq + 1))
+                got_seq = got.get("seq")
+                seq = int(got_seq) if got_seq is not None else (seq + 1)
                 if not emit("o", seq, base64.b64encode(data).decode("ascii")):
                     return
                 last_beat = time.time()
@@ -1877,7 +1929,9 @@ def main(argv: list[str] | None = None) -> int:
                 ca_file=KORE_AGENT_TLS_CA,
             )
             if ssl_ctx is not None:
-                httpd.socket = ssl_ctx.wrap_socket(httpd.socket, server_side=True)
+                httpd.socket = ssl_ctx.wrap_socket(
+                    httpd.socket, server_side=True, do_handshake_on_connect=False
+                )
         httpd.daemon_threads = True
         port = httpd.server_address[1]
         _write_portfile(port)

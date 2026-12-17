@@ -75,14 +75,45 @@ def parse_osc7_payload(
     if not raw.lower().startswith("file://"):
         return None
 
-    parsed = urllib.parse.urlsplit(raw)
-    if parsed.scheme.lower() != "file":
+    # Parse file://<host><path> manually so malformed IPv6 brackets never raise
+    # ValueError from urllib.parse.urlsplit and literal '#'/'?' in paths are preserved.
+    after_scheme = raw[7:]
+    slash_idx = after_scheme.find("/")
+    if slash_idx < 0:
         return None
-    if not parsed.path:
+    raw_host = after_scheme[:slash_idx]
+    raw_path = after_scheme[slash_idx:]
+    if not raw_path:
         return None
 
-    host = sanitize_text(urllib.parse.unquote(parsed.hostname or ""), single_line=True, max_bytes=255)
-    raw_decoded = urllib.parse.unquote(parsed.path)
+    if "@" in raw_host:
+        raw_host = raw_host.rsplit("@", 1)[1]
+    was_bracketed = False
+    if raw_host.startswith("["):
+        if not raw_host.endswith("]"):
+            return None
+        raw_host = raw_host[1:-1]
+        if "[" in raw_host or "]" in raw_host:
+            return None
+        was_bracketed = True
+    elif "[" in raw_host or "]" in raw_host:
+        return None
+    if any(ch.isspace() or ord(ch) < 0x20 for ch in raw_host):
+        return None
+    if not was_bracketed and ":" in raw_host:
+        if raw_host.count(":") == 1:
+            h_part, p_part = raw_host.split(":", 1)
+            if not (p_part.isascii() and p_part.isdigit()):
+                return None
+            raw_host = h_part
+        else:
+            return None
+
+    try:
+        host = sanitize_text(urllib.parse.unquote(raw_host), single_line=True, max_bytes=255)
+        raw_decoded = urllib.parse.unquote(raw_path)
+    except ValueError:
+        return None
     if "\x00" in raw_decoded:
         return None
     path = sanitize_text(raw_decoded, single_line=False, max_bytes=MAX_OSC7_PATH_BYTES)
@@ -253,12 +284,15 @@ class Osc7Tracker:
             body = raw_body[2:].decode("utf-8")
         except UnicodeDecodeError:
             return None
-        rec = parse_osc7_payload(
-            body,
-            local_hosts=self._local_hosts,
-            now_mono=now_mono,
-            now_wall=now_wall,
-        )
+        try:
+            rec = parse_osc7_payload(
+                body,
+                local_hosts=self._local_hosts,
+                now_mono=now_mono,
+                now_wall=now_wall,
+            )
+        except Exception:  # noqa: BLE001
+            return None
         if rec is None:
             return None
         self._last_record = rec

@@ -94,8 +94,8 @@ def ws_build_frame(opcode: int, payload: bytes) -> bytes:
 
 
 def ws_close_payload(code: int, reason: str = "") -> bytes:
-    """RFC 6455 §5.5.1 CLOSE frame payload: 2-byte big-endian code + <=123B UTF-8 reason."""
-    reason_b = str(reason or "").encode("utf-8", "replace")[:123]
+    """RFC 6455 §5.5.1 CLOSE frame payload: 2-byte big-endian code + <=123B valid UTF-8 reason."""
+    reason_b = str(reason or "").encode("utf-8", "replace")[:123].decode("utf-8", "ignore").encode("utf-8")
     return struct.pack("!H", int(code) & 0xFFFF) + reason_b
 
 
@@ -157,7 +157,16 @@ def classify_json_priority(obj: Any) -> int:
 
 
 class _OutboxItem:
-    __slots__ = ("priority", "wire", "sub_key", "is_term_data", "is_snapshot", "is_pong", "is_close")
+    __slots__ = (
+        "priority",
+        "wire",
+        "sub_key",
+        "is_term_data",
+        "is_snapshot",
+        "is_control_meta",
+        "is_pong",
+        "is_close",
+    )
 
     def __init__(
         self,
@@ -167,6 +176,7 @@ class _OutboxItem:
         sub_key: str = "",
         is_term_data: bool = False,
         is_snapshot: bool = False,
+        is_control_meta: bool = False,
         is_pong: bool = False,
         is_close: bool = False,
     ) -> None:
@@ -175,6 +185,7 @@ class _OutboxItem:
         self.sub_key = sub_key
         self.is_term_data = is_term_data
         self.is_snapshot = is_snapshot
+        self.is_control_meta = is_control_meta
         self.is_pong = is_pong
         self.is_close = is_close
 
@@ -252,6 +263,8 @@ class WsOutbox:
         # Per-subscription terminal backpressure, pause, focus, and recovery state
         self._sub_bytes: dict[str, int] = {}
         self._sub_term_data_bytes: dict[str, int] = {}
+        self._sub_control_meta_bytes: dict[str, int] = {}
+        self._sub_control_meta_frames: dict[str, int] = {}
         self._sub_focused: set[str] = set()
         self._sub_paused: set[str] = set()
         self._sub_needs_recovery: set[str] = set()
@@ -263,6 +276,8 @@ class WsOutbox:
         self._critical_bytes = 0
         self._term_bytes = 0
         self._term_data_bytes = 0
+        self._control_meta_bytes = 0
+        self._control_meta_max_frames = max(32, min(256, self._control_max_frames))
         self._control_bytes = 0
 
         # Observability counters
@@ -294,12 +309,105 @@ class WsOutbox:
         with self._mu:
             return self._closed or self._closing or self._close_emitted
 
+    def _promote_sub_p2_to_p1_locked(self, sub_key: str) -> None:
+        """Move any queued P2 frames for `sub_key` into P1 in FIFO order to preserve per-sub seq ordering."""
+        q2 = self._queues[PRIO_BACKGROUND_TERM]
+        if not q2:
+            return
+        q1 = self._queues[PRIO_FOCUSED_TERM]
+        kept: collections.deque[_OutboxItem] = collections.deque()
+        moved = False
+        for item in q2:
+            if item.sub_key == sub_key:
+                item.priority = PRIO_FOCUSED_TERM
+                q1.append(item)
+                moved = True
+            else:
+                kept.append(item)
+        if moved:
+            q2.clear()
+            q2.extend(kept)
+
+    def _has_pending_p2_locked(self, sub_key: str) -> bool:
+        if not sub_key:
+            return False
+        for item in self._queues[PRIO_BACKGROUND_TERM]:
+            if item.sub_key == sub_key:
+                return True
+        return False
+
+    def _dec_item_accounting_locked(self, item: _OutboxItem) -> None:
+        n = len(item.wire)
+        self._term_bytes = max(0, self._term_bytes - n)
+        sk = item.sub_key
+        if sk:
+            cur = self._sub_bytes.get(sk, 0) - n
+            if cur > 0:
+                self._sub_bytes[sk] = cur
+            else:
+                self._sub_bytes.pop(sk, None)
+        if item.is_term_data:
+            self._term_data_bytes = max(0, self._term_data_bytes - n)
+            if sk:
+                cur_d = self._sub_term_data_bytes.get(sk, 0) - n
+                if cur_d > 0:
+                    self._sub_term_data_bytes[sk] = cur_d
+                else:
+                    self._sub_term_data_bytes.pop(sk, None)
+        if item.is_control_meta:
+            self._control_meta_bytes = max(0, self._control_meta_bytes - n)
+            if sk:
+                cur_m = self._sub_control_meta_bytes.get(sk, 0) - n
+                if cur_m > 0:
+                    self._sub_control_meta_bytes[sk] = cur_m
+                else:
+                    self._sub_control_meta_bytes.pop(sk, None)
+                cur_f = self._sub_control_meta_frames.get(sk, 0) - 1
+                if cur_f > 0:
+                    self._sub_control_meta_frames[sk] = cur_f
+                else:
+                    self._sub_control_meta_frames.pop(sk, None)
+
+    def _evict_one_control_meta_locked(self, prefer_sub_key: str = "") -> bool:
+        """Evict the oldest queued `is_control_meta` frame (preferring `prefer_sub_key`) to enforce budgets."""
+        for match_sub in (True, False):
+            if match_sub and not prefer_sub_key:
+                continue
+            for prio in (PRIO_BACKGROUND_TERM, PRIO_FOCUSED_TERM):
+                q = self._queues[prio]
+                if not q:
+                    continue
+                for idx, item in enumerate(q):
+                    if not item.is_control_meta:
+                        continue
+                    if match_sub and item.sub_key != prefer_sub_key:
+                        continue
+                    del q[idx]
+                    self._dec_item_accounting_locked(item)
+                    self._dropped_term_frames += 1
+                    return True
+        return False
+
+    def _clear_all_queues_locked(self) -> None:
+        for q in self._queues:
+            q.clear()
+        self._critical_bytes = 0
+        self._term_bytes = 0
+        self._term_data_bytes = 0
+        self._control_meta_bytes = 0
+        self._control_bytes = 0
+        self._sub_bytes.clear()
+        self._sub_term_data_bytes.clear()
+        self._sub_control_meta_bytes.clear()
+        self._sub_control_meta_frames.clear()
+
     def set_focused(self, sub_key: str, focused: bool) -> None:
         if not sub_key:
             return
         with self._mu:
             if focused:
                 self._sub_focused.add(sub_key)
+                self._promote_sub_p2_to_p1_locked(sub_key)
             else:
                 self._sub_focused.discard(sub_key)
 
@@ -314,7 +422,11 @@ class WsOutbox:
             if paused:
                 self._sub_paused.add(sub_key)
                 self._sub_focused.discard(sub_key)
-                self._purge_sub_term_data_locked(sub_key)
+                dropped = self._purge_sub_term_data_locked(sub_key)
+                if dropped > 0 and sub_key not in self._sub_needs_recovery:
+                    self._sub_needs_recovery.add(sub_key)
+                    self._sub_recovery_gen[sub_key] = -1
+                    self._recovery_triggers += 1
                 return False
             self._sub_paused.discard(sub_key)
             needs = sub_key in self._sub_needs_recovery
@@ -385,14 +497,24 @@ class WsOutbox:
             return
         with self._mu:
             if purge:
-                self._purge_sub_term_data_locked(sub_key, include_snapshots=True)
+                self._purge_sub_term_data_locked(
+                    sub_key,
+                    include_snapshots=True,
+                    include_control_meta=True,
+                )
                 self._sub_bytes.pop(sub_key, None)
                 self._sub_term_data_bytes.pop(sub_key, None)
+                self._sub_control_meta_bytes.pop(sub_key, None)
+                self._sub_control_meta_frames.pop(sub_key, None)
             else:
                 if self._sub_bytes.get(sub_key, 0) <= 0:
                     self._sub_bytes.pop(sub_key, None)
                 if self._sub_term_data_bytes.get(sub_key, 0) <= 0:
                     self._sub_term_data_bytes.pop(sub_key, None)
+                if self._sub_control_meta_bytes.get(sub_key, 0) <= 0:
+                    self._sub_control_meta_bytes.pop(sub_key, None)
+                if self._sub_control_meta_frames.get(sub_key, 0) <= 0:
+                    self._sub_control_meta_frames.pop(sub_key, None)
             self._sub_focused.discard(sub_key)
             self._sub_paused.discard(sub_key)
             self._sub_needs_recovery.discard(sub_key)
@@ -400,8 +522,14 @@ class WsOutbox:
             self._sub_recovery_gen.pop(sub_key, None)
             self._sub_last_recovery_ts.pop(sub_key, None)
 
-    def _purge_sub_term_data_locked(self, sub_key: str, *, include_snapshots: bool = False) -> int:
-        """Drop queued TERM_DATA (and optionally older snapshot) frames for `sub_key` from P1/P2."""
+    def _purge_sub_term_data_locked(
+        self,
+        sub_key: str,
+        *,
+        include_snapshots: bool = False,
+        include_control_meta: bool = False,
+    ) -> int:
+        """Drop queued TERM_DATA (and optionally snapshots/control_meta) frames for `sub_key` from P1/P2."""
         dropped = 0
         for prio in (PRIO_FOCUSED_TERM, PRIO_BACKGROUND_TERM):
             q = self._queues[prio]
@@ -410,23 +538,12 @@ class WsOutbox:
             kept: collections.deque[_OutboxItem] = collections.deque()
             for item in q:
                 should_drop = item.sub_key == sub_key and (
-                    item.is_term_data or (include_snapshots and item.is_snapshot)
+                    item.is_term_data
+                    or (include_snapshots and item.is_snapshot)
+                    or (include_control_meta and item.is_control_meta)
                 )
                 if should_drop:
-                    n = len(item.wire)
-                    self._term_bytes = max(0, self._term_bytes - n)
-                    cur = self._sub_bytes.get(sub_key, 0) - n
-                    if cur > 0:
-                        self._sub_bytes[sub_key] = cur
-                    else:
-                        self._sub_bytes.pop(sub_key, None)
-                    if item.is_term_data:
-                        self._term_data_bytes = max(0, self._term_data_bytes - n)
-                        cur_d = self._sub_term_data_bytes.get(sub_key, 0) - n
-                        if cur_d > 0:
-                            self._sub_term_data_bytes[sub_key] = cur_d
-                        else:
-                            self._sub_term_data_bytes.pop(sub_key, None)
+                    self._dec_item_accounting_locked(item)
                     dropped += 1
                 else:
                     kept.append(item)
@@ -476,14 +593,7 @@ class WsOutbox:
                     self._closing = True
                     self._closed = True
                     self._close_emitted = True
-                    for q in self._queues:
-                        q.clear()
-                    self._critical_bytes = 0
-                    self._term_bytes = 0
-                    self._term_data_bytes = 0
-                    self._control_bytes = 0
-                    self._sub_bytes.clear()
-                    self._sub_term_data_bytes.clear()
+                    self._clear_all_queues_locked()
                     self._shutdown.set()
                     self._close_done.set()
                     self._cv.notify_all()
@@ -556,6 +666,8 @@ class WsOutbox:
 
             if focused is True:
                 self._sub_focused.add(sub_key)
+                if sub_key:
+                    self._promote_sub_p2_to_p1_locked(sub_key)
             elif focused is False:
                 self._sub_focused.discard(sub_key)
 
@@ -610,8 +722,49 @@ class WsOutbox:
                     self._term_data_bytes += wire_len
                     self._cv.notify()
                     return True
+            elif is_control_meta:
+                # Enforce byte & frame caps on control-meta frames (e.g. OSC 7501 / APC_EVENT)
+                # so noisy terminals cannot OOM P1/P2 on a stalled WebSocket.
+                if wire_len > self._total_term_budget:
+                    self._dropped_term_frames += 1
+                    return True
+                while (
+                    (sub_key and (
+                        self._sub_control_meta_bytes.get(sub_key, 0) + wire_len > self._term_sub_high
+                        or self._sub_control_meta_frames.get(sub_key, 0) >= self._control_meta_max_frames
+                    ))
+                    or self._control_meta_bytes + wire_len > self._total_term_budget
+                ):
+                    if not self._evict_one_control_meta_locked(prefer_sub_key=sub_key):
+                        break
+                if (
+                    (sub_key and self._sub_control_meta_bytes.get(sub_key, 0) + wire_len > self._term_sub_high)
+                    or self._control_meta_bytes + wire_len > self._total_term_budget
+                ):
+                    self._dropped_term_frames += 1
+                    return True
+                # Never let a newer control-meta frame overtake older queued P2 TERM_DATA for the same sub_key
+                prio = PRIO_BACKGROUND_TERM if (sub_key and self._has_pending_p2_locked(sub_key)) else PRIO_FOCUSED_TERM
+                self._queues[prio].append(
+                    _OutboxItem(
+                        prio,
+                        wire,
+                        sub_key=sub_key,
+                        is_term_data=False,
+                        is_snapshot=False,
+                        is_control_meta=True,
+                    )
+                )
+                if sub_key:
+                    self._sub_bytes[sub_key] = self._sub_bytes.get(sub_key, 0) + wire_len
+                    self._sub_control_meta_bytes[sub_key] = self._sub_control_meta_bytes.get(sub_key, 0) + wire_len
+                    self._sub_control_meta_frames[sub_key] = self._sub_control_meta_frames.get(sub_key, 0) + 1
+                self._term_bytes += wire_len
+                self._control_meta_bytes += wire_len
+                self._cv.notify()
+                return True
             else:
-                # Snapshot or terminal control metadata (RESUME_ACK / SEQ_GAP / APC_EVENT) -> P1
+                # Snapshot (or untagged non-data frame) -> P1
                 prio = PRIO_FOCUSED_TERM
                 self._queues[prio].append(
                     _OutboxItem(
@@ -655,14 +808,7 @@ class WsOutbox:
                 self._close_code = int(code)
                 self._close_reason = str(reason or "")
                 # Drop all pending non-close frames so nothing trails behind or delays CLOSE
-                for q in self._queues:
-                    q.clear()
-                self._critical_bytes = 0
-                self._term_bytes = 0
-                self._term_data_bytes = 0
-                self._control_bytes = 0
-                self._sub_bytes.clear()
-                self._sub_term_data_bytes.clear()
+                self._clear_all_queues_locked()
                 if self._thread is not None and self._thread.is_alive():
                     self._critical_bytes = len(wire)
                     self._queues[PRIO_CRITICAL].append(
@@ -680,7 +826,7 @@ class WsOutbox:
         if need_direct_send:
             try:
                 self._send_fn(wire)
-            except OSError:
+            except Exception:  # noqa: BLE001
                 pass
         elif wait_s > 0:
             self._close_done.wait(timeout=wait_s)
@@ -700,14 +846,7 @@ class WsOutbox:
             self._close_emitted = True
             if reason and not self._close_reason:
                 self._close_reason = reason
-            for q in self._queues:
-                q.clear()
-            self._critical_bytes = 0
-            self._term_bytes = 0
-            self._term_data_bytes = 0
-            self._control_bytes = 0
-            self._sub_bytes.clear()
-            self._sub_term_data_bytes.clear()
+            self._clear_all_queues_locked()
             self._shutdown.set()
             self._close_done.set()
             self._cv.notify_all()
@@ -724,21 +863,7 @@ class WsOutbox:
                 if prio == PRIO_CRITICAL:
                     self._critical_bytes = max(0, self._critical_bytes - n)
                 elif prio in (PRIO_FOCUSED_TERM, PRIO_BACKGROUND_TERM):
-                    self._term_bytes = max(0, self._term_bytes - n)
-                    if item.is_term_data:
-                        self._term_data_bytes = max(0, self._term_data_bytes - n)
-                    if item.sub_key:
-                        cur = self._sub_bytes.get(item.sub_key, 0) - n
-                        if cur > 0:
-                            self._sub_bytes[item.sub_key] = cur
-                        else:
-                            self._sub_bytes.pop(item.sub_key, None)
-                        if item.is_term_data:
-                            cur_d = self._sub_term_data_bytes.get(item.sub_key, 0) - n
-                            if cur_d > 0:
-                                self._sub_term_data_bytes[item.sub_key] = cur_d
-                            else:
-                                self._sub_term_data_bytes.pop(item.sub_key, None)
+                    self._dec_item_accounting_locked(item)
                 elif prio == PRIO_CONTROL_EVENTS:
                     self._control_bytes = max(0, self._control_bytes - n)
                 return item
@@ -766,21 +891,14 @@ class WsOutbox:
                 # Write outside lock so producers (P0 pong, P1/P2 taps, P3 broker) NEVER block!
                 try:
                     self._send_fn(item.wire)
-                except OSError as exc:
+                except Exception as exc:  # noqa: BLE001
                     with self._mu:
                         self._writer_in_flight = False
                         self._last_error = f"{type(exc).__name__}: {exc}"
                         self._closing = True
                         self._closed = True
                         self._close_emitted = True
-                        for q in self._queues:
-                            q.clear()
-                        self._critical_bytes = 0
-                        self._term_bytes = 0
-                        self._term_data_bytes = 0
-                        self._control_bytes = 0
-                        self._sub_bytes.clear()
-                        self._sub_term_data_bytes.clear()
+                        self._clear_all_queues_locked()
                         self._shutdown.set()
                         self._close_done.set()
                         self._cv.notify_all()

@@ -8,11 +8,16 @@ without duplicating bridge internals.
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import time
 from typing import Any, Mapping
 
-from kore.protocols.entity_ids import EntityRegistry
+from kore.protocols.entity_ids import (
+    EntityRegistry,
+    default_local_entity_registry_path,
+    normalize_node_ip,
+)
 from kore.protocols.osc7577 import generate_osc7577_token
 
 from .base import (
@@ -26,11 +31,33 @@ from .base import (
 )
 
 _HEX_CHUNK_BYTES = 256
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
+_TMUX_SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
 _SENSITIVE_TMUX_KEYS = frozenset({"KORE_WB_TOKEN", "OSC7577_TOKEN", "KORE_OSC7577_TOKEN"})
 # tmux >= 3.2 unconditionally overwrites these in the child pane environment
 # after applying `-e` / session environment, so we restore them via `exec env`
 # in the initial pane shell launch command (never touching secret tokens).
 _TMUX_OVERRIDDEN_ENV_KEYS = ("TERM_PROGRAM", "TERM_PROGRAM_VERSION")
+
+
+def validate_tmux_env(env: Mapping[str, Any] | None) -> list[tuple[str, str]]:
+    """Strictly validate env var keys and values before passing to tmux or a shell.
+
+    Rejects non-identifier keys (blocking shell injection and tmux `-u`/`-g` option
+    injection) and rejects NUL/CR/LF bytes in values (blocking newline command injection).
+    """
+    if not env:
+        return []
+    pairs: list[tuple[str, str]] = []
+    for raw_k, raw_v in env.items():
+        k = str(raw_k)
+        v = str(raw_v)
+        if not _ENV_KEY_RE.match(k):
+            raise ValueError(f"invalid environment variable name: {raw_k!r}")
+        if "\x00" in v or "\r" in v or "\n" in v:
+            raise ValueError(f"invalid control character in environment variable value for {k!r}")
+        pairs.append((k, v))
+    return pairs
 
 
 def _build_tmux_pane_shell_cmd(protected_pairs: list[tuple[str, str]]) -> str:
@@ -55,17 +82,17 @@ def _mint_tmux_entity_ids(
     rt_dir: str | None = None,
 ) -> tuple[str, str]:
     """Mint or retrieve immutable `session:` and `block:` entity IDs for a tmux session."""
-    base_rt = os.path.abspath(os.path.expanduser(rt_dir or runtime_dir()))
-    reg_path = os.path.join(base_rt, "state", "entities.json")
+    norm_ip = normalize_node_ip(node_ip)
+    reg_path = default_local_entity_registry_path(rt_dir)
     reg = EntityRegistry(reg_path)
     sid = str(entity_id or "").strip() or reg.ensure(
-        "session", f"{node_ip}/{full_name}", label=full_name, block_type=block_type
+        "session", f"{norm_ip}/{full_name}", label=full_name, block_type=block_type
     )
     bid = (
         sid
         if sid.startswith("block:")
         else reg.ensure(
-            "block", f"{node_ip}/{full_name}/0", label=full_name, block_type=block_type
+            "block", f"{norm_ip}/{full_name}/0", label=full_name, block_type=block_type
         )
     )
     return sid, bid
@@ -87,16 +114,17 @@ def build_tmux_new_session_cmd(
     to `tmux new-session` + `tmux set-environment` + `tmux respawn-pane -k` so tokens are
     NEVER echoed into pane scrollback.
     """
+    if not isinstance(full_name, str) or not _TMUX_SESSION_NAME_RE.match(full_name):
+        raise ValueError(f"invalid tmux session name: {full_name!r}")
+    if inner and ("\x00" in inner or "\r" in inner or "\n" in inner):
+        raise ValueError("launch command must not contain NUL or newline characters")
+
     geom = ""
     if cols is not None and rows is not None:
         geom = f" -x {int(cols)} -y {int(rows)}"
     base_new = f"tmux new-session -d -s {full_name}{geom} -c {quote_path(target_cwd)}"
 
-    clean_pairs = [
-        (str(k), str(v))
-        for k, v in term_env.items()
-        if str(k) and "=" not in str(k) and "\x00" not in str(k) and "\x00" not in str(v)
-    ]
+    clean_pairs = validate_tmux_env(term_env)
     protected_pairs = [
         (k, v)
         for k, v in clean_pairs
@@ -108,7 +136,7 @@ def build_tmux_new_session_cmd(
     if clean_pairs:
         e_flags = " ".join(f"-e {shlex.quote(f'{k}={v}')}" for k, v in clean_pairs)
         set_env_cmds = " && ".join(
-            f"tmux set-environment -t {full_name} {shlex.quote(k)} {shlex.quote(v)}"
+            f"tmux set-environment -t ={full_name} -- {shlex.quote(k)} {shlex.quote(v)}"
             for k, v in clean_pairs
         )
         # Try `-e` first (tmux >= 3.2); if rejected on tmux < 3.2, fall back to
@@ -118,16 +146,16 @@ def build_tmux_new_session_cmd(
         # overwrite TERM_PROGRAM / TERM_PROGRAM_VERSION back to "tmux".
         create_part = (
             f"(({base_new} {e_flags}{pane_suffix} 2>/dev/null && {set_env_cmds}) || "
-            f"({base_new} && {set_env_cmds} && tmux respawn-pane -k -t {full_name}{pane_suffix}))"
+            f"({base_new} && {set_env_cmds} && tmux respawn-pane -k -t ={full_name}:{pane_suffix}))"
         )
     else:
         create_part = base_new
 
     parts = [create_part]
     if inner:
-        parts.append(f"tmux send-keys -t {full_name} {shlex.quote(inner)}")
+        parts.append(f"tmux send-keys -t ={full_name}: -l -- {shlex.quote(inner)}")
         if auto_enter:
-            parts.append(f"tmux send-keys -t {full_name} Enter")
+            parts.append(f"tmux send-keys -t ={full_name}: Enter")
     parts.append("echo OK")
     return " && ".join(parts)
 
@@ -174,11 +202,13 @@ class TmuxBackend:
         fmt = "#{pane_width}\t#{pane_height}\t#{pane_pid}\t#{pane_current_command}\t#{pane_current_path}"
         r = self._bridge.sh(
             self.node_ip,
-            f"tmux display-message -p -t ={full_name} '{fmt}' 2>/dev/null || echo NONE",
+            f"tmux display-message -p -t ={full_name}: '{fmt}' 2>/dev/null",
             20,
         )
+        if int(r.get("rc") or 0) != 0:
+            return None
         out = (r.get("stdout") or "").strip()
-        if not out or "NONE" in out:
+        if not out:
             return None
         parts = out.split("\t")
         if len(parts) < 5:
@@ -209,13 +239,22 @@ class TmuxBackend:
             facts = self._query_pane_facts(name) or {}
             command = str(row.get("command") or facts.get("command") or "")
             cwd = str(row.get("live_cwd") or row.get("cwd") or facts.get("live_cwd") or "~")
+            row_ip = str(row.get("node_ip") or ip)
+            eid = str(row.get("entity_id") or "")
+            if not eid:
+                try:
+                    eid = EntityRegistry(default_local_entity_registry_path()).key_to_id(
+                        "session", f"{normalize_node_ip(row_ip)}/{name}"
+                    ) or ""
+                except Exception:  # noqa: BLE001
+                    eid = ""
             metas.append(
                 SessionMeta(
                     id=name,
                     name=name,
                     backend="tmux",
                     provider=_infer_provider(command, fallback="claude"),
-                    node_ip=str(row.get("node_ip") or ip),
+                    node_ip=row_ip,
                     cwd=cwd,
                     cols=int(facts.get("cols") or 120),
                     rows=int(facts.get("rows") or 36),
@@ -224,6 +263,7 @@ class TmuxBackend:
                     created_at=0.0,
                     role=str(row.get("role") or ""),
                     default_view="terminal",
+                    entity_id=eid,
                 )
             )
         return metas
@@ -234,6 +274,7 @@ class TmuxBackend:
         target_cwd = self._target_cwd(spec.cwd)
         cols = max(1, int(spec.cols or 120))
         rows = max(1, int(spec.rows or 36))
+        validated_spec_env = dict(validate_tmux_env(spec.env))
 
         with self._bridge.session_lock(ip, full_name):
             if self._bridge.has_session(ip, full_name):
@@ -246,49 +287,42 @@ class TmuxBackend:
                 block_type=spec.block_type or "terminal",
             )
             osc7577_token = generate_osc7577_token()
+            prop_env = validated_spec_env
+            prop_fn = getattr(self._bridge, "_build_propagated_cluster_env", None)
+            if callable(prop_fn):
+                try:
+                    prop_env = dict(validate_tmux_env(prop_fn(ip, validated_spec_env)))
+                except Exception:  # noqa: BLE001
+                    prop_env = validated_spec_env
             term_env = build_kore_terminal_env(
                 session_name=full_name,
                 block_id=block_id,
                 entity_id=entity_id,
                 backend="tmux",
                 node_ip=ip,
+                node_label=prop_env.get("KORE_NODE_LABEL", ""),
+                server_url=prop_env.get("KORE_SERVER_URL", ""),
+                wb_token=prop_env.get("KORE_WB_TOKEN", ""),
                 osc7577_token=osc7577_token,
                 provider=spec.provider,
                 base_env=os.environ,
-                extra_env=spec.env,
+                extra_env=prop_env,
                 include_base=False,
                 strip_tmux=False,
             )
 
-            # Non-sensitive caller overrides are already in tmux session env; avoid ever
-            # echoing tokens (KORE_WB_TOKEN / OSC7577_TOKEN) into pane scrollback.
-            visible_env = {
-                str(k): str(v)
-                for k, v in (spec.env or {}).items()
-                if str(k) and str(k) not in _SENSITIVE_TMUX_KEYS
-            }
-            env_prefix = "".join(
-                f"{k}={shlex.quote(v)} " for k, v in visible_env.items()
-            )
-
+            # All validated caller env vars are injected cleanly via tmux `-e` / `set-environment`;
+            # never echo caller env vars into pane scrollback via `send-keys`.
             inner = ""
             if spec.command:
                 cmd_str = " ".join(shlex.quote(str(a)) for a in spec.command)
-                inner = f"cd {quote_path(target_cwd)} && {env_prefix}{cmd_str}"
+                inner = f"cd {quote_path(target_cwd)} && {cmd_str}"
             elif spec.provider != "shell":
                 inner = build_provider_shell_cmd(
                     spec.provider,
                     target_cwd,
                     resume_id=spec.resume_id,
                 )
-                if env_prefix:
-                    # Prepend caller env overrides right after `cd ... && `
-                    prefix_marker = " && "
-                    if prefix_marker in inner:
-                        head, tail = inner.split(prefix_marker, 1)
-                        inner = f"{head}{prefix_marker}{env_prefix}{tail}"
-                    else:
-                        inner = f"{env_prefix}{inner}"
 
             cmd = build_tmux_new_session_cmd(
                 full_name,
@@ -305,7 +339,18 @@ class TmuxBackend:
                 err = (r.get("stderr") or r.get("stdout") or "tmux new-session failed").strip()
                 raise RuntimeError(err)
 
-            self._bridge.register(full_name, ip, spec.cwd, spec.role)
+            try:
+                self._bridge.register(
+                    full_name,
+                    ip,
+                    spec.cwd,
+                    spec.role,
+                    provider=spec.provider,
+                    runtime="tmux",
+                    view=spec.view,
+                )
+            except TypeError:
+                self._bridge.register(full_name, ip, spec.cwd, spec.role)
             facts = self._query_pane_facts(full_name) or {}
 
         return SessionMeta(
@@ -338,7 +383,7 @@ class TmuxBackend:
                 chunk = data[i : i + _HEX_CHUNK_BYTES]
                 hex_tokens = " ".join(f"{b:02x}" for b in chunk)
                 r = self._bridge.sh(
-                    ip, f"tmux send-keys -t {full_name} -H {hex_tokens}", 20
+                    ip, f"tmux send-keys -t ={full_name}: -H {hex_tokens}", 20
                 )
                 if int(r.get("rc") or 0) != 0:
                     raise RuntimeError(
@@ -359,7 +404,7 @@ class TmuxBackend:
                 return {"ok": False, "error": f"session {full_name!r} not found on {ip}"}
             res = self._bridge.sh(
                 ip,
-                f"tmux resize-window -t {full_name} -x {c:d} -y {r_count:d} 2>&1",
+                f"tmux resize-window -t ={full_name}: -x {c:d} -y {r_count:d} 2>&1",
                 20,
             )
             rc = int(res.get("rc") or 0)
@@ -392,6 +437,13 @@ class TmuxBackend:
         except Exception:  # noqa: BLE001
             pass
         state = self._bridge.session_state(ip, full_name, pane)
+        eid = ""
+        try:
+            eid = EntityRegistry(default_local_entity_registry_path()).key_to_id(
+                "session", f"{normalize_node_ip(ip)}/{full_name}"
+            ) or ""
+        except Exception:  # noqa: BLE001
+            eid = ""
         return SessionMeta(
             id=full_name,
             name=full_name,
@@ -406,4 +458,5 @@ class TmuxBackend:
             created_at=0.0,
             role=str(rec.get("role") or ""),
             default_view="terminal",
+            entity_id=eid,
         )

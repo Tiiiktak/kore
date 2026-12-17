@@ -132,7 +132,7 @@ class _Subscriber:
     def maybe_yield_fast(self, timeout: float = 0.001) -> None:
         """If this subscriber is not currently blocked inside send_fn, allow a tiny
         sub-millisecond window for fast in-memory callbacks to finish draining."""
-        if self._in_send or self._closed:
+        if self._in_send or self._closed or not self._thread_started:
             return
         self._idle.wait(timeout)
 
@@ -183,6 +183,7 @@ class _PendingUiPrompt:
         self.winner_client_id = ""
         self.value: Any = None
         self.cancelled = False
+        self.error = ""
 
 
 class UiPromptCoordinator:
@@ -201,7 +202,8 @@ class UiPromptCoordinator:
         self._max_prompts = max(16, int(max_prompts))
         self._resolved_ttl_s = max(5.0, float(resolved_ttl_s))
 
-    def _prune_locked(self, now: float) -> None:
+    def _prune_locked(self, now: float) -> list[str]:
+        evicted_unresolved: list[str] = []
         for pid, entry in list(self._prompts.items()):
             if entry.resolved:
                 if entry.resolved_at > 0 and (now - entry.resolved_at) > self._resolved_ttl_s:
@@ -210,7 +212,10 @@ class UiPromptCoordinator:
                 entry.resolved = True
                 entry.resolved_at = now
                 entry.cancelled = True
+                entry.value = ""
+                entry.error = "expired"
                 entry.event.set()
+                evicted_unresolved.append(pid)
                 self._prompts.pop(pid, None)
         if len(self._prompts) > self._max_prompts:
             # Evict oldest resolved prompts first, then oldest overall
@@ -220,8 +225,27 @@ class UiPromptCoordinator:
             )
             excess = len(self._prompts) - self._max_prompts
             for pid, entry in ordered[:excess]:
+                if not entry.resolved:
+                    entry.resolved = True
+                    entry.resolved_at = now
+                    entry.cancelled = True
+                    entry.value = ""
+                    entry.error = "evicted"
+                    evicted_unresolved.append(pid)
                 entry.event.set()
                 self._prompts.pop(pid, None)
+        return evicted_unresolved
+
+    def _broadcast_evicted(self, pids: list[str]) -> None:
+        for pid in pids:
+            self._broker.publish(
+                "ui_prompt_resolved",
+                {
+                    "prompt_id": pid,
+                    "winner_client_id": "",
+                    "cancelled": True,
+                },
+            )
 
     def create(
         self,
@@ -263,10 +287,17 @@ class UiPromptCoordinator:
             "session_key": str(session_key or ""),
         }
         entry = _PendingUiPrompt(pid, spec, t_s)
+        evicted: list[str] = []
+        now = time.time()
         with self._lock:
-            self._prune_locked(time.time())
+            evicted.extend(self._prune_locked(now))
+            existing = self._prompts.get(pid)
+            if existing is not None and not existing.resolved:
+                raise ValueError(f"duplicate active prompt_id: {pid!r}")
             self._prompts[pid] = entry
-            self._prune_locked(time.time())
+            evicted.extend(self._prune_locked(now))
+        if evicted:
+            self._broadcast_evicted(evicted)
         frame = self._broker.publish("ui_prompt", spec)
         return {**spec, "seq": frame["seq"]}
 
@@ -281,24 +312,38 @@ class UiPromptCoordinator:
         """Atomically record the first responder. Later replies are rejected (won=False)."""
         pid = str(prompt_id or "").strip()
         now = time.time()
+        evicted: list[str] = []
         with self._lock:
-            self._prune_locked(now)
+            evicted = self._prune_locked(now)
             entry = self._prompts.get(pid)
             if entry is None:
-                return False, {"ok": False, "error": "unknown or expired prompt_id", "prompt_id": pid}
-            if entry.resolved:
-                return False, {
-                    "ok": False,
-                    "already_resolved": True,
-                    "prompt_id": pid,
-                    "winner_client_id": entry.winner_client_id,
-                }
-            entry.resolved = True
-            entry.resolved_at = now
-            entry.winner_client_id = str(client_id or "")
-            entry.value = "" if cancelled else ("" if value is None else value)
-            entry.cancelled = bool(cancelled)
-            entry.event.set()
+                res_err: tuple[bool, dict[str, Any]] | None = (
+                    False,
+                    {"ok": False, "error": "unknown or expired prompt_id", "prompt_id": pid},
+                )
+            elif entry.resolved:
+                res_err = (
+                    False,
+                    {
+                        "ok": False,
+                        "already_resolved": True,
+                        "prompt_id": pid,
+                        "winner_client_id": entry.winner_client_id,
+                    },
+                )
+            else:
+                res_err = None
+                entry.resolved = True
+                entry.resolved_at = now
+                entry.winner_client_id = str(client_id or "")
+                entry.value = "" if cancelled else ("" if value is None else value)
+                entry.cancelled = bool(cancelled)
+                entry.error = ""
+                entry.event.set()
+        if evicted:
+            self._broadcast_evicted(evicted)
+        if res_err is not None:
+            return res_err
 
         frame = self._broker.publish(
             "ui_prompt_resolved",
@@ -325,11 +370,30 @@ class UiPromptCoordinator:
             return {"ok": False, "error": "unknown prompt_id", "prompt_id": pid, "cancelled": True}
         wait_s = entry.timeout_s if timeout_s is None else max(0.05, float(timeout_s))
         signaled = entry.event.wait(wait_s)
-        if not signaled:
+        timed_out_here = False
+        with self._lock:
+            if not signaled and not entry.resolved:
+                entry.resolved = True
+                entry.resolved_at = time.time()
+                entry.cancelled = True
+                entry.value = ""
+                entry.error = "ui_prompt timed out"
+                entry.event.set()
+                timed_out_here = True
+            err = entry.error
+            val = entry.value
+            canc = entry.cancelled
+            winner = entry.winner_client_id
+        if timed_out_here:
             # Timed out: broadcast dismiss so all clients close the modal cleanly.
-            self.resolve(pid, client_id="", value="", cancelled=True)
-            with self._lock:
-                self._prompts.pop(pid, None)
+            self._broker.publish(
+                "ui_prompt_resolved",
+                {
+                    "prompt_id": pid,
+                    "winner_client_id": "",
+                    "cancelled": True,
+                },
+            )
             return {
                 "ok": False,
                 "timed_out": True,
@@ -339,20 +403,30 @@ class UiPromptCoordinator:
                 "winner_client_id": "",
                 "error": "ui_prompt timed out",
             }
-        with self._lock:
-            self._prompts.pop(pid, None)
+        if err:
+            return {
+                "ok": False,
+                "prompt_id": pid,
+                "value": "",
+                "cancelled": True,
+                "winner_client_id": "",
+                "error": err,
+            }
         return {
             "ok": True,
             "prompt_id": pid,
-            "value": entry.value,
-            "cancelled": entry.cancelled,
-            "winner_client_id": entry.winner_client_id,
+            "value": val,
+            "cancelled": canc,
+            "winner_client_id": winner,
         }
 
     def pending(self) -> list[dict[str, Any]]:
         with self._lock:
-            self._prune_locked(time.time())
-            return [dict(e.spec) for e in self._prompts.values() if not e.resolved]
+            evicted = self._prune_locked(time.time())
+            items = [dict(e.spec) for e in self._prompts.values() if not e.resolved]
+        if evicted:
+            self._broadcast_evicted(evicted)
+        return items
 
 
 class _PendingClientAction:
@@ -413,6 +487,11 @@ class ClientActionCoordinator:
             )
             excess = len(self._calls) - self._max_calls
             for cid, entry in ordered[:excess]:
+                if not entry.resolved:
+                    entry.resolved = True
+                    entry.resolved_at = now
+                    entry.ok = False
+                    entry.error = "client_action evicted"
                 entry.event.set()
                 self._calls.pop(cid, None)
 
@@ -447,6 +526,9 @@ class ClientActionCoordinator:
         now = time.time()
         with self._lock:
             self._prune_locked(now)
+            existing = self._calls.get(cid)
+            if existing is not None and not existing.resolved:
+                raise ValueError(f"duplicate active call_id: {cid!r}")
             self._calls[cid] = entry
             self._prune_locked(now)
         # Never record imperative client actions in the reconnect replay ring.
@@ -505,24 +587,35 @@ class ClientActionCoordinator:
             return {"ok": False, "error": "unknown call_id", "call_id": cid}
         wait_s = entry.timeout_s if timeout_s is None else max(0.05, float(timeout_s))
         signaled = entry.event.wait(wait_s)
+        timed_out_here = False
         with self._lock:
-            self._calls.pop(cid, None)
-        if not signaled:
+            if not signaled and not entry.resolved:
+                entry.resolved = True
+                entry.resolved_at = time.time()
+                entry.ok = False
+                entry.error = f"client_action {entry.spec.get('action')!r} timed out after {wait_s:.2f}s"
+                entry.event.set()
+                timed_out_here = True
+            ok = entry.ok
+            res = entry.result
+            err = entry.error
+            responder = entry.responder_client_id or entry.target_client_id
+        if timed_out_here:
             return {
                 "ok": False,
                 "timed_out": True,
                 "call_id": cid,
                 "performed_by": entry.target_client_id,
-                "error": f"client_action {entry.spec.get('action')!r} timed out after {wait_s:.2f}s",
+                "error": err,
             }
         out: dict[str, Any] = {
-            "ok": entry.ok,
+            "ok": ok,
             "call_id": cid,
-            "performed_by": entry.responder_client_id or entry.target_client_id,
-            "result": entry.result,
+            "performed_by": responder,
+            "result": res,
         }
-        if entry.error:
-            out["error"] = entry.error
+        if err:
+            out["error"] = err
         return out
 
     def perform(
@@ -807,27 +900,38 @@ class ProjectionBroker:
         if sub is not None:
             sub.close("unsubscribed", notify_drop=False)
 
-    def publish(self, frame_type: str, payload: dict[str, Any], *, record: bool = True) -> dict[str, Any]:
-        """Publish a frame to all subscribers without ever performing blocking I/O."""
+    def _publish_locked(
+        self,
+        frame_type: str,
+        payload: dict[str, Any],
+        *,
+        record: bool = True,
+    ) -> tuple[dict[str, Any], list[tuple[_Subscriber, str]], list[_Subscriber]]:
         dropped: list[tuple[_Subscriber, str]] = []
-        with self._lock:
-            self._seq += 1
-            seq = self._seq
-            self._total_published += 1
-            frame = {"t": frame_type, "seq": seq, **payload}
-            fbytes = _estimate_frame_bytes(frame)
-            if record:
-                self._ring.append((seq, frame, fbytes))
-            active_subs: list[_Subscriber] = []
-            for sid, sub in list(self._subscribers.items()):
-                ok, reason = sub.try_enqueue(frame, fbytes)
-                if not ok:
-                    self._subscribers.pop(sid, None)
-                    self._total_dropped += 1
-                    dropped.append((sub, reason))
-                else:
-                    active_subs.append(sub)
+        self._seq += 1
+        seq = self._seq
+        self._total_published += 1
+        frame = {**payload, "t": frame_type, "seq": seq}
+        fbytes = _estimate_frame_bytes(frame)
+        if record:
+            self._ring.append((seq, frame, fbytes))
+        active_subs: list[_Subscriber] = []
+        for sid, sub in list(self._subscribers.items()):
+            ok, reason = sub.try_enqueue(frame, fbytes)
+            if not ok:
+                self._subscribers.pop(sid, None)
+                self._total_dropped += 1
+                dropped.append((sub, reason))
+            else:
+                active_subs.append(sub)
+        return frame, dropped, active_subs
 
+    def _finish_publish(
+        self,
+        frame: dict[str, Any],
+        dropped: list[tuple[_Subscriber, str]],
+        active_subs: list[_Subscriber],
+    ) -> dict[str, Any]:
         for sub, reason in dropped:
             sub.close(reason, notify_drop=True)
 
@@ -843,6 +947,12 @@ class ProjectionBroker:
             for sub in active_subs:
                 sub.maybe_yield_fast(0.0005)
         return frame
+
+    def publish(self, frame_type: str, payload: dict[str, Any], *, record: bool = True) -> dict[str, Any]:
+        """Publish a frame to all subscribers without ever performing blocking I/O."""
+        with self._lock:
+            frame, dropped, active_subs = self._publish_locked(frame_type, payload, record=record)
+        return self._finish_publish(frame, dropped, active_subs)
 
     def publish_roster(self, roster: dict[str, Any], *, force: bool = False) -> bool:
         """Broadcast `roster_update` only when roster content actually changed (or forced)."""
@@ -862,13 +972,17 @@ class ProjectionBroker:
             separators=(",", ":"),
         )
         digest = hashlib.sha1(digest_src.encode("utf-8")).hexdigest()
+        pub_tuple: tuple[dict[str, Any], list[tuple[_Subscriber, str]], list[_Subscriber]] | None = None
         with self._lock:
             changed = force or digest != self._last_roster_digest
             self._last_roster = dict(roster)
             self._last_roster_digest = digest
-        if not changed:
+            if changed:
+                # Publish atomically under self._lock so concurrent callers cannot emit stale rosters out of order
+                pub_tuple = self._publish_locked("roster_update", {"roster": dict(roster)}, record=False)
+        if pub_tuple is None:
             return False
-        self.publish("roster_update", {"roster": roster}, record=False)
+        self._finish_publish(*pub_tuple)
         return True
 
     def publish_projection(self, session_key: str, projection: dict[str, Any]) -> dict[str, Any]:

@@ -23,7 +23,7 @@ AGENT_PROVIDERS: tuple[str, ...] = ("claude", "agy", "codex", "acp", "shell")
 SESSION_RUNTIMES: tuple[str, ...] = ("tmux", "native-pty", "structured")
 SESSION_VIEWS: tuple[str, ...] = ("terminal", "chat")
 
-SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
 
 
 def runtime_dir() -> str:
@@ -42,7 +42,7 @@ def normalize_session_name(name: str, prefix: str | None = None) -> str:
     """Ensure session name carries the prefix and matches SESSION_NAME_RE."""
     pfx = default_prefix() if prefix is None else prefix
     raw = name if (not pfx or name.startswith(pfx)) else pfx + name
-    if not SESSION_NAME_RE.match(raw):
+    if "\n" in raw or "\r" in raw or not SESSION_NAME_RE.match(raw):
         raise ValueError(
             f"invalid session name: {name!r} (alphanumeric, - and _ only, <=64 chars)"
         )
@@ -245,6 +245,95 @@ def build_provider_shell_cmd(
 MAX_KORE_HOSTS_BYTES = 1024
 _FALSEY_ENV = frozenset({"0", "false", "no", "off"})
 
+# Internal server/daemon secrets, control paths & parent-terminal vars that MUST NOT
+# leak from the server/PtyDaemon process env into spawned user terminal panes.
+INTERNAL_DAEMON_ENV_STRIP: frozenset[str] = frozenset(
+    {
+        "KORE_AGENT_TOKEN",
+        "KORE_ADMIN_TOKEN",
+        "KORE_AGENTS_FILE",
+        "KORE_REGISTRY",
+        "KORE_HOSTS_FILE",
+        "KORE_RUNTIME_DIR",
+        "KORE_STATE_HOME",
+        "KORE_EVENTS_DB",
+        "KORE_EVENTS_DB_PATH",
+        "WB_TOKEN",
+        "WB_TOKEN_FILE",
+        "WB_PORT",
+        "WB_HOST",
+        "KORE_REVERSE_PROXY_URL",
+        "KORE_ORIG_HTTP_PROXY",
+        "KORE_ORIG_HTTPS_PROXY",
+        "KORE_ORIG_ALL_PROXY",
+        "KORE_ORIG_NO_PROXY",
+        "RSI_CCOPS_STATE",
+        "VSCODE_SHELL_INTEGRATION",
+        "GHOSTTY_RESOURCES_DIR",
+        "KITTY_SHELL_INTEGRATION",
+        "__KORE_SHELL_INIT",
+        "CLAUDECODE",
+    }
+)
+
+# Subset stripped when spawning PtyDaemon itself (preserving KORE_RUNTIME_DIR/KORE_STATE_HOME
+# so daemon state resolution still honors explicit caller settings while dropping all secrets).
+DAEMON_SPAWN_ENV_STRIP: frozenset[str] = INTERNAL_DAEMON_ENV_STRIP - frozenset(
+    {"KORE_RUNTIME_DIR", "KORE_STATE_HOME"}
+)
+
+_SHARED_FSTYPES_LEX = frozenset(
+    {"gpfs", "mmfs", "nfs", "nfs4", "lustre", "ceph", "cifs", "smb3", "glusterfs", "afs", "panfs", "beegfs", "9p"}
+)
+_SHARED_PREFIXES_LEX = ("nfs", "fuse.sshfs", "fuse.ceph", "fuse.gluster", "fuse.s3", "fuse.oss", "fuse.bos")
+
+
+def strip_internal_daemon_env(
+    env: Mapping[str, str], *, keep_runtime_paths: bool = False
+) -> dict[str, str]:
+    """Return a copy of *env* with Kore server/daemon secrets & internal control vars stripped."""
+    deny = DAEMON_SPAWN_ENV_STRIP if keep_runtime_paths else INTERNAL_DAEMON_ENV_STRIP
+    out: dict[str, str] = {}
+    for k, v in env.items():
+        if k in deny:
+            continue
+        if k.startswith("KORE_EVENTS_DB") or (k.startswith("KORE_ORIG_") and k.endswith("_PROXY")):
+            continue
+        out[k] = v
+    return out
+
+
+def _path_is_shared_mount_lexical(path: str, *, mounts_path: str = "/proc/mounts") -> bool:
+    """Fast lexical /proc/mounts check without calling stat/realpath on stalled GPFS/NFS."""
+    if not path:
+        return False
+    target = os.path.abspath(os.path.expanduser(path))
+    if not os.path.isfile(mounts_path):
+        return False
+    best_mp = ""
+    best_fs = ""
+    try:
+        with open(mounts_path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                mp = parts[1].replace("\\040", " ").replace("\\011", "\t")
+                fs = parts[2].strip().lower()
+                if mp == "/":
+                    matched = target.startswith("/")
+                else:
+                    mp_norm = mp.rstrip("/")
+                    matched = target == mp_norm or target.startswith(mp_norm + "/")
+                if matched and len(mp) >= len(best_mp):
+                    best_mp = mp
+                    best_fs = fs
+    except OSError:
+        return False
+    if not best_fs:
+        return False
+    return best_fs in _SHARED_FSTYPES_LEX or any(best_fs.startswith(p) for p in _SHARED_PREFIXES_LEX)
+
 
 def _kore_version() -> str:
     try:
@@ -291,18 +380,25 @@ def _kore_open_exists(bin_dir: str, path_env: str = "") -> bool:
 
 
 def _xterm_kore_terminfo_installed(env: Mapping[str, str] | None = None) -> bool:
-    """Check whether compiled `xterm-kore` terminfo exists in standard search paths."""
+    """Check whether compiled `xterm-kore` terminfo exists in standard search paths.
+
+    Skips probing paths sitting on network/shared mounts (GPFS/NFS) so terminal
+    spawning inside the single-threaded PtyDaemon selector loop never stalls.
+    """
     eff_env = os.environ if env is None else env
     home = os.path.expanduser(str(eff_env.get("HOME") or "~"))
     dirs: list[str] = []
     t_env = str(eff_env.get("TERMINFO") or "").strip()
-    if t_env:
+    if t_env and not _path_is_shared_mount_lexical(t_env):
         dirs.append(t_env)
-    dirs.append(os.path.join(home, ".terminfo"))
+    if home and not _path_is_shared_mount_lexical(home):
+        dirs.append(os.path.join(home, ".terminfo"))
     t_dirs = str(eff_env.get("TERMINFO_DIRS") or "").strip()
     if t_dirs:
         for entry in t_dirs.split(":"):
-            dirs.append(entry or "/usr/share/terminfo")
+            cand = entry or "/usr/share/terminfo"
+            if not _path_is_shared_mount_lexical(cand):
+                dirs.append(cand)
     dirs.extend(["/etc/terminfo", "/lib/terminfo", "/usr/share/terminfo"])
     for base in dirs:
         if not base:
@@ -317,11 +413,10 @@ def _ssh_term_guard_installed(env: Mapping[str, str] | None = None) -> bool:
     """Check whether an OpenSSH downgrade guard for `xterm-kore` is present."""
     eff_env = os.environ if env is None else env
     home = os.path.expanduser(str(eff_env.get("HOME") or "~"))
-    candidates = (
-        "/etc/ssh/ssh_config.d/50-kore.conf",
-        os.path.join(home, ".ssh", "config.d", "50-kore.conf"),
-        os.path.join(home, ".ssh", "config"),
-    )
+    candidates: list[str] = ["/etc/ssh/ssh_config.d/50-kore.conf"]
+    if home and not _path_is_shared_mount_lexical(home):
+        candidates.append(os.path.join(home, ".ssh", "config.d", "50-kore.conf"))
+        candidates.append(os.path.join(home, ".ssh", "config"))
     for path in candidates:
         try:
             if not os.path.isfile(path):
@@ -376,12 +471,14 @@ def build_kore_terminal_env(
     extra_env: Mapping[str, str] | None = None,
     include_base: bool = True,
     strip_tmux: bool = True,
+    xterm_kore_ready: bool | None = None,
+    kore_open_exists: bool | None = None,
 ) -> dict[str, str]:
     """Build the canonical Kore terminal environment for BOTH `native-pty` and `tmux`.
 
     When *include_base* is True (e.g. `native-pty` child Popen), returns a complete child
-    environment inheriting from *base_env* (default `os.environ`) with `TMUX`/`TMUX_PANE`
-    stripped if *strip_tmux* is True.
+    environment inheriting from *base_env* (default `os.environ`) with internal daemon
+    secrets/control paths (and `TMUX`/`TMUX_PANE` if *strip_tmux* is True) stripped.
     When *include_base* is False (e.g. `tmux new-session -e` / `set-environment`), returns
     ONLY the Kore-managed and caller-supplied variables to inject cleanly into tmux.
     """
@@ -392,7 +489,7 @@ def build_kore_terminal_env(
         else {}
     )
 
-    out: dict[str, str] = dict(src_base) if include_base else {}
+    out: dict[str, str] = strip_internal_daemon_env(src_base) if include_base else {}
     if include_base and strip_tmux:
         out.pop("TMUX", None)
         out.pop("TMUX_PANE", None)
@@ -451,7 +548,7 @@ def build_kore_terminal_env(
     )
     if kore_term:
         out["TERM"] = kore_term
-    elif _xterm_kore_ready(src_base):
+    elif (xterm_kore_ready if xterm_kore_ready is not None else _xterm_kore_ready(src_base)):
         out["TERM"] = "xterm-kore"
     else:
         out["TERM"] = "xterm-256color"
@@ -514,7 +611,12 @@ def build_kore_terminal_env(
             str(extra.get("BROWSER") or "").strip()
             or str(src_base.get("BROWSER") or "").strip()
         )
-        if not existing_browser and _kore_open_exists(eff_bin_dir, eff_path):
+        has_kore_open = (
+            kore_open_exists
+            if kore_open_exists is not None
+            else _kore_open_exists(eff_bin_dir, eff_path)
+        )
+        if not existing_browser and has_kore_open:
             out["BROWSER"] = "kore-open"
 
     if provider:
@@ -545,6 +647,8 @@ __kore_osc7() {
   local host="${HOSTNAME:-$(hostname 2>/dev/null)}"
   local pwd_enc="${PWD//%/%25}"
   pwd_enc="${pwd_enc// /%20}"
+  pwd_enc="${pwd_enc//#/%23}"
+  pwd_enc="${pwd_enc//\?/%3F}"
   printf '\033]7;file://%s%s\007' "$host" "$pwd_enc"
 }
 __kore_precmd() {
@@ -558,24 +662,34 @@ __kore_precmd() {
   return "$rc"
 }
 if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) )); then
-  PS0="${PS0-}\[\033]133;C\007\]"
+  PS0="${PS0-}"$'\033]133;C\007'
 fi
+__kore_prev_debug_trap="$(trap -p DEBUG 2>/dev/null | sed -n "s/^trap -- '\(.*\)' DEBUG$/\1/p")"
 __kore_debug_trap() {
-  [ -n "${COMP_LINE-}" ] && return
-  [ "${BASH_COMMAND-}" = "__kore_precmd" ] && return
-  if [ "$__kore_cmd_ran" = "0" ]; then
-    __kore_cmd_ran=1
-    if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
-      printf '\033]133;C\007'
+  local __kore_rc=$?
+  if [ -z "${COMP_LINE-}" ] && [ "${BASH_COMMAND-}" != "__kore_precmd" ]; then
+    if [ "$__kore_cmd_ran" = "0" ]; then
+      __kore_cmd_ran=1
+      if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
+        printf '\033]133;C\007'
+      fi
     fi
   fi
+  if [ -n "${__kore_prev_debug_trap-}" ]; then
+    eval "$__kore_prev_debug_trap"
+  fi
+  return "$__kore_rc"
 }
 trap '__kore_debug_trap' DEBUG
 PS1="${PS1-}\[\033]133;B\007\]"
 if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
   PROMPT_COMMAND+=(__kore_precmd)
 else
-  PROMPT_COMMAND="__kore_precmd${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
+  __kore_pc="${PROMPT_COMMAND-}"
+  while [[ "$__kore_pc" == \;* || "$__kore_pc" == [[:space:]]* ]]; do __kore_pc="${__kore_pc#?}"; done
+  while [[ "$__kore_pc" == *\; || "$__kore_pc" == *[[:space:]] ]]; do __kore_pc="${__kore_pc%?}"; done
+  PROMPT_COMMAND="__kore_precmd${__kore_pc:+;$__kore_pc}"
+  unset __kore_pc
 fi
 '''
 
@@ -594,6 +708,8 @@ __kore_precmd() {
   fi
   local pwd_enc="${PWD//%/%25}"
   pwd_enc="${pwd_enc// /%20}"
+  pwd_enc="${pwd_enc//#/%23}"
+  pwd_enc="${pwd_enc//\?/%3F}"
   printf '\033]7;file://%s%s\007' "${HOST:-$(hostname 2>/dev/null)}" "$pwd_enc"
   printf '\033]133;A\007'
   return "$rc"
@@ -602,29 +718,26 @@ __kore_preexec() {
   __kore_cmd_ran=1
   printf '\033]133;C\007'
 }
-PROMPT="${PROMPT}%{\033]133;B\007%}"
+PROMPT="${PROMPT}"$'%{\033]133;B\007%}'
 add-zsh-hook precmd __kore_precmd
 add-zsh-hook preexec __kore_preexec
 '''
 
 _SHELL_INIT_FISH = r'''# Kore lightweight shell integration (OSC 7 CWD + OSC 133 prompt marks)
-status is-interactive; or exit 0
-test "$KORE_SHELL_INTEGRATION" = "0"; and exit 0
-if set -q VSCODE_SHELL_INTEGRATION; or set -q GHOSTTY_RESOURCES_DIR; or set -q KITTY_SHELL_INTEGRATION; or set -q __KORE_SHELL_INIT
-  exit 0
-end
-set -g __KORE_SHELL_INIT 1
-function __kore_postexec --on-event fish_postexec
-  printf '\033]133;D;%s\007' $status
-end
-function __kore_preexec --on-event fish_preexec
-  printf '\033]133;C\007'
-end
-function __kore_prompt --on-event fish_prompt
-  set -l pwd_enc (string replace -a '%' '%25' -- "$PWD" | string replace -a ' ' '%20')
-  printf '\033]7;file://%s%s\007' "$hostname" "$pwd_enc"
-  printf '\033]133;A\007'
-  printf '\033]133;B\007'
+if status is-interactive; and test "$KORE_SHELL_INTEGRATION" != "0"; and not set -q VSCODE_SHELL_INTEGRATION; and not set -q GHOSTTY_RESOURCES_DIR; and not set -q KITTY_SHELL_INTEGRATION; and not set -q __KORE_SHELL_INIT
+  set -g __KORE_SHELL_INIT 1
+  function __kore_postexec --on-event fish_postexec
+    printf '\033]133;D;%s\007' $status
+  end
+  function __kore_preexec --on-event fish_preexec
+    printf '\033]133;C\007'
+  end
+  function __kore_prompt --on-event fish_prompt
+    set -l pwd_enc (string replace -a '%' '%25' -- "$PWD" | string replace -a ' ' '%20' | string replace -a '#' '%23' | string replace -a '?' '%3F')
+    printf '\033]7;file://%s%s\007' "$hostname" "$pwd_enc"
+    printf '\033]133;A\007'
+    printf '\033]133;B\007'
+  end
 end
 '''
 

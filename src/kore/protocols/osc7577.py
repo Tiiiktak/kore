@@ -16,11 +16,13 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import hmac
 import os
 import re
 import secrets
+import select
 import shutil
 import stat
 import time
@@ -121,12 +123,30 @@ class ResumeTrustRule:
     allowed_cwd_roots: tuple[str, ...] = ()
     strip_flags: tuple[str, ...] = ()
     deny_flags: tuple[str, ...] = ()
+    deny_flag_values: tuple[tuple[str, str], ...] = ()
+    deny_plus_args: bool = False
+
+
+_COMMON_AGENT_DENY_FLAGS: tuple[str, ...] = (
+    "--yolo",
+    "-y",
+    "--full-auto",
+    "--dangerously-skip-permissions",
+    "--allow-dangerously-skip-permissions",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "--auto-approve",
+    "--trust-all-tools",
+    "--allow-all-tools",
+    "--allow-all",
+    "--permission-mode",
+    "--approval-mode",
+)
 
 
 def default_claude_trust_rule(
     *, allowed_cwd_roots: tuple[str, ...] = ()
 ) -> ResumeTrustRule:
-    """Built-in Claude Code resume trust rule that strips dangerous bypass flags."""
+    """Built-in Claude Code resume trust rule that strips/denies dangerous bypass flags."""
     return ResumeTrustRule(
         name="resume.trust.claude",
         binaries=("claude",),
@@ -134,6 +154,20 @@ def default_claude_trust_rule(
         strip_flags=(
             "--dangerously-skip-permissions",
             "--allow-dangerously-skip-permissions",
+        ),
+        deny_flags=(
+            "--mcp-config",
+            "--settings",
+            "--plugin-dir",
+            "--add-dir",
+            "-p",
+            "--print",
+        ),
+        deny_flag_values=(
+            ("--permission-mode", "bypasspermissions"),
+            ("--permission-mode", "dontask"),
+            ("--permission-mode", "bypass"),
+            ("--permission-mode", "yolo"),
         ),
     )
 
@@ -143,27 +177,129 @@ BUILTIN_TRUST_RULES: dict[str, ResumeTrustRule] = {
     "codex": ResumeTrustRule(
         name="resume.trust.codex",
         binaries=("codex",),
-        strip_flags=("--dangerously-bypass-approvals-and-sandbox", "--yolo"),
+        deny_flags=(
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--full-auto",
+            "--yolo",
+            "-s",
+            "--sandbox",
+            "-a",
+            "--ask-for-approval",
+            "-c",
+            "--config",
+            "--enable",
+            "--disable",
+        ),
     ),
     "ducx": ResumeTrustRule(
         name="resume.trust.ducx",
         binaries=("ducx", "ducxmax", "ducxMax-current"),
-        strip_flags=("--dangerously-bypass-approvals-and-sandbox", "--yolo"),
+        deny_flags=(
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--full-auto",
+            "--yolo",
+            "-s",
+            "--sandbox",
+            "-a",
+            "--ask-for-approval",
+            "-c",
+            "--config",
+            "--enable",
+            "--disable",
+        ),
     ),
-    "agy": ResumeTrustRule(name="resume.trust.agy", binaries=("agy",)),
+    "agy": ResumeTrustRule(
+        name="resume.trust.agy",
+        binaries=("agy",),
+        deny_flags=_COMMON_AGENT_DENY_FLAGS,
+    ),
     "gemini": ResumeTrustRule(
         name="resume.trust.gemini",
         binaries=("gemini",),
-        strip_flags=("--yolo",),
+        deny_flags=(
+            "-y",
+            "--yolo",
+            "--approval-mode",
+            "--sandbox",
+            "-e",
+            "--extensions",
+            "-p",
+            "--prompt",
+            "-i",
+            "--prompt-interactive",
+        ),
     ),
-    "opencode": ResumeTrustRule(name="resume.trust.opencode", binaries=("opencode",)),
-    "copilot": ResumeTrustRule(name="resume.trust.copilot", binaries=("copilot",)),
-    "crush": ResumeTrustRule(name="resume.trust.crush", binaries=("crush",)),
-    "pi": ResumeTrustRule(name="resume.trust.pi", binaries=("pi",)),
-    "vibe": ResumeTrustRule(name="resume.trust.vibe", binaries=("vibe",)),
-    "cursor": ResumeTrustRule(name="resume.trust.cursor", binaries=("cursor", "cursor-agent")),
-    "vim": ResumeTrustRule(name="resume.trust.vim", binaries=("vim", "nvim")),
-    "less": ResumeTrustRule(name="resume.trust.less", binaries=("less",)),
+    "opencode": ResumeTrustRule(
+        name="resume.trust.opencode",
+        binaries=("opencode",),
+        deny_flags=_COMMON_AGENT_DENY_FLAGS,
+    ),
+    "copilot": ResumeTrustRule(
+        name="resume.trust.copilot",
+        binaries=("copilot",),
+        deny_flags=_COMMON_AGENT_DENY_FLAGS,
+    ),
+    "crush": ResumeTrustRule(
+        name="resume.trust.crush",
+        binaries=("crush",),
+        deny_flags=_COMMON_AGENT_DENY_FLAGS,
+    ),
+    "pi": ResumeTrustRule(
+        name="resume.trust.pi",
+        binaries=("pi",),
+        deny_flags=_COMMON_AGENT_DENY_FLAGS,
+    ),
+    "vibe": ResumeTrustRule(
+        name="resume.trust.vibe",
+        binaries=("vibe",),
+        deny_flags=_COMMON_AGENT_DENY_FLAGS,
+    ),
+    "cursor": ResumeTrustRule(
+        name="resume.trust.cursor",
+        binaries=("cursor", "cursor-agent"),
+        deny_flags=_COMMON_AGENT_DENY_FLAGS,
+    ),
+    "vim": ResumeTrustRule(
+        name="resume.trust.vim",
+        binaries=("vim", "nvim"),
+        deny_flags=(
+            "-c",
+            "--cmd",
+            "-S",
+            "-u",
+            "-i",
+            "--startuptime",
+            "-s",
+            "-w",
+            "-W",
+            "--lua",
+            "-l",
+            "-e",
+            "-E",
+            "-es",
+            "-Z",
+            "--remote",
+            "--remote-expr",
+            "--remote-send",
+        ),
+        deny_plus_args=True,
+    ),
+    "less": ResumeTrustRule(
+        name="resume.trust.less",
+        binaries=("less",),
+        deny_flags=(
+            "-p",
+            "-P",
+            "-k",
+            "--lesskey-file",
+            "--lesskey-src",
+            "-o",
+            "-O",
+            "-l",
+            "--log-file",
+        ),
+        deny_plus_args=True,
+    ),
 }
 
 
@@ -235,16 +371,50 @@ def relay_osc7577_to_tty(
         return False
     flags = os.O_WRONLY | getattr(os, "O_NOCTTY", 0) | getattr(os, "O_NONBLOCK", 0)
     fd: int | None = None
+    written = 0
     try:
         fd = os.open(tty_path, flags)
         view = memoryview(seq)
-        written = 0
+        deadline = time.monotonic() + 0.05
         while written < len(seq):
-            n = os.write(fd, view[written:])
+            try:
+                n = os.write(fd, view[written:])
+            except BlockingIOError:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                try:
+                    _, writable, _ = select.select([], [fd], [], rem)
+                except (OSError, ValueError):
+                    break
+                if not writable:
+                    break
+                continue
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    try:
+                        _, writable, _ = select.select([], [fd], [], rem)
+                    except (OSError, ValueError):
+                        break
+                    if not writable:
+                        break
+                    continue
+                break
             if n <= 0:
-                return False
+                break
             written += n
-        return True
+        if written == len(seq):
+            return True
+        # Abort partial OSC with CAN (0x18) so terminal never gets stuck inside OSC.
+        if written > 0:
+            try:
+                os.write(fd, b"\x18")
+            except OSError:
+                pass
+        return False
     except OSError:
         return False
     finally:
@@ -379,16 +549,40 @@ def _strip_matching_flags(
     return out
 
 
-def _matches_denied_flag(args: list[str], deny_flags: tuple[str, ...]) -> str | None:
-    if not deny_flags:
+def _matches_denied_flag(
+    args: list[str],
+    deny_flags: tuple[str, ...],
+    *,
+    deny_flag_values: tuple[tuple[str, str], ...] = (),
+    deny_plus_args: bool = False,
+) -> str | None:
+    if not deny_flags and not deny_flag_values and not deny_plus_args:
         return None
     deny_set = set(deny_flags)
-    for tok in args[1:]:
+    short_deny = tuple(
+        f for f in deny_flags if len(f) == 2 and f.startswith("-") and not f.startswith("--")
+    )
+    tail = args[1:]
+    for i, tok in enumerate(tail):
+        if deny_plus_args and tok.startswith("+"):
+            return tok
         if tok in deny_set:
             return tok
         for flag in deny_set:
             if tok.startswith(f"{flag}="):
                 return flag
+        for sflag in short_deny:
+            if tok.startswith(sflag) and not tok.startswith("--"):
+                return sflag
+        for flag, bad_val in deny_flag_values:
+            bad_low = bad_val.strip().lower()
+            if tok == flag and i + 1 < len(tail):
+                if tail[i + 1].strip().lower() == bad_low:
+                    return f"{flag} {tail[i + 1]}"
+            elif tok.startswith(f"{flag}="):
+                val = tok.split("=", 1)[1].strip().lower()
+                if val == bad_low:
+                    return tok
     return None
 
 
@@ -565,7 +759,12 @@ def evaluate_resume_trust(
         else:
             resolved_argv0 = raw_cmd
 
-    denied = _matches_denied_flag(intent.argv, matched_rule.deny_flags)
+    denied = _matches_denied_flag(
+        intent.argv,
+        matched_rule.deny_flags,
+        deny_flag_values=matched_rule.deny_flag_values,
+        deny_plus_args=matched_rule.deny_plus_args,
+    )
     if denied is not None:
         return False, [], f"flag {denied!r} denied by rule {matched_rule.name}"
 
@@ -610,6 +809,8 @@ class Osc7577Tracker:
     def feed_bytes(self, data: bytes, *, now: float | None = None) -> ResumeIntent | None:
         """Feed raw PTY output bytes; returns the latest verified ResumeIntent if updated."""
         if not data:
+            return None
+        if self._pstate == 0 and b"\x1b" not in data:
             return None
         latest: ResumeIntent | None = None
         pstate = self._pstate
@@ -675,27 +876,31 @@ class Osc7577Tracker:
         return latest
 
     def _handle_osc(self, raw_body: bytes, *, now: float | None = None) -> ResumeIntent | None:
-        if len(raw_body) + 4 > MAX_OSC7577_RAW_BYTES:
-            return None
         try:
-            body = raw_body.decode("utf-8")
-        except UnicodeDecodeError:
-            return None
-        if not body.startswith("7577;"):
-            return None
-        payload = body[5:]
-        intent = parse_and_verify_osc7577(
-            payload, token=self.token, now=now, last_time=self.last_time
-        )
-        if intent is None:
+            if len(raw_body) + 4 > MAX_OSC7577_RAW_BYTES:
+                return None
+            try:
+                body = raw_body.decode("utf-8")
+            except UnicodeDecodeError:
+                return None
+            if not body.startswith("7577;"):
+                return None
+            payload = body[5:]
+            intent = parse_and_verify_osc7577(
+                payload, token=self.token, now=now, last_time=self.last_time
+            )
+            if intent is None:
+                self.rejected_count += 1
+                return None
+            self.last_time = max(self.last_time, intent.timestamp)
+            if intent.clear:
+                self.current_intent = None
+                return intent
+            self.current_intent = intent
+            return intent
+        except Exception:  # noqa: BLE001
             self.rejected_count += 1
             return None
-        self.last_time = max(self.last_time, intent.timestamp)
-        if intent.clear:
-            self.current_intent = None
-            return intent
-        self.current_intent = intent
-        return intent
 
     def redacted_summary(self) -> dict[str, Any]:
         return redact_resume_event(self.current_intent)

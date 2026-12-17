@@ -89,7 +89,21 @@ _SECRET_FILE_RE = re.compile(
 def _path_under(path: str, base: str) -> bool:
     b = os.path.normpath(base).rstrip(os.sep) or os.sep
     p = os.path.normpath(path)
+    if b == os.sep:
+        return p.startswith(os.sep)
     return p == b or p.startswith(b + os.sep)
+
+
+def _check_fs_deny_patterns(norm: str, parts: Sequence[str], deny_patterns: Sequence[str], label: str) -> None:
+    for pat in deny_patterns:
+        if any(ch in pat for ch in "*?["):
+            if fnmatch.fnmatch(norm, pat) or any(fnmatch.fnmatch(p, pat) for p in parts):
+                raise PermissionError(f"{label} denied by KORE_FS_DENY ({pat!r}): {norm}")
+        else:
+            denied_norm = os.path.normpath(pat)
+            denied_real = os.path.realpath(pat)
+            if _path_under(norm, denied_norm) or _path_under(norm, denied_real):
+                raise PermissionError(f"{label} denied by KORE_FS_DENY: {norm}")
 
 
 def _parse_fs_deny_patterns() -> list[str]:
@@ -198,15 +212,7 @@ def validate_upload_destination(
                     raise PermissionError(
                         f"upload destination denied (protected subpath {'/'.join(sub)!r}): {norm}"
                     )
-        for pat in deny_patterns:
-            if any(ch in pat for ch in "*?["):
-                if fnmatch.fnmatch(norm, pat) or any(fnmatch.fnmatch(p, pat) for p in parts):
-                    raise PermissionError(f"upload destination denied by KORE_FS_DENY ({pat!r}): {norm}")
-            else:
-                denied_norm = os.path.normpath(pat)
-                denied_real = os.path.realpath(pat)
-                if _path_under(norm, denied_norm) or _path_under(norm, denied_real):
-                    raise PermissionError(f"upload destination denied by KORE_FS_DENY: {norm}")
+        _check_fs_deny_patterns(norm, parts, deny_patterns, "upload destination")
 
     if allowed_roots and not any(
         _path_under(abs_dir, os.path.normpath(r)) or _path_under(abs_dir, os.path.realpath(r))
@@ -228,6 +234,18 @@ def validate_upload_destination(
         for fname_cand in (raw_low, clean_low):
             if fname_cand and (fname_cand in _DENIED_FILENAMES or _SECRET_FILE_RE.match(fname_cand)):
                 raise PermissionError(f"upload filename denied (sensitive file): {filename!r}")
+        if deny_patterns:
+            seen_targets: set[str] = set()
+            for nm in (raw_base, clean_name):
+                if not nm:
+                    continue
+                for tgt_raw in (os.path.join(raw_dir, nm), os.path.join(abs_dir, nm), os.path.realpath(os.path.join(abs_dir, nm))):
+                    tgt_norm = os.path.normpath(tgt_raw)
+                    if tgt_norm in seen_targets:
+                        continue
+                    seen_targets.add(tgt_norm)
+                    tgt_parts = [p for p in tgt_norm.split(os.sep) if p]
+                    _check_fs_deny_patterns(tgt_norm, tgt_parts, deny_patterns, "upload filename")
         wb_tok = (os.environ.get("WB_TOKEN_FILE") or "").strip()
         if wb_tok and os.path.isabs(wb_tok):
             wb_paths = {os.path.normpath(wb_tok), os.path.realpath(wb_tok)}
@@ -843,6 +861,7 @@ class _StagedUpload:
         self.hasher = hashlib.sha256()
         self.created_at = time.time()
         self.updated_at = self.created_at
+        self.closed = False
         self.lock = threading.Lock()
 
 
@@ -861,7 +880,7 @@ class AtomicUploadManager:
         self.min_free_disk_bytes = int(min_free_disk_bytes)
         self.staged_ttl_s = max(0.0, float(staged_ttl_s))
         self._free_disk_fn = free_disk_fn or (lambda p: int(shutil.disk_usage(p).free))
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._session_usage: dict[str, int] = {}
         self._reserved_usage: dict[str, int] = {}
         self._staged: dict[str, _StagedUpload] = {}
@@ -918,6 +937,7 @@ class AtomicUploadManager:
                     expired.append(self._staged.pop(uid))
         for st in expired:
             with st.lock:
+                st.closed = True
                 res_n = st.reserved
                 st.reserved = 0
                 tmp_path = st.tmp_path
@@ -952,6 +972,8 @@ class AtomicUploadManager:
         if not os.path.isdir(abs_dir):
             raise FileNotFoundError(f"destination directory does not exist: {abs_dir}")
 
+        if expected_size is not None and int(expected_size) < 0:
+            raise ValueError(f"invalid expected_size: {expected_size}")
         reserved = 0
         if isinstance(stream, (bytes, bytearray, memoryview)):
             raw: bytes | None = bytes(stream)
@@ -977,7 +999,7 @@ class AtomicUploadManager:
                     hasher.update(raw)
                     total = len(raw)
                 else:
-                    rem = expected_size
+                    rem = int(expected_size) if expected_size is not None else None
                     while True:
                         to_read = chunk_size if rem is None else min(chunk_size, rem)
                         if to_read <= 0:
@@ -997,6 +1019,9 @@ class AtomicUploadManager:
                         if rem is not None:
                             rem -= len(buf)
                 fh.flush()
+
+            if expected_size is not None and total != int(expected_size):
+                raise OSError(f"truncated upload stream: expected {int(expected_size)} bytes, got {total}")
 
             if mode is not None:
                 os.chmod(tmp_path, int(mode) & 0o777)
@@ -1076,15 +1101,19 @@ class AtomicUploadManager:
             staged.reserved = len(chunk)
             if chunk:
                 staged.hasher.update(chunk)
+            dup = False
             with self._lock:
                 if uid in self._staged:
-                    self._release_reserved(session_key, len(chunk))
-                    try:
-                        os.unlink(tmp_path)
-                    except OSError:
-                        pass
-                    raise ValueError(f"duplicate upload_id: {uid!r}")
-                self._staged[uid] = staged
+                    dup = True
+                else:
+                    self._staged[uid] = staged
+            if dup:
+                self._release_reserved(session_key, len(chunk))
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise ValueError(f"duplicate upload_id: {uid!r}")
             return {
                 "ok": True,
                 "upload_id": staged.upload_id,
@@ -1093,6 +1122,8 @@ class AtomicUploadManager:
             }
 
         with staged.lock:
+            if staged.closed:
+                raise FileNotFoundError(f"staged upload expired or closed: {staged.upload_id!r}")
             if chunk:
                 self._reserve_quota(staged.dest_dir, staged.session_key, len(chunk))
                 append_flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
@@ -1123,6 +1154,7 @@ class AtomicUploadManager:
         if staged is None:
             return {"ok": False, "error": f"unknown upload_id {upload_id!r}"}
         with staged.lock:
+            staged.closed = True
             final_path = os.path.join(staged.dest_dir, staged.filename)
             try:
                 self._check_disk(staged.dest_dir, 0)

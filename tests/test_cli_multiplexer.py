@@ -874,7 +874,7 @@ class TestCliMultiplexer(unittest.TestCase):
         self.assertEqual(rc, EXIT_OK)
 
         ops = [r["body"]["op"] for r in self.state.requests if r["path"] == "/api/kore/layout/op"]
-        self.assertEqual(ops, ["focus", "focus", "zoom", "move", "swap", "resize"])
+        self.assertEqual(ops, ["focus", "window.focus", "zoom", "move", "swap", "resize"])
         resizes = [r["body"] for r in self.state.requests if r["path"] == "/api/kore/resize"]
         self.assertEqual((resizes[-1]["cols"], resizes[-1]["rows"]), (120, 40))
 

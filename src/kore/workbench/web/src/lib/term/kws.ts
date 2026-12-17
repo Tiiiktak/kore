@@ -25,6 +25,9 @@ const MOBILE_WAKE_PROBE_TIMEOUT_MS = 2_500
 const CONNECT_HANDSHAKE_TIMEOUT_MS = 10_000
 const BACKOFF_INITIAL_MS = 500
 const BACKOFF_MAX_MS = 8_000
+const CLIENT_CAPS_DEBOUNCE_MS = 50
+const ACTION_REPLY_TTL_MS = 30_000
+const MAX_PENDING_ACTION_REPLIES = 64
 
 export interface KwsHandlers {
   prime?: (m: any) => void
@@ -178,6 +181,17 @@ function makeKws() {
   let browserListenersWired = false
   let clientMetaProvider: (() => ClientCapabilitiesMeta) | null = null
   let clientActionHandler: ClientActionHandler | null = null
+  let lastSentCapsJson = ''
+  let capsDebounceTimer: ReturnType<typeof setTimeout> | null = null
+  const pendingActionReplies: Array<{ frame: WsClientActionReplyFrame; expiresAt: number }> = []
+  const notifiedControlSubs = new Set<string>()
+
+  function clearCapsDebounce() {
+    if (capsDebounceTimer) {
+      clearTimeout(capsDebounceTimer)
+      capsDebounceTimer = null
+    }
+  }
 
   function buildClientMetaPayload(): Record<string, unknown> {
     let meta: ClientCapabilitiesMeta = {}
@@ -199,42 +213,123 @@ function makeKws() {
     }
   }
 
-  function sendClientCaps(): boolean {
-    return rawsend({
+  function sendClientCapsIfChanged(): boolean {
+    if (!ws || !connected || ws.readyState !== WebSocket.OPEN) return false
+    const payload = buildClientMetaPayload()
+    const serialized = JSON.stringify(payload)
+    if (serialized === lastSentCapsJson) return true
+    const ok = rawsend({
       t: 'client_caps',
-      ...buildClientMetaPayload(),
+      ...payload,
     })
+    if (ok) {
+      lastSentCapsJson = serialized
+    }
+    return ok
+  }
+
+  function scheduleClientCaps(): boolean {
+    if (!ws || !connected || ws.readyState !== WebSocket.OPEN) return false
+    if (capsDebounceTimer) return true
+    capsDebounceTimer = setTimeout(() => {
+      capsDebounceTimer = null
+      sendClientCapsIfChanged()
+    }, CLIENT_CAPS_DEBOUNCE_MS)
+    return true
+  }
+
+  function enqueueOrSendActionReply(reply: WsClientActionReplyFrame): void {
+    if (rawsend(reply)) return
+    const now = Date.now()
+    for (let i = pendingActionReplies.length - 1; i >= 0; i--) {
+      if (
+        pendingActionReplies[i].expiresAt <= now ||
+        pendingActionReplies[i].frame.call_id === reply.call_id
+      ) {
+        pendingActionReplies.splice(i, 1)
+      }
+    }
+    if (pendingActionReplies.length >= MAX_PENDING_ACTION_REPLIES) {
+      pendingActionReplies.shift()
+    }
+    pendingActionReplies.push({
+      frame: reply,
+      expiresAt: now + ACTION_REPLY_TTL_MS,
+    })
+    if (!ws && !reconnectTimer) {
+      connect()
+    }
+  }
+
+  function flushPendingActionReplies(): void {
+    if (pendingActionReplies.length === 0) return
+    if (!ws || !connected || ws.readyState !== WebSocket.OPEN) return
+    const now = Date.now()
+    while (pendingActionReplies.length > 0) {
+      const head = pendingActionReplies[0]
+      if (head.expiresAt <= now) {
+        pendingActionReplies.shift()
+        continue
+      }
+      if (!rawsend(head.frame)) break
+      pendingActionReplies.shift()
+    }
+  }
+
+  function notifyControlSubUp(id: string, ch: KwsControlHandlers): void {
+    if (notifiedControlSubs.has(id)) return
+    notifiedControlSubs.add(id)
+    try {
+      ch._up?.()
+    } catch {
+      /* ignore handler throw */
+    }
   }
 
   function handleIncomingClientAction(frame: WsClientActionFrame) {
-    const callId = typeof frame.call_id === 'string' ? frame.call_id : ''
+    const callId = typeof frame.call_id === 'string' ? frame.call_id.trim() : ''
     if (!callId) return
+    let replied = false
     const sendReply = (res: ClientActionExecResult) => {
+      if (replied) return
+      replied = true
+      const ok = Boolean(res?.ok)
+      const errText =
+        res?.error !== undefined && res.error !== null && String(res.error)
+          ? String(res.error)
+          : !ok
+            ? 'client_action failed'
+            : undefined
       const reply: WsClientActionReplyFrame = {
         t: 'client_action_reply',
         call_id: callId,
-        ok: Boolean(res.ok),
-        ...(res.result !== undefined ? { result: res.result } : {}),
-        ...(res.error ? { error: String(res.error) } : {}),
+        ok,
+        ...(res?.result !== undefined ? { result: res.result } : {}),
+        ...(errText ? { error: errText } : {}),
       }
-      rawsend(reply)
+      enqueueOrSendActionReply(reply)
     }
     const handler = clientActionHandler
     if (!handler) {
       sendReply({ ok: false, error: 'Browser client_action dispatcher not initialized' })
       return
     }
-    Promise.resolve()
-      .then(() => handler(frame))
-      .then(
-        (res) => {
-          sendReply(res && typeof res === 'object' ? res : { ok: true, result: res })
-        },
-        (err) => {
-          const msg = err instanceof Error ? err.message : String(err || 'client_action failed')
-          sendReply({ ok: false, error: msg })
-        },
-      )
+    try {
+      Promise.resolve()
+        .then(() => handler(frame))
+        .then(
+          (res) => {
+            sendReply(res && typeof res === 'object' ? res : { ok: true, result: res })
+          },
+          (err) => {
+            const msg = err instanceof Error ? err.message : String(err || 'client_action failed')
+            sendReply({ ok: false, error: msg })
+          },
+        )
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err || 'client_action failed')
+      sendReply({ ok: false, error: msg })
+    }
   }
 
   const subs = new Map<string, KwsHandlers>()
@@ -577,6 +672,9 @@ function makeKws() {
     ws = null
     connected = false
     controlBootstrapped = false
+    notifiedControlSubs.clear()
+    clearCapsDebounce()
+    lastSentCapsJson = ''
     clearConnectTimeout()
     clearControlFallback()
     clearHeartbeat()
@@ -616,21 +714,29 @@ function makeKws() {
     sock.onopen = () => {
       if (ws !== sock) return
       clearConnectTimeout()
+      clearCapsDebounce()
+      notifiedControlSubs.clear()
+      lastSentCapsJson = ''
       connected = true
       lastRxAt = Date.now()
       backoff = BACKOFF_INITIAL_MS
       startHeartbeat()
 
       // Negotiate v3 capabilities immediately (v2 servers safely ignore unknown frame types)
-      rawsend({
+      const helloMeta = buildClientMetaPayload()
+      const sentHello = rawsend({
         t: 'client_hello',
         protocol_version: PROTOCOL_VERSION,
         reconnect_token: reconnectToken || undefined,
         client_id: currentClientId || undefined,
         binary: true,
         zlib: false,
-        ...buildClientMetaPayload(),
+        ...helloMeta,
       })
+      if (sentHello) {
+        lastSentCapsJson = JSON.stringify(helloMeta)
+      }
+      flushPendingActionReplies()
 
       for (const [id, h] of subs) {
         sendSubFrame(id, h)
@@ -663,7 +769,7 @@ function makeKws() {
           controlFallbackTimer = null
           if (ws === sock && connected && !controlBootstrapped && controlSubs.size > 0) {
             sendControlSubscribe(negotiatedProto >= 3)
-            for (const [, ch] of controlSubs) ch._up?.()
+            for (const [id, ch] of controlSubs) notifyControlSubUp(id, ch)
           }
         }, 200)
       }
@@ -728,18 +834,20 @@ function makeKws() {
         if (m.t === 'welcome' && typeof m.binary === 'boolean') {
           serverCaps.binary_frames = m.binary
         }
+        flushPendingActionReplies()
         if (m.t === 'hello') {
-          sendClientCaps()
+          sendClientCapsIfChanged()
           if (controlSubs.size > 0 && !controlBootstrapped) {
             sendControlSubscribe(negotiatedProto >= 3)
-            for (const [, ch] of controlSubs) ch._up?.()
+            for (const [id, ch] of controlSubs) notifyControlSubUp(id, ch)
           }
         }
       }
 
       if (m.t === 'client_action' && typeof m.id !== 'string') {
-        const targetId = typeof m.target_client_id === 'string' ? m.target_client_id : ''
-        if (!targetId || !currentClientId || targetId === currentClientId) {
+        const targetId = typeof m.target_client_id === 'string' ? m.target_client_id.trim() : ''
+        // Never treat an unset `currentClientId` as a wildcard matching an explicit `target_client_id`!
+        if (!targetId || (Boolean(currentClientId) && targetId === currentClientId)) {
           handleIncomingClientAction(m as WsClientActionFrame)
         }
       }
@@ -793,7 +901,12 @@ function makeKws() {
   }
 
   function schedule() {
-    if (reconnectTimer || (!subs.size && !chatSubs.size && !controlSubs.size)) return
+    if (
+      reconnectTimer ||
+      (!subs.size && !chatSubs.size && !controlSubs.size && pendingActionReplies.length === 0)
+    ) {
+      return
+    }
     const jitter = Math.floor(Math.random() * 150)
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null
@@ -803,9 +916,12 @@ function makeKws() {
   }
 
   function closeIfIdle() {
-    if (subs.size || chatSubs.size || controlSubs.size) return
+    if (subs.size || chatSubs.size || controlSubs.size || pendingActionReplies.length > 0) return
     clearConnectTimeout()
+    clearCapsDebounce()
     clearHeartbeat()
+    notifiedControlSubs.clear()
+    lastSentCapsJson = ''
     if (reconnectTimer) {
       clearTimeout(reconnectTimer)
       reconnectTimer = null
@@ -874,7 +990,7 @@ function makeKws() {
     },
 
     announceClientCaps(): boolean {
-      return sendClientCaps()
+      return scheduleClientCaps()
     },
 
     setClientMetaProvider(provider: () => ClientCapabilitiesMeta): () => void {
@@ -998,6 +1114,10 @@ function makeKws() {
         const old = ws
         ws = null
         connected = false
+        controlBootstrapped = false
+        notifiedControlSubs.clear()
+        clearCapsDebounce()
+        lastSentCapsJson = ''
         clearConnectTimeout()
         clearHeartbeat()
         try {
@@ -1006,7 +1126,7 @@ function makeKws() {
           /* ignore */
         }
       }
-      if (subs.size || chatSubs.size || controlSubs.size) {
+      if (subs.size || chatSubs.size || controlSubs.size || pendingActionReplies.length > 0) {
         connect()
       }
     },
@@ -1058,17 +1178,19 @@ function makeKws() {
 
     subControl(id: string, handlers: KwsControlHandlers) {
       const wasEmpty = controlSubs.size === 0
+      notifiedControlSubs.delete(id)
       controlSubs.set(id, handlers)
       connect()
       if (connected && wasEmpty) {
         sendControlSubscribe(negotiatedProto >= 3)
-        handlers._up?.()
-      } else if (connected) {
-        handlers._up?.()
+        notifyControlSubUp(id, handlers)
+      } else if (connected && controlBootstrapped) {
+        notifyControlSubUp(id, handlers)
       }
     },
 
     unsubControl(id: string) {
+      notifiedControlSubs.delete(id)
       if (controlSubs.delete(id) && controlSubs.size === 0) {
         rawsend({ t: 'roster_unsub' })
       }

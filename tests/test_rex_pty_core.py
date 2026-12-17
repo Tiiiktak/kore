@@ -1933,7 +1933,10 @@ class TestPtyDaemonRegressionFixes(unittest.TestCase):
                     daemon2._hot_snapshot_path.startswith(os.path.join(daemon2.runtime_dir, "state"))
                 )
                 self.assertTrue(
-                    daemon2._hot_entities_path.startswith(os.path.join(daemon2.runtime_dir, "state"))
+                    daemon2._hot_entities_path.startswith(
+                        os.path.join(os.path.dirname(daemon2.runtime_dir), "state")
+                    )
+                    or daemon2._hot_entities_path.startswith(os.path.join(daemon2.runtime_dir, "state"))
                 )
 
                 from kore.backends import native_pty as _npty

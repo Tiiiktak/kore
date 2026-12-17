@@ -19,6 +19,7 @@ import os
 import secrets
 import selectors
 import socket
+import stat
 import struct
 import tempfile
 import threading
@@ -173,49 +174,119 @@ class PortDiscoveryTracker:
 # ----------------------------------------------------------------- REX-29: Virtual SSH_AUTH_SOCK
 
 
+def _safe_shutdown_close(s: Any) -> None:
+    if isinstance(s, socket.socket):
+        try:
+            s.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+    try:
+        s.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _relay_pair(a: Any, b: Any, *, stop_ev: threading.Event | None = None) -> None:
     """Bidirectional byte pump between two socket-like objects (supports ReverseTunnelStream)."""
     if isinstance(a, socket.socket) and isinstance(b, socket.socket):
         sel = selectors.DefaultSelector()
+        # Non-blocking full-duplex relay with bounded per-direction send buffers
+        # (never switches dst to blocking mode, preventing full-duplex sendall deadlocks).
+        max_buf = 65536
+        peer = {a: b, b: a}
+        out_buf: dict[socket.socket, bytearray] = {a: bytearray(), b: bytearray()}
+        eof_in: dict[socket.socket, bool] = {a: False, b: False}
+        shut_wr: dict[socket.socket, bool] = {a: False, b: False}
+
+        def _update_interest(s: socket.socket) -> None:
+            p = peer[s]
+            ev = 0
+            if not eof_in[s] and len(out_buf[p]) < max_buf:
+                ev |= selectors.EVENT_READ
+            if out_buf[s]:
+                ev |= selectors.EVENT_WRITE
+            try:
+                key = sel.get_key(s)
+            except KeyError:
+                key = None
+            if ev == 0:
+                if key is not None:
+                    try:
+                        sel.unregister(s)
+                    except (KeyError, ValueError):
+                        pass
+            elif key is None:
+                sel.register(s, ev)
+            elif key.events != ev:
+                sel.modify(s, ev)
+
         try:
             a.setblocking(False)
             b.setblocking(False)
-            sel.register(a, selectors.EVENT_READ, b)
-            sel.register(b, selectors.EVENT_READ, a)
+            _update_interest(a)
+            _update_interest(b)
             while not (stop_ev is not None and stop_ev.is_set()):
-                events = sel.select(timeout=0.5)
+                if eof_in[a] and eof_in[b] and not out_buf[a] and not out_buf[b]:
+                    break
+                if not sel.get_map():
+                    break
+                events = sel.select(timeout=0.2)
                 if not events:
                     continue
-                for key, _ in events:
-                    src: socket.socket = key.fileobj  # type: ignore[assignment]
-                    dst: socket.socket = key.data
-                    try:
-                        data = src.recv(32768)
-                    except BlockingIOError:
-                        continue
-                    except OSError:
-                        return
-                    if not data:
-                        return
-                    try:
-                        dst.setblocking(True)
-                        dst.sendall(data)
-                        dst.setblocking(False)
-                    except OSError:
-                        return
+                for key, mask in events:
+                    s: socket.socket = key.fileobj  # type: ignore[assignment]
+                    p = peer[s]
+                    if mask & selectors.EVENT_READ:
+                        try:
+                            data = s.recv(32768)
+                        except BlockingIOError:
+                            data = None
+                        except OSError:
+                            return
+                        if data == b"":
+                            eof_in[s] = True
+                            if not out_buf[p] and not shut_wr[p]:
+                                shut_wr[p] = True
+                                try:
+                                    p.shutdown(socket.SHUT_WR)
+                                except OSError:
+                                    pass
+                        elif data:
+                            out_buf[p].extend(data)
+                    if mask & selectors.EVENT_WRITE and out_buf[s]:
+                        try:
+                            sent = s.send(out_buf[s])
+                        except BlockingIOError:
+                            sent = 0
+                        except OSError:
+                            return
+                        if sent > 0:
+                            del out_buf[s][:sent]
+                        if not out_buf[s] and eof_in[p] and not shut_wr[s]:
+                            shut_wr[s] = True
+                            try:
+                                s.shutdown(socket.SHUT_WR)
+                            except OSError:
+                                pass
+                    _update_interest(a)
+                    _update_interest(b)
         finally:
             try:
                 sel.close()
             except Exception:  # noqa: BLE001
                 pass
-            for s in (a, b):
-                try:
-                    s.close()
-                except OSError:
-                    pass
+            _safe_shutdown_close(a)
+            _safe_shutdown_close(b)
         return
 
     # Generic threaded pump (e.g. socket <-> ReverseTunnelStream)
+    for s in (a, b):
+        if isinstance(s, socket.socket):
+            try:
+                s.settimeout(1.0)
+            except OSError:
+                pass
+
     done = threading.Event()
 
     def _pipe(src: Any, dst: Any) -> None:
@@ -244,11 +315,9 @@ def _relay_pair(a: Any, b: Any, *, stop_ev: threading.Event | None = None) -> No
         if stop_ev is not None and stop_ev.is_set():
             break
         done.wait(0.2)
-    for s in (a, b):
-        try:
-            s.close()
-        except Exception:  # noqa: BLE001
-            pass
+    # Call shutdown(SHUT_RDWR) before close() so Linux threads blocked in recv() wake immediately
+    _safe_shutdown_close(a)
+    _safe_shutdown_close(b)
     t1.join(timeout=1.0)
     t2.join(timeout=1.0)
 
@@ -310,11 +379,14 @@ class VirtualSshAgentProxy:
         with self._lock:
             if self._srv is not None:
                 return self.sock_path
-            if os.path.exists(self.sock_path):
-                try:
-                    os.unlink(self.sock_path)
-                except OSError:
-                    pass
+            try:
+                st = os.lstat(self.sock_path)
+            except FileNotFoundError:
+                st = None
+            if st is not None:
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISSOCK(st.st_mode):
+                    raise PermissionError(f"refusing to unlink non-socket path: {self.sock_path}")
+                os.unlink(self.sock_path)
             sock_dir = os.path.dirname(os.path.abspath(self.sock_path))
             os.makedirs(sock_dir, mode=0o700, exist_ok=True)
             try:
@@ -404,7 +476,8 @@ class VirtualSshAgentProxy:
             except OSError:
                 pass
         try:
-            if os.path.exists(self.sock_path):
+            st = os.lstat(self.sock_path)
+            if not stat.S_ISLNK(st.st_mode) and stat.S_ISSOCK(st.st_mode):
                 os.unlink(self.sock_path)
         except OSError:
             pass
@@ -453,6 +526,46 @@ class TunnelRecord:
         }
 
 
+def _default_runtime_dir(runtime_dir: str = "") -> str:
+    return runtime_dir or os.environ.get("KORE_RUNTIME_DIR") or os.path.join(
+        tempfile.gettempdir(), f"kore-{os.getuid()}"
+    )
+
+
+def _is_under_dir(path: str, base_dir: str) -> bool:
+    b = os.path.realpath(base_dir).rstrip(os.sep) or os.sep
+    p = os.path.normpath(path)
+    if b == os.sep:
+        return p.startswith(os.sep)
+    return p == b or p.startswith(b + os.sep)
+
+
+def _validate_unix_bind_path(unix_bind_path: str, *, runtime_dir: str = "") -> str:
+    """Validate a Unix socket bind path: must stay inside runtime_dir and never target a non-socket."""
+    raw = str(unix_bind_path or "").strip()
+    if not raw or "\x00" in raw:
+        raise ValueError(f"invalid unix_bind_path: {unix_bind_path!r}")
+    abs_path = os.path.abspath(os.path.expanduser(raw))
+    parent_real = os.path.realpath(os.path.dirname(abs_path))
+    base_name = os.path.basename(abs_path)
+    if not base_name or base_name in (".", ".."):
+        raise ValueError(f"invalid unix_bind_path filename: {unix_bind_path!r}")
+    resolved_path = os.path.join(parent_real, base_name)
+    allowed_dir = _default_runtime_dir(runtime_dir)
+    if not _is_under_dir(resolved_path, allowed_dir):
+        raise PermissionError(
+            f"unix_bind_path must be under runtime directory ({os.path.realpath(allowed_dir)}): {resolved_path}"
+        )
+    try:
+        st = os.lstat(resolved_path)
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISSOCK(st.st_mode):
+            raise PermissionError(f"refusing to overwrite or unlink non-socket path: {resolved_path}")
+    return resolved_path
+
+
 class _LocalForwarder:
     """In-process TCP/Unix listener forwarding connections to a local or reverse-WS target."""
 
@@ -462,31 +575,39 @@ class _LocalForwarder:
         *,
         connector: Callable[[TunnelRecord], Any],
         on_connection: Callable[[TunnelRecord], None] | None = None,
+        runtime_dir: str = "",
     ) -> None:
         self.rec = rec
         self._connector = connector
         self._on_connection = on_connection
+        self._runtime_dir = runtime_dir
+        self._bound_unix_path = ""
         self._stop = threading.Event()
         self._srv: socket.socket | None = None
         self._thread: threading.Thread | None = None
 
     def start(self) -> int:
         if self.rec.unix_bind_path:
-            if os.path.exists(self.rec.unix_bind_path):
-                try:
-                    os.unlink(self.rec.unix_bind_path)
-                except OSError:
-                    pass
-            os.makedirs(os.path.dirname(os.path.abspath(self.rec.unix_bind_path)), mode=0o700, exist_ok=True)
-            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            srv.bind(self.rec.unix_bind_path)
+            safe_path = _validate_unix_bind_path(self.rec.unix_bind_path, runtime_dir=self._runtime_dir)
             try:
-                os.chmod(self.rec.unix_bind_path, 0o600)
+                st = os.lstat(safe_path)
+            except FileNotFoundError:
+                st = None
+            if st is not None:
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISSOCK(st.st_mode):
+                    raise PermissionError(f"refusing to unlink non-socket path: {safe_path}")
+                os.unlink(safe_path)
+            os.makedirs(os.path.dirname(safe_path), mode=0o700, exist_ok=True)
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(safe_path)
+            try:
+                os.chmod(safe_path, 0o600)
             except OSError:
                 pass
             srv.listen(32)
             srv.settimeout(0.5)
             self._srv = srv
+            self._bound_unix_path = safe_path
             bound_port = 0
         else:
             srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -546,10 +667,13 @@ class _LocalForwarder:
                 srv.close()
             except OSError:
                 pass
-        if self.rec.unix_bind_path:
+        unlink_path = self._bound_unix_path
+        self._bound_unix_path = ""
+        if unlink_path:
             try:
-                if os.path.exists(self.rec.unix_bind_path):
-                    os.unlink(self.rec.unix_bind_path)
+                st = os.lstat(unlink_path)
+                if not stat.S_ISLNK(st.st_mode) and stat.S_ISSOCK(st.st_mode):
+                    os.unlink(unlink_path)
             except OSError:
                 pass
 
@@ -763,6 +887,10 @@ class PortTunnelManager:
             raise ValueError(f"invalid target_port: {target_port}")
 
         now = time.time()
+        eff_bind_host = bind_host or "127.0.0.1"
+        eff_ttl = float(ttl_s or (180.0 if ephemeral_oauth else 0.0))
+        prev_timer_to_cancel: threading.Timer | None = None
+        adopted_rec: TunnelRecord | None = None
         with self._lock:
             self._prune_stopped_locked(now)
             # Orphan adoption: if an orphaned tunnel matches this exact endpoint/bind spec, adopt it!
@@ -771,7 +899,9 @@ class PortTunnelManager:
                     existing.state == "orphaned"
                     and existing.node_ip == node_ip
                     and existing.direction == d
-                    and existing.target_host == target_host
+                    and existing.bind_host == eff_bind_host
+                    and existing.ephemeral_oauth == bool(ephemeral_oauth)
+                    and existing.target_host == (target_host or "127.0.0.1")
                     and existing.target_port == int(target_port)
                     and existing.unix_bind_path == unix_bind_path
                     and existing.unix_target_path == unix_target_path
@@ -780,69 +910,89 @@ class PortTunnelManager:
                     existing.state = "active"
                     if owner_session:
                         existing.owner_session = owner_session
-                    return existing
+                    existing.ttl_s = eff_ttl
+                    existing.expires_at = (now + eff_ttl) if eff_ttl > 0 else 0.0
+                    prev_timer_to_cancel = self._ttl_timers.pop(existing.tunnel_id, None)
+                    adopted_rec = existing
+                    break
 
-            tid = f"tun_{'oauth_' if ephemeral_oauth else ''}{secrets.token_hex(6)}"
-            eff_ttl = float(ttl_s or (180.0 if ephemeral_oauth else 0.0))
-            rec = TunnelRecord(
-                tunnel_id=tid,
-                node_ip=node_ip,
-                direction=d,
-                bind_host=bind_host or "127.0.0.1",
-                bind_port=int(bind_port),
-                target_host=target_host or "127.0.0.1",
-                target_port=int(target_port),
-                state="active",
-                created_at=now,
-                ephemeral_oauth=bool(ephemeral_oauth),
-                unix_bind_path=unix_bind_path,
-                unix_target_path=unix_target_path,
-                owner_session=owner_session,
-                ttl_s=eff_ttl,
-                expires_at=(now + eff_ttl) if eff_ttl > 0 else 0.0,
-            )
+        if adopted_rec is not None:
+            if prev_timer_to_cancel is not None:
+                prev_timer_to_cancel.cancel()
+            if eff_ttl > 0:
+                self.schedule_close(adopted_rec.tunnel_id, eff_ttl)
+            return adopted_rec
 
-            if start_forwarder:
-                if d == "R" and not unix_bind_path:
-                    hub = self._resolve_hub()
-                    if hub is not None and node_ip and hub.has_node(node_ip):
-                        self.attach_reverse_hub(hub)
-                        rfwd = _ReverseRemoteForwarder(
-                            rec,
-                            hub=hub,
-                            connector=connector or self._local_target_connector,
-                            on_connection=on_connection,
-                        )
-                        actual_port = rfwd.start()
-                        rec.bind_port = actual_port
-                        self._forwarders[tid] = rfwd
-                    else:
-                        fwd = _LocalForwarder(
-                            rec,
-                            connector=connector or self._local_target_connector,
-                            on_connection=on_connection,
-                        )
-                        actual_port = fwd.start()
-                        rec.bind_port = actual_port
-                        self._forwarders[tid] = fwd
+        tid = f"tun_{'oauth_' if ephemeral_oauth else ''}{secrets.token_hex(6)}"
+        rec = TunnelRecord(
+            tunnel_id=tid,
+            node_ip=node_ip,
+            direction=d,
+            bind_host=eff_bind_host,
+            bind_port=int(bind_port),
+            target_host=target_host or "127.0.0.1",
+            target_port=int(target_port),
+            state="active",
+            created_at=now,
+            ephemeral_oauth=bool(ephemeral_oauth),
+            unix_bind_path=unix_bind_path,
+            unix_target_path=unix_target_path,
+            owner_session=owner_session,
+            ttl_s=eff_ttl,
+            expires_at=(now + eff_ttl) if eff_ttl > 0 else 0.0,
+        )
+
+        # Perform socket bind / reverse-WS RPC outside self._lock to avoid AB-BA deadlock
+        # with ReverseAgentHub lifecycle callbacks (which call mark_node_active/mark_node_away).
+        started_fwd: Any = None
+        if start_forwarder:
+            if d == "R" and not unix_bind_path:
+                hub = self._resolve_hub()
+                if hub is not None and node_ip and hub.has_node(node_ip):
+                    self.attach_reverse_hub(hub)
+                    rfwd = _ReverseRemoteForwarder(
+                        rec,
+                        hub=hub,
+                        connector=connector or self._local_target_connector,
+                        on_connection=on_connection,
+                    )
+                    actual_port = rfwd.start()
+                    rec.bind_port = actual_port
+                    started_fwd = rfwd
                 else:
                     fwd = _LocalForwarder(
                         rec,
-                        connector=connector or self._default_connector,
+                        connector=connector or self._local_target_connector,
                         on_connection=on_connection,
+                        runtime_dir=self._runtime_dir,
                     )
                     actual_port = fwd.start()
-                    if not unix_bind_path:
-                        rec.bind_port = actual_port
-                    self._forwarders[tid] = fwd
+                    rec.bind_port = actual_port
+                    started_fwd = fwd
+            else:
+                fwd = _LocalForwarder(
+                    rec,
+                    connector=connector or self._default_connector,
+                    on_connection=on_connection,
+                    runtime_dir=self._runtime_dir,
+                )
+                actual_port = fwd.start()
+                if not unix_bind_path:
+                    rec.bind_port = actual_port
+                started_fwd = fwd
 
+        timer: threading.Timer | None = None
+        with self._lock:
+            if started_fwd is not None:
+                self._forwarders[tid] = started_fwd
             self._tunnels[tid] = rec
             if eff_ttl > 0:
                 timer = threading.Timer(eff_ttl, self.close_tunnel, args=(tid,))
                 timer.daemon = True
                 self._ttl_timers[tid] = timer
-                timer.start()
-            return rec
+        if timer is not None:
+            timer.start()
+        return rec
 
     def get_tunnel(self, tunnel_id: str) -> TunnelRecord | None:
         with self._lock:
@@ -879,13 +1029,57 @@ class PortTunnelManager:
                     changed += 1
         return changed
 
+    def _rebind_reverse_tunnels(
+        self,
+        items: list[tuple[str, TunnelRecord, _ReverseRemoteForwarder]],
+    ) -> None:
+        for tid, rec, rfwd in items:
+            if rfwd._stop.is_set():
+                continue
+            actual_port: int | None = None
+            for attempt in range(3):
+                if rfwd._stop.is_set():
+                    break
+                try:
+                    actual_port = rfwd.start()
+                    break
+                except Exception:  # noqa: BLE001
+                    if attempt < 2:
+                        time.sleep(0.1 * (attempt + 1))
+            if actual_port is None:
+                with self._lock:
+                    if self._tunnels.get(tid) is rec and rec.state == "active":
+                        rec.state = "away"
+                continue
+            need_stop = False
+            with self._lock:
+                if self._tunnels.get(tid) is rec and rec.state != "stopped" and not rfwd._stop.is_set():
+                    rec.bind_port = actual_port
+                else:
+                    need_stop = True
+            if need_stop:
+                rfwd.stop()
+
     def mark_node_active(self, node_ip: str) -> int:
         changed = 0
+        to_rebind: list[tuple[str, TunnelRecord, _ReverseRemoteForwarder]] = []
         with self._lock:
-            for rec in self._tunnels.values():
+            for tid, rec in self._tunnels.items():
                 if rec.node_ip == node_ip and rec.state == "away":
                     rec.state = "active"
                     changed += 1
+                    fwd = self._forwarders.get(tid)
+                    if isinstance(fwd, _ReverseRemoteForwarder):
+                        to_rebind.append((tid, rec, fwd))
+        if to_rebind:
+            # Rebind in background so serve_loop calling register_connection() -> on_connect()
+            # is free to read rtunnel_bind_ack without deadlocking.
+            threading.Thread(
+                target=self._rebind_reverse_tunnels,
+                args=(to_rebind,),
+                daemon=True,
+                name=f"kore-rtun-rebind-{node_ip[:24]}",
+            ).start()
         return changed
 
     def close_tunnel(self, tunnel_id: str) -> bool:
@@ -924,14 +1118,16 @@ class PortTunnelManager:
             raise ValueError("session_key required")
         with self._lock:
             proxy = self._ssh_proxies.get(key)
-            if proxy is None:
-                proxy = VirtualSshAgentProxy(
-                    key,
-                    runtime_dir=self._runtime_dir,
-                    default_target=self._default_ssh_auth_sock,
-                )
-                self._ssh_proxies[key] = proxy
-            return proxy.start()
+            if proxy is not None:
+                return proxy.start()
+            proxy = VirtualSshAgentProxy(
+                key,
+                runtime_dir=self._runtime_dir,
+                default_target=self._default_ssh_auth_sock,
+            )
+            sock_path = proxy.start()
+            self._ssh_proxies[key] = proxy
+            return sock_path
 
     def bind_ssh_agent(self, session_key: str, target_sock: str | None) -> bool:
         """Live-rebind a session's virtual SSH_AUTH_SOCK (`None` reverts to host default)."""
@@ -946,9 +1142,24 @@ class PortTunnelManager:
                     runtime_dir=self._runtime_dir,
                     default_target=self._default_ssh_auth_sock,
                 )
+                # Validate rebind before starting & registering so self-bind errors don't leak sockets/threads
+                proxy.rebind(target_sock)
                 proxy.start()
                 self._ssh_proxies[key] = proxy
+                return True
             return proxy.rebind(target_sock)
+
+    def close_ssh_agent(self, session_key: str) -> bool:
+        """Stop and remove the virtual SSH_AUTH_SOCK proxy for `session_key`."""
+        key = (session_key or "").strip()
+        if not key:
+            return False
+        with self._lock:
+            proxy = self._ssh_proxies.pop(key, None)
+        if proxy is None:
+            return False
+        proxy.close()
+        return True
 
     def close_all(self) -> None:
         with self._lock:

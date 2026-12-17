@@ -115,11 +115,14 @@ def test_node_action_cmd_shape():
     assert "kore upgrade && kore server --restart" in server_up
 
     client_restart = build(None, "node", "restart", "9.9.9.9", "")
-    assert "kore client --server 9.9.9.9:8198 --token TOK" in client_restart
+    assert 'kore client --server 9.9.9.9:8198 --token "$KORE_AGENT_TOKEN"' in client_restart
+    assert "--token TOK" not in client_restart  # never embed plaintext token in command string
     assert client_restart.startswith("setsid sh -c ")
 
     client_up = build(None, "node", "upgrade", "9.9.9.9", "v1.2.3")
-    assert "kore upgrade --version v1.2.3 && kore client --server 9.9.9.9:8198 --token TOK" in client_up
+    assert "kore upgrade --version v1.2.3 && " in client_up
+    assert 'kore client --server 9.9.9.9:8198 --token "$KORE_AGENT_TOKEN"' in client_up
+    assert "--token TOK" not in client_up
 
     # no agent token on this board -> no client rejoin command can be built
     assert _cmd_builder(token="")(None, "node", "restart", "9.9.9.9", "") == ""

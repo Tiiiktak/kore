@@ -6,6 +6,7 @@ OpenCode, Pi, Antigravity).
 """
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 from kore.contracts.schema import (
@@ -118,6 +119,17 @@ ENDPOINT_SPECS: tuple[dict[str, Any], ...] = (
         "returns": {"ok": "boolean", "tmux": "boolean", "state": "string", "exit_code": "int|null"},
     },
     {
+        "method": "GET",
+        "path": "/api/kore/sysinfo",
+        "auth": "wb_read",
+        "summary": "Per-node load, CPU, memory, disk, and optional GPU system metrics.",
+        "params": {
+            "force": "0|1 (bypass short TTL cache)",
+            "gpu": "0|1 (override sysinfo_gpu config to collect nvidia-smi GPU metrics)",
+        },
+        "returns": {"ok": "boolean", "at": "float", "server_version": "string", "nodes": "object"},
+    },
+    {
         "method": "POST",
         "path": "/api/kore/start",
         "auth": "wb_bearer",
@@ -130,16 +142,38 @@ ENDPOINT_SPECS: tuple[dict[str, Any], ...] = (
             "provider": "claude|codex|agy|acp|shell",
             "runtime": "tmux|native-pty|structured",
             "command": "optional initial command",
+            "wait_ready": "optional boolean (wait synchronously for job completion up to wait_ready_timeout_s)",
+            "wait_ready_timeout_s": "optional float 0.1..30.0 (default 5.0)",
         },
-        "returns": {"ok": "boolean", "id": "job_id", "state": "queued"},
+        "returns": {"ok": "boolean", "id": "job_id", "state": "queued|done|failed"},
     },
     {
         "method": "POST",
         "path": "/api/kore/stop",
         "auth": "wb_bearer",
         "summary": "Stop a running session.",
-        "params": {"node_ip": "target node IP", "name": "session name", "confirm": "stop:<node_ip>:<full_name>"},
-        "returns": {"ok": "boolean", "id": "job_id"},
+        "params": {
+            "node_ip": "target node IP",
+            "name": "session name",
+            "confirm": "stop:<node_ip>:<full_name>",
+            "wait_ready": "optional boolean (wait synchronously for stop job completion)",
+            "wait_ready_timeout_s": "optional float 0.1..30.0 (default 10.0)",
+        },
+        "returns": {"ok": "boolean", "id": "job_id", "state": "queued|done|failed"},
+    },
+    {
+        "method": "POST",
+        "path": "/api/kore/adopt",
+        "auth": "wb_bearer",
+        "summary": "Adopt an unmanaged tmux session under Kore's prefix.",
+        "params": {
+            "node_ip": "target node IP",
+            "name": "unmanaged session name",
+            "confirm": "adopt:<node_ip>:<full_name>",
+            "wait_ready": "optional boolean (wait synchronously for adopt job completion)",
+            "wait_ready_timeout_s": "optional float 0.1..30.0 (default 10.0)",
+        },
+        "returns": {"ok": "boolean", "id": "job_id", "state": "queued|done|failed"},
     },
     {
         "method": "POST",
@@ -548,12 +582,21 @@ WS_CONTROL_FRAME_SPECS: tuple[dict[str, Any], ...] = (
     {"t": "hello", "dir": "S->C", "summary": "Immediate WS handshake carrying protocol_version, reconnect_token, client_id, apc_nonce, server_capabilities."},
     {"t": "client_hello", "dir": "C->S", "summary": "Optional v3 capability negotiation / 60s reconnect_token resume."},
     {"t": "welcome", "dir": "S->C", "summary": "Negotiation result with rotated reconnect_token and apc_nonce."},
+    {"t": "roster_snapshot", "dir": "S->C", "summary": "Full cluster nodes, sessions, and labels snapshot pushed on control subscription."},
+    {"t": "roster_update", "dir": "S->C", "summary": "Incremental or refreshed cluster roster broadcast when nodes or sessions change."},
+    {"t": "projection_update", "dir": "S->C", "summary": "Live durable session projection update (status, title, provider, cwd)."},
+    {"t": "queue_update", "dir": "S->C", "summary": "Live session prompt queue update after enqueue, edit, reorder, or drain."},
+    {"t": "command_receipt", "dir": "S->C", "summary": "Idempotent CommandBus execution receipt broadcast for a dispatched command_id."},
+    {"t": "capabilities", "dir": "S->C", "summary": "Provider capabilities manifest and configured agent profiles broadcast."},
     {"t": "ping", "dir": "C->S", "summary": "Decoupled app-level heartbeat probe."},
     {"t": "pong", "dir": "S->C", "summary": "App-level heartbeat reply with server_ts."},
     {"t": "session.bootstrap", "dir": "C->S", "summary": "1-RTT atomic subscribe-before-snapshot bootstrap + pre-issued data tickets."},
     {"t": "session.bootstrap_ok", "dir": "S->C", "summary": "Bootstrap snapshot with monotonic seq, roster, capabilities, activities, undoable, layout, tunnels, data_tickets."},
     {"t": "sub", "dir": "C->S", "summary": "Subscribe to terminal stream with optional sub_num, since_seq, binary=true."},
     {"t": "unsub", "dir": "C->S", "summary": "Unsubscribe terminal stream."},
+    {"t": "term_pause", "dir": "C->S", "summary": "Pause terminal output delivery for a background/hidden pane without tearing down the subscription."},
+    {"t": "term_resume", "dir": "C->S", "summary": "Resume terminal output delivery for a paused pane and trigger recovery snapshot if needed."},
+    {"t": "seq_gap", "dir": "S->C", "summary": "Control-plane notice that requested stream sequence was evicted and recovery snapshot follows."},
     {"t": "term_input", "dir": "C->S", "summary": "Pipelined terminal input with client_seq dedup and atomic submit."},
     {"t": "term_input_ack", "dir": "S->C", "summary": "Acknowledgement for term_input / TERM_INPUT."},
     {"t": "own_block", "dir": "C->S", "summary": "Per-block size ownership queue action (take|request|disown)."},
@@ -592,7 +635,7 @@ def build_api_help_schema(
     """Return the self-describing `/api/help` JSON schema document."""
     filt = (endpoint_filter or "").strip().lower()
     eps = [
-        dict(spec)
+        copy.deepcopy(spec)
         for spec in ENDPOINT_SPECS
         if not filt or filt in spec["path"].lower() or filt in spec["summary"].lower()
     ]
@@ -610,22 +653,22 @@ def build_api_help_schema(
             "agent": "Authorization: Bearer <KORE_AGENT_TOKEN> (separate trust domain)",
         },
         "control_frame_types": list(CONTROL_FRAME_TYPES),
-        "binary_frame_types": dict(BINARY_FRAME_TYPES),
+        "binary_frame_types": copy.deepcopy(dict(BINARY_FRAME_TYPES)),
         "endpoints": eps,
-        "ws_frames": [dict(s) for s in WS_CONTROL_FRAME_SPECS],
-        "binary_frames": [dict(s) for s in BINARY_FRAME_SPECS],
+        "ws_frames": [copy.deepcopy(s) for s in WS_CONTROL_FRAME_SPECS],
+        "binary_frames": [copy.deepcopy(s) for s in BINARY_FRAME_SPECS],
     }
 
 
 def match_endpoint(query: str) -> list[dict[str, Any]]:
     q = (query or "").strip().lower()
     if not q:
-        return [dict(s) for s in ENDPOINT_SPECS]
-    exact = [dict(s) for s in ENDPOINT_SPECS if s["path"].lower() == q]
+        return [copy.deepcopy(s) for s in ENDPOINT_SPECS]
+    exact = [copy.deepcopy(s) for s in ENDPOINT_SPECS if s["path"].lower() == q]
     if exact:
         return exact
     return [
-        dict(s)
+        copy.deepcopy(s)
         for s in ENDPOINT_SPECS
         if q in s["path"].lower() or q in f"{s['method']} {s['path']}".lower() or q in s["summary"].lower()
     ]

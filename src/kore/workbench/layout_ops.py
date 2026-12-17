@@ -8,6 +8,7 @@ and broadcast live updates via `BROKER.publish_layout_sync(...)`.
 from __future__ import annotations
 
 import copy
+import math
 import re
 import time
 from typing import Any
@@ -39,10 +40,24 @@ def _clamp_ratio(val: float) -> float:
     return max(_MIN_RATIO, min(_MAX_RATIO, float(val)))
 
 
+def _parse_float_strict(raw: Any, name: str) -> float:
+    if isinstance(raw, bool):
+        raise ValueError(f"invalid {name}: boolean is not a numeric scalar")
+    if not isinstance(raw, (int, float, str)):
+        raise ValueError(f"invalid {name}: expected numeric scalar, got {type(raw).__name__}")
+    try:
+        v = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid {name}: {raw!r}") from exc
+    if not math.isfinite(v):
+        raise ValueError(f"invalid {name}: must be finite, got {raw!r}")
+    return v
+
+
 def _parse_ratio(raw: Any, default: float = 0.5) -> float:
     if raw is None or raw == "":
         return default
-    v = float(raw)
+    v = _parse_float_strict(raw, "ratio")
     if v > 1.0:
         v = v / 100.0
     return _clamp_ratio(v)
@@ -51,7 +66,7 @@ def _parse_ratio(raw: Any, default: float = 0.5) -> float:
 def _parse_delta(raw: Any, default: float = 0.05) -> float:
     if raw is None or raw == "":
         return default
-    v = float(raw)
+    v = _parse_float_strict(raw, "delta")
     if abs(v) > 1.0:
         v = v / 100.0
     return v
@@ -539,15 +554,19 @@ def _normalize_layout(
             out["activeWorkspaceId"] = synth["activeWorkspaceId"]
             return out
 
-    # Ensure workspaceOrder and activeWorkspaceId are consistent
+    # Filter out non-dict workspaces and ensure workspaceOrder and activeWorkspaceId are consistent
+    clean_wss: dict[str, dict[str, Any]] = {
+        wid: ws for wid, ws in out["workspaces"].items() if isinstance(wid, str) and isinstance(ws, dict)
+    }
+    out["workspaces"] = clean_wss
     raw_order = out.get("workspaceOrder")
     order: list[str] = []
     if isinstance(raw_order, list):
         for wid in raw_order:
-            if isinstance(wid, str) and wid in out["workspaces"] and wid not in order:
+            if isinstance(wid, str) and wid in clean_wss and wid not in order:
                 order.append(wid)
-    for wid in out["workspaces"]:
-        if isinstance(wid, str) and wid not in order:
+    for wid in clean_wss:
+        if wid not in order:
             order.append(wid)
     if not order:
         synth = synthesize_default_layout(sessions)
@@ -558,13 +577,11 @@ def _normalize_layout(
 
     out["workspaceOrder"] = order
     active_ws = out.get("activeWorkspaceId")
-    if not isinstance(active_ws, str) or active_ws not in out["workspaces"]:
+    if not isinstance(active_ws, str) or active_ws not in clean_wss:
         out["activeWorkspaceId"] = order[0]
 
     for wid in order:
-        ws = out["workspaces"][wid]
-        if not isinstance(ws, dict):
-            continue
+        ws = clean_wss[wid]
         lay = ws.get("layout")
         if not isinstance(lay, dict) or not isinstance(lay.get("root"), dict):
             gid = f"g-{_collect_max_id_num(out) + 1}"
@@ -576,20 +593,61 @@ def _normalize_layout(
                 "zoomedGroupId": None,
             }
             continue
-        lay.setdefault("groups", {})
-        lay.setdefault("tabs", {})
+        if not isinstance(lay.get("groups"), dict):
+            lay["groups"] = {}
+        if not isinstance(lay.get("tabs"), dict):
+            lay["tabs"] = {}
         gids = list_group_ids(lay["root"])
         if not gids:
             gid = f"g-{_collect_max_id_num(out) + 1}"
             lay["root"] = {"type": "group", "groupId": gid}
             lay["groups"][gid] = {"id": gid, "tabIds": [], "activeTabId": None}
             gids = [gid]
-        if lay.get("focusedGroupId") not in lay["groups"]:
+        for gid in gids:
+            grp = lay["groups"].get(gid)
+            if not isinstance(grp, dict):
+                lay["groups"][gid] = {"id": gid, "tabIds": [], "activeTabId": None}
+            else:
+                grp.setdefault("id", gid)
+                if not isinstance(grp.get("tabIds"), list):
+                    grp["tabIds"] = []
+                grp.setdefault("activeTabId", grp["tabIds"][0] if grp["tabIds"] else None)
+        if lay.get("focusedGroupId") not in gids:
             lay["focusedGroupId"] = gids[0]
-        if lay.get("zoomedGroupId") and lay["zoomedGroupId"] not in lay["groups"]:
+        if lay.get("zoomedGroupId") and lay["zoomedGroupId"] not in gids:
             lay["zoomedGroupId"] = None
 
     return out
+
+
+def _merge_group_tabs_into_layout(
+    dst_lay: dict[str, Any],
+    grp: dict[str, Any],
+    incoming_tabs: dict[str, Any],
+    idg: _IdGen,
+) -> None:
+    """Insert `incoming_tabs` into `dst_lay['tabs']`, remapping any colliding tabIds cleanly."""
+    dst_tabs = dst_lay["tabs"]
+    remap: dict[str, str] = {}
+    for old_tid, tab_obj in incoming_tabs.items():
+        if not isinstance(tab_obj, dict):
+            continue
+        new_tid = old_tid
+        if new_tid in dst_tabs:
+            while True:
+                cand = idg.next("t")
+                if cand not in dst_tabs and cand not in incoming_tabs:
+                    new_tid = cand
+                    break
+            remap[old_tid] = new_tid
+        tab_copy = copy.deepcopy(tab_obj)
+        tab_copy["id"] = new_tid
+        dst_tabs[new_tid] = tab_copy
+    if remap:
+        grp["tabIds"] = [remap.get(t, t) for t in (grp.get("tabIds") or [])]
+        active_tid = grp.get("activeTabId")
+        if active_tid in remap:
+            grp["activeTabId"] = remap[active_tid]
 
 
 # ------------------------------------------------------------------ Target location helpers
@@ -896,7 +954,9 @@ def apply_layout_op(
         if anchor_loc is None:
             has_explicit_anchor = bool(
                 p.get("anchor_group_id")
+                or p.get("group_id")
                 or p.get("anchor_block_id")
+                or p.get("block_id")
                 or p.get("anchor_session_key")
                 or p.get("anchor_session")
                 or p.get("anchor_session_id")
@@ -1060,6 +1120,8 @@ def apply_layout_op(
             if p.get("group_id") or p.get("block_id") or p.get("session_key") or p.get("session_id"):
                 raise ValueError("zoom target not found in layout")
             ws_id = str(p.get("workspace_id") or state["activeWorkspaceId"])
+            if ws_id not in state["workspaces"]:
+                raise ValueError(f"workspace not found: {ws_id!r}")
             gid = state["workspaces"][ws_id]["layout"]["focusedGroupId"]
         else:
             ws_id, gid = loc
@@ -1183,8 +1245,8 @@ def apply_layout_op(
 
         new_gid = src_gid if src_gid not in dst_lay["groups"] else idg.next("g")
         moved_grp["id"] = new_gid
+        _merge_group_tabs_into_layout(dst_lay, moved_grp, moved_tabs, idg)
         dst_lay["groups"][new_gid] = moved_grp
-        dst_lay["tabs"].update(moved_tabs)
         rebuilt = insert_group_split(
             dst_lay["root"],
             dst_gid,
@@ -1244,15 +1306,15 @@ def apply_layout_op(
             state["workspaces"][ws_a]["updatedAt"] = now
             return _result(ws_a, gid_a, _active_tab_of_group(lay_a, gid_a), changed=True)
 
-        # Cross-workspace swap: exchange group tab lists & tab dicts in-place
+        # Cross-workspace swap: exchange group tab lists & tab dicts cleanly (remapping colliding tabIds)
         grp_a = lay_a["groups"][gid_a]
         grp_b = lay_b["groups"][gid_b]
         tabs_a = {tid: lay_a["tabs"].pop(tid) for tid in list(grp_a.get("tabIds") or []) if tid in lay_a["tabs"]}
         tabs_b = {tid: lay_b["tabs"].pop(tid) for tid in list(grp_b.get("tabIds") or []) if tid in lay_b["tabs"]}
         grp_a["tabIds"], grp_b["tabIds"] = list(grp_b.get("tabIds") or []), list(grp_a.get("tabIds") or [])
         grp_a["activeTabId"], grp_b["activeTabId"] = grp_b.get("activeTabId"), grp_a.get("activeTabId")
-        lay_a["tabs"].update(tabs_b)
-        lay_b["tabs"].update(tabs_a)
+        _merge_group_tabs_into_layout(lay_a, grp_a, tabs_b, idg)
+        _merge_group_tabs_into_layout(lay_b, grp_b, tabs_a, idg)
         lay_a["zoomedGroupId"] = None
         lay_b["zoomedGroupId"] = None
         state["workspaces"][ws_a]["updatedAt"] = now
@@ -1273,6 +1335,8 @@ def apply_layout_op(
             if p.get("group_id") or p.get("block_id") or p.get("session_key") or p.get("session_id"):
                 raise ValueError("resize target not found")
             ws_id = str(p.get("workspace_id") or state["activeWorkspaceId"])
+            if ws_id not in state["workspaces"]:
+                raise ValueError(f"workspace not found: {ws_id!r}")
             gid = state["workspaces"][ws_id]["layout"]["focusedGroupId"]
         else:
             ws_id, gid = loc
@@ -1358,6 +1422,8 @@ def apply_layout_op(
             if p.get("group_id") or p.get("block_id") or p.get("session_key") or p.get("session_id"):
                 raise ValueError("group/block not found for close_group")
             ws_id = str(p.get("workspace_id") or state["activeWorkspaceId"])
+            if ws_id not in state["workspaces"]:
+                raise ValueError(f"workspace not found: {ws_id!r}")
             gid = state["workspaces"][ws_id]["layout"]["focusedGroupId"]
         else:
             ws_id, gid = loc

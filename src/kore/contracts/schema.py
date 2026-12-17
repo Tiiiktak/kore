@@ -186,6 +186,112 @@ class SlashCommandSpec:
 
 
 @dataclass(frozen=True)
+class KeybindingSpec:
+    id: str
+    label: str
+    category: str
+    category_id: str
+    default_binding: str
+    non_mac_default_binding: str = ""
+    mode: str = "normal"
+    allow_in_input: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class KeyModeSpec:
+    id: str
+    label: str
+    exclusive: bool = True
+    once: bool = False
+    bindings: tuple[tuple[str, str], ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "label": self.label,
+            "exclusive": self.exclusive,
+            "once": self.once,
+            "bindings": dict(self.bindings),
+        }
+
+
+DEFAULT_KEYBINDINGS: tuple[KeybindingSpec, ...] = (
+    # Palette & Navigation (8)
+    KeybindingSpec("palette.open", "命令面板", "命令与检索", "palette", "mod+k", "", "normal", True),
+    KeybindingSpec("palette.commands", "命令面板（全部命令）", "命令与检索", "palette", "mod+shift+p", "", "normal", True),
+    KeybindingSpec("palette.go_to_anything", "Go to Anything 快速跳转", "命令与检索", "palette", "mod+p", "", "normal", True),
+    KeybindingSpec("activity.toggle", "Activity Mode 跨机注意力面板", "命令与检索", "palette", "mod+.", "", "normal", True),
+    KeybindingSpec("shortcuts.toggle", "快捷键说明", "命令与检索", "palette", "mod+/", "", "normal", True),
+    KeybindingSpec("path.insert", "Path Browser 插入路径", "命令与检索", "palette", "ctrl+mod+i", "ctrl+alt+i", "normal", True),
+    KeybindingSpec("path.goto", "Path Browser 跳转目录", "命令与检索", "palette", "mod+shift+g", "", "normal", True),
+    KeybindingSpec("quicklook.open", "Quick Look 预览文件/链接", "命令与检索", "palette", "mod+y", "", "normal", False),
+    # Chrome & Layout (6)
+    KeybindingSpec("chrome.toggle_sidebar", "展开 / 折叠工作区栏", "界面与布局", "layout", "mod+b", "", "normal", True),
+    KeybindingSpec("chrome.cycle_dock", "切换工具栏 4 方位停靠", "界面与布局", "layout", "mod+shift+s", "", "normal", True),
+    KeybindingSpec("chrome.peek", "临时偷瞄隐藏的侧栏", "界面与布局", "layout", "alt+mod+t", "", "normal", True),
+    KeybindingSpec("chrome.peek_header", "临时偷瞄隐藏的窗格顶栏", "界面与布局", "layout", "alt+mod+shift+t", "", "normal", True),
+    KeybindingSpec("quick_terminal.toggle", "Global Quick Terminal", "界面与布局", "layout", "mod+`", "", "normal", True),
+    KeybindingSpec("hosts.open", "主机与隧道管理器", "界面与布局", "layout", "ctrl+b>h", "ctrl+shift+b>h", "normal", True),
+    # Pane Splitting & Focus (14)
+    KeybindingSpec("pane.split.right", "向右分屏", "窗格与分屏", "panes", "mod+d", "ctrl+shift+d", "normal", False),
+    KeybindingSpec("pane.split.down", "向下分屏", "窗格与分屏", "panes", "mod+shift+d", "ctrl+alt+d", "normal", False),
+    KeybindingSpec("pane.split.auto", "智能 Best-Fit 分屏", "窗格与分屏", "panes", "mod+enter", "", "normal", False),
+    KeybindingSpec("pane.zoom", "放大 / 还原当前窗格", "窗格与分屏", "panes", "mod+shift+enter", "", "normal", True),
+    KeybindingSpec("pane.focus.left", "向左切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowleft", "", "normal", True),
+    KeybindingSpec("pane.focus.right", "向右切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowright", "", "normal", True),
+    KeybindingSpec("pane.focus.up", "向上切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowup", "", "normal", True),
+    KeybindingSpec("pane.focus.down", "向下切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowdown", "", "normal", True),
+    KeybindingSpec("pane.balance", "自动均分所有分屏", "窗格与分屏", "panes", "ctrl+b>=", "ctrl+shift+b>=", "normal", True),
+    KeybindingSpec("pane.float", "将当前窗格切换为悬浮窗", "窗格与分屏", "panes", "alt+mod+enter", "", "normal", True),
+    KeybindingSpec("pane.float.minimize", "最小化当前悬浮窗为角落胶囊", "窗格与分屏", "panes", "alt+mod+m", "", "normal", True),
+    KeybindingSpec("pane.close", "关闭当前窗格", "窗格与分屏", "panes", "alt+w", "", "normal", True),
+    KeybindingSpec("pane.undo_close", "撤销关闭（恢复活进程）", "窗格与分屏", "panes", "mod+shift+t", "", "normal", True),
+    KeybindingSpec("mode.resize", "进入分屏比例调整模式 (Resize Mode)", "窗格与分屏", "panes", "ctrl+b>r", "ctrl+shift+b>r", "normal", True),
+    # Navigation History & Workspace (6)
+    KeybindingSpec("nav.back", "焦点历史后退", "导航与会话", "navigation", "alt+mod+[", "", "normal", True),
+    KeybindingSpec("nav.forward", "焦点历史前进", "导航与会话", "navigation", "alt+mod+]", "", "normal", True),
+    KeybindingSpec("workspace.prev", "上一个工作区", "导航与会话", "navigation", "mod+shift+[", "", "normal", True),
+    KeybindingSpec("workspace.next", "下一个工作区", "导航与会话", "navigation", "mod+shift+]", "", "normal", True),
+    KeybindingSpec("session.toggle_mode", "切换对话 / 终端视图", "导航与会话", "navigation", "mod+shift+m", "", "normal", False),
+    KeybindingSpec("session.mark_unread", "标记当前会话为未读", "导航与会话", "navigation", "alt+mod+u", "", "normal", True),
+    # Terminal UX (2)
+    KeybindingSpec("term.find", "在终端中搜索", "终端操作", "terminal", "mod+f", "", "normal", True),
+    KeybindingSpec("term.copy_mode", "切换 Vim Copy Mode", "终端操作", "terminal", "mod+shift+c", "", "normal", True),
+    # Leader Key Sequences (7)
+    KeybindingSpec("leader.new_split_right", "和弦：右侧分屏", "多键和弦 (Leader)", "leader", "ctrl+b>v", "ctrl+shift+b>v", "normal", True),
+    KeybindingSpec("leader.new_split_down", "和弦：下方分屏", "多键和弦 (Leader)", "leader", "ctrl+b>s", "ctrl+shift+b>s", "normal", True),
+    KeybindingSpec("leader.new_session", "和弦：新建会话", "多键和弦 (Leader)", "leader", "ctrl+b>c", "ctrl+shift+b>c", "normal", True),
+    KeybindingSpec("leader.zoom", "和弦：缩放窗格", "多键和弦 (Leader)", "leader", "ctrl+b>z", "ctrl+shift+b>z", "normal", True),
+    KeybindingSpec("leader.close", "和弦：关闭窗格", "多键和弦 (Leader)", "leader", "ctrl+b>x", "ctrl+shift+b>x", "normal", True),
+    KeybindingSpec("leader.activity", "和弦：Activity Mode", "多键和弦 (Leader)", "leader", "ctrl+b>a", "ctrl+shift+b>a", "normal", True),
+    KeybindingSpec("leader.float", "和弦：悬浮窗格", "多键和弦 (Leader)", "leader", "ctrl+b>f", "ctrl+shift+b>f", "normal", True),
+)
+
+RESIZE_KEY_MODE = KeyModeSpec(
+    id="resize",
+    label="RESIZE MODE",
+    exclusive=True,
+    once=False,
+    bindings=(
+        ("h", "pane.resize.left"),
+        ("arrowleft", "pane.resize.left"),
+        ("l", "pane.resize.right"),
+        ("arrowright", "pane.resize.right"),
+        ("k", "pane.resize.up"),
+        ("arrowup", "pane.resize.up"),
+        ("j", "pane.resize.down"),
+        ("arrowdown", "pane.resize.down"),
+        ("=", "pane.balance"),
+    ),
+)
+
+DEFAULT_KEY_MODES: tuple[KeyModeSpec, ...] = (RESIZE_KEY_MODE,)
+
+
+@dataclass(frozen=True)
 class ProviderCapabilities:
     id: str
     label: str
@@ -268,6 +374,112 @@ class ServerCapabilities:
         return asdict(self)
 
 
+@dataclass(frozen=True)
+class KeybindingSpec:
+    id: str
+    label: str
+    category: str
+    category_id: str
+    default_binding: str
+    non_mac_default_binding: str = ""
+    mode: str = "normal"
+    allow_in_input: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class KeyModeSpec:
+    id: str
+    label: str
+    exclusive: bool = True
+    once: bool = False
+    bindings: tuple[tuple[str, str], ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "label": self.label,
+            "exclusive": self.exclusive,
+            "once": self.once,
+            "bindings": dict(self.bindings),
+        }
+
+
+DEFAULT_KEYBINDINGS: tuple[KeybindingSpec, ...] = (
+    # Palette & Navigation (8)
+    KeybindingSpec("palette.open", "命令面板", "命令与检索", "palette", "mod+k", "", "normal", True),
+    KeybindingSpec("palette.commands", "命令面板（全部命令）", "命令与检索", "palette", "mod+shift+p", "", "normal", True),
+    KeybindingSpec("palette.go_to_anything", "Go to Anything 快速跳转", "命令与检索", "palette", "mod+p", "", "normal", True),
+    KeybindingSpec("activity.toggle", "Activity Mode 跨机注意力面板", "命令与检索", "palette", "mod+.", "", "normal", True),
+    KeybindingSpec("shortcuts.toggle", "快捷键说明", "命令与检索", "palette", "mod+/", "", "normal", True),
+    KeybindingSpec("path.insert", "Path Browser 插入路径", "命令与检索", "palette", "ctrl+mod+i", "ctrl+alt+i", "normal", True),
+    KeybindingSpec("path.goto", "Path Browser 跳转目录", "命令与检索", "palette", "mod+shift+g", "", "normal", True),
+    KeybindingSpec("quicklook.open", "Quick Look 预览文件/链接", "命令与检索", "palette", "mod+y", "", "normal", False),
+    # Chrome & Layout (6)
+    KeybindingSpec("chrome.toggle_sidebar", "展开 / 折叠工作区栏", "界面与布局", "layout", "mod+b", "", "normal", True),
+    KeybindingSpec("chrome.cycle_dock", "切换工具栏 4 方位停靠", "界面与布局", "layout", "mod+shift+s", "", "normal", True),
+    KeybindingSpec("chrome.peek", "临时偷瞄隐藏的侧栏", "界面与布局", "layout", "alt+mod+t", "", "normal", True),
+    KeybindingSpec("chrome.peek_header", "临时偷瞄隐藏的窗格顶栏", "界面与布局", "layout", "alt+mod+shift+t", "", "normal", True),
+    KeybindingSpec("quick_terminal.toggle", "Global Quick Terminal", "界面与布局", "layout", "mod+`", "", "normal", True),
+    KeybindingSpec("hosts.open", "主机与隧道管理器", "界面与布局", "layout", "ctrl+b>h", "ctrl+shift+b>h", "normal", True),
+    # Pane Splitting & Focus (14)
+    KeybindingSpec("pane.split.right", "向右分屏", "窗格与分屏", "panes", "mod+d", "ctrl+shift+d", "normal", False),
+    KeybindingSpec("pane.split.down", "向下分屏", "窗格与分屏", "panes", "mod+shift+d", "ctrl+alt+d", "normal", False),
+    KeybindingSpec("pane.split.auto", "智能 Best-Fit 分屏", "窗格与分屏", "panes", "mod+enter", "", "normal", False),
+    KeybindingSpec("pane.zoom", "放大 / 还原当前窗格", "窗格与分屏", "panes", "mod+shift+enter", "", "normal", True),
+    KeybindingSpec("pane.focus.left", "向左切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowleft", "", "normal", True),
+    KeybindingSpec("pane.focus.right", "向右切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowright", "", "normal", True),
+    KeybindingSpec("pane.focus.up", "向上切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowup", "", "normal", True),
+    KeybindingSpec("pane.focus.down", "向下切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowdown", "", "normal", True),
+    KeybindingSpec("pane.balance", "自动均分所有分屏", "窗格与分屏", "panes", "ctrl+b>=", "ctrl+shift+b>=", "normal", True),
+    KeybindingSpec("pane.float", "将当前窗格切换为悬浮窗", "窗格与分屏", "panes", "alt+mod+enter", "", "normal", True),
+    KeybindingSpec("pane.float.minimize", "最小化当前悬浮窗为角落胶囊", "窗格与分屏", "panes", "alt+mod+m", "", "normal", True),
+    KeybindingSpec("pane.close", "关闭当前窗格", "窗格与分屏", "panes", "alt+w", "", "normal", True),
+    KeybindingSpec("pane.undo_close", "撤销关闭（恢复活进程）", "窗格与分屏", "panes", "mod+shift+t", "", "normal", True),
+    KeybindingSpec("mode.resize", "进入分屏比例调整模式 (Resize Mode)", "窗格与分屏", "panes", "ctrl+b>r", "ctrl+shift+b>r", "normal", True),
+    # Navigation History & Workspace (6)
+    KeybindingSpec("nav.back", "焦点历史后退", "导航与会话", "navigation", "alt+mod+[", "", "normal", True),
+    KeybindingSpec("nav.forward", "焦点历史前进", "导航与会话", "navigation", "alt+mod+]", "", "normal", True),
+    KeybindingSpec("workspace.prev", "上一个工作区", "导航与会话", "navigation", "mod+shift+[", "", "normal", True),
+    KeybindingSpec("workspace.next", "下一个工作区", "导航与会话", "navigation", "mod+shift+]", "", "normal", True),
+    KeybindingSpec("session.toggle_mode", "切换对话 / 终端视图", "导航与会话", "navigation", "mod+shift+m", "", "normal", False),
+    KeybindingSpec("session.mark_unread", "标记当前会话为未读", "导航与会话", "navigation", "alt+mod+u", "", "normal", True),
+    # Terminal UX (2)
+    KeybindingSpec("term.find", "在终端中搜索", "终端操作", "terminal", "mod+f", "", "normal", True),
+    KeybindingSpec("term.copy_mode", "切换 Vim Copy Mode", "终端操作", "terminal", "mod+shift+c", "", "normal", True),
+    # Leader Key Sequences (7)
+    KeybindingSpec("leader.new_split_right", "和弦：右侧分屏", "多键和弦 (Leader)", "leader", "ctrl+b>v", "ctrl+shift+b>v", "normal", True),
+    KeybindingSpec("leader.new_split_down", "和弦：下方分屏", "多键和弦 (Leader)", "leader", "ctrl+b>s", "ctrl+shift+b>s", "normal", True),
+    KeybindingSpec("leader.new_session", "和弦：新建会话", "多键和弦 (Leader)", "leader", "ctrl+b>c", "ctrl+shift+b>c", "normal", True),
+    KeybindingSpec("leader.zoom", "和弦：缩放窗格", "多键和弦 (Leader)", "leader", "ctrl+b>z", "ctrl+shift+b>z", "normal", True),
+    KeybindingSpec("leader.close", "和弦：关闭窗格", "多键和弦 (Leader)", "leader", "ctrl+b>x", "ctrl+shift+b>x", "normal", True),
+    KeybindingSpec("leader.activity", "和弦：Activity Mode", "多键和弦 (Leader)", "leader", "ctrl+b>a", "ctrl+shift+b>a", "normal", True),
+    KeybindingSpec("leader.float", "和弦：悬浮窗格", "多键和弦 (Leader)", "leader", "ctrl+b>f", "ctrl+shift+b>f", "normal", True),
+)
+
+RESIZE_KEY_MODE = KeyModeSpec(
+    id="resize",
+    label="RESIZE MODE",
+    exclusive=True,
+    once=False,
+    bindings=(
+        ("h", "pane.resize.left"),
+        ("arrowleft", "pane.resize.left"),
+        ("l", "pane.resize.right"),
+        ("arrowright", "pane.resize.right"),
+        ("k", "pane.resize.up"),
+        ("arrowup", "pane.resize.up"),
+        ("j", "pane.resize.down"),
+        ("arrowdown", "pane.resize.down"),
+        ("=", "pane.balance"),
+    ),
+)
+
+DEFAULT_KEY_MODES: tuple[KeyModeSpec, ...] = (RESIZE_KEY_MODE,)
+
+
 @dataclass
 class ActivityRecord:
     session_key: str
@@ -287,6 +499,112 @@ class ActivityRecord:
         return asdict(self)
 
 
+@dataclass(frozen=True)
+class KeybindingSpec:
+    id: str
+    label: str
+    category: str
+    category_id: str
+    default_binding: str
+    non_mac_default_binding: str = ""
+    mode: str = "normal"
+    allow_in_input: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class KeyModeSpec:
+    id: str
+    label: str
+    exclusive: bool = True
+    once: bool = False
+    bindings: tuple[tuple[str, str], ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "label": self.label,
+            "exclusive": self.exclusive,
+            "once": self.once,
+            "bindings": dict(self.bindings),
+        }
+
+
+DEFAULT_KEYBINDINGS: tuple[KeybindingSpec, ...] = (
+    # Palette & Navigation (8)
+    KeybindingSpec("palette.open", "命令面板", "命令与检索", "palette", "mod+k", "", "normal", True),
+    KeybindingSpec("palette.commands", "命令面板（全部命令）", "命令与检索", "palette", "mod+shift+p", "", "normal", True),
+    KeybindingSpec("palette.go_to_anything", "Go to Anything 快速跳转", "命令与检索", "palette", "mod+p", "", "normal", True),
+    KeybindingSpec("activity.toggle", "Activity Mode 跨机注意力面板", "命令与检索", "palette", "mod+.", "", "normal", True),
+    KeybindingSpec("shortcuts.toggle", "快捷键说明", "命令与检索", "palette", "mod+/", "", "normal", True),
+    KeybindingSpec("path.insert", "Path Browser 插入路径", "命令与检索", "palette", "ctrl+mod+i", "ctrl+alt+i", "normal", True),
+    KeybindingSpec("path.goto", "Path Browser 跳转目录", "命令与检索", "palette", "mod+shift+g", "", "normal", True),
+    KeybindingSpec("quicklook.open", "Quick Look 预览文件/链接", "命令与检索", "palette", "mod+y", "", "normal", False),
+    # Chrome & Layout (6)
+    KeybindingSpec("chrome.toggle_sidebar", "展开 / 折叠工作区栏", "界面与布局", "layout", "mod+b", "", "normal", True),
+    KeybindingSpec("chrome.cycle_dock", "切换工具栏 4 方位停靠", "界面与布局", "layout", "mod+shift+s", "", "normal", True),
+    KeybindingSpec("chrome.peek", "临时偷瞄隐藏的侧栏", "界面与布局", "layout", "alt+mod+t", "", "normal", True),
+    KeybindingSpec("chrome.peek_header", "临时偷瞄隐藏的窗格顶栏", "界面与布局", "layout", "alt+mod+shift+t", "", "normal", True),
+    KeybindingSpec("quick_terminal.toggle", "Global Quick Terminal", "界面与布局", "layout", "mod+`", "", "normal", True),
+    KeybindingSpec("hosts.open", "主机与隧道管理器", "界面与布局", "layout", "ctrl+b>h", "ctrl+shift+b>h", "normal", True),
+    # Pane Splitting & Focus (14)
+    KeybindingSpec("pane.split.right", "向右分屏", "窗格与分屏", "panes", "mod+d", "ctrl+shift+d", "normal", False),
+    KeybindingSpec("pane.split.down", "向下分屏", "窗格与分屏", "panes", "mod+shift+d", "ctrl+alt+d", "normal", False),
+    KeybindingSpec("pane.split.auto", "智能 Best-Fit 分屏", "窗格与分屏", "panes", "mod+enter", "", "normal", False),
+    KeybindingSpec("pane.zoom", "放大 / 还原当前窗格", "窗格与分屏", "panes", "mod+shift+enter", "", "normal", True),
+    KeybindingSpec("pane.focus.left", "向左切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowleft", "", "normal", True),
+    KeybindingSpec("pane.focus.right", "向右切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowright", "", "normal", True),
+    KeybindingSpec("pane.focus.up", "向上切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowup", "", "normal", True),
+    KeybindingSpec("pane.focus.down", "向下切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowdown", "", "normal", True),
+    KeybindingSpec("pane.balance", "自动均分所有分屏", "窗格与分屏", "panes", "ctrl+b>=", "ctrl+shift+b>=", "normal", True),
+    KeybindingSpec("pane.float", "将当前窗格切换为悬浮窗", "窗格与分屏", "panes", "alt+mod+enter", "", "normal", True),
+    KeybindingSpec("pane.float.minimize", "最小化当前悬浮窗为角落胶囊", "窗格与分屏", "panes", "alt+mod+m", "", "normal", True),
+    KeybindingSpec("pane.close", "关闭当前窗格", "窗格与分屏", "panes", "alt+w", "", "normal", True),
+    KeybindingSpec("pane.undo_close", "撤销关闭（恢复活进程）", "窗格与分屏", "panes", "mod+shift+t", "", "normal", True),
+    KeybindingSpec("mode.resize", "进入分屏比例调整模式 (Resize Mode)", "窗格与分屏", "panes", "ctrl+b>r", "ctrl+shift+b>r", "normal", True),
+    # Navigation History & Workspace (6)
+    KeybindingSpec("nav.back", "焦点历史后退", "导航与会话", "navigation", "alt+mod+[", "", "normal", True),
+    KeybindingSpec("nav.forward", "焦点历史前进", "导航与会话", "navigation", "alt+mod+]", "", "normal", True),
+    KeybindingSpec("workspace.prev", "上一个工作区", "导航与会话", "navigation", "mod+shift+[", "", "normal", True),
+    KeybindingSpec("workspace.next", "下一个工作区", "导航与会话", "navigation", "mod+shift+]", "", "normal", True),
+    KeybindingSpec("session.toggle_mode", "切换对话 / 终端视图", "导航与会话", "navigation", "mod+shift+m", "", "normal", False),
+    KeybindingSpec("session.mark_unread", "标记当前会话为未读", "导航与会话", "navigation", "alt+mod+u", "", "normal", True),
+    # Terminal UX (2)
+    KeybindingSpec("term.find", "在终端中搜索", "终端操作", "terminal", "mod+f", "", "normal", True),
+    KeybindingSpec("term.copy_mode", "切换 Vim Copy Mode", "终端操作", "terminal", "mod+shift+c", "", "normal", True),
+    # Leader Key Sequences (7)
+    KeybindingSpec("leader.new_split_right", "和弦：右侧分屏", "多键和弦 (Leader)", "leader", "ctrl+b>v", "ctrl+shift+b>v", "normal", True),
+    KeybindingSpec("leader.new_split_down", "和弦：下方分屏", "多键和弦 (Leader)", "leader", "ctrl+b>s", "ctrl+shift+b>s", "normal", True),
+    KeybindingSpec("leader.new_session", "和弦：新建会话", "多键和弦 (Leader)", "leader", "ctrl+b>c", "ctrl+shift+b>c", "normal", True),
+    KeybindingSpec("leader.zoom", "和弦：缩放窗格", "多键和弦 (Leader)", "leader", "ctrl+b>z", "ctrl+shift+b>z", "normal", True),
+    KeybindingSpec("leader.close", "和弦：关闭窗格", "多键和弦 (Leader)", "leader", "ctrl+b>x", "ctrl+shift+b>x", "normal", True),
+    KeybindingSpec("leader.activity", "和弦：Activity Mode", "多键和弦 (Leader)", "leader", "ctrl+b>a", "ctrl+shift+b>a", "normal", True),
+    KeybindingSpec("leader.float", "和弦：悬浮窗格", "多键和弦 (Leader)", "leader", "ctrl+b>f", "ctrl+shift+b>f", "normal", True),
+)
+
+RESIZE_KEY_MODE = KeyModeSpec(
+    id="resize",
+    label="RESIZE MODE",
+    exclusive=True,
+    once=False,
+    bindings=(
+        ("h", "pane.resize.left"),
+        ("arrowleft", "pane.resize.left"),
+        ("l", "pane.resize.right"),
+        ("arrowright", "pane.resize.right"),
+        ("k", "pane.resize.up"),
+        ("arrowup", "pane.resize.up"),
+        ("j", "pane.resize.down"),
+        ("arrowdown", "pane.resize.down"),
+        ("=", "pane.balance"),
+    ),
+)
+
+DEFAULT_KEY_MODES: tuple[KeyModeSpec, ...] = (RESIZE_KEY_MODE,)
+
+
 @dataclass
 class UndoableEntry:
     undo_id: str
@@ -304,6 +622,112 @@ class UndoableEntry:
         return asdict(self)
 
 
+@dataclass(frozen=True)
+class KeybindingSpec:
+    id: str
+    label: str
+    category: str
+    category_id: str
+    default_binding: str
+    non_mac_default_binding: str = ""
+    mode: str = "normal"
+    allow_in_input: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class KeyModeSpec:
+    id: str
+    label: str
+    exclusive: bool = True
+    once: bool = False
+    bindings: tuple[tuple[str, str], ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "label": self.label,
+            "exclusive": self.exclusive,
+            "once": self.once,
+            "bindings": dict(self.bindings),
+        }
+
+
+DEFAULT_KEYBINDINGS: tuple[KeybindingSpec, ...] = (
+    # Palette & Navigation (8)
+    KeybindingSpec("palette.open", "命令面板", "命令与检索", "palette", "mod+k", "", "normal", True),
+    KeybindingSpec("palette.commands", "命令面板（全部命令）", "命令与检索", "palette", "mod+shift+p", "", "normal", True),
+    KeybindingSpec("palette.go_to_anything", "Go to Anything 快速跳转", "命令与检索", "palette", "mod+p", "", "normal", True),
+    KeybindingSpec("activity.toggle", "Activity Mode 跨机注意力面板", "命令与检索", "palette", "mod+.", "", "normal", True),
+    KeybindingSpec("shortcuts.toggle", "快捷键说明", "命令与检索", "palette", "mod+/", "", "normal", True),
+    KeybindingSpec("path.insert", "Path Browser 插入路径", "命令与检索", "palette", "ctrl+mod+i", "ctrl+alt+i", "normal", True),
+    KeybindingSpec("path.goto", "Path Browser 跳转目录", "命令与检索", "palette", "mod+shift+g", "", "normal", True),
+    KeybindingSpec("quicklook.open", "Quick Look 预览文件/链接", "命令与检索", "palette", "mod+y", "", "normal", False),
+    # Chrome & Layout (6)
+    KeybindingSpec("chrome.toggle_sidebar", "展开 / 折叠工作区栏", "界面与布局", "layout", "mod+b", "", "normal", True),
+    KeybindingSpec("chrome.cycle_dock", "切换工具栏 4 方位停靠", "界面与布局", "layout", "mod+shift+s", "", "normal", True),
+    KeybindingSpec("chrome.peek", "临时偷瞄隐藏的侧栏", "界面与布局", "layout", "alt+mod+t", "", "normal", True),
+    KeybindingSpec("chrome.peek_header", "临时偷瞄隐藏的窗格顶栏", "界面与布局", "layout", "alt+mod+shift+t", "", "normal", True),
+    KeybindingSpec("quick_terminal.toggle", "Global Quick Terminal", "界面与布局", "layout", "mod+`", "", "normal", True),
+    KeybindingSpec("hosts.open", "主机与隧道管理器", "界面与布局", "layout", "ctrl+b>h", "ctrl+shift+b>h", "normal", True),
+    # Pane Splitting & Focus (14)
+    KeybindingSpec("pane.split.right", "向右分屏", "窗格与分屏", "panes", "mod+d", "ctrl+shift+d", "normal", False),
+    KeybindingSpec("pane.split.down", "向下分屏", "窗格与分屏", "panes", "mod+shift+d", "ctrl+alt+d", "normal", False),
+    KeybindingSpec("pane.split.auto", "智能 Best-Fit 分屏", "窗格与分屏", "panes", "mod+enter", "", "normal", False),
+    KeybindingSpec("pane.zoom", "放大 / 还原当前窗格", "窗格与分屏", "panes", "mod+shift+enter", "", "normal", True),
+    KeybindingSpec("pane.focus.left", "向左切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowleft", "", "normal", True),
+    KeybindingSpec("pane.focus.right", "向右切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowright", "", "normal", True),
+    KeybindingSpec("pane.focus.up", "向上切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowup", "", "normal", True),
+    KeybindingSpec("pane.focus.down", "向下切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowdown", "", "normal", True),
+    KeybindingSpec("pane.balance", "自动均分所有分屏", "窗格与分屏", "panes", "ctrl+b>=", "ctrl+shift+b>=", "normal", True),
+    KeybindingSpec("pane.float", "将当前窗格切换为悬浮窗", "窗格与分屏", "panes", "alt+mod+enter", "", "normal", True),
+    KeybindingSpec("pane.float.minimize", "最小化当前悬浮窗为角落胶囊", "窗格与分屏", "panes", "alt+mod+m", "", "normal", True),
+    KeybindingSpec("pane.close", "关闭当前窗格", "窗格与分屏", "panes", "alt+w", "", "normal", True),
+    KeybindingSpec("pane.undo_close", "撤销关闭（恢复活进程）", "窗格与分屏", "panes", "mod+shift+t", "", "normal", True),
+    KeybindingSpec("mode.resize", "进入分屏比例调整模式 (Resize Mode)", "窗格与分屏", "panes", "ctrl+b>r", "ctrl+shift+b>r", "normal", True),
+    # Navigation History & Workspace (6)
+    KeybindingSpec("nav.back", "焦点历史后退", "导航与会话", "navigation", "alt+mod+[", "", "normal", True),
+    KeybindingSpec("nav.forward", "焦点历史前进", "导航与会话", "navigation", "alt+mod+]", "", "normal", True),
+    KeybindingSpec("workspace.prev", "上一个工作区", "导航与会话", "navigation", "mod+shift+[", "", "normal", True),
+    KeybindingSpec("workspace.next", "下一个工作区", "导航与会话", "navigation", "mod+shift+]", "", "normal", True),
+    KeybindingSpec("session.toggle_mode", "切换对话 / 终端视图", "导航与会话", "navigation", "mod+shift+m", "", "normal", False),
+    KeybindingSpec("session.mark_unread", "标记当前会话为未读", "导航与会话", "navigation", "alt+mod+u", "", "normal", True),
+    # Terminal UX (2)
+    KeybindingSpec("term.find", "在终端中搜索", "终端操作", "terminal", "mod+f", "", "normal", True),
+    KeybindingSpec("term.copy_mode", "切换 Vim Copy Mode", "终端操作", "terminal", "mod+shift+c", "", "normal", True),
+    # Leader Key Sequences (7)
+    KeybindingSpec("leader.new_split_right", "和弦：右侧分屏", "多键和弦 (Leader)", "leader", "ctrl+b>v", "ctrl+shift+b>v", "normal", True),
+    KeybindingSpec("leader.new_split_down", "和弦：下方分屏", "多键和弦 (Leader)", "leader", "ctrl+b>s", "ctrl+shift+b>s", "normal", True),
+    KeybindingSpec("leader.new_session", "和弦：新建会话", "多键和弦 (Leader)", "leader", "ctrl+b>c", "ctrl+shift+b>c", "normal", True),
+    KeybindingSpec("leader.zoom", "和弦：缩放窗格", "多键和弦 (Leader)", "leader", "ctrl+b>z", "ctrl+shift+b>z", "normal", True),
+    KeybindingSpec("leader.close", "和弦：关闭窗格", "多键和弦 (Leader)", "leader", "ctrl+b>x", "ctrl+shift+b>x", "normal", True),
+    KeybindingSpec("leader.activity", "和弦：Activity Mode", "多键和弦 (Leader)", "leader", "ctrl+b>a", "ctrl+shift+b>a", "normal", True),
+    KeybindingSpec("leader.float", "和弦：悬浮窗格", "多键和弦 (Leader)", "leader", "ctrl+b>f", "ctrl+shift+b>f", "normal", True),
+)
+
+RESIZE_KEY_MODE = KeyModeSpec(
+    id="resize",
+    label="RESIZE MODE",
+    exclusive=True,
+    once=False,
+    bindings=(
+        ("h", "pane.resize.left"),
+        ("arrowleft", "pane.resize.left"),
+        ("l", "pane.resize.right"),
+        ("arrowright", "pane.resize.right"),
+        ("k", "pane.resize.up"),
+        ("arrowup", "pane.resize.up"),
+        ("j", "pane.resize.down"),
+        ("arrowdown", "pane.resize.down"),
+        ("=", "pane.balance"),
+    ),
+)
+
+DEFAULT_KEY_MODES: tuple[KeyModeSpec, ...] = (RESIZE_KEY_MODE,)
+
+
 @dataclass
 class WorkspaceLayoutSync:
     profile: str = "default"
@@ -316,6 +740,112 @@ class WorkspaceLayoutSync:
         return asdict(self)
 
 
+@dataclass(frozen=True)
+class KeybindingSpec:
+    id: str
+    label: str
+    category: str
+    category_id: str
+    default_binding: str
+    non_mac_default_binding: str = ""
+    mode: str = "normal"
+    allow_in_input: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class KeyModeSpec:
+    id: str
+    label: str
+    exclusive: bool = True
+    once: bool = False
+    bindings: tuple[tuple[str, str], ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "label": self.label,
+            "exclusive": self.exclusive,
+            "once": self.once,
+            "bindings": dict(self.bindings),
+        }
+
+
+DEFAULT_KEYBINDINGS: tuple[KeybindingSpec, ...] = (
+    # Palette & Navigation (8)
+    KeybindingSpec("palette.open", "命令面板", "命令与检索", "palette", "mod+k", "", "normal", True),
+    KeybindingSpec("palette.commands", "命令面板（全部命令）", "命令与检索", "palette", "mod+shift+p", "", "normal", True),
+    KeybindingSpec("palette.go_to_anything", "Go to Anything 快速跳转", "命令与检索", "palette", "mod+p", "", "normal", True),
+    KeybindingSpec("activity.toggle", "Activity Mode 跨机注意力面板", "命令与检索", "palette", "mod+.", "", "normal", True),
+    KeybindingSpec("shortcuts.toggle", "快捷键说明", "命令与检索", "palette", "mod+/", "", "normal", True),
+    KeybindingSpec("path.insert", "Path Browser 插入路径", "命令与检索", "palette", "ctrl+mod+i", "ctrl+alt+i", "normal", True),
+    KeybindingSpec("path.goto", "Path Browser 跳转目录", "命令与检索", "palette", "mod+shift+g", "", "normal", True),
+    KeybindingSpec("quicklook.open", "Quick Look 预览文件/链接", "命令与检索", "palette", "mod+y", "", "normal", False),
+    # Chrome & Layout (6)
+    KeybindingSpec("chrome.toggle_sidebar", "展开 / 折叠工作区栏", "界面与布局", "layout", "mod+b", "", "normal", True),
+    KeybindingSpec("chrome.cycle_dock", "切换工具栏 4 方位停靠", "界面与布局", "layout", "mod+shift+s", "", "normal", True),
+    KeybindingSpec("chrome.peek", "临时偷瞄隐藏的侧栏", "界面与布局", "layout", "alt+mod+t", "", "normal", True),
+    KeybindingSpec("chrome.peek_header", "临时偷瞄隐藏的窗格顶栏", "界面与布局", "layout", "alt+mod+shift+t", "", "normal", True),
+    KeybindingSpec("quick_terminal.toggle", "Global Quick Terminal", "界面与布局", "layout", "mod+`", "", "normal", True),
+    KeybindingSpec("hosts.open", "主机与隧道管理器", "界面与布局", "layout", "ctrl+b>h", "ctrl+shift+b>h", "normal", True),
+    # Pane Splitting & Focus (14)
+    KeybindingSpec("pane.split.right", "向右分屏", "窗格与分屏", "panes", "mod+d", "ctrl+shift+d", "normal", False),
+    KeybindingSpec("pane.split.down", "向下分屏", "窗格与分屏", "panes", "mod+shift+d", "ctrl+alt+d", "normal", False),
+    KeybindingSpec("pane.split.auto", "智能 Best-Fit 分屏", "窗格与分屏", "panes", "mod+enter", "", "normal", False),
+    KeybindingSpec("pane.zoom", "放大 / 还原当前窗格", "窗格与分屏", "panes", "mod+shift+enter", "", "normal", True),
+    KeybindingSpec("pane.focus.left", "向左切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowleft", "", "normal", True),
+    KeybindingSpec("pane.focus.right", "向右切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowright", "", "normal", True),
+    KeybindingSpec("pane.focus.up", "向上切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowup", "", "normal", True),
+    KeybindingSpec("pane.focus.down", "向下切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowdown", "", "normal", True),
+    KeybindingSpec("pane.balance", "自动均分所有分屏", "窗格与分屏", "panes", "ctrl+b>=", "ctrl+shift+b>=", "normal", True),
+    KeybindingSpec("pane.float", "将当前窗格切换为悬浮窗", "窗格与分屏", "panes", "alt+mod+enter", "", "normal", True),
+    KeybindingSpec("pane.float.minimize", "最小化当前悬浮窗为角落胶囊", "窗格与分屏", "panes", "alt+mod+m", "", "normal", True),
+    KeybindingSpec("pane.close", "关闭当前窗格", "窗格与分屏", "panes", "alt+w", "", "normal", True),
+    KeybindingSpec("pane.undo_close", "撤销关闭（恢复活进程）", "窗格与分屏", "panes", "mod+shift+t", "", "normal", True),
+    KeybindingSpec("mode.resize", "进入分屏比例调整模式 (Resize Mode)", "窗格与分屏", "panes", "ctrl+b>r", "ctrl+shift+b>r", "normal", True),
+    # Navigation History & Workspace (6)
+    KeybindingSpec("nav.back", "焦点历史后退", "导航与会话", "navigation", "alt+mod+[", "", "normal", True),
+    KeybindingSpec("nav.forward", "焦点历史前进", "导航与会话", "navigation", "alt+mod+]", "", "normal", True),
+    KeybindingSpec("workspace.prev", "上一个工作区", "导航与会话", "navigation", "mod+shift+[", "", "normal", True),
+    KeybindingSpec("workspace.next", "下一个工作区", "导航与会话", "navigation", "mod+shift+]", "", "normal", True),
+    KeybindingSpec("session.toggle_mode", "切换对话 / 终端视图", "导航与会话", "navigation", "mod+shift+m", "", "normal", False),
+    KeybindingSpec("session.mark_unread", "标记当前会话为未读", "导航与会话", "navigation", "alt+mod+u", "", "normal", True),
+    # Terminal UX (2)
+    KeybindingSpec("term.find", "在终端中搜索", "终端操作", "terminal", "mod+f", "", "normal", True),
+    KeybindingSpec("term.copy_mode", "切换 Vim Copy Mode", "终端操作", "terminal", "mod+shift+c", "", "normal", True),
+    # Leader Key Sequences (7)
+    KeybindingSpec("leader.new_split_right", "和弦：右侧分屏", "多键和弦 (Leader)", "leader", "ctrl+b>v", "ctrl+shift+b>v", "normal", True),
+    KeybindingSpec("leader.new_split_down", "和弦：下方分屏", "多键和弦 (Leader)", "leader", "ctrl+b>s", "ctrl+shift+b>s", "normal", True),
+    KeybindingSpec("leader.new_session", "和弦：新建会话", "多键和弦 (Leader)", "leader", "ctrl+b>c", "ctrl+shift+b>c", "normal", True),
+    KeybindingSpec("leader.zoom", "和弦：缩放窗格", "多键和弦 (Leader)", "leader", "ctrl+b>z", "ctrl+shift+b>z", "normal", True),
+    KeybindingSpec("leader.close", "和弦：关闭窗格", "多键和弦 (Leader)", "leader", "ctrl+b>x", "ctrl+shift+b>x", "normal", True),
+    KeybindingSpec("leader.activity", "和弦：Activity Mode", "多键和弦 (Leader)", "leader", "ctrl+b>a", "ctrl+shift+b>a", "normal", True),
+    KeybindingSpec("leader.float", "和弦：悬浮窗格", "多键和弦 (Leader)", "leader", "ctrl+b>f", "ctrl+shift+b>f", "normal", True),
+)
+
+RESIZE_KEY_MODE = KeyModeSpec(
+    id="resize",
+    label="RESIZE MODE",
+    exclusive=True,
+    once=False,
+    bindings=(
+        ("h", "pane.resize.left"),
+        ("arrowleft", "pane.resize.left"),
+        ("l", "pane.resize.right"),
+        ("arrowright", "pane.resize.right"),
+        ("k", "pane.resize.up"),
+        ("arrowup", "pane.resize.up"),
+        ("j", "pane.resize.down"),
+        ("arrowdown", "pane.resize.down"),
+        ("=", "pane.balance"),
+    ),
+)
+
+DEFAULT_KEY_MODES: tuple[KeyModeSpec, ...] = (RESIZE_KEY_MODE,)
+
+
 @dataclass
 class UiPromptOption:
     value: str
@@ -324,6 +854,112 @@ class UiPromptOption:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass(frozen=True)
+class KeybindingSpec:
+    id: str
+    label: str
+    category: str
+    category_id: str
+    default_binding: str
+    non_mac_default_binding: str = ""
+    mode: str = "normal"
+    allow_in_input: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class KeyModeSpec:
+    id: str
+    label: str
+    exclusive: bool = True
+    once: bool = False
+    bindings: tuple[tuple[str, str], ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "label": self.label,
+            "exclusive": self.exclusive,
+            "once": self.once,
+            "bindings": dict(self.bindings),
+        }
+
+
+DEFAULT_KEYBINDINGS: tuple[KeybindingSpec, ...] = (
+    # Palette & Navigation (8)
+    KeybindingSpec("palette.open", "命令面板", "命令与检索", "palette", "mod+k", "", "normal", True),
+    KeybindingSpec("palette.commands", "命令面板（全部命令）", "命令与检索", "palette", "mod+shift+p", "", "normal", True),
+    KeybindingSpec("palette.go_to_anything", "Go to Anything 快速跳转", "命令与检索", "palette", "mod+p", "", "normal", True),
+    KeybindingSpec("activity.toggle", "Activity Mode 跨机注意力面板", "命令与检索", "palette", "mod+.", "", "normal", True),
+    KeybindingSpec("shortcuts.toggle", "快捷键说明", "命令与检索", "palette", "mod+/", "", "normal", True),
+    KeybindingSpec("path.insert", "Path Browser 插入路径", "命令与检索", "palette", "ctrl+mod+i", "ctrl+alt+i", "normal", True),
+    KeybindingSpec("path.goto", "Path Browser 跳转目录", "命令与检索", "palette", "mod+shift+g", "", "normal", True),
+    KeybindingSpec("quicklook.open", "Quick Look 预览文件/链接", "命令与检索", "palette", "mod+y", "", "normal", False),
+    # Chrome & Layout (6)
+    KeybindingSpec("chrome.toggle_sidebar", "展开 / 折叠工作区栏", "界面与布局", "layout", "mod+b", "", "normal", True),
+    KeybindingSpec("chrome.cycle_dock", "切换工具栏 4 方位停靠", "界面与布局", "layout", "mod+shift+s", "", "normal", True),
+    KeybindingSpec("chrome.peek", "临时偷瞄隐藏的侧栏", "界面与布局", "layout", "alt+mod+t", "", "normal", True),
+    KeybindingSpec("chrome.peek_header", "临时偷瞄隐藏的窗格顶栏", "界面与布局", "layout", "alt+mod+shift+t", "", "normal", True),
+    KeybindingSpec("quick_terminal.toggle", "Global Quick Terminal", "界面与布局", "layout", "mod+`", "", "normal", True),
+    KeybindingSpec("hosts.open", "主机与隧道管理器", "界面与布局", "layout", "ctrl+b>h", "ctrl+shift+b>h", "normal", True),
+    # Pane Splitting & Focus (14)
+    KeybindingSpec("pane.split.right", "向右分屏", "窗格与分屏", "panes", "mod+d", "ctrl+shift+d", "normal", False),
+    KeybindingSpec("pane.split.down", "向下分屏", "窗格与分屏", "panes", "mod+shift+d", "ctrl+alt+d", "normal", False),
+    KeybindingSpec("pane.split.auto", "智能 Best-Fit 分屏", "窗格与分屏", "panes", "mod+enter", "", "normal", False),
+    KeybindingSpec("pane.zoom", "放大 / 还原当前窗格", "窗格与分屏", "panes", "mod+shift+enter", "", "normal", True),
+    KeybindingSpec("pane.focus.left", "向左切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowleft", "", "normal", True),
+    KeybindingSpec("pane.focus.right", "向右切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowright", "", "normal", True),
+    KeybindingSpec("pane.focus.up", "向上切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowup", "", "normal", True),
+    KeybindingSpec("pane.focus.down", "向下切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowdown", "", "normal", True),
+    KeybindingSpec("pane.balance", "自动均分所有分屏", "窗格与分屏", "panes", "ctrl+b>=", "ctrl+shift+b>=", "normal", True),
+    KeybindingSpec("pane.float", "将当前窗格切换为悬浮窗", "窗格与分屏", "panes", "alt+mod+enter", "", "normal", True),
+    KeybindingSpec("pane.float.minimize", "最小化当前悬浮窗为角落胶囊", "窗格与分屏", "panes", "alt+mod+m", "", "normal", True),
+    KeybindingSpec("pane.close", "关闭当前窗格", "窗格与分屏", "panes", "alt+w", "", "normal", True),
+    KeybindingSpec("pane.undo_close", "撤销关闭（恢复活进程）", "窗格与分屏", "panes", "mod+shift+t", "", "normal", True),
+    KeybindingSpec("mode.resize", "进入分屏比例调整模式 (Resize Mode)", "窗格与分屏", "panes", "ctrl+b>r", "ctrl+shift+b>r", "normal", True),
+    # Navigation History & Workspace (6)
+    KeybindingSpec("nav.back", "焦点历史后退", "导航与会话", "navigation", "alt+mod+[", "", "normal", True),
+    KeybindingSpec("nav.forward", "焦点历史前进", "导航与会话", "navigation", "alt+mod+]", "", "normal", True),
+    KeybindingSpec("workspace.prev", "上一个工作区", "导航与会话", "navigation", "mod+shift+[", "", "normal", True),
+    KeybindingSpec("workspace.next", "下一个工作区", "导航与会话", "navigation", "mod+shift+]", "", "normal", True),
+    KeybindingSpec("session.toggle_mode", "切换对话 / 终端视图", "导航与会话", "navigation", "mod+shift+m", "", "normal", False),
+    KeybindingSpec("session.mark_unread", "标记当前会话为未读", "导航与会话", "navigation", "alt+mod+u", "", "normal", True),
+    # Terminal UX (2)
+    KeybindingSpec("term.find", "在终端中搜索", "终端操作", "terminal", "mod+f", "", "normal", True),
+    KeybindingSpec("term.copy_mode", "切换 Vim Copy Mode", "终端操作", "terminal", "mod+shift+c", "", "normal", True),
+    # Leader Key Sequences (7)
+    KeybindingSpec("leader.new_split_right", "和弦：右侧分屏", "多键和弦 (Leader)", "leader", "ctrl+b>v", "ctrl+shift+b>v", "normal", True),
+    KeybindingSpec("leader.new_split_down", "和弦：下方分屏", "多键和弦 (Leader)", "leader", "ctrl+b>s", "ctrl+shift+b>s", "normal", True),
+    KeybindingSpec("leader.new_session", "和弦：新建会话", "多键和弦 (Leader)", "leader", "ctrl+b>c", "ctrl+shift+b>c", "normal", True),
+    KeybindingSpec("leader.zoom", "和弦：缩放窗格", "多键和弦 (Leader)", "leader", "ctrl+b>z", "ctrl+shift+b>z", "normal", True),
+    KeybindingSpec("leader.close", "和弦：关闭窗格", "多键和弦 (Leader)", "leader", "ctrl+b>x", "ctrl+shift+b>x", "normal", True),
+    KeybindingSpec("leader.activity", "和弦：Activity Mode", "多键和弦 (Leader)", "leader", "ctrl+b>a", "ctrl+shift+b>a", "normal", True),
+    KeybindingSpec("leader.float", "和弦：悬浮窗格", "多键和弦 (Leader)", "leader", "ctrl+b>f", "ctrl+shift+b>f", "normal", True),
+)
+
+RESIZE_KEY_MODE = KeyModeSpec(
+    id="resize",
+    label="RESIZE MODE",
+    exclusive=True,
+    once=False,
+    bindings=(
+        ("h", "pane.resize.left"),
+        ("arrowleft", "pane.resize.left"),
+        ("l", "pane.resize.right"),
+        ("arrowright", "pane.resize.right"),
+        ("k", "pane.resize.up"),
+        ("arrowup", "pane.resize.up"),
+        ("j", "pane.resize.down"),
+        ("arrowdown", "pane.resize.down"),
+        ("=", "pane.balance"),
+    ),
+)
+
+DEFAULT_KEY_MODES: tuple[KeyModeSpec, ...] = (RESIZE_KEY_MODE,)
 
 
 @dataclass
@@ -368,6 +1004,112 @@ class TunnelSpec:
 
 
 @dataclass(frozen=True)
+class KeybindingSpec:
+    id: str
+    label: str
+    category: str
+    category_id: str
+    default_binding: str
+    non_mac_default_binding: str = ""
+    mode: str = "normal"
+    allow_in_input: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class KeyModeSpec:
+    id: str
+    label: str
+    exclusive: bool = True
+    once: bool = False
+    bindings: tuple[tuple[str, str], ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "label": self.label,
+            "exclusive": self.exclusive,
+            "once": self.once,
+            "bindings": dict(self.bindings),
+        }
+
+
+DEFAULT_KEYBINDINGS: tuple[KeybindingSpec, ...] = (
+    # Palette & Navigation (8)
+    KeybindingSpec("palette.open", "命令面板", "命令与检索", "palette", "mod+k", "", "normal", True),
+    KeybindingSpec("palette.commands", "命令面板（全部命令）", "命令与检索", "palette", "mod+shift+p", "", "normal", True),
+    KeybindingSpec("palette.go_to_anything", "Go to Anything 快速跳转", "命令与检索", "palette", "mod+p", "", "normal", True),
+    KeybindingSpec("activity.toggle", "Activity Mode 跨机注意力面板", "命令与检索", "palette", "mod+.", "", "normal", True),
+    KeybindingSpec("shortcuts.toggle", "快捷键说明", "命令与检索", "palette", "mod+/", "", "normal", True),
+    KeybindingSpec("path.insert", "Path Browser 插入路径", "命令与检索", "palette", "ctrl+mod+i", "ctrl+alt+i", "normal", True),
+    KeybindingSpec("path.goto", "Path Browser 跳转目录", "命令与检索", "palette", "mod+shift+g", "", "normal", True),
+    KeybindingSpec("quicklook.open", "Quick Look 预览文件/链接", "命令与检索", "palette", "mod+y", "", "normal", False),
+    # Chrome & Layout (6)
+    KeybindingSpec("chrome.toggle_sidebar", "展开 / 折叠工作区栏", "界面与布局", "layout", "mod+b", "", "normal", True),
+    KeybindingSpec("chrome.cycle_dock", "切换工具栏 4 方位停靠", "界面与布局", "layout", "mod+shift+s", "", "normal", True),
+    KeybindingSpec("chrome.peek", "临时偷瞄隐藏的侧栏", "界面与布局", "layout", "alt+mod+t", "", "normal", True),
+    KeybindingSpec("chrome.peek_header", "临时偷瞄隐藏的窗格顶栏", "界面与布局", "layout", "alt+mod+shift+t", "", "normal", True),
+    KeybindingSpec("quick_terminal.toggle", "Global Quick Terminal", "界面与布局", "layout", "mod+`", "", "normal", True),
+    KeybindingSpec("hosts.open", "主机与隧道管理器", "界面与布局", "layout", "ctrl+b>h", "ctrl+shift+b>h", "normal", True),
+    # Pane Splitting & Focus (14)
+    KeybindingSpec("pane.split.right", "向右分屏", "窗格与分屏", "panes", "mod+d", "ctrl+shift+d", "normal", False),
+    KeybindingSpec("pane.split.down", "向下分屏", "窗格与分屏", "panes", "mod+shift+d", "ctrl+alt+d", "normal", False),
+    KeybindingSpec("pane.split.auto", "智能 Best-Fit 分屏", "窗格与分屏", "panes", "mod+enter", "", "normal", False),
+    KeybindingSpec("pane.zoom", "放大 / 还原当前窗格", "窗格与分屏", "panes", "mod+shift+enter", "", "normal", True),
+    KeybindingSpec("pane.focus.left", "向左切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowleft", "", "normal", True),
+    KeybindingSpec("pane.focus.right", "向右切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowright", "", "normal", True),
+    KeybindingSpec("pane.focus.up", "向上切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowup", "", "normal", True),
+    KeybindingSpec("pane.focus.down", "向下切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowdown", "", "normal", True),
+    KeybindingSpec("pane.balance", "自动均分所有分屏", "窗格与分屏", "panes", "ctrl+b>=", "ctrl+shift+b>=", "normal", True),
+    KeybindingSpec("pane.float", "将当前窗格切换为悬浮窗", "窗格与分屏", "panes", "alt+mod+enter", "", "normal", True),
+    KeybindingSpec("pane.float.minimize", "最小化当前悬浮窗为角落胶囊", "窗格与分屏", "panes", "alt+mod+m", "", "normal", True),
+    KeybindingSpec("pane.close", "关闭当前窗格", "窗格与分屏", "panes", "alt+w", "", "normal", True),
+    KeybindingSpec("pane.undo_close", "撤销关闭（恢复活进程）", "窗格与分屏", "panes", "mod+shift+t", "", "normal", True),
+    KeybindingSpec("mode.resize", "进入分屏比例调整模式 (Resize Mode)", "窗格与分屏", "panes", "ctrl+b>r", "ctrl+shift+b>r", "normal", True),
+    # Navigation History & Workspace (6)
+    KeybindingSpec("nav.back", "焦点历史后退", "导航与会话", "navigation", "alt+mod+[", "", "normal", True),
+    KeybindingSpec("nav.forward", "焦点历史前进", "导航与会话", "navigation", "alt+mod+]", "", "normal", True),
+    KeybindingSpec("workspace.prev", "上一个工作区", "导航与会话", "navigation", "mod+shift+[", "", "normal", True),
+    KeybindingSpec("workspace.next", "下一个工作区", "导航与会话", "navigation", "mod+shift+]", "", "normal", True),
+    KeybindingSpec("session.toggle_mode", "切换对话 / 终端视图", "导航与会话", "navigation", "mod+shift+m", "", "normal", False),
+    KeybindingSpec("session.mark_unread", "标记当前会话为未读", "导航与会话", "navigation", "alt+mod+u", "", "normal", True),
+    # Terminal UX (2)
+    KeybindingSpec("term.find", "在终端中搜索", "终端操作", "terminal", "mod+f", "", "normal", True),
+    KeybindingSpec("term.copy_mode", "切换 Vim Copy Mode", "终端操作", "terminal", "mod+shift+c", "", "normal", True),
+    # Leader Key Sequences (7)
+    KeybindingSpec("leader.new_split_right", "和弦：右侧分屏", "多键和弦 (Leader)", "leader", "ctrl+b>v", "ctrl+shift+b>v", "normal", True),
+    KeybindingSpec("leader.new_split_down", "和弦：下方分屏", "多键和弦 (Leader)", "leader", "ctrl+b>s", "ctrl+shift+b>s", "normal", True),
+    KeybindingSpec("leader.new_session", "和弦：新建会话", "多键和弦 (Leader)", "leader", "ctrl+b>c", "ctrl+shift+b>c", "normal", True),
+    KeybindingSpec("leader.zoom", "和弦：缩放窗格", "多键和弦 (Leader)", "leader", "ctrl+b>z", "ctrl+shift+b>z", "normal", True),
+    KeybindingSpec("leader.close", "和弦：关闭窗格", "多键和弦 (Leader)", "leader", "ctrl+b>x", "ctrl+shift+b>x", "normal", True),
+    KeybindingSpec("leader.activity", "和弦：Activity Mode", "多键和弦 (Leader)", "leader", "ctrl+b>a", "ctrl+shift+b>a", "normal", True),
+    KeybindingSpec("leader.float", "和弦：悬浮窗格", "多键和弦 (Leader)", "leader", "ctrl+b>f", "ctrl+shift+b>f", "normal", True),
+)
+
+RESIZE_KEY_MODE = KeyModeSpec(
+    id="resize",
+    label="RESIZE MODE",
+    exclusive=True,
+    once=False,
+    bindings=(
+        ("h", "pane.resize.left"),
+        ("arrowleft", "pane.resize.left"),
+        ("l", "pane.resize.right"),
+        ("arrowright", "pane.resize.right"),
+        ("k", "pane.resize.up"),
+        ("arrowup", "pane.resize.up"),
+        ("j", "pane.resize.down"),
+        ("arrowdown", "pane.resize.down"),
+        ("=", "pane.balance"),
+    ),
+)
+
+DEFAULT_KEY_MODES: tuple[KeyModeSpec, ...] = (RESIZE_KEY_MODE,)
+
+
+@dataclass(frozen=True)
 class CapabilitiesManifest:
     protocol_version: int = PROTOCOL_VERSION
     providers: dict[str, ProviderCapabilities] = field(default_factory=dict)
@@ -399,6 +1141,112 @@ class CommandReceipt:
         return asdict(self)
 
 
+@dataclass(frozen=True)
+class KeybindingSpec:
+    id: str
+    label: str
+    category: str
+    category_id: str
+    default_binding: str
+    non_mac_default_binding: str = ""
+    mode: str = "normal"
+    allow_in_input: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class KeyModeSpec:
+    id: str
+    label: str
+    exclusive: bool = True
+    once: bool = False
+    bindings: tuple[tuple[str, str], ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "label": self.label,
+            "exclusive": self.exclusive,
+            "once": self.once,
+            "bindings": dict(self.bindings),
+        }
+
+
+DEFAULT_KEYBINDINGS: tuple[KeybindingSpec, ...] = (
+    # Palette & Navigation (8)
+    KeybindingSpec("palette.open", "命令面板", "命令与检索", "palette", "mod+k", "", "normal", True),
+    KeybindingSpec("palette.commands", "命令面板（全部命令）", "命令与检索", "palette", "mod+shift+p", "", "normal", True),
+    KeybindingSpec("palette.go_to_anything", "Go to Anything 快速跳转", "命令与检索", "palette", "mod+p", "", "normal", True),
+    KeybindingSpec("activity.toggle", "Activity Mode 跨机注意力面板", "命令与检索", "palette", "mod+.", "", "normal", True),
+    KeybindingSpec("shortcuts.toggle", "快捷键说明", "命令与检索", "palette", "mod+/", "", "normal", True),
+    KeybindingSpec("path.insert", "Path Browser 插入路径", "命令与检索", "palette", "ctrl+mod+i", "ctrl+alt+i", "normal", True),
+    KeybindingSpec("path.goto", "Path Browser 跳转目录", "命令与检索", "palette", "mod+shift+g", "", "normal", True),
+    KeybindingSpec("quicklook.open", "Quick Look 预览文件/链接", "命令与检索", "palette", "mod+y", "", "normal", False),
+    # Chrome & Layout (6)
+    KeybindingSpec("chrome.toggle_sidebar", "展开 / 折叠工作区栏", "界面与布局", "layout", "mod+b", "", "normal", True),
+    KeybindingSpec("chrome.cycle_dock", "切换工具栏 4 方位停靠", "界面与布局", "layout", "mod+shift+s", "", "normal", True),
+    KeybindingSpec("chrome.peek", "临时偷瞄隐藏的侧栏", "界面与布局", "layout", "alt+mod+t", "", "normal", True),
+    KeybindingSpec("chrome.peek_header", "临时偷瞄隐藏的窗格顶栏", "界面与布局", "layout", "alt+mod+shift+t", "", "normal", True),
+    KeybindingSpec("quick_terminal.toggle", "Global Quick Terminal", "界面与布局", "layout", "mod+`", "", "normal", True),
+    KeybindingSpec("hosts.open", "主机与隧道管理器", "界面与布局", "layout", "ctrl+b>h", "ctrl+shift+b>h", "normal", True),
+    # Pane Splitting & Focus (14)
+    KeybindingSpec("pane.split.right", "向右分屏", "窗格与分屏", "panes", "mod+d", "ctrl+shift+d", "normal", False),
+    KeybindingSpec("pane.split.down", "向下分屏", "窗格与分屏", "panes", "mod+shift+d", "ctrl+alt+d", "normal", False),
+    KeybindingSpec("pane.split.auto", "智能 Best-Fit 分屏", "窗格与分屏", "panes", "mod+enter", "", "normal", False),
+    KeybindingSpec("pane.zoom", "放大 / 还原当前窗格", "窗格与分屏", "panes", "mod+shift+enter", "", "normal", True),
+    KeybindingSpec("pane.focus.left", "向左切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowleft", "", "normal", True),
+    KeybindingSpec("pane.focus.right", "向右切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowright", "", "normal", True),
+    KeybindingSpec("pane.focus.up", "向上切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowup", "", "normal", True),
+    KeybindingSpec("pane.focus.down", "向下切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowdown", "", "normal", True),
+    KeybindingSpec("pane.balance", "自动均分所有分屏", "窗格与分屏", "panes", "ctrl+b>=", "ctrl+shift+b>=", "normal", True),
+    KeybindingSpec("pane.float", "将当前窗格切换为悬浮窗", "窗格与分屏", "panes", "alt+mod+enter", "", "normal", True),
+    KeybindingSpec("pane.float.minimize", "最小化当前悬浮窗为角落胶囊", "窗格与分屏", "panes", "alt+mod+m", "", "normal", True),
+    KeybindingSpec("pane.close", "关闭当前窗格", "窗格与分屏", "panes", "alt+w", "", "normal", True),
+    KeybindingSpec("pane.undo_close", "撤销关闭（恢复活进程）", "窗格与分屏", "panes", "mod+shift+t", "", "normal", True),
+    KeybindingSpec("mode.resize", "进入分屏比例调整模式 (Resize Mode)", "窗格与分屏", "panes", "ctrl+b>r", "ctrl+shift+b>r", "normal", True),
+    # Navigation History & Workspace (6)
+    KeybindingSpec("nav.back", "焦点历史后退", "导航与会话", "navigation", "alt+mod+[", "", "normal", True),
+    KeybindingSpec("nav.forward", "焦点历史前进", "导航与会话", "navigation", "alt+mod+]", "", "normal", True),
+    KeybindingSpec("workspace.prev", "上一个工作区", "导航与会话", "navigation", "mod+shift+[", "", "normal", True),
+    KeybindingSpec("workspace.next", "下一个工作区", "导航与会话", "navigation", "mod+shift+]", "", "normal", True),
+    KeybindingSpec("session.toggle_mode", "切换对话 / 终端视图", "导航与会话", "navigation", "mod+shift+m", "", "normal", False),
+    KeybindingSpec("session.mark_unread", "标记当前会话为未读", "导航与会话", "navigation", "alt+mod+u", "", "normal", True),
+    # Terminal UX (2)
+    KeybindingSpec("term.find", "在终端中搜索", "终端操作", "terminal", "mod+f", "", "normal", True),
+    KeybindingSpec("term.copy_mode", "切换 Vim Copy Mode", "终端操作", "terminal", "mod+shift+c", "", "normal", True),
+    # Leader Key Sequences (7)
+    KeybindingSpec("leader.new_split_right", "和弦：右侧分屏", "多键和弦 (Leader)", "leader", "ctrl+b>v", "ctrl+shift+b>v", "normal", True),
+    KeybindingSpec("leader.new_split_down", "和弦：下方分屏", "多键和弦 (Leader)", "leader", "ctrl+b>s", "ctrl+shift+b>s", "normal", True),
+    KeybindingSpec("leader.new_session", "和弦：新建会话", "多键和弦 (Leader)", "leader", "ctrl+b>c", "ctrl+shift+b>c", "normal", True),
+    KeybindingSpec("leader.zoom", "和弦：缩放窗格", "多键和弦 (Leader)", "leader", "ctrl+b>z", "ctrl+shift+b>z", "normal", True),
+    KeybindingSpec("leader.close", "和弦：关闭窗格", "多键和弦 (Leader)", "leader", "ctrl+b>x", "ctrl+shift+b>x", "normal", True),
+    KeybindingSpec("leader.activity", "和弦：Activity Mode", "多键和弦 (Leader)", "leader", "ctrl+b>a", "ctrl+shift+b>a", "normal", True),
+    KeybindingSpec("leader.float", "和弦：悬浮窗格", "多键和弦 (Leader)", "leader", "ctrl+b>f", "ctrl+shift+b>f", "normal", True),
+)
+
+RESIZE_KEY_MODE = KeyModeSpec(
+    id="resize",
+    label="RESIZE MODE",
+    exclusive=True,
+    once=False,
+    bindings=(
+        ("h", "pane.resize.left"),
+        ("arrowleft", "pane.resize.left"),
+        ("l", "pane.resize.right"),
+        ("arrowright", "pane.resize.right"),
+        ("k", "pane.resize.up"),
+        ("arrowup", "pane.resize.up"),
+        ("j", "pane.resize.down"),
+        ("arrowdown", "pane.resize.down"),
+        ("=", "pane.balance"),
+    ),
+)
+
+DEFAULT_KEY_MODES: tuple[KeyModeSpec, ...] = (RESIZE_KEY_MODE,)
+
+
 @dataclass
 class OutboxEffect:
     effect_id: str
@@ -414,6 +1262,112 @@ class OutboxEffect:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass(frozen=True)
+class KeybindingSpec:
+    id: str
+    label: str
+    category: str
+    category_id: str
+    default_binding: str
+    non_mac_default_binding: str = ""
+    mode: str = "normal"
+    allow_in_input: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class KeyModeSpec:
+    id: str
+    label: str
+    exclusive: bool = True
+    once: bool = False
+    bindings: tuple[tuple[str, str], ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "label": self.label,
+            "exclusive": self.exclusive,
+            "once": self.once,
+            "bindings": dict(self.bindings),
+        }
+
+
+DEFAULT_KEYBINDINGS: tuple[KeybindingSpec, ...] = (
+    # Palette & Navigation (8)
+    KeybindingSpec("palette.open", "命令面板", "命令与检索", "palette", "mod+k", "", "normal", True),
+    KeybindingSpec("palette.commands", "命令面板（全部命令）", "命令与检索", "palette", "mod+shift+p", "", "normal", True),
+    KeybindingSpec("palette.go_to_anything", "Go to Anything 快速跳转", "命令与检索", "palette", "mod+p", "", "normal", True),
+    KeybindingSpec("activity.toggle", "Activity Mode 跨机注意力面板", "命令与检索", "palette", "mod+.", "", "normal", True),
+    KeybindingSpec("shortcuts.toggle", "快捷键说明", "命令与检索", "palette", "mod+/", "", "normal", True),
+    KeybindingSpec("path.insert", "Path Browser 插入路径", "命令与检索", "palette", "ctrl+mod+i", "ctrl+alt+i", "normal", True),
+    KeybindingSpec("path.goto", "Path Browser 跳转目录", "命令与检索", "palette", "mod+shift+g", "", "normal", True),
+    KeybindingSpec("quicklook.open", "Quick Look 预览文件/链接", "命令与检索", "palette", "mod+y", "", "normal", False),
+    # Chrome & Layout (6)
+    KeybindingSpec("chrome.toggle_sidebar", "展开 / 折叠工作区栏", "界面与布局", "layout", "mod+b", "", "normal", True),
+    KeybindingSpec("chrome.cycle_dock", "切换工具栏 4 方位停靠", "界面与布局", "layout", "mod+shift+s", "", "normal", True),
+    KeybindingSpec("chrome.peek", "临时偷瞄隐藏的侧栏", "界面与布局", "layout", "alt+mod+t", "", "normal", True),
+    KeybindingSpec("chrome.peek_header", "临时偷瞄隐藏的窗格顶栏", "界面与布局", "layout", "alt+mod+shift+t", "", "normal", True),
+    KeybindingSpec("quick_terminal.toggle", "Global Quick Terminal", "界面与布局", "layout", "mod+`", "", "normal", True),
+    KeybindingSpec("hosts.open", "主机与隧道管理器", "界面与布局", "layout", "ctrl+b>h", "ctrl+shift+b>h", "normal", True),
+    # Pane Splitting & Focus (14)
+    KeybindingSpec("pane.split.right", "向右分屏", "窗格与分屏", "panes", "mod+d", "ctrl+shift+d", "normal", False),
+    KeybindingSpec("pane.split.down", "向下分屏", "窗格与分屏", "panes", "mod+shift+d", "ctrl+alt+d", "normal", False),
+    KeybindingSpec("pane.split.auto", "智能 Best-Fit 分屏", "窗格与分屏", "panes", "mod+enter", "", "normal", False),
+    KeybindingSpec("pane.zoom", "放大 / 还原当前窗格", "窗格与分屏", "panes", "mod+shift+enter", "", "normal", True),
+    KeybindingSpec("pane.focus.left", "向左切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowleft", "", "normal", True),
+    KeybindingSpec("pane.focus.right", "向右切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowright", "", "normal", True),
+    KeybindingSpec("pane.focus.up", "向上切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowup", "", "normal", True),
+    KeybindingSpec("pane.focus.down", "向下切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowdown", "", "normal", True),
+    KeybindingSpec("pane.balance", "自动均分所有分屏", "窗格与分屏", "panes", "ctrl+b>=", "ctrl+shift+b>=", "normal", True),
+    KeybindingSpec("pane.float", "将当前窗格切换为悬浮窗", "窗格与分屏", "panes", "alt+mod+enter", "", "normal", True),
+    KeybindingSpec("pane.float.minimize", "最小化当前悬浮窗为角落胶囊", "窗格与分屏", "panes", "alt+mod+m", "", "normal", True),
+    KeybindingSpec("pane.close", "关闭当前窗格", "窗格与分屏", "panes", "alt+w", "", "normal", True),
+    KeybindingSpec("pane.undo_close", "撤销关闭（恢复活进程）", "窗格与分屏", "panes", "mod+shift+t", "", "normal", True),
+    KeybindingSpec("mode.resize", "进入分屏比例调整模式 (Resize Mode)", "窗格与分屏", "panes", "ctrl+b>r", "ctrl+shift+b>r", "normal", True),
+    # Navigation History & Workspace (6)
+    KeybindingSpec("nav.back", "焦点历史后退", "导航与会话", "navigation", "alt+mod+[", "", "normal", True),
+    KeybindingSpec("nav.forward", "焦点历史前进", "导航与会话", "navigation", "alt+mod+]", "", "normal", True),
+    KeybindingSpec("workspace.prev", "上一个工作区", "导航与会话", "navigation", "mod+shift+[", "", "normal", True),
+    KeybindingSpec("workspace.next", "下一个工作区", "导航与会话", "navigation", "mod+shift+]", "", "normal", True),
+    KeybindingSpec("session.toggle_mode", "切换对话 / 终端视图", "导航与会话", "navigation", "mod+shift+m", "", "normal", False),
+    KeybindingSpec("session.mark_unread", "标记当前会话为未读", "导航与会话", "navigation", "alt+mod+u", "", "normal", True),
+    # Terminal UX (2)
+    KeybindingSpec("term.find", "在终端中搜索", "终端操作", "terminal", "mod+f", "", "normal", True),
+    KeybindingSpec("term.copy_mode", "切换 Vim Copy Mode", "终端操作", "terminal", "mod+shift+c", "", "normal", True),
+    # Leader Key Sequences (7)
+    KeybindingSpec("leader.new_split_right", "和弦：右侧分屏", "多键和弦 (Leader)", "leader", "ctrl+b>v", "ctrl+shift+b>v", "normal", True),
+    KeybindingSpec("leader.new_split_down", "和弦：下方分屏", "多键和弦 (Leader)", "leader", "ctrl+b>s", "ctrl+shift+b>s", "normal", True),
+    KeybindingSpec("leader.new_session", "和弦：新建会话", "多键和弦 (Leader)", "leader", "ctrl+b>c", "ctrl+shift+b>c", "normal", True),
+    KeybindingSpec("leader.zoom", "和弦：缩放窗格", "多键和弦 (Leader)", "leader", "ctrl+b>z", "ctrl+shift+b>z", "normal", True),
+    KeybindingSpec("leader.close", "和弦：关闭窗格", "多键和弦 (Leader)", "leader", "ctrl+b>x", "ctrl+shift+b>x", "normal", True),
+    KeybindingSpec("leader.activity", "和弦：Activity Mode", "多键和弦 (Leader)", "leader", "ctrl+b>a", "ctrl+shift+b>a", "normal", True),
+    KeybindingSpec("leader.float", "和弦：悬浮窗格", "多键和弦 (Leader)", "leader", "ctrl+b>f", "ctrl+shift+b>f", "normal", True),
+)
+
+RESIZE_KEY_MODE = KeyModeSpec(
+    id="resize",
+    label="RESIZE MODE",
+    exclusive=True,
+    once=False,
+    bindings=(
+        ("h", "pane.resize.left"),
+        ("arrowleft", "pane.resize.left"),
+        ("l", "pane.resize.right"),
+        ("arrowright", "pane.resize.right"),
+        ("k", "pane.resize.up"),
+        ("arrowup", "pane.resize.up"),
+        ("j", "pane.resize.down"),
+        ("arrowdown", "pane.resize.down"),
+        ("=", "pane.balance"),
+    ),
+)
+
+DEFAULT_KEY_MODES: tuple[KeyModeSpec, ...] = (RESIZE_KEY_MODE,)
 
 
 @dataclass
@@ -446,6 +1400,112 @@ class SessionProjection:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass(frozen=True)
+class KeybindingSpec:
+    id: str
+    label: str
+    category: str
+    category_id: str
+    default_binding: str
+    non_mac_default_binding: str = ""
+    mode: str = "normal"
+    allow_in_input: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class KeyModeSpec:
+    id: str
+    label: str
+    exclusive: bool = True
+    once: bool = False
+    bindings: tuple[tuple[str, str], ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "label": self.label,
+            "exclusive": self.exclusive,
+            "once": self.once,
+            "bindings": dict(self.bindings),
+        }
+
+
+DEFAULT_KEYBINDINGS: tuple[KeybindingSpec, ...] = (
+    # Palette & Navigation (8)
+    KeybindingSpec("palette.open", "命令面板", "命令与检索", "palette", "mod+k", "", "normal", True),
+    KeybindingSpec("palette.commands", "命令面板（全部命令）", "命令与检索", "palette", "mod+shift+p", "", "normal", True),
+    KeybindingSpec("palette.go_to_anything", "Go to Anything 快速跳转", "命令与检索", "palette", "mod+p", "", "normal", True),
+    KeybindingSpec("activity.toggle", "Activity Mode 跨机注意力面板", "命令与检索", "palette", "mod+.", "", "normal", True),
+    KeybindingSpec("shortcuts.toggle", "快捷键说明", "命令与检索", "palette", "mod+/", "", "normal", True),
+    KeybindingSpec("path.insert", "Path Browser 插入路径", "命令与检索", "palette", "ctrl+mod+i", "ctrl+alt+i", "normal", True),
+    KeybindingSpec("path.goto", "Path Browser 跳转目录", "命令与检索", "palette", "mod+shift+g", "", "normal", True),
+    KeybindingSpec("quicklook.open", "Quick Look 预览文件/链接", "命令与检索", "palette", "mod+y", "", "normal", False),
+    # Chrome & Layout (6)
+    KeybindingSpec("chrome.toggle_sidebar", "展开 / 折叠工作区栏", "界面与布局", "layout", "mod+b", "", "normal", True),
+    KeybindingSpec("chrome.cycle_dock", "切换工具栏 4 方位停靠", "界面与布局", "layout", "mod+shift+s", "", "normal", True),
+    KeybindingSpec("chrome.peek", "临时偷瞄隐藏的侧栏", "界面与布局", "layout", "alt+mod+t", "", "normal", True),
+    KeybindingSpec("chrome.peek_header", "临时偷瞄隐藏的窗格顶栏", "界面与布局", "layout", "alt+mod+shift+t", "", "normal", True),
+    KeybindingSpec("quick_terminal.toggle", "Global Quick Terminal", "界面与布局", "layout", "mod+`", "", "normal", True),
+    KeybindingSpec("hosts.open", "主机与隧道管理器", "界面与布局", "layout", "ctrl+b>h", "ctrl+shift+b>h", "normal", True),
+    # Pane Splitting & Focus (14)
+    KeybindingSpec("pane.split.right", "向右分屏", "窗格与分屏", "panes", "mod+d", "ctrl+shift+d", "normal", False),
+    KeybindingSpec("pane.split.down", "向下分屏", "窗格与分屏", "panes", "mod+shift+d", "ctrl+alt+d", "normal", False),
+    KeybindingSpec("pane.split.auto", "智能 Best-Fit 分屏", "窗格与分屏", "panes", "mod+enter", "", "normal", False),
+    KeybindingSpec("pane.zoom", "放大 / 还原当前窗格", "窗格与分屏", "panes", "mod+shift+enter", "", "normal", True),
+    KeybindingSpec("pane.focus.left", "向左切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowleft", "", "normal", True),
+    KeybindingSpec("pane.focus.right", "向右切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowright", "", "normal", True),
+    KeybindingSpec("pane.focus.up", "向上切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowup", "", "normal", True),
+    KeybindingSpec("pane.focus.down", "向下切换焦点窗格", "窗格与分屏", "panes", "alt+mod+arrowdown", "", "normal", True),
+    KeybindingSpec("pane.balance", "自动均分所有分屏", "窗格与分屏", "panes", "ctrl+b>=", "ctrl+shift+b>=", "normal", True),
+    KeybindingSpec("pane.float", "将当前窗格切换为悬浮窗", "窗格与分屏", "panes", "alt+mod+enter", "", "normal", True),
+    KeybindingSpec("pane.float.minimize", "最小化当前悬浮窗为角落胶囊", "窗格与分屏", "panes", "alt+mod+m", "", "normal", True),
+    KeybindingSpec("pane.close", "关闭当前窗格", "窗格与分屏", "panes", "alt+w", "", "normal", True),
+    KeybindingSpec("pane.undo_close", "撤销关闭（恢复活进程）", "窗格与分屏", "panes", "mod+shift+t", "", "normal", True),
+    KeybindingSpec("mode.resize", "进入分屏比例调整模式 (Resize Mode)", "窗格与分屏", "panes", "ctrl+b>r", "ctrl+shift+b>r", "normal", True),
+    # Navigation History & Workspace (6)
+    KeybindingSpec("nav.back", "焦点历史后退", "导航与会话", "navigation", "alt+mod+[", "", "normal", True),
+    KeybindingSpec("nav.forward", "焦点历史前进", "导航与会话", "navigation", "alt+mod+]", "", "normal", True),
+    KeybindingSpec("workspace.prev", "上一个工作区", "导航与会话", "navigation", "mod+shift+[", "", "normal", True),
+    KeybindingSpec("workspace.next", "下一个工作区", "导航与会话", "navigation", "mod+shift+]", "", "normal", True),
+    KeybindingSpec("session.toggle_mode", "切换对话 / 终端视图", "导航与会话", "navigation", "mod+shift+m", "", "normal", False),
+    KeybindingSpec("session.mark_unread", "标记当前会话为未读", "导航与会话", "navigation", "alt+mod+u", "", "normal", True),
+    # Terminal UX (2)
+    KeybindingSpec("term.find", "在终端中搜索", "终端操作", "terminal", "mod+f", "", "normal", True),
+    KeybindingSpec("term.copy_mode", "切换 Vim Copy Mode", "终端操作", "terminal", "mod+shift+c", "", "normal", True),
+    # Leader Key Sequences (7)
+    KeybindingSpec("leader.new_split_right", "和弦：右侧分屏", "多键和弦 (Leader)", "leader", "ctrl+b>v", "ctrl+shift+b>v", "normal", True),
+    KeybindingSpec("leader.new_split_down", "和弦：下方分屏", "多键和弦 (Leader)", "leader", "ctrl+b>s", "ctrl+shift+b>s", "normal", True),
+    KeybindingSpec("leader.new_session", "和弦：新建会话", "多键和弦 (Leader)", "leader", "ctrl+b>c", "ctrl+shift+b>c", "normal", True),
+    KeybindingSpec("leader.zoom", "和弦：缩放窗格", "多键和弦 (Leader)", "leader", "ctrl+b>z", "ctrl+shift+b>z", "normal", True),
+    KeybindingSpec("leader.close", "和弦：关闭窗格", "多键和弦 (Leader)", "leader", "ctrl+b>x", "ctrl+shift+b>x", "normal", True),
+    KeybindingSpec("leader.activity", "和弦：Activity Mode", "多键和弦 (Leader)", "leader", "ctrl+b>a", "ctrl+shift+b>a", "normal", True),
+    KeybindingSpec("leader.float", "和弦：悬浮窗格", "多键和弦 (Leader)", "leader", "ctrl+b>f", "ctrl+shift+b>f", "normal", True),
+)
+
+RESIZE_KEY_MODE = KeyModeSpec(
+    id="resize",
+    label="RESIZE MODE",
+    exclusive=True,
+    once=False,
+    bindings=(
+        ("h", "pane.resize.left"),
+        ("arrowleft", "pane.resize.left"),
+        ("l", "pane.resize.right"),
+        ("arrowright", "pane.resize.right"),
+        ("k", "pane.resize.up"),
+        ("arrowup", "pane.resize.up"),
+        ("j", "pane.resize.down"),
+        ("arrowdown", "pane.resize.down"),
+        ("=", "pane.balance"),
+    ),
+)
+
+DEFAULT_KEY_MODES: tuple[KeyModeSpec, ...] = (RESIZE_KEY_MODE,)
 
 
 def validate_command_payload(command_type: str, payload: Any) -> dict[str, Any]:
@@ -628,6 +1688,47 @@ def validate_command_payload(command_type: str, payload: Any) -> dict[str, Any]:
         return out
 
     return out
+
+
+def _ts_str(val: str) -> str:
+    escaped = val.replace("\\", "\\\\").replace("'", "\\'")
+    return f"'{escaped}'"
+
+
+def _render_ts_keybindings() -> str:
+    lines = ["export const KEYBINDING_SPECS: readonly KeybindingSpec[] = ["]
+    for kb in DEFAULT_KEYBINDINGS:
+        lines.append(
+            "  { "
+            f"id: {_ts_str(kb.id)}, "
+            f"label: {_ts_str(kb.label)}, "
+            f"category: {_ts_str(kb.category)}, "
+            f"category_id: {_ts_str(kb.category_id)}, "
+            f"default_binding: {_ts_str(kb.default_binding)}, "
+            f"non_mac_default_binding: {_ts_str(kb.non_mac_default_binding)}, "
+            f"mode: {_ts_str(kb.mode)}, "
+            f"allow_in_input: {'true' if kb.allow_in_input else 'false'}"
+            " },"
+        )
+    lines.append("] as const")
+    return "\n".join(lines)
+
+
+def _render_ts_key_modes() -> str:
+    lines = ["export const KEY_MODE_SPECS: readonly KeyModeSpec[] = ["]
+    for km in DEFAULT_KEY_MODES:
+        b_items = ", ".join(f"{_ts_str(k)}: {_ts_str(v)}" for k, v in km.bindings)
+        lines.append(
+            "  { "
+            f"id: {_ts_str(km.id)}, "
+            f"label: {_ts_str(km.label)}, "
+            f"exclusive: {'true' if km.exclusive else 'false'}, "
+            f"once: {'true' if km.once else 'false'}, "
+            f"bindings: {{ {b_items} }}"
+            " },"
+        )
+    lines.append("] as const")
+    return "\n".join(lines)
 
 
 def _ts_union(values: tuple[str, ...]) -> str:
@@ -1055,4 +2156,27 @@ export type ControlServerFrame =
   | WsQueueUpdateFrame
   | WsCommandReceiptFrame
   | WsCapabilitiesFrame
+
+export interface KeybindingSpec {{
+  id: string
+  label: string
+  category: string
+  category_id: string
+  default_binding: string
+  non_mac_default_binding: string
+  mode: string
+  allow_in_input: boolean
+}}
+
+export interface KeyModeSpec {{
+  id: string
+  label: string
+  exclusive: boolean
+  once: boolean
+  bindings: Record<string, string>
+}}
+
+{_render_ts_keybindings()}
+
+{_render_ts_key_modes()}
 """

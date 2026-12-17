@@ -417,3 +417,72 @@ export type ControlServerFrame =
   | WsQueueUpdateFrame
   | WsCommandReceiptFrame
   | WsCapabilitiesFrame
+
+export interface KeybindingSpec {
+  id: string
+  label: string
+  category: string
+  category_id: string
+  default_binding: string
+  non_mac_default_binding: string
+  mode: string
+  allow_in_input: boolean
+}
+
+export interface KeyModeSpec {
+  id: string
+  label: string
+  exclusive: boolean
+  once: boolean
+  bindings: Record<string, string>
+}
+
+export const KEYBINDING_SPECS: readonly KeybindingSpec[] = [
+  { id: 'palette.open', label: '命令面板', category: '命令与检索', category_id: 'palette', default_binding: 'mod+k', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
+  { id: 'palette.commands', label: '命令面板（全部命令）', category: '命令与检索', category_id: 'palette', default_binding: 'mod+shift+p', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
+  { id: 'palette.go_to_anything', label: 'Go to Anything 快速跳转', category: '命令与检索', category_id: 'palette', default_binding: 'mod+p', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
+  { id: 'activity.toggle', label: 'Activity Mode 跨机注意力面板', category: '命令与检索', category_id: 'palette', default_binding: 'mod+.', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
+  { id: 'shortcuts.toggle', label: '快捷键说明', category: '命令与检索', category_id: 'palette', default_binding: 'mod+/', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
+  { id: 'path.insert', label: 'Path Browser 插入路径', category: '命令与检索', category_id: 'palette', default_binding: 'ctrl+mod+i', non_mac_default_binding: 'ctrl+alt+i', mode: 'normal', allow_in_input: true },
+  { id: 'path.goto', label: 'Path Browser 跳转目录', category: '命令与检索', category_id: 'palette', default_binding: 'mod+shift+g', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
+  { id: 'quicklook.open', label: 'Quick Look 预览文件/链接', category: '命令与检索', category_id: 'palette', default_binding: 'mod+y', non_mac_default_binding: '', mode: 'normal', allow_in_input: false },
+  { id: 'chrome.toggle_sidebar', label: '展开 / 折叠工作区栏', category: '界面与布局', category_id: 'layout', default_binding: 'mod+b', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
+  { id: 'chrome.cycle_dock', label: '切换工具栏 4 方位停靠', category: '界面与布局', category_id: 'layout', default_binding: 'mod+shift+s', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
+  { id: 'chrome.peek', label: '临时偷瞄隐藏的侧栏', category: '界面与布局', category_id: 'layout', default_binding: 'alt+mod+t', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
+  { id: 'chrome.peek_header', label: '临时偷瞄隐藏的窗格顶栏', category: '界面与布局', category_id: 'layout', default_binding: 'alt+mod+shift+t', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
+  { id: 'quick_terminal.toggle', label: 'Global Quick Terminal', category: '界面与布局', category_id: 'layout', default_binding: 'mod+`', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
+  { id: 'hosts.open', label: '主机与隧道管理器', category: '界面与布局', category_id: 'layout', default_binding: 'ctrl+b>h', non_mac_default_binding: 'ctrl+shift+b>h', mode: 'normal', allow_in_input: true },
+  { id: 'pane.split.right', label: '向右分屏', category: '窗格与分屏', category_id: 'panes', default_binding: 'mod+d', non_mac_default_binding: 'ctrl+shift+d', mode: 'normal', allow_in_input: false },
+  { id: 'pane.split.down', label: '向下分屏', category: '窗格与分屏', category_id: 'panes', default_binding: 'mod+shift+d', non_mac_default_binding: 'ctrl+alt+d', mode: 'normal', allow_in_input: false },
+  { id: 'pane.split.auto', label: '智能 Best-Fit 分屏', category: '窗格与分屏', category_id: 'panes', default_binding: 'mod+enter', non_mac_default_binding: '', mode: 'normal', allow_in_input: false },
+  { id: 'pane.zoom', label: '放大 / 还原当前窗格', category: '窗格与分屏', category_id: 'panes', default_binding: 'mod+shift+enter', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
+  { id: 'pane.focus.left', label: '向左切换焦点窗格', category: '窗格与分屏', category_id: 'panes', default_binding: 'alt+mod+arrowleft', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
+  { id: 'pane.focus.right', label: '向右切换焦点窗格', category: '窗格与分屏', category_id: 'panes', default_binding: 'alt+mod+arrowright', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
+  { id: 'pane.focus.up', label: '向上切换焦点窗格', category: '窗格与分屏', category_id: 'panes', default_binding: 'alt+mod+arrowup', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
+  { id: 'pane.focus.down', label: '向下切换焦点窗格', category: '窗格与分屏', category_id: 'panes', default_binding: 'alt+mod+arrowdown', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
+  { id: 'pane.balance', label: '自动均分所有分屏', category: '窗格与分屏', category_id: 'panes', default_binding: 'ctrl+b>=', non_mac_default_binding: 'ctrl+shift+b>=', mode: 'normal', allow_in_input: true },
+  { id: 'pane.float', label: '将当前窗格切换为悬浮窗', category: '窗格与分屏', category_id: 'panes', default_binding: 'alt+mod+enter', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
+  { id: 'pane.float.minimize', label: '最小化当前悬浮窗为角落胶囊', category: '窗格与分屏', category_id: 'panes', default_binding: 'alt+mod+m', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
+  { id: 'pane.close', label: '关闭当前窗格', category: '窗格与分屏', category_id: 'panes', default_binding: 'alt+w', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
+  { id: 'pane.undo_close', label: '撤销关闭（恢复活进程）', category: '窗格与分屏', category_id: 'panes', default_binding: 'mod+shift+t', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
+  { id: 'mode.resize', label: '进入分屏比例调整模式 (Resize Mode)', category: '窗格与分屏', category_id: 'panes', default_binding: 'ctrl+b>r', non_mac_default_binding: 'ctrl+shift+b>r', mode: 'normal', allow_in_input: true },
+  { id: 'nav.back', label: '焦点历史后退', category: '导航与会话', category_id: 'navigation', default_binding: 'alt+mod+[', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
+  { id: 'nav.forward', label: '焦点历史前进', category: '导航与会话', category_id: 'navigation', default_binding: 'alt+mod+]', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
+  { id: 'workspace.prev', label: '上一个工作区', category: '导航与会话', category_id: 'navigation', default_binding: 'mod+shift+[', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
+  { id: 'workspace.next', label: '下一个工作区', category: '导航与会话', category_id: 'navigation', default_binding: 'mod+shift+]', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
+  { id: 'session.toggle_mode', label: '切换对话 / 终端视图', category: '导航与会话', category_id: 'navigation', default_binding: 'mod+shift+m', non_mac_default_binding: '', mode: 'normal', allow_in_input: false },
+  { id: 'session.mark_unread', label: '标记当前会话为未读', category: '导航与会话', category_id: 'navigation', default_binding: 'alt+mod+u', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
+  { id: 'term.find', label: '在终端中搜索', category: '终端操作', category_id: 'terminal', default_binding: 'mod+f', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
+  { id: 'term.copy_mode', label: '切换 Vim Copy Mode', category: '终端操作', category_id: 'terminal', default_binding: 'mod+shift+c', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
+  { id: 'leader.new_split_right', label: '和弦：右侧分屏', category: '多键和弦 (Leader)', category_id: 'leader', default_binding: 'ctrl+b>v', non_mac_default_binding: 'ctrl+shift+b>v', mode: 'normal', allow_in_input: true },
+  { id: 'leader.new_split_down', label: '和弦：下方分屏', category: '多键和弦 (Leader)', category_id: 'leader', default_binding: 'ctrl+b>s', non_mac_default_binding: 'ctrl+shift+b>s', mode: 'normal', allow_in_input: true },
+  { id: 'leader.new_session', label: '和弦：新建会话', category: '多键和弦 (Leader)', category_id: 'leader', default_binding: 'ctrl+b>c', non_mac_default_binding: 'ctrl+shift+b>c', mode: 'normal', allow_in_input: true },
+  { id: 'leader.zoom', label: '和弦：缩放窗格', category: '多键和弦 (Leader)', category_id: 'leader', default_binding: 'ctrl+b>z', non_mac_default_binding: 'ctrl+shift+b>z', mode: 'normal', allow_in_input: true },
+  { id: 'leader.close', label: '和弦：关闭窗格', category: '多键和弦 (Leader)', category_id: 'leader', default_binding: 'ctrl+b>x', non_mac_default_binding: 'ctrl+shift+b>x', mode: 'normal', allow_in_input: true },
+  { id: 'leader.activity', label: '和弦：Activity Mode', category: '多键和弦 (Leader)', category_id: 'leader', default_binding: 'ctrl+b>a', non_mac_default_binding: 'ctrl+shift+b>a', mode: 'normal', allow_in_input: true },
+  { id: 'leader.float', label: '和弦：悬浮窗格', category: '多键和弦 (Leader)', category_id: 'leader', default_binding: 'ctrl+b>f', non_mac_default_binding: 'ctrl+shift+b>f', mode: 'normal', allow_in_input: true },
+] as const
+
+export const KEY_MODE_SPECS: readonly KeyModeSpec[] = [
+  { id: 'resize', label: 'RESIZE MODE', exclusive: true, once: false, bindings: { 'h': 'pane.resize.left', 'arrowleft': 'pane.resize.left', 'l': 'pane.resize.right', 'arrowright': 'pane.resize.right', 'k': 'pane.resize.up', 'arrowup': 'pane.resize.up', 'j': 'pane.resize.down', 'arrowdown': 'pane.resize.down', '=': 'pane.balance' } },
+] as const

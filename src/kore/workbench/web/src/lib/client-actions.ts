@@ -3,7 +3,7 @@
 // `kore -C CLIENT do <action> [KEY=VALUE...]` drives live browser workbenches cleanly.
 
 import { safeHttpUrl } from '@/lib/api'
-import { paneStore } from '@/lib/pane/store'
+import { paneStore, workspaceTitle } from '@/lib/pane/store'
 import { hasGroup, listGroupIds } from '@/lib/pane/tree'
 import type { PaneState, PaneTab, Workspace } from '@/lib/pane/types'
 import { kws } from '@/lib/term/kws'
@@ -120,39 +120,100 @@ function getLiveRoster(): Roster | null {
   }
 }
 
-function resolveSessionFromRoster(query: {
+export function parseEntityOrSessionRef(
+  raw: string,
+  prefix = 'kore-',
+): { nodeIp: string; name: string; fullName: string; sessionKey: string } | null {
+  const trimmed = typeof raw === 'string' ? raw.trim() : ''
+  if (!trimmed) return null
+  const entMatch = /^(?:session|block):([^:]+):(.+)$/.exec(trimmed)
+  if (entMatch) {
+    const nodeIp = entMatch[1].trim()
+    const name = entMatch[2].trim()
+    if (nodeIp && name) {
+      const fullName = name.startsWith(prefix) ? name : `${prefix}${name}`
+      return { nodeIp, name, fullName, sessionKey: `${nodeIp}/${name}` }
+    }
+  }
+  const slash = trimmed.indexOf('/')
+  if (slash > 0 && slash < trimmed.length - 1) {
+    const nodeIp = trimmed.slice(0, slash).trim()
+    const name = trimmed.slice(slash + 1).trim()
+    if (nodeIp && name) {
+      const fullName = name.startsWith(prefix) ? name : `${prefix}${name}`
+      return { nodeIp, name, fullName, sessionKey: `${nodeIp}/${name}` }
+    }
+  }
+  return null
+}
+
+function isBareSessionNameCandidate(raw?: string): boolean {
+  if (!raw) return false
+  return !raw.includes('/') && !raw.includes(':')
+}
+
+export interface SessionLookupQuery {
+  sessionId?: string
   sessionKey?: string
+  session?: string
   blockId?: string
   name?: string
   nodeIp?: string
-}): Session | null {
-  const roster = getLiveRoster()
+}
+
+export function resolveSessionFromRoster(
+  query: SessionLookupQuery,
+  explicitRoster?: Roster | null,
+): Session | null {
+  const roster = explicitRoster ?? getLiveRoster()
   if (!roster || !Array.isArray(roster.sessions)) return null
   const prefix = roster.prefix || 'kore-'
   const sessions = roster.sessions
 
-  if (query.sessionKey) {
-    const exact = sessions.find((s) => `${s.node_ip}/${s.name}` === query.sessionKey)
-    if (exact) return exact
+  const matchesParsedRef = (s: Session, raw: string): boolean => {
+    const parsed = parseEntityOrSessionRef(raw, prefix)
+    if (!parsed) return false
+    return (
+      s.node_ip === parsed.nodeIp &&
+      (s.name === parsed.name || s.name === parsed.fullName)
+    )
   }
 
-  if (query.blockId) {
-    const bid = query.blockId
-    const byBlock = sessions.find((s) => {
-      const rec = s as unknown as Record<string, unknown>
-      return (
-        s.entity_id === bid ||
-        s.pane_id === bid ||
-        rec.block_id === bid ||
-        rec.session_id === bid ||
-        `${s.node_ip}/${s.name}` === bid
-      )
+  const matchesEntityOrKey = (s: Session, candidate: string): boolean => {
+    if (!candidate) return false
+    const rec = s as unknown as Record<string, unknown>
+    const sk = `${s.node_ip}/${s.name}`
+    if (
+      sk === candidate ||
+      `session:${s.node_ip}:${s.name}` === candidate ||
+      `block:${s.node_ip}:${s.name}` === candidate ||
+      s.entity_id === candidate ||
+      s.pane_id === candidate ||
+      s.bound_session_id === candidate ||
+      rec.session_id === candidate ||
+      rec.block_id === candidate
+    ) {
+      return true
+    }
+    return matchesParsedRef(s, candidate)
+  }
+
+  for (const cand of [query.sessionKey, query.sessionId, query.blockId, query.session]) {
+    if (!cand) continue
+    const hit = sessions.find((s) => {
+      if (query.nodeIp && s.node_ip !== query.nodeIp) return false
+      return matchesEntityOrKey(s, cand)
     })
-    if (byBlock) return byBlock
+    if (hit) return hit
   }
 
-  if (query.name) {
-    const targetName = query.name
+  const nameCandidates = [
+    query.name,
+    isBareSessionNameCandidate(query.session) ? query.session : undefined,
+    isBareSessionNameCandidate(query.sessionId) ? query.sessionId : undefined,
+  ].filter((v): v is string => Boolean(v))
+
+  for (const targetName of nameCandidates) {
     const prefixed = targetName.startsWith(prefix) ? targetName : `${prefix}${targetName}`
     const match = sessions.find((s) => {
       if (query.nodeIp && s.node_ip !== query.nodeIp) return false
@@ -169,26 +230,32 @@ function resolveSessionFromRoster(query: {
 function tabMatchesSessionKey(tab: PaneTab, sessionKey: string, prefix = 'kore-'): boolean {
   if (tab.kind !== 'chat' && tab.kind !== 'terminal') return false
   if (`${tab.node_ip}/${tab.name}` === sessionKey) return true
-  const slash = sessionKey.indexOf('/')
-  if (slash > 0) {
-    const ip = sessionKey.slice(0, slash)
-    const name = sessionKey.slice(slash + 1)
-    if (tab.node_ip === ip && (tab.name === name || tab.name === `${prefix}${name}`)) return true
+  const parsed = parseEntityOrSessionRef(sessionKey, prefix)
+  if (parsed) {
+    if (
+      tab.node_ip === parsed.nodeIp &&
+      (tab.name === parsed.name || tab.name === parsed.fullName)
+    ) {
+      return true
+    }
   }
   return false
 }
 
 /**
  * Resolve a pane `groupId` in the active workspace (or optionally across all workspaces)
- * from any combination of `groupId`, `blockId`, `sessionKey`, or `name`.
+ * from any combination of `groupId`, `blockId`, `sessionId`, `sessionKey`, `session`, or `name`.
  */
-function findGroupInState(
+export function findGroupInState(
   s: PaneState,
   opts: {
     groupId?: string
     blockId?: string
+    sessionId?: string
     sessionKey?: string
+    session?: string
     name?: string
+    nodeIp?: string
     allowCrossWorkspace?: boolean
   },
 ): { workspaceId: string; groupId: string } | null {
@@ -196,14 +263,42 @@ function findGroupInState(
   const prefix = roster?.prefix || 'kore-'
 
   let resolvedSessionKey = opts.sessionKey || ''
-  if (!resolvedSessionKey && (opts.blockId || opts.name)) {
-    const live = resolveSessionFromRoster({ blockId: opts.blockId, name: opts.name })
+  if (!resolvedSessionKey) {
+    for (const raw of [opts.sessionId, opts.blockId, opts.session]) {
+      if (!raw) continue
+      const parsed = parseEntityOrSessionRef(raw, prefix)
+      if (parsed) {
+        resolvedSessionKey = parsed.sessionKey
+        break
+      }
+    }
+  }
+  if (
+    !resolvedSessionKey &&
+    (opts.sessionId || opts.blockId || opts.session || opts.name)
+  ) {
+    const live = resolveSessionFromRoster({
+      sessionId: opts.sessionId,
+      session: opts.session,
+      blockId: opts.blockId,
+      name: opts.name,
+      nodeIp: opts.nodeIp,
+    })
     if (live) resolvedSessionKey = `${live.node_ip}/${live.name}`
   }
 
   const wsOrder = opts.allowCrossWorkspace
     ? [s.activeWorkspaceId, ...s.workspaceOrder.filter((id) => id !== s.activeWorkspaceId)]
     : [s.activeWorkspaceId]
+
+  const directIds = [opts.blockId, opts.sessionId, opts.session].filter(
+    (v): v is string => Boolean(v),
+  )
+  const bareNames = [
+    opts.name,
+    isBareSessionNameCandidate(opts.session) ? opts.session : undefined,
+    isBareSessionNameCandidate(opts.sessionId) ? opts.sessionId : undefined,
+  ].filter((v): v is string => Boolean(v))
 
   for (const wid of wsOrder) {
     const ws = s.workspaces[wid]
@@ -215,20 +310,20 @@ function findGroupInState(
       return { workspaceId: wid, groupId: opts.groupId }
     }
 
-    // 2. Direct blockId == groupId or tabId match
-    if (opts.blockId) {
-      if (layout.groups[opts.blockId] && hasGroup(layout.root, opts.blockId)) {
-        return { workspaceId: wid, groupId: opts.blockId }
+    // 2. Direct blockId / sessionId == groupId or tabId match
+    for (const did of directIds) {
+      if (layout.groups[did] && hasGroup(layout.root, did)) {
+        return { workspaceId: wid, groupId: did }
       }
       for (const gid of listGroupIds(layout.root)) {
         const g = layout.groups[gid]
-        if (g && g.tabIds.includes(opts.blockId)) {
+        if (g && g.tabIds.includes(did)) {
           return { workspaceId: wid, groupId: gid }
         }
       }
     }
 
-    // 3. Match by resolved session_key (`node_ip/name`)
+    // 3. Match by resolved session_key (`node_ip/name` or `session:node_ip:name`)
     if (resolvedSessionKey) {
       for (const gid of listGroupIds(layout.root)) {
         const g = layout.groups[gid]
@@ -243,8 +338,7 @@ function findGroupInState(
     }
 
     // 4. Match by bare session name or tab label
-    if (opts.name) {
-      const target = opts.name
+    for (const target of bareNames) {
       const prefixed = target.startsWith(prefix) ? target : `${prefix}${target}`
       for (const gid of listGroupIds(layout.root)) {
         const g = layout.groups[gid]
@@ -252,6 +346,7 @@ function findGroupInState(
         for (const tid of g.tabIds) {
           const tab = layout.tabs[tid]
           if (!tab || (tab.kind !== 'chat' && tab.kind !== 'terminal')) continue
+          if (opts.nodeIp && tab.node_ip !== opts.nodeIp) continue
           if (
             tab.name === target ||
             tab.name === prefixed ||
@@ -267,48 +362,85 @@ function findGroupInState(
   return null
 }
 
-function resolveActiveGroupTarget(
+export function resolveActiveGroupTarget(
   args: Record<string, unknown>,
   meta: ClientActionMeta,
   fallbackToFocused = true,
 ): string | null {
   const s = paneStore.get()
   const groupId = asString(args.group_id) || asString(args.groupId)
-  const blockId = asString(args.block_id) || asString(args.blockId) || meta.block_id || ''
-  const sessionKey =
-    asString(args.session_key) || asString(args.sessionKey) || meta.session_key || ''
+  const explicitBlockId = asString(args.block_id) || asString(args.blockId)
+  const sessionId = asString(args.session_id) || asString(args.sessionId)
+  const explicitSessionKey = asString(args.session_key) || asString(args.sessionKey)
+  const session = asString(args.session)
   const name = asString(args.name)
+  const nodeIp = asString(args.node_ip) || asString(args.nodeIp)
 
-  if (groupId || blockId || sessionKey || name) {
+  const hasExplicitTarget = Boolean(
+    groupId || explicitBlockId || sessionId || explicitSessionKey || session || name,
+  )
+  if (hasExplicitTarget) {
     const hit = findGroupInState(s, {
       groupId: groupId || undefined,
-      blockId: blockId || undefined,
-      sessionKey: sessionKey || undefined,
+      blockId: explicitBlockId || undefined,
+      sessionId: sessionId || undefined,
+      sessionKey: explicitSessionKey || undefined,
+      session: session || undefined,
       name: name || undefined,
+      nodeIp: nodeIp || undefined,
+      allowCrossWorkspace: false,
+    })
+    return hit ? hit.groupId : null
+  }
+
+  if (meta.block_id || meta.session_key) {
+    const hit = findGroupInState(s, {
+      blockId: meta.block_id || undefined,
+      sessionKey: meta.session_key || undefined,
       allowCrossWorkspace: false,
     })
     if (hit) return hit.groupId
-    if (groupId) return null
   }
 
   return fallbackToFocused ? paneStore.activeGroupId() : null
 }
 
-function resolveWorkspaceTarget(
+export function resolveWorkspaceTarget(
   s: PaneState,
   args: Record<string, unknown>,
 ): Workspace | null {
-  const wsId = asString(args.workspace_id) || asString(args.workspaceId) || asString(args.window_id)
-  if (wsId && s.workspaces[wsId]) return s.workspaces[wsId]
-
+  const wsId =
+    asString(args.workspace_id) ||
+    asString(args.workspaceId) ||
+    asString(args.window_id) ||
+    asString(args.windowId)
+  const hasRawIndex =
+    args.index !== undefined && args.index !== null && String(args.index).trim() !== ''
   const index = asNumber(args.index)
-  if (index !== undefined && Number.isInteger(index) && index >= 1 && index <= s.workspaceOrder.length) {
-    const id = s.workspaceOrder[index - 1]
-    if (id && s.workspaces[id]) return s.workspaces[id]
+  const rawLabel = asString(args.label) || asString(args.title) || asString(args.name)
+
+  if (wsId) {
+    return s.workspaces[wsId] ?? null
   }
 
-  const label = (asString(args.label) || asString(args.title) || asString(args.name)).toLowerCase()
-  if (label) {
+  if (hasRawIndex) {
+    if (
+      index !== undefined &&
+      Number.isInteger(index) &&
+      index >= 1 &&
+      index <= s.workspaceOrder.length
+    ) {
+      const id = s.workspaceOrder[index - 1]
+      if (id && s.workspaces[id]) return s.workspaces[id]
+    }
+    return null
+  }
+
+  if (rawLabel) {
+    const label = rawLabel.toLowerCase()
+    const roster = getLiveRoster()
+    const prefix = roster?.prefix || 'kore-'
+    const labels = roster?.labels
     for (const id of s.workspaceOrder) {
       const ws = s.workspaces[id]
       if (!ws) continue
@@ -317,8 +449,15 @@ function resolveWorkspaceTarget(
     for (const id of s.workspaceOrder) {
       const ws = s.workspaces[id]
       if (!ws) continue
-      if (ws.title && ws.title.toLowerCase().includes(label)) return ws
+      if (workspaceTitle(ws, labels, prefix).toLowerCase() === label) return ws
     }
+    for (const id of s.workspaceOrder) {
+      const ws = s.workspaces[id]
+      if (!ws) continue
+      const candidate = (ws.title || workspaceTitle(ws, labels, prefix)).toLowerCase()
+      if (candidate.includes(label)) return ws
+    }
+    return null
   }
 
   return s.workspaces[s.activeWorkspaceId] ?? null
@@ -443,15 +582,23 @@ const ACTION_SPECS: ClientActionSpec[] = [
       const s = paneStore.get()
       const groupId = asString(args.group_id) || asString(args.groupId)
       const blockId = asString(args.block_id) || asString(args.blockId)
+      const sessionId = asString(args.session_id) || asString(args.sessionId)
       const sessionKey = asString(args.session_key) || asString(args.sessionKey)
+      const session = asString(args.session)
+      const name = asString(args.name)
+      const nodeIp = asString(args.node_ip) || asString(args.nodeIp)
       const direction = asString(args.direction).toLowerCase()
       const index = asNumber(args.index)
 
-      if (groupId || blockId || sessionKey) {
+      if (groupId || blockId || sessionId || sessionKey || session || name) {
         const hit = findGroupInState(s, {
           groupId: groupId || undefined,
           blockId: blockId || undefined,
+          sessionId: sessionId || undefined,
           sessionKey: sessionKey || undefined,
+          session: session || undefined,
+          name: name || undefined,
+          nodeIp: nodeIp || undefined,
           allowCrossWorkspace: true,
         })
         if (!hit) return { ok: false, error: 'Target pane not found' }
@@ -583,6 +730,7 @@ const ACTION_SPECS: ClientActionSpec[] = [
     params: {
       source_group_id: { type: 'string', description: 'Source group ID (defaults to focused pane).' },
       source_block_id: { type: 'string', description: 'Optional source block ID.' },
+      source_session_key: { type: 'string', description: 'Optional source session key (<node_ip>/<name>).' },
       direction: {
         type: 'string',
         required: true,
@@ -591,6 +739,7 @@ const ACTION_SPECS: ClientActionSpec[] = [
       },
       anchor_group_id: { type: 'string', required: true, description: 'Anchor group ID.' },
       anchor_block_id: { type: 'string', description: 'Optional anchor block ID.' },
+      anchor_session_key: { type: 'string', description: 'Optional anchor session key (<node_ip>/<name>).' },
       ratio: { type: 'number', description: 'Optional split ratio (0.08..0.92 or 8..92%).' },
     },
     defaultHandler: (args, meta) => {
@@ -599,25 +748,68 @@ const ACTION_SPECS: ClientActionSpec[] = [
       if (!dir) {
         return { ok: false, error: 'pane.move requires direction (left|right|above|below)' }
       }
-      const srcGroupArg = asString(args.source_group_id) || asString(args.sourceGroupId) || asString(args.group_id)
-      const srcBlockArg = asString(args.source_block_id) || asString(args.sourceBlockId) || asString(args.block_id) || meta.block_id || ''
-      const srcHit =
-        srcGroupArg || srcBlockArg
+      const srcGroupArg =
+        asString(args.source_group_id) || asString(args.sourceGroupId) || asString(args.group_id)
+      const srcBlockArg =
+        asString(args.source_block_id) || asString(args.sourceBlockId) || asString(args.block_id)
+      const srcSessionIdArg =
+        asString(args.source_session_id) || asString(args.sourceSessionId)
+      const srcSessionKeyArg =
+        asString(args.source_session_key) ||
+        asString(args.sourceSessionKey) ||
+        asString(args.session_key) ||
+        asString(args.sessionKey)
+      const srcSessionArg = asString(args.source_session) || asString(args.source)
+      const srcNameArg = asString(args.source_name) || asString(args.sourceName)
+      const hasExplicitSrc = Boolean(
+        srcGroupArg ||
+          srcBlockArg ||
+          srcSessionIdArg ||
+          srcSessionKeyArg ||
+          srcSessionArg ||
+          srcNameArg,
+      )
+      const srcHit = hasExplicitSrc
+        ? findGroupInState(s, {
+            groupId: srcGroupArg || undefined,
+            blockId: srcBlockArg || undefined,
+            sessionId: srcSessionIdArg || undefined,
+            sessionKey: srcSessionKeyArg || undefined,
+            session: srcSessionArg || undefined,
+            name: srcNameArg || undefined,
+            allowCrossWorkspace: false,
+          })
+        : meta.block_id || meta.session_key
           ? findGroupInState(s, {
-              groupId: srcGroupArg || undefined,
-              blockId: srcBlockArg || undefined,
+              blockId: meta.block_id || undefined,
+              sessionKey: meta.session_key || undefined,
               allowCrossWorkspace: false,
-            })
+            }) ?? { workspaceId: s.activeWorkspaceId, groupId: paneStore.activeGroupId() }
           : { workspaceId: s.activeWorkspaceId, groupId: paneStore.activeGroupId() }
       if (!srcHit) return { ok: false, error: 'Source pane not found in active workspace' }
 
       const anchorGroupArg = asString(args.anchor_group_id) || asString(args.anchorGroupId)
       const anchorBlockArg = asString(args.anchor_block_id) || asString(args.anchorBlockId)
+      const anchorSessionIdArg =
+        asString(args.anchor_session_id) || asString(args.anchorSessionId)
+      const anchorSessionKeyArg =
+        asString(args.anchor_session_key) || asString(args.anchorSessionKey)
+      const anchorSessionArg = asString(args.anchor_session) || asString(args.anchor)
+      const anchorNameArg = asString(args.anchor_name) || asString(args.anchorName)
       const anchorHit =
-        anchorGroupArg || anchorBlockArg
+        anchorGroupArg ||
+        anchorBlockArg ||
+        anchorSessionIdArg ||
+        anchorSessionKeyArg ||
+        anchorSessionArg ||
+        anchorNameArg
           ? findGroupInState(s, {
               groupId: anchorGroupArg || undefined,
               blockId: anchorBlockArg || undefined,
+              sessionId: anchorSessionIdArg || undefined,
+              sessionKey: anchorSessionKeyArg || undefined,
+              session: anchorSessionArg || undefined,
+              name: anchorNameArg || undefined,
               allowCrossWorkspace: false,
             })
           : null
@@ -652,27 +844,54 @@ const ACTION_SPECS: ClientActionSpec[] = [
       b_group_id: { type: 'string', required: true, description: 'Second group ID.' },
       a_block_id: { type: 'string', description: 'Optional first block ID.' },
       b_block_id: { type: 'string', description: 'Optional second block ID.' },
+      a_session_key: { type: 'string', description: 'Optional first session key (<node_ip>/<name>).' },
+      b_session_key: { type: 'string', description: 'Optional second session key (<node_ip>/<name>).' },
     },
     defaultHandler: (args, meta) => {
       const s = paneStore.get()
       const aGroupArg = asString(args.a_group_id) || asString(args.aGroupId)
-      const aBlockArg = asString(args.a_block_id) || asString(args.aBlockId) || meta.block_id || ''
+      const aBlockArg = asString(args.a_block_id) || asString(args.aBlockId)
+      const aSessionIdArg = asString(args.a_session_id) || asString(args.aSessionId)
+      const aSessionKeyArg = asString(args.a_session_key) || asString(args.aSessionKey)
+      const aSessionArg = asString(args.a_session)
+      const aNameArg = asString(args.a_name) || asString(args.aName)
+      const hasExplicitA = Boolean(
+        aGroupArg || aBlockArg || aSessionIdArg || aSessionKeyArg || aSessionArg || aNameArg,
+      )
+
       const bGroupArg = asString(args.b_group_id) || asString(args.bGroupId)
       const bBlockArg = asString(args.b_block_id) || asString(args.bBlockId)
+      const bSessionIdArg = asString(args.b_session_id) || asString(args.bSessionId)
+      const bSessionKeyArg = asString(args.b_session_key) || asString(args.bSessionKey)
+      const bSessionArg = asString(args.b_session)
+      const bNameArg = asString(args.b_name) || asString(args.bName)
 
-      const hitA =
-        aGroupArg || aBlockArg
+      const hitA = hasExplicitA
+        ? findGroupInState(s, {
+            groupId: aGroupArg || undefined,
+            blockId: aBlockArg || undefined,
+            sessionId: aSessionIdArg || undefined,
+            sessionKey: aSessionKeyArg || undefined,
+            session: aSessionArg || undefined,
+            name: aNameArg || undefined,
+            allowCrossWorkspace: false,
+          })
+        : meta.block_id || meta.session_key
           ? findGroupInState(s, {
-              groupId: aGroupArg || undefined,
-              blockId: aBlockArg || undefined,
+              blockId: meta.block_id || undefined,
+              sessionKey: meta.session_key || undefined,
               allowCrossWorkspace: false,
-            })
+            }) ?? { workspaceId: s.activeWorkspaceId, groupId: paneStore.activeGroupId() }
           : { workspaceId: s.activeWorkspaceId, groupId: paneStore.activeGroupId() }
       const hitB =
-        bGroupArg || bBlockArg
+        bGroupArg || bBlockArg || bSessionIdArg || bSessionKeyArg || bSessionArg || bNameArg
           ? findGroupInState(s, {
               groupId: bGroupArg || undefined,
               blockId: bBlockArg || undefined,
+              sessionId: bSessionIdArg || undefined,
+              sessionKey: bSessionKeyArg || undefined,
+              session: bSessionArg || undefined,
+              name: bNameArg || undefined,
               allowCrossWorkspace: false,
             })
           : null
@@ -858,7 +1077,7 @@ const ACTION_SPECS: ClientActionSpec[] = [
         return { ok: true, result: activeLayoutSnapshot() }
       }
       const ws = resolveWorkspaceTarget(s, args)
-      if (!ws) return { ok: false, error: 'Target workspace not found' }
+      if (!ws) return { ok: false, error: 'workspace not found' }
       paneStore.activateWorkspace(ws.id)
       return { ok: true, result: activeLayoutSnapshot() }
     },
@@ -868,15 +1087,22 @@ const ACTION_SPECS: ClientActionSpec[] = [
     description: 'Rename the active (or specified) workspace window.',
     params: {
       workspace_id: { type: 'string', description: 'Optional workspace ID (defaults to active workspace).' },
+      index: { type: 'number', description: 'Optional 1-based workspace index.' },
       label: { type: 'string', required: true, description: 'New workspace title/label.' },
     },
     defaultHandler: (args) => {
       const s = paneStore.get()
-      const wsId = asString(args.workspace_id) || asString(args.workspaceId) || s.activeWorkspaceId
-      if (!s.workspaces[wsId]) return { ok: false, error: 'Target workspace not found' }
+      const ws = resolveWorkspaceTarget(s, {
+        workspace_id: args.workspace_id,
+        workspaceId: args.workspaceId,
+        window_id: args.window_id,
+        windowId: args.windowId,
+        index: args.index,
+      })
+      if (!ws) return { ok: false, error: 'workspace not found' }
       const label = asString(args.label) || asString(args.title)
-      paneStore.renameWorkspace(wsId, label)
-      return { ok: true, result: { workspace_id: wsId, label, ...activeLayoutSnapshot() } }
+      paneStore.renameWorkspace(ws.id, label)
+      return { ok: true, result: { workspace_id: ws.id, label, ...activeLayoutSnapshot() } }
     },
   },
   {
@@ -884,11 +1110,13 @@ const ACTION_SPECS: ClientActionSpec[] = [
     description: 'Close the active (or specified) workspace window.',
     params: {
       workspace_id: { type: 'string', description: 'Optional workspace ID (defaults to active workspace).' },
+      index: { type: 'number', description: 'Optional 1-based workspace index.' },
+      label: { type: 'string', description: 'Optional workspace title/label match.' },
     },
     defaultHandler: (args) => {
       const s = paneStore.get()
       const ws = resolveWorkspaceTarget(s, args)
-      if (!ws) return { ok: false, error: 'Target workspace not found' }
+      if (!ws) return { ok: false, error: 'workspace not found' }
       paneStore.closeWorkspace(ws.id)
       return { ok: true, result: { closed_workspace_id: ws.id, ...activeLayoutSnapshot() } }
     },
@@ -925,9 +1153,11 @@ const ACTION_SPECS: ClientActionSpec[] = [
   // ---- Session & Browser UI Actions ----
   {
     id: 'session.select',
-    description: 'Select and open a session by session_key, block_id, or name.',
+    description: 'Select and open a session by session_id, session_key, session, block_id, or name.',
     params: {
+      session_id: { type: 'string', description: 'Session entity ID (e.g. session:<node_ip>:<name>).' },
       session_key: { type: 'string', description: 'Session key (<node_ip>/<name>).' },
+      session: { type: 'string', description: 'Session ID, session key, or name.' },
       block_id: { type: 'string', description: 'Block or entity ID.' },
       name: { type: 'string', description: 'Session name or label.' },
       node_ip: { type: 'string', description: 'Optional node IP disambiguator.' },
@@ -935,15 +1165,51 @@ const ACTION_SPECS: ClientActionSpec[] = [
     },
     defaultHandler: (args, meta) => {
       const s = paneStore.get()
-      const sessionKey = asString(args.session_key) || asString(args.sessionKey) || meta.session_key || ''
+      const roster = getLiveRoster()
+      const prefix = roster?.prefix || 'kore-'
+      const sessionId = asString(args.session_id) || asString(args.sessionId)
+      const sessionKey =
+        asString(args.session_key) || asString(args.sessionKey) || meta.session_key || ''
+      const session = asString(args.session)
       const blockId = asString(args.block_id) || asString(args.blockId) || meta.block_id || ''
       const name = asString(args.name)
       const nodeIp = asString(args.node_ip) || asString(args.nodeIp)
+      const reqKind = args.kind === 'chat' || args.kind === 'terminal' ? args.kind : undefined
+
+      const live = resolveSessionFromRoster({
+        sessionId: sessionId || undefined,
+        sessionKey: sessionKey || undefined,
+        session: session || undefined,
+        blockId: blockId || undefined,
+        name: name || undefined,
+        nodeIp: nodeIp || undefined,
+      })
+      if (live) {
+        paneStore.setMainMode('workbench')
+        paneStore.openSession({
+          node_ip: live.node_ip,
+          name: live.name,
+          writable: live.writable,
+          cwd: live.live_cwd || live.cwd,
+          kind: reqKind,
+          defaultKind: live.default_view,
+        })
+        return {
+          ok: true,
+          result: {
+            session_key: `${live.node_ip}/${live.name}`,
+            ...activeLayoutSnapshot(),
+          },
+        }
+      }
 
       const hit = findGroupInState(s, {
-        blockId: blockId || undefined,
+        sessionId: sessionId || undefined,
         sessionKey: sessionKey || undefined,
+        session: session || undefined,
+        blockId: blockId || undefined,
         name: name || undefined,
+        nodeIp: nodeIp || undefined,
         allowCrossWorkspace: true,
       })
       if (hit) {
@@ -953,30 +1219,52 @@ const ACTION_SPECS: ClientActionSpec[] = [
         return { ok: true, result: activeLayoutSnapshot() }
       }
 
-      if (sessionKey && sessionKey.includes('/')) {
-        const slash = sessionKey.indexOf('/')
-        paneStore.setMainMode('workbench')
-        paneStore.openSession({
-          node_ip: sessionKey.slice(0, slash),
-          name: sessionKey.slice(slash + 1),
-          writable: true,
-          kind: args.kind === 'chat' || args.kind === 'terminal' ? args.kind : undefined,
-        })
-        return { ok: true, result: activeLayoutSnapshot() }
+      for (const rawRef of [sessionKey, sessionId, session, blockId]) {
+        const parsed = parseEntityOrSessionRef(rawRef, prefix)
+        if (parsed) {
+          paneStore.setMainMode('workbench')
+          paneStore.openSession({
+            node_ip: parsed.nodeIp,
+            name: parsed.name,
+            writable: true,
+            kind: reqKind,
+          })
+          return {
+            ok: true,
+            result: {
+              session_key: parsed.sessionKey,
+              ...activeLayoutSnapshot(),
+            },
+          }
+        }
       }
 
-      if (nodeIp && name) {
+      const fallbackName =
+        name ||
+        (isBareSessionNameCandidate(session) ? session : '') ||
+        (isBareSessionNameCandidate(sessionId) ? sessionId : '')
+      if (nodeIp && fallbackName) {
         paneStore.setMainMode('workbench')
         paneStore.openSession({
           node_ip: nodeIp,
-          name,
+          name: fallbackName,
           writable: true,
-          kind: args.kind === 'chat' || args.kind === 'terminal' ? args.kind : undefined,
+          kind: reqKind,
         })
-        return { ok: true, result: activeLayoutSnapshot() }
+        return {
+          ok: true,
+          result: {
+            session_key: `${nodeIp}/${fallbackName}`,
+            ...activeLayoutSnapshot(),
+          },
+        }
       }
 
-      return { ok: false, error: 'Session not found (pass session_key, block_id, or name)' }
+      return {
+        ok: false,
+        error:
+          'Session not found (pass session_id, session_key, session, block_id, or name)',
+      }
     },
   },
   {

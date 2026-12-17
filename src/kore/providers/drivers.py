@@ -105,7 +105,17 @@ _NETWORK_FSTYPES: frozenset[str] = frozenset({
 })
 _MOUNT_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
 _MOUNTS_CACHE_LOCK = threading.Lock()
-_MOUNTS_CACHE: dict[str, tuple[tuple[str, str], ...]] = {}
+_MOUNTS_CACHE: dict[str, tuple[float, tuple[tuple[str, str], ...]]] = {}
+_MOUNTS_CACHE_TTL_S = 60.0
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None or val == "":
+        return default
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
 
 # ------------------------------------------------------------------ shared provider helpers
 
@@ -158,10 +168,11 @@ def _agy_home_under_extra_roots(agy_home: str, extra_roots: Sequence[str] | None
 
 
 def _load_mounts_cached(mounts_path: str = "/proc/mounts") -> tuple[tuple[str, str], ...]:
+    now = time.monotonic()
     with _MOUNTS_CACHE_LOCK:
         cached = _MOUNTS_CACHE.get(mounts_path)
-        if cached is not None:
-            return cached
+        if cached is not None and (now - cached[0]) < _MOUNTS_CACHE_TTL_S:
+            return cached[1]
     by_mp: dict[str, str] = {}
     try:
         with open(mounts_path, "r", encoding="utf-8", errors="replace") as fh:
@@ -181,7 +192,7 @@ def _load_mounts_cached(mounts_path: str = "/proc/mounts") -> tuple[tuple[str, s
     entries = sorted(by_mp.items(), key=lambda item: len(item[0]), reverse=True)
     result = tuple(entries)
     with _MOUNTS_CACHE_LOCK:
-        _MOUNTS_CACHE[mounts_path] = result
+        _MOUNTS_CACHE[mounts_path] = (now, result)
     return result
 
 
@@ -1796,8 +1807,8 @@ class CodexDriver(ProviderDriver):
                         continue
                     if tpath in claimed:
                         continue
-                    upd = float(row["updated_at"] or 0.0) if "updated_at" in wanted else 0.0
-                    crt = float(row["created_at"] or 0.0) if "created_at" in wanted else upd
+                    upd = _safe_float(row["updated_at"]) if "updated_at" in wanted else 0.0
+                    crt = _safe_float(row["created_at"], upd) if "created_at" in wanted else upd
                     if upd > 1e12:
                         upd /= 1000.0
                     if crt > 1e12:
@@ -1842,7 +1853,7 @@ class CodexDriver(ProviderDriver):
             fresh = [
                 c
                 for c in out
-                if (c.created_at >= agent_start_epoch - 5.0 or c.mtime >= agent_start_epoch - 5.0)
+                if (c.created_at >= agent_start_epoch - 5.0 if c.created_at > 0.0 else c.mtime >= agent_start_epoch - 5.0)
             ]
             if fresh:
                 out = fresh
@@ -2368,12 +2379,25 @@ class AgyDriver(ProviderDriver):
                     if "last_modified" in cols
                     else "rowid"
                 )
+                where_params: list[Any] = []
+                if "workspace_uris" in cols and cwd:
+                    norm_raw = cwd.rstrip("/") or "/"
+                    norm_real = os.path.realpath(os.path.expanduser(norm_raw)).rstrip("/") or "/"
+                    like_clauses: list[str] = []
+                    for cp in _dedupe_paths([norm_raw, norm_real]):
+                        like_clauses.append("workspace_uris LIKE ?")
+                        where_params.append(f"%{quote(cp, safe='/')}%")
+                        if cp != quote(cp, safe="/"):
+                            like_clauses.append("workspace_uris LIKE ?")
+                            where_params.append(f"%{cp}%")
+                    if like_clauses:
+                        where.append("(" + " OR ".join(like_clauses) + ")")
                 where_clause = f"WHERE {' AND '.join(where)}" if where else ""
                 sql = (
                     f"SELECT {', '.join(wanted)} FROM conversation_summaries "
                     f"{where_clause} ORDER BY {order_col} DESC LIMIT 64"
                 )
-                rows = conn.execute(sql).fetchall()
+                rows = conn.execute(sql, tuple(where_params)).fetchall()
                 local_extra = _dedupe_paths([*eff_extra, os.path.join(ahome, "brain")])
                 for row in rows:
                     cid = str(row["conversation_id"] or "").strip()
@@ -2396,11 +2420,16 @@ class AgyDriver(ProviderDriver):
                             mtime = 0.0
                     for tcol in ("updated_at", "last_modified", "created_at"):
                         if mtime <= 0.0 and tcol in wanted and row[tcol]:
-                            try:
-                                val = float(row[tcol])
+                            val = _safe_float(row[tcol])
+                            if val > 0.0:
                                 mtime = val / 1000.0 if val > 1e12 else val
-                            except (TypeError, ValueError):
-                                pass
+                    crt = 0.0
+                    if "created_at" in wanted and row["created_at"]:
+                        val = _safe_float(row["created_at"])
+                        if val > 0.0:
+                            crt = val / 1000.0 if val > 1e12 else val
+                    if crt <= 0.0:
+                        crt = mtime
                     if max_age_s > 0 and mtime > 0.0 and (now - mtime) > max_age_s:
                         continue
                     seen_cids.add(cid)
@@ -2412,7 +2441,7 @@ class AgyDriver(ProviderDriver):
                             session_id=cid,
                             transcript_path=tp,
                             mtime=mtime,
-                            created_at=mtime,
+                            created_at=crt,
                             cwd=cwd,
                             native_title=nt,
                             first_prompt=pv,
@@ -2424,7 +2453,11 @@ class AgyDriver(ProviderDriver):
                 conn.close()
 
         if agent_start_epoch > 0.0:
-            fresh = [c for c in out if c.mtime >= agent_start_epoch - 5.0]
+            fresh = [
+                c
+                for c in out
+                if (c.created_at >= agent_start_epoch - 5.0 if c.created_at > 0.0 else c.mtime >= agent_start_epoch - 5.0)
+            ]
             if fresh:
                 out = fresh
         out.sort(key=lambda c: c.mtime, reverse=True)

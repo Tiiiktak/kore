@@ -20,6 +20,7 @@ from kore.cli_runtime import (
     UsageError,
     emit_json,
     extract_global_flags,
+    full_session_name,
 )
 
 _FOCUS_DIRS = ("left", "right", "up", "down", "next", "prev")
@@ -66,8 +67,9 @@ def cmd_focus(argv: Sequence[str], ctx: CliContext) -> int:
         prog="kore focus",
         description="Focus a pane/block, workspace index (1-based), or direction (left|right|up|down|next|prev).",
     )
-    ap.add_argument("target", help="direction (left|right|up|down|next|prev), 1-based index, or block/window target")
+    ap.add_argument("target", help="direction (left|right|up|down|next|prev), 1-based workspace index, or block/window target")
     ap.add_argument("--wrap", action="store_true", help="wrap around when stepping next/prev")
+    ap.add_argument("--pane", action="store_true", help="interpret numeric index as 1-based pane index instead of workspace index")
     args, ctx = _parse_with_globals(ap, argv, ctx)
 
     raw = args.target.strip()
@@ -80,7 +82,12 @@ def cmd_focus(argv: Sequence[str], ctx: CliContext) -> int:
         if cur_block:
             body["block_id"] = cur_block
     elif raw.isdigit() and int(raw) >= 1:
-        body["index"] = int(raw)
+        if args.pane:
+            body["op"] = "focus"
+            body["index"] = int(raw)
+        else:
+            body = {"op": "window.focus", "index": int(raw), "wrap": bool(args.wrap)}
+            _attach_scope(body, ctx)
     else:
         tgt = ctx.resolve_target(raw, kind="block", allow_env=False, allow_sole=False)
         if tgt.block_id:
@@ -271,12 +278,13 @@ def cmd_resize(argv: Sequence[str], ctx: CliContext) -> int:
         if args.cols is None or args.rows is None:
             raise UsageError("--cols and --rows must be specified together")
         tgt = ctx.resolve_target(block_ref, kind="block")
+        full_nm = full_session_name(tgt.name)
         body_pty = {
             "node_ip": tgt.node_ip,
-            "name": tgt.name,
+            "name": full_nm,
             "cols": int(args.cols),
             "rows": int(args.rows),
-            "confirm": f"resize:{tgt.node_ip}:{tgt.name}",
+            "confirm": f"resize:{tgt.node_ip}:{full_nm}",
         }
         _, res = ctx.client.request("POST", "/api/kore/resize", body=body_pty, check=True)
         if ctx.opts.as_json:

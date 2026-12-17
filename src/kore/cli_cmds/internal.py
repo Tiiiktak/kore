@@ -21,7 +21,9 @@ from kore.cli_runtime import (
     EXIT_ERR,
     EXIT_OK,
     CliContext,
+    Style,
     UsageError,
+    compact_path,
     emit_json,
     emit_table,
     extract_global_flags,
@@ -156,7 +158,10 @@ def _fallback_shell_init(shell: str) -> str:
 
 
 def cmd_skill(argv: Sequence[str], ctx: CliContext) -> int:
-    if not argv or argv[0] in ("-h", "--help"):
+    new_opts, rem = extract_global_flags(argv, base=ctx.opts, stop_at_positional=True)
+    if new_opts != ctx.opts:
+        ctx = CliContext(new_opts, env=ctx.env)
+    if not rem or rem[0] in ("-h", "--help"):
         sys.stdout.write(
             "usage: kore skill <show|status|install|setup|uninstall|remove> [options]\n\n"
             "Subcommands:\n"
@@ -167,8 +172,8 @@ def cmd_skill(argv: Sequence[str], ctx: CliContext) -> int:
         )
         return EXIT_OK
 
-    sub = argv[0]
-    rest = list(argv[1:])
+    sub = rem[0]
+    rest = list(rem[1:])
     ai = _load_agent_integration()
 
     if sub == "show":
@@ -197,6 +202,7 @@ def cmd_skill(argv: Sequence[str], ctx: CliContext) -> int:
         if ctx.opts.as_json:
             emit_json(res)
             return EXIT_OK
+        st = Style.for_ctx(ctx)
         rows = []
         raw_agents = res.get("agents") or []
         entries = list(raw_agents.values()) if isinstance(raw_agents, dict) else list(raw_agents)
@@ -204,14 +210,18 @@ def cmd_skill(argv: Sequence[str], ctx: CliContext) -> int:
             if isinstance(item, dict):
                 sk = item.get("skill") if isinstance(item.get("skill"), dict) else {}
                 hk = item.get("hooks") if isinstance(item.get("hooks"), dict) else {}
+                detected = bool(item.get("detected"))
+                sk_state = str(sk.get("status") or item.get("skill_state") or item.get("status") or "-")
+                hk_state = str(hk.get("status") or item.get("hook_state") or "-")
+                sk_path = str(sk.get("path") or item.get("skill_path") or "-")
                 rows.append([
-                    item.get("id") or item.get("agent") or "",
-                    "yes" if item.get("detected") else "no",
-                    sk.get("status") or item.get("skill_state") or item.get("status") or "-",
-                    hk.get("status") or item.get("hook_state") or "-",
-                    sk.get("path") or item.get("skill_path") or "-",
+                    st.cyan(item.get("id") or item.get("agent") or ""),
+                    st.green("yes") if detected else st.dim("no"),
+                    st.state(sk_state),
+                    st.state(hk_state),
+                    compact_path(sk_path, full=not ctx.opts.short),
                 ])
-        emit_table(["AGENT", "DETECTED", "SKILL", "HOOKS", "PATH"], rows)
+        emit_table(["AGENT", "DETECTED", "SKILL", "HOOKS", "PATH"], rows, style=st)
         return EXIT_OK
 
     if sub in ("install", "setup"):
@@ -408,7 +418,10 @@ def _run_activity_hook_cmd(argv: Sequence[str], ctx: CliContext) -> int:
 
 
 def cmd_hook(argv: Sequence[str], ctx: CliContext) -> int:
-    if not argv or argv[0] in ("-h", "--help"):
+    new_opts, rem = extract_global_flags(argv, base=ctx.opts, stop_at_positional=True)
+    if new_opts != ctx.opts:
+        ctx = CliContext(new_opts, env=ctx.env)
+    if not rem or rem[0] in ("-h", "--help"):
         sys.stdout.write(
             "usage: kore hook <session-start|activity|install> [options]\n\n"
             "Subcommands:\n"
@@ -418,8 +431,8 @@ def cmd_hook(argv: Sequence[str], ctx: CliContext) -> int:
         )
         return EXIT_OK
 
-    sub = argv[0]
-    rest = list(argv[1:])
+    sub = rem[0]
+    rest = list(rem[1:])
     if sub == "session-start":
         return _run_session_start_cmd(rest, ctx)
     if sub == "activity":
@@ -430,12 +443,15 @@ def cmd_hook(argv: Sequence[str], ctx: CliContext) -> int:
 
 
 def cmd_internal(argv: Sequence[str], ctx: CliContext) -> int:
-    if not argv or argv[0] in ("-h", "--help"):
+    new_opts, rem = extract_global_flags(argv, base=ctx.opts, stop_at_positional=True)
+    if new_opts != ctx.opts:
+        ctx = CliContext(new_opts, env=ctx.env)
+    if not rem or rem[0] in ("-h", "--help"):
         sys.stdout.write("usage: kore __internal <session-start|skill|hook|shell-init> ...\n")
         return EXIT_OK
 
-    sub = argv[0]
-    rest = list(argv[1:])
+    sub = rem[0]
+    rest = list(rem[1:])
     ai = _load_agent_integration()
 
     if sub == "session-start":
@@ -470,7 +486,7 @@ _TOP_LEVEL_COMPLETIONS = (
     "focus zoom move swap resize "
     "session window block client "
     "events wait api actions prompt "
-    "whoami status hosts node server config down doctor upgrade mcp ops "
+    "whoami status hosts node server config keymap down doctor upgrade mcp ops "
     "skill hook terminfo completion version help"
 )
 
@@ -512,6 +528,7 @@ def cmd_completion(argv: Sequence[str], ctx: CliContext) -> int:
             '    node)    COMPREPLY=( $(compgen -W "add join pause suspend resume upgrade restart" -- "$cur") ) ;;\n'
             '    server)  COMPREPLY=( $(compgen -W "start status stop restart logs install uninstall" -- "$cur") ) ;;\n'
             '    config)  COMPREPLY=( $(compgen -W "get set check reload" -- "$cur") ) ;;\n'
+            '    keymap)  COMPREPLY=( $(compgen -W "--category --platform --json" -- "$cur") ) ;;\n'
             '    terminfo) COMPREPLY=( $(compgen -W "status setup remove show host" -- "$cur") ) ;;\n'
             '    skill)   COMPREPLY=( $(compgen -W "show status install setup uninstall remove" -- "$cur") ) ;;\n'
             '    hook)    COMPREPLY=( $(compgen -W "session-start activity install" -- "$cur") ) ;;\n'
@@ -563,6 +580,7 @@ def cmd_completion(argv: Sequence[str], ctx: CliContext) -> int:
             "    'node:Manage remote worker nodes'\n"
             "    'server:Manage local kore server daemon'\n"
             "    'config:Read, set, check, or reload config'\n"
+            "    'keymap:Show default and effective keybindings'\n"
             "    'terminfo:Manage xterm-kore terminfo and SSH guard'\n"
             "    'skill:Install or inspect coding-agent skills'\n"
             "    'hook:Run or install agent hooks'\n"

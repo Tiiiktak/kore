@@ -230,10 +230,19 @@ def _read_exact(reader: Any, n: int, *, allow_idle_timeout: bool = False) -> byt
             if allow_idle_timeout and not buf:
                 raise socket.timeout("ws idle read timeout")
             return b""
+        except ssl.SSLWantReadError:
+            if allow_idle_timeout and not buf:
+                raise socket.timeout("ws idle read timeout")
+            return b""
         except OSError as exc:
             if allow_idle_timeout and not buf and exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
                 raise socket.timeout("ws idle read timeout")
             raise
+        if chunk is None:
+            # io.BufferedReader wrapping SocketIO returns None when kernel SO_RCVTIMEO fires EAGAIN
+            if allow_idle_timeout and not buf:
+                raise socket.timeout("ws idle read timeout")
+            return b""
         if not chunk:
             return b""
         buf.extend(chunk)
@@ -522,7 +531,7 @@ class ReverseAgentConn:
                 else:
                     self.sock.sendall(frame)
                 return True
-            except OSError:
+            except (OSError, ValueError):
                 return False
 
     def send_json(self, obj: dict[str, Any]) -> bool:
@@ -781,26 +790,37 @@ class ReverseAgentConn:
         if mtype == "agent_hello":
             prev_ip = ""
             nip = str(msg.get("node_ip") or self.node_ip or "").strip()
-            # L-6: Re-check DevicePolicy.allowed_nodes whenever agent_hello registers or changes node_ip
+            ver = str(msg.get("version") or self.version or "").strip()
+            # Re-check full DevicePolicy whenever agent_hello registers or changes node_ip (fail-closed)
             try:
-                from kore.multihost.device_policy import load_device_policy  # noqa: PLC0415
+                from kore.multihost.device_policy import load_device_policy, version_meets_minimum  # noqa: PLC0415
                 pol = load_device_policy()
-            except Exception:  # noqa: BLE001
-                pol = None
-            if pol is not None and (
-                pol.is_fail_closed
-                or (pol.enforced and pol.allowed_nodes and nip and nip not in pol.allowed_nodes)
-            ):
-                err_reason = pol.error or f"device policy forbids node {nip}"
-                self._send_json_async({"t": "agent_welcome", "ok": False, "error": err_reason})
+            except Exception as exc:  # noqa: BLE001
+                self.send_json({"t": "agent_welcome", "ok": False, "error": f"device policy load failed: {exc}"})
+                self.close()
+                return
+            reject_reason = ""
+            if pol.is_fail_closed:
+                reject_reason = pol.error or "device policy fail-closed"
+            elif pol.enforced:
+                if not pol.allow_remote_access:
+                    reject_reason = "device policy forbids remote access"
+                elif pol.allowed_nodes and (not nip or nip not in pol.allowed_nodes):
+                    reject_reason = f"device policy forbids node {nip or '<empty>'}"
+                elif pol.min_version and not version_meets_minimum(ver, pol.min_version):
+                    reject_reason = f"agent version {ver!r} below minimum {pol.min_version!r}"
+            if reject_reason:
+                self.send_json({"t": "agent_welcome", "ok": False, "error": reject_reason})
                 self.close()
                 return
             with self._state_lock:
+                if self._closed:
+                    return
                 prev_ip = self._registered_node_ip or self.node_ip
                 if nip:
                     self.node_ip = nip
                 self.hostname = str(msg.get("hostname") or self.hostname or "")
-                self.version = str(msg.get("version") or self.version or "")
+                self.version = ver
                 self.server_id = str(msg.get("server_id") or self.server_id or "")
                 sess = msg.get("sessions")
                 if isinstance(sess, list):
@@ -814,6 +834,9 @@ class ReverseAgentConn:
                     self._hub.unregister_connection(prev_ip, self)
                 if cur_ip:
                     self._hub.register_connection(cur_ip, self)
+                    if self._closed:
+                        self._hub.unregister_connection(cur_ip, self)
+                        return
             self._send_json_async({"t": "agent_welcome", "ok": True, "node_ip": self.node_ip})
             return
 
@@ -876,12 +899,19 @@ class ReverseAgentConn:
         if mtype == "tap_close":
             stream_id = str(msg.get("stream_id") or "")
             with self._state_lock:
-                q = self._taps.get(stream_id)
+                q = self._taps.pop(stream_id, None)
             if q is not None:
                 try:
                     q.put_nowait(None)
                 except queue.Full:
-                    pass
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        pass
+                    try:
+                        q.put_nowait(None)
+                    except queue.Full:
+                        pass
             return
 
         if mtype == "tunnel_open_ack":
@@ -971,7 +1001,14 @@ class ReverseAgentConn:
             try:
                 q.put_nowait(None)
             except queue.Full:
-                pass
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    q.put_nowait(None)
+                except queue.Full:
+                    pass
         for st in tunnels:
             st._feed_eof()
         if self._hub is not None:
@@ -1020,6 +1057,8 @@ class ReverseAgentHub:
     def register_connection(self, node_ip: str, conn: ReverseAgentConn) -> None:
         old: ReverseAgentConn | None = None
         with self._lock:
+            if not conn.is_alive:
+                return
             old = self._conns.get(node_ip)
             self._conns[node_ip] = conn
             listeners = list(self._listeners)
@@ -1052,12 +1091,23 @@ class ReverseAgentHub:
                         pass
 
     def get_connection(self, node_ip: str) -> ReverseAgentConn | None:
+        evicted = False
+        listeners: list[tuple[Callable[[str], None] | None, Callable[[str], None] | None]] = []
         with self._lock:
             conn = self._conns.get(node_ip)
             if conn is not None and not conn.is_alive:
                 del self._conns[node_ip]
-                return None
-            return conn
+                evicted = True
+                listeners = list(self._listeners)
+                conn = None
+        if evicted:
+            for _, on_disc in listeners:
+                if on_disc is not None:
+                    try:
+                        on_disc(node_ip)
+                    except Exception:  # noqa: BLE001
+                        pass
+        return conn
 
     # Alias used by server/bridge callers
     get = get_connection
@@ -1087,7 +1137,16 @@ class ReverseAgentHub:
             dead = [k for k, v in self._conns.items() if not v.is_alive]
             for k in dead:
                 del self._conns[k]
-            return [c.metadata() for c in self._conns.values()]
+            listeners = list(self._listeners) if dead else []
+            out = [c.metadata() for c in self._conns.values()]
+        for k in dead:
+            for _, on_disc in listeners:
+                if on_disc is not None:
+                    try:
+                        on_disc(k)
+                    except Exception:  # noqa: BLE001
+                        pass
+        return out
 
     def rpc(
         self,
@@ -1375,7 +1434,7 @@ class ReverseAgentClient:
             try:
                 sock.sendall(frame)
                 return True
-            except OSError:
+            except (OSError, ValueError):
                 return False
 
     def send_json(self, obj: dict[str, Any]) -> bool:
@@ -1392,9 +1451,11 @@ class ReverseAgentClient:
             assert ctx is not None
             sock = ctx.wrap_socket(raw_sock, server_hostname=host)
         sock.settimeout(None)
+        local_stop = threading.Event()
         try:
             ws_key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
-            host_hdr = f"{host}:{port}" if port not in (80, 443) else host
+            host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+            host_hdr = f"{host_fmt}:{port}" if port not in (80, 443) else host_fmt
             lines = [
                 f"GET {path} HTTP/1.1",
                 f"Host: {host_hdr}",
@@ -1437,7 +1498,7 @@ class ReverseAgentClient:
 
             with self._send_lock:
                 self._sock = sock
-            _set_sock_timeouts(sock, snd_timeout_s=5.0)
+            _set_sock_timeouts(sock, rcv_timeout_s=1.0, snd_timeout_s=5.0)
             self._connected_ev.set()
 
             self.send_json({
@@ -1454,25 +1515,29 @@ class ReverseAgentClient:
                 except Exception:  # noqa: BLE001
                     pass
 
-            local_stop = threading.Event()
             hb_thread = threading.Thread(
                 target=self._heartbeat_worker,
-                args=(local_stop, stop_event),
+                args=(local_stop, stop_event, sock),
                 daemon=True,
                 name="kore-rev-hb",
             )
             hb_thread.start()
 
             try:
-                self._read_loop(sock, stop_event)
+                self._read_loop(sock, stop_event, local_stop)
             finally:
                 local_stop.set()
         finally:
+            local_stop.set()
             self._connected_ev.clear()
             self._cleanup_resources()
             with self._send_lock:
                 if self._sock is sock:
                     self._sock = None
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             try:
                 sock.close()
             except OSError:
@@ -1481,9 +1546,29 @@ class ReverseAgentClient:
     def wait_connected(self, timeout: float = 5.0) -> bool:
         return self._connected_ev.wait(timeout)
 
-    def _heartbeat_worker(self, local_stop: threading.Event, global_stop: threading.Event | None) -> None:
+    def _abort_conn_socket(self, sock: socket.socket) -> None:
+        with self._send_lock:
+            if self._sock is sock:
+                self._sock = None
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    def _heartbeat_worker(
+        self,
+        local_stop: threading.Event,
+        global_stop: threading.Event | None,
+        sock: socket.socket,
+    ) -> None:
         while not local_stop.wait(self.heartbeat_s):
             if global_stop is not None and global_stop.is_set():
+                local_stop.set()
+                self._abort_conn_socket(sock)
                 return
             ok = self.send_json({
                 "t": "agent_heartbeat",
@@ -1491,18 +1576,48 @@ class ReverseAgentClient:
                 "sessions": self._sessions_fn(),
             })
             if not ok:
+                local_stop.set()
+                self._abort_conn_socket(sock)
                 return
 
-    def _read_loop(self, sock: socket.socket, stop_event: threading.Event | None) -> None:
+    def _read_loop(
+        self,
+        sock: socket.socket,
+        stop_event: threading.Event | None,
+        local_stop: threading.Event | None = None,
+    ) -> None:
         frag_op: int | None = None
         frag_buf = bytearray()
+        last_rx = time.monotonic()
+        ping_sent_at = 0.0
+        ping_after_s = max(self.heartbeat_s * 1.5, 10.0)
+        dead_after_s = max(self.heartbeat_s * 3.5, 30.0)
         while True:
             if stop_event is not None and stop_event.is_set():
                 self._raw_send(ws_encode_frame(OP_CLOSE, b"", masked=True))
                 return
-            frame = ws_read_frame(sock, expect_masked=False)
+            if local_stop is not None and local_stop.is_set():
+                return
+            try:
+                frame = ws_read_frame(sock, expect_masked=False, allow_idle_timeout=True)
+            except (socket.timeout, TimeoutError):
+                if stop_event is not None and stop_event.is_set():
+                    self._raw_send(ws_encode_frame(OP_CLOSE, b"", masked=True))
+                    return
+                if local_stop is not None and local_stop.is_set():
+                    return
+                now = time.monotonic()
+                idle = now - last_rx
+                if idle >= dead_after_s:
+                    return
+                if idle >= ping_after_s and ping_sent_at <= last_rx:
+                    ping_sent_at = now
+                    if not self._raw_send(ws_encode_frame(OP_PING, b"kore-cli-ping", masked=True)):
+                        return
+                continue
             if frame is None:
                 return
+            last_rx = time.monotonic()
             fin, opcode, payload = frame
             if opcode == OP_CLOSE:
                 self._raw_send(ws_encode_frame(OP_CLOSE, b"", masked=True))
@@ -1535,14 +1650,14 @@ class ReverseAgentClient:
                 except (UnicodeDecodeError, ValueError):
                     continue
                 if isinstance(msg, dict):
-                    self._dispatch_msg(msg)
+                    self._dispatch_msg(msg, local_stop)
 
-    def _dispatch_msg(self, msg: dict[str, Any]) -> None:
+    def _dispatch_msg(self, msg: dict[str, Any], local_stop: threading.Event | None = None) -> None:
         mtype = str(msg.get("t") or "")
         if mtype == "rpc_req":
             threading.Thread(target=self._handle_rpc, args=(msg,), daemon=True).start()
         elif mtype == "tap_open":
-            threading.Thread(target=self._handle_tap_open, args=(msg,), daemon=True).start()
+            threading.Thread(target=self._handle_tap_open, args=(msg, local_stop), daemon=True).start()
         elif mtype == "tap_close":
             sid = str(msg.get("stream_id") or "")
             with self._res_lock:
@@ -1550,7 +1665,7 @@ class ReverseAgentClient:
             if ev is not None:
                 ev.set()
         elif mtype == "tunnel_open":
-            threading.Thread(target=self._handle_tunnel_open, args=(msg,), daemon=True).start()
+            threading.Thread(target=self._handle_tunnel_open, args=(msg, local_stop), daemon=True).start()
         elif mtype == "tunnel_data":
             tid = str(msg.get("tun_id") or "")
             with self._res_lock:
@@ -1565,7 +1680,7 @@ class ReverseAgentClient:
         elif mtype == "tunnel_close":
             self._close_local_tunnel(str(msg.get("tun_id") or ""))
         elif mtype == "rtunnel_bind":
-            threading.Thread(target=self._handle_rtunnel_bind, args=(msg,), daemon=True).start()
+            threading.Thread(target=self._handle_rtunnel_bind, args=(msg, local_stop), daemon=True).start()
         elif mtype == "rtunnel_unbind":
             self._close_rtunnel(str(msg.get("rtun_id") or ""))
 
@@ -1582,16 +1697,18 @@ class ReverseAgentClient:
         except Exception as exc:  # noqa: BLE001
             self.send_json({"t": "rpc_res", "req_id": req_id, "ok": False, "error": f"{type(exc).__name__}: {exc}"})
 
-    def _handle_tap_open(self, msg: dict[str, Any]) -> None:
+    def _handle_tap_open(self, msg: dict[str, Any], local_stop: threading.Event | None = None) -> None:
         stream_id = str(msg.get("stream_id") or "")
         if not stream_id:
             return
         stop_ev = threading.Event()
         with self._res_lock:
+            if local_stop is not None and local_stop.is_set():
+                return
             self._active_taps[stream_id] = stop_ev
 
         def emit(kind: str, seq: int = 0, payload: str = "") -> bool:
-            if stop_ev.is_set():
+            if stop_ev.is_set() or (local_stop is not None and local_stop.is_set()):
                 return False
             return self.send_json({
                 "t": "tap_frame",
@@ -1613,7 +1730,7 @@ class ReverseAgentClient:
                 self._active_taps.pop(stream_id, None)
             self.send_json({"t": "tap_close", "stream_id": stream_id})
 
-    def _handle_tunnel_open(self, msg: dict[str, Any]) -> None:
+    def _handle_tunnel_open(self, msg: dict[str, Any], local_stop: threading.Event | None = None) -> None:
         tun_id = str(msg.get("tun_id") or "")
         host = str(msg.get("target_host") or "127.0.0.1")
         port = int(msg.get("target_port") or 0)
@@ -1623,10 +1740,18 @@ class ReverseAgentClient:
         except OSError as exc:
             self.send_json({"t": "tunnel_open_ack", "tun_id": tun_id, "ok": False, "error": str(exc)})
             return
-        ctun = _ClientTunnel(tun_id, tsock, self._abort_local_tunnel)
         with self._res_lock:
+            if local_stop is not None and local_stop.is_set():
+                try:
+                    tsock.close()
+                except OSError:
+                    pass
+                return
+            ctun = _ClientTunnel(tun_id, tsock, self._abort_local_tunnel)
             self._active_tunnels[tun_id] = ctun
-        self.send_json({"t": "tunnel_open_ack", "tun_id": tun_id, "ok": True})
+        if not self.send_json({"t": "tunnel_open_ack", "tun_id": tun_id, "ok": True}):
+            self._close_local_tunnel(tun_id)
+            return
         self._pump_client_tunnel(tun_id, tsock)
 
     def _pump_client_tunnel(self, tun_id: str, tsock: socket.socket) -> None:
@@ -1652,10 +1777,11 @@ class ReverseAgentClient:
         self._close_local_tunnel(tun_id)
         self.send_json({"t": "tunnel_close", "tun_id": tun_id})
 
-    def _handle_rtunnel_bind(self, msg: dict[str, Any]) -> None:
+    def _handle_rtunnel_bind(self, msg: dict[str, Any], local_stop: threading.Event | None = None) -> None:
         rtun_id = str(msg.get("rtun_id") or "")
         bind_host = str(msg.get("bind_host") or "127.0.0.1")
         bind_port = int(msg.get("bind_port") or 0)
+        srv: socket.socket | None = None
         try:
             srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -1664,14 +1790,27 @@ class ReverseAgentClient:
             srv.settimeout(0.5)
             actual_port = int(srv.getsockname()[1])
         except OSError as exc:
+            if srv is not None:
+                try:
+                    srv.close()
+                except OSError:
+                    pass
             self.send_json({"t": "rtunnel_bind_ack", "rtun_id": rtun_id, "ok": False, "error": str(exc)})
             return
         stop_ev = threading.Event()
         with self._res_lock:
+            if local_stop is not None and local_stop.is_set():
+                try:
+                    srv.close()
+                except OSError:
+                    pass
+                return
             self._active_rtunnels[rtun_id] = (srv, stop_ev)
-        self.send_json({"t": "rtunnel_bind_ack", "rtun_id": rtun_id, "ok": True, "bind_port": actual_port})
+        if not self.send_json({"t": "rtunnel_bind_ack", "rtun_id": rtun_id, "ok": True, "bind_port": actual_port}):
+            self._close_rtunnel(rtun_id)
+            return
         try:
-            while not stop_ev.is_set():
+            while not stop_ev.is_set() and not (local_stop is not None and local_stop.is_set()):
                 try:
                     cli, _ = srv.accept()
                 except socket.timeout:
@@ -1679,8 +1818,14 @@ class ReverseAgentClient:
                 except OSError:
                     break
                 tun_id = f"rt_{secrets.token_hex(8)}"
-                ctun = _ClientTunnel(tun_id, cli, self._abort_local_tunnel)
                 with self._res_lock:
+                    if stop_ev.is_set() or (local_stop is not None and local_stop.is_set()):
+                        try:
+                            cli.close()
+                        except OSError:
+                            pass
+                        break
+                    ctun = _ClientTunnel(tun_id, cli, self._abort_local_tunnel)
                     self._active_tunnels[tun_id] = ctun
                 if not self.send_json({"t": "rtunnel_accept", "rtun_id": rtun_id, "tun_id": tun_id}):
                     self._close_local_tunnel(tun_id)
@@ -1699,6 +1844,10 @@ class ReverseAgentClient:
         if entry is not None:
             srv, ev = entry
             ev.set()
+            try:
+                srv.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             try:
                 srv.close()
             except OSError:
@@ -1724,6 +1873,10 @@ class ReverseAgentClient:
             ctun.close()
         for srv, ev in rtunnels:
             ev.set()
+            try:
+                srv.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             try:
                 srv.close()
             except OSError:

@@ -74,6 +74,14 @@ def switch(installdir: str, target: str) -> None:
     os.replace(tmp, os.path.join(installdir, "current"))        # atomic on POSIX
 
 
+def _install_launcher(path: str, content: str) -> None:
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(content)
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, path)
+
+
 def current_target(installdir: str) -> str:
     p = os.path.join(installdir, "current")
     return os.path.realpath(p) if os.path.lexists(p) else ""
@@ -125,7 +133,12 @@ def main() -> int:
         with tarfile.open(tarp) as t:
             t.extractall(build, filter="data") if sys.version_info >= (3, 12) else t.extractall(build)
         os.remove(tarp)
-        for must in ("kore", "src/kore/workbench/index.html", "src/kore/koreops.py"):
+        for must in (
+            "kore",
+            "src/kore/workbench/index.html",
+            "src/kore/koreops.py",
+            "src/kore/multihost/kore_open.py",
+        ):
             if not os.path.exists(os.path.join(build, must)):
                 die(f"export is missing {must}")
         os.chmod(os.path.join(build, "kore"), 0o755)
@@ -150,9 +163,18 @@ def main() -> int:
         if r.returncode != 0:
             die("canary failed — live board untouched:\n" + (r.stdout + r.stderr)[-1500:])
         say("canary passed")
-        if os.path.isdir(dest):
-            shutil.rmtree(dest)
-        os.replace(build, dest)
+        # Safe same-SHA redeploy: never rmtree a live/existing dest before atomic switch!
+        # Allocate a fresh staged version directory so the previous live version stays intact
+        # during restart and rollback.
+        if os.path.lexists(dest):
+            stamp = int(time.time())
+            cand = os.path.join(vers, f"{sha}-{stamp}")
+            suffix = 0
+            while os.path.lexists(cand):
+                suffix += 1
+                cand = os.path.join(vers, f"{sha}-{stamp}-{suffix}")
+            dest = cand
+        os.rename(build, dest)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
     os.utime(dest)
@@ -160,13 +182,19 @@ def main() -> int:
         say(f"--no-switch: {sha} installed at {dest}, live board untouched")
         return 0
 
-    say(f"switching live board {os.path.basename(prev) or '(none)'} -> {sha}")
+    say(f"switching live board {os.path.basename(prev) or '(none)'} -> {os.path.basename(dest)}")
     switch(inst, dest)
     os.makedirs(a.bin_dir, exist_ok=True)
-    launcher = os.path.join(a.bin_dir, "kore")
-    with open(launcher, "w") as f:
-        f.write(f'#!/bin/sh\n# kore launcher (scripts/deploy)\nexec "{py}" "{inst}/current/kore" "$@"\n')
-    os.chmod(launcher, 0o755)
+    _install_launcher(
+        os.path.join(a.bin_dir, "kore"),
+        f'#!/bin/sh\n# kore launcher (scripts/deploy)\nexec "{py}" "{inst}/current/kore" "$@"\n',
+    )
+    _install_launcher(
+        os.path.join(a.bin_dir, "kore-open"),
+        '#!/bin/sh\n'
+        '# kore-open launcher (scripts/deploy)\n'
+        f'exec "{py}" "{inst}/current/src/kore/multihost/kore_open.py" "$@"\n',
+    )
     ok = restart_live(os.path.join(inst, "current"), a.bin_dir, py)
     if ok:
         try:

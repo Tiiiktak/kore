@@ -68,6 +68,11 @@ const listeners = new Set<() => void>()
 // Short-lived protection for freshly spawned sessions so an in-flight stale roster response
 // doesn't immediately prune the pane before the next cluster scan includes it.
 const protectedSessions = new Map<string, number>()
+// Most recent live session keys seen by `syncRoster`, used to protect newly synced remote/CLI tabs
+// until the next cluster scan includes them without delaying subsequent `kore kill` pruning.
+const lastRosterSessionKeys = new Set<string>()
+// Origin workspace/group slot for detached floating panes so `syncRoster` preserves 1-pane dock slots.
+const floatingOriginWorkspaces = new Map<string, { workspaceId: string; groupId: string }>()
 // Undo-Close protection for soft-closed ephemeral native-pty sessions so closing the pane
 // does not immediately send `stop` while PtyDaemon holds the PTY alive for ⌘⇧T revival.
 const undoProtectedSessions = new Map<string, number>()
@@ -172,15 +177,19 @@ function insertGroupSplitWithRatio(
     if (root.groupId !== targetGroupId) return null
     const existing: PaneSplitNode = { type: 'group', groupId: root.groupId }
     const added: PaneSplitNode = { type: 'group', groupId: newGroupId }
-    const clampedRatio =
+    const normalizedRatio =
       typeof ratio === 'number' && Number.isFinite(ratio)
-        ? Math.max(0.08, Math.min(0.92, ratio))
+        ? ratio > 1 && ratio <= 100
+          ? ratio / 100
+          : ratio
         : 0.5
+    const clampedNewShare = Math.max(0.08, Math.min(0.92, normalizedRatio))
+    const splitRatio = place === 'before' ? clampedNewShare : 1 - clampedNewShare
     return {
       type: 'split',
       id: splitId,
       dir,
-      ratio: clampedRatio,
+      ratio: splitRatio,
       ...(manualRatio ? { manualRatio: true } : {}),
       a: place === 'before' ? added : existing,
       b: place === 'before' ? existing : added,
@@ -721,7 +730,7 @@ function buildLayoutSyncPayload(s: PaneState): LayoutSyncPayload {
     fillProgramColors: s.fillProgramColors,
     fillIncludeHeader: s.fillIncludeHeader,
     themeId: themeIdGet(),
-    keybindings: keybindingsStore.getSnapshot().userOverrides,
+    keybindings: keybindingsStore.getSyncedOverrides(),
     pausedHosts: s.pausedHosts,
   }
 }
@@ -962,6 +971,7 @@ function collectAllOpenSessionKeys(
   workspaces: Record<string, Workspace>,
   overrideActiveId?: string,
   overrideActiveTabs?: Record<string, PaneTab>,
+  floatingPanes: FloatingPaneItem[] = state.floatingPanes,
 ): Set<string> {
   const out = new Set<string>()
   for (const ws of Object.values(workspaces)) {
@@ -972,7 +982,41 @@ function collectAllOpenSessionKeys(
       }
     }
   }
+  for (const flt of floatingPanes) {
+    if (flt.tab.kind === 'chat' || flt.tab.kind === 'terminal') {
+      out.add(`${flt.tab.node_ip}/${flt.tab.name}`)
+    }
+  }
   return out
+}
+
+function computeNextDismissedSessions(
+  removed: PaneTab[],
+  currentDismissed: string[],
+  workspaces: Record<string, Workspace>,
+  floatingPanes: FloatingPaneItem[],
+  overrideActiveId?: string,
+  overrideActiveTabs?: Record<string, PaneTab>,
+): string[] {
+  if (removed.length === 0) return currentDismissed
+  const stillOpen = collectAllOpenSessionKeys(
+    workspaces,
+    overrideActiveId,
+    overrideActiveTabs,
+    floatingPanes,
+  )
+  const dismissed = new Set(currentDismissed)
+  let changed = false
+  for (const t of removed) {
+    if ((t.kind === 'chat' || t.kind === 'terminal') && !(t.kind === 'terminal' && t.ephemeral)) {
+      const key = `${t.node_ip}/${t.name}`
+      if (!stillOpen.has(key) && !dismissed.has(key)) {
+        dismissed.add(key)
+        changed = true
+      }
+    }
+  }
+  return changed ? Array.from(dismissed) : currentDismissed
 }
 
 function cleanupClosedEphemeralTabs(
@@ -980,10 +1024,16 @@ function cleanupClosedEphemeralTabs(
   workspaces: Record<string, Workspace>,
   overrideActiveId?: string,
   overrideActiveTabs?: Record<string, PaneTab>,
+  floatingPanes: FloatingPaneItem[] = state.floatingPanes,
 ): void {
   const now = Date.now()
   pruneExpiredUndoProtected(now)
-  const stillOpen = collectAllOpenSessionKeys(workspaces, overrideActiveId, overrideActiveTabs)
+  const stillOpen = collectAllOpenSessionKeys(
+    workspaces,
+    overrideActiveId,
+    overrideActiveTabs,
+    floatingPanes,
+  )
   const killed = new Set<string>()
   for (const t of removed) {
     if (t.kind !== 'terminal' || !t.ephemeral) continue
@@ -1364,16 +1414,16 @@ export const paneStore = {
     const removedTabs = Object.values(
       workspaceId === state.activeWorkspaceId ? state.tabs : ws.layout.tabs,
     )
-    const dismissed = new Set(state.dismissedSessions)
-    for (const t of removedTabs) {
-      if ((t.kind === 'chat' || t.kind === 'terminal') && !(t.kind === 'terminal' && t.ephemeral)) {
-        dismissed.add(`${t.node_ip}/${t.name}`)
-      }
-    }
 
     const nextWorkspaces = { ...state.workspaces }
     delete nextWorkspaces[workspaceId]
     const nextOrder = state.workspaceOrder.filter((id) => id !== workspaceId && nextWorkspaces[id])
+    const nextDismissed = computeNextDismissedSessions(
+      removedTabs,
+      state.dismissedSessions,
+      nextWorkspaces,
+      state.floatingPanes,
+    )
 
     if (nextOrder.length === 0) {
       const fresh = createEmptyWorkspace()
@@ -1384,7 +1434,7 @@ export const paneStore = {
             ...state,
             workspaces: finalWs,
             workspaceOrder: [fresh.id],
-            dismissedSessions: Array.from(dismissed),
+            dismissedSessions: nextDismissed,
             mainMode: 'overview',
           },
           fresh.id,
@@ -1403,7 +1453,7 @@ export const paneStore = {
           ...state,
           workspaces: nextWorkspaces,
           workspaceOrder: nextOrder,
-          dismissedSessions: Array.from(dismissed),
+          dismissedSessions: nextDismissed,
         },
         nextActiveId,
       ),
@@ -1416,8 +1466,10 @@ export const paneStore = {
 
   focusGroup(groupId: string): void {
     if (!state.groups[groupId] || !hasGroup(state.root, groupId)) return
-    if (state.focusedGroupId === groupId) return
-    commit({ ...state, focusedGroupId: groupId })
+    const nextZoom =
+      state.zoomedGroupId && state.zoomedGroupId !== groupId ? null : state.zoomedGroupId
+    if (state.focusedGroupId === groupId && state.zoomedGroupId === nextZoom) return
+    commit({ ...state, focusedGroupId: groupId, zoomedGroupId: nextZoom })
   },
 
   activateTab(groupId: string, tabId: string): void {
@@ -1442,6 +1494,10 @@ export const paneStore = {
   ): string {
     const targetGroupId = resolveGroupId(state, opts?.groupId)
     const dedupe = opts?.dedupe ?? true
+    const nextDismissedForSpec =
+      tabSpec.kind === 'chat' || tabSpec.kind === 'terminal'
+        ? state.dismissedSessions.filter((k) => k !== `${tabSpec.node_ip}/${tabSpec.name}`)
+        : state.dismissedSessions
 
     if (!opts?.split && dedupe) {
       const hit = findHitInLayout(state, tabSpec)
@@ -1485,6 +1541,7 @@ export const paneStore = {
             ...state.groups,
             [hit.groupId]: { ...g, tabIds: [hit.tabId], activeTabId: hit.tabId },
           },
+          dismissedSessions: nextDismissedForSpec,
           focusedGroupId: hit.groupId,
           zoomedGroupId:
             state.zoomedGroupId && state.zoomedGroupId !== hit.groupId ? null : state.zoomedGroupId,
@@ -1520,6 +1577,7 @@ export const paneStore = {
           ...state,
           workspaces: nextWorkspaces,
           workspaceOrder: nextOrder,
+          dismissedSessions: nextDismissedForSpec,
           root: nextRoot,
           groups: { ...state.groups, [newGroupId]: newGroup },
           tabs: { ...state.tabs, [tab.id]: tab },
@@ -1551,6 +1609,7 @@ export const paneStore = {
       ...state,
       workspaces: nextWorkspaces,
       workspaceOrder: nextOrder,
+      dismissedSessions: nextDismissedForSpec,
       groups: { ...state.groups, [targetGroupId]: nextGroup },
       tabs: nextTabs,
       focusedGroupId: targetGroupId,
@@ -1820,6 +1879,8 @@ export const paneStore = {
         ...state,
         groups: nextGroups,
         focusedGroupId: targetGroupId,
+        zoomedGroupId:
+          state.zoomedGroupId && state.zoomedGroupId !== targetGroupId ? null : state.zoomedGroupId,
       })
       return
     }
@@ -1905,7 +1966,15 @@ export const paneStore = {
    * Preserves each group's ID, tabs, and live terminal instances (zero unmount/restart).
    */
   swapGroups(groupIdA: string, groupIdB: string): boolean {
-    if (!groupIdA || !groupIdB || groupIdA === groupIdB) return false
+    if (
+      typeof groupIdA !== 'string' ||
+      typeof groupIdB !== 'string' ||
+      !groupIdA ||
+      !groupIdB ||
+      groupIdA === groupIdB
+    ) {
+      return false
+    }
     if (!state.groups[groupIdA] || !state.groups[groupIdB]) return false
     if (!hasGroup(state.root, groupIdA) || !hasGroup(state.root, groupIdB)) return false
     const nextRoot = swapGroupsInTree(state.root, groupIdA, groupIdB)
@@ -1913,7 +1982,7 @@ export const paneStore = {
     commit({
       ...state,
       root: nextRoot,
-      zoomedGroupId: normalizeZoom(nextRoot, state.zoomedGroupId),
+      zoomedGroupId: null,
       mainMode: 'workbench',
     })
     return true
@@ -1930,7 +1999,15 @@ export const paneStore = {
     anchorGroupId: string,
     ratio?: number,
   ): boolean {
-    if (!sourceGroupId || !anchorGroupId || sourceGroupId === anchorGroupId) return false
+    if (
+      typeof sourceGroupId !== 'string' ||
+      typeof anchorGroupId !== 'string' ||
+      !sourceGroupId ||
+      !anchorGroupId ||
+      sourceGroupId === anchorGroupId
+    ) {
+      return false
+    }
     if (!state.groups[sourceGroupId] || !state.groups[anchorGroupId]) return false
     if (!hasGroup(state.root, sourceGroupId) || !hasGroup(state.root, anchorGroupId)) return false
 
@@ -1974,6 +2051,14 @@ export const paneStore = {
       if (nextTabs[tid]) removed.push(nextTabs[tid])
       delete nextTabs[tid]
     }
+    const nextDismissed = computeNextDismissedSessions(
+      removed,
+      state.dismissedSessions,
+      state.workspaces,
+      state.floatingPanes,
+      state.activeWorkspaceId,
+      nextTabs,
+    )
 
     const ids = listGroupIds(state.root)
     if (ids.length <= 1) {
@@ -1989,6 +2074,7 @@ export const paneStore = {
           [groupId]: { id: groupId, tabIds: [], activeTabId: null },
         },
         tabs: nextTabs,
+        dismissedSessions: nextDismissed,
         zoomedGroupId: null,
       })
       cleanupClosedEphemeralTabs(removed, state.workspaces, state.activeWorkspaceId, nextTabs)
@@ -2008,6 +2094,7 @@ export const paneStore = {
       root: nextRoot,
       groups: nextGroups,
       tabs: nextTabs,
+      dismissedSessions: nextDismissed,
       focusedGroupId: nextFocused,
       zoomedGroupId: normalizeZoom(nextRoot, state.zoomedGroupId === groupId ? null : state.zoomedGroupId),
     })
@@ -2042,14 +2129,17 @@ export const paneStore = {
       }
       return null
     }
-    const targetId =
-      groupId !== null
-        ? state.groups[groupId] && ids.includes(groupId)
-          ? groupId
-          : null
-        : resolveGroupId(state)
+    if (
+      groupId !== null &&
+      (typeof groupId !== 'string' || !groupId || !state.groups[groupId] || !ids.includes(groupId))
+    ) {
+      return null
+    }
+    const targetId = groupId !== null ? groupId : resolveGroupId(state)
 
-    if (!targetId) return normalizeZoom(state.root, state.zoomedGroupId)
+    if (!targetId || !state.groups[targetId] || !ids.includes(targetId)) {
+      return null
+    }
 
     if (mode === 'toggle' && state.zoomedGroupId === targetId) {
       commit({ ...state, zoomedGroupId: null })
@@ -2131,6 +2221,8 @@ export const paneStore = {
     pruneExpiredUndoProtected(now)
     const byKey = new Map<string, Session>()
     for (const s of sessions) byKey.set(`${s.node_ip}/${s.name}`, s)
+    lastRosterSessionKeys.clear()
+    for (const k of byKey.keys()) lastRosterSessionKeys.add(k)
 
     for (const [k, exp] of protectedSessions) {
       if (byKey.has(k) || exp <= now) protectedSessions.delete(k)
@@ -2378,11 +2470,28 @@ export const paneStore = {
       changed = true
     }
 
+    // Clean up floating origin workspace map and protect active dock-back origin workspaces from pruning
+    const liveFloatingIds = new Set(nextFloatingPanes.map((f) => f.id))
+    const floatAnchorWsIds = new Set<string>()
+    for (const [fltId, orig] of floatingOriginWorkspaces) {
+      if (!liveFloatingIds.has(fltId)) {
+        floatingOriginWorkspaces.delete(fltId)
+      } else if (orig.workspaceId) {
+        floatAnchorWsIds.add(orig.workspaceId)
+      }
+    }
+
     // Remove empty placeholder workspace if real workspaces exist now
     if (nextOrder.length > 1) {
       const prunedOrder = nextOrder.filter((wid) => {
         const ws = nextWorkspaces[wid]
-        if (ws && Object.keys(ws.layout.tabs).length === 0 && !ws.title && !ws.pinned) {
+        if (
+          ws &&
+          Object.keys(ws.layout.tabs).length === 0 &&
+          !ws.title &&
+          !ws.pinned &&
+          !floatAnchorWsIds.has(wid)
+        ) {
           delete nextWorkspaces[wid]
           changed = true
           return false
@@ -2420,7 +2529,7 @@ export const paneStore = {
         },
         activeId,
       ),
-      { skipSyncActive: true },
+      { skipSyncActive: true, skipServerSync: true },
     )
   },
 
@@ -2635,7 +2744,9 @@ export const paneStore = {
     const step = Math.abs(rawDelta) > 1 && Math.abs(rawDelta) <= 100 ? rawDelta / 100 : rawDelta
     const signedDelta = opts.direction
       ? (opts.direction === 'right' || opts.direction === 'down' ? 1 : -1) * Math.abs(step)
-      : step
+      : anc.inFirstBranch
+        ? step
+        : -step
     const nextRatio = anc.ratio + signedDelta
     this.setSplitRatio(anc.splitId, nextRatio, { manual: true, persistNow: true })
     return true
@@ -2709,6 +2820,10 @@ export const paneStore = {
       corner: 'bottom-right',
       zIndex: FLOAT_Z_MAX,
     }
+    floatingOriginWorkspaces.set(floatId, {
+      workspaceId: state.activeWorkspaceId,
+      groupId: targetId,
+    })
 
     // Detach from split tree if multi-pane, otherwise leave workspace group empty so user can dock back
     const ids = listGroupIds(state.root)
@@ -2859,26 +2974,129 @@ export const paneStore = {
   dockFloatingPane(id: string): void {
     const item = state.floatingPanes.find((p) => p.id === id)
     if (!item) return
+    const origin = floatingOriginWorkspaces.get(id)
+    floatingOriginWorkspaces.delete(id)
     const nextFloating = normalizeFloatingZIndexes(state.floatingPanes.filter((p) => p.id !== id))
-    const activeGid = resolveGroupId(state)
-    const activeGroup = state.groups[activeGid]
-    const tabSpec = { ...item.tab } as NewPaneTab
-    delete (tabSpec as Record<string, unknown>).id
 
-    commit({ ...state, floatingPanes: nextFloating }, { skipSyncActive: true })
+    let baseState = state
+    if (
+      state.mainMode === 'overview' &&
+      origin?.workspaceId &&
+      state.workspaces[origin.workspaceId] &&
+      origin.workspaceId !== state.activeWorkspaceId
+    ) {
+      const curWs = state.workspaces[state.activeWorkspaceId]
+      const flushedWs = curWs
+        ? {
+            ...state.workspaces,
+            [curWs.id]: {
+              ...curWs,
+              layout: {
+                root: state.root,
+                groups: state.groups,
+                tabs: state.tabs,
+                focusedGroupId: state.focusedGroupId,
+                zoomedGroupId: state.zoomedGroupId,
+              },
+            },
+          }
+        : state.workspaces
+      baseState = projectWorkspace({ ...state, workspaces: flushedWs }, origin.workspaceId)
+    }
+
+    const activeGid =
+      origin &&
+      origin.workspaceId === baseState.activeWorkspaceId &&
+      baseState.groups[origin.groupId] &&
+      hasGroup(baseState.root, origin.groupId)
+        ? origin.groupId
+        : resolveGroupId(baseState)
+    const activeGroup = baseState.groups[activeGid]
+    const tabId = baseState.tabs[item.tab.id] ? uid('t') : item.tab.id
+    const dockedTab: PaneTab = { ...item.tab, id: tabId }
+    const nextDismissed =
+      dockedTab.kind === 'chat' || dockedTab.kind === 'terminal'
+        ? baseState.dismissedSessions.filter((k) => k !== `${dockedTab.node_ip}/${dockedTab.name}`)
+        : baseState.dismissedSessions
+
     if (activeGroup && activeGroup.tabIds.length === 0) {
-      this.openTab(tabSpec, { groupId: activeGid, dedupe: false })
-    } else {
-      this.openTab(tabSpec, { groupId: activeGid, split: 'right', dedupe: false })
+      commit({
+        ...baseState,
+        groups: {
+          ...baseState.groups,
+          [activeGid]: { ...activeGroup, tabIds: [dockedTab.id], activeTabId: dockedTab.id },
+        },
+        tabs: { ...baseState.tabs, [dockedTab.id]: dockedTab },
+        focusedGroupId: activeGid,
+        zoomedGroupId:
+          baseState.zoomedGroupId && baseState.zoomedGroupId !== activeGid
+            ? null
+            : baseState.zoomedGroupId,
+        floatingPanes: nextFloating,
+        dismissedSessions: nextDismissed,
+        mainMode: 'workbench',
+      })
+      return
+    }
+
+    const newGroupId = uid('g')
+    const inserted = insertGroupSplit(baseState.root, activeGid, 'row', 'after', newGroupId, uid('s'))
+    if (inserted) {
+      const nextRoot = baseState.autoBalance ? balanceSplitTree(inserted, { force: false }) : inserted
+      commit({
+        ...baseState,
+        root: nextRoot,
+        groups: {
+          ...baseState.groups,
+          [newGroupId]: { id: newGroupId, tabIds: [dockedTab.id], activeTabId: dockedTab.id },
+        },
+        tabs: { ...baseState.tabs, [dockedTab.id]: dockedTab },
+        focusedGroupId: newGroupId,
+        zoomedGroupId: null,
+        floatingPanes: nextFloating,
+        dismissedSessions: nextDismissed,
+        mainMode: 'workbench',
+      })
+      return
+    }
+
+    // Fallback: replace empty/single slot if tree insertion couldn't locate activeGid
+    if (activeGroup) {
+      const nextTabs = { ...baseState.tabs, [dockedTab.id]: dockedTab }
+      commit({
+        ...baseState,
+        groups: {
+          ...baseState.groups,
+          [activeGid]: { ...activeGroup, tabIds: [dockedTab.id], activeTabId: dockedTab.id },
+        },
+        tabs: nextTabs,
+        focusedGroupId: activeGid,
+        zoomedGroupId: null,
+        floatingPanes: nextFloating,
+        dismissedSessions: nextDismissed,
+        mainMode: 'workbench',
+      })
     }
   },
 
   closeFloatingPane(id: string): void {
     const item = state.floatingPanes.find((p) => p.id === id)
     if (!item) return
+    floatingOriginWorkspaces.delete(id)
     const nextFloating = normalizeFloatingZIndexes(state.floatingPanes.filter((p) => p.id !== id))
-    commit({ ...state, floatingPanes: nextFloating }, { skipSyncActive: true })
-    cleanupClosedEphemeralTabs([item.tab], state.workspaces, state.activeWorkspaceId, state.tabs)
+    const nextDismissed = computeNextDismissedSessions(
+      [item.tab],
+      state.dismissedSessions,
+      state.workspaces,
+      nextFloating,
+      state.activeWorkspaceId,
+      state.tabs,
+    )
+    commit(
+      { ...state, floatingPanes: nextFloating, dismissedSessions: nextDismissed },
+      { skipSyncActive: true },
+    )
+    cleanupClosedEphemeralTabs([item.tab], state.workspaces, state.activeWorkspaceId, state.tabs, nextFloating)
   },
 
   // ---- REX-48: Bidirectional /api/kore/layout Sync ----
@@ -2895,9 +3113,17 @@ export const paneStore = {
       return
     }
     if (revision > 0 && revision <= layoutRevision) return
+    // ALWAYS cancel any pending debounced layoutSyncTimer so stale local state can never
+    // clobber or echo back over the server's newer layout revision!
+    if (layoutSyncTimer) {
+      clearTimeout(layoutSyncTimer)
+      layoutSyncTimer = null
+    }
     layoutRevision = Math.max(layoutRevision, revision)
     applyingRemoteLayout = true
     try {
+      const now = Date.now()
+      const isRemotePush = Boolean(originClientId && (!myId || originClientId !== myId))
       const nextPatch: Partial<PaneState> = {}
       if (payload.workspaces && typeof payload.workspaces === 'object') {
         let maxNum = seq
@@ -2928,37 +3154,51 @@ export const paneStore = {
               }
             }
           }
-          if (localTabBySession.size > 0) {
-            for (const ws of Object.values(hydrated.workspaces)) {
-              for (const [tid, tab] of Object.entries(ws.layout.tabs)) {
-                if (tab.kind !== 'chat' && tab.kind !== 'terminal') continue
-                const prev = localTabBySession.get(`${tab.node_ip}/${tab.name}`)
-                if (!prev) continue
-                const mergedBase = {
-                  ...tab,
-                  label: tab.label ?? prev.label,
-                  node: tab.node ?? prev.node,
-                  provider: tab.provider ?? prev.provider,
-                  runtime: tab.runtime ?? prev.runtime,
-                  chatCapable: tab.chatCapable ?? prev.chatCapable,
-                  cwd: tab.cwd ?? prev.cwd,
-                }
-                ws.layout.tabs[tid] =
-                  tab.kind === 'terminal'
-                    ? {
-                        ...mergedBase,
-                        kind: 'terminal',
-                        window: tab.window ?? (prev.kind === 'terminal' ? prev.window : undefined),
-                        pane: tab.pane ?? (prev.kind === 'terminal' ? prev.pane : undefined),
-                        ephemeral: tab.ephemeral ?? (prev.kind === 'terminal' ? prev.ephemeral : undefined),
-                      }
-                    : {
-                        ...mergedBase,
-                        kind: 'chat',
-                        pane: tab.pane ?? (prev.kind === 'chat' ? prev.pane : undefined),
-                      }
+          const newlyAddedSessionKeys = new Set<string>()
+          for (const ws of Object.values(hydrated.workspaces)) {
+            const recentWs = Math.abs(now - ws.updatedAt) < 20_000
+            for (const [tid, tab] of Object.entries(ws.layout.tabs)) {
+              if (tab.kind !== 'chat' && tab.kind !== 'terminal') continue
+              const key = `${tab.node_ip}/${tab.name}`
+              const prev = localTabBySession.get(key)
+              // Protect CLI/remote-added session tabs not yet visible in our latest roster scan
+              // so an in-flight stale `roster_update` never prunes freshly created CLI panes!
+              if (!lastRosterSessionKeys.has(key) && (isRemotePush || !prev || recentWs)) {
+                protectedSessions.set(key, Math.max(protectedSessions.get(key) ?? 0, now + 20_000))
               }
+              if (!prev) {
+                newlyAddedSessionKeys.add(key)
+                continue
+              }
+              const mergedBase = {
+                ...tab,
+                label: tab.label ?? prev.label,
+                node: tab.node ?? prev.node,
+                provider: tab.provider ?? prev.provider,
+                runtime: tab.runtime ?? prev.runtime,
+                chatCapable: tab.chatCapable ?? prev.chatCapable,
+                cwd: tab.cwd ?? prev.cwd,
+              }
+              ws.layout.tabs[tid] =
+                tab.kind === 'terminal'
+                  ? {
+                      ...mergedBase,
+                      kind: 'terminal',
+                      window: tab.window ?? (prev.kind === 'terminal' ? prev.window : undefined),
+                      pane: tab.pane ?? (prev.kind === 'terminal' ? prev.pane : undefined),
+                      ephemeral: tab.ephemeral ?? (prev.kind === 'terminal' ? prev.ephemeral : undefined),
+                    }
+                  : {
+                      ...mergedBase,
+                      kind: 'chat',
+                      pane: tab.pane ?? (prev.kind === 'chat' ? prev.pane : undefined),
+                    }
             }
+          }
+          if (newlyAddedSessionKeys.size > 0) {
+            nextPatch.dismissedSessions = state.dismissedSessions.filter(
+              (k) => !newlyAddedSessionKeys.has(k),
+            )
           }
           const activeWs = hydrated.workspaces[hydrated.activeWorkspaceId]
           nextPatch.workspaces = hydrated.workspaces
@@ -2969,7 +3209,12 @@ export const paneStore = {
           nextPatch.tabs = activeWs.layout.tabs
           nextPatch.focusedGroupId = activeWs.layout.focusedGroupId
           nextPatch.zoomedGroupId = activeWs.layout.zoomedGroupId
-          if (originClientId && originClientId.startsWith('cli:') && state.mainMode === 'overview') {
+          const hasActiveContent =
+            Object.keys(activeWs.layout.tabs).length > 0 ||
+            listGroupIds(activeWs.layout.root).length > 1 ||
+            Boolean(activeWs.title) ||
+            hydrated.workspaceOrder.length > 1
+          if (isRemotePush && state.mainMode === 'overview' && hasActiveContent) {
             nextPatch.mainMode = 'workbench'
           }
         }

@@ -27,6 +27,7 @@ from kore.protocols.entity_ids import (
     EntityRegistry,
     default_local_entity_registry_path,
     new_entity_id,
+    normalize_node_ip,
     open_local_entity_registry,
 )
 
@@ -83,9 +84,16 @@ class RuntimeRouteCache:
                 self._entries.pop(k, None)
 
     def seed_node(self, node_ip: str, pty_names: set[str], structured_names: set[str] | None = None) -> None:
-        """Refresh cache entries for a node from a bulk listing (e.g. roster scan)."""
+        """Refresh cache entries for a node from a bulk listing (evicting vanished PTY/structured sessions)."""
         exp = time.monotonic() + self._ttl_s
         with self._mu:
+            for k, (rt, _) in list(self._entries.items()):
+                if k[0] != node_ip:
+                    continue
+                if rt == "native-pty" and k[1] not in pty_names:
+                    self._entries.pop(k, None)
+                elif structured_names is not None and rt == "structured" and k[1] not in structured_names:
+                    self._entries.pop(k, None)
             for name in pty_names:
                 self._entries[(node_ip, name)] = ("native-pty", exp)
             if structured_names:
@@ -133,17 +141,23 @@ class BackendRouter:
                 mounts_path=self._mounts_path,
             )
             durable_path = os.path.join(durable_dir, "entities.json")
-            if on_shared:
-                local_path = default_local_entity_registry_path(
-                    pty_runtime_dir(self._runtime_dir)
-                )
-                cache_key = (local_path, durable_path)
+            explicit_state_env = bool(
+                os.environ.get("KORE_PTY_STATE_DIR", "").strip()
+                or os.environ.get("KORE_STATE_HOME", "").strip()
+            )
+            if on_shared or not explicit_state_env:
+                local_path = default_local_entity_registry_path(self._runtime_dir)
+                mirror_durable = durable_path if durable_path != local_path else ""
+                cache_key = (local_path, mirror_durable or local_path)
                 if self._entity_registry is None or self._entity_registry_key != cache_key:
-                    self._entity_registry = open_local_entity_registry(
-                        local_path,
-                        durable_path=durable_path,
-                        mirror=self._entity_mirror,
-                    )
+                    if mirror_durable:
+                        self._entity_registry = open_local_entity_registry(
+                            local_path,
+                            durable_path=mirror_durable,
+                            mirror=self._entity_mirror,
+                        )
+                    else:
+                        self._entity_registry = EntityRegistry(local_path)
                     self._entity_registry_key = cache_key
             else:
                 cache_key = (durable_path, durable_path)
@@ -168,17 +182,23 @@ class BackendRouter:
         *,
         label: str = "",
         block_type: str = "terminal",
+        pane_index: int = 0,
     ) -> str:
-        """Return or mint an immutable UUID entity ID for ``(kind, node_ip/full_name)``."""
+        """Return or mint an immutable UUID entity ID for ``(kind, node_ip/full_name[/pane])``."""
         spec = self.block_registry.get(block_type) if block_type else None
         norm_bt = spec.type_id if spec is not None else str(block_type or "terminal")
-        key = f"{node_ip}/{full_name}"
+        norm_ip = normalize_node_ip(node_ip)
+        norm_kind = str(kind or "").strip().lower()
+        if norm_kind == "block" and "/" not in str(full_name):
+            key = f"{norm_ip}/{full_name}/{int(pane_index)}"
+        else:
+            key = f"{norm_ip}/{full_name}"
         try:
             return self._get_entity_registry().ensure(
-                kind, key, label=label or full_name, block_type=norm_bt
+                norm_kind, key, label=label or full_name, block_type=norm_bt
             )
         except OSError:
-            return new_entity_id(kind)
+            return new_entity_id(norm_kind)
 
     def resolve_entity(self, entity_id: str) -> dict[str, Any] | None:
         """Resolve metadata for an immutable entity ID."""
@@ -201,12 +221,13 @@ class BackendRouter:
                 # Do NOT negatively cache "tmux" on failed/transient pty_list RPCs.
                 return False
             pty_names = {str(s.get("name") or "") for s in (extra.get("sessions") or []) if s.get("name")}
-            if pty_names:
-                self.cache.seed_node(node_ip, pty_names)
+            self.cache.seed_node(node_ip, pty_names)
             if full_name in pty_names:
                 return True
-            # Cache negative result briefly only after an authoritative ok=True pty_list
-            self.cache.set(node_ip, full_name, "tmux", ttl_s=_DEFAULT_NEG_TTL_S)
+            # Cache negative result briefly only after an authoritative ok=True pty_list,
+            # without clobbering a known "structured" session entry.
+            if self.cache.get(node_ip, full_name) != "structured":
+                self.cache.set(node_ip, full_name, "tmux", ttl_s=_DEFAULT_NEG_TTL_S)
         except Exception:  # noqa: BLE001 - transient error or unreachable daemon; do not poison cache
             return False
         return False
@@ -466,9 +487,17 @@ class BackendRouter:
             timeout=10,
         )
         if not res.get("ok"):
-            if "not found" in str(res.get("error") or "").lower():
+            err = str(res.get("error") or "")
+            if "not found" in err.lower():
                 self.cache.invalidate(node_ip, full_name)
-            return None
+                return None
+            return {
+                "ok": False,
+                "runtime": "native-pty",
+                "node_ip": node_ip,
+                "name": full_name,
+                "error": err or "pty read failed",
+            }
         return {
             "ok": True,
             "runtime": "native-pty",
@@ -508,9 +537,17 @@ class BackendRouter:
             timeout=10,
         )
         if not res.get("ok"):
-            if "not found" in str(res.get("error") or "").lower():
+            err = str(res.get("error") or "")
+            if "not found" in err.lower():
                 self.cache.invalidate(node_ip, full_name)
-            return None
+                return None
+            return {
+                "ok": False,
+                "runtime": "native-pty",
+                "node_ip": node_ip,
+                "name": full_name,
+                "error": err or "pty read failed",
+            }
         return dict(res)
 
     def recovery_snapshot_pty(
@@ -638,7 +675,11 @@ class BackendRouter:
             },
             timeout=10,
         )
-        return dict(res) if res.get("ok") else None
+        if not res.get("ok"):
+            if "not found" in str(res.get("error") or "").lower():
+                self.cache.invalidate(node_ip, full_name)
+            return None
+        return dict(res)
 
     def blob_read_pty(
         self,

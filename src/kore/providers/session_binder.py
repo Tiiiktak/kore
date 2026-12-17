@@ -1108,171 +1108,187 @@ class SessionBinder:
         # -------------------- Pass 1: Shell Guard + Deterministic Ground Truth --------------------
         for snap in snapshots:
             ekey = self._entity_key(snap)
-            hook = (
-                hooks_map.get(ekey)
-                or hooks_map.get(snap.session)
-                or (hooks_map.get(f"{snap.session}::{snap.pane_id}") if snap.pane_id else None)
-                or {}
-            )
-            detected, agent_pids, fg_process, fg_pid = self._detect_terminal_agent(
-                snap,
-                proc_root=proc_root,
-                claude_home=claude_home,
-                profiles=profiles,
-            )
-
-            if detected == "shell":
-                self.claims.release_entity(ekey)
-                meta_by_entity[ekey] = {
-                    "snap": snap,
-                    "detected": "shell",
-                    "agent_pids": [],
-                    "fg_process": fg_process or "bash",
-                    "fg_pid": fg_pid,
-                    "hook": {},
-                    "hook_ok": False,
-                    "earliest_start": 0.0,
-                }
-                pass1_hits[ekey] = None
-                continue
-
-            existing_claim = self.claims.claim_for_entity(ekey)
-            if existing_claim is not None:
-                existing_prov = existing_claim.provider
-                if (
-                    not existing_prov
-                    and ":" in existing_claim.transcript_key
-                    and not existing_claim.transcript_key.startswith("/")
-                ):
-                    existing_prov = existing_claim.transcript_key.split(":", 1)[0].strip().lower()
-                if existing_prov and existing_prov != detected:
-                    self.claims.release_entity(ekey)
-
-            earliest_start = self._earliest_agent_start_epoch(
-                snap, agent_pids, proc_root=proc_root, btime=btime
-            )
-            hook_ok, hook_pid_verified = self._verify_hook(
-                snap,
-                hook,
-                detected,
-                agent_pids,
-                earliest_start,
-                proc_root=proc_root,
-            )
-            meta_by_entity[ekey] = {
-                "snap": snap,
-                "detected": detected,
-                "agent_pids": agent_pids,
-                "fg_process": fg_process,
-                "fg_pid": fg_pid,
-                "hook": hook,
-                "hook_ok": hook_ok,
-                "hook_pid_verified": hook_pid_verified,
-                "earliest_start": earliest_start,
-            }
-
-            driver = self.registry.get(detected)
-            hit: ProviderBindHit | None = None
-            hit_rank = 0
-
-            if driver is not None:
-                fd_hit = driver.bind_from_pid_or_fd(
-                    agent_pids,
+            try:
+                hook = (
+                    hooks_map.get(ekey)
+                    or hooks_map.get(snap.session)
+                    or (hooks_map.get(f"{snap.session}::{snap.pane_id}") if snap.pane_id else None)
+                    or {}
+                )
+                detected, agent_pids, fg_process, fg_pid = self._detect_terminal_agent(
                     snap,
                     proc_root=proc_root,
-                    extra_roots=extra_roots,
                     claude_home=claude_home,
+                    profiles=profiles,
                 )
-                if fd_hit is not None:
-                    # If PID file gave an exact session_id whose JSONL isn't located yet,
-                    # accept a verified hook ONLY if it points to that EXACT session_id.
-                    if not fd_hit.transcript_path and hook_ok:
-                        hk = self._resolve_hook_hit(
-                            snap,
-                            hook,
-                            detected,
-                            hook_pid_verified,
-                            agent_pids,
-                            extra_roots=extra_roots,
-                            claude_home=claude_home,
-                            proc_root=proc_root,
-                        )
-                        if hk is not None and hk.session_id == fd_hit.session_id and hk.transcript_path:
-                            fd_hit = ProviderBindHit(
-                                provider=fd_hit.provider,
-                                session_id=fd_hit.session_id,
-                                transcript_path=hk.transcript_path,
-                                confidence=fd_hit.confidence,
-                                source=fd_hit.source,
-                                verified=True,
-                                agent_pid=fd_hit.agent_pid,
-                                agent_start_ticks=fd_hit.agent_start_ticks,
-                                cwd=fd_hit.cwd,
-                                native_title=fd_hit.native_title,
-                                first_prompt=fd_hit.first_prompt,
-                            )
-                    hit = fd_hit
-                    hit_rank = CONFIDENCE_RANK_FD
 
-                if hit is None:
-                    cmd_hit = driver.bind_from_cmdline(
+                if detected == "shell":
+                    self.claims.release_entity(ekey)
+                    meta_by_entity[ekey] = {
+                        "snap": snap,
+                        "detected": "shell",
+                        "agent_pids": [],
+                        "fg_process": fg_process or "bash",
+                        "fg_pid": fg_pid,
+                        "hook": {},
+                        "hook_ok": False,
+                        "earliest_start": 0.0,
+                    }
+                    pass1_hits[ekey] = None
+                    continue
+
+                existing_claim = self.claims.claim_for_entity(ekey)
+                if existing_claim is not None:
+                    existing_prov = existing_claim.provider
+                    if (
+                        not existing_prov
+                        and ":" in existing_claim.transcript_key
+                        and not existing_claim.transcript_key.startswith("/")
+                    ):
+                        existing_prov = existing_claim.transcript_key.split(":", 1)[0].strip().lower()
+                    if existing_prov and existing_prov != detected:
+                        self.claims.release_entity(ekey)
+
+                earliest_start = self._earliest_agent_start_epoch(
+                    snap, agent_pids, proc_root=proc_root, btime=btime
+                )
+                hook_ok, hook_pid_verified = self._verify_hook(
+                    snap,
+                    hook,
+                    detected,
+                    agent_pids,
+                    earliest_start,
+                    proc_root=proc_root,
+                )
+                meta_by_entity[ekey] = {
+                    "snap": snap,
+                    "detected": detected,
+                    "agent_pids": agent_pids,
+                    "fg_process": fg_process,
+                    "fg_pid": fg_pid,
+                    "hook": hook,
+                    "hook_ok": hook_ok,
+                    "hook_pid_verified": hook_pid_verified,
+                    "earliest_start": earliest_start,
+                }
+
+                driver = self.registry.get(detected)
+                hit: ProviderBindHit | None = None
+                hit_rank = 0
+
+                if driver is not None:
+                    fd_hit = driver.bind_from_pid_or_fd(
                         agent_pids,
                         snap,
                         proc_root=proc_root,
                         extra_roots=extra_roots,
                         claude_home=claude_home,
                     )
-                    if cmd_hit is not None:
-                        hit = cmd_hit
-                        hit_rank = CONFIDENCE_RANK_CMDLINE
+                    if fd_hit is not None:
+                        # If PID file gave an exact session_id whose JSONL isn't located yet,
+                        # accept a verified hook ONLY if it points to that EXACT session_id.
+                        if not fd_hit.transcript_path and hook_ok:
+                            hk = self._resolve_hook_hit(
+                                snap,
+                                hook,
+                                detected,
+                                hook_pid_verified,
+                                agent_pids,
+                                extra_roots=extra_roots,
+                                claude_home=claude_home,
+                                proc_root=proc_root,
+                            )
+                            if hk is not None and hk.session_id == fd_hit.session_id and hk.transcript_path:
+                                fd_hit = ProviderBindHit(
+                                    provider=fd_hit.provider,
+                                    session_id=fd_hit.session_id,
+                                    transcript_path=hk.transcript_path,
+                                    confidence=fd_hit.confidence,
+                                    source=fd_hit.source,
+                                    verified=True,
+                                    agent_pid=fd_hit.agent_pid,
+                                    agent_start_ticks=fd_hit.agent_start_ticks,
+                                    cwd=fd_hit.cwd,
+                                    native_title=fd_hit.native_title,
+                                    first_prompt=fd_hit.first_prompt,
+                                )
+                        hit = fd_hit
+                        hit_rank = CONFIDENCE_RANK_FD
 
-            if hit is None and hook_ok:
-                hk_hit = self._resolve_hook_hit(
-                    snap,
-                    hook,
-                    detected,
-                    hook_pid_verified,
-                    agent_pids,
-                    extra_roots=extra_roots,
-                    claude_home=claude_home,
-                    proc_root=proc_root,
-                )
-                if hk_hit is not None:
-                    hit = hk_hit
-                    hit_rank = (
-                        CONFIDENCE_RANK_HOOK_PID_VERIFIED
-                        if hook_pid_verified
-                        else CONFIDENCE_RANK_HOOK
-                    )
-
-            if hit is not None:
-                tkey = ExclusiveClaimTable.make_key(hit.provider, hit.session_id, hit.transcript_path)
-                if tkey:
-                    claimed = self.claims.claim(
-                        ClaimEntry(
-                            transcript_key=tkey,
-                            entity_id=ekey,
-                            session=snap.session,
-                            agent_pid=hit.agent_pid,
-                            agent_start_ticks=hit.agent_start_ticks,
-                            confidence=hit.confidence,
-                            confidence_rank=hit_rank,
-                            claimed_at=now,
-                            transcript_path=hit.transcript_path,
-                            provider=hit.provider,
+                    if hit is None:
+                        cmd_hit = driver.bind_from_cmdline(
+                            agent_pids,
+                            snap,
+                            proc_root=proc_root,
+                            extra_roots=extra_roots,
+                            claude_home=claude_home,
                         )
+                        if cmd_hit is not None:
+                            hit = cmd_hit
+                            hit_rank = CONFIDENCE_RANK_CMDLINE
+
+                if hit is None and hook_ok:
+                    hk_hit = self._resolve_hook_hit(
+                        snap,
+                        hook,
+                        detected,
+                        hook_pid_verified,
+                        agent_pids,
+                        extra_roots=extra_roots,
+                        claude_home=claude_home,
+                        proc_root=proc_root,
                     )
-                    if claimed:
-                        pass1_hits[ekey] = hit
+                    if hk_hit is not None:
+                        hit = hk_hit
+                        hit_rank = (
+                            CONFIDENCE_RANK_HOOK_PID_VERIFIED
+                            if hook_pid_verified
+                            else CONFIDENCE_RANK_HOOK
+                        )
+
+                if hit is not None:
+                    tkey = ExclusiveClaimTable.make_key(hit.provider, hit.session_id, hit.transcript_path)
+                    if tkey:
+                        claimed = self.claims.claim(
+                            ClaimEntry(
+                                transcript_key=tkey,
+                                entity_id=ekey,
+                                session=snap.session,
+                                agent_pid=hit.agent_pid,
+                                agent_start_ticks=hit.agent_start_ticks,
+                                confidence=hit.confidence,
+                                confidence_rank=hit_rank,
+                                claimed_at=now,
+                                transcript_path=hit.transcript_path,
+                                provider=hit.provider,
+                            )
+                        )
+                        if claimed:
+                            pass1_hits[ekey] = hit
+                        else:
+                            # Conflict with equal/higher-rank existing live owner -> do not cross-bind!
+                            pass1_hits[ekey] = None
+                            unbound_entities.append(ekey)
                     else:
-                        # Conflict with equal/higher-rank existing live owner -> do not cross-bind!
-                        pass1_hits[ekey] = None
-                        unbound_entities.append(ekey)
+                        pass1_hits[ekey] = hit
                 else:
-                    pass1_hits[ekey] = hit
-            else:
+                    pass1_hits[ekey] = None
+                    unbound_entities.append(ekey)
+            except Exception:  # noqa: BLE001 - isolate bad snapshot/driver error to this terminal only
+                meta_by_entity.setdefault(
+                    ekey,
+                    {
+                        "snap": snap,
+                        "detected": "shell",
+                        "agent_pids": [],
+                        "fg_process": snap.fg_process or "bash",
+                        "fg_pid": snap.fg_pid,
+                        "hook": {},
+                        "hook_ok": False,
+                        "earliest_start": 0.0,
+                    },
+                )
                 pass1_hits[ekey] = None
-                unbound_entities.append(ekey)
 
         # -------------------- Pass 2: Collision-Free CWD Correlation --------------------
         if unbound_entities:
@@ -1294,109 +1310,114 @@ class SessionBinder:
                 cwd_groups[gk] = cwd_groups.get(gk, 0) + 1
 
             for ek in unbound_entities:
-                m = meta_by_entity[ek]
-                snap = m["snap"]
-                detected = m["detected"]
-                if not snap.live_cwd:
-                    continue
-                driver = self.registry.get(detected)
-                if driver is None:
-                    continue
-                claimed_keys = self.claims.claimed_keys_except(ek) | ext_claimed
-                eff_extra = collect_explicit_provider_roots(
-                    detected,
-                    extra_roots,
-                    pids=m["agent_pids"],
-                    proc_root=proc_root,
-                    claude_home=claude_home,
-                )
-                candidates = driver.list_unclaimed_cwd_candidates(
-                    snap.live_cwd,
-                    claimed_keys=claimed_keys,
-                    extra_roots=eff_extra,
-                    agent_start_epoch=m["earliest_start"],
-                    claude_home=claude_home,
-                )
-                if not candidates:
-                    continue
-
-                norm_cwd = os.path.realpath(os.path.expanduser(snap.live_cwd))
-                sibling_count = cwd_groups.get((detected, norm_cwd), 1)
-                chosen: TranscriptCandidate | None = None
-                chosen_source = ""
-                chosen_verified = False
-                chosen_rank = 0
-
-                earliest_start = float(m["earliest_start"] or 0.0)
-                single_is_fresh = (
-                    len(candidates) == 1
-                    and sibling_count == 1
-                    and (
-                        earliest_start <= 0.0
-                        or candidates[0].mtime >= earliest_start - 5.0
+                try:
+                    m = meta_by_entity[ek]
+                    snap = m["snap"]
+                    detected = m["detected"]
+                    if not snap.live_cwd:
+                        continue
+                    driver = self.registry.get(detected)
+                    if driver is None:
+                        continue
+                    claimed_keys = self.claims.claimed_keys_except(ek) | ext_claimed
+                    eff_extra = collect_explicit_provider_roots(
+                        detected,
+                        extra_roots,
+                        pids=m["agent_pids"],
+                        proc_root=proc_root,
+                        claude_home=claude_home,
                     )
-                )
-                if single_is_fresh:
-                    chosen = candidates[0]
-                    chosen_source = "single_cwd_candidate"
+                    candidates = driver.list_unclaimed_cwd_candidates(
+                        snap.live_cwd,
+                        claimed_keys=claimed_keys,
+                        extra_roots=eff_extra,
+                        agent_start_epoch=m["earliest_start"],
+                        claude_home=claude_home,
+                    )
+                    if not candidates:
+                        continue
+
+                    norm_cwd = os.path.realpath(os.path.expanduser(snap.live_cwd))
+                    sibling_count = cwd_groups.get((detected, norm_cwd), 1)
+                    chosen: TranscriptCandidate | None = None
+                    chosen_source = ""
                     chosen_verified = False
-                    chosen_rank = CONFIDENCE_RANK_CORRELATED_SINGLE
-                else:
-                    screen_text = (
-                        screens_map.get(ek)
-                        or screens_map.get(snap.session)
-                        or (screen_fn(snap) if screen_fn is not None else "")
-                    )
-                    if screen_text:
-                        matched = match_candidate_by_screen(candidates, screen_text)
-                        if matched is not None:
-                            chosen = matched
-                            chosen_source = "screen_verified_cwd"
-                            chosen_verified = True
-                            chosen_rank = CONFIDENCE_RANK_CORRELATED_SCREEN
+                    chosen_rank = 0
 
-                if chosen is None:
-                    continue
+                    earliest_start = float(m["earliest_start"] or 0.0)
+                    cand0 = candidates[0]
+                    cand_birth = cand0.created_at if cand0.created_at > 0.0 else cand0.mtime
+                    single_is_fresh = (
+                        len(candidates) == 1
+                        and sibling_count == 1
+                        and (
+                            earliest_start <= 0.0
+                            or (cand_birth >= earliest_start - 5.0 and cand0.mtime >= earliest_start - 5.0)
+                        )
+                    )
+                    if single_is_fresh:
+                        chosen = cand0
+                        chosen_source = "single_cwd_candidate"
+                        chosen_verified = False
+                        chosen_rank = CONFIDENCE_RANK_CORRELATED_SINGLE
+                    else:
+                        screen_text = (
+                            screens_map.get(ek)
+                            or screens_map.get(snap.session)
+                            or (screen_fn(snap) if screen_fn is not None else "")
+                        )
+                        if screen_text:
+                            matched = match_candidate_by_screen(candidates, screen_text)
+                            if matched is not None:
+                                chosen = matched
+                                chosen_source = "screen_verified_cwd"
+                                chosen_verified = True
+                                chosen_rank = CONFIDENCE_RANK_CORRELATED_SCREEN
 
-                tkey = ExclusiveClaimTable.make_key(
-                    chosen.provider, chosen.session_id, chosen.transcript_path
-                )
-                if not tkey:
+                    if chosen is None:
+                        continue
+
+                    tkey = ExclusiveClaimTable.make_key(
+                        chosen.provider, chosen.session_id, chosen.transcript_path
+                    )
+                    if not tkey:
+                        continue
+                    apid = m["agent_pids"][0] if m["agent_pids"] else 0
+                    aticks = (
+                        (snap.descendant_start_ticks.get(apid, 0) or read_pid_start_ticks(apid, proc_root=proc_root))
+                        if apid
+                        else 0
+                    )
+                    ok = self.claims.claim(
+                        ClaimEntry(
+                            transcript_key=tkey,
+                            entity_id=ek,
+                            session=snap.session,
+                            agent_pid=apid,
+                            agent_start_ticks=aticks,
+                            confidence="correlated",
+                            confidence_rank=chosen_rank,
+                            claimed_at=now,
+                            transcript_path=chosen.transcript_path,
+                            provider=chosen.provider,
+                        )
+                    )
+                    if ok:
+                        pass1_hits[ek] = ProviderBindHit(
+                            provider=chosen.provider,
+                            session_id=chosen.session_id,
+                            transcript_path=chosen.transcript_path,
+                            confidence="correlated",
+                            source=chosen_source,
+                            verified=chosen_verified,
+                            agent_pid=apid,
+                            agent_start_ticks=aticks,
+                            cwd=snap.live_cwd,
+                            native_title=chosen.native_title,
+                            first_prompt=chosen.first_prompt,
+                        )
+                except Exception:  # noqa: BLE001 - isolate bad pass-2 candidate/driver error
                     continue
-                apid = m["agent_pids"][0] if m["agent_pids"] else 0
-                aticks = (
-                    (snap.descendant_start_ticks.get(apid, 0) or read_pid_start_ticks(apid, proc_root=proc_root))
-                    if apid
-                    else 0
-                )
-                ok = self.claims.claim(
-                    ClaimEntry(
-                        transcript_key=tkey,
-                        entity_id=ek,
-                        session=snap.session,
-                        agent_pid=apid,
-                        agent_start_ticks=aticks,
-                        confidence="correlated",
-                        confidence_rank=chosen_rank,
-                        claimed_at=now,
-                        transcript_path=chosen.transcript_path,
-                        provider=chosen.provider,
-                    )
-                )
-                if ok:
-                    pass1_hits[ek] = ProviderBindHit(
-                        provider=chosen.provider,
-                        session_id=chosen.session_id,
-                        transcript_path=chosen.transcript_path,
-                        confidence="correlated",
-                        source=chosen_source,
-                        verified=chosen_verified,
-                        agent_pid=apid,
-                        agent_start_ticks=aticks,
-                        cwd=snap.live_cwd,
-                        native_title=chosen.native_title,
-                        first_prompt=chosen.first_prompt,
-                    )
 
         # Release stale claims for any entity in this batch that ended Pass-1+Pass-2 unbound.
         for snap in snapshots:

@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import sys
 import unittest
+from typing import Any
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _SRC = os.path.join(_ROOT, "src")
@@ -20,11 +21,14 @@ from kore.contracts.schema import (  # noqa: E402
     COMMAND_STATUSES,
     COMMAND_TYPES,
     CONTROL_FRAME_TYPES,
+    DEFAULT_KEYBINDINGS,
+    DEFAULT_KEY_MODES,
     EFFECT_STATUSES,
     INTERACTION_MODES,
     OWN_BLOCK_ACTIONS,
     PERMISSION_DECISIONS,
     PROTOCOL_VERSION,
+    RESIZE_KEY_MODE,
     RESPONSE_CAPABILITIES,
     RUNTIME_MODES,
     SUPPORTED_PROTOCOL_VERSIONS,
@@ -32,6 +36,8 @@ from kore.contracts.schema import (  # noqa: E402
     TUNNEL_STATES,
     UI_PROMPT_MODES,
     ActivityRecord,
+    KeyModeSpec,
+    KeybindingSpec,
     ProviderCapabilities,
     ServerCapabilities,
     SessionProjection,
@@ -339,6 +345,73 @@ class TestContracts(unittest.TestCase):
         with open(ts_path, encoding="utf-8") as fh:
             current = fh.read()
         self.assertEqual(current, render_typescript_contracts())
+
+    def test_default_keybindings_synced_with_web_ts(self) -> None:
+        import re
+
+        kb_path = os.path.join(
+            _ROOT, "src", "kore", "workbench", "web", "src", "lib", "keybindings.ts"
+        )
+        self.assertTrue(os.path.isfile(kb_path), "keybindings.ts missing")
+        with open(kb_path, encoding="utf-8") as fh:
+            src = fh.read()
+
+        # Extract DEFAULT_KEYBINDINGS array body
+        m_arr = re.search(
+            r"export const DEFAULT_KEYBINDINGS:\s*KeybindingDef\[\]\s*=\s*\[(.*?)\n\]",
+            src,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m_arr, "DEFAULT_KEYBINDINGS not found in keybindings.ts")
+        arr_body = m_arr.group(1)
+
+        ts_entries: list[dict[str, Any]] = []
+        for obj_m in re.finditer(r"\{([^{}]+)\}", arr_body):
+            block = obj_m.group(1)
+            fields: dict[str, Any] = {}
+            for km in re.finditer(r"(\w+)\s*:\s*(?:'((?:\\.|[^'])*)'|(true|false))", block):
+                k = km.group(1)
+                if km.group(2) is not None:
+                    fields[k] = km.group(2).replace("\\'", "'")
+                else:
+                    fields[k] = km.group(3) == "true"
+            if "id" in fields:
+                ts_entries.append(fields)
+
+        self.assertEqual(len(DEFAULT_KEYBINDINGS), 43)
+        self.assertEqual(len(ts_entries), len(DEFAULT_KEYBINDINGS))
+        for spec, ts_obj in zip(DEFAULT_KEYBINDINGS, ts_entries):
+            self.assertIsInstance(spec, KeybindingSpec)
+            self.assertEqual(spec.id, ts_obj["id"])
+            self.assertEqual(spec.label, ts_obj["label"])
+            self.assertEqual(spec.category, ts_obj["category"])
+            self.assertEqual(spec.default_binding, ts_obj["defaultBinding"])
+            self.assertEqual(spec.non_mac_default_binding, ts_obj.get("nonMacDefaultBinding", ""))
+            self.assertEqual(spec.allow_in_input, bool(ts_obj.get("allowInInput", False)))
+            self.assertEqual(spec.mode, ts_obj.get("mode", "normal"))
+
+        # Verify RESIZE_KEY_MODE sync
+        m_mode = re.search(
+            r"export const RESIZE_KEY_MODE:\s*KeyModeDef\s*=\s*\{(.*?)\n\}",
+            src,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m_mode, "RESIZE_KEY_MODE not found in keybindings.ts")
+        mode_body = m_mode.group(1)
+        m_bindings = re.search(r"bindings:\s*\{([^{}]+)\}", mode_body, re.DOTALL)
+        self.assertIsNotNone(m_bindings, "RESIZE_KEY_MODE.bindings not found")
+        ts_resize_bindings: dict[str, str] = {}
+        for bm in re.finditer(r"(?:'([^']+)'|(\w+))\s*:\s*'([^']+)'", m_bindings.group(1)):
+            key = bm.group(1) if bm.group(1) is not None else bm.group(2)
+            ts_resize_bindings[key] = bm.group(3)
+
+        self.assertIsInstance(RESIZE_KEY_MODE, KeyModeSpec)
+        self.assertIn(RESIZE_KEY_MODE, DEFAULT_KEY_MODES)
+        self.assertEqual(RESIZE_KEY_MODE.id, "resize")
+        self.assertEqual(RESIZE_KEY_MODE.label, "RESIZE MODE")
+        self.assertTrue(RESIZE_KEY_MODE.exclusive)
+        self.assertFalse(RESIZE_KEY_MODE.once)
+        self.assertEqual(dict(RESIZE_KEY_MODE.bindings), ts_resize_bindings)
 
 
 if __name__ == "__main__":

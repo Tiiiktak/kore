@@ -37,8 +37,13 @@ import {
   type LayoutSyncPayload,
 } from '@/lib/api'
 import {
+  findGroupInState,
+  parseEntityOrSessionRef,
   registerClientActionOverride,
   registerClientActionRosterProvider,
+  resolveActiveGroupTarget,
+  resolveSessionFromRoster,
+  resolveWorkspaceTarget,
   wireKwsClientActions,
 } from '@/lib/client-actions'
 import {
@@ -68,6 +73,7 @@ import { effectiveState, seenStore, useSeenVersion } from '@/lib/seen'
 import { getSessionPref, sessionPrefKey } from '@/lib/session-prefs'
 import { kws } from '@/lib/term/kws'
 import { undoableForSecsGet, useAutoTitleMode } from '@/lib/term/settings'
+import { sendToFocusedTerminal } from '@/lib/term/terminal'
 import { openLaunch, openSettings, setUi, useUi } from '@/lib/ui'
 import { cn } from '@/lib/utils'
 
@@ -590,10 +596,10 @@ function Shell() {
   )
 
   const requestCloseGroupWithGuard = useCallback(
-    (groupId: string) => {
+    (groupId: string): 'closed' | 'pending_confirmation' | 'not_found' => {
       const s = paneStore.get()
       const g = s.groups[groupId]
-      if (!g) return
+      if (!g) return 'not_found'
       const targets: Array<{ node_ip: string; name: string; label?: string }> = []
       for (const tid of g.tabIds) {
         const t = s.tabs[tid]
@@ -609,18 +615,19 @@ function Shell() {
           title: '关闭包含活跃任务的窗格？',
           items: busyItems,
         })
-        return
+        return 'pending_confirmation'
       }
       executeCloseGroup(groupId)
+      return 'closed'
     },
     [executeCloseGroup],
   )
 
   const requestCloseWorkspaceWithGuard = useCallback(
-    (workspaceId: string) => {
+    (workspaceId: string): 'closed' | 'pending_confirmation' | 'not_found' => {
       const s = paneStore.get()
       const ws = s.workspaces[workspaceId]
-      if (!ws) return
+      if (!ws) return 'not_found'
       const wsTabs = Object.values(
         workspaceId === s.activeWorkspaceId ? s.tabs : ws.layout.tabs,
       )
@@ -638,9 +645,10 @@ function Shell() {
           title: '关闭包含活跃任务的工作区？',
           items: busyItems,
         })
-        return
+        return 'pending_confirmation'
       }
       executeCloseWorkspace(workspaceId)
+      return 'closed'
     },
     [executeCloseWorkspace],
   )
@@ -720,13 +728,17 @@ function Shell() {
         const prefix = curRoster?.prefix || 'kore-'
         const labels = curRoster?.labels || emptyLabels
         const nodes = buildNodes(curRoster?.nodes || [])
-        const sessions = curRoster?.sessions || []
 
+        const reqSessionId =
+          (typeof args.session_id === 'string' && args.session_id.trim()) ||
+          (typeof args.sessionId === 'string' && args.sessionId.trim()) ||
+          ''
         const reqSessionKey =
           (typeof args.session_key === 'string' && args.session_key.trim()) ||
           (typeof args.sessionKey === 'string' && args.sessionKey.trim()) ||
           meta.session_key ||
           ''
+        const reqSession = typeof args.session === 'string' ? args.session.trim() : ''
         const reqBlockId =
           (typeof args.block_id === 'string' && args.block_id.trim()) ||
           (typeof args.blockId === 'string' && args.blockId.trim()) ||
@@ -740,30 +752,17 @@ function Shell() {
         const reqKind =
           args.kind === 'chat' || args.kind === 'terminal' ? args.kind : undefined
 
-        let live = reqSessionKey
-          ? sessions.find((s) => `${s.node_ip}/${s.name}` === reqSessionKey)
-          : undefined
-        if (!live && reqBlockId) {
-          live = sessions.find((s) => {
-            const rec = s as unknown as Record<string, unknown>
-            return (
-              s.entity_id === reqBlockId ||
-              s.pane_id === reqBlockId ||
-              rec.block_id === reqBlockId ||
-              rec.session_id === reqBlockId ||
-              `${s.node_ip}/${s.name}` === reqBlockId
-            )
-          })
-        }
-        if (!live && reqName) {
-          const prefixed = reqName.startsWith(prefix) ? reqName : `${prefix}${reqName}`
-          live = sessions.find((s) => {
-            if (reqNodeIp && s.node_ip !== reqNodeIp) return false
-            if (s.name === reqName || s.name === prefixed) return true
-            const lbl = labels.sessions?.[`${s.node_ip}/${s.name}`]?.name
-            return Boolean(lbl && lbl.toLowerCase() === reqName.toLowerCase())
-          })
-        }
+        const live = resolveSessionFromRoster(
+          {
+            sessionId: reqSessionId || undefined,
+            sessionKey: reqSessionKey || undefined,
+            session: reqSession || undefined,
+            blockId: reqBlockId || undefined,
+            name: reqName || undefined,
+            nodeIp: reqNodeIp || undefined,
+          },
+          curRoster,
+        )
 
         if (live) {
           const sk = `${live.node_ip}/${live.name}`
@@ -793,21 +792,62 @@ function Shell() {
           }
         }
 
-        if (reqSessionKey && reqSessionKey.includes('/')) {
-          jumpToSessionKey(reqSessionKey)
+        const s = paneStore.get()
+        const hit = findGroupInState(s, {
+          sessionId: reqSessionId || undefined,
+          sessionKey: reqSessionKey || undefined,
+          session: reqSession || undefined,
+          blockId: reqBlockId || undefined,
+          name: reqName || undefined,
+          nodeIp: reqNodeIp || undefined,
+          allowCrossWorkspace: true,
+        })
+        if (hit) {
+          paneStore.setMainMode('workbench')
+          if (hit.workspaceId !== s.activeWorkspaceId) paneStore.activateWorkspace(hit.workspaceId)
+          paneStore.focusGroup(hit.groupId)
           const next = paneStore.get()
+          const focusedGroup = next.groups[next.focusedGroupId]
+          const activeTab = focusedGroup?.activeTabId ? next.tabs[focusedGroup.activeTabId] : null
+          const sk =
+            activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')
+              ? `${activeTab.node_ip}/${activeTab.name}`
+              : reqSessionKey || undefined
+          if (sk) activityStore.markRead(sk)
           return {
             ok: true,
             result: {
-              session_key: reqSessionKey,
+              ...(sk ? { session_key: sk } : {}),
               active_workspace_id: next.activeWorkspaceId,
               focused_group_id: next.focusedGroupId,
             },
           }
         }
 
-        if (reqNodeIp && reqName) {
-          const sk = `${reqNodeIp}/${reqName}`
+        for (const rawRef of [reqSessionKey, reqSessionId, reqSession, reqBlockId]) {
+          const parsed = parseEntityOrSessionRef(rawRef, prefix)
+          if (parsed) {
+            jumpToSessionKey(parsed.sessionKey)
+            const next = paneStore.get()
+            return {
+              ok: true,
+              result: {
+                session_key: parsed.sessionKey,
+                active_workspace_id: next.activeWorkspaceId,
+                focused_group_id: next.focusedGroupId,
+              },
+            }
+          }
+        }
+
+        const fallbackName =
+          reqName ||
+          (reqSession && !reqSession.includes('/') && !reqSession.includes(':') ? reqSession : '') ||
+          (reqSessionId && !reqSessionId.includes('/') && !reqSessionId.includes(':')
+            ? reqSessionId
+            : '')
+        if (reqNodeIp && fallbackName) {
+          const sk = `${reqNodeIp}/${fallbackName}`
           jumpToSessionKey(sk)
           const next = paneStore.get()
           return {
@@ -820,48 +860,31 @@ function Shell() {
           }
         }
 
-        return { ok: false, error: 'Session not found (pass session_key, block_id, or name)' }
+        return {
+          ok: false,
+          error:
+            'Session not found (pass session_id, session_key, session, block_id, or name)',
+        }
       }),
 
       registerClientActionOverride('pane.close', (args, meta) => {
         const s = paneStore.get()
-        const explicitGid =
-          (typeof args.group_id === 'string' && args.group_id.trim()) ||
-          (typeof args.groupId === 'string' && args.groupId.trim()) ||
-          ''
-        const blockId =
-          (typeof args.block_id === 'string' && args.block_id.trim()) ||
-          (typeof args.blockId === 'string' && args.blockId.trim()) ||
-          meta.block_id ||
-          ''
-        let gid = explicitGid && s.groups[explicitGid] ? explicitGid : ''
-        if (!gid && blockId) {
-          if (s.groups[blockId]) {
-            gid = blockId
-          } else {
-            const live = (rosterRef.current?.sessions || []).find((sess) => {
-              const rec = sess as unknown as Record<string, unknown>
-              return sess.entity_id === blockId || sess.pane_id === blockId || rec.block_id === blockId
-            })
-            if (live) {
-              for (const [id, g] of Object.entries(s.groups)) {
-                if (
-                  g.tabIds.some((tid) => {
-                    const t = s.tabs[tid]
-                    return t && (t.kind === 'chat' || t.kind === 'terminal') && t.node_ip === live.node_ip && t.name === live.name
-                  })
-                ) {
-                  gid = id
-                  break
-                }
-              }
+        const gid = resolveActiveGroupTarget(args, meta, true)
+        if (!gid || !s.groups[gid]) return { ok: false, error: 'Target pane not found' }
+        if (parseBool(args.guard) === true && parseBool(args.force) !== true) {
+          const outcome = requestCloseGroupWithGuard(gid)
+          const next = paneStore.get()
+          if (outcome === 'pending_confirmation') {
+            return {
+              ok: true,
+              result: {
+                pending_confirmation: true,
+                group_id: gid,
+                active_workspace_id: next.activeWorkspaceId,
+                focused_group_id: next.focusedGroupId,
+              },
             }
           }
-        }
-        if (!gid) gid = paneStore.activeGroupId()
-        if (!gid || !s.groups[gid]) return { ok: false, error: 'Target pane not found' }
-        if (parseBool(args.guard) === true) {
-          requestCloseGroupWithGuard(gid)
         } else {
           executeCloseGroup(gid)
         }
@@ -878,17 +901,30 @@ function Shell() {
 
       registerClientActionOverride('window.close', (args) => {
         const s = paneStore.get()
-        const reqWsId =
-          (typeof args.workspace_id === 'string' && args.workspace_id.trim()) ||
-          (typeof args.workspaceId === 'string' && args.workspaceId.trim()) ||
-          s.activeWorkspaceId
-        if (!s.workspaces[reqWsId]) return { ok: false, error: 'Target workspace not found' }
-        executeCloseWorkspace(reqWsId)
+        const ws = resolveWorkspaceTarget(s, args)
+        if (!ws) return { ok: false, error: 'workspace not found' }
+        if (parseBool(args.guard) === true && parseBool(args.force) !== true) {
+          const outcome = requestCloseWorkspaceWithGuard(ws.id)
+          const next = paneStore.get()
+          if (outcome === 'pending_confirmation') {
+            return {
+              ok: true,
+              result: {
+                pending_confirmation: true,
+                workspace_id: ws.id,
+                active_workspace_id: next.activeWorkspaceId,
+                focused_group_id: next.focusedGroupId,
+              },
+            }
+          }
+        } else {
+          executeCloseWorkspace(ws.id)
+        }
         const next = paneStore.get()
         return {
           ok: true,
           result: {
-            closed_workspace_id: reqWsId,
+            closed_workspace_id: ws.id,
             active_workspace_id: next.activeWorkspaceId,
             focused_group_id: next.focusedGroupId,
           },
@@ -903,7 +939,13 @@ function Shell() {
     return () => {
       for (const fn of unsubs) fn()
     }
-  }, [executeCloseGroup, executeCloseWorkspace, jumpToSessionKey, requestCloseGroupWithGuard])
+  }, [
+    executeCloseGroup,
+    executeCloseWorkspace,
+    jumpToSessionKey,
+    requestCloseGroupWithGuard,
+    requestCloseWorkspaceWithGuard,
+  ])
 
   const executeCloseFloating = useCallback(
     (floatingId: string) => {
@@ -1394,6 +1436,13 @@ function Shell() {
 
       e.preventDefault()
       e.stopPropagation()
+      if (res.passthroughChord && inTerminal) {
+        const ctrlMatch = /^ctrl\+([a-z])$/.exec(res.passthroughChord)
+        if (ctrlMatch) {
+          sendToFocusedTerminal(String.fromCharCode(ctrlMatch[1].charCodeAt(0) - 96))
+        }
+        return
+      }
       if (res.commandId) {
         executeCommand(res.commandId)
       }

@@ -16,7 +16,9 @@ Storage safety:
 from __future__ import annotations
 
 import atexit
+from datetime import datetime, timezone
 import json
+import math
 import os
 import secrets
 import shutil
@@ -27,6 +29,56 @@ import threading
 import time
 import weakref
 from typing import Any
+
+def _parse_event_ts(raw: Any, default: float) -> float:
+    """Parse numeric or ISO-8601 event timestamps cleanly without crashing ingest_batch."""
+    if raw is None or raw == "" or isinstance(raw, bool):
+        return default
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val if math.isfinite(val) else default
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return default
+        try:
+            val = float(s)
+            return val if math.isfinite(val) else default
+        except ValueError:
+            pass
+        try:
+            iso = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+            dt = datetime.fromisoformat(iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return default
+    return default
+
+
+def _parse_expected_revision(raw: Any) -> int | None:
+    """Validate optional layout expected_revision strictly as an integer (raises ValueError)."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError("expected_revision must be an integer, not bool")
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return None
+        try:
+            return int(s)
+        except ValueError as exc:
+            raise ValueError(f"expected_revision must be an integer: {raw!r}") from exc
+    if isinstance(raw, float):
+        if math.isfinite(raw) and raw.is_integer():
+            return int(raw)
+        raise ValueError(f"expected_revision must be an integer: {raw!r}")
+    raise ValueError(f"expected_revision must be an integer, got {type(raw).__name__}")
+
 
 _DEFAULT_MAX_EVENTS_PER_SESSION = 2000
 _MAX_QUEUE_PER_SESSION = 50
@@ -441,6 +493,14 @@ class EventStore:
         try:
             shutil.copy2(src_path, tmp)
             if _quick_check_db(tmp):
+                # Remove stale WAL/SHM sidecars from an older DB generation before installing backup
+                for suffix in ("-wal", "-shm"):
+                    try:
+                        os.unlink(f"{self.db_path}{suffix}")
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        pass
                 os.replace(tmp, self.db_path)
                 self.restored_from_backup = True
             else:
@@ -1000,7 +1060,7 @@ class EventStore:
 
                     eprov = str(ev.get("provider") or eff_provider)
                     epsid = str(ev.get("session_id") or eff_psid)
-                    ets = float(ev.get("ts") or now)
+                    ets = _parse_event_ts(ev.get("ts"), now)
                     payload = json.dumps(ev, ensure_ascii=False, separators=(",", ":"))
                     persist_candidates.append((eid, etype, eprov, epsid, ets, payload))
 
@@ -1033,14 +1093,16 @@ class EventStore:
                             )
 
                 to_insert: list[tuple[str, str, str, str, str, float, str]] = []
-                to_update: list[tuple[str, float, str, str, int]] = []
+                to_update_del: list[tuple[int]] = []
+                to_update_ins: list[tuple[str, str, str, str, str, float, str]] = []
                 for eid in deduped_order:
                     _eid, etype, eprov, epsid, ets, payload = deduped_map[eid]
                     ex = existing_map.get(eid)
                     if ex is None:
                         to_insert.append((skey, eid, eprov, epsid, etype, ets, payload))
                     elif ex[1] != payload:
-                        to_update.append((payload, ets, eprov, epsid, ex[0]))
+                        to_update_del.append((ex[0],))
+                        to_update_ins.append((skey, eid, eprov, epsid, etype, ets, payload))
 
                 inserted = 0
                 updated = 0
@@ -1055,16 +1117,19 @@ class EventStore:
                         to_insert,
                     )
                     inserted = len(to_insert)
-                if to_update:
+                if to_update_del:
+                    # Delete + re-insert within the same transaction so AUTOINCREMENT assigns a fresh
+                    # monotonic seq visible to incremental read_events(after_seq=...) readers.
+                    conn.executemany("DELETE FROM chat_events WHERE seq = ?", to_update_del)
                     conn.executemany(
                         """
-                        UPDATE chat_events
-                           SET payload_json = ?, ts = ?, provider = ?, provider_session_id = ?
-                         WHERE seq = ?
+                        INSERT INTO chat_events
+                            (session_key, event_id, provider, provider_session_id, event_type, ts, payload_json)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
                         """,
-                        to_update,
+                        to_update_ins,
                     )
-                    updated = len(to_update)
+                    updated = len(to_update_ins)
 
                 ev_count_row = conn.execute(
                     "SELECT COUNT(*) AS cnt, COALESCE(MAX(seq), 0) AS max_seq FROM chat_events WHERE session_key = ?",
@@ -1141,7 +1206,8 @@ class EventStore:
                 )
                 conn.execute("COMMIT")
             except Exception:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
 
         if changed:
@@ -1845,6 +1911,7 @@ class EventStore:
         """Atomically persist workspace layout/theme/keybindings with a monotonic revision."""
         if not isinstance(payload, dict):
             raise ValueError("layout payload must be a JSON object")
+        exp_rev = _parse_expected_revision(expected_revision)
         prof = (str(profile or "default").strip() or "default")[:64]
         encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         if len(encoded.encode("utf-8")) > 2 * 1024 * 1024:
@@ -1861,8 +1928,9 @@ class EventStore:
                     (prof,),
                 ).fetchone()
                 prev_rev = int(row["revision"]) if row is not None else 0
-                if strict and expected_revision is not None and int(expected_revision) != prev_rev:
-                    conn.execute("ROLLBACK")
+                if strict and exp_rev is not None and exp_rev != prev_rev:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
                     try:
                         cur_payload = json.loads(row["payload_json"] or "{}") if row is not None else {}
                     except ValueError:
@@ -1876,7 +1944,8 @@ class EventStore:
                         "updated_by": str(row["updated_by"]) if row is not None else "",
                         "updated_at": float(row["updated_at"]) if row is not None else 0.0,
                     }
-                new_rev = max(prev_rev, int(expected_revision or 0)) + 1
+                # Server-authoritative monotonic revision: never let untrusted client values advance rev
+                new_rev = prev_rev + 1
                 conn.execute(
                     """
                     INSERT INTO workspace_layouts (profile, revision, payload_json, updated_by, updated_at)
@@ -1891,7 +1960,8 @@ class EventStore:
                 )
                 conn.execute("COMMIT")
             except Exception:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
         self._mark_dirty()
         return {

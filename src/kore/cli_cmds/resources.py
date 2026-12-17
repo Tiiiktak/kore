@@ -12,11 +12,14 @@ Commands:
 from __future__ import annotations
 
 import argparse
+import inspect
+import secrets
 import sys
 import time
 import urllib.parse
 from typing import Any, Sequence
 
+import kore.cli_runtime as cli_runtime
 from kore.cli_runtime import (
     EXIT_ERR,
     EXIT_OK,
@@ -26,9 +29,31 @@ from kore.cli_runtime import (
     emit_json,
     emit_table,
     extract_global_flags,
+    full_session_name,
     load_json_arg,
     short_id,
+    use_color,
 )
+
+
+def _style_for_ctx(ctx: CliContext, *, stream: Any = None) -> Any:
+    style_cls = getattr(cli_runtime, "Style", None)
+    if style_cls is not None:
+        return style_cls.for_ctx(ctx, stream=stream)
+    return None
+
+
+def _emit_table(
+    headers: Sequence[str],
+    rows: Sequence[Sequence[Any]],
+    *,
+    empty_message: str = "",
+    style: Any = None,
+) -> None:
+    if style is not None and "style" in inspect.signature(emit_table).parameters:
+        emit_table(headers, rows, empty_message=empty_message, style=style)
+    else:
+        emit_table(headers, rows, empty_message=empty_message)
 
 
 class _ArgParser(argparse.ArgumentParser):
@@ -56,7 +81,11 @@ def _parse_with_globals(
 
 
 def cmd_session(argv: Sequence[str], ctx: CliContext) -> int:
-    if not argv or argv[0] in ("-h", "--help"):
+    pre_opts, rem = extract_global_flags(argv, base=ctx.opts, stop_at_positional=True)
+    if pre_opts != ctx.opts:
+        ctx = CliContext(pre_opts, env=ctx.env)
+
+    if not rem or rem[0] in ("-h", "--help"):
         sys.stdout.write(
             "usage: kore session <subcommand> [options]\n\n"
             "Subcommands:\n"
@@ -70,8 +99,8 @@ def cmd_session(argv: Sequence[str], ctx: CliContext) -> int:
         )
         return EXIT_OK
 
-    sub = argv[0]
-    rest = list(argv[1:])
+    sub = rem[0]
+    rest = list(rem[1:])
 
     from kore.cli_cmds import common as common_cmds  # noqa: PLC0415
 
@@ -122,6 +151,7 @@ def cmd_session(argv: Sequence[str], ctx: CliContext) -> int:
             "name": tgt.name,
             "label": tgt.label,
             "active_workspace_id": active_ws,
+            "active_window_id": active_ws,
             "focused_block_id": focused_block_id or tgt.block_id,
             "windows": windows_out,
             "clients": cli_res.get("clients") if isinstance(cli_res, dict) else [],
@@ -272,7 +302,11 @@ def _load_workspaces(ctx: CliContext) -> tuple[str, list[dict[str, Any]]]:
 
 
 def cmd_window(argv: Sequence[str], ctx: CliContext) -> int:
-    if not argv or argv[0] in ("-h", "--help"):
+    pre_opts, rem = extract_global_flags(argv, base=ctx.opts, stop_at_positional=True)
+    if pre_opts != ctx.opts:
+        ctx = CliContext(pre_opts, env=ctx.env)
+
+    if not rem or rem[0] in ("-h", "--help"):
         sys.stdout.write(
             "usage: kore window <subcommand> [options]\n\n"
             "Subcommands:\n"
@@ -286,19 +320,21 @@ def cmd_window(argv: Sequence[str], ctx: CliContext) -> int:
         )
         return EXIT_OK
 
-    sub = argv[0]
-    rest = list(argv[1:])
+    sub = rem[0]
+    rest = list(rem[1:])
 
     if sub == "new":
-        ap = _ArgParser(prog="kore window new", description="Create a new window/workspace.")
+        from kore.cli_cmds import common as common_cmds  # noqa: PLC0415
+
+        ap = _ArgParser(prog="kore window new", description="Create a new window/workspace (with optional command block).")
         ap.add_argument("label", nargs="?", default="", help="window label")
+        ap.add_argument("--node", default="", help="target node IP or host alias")
         ap.add_argument("--focus", dest="focus", action="store_true", default=True)
         ap.add_argument("--no-focus", dest="focus", action="store_false")
-        raw_rest = list(rest)
-        if "--" in raw_rest:
-            pre_win = raw_rest[: raw_rest.index("--")]
-        else:
-            pre_win = raw_rest
+        ap.add_argument("--empty", action="store_true", help="create an empty window without spawning a terminal block")
+        common_cmds._add_terminal_creation_args(ap)
+
+        pre_win, post_cmd = common_cmds._split_double_dash(rest)
         norm_pre_win: list[str] = []
         for tok in pre_win:
             if tok.startswith("--focus="):
@@ -307,15 +343,103 @@ def cmd_window(argv: Sequence[str], ctx: CliContext) -> int:
             else:
                 norm_pre_win.append(tok)
         args, ctx = _parse_with_globals(ap, norm_pre_win, ctx)
-        body: dict[str, Any] = {"op": "window.new", "label": args.label or "Workspace", "focus": bool(args.focus)}
+        cmd_str = common_cmds._join_cmd_parts(post_cmd)
+        win_label = args.label or "Workspace"
+
+        session_id = ""
+        block_id = ""
+        skey = ""
+        node_ip = ""
+        full = ""
+        cwd = ""
+        tab_obj: dict[str, Any] | None = None
+
+        if not args.empty:
+            node_ip = ctx.effective_node_ip(args.node)
+            raw_name = (args.label or "").strip() or f"w-{secrets.token_hex(4)}"
+            full = full_session_name(raw_name)
+            cwd = common_cmds._resolve_launch_cwd(args.cwd, ctx=ctx, node_ip=node_ip, explicit_node=args.node)
+            start_payload: dict[str, Any] = {
+                "node_ip": node_ip,
+                "name": full,
+                "confirm": f"start:{node_ip}:{full}",
+                "cwd": cwd,
+                "provider": args.provider,
+                "runtime": args.runtime,
+                "window": win_label,
+                "wait_ready": True,
+            }
+            if args.model:
+                start_payload["model"] = args.model
+            if args.keep_open:
+                start_payload["keep_open"] = True
+            if args.shell:
+                start_payload["shell"] = args.shell
+            if args.interactive:
+                start_payload["interactive"] = True
+            env_map = common_cmds._collect_env_map(args.env_vars, ctx.env)
+            if env_map:
+                start_payload["env"] = env_map
+            if cmd_str:
+                start_payload["role"] = cmd_str[:200]
+                start_payload["command"] = cmd_str
+
+            s_code, s_res = ctx.client.request("POST", "/api/kore/start", body=start_payload, check=True)
+            s_ok = bool(s_code in (200, 202) and isinstance(s_res, dict) and s_res.get("ok") is not False)
+            if not s_ok:
+                if ctx.opts.as_json:
+                    emit_json(s_res if isinstance(s_res, dict) else {"ok": False})
+                return EXIT_ERR
+            s_ok, s_res, session_id, block_id = common_cmds._await_start_ready(ctx, s_res, node_ip=node_ip, full_name=full)
+            if not s_ok:
+                if ctx.opts.as_json:
+                    emit_json(s_res if isinstance(s_res, dict) else {"ok": False})
+                return EXIT_ERR
+            skey = f"{node_ip}/{full}"
+            tab_obj = {
+                "kind": "chat" if args.runtime == "structured" else "terminal",
+                "session_key": skey,
+                "node_ip": node_ip,
+                "name": full,
+                "label": win_label,
+                "block_id": block_id,
+                "session_id": session_id,
+                "entity_id": session_id,
+                "provider": args.provider,
+                "runtime": args.runtime,
+                "cwd": cwd,
+            }
+
+        body: dict[str, Any] = {"op": "window.new", "label": win_label, "focus": bool(args.focus)}
         if ctx.opts.session:
             body["session"] = ctx.opts.session
+        if node_ip:
+            body["node_ip"] = node_ip
+        if cwd:
+            body["cwd"] = cwd
+        if tab_obj is not None:
+            body["tab"] = tab_obj
         _, res = ctx.client.request("POST", "/api/kore/layout/op", body=body, check=True)
+        wid = str(res.get("workspace_id") or "") if isinstance(res, dict) else ""
         if ctx.opts.as_json:
-            emit_json(res if isinstance(res, dict) else {"ok": True})
+            out: dict[str, Any] = dict(res) if isinstance(res, dict) else {"ok": True}
+            out["ok"] = bool(out.get("ok", True))
+            if wid:
+                out["workspace_id"] = wid
+                out["window_id"] = wid
+            if not args.empty:
+                out["session_id"] = session_id
+                out["entity_id"] = session_id
+                out["block_id"] = block_id
+                out["block_ids"] = [block_id] if block_id else []
+                out["session_key"] = skey
+                out["node_ip"] = node_ip
+                out["name"] = full
+                out["cwd"] = cwd
+                out["command"] = cmd_str
+            emit_json(out)
         else:
-            wid = res.get("workspace_id") if isinstance(res, dict) else ""
-            sys.stdout.write(f"{wid or 'created'}\n")
+            sys.stdout.write(f"{wid or block_id or 'created'}\n")
         return EXIT_OK
 
     if sub in ("ls", "list"):
@@ -481,7 +605,11 @@ _BUILTIN_BLOCK_TYPES = [
 
 
 def cmd_block(argv: Sequence[str], ctx: CliContext) -> int:
-    if not argv or argv[0] in ("-h", "--help"):
+    pre_opts, rem = extract_global_flags(argv, base=ctx.opts, stop_at_positional=True)
+    if pre_opts != ctx.opts:
+        ctx = CliContext(pre_opts, env=ctx.env)
+
+    if not rem or rem[0] in ("-h", "--help"):
         sys.stdout.write(
             "usage: kore block <subcommand> [options]\n\n"
             "Subcommands:\n"
@@ -503,8 +631,8 @@ def cmd_block(argv: Sequence[str], ctx: CliContext) -> int:
         )
         return EXIT_OK
 
-    sub = argv[0]
-    rest = list(argv[1:])
+    sub = rem[0]
+    rest = list(rem[1:])
 
     from kore.cli_cmds import common as common_cmds  # noqa: PLC0415
     from kore.cli_cmds import layout as layout_cmds  # noqa: PLC0415
@@ -563,14 +691,18 @@ def cmd_block(argv: Sequence[str], ctx: CliContext) -> int:
             # Fallback to roster sessions as terminal blocks
             _, ros = ctx.client.request("GET", "/api/kore/roster?scan=cluster", check=True)
             for s in (ros.get("sessions") or []) if isinstance(ros, dict) else []:
-                if isinstance(s, dict):
-                    blocks.append({
-                        "id": s.get("block_id") or s.get("entity_id") or s.get("session_key"),
-                        "kind": "terminal",
-                        "node_ip": s.get("node_ip") or "",
-                        "session_key": s.get("session_key") or f"{s.get('node_ip', '')}/{s.get('name', '')}",
-                        "label": s.get("title") or s.get("name") or "",
-                    })
+                if not isinstance(s, dict):
+                    continue
+                s_nip = str(s.get("node_ip") or "")
+                if not args.all_blocks and ctx.target_node_ip and s_nip != ctx.target_node_ip:
+                    continue
+                blocks.append({
+                    "id": s.get("block_id") or s.get("entity_id") or s.get("session_key"),
+                    "kind": "terminal",
+                    "node_ip": s_nip,
+                    "session_key": s.get("session_key") or f"{s_nip}/{s.get('name', '')}",
+                    "label": s.get("title") or s.get("name") or "",
+                })
         if ctx.opts.as_json:
             emit_json({"ok": True, "blocks": blocks})
             return EXIT_OK
@@ -688,24 +820,39 @@ def cmd_block(argv: Sequence[str], ctx: CliContext) -> int:
         args, ctx = _parse_with_globals(ap, rest, ctx)
         resolved = ctx.resolve_many(args.targets, kind="block")
         results = []
+        all_ok = True
         for tgt in resolved:
-            ctx.client.request(
+            l_code, l_res = ctx.client.request(
                 "POST",
                 "/api/kore/layout/op",
                 body={"op": "close_group", "block_id": tgt.block_id or tgt.session_key, "session_key": tgt.session_key},
+                check=False,
             )
+            if l_code in (0, 401, 403, 502, 503, 504):
+                ctx.client._check_response(l_code, l_res, "/api/kore/layout/op")
+            ok_item = bool(l_code == 200 or (l_code == 404))
+            if l_code >= 400 and l_code != 404:
+                ok_item = False
             if tgt.node_ip and tgt.name:
-                ctx.client.request(
+                full_nm = full_session_name(tgt.name)
+                s_code, s_res = ctx.client.request(
                     "POST",
                     "/api/kore/stop",
-                    body={"node_ip": tgt.node_ip, "name": tgt.name, "confirm": f"stop:{tgt.node_ip}:{tgt.name}"},
+                    body={"node_ip": tgt.node_ip, "name": full_nm, "confirm": f"stop:{tgt.node_ip}:{full_nm}", "wait_ready": True},
+                    check=False,
                 )
-            results.append(tgt.to_dict())
+                if s_code in (0, 401, 403, 502, 503, 504):
+                    ctx.client._check_response(s_code, s_res, "/api/kore/stop")
+                if s_code >= 400 or (isinstance(s_res, dict) and s_res.get("ok") is False):
+                    ok_item = False
+            if not ok_item:
+                all_ok = False
+            results.append({**tgt.to_dict(), "ok": ok_item})
         if ctx.opts.as_json:
-            emit_json({"ok": True, "closed": results})
+            emit_json({"ok": all_ok, "closed": results})
         else:
-            sys.stdout.write(f"closed {len(results)} block(s).\n")
-        return EXIT_OK
+            sys.stdout.write(f"closed {sum(1 for r in results if r['ok'])}/{len(results)} block(s).\n")
+        return EXIT_OK if all_ok else EXIT_ERR
 
     raise UsageError(f"unknown block subcommand: {sub!r}")
 
@@ -719,12 +866,16 @@ def cmd_client(argv: Sequence[str], ctx: CliContext) -> int:
     (`kore client --server <ip:port> --token <tok> [--foreground]`) whenever
     the first argument is NOT `ls`, `list`, or `inspect`!
     """
-    if not argv or argv[0] not in ("ls", "list", "inspect"):
+    pre_opts, rem = extract_global_flags(argv, base=ctx.opts, stop_at_positional=True)
+    if not rem or rem[0] not in ("ls", "list", "inspect"):
         from kore import cli as cli_mod  # noqa: PLC0415
         return cli_mod._client(list(argv))
 
-    sub = argv[0]
-    rest = list(argv[1:])
+    if pre_opts != ctx.opts:
+        ctx = CliContext(pre_opts, env=ctx.env)
+
+    sub = rem[0]
+    rest = list(rem[1:])
 
     if sub in ("ls", "list"):
         ap = _ArgParser(prog="kore client ls", description="List connected browser & CLI clients.")

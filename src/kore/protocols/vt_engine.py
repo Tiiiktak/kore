@@ -695,7 +695,7 @@ class StdlibVtEngine(VtEngine):
                     self._state = _ST_OSC
                 else:
                     self._osc_buf.clear()
-                    self._state = _ST_ESC if b == 0x1B else _ST_GROUND
+                    self._handle_esc_byte(b)
             elif self._state == _ST_STR:
                 if b == 0x1B:
                     self._state = _ST_STR_ESC
@@ -1151,10 +1151,31 @@ class StdlibVtEngine(VtEngine):
             self._restore_cursor()
         elif final == "b":  # REP
             if self._last_char:
-                n = min(p(0, 1), self._cols * self._rows)
                 w = _char_cell_width(self._last_char)
-                for _ in range(n):
-                    self._put_char(self._last_char, w)
+                if w > 0:
+                    # Cap strictly to remaining cells on the current line (<= cols)
+                    # to eliminate 9-byte CSI REP CPU-amplification DoS.
+                    rem = max(0, self._cols - self._cx) if not self._pending_wrap else 0
+                    max_reps = min(self._cols, rem // w)
+                    n = min(p(0, 1), max_reps)
+                    if n > 0:
+                        if w == 1:
+                            row = self._grid[self._cy]
+                            cx = self._cx
+                            end = cx + n
+                            blank = self._blank_cell()
+                            self._clean_wide_span_boundaries(row, cx, end, blank)
+                            cell = (self._last_char, self._style, 1)
+                            row[cx:end] = [cell] * n
+                            if end >= self._cols:
+                                self._cx = self._cols - 1
+                                if self._auto_wrap:
+                                    self._pending_wrap = True
+                            else:
+                                self._cx = end
+                        else:
+                            for _ in range(n):
+                                self._put_char(self._last_char, w)
 
     @staticmethod
     def _parse_int(text: str, default: int = 0) -> int:
@@ -1861,8 +1882,8 @@ def create_vt_engine(
     max_scrollback: int = DEFAULT_MAX_SCROLLBACK,
     prefer_ghostty: bool = True,
 ) -> VtEngine:
-    """Instantiate the best available ``VtEngine`` (``GhosttyVtEngine`` if installed, else ``StdlibVtEngine``)."""
-    if prefer_ghostty and os.environ.get("KORE_VT_BACKEND", "").strip().lower() != "stdlib":
+    """Instantiate a ``VtEngine`` (stdlib by default; opt-in via ``KORE_VT_BACKEND=ghostty``)."""
+    if prefer_ghostty and os.environ.get("KORE_VT_BACKEND", "").strip().lower() == "ghostty":
         if GhosttyVtEngine.is_available():
             try:
                 return GhosttyVtEngine(cols=cols, rows=rows, max_scrollback=max_scrollback)

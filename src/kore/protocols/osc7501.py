@@ -216,10 +216,13 @@ def parse_osc7501_payload(
     progress: int | None = None
     if state in ("working", "blocked") and "progress" in fields:
         raw_prog = fields["progress"].strip()
-        if raw_prog.isdigit():
-            val = int(raw_prog)
-            if 0 <= val <= 100:
-                progress = val
+        if raw_prog.isascii() and raw_prog.isdigit():
+            try:
+                val = int(raw_prog)
+                if 0 <= val <= 100:
+                    progress = val
+            except ValueError:
+                pass
 
     app = sanitize_text(fields.get("app", ""), single_line=True, max_bytes=MAX_APP_BYTES)
 
@@ -287,6 +290,9 @@ class Osc7501Tracker:
         """Feed raw PTY output bytes; returns list of records created/updated in this chunk."""
         if not data:
             return []
+        # Fast path when in ground state and no ESC is present.
+        if self._pstate == 0 and b"\x1b" not in data:
+            return []
         updated: list[Osc7501Record] = []
         pstate = self._pstate
         pbuf = self._pbuf
@@ -353,6 +359,14 @@ class Osc7501Tracker:
         return updated
 
     def _dispatch_osc(self, raw_body: bytes, *, now: float | None = None) -> Osc7501Record | None:
+        try:
+            return self._dispatch_osc_inner(raw_body, now=now)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _dispatch_osc_inner(
+        self, raw_body: bytes, *, now: float | None = None
+    ) -> Osc7501Record | None:
         # Total OSC sequence length check: ESC ] (2) + body + ST (2) <= 4096
         if len(raw_body) + 4 > MAX_OSC_RAW_BYTES:
             return None
@@ -403,10 +417,15 @@ class Osc7501Tracker:
             return None
         st = parts[0].strip()
         pr_val: int | None = None
-        if len(parts) > 1 and parts[1].strip().isdigit():
-            v = int(parts[1].strip())
-            if 0 <= v <= 100:
-                pr_val = v
+        if len(parts) > 1:
+            p1 = parts[1].strip()
+            if p1.isascii() and p1.isdigit():
+                try:
+                    v = int(p1)
+                    if 0 <= v <= 100:
+                        pr_val = v
+                except ValueError:
+                    pass
         ts = time.time() if now is None else float(now)
         if st == "0":
             # Remove progress

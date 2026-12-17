@@ -12,11 +12,13 @@ Commands:
 from __future__ import annotations
 
 import argparse
+import inspect
 import sys
 import time
 import urllib.parse
 from typing import Any, Sequence
 
+import kore.cli_runtime as cli_runtime
 from kore.cli_runtime import (
     EXIT_ERR,
     EXIT_OK,
@@ -30,7 +32,54 @@ from kore.cli_runtime import (
     extract_global_flags,
     load_json_arg,
     parse_duration,
+    use_color,
 )
+
+
+class _FallbackStyle:
+    """Fallback ANSI styler matching `cli_runtime.Style` while parallel runtime lands."""
+
+    def __init__(self, enabled: bool = False) -> None:
+        self.enabled = bool(enabled)
+
+    @classmethod
+    def for_ctx(cls, ctx_or_opts: Any = "auto", *, stream: Any = None) -> "_FallbackStyle":
+        try:
+            return cls(enabled=bool(use_color(ctx_or_opts, stream=stream)))
+        except TypeError:
+            mode = getattr(getattr(ctx_or_opts, "opts", ctx_or_opts), "color", ctx_or_opts)
+            return cls(enabled=bool(use_color(str(mode or "auto"), stream=stream)))
+
+    def wrap(self, code: str, text: Any) -> str:
+        s = str(text)
+        return f"{code}{s}\x1b[0m" if (self.enabled and s) else s
+
+    def bold(self, text: Any) -> str: return self.wrap("\x1b[1m", text)
+    def dim(self, text: Any) -> str: return self.wrap("\x1b[2m", text)
+    def red(self, text: Any) -> str: return self.wrap("\x1b[31m", text)
+    def green(self, text: Any) -> str: return self.wrap("\x1b[32m", text)
+    def yellow(self, text: Any) -> str: return self.wrap("\x1b[33m", text)
+    def cyan(self, text: Any) -> str: return self.wrap("\x1b[36m", text)
+
+
+def _style_for_ctx(ctx: CliContext, *, stream: Any = None) -> Any:
+    style_cls = getattr(cli_runtime, "Style", None)
+    if style_cls is not None:
+        return style_cls.for_ctx(ctx, stream=stream)
+    return _FallbackStyle.for_ctx(ctx, stream=stream)
+
+
+def _emit_table(
+    headers: Sequence[str],
+    rows: Sequence[Sequence[Any]],
+    *,
+    empty_message: str = "",
+    style: Any = None,
+) -> None:
+    if "style" in inspect.signature(emit_table).parameters:
+        emit_table(headers, rows, empty_message=empty_message, style=style)
+    else:
+        emit_table(headers, rows, empty_message=empty_message)
 
 
 class _ArgParser(argparse.ArgumentParser):
@@ -76,12 +125,16 @@ def cmd_events(argv: Sequence[str], ctx: CliContext) -> int:
     ap.add_argument("--max-events", type=int, default=0, help="stop after emitting N events (0 = unlimited)")
     args, ctx = _parse_with_globals(ap, argv, ctx)
 
+    ctx.ensure_host_resolved()
+
     # Server-wide opt-in: intentionally does NOT default to KORE_BLOCK unless -s or --name explicitly passed!
     session_filter = ""
-    node_filter = args.node.strip()
+    block_filter = ""
+    node_filter = args.node.strip() or ctx.target_node_ip
     if ctx.opts.session or args.name:
         tgt = ctx.resolve_target(args.name or ctx.opts.session, kind="session", allow_env=False, allow_sole=False, explicit_node=node_filter)
         session_filter = tgt.session_key
+        block_filter = tgt.block_id
         node_filter = tgt.node_ip
         sess_name = tgt.name
     else:
@@ -100,7 +153,21 @@ def cmd_events(argv: Sequence[str], ctx: CliContext) -> int:
             return False
         if session_filter:
             sk = str(ev.get("session_key") or "")
-            if sk and sk != session_filter:
+            bid = str(ev.get("block_id") or "")
+            if sk == session_filter or (block_filter and bid == block_filter):
+                return True
+            if ev_type == "activity_update" and isinstance(ev.get("records"), list):
+                for rec in ev["records"]:
+                    if isinstance(rec, dict):
+                        rsk = str(rec.get("session_key") or "")
+                        rbid = str(rec.get("block_id") or "")
+                        if rsk == session_filter or (block_filter and rbid == block_filter):
+                            return True
+            return False
+        if node_filter:
+            sk = str(ev.get("session_key") or "")
+            nip = str(ev.get("node_ip") or (sk.split("/", 1)[0] if "/" in sk else ""))
+            if nip and nip != node_filter:
                 return False
         return True
 
@@ -154,7 +221,11 @@ def cmd_events(argv: Sequence[str], ctx: CliContext) -> int:
                     "after_seq": cursor,
                     "limit": args.limit,
                 })
-                code, res = ctx.client.request("GET", f"/api/kore/events?{qs}", check=not args.follow)
+                code, res = ctx.client.request("GET", f"/api/kore/events?{qs}", check=False)
+                if code in (0, 401, 403):
+                    ctx.client._check_response(code, res, "/api/kore/events")
+                if not args.follow and code >= 400:
+                    ctx.client._check_response(code, res, "/api/kore/events")
                 if code == 200 and isinstance(res, dict):
                     for ev in res.get("events") or []:
                         if not isinstance(ev, dict):
@@ -162,14 +233,18 @@ def cmd_events(argv: Sequence[str], ctx: CliContext) -> int:
                         seq = int(ev.get("seq") or 0)
                         if seq > cursor:
                             cursor = seq
-                        rec = {"kind": "chat_event", **ev}
+                        rec = {"kind": "chat_event", "session_key": session_filter, **ev}
                         if _matches(rec):
                             emit_ndjson(rec)
                             emitted += 1
                             if max_events and emitted >= max_events:
                                 return EXIT_OK
             else:
-                code, res = ctx.client.request("GET", "/api/kore/activity?include_idle=1", check=not args.follow)
+                code, res = ctx.client.request("GET", "/api/kore/activity?include_idle=1", check=False)
+                if code in (0, 401, 403):
+                    ctx.client._check_response(code, res, "/api/kore/activity")
+                if not args.follow and code >= 400:
+                    ctx.client._check_response(code, res, "/api/kore/activity")
                 if code == 200 and isinstance(res, dict):
                     for rec in res.get("records") or []:
                         if not isinstance(rec, dict):
@@ -309,7 +384,10 @@ def wait_for_target(
                     if isinstance(frame, dict):
                         ft = str(frame.get("t") or "")
                         fsk = str(frame.get("session_key") or "")
-                        if want_state == "exited" and ft in ("child_exited", "session_exited") and (not fsk or fsk == skey):
+                        fbid = str(frame.get("block_id") or "")
+                        if want_state == "exited" and ft in ("child_exited", "session_exited") and (
+                            (skey and fsk == skey) or (block_id and fbid == block_id)
+                        ):
                             exit_c = int(frame.get("exit_code") or 0) % 256
                             out = {"ok": True, "exited": True, "state": "exited", "exit_code": exit_c, "session_key": skey, "event": frame}
                             if emit_output and ctx.opts.as_json:
@@ -317,7 +395,16 @@ def wait_for_target(
                             return exit_c, out
                         if want_state != "exited" and ft == "activity_update" and (not fsk or fsk == skey):
                             for rec in frame.get("records") or []:
-                                if isinstance(rec, dict) and str(rec.get("state") or "").lower() == want_state:
+                                if not isinstance(rec, dict):
+                                    continue
+                                rsk = str(rec.get("session_key") or "")
+                                rbid = str(rec.get("block_id") or "")
+                                target_matches = (
+                                    (skey and rsk == skey)
+                                    or (block_id and rbid == block_id)
+                                    or (not rsk and not rbid and bool(skey) and fsk == skey)
+                                )
+                                if target_matches and str(rec.get("state") or "").lower() == want_state:
                                     out = {"ok": True, "state": want_state, "session_key": skey, "record": rec}
                                     if emit_output and ctx.opts.as_json:
                                         emit_json(out, compact=True)
@@ -455,6 +542,7 @@ def cmd_actions(argv: Sequence[str], ctx: CliContext) -> int:
         emit_json(res if isinstance(res, dict) else {"ok": True, "actions": res})
         return EXIT_OK
 
+    st = _style_for_ctx(ctx)
     rows: list[list[str]] = []
     if isinstance(res, dict):
         buckets = (
@@ -467,33 +555,55 @@ def cmd_actions(argv: Sequence[str], ctx: CliContext) -> int:
             ]
         )
         for scope, items in buckets:
+            if scope == "server":
+                scope_cell = st.cyan(scope)
+            elif scope == "client":
+                scope_cell = st.green(scope)
+            else:
+                scope_cell = st.yellow(scope)
             for item in items:
                 if isinstance(item, str):
-                    rows.append([scope, item, "", ""])
+                    rows.append([scope_cell, item, st.dim("-"), ""])
                 elif isinstance(item, dict):
-                    name = str(item.get("name") or item.get("id") or "")
-                    desc = str(item.get("description") or item.get("summary") or "")
-                    args_spec = item.get("args") or item.get("params") or {}
+                    name = str(item.get("id") or item.get("name") or "")
+                    desc = str(item.get("summary") or item.get("description") or "")
+                    args_spec = item.get("schema") or item.get("args") or item.get("params") or {}
                     arg_names = _format_arg_summary(args_spec)
-                    rows.append([scope, name, arg_names, desc])
-    emit_table(["SCOPE", "ACTION", "ARGS", "DESCRIPTION"], rows, empty_message="No actions registered.")
+                    arg_cell = st.dim("-") if arg_names == "-" else arg_names
+                    rows.append([scope_cell, name, arg_cell, desc])
+    _emit_table(["SCOPE", "ACTION", "ARGS", "DESCRIPTION"], rows, empty_message="No actions registered.", style=st)
     return EXIT_OK
 
 
 def _format_arg_summary(schema: Any) -> str:
     if not isinstance(schema, dict):
-        return ""
+        return "-"
     props = schema.get("properties") if isinstance(schema.get("properties"), dict) else schema
-    req = set(schema.get("required") or []) if isinstance(schema.get("required"), list) else set()
-    parts = []
-    for k in props:
-        if k in ("type", "properties", "required", "additionalProperties"):
-            continue
-        parts.append(f"{k}" if k in req else f"{k}?")
-    return " ".join(parts)
+    req_list = [str(k) for k in (schema.get("required") or [])] if isinstance(schema.get("required"), list) else []
+    req_set = set(req_list)
+    skip_keys = ("type", "properties", "required", "additionalProperties")
+    keys = [str(k) for k in props if k not in skip_keys]
+    if not keys:
+        return "-"
+    req_parts = [f"{k}*" for k in keys if k in req_set]
+    opt_parts = [k for k in keys if k not in req_set]
+    return ", ".join(req_parts + opt_parts)
 
 
 # ----------------------------------------------------------------- prompt
+
+
+def _parse_confirm_bool(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    low = str(val or "").strip().lower()
+    if low in ("1", "true", "yes", "y", "on"):
+        return True
+    if low in ("0", "false", "no", "n", "off", ""):
+        return False
+    return False
 
 
 def cmd_prompt(argv: Sequence[str], ctx: CliContext) -> int:
@@ -523,12 +633,13 @@ def cmd_prompt(argv: Sequence[str], ctx: CliContext) -> int:
         raise UsageError("kore prompt pick requires at least one --option VALUE:LABEL")
 
     body: dict[str, Any] = {
+        "mode": args.kind,
         "kind": args.kind,
         "title": args.title,
-        "message": args.message,
-        "default": args.default_val,
+        "placeholder": args.message,
+        "default_value": args.default_val,
         "options": parsed_opts,
-        "timeout_secs": timeout_secs,
+        "timeout_s": timeout_secs,
     }
     if ctx.opts.client:
         body["client_id"] = ctx.opts.client
@@ -538,11 +649,23 @@ def cmd_prompt(argv: Sequence[str], ctx: CliContext) -> int:
     _, res = ctx.client.request("POST", "/api/kore/ui-prompt", body=body, timeout=timeout_secs + 10.0, check=True)
     if ctx.opts.as_json:
         emit_json(res if isinstance(res, dict) else {"ok": True, "result": res})
+        if args.kind == "confirm" and isinstance(res, dict) and res.get("cancelled"):
+            return EXIT_ERR
     else:
         val = res.get("value") if isinstance(res, dict) else res
         if args.kind == "confirm":
-            accepted = bool(res.get("confirmed", res.get("value", False))) if isinstance(res, dict) else bool(val)
+            if isinstance(res, dict):
+                if res.get("cancelled"):
+                    accepted = False
+                elif "confirmed" in res and res.get("confirmed") is not None:
+                    accepted = _parse_confirm_bool(res.get("confirmed"))
+                else:
+                    accepted = _parse_confirm_bool(res.get("value"))
+            else:
+                accepted = _parse_confirm_bool(val)
             sys.stdout.write(("yes" if accepted else "no") + "\n")
             return EXIT_OK if accepted else EXIT_ERR
+        if isinstance(res, dict) and res.get("cancelled"):
+            return EXIT_ERR
         sys.stdout.write(f"{'' if val is None else val}\n")
     return EXIT_OK

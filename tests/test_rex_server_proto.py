@@ -145,6 +145,9 @@ class TestRexServerProto(unittest.TestCase):
                 "WB_TOKEN_FILE",
                 "KORE_STATE_HOME",
                 "KORE_RUNTIME_DIR",
+                "KORE_AGENTS_FILE",
+                "KORE_HOSTS_FILE",
+                "KORE_REGISTRY",
                 "KORE_REVERSE_PROXY_URL",
                 "KORE_AGENT_TOKEN",
                 "KORE_SERVER_URL",
@@ -154,6 +157,9 @@ class TestRexServerProto(unittest.TestCase):
         }
         os.environ["KORE_STATE_HOME"] = os.path.join(cls._td.name, "state")
         os.environ["KORE_RUNTIME_DIR"] = os.path.join(cls._td.name, "runtime")
+        os.environ["KORE_AGENTS_FILE"] = os.path.join(cls._td.name, "runtime", "agents.json")
+        os.environ["KORE_HOSTS_FILE"] = os.path.join(cls._td.name, "state", "hosts.json")
+        os.environ["KORE_REGISTRY"] = os.path.join(cls._td.name, "runtime", "registry.json")
         os.environ["KORE_EVENTS_DB"] = os.path.join(cls._td.name, "events.db")
         os.environ["KORE_EVENTS_DB_BACKUP"] = "0"
         os.environ["WB_TOKEN_FILE"] = os.path.join(cls._td.name, ".token")
@@ -163,6 +169,11 @@ class TestRexServerProto(unittest.TestCase):
         from kore.workbench import server as wb_server
 
         cls.srv = wb_server
+        cls._orig_agents_file = wb_server.KORE_AGENTS_FILE
+        cls._orig_br_agents_file = getattr(wb_server.state_mod.bridge(), "KORE_AGENTS_FILE", None)
+        wb_server.KORE_AGENTS_FILE = os.environ["KORE_AGENTS_FILE"]
+        if hasattr(wb_server.state_mod.bridge(), "KORE_AGENTS_FILE"):
+            wb_server.state_mod.bridge().KORE_AGENTS_FILE = os.environ["KORE_AGENTS_FILE"]
         cls.srv.KORE_AGENT_TOKEN = "agent-secret-domain-token"
         cls.srv.UPLOAD_MIN_FREE_BYTES = 1024
         cls.httpd = wb_server.Server(("127.0.0.1", 0), wb_server.Handler)
@@ -176,6 +187,9 @@ class TestRexServerProto(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.httpd.shutdown()
         cls.httpd.server_close()
+        cls.srv.KORE_AGENTS_FILE = cls._orig_agents_file
+        if cls._orig_br_agents_file is not None and hasattr(cls.srv.state_mod.bridge(), "KORE_AGENTS_FILE"):
+            cls.srv.state_mod.bridge().KORE_AGENTS_FILE = cls._orig_br_agents_file
         for k, v in cls._orig_env.items():
             if v is None:
                 os.environ.pop(k, None)
@@ -2258,6 +2272,9 @@ class TestRexServerProto(unittest.TestCase):
             def has_session(self, nip: str, nm: str) -> bool:
                 return True
 
+            def sh(self, nip: str, cmd: str, timeout: int = 10) -> dict:
+                return {"stdout": "kore-dl\n", "stderr": "", "rc": 0}
+
             def send_keys(self, nip: str, tgt: str, literal=None, key=None) -> None:
                 sent_keys.append((nip, tgt, key))
 
@@ -2723,6 +2740,484 @@ class TestRexServerProto(unittest.TestCase):
             ws.send_close(1000)
         finally:
             ws.close()
+
+    # ---- Deep Audit Server P0/P1 & Contract Items 4, 5, 7 Regression Tests ----
+
+    def test_deep_fix_p0_fs_tar_get_post_remote_and_security(self) -> None:
+        import tarfile
+
+        # 1) Remote GET /api/kore/fs/tar: matches fs_list `kind=="dir"` & fs_readb `data`, excludes secrets, sets header
+        remote_ip = "10.0.0.7"
+        remote_tree = {
+            "/remote/proj": {
+                "ok": True,
+                "entries": [
+                    {"name": "sub", "kind": "dir"},
+                    {"name": "hello.txt", "kind": "file", "size": 5},
+                    {"name": "id_rsa", "kind": "file", "size": 10},
+                    {"name": "app.key", "kind": "file", "size": 10},
+                    {"name": ".token", "kind": "file", "size": 10},
+                    {"name": ".ssh", "kind": "dir"},
+                    {"name": "escape_link", "kind": "dir", "target": "/etc"},
+                ],
+            },
+            "/remote/proj/sub": {
+                "ok": True,
+                "entries": [{"name": "nested.txt", "kind": "file", "size": 6}],
+            },
+        }
+        remote_files = {
+            "/remote/proj/hello.txt": b"hello",
+            "/remote/proj/sub/nested.txt": b"nested",
+            "/remote/single.bin": b"single-bytes",
+        }
+
+        def fake_fs_list(nip, path, hidden=False, cwd_pick=False):
+            return remote_tree.get(path, {"ok": False, "error": "not a directory"})
+
+        def fake_fs_readb(nip, path, offset=0, length=262144):
+            if path not in remote_files:
+                return {"ok": False, "error": "not found"}
+            data = remote_files[path]
+            chunk = data[offset:offset + length]
+            return {
+                "ok": True,
+                "path": path,
+                "size": len(data),
+                "offset": offset,
+                "len": len(chunk),
+                "eof": offset + len(chunk) >= len(data),
+                "data": base64.b64encode(chunk).decode("ascii"),
+            }
+
+        with mock.patch.object(self.srv.koreops, "validate_node_gate", return_value=None), \
+             mock.patch.object(self.srv.koreops, "fs_list", side_effect=fake_fs_list), \
+             mock.patch.object(self.srv.koreops, "fs_readb", side_effect=fake_fs_readb):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            conn.request(
+                "GET",
+                f"/api/kore/fs/tar?node_ip={remote_ip}&path=/remote/proj&gzip=1",
+                headers={"Authorization": f"Bearer {self.srv.TOKEN}"},
+            )
+            resp = conn.getresponse()
+            raw_tar = resp.read()
+            hdrs = resp.headers
+            conn.close()
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(hdrs.get("Cache-Control"), "no-store")
+            self.assertEqual(hdrs.get("X-Kore-Tar-Members"), "3")
+            with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:gz") as tf:
+                names = set(tf.getnames())
+                self.assertIn("hello.txt", names)
+                self.assertIn("sub", names)
+                self.assertIn("sub/nested.txt", names)
+                self.assertNotIn("id_rsa", names)
+                self.assertNotIn("app.key", names)
+                self.assertNotIn(".token", names)
+                self.assertNotIn(".ssh", names)
+                self.assertNotIn("escape_link", names)
+                self.assertEqual(tf.extractfile("hello.txt").read(), b"hello")
+                self.assertEqual(tf.extractfile("sub/nested.txt").read(), b"nested")
+
+            # Single remote file download works too!
+            conn2 = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            conn2.request(
+                "GET",
+                f"/api/kore/fs/tar?node_ip={remote_ip}&path=/remote/single.bin&gzip=0",
+                headers={"Authorization": f"Bearer {self.srv.TOKEN}"},
+            )
+            resp2 = conn2.getresponse()
+            raw_tar2 = resp2.read()
+            conn2.close()
+            self.assertEqual(resp2.status, 200)
+            with tarfile.open(fileobj=io.BytesIO(raw_tar2), mode="r:") as tf2:
+                self.assertEqual(tf2.extractfile("single.bin").read(), b"single-bytes")
+
+        # 2) Remote POST /api/kore/fs/tar: op="put" (NOT "upload"), chunked <=48 KiB, checks ok:False, ignores local cwd_roots
+        big_payload = b"A" * 100_000  # > 49152 chunk size -> must split into 3 chunks
+        bio_up = io.BytesIO()
+        with tarfile.open(fileobj=bio_up, mode="w:gz") as tf_up:
+            ti_f = tarfile.TarInfo("dir1/big.bin")
+            ti_f.size = len(big_payload)
+            tf_up.addfile(ti_f, io.BytesIO(big_payload))
+        tar_up_bytes = bio_up.getvalue()
+
+        fs_calls: list[tuple[str, dict]] = []
+
+        def fake_fs_write(nip, op, params, who="unknown"):
+            fs_calls.append((op, dict(params)))
+            return {"ok": True}
+
+        with mock.patch.object(self.srv.koreops, "validate_node_gate", return_value=None), \
+             mock.patch.object(self.srv.koreops, "fs_write", side_effect=fake_fs_write):
+            st_rp, body_rp, _ = self._http(
+                "POST",
+                f"/api/kore/fs/tar?node_ip={remote_ip}&dest=/nonexistent-local-root/remote-dest",
+                tar_up_bytes,
+                headers={"Content-Type": "application/gzip"},
+            )
+            self.assertEqual(st_rp, 200)
+            self.assertTrue(body_rp["ok"])
+            put_calls = [(op, p) for op, p in fs_calls if op == "put"]
+            self.assertFalse(any(op == "upload" for op, _ in fs_calls))
+            self.assertEqual(len(put_calls), 3)
+            self.assertFalse(put_calls[0][1]["append"])
+            self.assertTrue(put_calls[1][1]["append"])
+            self.assertTrue(put_calls[2][1]["append"])
+            reassembled = b"".join(base64.b64decode(p["data"]) for _, p in put_calls)
+            self.assertEqual(reassembled, big_payload)
+            self.assertTrue(all(len(base64.b64decode(p["data"])) <= 49152 for _, p in put_calls))
+
+        # Remote POST fails cleanly when fs_write returns ok: False
+        with mock.patch.object(self.srv.koreops, "validate_node_gate", return_value=None), \
+             mock.patch.object(self.srv.koreops, "fs_write", return_value={"ok": False, "error": "disk full"}):
+            st_fail, body_fail, _ = self._http(
+                "POST",
+                f"/api/kore/fs/tar?node_ip={remote_ip}&dest=/remote/out",
+                tar_up_bytes,
+                headers={"Content-Type": "application/gzip"},
+            )
+            self.assertEqual(st_fail, 400)
+            self.assertFalse(body_fail["ok"])
+
+        # 3) Local POST /api/kore/fs/tar security: 2-entry symlink chain escape to '/', pre-existing symlink, & collision
+        with tempfile.TemporaryDirectory() as td_sec:
+            # 3a: 2-entry symlink chain escape to '/'
+            bio_chain = io.BytesIO()
+            with tarfile.open(fileobj=bio_chain, mode="w:gz") as tf_c:
+                s1 = tarfile.TarInfo("d1/d2/s")
+                s1.type = tarfile.SYMTYPE
+                s1.linkname = "../.."
+                tf_c.addfile(s1)
+                s2 = tarfile.TarInfo("escape")
+                s2.type = tarfile.SYMTYPE
+                s2.linkname = "d1/d2/s/../../.."
+                tf_c.addfile(s2)
+            dest_chain = os.path.join(td_sec, "chain_dst")
+            st_ch, body_ch, _ = self._http(
+                "POST",
+                f"/api/kore/fs/tar?dest={dest_chain}",
+                bio_chain.getvalue(),
+                headers={"Content-Type": "application/gzip"},
+            )
+            self.assertEqual(st_ch, 403)
+            self.assertEqual(body_ch.get("code"), "tar_rejected")
+            self.assertFalse(os.path.lexists(os.path.join(dest_chain, "escape")))
+
+            # 3b: Pre-existing symlink ancestor in real_dest rejected (no escape outside dest)
+            outside_dir = os.path.join(td_sec, "outside")
+            os.makedirs(outside_dir, exist_ok=True)
+            dest_pre = os.path.join(td_sec, "pre_dst")
+            os.makedirs(dest_pre, exist_ok=True)
+            os.symlink(outside_dir, os.path.join(dest_pre, "sub"))
+            bio_pre = io.BytesIO()
+            with tarfile.open(fileobj=bio_pre, mode="w:gz") as tf_p:
+                f_p = tarfile.TarInfo("sub/pwn.txt")
+                f_p.size = 3
+                tf_p.addfile(f_p, io.BytesIO(b"pwn"))
+            st_pre, _, _ = self._http(
+                "POST",
+                f"/api/kore/fs/tar?dest={dest_pre}",
+                bio_pre.getvalue(),
+                headers={"Content-Type": "application/gzip"},
+            )
+            self.assertEqual(st_pre, 403)
+            self.assertFalse(os.path.exists(os.path.join(outside_dir, "pwn.txt")))
+
+            # 3c: File/dir collision leaves ZERO partial commit
+            dest_col = os.path.join(td_sec, "col_dst")
+            os.makedirs(os.path.join(dest_col, "existing_dir"), exist_ok=True)
+            bio_col = io.BytesIO()
+            with tarfile.open(fileobj=bio_col, mode="w:gz") as tf_col:
+                f_ok = tarfile.TarInfo("first_ok.txt")
+                f_ok.size = 2
+                tf_col.addfile(f_ok, io.BytesIO(b"ok"))
+                f_bad = tarfile.TarInfo("existing_dir")
+                f_bad.size = 3
+                tf_col.addfile(f_bad, io.BytesIO(b"bad"))
+            st_col, _, _ = self._http(
+                "POST",
+                f"/api/kore/fs/tar?dest={dest_col}",
+                bio_col.getvalue(),
+                headers={"Content-Type": "application/gzip"},
+            )
+            self.assertEqual(st_col, 400)
+            self.assertFalse(os.path.exists(os.path.join(dest_col, "first_ok.txt")))
+
+            # 3d: Local GET /api/kore/fs/tar excludes secret files and enforces 256 MiB single-file cap
+            src_local = os.path.join(td_sec, "local_src")
+            os.makedirs(src_local, exist_ok=True)
+            with open(os.path.join(src_local, "ok.txt"), "w") as fh:
+                fh.write("safe")
+            for secret_fn in ("id_rsa", "private.key", ".token"):
+                with open(os.path.join(src_local, secret_fn), "w") as fh:
+                    fh.write("SUPERSECRET")
+            tar_loc, cnt_loc = self.srv._build_tar_bytes(src_local, use_gzip=True)
+            self.assertEqual(cnt_loc, 1)
+            with tarfile.open(fileobj=io.BytesIO(tar_loc), mode="r:gz") as tf_l:
+                self.assertEqual(tf_l.getnames(), ["ok.txt"])
+
+            # Single-file 256 MiB cap check
+            big_single = os.path.join(td_sec, "huge.bin")
+            with open(big_single, "wb") as fh:
+                fh.write(b"x")
+            with mock.patch.object(self.srv, "_TAR_MAX_BYTES", 0):
+                with self.assertRaises(ValueError):
+                    self.srv._build_tar_bytes(big_single, use_gzip=False)
+
+    def test_deep_fix_p0_node_action_token_security_and_reverse(self) -> None:
+        h = self.srv.Handler.__new__(self.srv.Handler)
+        tok = "super-secret-agent-tok-xyz;echo pwn"
+        with mock.patch.object(self.srv, "KORE_AGENT_TOKEN", tok):
+            cmd_norm = h._node_action_cmd("node", "upgrade", "10.1.2.3", "v0.9.0", reverse=False)
+            self.assertNotIn(tok, cmd_norm)
+            self.assertIn("$KORE_AGENT_TOKEN", cmd_norm)
+            self.assertNotIn("--reverse", cmd_norm)
+
+            cmd_rev = h._node_action_cmd("node", "restart", "10.1.2.3", "", reverse=True)
+            self.assertNotIn(tok, cmd_rev)
+            self.assertIn("--reverse", cmd_rev)
+            self.assertIn("$HOME/.kore/agent.env", cmd_rev)
+
+        # Endpoint auto-detects reverse-WS node and never embeds plaintext token in dispatched cmd
+        dispatched_cmds: list[str] = []
+
+        def fake_node_action(action, node_ip, cmd, **kw):
+            dispatched_cmds.append(cmd)
+            return {"ok": True, "action": action, "node_ip": node_ip, "dispatched": True}
+
+        fake_hub = mock.Mock()
+        fake_hub.has_node.side_effect = lambda ip: ip == "10.0.0.8"
+        with mock.patch.object(self.srv, "_get_reverse_hub", return_value=fake_hub), \
+             mock.patch.object(self.srv.koreops, "node_action", side_effect=fake_node_action):
+            st_na, body_na, _ = self._http(
+                "POST",
+                "/api/kore/node/upgrade",
+                {"node_ip": "10.0.0.8", "confirm": "node-upgrade:10.0.0.8", "version": "v0.9.1"},
+            )
+            self.assertEqual(st_na, 202)
+            self.assertTrue(body_na["ok"])
+            self.assertEqual(len(dispatched_cmds), 1)
+            self.assertNotIn(self.srv.KORE_AGENT_TOKEN, dispatched_cmds[0])
+            self.assertIn("--reverse", dispatched_cmds[0])
+
+    def test_deep_fix_p1_redaction_upload_quota_hosts_undo_oauth_and_errors(self) -> None:
+        self_ip = self.srv.state_mod.bridge()._local_node_ip()
+
+        # 1) _redact() covers wview ticket, ?ticket=, ?reconnect_token=, /pair/<code>
+        samples = [
+            ("GET /api/kore/wview/wv1.12345.deadbeef/aHR0cDovLw/ HTTP/1.1", "wv1.12345.deadbeef"),
+            ("GET /ws?token=tok123&reconnect_token=rec999&ticket=tkt777 HTTP/1.1", "rec999"),
+            ("GET /ws?ticket=tkt777 HTTP/1.1", "tkt777"),
+            ("GET /pair/PAIRCODE99 HTTP/1.1", "PAIRCODE99"),
+        ]
+        for line, secret in samples:
+            red = self.srv._redact(line)
+            self.assertNotIn(secret, red, f"failed to redact {secret} in {red}")
+            self.assertIn("<redacted>", red)
+
+        # 2) _UPLOAD_USAGE never permanently leaks <ip>/default on finish or error
+        default_key = f"{self_ip}/default"
+        with self.srv._UPLOAD_QUOTA_MU:
+            self.srv._UPLOAD_USAGE.pop(default_key, None)
+        with tempfile.TemporaryDirectory() as td_up:
+            st_ok, b_ok, _ = self._http("POST", "/api/kore/upload", {
+                "node_ip": self_ip,
+                "filename": "hello.txt",
+                "cwd": td_up,
+                "data_b64": base64.b64encode(b"hello-default").decode("ascii"),
+            })
+            self.assertEqual(st_ok, 200)
+            self.assertTrue(b_ok["ok"])
+            self.assertNotIn(default_key, self.srv._UPLOAD_USAGE)
+
+            # Binary streaming upload without X-Kore-Session also releases <ip>/default
+            st_bin, b_bin, _ = self._http(
+                "POST",
+                "/api/kore/upload",
+                b"stream-default-payload",
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "X-Kore-Node-Ip": self_ip,
+                    "X-Kore-Filename": "stream.bin",
+                    "X-Kore-Cwd": td_up,
+                },
+            )
+            self.assertEqual(st_bin, 200)
+            self.assertTrue(b_bin["ok"])
+            self.assertNotIn(default_key, self.srv._UPLOAD_USAGE)
+
+        # 3) _merge_hosts_view() uses agents_prune() so stale/unreachable nodes don't stay online: True
+        br = self.srv.state_mod.bridge()
+        with mock.patch.object(br, "agents_load", return_value={"10.9.9.1": {"last_seen": 1.0, "reachable": True}}), \
+             mock.patch.object(br, "agents_prune", return_value={"10.9.9.2": {"last_seen": time.time(), "reachable": False}}):
+            hosts_v = self.srv._merge_hosts_view()
+            by_ip = {h["node_ip"]: h for h in hosts_v if h.get("node_ip")}
+            self.assertNotIn("10.9.9.1", by_ip)
+            self.assertIn("10.9.9.2", by_ip)
+            self.assertFalse(by_ip["10.9.9.2"]["online"])
+
+        # 4) _UndoCloseManager: _prune_locked triggers stop on eviction, deduplicates timers, surfaces daemon restore error
+        um = self.srv._UndoCloseManager()
+        stops: list[tuple[str, str]] = []
+        with mock.patch.object(self.srv.koreops, "submit", side_effect=lambda v, ip, nm, **k: stops.append((v, nm)) or {"ok": True}):
+            r1 = um.soft_close(self_ip, "kore-uexp", undoable_for_secs=30, who="test")
+            uid1 = r1["entry"]["undo_id"]
+            # Force expiration via monotonic clock backdating
+            with um._mu:
+                um._entries[uid1]["_expires_mono"] = time.monotonic() - 1.0
+            entries_after = um.list_entries()
+            self.assertEqual(entries_after, [])
+            self.assertIn(("stop", "kore-uexp"), stops)
+
+            # Duplicate soft_close replaces old entry (no two timers for same session)
+            r_dup1 = um.soft_close(self_ip, "kore-udup", undoable_for_secs=60, who="test")
+            r_dup2 = um.soft_close(self_ip, "kore-udup", undoable_for_secs=60, who="test")
+            self.assertEqual(len(um.list_entries()), 1)
+            self.assertEqual(um.list_entries()[0]["undo_id"], r_dup2["entry"]["undo_id"])
+            self.assertNotEqual(r_dup1["entry"]["undo_id"], r_dup2["entry"]["undo_id"])
+            um.restore(r_dup2["entry"]["undo_id"])
+
+        # 5) Singleton OAuthTunnelCoordinator reused across open-url calls
+        self.assertIsNotNone(self.srv.OAUTH_COORDINATOR)
+
+        # 6) REST handlers return HTTP 400 (never HTTP 500) on malformed numeric/type inputs
+        st_a, _, _ = self._http("POST", "/api/kore/activity", {
+            "action": "report", "node_ip": self_ip, "name": "kore-act", "state": "working", "progress": "not-int",
+        })
+        self.assertEqual(st_a, 400)
+        st_u, _, _ = self._http("POST", "/api/kore/ui-prompt", {"title": "t", "timeout_s": "nan-bad", "wait": False})
+        self.assertEqual(st_u, 400)
+        st_h, _, _ = self._http("POST", "/api/kore/hosts", {"op": "check", "timeout_s": "bad-num"})
+        self.assertEqual(st_h, 400)
+        st_cp, _, _ = self._http("POST", "/api/kore/client/perform", {"action": "cluster.hosts", "timeout_ms": "nope"})
+        self.assertEqual(st_cp, 400)
+        # session.start with reserved kwarg `who` must NOT raise TypeError 500!
+        with mock.patch.object(self.srv.koreops, "submit", return_value={"ok": True, "id": "j-safe"}):
+            st_cp2, b_cp2, _ = self._http("POST", "/api/kore/client/perform", {
+                "action": "session.start",
+                "args": {"node_ip": self_ip, "name": "kore-safe", "who": "evil", "verb": "evil"},
+            })
+            self.assertEqual(st_cp2, 200)
+            self.assertTrue(b_cp2["ok"])
+        # tunnels OSError -> 409, RuntimeError -> 502 (never 500!)
+        with mock.patch.object(self.srv.PORT_TUNNELS, "create_tunnel", side_effect=OSError("address in use")):
+            st_t1, _, _ = self._http("POST", "/api/kore/tunnels", {"action": "create", "node_ip": self_ip, "target_port": 3000})
+            self.assertEqual(st_t1, 409)
+        with mock.patch.object(self.srv.PORT_TUNNELS, "create_tunnel", side_effect=RuntimeError("node offline")):
+            st_t2, _, _ = self._http("POST", "/api/kore/tunnels", {"action": "create", "node_ip": self_ip, "target_port": 3000})
+            self.assertEqual(st_t2, 502)
+
+        # 7) Upgraded WS bad numeric frame sends {"t": "err"} instead of injecting HTTP 500
+        ws = _TestWsClient("127.0.0.1", self.port, f"/ws?token={self.srv.TOKEN}")
+        try:
+            _h = ws.recv_json()
+            ws.send_json({"t": "sub", "id": "bad-sub", "node_ip": self_ip, "name": "kore-x", "sub_num": "not-an-int"})
+            err_fr = ws.recv_json()
+            self.assertEqual(err_fr["t"], "err")
+            # WS stays alive and still responds to ping!
+            ws.send_json({"t": "ping", "ts": 42})
+            pong_fr = ws.recv_json()
+            self.assertEqual(pong_fr["t"], "pong")
+            ws.send_close(1000)
+        finally:
+            ws.close()
+
+    def test_deep_fix_contract_items_4_5_7_and_help_schema(self) -> None:
+        self_ip = self.srv.state_mod.bridge()._local_node_ip()
+        br = self.srv.state_mod.bridge()
+
+        # Item 4b: GET /api/kore/sysinfo?gpu=1 forces GPU collection & includes server_version
+        seen_gpu_flags: list[bool] = []
+
+        def fake_metrics(ip, gpu=False):
+            seen_gpu_flags.append(bool(gpu))
+            return {
+                "load1": 1.2,
+                "cpus": 8,
+                "mem_total_kb": 16000000,
+                "mem_avail_kb": 8000000,
+                "gpus": [{"util": 88, "mem_used": 4096, "mem_total": 40960}] if gpu else [],
+            }
+
+        with self.srv._sysinfo_lock:
+            self.srv._sysinfo_cache.update(at=0.0, gpu=False, data=None)
+        with mock.patch.object(br, "alive_ips", return_value=[self_ip]), \
+             mock.patch.object(br, "node_system_metrics", side_effect=fake_metrics):
+            st_s0, s0, _ = self._http("GET", "/api/kore/sysinfo?force=1")
+            self.assertEqual(st_s0, 200)
+            self.assertEqual(s0["server_version"], self.srv.KORE_VERSION)
+            self.assertEqual(s0["nodes"][self_ip]["gpus"], [])
+            # Now request ?gpu=1 -> MUST bypass non-GPU cache and collect GPU metrics!
+            st_s1, s1, _ = self._http("GET", "/api/kore/sysinfo?gpu=1")
+            self.assertEqual(st_s1, 200)
+            self.assertEqual(len(s1["nodes"][self_ip]["gpus"]), 1)
+            self.assertEqual(seen_gpu_flags[-2:], [False, True])
+
+        # Item 5a + S08: _whoami_endpoint loopback normalization, live backend/provider, unlabeled cluster node resolve
+        ereg = self.srv._get_entity_registry()
+        sid_lb = ereg.ensure("session", "127.0.0.1/kore-lbtest")
+        bid_lb = ereg.ensure("block", "127.0.0.1/kore-lbtest/0")
+        fake_roster = {
+            "nodes": [{"node_ip": self_ip, "live": True}, {"node_ip": "10.0.0.5", "live": True, "hostname": "worker-5"}],
+            "sessions": [{
+                "node_ip": self_ip,
+                "name": "kore-lbtest",
+                "entity_id": sid_lb,
+                "runtime": "native-pty",
+                "provider": "shell",
+                "detected_provider": "agy",
+            }],
+        }
+        with mock.patch.object(self.srv.BROKER, "latest_roster", return_value=fake_roster):
+            st_w, w, _ = self._http("GET", f"/api/kore/whoami?session={sid_lb}&node_ip=127.0.0.1")
+            self.assertEqual(st_w, 200)
+            self.assertTrue(w["pane_known"])
+            self.assertEqual(w["target_node_ip"], self_ip)
+            self.assertEqual(w["session_key"], f"{self_ip}/kore-lbtest")
+            self.assertEqual(w["backend"], "native-pty")
+            self.assertEqual(w["provider"], "agy")
+            self.assertEqual(w["block_id"], bid_lb)
+
+            # Resolve unlabeled cluster node by raw IP (previously 404!)
+            st_rn, rn, _ = self._http("POST", "/api/kore/resolve", {"queries": ["10.0.0.5"], "kinds": ["node"]})
+            self.assertEqual(st_rn, 200)
+            self.assertEqual(rn["resolved"][0]["kind"], "node")
+            self.assertEqual(rn["resolved"][0]["node_ip"], "10.0.0.5")
+
+        # Item 7b: wait_ready: true on POST /api/kore/stop and POST /api/kore/adopt
+        with mock.patch.object(self.srv.koreops, "submit", return_value={"ok": True, "id": "j-stop-1", "state": "queued"}), \
+             mock.patch.object(self.srv.koreops, "job", return_value={"id": "j-stop-1", "state": "done", "ok": True}):
+            st_st, b_st, _ = self._http("POST", "/api/kore/stop", {
+                "node_ip": self_ip, "name": "kore-w1", "confirm": f"stop:{self_ip}:kore-w1", "wait_ready": True,
+            })
+            self.assertEqual(st_st, 200)
+            self.assertEqual(b_st["state"], "done")
+
+        with mock.patch.object(self.srv.koreops, "submit", return_value={"ok": True, "id": "j-adopt-fail", "state": "queued"}), \
+             mock.patch.object(self.srv.koreops, "job", return_value={"id": "j-adopt-fail", "state": "failed", "ok": False, "error": "no such tmux session"}):
+            st_ad, b_ad, _ = self._http("POST", "/api/kore/adopt", {
+                "node_ip": self_ip, "name": "raw1", "confirm": f"adopt:{self_ip}:kore-raw1", "wait_ready": True,
+            })
+            self.assertEqual(st_ad, 500)
+            self.assertEqual(b_ad["state"], "failed")
+
+        # help_schema.py: covers 100% of CONTROL_FRAME_TYPES, includes /api/kore/sysinfo?gpu, deep-copies specs
+        st_hp, hp, _ = self._http("GET", "/api/help")
+        self.assertEqual(st_hp, 200)
+        ws_types = {f["t"] for f in hp["ws_frames"]}
+        for ct in hp["control_frame_types"]:
+            self.assertIn(ct, ws_types, f"missing WS_CONTROL_FRAME_SPECS entry for {ct}")
+        ep_by_path = {(e["method"], e["path"]): e for e in hp["endpoints"]}
+        self.assertIn(("GET", "/api/kore/sysinfo"), ep_by_path)
+        self.assertIn("gpu", ep_by_path[("GET", "/api/kore/sysinfo")]["params"])
+        self.assertIn("wait_ready", ep_by_path[("POST", "/api/kore/stop")]["params"])
+        self.assertIn("wait_ready", ep_by_path[("POST", "/api/kore/adopt")]["params"])
+        # Deep-copy isolation check
+        from kore.workbench import help_schema as hs
+        s_copy = hs.build_api_help_schema()
+        s_copy["endpoints"][0]["params"]["injected"] = "oops"
+        self.assertNotIn("injected", hs.ENDPOINT_SPECS[0]["params"])
 
 
 if __name__ == "__main__":

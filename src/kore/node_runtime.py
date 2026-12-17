@@ -13,6 +13,7 @@ NFS/GPFS safety:
 from __future__ import annotations
 
 import base64
+import binascii
 import json
 import os
 import re
@@ -22,6 +23,8 @@ import tempfile
 import threading
 import time
 from typing import Any
+
+from kore.protocols.entity_ids import detect_local_node_ip, normalize_node_ip
 
 from kore.backends.base import (
     SessionSpec,
@@ -79,12 +82,22 @@ _MANAGER_DIR: str = ""
 
 _CAP_LOCK = threading.Lock()
 _CAP_CACHE: dict[str, Any] = {"at": 0.0, "data": None}
+_CAP_IN_FLIGHT: threading.Event | None = None
 _CAP_TTL_S = 60.0
 
 _PORT_TRACKER_LOCK = threading.Lock()
 _PORT_TRACKER: Any = None
 
 _PANE_CLEAN_RE = re.compile(r"[^A-Za-z0-9_-]")
+_SAFE_HOOK_SESSION_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}\Z")
+_ENUM_TLS = threading.local()
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
 
 
 def runtime_dir() -> str:
@@ -113,25 +126,58 @@ def _pty_sock_exists() -> bool:
 
 def _pty_client(*, auto_start: bool = False) -> NativePtyClient:
     """Create a NativePtyClient defaulting to `auto_start=False` for all non-create ops."""
+    local_ip = detect_local_node_ip()
     try:
-        return NativePtyClient(runtime_dir=runtime_dir(), auto_start=auto_start)
+        return NativePtyClient(runtime_dir=runtime_dir(), node_ip=local_ip, auto_start=auto_start)
     except TypeError:
-        return NativePtyClient(runtime_dir=runtime_dir())
+        try:
+            return NativePtyClient(runtime_dir=runtime_dir(), auto_start=auto_start)
+        except TypeError:
+            return NativePtyClient(runtime_dir=runtime_dir())
 
 
 def get_pty_backend() -> NativePtyBackend:
-    return NativePtyBackend(runtime_dir=runtime_dir())
+    local_ip = detect_local_node_ip()
+    try:
+        return NativePtyBackend(runtime_dir=runtime_dir(), node_ip=local_ip)
+    except TypeError:
+        return NativePtyBackend(runtime_dir=runtime_dir())
+
+
+def _safe_hook_path(sdir: str, filename: str) -> str | None:
+    if not sdir or not filename or "/" in filename or "\\" in filename or ".." in filename or "\x00" in filename:
+        return None
+    base_real = os.path.realpath(sdir)
+    cand = os.path.join(sdir, filename)
+    cand_real = os.path.realpath(cand)
+    if cand_real != base_real and not cand_real.startswith(base_real + os.sep):
+        return None
+    return cand
 
 
 def _read_hook_binding(session: str, pane_id: str = "") -> dict[str, Any]:
     """Read host-local hook metadata for a tmux session (and optional pane)."""
+    if (
+        not isinstance(session, str)
+        or not session
+        or "/" in session
+        or "\\" in session
+        or ".." in session
+        or "\x00" in session
+        or not _SAFE_HOOK_SESSION_RE.match(session)
+    ):
+        return {}
     sdir = agent_state_dir()
     candidates: list[str] = []
     if pane_id:
         clean = _PANE_CLEAN_RE.sub("", pane_id.lstrip("%"))
         if clean:
-            candidates.append(os.path.join(sdir, f"{session}__p{clean}.json"))
-    candidates.append(os.path.join(sdir, f"{session}.json"))
+            p = _safe_hook_path(sdir, f"{session}__p{clean}.json")
+            if p:
+                candidates.append(p)
+    p_base = _safe_hook_path(sdir, f"{session}.json")
+    if p_base:
+        candidates.append(p_base)
 
     for path in candidates:
         try:
@@ -277,8 +323,8 @@ def inspect_pty_session(
         return None
 
     name = str(info.get("name") or session).strip()
-    root_pid = int(info.get("pid") or info.get("root_pid") or 0)
-    fg_pid = int(info.get("fg_pid") or 0) or root_pid
+    root_pid = _safe_int(info.get("pid") or info.get("root_pid") or 0)
+    fg_pid = _safe_int(info.get("fg_pid") or 0) or root_pid
     desc_pids, desc_cmds = (
         collect_descendant_processes(root_pid, proc_root=proc_root, children_map=children_map)
         if root_pid > 0
@@ -389,10 +435,30 @@ def probe_pty_screen(
 def send_pty_screen_action(session: str, option_id: str) -> dict[str, Any]:
     """Deliver interactive Chat View menu/permission/draft actions to a `native-pty` session."""
     act = (option_id or "").strip()
+    if act == "clear-draft":
+        # Match tmux_probe safety: only clear when draft is non-empty and agent is NOT busy
+        # (prevents aborting an active turn or opening Claude's rewind menu on empty input).
+        before = probe_pty_screen(session)
+        if not before.get("terminal_draft") or before.get("spinner") or before.get("status") == "busy":
+            return {
+                "ok": False,
+                "runtime": "native-pty",
+                "action": act,
+                "error": "cannot clear draft while agent is busy or draft is empty",
+            }
+        esc_b64 = base64.b64encode(b"\x1b").decode("ascii")
+        r1 = pty_write({"session": session, "data_b64": esc_b64})
+        if not r1.get("ok"):
+            return r1
+        time.sleep(0.25)
+        r2 = pty_write({"session": session, "data_b64": esc_b64})
+        if not r2.get("ok"):
+            return r2
+        after = probe_pty_screen(session)
+        cleared = not bool(after.get("terminal_draft"))
+        return {"ok": cleared, "runtime": "native-pty", "action": act}
     if act == "send-draft":
         raw = b"\r"
-    elif act == "clear-draft":
-        raw = b"\x1b\x1b"
     elif act in _PTY_KEY_BYTES:
         raw = _PTY_KEY_BYTES[act]
     else:
@@ -622,6 +688,11 @@ def _find_structured(session: str) -> dict[str, Any] | None:
     mgr = get_structured_manager()
     rec = mgr.get_session(session)
     if rec is None:
+        # If an exact live native-pty or tmux terminal session named `session` exists,
+        # NEVER fall back to stripping/adding KORE_BRIDGE_PREFIX to match a different
+        # structured session (prevents structured "dev" from shadowing terminal "kore-dev").
+        if _has_live_terminal_session(session):
+            return None
         prefix = os.environ.get("KORE_BRIDGE_PREFIX", "kore-")
         if prefix and session.startswith(prefix):
             rec = mgr.get_session(session[len(prefix):])
@@ -971,22 +1042,40 @@ def chat_subagent_history(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def chat_capabilities(_params: dict[str, Any] | None = None) -> dict[str, Any]:
+    global _CAP_IN_FLIGHT
     now = time.time()
+    wait_ev: threading.Event | None = None
     with _CAP_LOCK:
         if _CAP_CACHE["data"] is not None and now - _CAP_CACHE["at"] < _CAP_TTL_S:
             return dict(_CAP_CACHE["data"])
-    agy_info = probe_agy_acp(timeout=6.0)
-    data = {
-        "ok": True,
-        "agy_acp": agy_info,
-        "claude_stream": {"available": bool(shutil.which("claude"))},
-        "codex_cli": {"available": bool(shutil.which("codex"))},
-        "native_pty": {"available": True},
-    }
-    with _CAP_LOCK:
-        _CAP_CACHE["at"] = now
-        _CAP_CACHE["data"] = data
-    return dict(data)
+        if _CAP_IN_FLIGHT is not None:
+            wait_ev = _CAP_IN_FLIGHT
+        else:
+            _CAP_IN_FLIGHT = threading.Event()
+    if wait_ev is not None:
+        wait_ev.wait(timeout=8.0)
+        with _CAP_LOCK:
+            if _CAP_CACHE["data"] is not None:
+                return dict(_CAP_CACHE["data"])
+    try:
+        agy_info = probe_agy_acp(timeout=6.0)
+        data = {
+            "ok": True,
+            "agy_acp": agy_info,
+            "claude_stream": {"available": bool(shutil.which("claude"))},
+            "codex_cli": {"available": bool(shutil.which("codex"))},
+            "native_pty": {"available": True},
+        }
+        with _CAP_LOCK:
+            _CAP_CACHE["at"] = time.time()
+            _CAP_CACHE["data"] = data
+        return dict(data)
+    finally:
+        with _CAP_LOCK:
+            ev = _CAP_IN_FLIGHT
+            _CAP_IN_FLIGHT = None
+        if ev is not None:
+            ev.set()
 
 
 def chat_sessions(params: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1239,7 +1328,13 @@ def chat_handoff_to_structured(params: dict[str, Any]) -> dict[str, Any]:
 
     bind = _resolve_transcript_binding(source, pane=pane, provider=provider, cwd=cwd)
     eff_provider = provider or bind["provider"]
-    eff_sid = str(params.get("provider_session_id") or bind["provider_session_id"]).strip()
+    explicit_sid = str(params.get("provider_session_id") or "").strip()
+    if not explicit_sid and bind.get("provider_session_id") and not bind.get("verified"):
+        return {
+            "ok": False,
+            "error": "source session binding is not verified; refusing to resume unverified transcript",
+        }
+    eff_sid = explicit_sid or str(bind["provider_session_id"] or "").strip()
     eff_cwd = os.path.expanduser(cwd or bind["cwd"] or "~")
     if eff_provider not in ("agy", "claude", "codex", "acp"):
         return {"ok": False, "error": f"structured handoff unsupported for provider {eff_provider!r}"}
@@ -1335,7 +1430,9 @@ def pty_create(params: dict[str, Any]) -> dict[str, Any]:
     extra_args = params.get("extra_args") if isinstance(params.get("extra_args"), list) else None
     raw_env = params.get("env") if isinstance(params.get("env"), dict) else {}
     env_dict: dict[str, str] = {str(k): str(v) for k, v in raw_env.items() if str(k)}
-    node_ip = str(params.get("node_ip") or os.environ.get("KORE_NODE_IP") or "").strip()
+    node_ip = normalize_node_ip(
+        str(params.get("node_ip") or os.environ.get("KORE_NODE_IP") or detect_local_node_ip()).strip()
+    )
     if node_ip and "KORE_NODE_IP" not in env_dict:
         env_dict["KORE_NODE_IP"] = node_ip
 
@@ -1401,7 +1498,10 @@ def pty_write(params: dict[str, Any]) -> dict[str, Any]:
     if not _pty_sock_exists():
         return {"ok": False, "error": f"session {session!r} not found"}
     try:
-        raw = base64.b64decode(data_b64.encode("ascii"))
+        try:
+            raw = base64.b64decode(data_b64.encode("ascii"), validate=True)
+        except (binascii.Error, UnicodeEncodeError, ValueError) as exc:
+            return {"ok": False, "error": f"invalid base64 payload: {exc}"}
         client = _pty_client(auto_start=False)
         if submit or bracketed_paste:
             if hasattr(client, "write_atomic"):
@@ -1519,12 +1619,18 @@ def pty_promote(params: dict[str, Any]) -> dict[str, Any]:
 
 def _collect_local_tmux_snapshots(
     *,
-    prefix: str = "",
+    prefix: str | None = None,
     children_map: dict[int, list[int]] | None = None,
     proc_root: str = "/proc",
     btime: float = 0.0,
 ) -> list[TerminalProcessSnapshot]:
-    """Snapshot all live local tmux sessions (matching prefix if set) in one tmux call."""
+    """Snapshot live local tmux sessions in one tmux call.
+
+    Pass ``prefix=""`` to enumerate ALL local tmux sessions (required for full-universe
+    claim tracking so non-prefixed tmux sessions are never evicted); omit ``prefix`` (None)
+    to default to ``KORE_BRIDGE_PREFIX``.
+    """
+    _ENUM_TLS.tmux_ok = True
     fmt = (
         "#{session_name}\t#{pane_id}\t#{pane_pid}\t"
         "#{pane_current_command}\t#{pane_current_path}\t#{pane_title}"
@@ -1537,11 +1643,18 @@ def _collect_local_tmux_snapshots(
             timeout=4.0,
         )
     except Exception:  # noqa: BLE001
+        _ENUM_TLS.tmux_ok = False
         return []
-    if r.returncode != 0 or not r.stdout:
+    if r.returncode != 0:
+        err_low = (r.stderr or "").lower()
+        # "no server running" / "no sessions" is a legitimate empty state, not a transient error.
+        if not any(m in err_low for m in ("no server running", "no sessions", "failed to connect")):
+            _ENUM_TLS.tmux_ok = False
+        return []
+    if not r.stdout:
         return []
 
-    eff_prefix = prefix if prefix else os.environ.get("KORE_BRIDGE_PREFIX", "kore-")
+    eff_prefix = os.environ.get("KORE_BRIDGE_PREFIX", "kore-") if prefix is None else prefix
     snaps: list[TerminalProcessSnapshot] = []
     for line in r.stdout.splitlines():
         if not line.strip():
@@ -1638,16 +1751,26 @@ def list_bound_terminals(params: dict[str, Any] | None = None) -> dict[str, Any]
     tmux_idx_by_name: dict[str, int] = {}
     pty_names_seen: set[str] = set()
 
+    tmux_enum_ok = True
+    pty_enum_ok = True
+    target_injected = False
+
     if include_tmux:
+        # Enumerate ALL live local tmux sessions (prefix="") for claim tracking so non-prefixed
+        # tmux sessions keep their claims and are counted as siblings; filter output by `prefix` below.
+        _ENUM_TLS.tmux_ok = True
         for tsnap in _collect_local_tmux_snapshots(
-            prefix=prefix,
+            prefix="",
             children_map=children_map,
             btime=btime,
         ):
             tmux_idx_by_name[tsnap.session] = len(snaps)
             snaps.append(tsnap)
+        tmux_enum_ok = bool(getattr(_ENUM_TLS, "tmux_ok", True))
     if include_pty:
-        pty_rows = pty_list().get("sessions", [])
+        pty_res = pty_list()
+        pty_enum_ok = bool(isinstance(pty_res, dict) and pty_res.get("ok", False))
+        pty_rows = pty_res.get("sessions", []) if isinstance(pty_res, dict) else []
         for pr in pty_rows:
             if not isinstance(pr, dict):
                 continue
@@ -1676,6 +1799,7 @@ def list_bound_terminals(params: dict[str, Any] | None = None) -> dict[str, Any]
             if psnap is not None:
                 pty_names_seen.add(psnap.session)
                 snaps.append(psnap)
+                target_injected = True
         if include_tmux and target_session not in pty_names_seen:
             existing_idx = tmux_idx_by_name.get(target_session)
             need_inspect = existing_idx is None or (
@@ -1714,6 +1838,7 @@ def list_bound_terminals(params: dict[str, Any] | None = None) -> dict[str, Any]
                     else:
                         tmux_idx_by_name[target_session] = len(snaps)
                         snaps.append(tsnap)
+                        target_injected = True
 
     snap_by_entity: dict[str, TerminalProcessSnapshot] = {}
     for s in snaps:
@@ -1737,13 +1862,20 @@ def list_bound_terminals(params: dict[str, Any] | None = None) -> dict[str, Any]
             return str(rd.get("text") or "") if isinstance(rd, dict) and rd.get("ok") else ""
         return capture_pane_screen(s.session, s.pane_id, lines=60)
 
+    is_full_universe = bool(
+        include_tmux
+        and include_pty
+        and tmux_enum_ok
+        and pty_enum_ok
+        and not target_injected
+    )
     resolved = binder.resolve_batch(
         snaps,
         hooks=hooks_map,
         external_claimed=ext_claimed,
         screen_texts=screen_texts_map or None,
         screen_fn=_screen_fn,
-        full_universe=(include_tmux and include_pty),
+        full_universe=is_full_universe,
     )
     tmux_out: dict[str, dict[str, Any]] = {}
     pty_out: dict[str, dict[str, Any]] = {}
@@ -1755,6 +1887,8 @@ def list_bound_terminals(params: dict[str, Any] | None = None) -> dict[str, Any]
         )
         row = _bound_info_to_dict(info, extra_roots=extra_roots)
         if info.runtime == "tmux":
+            if prefix and not info.session.startswith(prefix) and info.session != target_session:
+                continue
             tmux_out[info.session] = row
         else:
             pty_out[info.session] = row

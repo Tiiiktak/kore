@@ -11,6 +11,8 @@ from __future__ import annotations
 import argparse
 import base64
 import gzip
+import html
+import inspect
 import io
 import os
 import re
@@ -20,9 +22,11 @@ import sys
 import tarfile
 import tempfile
 import time
+import unicodedata
 import urllib.parse
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
+import kore.cli_runtime as cli_runtime
 from kore.cli_runtime import (
     EXIT_ERR,
     EXIT_OK,
@@ -40,10 +44,215 @@ from kore.cli_runtime import (
     load_json_arg,
     parse_kv_args,
     short_id,
+    use_color,
 )
 
 _SPLIT_DIRS = ("right", "left", "above", "below")
 _URL_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
+
+
+class _FallbackStyle:
+    """Fallback ANSI styler matching `cli_runtime.Style` while parallel runtime lands."""
+
+    def __init__(self, enabled: bool = False) -> None:
+        self.enabled = bool(enabled)
+
+    @classmethod
+    def for_ctx(cls, ctx_or_opts: Any = "auto", *, stream: Any = None) -> "_FallbackStyle":
+        try:
+            return cls(enabled=bool(use_color(ctx_or_opts, stream=stream)))
+        except TypeError:
+            mode = getattr(getattr(ctx_or_opts, "opts", ctx_or_opts), "color", ctx_or_opts)
+            return cls(enabled=bool(use_color(str(mode or "auto"), stream=stream)))
+
+    def wrap(self, code: str, text: Any) -> str:
+        s = str(text)
+        return f"{code}{s}\x1b[0m" if (self.enabled and s) else s
+
+    def bold(self, text: Any) -> str: return self.wrap("\x1b[1m", text)
+    def dim(self, text: Any) -> str: return self.wrap("\x1b[2m", text)
+    def red(self, text: Any) -> str: return self.wrap("\x1b[31m", text)
+    def green(self, text: Any) -> str: return self.wrap("\x1b[32m", text)
+    def yellow(self, text: Any) -> str: return self.wrap("\x1b[33m", text)
+    def cyan(self, text: Any) -> str: return self.wrap("\x1b[36m", text)
+
+    def state(self, value: Any) -> str:
+        s = str(value or "")
+        low = s.strip().lower()
+        if low in ("online", "working", "busy", "running", "current", "ok", "active", "connected", "reachable", "done", "installed", "pass", "ready"):
+            return self.green(s)
+        if low in ("blocked", "waiting", "outdated", "paused", "suspended", "grace", "away", "orphaned", "warn", "missing", "tmux_only"):
+            return self.yellow(s)
+        if low in ("offline", "error", "foreign", "failed", "dead", "down", "unreadable", "fail", "refused"):
+            return self.red(s)
+        if low in ("idle", "stopped", "exited", "-", ""):
+            return self.dim(s)
+        return s
+
+
+def _style_for_ctx(ctx: CliContext, *, stream: Any = None) -> Any:
+    style_cls = getattr(cli_runtime, "Style", None)
+    if style_cls is not None:
+        return style_cls.for_ctx(ctx, stream=stream)
+    return _FallbackStyle.for_ctx(ctx, stream=stream)
+
+
+def _emit_table(
+    headers: Sequence[str],
+    rows: Sequence[Sequence[Any]],
+    *,
+    empty_message: str = "",
+    style: Any = None,
+) -> None:
+    if "style" in inspect.signature(emit_table).parameters:
+        emit_table(headers, rows, empty_message=empty_message, style=style)
+    else:
+        emit_table(headers, rows, empty_message=empty_message)
+
+
+def _display_width(text: str) -> int:
+    fn = getattr(cli_runtime, "display_width", None)
+    if fn is not None:
+        return int(fn(text))
+    w = 0
+    for ch in str(text):
+        if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+            continue
+        w += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return w
+
+
+def _truncate_display(text: str, max_width: int, *, ellipsis: str = "…") -> str:
+    fn = getattr(cli_runtime, "truncate_display", None)
+    if fn is not None:
+        return str(fn(text, max_width, ellipsis=ellipsis))
+    s = str(text)
+    if _display_width(s) <= max_width:
+        return s
+    ell_w = _display_width(ellipsis)
+    budget = max(0, max_width - ell_w)
+    out: list[str] = []
+    cur = 0
+    for ch in s:
+        cw = _display_width(ch)
+        if cur + cw > budget:
+            break
+        out.append(ch)
+        cur += cw
+    return "".join(out) + ellipsis
+
+
+def _compact_path(path: str, *, max_width: int = 40, full: bool = False) -> str:
+    fn = getattr(cli_runtime, "compact_path", None)
+    if fn is not None:
+        try:
+            return str(fn(path, max_width=max_width, full=full))
+        except TypeError:
+            return str(fn(path, max_len=max_width, long=full))
+    s = str(path or "")
+    if not s or s == "-":
+        return s
+    if s != "/":
+        s = s.rstrip("/")
+    if full:
+        return s
+    home_dir = (os.environ.get("HOME") or os.path.expanduser("~")).rstrip("/")
+    if home_dir and s == home_dir:
+        s = "~"
+    elif home_dir and s.startswith(home_dir + "/"):
+        s = "~/" + s[len(home_dir) + 1 :]
+    if _display_width(s) <= max_width:
+        return s
+    if s.startswith("~/"):
+        prefix, parts = "~", s[2:].split("/")
+    elif s.startswith("/"):
+        segs = s.lstrip("/").split("/")
+        prefix, parts = "/" + segs[0], segs[1:]
+    else:
+        segs = s.split("/")
+        prefix, parts = segs[0], segs[1:]
+    if not parts:
+        return _truncate_display(s, max_width)
+    tail: list[str] = []
+    for seg in reversed(parts):
+        cand = f"{prefix}/…/{'/'.join([seg, *tail])}" if tail else f"{prefix}/…/{seg}"
+        if _display_width(cand) <= max_width or not tail:
+            tail.insert(0, seg)
+        else:
+            break
+    compacted = f"{prefix}/…/{'/'.join(tail)}"
+    if _display_width(compacted) <= max_width:
+        return compacted
+    return _truncate_display(f"…/{parts[-1]}", max_width)
+
+
+def _resolve_node_label(
+    node_ip: str,
+    labels: Mapping[str, Any] | None = None,
+    nodes: Sequence[Mapping[str, Any]] = (),
+    *,
+    fallback: str = "",
+) -> str:
+    fn = getattr(cli_runtime, "resolve_node_label", None)
+    if fn is not None:
+        return str(fn(node_ip, labels, nodes, fallback=fallback))
+    if isinstance(labels, Mapping):
+        nodes_bucket = labels.get("nodes")
+        if isinstance(nodes_bucket, Mapping):
+            rec = nodes_bucket.get(node_ip)
+            if isinstance(rec, Mapping) and str(rec.get("name") or "").strip():
+                return str(rec["name"]).strip()
+            if isinstance(rec, str) and rec.strip():
+                return rec.strip()
+        flat_rec = labels.get(node_ip) if node_ip not in ("nodes", "sessions") else None
+        if isinstance(flat_rec, str) and flat_rec.strip():
+            return flat_rec.strip()
+        if isinstance(flat_rec, Mapping) and str(flat_rec.get("name") or "").strip():
+            return str(flat_rec["name"]).strip()
+    if fallback and fallback != node_ip:
+        return fallback
+    for n in nodes:
+        if isinstance(n, Mapping) and (n.get("node_ip") == node_ip or n.get("ip") == node_ip):
+            cand = str(n.get("label") or n.get("hostname") or "").strip()
+            if cand:
+                return cand
+    return fallback or node_ip or "-"
+
+
+def _wait_for_job(ctx: CliContext, job_id: str, *, timeout: float | None = None) -> dict[str, Any]:
+    fn = getattr(cli_runtime, "wait_for_job", None)
+    if fn is not None:
+        try:
+            return dict(fn(ctx, job_id, timeout=timeout))
+        except TypeError:
+            return dict(fn(ctx.client, job_id, timeout=float(timeout if timeout is not None else ctx.opts.timeout)))
+    eff_timeout = float(ctx.opts.timeout if timeout is None else timeout)
+    deadline = time.monotonic() + max(0.2, eff_timeout)
+    q_id = urllib.parse.quote(job_id, safe="")
+    while True:
+        code, doc = ctx.client.request("GET", f"/api/kore/jobs/{q_id}")
+        if code == 404:
+            code, doc = ctx.client.request("GET", f"/api/kore/job?id={q_id}")
+        if code == 200 and isinstance(doc, dict):
+            st = str(doc.get("state") or "").strip().lower()
+            if st not in ("queued", "running"):
+                return doc
+        elif code not in (0, 200):
+            return doc if isinstance(doc, dict) else {"ok": False, "id": job_id, "state": "failed", "error": f"HTTP {code}"}
+        if time.monotonic() >= deadline:
+            return {"ok": False, "id": job_id, "state": "timeout", "timed_out": True, "error": f"timed out waiting for job {job_id}"}
+        time.sleep(0.06)
+
+
+def _resolve_launch_cwd(raw_cwd: str, *, ctx: CliContext, node_ip: str, explicit_node: str = "") -> str:
+    is_remote = bool(
+        ctx.remote_host_explicit
+        or (explicit_node and explicit_node.strip())
+        or (node_ip and ctx.local_node_ip and node_ip != ctx.local_node_ip and (ctx.opts.host or explicit_node))
+    )
+    if is_remote:
+        return raw_cwd.strip() if (raw_cwd and raw_cwd.strip()) else "~"
+    return os.path.abspath(os.path.expanduser(raw_cwd)) if raw_cwd else os.getcwd()
 
 
 class _ArgParser(argparse.ArgumentParser):
@@ -191,20 +400,20 @@ def cmd_new(argv: Sequence[str], ctx: CliContext) -> int:
         description="Create a new session/workspace with one terminal block.",
     )
     ap.add_argument("name", nargs="?", default="", help="session/workspace name (auto-generated if omitted)")
-    ap.add_argument("--window", dest="window_label", default="", help="label for initial window/workspace")
+    ap.add_argument("-w", "--window", dest="window_label", default="", help="label for initial window/workspace")
     ap.add_argument("--node", default="", help="target node IP or host alias")
     _add_terminal_creation_args(ap)
 
     # Separate `--` before parsing: options anywhere before `--` are parsed as flags;
     # ONLY tokens after `--` become CMD... (REX CLI rule).
     pre, post_cmd = _split_double_dash(argv)
-    args, ctx = _parse_with_globals(ap, pre, ctx, skip_flags=frozenset({"--window"}))
+    args, ctx = _parse_with_globals(ap, pre, ctx, skip_flags=frozenset({"-w", "--window"}))
     cmd_str = _join_cmd_parts(post_cmd)
 
     node_ip = ctx.effective_node_ip(args.node)
     raw_name = (args.name or "").strip() or f"s-{secrets.token_hex(4)}"
     full = full_session_name(raw_name)
-    cwd = os.path.abspath(os.path.expanduser(args.cwd)) if args.cwd else os.getcwd()
+    cwd = _resolve_launch_cwd(args.cwd, ctx=ctx, node_ip=node_ip, explicit_node=args.node)
 
     payload: dict[str, Any] = {
         "node_ip": node_ip,
@@ -241,7 +450,7 @@ def cmd_new(argv: Sequence[str], ctx: CliContext) -> int:
         ok, res, session_id, block_id = _await_start_ready(ctx, res, node_ip=node_ip, full_name=full)
         if ok:
             tab_kind = "chat" if args.runtime == "structured" else "terminal"
-            ctx.client.request(
+            l_code, l_res = ctx.client.request(
                 "POST",
                 "/api/kore/layout/op",
                 body={
@@ -265,6 +474,11 @@ def cmd_new(argv: Sequence[str], ctx: CliContext) -> int:
                     },
                 },
             )
+            if l_code in (0, 401, 403, 502, 503, 504):
+                ctx.client._check_response(l_code, l_res, "/api/kore/layout/op")
+            elif (l_code >= 400 and l_code != 404) or (isinstance(l_res, dict) and l_res.get("ok") is False):
+                ok = False
+                res = {"start": res, "layout": l_res}
     out = {
         "ok": ok,
         "session_id": session_id,
@@ -290,11 +504,40 @@ def cmd_new(argv: Sequence[str], ctx: CliContext) -> int:
 # ----------------------------------------------------------------- ls / list
 
 
+def _resolve_session_title(s: Mapping[str, Any], labels: Mapping[str, Any], skey: str) -> str:
+    # 1. User custom session label
+    sess_labels = labels.get("sessions") if isinstance(labels, Mapping) else None
+    if isinstance(sess_labels, Mapping):
+        rec = sess_labels.get(skey)
+        if isinstance(rec, Mapping):
+            nm = str(rec.get("name") or "").strip()
+            if nm:
+                return nm
+        elif isinstance(rec, str) and rec.strip():
+            return rec.strip()
+    # 2. LLM / non-cwd generated title
+    gen_title = str(s.get("generated_title") or "").strip()
+    title_src = str(s.get("title_source") or "").strip().lower()
+    if gen_title and title_src != "cwd":
+        return gen_title
+    # 3. First prompt (collapsed whitespace)
+    first_prompt = re.sub(r"\s+", " ", str(s.get("first_prompt") or "")).strip()
+    if first_prompt:
+        return first_prompt
+    # 4. cwd-derived generated title
+    if gen_title:
+        return gen_title
+    # 5. Fallback to session name
+    return str(s.get("name") or "-").strip() or "-"
+
+
 def cmd_ls(argv: Sequence[str], ctx: CliContext) -> int:
     ap = _ArgParser(prog="kore ls", description="List Kore sessions across local or cluster nodes.")
     ap.add_argument("-A", "--all", dest="all_nodes", action="store_true", help="include all cluster nodes")
     ap.add_argument("--provider", default="", help="filter by provider")
     ap.add_argument("--state", default="", help="filter by live activity/session state")
+    ap.add_argument("-l", "--long", dest="long_fmt", action="store_true",
+                    help="show raw session name, runtime, full IP, and full CWD")
     args, ctx = _parse_with_globals(ap, argv, ctx)
 
     ctx.ensure_host_resolved()
@@ -311,6 +554,7 @@ def cmd_ls(argv: Sequence[str], ctx: CliContext) -> int:
                     activity_by_key[sk] = st
 
     sessions = ros.get("sessions") if isinstance(ros, dict) else []
+    nodes_raw = ros.get("nodes") if isinstance(ros, dict) and isinstance(ros.get("nodes"), list) else []
     labels = ros.get("labels") if isinstance(ros, dict) and isinstance(ros.get("labels"), dict) else {}
     if not isinstance(sessions, list):
         sessions = []
@@ -328,16 +572,21 @@ def cmd_ls(argv: Sequence[str], ctx: CliContext) -> int:
             continue
         name = str(s.get("name") or "").strip()
         skey = str(s.get("session_key") or (f"{nip}/{name}" if nip and name else name))
-        provider = str(s.get("provider") or "shell")
+        raw_provider = str(s.get("provider") or "shell")
+        effective_provider = str(s.get("detected_provider") or raw_provider or "shell")
+        effective_cwd = str(s.get("live_cwd") or s.get("cwd") or "-")
         state = str(activity_by_key.get(skey) or s.get("state") or ("running" if s.get("alive", True) else "exited"))
-        if prov_filter and provider.lower() != prov_filter:
+        if prov_filter and prov_filter not in (effective_provider.lower(), raw_provider.lower()):
             continue
         if state_filter and state.lower() != state_filter:
             continue
         enriched = dict(s)
         enriched["session_key"] = skey
         enriched["state"] = state
-        enriched["host_label"] = str(labels.get(nip) or s.get("node_label") or nip)
+        enriched["host_label"] = _resolve_node_label(nip, labels, nodes_raw, fallback=str(s.get("node_label") or ""))
+        enriched["display_title"] = _resolve_session_title(s, labels, skey)
+        enriched["effective_cwd"] = effective_cwd
+        enriched["effective_provider"] = effective_provider
         filtered.append(enriched)
 
     if ctx.opts.as_json:
@@ -349,19 +598,38 @@ def cmd_ls(argv: Sequence[str], ctx: CliContext) -> int:
             sys.stdout.write(f"{ident}\n")
         return EXIT_OK
 
+    st = _style_for_ctx(ctx)
     rows = []
     for s in filtered:
         ident = str(s.get("session_id") or s.get("entity_id") or s.get("block_id") or s.get("session_key") or "")
-        rows.append([
-            short_id(ident, short=ctx.opts.short),
-            s.get("host_label") or s.get("node_ip") or "-",
-            s.get("name") or "-",
-            s.get("provider") or "shell",
-            s.get("runtime") or s.get("backend") or "native-pty",
-            s.get("state") or "-",
-            s.get("cwd") or "-",
-        ])
-    emit_table(["ID", "HOST", "NAME", "PROVIDER", "RUNTIME", "STATE", "CWD"], rows, empty_message="No sessions.")
+        title_cell = _truncate_display(str(s.get("display_title") or "-"), 60 if args.long_fmt else 36)
+        if args.long_fmt:
+            rows.append([
+                st.dim(short_id(ident, short=ctx.opts.short)),
+                s.get("host_label") or s.get("node_ip") or "-",
+                s.get("node_ip") or "-",
+                s.get("name") or "-",
+                title_cell,
+                s.get("effective_provider") or "shell",
+                s.get("runtime") or s.get("backend") or "native-pty",
+                st.state(s.get("state") or "-"),
+                s.get("effective_cwd") or "-",
+            ])
+        else:
+            rows.append([
+                st.dim(short_id(ident, short=ctx.opts.short)),
+                s.get("host_label") or s.get("node_ip") or "-",
+                title_cell,
+                s.get("effective_provider") or "shell",
+                st.state(s.get("state") or "-"),
+                _compact_path(str(s.get("effective_cwd") or "-"), max_width=40, full=not ctx.opts.short),
+            ])
+    headers = (
+        ["ID", "HOST", "IP", "NAME", "TITLE", "PROVIDER", "RUNTIME", "STATE", "CWD"]
+        if args.long_fmt
+        else ["ID", "HOST", "TITLE", "PROVIDER", "STATE", "CWD"]
+    )
+    _emit_table(headers, rows, empty_message="No sessions.", style=st)
     return EXIT_OK
 
 
@@ -415,7 +683,7 @@ def _cmd_run_or_split(argv: Sequence[str], ctx: CliContext, *, is_split: bool) -
     node_ip = ctx.effective_node_ip(args.node)
     raw_name = (args.label or "").strip() or (f"split-{secrets.token_hex(4)}" if is_split else f"run-{secrets.token_hex(4)}")
     full = full_session_name(raw_name)
-    cwd = os.path.abspath(os.path.expanduser(args.cwd)) if args.cwd else os.getcwd()
+    cwd = _resolve_launch_cwd(args.cwd, ctx=ctx, node_ip=node_ip, explicit_node=args.node)
 
     payload: dict[str, Any] = {
         "node_ip": node_ip,
@@ -482,7 +750,11 @@ def _cmd_run_or_split(argv: Sequence[str], ctx: CliContext, *, is_split: bool) -
             split_body["anchor_session_key"] = anchor_session
         if not explicit_block and not explicit_session:
             split_body["fallback_focused"] = True
-        _, layout_res = ctx.client.request("POST", "/api/kore/layout/op", body=split_body)
+        l_code, layout_res = ctx.client.request("POST", "/api/kore/layout/op", body=split_body)
+        if l_code in (0, 401, 403, 502, 503, 504):
+            ctx.client._check_response(l_code, layout_res, "/api/kore/layout/op")
+        elif (l_code >= 400 and l_code != 404) or (isinstance(layout_res, dict) and layout_res.get("ok") is False):
+            ok = False
 
     out: dict[str, Any] = {
         "ok": ok,
@@ -523,7 +795,7 @@ def _cmd_run_or_split(argv: Sequence[str], ctx: CliContext, *, is_split: bool) -
         node_ip=node_ip,
         name=full,
         block_id=block_id,
-        timeout_secs=0.0,
+        timeout_secs=float(ctx.opts.timeout) if ctx.opts.timeout_explicit else 0.0,
         target_state="exited",
         emit_output=False,
     )
@@ -554,8 +826,12 @@ def cmd_send(argv: Sequence[str], ctx: CliContext) -> int:
 
     explicit_ref = ""
     text: str | None = None
+    has_explicit_target = bool((ctx.opts.block or "").strip() or (ctx.opts.session or "").strip())
     if len(args.args) == 0:
         text = sys.stdin.read()
+    elif has_explicit_target:
+        # When -b or -s is explicitly set, all positional tokens are literal text
+        text = " ".join(args.args)
     elif len(args.args) == 1:
         text = args.args[0]
     elif len(args.args) == 2:
@@ -568,24 +844,44 @@ def cmd_send(argv: Sequence[str], ctx: CliContext) -> int:
     target = ctx.resolve_target(explicit_ref, kind="block", explicit_node=args.node)
     payload_text = str(text or "")
     raw_len = len(payload_text.encode("utf-8"))
+    paste_wrapped = False
     if not args.raw and ("\n" in payload_text or "\r" in payload_text or raw_len > 64):
-        payload_text = "\x1b[200~" + payload_text + "\x1b[201~"
+        # Strip embedded bracketed-paste markers to prevent paste-escape injection
+        clean_text = payload_text.replace("\x1b[200~", "").replace("\x1b[201~", "")
+        payload_text = "\x1b[200~" + clean_text + "\x1b[201~"
+        paste_wrapped = True
+    separate_cr = False
     if args.submit and (not payload_text or payload_text[-1] not in ("\r", "\n")):
-        payload_text += "\r"
+        if paste_wrapped:
+            separate_cr = True
+        else:
+            payload_text += "\r"
 
-    hex_str = encode_text_to_hex(payload_text)
-    body: dict[str, Any] = {
-        "node_ip": target.node_ip,
-        "name": target.name,
-        "confirm": f"input:{target.node_ip}:{target.name}",
-        "hex": hex_str,
-        "echo": False,
-        "submit": False,
-    }
-    if target.block_id:
-        body["block_id"] = target.block_id
-    code, res = ctx.client.request("POST", "/api/kore/input", body=body, check=True)
-    ok = bool(code == 200 and isinstance(res, dict) and res.get("ok") is not False)
+    full_nm = full_session_name(target.name)
+    # Chunk into <= 4096 codepoints per /api/kore/input request to respect max_input_codepoints
+    chunks: list[str] = [payload_text[i : i + 4096] for i in range(0, len(payload_text), 4096)] or [""]
+    if separate_cr:
+        chunks.append("\r")
+
+    ok = True
+    res: Any = None
+    for idx, chunk in enumerate(chunks):
+        if separate_cr and idx == len(chunks) - 1 and idx > 0:
+            time.sleep(0.02)
+        body: dict[str, Any] = {
+            "node_ip": target.node_ip,
+            "name": full_nm,
+            "confirm": f"input:{target.node_ip}:{full_nm}",
+            "hex": encode_text_to_hex(chunk),
+            "echo": False,
+            "submit": False,
+        }
+        if target.block_id:
+            body["block_id"] = target.block_id
+        code, res = ctx.client.request("POST", "/api/kore/input", body=body, check=True)
+        if not (code == 200 and isinstance(res, dict) and res.get("ok") is not False):
+            ok = False
+            break
     if ctx.opts.as_json:
         emit_json(res if isinstance(res, dict) else {"ok": ok, "target": target.to_dict()})
     return EXIT_OK if ok else EXIT_ERR
@@ -605,11 +901,12 @@ def cmd_send_key(argv: Sequence[str], ctx: CliContext) -> int:
     encoded_parts = [encode_key_chord(k, action=args.action) for k in args.keys]
     raw_bytes = b"".join(encoded_parts)
     target = ctx.resolve_target("", kind="block", explicit_node=args.node)
+    full_nm = full_session_name(target.name)
 
     body: dict[str, Any] = {
         "node_ip": target.node_ip,
-        "name": target.name,
-        "confirm": f"input:{target.node_ip}:{target.name}",
+        "name": full_nm,
+        "confirm": f"input:{target.node_ip}:{full_nm}",
         "hex": encode_bytes_to_hex(raw_bytes),
         "echo": False,
         "submit": False,
@@ -677,13 +974,15 @@ def cmd_capture(argv: Sequence[str], ctx: CliContext) -> int:
             "node_ip": target.node_ip,
             "name": target.name,
             "format": fmt,
-            "lines": max(1, min(100000, int(args.lines))),
+            "mode": "viewport" if args.screen else "scrollback",
+            "ansi": "1" if fmt in ("ansi", "vt") else "0",
+            "lines": max(1, min(50000, int(args.lines))),
             "screen": "1" if args.screen else "0",
             "trim": "1" if args.trim else "0",
             "unwrap": "1" if args.unwrap else "0",
         })
         code, res = ctx.client.request("GET", f"/api/kore/pty/format?{qs}")
-        if code == 404:
+        if code == 404 or (code >= 400 and isinstance(res, dict) and not res.get("refused")):
             code = 0
 
     if code == 0:
@@ -703,11 +1002,43 @@ def cmd_capture(argv: Sequence[str], ctx: CliContext) -> int:
             raise CliError(f"capture failed: {res}")
         return EXIT_ERR
 
-    output = str(res.get("output") if res.get("output") is not None else res.get("content") or "")
+    output = ""
+    for key in ("output", "content", "text"):
+        if res.get(key) is not None:
+            output = str(res.get(key))
+            break
+
+    blob_id = str(res.get("blob_id") or "").strip()
+    if not output and blob_id:
+        parts: list[str] = []
+        offset = 0
+        while True:
+            b_qs = urllib.parse.urlencode({
+                "node_ip": target.node_ip,
+                "blob_id": blob_id,
+                "offset": offset,
+                "max_bytes": 262144,
+            })
+            b_code, b_res = ctx.client.request("GET", f"/api/kore/pty/blob?{b_qs}", check=True)
+            if b_code != 200 or not isinstance(b_res, dict) or b_res.get("ok") is False:
+                raise CliError(f"capture blob read failed: {b_res}")
+            chunk_txt = b_res.get("text")
+            if chunk_txt is None and b_res.get("data_b64"):
+                chunk_txt = base64.b64decode(str(b_res["data_b64"])).decode("utf-8", errors="replace")
+            if chunk_txt:
+                parts.append(str(chunk_txt))
+            next_off = b_res.get("next_offset")
+            if b_res.get("eof") or next_off is None or int(next_off) <= offset:
+                break
+            offset = int(next_off)
+        output = "".join(parts)
+
     if args.unwrap and not res.get("unwrapped"):
         output = _unwrap_soft_lines(output)
     if args.trim:
         output = _trim_trailing_blank_lines(output)
+    if fmt == "html" and res.get("format") != "html" and not output.lstrip().startswith("<"):
+        output = f"<pre>{html.escape(output)}</pre>\n"
 
     if as_json:
         out_obj = dict(res)
@@ -731,16 +1062,23 @@ def cmd_kill(argv: Sequence[str], ctx: CliContext) -> int:
     ap.add_argument("--undoable", default=None, type=int, metavar="SECS",
                     help="hold live PTY for SECS seconds (default: 60) so it can be restored via undo-close")
     ap.add_argument("--force", action="store_true", help="force immediate termination")
+    ap.add_argument("--async", dest="async_mode", action="store_true",
+                    help="return immediately without waiting for kill job completion")
     ap.add_argument("--node", default="", help="target node IP or host alias")
 
-    # Normalize optional `--undoable [SECS]` so `--undoable target` uses 60s instead of failing int parse
+    # Normalize optional `--undoable [SECS]` so `--undoable target` uses 60s instead of failing int parse,
+    # and `--undoable 12345` without a following target treats `12345` as the session target.
     norm_argv: list[str] = []
     i = 0
     raw_list = list(argv)
     while i < len(raw_list):
         tok = raw_list[i]
         if tok == "--undoable":
-            if i + 1 < len(raw_list) and raw_list[i + 1].isdigit():
+            if (
+                i + 1 < len(raw_list)
+                and raw_list[i + 1].isdigit()
+                and any(not t.startswith("-") for t in raw_list[i + 2 :])
+            ):
                 norm_argv.append(f"--undoable={raw_list[i + 1]}")
                 i += 2
                 continue
@@ -760,9 +1098,9 @@ def cmd_kill(argv: Sequence[str], ctx: CliContext) -> int:
     results: list[dict[str, Any]] = []
     all_ok = True
     for tgt in resolved:
+        full_nm = full_session_name(tgt.name)
         if args.undoable is not None and not args.force:
             secs = max(0, int(args.undoable))
-            full_nm = full_session_name(tgt.name)
             code, res = ctx.client.request(
                 "POST",
                 "/api/kore/undo-close",
@@ -781,29 +1119,63 @@ def cmd_kill(argv: Sequence[str], ctx: CliContext) -> int:
                 all_ok = False
             results.append({"ok": ok, "undoable": True, "target": tgt.to_dict(), "response": res})
             continue
+
         code, res = ctx.client.request(
             "POST",
             "/api/kore/stop",
             body={
                 "node_ip": tgt.node_ip,
-                "name": tgt.name,
-                "confirm": f"stop:{tgt.node_ip}:{tgt.name}",
+                "name": full_nm,
+                "confirm": f"stop:{tgt.node_ip}:{full_nm}",
                 "force": bool(args.force),
+                "wait_ready": not args.async_mode,
+                "wait_ready_timeout_s": min(30.0, float(ctx.opts.timeout)),
             },
-            check=True,
+            check=False,
         )
-        ok = bool(code in (200, 202) and isinstance(res, dict) and res.get("ok") is not False)
+        if code in (0, 401, 403, 502, 503, 504):
+            ctx.client._check_response(code, res, "/api/kore/stop")
+        if (
+            not args.async_mode
+            and isinstance(res, dict)
+            and str(res.get("state") or "").strip().lower() in ("queued", "running")
+            and res.get("id")
+        ):
+            j_doc = _wait_for_job(ctx, str(res["id"]), timeout=ctx.opts.timeout)
+            res = {**res, **j_doc}
+
+        st_val = str(res.get("state") or ("" if args.async_mode else "done")).strip().lower() if isinstance(res, dict) else ""
+        if args.async_mode:
+            ok = bool(code in (200, 202) and isinstance(res, dict) and res.get("ok") is not False and st_val != "failed")
+        else:
+            ok = bool(
+                code in (200, 202)
+                and isinstance(res, dict)
+                and res.get("ok") is not False
+                and st_val not in ("failed", "queued", "running", "timeout")
+            )
+        err_msg = ""
         if not ok:
             all_ok = False
-        results.append({"ok": ok, "target": tgt.to_dict(), "response": res})
+            if isinstance(res, dict):
+                nested = res.get("result") if isinstance(res.get("result"), dict) else {}
+                err_msg = str(res.get("error") or nested.get("error") or "")
+        results.append({"ok": ok, "error": err_msg, "target": tgt.to_dict(), "response": res})
 
     if ctx.opts.as_json:
         emit_json({"ok": all_ok, "killed": results})
     else:
+        st = _style_for_ctx(ctx)
+        st_err = _style_for_ctx(ctx, stream=sys.stderr)
         for item in results:
             t = item["target"]
-            mode = "held (undoable)" if item.get("undoable") else "killed"
-            sys.stdout.write(f"{mode}: {t['session_key'] or t['session_id']}\n")
+            label = t["session_key"] or t["session_id"]
+            if item.get("ok"):
+                mode = st.yellow("held (undoable)") if item.get("undoable") else st.green("killed")
+                sys.stdout.write(f"{mode}: {label}\n")
+            else:
+                err_msg = item.get("error") or "kill failed"
+                sys.stderr.write(f"{st_err.red('failed')}: {label}: {err_msg}\n")
     return EXIT_OK if all_ok else EXIT_ERR
 
 
@@ -839,6 +1211,7 @@ def cmd_open(argv: Sequence[str], ctx: CliContext) -> int:
     for kind, val in classified:
         if kind == "url":
             body: dict[str, Any] = {
+                "kind": "url",
                 "url": val,
                 "node_ip": node_ip,
                 "session": session_name,
@@ -852,25 +1225,14 @@ def cmd_open(argv: Sequence[str], ctx: CliContext) -> int:
             results.append({"kind": "url", "target": val, "ok": ok, "response": res})
         else:
             body_f: dict[str, Any] = {
+                "kind": "file",
                 "path": val,
                 "node_ip": node_ip,
                 "session": session_name,
             }
             if ctx.opts.client:
                 body_f["client_id"] = ctx.opts.client
-            code, res = ctx.client.request("POST", "/api/kore/open-url", body=body_f)
-            if code == 400 or (isinstance(res, dict) and res.get("ok") is False):
-                # Fallback to client.file.open action
-                code, res = ctx.client.request(
-                    "POST",
-                    "/api/kore/client/perform",
-                    body={
-                        "client_id": ctx.opts.client or None,
-                        "action": "client.file.open",
-                        "args": {"path": val, "node_ip": node_ip},
-                    },
-                    check=True,
-                )
+            code, res = ctx.client.request("POST", "/api/kore/open-url", body=body_f, check=True)
             ok = bool(code == 200 and isinstance(res, dict) and res.get("ok") is not False)
             if not ok:
                 all_ok = False
@@ -1119,8 +1481,45 @@ def _parse_port_or_url(raw: str) -> tuple[str, int, str]:
     return "", 0, ""
 
 
+def _parse_tunnel_spec(spec: str) -> tuple[str, int, str, int]:
+    """Parse SSH-style forward spec `[bind_host:]bind_port:target_host:target_port`,
+    `bind_port:target_port`, or `port` into `(bind_host, bind_port, target_host, target_port)`.
+    """
+    parts = [p.strip() for p in str(spec or "").split(":")]
+    if len(parts) == 1 and parts[0].isdigit():
+        p = int(parts[0])
+        bind_host, bind_port, target_host, target_port = "127.0.0.1", p, "127.0.0.1", p
+    elif len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+        bind_host, bind_port, target_host, target_port = "127.0.0.1", int(parts[0]), "127.0.0.1", int(parts[1])
+    elif len(parts) == 3 and parts[0].isdigit() and parts[2].isdigit():
+        bind_host, bind_port, target_host, target_port = "127.0.0.1", int(parts[0]), parts[1] or "127.0.0.1", int(parts[2])
+    elif len(parts) == 4 and parts[1].isdigit() and parts[3].isdigit():
+        bind_host, bind_port, target_host, target_port = (
+            parts[0] or "127.0.0.1",
+            int(parts[1]),
+            parts[2] or "127.0.0.1",
+            int(parts[3]),
+        )
+    else:
+        raise UsageError(f"invalid forward spec: {spec!r} (expected [bind_host:]bind_port:target_host:target_port)")
+    if not (0 <= bind_port <= 65535) or not (1 <= target_port <= 65535):
+        raise UsageError(f"port out of range in forward spec: {spec!r}")
+    return bind_host, bind_port, target_host, target_port
+
+
+def _extract_tunnel_id(res: Any, default: str = "") -> str:
+    if not isinstance(res, dict):
+        return default
+    t_obj = res.get("tunnel") if isinstance(res.get("tunnel"), dict) else {}
+    return str(t_obj.get("tunnel_id") or t_obj.get("id") or res.get("tunnel_id") or res.get("id") or default)
+
+
 def cmd_forward(argv: Sequence[str], ctx: CliContext) -> int:
-    if not argv or argv[0] in ("-h", "--help"):
+    pre_opts, rem = extract_global_flags(argv, base=ctx.opts, stop_at_positional=True)
+    if pre_opts != ctx.opts:
+        ctx = CliContext(pre_opts, env=ctx.env)
+
+    if not rem or rem[0] in ("-h", "--help"):
         sys.stdout.write(
             "usage: kore forward <subcommand> [options]\n\n"
             "Subcommands:\n"
@@ -1133,8 +1532,8 @@ def cmd_forward(argv: Sequence[str], ctx: CliContext) -> int:
         )
         return EXIT_OK
 
-    sub = argv[0]
-    rest = list(argv[1:])
+    sub = rem[0]
+    rest = list(rem[1:])
 
     if sub == "new":
         ap = _ArgParser(prog="kore forward new", description="Create -L (local) or -R (remote) port forwards.")
@@ -1148,12 +1547,16 @@ def cmd_forward(argv: Sequence[str], ctx: CliContext) -> int:
         node_ip = ctx.effective_node_ip()
         session_ref = ctx.opts.session or ctx.inherited_session()
         created: list[dict[str, Any]] = []
-        for direction, specs in (("local", args.local_specs), ("remote", args.remote_specs)):
+        for direction, specs in (("L", args.local_specs), ("R", args.remote_specs)):
             for spec in specs:
-                body = {
+                bind_host, bind_port, target_host, target_port = _parse_tunnel_spec(spec)
+                body: dict[str, Any] = {
                     "action": "create",
                     "direction": direction,
-                    "spec": spec,
+                    "bind_host": bind_host,
+                    "bind_port": bind_port,
+                    "target_host": target_host,
+                    "target_port": target_port,
                     "node_ip": node_ip,
                     "session": session_ref,
                 }
@@ -1163,7 +1566,7 @@ def cmd_forward(argv: Sequence[str], ctx: CliContext) -> int:
             emit_json({"ok": True, "tunnels": created})
         else:
             for t in created:
-                tid = t.get("id") or t.get("tunnel_id") or t.get("spec")
+                tid = _extract_tunnel_id(t, str(t.get("spec") or ""))
                 sys.stdout.write(f"forward created: {tid}\n")
         return EXIT_OK
 
@@ -1197,17 +1600,31 @@ def cmd_forward(argv: Sequence[str], ctx: CliContext) -> int:
             host = str(first.get("host") or "127.0.0.1") if isinstance(first, dict) else "127.0.0.1"
             scheme = "http"
 
-        spec = f"{args.bind_addr}:{args.local_port}:{host}:{port}"
         _, tres = ctx.client.request(
             "POST",
             "/api/kore/tunnels",
-            body={"action": "create", "direction": "local", "spec": spec, "node_ip": node_ip, "session": session_name},
+            body={
+                "action": "create",
+                "direction": "L",
+                "bind_host": args.bind_addr,
+                "bind_port": int(args.local_port),
+                "target_host": host,
+                "target_port": int(port),
+                "node_ip": node_ip,
+                "session": session_name,
+            },
             check=True,
         )
-        local_port = int(tres.get("local_port") or args.local_port or port) if isinstance(tres, dict) else port
+        t_obj = tres.get("tunnel") if isinstance(tres, dict) and isinstance(tres.get("tunnel"), dict) else (tres if isinstance(tres, dict) else {})
+        local_port = int(
+            t_obj.get("bind_port")
+            or (tres.get("local_port") if isinstance(tres, dict) else 0)
+            or args.local_port
+            or port
+        )
         fwd_url = f"{scheme}://{args.bind_addr}:{local_port}"
         if not args.url_only:
-            ctx.client.request("POST", "/api/kore/open-url", body={"url": fwd_url, "node_ip": node_ip, "session": session_name})
+            ctx.client.request("POST", "/api/kore/open-url", body={"kind": "url", "url": fwd_url, "node_ip": node_ip, "session": session_name})
         if ctx.opts.as_json:
             emit_json({"ok": True, "url": fwd_url, "target_port": port, "tunnel": tres})
         else:
@@ -1223,21 +1640,29 @@ def cmd_forward(argv: Sequence[str], ctx: CliContext) -> int:
         host, port, scheme = _parse_port_or_url(args.target)
         if port == 0:
             raise UsageError(f"invalid port/URL to share: {args.target!r}")
-        spec = f"{args.bind_addr}:{args.remote_port}:{host}:{port}"
         node_ip = ctx.effective_node_ip()
         _, tres = ctx.client.request(
             "POST",
             "/api/kore/tunnels",
             body={
                 "action": "create",
-                "direction": "remote",
-                "spec": spec,
+                "direction": "R",
+                "bind_host": args.bind_addr,
+                "bind_port": int(args.remote_port),
+                "target_host": host,
+                "target_port": int(port),
                 "node_ip": node_ip,
                 "session": ctx.opts.session or ctx.inherited_session(),
             },
             check=True,
         )
-        rport = int(tres.get("remote_port") or args.remote_port or port) if isinstance(tres, dict) else port
+        t_obj = tres.get("tunnel") if isinstance(tres, dict) and isinstance(tres.get("tunnel"), dict) else (tres if isinstance(tres, dict) else {})
+        rport = int(
+            t_obj.get("bind_port")
+            or (tres.get("remote_port") if isinstance(tres, dict) else 0)
+            or args.remote_port
+            or port
+        )
         url = f"{scheme}://{args.bind_addr}:{rport}"
         if ctx.opts.as_json:
             emit_json({"ok": True, "url": url, "tunnel": tres})
@@ -1292,18 +1717,27 @@ def cmd_forward(argv: Sequence[str], ctx: CliContext) -> int:
                 if isinstance(t, dict):
                     sys.stdout.write(f"{t.get('id') or t.get('tunnel_id') or ''}\n")
             return EXIT_OK
-        rows = [
-            [
-                short_id(str(t.get("id") or t.get("tunnel_id") or ""), short=ctx.opts.short),
-                t.get("state") or "active",
+        st = _style_for_ctx(ctx)
+        rows = []
+        for t in tunnels:
+            if not isinstance(t, dict):
+                continue
+            tid = str(t.get("tunnel_id") or t.get("id") or "")
+            tstate = str(t.get("state") or "active")
+            listen_str = t.get("listen") or t.get("bind")
+            if not listen_str and t.get("bind_port") is not None:
+                listen_str = f"{t.get('bind_host') or '127.0.0.1'}:{t.get('bind_port')}"
+            connect_str = t.get("connect") or t.get("target")
+            if not connect_str and t.get("target_port") is not None:
+                connect_str = f"{t.get('target_host') or '127.0.0.1'}:{t.get('target_port')}"
+            rows.append([
+                st.dim(short_id(tid, short=ctx.opts.short)),
+                st.state(tstate),
                 t.get("direction") or "-",
-                t.get("listen") or t.get("bind") or "-",
-                t.get("connect") or t.get("target") or "-",
-            ]
-            for t in tunnels
-            if isinstance(t, dict)
-        ]
-        emit_table(["ID", "STATE", "DIRECTION", "LISTEN", "CONNECT"], rows, empty_message="No active forwards.")
+                listen_str or "-",
+                connect_str or "-",
+            ])
+        _emit_table(["ID", "STATE", "DIRECTION", "LISTEN", "CONNECT"], rows, empty_message="No active forwards.", style=st)
         return EXIT_OK
 
     if sub == "close":
@@ -1314,20 +1748,55 @@ def cmd_forward(argv: Sequence[str], ctx: CliContext) -> int:
         args, ctx = _parse_with_globals(ap, rest, ctx)
         if not args.ids and not args.orphaned and not args.close_all:
             raise UsageError("specify tunnel ID(s), --orphaned, or --all")
-        body = {
-            "action": "close",
-            "ids": list(args.ids),
-            "orphaned": bool(args.orphaned),
-            "all": bool(args.close_all),
-        }
-        if ctx.opts.session:
-            body["session"] = ctx.opts.session
-        _, res = ctx.client.request("POST", "/api/kore/tunnels", body=body, check=True)
+
+        target_ids: list[str] = list(args.ids)
+        if args.orphaned or args.close_all:
+            _, list_res = ctx.client.request("GET", "/api/kore/tunnels", check=True)
+            tunnels = list_res.get("tunnels") if isinstance(list_res, dict) and isinstance(list_res.get("tunnels"), list) else []
+            for t in tunnels:
+                if not isinstance(t, dict):
+                    continue
+                tid = str(t.get("tunnel_id") or t.get("id") or "").strip()
+                if not tid:
+                    continue
+                tstate = str(t.get("state") or "").strip().lower()
+                if args.orphaned and tstate != "orphaned":
+                    continue
+                if args.close_all and tstate == "stopped":
+                    continue
+                if tid not in target_ids:
+                    target_ids.append(tid)
+
+        closed_results: list[dict[str, Any]] = []
+        all_ok = True
+        for tid in target_ids:
+            code_c, res_c = ctx.client.request(
+                "POST",
+                "/api/kore/tunnels",
+                body={"action": "close", "tunnel_id": tid},
+                check=False,
+            )
+            if code_c in (0, 401, 403, 502, 503, 504):
+                ctx.client._check_response(code_c, res_c, "/api/kore/tunnels")
+            ok_c = bool(code_c == 200 and isinstance(res_c, dict) and res_c.get("ok") is not False)
+            if not ok_c:
+                all_ok = False
+            closed_results.append({"tunnel_id": tid, "ok": ok_c, "response": res_c})
+
         if ctx.opts.as_json:
-            emit_json(res if isinstance(res, dict) else {"ok": True})
+            emit_json({"ok": all_ok, "closed": closed_results})
         else:
-            sys.stdout.write("forwards closed.\n")
-        return EXIT_OK
+            if not target_ids:
+                sys.stdout.write("no matching forwards to close.\n")
+            else:
+                st = _style_for_ctx(ctx)
+                st_err = _style_for_ctx(ctx, stream=sys.stderr)
+                for item in closed_results:
+                    if item["ok"]:
+                        sys.stdout.write(f"{st.green('closed')}: {item['tunnel_id']}\n")
+                    else:
+                        sys.stderr.write(f"{st_err.red('failed')}: {item['tunnel_id']}\n")
+        return EXIT_OK if all_ok else EXIT_ERR
 
     raise UsageError(f"unknown forward subcommand: {sub!r}")
 
@@ -1370,11 +1839,13 @@ def cmd_do(argv: Sequence[str], ctx: CliContext) -> int:
         if code_a == 200 and isinstance(act_doc, dict):
             for bucket in ("server_actions", "client_actions", "block_methods"):
                 for entry in act_doc.get(bucket) or []:
-                    if isinstance(entry, dict) and entry.get("name") == action_name:
-                        sch = entry.get("args") or entry.get("schema")
+                    if isinstance(entry, dict) and (entry.get("id") == action_name or entry.get("name") == action_name):
+                        sch = entry.get("schema") or entry.get("args")
                         if isinstance(sch, dict):
                             action_schema = sch
                         break
+                if action_schema is not None:
+                    break
         merged_args.update(parse_kv_args(args.kv, schema=action_schema))
 
     body: dict[str, Any] = {
@@ -1404,29 +1875,122 @@ def cmd_do(argv: Sequence[str], ctx: CliContext) -> int:
 
 
 def cmd_adopt(argv: Sequence[str], ctx: CliContext) -> int:
-    # Check if remote (-S) or --json requested; otherwise delegate to legacy local tmux adopt
+    # Check if remote (-S/--node), --json, or --async requested; otherwise delegate to legacy local tmux adopt
     new_opts, cleaned = extract_global_flags(argv, base=ctx.opts)
     if new_opts != ctx.opts:
         ctx = CliContext(new_opts, env=ctx.env)
 
-    if not ctx.opts.host and not ctx.opts.as_json:
+    has_node_flag = any(t == "--node" or t.startswith("--node=") for t in cleaned)
+    if not ctx.opts.host and not ctx.opts.as_json and "--async" not in cleaned and not has_node_flag:
         from kore import cli as cli_mod  # noqa: PLC0415
         return cli_mod._adopt(cleaned)
 
     ap = _ArgParser(prog="kore adopt", description="Adopt unmanaged tmux sessions on local or remote node.")
     ap.add_argument("names", nargs="*", help="session name(s) to adopt")
     ap.add_argument("--all", dest="adopt_all", action="store_true", help="adopt all unmanaged sessions")
-    args = ap.parse_args(cleaned)
+    ap.add_argument("--async", dest="async_mode", action="store_true",
+                    help="return immediately without waiting for adopt job")
+    ap.add_argument("--node", default="", help="target node IP or host alias")
+    try:
+        args = ap.parse_args(cleaned)
+    except SystemExit as exc:
+        code = int(exc.code) if isinstance(exc.code, int) else 0
+        if code == 0:
+            raise
+        raise UsageError("invalid command arguments") from exc
 
-    node_ip = ctx.effective_node_ip()
-    body: dict[str, Any] = {
-        "node_ip": node_ip,
-        "names": list(args.names),
-        "all": bool(args.adopt_all),
-    }
-    _, res = ctx.client.request("POST", "/api/kore/adopt", body=body, check=True)
-    if ctx.opts.as_json:
-        emit_json(res if isinstance(res, dict) else {"ok": True, "result": res})
+    node_ip = ctx.effective_node_ip(args.node)
+
+    if not args.names and not args.adopt_all:
+        qs = urllib.parse.urlencode({"node_ip": node_ip})
+        _, u_res = ctx.client.request("GET", f"/api/kore/unmanaged?{qs}", check=True)
+        raw_list = (
+            u_res.get("sessions") or u_res.get("unmanaged") or []
+            if isinstance(u_res, dict)
+            else []
+        )
+        if ctx.opts.as_json:
+            emit_json({"ok": True, "node_ip": node_ip, "unmanaged": raw_list})
+            return EXIT_OK
+        st = _style_for_ctx(ctx)
+        rows = []
+        for s in raw_list:
+            if isinstance(s, dict):
+                rows.append([
+                    str(s.get("name") or "-"),
+                    str(s.get("windows") if s.get("windows") is not None else "-"),
+                    "yes" if s.get("attached") else "no",
+                ])
+            else:
+                rows.append([str(s), "-", "-"])
+        _emit_table(["SESSION", "WINDOWS", "ATTACHED"], rows, empty_message="No unmanaged tmux sessions.", style=st)
+        return EXIT_OK
+
+    if args.adopt_all:
+        qs = urllib.parse.urlencode({"node_ip": node_ip})
+        _, u_res = ctx.client.request("GET", f"/api/kore/unmanaged?{qs}", check=True)
+        raw_list = (
+            u_res.get("sessions") or u_res.get("unmanaged") or []
+            if isinstance(u_res, dict)
+            else []
+        )
+        targets = [
+            str(s.get("name") if isinstance(s, dict) else s).strip()
+            for s in raw_list
+            if (s.get("name") if isinstance(s, dict) else s)
+        ]
     else:
-        sys.stdout.write(f"adopted on {node_ip}: {res}\n")
-    return EXIT_OK
+        targets = [str(n).strip() for n in args.names if str(n).strip()]
+
+    results: list[dict[str, Any]] = []
+    all_ok = True
+    for name in targets:
+        full_nm = full_session_name(name)
+        body: dict[str, Any] = {
+            "node_ip": node_ip,
+            "name": name,
+            "confirm": f"adopt:{node_ip}:{full_nm}",
+            "wait_ready": not args.async_mode,
+            "wait_ready_timeout_s": min(30.0, float(ctx.opts.timeout)),
+        }
+        code, res = ctx.client.request("POST", "/api/kore/adopt", body=body, check=False)
+        if code in (0, 401, 403, 502, 503, 504):
+            ctx.client._check_response(code, res, "/api/kore/adopt")
+        if (
+            not args.async_mode
+            and isinstance(res, dict)
+            and str(res.get("state") or "").strip().lower() in ("queued", "running")
+            and res.get("id")
+        ):
+            j_doc = _wait_for_job(ctx, str(res["id"]), timeout=ctx.opts.timeout)
+            res = {**res, **j_doc}
+
+        st_val = str(res.get("state") or ("" if args.async_mode else "done")).strip().lower() if isinstance(res, dict) else ""
+        if args.async_mode:
+            ok = bool(code in (200, 202) and isinstance(res, dict) and res.get("ok") is not False and st_val != "failed")
+        else:
+            ok = bool(
+                code in (200, 202)
+                and isinstance(res, dict)
+                and res.get("ok") is not False
+                and st_val not in ("failed", "queued", "running", "timeout")
+            )
+        err_msg = ""
+        if not ok:
+            all_ok = False
+            if isinstance(res, dict):
+                nested = res.get("result") if isinstance(res.get("result"), dict) else {}
+                err_msg = str(res.get("error") or nested.get("error") or "")
+        results.append({"name": name, "full_name": full_nm, "ok": ok, "error": err_msg, "response": res})
+
+    if ctx.opts.as_json:
+        emit_json({"ok": all_ok, "node_ip": node_ip, "adopted": results})
+    else:
+        st = _style_for_ctx(ctx)
+        st_err = _style_for_ctx(ctx, stream=sys.stderr)
+        for item in results:
+            if item["ok"]:
+                sys.stdout.write(f"{st.green('adopted')}: {node_ip}/{item['name']}\n")
+            else:
+                sys.stderr.write(f"{st_err.red('failed')}: {node_ip}/{item['name']}: {item['error'] or 'adopt failed'}\n")
+    return EXIT_OK if all_ok else EXIT_ERR

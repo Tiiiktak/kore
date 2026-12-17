@@ -424,12 +424,14 @@ def build_bootstrap_plan(
         "mkdir -p \"$HOME/.local/share/kore\" \"$HOME/.kore\" \"$HOME/.kore/staging\" \"$HOME/.config/systemd/user\" && chmod 700 \"$HOME/.kore\" \"$HOME/.kore/staging\"",
     ]
     if offline_tarball:
+        _validate_no_ctrl(offline_tarball, "offline_tarball")
         tb_name = os.path.basename(offline_tarball)
         steps.append(
             f"# upload local offline tarball {shlex.quote(offline_tarball)} -> {target}:~/.kore/staging/{shlex.quote(tb_name)} (mode 0700 dir)"
         )
         steps.append(
-            f"tar -xzf \"$HOME/.kore/staging/{shlex.quote(tb_name)}\" -C \"$HOME/.local/share/kore\" && rm -f \"$HOME/.kore/staging/{shlex.quote(tb_name)}\""
+            f'tar -xzf "$HOME/.kore/staging/"{shlex.quote(tb_name)} -C "$HOME/.local/share/kore" '
+            f'&& rm -f "$HOME/.kore/staging/"{shlex.quote(tb_name)}'
         )
     else:
         steps.append(
@@ -493,11 +495,12 @@ def bootstrap_remote_host(
         }
 
     stage_rel = ""
+    remote_tb = "kore-offline.tar.gz"
     if offline_tarball:
         if not os.path.isfile(offline_tarball):
             return {"ok": False, "error": f"offline tarball not found: {offline_tarball}"}
         tb_name = os.path.basename(offline_tarball)
-        if not tb_name or tb_name.startswith("-") or any(c in tb_name for c in "\r\n\x00/"):
+        if not tb_name or tb_name in (".", "..") or tb_name.startswith("-") or any(c in tb_name for c in "\r\n\x00/"):
             return {"ok": False, "error": f"invalid tarball filename: {tb_name!r}"}
         stage_tag = f"stage-{secrets.token_hex(8)}"
         stage_rel = f".kore/staging/{stage_tag}"
@@ -527,7 +530,8 @@ def bootstrap_remote_host(
             scp_cmd.extend(["-o", f"ProxyCommand={cfg.proxy_command}"])
         for ident in cfg.identity_files:
             scp_cmd.extend(["-i", ident])
-        scp_cmd.extend(["--", offline_tarball, f"{target}:{stage_rel}/{tb_name}"])
+        # Use fixed safe remote filename inside randomized private stage_rel to prevent legacy scp shell injection
+        scp_cmd.extend(["--", offline_tarball, f"{target}:{stage_rel}/{remote_tb}"])
         r_scp = subprocess.run(scp_cmd, capture_output=True, text=True, timeout=mfa_timeout_s)
         if r_scp.returncode != 0:
             return {"ok": False, "error": f"scp tarball failed: {r_scp.stderr.strip() or r_scp.stdout.strip()}"}
@@ -538,7 +542,7 @@ def bootstrap_remote_host(
     q_url = shlex.quote(server_url)
     q_tok = shlex.quote(agent_token)
     extract_step = (
-        f'tar -xzf "$HOME/{stage_rel}/{shlex.quote(os.path.basename(offline_tarball))}" -C "$HOME/.local/share/kore" '
+        f'tar -xzf "$HOME/{stage_rel}/{remote_tb}" -C "$HOME/.local/share/kore" '
         f'&& rm -rf "$HOME/{stage_rel}"'
         if offline_tarball and stage_rel else "true"
     )

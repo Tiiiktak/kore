@@ -107,7 +107,9 @@ main() {
             say "         Reinstall with KORE_INSTALL_DIR=<a local-disk dir>." ;;
     esac
     DEST="$INSTALL_DIR/versions/$VERSION"
-    rm -rf "$DEST"
+    if [ -e "$DEST" ]; then
+        DEST="$INSTALL_DIR/versions/$VERSION.$$"
+    fi
     mv "$SRC" "$DEST"
     chmod +x "$DEST/kore"
     # Marker read by `kore upgrade`, so it knows to upgrade by re-running this installer.
@@ -123,13 +125,22 @@ main() {
         [ "$d" = "$DEST" ] || rm -rf "$d"
     done
 
-    # -- the launcher -----------------------------------------------------------------
-    cat > "$BIN_DIR/kore" <<EOF
+    # -- the launchers ----------------------------------------------------------------
+    cat > "$BIN_DIR/kore.tmp.$$" <<EOF
 #!/bin/sh
 # kore launcher (written by install.sh). Reinstall/upgrade: kore upgrade
 exec "$PY" "$INSTALL_DIR/current/kore" "\$@"
 EOF
-    chmod +x "$BIN_DIR/kore"
+    chmod +x "$BIN_DIR/kore.tmp.$$"
+    mv -f "$BIN_DIR/kore.tmp.$$" "$BIN_DIR/kore"
+
+    cat > "$BIN_DIR/kore-open.tmp.$$" <<EOF
+#!/bin/sh
+# kore-open launcher (written by install.sh). Reinstall/upgrade: kore upgrade
+exec "$PY" "$INSTALL_DIR/current/src/kore/multihost/kore_open.py" "\$@"
+EOF
+    chmod +x "$BIN_DIR/kore-open.tmp.$$"
+    mv -f "$BIN_DIR/kore-open.tmp.$$" "$BIN_DIR/kore-open"
 
     INSTALLED="$("$BIN_DIR/kore" --version 2>/dev/null || echo "kore ?")"
 
@@ -218,7 +229,7 @@ uninstall() {
         "$BIN_DIR/kore" down >/dev/null 2>&1 || true
     fi
     rm -rf "$INSTALL_DIR"
-    rm -f "$BIN_DIR/kore"
+    rm -f "$BIN_DIR/kore" "$BIN_DIR/kore-open"
     for rc in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile"; do
         [ -f "$rc" ] || continue
         if grep -qF "added by kore installer" "$rc" 2>/dev/null; then

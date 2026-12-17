@@ -14,6 +14,7 @@ Commands:
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import os
 import re
@@ -22,19 +23,126 @@ import subprocess
 import sys
 import time
 import urllib.parse
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
+import kore.cli_runtime as cli_runtime
 from kore.cli_runtime import (
     EXIT_ERR,
     EXIT_OK,
     CliContext,
     CliError,
+    NotFoundError,
     UsageError,
     emit_json,
     emit_table,
     extract_global_flags,
     short_id,
+    use_color,
 )
+
+
+class _FallbackStyle:
+    """Fallback ANSI styler matching `cli_runtime.Style` while parallel runtime lands."""
+
+    def __init__(self, enabled: bool = False) -> None:
+        self.enabled = bool(enabled)
+
+    @classmethod
+    def for_ctx(cls, ctx_or_opts: Any = "auto", *, stream: Any = None) -> "_FallbackStyle":
+        try:
+            return cls(enabled=bool(use_color(ctx_or_opts, stream=stream)))
+        except TypeError:
+            mode = getattr(getattr(ctx_or_opts, "opts", ctx_or_opts), "color", ctx_or_opts)
+            return cls(enabled=bool(use_color(str(mode or "auto"), stream=stream)))
+
+    def wrap(self, code: str, text: Any) -> str:
+        s = str(text)
+        return f"{code}{s}\x1b[0m" if (self.enabled and s) else s
+
+    def bold(self, text: Any) -> str: return self.wrap("\x1b[1m", text)
+    def dim(self, text: Any) -> str: return self.wrap("\x1b[2m", text)
+    def red(self, text: Any) -> str: return self.wrap("\x1b[31m", text)
+    def green(self, text: Any) -> str: return self.wrap("\x1b[32m", text)
+    def yellow(self, text: Any) -> str: return self.wrap("\x1b[33m", text)
+    def cyan(self, text: Any) -> str: return self.wrap("\x1b[36m", text)
+
+    def state(self, value: Any) -> str:
+        s = str(value or "")
+        low = s.strip().lower()
+        if low in ("online", "working", "busy", "running", "current", "ok", "active", "connected", "reachable", "done", "installed", "pass", "ready"):
+            return self.green(s)
+        if low in ("blocked", "waiting", "outdated", "paused", "suspended", "grace", "away", "orphaned", "warn", "missing", "tmux_only"):
+            return self.yellow(s)
+        if low in ("offline", "error", "foreign", "failed", "dead", "down", "unreadable", "fail", "refused"):
+            return self.red(s)
+        if low in ("idle", "stopped", "exited", "-", ""):
+            return self.dim(s)
+        return s
+
+
+def _style_for_ctx(ctx: CliContext, *, stream: Any = None) -> Any:
+    style_cls = getattr(cli_runtime, "Style", None)
+    if style_cls is not None:
+        return style_cls.for_ctx(ctx, stream=stream)
+    return _FallbackStyle.for_ctx(ctx, stream=stream)
+
+
+def _emit_table(
+    headers: Sequence[str],
+    rows: Sequence[Sequence[Any]],
+    *,
+    empty_message: str = "",
+    style: Any = None,
+) -> None:
+    if "style" in inspect.signature(emit_table).parameters:
+        emit_table(headers, rows, empty_message=empty_message, style=style)
+    else:
+        emit_table(headers, rows, empty_message=empty_message)
+
+
+def _resolve_node_label(
+    node_ip: str,
+    labels: Mapping[str, Any] | None = None,
+    nodes: Sequence[Mapping[str, Any]] = (),
+    *,
+    fallback: str = "",
+) -> str:
+    fn = getattr(cli_runtime, "resolve_node_label", None)
+    if fn is not None:
+        return str(fn(node_ip, labels, nodes, fallback=fallback))
+    if isinstance(labels, Mapping):
+        nodes_bucket = labels.get("nodes")
+        if isinstance(nodes_bucket, Mapping):
+            rec = nodes_bucket.get(node_ip)
+            if isinstance(rec, Mapping) and str(rec.get("name") or "").strip():
+                return str(rec["name"]).strip()
+            if isinstance(rec, str) and rec.strip():
+                return rec.strip()
+        flat_rec = labels.get(node_ip) if node_ip not in ("nodes", "sessions") else None
+        if isinstance(flat_rec, str) and flat_rec.strip():
+            return flat_rec.strip()
+        if isinstance(flat_rec, Mapping) and str(flat_rec.get("name") or "").strip():
+            return str(flat_rec["name"]).strip()
+    if fallback and fallback != node_ip:
+        return fallback
+    for n in nodes:
+        if isinstance(n, Mapping) and (n.get("node_ip") == node_ip or n.get("ip") == node_ip):
+            cand = str(n.get("label") or n.get("hostname") or "").strip()
+            if cand:
+                return cand
+    return fallback or node_ip or "-"
+
+
+def _is_loopback_ip(ip: str) -> bool:
+    return str(ip or "").strip().lower() in ("127.0.0.1", "localhost", "::1", "0.0.0.0")
+
+
+def _semver_lt(a: str, b: str) -> bool:
+    ma = re.match(r"^v?(\d+)\.(\d+)\.(\d+)$", str(a or "").strip())
+    mb = re.match(r"^v?(\d+)\.(\d+)\.(\d+)$", str(b or "").strip())
+    if not ma or not mb:
+        return False
+    return tuple(int(x) for x in ma.groups()) < tuple(int(x) for x in mb.groups())
 
 
 class _ArgParser(argparse.ArgumentParser):
@@ -80,7 +188,7 @@ def cmd_whoami(argv: Sequence[str], ctx: CliContext) -> int:
         params["block"] = eb
     if es:
         params["session"] = es
-    if ctx.target_node_ip:
+    if ctx.target_node_ip and not _is_loopback_ip(ctx.target_node_ip):
         params["node_ip"] = ctx.target_node_ip
     qs = ("?" + urllib.parse.urlencode(params)) if params else ""
     _, res = ctx.client.request("GET", f"/api/kore/whoami{qs}", check=True)
@@ -91,13 +199,32 @@ def cmd_whoami(argv: Sequence[str], ctx: CliContext) -> int:
         emit_json(res)
         return EXIT_OK
 
+    st = _style_for_ctx(ctx)
+    nip = str(res.get("target_node_ip") or res.get("local_node_ip") or "-")
+    nlabel = str(res.get("node_label") or "").strip()
+    hostname = str(res.get("hostname") or "").strip()
+    friendly = nlabel if (nlabel and nlabel != nip) else (hostname if (hostname and hostname != nip) else "")
+    node_str = f"{nip} ({st.cyan(friendly)})" if friendly else nip
+
+    in_term = bool(res.get("in_kore_terminal"))
+    pane_known = bool(res.get("pane_known"))
+    term_str = st.green("yes") if in_term else st.dim("no")
+    pane_str = st.green("yes") if pane_known else st.dim("no")
+
+    backend = str(res.get("backend") or res.get("runtime") or "").strip()
+    provider = str(res.get("provider") or res.get("detected_provider") or "").strip()
+    bp_str = f"{st.cyan(backend or '-')} / {st.cyan(provider or '-')}" if (backend or provider) else st.dim("-")
+
+    srv_meta = f"(id={res.get('server_id') or '-'}, v{res.get('version') or '?'}, api_rev={res.get('api_revision') or '?'})"
     sys.stdout.write(
-        f"Server:        {res.get('server_url') or ctx.client.base_url} (id={res.get('server_id') or '-'}, v{res.get('version') or '?'}, api_rev={res.get('api_revision') or '?'})\n"
-        f"Node:          {res.get('target_node_ip') or res.get('local_node_ip') or '-'} ({res.get('node_label') or res.get('hostname') or '-'})\n"
-        f"Principal:     {res.get('principal') or '-'}\n"
-        f"In Terminal:   {'yes' if res.get('in_kore_terminal') else 'no'} (pane_known={'yes' if res.get('pane_known') else 'no'})\n"
-        f"Session/Block: {res.get('session_id') or '-'} / {res.get('block_id') or '-'} ({res.get('session_key') or '-'})\n"
-        f"Cluster Nodes: {res.get('cluster_nodes_online', 1)} online\n"
+        f"{st.dim('Server:')}        {res.get('server_url') or ctx.client.base_url} "
+        f"{st.dim(srv_meta)}\n"
+        f"{st.dim('Node:')}          {node_str}\n"
+        f"{st.dim('Principal:')}     {res.get('principal') or '-'}\n"
+        f"{st.dim('In Terminal:')}   {term_str} (pane_known={pane_str})\n"
+        f"{st.dim('Backend/Prov:')}  {bp_str}\n"
+        f"{st.dim('Session/Block:')} {res.get('session_id') or '-'} / {res.get('block_id') or '-'} ({res.get('session_key') or '-'})\n"
+        f"{st.dim('Cluster Nodes:')} {st.green(str(res.get('cluster_nodes_online', 1)))} online\n"
     )
     return EXIT_OK
 
@@ -121,13 +248,25 @@ def cmd_status(argv: Sequence[str], ctx: CliContext) -> int:
 
     ctx.ensure_host_resolved()
     _, ros = ctx.client.request("GET", "/api/kore/roster?scan=cluster", check=True)
-    _, sysinfo = ctx.client.request("GET", "/api/kore/sysinfo")
+    sysinfo_path = "/api/kore/sysinfo?gpu=1" if args.gpu else "/api/kore/sysinfo"
+    _, sysinfo = ctx.client.request("GET", sysinfo_path)
     _, activity = ctx.client.request("GET", "/api/kore/activity?include_idle=1")
     _, tunnels = ctx.client.request("GET", "/api/kore/tunnels")
+
+    try:
+        from kore import __version__ as local_kore_version  # noqa: PLC0415
+    except Exception:
+        local_kore_version = ""
 
     nodes_raw = ros.get("nodes") if isinstance(ros, dict) and isinstance(ros.get("nodes"), list) else []
     sessions_raw = ros.get("sessions") if isinstance(ros, dict) and isinstance(ros.get("sessions"), list) else []
     labels = ros.get("labels") if isinstance(ros, dict) and isinstance(ros.get("labels"), dict) else {}
+
+    server_ver = str(
+        (sysinfo.get("server_version") if isinstance(sysinfo, dict) else "")
+        or (ros.get("version") if isinstance(ros, dict) else "")
+        or local_kore_version
+    ).strip()
 
     # Normalize sysinfo keyed by node_ip
     sysinfo_by_node: dict[str, dict[str, Any]] = {}
@@ -148,23 +287,38 @@ def cmd_status(argv: Sequence[str], ctx: CliContext) -> int:
     act_records = activity.get("records") if isinstance(activity, dict) and isinstance(activity.get("records"), list) else []
     tunnel_list = tunnels.get("tunnels") if isinstance(tunnels, dict) and isinstance(tunnels.get("tunnels"), list) else []
 
+    if ctx.target_node_ip:
+        sessions_scoped = [s for s in sessions_raw if isinstance(s, dict) and str(s.get("node_ip") or "") == ctx.target_node_ip]
+        act_scoped = [
+            r for r in act_records
+            if isinstance(r, dict)
+            and (
+                (str(r.get("session_key") or "").split("/", 1)[0] if "/" in str(r.get("session_key") or "") else str(r.get("node_ip") or ""))
+                == ctx.target_node_ip
+            )
+        ]
+        tunnels_scoped = [t for t in tunnel_list if isinstance(t, dict) and str(t.get("node_ip") or "") == ctx.target_node_ip]
+    else:
+        sessions_scoped = sessions_raw
+        act_scoped = act_records
+        tunnels_scoped = tunnel_list
+
     # Aggregate session & activity stats per node
     sess_counts: dict[str, int] = {}
     state_counts: dict[str, dict[str, int]] = {}
-    for s in sessions_raw:
+    for s in sessions_scoped:
         if isinstance(s, dict):
             nip = str(s.get("node_ip") or "")
             sess_counts[nip] = sess_counts.get(nip, 0) + 1
-    for rec in act_records:
+    for rec in act_scoped:
         if isinstance(rec, dict):
             sk = str(rec.get("session_key") or "")
             nip = sk.split("/", 1)[0] if "/" in sk else str(rec.get("node_ip") or "")
-            st = str(rec.get("state") or "idle").lower()
-            state_counts.setdefault(nip, {})[st] = state_counts.get(nip, {}).get(st, 0) + 1
+            st_name = str(rec.get("state") or "idle").lower()
+            state_counts.setdefault(nip, {})[st_name] = state_counts.get(nip, {}).get(st_name, 0) + 1
 
     fleet_nodes: list[dict[str, Any]] = []
     gpu_rows: list[dict[str, Any]] = []
-    seen_ips: set[str] = set()
 
     for n in nodes_raw:
         if not isinstance(n, dict):
@@ -174,22 +328,75 @@ def cmd_status(argv: Sequence[str], ctx: CliContext) -> int:
             continue
         if ctx.target_node_ip and nip != ctx.target_node_ip:
             continue
-        seen_ips.add(nip)
         si = sysinfo_by_node.get(nip, {})
         gpus = si.get("gpus") if isinstance(si.get("gpus"), list) else (n.get("gpus") if isinstance(n.get("gpus"), list) else [])
         st_map = state_counts.get(nip, {})
+
+        if n.get("suspended"):
+            node_status = "paused"
+        elif str(n.get("status") or "").strip():
+            node_status = str(n["status"]).strip()
+        elif n.get("live") is True or n.get("online") is True or n.get("alive") is True:
+            node_status = "online"
+        else:
+            node_status = "offline"
+
+        kore_ver = str(si.get("kore_version") or n.get("kore_version") or (server_ver if n.get("self") else "") or "").strip()
+        ver_outdated = _semver_lt(kore_ver, server_ver)
+
+        # Load / CPU normalization (supports live load1/cpus AND mock cpu_pct)
+        load1_raw = si.get("load1")
+        load1 = float(load1_raw) if isinstance(load1_raw, (int, float)) else None
+        cpus = int(si.get("cpus") or 0) if isinstance(si.get("cpus"), (int, float)) else 0
+        cpu_pct = si.get("cpu_pct", si.get("cpu_percent"))
+
+        # Memory normalization (supports live mem_total_kb/mem_avail_kb AND mock mem_used_gb/mem_total_gb/mem_pct)
+        mem_used_gb: float | None = si.get("mem_used_gb") if isinstance(si.get("mem_used_gb"), (int, float)) else None
+        mem_total_gb: float | None = si.get("mem_total_gb") if isinstance(si.get("mem_total_gb"), (int, float)) else None
+        mem_pct_raw = si.get("mem_pct", si.get("mem_percent"))
+        mem_pct: int | float | None = float(mem_pct_raw) if isinstance(mem_pct_raw, (int, float)) else None
+        if si.get("mem_total_kb"):
+            tot_kb = float(si["mem_total_kb"])
+            avail_kb = float(si.get("mem_avail_kb") or 0)
+            used_kb = max(0.0, tot_kb - avail_kb)
+            if tot_kb > 0:
+                mem_used_gb = used_kb / (1024 * 1024)
+                mem_total_gb = tot_kb / (1024 * 1024)
+                mem_pct = round(100.0 * used_kb / tot_kb)
+        elif mem_pct is None and mem_used_gb is not None and mem_total_gb:
+            mem_pct = round(100.0 * float(mem_used_gb) / float(mem_total_gb))
+
+        # Disk normalization
+        disk_used_gb: float | None = None
+        disk_total_gb: float | None = None
+        disk_pct: int | None = None
+        if si.get("disk_total_kb"):
+            dtot_kb = float(si["disk_total_kb"])
+            dused_kb = float(si.get("disk_used_kb") or 0)
+            if dtot_kb > 0:
+                disk_used_gb = round(dused_kb / (1024 * 1024), 1)
+                disk_total_gb = round(dtot_kb / (1024 * 1024), 1)
+                disk_pct = round(100.0 * dused_kb / dtot_kb)
+
         entry = {
             "node_ip": nip,
-            "label": str(labels.get(nip) or n.get("label") or n.get("hostname") or nip),
-            "status": str(n.get("status") or ("online" if n.get("online", True) else "offline")),
+            "label": _resolve_node_label(nip, labels, nodes_raw, fallback=str(n.get("label") or n.get("hostname") or nip)),
+            "status": node_status,
+            "kore_version": kore_ver,
+            "version_outdated": ver_outdated,
             "sessions": sess_counts.get(nip, 0),
             "working": st_map.get("working", 0),
             "blocked": st_map.get("blocked", 0),
             "done": st_map.get("done", 0),
-            "cpu_pct": si.get("cpu_pct", si.get("cpu_percent")),
-            "mem_used_gb": si.get("mem_used_gb"),
-            "mem_total_gb": si.get("mem_total_gb"),
-            "mem_pct": si.get("mem_pct", si.get("mem_percent")),
+            "load1": load1,
+            "cpus": cpus,
+            "cpu_pct": cpu_pct,
+            "mem_used_gb": mem_used_gb,
+            "mem_total_gb": mem_total_gb,
+            "mem_pct": mem_pct,
+            "disk_used_gb": disk_used_gb,
+            "disk_total_gb": disk_total_gb,
+            "disk_pct": disk_pct,
             "gpus": gpus,
         }
         fleet_nodes.append(entry)
@@ -199,42 +406,104 @@ def cmd_status(argv: Sequence[str], ctx: CliContext) -> int:
                     "node_ip": nip,
                     "node_label": entry["label"],
                     "index": g.get("index", gidx),
-                    "name": g.get("name") or "GPU",
-                    "util_pct": g.get("util_pct", g.get("utilization_gpu")),
-                    "mem_used_mb": g.get("mem_used_mb", g.get("memory_used_mb")),
-                    "mem_total_mb": g.get("mem_total_mb", g.get("memory_total_mb")),
+                    "name": str(g.get("name") or "GPU"),
+                    "util_pct": g.get("util_pct", g.get("utilization_gpu", g.get("util"))),
+                    "mem_used_mb": g.get("mem_used_mb", g.get("memory_used_mb", g.get("mem_used"))),
+                    "mem_total_mb": g.get("mem_total_mb", g.get("memory_total_mb", g.get("mem_total"))),
                     "temp_c": g.get("temp_c", g.get("temperature_c")),
                 })
 
     summary = {
         "ok": True,
         "server_url": ctx.client.base_url,
+        "server_version": server_ver,
         "nodes_count": len(fleet_nodes),
-        "sessions_count": len(sessions_raw),
-        "tunnels_count": len(tunnel_list),
+        "sessions_count": len(sessions_scoped),
+        "tunnels_count": len(tunnels_scoped),
         "nodes": fleet_nodes,
         "gpus": gpu_rows,
-        "activity": act_records,
-        "tunnels": tunnel_list,
+        "activity": act_scoped,
+        "tunnels": tunnels_scoped,
     }
     if ctx.opts.as_json:
         emit_json(summary)
         return EXIT_OK
 
+    st = _style_for_ctx(ctx)
     node_rows = []
     for n in fleet_nodes:
-        cpu = f"{n['cpu_pct']:.0f}%" if isinstance(n["cpu_pct"], (int, float)) else "-"
-        if isinstance(n["mem_used_gb"], (int, float)) and isinstance(n["mem_total_gb"], (int, float)):
-            mem = f"{n['mem_used_gb']:.1f}/{n['mem_total_gb']:.0f}G"
-        elif isinstance(n["mem_pct"], (int, float)):
-            mem = f"{n['mem_pct']:.0f}%"
+        # LOAD/CPU cell
+        if n["load1"] is not None:
+            l1 = float(n["load1"])
+            c_cnt = int(n["cpus"] or 0)
+            cpu_txt = f"{l1:.1f}/{c_cnt}c" if c_cnt > 0 else f"{l1:.1f}"
+            if c_cnt > 0 and (l1 / c_cnt) >= 1.5:
+                cpu_cell = st.red(cpu_txt)
+            elif c_cnt > 0 and (l1 / c_cnt) >= 1.0:
+                cpu_cell = st.yellow(cpu_txt)
+            else:
+                cpu_cell = cpu_txt
+        elif isinstance(n["cpu_pct"], (int, float)):
+            cp = float(n["cpu_pct"])
+            cpu_txt = f"{cp:.0f}%"
+            cpu_cell = st.red(cpu_txt) if cp >= 90 else (st.yellow(cpu_txt) if cp >= 75 else cpu_txt)
         else:
-            mem = "-"
-        gpu_summary = f"{len(n['gpus'])} GPU" if n["gpus"] else "-"
-        act_str = f"W:{n['working']} B:{n['blocked']} D:{n['done']}"
-        node_rows.append([n["label"], n["node_ip"], n["status"], str(n["sessions"]), act_str, cpu, mem, gpu_summary])
+            cpu_cell = "-"
 
-    emit_table(["NODE", "IP", "STATE", "SESS", "AGENTS", "CPU", "MEM", "GPU"], node_rows, empty_message="No cluster nodes online.")
+        # MEM cell
+        mp = n["mem_pct"]
+        if isinstance(n["mem_used_gb"], (int, float)) and isinstance(n["mem_total_gb"], (int, float)):
+            pct_suffix = f" ({round(mp)}%)" if isinstance(mp, (int, float)) else ""
+            mem_txt = f"{n['mem_used_gb']:.1f}/{n['mem_total_gb']:.0f}G{pct_suffix}"
+        elif isinstance(mp, (int, float)):
+            mem_txt = f"{mp:.0f}%"
+        else:
+            mem_txt = "-"
+        if mem_txt != "-" and isinstance(mp, (int, float)):
+            mem_cell = st.red(mem_txt) if mp >= 90 else (st.yellow(mem_txt) if mp >= 75 else mem_txt)
+        else:
+            mem_cell = mem_txt
+
+        # VER cell
+        ver = n["kore_version"] or "-"
+        if ver == "-":
+            ver_cell = "-"
+        elif n["version_outdated"]:
+            ver_cell = st.yellow(ver)
+        else:
+            ver_cell = st.dim(ver)
+
+        # GPU cell
+        node_gpus = [g for g in gpu_rows if g["node_ip"] == n["node_ip"]]
+        if node_gpus:
+            num_utils = [float(g["util_pct"]) for g in node_gpus if isinstance(g["util_pct"], (int, float))]
+            if num_utils:
+                avg_u = sum(num_utils) / len(num_utils)
+                gpu_summary = f"{len(node_gpus)}x {round(avg_u)}%"
+            else:
+                gpu_summary = f"{len(node_gpus)} GPU"
+        else:
+            gpu_summary = "-"
+
+        act_str = f"W:{n['working']} B:{n['blocked']} D:{n['done']}"
+        node_rows.append([
+            n["label"],
+            n["node_ip"],
+            st.state(n["status"]),
+            ver_cell,
+            str(n["sessions"]),
+            act_str,
+            cpu_cell,
+            mem_cell,
+            gpu_summary,
+        ])
+
+    _emit_table(
+        ["NODE", "IP", "STATE", "VER", "SESS", "AGENTS", "LOAD/CPU", "MEM", "GPU"],
+        node_rows,
+        empty_message="No cluster nodes online.",
+        style=st,
+    )
 
     if args.gpu:
         sys.stdout.write("\n")
@@ -244,10 +513,10 @@ def cmd_status(argv: Sequence[str], ctx: CliContext) -> int:
             vram = f"{g['mem_used_mb']}/{g['mem_total_mb']} MiB" if (g["mem_used_mb"] is not None and g["mem_total_mb"] is not None) else "-"
             temp = f"{g['temp_c']}C" if g["temp_c"] is not None else "-"
             g_table.append([g["node_label"], str(g["index"]), g["name"], util, vram, temp])
-        emit_table(["NODE", "IDX", "MODEL", "UTIL", "VRAM", "TEMP"], g_table, empty_message="No GPUs reported.")
+        _emit_table(["NODE", "IDX", "MODEL", "UTIL", "VRAM", "TEMP"], g_table, empty_message="No GPUs reported.", style=st)
 
-    if tunnel_list:
-        sys.stdout.write(f"\nActive tunnels: {len(tunnel_list)}\n")
+    if tunnels_scoped:
+        sys.stdout.write(f"\nActive tunnels: {len(tunnels_scoped)}\n")
     return EXIT_OK
 
 
@@ -255,9 +524,13 @@ def cmd_status(argv: Sequence[str], ctx: CliContext) -> int:
 
 
 def cmd_hosts(argv: Sequence[str], ctx: CliContext) -> int:
+    pre_opts, rem = extract_global_flags(argv, base=ctx.opts, stop_at_positional=True)
+    if pre_opts != ctx.opts:
+        ctx = CliContext(pre_opts, env=ctx.env)
+
     # Bare `kore hosts` or `kore hosts --json` -> `list`
-    if not argv or argv[0].startswith("-"):
-        if argv and argv[0] in ("-h", "--help"):
+    if not rem or rem[0].startswith("-"):
+        if rem and rem[0] in ("-h", "--help"):
             sys.stdout.write(
                 "usage: kore hosts [list|add|edit|remove|check|pause|resume] [options]\n\n"
                 "Subcommands:\n"
@@ -270,9 +543,9 @@ def cmd_hosts(argv: Sequence[str], ctx: CliContext) -> int:
                 "  resume  Resume a suspended worker node/host\n"
             )
             return EXIT_OK
-        sub, rest = "list", list(argv)
+        sub, rest = "list", list(rem)
     else:
-        sub, rest = argv[0], list(argv[1:])
+        sub, rest = rem[0], list(rem[1:])
 
     if sub in ("list", "ls"):
         ap = _ArgParser(prog="kore hosts list", description="List cluster worker nodes and saved hosts.")
@@ -285,22 +558,29 @@ def cmd_hosts(argv: Sequence[str], ctx: CliContext) -> int:
         if ctx.opts.quiet:
             for h in hosts:
                 if isinstance(h, dict):
-                    sys.stdout.write(f"{h.get('label') or h.get('node_ip') or ''}\n")
+                    sys.stdout.write(f"{h.get('label') or h.get('alias') or h.get('node_ip') or ''}\n")
             return EXIT_OK
+        st = _style_for_ctx(ctx)
         rows = []
         for h in hosts:
             if not isinstance(h, dict):
                 continue
             eps = h.get("endpoints") or ([h.get("node_ip")] if h.get("node_ip") else [])
             ep_str = ", ".join(str(e) for e in eps) if isinstance(eps, list) else str(eps)
+            if h.get("suspended"):
+                h_state = "paused"
+            elif str(h.get("state") or h.get("status") or "").strip():
+                h_state = str(h.get("state") or h.get("status")).strip()
+            else:
+                h_state = "online" if h.get("online", True) else "offline"
             rows.append([
-                h.get("label") or h.get("name") or "-",
+                h.get("label") or h.get("alias") or h.get("name") or "-",
                 ep_str or "-",
-                h.get("state") or h.get("status") or "online",
+                st.state(h_state),
                 h.get("source") or h.get("kind") or "cluster",
-                short_id(str(h.get("server_id") or ""), short=ctx.opts.short) or "-",
+                st.dim(short_id(str(h.get("server_id") or ""), short=ctx.opts.short) or "-"),
             ])
-        emit_table(["LABEL", "ENDPOINTS", "STATE", "SOURCE", "SERVER_ID"], rows, empty_message="No hosts configured.")
+        _emit_table(["LABEL", "ENDPOINTS", "STATE", "SOURCE", "SERVER_ID"], rows, empty_message="No hosts configured.", style=st)
         return EXIT_OK
 
     if sub == "add":
@@ -356,24 +636,34 @@ def cmd_hosts(argv: Sequence[str], ctx: CliContext) -> int:
         _, res = ctx.client.request(
             "POST",
             "/api/kore/hosts",
-            body={"op": "check", "labels": list(args.labels), "timeout_ms": int(ctx.opts.timeout * 1000)},
+            body={"op": "check", "aliases": list(args.labels), "timeout_s": float(ctx.opts.timeout)},
             check=True,
         )
         if ctx.opts.as_json:
             emit_json(res if isinstance(res, dict) else {"ok": True})
             return EXIT_OK
         results = res.get("results") or res.get("hosts") or [] if isinstance(res, dict) else []
-        rows = [
-            [
-                r.get("label") or r.get("node_ip") or "-",
-                r.get("status") or ("reachable" if r.get("reachable") else "down"),
+        st = _style_for_ctx(ctx)
+        rows = []
+        for r in results:
+            if not isinstance(r, dict):
+                continue
+            host_name = str(r.get("alias") or r.get("label") or r.get("node_ip") or "-")
+            if r.get("suspended"):
+                status_str = "paused"
+            elif str(r.get("status") or "").strip():
+                status_str = str(r["status"]).strip()
+            elif r.get("ok") is True or r.get("reachable") is True:
+                status_str = "reachable"
+            else:
+                status_str = "offline"
+            rows.append([
+                host_name,
+                st.state(status_str),
                 r.get("endpoint") or "-",
                 f"{r.get('latency_ms')}ms" if r.get("latency_ms") is not None else "-",
-            ]
-            for r in results
-            if isinstance(r, dict)
-        ]
-        emit_table(["HOST", "STATUS", "ENDPOINT", "LATENCY"], rows, empty_message="No hosts checked.")
+            ])
+        _emit_table(["HOST", "STATUS", "ENDPOINT", "LATENCY"], rows, empty_message="No hosts checked.", style=st)
         return EXIT_OK
 
     if sub in ("pause", "suspend", "resume"):
@@ -381,10 +671,19 @@ def cmd_hosts(argv: Sequence[str], ctx: CliContext) -> int:
         ap.add_argument("host", help="host label or node IP")
         args, ctx = _parse_with_globals(ap, rest, ctx)
         op_name = "resume" if sub == "resume" else "pause"
-        code, res = ctx.client.request("POST", "/api/kore/hosts", body={"op": op_name, "host": args.host, "node_ip": args.host})
+        target_id = args.host.strip()
+        try:
+            resolved_ip = ctx.resolve_node_alias(target_id)
+        except NotFoundError:
+            resolved_ip = target_id
+        code, res = ctx.client.request(
+            "POST",
+            "/api/kore/hosts",
+            body={"op": op_name, "target": target_id, "host": target_id, "node_ip": resolved_ip},
+        )
         if code == 404:
             act = "resume" if sub == "resume" else "suspend"
-            _, res = ctx.client.request("POST", "/api/kore/host/pause", body={"action": act, "node_ip": args.host}, check=True)
+            _, res = ctx.client.request("POST", "/api/kore/host/pause", body={"action": act, "node_ip": resolved_ip}, check=True)
         elif code >= 400:
             ctx.client._check_response(code, res, "/api/kore/hosts")
         if ctx.opts.as_json:
@@ -400,14 +699,18 @@ def cmd_hosts(argv: Sequence[str], ctx: CliContext) -> int:
 
 
 def cmd_node(argv: Sequence[str], ctx: CliContext) -> int:
-    if not argv or argv[0] in ("-h", "--help"):
+    pre_opts, rem = extract_global_flags(argv, base=ctx.opts, stop_at_positional=True)
+    if pre_opts != ctx.opts:
+        ctx = CliContext(pre_opts, env=ctx.env)
+
+    if not rem or rem[0] in ("-h", "--help"):
         sys.stdout.write(
             "usage: kore node <add|join|pause|suspend|resume|upgrade|restart> [options]\n"
         )
         return EXIT_OK
 
-    sub = argv[0]
-    rest = list(argv[1:])
+    sub = rem[0]
+    rest = list(rem[1:])
 
     if sub == "join":
         from kore import cli as cli_mod  # noqa: PLC0415
@@ -418,19 +721,26 @@ def cmd_node(argv: Sequence[str], ctx: CliContext) -> int:
         ap.add_argument("uri", help="node IP or host alias")
         args, ctx = _parse_with_globals(ap, rest, ctx)
         act = "resume" if sub == "resume" else "suspend"
-        _, res = ctx.client.request("POST", "/api/kore/host/pause", body={"action": act, "node_ip": args.uri.strip()}, check=True)
+        nip = ctx.resolve_node_alias(args.uri.strip())
+        _, res = ctx.client.request("POST", "/api/kore/host/pause", body={"action": act, "node_ip": nip}, check=True)
         if ctx.opts.as_json:
-            emit_json(res if isinstance(res, dict) else {"ok": True})
+            emit_json(res if isinstance(res, dict) else {"ok": True, "node_ip": nip})
         else:
-            sys.stdout.write(f"node {args.uri}: {act}\n")
+            sys.stdout.write(f"node {args.uri} ({nip}): {act}\n")
         return EXIT_OK
 
     if sub in ("upgrade", "restart"):
         ap = _ArgParser(prog=f"kore node {sub}", description=f"Trigger remote node {sub}.")
         ap.add_argument("node_ip", help="node IP or host alias")
+        if sub == "upgrade":
+            ap.add_argument("--version", "--ref", dest="version", default="",
+                            help="target semver release tag (e.g. v0.8.0)")
         args, ctx = _parse_with_globals(ap, rest, ctx)
         nip = ctx.resolve_node_alias(args.node_ip)
-        _, res = ctx.client.request("POST", f"/api/kore/node/{sub}", body={"node_ip": nip}, check=True)
+        body: dict[str, Any] = {"node_ip": nip, "confirm": f"node-{sub}:{nip}"}
+        if sub == "upgrade" and getattr(args, "version", "").strip():
+            body["version"] = args.version.strip()
+        _, res = ctx.client.request("POST", f"/api/kore/node/{sub}", body=body, check=True)
         if ctx.opts.as_json:
             emit_json(res if isinstance(res, dict) else {"ok": True, "node_ip": nip})
         else:
@@ -480,11 +790,29 @@ def cmd_node(argv: Sequence[str], ctx: CliContext) -> int:
 def cmd_server(argv: Sequence[str], ctx: CliContext) -> int:
     from kore import cli as cli_mod  # noqa: PLC0415
 
-    if not argv or argv[0].startswith("-"):
+    pre_opts, rem = extract_global_flags(argv, base=ctx.opts, stop_at_positional=True)
+    if pre_opts != ctx.opts:
+        ctx = CliContext(pre_opts, env=ctx.env)
+
+    if rem and rem[0] in ("-h", "--help"):
+        sys.stdout.write(
+            "usage: kore server [start|status|stop|restart|logs|install|uninstall] [options]\n\n"
+            "Subcommands:\n"
+            "  start      Start local Kore workbench server (default)\n"
+            "  status     Show cluster/server status\n"
+            "  stop       Stop local Kore server and worker client\n"
+            "  restart    Restart local Kore server\n"
+            "  logs       Show or follow local server logs\n"
+            "  install    Install systemd unit files\n"
+            "  uninstall  Uninstall systemd unit files\n"
+        )
+        return EXIT_OK
+
+    if not rem or rem[0].startswith("-"):
         return cli_mod._server(list(argv))
 
-    sub = argv[0]
-    rest = list(argv[1:])
+    sub = rem[0]
+    rest = list(rem[1:])
 
     if sub == "start":
         return cli_mod._server(rest)
@@ -584,7 +912,11 @@ def _default_config_path() -> str:
 
 
 def cmd_config(argv: Sequence[str], ctx: CliContext) -> int:
-    if not argv or argv[0] in ("-h", "--help"):
+    pre_opts, rem = extract_global_flags(argv, base=ctx.opts, stop_at_positional=True)
+    if pre_opts != ctx.opts:
+        ctx = CliContext(pre_opts, env=ctx.env)
+
+    if not rem or rem[0] in ("-h", "--help"):
         sys.stdout.write(
             "usage: kore config <get|set|check|reload> [options]\n\n"
             "Subcommands:\n"
@@ -595,8 +927,8 @@ def cmd_config(argv: Sequence[str], ctx: CliContext) -> int:
         )
         return EXIT_OK
 
-    sub = argv[0]
-    rest = list(argv[1:])
+    sub = rem[0]
+    rest = list(rem[1:])
 
     if sub == "get":
         ap = _ArgParser(prog="kore config get", description="Read Kore server configuration.")
@@ -771,7 +1103,11 @@ def _write_terminfo_hosts(path: str, hosts: Sequence[str]) -> None:
 
 
 def cmd_terminfo(argv: Sequence[str], ctx: CliContext) -> int:
-    if not argv or argv[0] in ("-h", "--help"):
+    pre_opts, rem = extract_global_flags(argv, base=ctx.opts, stop_at_positional=True)
+    if pre_opts != ctx.opts:
+        ctx = CliContext(pre_opts, env=ctx.env)
+
+    if not rem or rem[0] in ("-h", "--help"):
         sys.stdout.write(
             "usage: kore terminfo <status|setup|remove|show|host> [options]\n\n"
             "Subcommands:\n"
@@ -788,8 +1124,8 @@ def cmd_terminfo(argv: Sequence[str], ctx: CliContext) -> int:
         render_xterm_kore_terminfo,
     )
 
-    sub = argv[0]
-    rest = list(argv[1:])
+    sub = rem[0]
+    rest = list(rem[1:])
     paths = _terminfo_paths()
 
     if sub == "show":
@@ -969,3 +1305,124 @@ def cmd_terminfo(argv: Sequence[str], ctx: CliContext) -> int:
         raise UsageError(f"unknown terminfo host subcommand: {hsub!r}")
 
     raise UsageError(f"unknown terminfo subcommand: {sub!r}")
+
+
+# ----------------------------------------------------------------- keymap
+
+
+def _load_user_keybindings() -> dict[str, str]:
+    cfg_path = _default_config_path()
+    if not os.path.isfile(cfg_path):
+        return {}
+    try:
+        from kore.multihost.device_policy import strip_jsonc_comments  # noqa: PLC0415
+
+        with open(cfg_path, encoding="utf-8") as fh:
+            raw = fh.read()
+        stripped = strip_jsonc_comments(raw)
+        loaded = json.loads(stripped) if stripped.strip() else {}
+        if isinstance(loaded, dict) and isinstance(loaded.get("keybindings"), dict):
+            return {str(k): str(v) for k, v in loaded["keybindings"].items()}
+    except Exception:
+        pass
+    return {}
+
+
+def cmd_keymap(argv: Sequence[str], ctx: CliContext) -> int:
+    ap = _ArgParser(
+        prog="kore keymap",
+        description="Show default and effective workbench keybindings and key modes (offline-safe).",
+    )
+    ap.add_argument("--category", default="", help="filter by category, category_id, or mode")
+    ap.add_argument("--platform", default="auto", choices=["auto", "mac", "linux", "win"],
+                    help="target platform for default chords (auto|mac|linux|win)")
+    args, ctx = _parse_with_globals(ap, argv, ctx)
+
+    from kore.contracts.schema import DEFAULT_KEY_MODES, DEFAULT_KEYBINDINGS  # noqa: PLC0415
+
+    plat = ("mac" if sys.platform == "darwin" else "linux") if args.platform == "auto" else args.platform
+    is_mac = plat == "mac"
+    cat_q = args.category.strip().lower()
+    user_overrides = _load_user_keybindings()
+
+    bindings_out: list[dict[str, Any]] = []
+    for b in DEFAULT_KEYBINDINGS:
+        if cat_q and (
+            cat_q not in b.category.lower()
+            and cat_q not in b.category_id.lower()
+            and cat_q not in b.mode.lower()
+        ):
+            continue
+        default_key = b.default_binding if is_mac else (b.non_mac_default_binding or b.default_binding)
+        if b.id in user_overrides:
+            eff_key = user_overrides[b.id]
+            source = "config"
+        else:
+            eff_key = default_key
+            source = "default"
+        bindings_out.append({
+            "id": b.id,
+            "key": eff_key,
+            "default_key": default_key,
+            "category": b.category,
+            "category_id": b.category_id,
+            "label": b.label,
+            "mode": b.mode,
+            "allow_in_input": b.allow_in_input,
+            "source": source,
+        })
+
+    modes_out: list[dict[str, Any]] = []
+    for km in DEFAULT_KEY_MODES:
+        if cat_q and cat_q not in km.id.lower() and cat_q not in km.label.lower() and cat_q != "modes":
+            continue
+        modes_out.append(km.to_dict())
+
+    if ctx.opts.as_json:
+        emit_json({
+            "ok": True,
+            "platform": plat,
+            "count": len(bindings_out),
+            "bindings": bindings_out,
+            "modes": modes_out,
+        })
+        return EXIT_OK
+
+    if ctx.opts.quiet:
+        for b in bindings_out:
+            sys.stdout.write(f"{b['key']}\t{b['id']}\n")
+        return EXIT_OK
+
+    st = _style_for_ctx(ctx)
+    rows = [
+        [
+            st.cyan(b["key"] or "(unbound)"),
+            b["id"],
+            b["category"],
+            b["label"],
+            st.green(b["source"]) if b["source"] == "config" else st.dim(b["source"]),
+        ]
+        for b in bindings_out
+    ]
+    _emit_table(["KEY", "ACTION", "CATEGORY", "DESCRIPTION", "SOURCE"], rows, empty_message="No matching keybindings.", style=st)
+
+    if modes_out:
+        sys.stdout.write("\n" + st.bold("Modes:") + "\n")
+        mode_rows: list[list[str]] = []
+        for km in modes_out:
+            flags_parts = []
+            if km.get("exclusive"):
+                flags_parts.append("exclusive")
+            if km.get("once"):
+                flags_parts.append("once")
+            flags_str = ",".join(flags_parts) or "-"
+            for mkey, mcmd in (km.get("bindings") or {}).items():
+                mode_rows.append([
+                    km["id"],
+                    st.cyan(mkey),
+                    mcmd,
+                    st.dim(flags_str),
+                ])
+        _emit_table(["MODE", "KEY", "ACTION", "FLAGS"], mode_rows, empty_message="No key modes.", style=st)
+
+    return EXIT_OK

@@ -49,6 +49,13 @@ export interface KeybindingSnapshot {
   serverOverrides: Record<string, string>
 }
 
+export interface KeyMatchResult {
+  matched: boolean
+  commandId?: string
+  prefix?: boolean
+  passthroughChord?: string
+}
+
 const USER_STORAGE_KEY = 'kore.keybindings.user.v1'
 const SEQUENCE_TIMEOUT_MS = 4000
 
@@ -417,10 +424,23 @@ function clearSeqTimer(): void {
 }
 
 function defaultBindingForPlatform(def: KeybindingDef): string {
+  // Avoid bare `ctrl+b` default leader prefix on macOS as well as Linux/Windows so
+  // tmux (`Ctrl+B`) and readline (`^B`) inside terminals/inputs are never hijacked.
+  if (
+    def.nonMacDefaultBinding !== undefined &&
+    def.nonMacDefaultBinding !== '' &&
+    (!isMacPlatform() || def.defaultBinding.startsWith('ctrl+b>'))
+  ) {
+    return def.nonMacDefaultBinding
+  }
   if (!isMacPlatform() && def.nonMacDefaultBinding !== undefined) {
     return def.nonMacDefaultBinding
   }
   return def.defaultBinding
+}
+
+function isBareCtrlChordInEditable(e: KeyboardEvent, inEditable: boolean): boolean {
+  return inEditable && e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey
 }
 
 function getAllResolved(): ResolvedBinding[] {
@@ -491,6 +511,15 @@ export const keybindingsStore = {
     return cachedSnapshot
   },
 
+  /**
+   * Effective non-default overrides to persist to `/api/kore/layout` (`server < user`).
+   * Preserves remote server overrides from other browsers when this browser has empty
+   * or disjoint local `userOverrides`, while keeping local `userOverrides` authoritative.
+   */
+  getSyncedOverrides(): Record<string, string> {
+    return { ...serverOverrides, ...userOverrides }
+  },
+
   onUserOverridesChange(fn: (overrides: Record<string, string>) => void): () => void {
     layoutSyncHooks.add(fn)
     return () => layoutSyncHooks.delete(fn)
@@ -529,20 +558,30 @@ export const keybindingsStore = {
   },
 
   resetUserBinding(commandId: string): void {
-    if (!Object.prototype.hasOwnProperty.call(userOverrides, commandId)) return
-    const next = { ...userOverrides }
-    delete next[commandId]
-    userOverrides = next
-    saveUserOverrides(userOverrides)
+    const hadUser = Object.prototype.hasOwnProperty.call(userOverrides, commandId)
+    const hadServer = Object.prototype.hasOwnProperty.call(serverOverrides, commandId)
+    if (!hadUser && !hadServer) return
+    if (hadUser) {
+      const next = { ...userOverrides }
+      delete next[commandId]
+      userOverrides = next
+      saveUserOverrides(userOverrides)
+    }
+    if (hadServer) {
+      const nextServer = { ...serverOverrides }
+      delete nextServer[commandId]
+      serverOverrides = nextServer
+    }
     emit()
-    for (const hook of layoutSyncHooks) hook(userOverrides)
+    for (const hook of layoutSyncHooks) hook(this.getSyncedOverrides())
   },
 
   resetAllUserBindings(): void {
     userOverrides = {}
+    serverOverrides = {}
     saveUserOverrides(userOverrides)
     emit()
-    for (const hook of layoutSyncHooks) hook(userOverrides)
+    for (const hook of layoutSyncHooks) hook(this.getSyncedOverrides())
   },
 
   hydrateUserOverrides(map: Record<string, string>): void {
@@ -617,9 +656,15 @@ export const keybindingsStore = {
 
     // 3. Normal mode: sequence prefix starts first, then exact resolved binding
     const resolved = getAllResolved()
-    for (const cand of candidates) {
-      if (resolved.some((r) => r.binding.startsWith(cand + '>'))) {
-        return true
+    if (!isBareCtrlChordInEditable(e, inEditable)) {
+      for (const cand of candidates) {
+        if (
+          resolved.some(
+            (r) => r.binding.startsWith(cand + '>') && (!inEditable || Boolean(r.def.allowInInput)),
+          )
+        ) {
+          return true
+        }
       }
     }
     for (const cand of candidates) {
@@ -640,10 +685,7 @@ export const keybindingsStore = {
    * Returns `{ matched: true, commandId }` if a command should fire, `{ matched: true, prefix: true }`
    * if a prefix chord was consumed (showing Which-Key HUD), or `{ matched: false }`.
    */
-  matchKeyEvent(
-    e: KeyboardEvent,
-    inEditable: boolean,
-  ): { matched: boolean; commandId?: string; prefix?: boolean } {
+  matchKeyEvent(e: KeyboardEvent, inEditable: boolean): KeyMatchResult {
     if (e.isComposing) return { matched: false }
 
     // Escape cancels pending sequence or pops active Key Mode
@@ -685,6 +727,10 @@ export const keybindingsStore = {
 
     // 2. Continue pending Key Sequence
     if (pendingSequence.length > 0) {
+      const repeatedLeader =
+        pendingSequence.length === 1 && candidates.includes(pendingSequence[0])
+          ? pendingSequence[0]
+          : undefined
       for (const cand of candidates) {
         const fullSeq = [...pendingSequence, cand].join('>')
         const exact = resolved.find((r) => r.binding === fullSeq)
@@ -692,9 +738,15 @@ export const keybindingsStore = {
           pendingSequence = []
           clearSeqTimer()
           emit()
+          if (inEditable && !exact.def.allowInInput) {
+            return { matched: false }
+          }
           return { matched: true, commandId: exact.def.id }
         }
-        const prefixMatch = resolved.some((r) => r.binding.startsWith(fullSeq + '>'))
+        const prefixMatch = resolved.some(
+          (r) =>
+            r.binding.startsWith(fullSeq + '>') && (!inEditable || Boolean(r.def.allowInInput)),
+        )
         if (prefixMatch) {
           pendingSequence = [...pendingSequence, cand]
           clearSeqTimer()
@@ -703,20 +755,27 @@ export const keybindingsStore = {
           return { matched: true, prefix: true }
         }
       }
-      // Unmatched second key cancels sequence cleanly
+      // Double-tapping a custom leader prefix (e.g. `ctrl+b > ctrl+b`) cancels sequence and forwards passthrough
       this.cancelPendingSequence()
+      if (repeatedLeader) {
+        return { matched: true, passthroughChord: repeatedLeader }
+      }
       return { matched: true }
     }
 
     // 3. Normal mode: check sequence prefix starts across all candidates first, then exact matches
-    for (const cand of candidates) {
-      const startsSequence = resolved.some((r) => r.binding.startsWith(cand + '>'))
-      if (startsSequence) {
-        pendingSequence = [cand]
-        clearSeqTimer()
-        seqTimer = setTimeout(() => this.cancelPendingSequence(), SEQUENCE_TIMEOUT_MS)
-        emit()
-        return { matched: true, prefix: true }
+    if (!isBareCtrlChordInEditable(e, inEditable)) {
+      for (const cand of candidates) {
+        const startsSequence = resolved.some(
+          (r) => r.binding.startsWith(cand + '>') && (!inEditable || Boolean(r.def.allowInInput)),
+        )
+        if (startsSequence) {
+          pendingSequence = [cand]
+          clearSeqTimer()
+          seqTimer = setTimeout(() => this.cancelPendingSequence(), SEQUENCE_TIMEOUT_MS)
+          emit()
+          return { matched: true, prefix: true }
+        }
       }
     }
     for (const cand of candidates) {

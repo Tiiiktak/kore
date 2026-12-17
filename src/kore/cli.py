@@ -267,6 +267,23 @@ def _server_banner(pid: int, port: str, prefix: str, tok: str, *, already: bool)
 
 
 def _server(rest: list) -> int:
+    if any(a in ("-h", "--help") for a in rest):
+        sys.stdout.write(
+            "usage: kore server [start|status|stop|restart|logs|install|uninstall] [options]\n\n"
+            "Start or manage the local Kore server and web workbench.\n\n"
+            "Subcommands:\n"
+            "  start       Start the local Kore server (default)\n"
+            "  status      Show local or cluster server status\n"
+            "  stop        Stop the local Kore server and worker client\n"
+            "  restart     Restart the local Kore server\n"
+            "  logs        Show or follow local server logs (-f, -n)\n"
+            "  install     Print/install systemd or launchd service unit\n"
+            "  uninstall   Remove installed service unit\n\n"
+            "Options:\n"
+            "  -r, --restart, --force  Restart the server if already running\n"
+            "  -h, --help              Show this help message and exit\n"
+        )
+        return 0
     restart = any(a in ("--restart", "--force", "-r") for a in rest)
     rest = [a for a in rest if a not in ("--restart", "--force", "-r")]
 
@@ -668,7 +685,15 @@ def _stop_client(quiet: bool = False) -> bool:
     return bool(pid)
 
 
-def _down(_rest: list) -> int:
+def _down(rest: list) -> int:
+    if any(a in ("-h", "--help") for a in rest):
+        sys.stdout.write(
+            "usage: kore down\n\n"
+            "Stop the local Kore server and worker client.\n\n"
+            "Options:\n"
+            "  -h, --help  Show this help message and exit\n"
+        )
+        return 0
     stopped = False
     pid = _read_pid()
     if pid:
@@ -826,7 +851,15 @@ def _fs_type(path: str) -> str:
         return ""
 
 
-def _doctor(_rest: list) -> int:
+def _doctor(rest: list) -> int:
+    if any(a in ("-h", "--help") for a in rest):
+        sys.stdout.write(
+            "usage: kore doctor\n\n"
+            "Run environment, tmux, agent skill, and terminfo preflight checks.\n\n"
+            "Options:\n"
+            "  -h, --help  Show this help message and exit\n"
+        )
+        return 0
     rows: list = []
 
     def add(level: str, label: str, detail: str = "") -> None:
@@ -1153,6 +1186,16 @@ def _cli_http_json(
 _ORIG_CLI_HTTP_JSON = _cli_http_json
 
 
+def _mcp_help() -> int:
+    sys.stdout.write(
+        "usage: kore mcp\n\n"
+        "Run the Kore MCP-over-stdio server (kore-bridge.py).\n\n"
+        "Options:\n"
+        "  -h, --help  Show this help message and exit\n"
+    )
+    return 0
+
+
 # ----------------------------------------------------------------- Unified Entrypoint
 
 
@@ -1163,6 +1206,9 @@ def main(argv: list[str] | None = None) -> int:
         EXIT_USAGE,
         CliContext,
         CliError,
+        GlobalOptions,
+        Style,
+        UsageError,
         extract_global_flags,
     )
 
@@ -1174,6 +1220,7 @@ def main(argv: list[str] | None = None) -> int:
     if prog_base == "kore-open" and (not raw or raw[0] not in ALL_COMMANDS):
         raw = ["open", *raw]
 
+    opts = GlobalOptions.from_env()
     try:
         # Parse ONLY flags appearing before the first positional command token
         opts, tail = extract_global_flags(raw, stop_at_positional=True)
@@ -1190,24 +1237,27 @@ def main(argv: list[str] | None = None) -> int:
 
         # Handle root --help / -h / --version / -V (before any subcommand)
         if tail and tail[0] in ("-h", "--help"):
-            sys.stdout.write(render_root_help(_VERSION))
+            sys.stdout.write(render_root_help(_VERSION, style=Style.for_ctx(opts)))
             return EXIT_OK
         if tail and tail[0] in ("-V", "--version"):
             sys.stdout.write(f"kore {_VERSION}\n")
             return EXIT_OK
 
-        # Bare `kore` (no subcommand) -> one-command start (`kore server`)
+        # Bare `kore` (no subcommand) -> one-command start (`kore server`), unless target/output flags were given
         if not tail:
+            if opts.host or opts.session or opts.block or opts.window or opts.client or opts.as_json or opts.quiet:
+                raise UsageError("missing command (run `kore --help` for usage)")
             return _server([])
 
         command = tail[0]
         rest = tail[1:]
 
         if command not in ALL_COMMANDS:
+            st = Style.for_stderr(opts)
             if command.startswith("-"):
-                sys.stderr.write(f"kore: unknown option {command!r} (run `kore --help`)\n")
+                sys.stderr.write(f"{st.red('kore:')} unknown option {command!r} (run `kore --help`)\n")
             else:
-                sys.stderr.write(f"kore: unknown command {command!r} (run `kore --help`)\n")
+                sys.stderr.write(f"{st.red('kore:')} unknown command {command!r} (run `kore --help`)\n")
             return EXIT_USAGE
 
         # Legacy pass-through commands
@@ -1217,6 +1267,10 @@ def main(argv: list[str] | None = None) -> int:
             return _upgrade(rest)
         if command == "doctor":
             return _doctor(rest)
+        if command == "mcp":
+            if any(a in ("-h", "--help") for a in rest):
+                return _mcp_help()
+            return _run(_SCRIPTS[command], rest)
         if command in _SCRIPTS:
             return _run(_SCRIPTS[command], rest)
 
@@ -1225,7 +1279,8 @@ def main(argv: list[str] | None = None) -> int:
 
     except CliError as exc:
         # Exit 2 aborts before writing any stdout JSON; errors always go to stderr.
-        sys.stderr.write(f"kore: {exc.message}\n")
+        st = Style.for_stderr(opts)
+        sys.stderr.write(f"{st.red('kore:')} {exc.message}\n")
         return exc.code
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else 0

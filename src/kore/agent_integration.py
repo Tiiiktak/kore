@@ -10,11 +10,13 @@ Supports 8 coding-agent harnesses (`claude`, `codex`, `ducx`, `agy`, `gemini`,
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -92,9 +94,9 @@ _NON_SESSION_FLAGS = frozenset(
     }
 )
 _CLAUDE_PRESERVED_VALUE_FLAGS = frozenset(
-    {"--model", "--permission-mode", "--effort", "--fallback-model", "--agent"}
+    {"--model", "--effort", "--fallback-model", "--agent"}
 )
-_CLAUDE_PRESERVED_BOOL_FLAGS = frozenset({"--dangerously-skip-permissions"})
+_CLAUDE_PRESERVED_BOOL_FLAGS: frozenset[str] = frozenset()
 
 
 # ------------------------------------------------------------------ Harness registry
@@ -486,7 +488,7 @@ workspaces. Choose the target based on the user's request:
 - **"Here", "beside you", or no location at all.** Omit `-s`, and use
   `$KORE_BLOCK` for your pane.
 - **"The focused pane" or "the current tab".** Inspect the session with
-  `kore session inspect --json`, locate `active_window_id`, and use that
+  `kore session inspect --json`, locate `active_workspace_id`, and use that
   window's `focused_block_id`.
 - **A session, tab, pane, or host by name.** Look up the full ID in `kore ls --json`
   or `kore hosts --json`. An explicit target always takes precedence over your
@@ -514,7 +516,9 @@ commands to avoid ambiguity when multiple resources share a label or suffix.
 | Tab | A window in a session: `kore window new NAME` |
 | Pane, terminal | A block in a window (`kore block ls`) |
 | Open a command in a new tab | `kore run -- COMMAND...` |
-| Open a named tab with a command | `kore window new NAME -- COMMAND...` |
+| Open a named tab with a command | `kore run --label NAME -- COMMAND...` (or `kore window new NAME` for an empty tab) |
+| List sessions (with host labels/titles) | `kore ls [-l\|--long] [-A] [--provider P] [--state S]` |
+| Show default & effective keybindings | `kore keymap [--category CAT] [--json]` |
 | Split beside a pane | `kore split -b BLOCK --split=right -- COMMAND...` |
 | Read a terminal's output | `kore capture -b BLOCK --trim --unwrap` |
 | Type text, press a key | `kore send`, `kore send-key` |
@@ -556,6 +560,7 @@ when you also want a specific connected browser tab to switch to it.
   user may restart — start those inside an interactive shell tab instead.
 - **Use `run --wait` or `split --wait`** to wait for exit. Kore emits creation
   JSON to `stdout` **before** waiting and exits with `exit_code % 256`.
+- **Pass `--color auto|always|never`** to control ANSI styling (`NO_COLOR` disables auto color; `FORCE_COLOR=1` enables it).
 - **Check state before retrying after a timeout.** Inspect `kore ls --json` or
   `kore block ls --json` to avoid creating duplicate panes.
 
@@ -567,7 +572,7 @@ with `jq -er`.
 ### Open a tab with a diff
 
 ```sh
-kore window new Diff -c "$project_dir" --keep-open --json -- git --no-pager diff
+kore run --label Diff -c "$project_dir" --keep-open --json -- git --no-pager diff
 ```
 
 ### Create a project session and split panes
@@ -575,7 +580,7 @@ kore window new Diff -c "$project_dir" --keep-open --json -- git --no-pager diff
 ```sh
 created=$(kore new Project -c "$project_dir" --json) || exit
 project_session=$(printf '%s' "$created" | jq -er '.session_id') || exit
-editor_block=$(kore window new Workspace -s "$project_session" -c "$project_dir" --json -- nvim | jq -er '.block_ids[0]') || exit
+editor_block=$(kore run -s "$project_session" --label Workspace -c "$project_dir" --json -- nvim | jq -er '.block_id') || exit
 kore split -s "$project_session" -b "$editor_block" --split=right --ratio 30 --label Monitor --focus=false --json -- top
 ```
 
@@ -588,7 +593,7 @@ kore split -b "$KORE_BLOCK" --split=below -c "$project_dir" --json
 ### Start a dev server in an interactive shell tab
 
 ```sh
-server_block=$(kore window new Server -c "$project_dir" --focus=false --json | jq -er '.block_ids[0]') || exit
+server_block=$(kore run --label Server -c "$project_dir" --focus=false --json | jq -er '.block_id') || exit
 kore send -b "$server_block" 'npm run dev' &&
   kore send-key -b "$server_block" enter
 ```
@@ -657,18 +662,20 @@ all connected browser workbenches (and work headlessly with zero browsers open).
 kore block close "$pane_id"
 kore window close "$tab_id"
 kore kill --undoable 60 "$target_session"
+kore kill --async "$target_session"
 kore session undo-close restore "$undo_id"
 ```
 
-`kore kill` atomically resolves all targets before killing any. `--undoable`
-holds the live PTY in Kore's grace buffer so accidental closes can be restored.
+`kore kill` atomically resolves all targets and waits synchronously for kill
+completion (pass `--async` to return immediately). `--undoable` holds the live
+PTY in Kore's grace buffer so accidental closes can be restored.
 
 ## Control workbench clients and open links
 
 ```sh
 kore client ls --json
 kore -C CLIENT actions --json
-kore -C CLIENT do session.select session_id="$session_id"
+kore -C CLIENT do session.select session_key="$session_key"
 kore open http://localhost:3000
 kore open report.pdf
 ```
@@ -696,7 +703,8 @@ kore -S gpu-02 forward open --url-only "$server_block"
 kore forward ssh-agent -s "$remote_session"
 ```
 
-- Use `kore adopt` to bring existing unmanaged tmux sessions under Kore.
+- Use `kore adopt [-S HOST] [--all] [--async]` to bring existing unmanaged tmux sessions under Kore (waits synchronously by default).
+- Use `kore node upgrade <host> [--version vX.Y.Z]` to upgrade a remote worker node.
 - Use `kore -S HOST` instead of running raw `ssh HOST kore ...`.
 - `kore cp` streams atomically (up to 2 GiB, `-r` for recursive directories).
 
@@ -804,20 +812,50 @@ def _read_json_file(path: str) -> tuple[dict[str, Any] | None, str, str]:
     return parsed, raw, ""
 
 
-def _atomic_write_text(path: str, content: str, mode: int = 0o644) -> None:
-    parent = os.path.dirname(path)
+def _atomic_write_text(
+    path: str,
+    content: str,
+    mode: int = 0o644,
+    *,
+    enforce_max_mode: int | None = None,
+) -> None:
+    """Atomically write *content* to *path*, preserving symlinks and existing file mode.
+
+    If *path* is a symlink (e.g. stow/chezmoi/dshok dotfile), resolves the target
+    with ``os.path.realpath`` so ``os.replace`` updates the target instead of
+    replacing the symlink with a detached regular file.
+    When updating an existing file, preserves its mode (never widening ``0600``
+    configs containing API tokens to ``0644``); *enforce_max_mode* can further
+    tighten permissions (e.g. ``0o600`` for Codex/DUCX hooks.json).
+    """
+    target = os.path.realpath(path) if os.path.islink(path) else path
+    parent = os.path.dirname(target)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    tmp = f"{path}.tmp.{os.getpid()}.{time.monotonic_ns()}"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+
+    eff_mode = mode
+    try:
+        eff_mode = stat.S_IMODE(os.stat(target).st_mode)
+    except OSError:
+        pass
+    if enforce_max_mode is not None:
+        eff_mode &= enforce_max_mode
+
+    tmp = f"{target}.tmp.{os.getpid()}.{time.monotonic_ns()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, eff_mode)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
-        os.replace(tmp, path)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
         try:
-            os.chmod(path, mode)
+            os.chmod(tmp, eff_mode)
         except OSError:
             pass
+        os.replace(tmp, target)
     except Exception:
         try:
             if os.path.exists(tmp):
@@ -827,11 +865,18 @@ def _atomic_write_text(path: str, content: str, mode: int = 0o644) -> None:
         raise
 
 
-def _atomic_write_json(path: str, data: dict[str, Any], orig_raw: str, mode: int = 0o644) -> None:
+def _atomic_write_json(
+    path: str,
+    data: dict[str, Any],
+    orig_raw: str,
+    mode: int = 0o644,
+    *,
+    enforce_max_mode: int | None = None,
+) -> None:
     indent = _detect_json_indent(orig_raw) if orig_raw.strip() else 2
     trailing = "\n" if (not orig_raw or orig_raw.endswith("\n")) else ""
     text = json.dumps(data, indent=indent, ensure_ascii=False) + trailing
-    _atomic_write_text(path, text, mode=mode)
+    _atomic_write_text(path, text, mode=mode, enforce_max_mode=enforce_max_mode)
 
 
 # ------------------------------------------------------------------ Hook schema builders
@@ -1046,6 +1091,36 @@ def _classify_hook_file(
     }
 
 
+def _strip_kore_from_hook_list(ev_list: list[Any]) -> list[Any]:
+    """Remove Kore hook entries while preserving user hooks even if sharing a group."""
+    kept: list[Any] = []
+    for item in ev_list:
+        if not isinstance(item, dict):
+            kept.append(item)
+            continue
+        cmd = item.get("command")
+        if isinstance(cmd, str) and any(sig in cmd for sig in _KORE_HOOK_SIGNATURES):
+            continue
+        inner = item.get("hooks")
+        if isinstance(inner, list):
+            kept_inner = [
+                h
+                for h in inner
+                if not (
+                    isinstance(h, dict)
+                    and any(sig in str(h.get("command") or "") for sig in _KORE_HOOK_SIGNATURES)
+                )
+            ]
+            if len(kept_inner) != len(inner):
+                if kept_inner:
+                    new_item = dict(item)
+                    new_item["hooks"] = kept_inner
+                    kept.append(new_item)
+                continue
+        kept.append(item)
+    return kept
+
+
 def _merge_hooks_into_dict(
     data: dict[str, Any], spec: AgentHarnessSpec, session_naming: bool
 ) -> tuple[dict[str, Any], bool]:
@@ -1067,7 +1142,7 @@ def _merge_hooks_into_dict(
         ev_list = hooks.get(ev)
         if not isinstance(ev_list, list):
             continue
-        kept = [x for x in ev_list if not _is_kore_hook_entry(x)]
+        kept = _strip_kore_from_hook_list(ev_list)
         if kept != ev_list:
             changed = True
             if kept:
@@ -1078,7 +1153,7 @@ def _merge_hooks_into_dict(
     for ev, exp_entry in expected.items():
         ev_list = hooks.get(ev)
         orig_list = list(ev_list) if isinstance(ev_list, list) else []
-        kept = [x for x in orig_list if not _is_kore_hook_entry(x)]
+        kept = _strip_kore_from_hook_list(orig_list)
         kept.append(exp_entry)
         if kept != orig_list or ev not in hooks:
             changed = True
@@ -1101,7 +1176,7 @@ def _strip_hooks_from_dict(data: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         ev_list = hooks.get(ev)
         if not isinstance(ev_list, list):
             continue
-        kept = [x for x in ev_list if not _is_kore_hook_entry(x)]
+        kept = _strip_kore_from_hook_list(ev_list)
         if kept != ev_list:
             changed = True
             if kept:
@@ -1371,7 +1446,13 @@ def skill_setup(
                         else ("would_install" if dry_run else ("updated" if os.path.exists(hook_path) else "installed"))
                     )
                     if not dry_run:
-                        _atomic_write_json(hook_path, merged, orig_raw, mode=spec.hook_mode)
+                        _atomic_write_json(
+                            hook_path,
+                            merged,
+                            orig_raw,
+                            mode=spec.hook_mode,
+                            enforce_max_mode=(0o600 if spec.hook_mode == 0o600 else None),
+                        )
                     hook_res = {"path": hook_path, "action": act}
                     if spec.approval_note and spec.approval_note not in notes:
                         notes.append(spec.approval_note)
@@ -1446,7 +1527,13 @@ def skill_remove(
                     hook_res = {"path": hook_path, "action": "missing"}
                 else:
                     if not dry_run:
-                        _atomic_write_json(hook_path, cleaned, orig_raw, mode=spec.hook_mode)
+                        _atomic_write_json(
+                            hook_path,
+                            cleaned,
+                            orig_raw,
+                            mode=spec.hook_mode,
+                            enforce_max_mode=(0o600 if spec.hook_mode == 0o600 else None),
+                        )
                     hook_res = {
                         "path": hook_path,
                         "action": "would_remove" if dry_run else "removed",
@@ -1863,92 +1950,115 @@ def _write_local_activity_state(
 ) -> None:
     os.makedirs(state_dir, mode=0o700, exist_ok=True)
     path = os.path.join(state_dir, f"{session}.json")
-    now = time.time()
-    prev_session = _read_local_state(state_dir, session)
-    prev_pane = _read_local_state(state_dir, session, pane_id) if pane_id else prev_session
-    prev = prev_pane or prev_session
+    lock_path = os.path.join(state_dir, f".{session}.lock")
+    lock_fd: int | None = None
+    try:
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    except OSError:
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+            lock_fd = None
+    try:
+        now = time.time()
+        prev_session = _read_local_state(state_dir, session)
+        prev_pane = _read_local_state(state_dir, session, pane_id) if pane_id else prev_session
+        prev = prev_pane or prev_session
 
-    prev_ended = bool(prev and str(prev.get("state") or "").strip().lower() == "ended")
-    eff_agent = agent or (str(prev.get("agent") or "claude") if (prev and not prev_ended) else "claude")
-    prev_agent = str(prev.get("agent") or "").strip().lower() if prev else ""
-    prev_tp = str(prev.get("transcript_path") or "").strip() if prev else ""
-    prev_sid = str(prev.get("provider_session_id") or "").strip() if prev else ""
+        prev_ended = bool(prev and str(prev.get("state") or "").strip().lower() == "ended")
+        eff_agent = agent or (str(prev.get("agent") or "claude") if (prev and not prev_ended) else "claude")
+        prev_agent = str(prev.get("agent") or "").strip().lower() if prev else ""
+        prev_tp = str(prev.get("transcript_path") or "").strip() if prev else ""
+        prev_sid = str(prev.get("provider_session_id") or "").strip() if prev else ""
 
-    is_fresh_session = event == "SessionStart" or prev_ended
-    agent_changed = bool(prev_agent and eff_agent and prev_agent != eff_agent.lower())
-    tp_changed = bool(transcript_path and prev_tp and transcript_path != prev_tp)
-    sid_changed = bool(provider_session_id and prev_sid and provider_session_id != prev_sid)
+        is_fresh_session = event == "SessionStart" or prev_ended
+        agent_changed = bool(prev_agent and eff_agent and prev_agent != eff_agent.lower())
+        tp_changed = bool(transcript_path and prev_tp and transcript_path != prev_tp)
+        sid_changed = bool(provider_session_id and prev_sid and provider_session_id != prev_sid)
 
-    since = now
-    if (
-        prev
-        and not is_fresh_session
-        and not agent_changed
-        and not tp_changed
-        and not sid_changed
-        and prev.get("state") == state
-        and prev.get("since")
-    ):
-        since = float(prev["since"])
+        since = now
+        if (
+            prev
+            and not is_fresh_session
+            and not agent_changed
+            and not tp_changed
+            and not sid_changed
+            and prev.get("state") == state
+            and prev.get("since")
+        ):
+            since = float(prev["since"])
 
-    can_carry_sid = bool(prev) and not (is_fresh_session or agent_changed or tp_changed)
-    can_carry_tp = bool(prev) and not (is_fresh_session or agent_changed or sid_changed)
-    can_carry_cwd = bool(prev) and not (is_fresh_session or agent_changed)
+        can_carry_sid = bool(prev) and not (is_fresh_session or agent_changed or tp_changed)
+        can_carry_tp = bool(prev) and not (is_fresh_session or agent_changed or sid_changed)
+        can_carry_cwd = bool(prev) and not (is_fresh_session or agent_changed)
 
-    eff_sid = provider_session_id or (prev_sid if can_carry_sid else "")
-    eff_tp = transcript_path or (prev_tp if can_carry_tp else "")
-    eff_cwd = cwd or (str(prev.get("cwd") or "") if can_carry_cwd else "")
+        eff_sid = provider_session_id or (prev_sid if can_carry_sid else "")
+        eff_tp = transcript_path or (prev_tp if can_carry_tp else "")
+        eff_cwd = cwd or (str(prev.get("cwd") or "") if can_carry_cwd else "")
 
-    pane_entry: dict[str, Any] = {
-        "state": state,
-        "since": round(since, 3),
-        "event": event,
-        "detail": detail,
-        "ts": round(now, 3),
-        "agent": eff_agent,
-    }
-    if pane_id:
-        pane_entry["pane_id"] = pane_id
-    if entity_id:
-        pane_entry["entity_id"] = entity_id
-    if backend:
-        pane_entry["backend"] = backend
-    if hook_pid > 0:
-        pane_entry["hook_pid"] = int(hook_pid)
-    if hook_pid_start_ticks > 0:
-        pane_entry["hook_pid_start_ticks"] = int(hook_pid_start_ticks)
-    if window_index is not None:
-        pane_entry["window_index"] = window_index
-    if pane_index is not None:
-        pane_entry["pane_index"] = pane_index
-    if eff_sid:
-        pane_entry["provider_session_id"] = eff_sid
-    if eff_tp:
-        pane_entry["transcript_path"] = eff_tp
-    if eff_cwd:
-        pane_entry["cwd"] = eff_cwd
+        pane_entry: dict[str, Any] = {
+            "state": state,
+            "since": round(since, 3),
+            "event": event,
+            "detail": detail,
+            "ts": round(now, 3),
+            "agent": eff_agent,
+        }
+        if pane_id:
+            pane_entry["pane_id"] = pane_id
+        if entity_id:
+            pane_entry["entity_id"] = entity_id
+        if backend:
+            pane_entry["backend"] = backend
+        if hook_pid > 0:
+            pane_entry["hook_pid"] = int(hook_pid)
+        if hook_pid_start_ticks > 0:
+            pane_entry["hook_pid_start_ticks"] = int(hook_pid_start_ticks)
+        if window_index is not None:
+            pane_entry["window_index"] = window_index
+        if pane_index is not None:
+            pane_entry["pane_index"] = pane_index
+        if eff_sid:
+            pane_entry["provider_session_id"] = eff_sid
+        if eff_tp:
+            pane_entry["transcript_path"] = eff_tp
+        if eff_cwd:
+            pane_entry["cwd"] = eff_cwd
 
-    panes_map: dict[str, Any] = {}
-    if isinstance(prev_session, dict) and isinstance(prev_session.get("panes"), dict):
-        panes_map = dict(prev_session["panes"])
-    if pane_id:
-        panes_map[pane_id] = dict(pane_entry)
+        panes_map: dict[str, Any] = {}
+        if isinstance(prev_session, dict) and isinstance(prev_session.get("panes"), dict):
+            panes_map = dict(prev_session["panes"])
+        if pane_id:
+            panes_map[pane_id] = dict(pane_entry)
 
-    rec = dict(pane_entry)
-    if panes_map:
-        rec["panes"] = panes_map
+        rec = dict(pane_entry)
+        if panes_map:
+            rec["panes"] = panes_map
 
-    tmp = f"{path}.tmp.{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(rec, fh)
-    os.replace(tmp, path)
+        tmp = f"{path}.tmp.{os.getpid()}.{time.monotonic_ns()}"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(rec, fh)
+        os.replace(tmp, path)
 
-    if pane_id:
-        ppath = os.path.join(state_dir, _pane_state_filename(session, pane_id))
-        ptmp = f"{ppath}.tmp.{os.getpid()}"
-        with open(ptmp, "w", encoding="utf-8") as fh:
-            json.dump(pane_entry, fh)
-        os.replace(ptmp, ppath)
+        if pane_id:
+            ppath = os.path.join(state_dir, _pane_state_filename(session, pane_id))
+            ptmp = f"{ppath}.tmp.{os.getpid()}.{time.monotonic_ns()}"
+            with open(ptmp, "w", encoding="utf-8") as fh:
+                json.dump(pane_entry, fh)
+            os.replace(ptmp, ppath)
+    finally:
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
 
 
 def _record_activity_from_payload(
