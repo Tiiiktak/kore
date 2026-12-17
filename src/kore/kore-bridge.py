@@ -17,6 +17,7 @@ stderr.
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
@@ -28,9 +29,20 @@ import time
 import types
 from typing import Any
 
+def _bridge_version() -> str:
+    try:
+        pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if pkg_parent not in sys.path:
+            sys.path.insert(0, pkg_parent)
+        import kore  # noqa: PLC0415
+        return str(getattr(kore, "__version__", "") or "0.8.1")
+    except Exception:  # noqa: BLE001
+        return "0.8.1"
+
+
 PROTOCOL_VERSION = "2025-06-18"
 SERVER_NAME = "kore"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = _bridge_version()
 
 TMUX_PREFIX = os.environ.get("KORE_BRIDGE_PREFIX", "kore-")
 REGISTRY_FILE = os.path.expanduser(os.environ.get("KORE_REGISTRY", "~/.kore/sessions.json"))
@@ -1899,9 +1911,51 @@ def _resolve_node_label_for_spawn(node_ip: str) -> str:
     return node_ip
 
 
+def _read_local_server_runfile() -> dict[str, str]:
+    """Read local kore server runfile (`server-<host>.run`) from runtime_dir / state_home."""
+    import socket  # noqa: PLC0415
+
+    host_short = (socket.gethostname() or "host").split(".")[0]
+    env_rt = os.environ.get("KORE_RUNTIME_DIR", "").strip()
+    env_sh = os.environ.get("KORE_STATE_HOME", "").strip()
+    candidates: list[str] = []
+    if env_rt:
+        candidates.append(
+            os.path.join(os.path.abspath(os.path.expanduser(env_rt)), f"server-{host_short}.run")
+        )
+    else:
+        candidates.append(
+            os.path.join(tempfile.gettempdir(), f"kore-{os.getuid()}", f"server-{host_short}.run")
+        )
+    if env_sh:
+        candidates.append(
+            os.path.join(os.path.abspath(os.path.expanduser(env_sh)), f"server-{host_short}.run")
+        )
+    elif not env_rt:
+        candidates.append(
+            os.path.join(os.path.expanduser("~/.kore"), f"server-{host_short}.run")
+        )
+    for path in candidates:
+        try:
+            cfg: dict[str, str] = {}
+            with open(path, encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if "=" in line:
+                        k, v = line.split("=", 1)
+                        cfg[k.strip()] = v.strip()
+            if cfg:
+                return cfg
+        except OSError:
+            continue
+    return {}
+
+
 def _build_propagated_cluster_env(node_ip: str, clean_env: dict[str, str]) -> dict[str, str]:
     """Propagate KORE_SERVER_URL, KORE_WB_TOKEN, KORE_NODE, KORE_NODE_LABEL for local & remote spawns."""
     out = dict(clean_env)
+    local_ip = _local_node_ip()
+    is_local = node_ip == local_ip
     server_url = (
         str(out.get("KORE_SERVER_URL") or "").strip()
         or str(out.get("KORE_SERVER") or "").strip()
@@ -1909,7 +1963,37 @@ def _build_propagated_cluster_env(node_ip: str, clean_env: dict[str, str]) -> di
         or os.environ.get("KORE_SERVER", "").strip()
         or os.environ.get("KORE_BRIDGE_URL", "").strip()
     )
+    run_cfg: dict[str, str] | None = None
+    env_rt = os.environ.get("KORE_RUNTIME_DIR", "").strip()
+    if not server_url and is_local:
+        server_url = os.environ.get("KORE_REVERSE_PROXY_URL", "").strip()
+        if not server_url and env_rt:
+            rp_file = os.path.join(os.path.abspath(os.path.expanduser(env_rt)), "reverse_proxy.url")
+            try:
+                with open(rp_file, encoding="utf-8") as fh:
+                    val = fh.read().strip().rstrip("/")
+                if val.lower().startswith(("http://127.0.0.1:", "http://[::1]:", "http://localhost:")):
+                    server_url = val
+            except OSError:
+                pass
+    if not server_url:
+        run_cfg = _read_local_server_runfile()
+        rf_port = (run_cfg.get("port") or "").strip()
+        rf_host = (run_cfg.get("host") or "").strip()
+        if rf_port:
+            if rf_host in ("", "0.0.0.0", "::", "*"):
+                eff_host = "127.0.0.1" if is_local else local_ip
+            elif not is_local and rf_host in ("127.0.0.1", "localhost", "::1"):
+                eff_host = local_ip
+            else:
+                eff_host = rf_host
+            server_url = f"http://{eff_host}:{rf_port}"
+    if not server_url:
+        server_url = os.environ.get("KORE_REVERSE_PROXY_URL", "").strip()
+        if not server_url and not env_rt:
+            server_url = _resolve_reverse_proxy_url()
     if server_url:
+        server_url = server_url.rstrip("/")
         out.setdefault("KORE_SERVER_URL", server_url)
         out.setdefault("KORE_SERVER", server_url)
     wb_token = (
@@ -1917,6 +2001,25 @@ def _build_propagated_cluster_env(node_ip: str, clean_env: dict[str, str]) -> di
         or os.environ.get("KORE_WB_TOKEN", "").strip()
         or os.environ.get("WB_TOKEN", "").strip()
     )
+    if not wb_token:
+        tok_candidates: list[str] = []
+        env_tf = os.environ.get("WB_TOKEN_FILE", "").strip()
+        if env_tf:
+            tok_candidates.append(os.path.expanduser(env_tf))
+        if run_cfg is None:
+            run_cfg = _read_local_server_runfile()
+        rf_tf = (run_cfg.get("token_file") or "").strip()
+        if rf_tf:
+            tok_candidates.append(os.path.expanduser(rf_tf))
+        for tf in tok_candidates:
+            try:
+                with open(tf, encoding="utf-8") as fh:
+                    tok = fh.read().strip()
+                if tok and "\n" not in tok and "\r" not in tok and "\x00" not in tok:
+                    wb_token = tok
+                    break
+            except OSError:
+                continue
     if wb_token:
         out.setdefault("KORE_WB_TOKEN", wb_token)
     out.setdefault("KORE_NODE", node_ip)
@@ -1965,6 +2068,12 @@ def _driver_start_command(
     model: str,
     permission_mode: str,
     command: str | list[str] | None,
+    effort: str = "",
+    runtime_mode: str = "",
+    interaction_mode: str = "",
+    service_tier: str = "",
+    sandbox: str = "",
+    profile_id: str = "",
 ) -> str:
     """Build the tmux launch inner command via the unified ProviderDriver when available.
 
@@ -1982,15 +2091,31 @@ def _driver_start_command(
         fn = getattr(driver, "build_resume_argv", None)
         if not callable(fn):
             return ""
-        kwargs = {
+        eff_perm = runtime_mode or permission_mode
+        all_kwargs: dict[str, Any] = {
             "session_id": resume_id,
             "binary": binary,
             "extra_args": list(extra_args or []),
             "model": model,
-            "permission_mode": permission_mode,
+            "permission_mode": eff_perm,
+            "effort": effort,
+            "runtime_mode": runtime_mode,
+            "interaction_mode": interaction_mode,
+            "service_tier": service_tier,
+            "sandbox": sandbox,
+            "profile_id": profile_id,
         }
         try:
-            argv = fn(**kwargs)
+            sig = inspect.signature(fn)
+            has_varkw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            call_kwargs = (
+                all_kwargs
+                if has_varkw
+                else {k: v for k, v in all_kwargs.items() if k in sig.parameters}
+            )
+            argv = fn(**call_kwargs)
         except TypeError:
             argv = fn(session_id=resume_id)
         argv = [str(a) for a in (argv or []) if str(a)]
@@ -2059,8 +2184,14 @@ def kore_start(
 
     with session_lock(node_ip, name):
         if runtime == "structured":
+            if provider == "shell":
+                raise ValueError("structured runtime is not supported for shell; use native-pty or tmux")
+            if provider not in ("agy", "claude", "codex", "acp"):
+                raise ValueError(
+                    f"structured runtime is not supported for provider {provider!r}; use native-pty or tmux"
+                )
+            struct_prov = provider
             try:
-                struct_prov = provider if provider in ("agy", "claude", "codex", "acp") else "agy"
                 res = node_runtime_call(node_ip, "chat_create", {
                     "name": name,
                     "provider": struct_prov,
@@ -2078,7 +2209,7 @@ def kore_start(
                     "service_tier": clean_tier,
                     "sandbox": clean_sandbox,
                     "profile_id": clean_profile,
-                }, timeout=30)
+                }, timeout=60)
             except Exception as exc:  # noqa: BLE001
                 if _is_http_404(exc):
                     return {"ok": False, "error": _OLD_AGENT_RUNTIME_ERROR, "name": name}
@@ -2090,7 +2221,7 @@ def kore_start(
                 _load_router().remember(node_ip, name, "structured")
             except Exception:  # noqa: BLE001
                 pass
-            return {
+            struct_out: dict[str, Any] = {
                 "ok": True,
                 "name": name,
                 "node_ip": node_ip,
@@ -2102,6 +2233,9 @@ def kore_start(
                 "state": "created",
                 "session": res.get("session"),
             }
+            if clean_profile:
+                struct_out["profile_id"] = clean_profile
+            return struct_out
 
         if runtime == "native-pty":
             pty_params: dict[str, Any] = {
@@ -2115,6 +2249,14 @@ def kore_start(
                 "binary": clean_binary,
                 "extra_args": clean_args,
                 "env": propagated_env,
+                "model": clean_model,
+                "effort": clean_effort,
+                "permission_mode": clean_perm,
+                "runtime_mode": clean_rt_mode,
+                "interaction_mode": clean_inter_mode,
+                "service_tier": clean_tier,
+                "sandbox": clean_sandbox,
+                "profile_id": clean_profile,
                 "node_ip": node_ip,
                 "node_label": propagated_env.get("KORE_NODE_LABEL", ""),
                 "server_url": propagated_env.get("KORE_SERVER_URL", ""),
@@ -2143,7 +2285,7 @@ def kore_start(
                     _load_router().remember(node_ip, name, "native-pty")
                 except Exception:  # noqa: BLE001
                     pass
-                return {
+                pty_out: dict[str, Any] = {
                     "ok": True,
                     "name": name,
                     "node_ip": node_ip,
@@ -2156,6 +2298,9 @@ def kore_start(
                     "state": "created",
                     "session": res.get("session"),
                 }
+                if clean_profile:
+                    pty_out["profile_id"] = clean_profile
+                return pty_out
 
         if has_session(node_ip, name):
             return {"ok": False, "error": f"session {name!r} already exists on {node_ip}", "name": name}
@@ -2210,6 +2355,12 @@ def kore_start(
             model=clean_model,
             permission_mode=(clean_rt_mode or clean_perm),
             command=command,
+            effort=clean_effort,
+            runtime_mode=clean_rt_mode,
+            interaction_mode=clean_inter_mode,
+            service_tier=clean_tier,
+            sandbox=clean_sandbox,
+            profile_id=clean_profile,
         )
         if not inner and provider == "claude":
             bin_cmd = clean_binary or claude_path or "claude"
@@ -2238,6 +2389,8 @@ def kore_start(
         elif not inner and provider == "agy":
             bin_cmd = clean_binary or "agy"
             inner = f"cd {quote_path(target)} && {env_prefix}{shlex.quote(bin_cmd)}"
+            if clean_model:
+                inner += f" --model {shlex.quote(clean_model)}"
             if resume_id:
                 inner += f" --resume {shlex.quote(resume_id)}"
             inner += args_suffix
@@ -2248,6 +2401,8 @@ def kore_start(
                 inner += f" resume {shlex.quote(resume_id)}"
             if clean_model:
                 inner += f" --model {shlex.quote(clean_model)}"
+            if clean_sandbox:
+                inner += f" --sandbox {shlex.quote(clean_sandbox)}"
             inner += args_suffix
         elif not inner and provider == "acp":
             if clean_binary:
@@ -2267,19 +2422,24 @@ def kore_start(
             # Custom shell / CLI command
             inner = f"cd {quote_path(target)} && {env_prefix}{shlex.quote(clean_binary)}{args_suffix}"
 
+        should_auto_enter = bool(inner) and (
+            provider != "shell" or bool(command) or bool(clean_binary)
+        )
         if build_tmux_cmd_fn is not None:
-            # Only TYPE the launch command into the pane (auto_enter=False); env injected cleanly via tmux -e / set-environment.
+            # Execute agent/explicit launch commands cleanly (auto_enter=True) while keeping
+            # pure interactive `provider == "shell"` sessions with no command untouched.
             cmd = build_tmux_cmd_fn(
                 name,
                 target,
                 tmux_term_env,
                 inner=inner,
-                auto_enter=False,
+                auto_enter=should_auto_enter,
             )
         elif inner:
+            enter_part = f" && tmux send-keys -t ={name}: Enter" if should_auto_enter else ""
             cmd = (
                 f"tmux new-session -d -s {name} -c {quote_path(target)} && "
-                f"tmux send-keys -t ={name}: -l -- {shlex.quote(inner)} && echo OK"
+                f"tmux send-keys -t ={name}: -l -- {shlex.quote(inner)}{enter_part} && echo OK"
             )
         else:
             cmd = f"tmux new-session -d -s {name} -c {quote_path(target)} && echo OK"
@@ -2302,8 +2462,14 @@ def kore_start(
             "runtime": "tmux",
             "default_view": view,
             "state": "created",
-            "note": "启动命令已输入 tmux 会话但未回车；在终端里按 Enter 即可启动" if inner else "Shell 会话已创建",
+            "note": (
+                "会话已创建并启动"
+                if (inner and should_auto_enter)
+                else ("启动命令已输入 tmux 会话但未回车；在终端里按 Enter 即可启动" if inner else "Shell 会话已创建")
+            ),
         }
+        if clean_profile:
+            out_res["profile_id"] = clean_profile
         if entity_id:
             out_res["entity_id"] = entity_id
         if block_id:

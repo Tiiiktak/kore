@@ -6,6 +6,74 @@ All notable changes to **kore** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.1] — 2026-12-18
+
+### Added
+- **3-Layer Immortal Native-PTY (`kore-pty-shim`, `PtyDaemon`, `VtStore`).** Added a crash-isolated
+  pure-C99 per-session PTY holder (`src/kore/backends/shim/kore_pty_shim.c`, `<50 KiB` binary,
+  `0600` Unix socket, bounded monotonic byte ring, with transparent pure-Python fallback) paired
+  with `ShimTransport`, persistent `flock`-guarded `PtyDaemon` hot-reload (`kore daemon reload`),
+  and CRC32-verified host-local `GHOSTSNP` checkpoints (`VtStore`). Live terminals survive daemon
+  reloads, server upgrades, and OOM kills with zero byte loss; sessions whose shim is gone after a
+  reboot materialize as non-destructive **dormant** snapshots with Enter-to-wake in-place resume via
+  unified `ProviderDriver.build_resume_argv()` across ChatView, TerminalView, and Overview.
+- **Unified 6-Group Multi-Node Multiplexer CLI.** Expanded `kore` into a complete zero-dependency
+  multiplexer CLI with identity-first target resolution (`KORE_BLOCK > KORE_SESSION > sole-session`,
+  `-S HOST` context isolation) and 5-tier exit codes (`0`..`4`):
+  - **Common**: `new`, `ls`/`list`, `run` (`--split`, `--wait` exit-code pass-through), `split`,
+    `send` (safe bracketed-paste & `--submit`), `send-key` (structured key chords), `capture`
+    (`text|ansi|vt|html|json`, `--trim`, `--unwrap`), `kill --undoable [SECS]`, `open`/`kore-open`,
+    `cp -r` (tar.gz streaming with traversal/symlink validation), `forward` (`-L`/`-R`, auto-port
+    `open`, `share`, virtual `ssh-agent`), `do`, `adopt`.
+  - **Layout**: `focus`, `zoom`, `move`, `swap`, `resize` driving the authoritative server-side
+    binary split-tree engine (`layout_ops.py`) and broadcasting `layout_sync` live to browsers.
+  - **Resources & Automation**: `session` (incl. `undo-close`), `window`, `block`, `client`,
+    `events --follow` (unbuffered NDJSON over `/ws/control` with HTTP fallback), `wait`,
+    `api list|describe|call`, `actions`, and `prompt` (`input|pick|confirm` HITL modals).
+  - **Cluster & Tools**: `whoami`, `status --cluster --gpu`, `daemon status|reload|restart|stop`,
+    `hosts`, `node`, `server`, `config check|reload`, `keymap`, `terminfo` (`xterm-kore` + OpenSSH
+    guard), `completion` (`bash|zsh|fish`).
+- **Dynamic v2 Agent Skills & Zero-Noise Auto-Hooks (8 Harnesses).** Added `kore skill` and
+  `kore hook` (`src/kore/agent_integration.py`) supporting **Claude Code**, **Codex**, **DUCX**,
+  **Antigravity**, **Gemini CLI**, **OpenCode**, **Cursor**, and **Pi** with ownership-marked v2
+  skill stubs, `SessionStart` identity injection, and host-local activity hooks running under
+  `python3 -I`.
+- **Server-Side `VtEngine`, WS v3 Binary Framing & 4-Tier `WsOutbox`.** Added a pure-stdlib
+  VT100/xterm emulator (`StdlibVtEngine`, with optional `libghostty-vt` `ctypes` acceleration),
+  immutable entity IDs (`session:`/`window:`/`block:`/`node:`/`tunnel:`), 12-byte `!BBHQ` WS v3
+  binary framing (`TERM_DATA`, viewport-first `TERM_SNAPSHOT` with 128 MiB zlib bomb guard,
+  lossless resume, 64-bit nonce APC anti-spoofing), and a dedicated 4-tier priority WebSocket
+  writer (`PRIO_CRITICAL`, `PRIO_FOCUSED_TERM`, `PRIO_BACKGROUND_TERM`, `PRIO_CONTROL_EVENTS`)
+  with vectorized big-int RFC 6455 XOR masking and `TCP_USER_TIMEOUT` socket hardening.
+- **Outbound Reverse WebSocket Federation & Fail-Closed Device Policy.** Added `--reverse` worker
+  mode (`ReverseAgentClient` / `ReverseAgentHub` over `/ws/agent`) requiring zero inbound worker
+  ports, `AgentHttpPool` keep-alive + optional TLS/mTLS, DNS-rebinding `Host` validation, and
+  fail-closed `/etc/kore/device-policy.json[c]` enforcement.
+- **Universal `SessionBinder` & Official Brand Assets.** Converged transcript binding across
+  `native-pty` and `tmux` with `ExclusiveClaimTable` collision prevention and `user > llm >
+  first_prompt > cwd` title cascading; added 126 crisp SVG icons across the workbench plus new
+  public SVG logo/banner assets and documentation (`docs/ARCHITECTURE.md`, `docs/CLI.md`).
+- **Mobile Terminal Redesign.** Rebuilt the mobile terminal experience with a touch analog arrow
+  joystick, quick-key dock, responsive workspace/overview switcher, and improved Light Mode and
+  accessibility polish.
+
+### Changed
+- **Single Source of Truth Contracts & Local-SSD SQLite Store.** Locked `PROTOCOL_VERSION = 3` and
+  `API_REVISION = 43` in `src/kore/contracts/schema.py` (with automated TypeScript generation via
+  `scripts/gen_contracts.py`), paired with a host-local SQLite `EventStore` and non-blocking
+  `EventBroker`.
+- **Workbench IA & Deploy Hot-Reload.** Converged workbench settings, dormant session UX, and
+  `scripts/deploy` to hot-reload `PtyDaemon` in place while keeping live terminal shims intact.
+
+### Fixed
+- **Dual-pane WebGL atlas garbling & scrollback loss.** Resolved terminal renderer atlas
+  corruption, HiDPI clipping, resize thrashing, and scrollback truncation across split panes.
+- **PtyDaemon split-brain & shutdown noise.** Prevented concurrent daemon races with persistent
+  `flock` locking and silenced benign `SIGTERM` tap teardown logs.
+- **Security, write-policy & remote dormant hardening.** Hardened symlink/traversal checks across
+  `kore cp -r`, `VtStore`, `kore-pty-shim`, remote dormant wake env propagation, write-allowlist
+  enforcement, and over 140 deep-audit backend, CLI, and frontend edge cases.
+
 ## [0.8.0] — 2026-12-12
 
 ### Added
@@ -587,6 +655,20 @@ more machines, from a web dashboard or as MCP tools, with an explicit server/cli
   `py_compile`, the routing tests, a packaging smoke that installs the wheel and asserts the
   data files ship) and a tag-triggered Release that builds the wheel + sdist.
 
+[0.8.1]: https://github.com/Tiiiktak/kore/releases/tag/v0.8.1
+[0.8.0]: https://github.com/Tiiiktak/kore/releases/tag/v0.8.0
+[0.7.2]: https://github.com/Tiiiktak/kore/releases/tag/v0.7.2
+[0.7.1]: https://github.com/Tiiiktak/kore/releases/tag/v0.7.1
+[0.7.0]: https://github.com/Tiiiktak/kore/releases/tag/v0.7.0
+[0.6.2]: https://github.com/Tiiiktak/kore/releases/tag/v0.6.2
+[0.6.1]: https://github.com/Tiiiktak/kore/releases/tag/v0.6.1
+[0.6.0]: https://github.com/Tiiiktak/kore/releases/tag/v0.6.0
+[0.5.6]: https://github.com/Tiiiktak/kore/releases/tag/v0.5.6
+[0.5.5]: https://github.com/Tiiiktak/kore/releases/tag/v0.5.5
+[0.5.4]: https://github.com/Tiiiktak/kore/releases/tag/v0.5.4
+[0.5.3]: https://github.com/Tiiiktak/kore/releases/tag/v0.5.3
+[0.5.2]: https://github.com/Tiiiktak/kore/releases/tag/v0.5.2
+[0.5.1]: https://github.com/Tiiiktak/kore/releases/tag/v0.5.1
 [0.5.0]: https://github.com/Tiiiktak/kore/releases/tag/v0.5.0
 [0.4.1]: https://github.com/Tiiiktak/kore/releases/tag/v0.4.1
 [0.4.0]: https://github.com/Tiiiktak/kore/releases/tag/v0.4.0

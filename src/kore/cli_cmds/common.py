@@ -286,14 +286,69 @@ def _parse_with_globals(
 
 def _add_terminal_creation_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("-c", "--cwd", default="", help="working directory (default: current directory)")
-    ap.add_argument("--provider", default="shell", help="provider (shell|claude|codex|agy|acp)")
-    ap.add_argument("--runtime", default="native-pty", help="runtime (native-pty|tmux|structured)")
+    ap.add_argument("--provider", default="", help="provider (shell|claude|codex|agy|acp)")
+    ap.add_argument("--runtime", default="", help="runtime (native-pty|tmux|structured)")
+    ap.add_argument("--binary", default="", help="override executable binary for provider/profile")
+    ap.add_argument("--profile", dest="profile_id", default="", help="agent profile id from server config")
     ap.add_argument("--model", default="", help="optional provider model override")
     ap.add_argument("--keep-open", action="store_true", help="keep pane open after command exits")
     ap.add_argument("--shell", default="", help="run command via shell login env (`none` execs directly)")
     ap.add_argument("--interactive", action="store_true", help="load interactive shell rc files")
     ap.add_argument("--env", dest="env_vars", action="append", default=[], metavar="K=V",
                     help="set env var K=V or copy K from caller (repeatable)")
+
+
+def _build_start_payload(
+    args: argparse.Namespace,
+    ctx: CliContext,
+    *,
+    node_ip: str,
+    full_name: str,
+    cwd: str,
+    cmd_str: str,
+    window_label: str = "",
+) -> dict[str, Any]:
+    """Build a unified `/api/kore/start` payload for `kore new`, `kore run`, and `kore split`."""
+    profile_id = str(getattr(args, "profile_id", "") or "").strip()
+    provider = str(getattr(args, "provider", "") or "").strip()
+    runtime = str(getattr(args, "runtime", "") or "").strip()
+    binary = str(getattr(args, "binary", "") or "").strip()
+
+    payload: dict[str, Any] = {
+        "node_ip": node_ip,
+        "name": full_name,
+        "confirm": f"start:{node_ip}:{full_name}",
+        "cwd": cwd,
+        "wait_ready": True,
+    }
+    if profile_id:
+        payload["profile_id"] = profile_id
+        if provider:
+            payload["provider"] = provider
+        if runtime:
+            payload["runtime"] = runtime
+    else:
+        payload["provider"] = provider or "shell"
+        payload["runtime"] = runtime or "native-pty"
+    if binary:
+        payload["binary"] = binary
+    if getattr(args, "model", ""):
+        payload["model"] = args.model
+    if getattr(args, "keep_open", False):
+        payload["keep_open"] = True
+    if getattr(args, "shell", ""):
+        payload["shell"] = args.shell
+    if getattr(args, "interactive", False):
+        payload["interactive"] = True
+    if window_label:
+        payload["window"] = window_label
+    env_map = _collect_env_map(getattr(args, "env_vars", []) or [], ctx.env)
+    if env_map:
+        payload["env"] = env_map
+    if cmd_str:
+        payload["role"] = cmd_str[:200]
+        payload["command"] = cmd_str
+    return payload
 
 
 def _collect_env_map(env_specs: Sequence[str], caller_env: Any) -> dict[str, str]:
@@ -346,34 +401,92 @@ def _extract_ids_from_start_response(res: Any) -> tuple[str, str]:
     return session_id, block_id
 
 
+def _extract_start_error(res: Any) -> str:
+    if not isinstance(res, dict):
+        return ""
+    inner = res.get("result") if isinstance(res.get("result"), dict) else {}
+    for cand in (
+        res.get("error"),
+        res.get("refused"),
+        inner.get("error"),
+        inner.get("refused"),
+    ):
+        s = str(cand or "").strip()
+        if s:
+            return s
+    return ""
+
+
 def _await_start_ready(
     ctx: CliContext,
     res: Any,
     *,
     node_ip: str,
     full_name: str,
-    timeout_secs: float = 5.0,
+    timeout_secs: float | None = None,
 ) -> tuple[bool, Any, str, str]:
-    """Wait briefly for an async `/api/kore/start` job to settle and fetch real minted IDs."""
+    """Wait for an async `/api/kore/start` job to settle and fetch real minted IDs.
+
+    Raises `CliError` (exit 1) when the job fails (`state == "failed"` or `ok is False`)
+    or remains `queued`/`running` past the deadline.
+    """
+    if timeout_secs is None:
+        raw_timeout = float(getattr(ctx.opts, "timeout", 15.0) or 15.0)
+        if getattr(ctx.opts, "timeout_explicit", False):
+            eff_timeout = max(0.05, min(raw_timeout, 60.0))
+        else:
+            eff_timeout = min(max(15.0, raw_timeout), 60.0)
+    else:
+        eff_timeout = max(0.05, float(timeout_secs))
+
     cur_res = res
+    timed_out = False
+    final_state = ""
     if isinstance(cur_res, dict):
         state = str(cur_res.get("state") or "").strip().lower()
+        final_state = state
         jid = str(cur_res.get("id") or "").strip()
         if state in ("queued", "running") and jid:
-            deadline = time.monotonic() + max(0.2, float(timeout_secs))
+            deadline = time.monotonic() + eff_timeout
             while time.monotonic() < deadline:
                 j_code, j_doc = ctx.client.request("GET", f"/api/kore/job?id={urllib.parse.quote(jid, safe='')}")
                 if j_code == 404:
                     j_code, j_doc = ctx.client.request("GET", f"/api/kore/jobs/{urllib.parse.quote(jid, safe='')}")
                 if j_code != 200 or not isinstance(j_doc, dict):
                     break
+                cur_res = {**cur_res, **j_doc}
                 j_state = str(j_doc.get("state") or "").strip().lower()
+                final_state = j_state
                 if j_state not in ("queued", "running"):
-                    cur_res = {**cur_res, **j_doc}
                     break
                 time.sleep(0.06)
+            final_state = str(cur_res.get("state") or "").strip().lower()
+            if final_state in ("queued", "running"):
+                timed_out = True
 
-    ok = bool(isinstance(cur_res, dict) and cur_res.get("ok") is not False and str(cur_res.get("state") or "").lower() != "failed")
+    if timed_out:
+        jid_str = str(cur_res.get("id") or "").strip() if isinstance(cur_res, dict) else ""
+        detail = _extract_start_error(cur_res)
+        msg = (
+            f"start timed out after {eff_timeout:.1f}s while job "
+            f"{jid_str or full_name!r} was still {final_state}"
+        )
+        if detail:
+            msg = f"{msg}: {detail}"
+        raise CliError(msg, code=EXIT_ERR, payload=cur_res if isinstance(cur_res, dict) else None)
+
+    inner_res = cur_res.get("result") if isinstance(cur_res, dict) and isinstance(cur_res.get("result"), dict) else {}
+    failed = (
+        not isinstance(cur_res, dict)
+        or cur_res.get("ok") is False
+        or str(cur_res.get("state") or "").strip().lower() == "failed"
+        or inner_res.get("ok") is False
+    )
+    if failed:
+        detail = _extract_start_error(cur_res) or f"start failed for {full_name}"
+        raise CliError(detail, code=EXIT_ERR, payload=cur_res if isinstance(cur_res, dict) else None)
+
+    ok = True
     session_id, block_id = _extract_ids_from_start_response(cur_res)
 
     if ok and (not session_id or not block_id):
@@ -417,41 +530,29 @@ def cmd_new(argv: Sequence[str], ctx: CliContext) -> int:
     full = full_session_name(raw_name)
     cwd = _resolve_launch_cwd(args.cwd, ctx=ctx, node_ip=node_ip, explicit_node=args.node)
 
-    payload: dict[str, Any] = {
-        "node_ip": node_ip,
-        "name": full,
-        "confirm": f"start:{node_ip}:{full}",
-        "cwd": cwd,
-        "provider": args.provider,
-        "runtime": args.runtime,
-        "wait_ready": True,
-    }
-    if args.model:
-        payload["model"] = args.model
-    if args.keep_open:
-        payload["keep_open"] = True
-    if args.shell:
-        payload["shell"] = args.shell
-    if args.interactive:
-        payload["interactive"] = True
-    if args.window_label:
-        payload["window"] = args.window_label
-    env_map = _collect_env_map(args.env_vars, ctx.env)
-    if env_map:
-        payload["env"] = env_map
-    if cmd_str:
-        payload["role"] = cmd_str[:200]
-        payload["command"] = cmd_str
+    payload = _build_start_payload(
+        args,
+        ctx,
+        node_ip=node_ip,
+        full_name=full,
+        cwd=cwd,
+        cmd_str=cmd_str,
+        window_label=args.window_label,
+    )
 
     code, res = ctx.client.request("POST", "/api/kore/start", body=payload, check=True)
     ok = bool(code in (200, 202) and isinstance(res, dict) and res.get("ok") is not False)
     skey = f"{node_ip}/{full}"
     session_id = ""
     block_id = ""
+    eff_provider = str(args.provider or "").strip() or (str(res.get("provider") or "").strip() if isinstance(res, dict) else "") or "shell"
+    eff_runtime = str(args.runtime or "").strip() or (str(res.get("runtime") or "").strip() if isinstance(res, dict) else "") or "native-pty"
     if ok:
         ok, res, session_id, block_id = _await_start_ready(ctx, res, node_ip=node_ip, full_name=full)
+        eff_provider = str(args.provider or "").strip() or (str(res.get("provider") or "").strip() if isinstance(res, dict) else "") or eff_provider
+        eff_runtime = str(args.runtime or "").strip() or (str(res.get("runtime") or "").strip() if isinstance(res, dict) else "") or eff_runtime
         if ok:
-            tab_kind = "chat" if args.runtime == "structured" else "terminal"
+            tab_kind = "chat" if eff_runtime == "structured" else "terminal"
             l_code, l_res = ctx.client.request(
                 "POST",
                 "/api/kore/layout/op",
@@ -470,8 +571,8 @@ def cmd_new(argv: Sequence[str], ctx: CliContext) -> int:
                         "block_id": block_id,
                         "session_id": session_id,
                         "entity_id": session_id,
-                        "provider": args.provider,
-                        "runtime": args.runtime,
+                        "provider": eff_provider,
+                        "runtime": eff_runtime,
                         "cwd": cwd,
                     },
                 },
@@ -490,8 +591,8 @@ def cmd_new(argv: Sequence[str], ctx: CliContext) -> int:
         "node_ip": node_ip,
         "name": full,
         "cwd": cwd,
-        "provider": args.provider,
-        "runtime": args.runtime,
+        "provider": eff_provider,
+        "runtime": eff_runtime,
         "command": cmd_str,
         "response": res,
     }
@@ -687,29 +788,14 @@ def _cmd_run_or_split(argv: Sequence[str], ctx: CliContext, *, is_split: bool) -
     full = full_session_name(raw_name)
     cwd = _resolve_launch_cwd(args.cwd, ctx=ctx, node_ip=node_ip, explicit_node=args.node)
 
-    payload: dict[str, Any] = {
-        "node_ip": node_ip,
-        "name": full,
-        "confirm": f"start:{node_ip}:{full}",
-        "cwd": cwd,
-        "provider": args.provider,
-        "runtime": args.runtime,
-        "wait_ready": True,
-    }
-    if args.model:
-        payload["model"] = args.model
-    if args.keep_open:
-        payload["keep_open"] = True
-    if args.shell:
-        payload["shell"] = args.shell
-    if args.interactive:
-        payload["interactive"] = True
-    env_map = _collect_env_map(args.env_vars, ctx.env)
-    if env_map:
-        payload["env"] = env_map
-    if cmd_str:
-        payload["role"] = cmd_str[:200]
-        payload["command"] = cmd_str
+    payload = _build_start_payload(
+        args,
+        ctx,
+        node_ip=node_ip,
+        full_name=full,
+        cwd=cwd,
+        cmd_str=cmd_str,
+    )
 
     code, res = ctx.client.request("POST", "/api/kore/start", body=payload, check=True)
     ok = bool(code in (200, 202) and isinstance(res, dict) and res.get("ok") is not False)
@@ -717,8 +803,12 @@ def _cmd_run_or_split(argv: Sequence[str], ctx: CliContext, *, is_split: bool) -
 
     entity_id = ""
     block_id = ""
+    eff_provider = str(args.provider or "").strip() or (str(res.get("provider") or "").strip() if isinstance(res, dict) else "") or "shell"
+    eff_runtime = str(args.runtime or "").strip() or (str(res.get("runtime") or "").strip() if isinstance(res, dict) else "") or "native-pty"
     if ok:
         ok, res, entity_id, block_id = _await_start_ready(ctx, res, node_ip=node_ip, full_name=full)
+        eff_provider = str(args.provider or "").strip() or (str(res.get("provider") or "").strip() if isinstance(res, dict) else "") or eff_provider
+        eff_runtime = str(args.runtime or "").strip() or (str(res.get("runtime") or "").strip() if isinstance(res, dict) else "") or eff_runtime
 
     layout_res: Any = None
     if ok and args.split_dir:
@@ -732,7 +822,7 @@ def _cmd_run_or_split(argv: Sequence[str], ctx: CliContext, *, is_split: bool) -
             "ratio": int(args.ratio),
             "focus": bool(args.focus),
             "tab": {
-                "kind": "chat" if args.runtime == "structured" else "terminal",
+                "kind": "chat" if eff_runtime == "structured" else "terminal",
                 "session_key": skey,
                 "node_ip": node_ip,
                 "name": full,
@@ -740,8 +830,8 @@ def _cmd_run_or_split(argv: Sequence[str], ctx: CliContext, *, is_split: bool) -
                 "block_id": block_id,
                 "session_id": entity_id,
                 "entity_id": entity_id,
-                "provider": args.provider,
-                "runtime": args.runtime,
+                "provider": eff_provider,
+                "runtime": eff_runtime,
                 "cwd": cwd,
             },
         }

@@ -21,7 +21,7 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Callable, Protocol, Sequence
+from typing import Any, Callable, Optional, Protocol, Sequence
 
 from kore.chat.transcript import (
     _is_safe_session_id,
@@ -118,6 +118,9 @@ CONFIDENCE_RANK_HOOK_PID_VERIFIED = 35
 CONFIDENCE_RANK_HOOK = 25
 CONFIDENCE_RANK_CORRELATED_SCREEN = 20
 CONFIDENCE_RANK_CORRELATED_SINGLE = 10
+
+_NON_SHELL_PROVIDERS = frozenset({"claude", "codex", "agy", "acp"})
+_LAST_KNOWN_MAX = 512
 
 
 # ------------------------------------------------------------------ ExclusiveClaimTable
@@ -431,7 +434,7 @@ class TitleGenerator(Protocol):
     ) -> str | None: ...
 
 
-TitleGeneratorFn = Callable[..., str | None]
+TitleGeneratorFn = Callable[..., Optional[str]]
 
 _TITLE_GEN_LOCK = threading.Lock()
 _TITLE_GENERATOR: TitleGenerator | TitleGeneratorFn | None = None
@@ -805,6 +808,134 @@ class SessionBinder:
     ) -> None:
         self.registry = registry or get_default_registry()
         self.claims = claims or ExclusiveClaimTable()
+        self._last_known_lock = threading.Lock()
+        self._last_known: OrderedDict[str, dict[str, Any]] = OrderedDict()
+
+    def _normalize_non_shell_provider(self, raw: str) -> str:
+        val = str(raw or "").strip()
+        if not val:
+            return ""
+        resolved = self.registry.resolve_id(val) or val.lower()
+        return resolved if resolved in _NON_SHELL_PROVIDERS else ""
+
+    def seed_last_known(
+        self,
+        entity_id: str,
+        *,
+        session: str = "",
+        runtime: str = "",
+        provider: str = "",
+        bound_session_id: str = "",
+        bound_transcript_path: str = "",
+        binding_confidence: str = "",
+        binding_source: str = "",
+        binding_verified: bool = False,
+        first_prompt: str = "",
+        native_title: str = "",
+        generated_title: str = "",
+        title_source: str = "",
+        agent_pid: int = 0,
+    ) -> None:
+        """Seed last-known non-shell provider & verified binding for post-exit preservation."""
+        prov = self._normalize_non_shell_provider(provider)
+        if not prov:
+            return
+        ekey = str(entity_id or "").strip() or (f"{runtime}:{session}" if runtime and session else session)
+        if not ekey:
+            return
+        with self._last_known_lock:
+            prev = self._last_known.get(ekey)
+            same_prov = prev is not None and prev.get("detected_provider") == prov
+            if same_prov and prev is not None and not bound_session_id and not bound_transcript_path:
+                # Never overwrite an already-verified binding of the same provider with empty fields.
+                self._last_known.move_to_end(ekey)
+                return
+            rec = {
+                "entity_id": ekey,
+                "session": str(session or (prev.get("session") if prev else "") or ""),
+                "runtime": str(runtime or (prev.get("runtime") if prev else "") or ""),
+                "detected_provider": prov,
+                "bound_session_id": str(bound_session_id or ""),
+                "bound_transcript_path": str(bound_transcript_path or ""),
+                "binding_confidence": str(binding_confidence or "none"),
+                "binding_source": str(binding_source or ("preserved_post_exit" if bound_transcript_path else "declared_provider")),
+                "binding_verified": bool(binding_verified),
+                "first_prompt": str(first_prompt or ""),
+                "native_title": str(native_title or ""),
+                "generated_title": str(generated_title or ""),
+                "title_source": str(title_source or "cwd"),
+                "agent_pid": int(agent_pid or 0),
+                "updated_at": time.time(),
+            }
+            self._last_known[ekey] = rec
+            self._last_known.move_to_end(ekey)
+            while len(self._last_known) > _LAST_KNOWN_MAX:
+                self._last_known.popitem(last=False)
+
+    def last_known_for(
+        self,
+        entity_id: str = "",
+        *,
+        session: str = "",
+        runtime: str = "",
+    ) -> dict[str, Any] | None:
+        """Look up last-known non-shell provider & verified binding for a terminal entity."""
+        with self._last_known_lock:
+            keys_to_try: list[str] = []
+            if entity_id and entity_id.strip():
+                keys_to_try.append(entity_id.strip())
+            if runtime and session:
+                keys_to_try.append(f"{runtime}:{session}")
+            if session:
+                keys_to_try.append(session)
+            for k in keys_to_try:
+                hit = self._last_known.get(k)
+                if hit is not None:
+                    return dict(hit)
+            if session:
+                for rec in reversed(self._last_known.values()):
+                    if rec.get("session") == session and (not runtime or rec.get("runtime") == runtime):
+                        return dict(rec)
+        return None
+
+    def _record_last_known(self, ekey: str, info: BoundTerminalInfo) -> None:
+        prov = self._normalize_non_shell_provider(info.detected_provider)
+        if not prov:
+            return
+        with self._last_known_lock:
+            prev = self._last_known.get(ekey)
+            same_prov = prev is not None and prev.get("detected_provider") == prov
+            has_new_binding = bool(info.bound_session_id or info.bound_transcript_path)
+            if same_prov and prev is not None and not has_new_binding and (prev.get("bound_session_id") or prev.get("bound_transcript_path")):
+                # Keep previously verified binding on same provider if this pass had no new binding.
+                rec = dict(prev)
+                rec["session"] = info.session
+                rec["runtime"] = info.runtime
+                if info.agent_pid:
+                    rec["agent_pid"] = info.agent_pid
+                rec["updated_at"] = time.time()
+            else:
+                rec = {
+                    "entity_id": ekey,
+                    "session": info.session,
+                    "runtime": info.runtime,
+                    "detected_provider": prov,
+                    "bound_session_id": info.bound_session_id,
+                    "bound_transcript_path": info.bound_transcript_path,
+                    "binding_confidence": info.binding_confidence,
+                    "binding_source": info.binding_source,
+                    "binding_verified": info.binding_verified,
+                    "first_prompt": info.first_prompt,
+                    "native_title": info.native_title,
+                    "generated_title": info.generated_title,
+                    "title_source": info.title_source,
+                    "agent_pid": info.agent_pid,
+                    "updated_at": time.time(),
+                }
+            self._last_known[ekey] = rec
+            self._last_known.move_to_end(ekey)
+            while len(self._last_known) > _LAST_KNOWN_MAX:
+                self._last_known.popitem(last=False)
 
     @staticmethod
     def _entity_key(snap: TerminalProcessSnapshot) -> str:
@@ -1083,12 +1214,14 @@ class SessionBinder:
         profiles: Sequence[dict[str, Any]] | None = None,
         use_title_generator: bool = False,
         full_universe: bool = True,
+        declared_providers: dict[str, str] | None = None,
     ) -> dict[str, BoundTerminalInfo]:
         """Resolve all live terminals on a node in 2 deterministic passes with zero cross-binding."""
         hooks_map = hooks or {}
         screens_map = screen_texts or {}
         user_titles_map = user_titles or {}
         llm_titles_map = llm_titles or {}
+        decl_map = declared_providers or {}
         ext_claimed = {
             os.path.realpath(os.path.expanduser(p)) if os.path.isabs(p) else p
             for p in (external_claimed or ())
@@ -1435,6 +1568,76 @@ class SessionBinder:
 
             if detected == "shell":
                 u_title = user_titles_map.get(ekey) or user_titles_map.get(snap.session) or ""
+                prev_known = self.last_known_for(ekey, session=snap.session, runtime=snap.runtime)
+                raw_decl = (
+                    decl_map.get(ekey)
+                    or decl_map.get(f"{snap.runtime}:{snap.session}")
+                    or decl_map.get(snap.session)
+                    or ""
+                )
+                decl_prov = self._normalize_non_shell_provider(raw_decl)
+                prev_prov = (
+                    self._normalize_non_shell_provider(str(prev_known.get("detected_provider") or ""))
+                    if prev_known
+                    else ""
+                )
+                preserved_prov = prev_prov or decl_prov
+                if preserved_prov:
+                    # Preserve last non-shell provider & last verified binding across transient
+                    # subprocesses (e.g. npm/node) or post-exit return to bash so chat history stays readable.
+                    p_sid = ""
+                    p_tp = ""
+                    p_conf = "none"
+                    p_src = "preserved_provider" if prev_prov else "declared_provider"
+                    p_ver = False
+                    p_fp = ""
+                    p_nt = ""
+                    if prev_known and prev_prov == preserved_prov:
+                        cand_sid = str(prev_known.get("bound_session_id") or "")
+                        cand_tp = str(prev_known.get("bound_transcript_path") or "")
+                        tkey = ExclusiveClaimTable.make_key(preserved_prov, cand_sid, cand_tp)
+                        owner = self.claims.owner_of(tkey) if tkey else None
+                        tp_ok = (not cand_tp) or os.path.isfile(cand_tp)
+                        if (cand_sid or cand_tp) and tp_ok and (owner is None or owner.entity_id == ekey):
+                            p_sid = cand_sid
+                            p_tp = cand_tp
+                            p_conf = str(prev_known.get("binding_confidence") or "none")
+                            p_src = str(prev_known.get("binding_source") or "preserved_post_exit")
+                            p_ver = bool(prev_known.get("binding_verified", False))
+                            p_fp = str(prev_known.get("first_prompt") or "")
+                            p_nt = str(prev_known.get("native_title") or "")
+                    gen_title, title_src = resolve_display_title(
+                        user_title=u_title,
+                        native_title=p_nt,
+                        first_prompt=p_fp,
+                        cwd=snap.live_cwd,
+                        session_name=snap.session,
+                    )
+                    results[ekey] = BoundTerminalInfo(
+                        session=snap.session,
+                        entity_id=ekey,
+                        runtime=snap.runtime,
+                        live_cwd=snap.live_cwd,
+                        fg_pid=m["fg_pid"],
+                        fg_process=m["fg_process"],
+                        detected_provider=preserved_prov,
+                        agent_pid=0,
+                        agent_start_ticks=0,
+                        bound_session_id=p_sid,
+                        bound_transcript_path=p_tp,
+                        binding_confidence=p_conf,
+                        binding_source=p_src,
+                        binding_verified=p_ver,
+                        first_prompt=p_fp,
+                        generated_title=gen_title,
+                        title_source=title_src,
+                        pane_id=snap.pane_id,
+                        has_transcript=bool(p_tp),
+                        chat_capable=True,
+                        native_title=p_nt,
+                        state="idle",
+                    )
+                    continue
                 gen_title, title_src = resolve_display_title(
                     user_title=u_title,
                     cwd=snap.live_cwd,
@@ -1472,6 +1675,29 @@ class SessionBinder:
             src = hit.source if hit else "unbound"
             verified = hit.verified if hit else False
             apid = (hit.agent_pid if hit and hit.agent_pid else (m["agent_pids"][0] if m["agent_pids"] else 0))
+            if hit is None and apid:
+                prev_same = self.last_known_for(ekey, session=snap.session, runtime=snap.runtime)
+                if (
+                    prev_same
+                    and prev_same.get("detected_provider") == detected
+                    and int(prev_same.get("agent_pid") or 0) == apid
+                ):
+                    cand_sid = str(prev_same.get("bound_session_id") or "")
+                    cand_tp = str(prev_same.get("bound_transcript_path") or "")
+                    tkey = ExclusiveClaimTable.make_key(detected, cand_sid, cand_tp)
+                    owner = self.claims.owner_of(tkey) if tkey else None
+                    tp_ok = (not cand_tp) or os.path.isfile(cand_tp)
+                    if (
+                        (cand_sid or cand_tp)
+                        and tp_ok
+                        and (owner is None or owner.entity_id == ekey)
+                        and (not tkey or tkey not in ext_claimed)
+                    ):
+                        bound_sid = cand_sid
+                        bound_tp = cand_tp
+                        conf = str(prev_same.get("binding_confidence") or "none")
+                        src = str(prev_same.get("binding_source") or "preserved_post_exit")
+                        verified = bool(prev_same.get("binding_verified", False))
             aticks = (
                 hit.agent_start_ticks
                 if hit and hit.agent_start_ticks
@@ -1524,7 +1750,7 @@ class SessionBinder:
                 m["hook"], m["hook_ok"], hit
             )
 
-            results[ekey] = BoundTerminalInfo(
+            info_obj = BoundTerminalInfo(
                 session=snap.session,
                 entity_id=ekey,
                 runtime=snap.runtime,
@@ -1550,6 +1776,8 @@ class SessionBinder:
                 state_since=state_since,
                 state_detail=state_detail,
             )
+            self._record_last_known(ekey, info_obj)
+            results[ekey] = info_obj
 
         return results
 

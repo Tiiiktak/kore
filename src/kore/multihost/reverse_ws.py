@@ -1372,6 +1372,14 @@ class _ClientTunnel:
             pass
 
 
+def _default_agent_version() -> str:
+    try:
+        from kore import __version__ as _ver  # noqa: PLC0415
+        return str(_ver or "0.8.1")
+    except Exception:  # noqa: BLE001
+        return "0.8.1"
+
+
 class ReverseAgentClient:
     """Pure-stdlib outbound RFC 6455 WS client connecting a NAT/firewalled node to `/ws/agent`."""
 
@@ -1382,7 +1390,7 @@ class ReverseAgentClient:
         token: str,
         node_ip: str,
         hostname: str = "",
-        version: str = "0.9.0",
+        version: str | None = None,
         server_id: str = "",
         sessions_fn: Callable[[], list[str]] | None = None,
         rpc_handler: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
@@ -1397,7 +1405,7 @@ class ReverseAgentClient:
         self.token = token
         self.node_ip = node_ip
         self.hostname = hostname or socket.gethostname()
-        self.version = version
+        self.version = str(version) if version is not None else _default_agent_version()
         self.server_id = server_id
         self._sessions_fn = sessions_fn or (lambda: [])
         self._rpc_handler = rpc_handler

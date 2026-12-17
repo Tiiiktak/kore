@@ -927,7 +927,18 @@ def discover_wb_token() -> str:
     explicit = (os.environ.get("KORE_WB_TOKEN") or "").strip()
     if explicit:
         return explicit
-    tok_file = os.environ.get("WB_TOKEN_FILE") or os.path.join(_state_home(), "wb.token")
+    rf_tok = str(read_local_runfile().get("token_file") or "").strip()
+    if rf_tok:
+        try:
+            with open(os.path.expanduser(rf_tok), encoding="utf-8") as fh:
+                tok = fh.read().strip()
+            if tok:
+                return tok
+        except OSError:
+            pass
+    tok_file = os.path.expanduser(
+        os.environ.get("WB_TOKEN_FILE") or os.path.join(_state_home(), "wb.token")
+    )
     try:
         with open(tok_file, encoding="utf-8") as fh:
             return fh.read().strip()

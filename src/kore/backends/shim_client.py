@@ -1034,6 +1034,96 @@ def attach_shim(
         raise
 
 
+def _systemd_user_bus_available(env: dict[str, str] | None = None) -> bool:
+    """Return True only when Linux ``systemd-run --user`` has a reachable user D-Bus session."""
+    if not sys.platform.startswith("linux"):
+        return False
+    if not shutil.which("systemd-run"):
+        return False
+    bus_env = (env or {}).get("DBUS_SESSION_BUS_ADDRESS") or os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
+    if str(bus_env).strip():
+        return True
+    try:
+        return os.path.exists(f"/run/user/{os.getuid()}/bus")
+    except (AttributeError, OSError):
+        return False
+
+
+def _launch_shim_and_read_handshake(
+    cmd: list[str],
+    env: dict[str, str],
+    timeout_s: float = 5.0,
+) -> tuple[int, bytes, str]:
+    """Spawn *cmd* detached (posix_spawn-safe) and read its single-line JSON readiness handshake."""
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        start_new_session=True,
+        close_fds=True,
+    )
+    assert proc.stdout is not None
+    ready_line = b""
+    deadline = time.monotonic() + timeout_s
+    fd_out = proc.stdout.fileno()
+    try:
+        while time.monotonic() < deadline:
+            rem = max(0.05, deadline - time.monotonic())
+            r, _, _ = select.select([fd_out], [], [], min(0.25, rem))
+            if r:
+                chunk = os.read(fd_out, 4096)
+                if not chunk:
+                    break
+                ready_line += chunk
+                if b"\n" in ready_line:
+                    break
+            elif proc.poll() is not None:
+                break
+    finally:
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+
+    err_txt = ""
+    if b"\n" not in ready_line:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:  # noqa: BLE001
+            pass
+        if proc.stderr is not None:
+            try:
+                fd_err = proc.stderr.fileno()
+                r, _, _ = select.select([fd_err], [], [], 0.05)
+                if r:
+                    err_txt = os.read(fd_err, 2048).decode("utf-8", errors="replace")
+            except OSError:
+                pass
+            finally:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
+        return proc.pid, ready_line, err_txt
+
+    try:
+        if proc.stderr is not None:
+            proc.stderr.close()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=1.0)
+    except Exception:  # noqa: BLE001
+        pass
+    return proc.pid, ready_line, err_txt
+
+
 def spawn_shim(
     *,
     shims_dir: str,
@@ -1082,77 +1172,37 @@ def spawn_shim(
         "--",
         *argv,
     ]
-    if use_systemd_scope and shutil.which("systemd-run"):
+    direct_cmd = shim_cmd
+    scoped_cmd: list[str] | None = None
+    if use_systemd_scope and _systemd_user_bus_available(env):
         unit = systemd_unit or f"kore-shim-{hashlib.sha256(session_name.encode()).hexdigest()[:10]}"
-        shim_cmd = ["systemd-run", "--user", "--scope", "--quiet", f"--unit={unit}", "--", *shim_cmd]
+        scoped_cmd = ["systemd-run", "--user", "--scope", "--quiet", f"--unit={unit}", "--", *direct_cmd]
 
     # Spawn without preexec_fn (posix_spawn-safe inside multi-threaded PtyDaemon!)
-    proc = subprocess.Popen(
-        shim_cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=env,
-        start_new_session=True,
-        close_fds=True,
-    )
-    assert proc.stdout is not None
+    proc_pid = 0
     ready_line = b""
-    deadline = time.monotonic() + 5.0
-    fd_out = proc.stdout.fileno()
-    try:
-        while time.monotonic() < deadline:
-            rem = max(0.05, deadline - time.monotonic())
-            r, _, _ = select.select([fd_out], [], [], min(0.25, rem))
-            if r:
-                chunk = os.read(fd_out, 4096)
-                if not chunk:
-                    break
-                ready_line += chunk
-                if b"\n" in ready_line:
-                    break
-            elif proc.poll() is not None:
-                break
-    finally:
+    err_txt = ""
+    if scoped_cmd is not None:
         try:
-            proc.stdout.close()
-        except OSError:
-            pass
-
-    if b"\n" not in ready_line:
-        try:
-            proc.kill()
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=1.0)
-        except Exception:  # noqa: BLE001
-            pass
-        err_txt = ""
-        if proc.stderr is not None:
+            proc_pid, ready_line, err_txt = _launch_shim_and_read_handshake(scoped_cmd, env)
+        except OSError as exc:
+            err_txt = str(exc)
+            ready_line = b""
+        if b"\n" not in ready_line:
+            # Fall back cleanly to un-scoped launch when systemd-run fails on headless/container hosts.
+            kill_shim_socket(sock_path, grace_ms=100)
             try:
-                fd_err = proc.stderr.fileno()
-                r, _, _ = select.select([fd_err], [], [], 0.05)
-                if r:
-                    err_txt = os.read(fd_err, 2048).decode("utf-8", errors="replace")
+                if os.path.exists(sock_path):
+                    os.unlink(sock_path)
             except OSError:
                 pass
-            finally:
-                try:
-                    proc.stderr.close()
-                except OSError:
-                    pass
-        raise RuntimeError(f"kore-pty-shim failed to start: {err_txt or ready_line!r}")
+            scoped_cmd = None
 
-    try:
-        if proc.stderr is not None:
-            proc.stderr.close()
-    except OSError:
-        pass
-    try:
-        proc.wait(timeout=1.0)
-    except Exception:  # noqa: BLE001
-        pass
+    if scoped_cmd is None:
+        proc_pid, ready_line, err_txt = _launch_shim_and_read_handshake(direct_cmd, env)
+
+    if b"\n" not in ready_line:
+        raise RuntimeError(f"kore-pty-shim failed to start: {err_txt or ready_line!r}")
 
     first_line = ready_line.split(b"\n", 1)[0].decode("utf-8", errors="replace")
     try:
@@ -1169,7 +1219,7 @@ def spawn_shim(
     except Exception:
         kill_shim_socket(sock_path, grace_ms=100)
         raise
-    ack["shim_pid"] = int(ready_info.get("shim_pid") or ack.get("shim_pid") or proc.pid)
+    ack["shim_pid"] = int(ready_info.get("shim_pid") or ack.get("shim_pid") or proc_pid)
     ack["child_pid"] = int(ready_info.get("child_pid") or ack.get("child_pid") or 0)
     ack["child_start_ticks"] = int(ready_info.get("child_start_ticks") or ack.get("child_start_ticks") or 0)
     ack["sock_path"] = sock_path
@@ -1406,7 +1456,7 @@ def _run_python_fallback_shim(argv: list[str]) -> int:
             return pid
 
         def _signal_child(sig_num: int, to_pg: bool) -> None:
-            if pid <= 1 or not (0 < sig_num < 64):
+            if not child_alive or pid <= 1 or not (0 < sig_num < 64):
                 return
             if to_pg:
                 fg = _fg_pgid()

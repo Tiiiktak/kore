@@ -563,7 +563,7 @@ def _sanitize_agent_profiles(raw: object) -> list[dict]:
             for k, v in list(raw_env.items())[:32]:
                 ks = str(k).strip()
                 vs = str(v)
-                if re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$", ks) and len(vs) <= 1024 and not any(
+                if re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$", ks) and len(vs) <= 8192 and not any(
                     c in vs for c in "\x00\r\n"
                 ):
                     env[ks] = vs
@@ -4742,12 +4742,98 @@ def _call_supported(fn, *args, **kwargs):
     return fn(*args, **filtered)
 
 
-def _trigger_roster_broadcast(*, delay_s: float = 0.0, force: bool = True) -> None:
+def _resolve_start_profile_defaults(params: dict) -> dict:
+    """Hydrate start launch defaults from `agent_profiles` when `profile_id` is supplied.
+
+    Explicit non-empty fields in *params* always take precedence over profile defaults.
+    Profile `env` entries are merged underneath caller-provided `env`.
+    """
+    out = dict(params) if isinstance(params, dict) else {}
+    pid = str(out.get("profile_id") or "").strip()
+    if not pid:
+        return out
+    try:
+        profiles = _config_load().get("agent_profiles") or []
+    except Exception:  # noqa: BLE001
+        profiles = []
+    if not isinstance(profiles, list):
+        return out
+    matched: dict | None = None
+    pid_low = pid.lower()
+    for item in profiles:
+        if not isinstance(item, dict):
+            continue
+        item_id = str(item.get("id") or "").strip()
+        if item_id == pid:
+            matched = item
+            break
+        if matched is None and item_id.lower() == pid_low:
+            matched = item
+    if matched is None:
+        return out
+
+    if not str(out.get("provider") or "").strip():
+        drv = str(matched.get("driver") or "").strip()
+        if drv:
+            out["provider"] = drv
+    if not str(out.get("binary") or "").strip():
+        b = str(matched.get("binary") or "").strip()
+        if b:
+            out["binary"] = b
+    if not out.get("extra_args"):
+        p_args = matched.get("args")
+        if isinstance(p_args, list) and p_args:
+            out["extra_args"] = list(p_args)
+    p_env = matched.get("env")
+    if isinstance(p_env, dict) and p_env:
+        caller_env = out.get("env") if isinstance(out.get("env"), dict) else {}
+        out["env"] = {**p_env, **caller_env}
+    if not str(out.get("runtime") or "").strip():
+        rt = str(matched.get("default_runtime") or "").strip()
+        if rt:
+            out["runtime"] = rt
+    if not str(out.get("view") or "").strip():
+        vw = str(matched.get("default_view") or "").strip()
+        if vw:
+            out["view"] = vw
+    return out
+
+
+def _invalidate_koreops_roster_cache() -> None:
+    """Invalidate BOTH `scan='cluster'` and `scan='registry'` roster caches in `koreops`."""
+    inv = getattr(koreops, "invalidate_roster_cache", None)
+    if callable(inv):
+        try:
+            inv()
+        except Exception:  # noqa: BLE001
+            pass
+    cache = getattr(koreops, "_roster_cache", None)
+    lock = getattr(koreops, "_roster_lock", None)
+    if isinstance(cache, dict):
+        if lock is not None:
+            try:
+                with lock:
+                    cache.clear()
+                return
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            cache.clear()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _trigger_roster_broadcast(*, delay_s: float = 0.0, force: bool = True, invalidate: bool = True) -> None:
     """Schedule a non-blocking cluster roster refresh and force-broadcast via BROKER."""
+    if invalidate:
+        _invalidate_koreops_roster_cache()
+
     def _run() -> None:
         if delay_s > 0:
             time.sleep(delay_s)
         try:
+            if invalidate:
+                _invalidate_koreops_roster_cache()
             r = _build_roster_snapshot(scan="cluster", force=force)
             if r.get("ok") is not False:
                 BROKER.publish_roster(r, force=True)
@@ -4759,6 +4845,51 @@ def _trigger_roster_broadcast(*, delay_s: float = 0.0, force: bool = True) -> No
         name="wb-roster-bcast",
         daemon=True,
     ).start()
+
+
+def _schedule_post_job_roster_refresh(job_res: Any, *, verb: str = "") -> None:
+    """Invalidate roster caches and broadcast fresh roster AFTER a lifecycle job completes.
+
+    For already-settled jobs (e.g. `wait_ready=True`), invalidates synchronously before
+    the HTTP response is sent and triggers an immediate broadcast.
+    For async jobs still `queued`/`running`, watches `koreops.job(id)` until completion,
+    then invalidates both `cluster` and `registry` caches and fires `_trigger_roster_broadcast`.
+    """
+    _invalidate_koreops_roster_cache()
+    if isinstance(job_res, dict):
+        state = str(job_res.get("state") or "").strip().lower()
+        jid = str(job_res.get("id") or "").strip()
+        if state in ("queued", "running") and jid:
+            def _watch() -> None:
+                deadline = time.monotonic() + 90.0
+                settled: dict | None = None
+                while time.monotonic() < deadline:
+                    try:
+                        cur = koreops.job(jid)
+                    except Exception:  # noqa: BLE001
+                        cur = None
+                    if cur is None:
+                        break
+                    cur_state = str(cur.get("state") or "").strip().lower()
+                    if cur_state not in ("queued", "running"):
+                        settled = cur
+                        break
+                    time.sleep(0.1)
+                _invalidate_koreops_roster_cache()
+                if verb == "start" and isinstance(settled, dict) and settled.get("ok") is not False and settled.get("state") == "done":
+                    try:
+                        _upsert_session_into_roster_cache({**job_res, **settled})
+                    except Exception:  # noqa: BLE001
+                        pass
+                _trigger_roster_broadcast(delay_s=0.0, force=True, invalidate=True)
+
+            threading.Thread(
+                target=_watch,
+                name=f"wb-job-roster-{verb or 'op'}",
+                daemon=True,
+            ).start()
+            return
+    _trigger_roster_broadcast(delay_s=0.0, force=True, invalidate=True)
 
 
 def _chat_agent_fallback(node_ip: str, name: str, op: str, params: dict, *, who: str) -> dict:
@@ -5875,7 +6006,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # how many pane feeds are open. Serialized so concurrent browser polls collapse
             # into one roster refresh instead of each paying its own node round trips.
             with _state_lock:
-                roster = _build_roster_snapshot(scan=one("scan", "registry"), force=one("force") == "1")
+                roster = _build_roster_snapshot(
+                    scan=one("scan", "registry"),
+                    force=one("force") == "1" or one("fresh") == "1",
+                )
             with _stream_mu:
                 streams = {"open": _streams_open, "max": MAX_STREAMS}
             prefix = getattr(state_mod.bridge(), "TMUX_PREFIX", "kore-")
@@ -5969,8 +6103,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 }
             self._json(200, {"ok": True, "policy": koreops.policy(), "device_policy": dpol_dict})
         elif path == "/api/kore/roster":
-            r = _build_roster_snapshot(scan=one("scan", "registry"), force=one("force") == "1")
-            if one("force") == "1" and r.get("ok") is not False:
+            force_roster = one("force") == "1" or one("fresh") == "1"
+            r = _build_roster_snapshot(scan=one("scan", "registry"), force=force_roster)
+            if force_roster and r.get("ok") is not False:
                 BROKER.publish_roster(r, force=True)
             self._json(200, r)
         elif path == "/api/kore/unmanaged":
@@ -9791,11 +9926,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     auto_named = True
                 if not str(body.get("cwd") or "").strip():
                     body = {**body, "cwd": "~"}
-                if auto_named:
-                    if not str(body.get("runtime") or "").strip():
-                        body = {**body, "runtime": "native-pty"}
-                    if not str(body.get("provider") or "").strip():
-                        body = {**body, "provider": "shell"}
 
             got_confirm = str(body.get("confirm") or "")
             want = f"{verb}:{node_ip}:{koreops.full_name(name) if name else ''}"
@@ -9904,6 +10034,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if res.get("ok"):
                     _trigger_roster_broadcast(delay_s=0.0, force=True)
                 return
+            if verb == "start":
+                params = _resolve_start_profile_defaults(params)
+                if auto_named:
+                    if not str(params.get("runtime") or "").strip():
+                        params["runtime"] = "native-pty"
+                    if not str(params.get("provider") or "").strip():
+                        params["provider"] = "shell"
+                if (
+                    str(params.get("runtime") or "").strip().lower() == "structured"
+                    and str(params.get("provider") or "").strip().lower() == "shell"
+                ):
+                    self._json(
+                        400,
+                        {"ok": False, "error": "structured runtime is not supported for shell; use native-pty or tmux"},
+                    )
+                    return
             wait_ready = bool(body.get("wait_ready", False)) if verb in ("start", "stop", "adopt") else False
             default_wait_to = 5.0 if verb == "start" else 10.0
             wait_ready_timeout_s = default_wait_to
@@ -10005,8 +10151,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     _orphan_session_tunnels(f"{node_ip}/{full_s}", full_s)
                     _prune_upload_usage(f"{node_ip}/{full_s}", full_s)
             if verb in ("start", "stop", "adopt"):
-                _trigger_roster_broadcast(delay_s=0.0 if wait_ready else 0.35, force=True)
+                _schedule_post_job_roster_refresh(job_res, verb=verb)
             self._json(status_code, job_res)
+        except ValueError as exc:
+            self._json(400, {"ok": False, "error": str(exc)})
         except koreops.KoreOpsError as exc:
             # A refusal is a result: 403 with the reason, never a blank panel.
             self._json(403, {"ok": False, "refused": str(exc)})
@@ -10666,6 +10814,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         provider = str(raw_provider or "").strip()
         _audit("accepted", cwd=cwd, provider=provider, resume_id=resume_id, has_command=False)
+        live_server_url = f"http://{self_ip}:{PORT}" if self_ip else f"http://127.0.0.1:{PORT}"
+        labels_nodes = _labels_load().get("nodes") or {}
+        n_lrec = (
+            labels_nodes.get(node_ip)
+            if isinstance(labels_nodes, dict) and isinstance(labels_nodes.get(node_ip), dict)
+            else {}
+        )
+        node_label = str(
+            n_lrec.get("name")
+            or (socket.gethostname() if node_ip == self_ip else "")
+        ).strip()
         try:
             res = koreops.wake_session(
                 node_ip,
@@ -10673,6 +10832,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 cwd=cwd,
                 provider=provider,
                 resume_id=resume_id,
+                server_url=live_server_url,
+                wb_token=TOKEN,
+                node_label=node_label,
                 who=who,
                 record_audit=False,
             )
@@ -10695,7 +10857,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             error="" if ok else str((res or {}).get("error") or "")[:500] if isinstance(res, dict) else "invalid response",
         )
         if ok:
-            _trigger_roster_broadcast(delay_s=0.0, force=True)
+            _invalidate_koreops_roster_cache()
+            _trigger_roster_broadcast(delay_s=0.0, force=True, invalidate=True)
         self._json(200 if ok else 400, res if isinstance(res, dict) else {"ok": False, "error": "invalid response"})
 
     def _daemon_reload_endpoint(self, raw: bytes) -> None:
@@ -11819,7 +11982,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if act_low in ("session.list", "session.status", "session.rename", "session.start", "session.stop"):
             if act_low == "session.list":
                 scan = str(args.get("scan") or "registry")
-                res = _build_roster_snapshot(scan=scan, force=bool(args.get("force", False)))
+                res = _build_roster_snapshot(scan=scan, force=bool(args.get("force", False) or args.get("fresh", False)))
                 self._json(200, {"ok": True, "scope": "server", "action": action, "performed_by": "server", "result": res})
                 return
             nip, full_nm = self._resolve_session_for_action(session_key=session_key, block_id=block_id, args=args)
@@ -11859,6 +12022,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "sandbox", "profile_id", "origin",
                 })
                 pass_args = {k: v for k, v in args.items() if k in _ALLOWED_SUBMIT_KWARGS}
+                if verb == "start":
+                    pass_args = _resolve_start_profile_defaults(pass_args)
+                    if (
+                        str(pass_args.get("runtime") or "").strip().lower() == "structured"
+                        and str(pass_args.get("provider") or "").strip().lower() == "shell"
+                    ):
+                        self._json(
+                            400,
+                            {"ok": False, "error": "structured runtime is not supported for shell; use native-pty or tmux"},
+                        )
+                        return
                 try:
                     job_res = koreops.submit(verb, nip, full_nm, who=self._who(), **pass_args)
                 except koreops.KoreOpsError as exc:
@@ -11867,7 +12041,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 except (ValueError, TypeError, KeyError) as exc:
                     self._json(400, {"ok": False, "error": str(exc)})
                     return
-                _trigger_roster_broadcast(delay_s=0.35, force=True)
+                _schedule_post_job_roster_refresh(job_res, verb=verb)
                 self._json(200, {"ok": True, "scope": "server", "action": action, "performed_by": "server", "result": job_res})
                 return
 
@@ -13342,12 +13516,30 @@ def _decode_chunked_http(raw: bytes, *, max_bytes: int = WVIEW_MAX) -> bytes:
     return bytes(out)
 
 
-def _publish_reverse_proxy_url(bound_port: int) -> str:
-    """Publish `http://127.0.0.1:<port>` to env and `$KORE_RUNTIME_DIR/reverse_proxy.url` (0600)."""
+def _publish_reverse_proxy_url(bound_port: int, *, bind_host: str = "") -> str:
+    """Publish `http://127.0.0.1:<port>` to env and `$KORE_RUNTIME_DIR/reverse_proxy.url` (0600),
+    and export `KORE_SERVER_URL`, `KORE_SERVER`, and `KORE_WB_TOKEN` into the server process env
+    so child `koreops`/`kore-bridge` workers always have them for tmux & native-pty spawns."""
     if bound_port <= 0:
         return ""
     url = f"http://127.0.0.1:{int(bound_port)}"
     os.environ["KORE_REVERSE_PROXY_URL"] = url
+    host_clean = str(bind_host or "").strip()
+    if host_clean in ("127.0.0.1", "::1", "localhost"):
+        server_url = url
+    else:
+        self_ip = ""
+        try:
+            self_ip = str(state_mod.bridge()._local_node_ip() or "").strip()
+        except Exception:  # noqa: BLE001
+            self_ip = ""
+        server_url = f"http://{self_ip}:{int(bound_port)}" if self_ip else url
+    if not (os.environ.get("KORE_SERVER_URL") or "").strip():
+        os.environ["KORE_SERVER_URL"] = server_url
+    if not (os.environ.get("KORE_SERVER") or "").strip():
+        os.environ["KORE_SERVER"] = os.environ["KORE_SERVER_URL"]
+    if TOKEN and not (os.environ.get("KORE_WB_TOKEN") or "").strip():
+        os.environ["KORE_WB_TOKEN"] = TOKEN
     try:
         uid = os.getuid()
     except AttributeError:
@@ -13381,7 +13573,8 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     def server_bind(self) -> None:
         super().server_bind()
         try:
-            _publish_reverse_proxy_url(int(self.server_address[1]))
+            bind_host = str(self.server_address[0] or "") if self.server_address else ""
+            _publish_reverse_proxy_url(int(self.server_address[1]), bind_host=bind_host)
         except Exception:  # noqa: BLE001
             pass
 
@@ -13438,7 +13631,8 @@ if __name__ == "__main__":
         sys.stderr.write(f"[workbench] remote tunnel auto_start skipped: {_exc}\n")
     # 副口在守护线程里 serve_forever：主口留在主线程，Ctrl-C / SIGTERM 的行为一个字不变，
     # 副口跟着进程一起走（daemon=True），不会把一个空壳监听留在那儿骗 health 探针。
+    primary_srv = Server((HOST, PORT), Handler)
     for p in extra:
         threading.Thread(target=Server((HOST, p), Handler).serve_forever,
                          name=f"listen-{p}", daemon=True).start()
-    Server((HOST, PORT), Handler).serve_forever()
+    primary_srv.serve_forever()

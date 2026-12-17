@@ -150,8 +150,68 @@ from kore.protocols.vt_engine import (
     MODE_KITTY_KB,
     MODE_SYNC_OUTPUT,
     VtEngine,
+    _serialize_row,
     create_vt_engine,
 )
+
+DEFAULT_SUBMIT_DELAY_MS = 150
+MAX_SUBMIT_DELAY_MS = 5000
+
+
+def _render_vt_read_text(
+    vt: Any,
+    *,
+    lines: int,
+    ansi: bool,
+    max_bytes: int,
+    screen: bool = False,
+) -> str:
+    """Render clean read text directly from authoritative VtEngine cells.
+
+    Honors ``screen=True`` (viewport-only) and alt-screen TUIs (never mixing stale primary
+    scrollback into an active fullscreen alt-screen app), preserves line-by-line SGR ANSI
+    when ``ansi=True``, and trims safely to ``lines`` and ``max_bytes``.
+    """
+    if vt is None:
+        return ""
+    viewport_only = bool(screen) or bool(getattr(vt, "in_alt_screen", False))
+    if not ansi:
+        vp_lines = list(vt.get_viewport_lines())
+        vt_lines = vp_lines if viewport_only else (list(vt.get_scrollback_lines()) + vp_lines)
+        while vt_lines and not vt_lines[-1]:
+            vt_lines.pop()
+        if not vt_lines:
+            return ""
+        text = "\n".join(vt_lines[-lines:])
+    else:
+        mirror = getattr(vt, "_mirror", vt)
+        grid = getattr(mirror, "_grid", None)
+        scrollback = getattr(mirror, "_scrollback", None)
+        if grid is not None:
+            rows_src = list(grid) if (viewport_only or scrollback is None) else (list(scrollback) + list(grid))
+            ansi_lines = [_serialize_row(r) for r in rows_src]
+            while ansi_lines and not ansi_lines[-1]:
+                ansi_lines.pop()
+            if not ansi_lines:
+                return ""
+            text = "\n".join(ansi_lines[-lines:])
+        else:
+            vp_b, sb_b = vt.serialize_viewport_and_scrollback(
+                max_scrollback_bytes=0 if viewport_only else max_bytes
+            )
+            raw_vt = (
+                (sb_b + (b"\n" if sb_b and not sb_b.endswith(b"\n") else b"") + vp_b)
+                if not viewport_only
+                else vp_b
+            )
+            if not raw_vt:
+                return ""
+            vt_txt = raw_vt.decode("utf-8", errors="replace").replace("\r\n", "\n")
+            text = "\n".join(vt_txt.split("\n")[-lines:])
+    encoded = text.encode("utf-8")
+    if len(encoded) > max_bytes:
+        text = _trim_front_escape_safe(encoded, max_bytes).decode("utf-8", errors="replace")
+    return text
 
 DEFAULT_RING_MAX_BYTES = 4 * 1024 * 1024  # 4 MiB default (configurable up to 64 MiB)
 MAX_RING_BYTES = 64 * 1024 * 1024
@@ -2478,6 +2538,7 @@ class _PtySession:
         self._reaped: bool = self.status == "exited"
         self.ring = EventRing(max_bytes=ring_max_bytes, initial_cols=cols, initial_rows=rows)
         self.write_buf = bytearray()
+        self.pending_writes: deque[tuple[float, bytes]] = deque()
         self.vt_reply_queue = BoundedVtReplyQueue(max_bytes=DEFAULT_VT_REPLY_MAX_BYTES)
         self.subscribers: list[_ClientConn] = []
         self.resize_owner: str = ""
@@ -4094,7 +4155,7 @@ class PtyDaemon:
                         except Exception:  # noqa: BLE001
                             pass
             while not self._stop:
-                select_timeout = 0.01 if self._pending_kills else 0.05
+                select_timeout = self._compute_select_timeout()
                 try:
                     events = self._selector.select(timeout=select_timeout)
                 except InterruptedError:
@@ -4123,6 +4184,7 @@ class PtyDaemon:
                     except Exception as exc:  # noqa: BLE001
                         self._log_daemon_error(f"event({kind})", exc)
                 for tick_name, tick_fn in (
+                    ("pending_writes", self._tick_pending_writes),
                     ("pending_kills", self._tick_pending_kills),
                     ("reap_children", self._reap_children),
                     ("housekeeping", self._tick_housekeeping),
@@ -4133,6 +4195,38 @@ class PtyDaemon:
                         self._log_daemon_error(tick_name, exc)
         finally:
             self.cleanup()
+
+    def _compute_select_timeout(self) -> float:
+        timeout = 0.01 if self._pending_kills else 0.05
+        now_mono = time.monotonic()
+        for sess in self._sessions.values():
+            if sess.pending_writes:
+                rem = max(0.005, sess.pending_writes[0][0] - now_mono)
+                if rem < timeout:
+                    timeout = rem
+        return timeout
+
+    def _tick_pending_writes(self) -> None:
+        now_mono = time.monotonic()
+        for sess in list(self._sessions.values()):
+            if not sess.pending_writes:
+                continue
+            if sess.master_fd is None or sess.status != "running":
+                sess.pending_writes.clear()
+                continue
+            flushed_any = False
+            while sess.pending_writes and sess.pending_writes[0][0] <= now_mono:
+                _due, chunk = sess.pending_writes.popleft()
+                sess.write_buf += chunk
+                flushed_any = True
+                # Flush a single due chunk at a time if the next chunk is scheduled later,
+                # or after a standalone CR so consecutive submits never coalesce in one write.
+                if chunk == b"\r":
+                    break
+            if flushed_any:
+                self._on_pty_writable(sess)
+                if sess.master_fd is not None and sess.write_buf:
+                    self._update_pty_events(sess)
 
     @staticmethod
     def _log_daemon_error(where: str, exc: BaseException) -> None:
@@ -4765,6 +4859,7 @@ class PtyDaemon:
                 pass
 
     def _finalize_session_exit(self, sess: _PtySession, code: int) -> None:
+        sess.pending_writes.clear()
         if sess.transport is not None:
             try:
                 sess.transport.ack_exit()
@@ -5127,6 +5222,8 @@ class PtyDaemon:
                 data = base64.b64decode(data_b64.encode("ascii")) if data_b64 else b""
                 submit = bool(req.get("submit", False))
                 bracketed = bool(req.get("bracketed_paste", False))
+                raw_delay = req.get("submit_delay_ms")
+                submit_delay_ms = int(raw_delay) if raw_delay is not None else None
                 sess_w = self._find_session(name)
                 if sess_w is not None and sess_w.status == "dormant":
                     if bool(req.get("auto_wake", False)):
@@ -5142,7 +5239,13 @@ class PtyDaemon:
                                 {"ok": False, "error": "session_dormant", "dormant": True},
                             )
                         return
-                n = self._write_session(name, data, submit=submit, bracketed_paste=bracketed)
+                n = self._write_session(
+                    name,
+                    data,
+                    submit=submit,
+                    bracketed_paste=bracketed,
+                    submit_delay_ms=submit_delay_ms,
+                )
                 if conn.mode != "stream":
                     self._queue_json(conn, {"ok": True, "written": n})
             elif op == "resize":
@@ -5286,29 +5389,17 @@ class PtyDaemon:
                 else:
                     lines = max(1, min(5000, int(req.get("lines") or 120)))
                     ansi = bool(req.get("ansi", False))
+                    screen = bool(req.get("screen", False))
                     max_bytes = max(4096, min(2 * 1024 * 1024, int(req.get("max_bytes") or 262144)))
-                    text = sess.ring.tail_text(lines=lines, ansi=ansi, max_bytes=max_bytes)
-                    if not text and sess.ring.raw_bytes == 0:
-                        if not ansi:
-                            vt_lines = sess.vt.get_scrollback_lines() + sess.vt.get_viewport_lines()
-                            while vt_lines and not vt_lines[-1]:
-                                vt_lines.pop()
-                            text = "\n".join(vt_lines[-lines:])
-                            encoded_vt = text.encode("utf-8")
-                            if len(encoded_vt) > max_bytes:
-                                text = _trim_front_escape_safe(encoded_vt, max_bytes).decode(
-                                    "utf-8", errors="replace"
-                                )
-                        else:
-                            vp_b, sb_b = sess.vt.serialize_viewport_and_scrollback(
-                                max_scrollback_bytes=max_bytes
-                            )
-                            raw_vt = (
-                                sb_b + (b"\n" if sb_b and not sb_b.endswith(b"\n") else b"") + vp_b
-                            )
-                            if raw_vt:
-                                vt_txt = raw_vt.decode("utf-8", errors="replace").replace("\r\n", "\n")
-                                text = "\n".join(vt_txt.split("\n")[-lines:])
+                    text = _render_vt_read_text(
+                        sess.vt,
+                        lines=lines,
+                        ansi=ansi,
+                        max_bytes=max_bytes,
+                        screen=screen,
+                    )
+                    if not text and sess.ring.raw_bytes > 0:
+                        text = sess.ring.tail_text(lines=lines, ansi=ansi, max_bytes=max_bytes)
                     self._queue_json(
                         conn,
                         {
@@ -5712,7 +5803,17 @@ class PtyDaemon:
             if (new_c, new_r) != (sess.cols, sess.rows):
                 sess.cols = new_c
                 sess.rows = new_r
+                req_pw = int(req.get("pixel_w") or 0)
+                req_ph = int(req.get("pixel_h") or 0)
+                sess.pixel_w = req_pw if req_pw > 0 else new_c * DEFAULT_CELL_WIDTH_PX
+                sess.pixel_h = req_ph if req_ph > 0 else new_r * DEFAULT_CELL_HEIGHT_PX
                 sess.vt.resize(new_c, new_r)
+        if int(sess.pixel_w or 0) <= 0:
+            req_pw = int(req.get("pixel_w") or 0)
+            sess.pixel_w = req_pw if req_pw > 0 else sess.cols * DEFAULT_CELL_WIDTH_PX
+        if int(sess.pixel_h or 0) <= 0:
+            req_ph = int(req.get("pixel_h") or 0)
+            sess.pixel_h = req_ph if req_ph > 0 else sess.rows * DEFAULT_CELL_HEIGHT_PX
 
         wake_cwd = str(req.get("cwd") or sess.live_cwd or sess.resolved_cwd or sess.cwd or "~")
         resolved_cwd = os.path.expanduser(wake_cwd)
@@ -5742,8 +5843,13 @@ class PtyDaemon:
             entity_id=sess.entity_id,
             backend="native-pty",
             node_ip=sess.node_ip or self.node_ip,
+            node_label=str(req.get("node_label") or ""),
+            server_url=str(req.get("server_url") or ""),
+            wb_token=str(req.get("wb_token") or ""),
             osc7577_token=osc7577_token,
             bin_dir=kore_bin_dir,
+            ssh_auth_sock=str(req.get("ssh_auth_sock") or ""),
+            hosts_hint=str(req.get("hosts_hint") or ""),
             provider=eff_prov,  # type: ignore[arg-type]
             base_env=os.environ,
             extra_env=extra_env_dict,
@@ -6109,8 +6215,10 @@ class PtyDaemon:
         block_type = bt_spec.type_id if bt_spec is not None else raw_block_type
         cols = max(1, min(500, int(req.get("cols") or 120)))
         rows = max(1, min(300, int(req.get("rows") or 36)))
-        pixel_w = int(req.get("pixel_w") or 0)
-        pixel_h = int(req.get("pixel_h") or 0)
+        raw_pw = int(req.get("pixel_w") or 0)
+        raw_ph = int(req.get("pixel_h") or 0)
+        pixel_w = raw_pw if raw_pw > 0 else cols * DEFAULT_CELL_WIDTH_PX
+        pixel_h = raw_ph if raw_ph > 0 else rows * DEFAULT_CELL_HEIGHT_PX
         resume_id = str(req.get("resume_id") or "")
 
         eff_node_ip = str(req.get("node_ip") or "").strip() or self.node_ip
@@ -6318,6 +6426,7 @@ class PtyDaemon:
         *,
         submit: bool = False,
         bracketed_paste: bool = False,
+        submit_delay_ms: int | None = None,
     ) -> int:
         sess = self._find_session(name)
         if sess is None:
@@ -6326,23 +6435,62 @@ class PtyDaemon:
             raise RuntimeError(f"session {sess.name!r} is not running")
         payload = data
         if bracketed_paste and payload:
-            payload = b"\x1b[200~" + payload + b"\x1b[201~"
-        if submit:
-            payload = payload + b"\r"
-        if not payload:
+            # Always sanitize embedded DECSET 2004 markers to prevent paste breakout or raw leakage.
+            payload = payload.replace(b"\x1b[200~", b"").replace(b"\x1b[201~", b"")
+            # Gate bracketed paste strictly on the foreground app's active DECSET 2004 mode.
+            if payload and bool(getattr(sess.vt, "bracketed_paste", False)):
+                payload = b"\x1b[200~" + payload + b"\x1b[201~"
+
+        if submit and payload:
+            if submit_delay_ms is not None:
+                eff_delay_ms = max(0, min(MAX_SUBMIT_DELAY_MS, int(submit_delay_ms)))
+            elif bracketed_paste:
+                eff_delay_ms = DEFAULT_SUBMIT_DELAY_MS
+            else:
+                eff_delay_ms = 0
+        else:
+            eff_delay_ms = 0
+
+        pending_bytes = sum(len(chunk) for _due, chunk in sess.pending_writes)
+        total_add = len(payload) + (1 if submit else 0)
+        if total_add == 0:
             return 0
-        # P1-9: Cap write buffer at 4 MiB so slow/dead PTYs cannot grow daemon memory unboundedly.
-        if len(sess.write_buf) + len(payload) > MAX_PTY_WRITE_BUF_BYTES:
+        # P1-9: Cap write buffer (including scheduled writes) at 4 MiB.
+        if len(sess.write_buf) + pending_bytes + total_add > MAX_PTY_WRITE_BUF_BYTES:
             raise RuntimeError("pty write buffer full")
-        # Atomic single append guarantees pasted text + submit CR are never interleaved.
-        sess.write_buf += payload
+
+        now_mono = time.monotonic()
+        if submit and payload and eff_delay_ms > 0:
+            delay_s = eff_delay_ms / 1000.0
+            if sess.pending_writes:
+                # Serialize behind any pending delayed submit so concurrent writes never tear.
+                base_due = max(now_mono, sess.pending_writes[-1][0] + 0.01)
+                sess.pending_writes.append((base_due, payload))
+                sess.pending_writes.append((base_due + delay_s, b"\r"))
+                return total_add
+            sess.write_buf += payload
+            self._on_pty_writable(sess)
+            if sess.master_fd is None:
+                raise RuntimeError("pty closed")
+            if sess.write_buf:
+                self._update_pty_events(sess)
+            sess.pending_writes.append((now_mono + delay_s, b"\r"))
+            return total_add
+
+        chunk = payload + (b"\r" if submit else b"")
+        if sess.pending_writes:
+            base_due = max(now_mono, sess.pending_writes[-1][0] + 0.01)
+            sess.pending_writes.append((base_due, chunk))
+            return len(chunk)
+        # Atomic single append when delay is 0 or no text payload precedes CR.
+        sess.write_buf += chunk
         self._on_pty_writable(sess)
         # P1-9: Propagate EIO/close cleanly instead of silently returning ok=True.
         if sess.master_fd is None:
             raise RuntimeError("pty closed")
         if sess.write_buf:
             self._update_pty_events(sess)
-        return len(payload)
+        return len(chunk)
 
     def _apply_session_geometry(
         self,
@@ -7269,18 +7417,26 @@ class PtyStream:
             events.append(ev)
         return events
 
-    def write(self, data: bytes, *, submit: bool = False, bracketed_paste: bool = False) -> None:
+    def write(
+        self,
+        data: bytes,
+        *,
+        submit: bool = False,
+        bracketed_paste: bool = False,
+        submit_delay_ms: int | None = None,
+    ) -> None:
         if not data and not submit:
             return
-        self._send_json(
-            {
-                "op": "write",
-                "name": self.name,
-                "data_b64": base64.b64encode(data).decode("ascii"),
-                "submit": bool(submit),
-                "bracketed_paste": bool(bracketed_paste),
-            }
-        )
+        req: dict[str, Any] = {
+            "op": "write",
+            "name": self.name,
+            "data_b64": base64.b64encode(data).decode("ascii"),
+            "submit": bool(submit),
+            "bracketed_paste": bool(bracketed_paste),
+        }
+        if submit_delay_ms is not None:
+            req["submit_delay_ms"] = int(submit_delay_ms)
+        self._send_json(req)
 
     def resize(
         self,
@@ -7628,10 +7784,25 @@ class NativePtyClient:
         if spec.command is not None:
             req["command"] = list(spec.command)
         env_map: dict[str, str] = dict(spec.env) if spec.env is not None else {}
-        # Forward caller's server/token/bin/virtual-ssh-agent env if not already specified on spec.env
+        # Keep KORE_SERVER_URL and KORE_SERVER consistent: an explicit value on
+        # spec.env must NOT be overridden or split by a stale value in os.environ.
+        explicit_srv = (
+            str(env_map.get("KORE_SERVER_URL") or "").strip()
+            or str(env_map.get("KORE_SERVER") or "").strip()
+        )
+        if explicit_srv:
+            env_map.setdefault("KORE_SERVER_URL", explicit_srv)
+            env_map.setdefault("KORE_SERVER", explicit_srv)
+        else:
+            env_srv = (
+                os.environ.get("KORE_SERVER_URL", "").strip()
+                or os.environ.get("KORE_SERVER", "").strip()
+            )
+            if env_srv:
+                env_map["KORE_SERVER_URL"] = env_srv
+                env_map["KORE_SERVER"] = env_srv
+        # Forward caller's token/bin/virtual-ssh-agent env if not already specified on spec.env
         for k in (
-            "KORE_SERVER_URL",
-            "KORE_SERVER",
             "KORE_WB_TOKEN",
             "KORE_BIN_DIR",
         ):
@@ -7653,12 +7824,27 @@ class NativePtyClient:
             raise RuntimeError(err)
         return dict(res["session"])
 
-    def write(self, name: str, data: bytes, *, auto_wake: bool = False) -> int:
+    def write(
+        self,
+        name: str,
+        data: bytes,
+        *,
+        auto_wake: bool = False,
+        submit: bool = False,
+        bracketed_paste: bool = False,
+        submit_delay_ms: int | None = None,
+    ) -> int:
         req: dict[str, Any] = {
             "op": "write",
             "name": name,
             "data_b64": base64.b64encode(data).decode("ascii"),
         }
+        if submit:
+            req["submit"] = True
+        if bracketed_paste:
+            req["bracketed_paste"] = True
+        if submit_delay_ms is not None:
+            req["submit_delay_ms"] = int(submit_delay_ms)
         if auto_wake:
             req["auto_wake"] = True
         res = self._rpc(req)
@@ -7673,6 +7859,7 @@ class NativePtyClient:
         *,
         submit: bool = False,
         bracketed_paste: bool = False,
+        submit_delay_ms: int | None = None,
         auto_wake: bool = False,
     ) -> int:
         req: dict[str, Any] = {
@@ -7682,6 +7869,8 @@ class NativePtyClient:
             "submit": bool(submit),
             "bracketed_paste": bool(bracketed_paste),
         }
+        if submit_delay_ms is not None:
+            req["submit_delay_ms"] = int(submit_delay_ms)
         if auto_wake:
             req["auto_wake"] = True
         res = self._rpc(req)
@@ -7916,17 +8105,18 @@ class NativePtyClient:
         lines: int = 120,
         ansi: bool = False,
         max_bytes: int = 262144,
+        screen: bool = False,
     ) -> dict[str, Any]:
-        return self._rpc(
-            {
-                "op": "read",
-                "name": name,
-                "lines": int(lines),
-                "ansi": bool(ansi),
-                "max_bytes": int(max_bytes),
-            },
-            timeout=5.0,
-        )
+        req: dict[str, Any] = {
+            "op": "read",
+            "name": name,
+            "lines": int(lines),
+            "ansi": bool(ansi),
+            "max_bytes": int(max_bytes),
+        }
+        if screen:
+            req["screen"] = True
+        return self._rpc(req, timeout=5.0)
 
     def promote(self, name: str) -> dict[str, Any]:
         return self._rpc({"op": "promote", "name": name}, timeout=5.0)
@@ -8157,9 +8347,14 @@ class NativePtyBackend:
         *,
         submit: bool = False,
         bracketed_paste: bool = False,
+        submit_delay_ms: int | None = None,
     ) -> int:
         return self.client.write_atomic(
-            session_id, data, submit=submit, bracketed_paste=bracketed_paste
+            session_id,
+            data,
+            submit=submit,
+            bracketed_paste=bracketed_paste,
+            submit_delay_ms=submit_delay_ms,
         )
 
     def resize(
@@ -8312,8 +8507,15 @@ class NativePtyBackend:
         lines: int = 120,
         ansi: bool = False,
         max_bytes: int = 262144,
+        screen: bool = False,
     ) -> dict[str, Any]:
-        return self.client.read_tail(session_id, lines=lines, ansi=ansi, max_bytes=max_bytes)
+        return self.client.read_tail(
+            session_id,
+            lines=lines,
+            ansi=ansi,
+            max_bytes=max_bytes,
+            screen=screen,
+        )
 
     def promote(self, session_id: str) -> dict[str, Any]:
         return self.client.promote(session_id)
@@ -8467,7 +8669,7 @@ class NativePtyTap:
             except Exception:  # noqa: BLE001
                 pass
 
-    def _reconnect_stream(self, *, old_pid: int = 0, max_wait_s: float = 5.0) -> PtyStream | None:
+    def _reconnect_stream(self, *, old_pid: int = 0, max_wait_s: float = 10.0) -> PtyStream | None:
         """Reconnect to a reloaded/restarted PtyDaemon with since_seq=self.last_seq."""
         with self.lock:
             old = self._stream
@@ -8532,7 +8734,7 @@ class NativePtyTap:
                     if self._closed_by_user:
                         return
                     if is_daemon_reloading(self._client.runtime_dir):
-                        reconn = self._reconnect_stream(max_wait_s=5.0)
+                        reconn = self._reconnect_stream(max_wait_s=10.0)
                         if reconn is not None:
                             stream = reconn
                             if stream.ready.get("status") == "exited":
@@ -8634,7 +8836,7 @@ class NativePtyTap:
                 elif etype == "daemon_reloading":
                     old_pid = int(ev.get("old_pid") or 0)
                     self._emit_callback(ev)
-                    reconn = self._reconnect_stream(old_pid=old_pid, max_wait_s=5.0)
+                    reconn = self._reconnect_stream(old_pid=old_pid, max_wait_s=10.0)
                     if reconn is not None:
                         stream = reconn
                         if stream.ready.get("status") == "exited":
@@ -8673,7 +8875,7 @@ class NativePtyTap:
                         self._client.runtime_dir
                     ) or _probe_existing_daemon(self._client.runtime_dir)[0]
                     if should_retry:
-                        reconn = self._reconnect_stream(max_wait_s=5.0)
+                        reconn = self._reconnect_stream(max_wait_s=10.0)
                         if reconn is not None:
                             stream = reconn
                             if stream.ready.get("status") == "exited":

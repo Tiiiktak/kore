@@ -306,9 +306,9 @@ def _kore_version() -> str:
     try:
         from kore import __version__ as _ver  # noqa: PLC0415
 
-        return str(_ver or "0.8.0")
+        return str(_ver or "0.8.1")
     except Exception:  # noqa: BLE001
-        return "0.8.0"
+        return "0.8.1"
 
 
 def resolve_kore_bin_dir(extra_env: Mapping[str, str] | None = None) -> str:

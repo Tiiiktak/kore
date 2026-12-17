@@ -22,13 +22,7 @@ jobs:
 
       - name: Byte-compile every source (incl. hyphenated / extension-less)
         run: |
-          python -m py_compile \
-            src/kore/koreops.py \
-            src/kore/kore-bridge.py \
-            src/kore/kore-agent.py \
-            src/kore/cli.py src/kore/__init__.py src/kore/__main__.py \
-            src/kore/workbench/server.py src/kore/workbench/state.py \
-            kore
+          python -m compileall -q src/kore && python -m py_compile kore
 
       - name: Install test deps and tmux
         run: |
@@ -86,12 +80,17 @@ jobs:
           must = [
               "koreops.py", "kore-bridge.py", "kore-agent.py",
               "dispatch-allowlist.json",
+              "backends/shim/kore_pty_shim.c",
+              "multihost/kore_open.py",
               "workbench/index.html",
+              "workbench/service.sh",
               "workbench/vendor/xterm/xterm.js",
               "workbench/vendor/xterm/xterm.css",
           ]
           missing = [m for m in must if not os.path.exists(os.path.join(d, m))]
           assert not missing, f"wheel is missing packaged data: {missing}"
+          assert not os.path.exists(os.path.join(d, "workbench/web")), \
+              "wheel must not ship workbench/web dev sources or node_modules"
           print("data ok:", ", ".join(must))
           PY
       - name: Packaging smoke — the installed console-script runs

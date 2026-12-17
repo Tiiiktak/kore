@@ -525,6 +525,7 @@ class StructuredSessionManager:
         binary: str = "",
         extra_args: list[str] | None = None,
         env: dict[str, str] | None = None,
+        profile_id: str = "",
     ) -> dict[str, Any]:
         """Create and start a structured session (``antigravity``/``agy``, ``acp``, ``claude``, or ``codex``)."""
         if not name or not name.strip():
@@ -567,11 +568,14 @@ class StructuredSessionManager:
             "provider_session_id": resume_id or "",
             "state": "idle",
             "owner_pid": os.getpid(),
+            "profile_id": (profile_id or "").strip(),
+            "permission_mode": (permission_mode or "").strip(),
             "runtime_mode": eff_runtime_mode,
             "interaction_mode": eff_interaction,
             "model": (model or "").strip(),
             "effort": (effort or "").strip(),
             "service_tier": (service_tier or "").strip(),
+            "sandbox": (sandbox or "").strip(),
             "available_modes": [],
             "available_models": [],
             "binary": (binary or "").strip(),
@@ -614,6 +618,10 @@ class StructuredSessionManager:
                             fork_from=fork_from,
                         )
                     else:
+                        if shutil.which("acp") is None:
+                            raise ValueError(
+                                "ACP structured runtime requires --binary or a configured profile binary (e.g. agy)"
+                            )
                         cmd = ["acp"]
                 else:
                     if binary or clean_extra:
@@ -1649,7 +1657,9 @@ class StructuredSessionManager:
             and target_sid
         ):
             try:
-                forked = live_rec.runtime.client.thread_fork(target_sid, cwd=cwd)
+                forked = live_rec.runtime.client.thread_fork(
+                    target_sid, cwd=cwd, timeout=self._codex_init_timeout
+                )
                 forked_tid = CodexAppServerSession._extract_thread_id(forked)
                 if forked_tid:
                     target_sid = forked_tid

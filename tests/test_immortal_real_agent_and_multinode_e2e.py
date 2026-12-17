@@ -122,7 +122,10 @@ class TestPackagingAndDeployImmortalSafety(unittest.TestCase):
         pyproject = os.path.join(self.repo_root, "pyproject.toml")
         with open(pyproject, encoding="utf-8") as fh:
             text = fh.read()
-        self.assertIn('"**/*.c"', text)
+        self.assertTrue(
+            '"src/kore/backends/shim/*.c"' in text or '"**/*.c"' in text,
+            "pyproject.toml wheel artifacts must include C99 shim source",
+        )
         self.assertTrue(
             os.path.isfile(
                 os.path.join(self.repo_root, "src", "kore", "backends", "shim", "kore_pty_shim.c")

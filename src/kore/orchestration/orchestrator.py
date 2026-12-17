@@ -15,14 +15,14 @@ from __future__ import annotations
 import contextlib
 import threading
 import time
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Dict, Iterator, Optional
 
 from kore.chat.event_store import EventStore, make_session_key
 from kore.contracts.schema import COMMAND_TYPES, validate_command_payload
 from .broker import ProjectionBroker
 
-EffectExecutor = Callable[[str, str, str, dict[str, Any], str], dict[str, Any]]
-RosterRefresher = Callable[[], dict[str, Any] | None]
+EffectExecutor = Callable[[str, str, str, Dict[str, Any], str], Dict[str, Any]]
+RosterRefresher = Callable[[], Optional[Dict[str, Any]]]
 
 _STATE_COMMANDS = frozenset({
     "queue.enqueue",

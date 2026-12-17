@@ -1317,9 +1317,9 @@ def _agent_version() -> str:
         if pkg_parent not in sys.path:
             sys.path.insert(0, pkg_parent)
         import kore  # noqa: PLC0415
-        return str(getattr(kore, "__version__", "0.9.0") or "0.9.0")
+        return str(getattr(kore, "__version__", "") or "0.0.0")
     except Exception:  # noqa: BLE001
-        return "0.9.0"
+        return "0.0.0"
 
 
 def _const_eq(a: str, b: str) -> bool:

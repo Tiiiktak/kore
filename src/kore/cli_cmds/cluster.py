@@ -1164,7 +1164,7 @@ def cmd_node(argv: Sequence[str], ctx: CliContext) -> int:
         ap.add_argument("node_ip", help="node IP or host alias")
         if sub == "upgrade":
             ap.add_argument("--version", "--ref", dest="version", default="",
-                            help="target semver release tag (e.g. v0.8.0)")
+                            help="target semver release tag (e.g. v0.8.1)")
         args, ctx = _parse_with_globals(ap, rest, ctx)
         nip = ctx.resolve_node_alias(args.node_ip)
         body: dict[str, Any] = {"node_ip": nip, "confirm": f"node-{sub}:{nip}"}

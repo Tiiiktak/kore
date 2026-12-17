@@ -95,6 +95,27 @@ def _setdefault_env(suffix: str, value: str) -> None:
         _set_env(suffix, value)
 
 
+_DEFAULT_NO_PROXY = ("10.0.0.0/8", "127.0.0.1", "localhost")
+
+
+def _merge_no_proxy(*values: str) -> str:
+    """Merge NO_PROXY / no_proxy entries, preserving existing rules alongside loopback."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in (*values, *_DEFAULT_NO_PROXY):
+        if not raw:
+            continue
+        for item in str(raw).split(","):
+            tok = item.strip()
+            if not tok:
+                continue
+            key = tok.lower()
+            if key not in seen:
+                seen.add(key)
+                out.append(tok)
+    return ",".join(out)
+
+
 def _apply_env_defaults() -> None:
     """Steer writable state under ~/.kore / RUNTIME_DIR and apply proxy hygiene."""
     os.makedirs(os.path.join(RUNTIME_DIR, "agent-state"), mode=0o700, exist_ok=True)
@@ -112,8 +133,12 @@ def _apply_env_defaults() -> None:
         os.environ.setdefault("KORE_ORIG_HTTPS_PROXY", orig_https)
     for v in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
         os.environ.pop(v, None)
-    os.environ.setdefault("NO_PROXY", "10.0.0.0/8,127.0.0.1,localhost")
-    os.environ.setdefault("no_proxy", os.environ["NO_PROXY"])
+    merged_no_proxy = _merge_no_proxy(
+        os.environ.get("NO_PROXY", ""),
+        os.environ.get("no_proxy", ""),
+    )
+    os.environ["NO_PROXY"] = merged_no_proxy
+    os.environ["no_proxy"] = merged_no_proxy
 
 
 def _run(rel: str, argv: list) -> int:
@@ -204,10 +229,23 @@ def _health_ok(host: str, port: str, timeout: float = 1.0) -> bool:
         return False
 
 
-def _link(port: str) -> tuple[str, str]:
+def _active_wb_token_file(cfg: dict | None = None) -> str:
+    if isinstance(cfg, dict):
+        tf = str(cfg.get("token_file") or "").strip()
+        if tf:
+            expanded = os.path.expanduser(tf)
+            if os.path.isfile(expanded) and os.access(expanded, os.R_OK):
+                return expanded
+    return os.path.expanduser(
+        os.environ.get("WB_TOKEN_FILE") or os.path.join(STATE_HOME, "wb.token")
+    )
+
+
+def _link(port: str, cfg: dict | None = None) -> tuple[str, str]:
     tok = ""
+    tok_file = _active_wb_token_file(cfg if cfg is not None else _runfile_read())
     try:
-        with open(os.environ["WB_TOKEN_FILE"], encoding="utf-8") as f:
+        with open(tok_file, encoding="utf-8") as f:
             tok = f.read().strip()
     except OSError:
         pass
@@ -221,9 +259,15 @@ def _join_cmd(port: str, tok: str) -> str:
     return f"kore client --server {ip}:{port} --token {tok}"
 
 
-def _runfile_write(host: str, port: str, prefix: str) -> None:
+def _runfile_write(host: str, port: str, prefix: str, token_file: str = "") -> None:
+    eff_tok_file = os.path.abspath(
+        os.path.expanduser(
+            token_file or os.environ.get("WB_TOKEN_FILE") or os.path.join(STATE_HOME, "wb.token")
+        )
+    )
+    os.makedirs(os.path.dirname(RUNFILE), mode=0o700, exist_ok=True)
     with open(RUNFILE, "w", encoding="utf-8") as f:
-        f.write(f"host={host}\nport={port}\nprefix={prefix}\n")
+        f.write(f"host={host}\nport={port}\nprefix={prefix}\ntoken_file={eff_tok_file}\n")
 
 
 def _runfile_read() -> dict:
@@ -306,7 +350,7 @@ def _server(rest: list) -> int:
             desired = {"host": host, "port": port, "prefix": prefix}
             drift = [(k, prev.get(k, "?"), v) for k, v in desired.items() if k in prev and prev[k] != v]
             if drift:
-                primary, local = _link(port)
+                primary, local = _link(port, prev)
                 sys.stdout.write(
                     f"\n⚠  kore is already running (pid {pid}) — the config you passed is "
                     f"NOT applied to a live board:\n"
@@ -339,15 +383,27 @@ def _server(rest: list) -> int:
     _runfile_write(host, port, prefix)
 
     try:
-        subprocess.run(
+        r_hooks = subprocess.run(
             [sys.executable, os.path.join(PKG, AGENT_PY), "install-hooks"],
             env=os.environ.copy(),
-            timeout=10,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            timeout=30,
+            capture_output=True,
+            text=True,
         )
-    except Exception:
-        pass
+        if r_hooks.returncode != 0:
+            detail = (r_hooks.stderr or r_hooks.stdout or "").strip()
+            log.write(
+                f"[kore] install-hooks exited {r_hooks.returncode}"
+                + (f": {detail[-500:]}" if detail else "")
+                + "\n"
+            )
+            log.flush()
+    except subprocess.TimeoutExpired:
+        log.write("[kore] install-hooks timed out after 30s\n")
+        log.flush()
+    except Exception as exc:  # noqa: BLE001
+        log.write(f"[kore] install-hooks warning: {type(exc).__name__}: {exc}\n")
+        log.flush()
 
     deadline = time.time() + 15
     while time.time() < deadline:
@@ -733,7 +789,7 @@ def _status(_rest: list) -> int:
         port = cfg.get("port", os.environ.get("WB_PORT", "8198"))
         prefix = cfg.get("prefix", _env("BRIDGE_PREFIX"))
         live = _health_ok(cfg.get("host", os.environ.get("WB_HOST", "127.0.0.1")), port)
-        primary, local = _link(port)
+        primary, local = _link(port, cfg)
         sys.stdout.write(
             f"kore server running  —  pid {pid}, prefix={prefix}, "
             f"health={'ok' if live else 'NOT answering'}\n\n  👉  {primary}\n      {local}\n\n"
@@ -941,7 +997,7 @@ def _doctor(rest: list) -> int:
     else:
         add("PASS", "node-ip", ip)
 
-    tok_file = os.environ.get("WB_TOKEN_FILE", os.path.join(STATE_HOME, "wb.token"))
+    tok_file = _active_wb_token_file(_runfile_read())
     if os.path.exists(tok_file):
         mode = oct(os.stat(tok_file).st_mode & 0o777)
         add("PASS" if mode == "0o600" else "WARN", "WB token file", f"{tok_file} mode {mode}")

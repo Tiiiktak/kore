@@ -1459,16 +1459,47 @@ class CodexDriver(ProviderDriver):
         permission_mode: str = "",
         original_argv: Sequence[str] | None = None,
     ) -> list[str]:
-        validate_flag_value(permission_mode, "permission_mode")
+        pm = validate_flag_value(permission_mode, "permission_mode")
+        pm_low = pm.lower().replace("_", "-")
         sid = validate_resume_session_id(session_id)
         exe = resolve_resume_binary(binary, original_argv, self.default_binary)
+        extras = clean_extra_args(extra_args)
         cmd = [exe]
         if sid:
             cmd.extend(["resume", sid])
+        if pm and pm_low != RESUME_PERMISSION_MODE_PRESERVE:
+            has_bypass = "--dangerously-bypass-approvals-and-sandbox" in extras
+            has_approval = has_bypass or any(
+                t in ("-a", "--ask-for-approval") or t.startswith("--ask-for-approval=")
+                for t in extras
+            )
+            has_sandbox = has_bypass or any(
+                t in ("-s", "--sandbox") or t.startswith("--sandbox=")
+                for t in extras
+            )
+            if pm_low in ("full-access", "bypasspermissions", "bypass", "yolo", "danger-full-access"):
+                if not has_bypass and not has_approval and not has_sandbox:
+                    cmd.append("--dangerously-bypass-approvals-and-sandbox")
+            elif pm_low in ("full-auto", "auto", "auto-accept-edits", "auto-edit", "acceptedits"):
+                if not has_approval:
+                    cmd.extend(["--ask-for-approval", "on-request"])
+                if not has_sandbox:
+                    cmd.extend(["--sandbox", "workspace-write"])
+            elif pm_low in ("plan", "read-only", "readonly"):
+                if not has_approval:
+                    cmd.extend(["--ask-for-approval", "on-request"])
+                if not has_sandbox:
+                    cmd.extend(["--sandbox", "read-only"])
+            elif pm_low in ("approval-required", "suggest", "default", "on-request"):
+                if not has_approval:
+                    cmd.extend(["--ask-for-approval", "on-request"])
+            elif pm_low == "never":
+                if not has_approval:
+                    cmd.extend(["--ask-for-approval", "never"])
         m = validate_flag_value(model, "model")
-        if m:
+        if m and not any(t in ("-m", "--model") or t.startswith("--model=") for t in extras):
             cmd.extend(["--model", m])
-        cmd.extend(clean_extra_args(extra_args))
+        cmd.extend(extras)
         return cmd
 
     def matches_argv(self, argv: Sequence[str]) -> bool:
@@ -2066,14 +2097,32 @@ class AgyDriver(ProviderDriver):
         permission_mode: str = "",
         original_argv: Sequence[str] | None = None,
     ) -> list[str]:
-        validate_flag_value(model, "model")
-        validate_flag_value(permission_mode, "permission_mode")
+        m = validate_flag_value(model, "model")
+        pm = validate_flag_value(permission_mode, "permission_mode")
+        pm_low = pm.lower().replace("_", "-")
         sid = validate_resume_session_id(session_id)
         exe = resolve_resume_binary(binary, original_argv, self.default_binary)
+        extras = clean_extra_args(extra_args)
         cmd = [exe]
+        if pm and pm_low != RESUME_PERMISSION_MODE_PRESERVE:
+            has_mode = any(
+                t in ("--mode", "--dangerously-skip-permissions") or t.startswith("--mode=")
+                for t in extras
+            )
+            if not has_mode:
+                if pm_low in ("full-access", "bypasspermissions", "bypass", "yolo", "full-auto"):
+                    cmd.append("--dangerously-skip-permissions")
+                elif pm_low in ("auto-accept-edits", "auto-edit", "acceptedits", "accept-edits"):
+                    cmd.extend(["--mode", "accept-edits"])
+                elif pm_low == "auto":
+                    cmd.extend(["--mode", "auto"])
+                elif pm_low == "plan":
+                    cmd.extend(["--mode", "plan"])
+        if m and not any(t == "--model" or t.startswith("--model=") for t in extras):
+            cmd.extend(["--model", m])
         if sid:
             cmd.extend(["--resume", sid])
-        cmd.extend(clean_extra_args(extra_args))
+        cmd.extend(extras)
         return cmd
 
     def matches_argv(self, argv: Sequence[str]) -> bool:

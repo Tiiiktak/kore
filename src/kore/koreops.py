@@ -4811,25 +4811,34 @@ def _resolve_verified_tmux_pane(br: Any, node_ip: str, full: str, pane: str) -> 
     return ps, ""
 
 
+def _strip_bracketed_paste_markers(text: str) -> str:
+    """Strip embedded bracketed-paste ESC markers so payload text cannot break out of paste mode."""
+    return str(text or "").replace("\x1b[200~", "").replace("\x1b[201~", "")
+
+
 def _tmux_deliver_chat_text(br: Any, node_ip: str, full: str, text: str, pane: str = "") -> dict[str, Any]:
     """Deliver arbitrary (possibly multiline / long UTF-8) chat text into a tmux pane safely.
 
-    Chunks base64 payloads below 32 KiB per `sh -c` call (well under MAX_ARG_STRLEN 128 KiB),
-    loads into a session-unique tmux paste buffer, pastes with bracketed paste (`-p`),
-    deletes the buffer, and sends Enter.
+    Strips embedded bracketed-paste markers, chunks base64 payloads below 32 KiB per
+    `sh -c` call (well under MAX_ARG_STRLEN 128 KiB), loads into a session-unique tmux
+    paste buffer, pastes with bracketed paste (`-p`), deletes the buffer, and waits
+    0.18s (clearing codex-rs/tui's ~100-150ms paste-burst detector) before sending Enter.
     """
-    raw = text.encode("utf-8")
+    safe_text = _strip_bracketed_paste_markers(text)
+    raw = safe_text.encode("utf-8")
     tgt, pane_err = _resolve_verified_tmux_pane(br, node_ip, full, pane)
     if tgt is None:
         return {"ok": False, "error": pane_err}
+    # Canonical exact target: `%N` for pane IDs, `=<session>:` for session names (avoids prefix collision).
+    exact_tgt = tgt if tgt.startswith("%") else f"={tgt}:"
     # Exit tmux copy-mode first if the user scrolled up in Terminal view — otherwise tmux
     # silently swallows paste-buffer and Enter until copy-mode is exited (learned from cccr).
-    br.sh(node_ip, f"[ \"$(tmux display-message -p -t {tgt} '#{{pane_in_mode}}' 2>/dev/null)\" = '1' ] && tmux copy-mode -q -t {tgt} || true", 10)
+    br.sh(node_ip, f"[ \"$(tmux display-message -p -t {exact_tgt} '#{{pane_in_mode}}' 2>/dev/null)\" = '1' ] && tmux copy-mode -q -t {exact_tgt} || true", 10)
     buf_name = f"kore_chat_{os.getpid()}_{secrets.token_hex(8)}"
     chunk_raw = 24576  # 24 KiB raw -> ~32 KiB base64, safely under 128 KiB MAX_ARG_STRLEN
-    if len(raw) <= 1024 and "\n" not in text and "\r" not in text:
-        # Fast path for single-line messages
-        r = br.sh(node_ip, f"{_send_bytes_cmd(tgt, raw)}; sleep 0.08; tmux send-keys -t {tgt} Enter", 25)
+    if len(raw) <= 1024 and "\n" not in safe_text and "\r" not in safe_text:
+        # Fast path for single-line messages; 0.18s delay clears codex-rs/tui paste-burst window (~100-150ms)
+        r = br.sh(node_ip, f"{_send_bytes_cmd(exact_tgt, raw)}; sleep 0.18; tmux send-keys -t {exact_tgt} Enter", 25)
         if int(r.get("rc") or 0) != 0:
             return {"ok": False, "error": (r.get("stderr") or "tmux send-keys failed")[:200]}
         br.mark_busy(node_ip, full)
@@ -4860,7 +4869,7 @@ def _tmux_deliver_chat_text(br: Any, node_ip: str, full: str, text: str, pane: s
         first = False
     r = br.sh(
         node_ip,
-        f"tmux paste-buffer -d -p -b {buf_name} -t {tgt} && sleep 0.12 && tmux send-keys -t {tgt} Enter",
+        f"tmux paste-buffer -d -p -b {buf_name} -t {exact_tgt} && sleep 0.18 && tmux send-keys -t {exact_tgt} Enter",
         25,
     )
     if int(r.get("rc") or 0) != 0:
@@ -4868,6 +4877,85 @@ def _tmux_deliver_chat_text(br: Any, node_ip: str, full: str, text: str, pane: s
         return {"ok": False, "error": (r.get("stderr") or "tmux paste-buffer failed")[:200]}
     br.mark_busy(node_ip, full)
     return {"ok": True, "runtime": "tmux", "sent_bytes": len(raw)}
+
+
+def _native_pty_deliver_chat_text(
+    br: Any,
+    node_ip: str,
+    full: str,
+    text: str,
+    *,
+    submit_delay_ms: int = 150,
+) -> dict[str, Any]:
+    """Deliver chat text + delayed submit CR to a native-pty session cleanly.
+
+    Passes `bracketed_paste=True, submit=True, submit_delay_ms=150` so the daemon gates
+    bracketed paste on `sess.vt.bracketed_paste` and schedules a non-blocking CR timer.
+    Falls back gracefully on older remote daemons that reject extra kwargs by splitting
+    text + `time.sleep(0.16)` + `b"\\r"`.
+    """
+    safe_text = _strip_bracketed_paste_markers(text)
+    payload = safe_text.encode("utf-8")
+    req = {
+        "session": full,
+        "data_b64": base64.b64encode(payload).decode("ascii"),
+        "bracketed_paste": True,
+        "submit": True,
+        "submit_delay_ms": int(submit_delay_ms),
+    }
+    fallback_needed = False
+    wr: dict[str, Any] = {}
+    try:
+        wr = _runtime_call(br, node_ip, "pty_write", req, timeout=20)
+        if not wr.get("ok"):
+            err_low = str(wr.get("error") or "").lower()
+            if any(
+                tok in err_low
+                for tok in ("submit_delay_ms", "unexpected keyword", "typeerror", "unknown argument")
+            ):
+                fallback_needed = True
+    except TypeError:
+        fallback_needed = True
+
+    if fallback_needed:
+        sent_total = 0
+        if payload:
+            w1 = _runtime_call(
+                br,
+                node_ip,
+                "pty_write",
+                {"session": full, "data_b64": base64.b64encode(payload).decode("ascii")},
+                timeout=20,
+            )
+            if not w1.get("ok"):
+                return {
+                    "ok": False,
+                    "runtime": "native-pty",
+                    "error": str(w1.get("error") or "pty text write failed"),
+                    "sent_bytes": 0,
+                }
+            sent_total += int(w1.get("sent_bytes") or len(payload))
+            time.sleep(0.16)
+        w2 = _runtime_call(
+            br,
+            node_ip,
+            "pty_write",
+            {"session": full, "data_b64": base64.b64encode(b"\r").decode("ascii")},
+            timeout=15,
+        )
+        return {
+            "ok": bool(w2.get("ok")),
+            "runtime": "native-pty",
+            "error": str(w2.get("error") or ""),
+            "sent_bytes": sent_total + (int(w2.get("sent_bytes") or 1) if w2.get("ok") else 0),
+        }
+
+    return {
+        "ok": bool(wr.get("ok")),
+        "runtime": "native-pty",
+        "error": str(wr.get("error") or ""),
+        "sent_bytes": int(wr.get("sent_bytes") or len(payload)),
+    }
 
 
 def _append_attachment_paths(text: str, attachments: list[dict[str, Any]] | None) -> str:
@@ -4901,7 +4989,7 @@ def _chat_write_exec(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dic
                 for k in ("pane", "provider", "binary", "extra_args", "env"):
                     if p.get(k):
                         ho_payload[k] = p[k]
-                res = _runtime_call(br, node_ip, "chat_handoff_to_structured", ho_payload, timeout=30)
+                res = _runtime_call(br, node_ip, "chat_handoff_to_structured", ho_payload, timeout=60)
                 if not res.get("ok"):
                     return res
                 srec = res.get("session") or {}
@@ -4986,20 +5074,7 @@ def _chat_write_exec(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dic
                 return _runtime_call(br, node_ip, "chat_send", send_payload, timeout=30)
             tmux_text = _append_attachment_paths(text, attachments)
             if full in pty_names:
-                payload = tmux_text.encode("utf-8")
-                wr = _runtime_call(
-                    br, node_ip, "pty_write",
-                    {
-                        "session": full,
-                        "data_b64": base64.b64encode(payload).decode("ascii"),
-                        "bracketed_paste": True,
-                        "submit": True,
-                    },
-                    timeout=20,
-                )
-                return {"ok": bool(wr.get("ok")), "runtime": "native-pty",
-                        "error": str(wr.get("error") or ""),
-                        "sent_bytes": int(wr.get("sent_bytes") or len(payload))}
+                return _native_pty_deliver_chat_text(br, node_ip, full, tmux_text, submit_delay_ms=150)
             if not br.has_session(node_ip, full):
                 return {"ok": False, "error": f"session {full!r} not found on {node_ip}"}
             return _tmux_deliver_chat_text(br, node_ip, full, tmux_text, pane=pane)
@@ -5078,24 +5153,8 @@ def _chat_write_exec(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dic
             model_val = str(p.get("model") or "").strip()
             if full in pty_names:
                 if model_val:
-                    payload = f"/model {model_val}".encode("utf-8")
-                    wr = _runtime_call(
-                        br, node_ip, "pty_write",
-                        {
-                            "session": full,
-                            "data_b64": base64.b64encode(payload).decode("ascii"),
-                            "bracketed_paste": True,
-                            "submit": True,
-                        },
-                        timeout=20,
-                    )
-                    return {
-                        "ok": bool(wr.get("ok")),
-                        "runtime": "native-pty",
-                        "model": model_val,
-                        "error": str(wr.get("error") or ""),
-                        "sent_bytes": int(wr.get("sent_bytes") or len(payload)),
-                    }
+                    wr = _native_pty_deliver_chat_text(br, node_ip, full, f"/model {model_val}", submit_delay_ms=150)
+                    return {**wr, "model": model_val}
                 return {"ok": True, "supported": False, "runtime": "native-pty", "model": model_val}
             if model_val and br.has_session(node_ip, full):
                 return _tmux_deliver_chat_text(br, node_ip, full, f"/model {model_val}", pane=str(p.get("pane") or ""))
@@ -5113,23 +5172,7 @@ def _chat_write_exec(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dic
                 }, timeout=30)
             if full in pty_names:
                 cmd = f"/compact {instructions}" if instructions else "/compact"
-                payload = cmd.encode("utf-8")
-                wr = _runtime_call(
-                    br, node_ip, "pty_write",
-                    {
-                        "session": full,
-                        "data_b64": base64.b64encode(payload).decode("ascii"),
-                        "bracketed_paste": True,
-                        "submit": True,
-                    },
-                    timeout=20,
-                )
-                return {
-                    "ok": bool(wr.get("ok")),
-                    "runtime": "native-pty",
-                    "error": str(wr.get("error") or ""),
-                    "sent_bytes": int(wr.get("sent_bytes") or len(payload)),
-                }
+                return _native_pty_deliver_chat_text(br, node_ip, full, cmd, submit_delay_ms=150)
             if br.has_session(node_ip, full):
                 cmd = f"/compact {instructions}" if instructions else "/compact"
                 return _tmux_deliver_chat_text(br, node_ip, full, cmd, pane=str(p.get("pane") or ""))
@@ -5171,23 +5214,7 @@ def _chat_write_exec(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dic
                             "sent_bytes": 0,
                         }
                     time.sleep(0.08)
-                payload = steer_text.encode("utf-8")
-                wr = _runtime_call(
-                    br, node_ip, "pty_write",
-                    {
-                        "session": full,
-                        "data_b64": base64.b64encode(payload).decode("ascii"),
-                        "bracketed_paste": True,
-                        "submit": True,
-                    },
-                    timeout=20,
-                )
-                return {
-                    "ok": bool(wr.get("ok")),
-                    "runtime": "native-pty",
-                    "error": str(wr.get("error") or ""),
-                    "sent_bytes": int(wr.get("sent_bytes") or len(payload)),
-                }
+                return _native_pty_deliver_chat_text(br, node_ip, full, steer_text, submit_delay_ms=150)
             if br.has_session(node_ip, full):
                 if interrupt:
                     tgt, pane_err = _resolve_verified_tmux_pane(br, node_ip, full, pane)
@@ -5792,6 +5819,12 @@ def _validate_params(pol: dict[str, Any], verb: str, params: dict[str, Any]) -> 
         runtime = str(params.get("runtime") or "tmux").strip().lower()
         if runtime not in ("tmux", "structured", "native-pty"):
             raise KoreOpsError(f"refused: unknown runtime {runtime!r}")
+        if runtime == "structured" and provider == "shell":
+            raise ValueError("structured runtime is not supported for shell; use native-pty or tmux")
+        if runtime == "structured" and provider not in ("claude", "agy", "codex", "acp"):
+            raise ValueError(
+                f"structured runtime is not supported for provider {provider!r}; use native-pty or tmux"
+            )
         view = str(params.get("view") or ("chat" if runtime == "structured" else "terminal")).strip().lower()
         if view not in ("terminal", "chat"):
             raise KoreOpsError(f"refused: unknown view {view!r}")
@@ -5998,6 +6031,15 @@ _roster_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _roster_lock = threading.Lock()
 
 
+def invalidate_roster_cache(scan: str | None = None) -> None:
+    """Expire cached roster entries so the next `roster()` sees recent lifecycle changes immediately."""
+    with _roster_lock:
+        if scan is None:
+            _roster_cache.clear()
+        else:
+            _roster_cache.pop(scan, None)
+
+
 def _degraded_roster(scan: str, res: dict[str, Any]) -> dict[str, Any]:
     """A failed probe comes back as data, never as an exception and never as a blank
     panel. Last good answer + `stale` + how old it is, so an operator sees something
@@ -6043,14 +6085,14 @@ def roster(scan: str = "registry", force: bool = False) -> dict[str, Any]:
                 else pol.get("roster_ttl_s", 20.0))
     with _roster_lock:
         hit = _roster_cache.get(scan)
-        if not force and hit and time.time() - hit[0] < ttl:
+        age = (time.time() - hit[0]) if hit else 0.0
+        if not force and hit and age < ttl:
             return hit[1]
         # Stale-while-revalidate: an expired-but-present answer goes out at once and ONE
-        # background sweep replaces it. A sweep is usually ~0.2s but can take tens of
-        # seconds (a slow node, a wedged mount), and every browser poll used to sit through
-        # it — several at once, each running its own sweep. `force` (the refresh button,
-        # post-write rescans) still waits for the fresh answer.
-        if not force and hit:
+        # background sweep replaces it, bounded by max_stale so arbitrarily ancient
+        # snapshots (e.g. 75s+ old) are never served instead of a fresh scan.
+        max_stale = max(ttl * 3.0, 60.0)
+        if not force and hit and age < max_stale:
             if scan not in _roster_refreshing:
                 _roster_refreshing.add(scan)
                 threading.Thread(target=_roster_refresh, args=(scan,), daemon=True,
@@ -6120,6 +6162,10 @@ def _roster_scan(scan: str, pol: dict[str, Any]) -> dict[str, Any]:
     out["fetched_at"] = time.time()
     with _roster_lock:
         _roster_cache[scan] = (time.time(), out)
+        if scan == "cluster":
+            # Cluster sweep is a superset of registry; drop stale registry cache so
+            # GET /api/kore/roster (default scan="registry") never lags behind cluster updates.
+            _roster_cache.pop("registry", None)
     return out
 
 
@@ -6456,6 +6502,8 @@ def _worker(j: dict[str, Any], clean: dict[str, Any]) -> None:
         j["result"] = {}
     j["finished_at"] = time.time()
     j["elapsed_s"] = round(j["finished_at"] - j["started_at"], 1)
+    if verb in ("start", "stop", "adopt"):
+        invalidate_roster_cache()
     try:
         _audit({"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "at_epoch": j["finished_at"],
                 "action": "finished", "job_id": j["id"], "verb": verb, "who": j["who"],
@@ -6579,6 +6627,9 @@ def submit(verb: str, node_ip: str, name: str, *, who: str = "unknown",
     except KoreOpsError as exc:
         refuse(str(exc))
         raise  # unreachable; keeps type checkers honest
+    except ValueError as exc:
+        _audit({**base, "action": "refused", "ok": False, "reason": str(exc)})
+        raise
     ok, recent = _rate_ok(int(pol.get("max_per_minute", 120)))
     if not ok:
         refuse(f"refused: rate limit — {recent} kore writes in the last 60s")
@@ -7284,6 +7335,8 @@ def manage_window(node_ip: str, name: str, *, action: str, window: int | None = 
     if not ok:
         refuse(f"refused: manage rate limit — {recent} ops in the last 60s")
     res = _agent_call("manage", node_ip, name, clean)
+    if res.get("ok"):
+        invalidate_roster_cache()
     _audit_input({**base, "action_result": "accepted", "ok": bool(res.get("ok")),
                   "error": str(res.get("error") or "")[:200]})
     return {**res, "fetched_at": time.time(), "verb": "manage",
@@ -7435,6 +7488,8 @@ def pty_promote(node_ip: str, name: str, *, who: str = "unknown") -> dict[str, A
     pol = policy()
     full = _validate_chat_node_session(pol, node_ip, name, write=True)
     res = _agent_call("pty", node_ip, name, {"op": "promote"})
+    if res.get("ok"):
+        invalidate_roster_cache()
     _audit_input({
         "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "at_epoch": time.time(),
         "verb": "pty-promote", "who": who, "node_ip": node_ip, "name": full,
@@ -7515,6 +7570,8 @@ def chat_send(
     if service_tier:
         payload["service_tier"] = str(service_tier)[:32]
     res = _agent_call("chat", node_ip, name, payload)
+    if res.get("ok"):
+        invalidate_roster_cache()
     _audit_input({
         "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "at_epoch": time.time(),
         "verb": "chat-send", "who": who, "node_ip": node_ip, "name": full,
@@ -7792,6 +7849,8 @@ def chat_handoff(
         clean_provider = provider.strip().lower()
         if len(clean_provider) > 32 or any(c in clean_provider for c in "\x00\r\n;|&$`<>"):
             raise KoreOpsError("refused: provider contains invalid characters")
+    if target_runtime == "structured" and clean_provider == "shell":
+        raise ValueError("structured runtime is not supported for shell; use native-pty or tmux")
     clean_bin, clean_args, clean_env = _validate_launch_overrides(binary, extra_args, env)
     ok, recent = _rate_ok(int(pol.get("max_per_minute", 120)))
     if not ok:
@@ -7813,6 +7872,8 @@ def chat_handoff(
     if clean_env:
         ho_payload["env"] = clean_env
     res = _agent_call("chat", node_ip, name, ho_payload)
+    if res.get("ok"):
+        invalidate_roster_cache()
     _audit_input({
         "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "at_epoch": time.time(),
         "verb": "chat-handoff", "who": who, "node_ip": node_ip, "name": full,
@@ -8162,6 +8223,11 @@ def wake_session(
     cwd: str = "",
     provider: str = "",
     resume_id: str = "",
+    server_url: str = "",
+    wb_token: str = "",
+    node_label: str = "",
+    ssh_auth_sock: str = "",
+    bin_dir: str = "",
     timeout: float = 25.0,
     who: str = "unknown",
     record_audit: bool = True,
@@ -8241,6 +8307,18 @@ def wake_session(
     else:
         _refuse("refused: command must be a string or list of strings")
 
+    env_opts: dict[str, str] = {}
+    for _k, _v in (
+        ("server_url", server_url),
+        ("wb_token", wb_token),
+        ("node_label", node_label),
+        ("ssh_auth_sock", ssh_auth_sock),
+        ("bin_dir", bin_dir),
+    ):
+        _s = str(_v or "").strip()
+        if _s:
+            env_opts[_k] = _s
+
     payload: dict[str, Any] = {"session": full, "name": full}
     if cmd_val is not None:
         payload["command"] = cmd_val
@@ -8250,6 +8328,7 @@ def wake_session(
         payload["provider"] = prov_s
     if resume_s:
         payload["resume_id"] = resume_s
+    payload.update(env_opts)
     if record_audit:
         try:
             _audit({
@@ -8279,6 +8358,7 @@ def wake_session(
                     kw["provider"] = prov_s
                 if resume_s:
                     kw["resume_id"] = resume_s
+                kw.update(env_opts)
                 try:
                     res = wake_fn(full, **kw)
                 except TypeError:
@@ -8301,6 +8381,8 @@ def wake_session(
     except Exception as exc:  # noqa: BLE001
         res = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "session": full}
     ok = bool(res.get("ok"))
+    if ok:
+        invalidate_roster_cache()
     if record_audit:
         try:
             _audit({
@@ -8743,6 +8825,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res.get("ok") else 2
     except KoreOpsError as exc:
         print(json.dumps({"ok": False, "refused": str(exc)}, ensure_ascii=False, indent=2),
+              file=sys.stderr)
+        return 3
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2),
               file=sys.stderr)
         return 3
     except (_TapStop, KeyboardInterrupt):

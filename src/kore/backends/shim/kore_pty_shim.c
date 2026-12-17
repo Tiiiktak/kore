@@ -557,13 +557,15 @@ static void apply_resize(ShimState *st, uint16_t cols, uint16_t rows, uint16_t p
     ws.ws_xpixel = px_w;
     ws.ws_ypixel = px_h;
     ioctl(st->master_fd, TIOCSWINSZ, &ws);
-    pid_t fg = tcgetpgrp(st->master_fd);
-    if (fg > 1) kill(-fg, SIGWINCH);
-    if (st->child_pid > 1 && fg != st->child_pid) kill(-st->child_pid, SIGWINCH);
+    if (st->child_alive) {
+        pid_t fg = tcgetpgrp(st->master_fd);
+        if (fg > 1) kill(-fg, SIGWINCH);
+        if (st->child_pid > 1 && fg != st->child_pid) kill(-st->child_pid, SIGWINCH);
+    }
 }
 
 static void send_signal_to_child(ShimState *st, int sig, bool to_pgid) {
-    if (st->child_pid <= 1) return;
+    if (!st->child_alive || st->child_pid <= 1) return;
     if (to_pgid) {
         if (st->master_fd >= 0) {
             pid_t fg = tcgetpgrp(st->master_fd);

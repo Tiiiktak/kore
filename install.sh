@@ -3,11 +3,11 @@
 #
 #     curl -fsSL https://raw.githubusercontent.com/Tiiiktak/kore/main/install.sh | sh
 #
-# kore is stdlib-only, so this needs nothing but python3 (>= 3.8) and curl or wget — no
+# kore is stdlib-only, so this needs nothing but python3 (>= 3.9) and curl or wget — no
 # pip, no uv, no virtualenv. It downloads a release source tarball, unpacks it under
 # ~/.local/share/kore, and drops a `kore` launcher in ~/.local/bin. Then just run `kore`.
 #
-# Options (pass after `sh -s --`, e.g. `... | sh -s -- --version v0.3.1`):
+# Options (pass after `sh -s --`, e.g. `... | sh -s -- --version v0.8.1`):
 #   --version <tag>     install a specific release tag (default: the latest release)
 #   --no-modify-path    do not add the bin dir to your shell profile
 #   --uninstall         remove the installed kore (keeps your state in ~/.kore)
@@ -55,15 +55,15 @@ main() {
     PY="${KORE_PYTHON:-}"
     if [ -z "$PY" ]; then
         for c in python3 python; do
-            if has "$c" && "$c" -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null; then
+            if has "$c" && "$c" -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>/dev/null; then
                 PY="$(command -v "$c")"
                 break
             fi
         done
     fi
-    [ -n "$PY" ] || err "kore needs Python >= 3.8 (python3 not found or too old). Install it, or set KORE_PYTHON."
-    "$PY" -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null \
-        || err "$PY is older than Python 3.8"
+    [ -n "$PY" ] || err "kore needs Python >= 3.9 (python3 not found or too old). Install it, or set KORE_PYTHON."
+    "$PY" -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>/dev/null \
+        || err "$PY is older than Python 3.9"
     has tar || err "need tar"
 
     # -- fetch the source -----------------------------------------------------------

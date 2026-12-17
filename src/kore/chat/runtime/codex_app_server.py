@@ -1575,7 +1575,7 @@ class CodexAppServerClient:
         method: str,
         params: dict[str, Any] | None = None,
         *,
-        timeout: float = 30.0,
+        timeout: float = 45.0,
     ) -> Any:
         """Send a JSON-RPC 2.0 request and block until its response arrives."""
         if self._proc is None:
@@ -1602,7 +1602,11 @@ class CodexAppServerClient:
         if not pending.event.wait(timeout=timeout):
             with self._state_lock:
                 self._pending_rpcs.pop(req_id, None)
-            raise CodexAppServerTimeoutError(f"Codex RPC {method!r} timed out after {timeout}s")
+            tail = " | ".join(line for line in list(self._stderr_lines)[-5:] if line)
+            detail = f" (stderr: {tail})" if tail else ""
+            raise CodexAppServerTimeoutError(
+                f"Codex RPC {method!r} timed out after {timeout}s{detail}"
+            )
 
         if pending.closed:
             tail = " | ".join(list(self._stderr_lines)[-5:])
@@ -1949,7 +1953,7 @@ class CodexAppServerClient:
         client_name: str = "kore",
         client_version: str = "1.0",
         capabilities: dict[str, Any] | None = None,
-        timeout: float = 15.0,
+        timeout: float = 45.0,
     ) -> dict[str, Any]:
         """Perform the ``initialize`` -> ``initialized`` handshake."""
         if self._proc is None:
@@ -1975,7 +1979,7 @@ class CodexAppServerClient:
         model: str = "",
         approval_policy: str = "",
         sandbox: str = "",
-        timeout: float = 30.0,
+        timeout: float = 45.0,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {"cwd": cwd}
         if model:
@@ -1995,7 +1999,7 @@ class CodexAppServerClient:
         model: str = "",
         approval_policy: str = "",
         sandbox: str = "",
-        timeout: float = 30.0,
+        timeout: float = 45.0,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {"threadId": thread_id}
         if cwd:
@@ -2016,7 +2020,7 @@ class CodexAppServerClient:
         cwd: str = "",
         model: str = "",
         approval_policy: str = "",
-        timeout: float = 30.0,
+        timeout: float = 45.0,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {"threadId": thread_id}
         if cwd:
@@ -2194,7 +2198,7 @@ class CodexAppServerSession:
         provider: str = "codex",
         on_event: Callable[[dict[str, Any]], None] | None = None,
         env: dict[str, str] | None = None,
-        init_timeout: float = 15.0,
+        init_timeout: float = 45.0,
         default_permission_timeout: float = 300.0,
     ) -> None:
         self.cwd = cwd
@@ -2364,6 +2368,7 @@ class CodexAppServerSession:
                 cwd=self.cwd,
                 model=eff_model,
                 approval_policy=eff_policy,
+                timeout=self.init_timeout,
             )
             tid = self._extract_thread_id(res)
         elif eff_resume:
@@ -2373,6 +2378,7 @@ class CodexAppServerSession:
                 model=eff_model,
                 approval_policy=eff_policy,
                 sandbox=self.sandbox,
+                timeout=self.init_timeout,
             )
             tid = self._extract_thread_id(res, fallback=eff_resume)
         else:
@@ -2381,6 +2387,7 @@ class CodexAppServerSession:
                 model=eff_model,
                 approval_policy=eff_policy,
                 sandbox=self.sandbox,
+                timeout=self.init_timeout,
             )
             tid = self._extract_thread_id(res)
 
@@ -2579,7 +2586,9 @@ class CodexAppServerSession:
             return {"ok": True, "busy": True, "turn_id": turn_id, "thread_id": self.thread_id}
 
         if not self._turn_done.wait(timeout=timeout):
-            raise CodexAppServerTimeoutError(f"Codex turn timed out after {timeout}s")
+            tail = " | ".join(line for line in self.client.stderr_tail[-5:] if line)
+            detail = f" (stderr: {tail})" if tail else ""
+            raise CodexAppServerTimeoutError(f"Codex turn timed out after {timeout}s{detail}")
         return dict(self._last_turn_result or {"ok": True, "turn_id": turn_id})
 
     send_prompt = send

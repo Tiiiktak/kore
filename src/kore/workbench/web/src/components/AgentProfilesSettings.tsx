@@ -110,13 +110,45 @@ function formatArgsText(args: string[]): string {
   return args.map((a) => (/\s/.test(a) ? JSON.stringify(a) : a)).join(' ')
 }
 
+type ProfileDraft = {
+  name: string
+  binary: string
+  argsText: string
+  envRows: Array<{ k: string; v: string }>
+}
+
+function buildEnvFromRows(
+  rows: Array<{ k: string; v: string }>,
+): { ok: true; env: Record<string, string> } | { ok: false; invalidKey: string } {
+  const nextEnv: Record<string, string> = {}
+  for (const row of rows) {
+    const k = row.k.trim()
+    if (!k) continue
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) {
+      return { ok: false, invalidKey: k }
+    }
+    nextEnv[k] = row.v
+  }
+  return { ok: true, env: nextEnv }
+}
+
+function argsEqual(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false
+  return a.every((v, i) => v === b[i])
+}
+
+function envEqual(a: Record<string, string>, b: Record<string, string>): boolean {
+  const ak = Object.keys(a)
+  const bk = Object.keys(b)
+  if (ak.length !== bk.length) return false
+  return ak.every((k) => Object.prototype.hasOwnProperty.call(b, k) && a[k] === b[k])
+}
+
 export function AgentProfilesSettings() {
   const profiles = useAgentProfiles()
   const [expandedId, setExpandedId] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
-  const [drafts, setDrafts] = useState<
-    Record<string, { name: string; binary: string; argsText: string; envRows: Array<{ k: string; v: string }> }>
-  >({})
+  const [drafts, setDrafts] = useState<Record<string, ProfileDraft>>({})
   const [autoTitleMode, setAutoTitleModeState] = useState<AutoTitleMode>(autoTitleModeGet)
   const [iconColorMode, setIconColorModeState] = useState<IconColorMode>(iconColorModeGet)
 
@@ -185,30 +217,60 @@ export function AgentProfilesSettings() {
     setExpandedId(id)
   }
 
+  const mergeDraftIntoProfile = (p: AgentProfile, draft?: ProfileDraft): AgentProfile => {
+    if (!draft) return p
+    const nextName = draft.name.trim() || p.name
+    const nextBinary = draft.binary.trim()
+    const nextArgs = parseArgsText(draft.argsText)
+    const envRes = buildEnvFromRows(draft.envRows)
+    return {
+      ...p,
+      name: nextName,
+      binary: nextBinary,
+      args: nextArgs,
+      env: envRes.ok ? envRes.env : p.env,
+    }
+  }
+
   const updateProfileField = (id: string, patch: Partial<AgentProfile>) => {
-    const next = profiles.map((p) => (p.id === id ? { ...p, ...patch } : p))
+    const next = profiles.map((p) =>
+      p.id === id ? { ...mergeDraftIntoProfile(p, drafts[id]), ...patch } : p,
+    )
     void persist(next)
+  }
+
+  const commitArgsDraft = (p: AgentProfile, argsText: string) => {
+    const nextArgs = parseArgsText(argsText)
+    if (!argsEqual(nextArgs, p.args)) {
+      updateProfileField(p.id, { args: nextArgs })
+    }
+  }
+
+  const commitEnvDraft = (p: AgentProfile, envRows: Array<{ k: string; v: string }>) => {
+    const envRes = buildEnvFromRows(envRows)
+    if (!envRes.ok) {
+      toast.error(`环境变量名不合法: ${envRes.invalidKey}`)
+      return
+    }
+    if (!envEqual(envRes.env, p.env || {})) {
+      updateProfileField(p.id, { env: envRes.env })
+    }
   }
 
   const saveExpandedProfile = async (p: AgentProfile) => {
     const d = drafts[p.id]
     if (!d) return
-    const nextEnv: Record<string, string> = {}
-    for (const row of d.envRows) {
-      const k = row.k.trim()
-      if (!k) continue
-      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) {
-        toast.error(`环境变量名不合法: ${k}`)
-        return
-      }
-      nextEnv[k] = row.v
+    const envRes = buildEnvFromRows(d.envRows)
+    if (!envRes.ok) {
+      toast.error(`环境变量名不合法: ${envRes.invalidKey}`)
+      return
     }
     const nextName = d.name.trim() || p.name
     const nextBinary = d.binary.trim()
     const nextArgs = parseArgsText(d.argsText)
     const next = profiles.map((item) =>
       item.id === p.id
-        ? { ...item, name: nextName, binary: nextBinary, args: nextArgs, env: nextEnv }
+        ? { ...item, name: nextName, binary: nextBinary, args: nextArgs, env: envRes.env }
         : item,
     )
     setDrafts((prev) => ({
@@ -496,6 +558,7 @@ export function AgentProfilesSettings() {
                           [p.id]: { ...d, argsText: e.target.value },
                         }))
                       }
+                      onBlur={() => commitArgsDraft(p, d.argsText)}
                       placeholder={p.driver === 'acp' ? 'acp' : '可选 CLI 参数'}
                       className="h-8 font-mono text-xs"
                     />
@@ -536,6 +599,7 @@ export function AgentProfilesSettings() {
                                 )
                                 setDrafts((prev) => ({ ...prev, [p.id]: { ...d, envRows: nextRows } }))
                               }}
+                              onBlur={() => commitEnvDraft(p, d.envRows)}
                               placeholder="KEY"
                               className="h-7.5 w-32 shrink-0 font-mono text-[11.5px] sm:w-36"
                             />
@@ -548,6 +612,7 @@ export function AgentProfilesSettings() {
                                 )
                                 setDrafts((prev) => ({ ...prev, [p.id]: { ...d, envRows: nextRows } }))
                               }}
+                              onBlur={() => commitEnvDraft(p, d.envRows)}
                               placeholder="VALUE"
                               className="h-7.5 min-w-0 flex-1 font-mono text-[11.5px]"
                             />
@@ -557,6 +622,7 @@ export function AgentProfilesSettings() {
                               onClick={() => {
                                 const nextRows = d.envRows.filter((_, i) => i !== rIdx)
                                 setDrafts((prev) => ({ ...prev, [p.id]: { ...d, envRows: nextRows } }))
+                                commitEnvDraft(p, nextRows)
                               }}
                               className="text-muted-foreground hover:text-destructive flex size-7 shrink-0 items-center justify-center rounded-md"
                             >

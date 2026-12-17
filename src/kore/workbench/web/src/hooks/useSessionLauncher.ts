@@ -2,6 +2,7 @@
 // and QuickTerminalOverlay's job poller into ONE canonical `waitForJob` + creation service.
 import { useCallback, useMemo, useState } from 'react'
 import { toast } from 'sonner'
+import { getAgentProfiles } from '@/lib/agents'
 import { apiGet, kPost } from '@/lib/api'
 import {
   buildNodes,
@@ -14,6 +15,7 @@ import {
 } from '@/lib/kore'
 import { paneStore } from '@/lib/pane/store'
 import { useRosterCtx } from '@/lib/roster-context'
+import { clientRuntime } from '@/lib/runtime/client-runtime'
 import { defaultCwdGet, defaultNodeIpGet } from '@/lib/term/settings'
 import type { Session } from '@/lib/types'
 
@@ -77,6 +79,9 @@ export interface LaunchSessionOpts {
   model?: string
   effort?: string
   runtime_mode?: string
+  permission_mode?: string
+  sandbox?: string
+  service_tier?: string
   interaction_mode?: string
   resume_id?: string
   /** Contextual session for inheriting node/cwd when not explicitly provided. */
@@ -112,8 +117,8 @@ function mintFallbackAutoName(prefixHint = 't'): string {
   return `${prefixHint}-${hex}`
 }
 
-/** Single canonical background job poller for `/api/kore/job?id=...`. */
-export async function waitForJob(jobId?: string, maxPolls = 60): Promise<StartJobResult> {
+/** Single canonical background job poller for `/api/kore/job?id=...` (~45s budget). */
+export async function waitForJob(jobId?: string, maxPolls = 168): Promise<StartJobResult> {
   if (!jobId) return { ok: true }
   for (let i = 0; i < maxPolls; i++) {
     await new Promise((r) => setTimeout(r, i < 10 ? 120 : 280))
@@ -136,11 +141,11 @@ export async function waitForJob(jobId?: string, maxPolls = 60): Promise<StartJo
       /* transient poll error — keep polling */
     }
   }
-  return { ok: true }
+  return { ok: false, error: '启动超时（仍在运行中），请稍后刷新查看或检查日志' }
 }
 
 export function useSessionLauncher() {
-  const { roster, refresh } = useRosterCtx()
+  const { roster } = useRosterCtx()
   const [busy, setBusy] = useState(false)
 
   const prefix = roster?.prefix || 'kore-'
@@ -183,10 +188,23 @@ export function useSessionLauncher() {
       if (busy) return { ok: false, error: '正在启动中' }
       const target = resolveTarget(opts)
       const provider = (opts.provider || 'shell').trim() || 'shell'
+      const profiles = getAgentProfiles()
+      const matchedProfile =
+        (opts.profile_id ? profiles.find((p) => p.id === opts.profile_id) : undefined) ||
+        profiles.find((p) => p.driver === provider)
+      const rawRuntime =
+        opts.runtime ||
+        matchedProfile?.default_runtime ||
+        (provider === 'shell' ? 'native-pty' : 'tmux')
       const runtime =
-        opts.runtime || (provider === 'shell' ? 'native-pty' : 'native-pty')
+        provider === 'shell' && rawRuntime === 'structured' ? 'native-pty' : rawRuntime
       const view: 'terminal' | 'chat' =
-        opts.view || (runtime === 'structured' ? 'chat' : 'terminal')
+        opts.view ||
+        (runtime === 'structured'
+          ? 'chat'
+          : provider !== 'shell' && matchedProfile?.default_view === 'chat'
+            ? 'chat'
+            : 'terminal')
       const wantEphemeral = runtime === 'native-pty' && opts.ephemeral === true
       const customName = (opts.name || '').trim()
 
@@ -226,6 +244,9 @@ export function useSessionLauncher() {
           if (opts.model) payload.model = opts.model
           if (opts.effort) payload.effort = opts.effort
           if (opts.runtime_mode) payload.runtime_mode = opts.runtime_mode
+          if (opts.permission_mode) payload.permission_mode = opts.permission_mode
+          if (opts.sandbox) payload.sandbox = opts.sandbox
+          if (opts.service_tier) payload.service_tier = opts.service_tier
           if (opts.interaction_mode) payload.interaction_mode = opts.interaction_mode
           if (opts.resume_id) payload.resume_id = opts.resume_id
           return kPost<StartResp>('start', payload)
@@ -361,8 +382,11 @@ export function useSessionLauncher() {
           })
         }
 
-        refresh()
-        setTimeout(() => refresh(), 900)
+        // Force-refresh cluster roster (?force=1) immediately so the newly launched
+        // session appears in the sidebar without waiting for the 20s cache TTL.
+        void clientRuntime.refresh(true)
+        setTimeout(() => void clientRuntime.refresh(true), 400)
+        setTimeout(() => void clientRuntime.refresh(true), 1200)
         return {
           ok: true,
           node_ip: resolvedNodeIp,
@@ -379,7 +403,7 @@ export function useSessionLauncher() {
         setBusy(false)
       }
     },
-    [busy, prefix, nodes, labels, sessions, resolveTarget, refresh],
+    [busy, prefix, nodes, labels, sessions, resolveTarget],
   )
 
   return { busy, launch, resolveTarget }

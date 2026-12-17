@@ -89,6 +89,9 @@ class _MockKoreState:
         self.config: dict[str, Any] = {"theme": "dark", "max_sessions": 64}
         self.jobs: dict[str, dict[str, Any]] = {}
         self.async_start_mode: bool = False
+        self.async_start_done_after: int = 2
+        self.async_start_final_state: str = "done"
+        self.async_start_error: str = ""
         self.wait_alive_polls_before_exit: int = 0
         self.layout: dict[str, Any] = {
             "activeWorkspaceId": "ws-1",
@@ -329,6 +332,10 @@ def _make_handler(state: _MockKoreState):
                     j["_polls"] = polls
                     if polls >= int(j.get("_done_after", 1)):
                         j["state"] = j.get("_final_state", "done")
+                        if j["state"] == "failed":
+                            j["ok"] = False
+                            if j.get("_error"):
+                                j["error"] = j["_error"]
                     self._send_json(200, {k: v for k, v in j.items() if not k.startswith("_")})
                     return
                 self._send_json(404, {"ok": False, "error": "no such job"})
@@ -400,7 +407,9 @@ def _make_handler(state: _MockKoreState):
                             },
                         },
                         "_polls": 0,
-                        "_done_after": 2,
+                        "_done_after": state.async_start_done_after,
+                        "_final_state": state.async_start_final_state,
+                        "_error": state.async_start_error,
                     }
                     self._send_json(202, {
                         "ok": True,
@@ -1070,6 +1079,164 @@ class TestCliMultiplexer(unittest.TestCase):
         rc_sk3, out_sk3, _ = self._run_cli(["skill", "uninstall", "--dry-run", "--json"])
         self.assertEqual(rc_sk3, EXIT_OK)
         self.assertTrue(json.loads(out_sk3)["ok"])
+
+    def test_runfile_token_file_single_source_of_truth(self) -> None:
+        from kore import cli_runtime as rt  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory() as td:
+            home_dir = os.path.join(td, "fake_home")
+            state_dir = os.path.join(home_dir, ".kore")
+            server_dir = os.path.join(td, "live_server_state")
+            run_dir = os.path.join(td, "runtime")
+            os.makedirs(state_dir, exist_ok=True)
+            os.makedirs(server_dir, exist_ok=True)
+            os.makedirs(run_dir, exist_ok=True)
+
+            # Stale token in $HOME/.kore/wb.token vs live token in runfile's token_file=
+            stale_tok_file = os.path.join(state_dir, "wb.token")
+            live_tok_file = os.path.join(server_dir, "wb.token")
+            with open(stale_tok_file, "w", encoding="utf-8") as fh:
+                fh.write("stale-home-token\n")
+            with open(live_tok_file, "w", encoding="utf-8") as fh:
+                fh.write("live-server-token-xyz\n")
+
+            host = rt._short_hostname()
+            runfile_path = os.path.join(run_dir, f"server-{host}.run")
+
+            env_patch = {
+                "HOME": home_dir,
+                "KORE_STATE_HOME": state_dir,
+                "KORE_RUNTIME_DIR": run_dir,
+                "WB_TOKEN_FILE": stale_tok_file,
+                "KORE_WB_TOKEN": "",
+            }
+            with mock.patch.dict(os.environ, env_patch, clear=False), \
+                 mock.patch.object(cli_mod, "RUNFILE", runfile_path), \
+                 mock.patch.object(cli_mod, "OLD_RUNFILE", os.path.join(state_dir, f"server-{host}.run")), \
+                 mock.patch.object(cli_mod, "STATE_HOME", state_dir), \
+                 mock.patch.object(cli_mod, "_detect_node_ip", return_value="10.0.0.7"):
+                # 1. _runfile_write records token_file=<abs_path>
+                cli_mod._runfile_write("0.0.0.0", "8198", "kore-", token_file=live_tok_file)
+                cfg = cli_mod._runfile_read()
+                self.assertEqual(cfg.get("token_file"), os.path.abspath(live_tok_file))
+
+                # 2. discover_wb_token() follows runfile's token_file= over $HOME/.kore/wb.token & WB_TOKEN_FILE
+                self.assertEqual(rt.discover_wb_token(), "live-server-token-xyz")
+
+                # 3. cli._active_wb_token_file() and cli._link() follow runfile's token_file=
+                self.assertEqual(cli_mod._active_wb_token_file(cfg), os.path.abspath(live_tok_file))
+                primary, local = cli_mod._link("8198")
+                self.assertIn("token=live-server-token-xyz", primary)
+                self.assertIn("token=live-server-token-xyz", local)
+                self.assertNotIn("stale-home-token", primary)
+
+                primary2, local2 = cli_mod._link("8198", cfg)
+                self.assertEqual((primary, local), (primary2, local2))
+
+                # 4. Explicit KORE_WB_TOKEN env still takes highest precedence in discover_wb_token()
+                with mock.patch.dict(os.environ, {"KORE_WB_TOKEN": "explicit-env-tok"}, clear=False):
+                    self.assertEqual(rt.discover_wb_token(), "explicit-env-tok")
+
+                # 5. Missing/unreadable runfile token_file falls back cleanly to WB_TOKEN_FILE
+                missing_tok = os.path.join(td, "does_not_exist.token")
+                cli_mod._runfile_write("0.0.0.0", "8198", "kore-", token_file=missing_tok)
+                self.assertEqual(rt.discover_wb_token(), "stale-home-token")
+                primary3, _ = cli_mod._link("8198")
+                self.assertIn("token=stale-home-token", primary3)
+
+    # ----------------------------------------------------------------- 10. Harness P1-A / P1-B / P1-C regressions
+
+    def test_new_run_split_binary_and_profile_flags(self) -> None:
+        # 1. `kore new --binary agy --provider acp --runtime structured` forwards binary
+        rc, out, err = self._run_cli([
+            "new", "acp-one", "--provider", "acp", "--runtime", "structured", "--binary", "agy", "--json",
+        ])
+        self.assertEqual(rc, EXIT_OK, err)
+        start_req = [r for r in self.state.requests if r["path"] == "/api/kore/start"][-1]
+        self.assertEqual(start_req["body"]["provider"], "acp")
+        self.assertEqual(start_req["body"]["runtime"], "structured")
+        self.assertEqual(start_req["body"]["binary"], "agy")
+
+        # 2. `kore new --profile ducx` (without --provider/--runtime) sends profile_id without clobbering provider/runtime
+        rc2, out2, err2 = self._run_cli(["new", "ducx-one", "--profile", "ducx", "--json"])
+        self.assertEqual(rc2, EXIT_OK, err2)
+        start_req2 = [r for r in self.state.requests if r["path"] == "/api/kore/start"][-1]
+        self.assertEqual(start_req2["body"]["profile_id"], "ducx")
+        self.assertNotIn("provider", start_req2["body"])
+        self.assertNotIn("runtime", start_req2["body"])
+
+        # 3. `kore run --profile ducx --binary /opt/ducx --runtime tmux` forwards all three
+        rc3, _, err3 = self._run_cli([
+            "run", "--profile", "ducx", "--binary", "/opt/ducx", "--runtime", "tmux", "--json",
+        ])
+        self.assertEqual(rc3, EXIT_OK, err3)
+        start_req3 = [r for r in self.state.requests if r["path"] == "/api/kore/start"][-1]
+        self.assertEqual(start_req3["body"]["profile_id"], "ducx")
+        self.assertEqual(start_req3["body"]["binary"], "/opt/ducx")
+        self.assertEqual(start_req3["body"]["runtime"], "tmux")
+        self.assertNotIn("provider", start_req3["body"])
+
+        # 4. `kore split --profile claude --binary claude-beta` forwards profile_id & binary
+        rc4, _, err4 = self._run_cli([
+            "split", "--profile", "claude", "--binary", "claude-beta", "--json",
+        ])
+        self.assertEqual(rc4, EXIT_OK, err4)
+        start_req4 = [r for r in self.state.requests if r["path"] == "/api/kore/start"][-1]
+        self.assertEqual(start_req4["body"]["profile_id"], "claude")
+        self.assertEqual(start_req4["body"]["binary"], "claude-beta")
+
+    def test_await_start_ready_fails_with_exit_1_on_failed_or_timed_out_job(self) -> None:
+        # 1. Async start job transitions to failed -> exit 1 with real error, NO layout op emitted
+        self.state.async_start_mode = True
+        self.state.async_start_done_after = 2
+        self.state.async_start_final_state = "failed"
+        self.state.async_start_error = "Codex RPC 'initialize' timed out after 45.0s"
+        before_layout = len([r for r in self.state.requests if r["path"] == "/api/kore/layout/op"])
+        rc_fail, out_fail, err_fail = self._run_cli([
+            "new", "codex-fail", "--provider", "codex", "--runtime", "structured", "--json",
+        ])
+        self.assertEqual(rc_fail, EXIT_ERR, (out_fail, err_fail))
+        self.assertIn("Codex RPC 'initialize' timed out after 45.0s", err_fail)
+        self.assertEqual(out_fail.strip(), "")
+        after_layout = len([r for r in self.state.requests if r["path"] == "/api/kore/layout/op"])
+        self.assertEqual(before_layout, after_layout)
+
+        # 2. Async start job stays running past deadline -> exit 1 (NEVER false rc=0!), NO layout op emitted
+        self.state.async_start_mode = True
+        self.state.async_start_done_after = 99999
+        self.state.async_start_final_state = "done"
+        self.state.async_start_error = ""
+        rc_to, out_to, err_to = self._run_cli([
+            "--timeout", "250ms", "new", "codex-hang", "--provider", "codex", "--runtime", "structured", "--json",
+        ])
+        self.assertEqual(rc_to, EXIT_ERR, (out_to, err_to))
+        self.assertIn("timed out", err_to.lower())
+        self.assertEqual(out_to.strip(), "")
+        after_layout2 = len([r for r in self.state.requests if r["path"] == "/api/kore/layout/op"])
+        self.assertEqual(before_layout, after_layout2)
+
+    def test_apply_env_defaults_merges_lowercase_and_uppercase_no_proxy(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env_before = {
+                "NO_PROXY": "",
+                "no_proxy": "*.baidu-int.com,internal.corp",
+                "http_proxy": "http://proxy.example:8080",
+                "https_proxy": "http://proxy.example:8080",
+            }
+            with mock.patch.dict(os.environ, env_before, clear=False), \
+                 mock.patch.object(cli_mod, "RUNTIME_DIR", os.path.join(td, "rt")), \
+                 mock.patch.object(cli_mod, "STATE_HOME", os.path.join(td, "state")):
+                os.environ.pop("NO_PROXY", None)
+                cli_mod._apply_env_defaults()
+                upper_np = os.environ.get("NO_PROXY", "")
+                lower_np = os.environ.get("no_proxy", "")
+                self.assertEqual(upper_np, lower_np)
+                parts = [p.strip() for p in upper_np.split(",") if p.strip()]
+                self.assertIn("*.baidu-int.com", parts)
+                self.assertIn("internal.corp", parts)
+                self.assertIn("127.0.0.1", parts)
+                self.assertIn("localhost", parts)
+                self.assertIn("10.0.0.0/8", parts)
 
 
 if __name__ == "__main__":

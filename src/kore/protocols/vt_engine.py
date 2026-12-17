@@ -26,7 +26,7 @@ from collections import deque
 import ctypes
 import os
 import unicodedata
-from typing import Any
+from typing import Any, Optional, Tuple, Union
 
 from kore.protocols.binary_wire import (
     MODE_ALT_SCREEN,
@@ -53,10 +53,10 @@ SGR_STRIKE = 1 << 7
 
 # Style = (flags_bitmask, fg_color, bg_color)
 # Color = None (default) | int (0..255 indexed) | tuple[int, int, int] (24-bit RGB)
-ColorVal = int | tuple[int, int, int] | None
-SgrStyle = tuple[int, ColorVal, ColorVal]
+ColorVal = Optional[Union[int, Tuple[int, int, int]]]
+SgrStyle = Tuple[int, ColorVal, ColorVal]
 # Cell = (char, style, width) where width: 1=normal, 2=wide lead, 0=wide continuation
-Cell = tuple[str, SgrStyle, int]
+Cell = Tuple[str, SgrStyle, int]
 
 DEFAULT_STYLE: SgrStyle = (0, None, None)
 BLANK_CELL: Cell = (" ", DEFAULT_STYLE, 1)

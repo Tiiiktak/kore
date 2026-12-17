@@ -150,6 +150,7 @@ class TestRexServerProto(unittest.TestCase):
                 "KORE_REGISTRY",
                 "KORE_REVERSE_PROXY_URL",
                 "KORE_AGENT_TOKEN",
+                "KORE_SERVER",
                 "KORE_SERVER_URL",
                 "KORE_WB_TOKEN",
                 "KORE_UPLOAD_MIN_FREE_BYTES",
@@ -3218,6 +3219,442 @@ class TestRexServerProto(unittest.TestCase):
         s_copy = hs.build_api_help_schema()
         s_copy["endpoints"][0]["params"]["injected"] = "oops"
         self.assertNotIn("injected", hs.ENDPOINT_SPECS[0]["params"])
+
+    def test_wake_control_plane_env_propagation_and_audit_redaction(self) -> None:
+        """BUG-2 regression: POST /api/kore/wake -> koreops.wake_session -> node_runtime.pty_wake -> _wake_session
+        propagates server_url, wb_token, node_label without leaking wb_token into audit.jsonl."""
+        from kore import node_runtime as nr  # noqa: PLC0415
+        from kore.backends.native_pty import PtyDaemon, _PtySession  # noqa: PLC0415
+
+        self_ip = str(self.srv.state_mod.bridge()._local_node_ip() or "10.0.0.1")
+        secret_tok = self.srv.TOKEN
+        self.assertTrue(secret_tok)
+        captured_wake: dict[str, Any] = {}
+        audit_records: list[dict[str, Any]] = []
+
+        def _fake_wake_session(node_ip: str, name: str, **kwargs: Any) -> dict[str, Any]:
+            captured_wake["node_ip"] = node_ip
+            captured_wake["name"] = name
+            captured_wake["kwargs"] = dict(kwargs)
+            return {"ok": True, "session": f"kore-{name}", "woken": True}
+
+        def _capture_audit(rec: dict[str, Any]) -> None:
+            audit_records.append(dict(rec))
+
+        # 1. POST /api/kore/wake forwards server_url, wb_token, node_label to koreops.wake_session
+        #    and never leaks wb_token into audit rows.
+        fake_labels = {"nodes": {self_ip: {"name": "ctrl-node-01"}}}
+        fake_pol = {"enabled": True, "verbs": {"start": True, "send": True}, "nodes": [self_ip, "192.0.2.99"]}
+        with mock.patch.object(self.srv.koreops, "policy", return_value=fake_pol), \
+             mock.patch.object(self.srv.koreops, "wake_session", side_effect=_fake_wake_session), \
+             mock.patch.object(self.srv.koreops, "_audit", side_effect=_capture_audit), \
+             mock.patch.object(self.srv, "_labels_load", return_value=fake_labels):
+            st, body, _ = self._http(
+                "POST",
+                "/api/kore/wake",
+                {"node_ip": self_ip, "name": "kore-dorm1", "provider": "shell"},
+            )
+            self.assertEqual(st, 200, body)
+            self.assertTrue(body.get("ok"))
+
+        self.assertEqual(captured_wake["node_ip"], self_ip)
+        self.assertEqual(captured_wake["name"], "kore-dorm1")
+        kw = captured_wake["kwargs"]
+        expected_url = f"http://{self_ip}:{self.srv.PORT}" if self_ip else f"http://127.0.0.1:{self.srv.PORT}"
+        self.assertEqual(kw.get("server_url"), expected_url)
+        self.assertEqual(kw.get("wb_token"), secret_tok)
+        self.assertEqual(kw.get("node_label"), "ctrl-node-01")
+        self.assertTrue(audit_records)
+        for rec in audit_records:
+            serialized = json.dumps(rec)
+            self.assertNotIn(secret_tok, serialized)
+            self.assertNotIn("wb_token", rec)
+
+        # 2. koreops.wake_session forwards env kwargs to BOTH local NativePtyClient.wake AND remote pty_wake,
+        #    without leaking wb_token into audit.jsonl when record_audit=True.
+        audit_records.clear()
+        local_wake_calls: list[tuple[str, dict[str, Any]]] = []
+        remote_calls: list[tuple[str, str, dict[str, Any]]] = []
+
+        class _FakePtyClient:
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                pass
+
+            def wake(self, name: str, **wkw: Any) -> dict[str, Any]:
+                local_wake_calls.append((name, dict(wkw)))
+                return {"ok": True, "session": name, "woken": True}
+
+        def _fake_runtime_call(_br: Any, nip: str, action: str, payload: dict[str, Any], timeout: int = 25) -> dict[str, Any]:
+            remote_calls.append((nip, action, dict(payload)))
+            return {"ok": True, "session": payload.get("session"), "woken": True}
+
+        with mock.patch.object(self.srv.koreops, "policy", return_value=fake_pol), \
+             mock.patch.object(self.srv.koreops, "validate_node_gate"), \
+             mock.patch.object(self.srv.koreops, "_audit", side_effect=_capture_audit), \
+             mock.patch("kore.backends.native_pty.NativePtyClient", _FakePtyClient), \
+             mock.patch.object(self.srv.koreops, "_runtime_call", side_effect=_fake_runtime_call):
+            res_loc = self.srv.koreops.wake_session(
+                self_ip,
+                "dorm-loc",
+                server_url="http://10.0.0.1:8198",
+                wb_token="super-secret-wb-tok",
+                node_label="ctrl-node-01",
+                ssh_auth_sock="/tmp/fake-ssh.sock",
+                bin_dir="/opt/kore/bin",
+                who="test",
+                record_audit=True,
+            )
+            self.assertTrue(res_loc.get("ok"))
+            res_rem = self.srv.koreops.wake_session(
+                "192.0.2.99",
+                "dorm-rem",
+                server_url="http://10.0.0.1:8198",
+                wb_token="super-secret-wb-tok",
+                node_label="gpu-worker-99",
+                ssh_auth_sock="/tmp/fake-ssh.sock",
+                bin_dir="/opt/kore/bin",
+                who="test",
+                record_audit=True,
+            )
+            self.assertTrue(res_rem.get("ok"))
+
+        self.assertEqual(len(local_wake_calls), 1)
+        loc_name, loc_kw = local_wake_calls[0]
+        self.assertEqual(loc_name, "kore-dorm-loc")
+        self.assertEqual(loc_kw["server_url"], "http://10.0.0.1:8198")
+        self.assertEqual(loc_kw["wb_token"], "super-secret-wb-tok")
+        self.assertEqual(loc_kw["node_label"], "ctrl-node-01")
+        self.assertEqual(loc_kw["ssh_auth_sock"], "/tmp/fake-ssh.sock")
+        self.assertEqual(loc_kw["bin_dir"], "/opt/kore/bin")
+
+        self.assertEqual(len(remote_calls), 1)
+        rem_ip, rem_action, rem_payload = remote_calls[0]
+        self.assertEqual(rem_ip, "192.0.2.99")
+        self.assertEqual(rem_action, "pty_wake")
+        self.assertEqual(rem_payload["server_url"], "http://10.0.0.1:8198")
+        self.assertEqual(rem_payload["wb_token"], "super-secret-wb-tok")
+        self.assertEqual(rem_payload["node_label"], "gpu-worker-99")
+        self.assertEqual(rem_payload["ssh_auth_sock"], "/tmp/fake-ssh.sock")
+        self.assertEqual(rem_payload["bin_dir"], "/opt/kore/bin")
+
+        self.assertTrue(audit_records)
+        for rec in audit_records:
+            self.assertNotIn("super-secret-wb-tok", json.dumps(rec))
+            self.assertNotIn("wb_token", rec)
+
+        # 3. node_runtime.pty_wake forwards full control-plane env keys to client.wake() and _pty_daemon_rpc()
+        nr_client_calls: list[tuple[str, dict[str, Any]]] = []
+        nr_rpc_calls: list[tuple[str, dict[str, Any]]] = []
+
+        class _NrClient:
+            def wake(self, sess: str, **wkw: Any) -> dict[str, Any]:
+                nr_client_calls.append((sess, dict(wkw)))
+                return {"ok": True, "session": sess}
+
+        nr_params = {
+            "session": "kore-dorm-nr",
+            "server_url": "http://10.0.0.1:8198",
+            "wb_token": "tok-nr-123",
+            "node_label": "worker-nr",
+            "ssh_auth_sock": "/tmp/nr-ssh.sock",
+            "hosts_hint": "10.0.0.1,10.0.0.2",
+            "bin_dir": "/opt/kore/bin",
+        }
+        with mock.patch.object(nr, "_pty_sock_exists", return_value=True), \
+             mock.patch.object(nr, "_pty_client", return_value=_NrClient()):
+            r_nr1 = nr.pty_wake(nr_params)
+            self.assertTrue(r_nr1.get("ok"))
+        self.assertEqual(len(nr_client_calls), 1)
+        for k in ("server_url", "wb_token", "node_label", "ssh_auth_sock", "hosts_hint", "bin_dir"):
+            self.assertEqual(nr_client_calls[0][1].get(k), nr_params[k])
+
+        with mock.patch.object(nr, "_pty_sock_exists", return_value=True), \
+             mock.patch.object(nr, "_pty_client", return_value=object()), \
+             mock.patch.object(
+                 nr,
+                 "_pty_daemon_rpc",
+                 side_effect=lambda op, payload: (nr_rpc_calls.append((op, dict(payload))) or {"ok": True}),
+             ):
+            r_nr2 = nr.pty_wake(nr_params)
+            self.assertTrue(r_nr2.get("ok"))
+        self.assertEqual(len(nr_rpc_calls), 1)
+        self.assertEqual(nr_rpc_calls[0][0], "wake")
+        for k in ("server_url", "wb_token", "node_label", "ssh_auth_sock", "hosts_hint", "bin_dir"):
+            self.assertEqual(nr_rpc_calls[0][1].get(k), nr_params[k])
+
+        # 4. PtyDaemon._wake_session injects KORE_SERVER_URL, KORE_SERVER, KORE_WB_TOKEN, KORE_NODE_LABEL into child_env
+        with tempfile.TemporaryDirectory() as td_pty:
+            daemon = PtyDaemon(runtime_dir=td_pty, node_ip="10.0.0.7")
+            sess = _PtySession(
+                name="kore-dorm-env",
+                entity_id="session:dorm-env",
+                block_id="block:dorm-env",
+                block_type="terminal",
+                provider="shell",
+                cwd=td_pty,
+                resolved_cwd=td_pty,
+                cols=80,
+                rows=24,
+                pixel_w=0,
+                pixel_h=0,
+                role="",
+                default_view="terminal",
+                node_ip="10.0.0.7",
+                command=["/bin/sh"],
+                ring_max_bytes=65536,
+                resize_lease_ttl=5.0,
+                osc7577_token="tok-osc-test",
+                status="dormant",
+            )
+            daemon._state_loaded = True
+            daemon._sessions[sess.name] = sess
+
+            captured_child_env: dict[str, str] = {}
+
+            class _StopAfterSpawn(RuntimeError):
+                pass
+
+            def _capture_spawn(*args: Any, **skw: Any) -> Any:
+                captured_child_env.update(skw.get("child_env") or {})
+                raise _StopAfterSpawn("captured")
+
+            with mock.patch.object(daemon, "_spawn_pty_transport", side_effect=_capture_spawn):
+                with self.assertRaises(_StopAfterSpawn):
+                    daemon._wake_session(
+                        sess.name,
+                        {
+                            "server_url": "http://10.0.0.1:8198",
+                            "wb_token": "wake-child-token-456",
+                            "node_label": "gpu-box-07",
+                            "ssh_auth_sock": "/tmp/wake-ssh.sock",
+                            "hosts_hint": "10.0.0.1,10.0.0.7",
+                        },
+                    )
+            self.assertEqual(captured_child_env.get("KORE_SERVER_URL"), "http://10.0.0.1:8198")
+            self.assertEqual(captured_child_env.get("KORE_SERVER"), "http://10.0.0.1:8198")
+            self.assertEqual(captured_child_env.get("KORE_WB_TOKEN"), "wake-child-token-456")
+            self.assertEqual(captured_child_env.get("KORE_NODE_LABEL"), "gpu-box-07")
+            self.assertEqual(captured_child_env.get("SSH_AUTH_SOCK"), "/tmp/wake-ssh.sock")
+            self.assertEqual(captured_child_env.get("KORE_HOSTS"), "10.0.0.1,10.0.0.7")
+
+    def test_harness_profile_id_resolution_and_env_cap(self) -> None:
+        """P1-A: server-side `profile_id='ducx'` resolves driver/binary/args/env/runtime/view & 8192 env cap."""
+        long_val = "x" * 4096
+        sanitized = self.srv._sanitize_agent_profiles([
+            {
+                "id": "ducx",
+                "name": "DUCX",
+                "driver": "codex",
+                "binary": "ducx",
+                "args": ["--no-daemon"],
+                "env": {"CODEX_HOME": "/hot/.ducx", "LONG_CFG": long_val},
+                "default_runtime": "tmux",
+                "default_view": "chat",
+            },
+            {
+                "id": "shell",
+                "name": "Shell",
+                "driver": "shell",
+                "binary": "",
+                "args": [],
+                "env": {},
+                "default_runtime": "native-pty",
+                "default_view": "terminal",
+            },
+        ])
+        self.assertEqual(len(sanitized), 2)
+        self.assertEqual(sanitized[0]["env"].get("LONG_CFG"), long_val)
+
+        submitted: list[tuple[str, str, str, dict[str, Any]]] = []
+
+        def _fake_submit(verb: str, nip: str, nm: str, *, who: str = "", **kw: Any) -> dict[str, Any]:
+            submitted.append((verb, nip, nm, dict(kw)))
+            return {"ok": True, "id": f"job-prof-{len(submitted)}", "state": "done", "node_ip": nip, "name": f"kore-{nm}"}
+
+        with mock.patch.object(self.srv, "_config_load", return_value={"agent_profiles": sanitized}), \
+             mock.patch.object(self.srv.koreops, "submit", side_effect=_fake_submit), \
+             mock.patch.object(self.srv, "_schedule_post_job_roster_refresh"):
+            # 1. `profile_id='ducx'` with empty binary & omitted fields -> hydrated from profile
+            st, body, _ = self._http(
+                "POST",
+                "/api/kore/start",
+                {
+                    "node_ip": "10.0.0.1",
+                    "name": "ducx-a",
+                    "confirm": "start:10.0.0.1:kore-ducx-a",
+                    "profile_id": "ducx",
+                    "binary": "",
+                    "env": {"EXTRA": "1"},
+                },
+            )
+            self.assertEqual(st, 202, body)
+            self.assertEqual(len(submitted), 1)
+            kw1 = submitted[0][3]
+            self.assertEqual(kw1["provider"], "codex")
+            self.assertEqual(kw1["binary"], "ducx")
+            self.assertEqual(kw1["extra_args"], ["--no-daemon"])
+            self.assertEqual(kw1["runtime"], "tmux")
+            self.assertEqual(kw1["view"], "chat")
+            self.assertEqual(kw1["env"], {"CODEX_HOME": "/hot/.ducx", "LONG_CFG": long_val, "EXTRA": "1"})
+
+            # 2. Explicit overrides take precedence over profile defaults
+            st2, body2, _ = self._http(
+                "POST",
+                "/api/kore/start",
+                {
+                    "node_ip": "10.0.0.1",
+                    "name": "ducx-b",
+                    "confirm": "start:10.0.0.1:kore-ducx-b",
+                    "profile_id": "ducx",
+                    "binary": "/custom/ducx",
+                    "runtime": "structured",
+                    "extra_args": ["--fast"],
+                    "env": {"CODEX_HOME": "/override"},
+                },
+            )
+            self.assertEqual(st2, 202, body2)
+            kw2 = submitted[1][3]
+            self.assertEqual(kw2["provider"], "codex")
+            self.assertEqual(kw2["binary"], "/custom/ducx")
+            self.assertEqual(kw2["runtime"], "structured")
+            self.assertEqual(kw2["extra_args"], ["--fast"])
+            self.assertEqual(kw2["env"]["CODEX_HOME"], "/override")
+            self.assertEqual(kw2["env"]["LONG_CFG"], long_val)
+
+            # 3. `shell` + `structured` returns HTTP 400 (never silently coerced to agy!)
+            st3, body3, _ = self._http(
+                "POST",
+                "/api/kore/start",
+                {
+                    "node_ip": "10.0.0.1",
+                    "name": "bad-shell",
+                    "confirm": "start:10.0.0.1:kore-bad-shell",
+                    "provider": "shell",
+                    "runtime": "structured",
+                },
+            )
+            self.assertEqual(st3, 400, body3)
+            self.assertFalse(body3.get("ok"))
+            self.assertIn("structured", str(body3.get("error") or "").lower())
+
+            # 4. `profile_id='shell'` + `runtime='structured'` also returns HTTP 400
+            st4, body4, _ = self._http(
+                "POST",
+                "/api/kore/start",
+                {
+                    "node_ip": "10.0.0.1",
+                    "name": "bad-shell-prof",
+                    "confirm": "start:10.0.0.1:kore-bad-shell-prof",
+                    "profile_id": "shell",
+                    "runtime": "structured",
+                },
+            )
+            self.assertEqual(st4, 400, body4)
+            self.assertFalse(body4.get("ok"))
+            self.assertEqual(len(submitted), 2)
+
+    def test_harness_roster_fresh_alias_and_post_start_invalidation(self) -> None:
+        """P0-E: `?fresh=1` acts as `?force=1`, and start/async job completion invalidates both roster caches."""
+        roster_calls: list[tuple[str, bool]] = []
+
+        def _fake_roster(scan: str = "registry", *, force: bool = False) -> dict[str, Any]:
+            roster_calls.append((scan, bool(force)))
+            return {"ok": True, "scan": scan, "sessions": [], "nodes": []}
+
+        # 1. GET /api/kore/roster?fresh=1 sets force=True
+        with mock.patch.object(self.srv.koreops, "roster", side_effect=_fake_roster):
+            st, body, _ = self._http("GET", "/api/kore/roster?fresh=1")
+            self.assertEqual(st, 200, body)
+            self.assertEqual(roster_calls[-1], ("registry", True))
+
+        # 2. Synchronous wait_ready=True start invalidates BOTH cluster & registry caches before returning
+        cache = self.srv.koreops._roster_cache
+        with self.srv.koreops._roster_lock:
+            cache["cluster"] = (time.time(), {"ok": True, "sessions": []})
+            cache["registry"] = (time.time(), {"ok": True, "sessions": []})
+
+        def _fake_submit_sync(verb: str, nip: str, nm: str, *, who: str = "", **kw: Any) -> dict[str, Any]:
+            return {"ok": True, "id": "j-sync-1", "state": "done", "node_ip": nip, "name": f"kore-{nm}"}
+
+        with mock.patch.object(self.srv.koreops, "submit", side_effect=_fake_submit_sync), \
+             mock.patch.object(self.srv.koreops, "job", return_value={"id": "j-sync-1", "state": "done", "ok": True}), \
+             mock.patch.object(self.srv, "_trigger_roster_broadcast") as bcast_mock:
+            st, body, _ = self._http(
+                "POST",
+                "/api/kore/start",
+                {
+                    "node_ip": "10.0.0.1",
+                    "name": "fresh-sync",
+                    "confirm": "start:10.0.0.1:kore-fresh-sync",
+                    "provider": "shell",
+                    "runtime": "native-pty",
+                    "wait_ready": True,
+                },
+            )
+            self.assertEqual(st, 200, body)
+            with self.srv.koreops._roster_lock:
+                self.assertNotIn("cluster", cache)
+                self.assertNotIn("registry", cache)
+            self.assertTrue(bcast_mock.called)
+
+        # 3. Async start (running -> done) fires invalidation + broadcast AFTER job completion
+        job_state = {"state": "running", "ok": True, "id": "j-async-watch"}
+        bcast_done = threading.Event()
+        bcast_saw_settled: list[bool] = []
+
+        def _fake_bcast(*args: Any, **kwargs: Any) -> None:
+            bcast_saw_settled.append(job_state["state"] == "done")
+            bcast_done.set()
+
+        def _fake_submit_async(verb: str, nip: str, nm: str, *, who: str = "", **kw: Any) -> dict[str, Any]:
+            return {"ok": True, "id": "j-async-watch", "state": "running", "node_ip": nip, "name": f"kore-{nm}"}
+
+        with mock.patch.object(self.srv.koreops, "submit", side_effect=_fake_submit_async), \
+             mock.patch.object(self.srv.koreops, "job", side_effect=lambda jid: dict(job_state) if jid == "j-async-watch" else None), \
+             mock.patch.object(self.srv, "_trigger_roster_broadcast", side_effect=_fake_bcast):
+            st_a, body_a, _ = self._http(
+                "POST",
+                "/api/kore/start",
+                {
+                    "node_ip": "10.0.0.1",
+                    "name": "fresh-async",
+                    "confirm": "start:10.0.0.1:kore-fresh-async",
+                    "provider": "claude",
+                    "runtime": "structured",
+                },
+            )
+            self.assertEqual(st_a, 202, body_a)
+            # Re-populate cache while job is still running (simulating a poll during a 5s structured start)
+            with self.srv.koreops._roster_lock:
+                cache["cluster"] = (time.time(), {"ok": True, "sessions": []})
+                cache["registry"] = (time.time(), {"ok": True, "sessions": []})
+            self.assertFalse(bcast_done.is_set())
+            # Now complete the async job
+            job_state["state"] = "done"
+            self.assertTrue(bcast_done.wait(timeout=3.0))
+            self.assertEqual(bcast_saw_settled, [True])
+            with self.srv.koreops._roster_lock:
+                self.assertNotIn("cluster", cache)
+                self.assertNotIn("registry", cache)
+
+    def test_publish_reverse_proxy_url_exports_server_env(self) -> None:
+        """P1-C: startup exports KORE_SERVER_URL, KORE_SERVER, and KORE_WB_TOKEN alongside KORE_REVERSE_PROXY_URL."""
+        with mock.patch.dict(os.environ, {}, clear=False), \
+             mock.patch.object(self.srv.state_mod.bridge(), "_local_node_ip", return_value="10.9.8.7"):
+            for k in ("KORE_SERVER_URL", "KORE_SERVER", "KORE_WB_TOKEN", "KORE_REVERSE_PROXY_URL"):
+                os.environ.pop(k, None)
+            self.srv._publish_reverse_proxy_url(18999, bind_host="0.0.0.0")
+            self.assertEqual(os.environ.get("KORE_REVERSE_PROXY_URL"), "http://127.0.0.1:18999")
+            self.assertEqual(os.environ.get("KORE_SERVER_URL"), "http://10.9.8.7:18999")
+            self.assertEqual(os.environ.get("KORE_SERVER"), "http://10.9.8.7:18999")
+            self.assertEqual(os.environ.get("KORE_WB_TOKEN"), self.srv.TOKEN)
+
+            # Loopback-only bind exports 127.0.0.1 so local tmux/pty panes can actually connect
+            for k in ("KORE_SERVER_URL", "KORE_SERVER"):
+                os.environ.pop(k, None)
+            self.srv._publish_reverse_proxy_url(18998, bind_host="127.0.0.1")
+            self.assertEqual(os.environ.get("KORE_SERVER_URL"), "http://127.0.0.1:18998")
+            self.assertEqual(os.environ.get("KORE_SERVER"), "http://127.0.0.1:18998")
 
 
 if __name__ == "__main__":

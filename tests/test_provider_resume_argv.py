@@ -308,11 +308,18 @@ class TestAgyDriverResumeArgv(unittest.TestCase):
         self.assertEqual(
             self.drv.build_resume_argv(
                 session_id="conv-9",
-                model="ignored-model",
+                model="gemini-4-neon",
                 permission_mode="plan",
                 extra_args=["--foo"],
             ),
-            ["agy", "--resume", "conv-9", "--foo"],
+            ["agy", "--mode", "plan", "--model", "gemini-4-neon", "--resume", "conv-9", "--foo"],
+        )
+        self.assertEqual(
+            self.drv.build_resume_argv(
+                session_id="conv-9",
+                permission_mode="full-access",
+            ),
+            ["agy", "--dangerously-skip-permissions", "--resume", "conv-9"],
         )
 
     def test_binary_resolution(self) -> None:

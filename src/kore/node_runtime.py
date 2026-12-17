@@ -582,6 +582,7 @@ def _resolve_transcript_binding(
         "include_pty": True,
         "target_session": session,
         "target_pane": pane,
+        "target_provider": provider,
         "screen_text": screen_text,
     })
     pty_map = bound.get("native_pty") if isinstance(bound, dict) else None
@@ -622,6 +623,84 @@ def _resolve_transcript_binding(
             "extra_roots": extra_roots,
             "is_pty": is_pty,
         }
+
+    # Preserve non-shell provider & last verified binding for exited/dormant native-pty sessions
+    # (which inspect_pty_session skips once status == "exited") so chat history stays readable!
+    binder = get_node_session_binder()
+    pinfo_res = pty_info({"session": session}) if _pty_sock_exists() else None
+    pmeta = pinfo_res.get("session") if isinstance(pinfo_res, dict) and pinfo_res.get("ok") else None
+    if isinstance(pmeta, dict):
+        last_known = binder.last_known_for(
+            str(pmeta.get("entity_id") or ""),
+            session=session,
+            runtime="native-pty",
+        )
+        raw_prov = str(
+            pmeta.get("detected_provider")
+            or (last_known.get("detected_provider") if last_known else "")
+            or pmeta.get("provider")
+            or provider
+            or ""
+        ).strip().lower()
+        if raw_prov and raw_prov != "shell":
+            bound_sid = str(
+                pmeta.get("bound_session_id")
+                or pmeta.get("provider_session_id")
+                or (last_known.get("bound_session_id") if last_known else "")
+                or ""
+            )
+            bound_tp = str(
+                pmeta.get("bound_transcript_path")
+                or pmeta.get("transcript_path")
+                or (last_known.get("bound_transcript_path") if last_known else "")
+                or ""
+            )
+            if bound_tp and not os.path.isfile(bound_tp):
+                bound_tp = ""
+            b_conf = str(
+                pmeta.get("binding_confidence")
+                or (last_known.get("binding_confidence") if last_known else "")
+                or "none"
+            )
+            b_src = str(
+                (last_known.get("binding_source") if last_known else "")
+                or ("preserved_post_exit" if (bound_tp or bound_sid) else "declared_provider")
+            )
+            b_ver = bool(
+                (last_known.get("binding_verified") if last_known else False)
+                or bool(bound_tp)
+            )
+            eff_cwd = str(pmeta.get("live_cwd") or pmeta.get("resolved_cwd") or pmeta.get("cwd") or cwd or "")
+            fp = str(pmeta.get("first_prompt") or (last_known.get("first_prompt") if last_known else "") or "")
+            nt = str(pmeta.get("generated_title") or (last_known.get("native_title") if last_known else "") or "")
+            gen_title, title_src = resolve_display_title(
+                native_title=nt,
+                first_prompt=fp,
+                cwd=eff_cwd,
+                session_name=session,
+            )
+            extra_roots = normalize_provider_extra_roots(raw_prov)
+            return {
+                "provider": raw_prov,
+                "provider_session_id": bound_sid,
+                "bound_session_id": bound_sid,
+                "transcript_path": bound_tp,
+                "bound_transcript_path": bound_tp,
+                "cwd": eff_cwd,
+                "state": "idle",
+                "pane_id": "",
+                "source": b_src,
+                "verified": b_ver,
+                "binding_confidence": b_conf,
+                "session_title": nt or gen_title,
+                "first_prompt": fp,
+                "generated_title": gen_title,
+                "title_source": title_src,
+                "fg_process": str(pmeta.get("fg_process") or ""),
+                "fg_pid": pmeta.get("fg_pid") or 0,
+                "extra_roots": extra_roots,
+                "is_pty": True,
+            }
 
     # Fallback when session is absent from both live native-pty and live tmux (e.g. exited/hook-only).
     hook = _read_hook_binding(session, pane)
@@ -1134,30 +1213,37 @@ def chat_create(params: dict[str, Any]) -> dict[str, Any]:
     runtime_mode = str(params.get("runtime_mode") or "").strip()
     interaction_mode = str(params.get("interaction_mode") or "default").strip()
     sandbox = str(params.get("sandbox") or "").strip()
+    profile_id = str(params.get("profile_id") or "").strip()
     additional_dirs = params.get("additional_dirs") if isinstance(params.get("additional_dirs"), list) else None
     if not name:
         return {"ok": False, "error": "name required"}
     try:
-        rec = get_structured_manager().create_session(
-            name,
-            provider,
-            cwd,
-            role=role,
-            resume_id=resume_id,
-            fork_from=fork_from,
-            fork=fork,
-            permission_mode=permission_mode,
-            runtime_mode=runtime_mode,
-            interaction_mode=interaction_mode,
-            additional_dirs=additional_dirs,
-            model=model,
-            effort=effort,
-            service_tier=service_tier,
-            sandbox=sandbox,
-            binary=binary,
-            extra_args=extra_args,
-            env=env,
-        )
+        mgr = get_structured_manager()
+        create_kwargs: dict[str, Any] = {
+            "role": role,
+            "resume_id": resume_id,
+            "fork_from": fork_from,
+            "fork": fork,
+            "permission_mode": permission_mode,
+            "runtime_mode": runtime_mode,
+            "interaction_mode": interaction_mode,
+            "additional_dirs": additional_dirs,
+            "model": model,
+            "effort": effort,
+            "service_tier": service_tier,
+            "sandbox": sandbox,
+            "binary": binary,
+            "extra_args": extra_args,
+            "env": env,
+            "profile_id": profile_id,
+        }
+        try:
+            rec = mgr.create_session(name, provider, cwd, **create_kwargs)
+        except TypeError:
+            create_kwargs.pop("profile_id", None)
+            rec = mgr.create_session(name, provider, cwd, **create_kwargs)
+        if profile_id and isinstance(rec, dict) and not rec.get("profile_id"):
+            rec["profile_id"] = profile_id
         return {"ok": True, "session": rec}
     except (ValueError, OwnershipConflictError, RuntimeError, OSError) as exc:
         return {"ok": False, "error": str(exc)}
@@ -1485,7 +1571,21 @@ def pty_wake(params: dict[str, Any]) -> dict[str, Any]:
         else:
             return {"ok": False, "error": "command must be a string or list of strings", "session": session}
         payload["command"] = norm_cmd
-    for k in ("cwd", "provider", "resume_id", "auto_wake", "cols", "rows"):
+    wake_keys = (
+        "cwd",
+        "provider",
+        "resume_id",
+        "auto_wake",
+        "cols",
+        "rows",
+        "server_url",
+        "wb_token",
+        "node_label",
+        "ssh_auth_sock",
+        "hosts_hint",
+        "bin_dir",
+    )
+    for k in wake_keys:
         if params.get(k) is not None:
             payload[k] = params[k]
     try:
@@ -1495,7 +1595,7 @@ def pty_wake(params: dict[str, Any]) -> dict[str, Any]:
             kw: dict[str, Any] = {}
             if norm_cmd is not None:
                 kw["command"] = norm_cmd
-            for k in ("cwd", "provider", "resume_id", "auto_wake", "cols", "rows"):
+            for k in wake_keys:
                 if params.get(k) is not None:
                     kw[k] = params[k]
             try:
@@ -1612,6 +1712,14 @@ def pty_create(params: dict[str, Any]) -> dict[str, Any]:
     ephemeral = bool(params.get("ephemeral", False))
     binary = str(params.get("binary") or "").strip()
     extra_args = params.get("extra_args") if isinstance(params.get("extra_args"), list) else None
+    model = str(params.get("model") or "").strip()
+    effort = str(params.get("effort") or "").strip()
+    permission_mode = str(params.get("permission_mode") or "").strip()
+    runtime_mode = str(params.get("runtime_mode") or "").strip()
+    interaction_mode = str(params.get("interaction_mode") or "").strip()
+    service_tier = str(params.get("service_tier") or "").strip()
+    sandbox = str(params.get("sandbox") or "").strip()
+    profile_id = str(params.get("profile_id") or "").strip()
     raw_env = params.get("env") if isinstance(params.get("env"), dict) else {}
     env_dict: dict[str, str] = {str(k): str(v) for k, v in raw_env.items() if str(k)}
     node_ip = normalize_node_ip(
@@ -1619,6 +1727,16 @@ def pty_create(params: dict[str, Any]) -> dict[str, Any]:
     )
     if node_ip and "KORE_NODE_IP" not in env_dict:
         env_dict["KORE_NODE_IP"] = node_ip
+    server_url = str(params.get("server_url") or "").strip()
+    if server_url:
+        env_dict.setdefault("KORE_SERVER_URL", server_url)
+        env_dict.setdefault("KORE_SERVER", server_url)
+    wb_token = str(params.get("wb_token") or "").strip()
+    if wb_token:
+        env_dict.setdefault("KORE_WB_TOKEN", wb_token)
+    node_label = str(params.get("node_label") or "").strip()
+    if node_label:
+        env_dict.setdefault("KORE_NODE_LABEL", node_label)
 
     # Inject virtual SSH_AUTH_SOCK when requested or globally enabled (REX-29)
     explicit_ssh_sock = str(params.get("ssh_auth_sock") or "").strip()
@@ -1642,11 +1760,34 @@ def pty_create(params: dict[str, Any]) -> dict[str, Any]:
     elif isinstance(raw_cmd, (list, tuple)) and any(str(x) for x in raw_cmd):
         cmd = [str(x) for x in raw_cmd if str(x)]
     else:
+        eff_perm = runtime_mode or permission_mode or (
+            "plan" if interaction_mode.lower() == "plan" else ""
+        )
+        merged_extra: list[str] = [str(a) for a in (extra_args or []) if str(a)]
+        if effort and not effort.startswith("-") and not any(c.isspace() or c == "\x00" for c in effort):
+            if provider in ("claude", "agy", "antigravity") and not any(
+                t == "--effort" or t.startswith("--effort=") for t in merged_extra
+            ):
+                merged_extra.extend(["--effort", effort])
+        if sandbox and not sandbox.startswith("-") and not any(c.isspace() or c == "\x00" for c in sandbox):
+            sb_low = sandbox.lower().replace("_", "-")
+            if provider == "codex" and not any(
+                t in ("-s", "--sandbox", "--dangerously-bypass-approvals-and-sandbox")
+                or t.startswith("--sandbox=")
+                for t in merged_extra
+            ):
+                if sb_low in ("read-only", "workspace-write", "danger-full-access"):
+                    merged_extra.extend(["--sandbox", sb_low])
+            elif provider in ("agy", "antigravity") and "--sandbox" not in merged_extra:
+                if sb_low in ("1", "true", "yes", "on", "read-only", "workspace-write"):
+                    merged_extra.append("--sandbox")
         cmd = build_provider_command(
             provider,
             resume_id=resume_id,
-            extra_args=extra_args,
+            extra_args=merged_extra or None,
             binary=binary,
+            model=model,
+            permission_mode=eff_perm,
         )
     spec = SessionSpec(
         name=full,
@@ -1667,6 +1808,18 @@ def pty_create(params: dict[str, Any]) -> dict[str, Any]:
         meta_dict = meta.to_dict()
         if node_ip:
             meta_dict["node_ip"] = node_ip
+        for k, v in (
+            ("profile_id", profile_id),
+            ("model", model),
+            ("effort", effort),
+            ("permission_mode", permission_mode),
+            ("runtime_mode", runtime_mode),
+            ("interaction_mode", interaction_mode),
+            ("service_tier", service_tier),
+            ("sandbox", sandbox),
+        ):
+            if v:
+                meta_dict[k] = v
         return {"ok": True, "session": meta_dict}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": str(exc)}
@@ -1677,6 +1830,8 @@ def pty_write(params: dict[str, Any]) -> dict[str, Any]:
     data_b64 = str(params.get("data_b64") or "")
     submit = bool(params.get("submit", False))
     bracketed_paste = bool(params.get("bracketed_paste", False))
+    raw_delay = params.get("submit_delay_ms")
+    submit_delay_ms = int(raw_delay) if raw_delay is not None else None
     if not session:
         return {"ok": False, "error": "session required"}
     if not _pty_sock_exists():
@@ -1687,14 +1842,31 @@ def pty_write(params: dict[str, Any]) -> dict[str, Any]:
         except (binascii.Error, UnicodeEncodeError, ValueError) as exc:
             return {"ok": False, "error": f"invalid base64 payload: {exc}"}
         client = _pty_client(auto_start=False)
-        if submit or bracketed_paste:
+        if submit or bracketed_paste or submit_delay_ms is not None:
             if hasattr(client, "write_atomic"):
-                written = client.write_atomic(
-                    session,
-                    raw,
-                    submit=submit,
-                    bracketed_paste=bracketed_paste,
-                )
+                if submit_delay_ms is not None:
+                    try:
+                        written = client.write_atomic(
+                            session,
+                            raw,
+                            submit=submit,
+                            bracketed_paste=bracketed_paste,
+                            submit_delay_ms=submit_delay_ms,
+                        )
+                    except TypeError:
+                        written = client.write_atomic(
+                            session,
+                            raw,
+                            submit=submit,
+                            bracketed_paste=bracketed_paste,
+                        )
+                else:
+                    written = client.write_atomic(
+                        session,
+                        raw,
+                        submit=submit,
+                        bracketed_paste=bracketed_paste,
+                    )
                 return {"ok": True, "sent_bytes": int(written)}
         written = client.write(session, raw)
         return {"ok": True, "sent_bytes": int(written) if isinstance(written, int) else len(raw)}
@@ -1780,9 +1952,15 @@ def pty_read(params: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "error": f"session {session!r} not found"}
     lines = max(1, min(5000, int(params.get("lines") or 120)))
     ansi = bool(params.get("ansi", False))
+    screen = bool(params.get("screen", False))
     max_bytes = max(4096, min(2 * 1024 * 1024, int(params.get("max_bytes") or 262144)))
     try:
         client = _pty_client(auto_start=False)
+        if screen:
+            try:
+                return client.read_tail(session, lines=lines, ansi=ansi, max_bytes=max_bytes, screen=True)
+            except TypeError:
+                pass
         return client.read_tail(session, lines=lines, ansi=ansi, max_bytes=max_bytes)
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": str(exc)}
@@ -1914,6 +2092,7 @@ def list_bound_terminals(params: dict[str, Any] | None = None) -> dict[str, Any]
     prefix = str(p.get("prefix") or "")
     target_session = str(p.get("target_session") or "").strip()
     target_pane = str(p.get("target_pane") or "").strip()
+    target_provider = str(p.get("target_provider") or "").strip().lower()
     target_screen = str(p.get("screen_text") or "")
     raw_screens = p.get("screen_texts")
     screen_texts_map: dict[str, str] = (
@@ -1938,6 +2117,8 @@ def list_bound_terminals(params: dict[str, Any] | None = None) -> dict[str, Any]
     tmux_enum_ok = True
     pty_enum_ok = True
     target_injected = False
+    declared_providers: dict[str, str] = {}
+    binder = get_node_session_binder()
 
     if include_tmux:
         # Enumerate ALL live local tmux sessions (prefix="") for claim tracking so non-prefixed
@@ -1961,6 +2142,30 @@ def list_bound_terminals(params: dict[str, Any] | None = None) -> dict[str, Any]
             pname = str(pr.get("name") or "").strip()
             if not pname:
                 continue
+            decl_p = str(pr.get("detected_provider") or pr.get("provider") or "").strip().lower()
+            ent_id = str(pr.get("entity_id") or "").strip()
+            if decl_p and decl_p != "shell":
+                if ent_id:
+                    declared_providers[ent_id] = decl_p
+                declared_providers[f"native-pty:{pname}"] = decl_p
+                declared_providers[pname] = decl_p
+                p_sid = str(pr.get("bound_session_id") or pr.get("provider_session_id") or "")
+                p_tp = str(pr.get("bound_transcript_path") or pr.get("transcript_path") or "")
+                if p_sid or p_tp:
+                    binder.seed_last_known(
+                        ent_id or f"native-pty:{pname}",
+                        session=pname,
+                        runtime="native-pty",
+                        provider=decl_p,
+                        bound_session_id=p_sid,
+                        bound_transcript_path=p_tp,
+                        binding_confidence=str(pr.get("binding_confidence") or "none"),
+                        binding_source="preserved_post_exit" if p_tp else "declared_provider",
+                        binding_verified=bool(p_tp),
+                        first_prompt=str(pr.get("first_prompt") or ""),
+                        generated_title=str(pr.get("generated_title") or ""),
+                        title_source=str(pr.get("title_source") or "cwd"),
+                    )
             psnap = inspect_pty_session(
                 pname,
                 pty_info=pr,
@@ -1970,6 +2175,9 @@ def list_bound_terminals(params: dict[str, Any] | None = None) -> dict[str, Any]
             if psnap is not None:
                 pty_names_seen.add(psnap.session)
                 snaps.append(psnap)
+
+    if target_session and target_provider and target_provider != "shell":
+        declared_providers.setdefault(target_session, target_provider)
 
     # Ensure an explicitly targeted session (e.g. non-prefixed tmux session, specific split pane,
     # or unit-tested session) participates in the SAME full-universe batch pass!
@@ -2034,7 +2242,6 @@ def list_bound_terminals(params: dict[str, Any] | None = None) -> dict[str, Any]
 
     all_hooks = _read_all_hook_bindings()
     hooks_map = _build_hooks_lookup(all_hooks, snaps)
-    binder = get_node_session_binder()
 
     def _screen_fn(s: TerminalProcessSnapshot) -> str:
         ek = s.entity_id or f"{s.runtime}:{s.session}"
@@ -2062,6 +2269,7 @@ def list_bound_terminals(params: dict[str, Any] | None = None) -> dict[str, Any]
         screen_texts=screen_texts_map or None,
         screen_fn=_screen_fn,
         full_universe=is_full_universe,
+        declared_providers=declared_providers or None,
     )
     tmux_out: dict[str, dict[str, Any]] = {}
     pty_out: dict[str, dict[str, Any]] = {}
@@ -2193,25 +2401,68 @@ def list_all_extra_sessions(_params: dict[str, Any] | None = None) -> dict[str, 
                     if info.get("state_detail"):
                         row["state_detail"] = info["state_detail"]
             else:
-                prov = str(row.get("provider") or "shell")
+                last_known = get_node_session_binder().last_known_for(
+                    str(row.get("entity_id") or ""),
+                    session=pname,
+                    runtime="native-pty",
+                )
+                prov = str(
+                    row.get("detected_provider")
+                    or (last_known.get("detected_provider") if last_known else "")
+                    or row.get("provider")
+                    or "shell"
+                )
                 lcwd = str(row.get("live_cwd") or row.get("resolved_cwd") or row.get("cwd") or "")
-                gen_title, title_src = resolve_display_title(cwd=lcwd, session_name=pname)
+                bsid = str(
+                    row.get("bound_session_id")
+                    or row.get("provider_session_id")
+                    or (last_known.get("bound_session_id") if last_known else "")
+                    or ""
+                )
+                btp = str(
+                    row.get("bound_transcript_path")
+                    or row.get("transcript_path")
+                    or (last_known.get("bound_transcript_path") if last_known else "")
+                    or ""
+                )
+                if btp and not os.path.isfile(btp):
+                    btp = ""
+                fp = str(row.get("first_prompt") or (last_known.get("first_prompt") if last_known else "") or "")
+                nt = str(row.get("generated_title") or (last_known.get("native_title") if last_known else "") or "")
+                gen_title, title_src = resolve_display_title(
+                    native_title=nt,
+                    first_prompt=fp,
+                    cwd=lcwd,
+                    session_name=pname,
+                )
                 row.setdefault("live_cwd", lcwd)
                 row.setdefault("resolved_cwd", lcwd)
                 row.setdefault("fg_pid", None)
                 row.setdefault("fg_process", str(row.get("fg_process") or prov))
-                row.setdefault("detected_provider", prov)
-                row.setdefault("bound_session_id", "")
-                row.setdefault("provider_session_id", "")
-                row.setdefault("bound_transcript_path", "")
-                row.setdefault("binding_confidence", "none")
-                row.setdefault("binding_source", "proc_shell" if prov == "shell" else "unbound")
-                row.setdefault("binding_verified", prov == "shell")
-                row.setdefault("first_prompt", "")
-                row.setdefault("generated_title", gen_title)
-                row.setdefault("title_source", title_src)
-                row.setdefault("has_transcript", False)
-                row.setdefault("chat_capable", prov in ("claude", "codex", "agy", "acp"))
+                row["detected_provider"] = prov
+                row["provider"] = prov
+                row["bound_session_id"] = bsid
+                row["provider_session_id"] = bsid
+                row["bound_transcript_path"] = btp
+                row["binding_confidence"] = str(
+                    row.get("binding_confidence")
+                    or (last_known.get("binding_confidence") if last_known else "")
+                    or "none"
+                )
+                row["binding_source"] = str(
+                    (last_known.get("binding_source") if last_known and (bsid or btp) else "")
+                    or ("preserved_post_exit" if (bsid or btp) else ("proc_shell" if prov == "shell" else "declared_provider"))
+                )
+                row["binding_verified"] = bool(
+                    (last_known.get("binding_verified") if last_known and (bsid or btp) else False)
+                    or bool(btp)
+                    or prov == "shell"
+                )
+                row["first_prompt"] = fp
+                row["generated_title"] = gen_title
+                row["title_source"] = title_src
+                row["has_transcript"] = bool(btp)
+                row["chat_capable"] = bool(btp) or prov in ("claude", "codex", "agy", "acp")
                 if is_dormant:
                     row["status"] = "dormant"
                     row["dormant"] = True

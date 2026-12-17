@@ -28,6 +28,18 @@ import { cn } from '@/lib/utils'
 
 type RuntimeChoice = 'native-pty' | 'tmux' | 'structured'
 
+function defaultRuntimeForProfile(p?: AgentProfile): RuntimeChoice {
+  const isTermOnly = isTerminalOnlyProvider(p?.driver || 'shell')
+  const raw = p?.default_runtime as RuntimeChoice | undefined
+  if (isTermOnly) {
+    return raw === 'tmux' ? 'tmux' : 'native-pty'
+  }
+  if (raw === 'structured' || raw === 'tmux' || raw === 'native-pty') {
+    return raw
+  }
+  return 'tmux'
+}
+
 const RUNTIME_MODE_OPTIONS: Array<{ value: RuntimeMode | ''; label: string }> = [
   { value: '', label: '默认权限' },
   { value: 'approval-required', label: '需审批' },
@@ -106,11 +118,7 @@ export function LaunchDialog({
     setModel('')
     setRuntimeMode('')
     setProfileId(matched?.id || 'shell')
-    setRuntime(
-      matched?.driver === 'shell'
-        ? 'native-pty'
-        : ((matched?.default_runtime as RuntimeChoice) || 'native-pty'),
-    )
+    setRuntime(defaultRuntimeForProfile(matched))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, tab, prefill])
 
@@ -211,13 +219,7 @@ export function LaunchDialog({
                     type="button"
                     onClick={() => {
                       setProfileId(p.id)
-                      setRuntime(
-                        isTerminalOnlyProvider(p.driver)
-                          ? p.default_runtime === 'tmux'
-                            ? 'tmux'
-                            : 'native-pty'
-                          : (p.default_runtime as RuntimeChoice) || 'native-pty',
-                      )
+                      setRuntime(defaultRuntimeForProfile(p))
                     }}
                     className={cn(
                       'inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs transition-colors',
@@ -234,24 +236,23 @@ export function LaunchDialog({
             </div>
           </div>
 
-          {/* Runtime */}
+          {/* Runtime (structured hidden for terminal-only shell) */}
           <div className="flex flex-col gap-1.5">
             <span className="text-[11.5px] font-medium text-muted-foreground">运行时</span>
             <div className="inline-flex items-center gap-0.5 rounded-lg bg-foreground/[0.05] p-0.5">
               {(
                 [
-                  { id: 'native-pty', label: 'Native PTY', disabled: false },
-                  { id: 'tmux', label: 'tmux', disabled: false },
-                  { id: 'structured', label: '原生对话', disabled: terminalOnly },
+                  { id: 'native-pty', label: 'Native PTY' },
+                  { id: 'tmux', label: 'tmux' },
+                  ...(!terminalOnly ? [{ id: 'structured', label: '原生对话' } as const] : []),
                 ] as const
               ).map((rt) => (
                 <button
                   key={rt.id}
                   type="button"
-                  disabled={rt.disabled}
                   onClick={() => setRuntime(rt.id)}
                   className={cn(
-                    'flex-1 rounded-md px-2.5 py-1.5 text-xs transition-colors disabled:pointer-events-none disabled:opacity-35',
+                    'flex-1 rounded-md px-2.5 py-1.5 text-xs transition-colors',
                     runtime === rt.id
                       ? 'bg-background font-medium text-foreground shadow-2xs dark:bg-white/[0.14]'
                       : 'text-muted-foreground hover:text-foreground',
