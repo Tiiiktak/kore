@@ -273,6 +273,19 @@ class VtEngine(abc.ABC):
     ) -> tuple[bytes, bytes]: ...
 
     @abc.abstractmethod
+    def hydrate_from_snapshot(
+        self,
+        *,
+        cols: int,
+        rows: int,
+        viewport: bytes,
+        scrollback: bytes = b"",
+        mode_bits: int | None = None,
+        cx: int | None = None,
+        cy: int | None = None,
+    ) -> None: ...
+
+    @abc.abstractmethod
     def get_viewport_lines(self) -> list[str]: ...
 
     @abc.abstractmethod
@@ -1643,6 +1656,44 @@ class StdlibVtEngine(VtEngine):
         sb_chunks.reverse()
         return viewport_b, b"".join(sb_chunks)
 
+    def hydrate_from_snapshot(
+        self,
+        *,
+        cols: int,
+        rows: int,
+        viewport: bytes,
+        scrollback: bytes = b"",
+        mode_bits: int | None = None,
+        cx: int | None = None,
+        cy: int | None = None,
+    ) -> None:
+        """Restore exact scrollback, viewport, modes, and cursor from a GHOSTSNP payload.
+
+        Correctly handles 0, ``< rows``, ``== rows``, and ``> rows`` scrollback lines
+        as well as active alt-screen, without losing trailing scrollback rows to ED2.
+        """
+        c = max(2, int(cols))
+        r = max(1, int(rows))
+        self.reset()
+        self.resize(c, r)
+        if scrollback:
+            self.feed(b"\x1b[?25l\x1b[0m\x1b[r\x1b[?6l\x1b[?7l\x1b[?1049l\x1b[2J\x1b[3J\x1b[H")
+            self.feed(scrollback)
+            needs_crlf = scrollback[-1] != 0x0A
+            push_count = max(0, self._rows - 1) + (1 if needs_crlf else 0)
+            if push_count > 0:
+                self.feed(b"\x1b[0m" + (b"\r\n" * push_count))
+        if viewport:
+            self.feed(viewport)
+        else:
+            if cx is not None and cy is not None:
+                self._cx = max(0, min(self._cols - 1, int(cx)))
+                self._cy = max(0, min(self._rows - 1, int(cy)))
+            if mode_bits is not None:
+                self._cursor_visible = bool(mode_bits & MODE_CURSOR_VISIBLE)
+        # Never emit stale device replies generated during synthetic hydration
+        self.pending_device_replies(consume=True)
+
 
 # ===================================================================== Optional libghostty-vt loader
 
@@ -1747,7 +1798,7 @@ class GhosttyVtEngine(VtEngine):
         self._lib.ghostty_terminal_free.restype = None
         self._lib.ghostty_terminal_vt_write.argtypes = [
             ctypes.c_void_p,
-            ctypes.c_char_p,
+            ctypes.c_void_p,
             ctypes.c_size_t,
         ]
         self._lib.ghostty_terminal_vt_write.restype = None
@@ -1841,7 +1892,8 @@ class GhosttyVtEngine(VtEngine):
         if not data:
             return
         if self._handle is not None:
-            self._lib.ghostty_terminal_vt_write(self._handle, data, len(data))
+            buf = ctypes.create_string_buffer(data, len(data))
+            self._lib.ghostty_terminal_vt_write(self._handle, ctypes.cast(buf, ctypes.c_void_p), len(data))
         self._mirror.feed(data)
 
     def resize(self, cols: int, rows: int) -> None:
@@ -1864,6 +1916,33 @@ class GhosttyVtEngine(VtEngine):
         return self._mirror.serialize_viewport_and_scrollback(
             max_scrollback_bytes=max_scrollback_bytes
         )
+
+    def hydrate_from_snapshot(
+        self,
+        *,
+        cols: int,
+        rows: int,
+        viewport: bytes,
+        scrollback: bytes = b"",
+        mode_bits: int | None = None,
+        cx: int | None = None,
+        cy: int | None = None,
+    ) -> None:
+        self._mirror.hydrate_from_snapshot(
+            cols=cols,
+            rows=rows,
+            viewport=viewport,
+            scrollback=scrollback,
+            mode_bits=mode_bits,
+            cx=cx,
+            cy=cy,
+        )
+        if self._handle is not None:
+            self._lib.ghostty_terminal_resize(self._handle, self._mirror.cols, self._mirror.rows)
+            rehyd = self._mirror.serialize_vt_snapshot(include_scrollback=True)
+            if rehyd:
+                buf = ctypes.create_string_buffer(rehyd, len(rehyd))
+                self._lib.ghostty_terminal_vt_write(self._handle, ctypes.cast(buf, ctypes.c_void_p), len(rehyd))
 
     def get_viewport_lines(self) -> list[str]:
         return self._mirror.get_viewport_lines()
