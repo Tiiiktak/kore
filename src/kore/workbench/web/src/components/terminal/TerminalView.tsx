@@ -224,12 +224,19 @@ export function TerminalView({
   focusedRef.current = focused
   const writableRef = useRef(writable)
   writableRef.current = writable
+  const sessionStateRef = useRef(sessionState)
+  sessionStateRef.current = sessionState
   const onMobileHandleRef = useRef(onMobileHandle)
   onMobileHandleRef.current = onMobileHandle
   const onWakeRef = useRef(onWake)
   onWakeRef.current = onWake
   const dormantRef = useRef<DormantState | null>(null)
   const wakingRef = useRef(false)
+  // Live-wake suppression: once `session_woken` arrives or handleWake() succeeds, ignore a
+  // stale roster `sessionState === 'dormant'` until the roster transitions away (or a fresh
+  // backend `session_dormant` event arrives).
+  const wokenLocallyRef = useRef(false)
+  const prevSessionStateRef = useRef<SessionState | undefined>(sessionState)
 
   const [status, setStatus] = useState('')
   const [ctrlArmed, setCtrlArmed] = useState(false)
@@ -238,6 +245,7 @@ export function TerminalView({
   const [selectedText, setSelectedText] = useState('')
   const [waiting, setWaiting] = useState<WaitingState | null>(null)
   const [dormant, setDormant] = useState<DormantState | null>(null)
+  const [liveWoken, setLiveWoken] = useState(false)
   const [waking, setWaking] = useState(false)
   const [queuedChars, setQueuedChars] = useState(0)
   const [searchOpen, setSearchOpen] = useState(false)
@@ -272,6 +280,7 @@ export function TerminalView({
   // POST /api/kore/wake fallback so PaneGrid / FloatingPanes / QuickTerminal work seamlessly.
   const wakeUp = async () => {
     if (wakingRef.current) return
+    if (!writableRef.current) return
     wakingRef.current = true
     setWaking(true)
     setDormant((prev) => (prev ? { ...prev, waking: true } : prev))
@@ -281,6 +290,13 @@ export function TerminalView({
       } else {
         await kPost('wake', { node_ip: nodeIp, name })
       }
+      // Wake accepted: immediately leave dormant UI and suppress a stale roster `dormant`
+      // state so the banner never re-locks before the roster refreshes.
+      wokenLocallyRef.current = true
+      setLiveWoken(true)
+      dormantRef.current = null
+      setDormant(null)
+      engineRef.current?.setDormant?.(null)
     } catch (err) {
       toast.error('唤醒失败', {
         description: err instanceof Error ? err.message : String(err),
@@ -311,6 +327,9 @@ export function TerminalView({
     setWaking(false)
     dormantRef.current = null
     wakingRef.current = false
+    wokenLocallyRef.current = false
+    setLiveWoken(false)
+    prevSessionStateRef.current = sessionStateRef.current
     setQueuedChars(0)
     setCopyModeState(null)
     setCopyBlockRect(null)
@@ -332,6 +351,17 @@ export function TerminalView({
         visible,
         onWaitingState: setWaiting,
         onDormantChange: (st) => {
+          if (st) {
+            // A brand-new backend `session_dormant` event arrived: release local wake
+            // suppression so the dormant banner can lock again.
+            wokenLocallyRef.current = false
+            setLiveWoken(false)
+          } else if (sessionStateRef.current === 'dormant') {
+            // Live `session_woken` arrived while roster still says `dormant`: suppress the
+            // stale roster state until the roster catches up.
+            wokenLocallyRef.current = true
+            setLiveWoken(true)
+          }
           dormantRef.current = st
           setDormant(st)
           if (!st) {
@@ -447,12 +477,24 @@ export function TerminalView({
     engineRef.current?.setMobile(mobile)
   }, [mobile])
 
+  // Clear local wake suppression once the roster transitions away from `dormant`
+  // (a fresh backend `session_dormant` event clears it in `onDormantChange` above).
+  useEffect(() => {
+    const prev = prevSessionStateRef.current
+    prevSessionStateRef.current = sessionState
+    if (prev === 'dormant' && sessionState !== 'dormant' && wokenLocallyRef.current) {
+      wokenLocallyRef.current = false
+      setLiveWoken(false)
+    }
+  }, [sessionState])
+
   // Sync roster-declared dormancy into the engine (covers PaneGrid/QuickTerminal and initial paint
   // before the stream's `session_dormant` APC event arrives).
   useEffect(() => {
     const e = engineRef.current
     if (!e?.setDormant) return
     if (sessionState === 'dormant') {
+      if (wokenLocallyRef.current) return
       if (!dormantRef.current?.active) {
         e.setDormant({
           active: true,
@@ -642,7 +684,7 @@ export function TerminalView({
     }
   }
 
-  const isDormant = Boolean(dormant?.active || sessionState === 'dormant')
+  const isDormant = Boolean(dormant?.active || (sessionState === 'dormant' && !liveWoken))
   const wakingNow = waking || Boolean(dormant?.waking)
   const dormantProviderRaw = String(dormant?.provider || provider || '').trim().toLowerCase()
   const dormantIsShell = !dormantProviderRaw || dormantProviderRaw === 'shell'
@@ -1007,31 +1049,37 @@ export function TerminalView({
                 <Moon className="size-3 shrink-0" aria-hidden />
                 <span>已休眠</span>
               </span>
-              <span className="text-muted-foreground hidden shrink-0 sm:inline">历史已保留</span>
+              {writable ? (
+                <span className="text-muted-foreground hidden shrink-0 sm:inline">历史已保留</span>
+              ) : (
+                <span className="text-muted-foreground shrink-0">只读模式 · 历史已保留</span>
+              )}
               <span aria-hidden className="bg-border/80 hidden h-3.5 w-px shrink-0 sm:inline-block" />
               <span className="text-foreground/85 hidden min-w-0 truncate font-mono text-[11px] md:inline">
                 {dormantHint}
               </span>
-              <button
-                type="button"
-                disabled={wakingNow}
-                onClick={(e) => {
-                  e.stopPropagation()
-                  void wakeUpRef.current()
-                }}
-                onMouseDown={(e) => e.preventDefault()}
-                className="bg-st-dormant text-background hover:opacity-90 disabled:opacity-70 inline-flex min-h-[26px] shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium transition-opacity touch:min-h-[34px]"
-              >
-                {wakingNow ? (
-                  <Loader2 className="size-3 shrink-0 animate-spin" aria-hidden />
-                ) : (
-                  <Play className="size-3 shrink-0 fill-current" aria-hidden />
-                )}
-                <span className="sm:hidden">{wakingNow ? '正在唤醒…' : '点击唤醒'}</span>
-                <span className="hidden sm:inline">
-                  {wakingNow ? '正在唤醒…' : '按 Enter 或点击唤醒'}
-                </span>
-              </button>
+              {writable && (
+                <button
+                  type="button"
+                  disabled={wakingNow}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    void wakeUpRef.current()
+                  }}
+                  onMouseDown={(e) => e.preventDefault()}
+                  className="bg-st-dormant text-background hover:opacity-90 disabled:opacity-70 inline-flex min-h-[26px] shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium transition-opacity touch:min-h-[34px]"
+                >
+                  {wakingNow ? (
+                    <Loader2 className="size-3 shrink-0 animate-spin" aria-hidden />
+                  ) : (
+                    <Play className="size-3 shrink-0 fill-current" aria-hidden />
+                  )}
+                  <span className="sm:hidden">{wakingNow ? '正在唤醒…' : '点击唤醒'}</span>
+                  <span className="hidden sm:inline">
+                    {wakingNow ? '正在唤醒…' : '按 Enter 或点击唤醒'}
+                  </span>
+                </button>
+              )}
             </div>
           </div>
         )}
