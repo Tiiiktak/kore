@@ -13,7 +13,7 @@ import {
 } from '@/components/ui/dialog'
 import type { BusyCloseItem } from '@/lib/activity'
 import { formatChordForDisplay, formatCommandShortcut } from '@/lib/keybindings'
-import { rexTermSettings } from '@/lib/rex-term-bridge'
+import { undoableForSecsGet } from '@/lib/term/settings'
 import { ProgramIcon } from './ProgramIcon'
 
 const STATE_LABEL_MAP: Record<BusyCloseItem['state'], { text: string; cls: string }> = {
@@ -40,7 +40,7 @@ export function BusyCloseDialog({
   onConfirmClose: () => void
   onJumpToItem: (item: BusyCloseItem) => void
 }) {
-  const graceSecs = rexTermSettings.undoableForSecsGet()
+  const graceSecs = undoableForSecsGet()
   const undoShortcut = formatCommandShortcut('pane.undo_close') || formatChordForDisplay('mod+shift+t')
 
   return (

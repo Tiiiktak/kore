@@ -51,8 +51,9 @@ from .drivers import (
 # ------------------------------------------------------------------ constants & helpers
 
 _PROMPT_CACHE_LOCK = threading.Lock()
-_PROMPT_CACHE: OrderedDict[tuple[str, str, int, int, str], tuple[str, str]] = OrderedDict()
+_PROMPT_CACHE: OrderedDict[tuple[str, str, int, int, str], tuple[str, str, float]] = OrderedDict()
 _PROMPT_CACHE_MAX = 512
+_PROMPT_EMPTY_TITLE_TTL_S = 5.0
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;:?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[()][AB012]")
 _RULE_LINE_RE = re.compile(r"^[\s─━╭╰│╯╮┌┐└┘\-_=]{6,}$")
@@ -134,6 +135,7 @@ class ClaimEntry:
     confidence_rank: int
     claimed_at: float
     transcript_path: str = ""
+    provider: str = ""
 
 
 class ExclusiveClaimTable:
@@ -183,6 +185,7 @@ class ExclusiveClaimTable:
         live_entities: set[str],
         *,
         proc_root: str = "/proc",
+        full_universe: bool = True,
     ) -> int:
         """Evict claims whose terminal vanished or whose agent PID/start_ticks exited."""
         evicted = 0
@@ -190,10 +193,10 @@ class ExclusiveClaimTable:
         with self._lock:
             to_drop: list[str] = []
             for key, entry in self._by_key.items():
-                if entry.entity_id not in live_entities:
+                if full_universe and entry.entity_id not in live_entities:
                     to_drop.append(key)
                     continue
-                if entry.agent_pid > 0 and entry.agent_start_ticks > 0 and has_proc:
+                if entry.agent_pid > 0 and has_proc:
                     if not is_same_process(entry.agent_pid, entry.agent_start_ticks, proc_root=proc_root):
                         to_drop.append(key)
             for key in to_drop:
@@ -262,6 +265,15 @@ class ExclusiveClaimTable:
     def owner_of(self, transcript_key: str) -> ClaimEntry | None:
         with self._lock:
             return self._by_key.get(transcript_key)
+
+    def claim_for_entity(self, entity_id: str) -> ClaimEntry | None:
+        if not entity_id:
+            return None
+        with self._lock:
+            key = self._by_entity.get(entity_id)
+            if not key:
+                return None
+            return self._by_key.get(key)
 
     def clear(self) -> None:
         with self._lock:
@@ -344,12 +356,16 @@ def extract_prompt_and_title(
             real_path = ""
 
     cache_key = (norm_prov, real_path, mtime_ns, size, session_id.strip())
+    now_mono = time.monotonic()
     if real_path:
         with _PROMPT_CACHE_LOCK:
             cached = _PROMPT_CACHE.get(cache_key)
             if cached is not None:
-                _PROMPT_CACHE.move_to_end(cache_key)
-                return cached
+                fp_c, nt_c, ts_c = cached
+                if nt_c or (now_mono - ts_c) < _PROMPT_EMPTY_TITLE_TTL_S:
+                    _PROMPT_CACHE.move_to_end(cache_key)
+                    return fp_c, nt_c
+                _PROMPT_CACHE.pop(cache_key, None)
 
     if norm_prov == "structured":
         res = _extract_structured_prompt_and_title(real_path)
@@ -366,7 +382,7 @@ def extract_prompt_and_title(
 
     if real_path:
         with _PROMPT_CACHE_LOCK:
-            _PROMPT_CACHE[cache_key] = res
+            _PROMPT_CACHE[cache_key] = (res[0], res[1], time.monotonic())
             _PROMPT_CACHE.move_to_end(cache_key)
             while len(_PROMPT_CACHE) > _PROMPT_CACHE_MAX:
                 _PROMPT_CACHE.popitem(last=False)
@@ -1005,7 +1021,11 @@ class SessionBinder:
         hticks = (
             hook.get("hook_pid_start_ticks")
             if isinstance(hook.get("hook_pid_start_ticks"), int) and hook.get("hook_pid_start_ticks") > 0
-            else (snap.descendant_start_ticks.get(hpid, 0) if hpid else 0)
+            else (
+                (snap.descendant_start_ticks.get(hpid, 0) or read_pid_start_ticks(hpid, proc_root=proc_root))
+                if hpid
+                else 0
+            )
         )
         return ProviderBindHit(
             provider=detected_provider,
@@ -1053,6 +1073,7 @@ class SessionBinder:
         llm_titles: dict[str, str] | None = None,
         profiles: Sequence[dict[str, Any]] | None = None,
         use_title_generator: bool = False,
+        full_universe: bool = True,
     ) -> dict[str, BoundTerminalInfo]:
         """Resolve all live terminals on a node in 2 deterministic passes with zero cross-binding."""
         hooks_map = hooks or {}
@@ -1066,7 +1087,7 @@ class SessionBinder:
         }
 
         live_entities = {self._entity_key(s) for s in snapshots}
-        self.claims.evict_stale(live_entities, proc_root=proc_root)
+        self.claims.evict_stale(live_entities, proc_root=proc_root, full_universe=full_universe)
         btime = read_proc_boot_time(proc_root) if proc_root and os.path.isdir(proc_root) else 0.0
         now = time.time()
 
@@ -1105,6 +1126,18 @@ class SessionBinder:
                 }
                 pass1_hits[ekey] = None
                 continue
+
+            existing_claim = self.claims.claim_for_entity(ekey)
+            if existing_claim is not None:
+                existing_prov = existing_claim.provider
+                if (
+                    not existing_prov
+                    and ":" in existing_claim.transcript_key
+                    and not existing_claim.transcript_key.startswith("/")
+                ):
+                    existing_prov = existing_claim.transcript_key.split(":", 1)[0].strip().lower()
+                if existing_prov and existing_prov != detected:
+                    self.claims.release_entity(ekey)
 
             earliest_start = self._earliest_agent_start_epoch(
                 snap, agent_pids, proc_root=proc_root, btime=btime
@@ -1176,6 +1209,7 @@ class SessionBinder:
                     cmd_hit = driver.bind_from_cmdline(
                         agent_pids,
                         snap,
+                        proc_root=proc_root,
                         extra_roots=extra_roots,
                         claude_home=claude_home,
                     )
@@ -1216,6 +1250,7 @@ class SessionBinder:
                             confidence_rank=hit_rank,
                             claimed_at=now,
                             transcript_path=hit.transcript_path,
+                            provider=hit.provider,
                         )
                     )
                     if claimed:
@@ -1283,7 +1318,16 @@ class SessionBinder:
                 chosen_verified = False
                 chosen_rank = 0
 
-                if len(candidates) == 1 and sibling_count == 1:
+                earliest_start = float(m["earliest_start"] or 0.0)
+                single_is_fresh = (
+                    len(candidates) == 1
+                    and sibling_count == 1
+                    and (
+                        earliest_start <= 0.0
+                        or candidates[0].mtime >= earliest_start - 5.0
+                    )
+                )
+                if single_is_fresh:
                     chosen = candidates[0]
                     chosen_source = "single_cwd_candidate"
                     chosen_verified = False
@@ -1311,7 +1355,11 @@ class SessionBinder:
                 if not tkey:
                     continue
                 apid = m["agent_pids"][0] if m["agent_pids"] else 0
-                aticks = snap.descendant_start_ticks.get(apid, 0) if apid else 0
+                aticks = (
+                    (snap.descendant_start_ticks.get(apid, 0) or read_pid_start_ticks(apid, proc_root=proc_root))
+                    if apid
+                    else 0
+                )
                 ok = self.claims.claim(
                     ClaimEntry(
                         transcript_key=tkey,
@@ -1323,6 +1371,7 @@ class SessionBinder:
                         confidence_rank=chosen_rank,
                         claimed_at=now,
                         transcript_path=chosen.transcript_path,
+                        provider=chosen.provider,
                     )
                 )
                 if ok:
@@ -1339,6 +1388,12 @@ class SessionBinder:
                         native_title=chosen.native_title,
                         first_prompt=chosen.first_prompt,
                     )
+
+        # Release stale claims for any entity in this batch that ended Pass-1+Pass-2 unbound.
+        for snap in snapshots:
+            ekey = self._entity_key(snap)
+            if pass1_hits.get(ekey) is None:
+                self.claims.release_entity(ekey)
 
         # -------------------- Build Final BoundTerminalInfo Results --------------------
         results: dict[str, BoundTerminalInfo] = {}
@@ -1390,7 +1445,11 @@ class SessionBinder:
             aticks = (
                 hit.agent_start_ticks
                 if hit and hit.agent_start_ticks
-                else (snap.descendant_start_ticks.get(apid, 0) if apid else 0)
+                else (
+                    (snap.descendant_start_ticks.get(apid, 0) or read_pid_start_ticks(apid, proc_root=proc_root))
+                    if apid
+                    else 0
+                )
             )
 
             first_prompt = hit.first_prompt if hit else ""

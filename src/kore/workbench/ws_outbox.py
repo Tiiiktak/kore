@@ -99,6 +99,20 @@ def ws_close_payload(code: int, reason: str = "") -> bytes:
     return struct.pack("!H", int(code) & 0xFFFF) + reason_b
 
 
+def _force_close_ws_socket(sock: socket.socket | None) -> None:
+    """Shut down both halves of a WebSocket before closing to unblock CPython _io_refs==2 readers."""
+    if sock is None:
+        return
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
 def configure_ws_socket(
     sock: socket.socket,
     *,
@@ -143,7 +157,7 @@ def classify_json_priority(obj: Any) -> int:
 
 
 class _OutboxItem:
-    __slots__ = ("priority", "wire", "sub_key", "is_term_data", "is_close")
+    __slots__ = ("priority", "wire", "sub_key", "is_term_data", "is_snapshot", "is_pong", "is_close")
 
     def __init__(
         self,
@@ -152,12 +166,16 @@ class _OutboxItem:
         *,
         sub_key: str = "",
         is_term_data: bool = False,
+        is_snapshot: bool = False,
+        is_pong: bool = False,
         is_close: bool = False,
     ) -> None:
         self.priority = priority
         self.wire = wire
         self.sub_key = sub_key
         self.is_term_data = is_term_data
+        self.is_snapshot = is_snapshot
+        self.is_pong = is_pong
         self.is_close = is_close
 
 
@@ -182,6 +200,9 @@ class WsOutbox:
         total_term_budget: int = 4 * 1024 * 1024,
         control_max_bytes: int = 8 * 1024 * 1024,
         control_max_frames: int = 1024,
+        critical_max_frames: int = 512,
+        critical_max_bytes: int = 4 * 1024 * 1024,
+        recovery_cooldown_s: float = 0.25,
         on_error: Callable[[BaseException], None] | None = None,
         on_needs_recovery: Callable[[str], None] | None = None,
         auto_start: bool = True,
@@ -200,6 +221,9 @@ class WsOutbox:
         self._total_term_budget = max(self._term_sub_high, int(total_term_budget))
         self._control_max_bytes = max(8192, int(control_max_bytes))
         self._control_max_frames = max(16, int(control_max_frames))
+        self._critical_max_frames = max(1, int(critical_max_frames))
+        self._critical_max_bytes = max(1024, int(critical_max_bytes))
+        self._recovery_cooldown_s = max(0.0, float(recovery_cooldown_s))
         self._on_error = on_error
         self._on_needs_recovery = on_needs_recovery
 
@@ -231,6 +255,11 @@ class WsOutbox:
         self._sub_paused: set[str] = set()
         self._sub_needs_recovery: set[str] = set()
         self._sub_recovery_ready: set[str] = set()
+        self._sub_recovery_gen: dict[str, int] = {}
+        self._sub_last_recovery_ts: dict[str, float] = {}
+        self._drain_gen = 0
+        self._writer_in_flight = False
+        self._critical_bytes = 0
         self._term_bytes = 0
         self._control_bytes = 0
 
@@ -287,8 +316,12 @@ class WsOutbox:
                 return False
             self._sub_paused.discard(sub_key)
             needs = sub_key in self._sub_needs_recovery
-            if needs and self._sub_bytes.get(sub_key, 0) <= self._term_sub_low:
-                self._sub_recovery_ready.add(sub_key)
+            if needs:
+                # Explicit user resume is not writer-stalled; allow immediate recovery once below low-water.
+                self._sub_recovery_gen[sub_key] = -1
+                self._sub_last_recovery_ts.pop(sub_key, None)
+                if self._sub_bytes.get(sub_key, 0) <= self._term_sub_low:
+                    self._sub_recovery_ready.add(sub_key)
             return needs
 
     def is_paused(self, sub_key: str) -> bool:
@@ -299,16 +332,41 @@ class WsOutbox:
         with self._mu:
             return sub_key in self._sub_needs_recovery
 
+    def _can_mark_recovery_ready_locked(self, sub_key: str, now: float) -> bool:
+        if sub_key in self._sub_paused or sub_key not in self._sub_needs_recovery:
+            return False
+        if self._sub_bytes.get(sub_key, 0) > self._term_sub_low:
+            return False
+        req_gen = self._sub_recovery_gen.get(sub_key, -1)
+        if req_gen >= 0 and self._drain_gen <= req_gen:
+            return False
+        last_ts = self._sub_last_recovery_ts.get(sub_key, 0.0)
+        if last_ts > 0.0 and (now - last_ts) < self._recovery_cooldown_s:
+            return False
+        return True
+
+    def _refresh_recovery_ready_locked(self) -> None:
+        if not self._sub_needs_recovery:
+            return
+        now = time.monotonic()
+        for sid in self._sub_needs_recovery:
+            if sid not in self._sub_recovery_ready and self._can_mark_recovery_ready_locked(sid, now):
+                self._sub_recovery_ready.add(sid)
+
     def is_recovery_ready(self, sub_key: str) -> bool:
-        """True when `sub_key` dropped frames AND has drained below low-water (and is not paused)."""
+        """True when `sub_key` dropped frames, writer drained, cooldown elapsed, and bytes <= low-water."""
         with self._mu:
             if sub_key in self._sub_paused:
                 return False
             if sub_key not in self._sub_needs_recovery:
                 return False
+            now = time.monotonic()
             if sub_key in self._sub_recovery_ready:
-                return True
-            if self._sub_bytes.get(sub_key, 0) <= self._term_sub_low:
+                if self._can_mark_recovery_ready_locked(sub_key, now):
+                    return True
+                self._sub_recovery_ready.discard(sub_key)
+                return False
+            if self._can_mark_recovery_ready_locked(sub_key, now):
                 self._sub_recovery_ready.add(sub_key)
                 return True
             return False
@@ -317,20 +375,27 @@ class WsOutbox:
         with self._mu:
             self._sub_needs_recovery.discard(sub_key)
             self._sub_recovery_ready.discard(sub_key)
+            self._sub_recovery_gen.pop(sub_key, None)
+            self._sub_last_recovery_ts[sub_key] = time.monotonic()
 
-    def remove_sub(self, sub_key: str) -> None:
+    def remove_sub(self, sub_key: str, *, purge: bool = True) -> None:
         if not sub_key:
             return
         with self._mu:
-            self._purge_sub_term_data_locked(sub_key)
-            self._sub_bytes.pop(sub_key, None)
+            if purge:
+                self._purge_sub_term_data_locked(sub_key, include_snapshots=True)
+                self._sub_bytes.pop(sub_key, None)
+            elif self._sub_bytes.get(sub_key, 0) <= 0:
+                self._sub_bytes.pop(sub_key, None)
             self._sub_focused.discard(sub_key)
             self._sub_paused.discard(sub_key)
             self._sub_needs_recovery.discard(sub_key)
             self._sub_recovery_ready.discard(sub_key)
+            self._sub_recovery_gen.pop(sub_key, None)
+            self._sub_last_recovery_ts.pop(sub_key, None)
 
-    def _purge_sub_term_data_locked(self, sub_key: str) -> int:
-        """Drop queued raw TERM_DATA frames for `sub_key` from P1/P2 queues."""
+    def _purge_sub_term_data_locked(self, sub_key: str, *, include_snapshots: bool = False) -> int:
+        """Drop queued TERM_DATA (and optionally older snapshot) frames for `sub_key` from P1/P2."""
         dropped = 0
         for prio in (PRIO_FOCUSED_TERM, PRIO_BACKGROUND_TERM):
             q = self._queues[prio]
@@ -338,7 +403,10 @@ class WsOutbox:
                 continue
             kept: collections.deque[_OutboxItem] = collections.deque()
             for item in q:
-                if item.sub_key == sub_key and item.is_term_data:
+                should_drop = item.sub_key == sub_key and (
+                    item.is_term_data or (include_snapshots and item.is_snapshot)
+                )
+                if should_drop:
                     n = len(item.wire)
                     self._term_bytes = max(0, self._term_bytes - n)
                     cur = self._sub_bytes.get(sub_key, 0) - n
@@ -360,6 +428,7 @@ class WsOutbox:
         payload: bytes,
         *,
         priority: int = PRIO_CRITICAL,
+        is_pong: bool = False,
     ) -> bool:
         """Enqueue a raw RFC 6455 frame (text, binary, ping, pong) at the given priority."""
         if opcode == 0x8:
@@ -369,30 +438,79 @@ class WsOutbox:
             self.close(code, reason, wait_s=0.0)
             return True
         prio = max(PRIO_CRITICAL, min(PRIO_CONTROL_EVENTS, int(priority)))
+        eff_is_pong = bool(is_pong or opcode == 0xA)
         wire = ws_build_frame(opcode, payload)
+        overflow_err: OverflowError | None = None
         with self._mu:
             if self._closing or self._closed or self._close_emitted or self._shutdown.is_set():
                 return False
-            if prio == PRIO_CONTROL_EVENTS:
-                q3 = self._queues[PRIO_CONTROL_EVENTS]
-                # Bounded P3 control queue: drop oldest P3 frames before starving P0 or OOMing
-                while q3 and (
-                    len(q3) >= self._control_max_frames
-                    or (self._control_bytes + len(wire) > self._control_max_bytes)
+            if prio == PRIO_CRITICAL:
+                q0 = self._queues[PRIO_CRITICAL]
+                if eff_is_pong and q0:
+                    kept0: collections.deque[_OutboxItem] = collections.deque()
+                    for old in q0:
+                        if old.is_pong:
+                            self._critical_bytes = max(0, self._critical_bytes - len(old.wire))
+                        else:
+                            kept0.append(old)
+                    q0.clear()
+                    q0.extend(kept0)
+                if (
+                    len(q0) >= self._critical_max_frames
+                    or (self._critical_bytes + len(wire) > self._critical_max_bytes)
                 ):
-                    old = q3.popleft()
-                    self._control_bytes = max(0, self._control_bytes - len(old.wire))
-                    self._dropped_control_frames += 1
-                self._control_bytes += len(wire)
-            self._queues[prio].append(_OutboxItem(prio, wire))
-            self._cv.notify()
-            return True
+                    self._last_error = "critical outbox overflow"
+                    self._closing = True
+                    self._closed = True
+                    self._close_emitted = True
+                    for q in self._queues:
+                        q.clear()
+                    self._critical_bytes = 0
+                    self._term_bytes = 0
+                    self._control_bytes = 0
+                    self._sub_bytes.clear()
+                    self._shutdown.set()
+                    self._close_done.set()
+                    self._cv.notify_all()
+                    overflow_err = OverflowError(
+                        f"PRIO_CRITICAL outbox exceeded cap ({self._critical_max_frames} frames / {self._critical_max_bytes} bytes)"
+                    )
+                else:
+                    self._critical_bytes += len(wire)
+                    q0.append(_OutboxItem(prio, wire, is_pong=eff_is_pong))
+                    self._cv.notify()
+                    return True
+            else:
+                if prio == PRIO_CONTROL_EVENTS:
+                    q3 = self._queues[PRIO_CONTROL_EVENTS]
+                    # Bounded P3 control queue: drop oldest P3 frames before starving P0 or OOMing
+                    while q3 and (
+                        len(q3) >= self._control_max_frames
+                        or (self._control_bytes + len(wire) > self._control_max_bytes)
+                    ):
+                        old = q3.popleft()
+                        self._control_bytes = max(0, self._control_bytes - len(old.wire))
+                        self._dropped_control_frames += 1
+                    self._control_bytes += len(wire)
+                self._queues[prio].append(_OutboxItem(prio, wire))
+                self._cv.notify()
+                return True
+
+        if overflow_err is not None:
+            _force_close_ws_socket(self._sock)
+            if self._on_error is not None:
+                try:
+                    self._on_error(overflow_err)
+                except Exception:  # noqa: BLE001
+                    pass
+        return False
 
     def enqueue_json(self, obj: Any, *, priority: int | None = None) -> bool:
         """Serialize `obj` to UTF-8 JSON and enqueue at `P0` (critical) or `P3` (events)."""
         prio = classify_json_priority(obj) if priority is None else int(priority)
+        is_pong = isinstance(obj, dict) and str(obj.get("t") or "") == "pong"
         payload = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        return self.enqueue_frame(0x1, payload, priority=prio)
+        return self.enqueue_frame(0x1, payload, priority=prio, is_pong=is_pong)
 
     def enqueue_term(
         self,
@@ -428,15 +546,18 @@ class WsOutbox:
             if sub_key and sub_key in self._sub_paused and is_term_data:
                 if sub_key not in self._sub_needs_recovery:
                     self._sub_needs_recovery.add(sub_key)
+                    self._sub_recovery_gen[sub_key] = -1
                     self._recovery_triggers += 1
                 self._dropped_term_frames += 1
                 return True
 
             if is_snapshot and sub_key:
-                # Fresh recovery/initial snapshot supersedes any stale queued data for this sub.
-                self._purge_sub_term_data_locked(sub_key)
+                # Fresh recovery/initial snapshot supersedes any stale queued data AND older snapshots.
+                self._purge_sub_term_data_locked(sub_key, include_snapshots=True)
                 self._sub_needs_recovery.discard(sub_key)
                 self._sub_recovery_ready.discard(sub_key)
+                self._sub_recovery_gen.pop(sub_key, None)
+                self._sub_last_recovery_ts[sub_key] = time.monotonic()
 
             if sub_key and is_term_data:
                 # Already recovering: coalesce (drop intermediate data until recovery snapshot runs)
@@ -450,8 +571,11 @@ class WsOutbox:
                 ):
                     self._purge_sub_term_data_locked(sub_key)
                     self._sub_needs_recovery.add(sub_key)
-                    if self._sub_bytes.get(sub_key, 0) <= self._term_sub_low:
-                        self._sub_recovery_ready.add(sub_key)
+                    self._sub_recovery_ready.discard(sub_key)
+                    # Never mark recovery_ready immediately while writer is stalled/busy:
+                    # wait for _drain_gen to advance after _send_fn() succeeds.
+                    writer_busy = self._writer_in_flight or any(self._queues)
+                    self._sub_recovery_gen[sub_key] = self._drain_gen if writer_busy else -1
                     self._dropped_term_frames += 1
                     self._recovery_triggers += 1
                     notify_recovery = True
@@ -471,7 +595,13 @@ class WsOutbox:
                 # Snapshot or terminal control metadata (RESUME_ACK / SEQ_GAP / APC_EVENT) -> P1
                 prio = PRIO_FOCUSED_TERM
                 self._queues[prio].append(
-                    _OutboxItem(prio, wire, sub_key=sub_key, is_term_data=False)
+                    _OutboxItem(
+                        prio,
+                        wire,
+                        sub_key=sub_key,
+                        is_term_data=False,
+                        is_snapshot=bool(is_snapshot),
+                    )
                 )
                 if sub_key:
                     self._sub_bytes[sub_key] = self._sub_bytes.get(sub_key, 0) + wire_len
@@ -508,10 +638,12 @@ class WsOutbox:
                 # Drop all pending non-close frames so nothing trails behind or delays CLOSE
                 for q in self._queues:
                     q.clear()
+                self._critical_bytes = 0
                 self._term_bytes = 0
                 self._control_bytes = 0
                 self._sub_bytes.clear()
                 if self._thread is not None and self._thread.is_alive():
+                    self._critical_bytes = len(wire)
                     self._queues[PRIO_CRITICAL].append(
                         _OutboxItem(PRIO_CRITICAL, wire, is_close=True)
                     )
@@ -537,12 +669,9 @@ class WsOutbox:
             self._cv.notify_all()
 
         if force_socket_close and self._sock is not None:
-            try:
-                self._sock.close()
-            except OSError:
-                pass
+            _force_close_ws_socket(self._sock)
 
-    def abort(self, *, reason: str = "") -> None:
+    def abort(self, *, reason: str = "", force_socket_close: bool = False) -> None:
         """Immediately stop the writer thread without sending a CLOSE frame (e.g., EOF/broken pipe)."""
         with self._mu:
             self._closing = True
@@ -552,12 +681,15 @@ class WsOutbox:
                 self._close_reason = reason
             for q in self._queues:
                 q.clear()
+            self._critical_bytes = 0
             self._term_bytes = 0
             self._control_bytes = 0
             self._sub_bytes.clear()
             self._shutdown.set()
             self._close_done.set()
             self._cv.notify_all()
+        if force_socket_close and self._sock is not None:
+            _force_close_ws_socket(self._sock)
 
     def _pop_next_locked(self) -> _OutboxItem | None:
         """Pop the highest-priority pending item (strict P0 > P1 > P2 > P3)."""
@@ -566,7 +698,9 @@ class WsOutbox:
             if q:
                 item = q.popleft()
                 n = len(item.wire)
-                if prio in (PRIO_FOCUSED_TERM, PRIO_BACKGROUND_TERM):
+                if prio == PRIO_CRITICAL:
+                    self._critical_bytes = max(0, self._critical_bytes - n)
+                elif prio in (PRIO_FOCUSED_TERM, PRIO_BACKGROUND_TERM):
                     self._term_bytes = max(0, self._term_bytes - n)
                     if item.sub_key:
                         cur = self._sub_bytes.get(item.sub_key, 0) - n
@@ -574,12 +708,6 @@ class WsOutbox:
                             self._sub_bytes[item.sub_key] = cur
                         else:
                             self._sub_bytes.pop(item.sub_key, None)
-                        if (
-                            item.sub_key in self._sub_needs_recovery
-                            and item.sub_key not in self._sub_paused
-                            and cur <= self._term_sub_low
-                        ):
-                            self._sub_recovery_ready.add(item.sub_key)
                 elif prio == PRIO_CONTROL_EVENTS:
                     self._control_bytes = max(0, self._control_bytes - n)
                 return item
@@ -596,6 +724,7 @@ class WsOutbox:
                         if item is not None:
                             if item.is_close:
                                 self._close_emitted = True
+                            self._writer_in_flight = True
                             break
                         if self._closing or self._shutdown.is_set():
                             self._closed = True
@@ -608,12 +737,17 @@ class WsOutbox:
                     self._send_fn(item.wire)
                 except OSError as exc:
                     with self._mu:
+                        self._writer_in_flight = False
                         self._last_error = f"{type(exc).__name__}: {exc}"
                         self._closing = True
                         self._closed = True
                         self._close_emitted = True
                         for q in self._queues:
                             q.clear()
+                        self._critical_bytes = 0
+                        self._term_bytes = 0
+                        self._control_bytes = 0
+                        self._sub_bytes.clear()
                         self._shutdown.set()
                         self._close_done.set()
                         self._cv.notify_all()
@@ -625,23 +759,27 @@ class WsOutbox:
                     return
 
                 with self._mu:
+                    self._writer_in_flight = False
+                    self._drain_gen += 1
                     self._sent_by_prio[item.priority] += 1
                     self._sent_bytes += len(item.wire)
+                    self._refresh_recovery_ready_locked()
                     if item.is_close:
                         self._closed = True
                         self._close_done.set()
                         return
         finally:
             with self._mu:
+                self._writer_in_flight = False
                 self._closed = True
                 self._close_done.set()
 
     def flush(self, timeout: float = 2.0) -> bool:
-        """Wait until all currently queued frames have been written (primarily for tests)."""
+        """Wait until all currently queued AND in-flight frames have been written (primarily for tests)."""
         deadline = time.monotonic() + max(0.05, float(timeout))
         while time.monotonic() < deadline:
             with self._mu:
-                if self._closed or all(not q for q in self._queues):
+                if self._closed or (not self._writer_in_flight and all(not q for q in self._queues)):
                     return True
             time.sleep(0.005)
         return False

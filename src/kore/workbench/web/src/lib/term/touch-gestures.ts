@@ -111,30 +111,104 @@ export class TouchGestureController {
     return { col, row }
   }
 
+  // P0-2: Pan `host.scrollTop` seamlessly when `.xterm-screen` overflows `host.clientHeight`
+  // (e.g. `pan` mode with 50-row desktop session or `fit`+keyboard frozen-rows mode).
+  // Returns the unconsumed vertical delta (preserving sign).
+  private panHostVertical(deltaY: number): number {
+    const { host } = this.opts
+    const maxTop = Math.max(0, host.scrollHeight - host.clientHeight)
+    if (maxTop <= 1 || deltaY === 0) return deltaY
+    const before = host.scrollTop
+    const target = Math.max(0, Math.min(maxTop, before - deltaY))
+    const applied = before - target
+    if (Math.abs(applied) > 0.01) {
+      host.scrollTop = target
+    }
+    return deltaY - applied
+  }
+
   private applyVerticalDelta(deltaY: number, clientX: number, clientY: number, isMomentum = false): boolean {
     const term = this.opts.getTerm()
     const cellH = this.cellHeightPx()
+    const { host } = this.opts
+    const maxTop = Math.max(0, host.scrollHeight - host.clientHeight)
 
     if (term.buffer.active.type === 'normal') {
-      const accum = (isMomentum ? this.momentumAccumY : this.accumY) + deltaY
+      let remDeltaY = deltaY
+      let hostMoved = false
+
+      // Dragging DOWN (deltaY > 0 -> scrolling UP toward top/history):
+      // pan `host.scrollTop` up to 0 FIRST, then flow seamlessly into xterm scrollback.
+      if (remDeltaY > 0 && host.scrollTop > 0.5) {
+        const afterPan = this.panHostVertical(remDeltaY)
+        hostMoved = Math.abs(afterPan - remDeltaY) > 0.25
+        remDeltaY = afterPan
+        if (remDeltaY <= 0.25) {
+          return hostMoved || !isMomentum
+        }
+      }
+
+      // Dragging UP (deltaY < 0 -> scrolling DOWN toward bottom prompt/cursor):
+      // if already at bottom of xterm scrollback, pan `host.scrollTop` directly down to bottom rows.
+      if (remDeltaY < 0 && term.buffer.active.viewportY >= term.buffer.active.baseY) {
+        const afterPan = this.panHostVertical(remDeltaY)
+        const moved = Math.abs(afterPan - remDeltaY) > 0.25
+        if (isMomentum && !moved) return false
+        return true
+      }
+
+      const accum = (isMomentum ? this.momentumAccumY : this.accumY) + remDeltaY
       const lines = Math.trunc(accum / cellH)
       const rem = accum - lines * cellH
       if (isMomentum) this.momentumAccumY = rem
       else this.accumY = rem
       if (lines !== 0) {
         const before = term.buffer.active.viewportY
+        const baseY = term.buffer.active.baseY
         term.scrollLines(-lines)
-        // Stop coasting cleanly if we hit scrollback top/bottom boundary
-        if (isMomentum && term.buffer.active.viewportY === before) {
+        const after = term.buffer.active.viewportY
+        const scrolledLines = after - before // positive when scrolling down
+
+        // If dragging UP (lines < 0 -> scrolling down) hit baseY with remaining lines, spill seamlessly into host.scrollTop!
+        if (lines < 0 && maxTop > 1 && after >= baseY) {
+          const unusedLines = Math.max(0, -lines - scrolledLines)
+          if (unusedLines > 0) {
+            const spillPx = -(unusedLines * cellH)
+            const afterSpill = this.panHostVertical(spillPx)
+            if (Math.abs(afterSpill - spillPx) > 0.25) {
+              hostMoved = true
+            }
+          }
+        }
+
+        // Stop coasting cleanly if we hit scrollback AND host scrollTop boundary
+        if (isMomentum && after === before && !hostMoved) {
           return false
         }
       }
       return true
     }
 
-    // Alternate screen scroll synthesis (vim, htop, tmux, less, Claude/Codex fullscreen TUI)
+    // Alternate screen (vim, htop, tmux, less, Claude/Codex fullscreen TUI):
+    // When host has vertical overflow (e.g. desktop 50-row TUI in mobile `pan` mode),
+    // pan `host.scrollTop` first so bottom prompt/status bar is ALWAYS reachable before synthesizing scroll events.
+    let remDeltaY = deltaY
+    if (maxTop > 1) {
+      const canPanHost =
+        (remDeltaY > 0 && host.scrollTop > 0.5) ||
+        (remDeltaY < 0 && host.scrollTop < maxTop - 0.5)
+      if (canPanHost) {
+        const afterPan = this.panHostVertical(remDeltaY)
+        const moved = Math.abs(afterPan - remDeltaY) > 0.25
+        remDeltaY = afterPan
+        if (Math.abs(remDeltaY) <= 0.25) {
+          return moved || !isMomentum
+        }
+      }
+    }
+
     const stepPx = this.opts.isMouseTrackingActive() ? cellH * 1.15 : cellH * 1.45
-    const accum = (isMomentum ? this.momentumAccumY : this.accumY) + deltaY
+    const accum = (isMomentum ? this.momentumAccumY : this.accumY) + remDeltaY
     const rawTicks = Math.trunc(accum / stepPx)
     const rem = accum - rawTicks * stepPx
     if (isMomentum) this.momentumAccumY = rem

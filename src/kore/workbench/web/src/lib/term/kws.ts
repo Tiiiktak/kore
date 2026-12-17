@@ -21,6 +21,7 @@ const PING_INTERVAL_MS = 20_000
 const PONG_TIMEOUT_MS = 15_000
 const VISIBILITY_PROBE_TIMEOUT_MS = 8_000
 const MOBILE_WAKE_PROBE_TIMEOUT_MS = 2_500
+const CONNECT_HANDSHAKE_TIMEOUT_MS = 10_000
 const BACKOFF_INITIAL_MS = 500
 const BACKOFF_MAX_MS = 8_000
 
@@ -38,6 +39,7 @@ export interface KwsHandlers {
   binary?: boolean
   _down?: (reason?: string) => void
   _up?: () => void
+  _alive?: () => void
   _offline?: () => void
   _online?: () => void
   node_ip?: string
@@ -132,6 +134,7 @@ function makeKws() {
   let connected = false
   let backoff = BACKOFF_INITIAL_MS
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  let connectTimeout: ReturnType<typeof setTimeout> | null = null
   let pingInterval: ReturnType<typeof setInterval> | null = null
   let pongTimeout: ReturnType<typeof setTimeout> | null = null
   let lastPingTs = 0
@@ -200,6 +203,13 @@ function makeKws() {
 
   function isDocumentHidden(): boolean {
     return typeof document !== 'undefined' && document.hidden === true
+  }
+
+  function clearConnectTimeout() {
+    if (connectTimeout) {
+      clearTimeout(connectTimeout)
+      connectTimeout = null
+    }
   }
 
   function clearPongTimeout() {
@@ -295,6 +305,20 @@ function makeKws() {
         clearTimeout(reconnectTimer)
         reconnectTimer = null
       }
+      // P1-2: Close and clear any hung CONNECTING / CLOSING / CLOSED socket before reconnecting
+      // so `connect()` never deadlocks on `if (ws) return`.
+      if (ws && ws.readyState !== WebSocket.OPEN) {
+        const stale = ws
+        ws = null
+        connected = false
+        clearConnectTimeout()
+        clearHeartbeat()
+        try {
+          stale.close(4001, 'wake reconnect')
+        } catch {
+          /* ignore */
+        }
+      }
       connect()
     } else {
       const timeoutMs = forceFastMobileProbe ? MOBILE_WAKE_PROBE_TIMEOUT_MS : wakeProbeTimeoutMs()
@@ -327,6 +351,7 @@ function makeKws() {
         if (ws) {
           const stale = ws
           ws = null
+          clearConnectTimeout()
           try {
             stale.close()
           } catch {
@@ -469,6 +494,7 @@ function makeKws() {
     ws = null
     connected = false
     controlBootstrapped = false
+    clearConnectTimeout()
     clearControlFallback()
     clearHeartbeat()
     const offline = typeof navigator !== 'undefined' && navigator.onLine === false
@@ -491,9 +517,22 @@ function makeKws() {
       return
     }
     ws = sock
+    clearConnectTimeout()
+    // P1-2: Bound WebSocket handshake so half-open CONNECTING sockets never wedge reconnects forever.
+    connectTimeout = setTimeout(() => {
+      connectTimeout = null
+      if (ws !== sock || connected) return
+      try {
+        sock.close(4000, 'connect timeout')
+      } catch {
+        /* ignore */
+      }
+      handleDropped(sock, 'Connection timeout')
+    }, CONNECT_HANDSHAKE_TIMEOUT_MS)
 
     sock.onopen = () => {
       if (ws !== sock) return
+      clearConnectTimeout()
       connected = true
       lastRxAt = Date.now()
       backoff = BACKOFF_INITIAL_MS
@@ -574,6 +613,13 @@ function makeKws() {
         clearPongTimeout()
         const sent = typeof m.ts === 'number' ? m.ts : lastPingTs
         if (sent > 0) rttMs = Math.max(0, Date.now() - sent)
+        for (const [, h] of subs) {
+          try {
+            h._alive?.()
+          } catch {
+            /* ignore */
+          }
+        }
         return
       }
       if (m.t === 'ping') {
@@ -664,6 +710,7 @@ function makeKws() {
 
   function closeIfIdle() {
     if (subs.size || chatSubs.size || controlSubs.size) return
+    clearConnectTimeout()
     clearHeartbeat()
     if (reconnectTimer) {
       clearTimeout(reconnectTimer)
@@ -839,6 +886,7 @@ function makeKws() {
         const old = ws
         ws = null
         connected = false
+        clearConnectTimeout()
         clearHeartbeat()
         try {
           old.close(4001, 'manual reconnect')

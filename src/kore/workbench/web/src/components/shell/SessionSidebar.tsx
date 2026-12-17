@@ -61,7 +61,6 @@ import { isSignalState, StatusDot } from '@/components/StatusDot'
 import { useQuickTerminal } from '@/hooks/useQuickTerminal'
 import { useSysinfo } from '@/hooks/useSysinfo'
 import { activityStore, useActivityStore } from '@/lib/activity'
-import { kFsRoots, kPost, type NodeMetrics } from '@/lib/api'
 import { formatChordForDisplay, keybindingsStore, useKeybindings } from '@/lib/keybindings'
 import {
   buildNodes,
@@ -94,8 +93,14 @@ import {
 } from '@/lib/projects'
 import { useRosterCtx } from '@/lib/roster-context'
 import { effectiveState, markActed, useSeenVersion } from '@/lib/seen'
+import {
+  activityToSignal,
+  computeNodeHealth,
+  killSession,
+  openProjectFiles,
+} from '@/lib/session-actions'
 import type { Session } from '@/lib/types'
-import { openNewSessionDialog, openSettings, setUi } from '@/lib/ui'
+import { openSettings, setUi } from '@/lib/ui'
 import { cn } from '@/lib/utils'
 import { NewTabPopover } from '@/components/pane/NewTabPopover'
 import { AddProjectDialog } from './AddProjectDialog'
@@ -103,52 +108,6 @@ import { ProgramIcon, ProgressPie } from './ProgramIcon'
 
 const MIN_W = 228
 const MAX_W = 420
-
-function nodeHealthInfo(sys?: NodeMetrics): { level: 0 | 1 | 2; title: string } | null {
-  if (!sys) return null
-  const parts: string[] = []
-  let level: 0 | 1 | 2 = 0
-  const bump = (l: 0 | 1 | 2) => {
-    if (l > level) level = l
-  }
-  if (sys.load1 != null) {
-    const ratio = sys.cpus ? sys.load1 / sys.cpus : 0
-    bump(ratio >= 1.5 ? 2 : ratio >= 1 ? 1 : 0)
-    parts.push(`负载 ${sys.load1.toFixed(1)}${sys.cpus ? '/' + sys.cpus : ''}`)
-  }
-  if (sys.mem_total_kb) {
-    const pct = Math.round((100 * (sys.mem_total_kb - (sys.mem_avail_kb ?? 0))) / sys.mem_total_kb)
-    bump(pct >= 90 ? 2 : pct >= 75 ? 1 : 0)
-    parts.push(`内存 ${pct}%`)
-  }
-  if (sys.disk_total_kb) {
-    const pct = Math.round((100 * (sys.disk_used_kb ?? 0)) / sys.disk_total_kb)
-    bump(pct >= 90 ? 2 : pct >= 75 ? 1 : 0)
-    parts.push(`磁盘 ${pct}%`)
-  }
-  if (sys.gpus?.length) {
-    const avg = Math.round(sys.gpus.reduce((a, g) => a + g.util, 0) / sys.gpus.length)
-    bump(avg >= 90 ? 2 : avg >= 75 ? 1 : 0)
-    parts.push(`GPU ${avg}%×${sys.gpus.length}`)
-  }
-  if (!parts.length) return null
-  return { level, title: parts.join(' · ') }
-}
-
-function activityToSignalState(actState?: string | null): string | undefined {
-  switch (actState) {
-    case 'blocked':
-      return 'waiting'
-    case 'error':
-      return 'dead'
-    case 'working':
-      return 'busy'
-    case 'done':
-      return 'done'
-    default:
-      return undefined
-  }
-}
 
 function stateRank(st?: string): number {
   switch (st) {
@@ -491,30 +450,12 @@ export function SessionSidebar({
   const openFilesAt = useCallback(
     (nodeIp: string, rawPath?: string, splitRight = false) => {
       const nLabel = nodeName(nodeIp, nodes, labels)
-      const directCwd = rawPath && rawPath.startsWith('/') ? rawPath : ''
-      paneStore.setMainMode('workbench')
-      if (directCwd) {
-        paneStore.openFiles(
-          { node_ip: nodeIp, root: directCwd, path: directCwd, nodeName: nLabel },
-          splitRight ? { split: 'right' } : undefined,
-        )
-        onAfterSelect?.()
-        return
-      }
-      void kFsRoots(nodeIp)
-        .then((res) => {
-          const first = res.ok && res.roots?.length ? res.roots[0].path : '/'
-          paneStore.openFiles(
-            { node_ip: nodeIp, root: first, path: first, nodeName: nLabel },
-            splitRight ? { split: 'right' } : undefined,
-          )
-        })
-        .catch(() => {
-          paneStore.openFiles(
-            { node_ip: nodeIp, root: '/', path: '/', nodeName: nLabel },
-            splitRight ? { split: 'right' } : undefined,
-          )
-        })
+      void openProjectFiles({
+        nodeIp,
+        cwd: rawPath,
+        nodeName: nLabel,
+        split: splitRight ? 'right' : undefined,
+      })
       onAfterSelect?.()
     },
     [labels, nodes, onAfterSelect],
@@ -558,13 +499,13 @@ export function SessionSidebar({
     if (!killTarget || killing) return
     setKilling(true)
     try {
-      paneStore.clearUndoProtected(killTarget.session.node_ip, killTarget.session.name)
-      await kPost('stop', { node_ip: killTarget.session.node_ip, name: killTarget.session.name })
-      toast('已结束会话', { description: killTarget.displayName })
-      setKillTarget(null)
-      setTimeout(refresh, 1200)
-    } catch (e) {
-      toast.error('结束失败', { description: (e as Error).message })
+      const ok = await killSession({
+        nodeIp: killTarget.session.node_ip,
+        name: killTarget.session.name,
+        displayName: killTarget.displayName,
+        onDone: refresh,
+      })
+      if (ok) setKillTarget(null)
     } finally {
       setKilling(false)
     }
@@ -730,7 +671,7 @@ export function SessionSidebar({
       const s = sessionByKey.get(key)
       const rec = act.bySession[key]?.[0] ?? null
       const rosterSt = s ? effectiveState(s, visible, fetchedAt) : undefined
-      const actSig = activityToSignalState(rec?.state)
+      const actSig = activityToSignal(rec?.state)
       const candidates = [rosterSt, actSig].filter((x): x is string => Boolean(x))
       for (const st of candidates) {
         if (!aggState || stateRank(st) < stateRank(aggState)) aggState = st
@@ -950,7 +891,7 @@ export function SessionSidebar({
               <DropdownMenuItem
                 onSelect={() => {
                   paneStore.activateWorkspace(ws.id)
-                  openFilesAt(ws.node_ip, ws.cwd, !mobile)
+                  openFilesAt(ws.node_ip, liveCwd, !mobile)
                 }}
               >
                 <FolderOpen className="size-3.5" /> 浏览项目文件
@@ -1027,7 +968,7 @@ export function SessionSidebar({
       : tabTitle(tab, labels, prefix)
     const rec = key ? act.bySession[key]?.[0] ?? null : null
     const st =
-      activityToSignalState(rec?.state) ||
+      activityToSignal(rec?.state) ||
       (sess ? effectiveState(sess, visible, fetchedAt) : undefined)
     const showProgress =
       typeof rec?.progress === 'number' &&
@@ -1239,7 +1180,7 @@ export function SessionSidebar({
                 const rec = act.bySession[k]?.[0] ?? null
                 const candidates = [
                   s ? effectiveState(s, visible, fetchedAt) : undefined,
-                  activityToSignalState(rec?.state),
+                  activityToSignal(rec?.state),
                 ].filter((x): x is string => Boolean(x))
                 for (const st of candidates) {
                   if (!aggState || stateRank(st) < stateRank(aggState)) aggState = st
@@ -1308,7 +1249,7 @@ export function SessionSidebar({
                 : tabTitle(tab, labels, prefix)
               const rec = key ? act.bySession[key]?.[0] ?? null : null
               const st =
-                activityToSignalState(rec?.state) ||
+                activityToSignal(rec?.state) ||
                 (sess ? effectiveState(sess, visible, fetchedAt) : undefined)
               const showProgress =
                 typeof rec?.progress === 'number' &&
@@ -1993,18 +1934,6 @@ export function SessionSidebar({
                               <DropdownMenuItem onSelect={() => spawnProjectTerminalWorkspace(proj)}>
                                 <Terminal className="size-3.5" /> 一键新建终端
                               </DropdownMenuItem>
-                              <DropdownMenuItem
-                                onSelect={() => {
-                                  if (mobile) onAfterSelect?.()
-                                  openNewSessionDialog({
-                                    node_ip: proj.node_ip,
-                                    cwd: proj.cwd,
-                                    provider: 'claude',
-                                  })
-                                }}
-                              >
-                                <Plus className="size-3.5" /> 高级启动（Agent / tmux）
-                              </DropdownMenuItem>
                               <DropdownMenuItem onSelect={() => openFilesAt(proj.node_ip, proj.cwd)}>
                                 <FolderOpen className="size-3.5" /> 浏览项目文件
                               </DropdownMenuItem>
@@ -2079,7 +2008,7 @@ export function SessionSidebar({
                 const isCollapsed = !!projState.collapsed[cKey] && !filter.trim()
                 const isHostPaused = pausedSet.has(group.ip)
                 const isHostUnreachable = unreachableSet.has(group.ip)
-                const health = nodeHealthInfo(sysinfo[group.ip])
+                const health = computeNodeHealth(sysinfo[group.ip])
                 const healthColor = health
                   ? ['var(--ok)', 'var(--warn)', 'var(--bad)'][health.level]
                   : undefined

@@ -21,6 +21,7 @@ export type SettingsTab =
   | 'terminal'
   | 'notifications'
   | 'remote'
+  | 'shortcuts'
   | 'system'
 export type LaunchTab = 'new' | 'adopt' | 'machine'
 
@@ -30,7 +31,6 @@ interface UiState {
   launchPrefill: NewSessionPrefill | null
   settingsOpen: boolean
   settingsTab: SettingsTab
-  leader: boolean
   rename: RenameTarget | null
 }
 
@@ -40,7 +40,6 @@ let state: UiState = {
   launchPrefill: null,
   settingsOpen: false,
   settingsTab: 'appearance',
-  leader: false,
   rename: null,
 }
 const listeners = new Set<() => void>()

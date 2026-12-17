@@ -297,12 +297,20 @@ export function CursorShaderOverlay({ channel, cursor, mode }: CursorShaderOverl
         return
       }
 
+      const sizeChanged =
+        !prev ||
+        Math.abs(prev.width - next.width) > 0.5 ||
+        Math.abs(prev.height - next.height) > 0.5
       const moved =
         !prev ||
         Math.abs(prev.x - next.x) > 0.5 ||
         Math.abs(prev.y - next.y) > 0.5
 
-      if (moved) {
+      if (sizeChanged) {
+        // P2-2: Snap cursor immediately on mobile zoom/scale or font metric change (no stale unscaled trail).
+        trailRef.current = []
+        currentRef.current = { x: next.x, y: next.y, w: next.width, h: next.height }
+      } else if (moved) {
         const now = performance.now()
         if (!currentRef.current || !trailEnabled) {
           currentRef.current = { x: next.x, y: next.y, w: next.width, h: next.height }

@@ -23,9 +23,10 @@ import {
   type RemoteTunnelMode,
 } from '@/lib/api'
 import { copyText } from '@/lib/clipboard'
+import { MobileQrPairCard } from '@/components/common/MobileQrPairCard'
 import { Button } from '@/components/ui/button'
+import { Switch } from '@/components/ui/switch'
 import { Segmented } from '@/components/Segmented'
-import { QrCodeSvg } from '@/components/QrCodeSvg'
 import { cn } from '@/lib/utils'
 
 const MODE_OPTIONS: Array<{ value: RemoteTunnelMode; label: string }> = [
@@ -57,7 +58,23 @@ export function RemoteAccessSettings() {
   }
 
   useEffect(() => {
-    void load()
+    let alive = true
+    kRemoteStatus()
+      .then((st) => {
+        if (!alive) return
+        setStatus(st)
+        setForm((prev) => prev ?? st.config)
+      })
+      .catch((err) => {
+        if (!alive) return
+        toast.error('获取远程状态失败', { description: (err as Error).message })
+      })
+      .finally(() => {
+        if (alive) setLoading(false)
+      })
+    return () => {
+      alive = false
+    }
   }, [])
 
   const save = async () => {
@@ -229,44 +246,13 @@ export function RemoteAccessSettings() {
         </div>
 
         {/* One-time Mobile QR Pairing Card */}
-        {pair && (
-          <div className="mt-3 flex flex-col items-center gap-3 rounded-xl border border-border/70 bg-background/80 p-3.5 sm:flex-row sm:items-start">
-            <QrCodeSvg value={pair.pair_url} size={132} className="shrink-0 rounded-xl shadow-xs" />
-            <div className="min-w-0 flex-1 text-center sm:text-left">
-              <div className="text-[13px] font-medium text-foreground">
-                手机扫码自动登录 Kore
-              </div>
-              <p className="mt-1 text-[11.5px] leading-relaxed text-muted-foreground">
-                一次性配对链接，5 分钟内有效，扫码后自动注入令牌并失效，无需手工复制 Token。
-              </p>
-              <div className="mt-2 flex flex-wrap items-center justify-center gap-1.5 sm:justify-start">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => {
-                    void copyText(pair.pair_url).then((ok) => {
-                      if (ok) toast.success('已复制配对链接')
-                    })
-                  }}
-                  className="h-7 gap-1 rounded-lg text-[11px]"
-                >
-                  <Copy className="size-3" />
-                  复制配对链接
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => setPair(null)}
-                  className="h-7 rounded-lg text-[11px] text-muted-foreground"
-                >
-                  收起
-                </Button>
-              </div>
-            </div>
-          </div>
-        )}
+        <MobileQrPairCard
+          pair={pair}
+          busy={busy === 'pair'}
+          onGenerate={generatePair}
+          onDismiss={() => setPair(null)}
+          className="mt-3"
+        />
       </div>
 
       {/* Mode Selector */}
@@ -399,16 +385,15 @@ export function RemoteAccessSettings() {
             />
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-            <label className="flex items-center gap-2 text-xs text-muted-foreground">
-              <input
-                type="checkbox"
-                aria-label="Kore 服务启动时自动拉起隧道"
+            <div className="flex items-center gap-2 text-xs text-muted-foreground">
+              <Switch
+                size="sm"
+                ariaLabel="Kore 服务启动时自动拉起隧道"
                 checked={form.auto_start}
-                onChange={(e) => setForm((p) => (p ? { ...p, auto_start: e.target.checked } : p))}
-                className="rounded border-border accent-[var(--claude)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                onCheckedChange={(v) => setForm((p) => (p ? { ...p, auto_start: v } : p))}
               />
               <span>Kore 服务启动时自动拉起隧道</span>
-            </label>
+            </div>
             <div className="flex items-center gap-1.5">
               <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => void save()} className="h-7.5 text-xs">
                 保存

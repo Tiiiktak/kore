@@ -156,12 +156,42 @@ def sh(node_ip: str, cmd: str, timeout: int = 30) -> dict[str, Any]:
 
 def _sh_local(node_ip: str, cmd: str, timeout: int = 30) -> dict[str, Any]:
     """Self node: run right here with subprocess (`node_ip` is this host)."""
+    import signal  # noqa: PLC0415
     import subprocess  # noqa: PLC0415 - kept local to the backend that uses it
 
+    proc = subprocess.Popen(
+        cmd,
+        shell=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
     try:
-        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
-        return {"stdout": r.stdout, "stderr": r.stderr, "rc": r.returncode}
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return {"stdout": stdout, "stderr": stderr, "rc": proc.returncode}
     except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
         return {"stdout": "", "stderr": f"command timed out after {timeout}s", "rc": 124}
 
 
@@ -878,16 +908,47 @@ def load_registry() -> dict[str, Any]:
         return {k: dict(v) if isinstance(v, dict) else v for k, v in data.items()}
 
 
-def save_registry(reg: dict[str, Any]) -> None:
-    os.makedirs(os.path.dirname(REGISTRY_FILE), exist_ok=True)
-    tmp = REGISTRY_FILE + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(reg, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, REGISTRY_FILE)
+_reg_write_mu = threading.Lock()
+
+
+def _write_registry_locked(reg: dict[str, Any]) -> None:
+    parent = os.path.dirname(os.path.abspath(REGISTRY_FILE))
+    os.makedirs(parent, exist_ok=True)
+    tmp = f"{REGISTRY_FILE}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(reg, f, ensure_ascii=False, indent=2)
+            f.flush()
+        os.replace(tmp, REGISTRY_FILE)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
     with _reg_mu:
         # This process sees its own write at once. sig=None makes the next re-check
         # read the file again, which also picks up the new mtime.
         _reg_cache["data"], _reg_cache["sig"] = dict(reg), None
+
+
+def _with_registry_lock(fn):
+    import fcntl  # noqa: PLC0415
+
+    parent = os.path.dirname(os.path.abspath(REGISTRY_FILE))
+    os.makedirs(parent, exist_ok=True)
+    lock_path = f"{REGISTRY_FILE}.lock"
+    with _reg_write_mu:
+        with open(lock_path, "a+", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                return fn()
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def save_registry(reg: dict[str, Any]) -> None:
+    _with_registry_lock(lambda: _write_registry_locked(reg))
 
 
 def register(
@@ -900,27 +961,33 @@ def register(
     runtime: str = "",
     view: str = "",
 ) -> None:
-    reg = _read_registry_file()
-    entry: dict[str, Any] = {
-        "node_ip": node_ip,
-        "cwd": cwd,
-        "role": role,
-        "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-    }
-    if provider:
-        entry["provider"] = provider
-    if runtime:
-        entry["runtime"] = runtime
-    if view:
-        entry["default_view"] = view
-    reg[name] = entry
-    save_registry(reg)
+    def _do_register() -> None:
+        reg = _read_registry_file()
+        entry: dict[str, Any] = {
+            "node_ip": node_ip,
+            "cwd": cwd,
+            "role": role,
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+        if provider:
+            entry["provider"] = provider
+        if runtime:
+            entry["runtime"] = runtime
+        if view:
+            entry["default_view"] = view
+        reg[name] = entry
+        _write_registry_locked(reg)
+
+    _with_registry_lock(_do_register)
 
 
 def unregister(name: str) -> None:
-    reg = _read_registry_file()
-    if reg.pop(name, None) is not None:
-        save_registry(reg)
+    def _do_unregister() -> None:
+        reg = _read_registry_file()
+        if reg.pop(name, None) is not None:
+            _write_registry_locked(reg)
+
+    _with_registry_lock(_do_unregister)
 
 
 # ------------------------------------------------------- agent registry (node->url)
@@ -1336,6 +1403,7 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
                         snaps,
                         hooks=hooks_batch,
                         screen_texts=screens_batch,
+                        full_universe=False,
                     )
                     for binfo in resolved_batch.values():
                         bound_by_name[binfo.session] = {
@@ -2039,9 +2107,123 @@ def kore_start(
                 "note": "启动命令已输入 tmux 会话但未回车；在终端里按 Enter 即可启动" if inner else "Shell 会话已创建"}
 
 
+_TMUX_KEY_TO_BYTES: dict[str, bytes] = {
+    "Enter": b"\r",
+    "Escape": b"\x1b",
+    "Tab": b"\t",
+    "BTab": b"\x1b[Z",
+    "Space": b" ",
+    "BSpace": b"\x7f",
+    "Up": b"\x1b[A",
+    "Down": b"\x1b[B",
+    "Right": b"\x1b[C",
+    "Left": b"\x1b[D",
+    "Home": b"\x1b[H",
+    "End": b"\x1b[F",
+    "DC": b"\x1b[3~",
+    "IC": b"\x1b[2~",
+    "PageUp": b"\x1b[5~",
+    "PPage": b"\x1b[5~",
+    "PageDown": b"\x1b[6~",
+    "NPage": b"\x1b[6~",
+    "F1": b"\x1bOP",
+    "F2": b"\x1bOQ",
+    "F3": b"\x1bOR",
+    "F4": b"\x1bOS",
+    "F5": b"\x1b[15~",
+    "F6": b"\x1b[17~",
+    "F7": b"\x1b[18~",
+    "F8": b"\x1b[19~",
+    "F9": b"\x1b[20~",
+    "F10": b"\x1b[21~",
+    "F11": b"\x1b[23~",
+    "F12": b"\x1b[24~",
+}
+
+
+def _key_name_to_pty_bytes(key: str) -> bytes:
+    k = validate_key(key)
+    if k in _TMUX_KEY_TO_BYTES:
+        return _TMUX_KEY_TO_BYTES[k]
+    if len(k) == 3 and k.startswith("C-") and k[2].isalpha():
+        return bytes([ord(k[2].lower()) - ord("a") + 1])
+    if len(k) == 3 and k.startswith("M-") and k[2].isascii():
+        return b"\x1b" + k[2].encode("ascii")
+    if len(k) == 1 and k.isascii():
+        return k.encode("ascii")
+    raise ValueError(f"unsupported pty key name: {key!r}")
+
+
 def kore_send(node_ip: str, name: str, message: str, wait: bool = True, timeout: int = 600) -> dict[str, Any]:
     validate_ip(node_ip)
     name = norm_name(name)
+
+    # Route native-pty sessions cleanly through BackendRouter BEFORE taking tmux session_lock
+    # (write_pty_input acquires session_lock internally).
+    pty_write_res: dict[str, Any] | None = None
+    br = _self_bridge_handle()
+    router = None
+    try:
+        from kore.backends.router import default_router  # noqa: PLC0415
+        router = default_router
+        raw = (message or "").encode("utf-8")
+        pty_write_res = router.write_pty_input(
+            br,
+            node_ip,
+            name,
+            raw,
+            len(message or ""),
+            submit=True,
+        )
+    except Exception:  # noqa: BLE001
+        pty_write_res = None
+
+    if pty_write_res is not None:
+        if not pty_write_res.get("ok"):
+            return {"ok": False, "error": str(pty_write_res.get("error") or f"pty write failed for {name!r}")}
+        mark_busy(node_ip, name)
+
+        def _pty_capture(lines: int) -> str:
+            pr = router.read_pty(br, node_ip, name, lines=lines, ansi=False) if router is not None else None
+            return str((pr or {}).get("text") or "")
+
+        if not wait:
+            time.sleep(3)
+            return {
+                "ok": True,
+                "name": name,
+                "runtime": "native-pty",
+                "state": "sent",
+                "output": clean(_pty_capture(120)),
+            }
+
+        deadline = time.time() + timeout
+        idle_streak = 0
+        last = ""
+        time.sleep(2)
+        while time.time() < deadline:
+            pane = _pty_capture(200)
+            last = pane
+            st = session_state(node_ip, name, pane)
+            if st == "busy":
+                idle_streak = 0
+            elif st == "waiting":
+                return {"ok": True, "name": name, "runtime": "native-pty", "state": "waiting", "output": clean(pane)}
+            else:
+                idle_streak += 1
+                if idle_streak >= 2:
+                    return {"ok": True, "name": name, "runtime": "native-pty", "state": "idle", "output": clean(pane)}
+            time.sleep(2)
+
+        return {
+            "ok": True,
+            "name": name,
+            "runtime": "native-pty",
+            "state": "timeout",
+            "note": f"still busy after {timeout}s; output is partial and work continues",
+            "output": clean(last),
+        }
+
     with session_lock(node_ip, name):
         if not has_session(node_ip, name):
             return {"ok": False, "error": f"session {name!r} not found on {node_ip}"}
@@ -2095,6 +2277,7 @@ def _self_bridge_handle():
         capture=capture,
         send_keys=send_keys,
         norm_name=norm_name,
+        session_lock=session_lock,
     )
 
 
@@ -2120,6 +2303,30 @@ def kore_read(node_ip: str, name: str, lines: int = 120) -> dict[str, Any]:
 def kore_keys(node_ip: str, name: str, key: str) -> dict[str, Any]:
     validate_ip(node_ip)
     name = norm_name(name)
+    validate_key(key)
+
+    pty_write_res: dict[str, Any] | None = None
+    br = _self_bridge_handle()
+    router = None
+    try:
+        from kore.backends.router import default_router  # noqa: PLC0415
+        router = default_router
+        if router.is_native_pty(br, node_ip, name):
+            raw = _key_name_to_pty_bytes(key)
+            pty_write_res = router.write_pty_input(br, node_ip, name, raw, len(key))
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    except Exception:  # noqa: BLE001
+        pty_write_res = None
+
+    if pty_write_res is not None:
+        if not pty_write_res.get("ok"):
+            return {"ok": False, "error": str(pty_write_res.get("error") or f"pty key write failed for {name!r}")}
+        time.sleep(1.5)
+        pr = router.read_pty(br, node_ip, name, lines=60, ansi=False) if router is not None else None
+        out = clean(str((pr or {}).get("text") or ""))
+        return {"ok": True, "name": name, "runtime": "native-pty", "sent_key": key, "output": out}
+
     with session_lock(node_ip, name):
         if not has_session(node_ip, name):
             return {"ok": False, "error": f"session {name!r} not found on {node_ip}"}

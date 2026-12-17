@@ -366,11 +366,49 @@ def agent_mod():
 # ------------------------------------------------------------------------ policy
 
 
+_POLICY_CACHE_MU = threading.Lock()
+_POLICY_CACHE_TTL_S = 2.0
+# (allowlist_path, monotonic_ts, stat_sig_or_none, policy_dict)
+_POLICY_CACHE: tuple[str, float, tuple[int, int] | None, dict[str, Any]] | None = None
+
+
+def _policy_copy(pol: dict[str, Any]) -> dict[str, Any]:
+    out = dict(pol)
+    if isinstance(pol.get("verbs"), dict):
+        out["verbs"] = dict(pol["verbs"])
+    return out
+
+
 def policy() -> dict[str, Any]:
-    """Merge the allowlist's `kore` section over the defaults. Missing file = defaults."""
+    """Merge the allowlist's `kore` section over the defaults. Missing file = defaults.
+
+    Cached for 2.0s keyed by `(ALLOWLIST, st_mtime_ns, st_size)` so hot paths like
+    keystroke/audit loops avoid re-opening and re-parsing JSON on every call while still
+    reflecting config edits immediately.
+    """
+    global _POLICY_CACHE
+    path = ALLOWLIST
+    now = time.monotonic()
+    stat_sig: tuple[int, int] | None = None
+    try:
+        st = os.stat(path)
+        stat_sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        stat_sig = None
+
+    with _POLICY_CACHE_MU:
+        cached = _POLICY_CACHE
+        if (
+            cached is not None
+            and cached[0] == path
+            and cached[2] == stat_sig
+            and (now - cached[1]) < _POLICY_CACHE_TTL_S
+        ):
+            return _policy_copy(cached[3])
+
     out = dict(DEFAULT_POLICY)
     try:
-        with open(ALLOWLIST, encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             cfg = json.load(f)
         section = cfg.get("kore")
         if isinstance(section, dict):
@@ -382,6 +420,8 @@ def policy() -> dict[str, Any]:
     verbs = dict(DEFAULT_POLICY["verbs"])
     verbs.update(out.get("verbs") or {})
     out["verbs"] = verbs
+    with _POLICY_CACHE_MU:
+        _POLICY_CACHE = (path, now, stat_sig, _policy_copy(out))
     return out
 
 
@@ -396,15 +436,33 @@ def _audit(record: dict[str, Any]) -> dict[str, Any]:
 
 
 def read_audit(limit: int = 20) -> list[dict[str, Any]]:
+    """Tail-seek the last *limit* JSONL rows from AUDIT_LOG without reading the whole file."""
+    lim = int(limit or 0)
+    if lim <= 0:
+        return []
     try:
-        with open(AUDIT_LOG, encoding="utf-8") as f:
-            lines = f.readlines()
+        with open(AUDIT_LOG, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            pos = f.tell()
+            if pos == 0:
+                return []
+            chunk_size = 8192
+            buf = b""
+            nl_count = 0
+            while pos > 0 and nl_count <= lim:
+                read_sz = min(chunk_size, pos)
+                pos -= read_sz
+                f.seek(pos)
+                piece = f.read(read_sz)
+                buf = piece + buf
+                nl_count += piece.count(b"\n")
     except FileNotFoundError:
         return []
+    raw_lines = [ln for ln in buf.splitlines() if ln.strip()]
     out: list[dict[str, Any]] = []
-    for ln in lines[-limit:]:
+    for raw_ln in raw_lines[-lim:]:
         try:
-            out.append(json.loads(ln))
+            out.append(json.loads(raw_ln.decode("utf-8", "replace")))
         except json.JSONDecodeError:
             continue
     return out
@@ -3679,7 +3737,7 @@ def _agent_spawn(role: _Role) -> _Agent:
     cmd = [_probe_python(), os.path.abspath(__file__), role.cmd]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True, bufsize=1,
-                            env=_child_env())
+                            env=_child_env(), start_new_session=True)
     a = _Agent(role, proc, role.gen)
     threading.Thread(target=_agent_reader, args=(a,), daemon=True,
                      name=f"koreops-{role.cmd}{a.gen}-out").start()
@@ -3700,15 +3758,28 @@ def _agent_ensure(role: _Role) -> _Agent:
 
 
 def _agent_kill(a: _Agent, why: str) -> None:
-    """Retire a generation. Its reader thread sees EOF and fails whatever it was holding."""
+    """Retire a generation. Kills the whole process group, closes pipes, and reaps the child."""
     _agent_log_write(a.role,
                      f"[agent] generation {a.gen} pid {a.proc.pid} retired: {why}")
     with a.role.mu:
         if a.role.cur is a:
             a.role.cur = None
     try:
-        a.proc.kill()
+        os.killpg(os.getpgid(a.proc.pid), signal.SIGKILL)
     except OSError:
+        try:
+            a.proc.kill()
+        except OSError:
+            pass
+    for pipe in (a.proc.stdin, a.proc.stdout, a.proc.stderr):
+        if pipe is not None:
+            try:
+                pipe.close()
+            except (OSError, ValueError):
+                pass
+    try:
+        a.proc.wait(timeout=2.0)
+    except (subprocess.TimeoutExpired, OSError):
         pass
 
 
@@ -4272,6 +4343,7 @@ def _chat_write_exec(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dic
         if op == "set_model":
             extra = _runtime_call(br, node_ip, "list_extra_sessions", {}, timeout=10)
             struct_names = {str(s.get("name") or "") for s in (extra.get("structured") or [])}
+            pty_names = {str(s.get("name") or "") for s in (extra.get("native_pty") or [])}
             if full in struct_names or name in struct_names:
                 return _runtime_call(br, node_ip, "chat_set_model", {
                     "session": full,
@@ -4280,6 +4352,27 @@ def _chat_write_exec(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dic
                     "service_tier": str(p.get("service_tier") or ""),
                 }, timeout=15)
             model_val = str(p.get("model") or "").strip()
+            if full in pty_names:
+                if model_val:
+                    payload = f"/model {model_val}".encode("utf-8")
+                    wr = _runtime_call(
+                        br, node_ip, "pty_write",
+                        {
+                            "session": full,
+                            "data_b64": base64.b64encode(payload).decode("ascii"),
+                            "bracketed_paste": True,
+                            "submit": True,
+                        },
+                        timeout=20,
+                    )
+                    return {
+                        "ok": bool(wr.get("ok")),
+                        "runtime": "native-pty",
+                        "model": model_val,
+                        "error": str(wr.get("error") or ""),
+                        "sent_bytes": int(wr.get("sent_bytes") or len(payload)),
+                    }
+                return {"ok": True, "supported": False, "runtime": "native-pty", "model": model_val}
             if model_val and br.has_session(node_ip, full):
                 return _tmux_deliver_chat_text(br, node_ip, full, f"/model {model_val}", pane=str(p.get("pane") or ""))
             return {"ok": True, "supported": False, "runtime": "tmux", "model": model_val}
@@ -4288,11 +4381,31 @@ def _chat_write_exec(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dic
             instructions = str(p.get("instructions") or "").strip()
             extra = _runtime_call(br, node_ip, "list_extra_sessions", {}, timeout=10)
             struct_names = {str(s.get("name") or "") for s in (extra.get("structured") or [])}
+            pty_names = {str(s.get("name") or "") for s in (extra.get("native_pty") or [])}
             if full in struct_names or name in struct_names:
                 return _runtime_call(br, node_ip, "chat_compact", {
                     "session": full,
                     "instructions": instructions,
                 }, timeout=30)
+            if full in pty_names:
+                cmd = f"/compact {instructions}" if instructions else "/compact"
+                payload = cmd.encode("utf-8")
+                wr = _runtime_call(
+                    br, node_ip, "pty_write",
+                    {
+                        "session": full,
+                        "data_b64": base64.b64encode(payload).decode("ascii"),
+                        "bracketed_paste": True,
+                        "submit": True,
+                    },
+                    timeout=20,
+                )
+                return {
+                    "ok": bool(wr.get("ok")),
+                    "runtime": "native-pty",
+                    "error": str(wr.get("error") or ""),
+                    "sent_bytes": int(wr.get("sent_bytes") or len(payload)),
+                }
             if br.has_session(node_ip, full):
                 cmd = f"/compact {instructions}" if instructions else "/compact"
                 return _tmux_deliver_chat_text(br, node_ip, full, cmd, pane=str(p.get("pane") or ""))
@@ -4305,6 +4418,7 @@ def _chat_write_exec(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dic
             attachments = p.get("attachments") if isinstance(p.get("attachments"), list) else None
             extra = _runtime_call(br, node_ip, "list_extra_sessions", {}, timeout=10)
             struct_names = {str(s.get("name") or "") for s in (extra.get("structured") or [])}
+            pty_names = {str(s.get("name") or "") for s in (extra.get("native_pty") or [])}
             if full in struct_names or name in struct_names:
                 steer_payload: dict[str, Any] = {
                     "session": full,
@@ -4314,6 +4428,31 @@ def _chat_write_exec(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dic
                 if attachments:
                     steer_payload["attachments"] = attachments
                 return _runtime_call(br, node_ip, "chat_steer", steer_payload, timeout=30)
+            if full in pty_names:
+                pty_text = text
+                if attachments:
+                    att_paths = [str(a.get("path") or a.get("url") or "") for a in attachments if isinstance(a, dict)]
+                    att_paths = [ap for ap in att_paths if ap]
+                    if att_paths:
+                        suffix = " ".join(att_paths)
+                        pty_text = f"{pty_text}\n{suffix}".strip() if pty_text else suffix
+                payload = (b"\x1b" + pty_text.encode("utf-8")) if interrupt else pty_text.encode("utf-8")
+                wr = _runtime_call(
+                    br, node_ip, "pty_write",
+                    {
+                        "session": full,
+                        "data_b64": base64.b64encode(payload).decode("ascii"),
+                        "bracketed_paste": not interrupt,
+                        "submit": True,
+                    },
+                    timeout=20,
+                )
+                return {
+                    "ok": bool(wr.get("ok")),
+                    "runtime": "native-pty",
+                    "error": str(wr.get("error") or ""),
+                    "sent_bytes": int(wr.get("sent_bytes") or len(payload)),
+                }
             if br.has_session(node_ip, full):
                 if interrupt:
                     br.kore_keys(node_ip, full, "Escape")
@@ -5072,6 +5211,11 @@ def _validate_params(pol: dict[str, Any], verb: str, params: dict[str, Any]) -> 
         # the same gate because it is the same authority: it writes an option on somebody
         # else's window.
         clean = {"cols": cols, "rows": rows, "auto": bool(params.get("auto"))}
+        owner = str(params.get("owner") or "").strip()
+        if owner:
+            if len(owner) > 128 or any(ord(c) < 32 for c in owner):
+                raise KoreOpsError("refused: resize owner contains invalid characters")
+            clean["owner"] = owner
     elif verb == "read":
         clean = {"lines": max(10, min(600, int(params.get("lines") or 120)))}
         # ROUND8 flags, normalized to real bools here so the cache key cannot be split by
@@ -5789,8 +5933,11 @@ def _window_ok(hits: list[float], max_per_minute: int) -> tuple[bool, int]:
         return True, n
 
 
+_INPUT_AUDIT_MU = threading.Lock()
+
+
 def _audit_input(record: dict[str, Any]) -> dict[str, Any]:
-    """Append to the keystroke ledger, rotating at one generation.
+    """Append to the keystroke ledger, rotating at one generation under `_INPUT_AUDIT_MU`.
 
     No plaintext: `sha256` + `codepoints` (+ `bytes` on accepted rows, which is what the
     far side's tty actually received after the UTF-8 expansion in `_input_apply` — see
@@ -5798,15 +5945,17 @@ def _audit_input(record: dict[str, Any]) -> dict[str, Any]:
     for its message. What somebody typed into a claude-code prompt is content; THAT a
     write happened, to which host, at what time, by whom, is the accountability.
     """
-    os.makedirs(AUDIT_DIR, exist_ok=True)
     cap = int(policy().get("input_log_max_bytes", 8388608))
-    try:
-        if os.path.getsize(INPUT_LOG) > cap:
-            os.replace(INPUT_LOG, INPUT_LOG + ".1")
-    except OSError:
-        pass
-    with open(INPUT_LOG, "a", encoding="utf-8") as f:
-        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    line = json.dumps(record, ensure_ascii=False) + "\n"
+    with _INPUT_AUDIT_MU:
+        os.makedirs(AUDIT_DIR, exist_ok=True)
+        try:
+            if os.path.getsize(INPUT_LOG) > cap:
+                os.replace(INPUT_LOG, INPUT_LOG + ".1")
+        except OSError:
+            pass
+        with open(INPUT_LOG, "a", encoding="utf-8") as f:
+            f.write(line)
     return record
 
 
@@ -5817,39 +5966,41 @@ _INPUT_DEDUP_MAX_KEYS = 512
 
 _ENTITY_REG_MU = threading.Lock()
 _ENTITY_REG: Any = None
+_ENTITY_REG_PATH: str = ""
 
 
 def _get_entity_registry() -> Any:
     """Lazy-load immutable entity ID registry (`kore.protocols.entity_ids` with inline fallback).
 
-    Routes through `$KORE_RUNTIME_DIR` or `machine_id.resolve_sharded_state_dir` so
-    synchronous JSON writes never contend on unsharded GPFS/NFS `~/.kore/entities.json`.
+    Uses canonical `default_entity_registry_path()` so koreops, PtyDaemon, BackendRouter,
+    and kore-bridge always share the exact same `entities.json` path.
     """
-    global _ENTITY_REG
-    with _ENTITY_REG_MU:
-        if _ENTITY_REG is not None:
-            return _ENTITY_REG
-        pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        if pkg_parent not in sys.path:
-            sys.path.insert(0, pkg_parent)
-        rt_dir = (os.environ.get("KORE_RUNTIME_DIR") or "").strip()
-        if rt_dir:
-            base_dir = os.path.abspath(os.path.expanduser(rt_dir))
-        else:
-            state_home = os.path.abspath(os.path.expanduser(os.environ.get("KORE_STATE_HOME") or "~/.kore"))
+    global _ENTITY_REG, _ENTITY_REG_PATH
+    pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if pkg_parent not in sys.path:
+        sys.path.insert(0, pkg_parent)
+    try:
+        from kore.backends.native_pty import default_entity_registry_path  # noqa: PLC0415
+        path = default_entity_registry_path()
+    except Exception:  # noqa: BLE001
+        state_home = os.path.abspath(os.path.expanduser(os.environ.get("KORE_STATE_HOME") or "~/.kore"))
+        try:
+            from kore.protocols.machine_id import resolve_sharded_state_dir  # noqa: PLC0415
+            base_dir = resolve_sharded_state_dir(state_home)
+        except Exception:  # noqa: BLE001
             try:
-                from kore.protocols.machine_id import resolve_sharded_state_dir  # noqa: PLC0415
-                base_dir = resolve_sharded_state_dir(state_home)
-            except Exception:  # noqa: BLE001
-                try:
-                    uid = os.getuid()
-                except AttributeError:
-                    uid = 0
-                base_dir = os.path.join(tempfile.gettempdir(), f"kore-{uid}")
+                uid = os.getuid()
+            except AttributeError:
+                uid = 0
+            base_dir = os.path.join(tempfile.gettempdir(), f"kore-{uid}")
         path = os.path.join(base_dir, "entities.json")
+    with _ENTITY_REG_MU:
+        if _ENTITY_REG is not None and _ENTITY_REG_PATH == path:
+            return _ENTITY_REG
         try:
             from kore.protocols.entity_ids import EntityRegistry  # noqa: PLC0415
             _ENTITY_REG = EntityRegistry(path)
+            _ENTITY_REG_PATH = path
             return _ENTITY_REG
         except Exception:  # noqa: BLE001
             pass
@@ -5890,6 +6041,7 @@ def _get_entity_registry() -> Any:
                     return True
 
         _ENTITY_REG = _FallbackEntityRegistry()
+        _ENTITY_REG_PATH = path
         return _ENTITY_REG
 
 
@@ -5903,8 +6055,41 @@ def resolve_entity_id(entity_id: str) -> dict[str, Any] | None:
     return _get_entity_registry().resolve(entity_id)
 
 
-def _dedup_seen_or_record(client_id: str, session_key: str, client_seq: int | None) -> bool:
+def _dedup_is_seen(client_id: str, session_key: str, client_seq: int | None) -> bool:
     """Return True if `(client_id, session_key, client_seq)` was already accepted in the 64-entry ring."""
+    if not client_id or client_seq is None:
+        return False
+    seq_i = int(client_seq)
+    if seq_i <= 0:
+        return False
+    key = (str(client_id), str(session_key))
+    with _INPUT_DEDUP_MU:
+        ring = _INPUT_DEDUP_RING.get(key)
+        return bool(ring is not None and seq_i in ring)
+
+
+def _dedup_record(client_id: str, session_key: str, client_seq: int | None) -> None:
+    """Record `(client_id, session_key, client_seq)` AFTER rate-limit passes and write succeeds."""
+    if not client_id or client_seq is None:
+        return
+    seq_i = int(client_seq)
+    if seq_i <= 0:
+        return
+    key = (str(client_id), str(session_key))
+    with _INPUT_DEDUP_MU:
+        ring = _INPUT_DEDUP_RING.get(key)
+        if ring is None:
+            if len(_INPUT_DEDUP_RING) >= _INPUT_DEDUP_MAX_KEYS:
+                oldest = next(iter(_INPUT_DEDUP_RING))
+                _INPUT_DEDUP_RING.pop(oldest, None)
+            ring = deque(maxlen=_INPUT_DEDUP_MAX)
+            _INPUT_DEDUP_RING[key] = ring
+        if seq_i not in ring:
+            ring.append(seq_i)
+
+
+def _dedup_seen_or_record(client_id: str, session_key: str, client_seq: int | None) -> bool:
+    """Legacy atomic check-and-record helper; new callers should use `_dedup_is_seen` + `_dedup_record`."""
     if not client_id or client_seq is None:
         return False
     seq_i = int(client_seq)
@@ -5973,7 +6158,7 @@ def input_keys(node_ip: str, name: str, *, hex_keys: str,
         raise  # unreachable; keeps type checkers honest
 
     skey = f"{node_ip}/{sess_name}"
-    if _dedup_seen_or_record(client_id, skey, client_seq):
+    if _dedup_is_seen(client_id, skey, client_seq):
         _audit_input({**base, "action": "dedup", "ok": True})
         return {
             "ok": True,
@@ -5990,6 +6175,8 @@ def input_keys(node_ip: str, name: str, *, hex_keys: str,
     if not ok:
         refuse(f"refused: input rate limit — {recent} keystroke batches in the last 60s")
     res = _agent_call("input", node_ip, name, clean)
+    if res.get("ok"):
+        _dedup_record(client_id, skey, client_seq)
     _audit_input({**base, "action": "accepted", "ok": bool(res.get("ok")),
                   "error": str(res.get("error") or "")[:200],
                   "bytes": res.get("sent_bytes"),
@@ -6156,7 +6343,8 @@ def wait_session(
 
 
 def resize_window(node_ip: str, name: str, *, cols: int, rows: int, auto: bool = False,
-                  window: int | None = None, pane: int | None = None, who: str = "unknown") -> dict[str, Any]:
+                  window: int | None = None, pane: int | None = None, who: str = "unknown",
+                  owner: str = "") -> dict[str, Any]:
     """Make the far window `cols`×`rows` now, with the resulting screen as the receipt.
 
     Same door shape as `input_keys()`: synchronous, no job row, its own minute budget, its
@@ -6183,7 +6371,7 @@ def resize_window(node_ip: str, name: str, *, cols: int, rows: int, auto: bool =
 
     try:
         clean = _validate(pol, "resize", node_ip, name,
-                          {"cols": cols, "rows": rows, "auto": auto, "window": window, "pane": pane})
+                          {"cols": cols, "rows": rows, "auto": auto, "window": window, "pane": pane, "owner": owner})
     except KoreOpsError as exc:
         refuse(str(exc))
         raise  # unreachable; keeps type checkers honest
@@ -7037,10 +7225,17 @@ def _tap_local(br: Any, node_ip: str, sess: str, pol: dict[str, Any], window: in
         if pkg_parent not in sys.path:
             sys.path.insert(0, pkg_parent)
         from kore.backends.native_pty import NativePtyTap  # noqa: PLC0415
+        hist_lines = int(pol.get("tap_hist_lines", 400))
+        max_bytes = int(pol.get("tap_chunk_max_bytes", 262144))
         tap_kw: dict[str, Any] = {"runtime_dir": _canonical_pty_runtime_dir()}
         try:
-            if "since_seq" in inspect.signature(NativePtyTap.__init__).parameters:
+            sig_params = inspect.signature(NativePtyTap.__init__).parameters
+            if "since_seq" in sig_params:
                 tap_kw["since_seq"] = max(0, int(since_seq or 0))
+            if "hist_lines" in sig_params:
+                tap_kw["hist_lines"] = hist_lines
+            if "max_bytes" in sig_params:
+                tap_kw["max_bytes"] = max_bytes
         except (TypeError, ValueError):
             pass
         tap = NativePtyTap(sess, **tap_kw)

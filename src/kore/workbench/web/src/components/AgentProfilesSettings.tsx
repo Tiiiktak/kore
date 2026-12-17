@@ -1,6 +1,5 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
-  Bot,
   Check,
   ChevronDown,
   ChevronRight,
@@ -11,6 +10,9 @@ import {
   X,
 } from 'lucide-react'
 import { toast } from 'sonner'
+import { Segmented } from '@/components/Segmented'
+import { SettingRow, SettingSection } from '@/components/settings/SettingRow'
+import { BrandIcon } from '@/components/shell/ProgramIcon'
 import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
@@ -21,6 +23,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
+import { Switch } from '@/components/ui/switch'
 import {
   AGENT_PROFILE_PRESETS,
   DEFAULT_AGENT_PROFILES,
@@ -34,6 +37,14 @@ import {
   isTerminalOnlyProvider,
   resolveProviderCapabilities,
 } from '@/lib/runtime/client-runtime'
+import {
+  autoTitleModeGet,
+  autoTitleModeSet,
+  iconColorModeGet,
+  subscribeTermSettings,
+  type AutoTitleMode,
+  type IconColorMode,
+} from '@/lib/term/settings'
 import { cn } from '@/lib/utils'
 
 type ModeKey = 'tmux-chat' | 'tmux-terminal' | 'structured' | 'native-pty'
@@ -62,6 +73,13 @@ const MODE_LABELS: Record<ModeKey, string> = {
   structured: '原生结构化对话',
   'tmux-terminal': 'tmux 终端',
   'native-pty': 'Native PTY 轻量终端',
+}
+
+const AUTO_TITLE_DESCRIPTIONS: Record<AutoTitleMode, string> = {
+  auto: '优先显示用户自定义与智能摘要标题，自动回退至首句提示词或目录。',
+  prompt: '直接提取会话第一条提问作为侧栏与窗格标题。',
+  cwd: '始终按当前工作目录与前台进程命名，保持稳定可预测。',
+  off: '保留原始会话名，不自动改写标题。',
 }
 
 function parseArgsText(raw: string): string[] {
@@ -97,6 +115,17 @@ export function AgentProfilesSettings() {
   const [expandedId, setExpandedId] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [drafts, setDrafts] = useState<Record<string, { argsText: string; envRows: Array<{ k: string; v: string }> }>>({})
+  const [autoTitleMode, setAutoTitleModeState] = useState<AutoTitleMode>(autoTitleModeGet)
+  const [iconColorMode, setIconColorModeState] = useState<IconColorMode>(iconColorModeGet)
+
+  useEffect(
+    () =>
+      subscribeTermSettings(() => {
+        setAutoTitleModeState(autoTitleModeGet())
+        setIconColorModeState(iconColorModeGet())
+      }),
+    [],
+  )
 
   const openEditor = (p: AgentProfile) => {
     if (expandedId === p.id) {
@@ -214,10 +243,18 @@ export function AgentProfilesSettings() {
                 <DropdownMenuItem
                   key={preset.label}
                   onSelect={() => void addPreset(idx)}
-                  className="flex flex-col items-start gap-0.5 py-2"
+                  className="flex items-start gap-2 py-2"
                 >
-                  <span className="text-xs font-medium text-foreground">{preset.label}</span>
-                  <span className="text-[11px] text-muted-foreground">{preset.desc}</span>
+                  <BrandIcon
+                    name={preset.template.driver}
+                    size="sm"
+                    colored={iconColorMode === 'colored'}
+                    className="mt-0.5"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-medium text-foreground">{preset.label}</div>
+                    <div className="text-[11px] text-muted-foreground">{preset.desc}</div>
+                  </div>
                 </DropdownMenuItem>
               ))}
             </DropdownMenuContent>
@@ -258,7 +295,11 @@ export function AgentProfilesSettings() {
                     {isOpen ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
                   </span>
                   <span className="bg-foreground/[0.06] text-foreground/85 flex size-7 shrink-0 items-center justify-center rounded-lg">
-                    <Bot className="size-3.5" />
+                    <BrandIcon
+                      name={p.driver}
+                      size="sm"
+                      colored={iconColorMode === 'colored'}
+                    />
                   </span>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
@@ -291,26 +332,12 @@ export function AgentProfilesSettings() {
                 </button>
 
                 {/* Quick enable toggle */}
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={p.enabled}
-                  aria-label={`启用 ${p.name}`}
-                  onClick={() => updateProfileField(p.id, { enabled: !p.enabled })}
-                  className={cn(
-                    'relative h-5 w-9 shrink-0 rounded-full border transition-colors',
-                    p.enabled
-                      ? 'border-transparent bg-[var(--claude)]'
-                      : 'border-border bg-muted dark:bg-zinc-700/80',
-                  )}
-                >
-                  <span
-                    className={cn(
-                      'absolute top-[2px] size-3.5 rounded-full bg-white shadow-xs transition-all',
-                      p.enabled ? 'left-[18px]' : 'left-[2px]',
-                    )}
-                  />
-                </button>
+                <Switch
+                  size="sm"
+                  ariaLabel={`启用 ${p.name}`}
+                  checked={p.enabled}
+                  onCheckedChange={(v) => updateProfileField(p.id, { enabled: v })}
+                />
               </div>
 
               {/* Expanded Editor */}
@@ -537,6 +564,27 @@ export function AgentProfilesSettings() {
           <span>恢复默认配置</span>
         </button>
       </div>
+
+      {/* Auto Session Title Strategy */}
+      <SettingSection title="自动会话标题策略" className="pt-1">
+        <SettingRow
+          label="会话标题来源"
+          desc={AUTO_TITLE_DESCRIPTIONS[autoTitleMode]}
+        >
+          <Segmented<AutoTitleMode>
+            size="xs"
+            ariaLabel="自动会话标题策略"
+            value={autoTitleMode}
+            onChange={(v) => setAutoTitleModeState(autoTitleModeSet(v))}
+            options={[
+              { value: 'auto', label: '智能标题' },
+              { value: 'prompt', label: '首句提示词' },
+              { value: 'cwd', label: '目录 · 进程' },
+              { value: 'off', label: '关闭' },
+            ]}
+          />
+        </SettingRow>
+      </SettingSection>
     </div>
   )
 }

@@ -239,7 +239,7 @@
     --brand: #8250df;
     --brand-bg: #f2ecfd;
 
-    /* Terminal surface tokens (dynamically synced by rex-term-bridge.ts for 'auto' / light / dark themes) */
+    /* Terminal surface tokens (dynamically synced by lib/term/settings.ts for 'auto' / light / dark themes) */
     --term-bg: #f6f4ef;
     --term-fg: #1c1e1a;
     --focus-ring-light-surface: rgba(17, 17, 19, 0.36);
@@ -998,6 +998,13 @@ html.kore-mobile-shell .tw-host .xterm {
   color: var(--prog-ink-dark);
   background-color: var(--prog-bg-dark);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--prog-ink-dark) 28%, transparent);
+}
+/* Dark-mode contrast fix when fillIncludeHeader paints a light programBg onto the pane header */
+.dark [data-program-tone='light'] .kore-prog-icon,
+[data-program-tone='light'] .kore-prog-icon {
+  color: var(--prog-ink-light);
+  background-color: var(--prog-bg-light);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--prog-ink-light) 26%, transparent);
 }
 
 /* Comfortable (10px card, 8px gap) vs Compact density mode (4px radius, 4px gap, tighter chrome) */

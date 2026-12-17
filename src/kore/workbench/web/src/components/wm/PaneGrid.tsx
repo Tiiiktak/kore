@@ -20,6 +20,7 @@ export function PaneGrid({
   window: win,
   writable,
   focused,
+  visible = true,
   mobile,
   statusBar,
   onMobileHandle,
@@ -31,6 +32,7 @@ export function PaneGrid({
   window: number
   writable: boolean
   focused: boolean
+  visible?: boolean
   mobile?: boolean
   statusBar?: ReactNode
   onMobileHandle?: (handle: TerminalMobileHandle | null) => void
@@ -49,6 +51,11 @@ export function PaneGrid({
 
   useEffect(() => {
     focusInit.current = false
+  }, [nodeIp, name, win])
+
+  useEffect(() => {
+    // P2-1: Pause 2.5s `/api/kore/panes` layout polling while tab is hidden.
+    if (!visible) return
     let alive = true
     const load = async () => {
       try {
@@ -69,7 +76,7 @@ export function PaneGrid({
       alive = false
       clearInterval(t)
     }
-  }, [nodeIp, name, win, reload])
+  }, [nodeIp, name, win, reload, visible])
 
   const panes = data?.panes || []
   const cols = data?.win_cols || 0
@@ -112,6 +119,7 @@ export function PaneGrid({
         window={win}
         pane={panes[0]?.index}
         focused={focused}
+        visible={visible}
         mobile={mobile}
         mobileKeyboardOpen={compactSinglePane ? effectiveKbOpen : undefined}
         onMobileHandle={onMobileHandle}
@@ -188,6 +196,7 @@ export function PaneGrid({
           window={win}
           pane={activePane.index}
           focused={focused}
+          visible={visible}
           mobile
           mobileKeyboardOpen={effectiveKbOpen}
           onMobileHandle={onMobileHandle}
@@ -228,6 +237,7 @@ export function PaneGrid({
                 window={win}
                 pane={p.index}
                 focused={focused && sel}
+                visible={visible}
                 mobile={false}
               />
             </div>

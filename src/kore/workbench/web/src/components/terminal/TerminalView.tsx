@@ -31,7 +31,10 @@ import { kws } from '@/lib/term/kws'
 import { TOKEN } from '@/lib/api'
 import { withBase } from '@/lib/base'
 import { cn } from '@/lib/utils'
-import { MobileInput, type UploadFilesResult } from './MobileInput'
+import {
+  MobileTerminalDock,
+  type UploadFilesResult,
+} from '@/components/mobile/MobileTerminalDock'
 import { TerminalSearchBar } from './TerminalSearchBar'
 import { WaitingCover } from './WaitingCover'
 import { CursorShaderOverlay } from './CursorShaderOverlay'
@@ -266,6 +269,7 @@ export function TerminalView({
       (sel) => setSelectedText(sel.trim()),
       {
         mobile,
+        visible,
         onWaitingState: setWaiting,
         onQueuedCount: setQueuedChars,
         onCopyModeChange: (st) => setCopyModeState(st.active ? st : null),
@@ -366,6 +370,11 @@ export function TerminalView({
   useEffect(() => {
     engineRef.current?.setVisible(visible)
   }, [visible])
+
+  // P0-4: Live-sync mobile env transitions (e.g. resizing desktop window narrow <-> wide)
+  useEffect(() => {
+    engineRef.current?.setMobile(mobile)
+  }, [mobile])
 
   // §6.3 Cross-Pane CustomEvents: search, copy mode, insert-text (works in docked, Floating, & QuickTerminal!)
   useEffect(() => {
@@ -914,7 +923,7 @@ export function TerminalView({
       {/* Status bar sits ABOVE the mobile key row (which floats on top of the soft keyboard) */}
       {statusBar}
       {mobile && writable && !onMobileHandle && (
-        <MobileInput
+        <MobileTerminalDock
           send={(d) => engineRef.current?.send(d)}
           setCtrl={(on) => engineRef.current?.setCtrl(on)}
           ctrlArmed={ctrlArmed}

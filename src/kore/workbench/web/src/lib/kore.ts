@@ -1,5 +1,6 @@
 // Naming / grouping / icon helpers ported verbatim-in-spirit from the old board so the
 // overview shows identical labels, colors, and ordering.
+import { autoTitleModeGet } from './term/settings'
 import type { Labels, NodeInfo, Session } from './types'
 
 export const STATE_LABEL: Record<string, string> = {
@@ -43,22 +44,10 @@ export const stripPrefix = (name: string, prefix: string) =>
 
 export const sessKey = (s: Pick<Session, 'node_ip' | 'name'>) => s.node_ip + '/' + s.name
 
-// FNV-1a 32-bit — stable color-from-string (identical to the old board's kHash).
-function hash(str: string): number {
-  let h = 0x811c9dc5
-  for (const c of String(str)) {
-    h ^= c.codePointAt(0)!
-    h = Math.imul(h, 0x01000193) >>> 0
-  }
-  return h >>> 0
+export function baseName(p: string): string {
+  const t = String(p || '').replace(/\/+$/, '')
+  return t.slice(t.lastIndexOf('/') + 1) || '/'
 }
-
-const ICON_BGS = [
-  '#e5534b', '#f0883e', '#c69026', '#2da44e', '#1f9ead', '#3b82f6',
-  '#6366f1', '#8b5cf6', '#c026d3', '#ec4899', '#64748b',
-]
-export const sessIconBg = (name: string, prefix: string) =>
-  ICON_BGS[hash(stripPrefix(name, prefix)) % ICON_BGS.length]
 
 const NODE_SELF = '#d77757'
 const NODE_COLORS = ['#0969da', '#8250df', '#1a7f37', '#bf3989', '#0e7c86', '#9a6700', '#cf222e']
@@ -220,11 +209,20 @@ export function sessionDisplayTitle(
   const custom = (customLabel || '').trim()
   if (custom) return custom
 
-  const gen = (s.generated_title || '').trim()
-  if (gen && s.title_source !== 'cwd') return gen
+  const mode = autoTitleModeGet()
+  if (mode === 'off') {
+    return (s.name || '').trim() || '终端'
+  }
 
-  const prompt = truncatePromptTitle(s.first_prompt)
-  if (prompt) return prompt
+  if (mode === 'auto') {
+    const gen = (s.generated_title || '').trim()
+    if (gen && s.title_source !== 'cwd') return gen
+  }
+
+  if (mode === 'auto' || mode === 'prompt') {
+    const prompt = truncatePromptTitle(s.first_prompt)
+    if (prompt) return prompt
+  }
 
   const dir = cwdBasename(effectiveSessionCwd(s))
   const prov = effectiveSessionProvider(s)
@@ -308,40 +306,3 @@ export function nodeOrder(ip: string, nodes: Record<string, NodeView>): string {
   const n = nodes[ip]
   return (n?.self ? '0' : '1') + (n?.hostname || ip)
 }
-
-// The pixel "kore" logo: quadrant-block glyphs decomposed into sub-pixels → SVG rects,
-// exactly as the old board built KORE_LOGO_SVG (so the icon is byte-for-byte the same mark).
-const LOGO_ROWS = [' ▐▛███▜▌', '▝▜█████▛▘', '  ▘▘ ▝▝']
-export interface LogoGeom {
-  viewBox: string
-  rects: Array<{ x: number; y: number; w: number; h: number }>
-}
-export const LOGO: LogoGeom = (() => {
-  const Q: Record<string, number> = {
-    '▘': 8, '▝': 4, '▀': 12, '▖': 2, '▌': 10, '▞': 6, '▛': 14, '▗': 1,
-    '▚': 9, '▐': 5, '▜': 13, '▄': 3, '▙': 11, '▟': 7, '█': 15,
-  }
-  const px: Array<[number, number]> = []
-  LOGO_ROWS.forEach((row, ry) =>
-    [...row].forEach((ch, cx) => {
-      const b = Q[ch] || 0
-      ;([[8, 0, 0], [4, 1, 0], [2, 0, 1], [1, 1, 1]] as const).forEach(([bit, dx, dy]) => {
-        if (b & bit) px.push([cx * 2 + dx, ry * 2 + dy])
-      })
-    }),
-  )
-  const xs = px.map((p) => p[0])
-  const ys = px.map((p) => p[1])
-  const x0 = Math.min(...xs)
-  const y0 = Math.min(...ys)
-  const w = Math.max(...xs) - x0 + 1
-  const h = Math.max(...ys) - y0 + 1
-  const PH = 1.4
-  const rects = px.map(([x, y]) => ({
-    x: x - x0,
-    y: +((y - y0) * PH).toFixed(2),
-    w: 1.02,
-    h: +(PH + 0.02).toFixed(2),
-  }))
-  return { viewBox: `0 0 ${w} ${+(h * PH).toFixed(2)}`, rects }
-})()

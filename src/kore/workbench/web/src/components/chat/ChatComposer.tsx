@@ -361,6 +361,10 @@ export function ChatComposer({
 
   // Attachments (images / media / local files uploaded to <cwd>/.kore-uploads/)
   const [attachments, setAttachments] = useState<PendingAttachment[]>([])
+  const attachmentsRef = useRef<PendingAttachment[]>(attachments)
+  useEffect(() => {
+    attachmentsRef.current = attachments
+  }, [attachments])
   const [dragActive, setDragActive] = useState(false)
 
   // Unified `+` Add Context popover (local upload + `@` project file mention)
@@ -392,13 +396,13 @@ export function ChatComposer({
     return out
   }, [model, availableModels, providerCaps.default_models])
 
+  // P2-3: Revoke latest attachment blob URLs on unmount via ref (avoid stale empty closure)
   useEffect(() => {
     return () => {
-      for (const a of attachments) {
+      for (const a of attachmentsRef.current) {
         if (a.previewUrl) URL.revokeObjectURL(a.previewUrl)
       }
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   const hasProjectCwd = Boolean(nodeIp && cwd && cwd.startsWith('/'))

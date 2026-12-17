@@ -39,23 +39,32 @@ import { Button } from '@/components/ui/button'
 import { ProgramIcon } from '@/components/shell/ProgramIcon'
 import { isSignalState, StatusDot } from '@/components/StatusDot'
 import { useKeyboardInset } from '@/hooks/useKeyboardInset'
+import { useKeystrokeRecorder } from '@/hooks/useKeystrokeRecorder'
+import { useQuickTerminal } from '@/hooks/useQuickTerminal'
 import { useActivityStore } from '@/lib/activity'
-import { kFsRoots, kPost } from '@/lib/api'
 import {
-  eventToChords,
   formatChordForDisplay,
   keybindingsStore,
   RESIZE_KEY_MODE,
   useKeybindings,
 } from '@/lib/keybindings'
-import { STATE_LABEL, buildNodes, emptyLabels, nodeName, nodeOrder, sessKey, sessName } from '@/lib/kore'
+import {
+  STATE_LABEL,
+  buildNodes,
+  effectiveSessionProvider,
+  emptyLabels,
+  nodeName,
+  nodeOrder,
+  sessKey,
+  sessName,
+  sessionStopConfirmText,
+  sessionSupportsChatToggle,
+} from '@/lib/kore'
 import { paneStore, tabTitle, usePaneVersion, workspaceOrderedTabs, workspaceTitle } from '@/lib/pane/store'
 import { useRosterCtx } from '@/lib/roster-context'
-import {
-  isTerminalOnlyProvider,
-  resolveProviderCapabilities,
-} from '@/lib/runtime/client-runtime'
+import { resolveProviderCapabilities } from '@/lib/runtime/client-runtime'
 import { effectiveState, markActed } from '@/lib/seen'
+import { killSession, openProjectFiles } from '@/lib/session-actions'
 import { setTheme } from '@/lib/theme'
 import type { Session } from '@/lib/types'
 import { openLaunch, setUi } from '@/lib/ui'
@@ -180,10 +189,15 @@ function CommandPaletteContent({
   const kb = useKeybindings()
   const act = useActivityStore()
   const kbInset = useKeyboardInset()
+  const quickTerm = useQuickTerminal()
   const [q, setQ] = useState('')
   const [sel, setSel] = useState(0)
   const [confirm, setConfirm] = useState<Confirm | null>(null)
-  const [recordingCmdId, setRecordingCmdId] = useState<string | null>(null)
+  const {
+    recordingId: recordingCmdId,
+    startRecording: setRecordingCmdId,
+    stopRecording: stopRecordingCmd,
+  } = useKeystrokeRecorder({ requireModifierOnEnterSpace: false })
   const [busy, setBusy] = useState(false)
   const { roster, fetchedAt, refresh } = useRosterCtx()
   const listRef = useRef<HTMLDivElement>(null)
@@ -196,37 +210,11 @@ function CommandPaletteContent({
     setQ('')
     setSel(0)
     setConfirm(null)
-    setRecordingCmdId(null)
+    stopRecordingCmd()
     const raf = requestAnimationFrame(() => inputRef.current?.focus())
     return () => cancelAnimationFrame(raf)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode])
-
-  // Inline shortcut recorder
-  useEffect(() => {
-    if (!recordingCmdId) return
-    const onKey = (e: KeyboardEvent) => {
-      if (e.repeat) return
-      e.preventDefault()
-      e.stopPropagation()
-      if (e.key === 'Escape' && !e.metaKey && !e.ctrlKey && !e.altKey) {
-        setRecordingCmdId(null)
-        return
-      }
-      if (e.key === 'Backspace' && !e.metaKey && !e.ctrlKey && !e.altKey) {
-        keybindingsStore.unbindCommand(recordingCmdId)
-        toast('已清除快捷键绑定')
-        setRecordingCmdId(null)
-        return
-      }
-      const chords = eventToChords(e)
-      if (!chords) return
-      keybindingsStore.setUserBinding(recordingCmdId, chords.logical)
-      toast.success('快捷键已改绑', { description: formatChordForDisplay(chords.logical) })
-      setRecordingCmdId(null)
-    }
-    window.addEventListener('keydown', onKey, true)
-    return () => window.removeEventListener('keydown', onKey, true)
-  }, [recordingCmdId])
 
   // Escape closes palette cleanly and restores terminal focus
   useEffect(() => {
@@ -271,8 +259,9 @@ function CommandPaletteContent({
           writable: sess.writable,
           label: sessName(sess, labels, prefix),
           node: nodeName(sess.node_ip, nodes, labels),
-          provider: sess.provider,
+          provider: effectiveSessionProvider(sess),
           runtime: sess.runtime,
+          chatCapable: sessionSupportsChatToggle(sess),
           cwd: sess.live_cwd || sess.cwd,
           kind: opts?.kind,
           defaultKind: sess.default_view,
@@ -286,29 +275,17 @@ function CommandPaletteContent({
         activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal' || activeTab.kind === 'files')
           ? activeTab.node_ip
           : (roster?.nodes || []).find((n) => n.self)?.node_ip || roster?.nodes?.[0]?.node_ip || ''
-      if (!activeNodeIp) {
-        toast.error('暂无可用机器')
-        return
-      }
-      const nLabel = nodeName(activeNodeIp, nodes, labels)
+      const nLabel = activeNodeIp ? nodeName(activeNodeIp, nodes, labels) : ''
       const activeSess =
         activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')
           ? sessions.find((x) => x.node_ip === activeTab.node_ip && x.name === activeTab.name)
           : undefined
       const directCwd = activeSess?.live_cwd || (activeSess?.cwd?.startsWith('/') ? activeSess.cwd : '')
-      paneStore.setMainMode('workbench')
-      if (directCwd) {
-        paneStore.openFiles({ node_ip: activeNodeIp, root: directCwd, path: directCwd, nodeName: nLabel })
-        return
-      }
-      void kFsRoots(activeNodeIp)
-        .then((res) => {
-          const first = res.ok && res.roots?.length ? res.roots[0].path : '/'
-          paneStore.openFiles({ node_ip: activeNodeIp, root: first, path: first, nodeName: nLabel })
-        })
-        .catch(() => {
-          paneStore.openFiles({ node_ip: activeNodeIp, root: '/', path: '/', nodeName: nLabel })
-        })
+      void openProjectFiles({
+        nodeIp: activeNodeIp,
+        cwd: directCwd,
+        nodeName: nLabel,
+      })
     }
 
     const list: Item[] = []
@@ -520,11 +497,25 @@ function CommandPaletteContent({
         },
       },
       {
+        id: 'newterm',
+        group: '快捷命令',
+        label: '新建终端（Native PTY 一键启动）',
+        icon: Terminal,
+        keywords: 'new terminal shell pty xinjian zhongduan',
+        run: () => {
+          const ctxSess =
+            activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')
+              ? sessions.find((x) => x.node_ip === activeTab.node_ip && x.name === activeTab.name)
+              : null
+          void quickTerm.spawn({ contextSession: ctxSess, asNewWorkspace: !inWorkbench })
+        },
+      },
+      {
         id: 'newsess',
         group: '快捷命令',
-        label: '新建会话',
+        label: '新建 Agent / 自定义会话…',
         icon: Plus,
-        keywords: 'new session create xinjian huihua',
+        keywords: 'new session agent create xinjian huihua',
         run: () => openLaunch('new'),
       },
       {
@@ -533,7 +524,10 @@ function CommandPaletteContent({
         label: '接管已有 tmux 会话…',
         icon: Import,
         keywords: 'adopt existing tmux session jieguan huihua',
-        run: () => openLaunch('adopt'),
+        run: () =>
+          window.dispatchEvent(
+            new CustomEvent('kore:open-host-manager', { detail: { tab: 'adopt' } }),
+          ),
       },
       {
         id: 'addmachine',
@@ -541,7 +535,10 @@ function CommandPaletteContent({
         label: '添加机器…',
         icon: Server,
         keywords: 'add machine node client tianjia jiqi',
-        run: () => openLaunch('machine'),
+        run: () =>
+          window.dispatchEvent(
+            new CustomEvent('kore:open-host-manager', { detail: { tab: 'hosts' } }),
+          ),
       },
       {
         id: 'split-right',
@@ -726,7 +723,7 @@ function CommandPaletteContent({
     if (activeSess && activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')) {
       const nm = sessName(activeSess, labels, prefix)
       const isStructured = activeSess.runtime === 'structured'
-      if (!isStructured) {
+      if (!isStructured && sessionSupportsChatToggle(activeSess)) {
         const nextKind: 'chat' | 'terminal' = activeTab.kind === 'chat' ? 'terminal' : 'chat'
         list.push({
           id: 'switch-tab-kind',
@@ -766,16 +763,15 @@ function CommandPaletteContent({
           run: () =>
             setConfirm({
               title: `结束 ${nm}？`,
-              desc:
-                activeSess.runtime === 'structured'
-                  ? '关闭原生对话会话（终止当前会话进程），不可撤销。'
-                  : '结束整个会话（含其中所有窗口和进程），不可撤销。',
+              desc: sessionStopConfirmText(activeSess.runtime),
               label: '结束会话',
-              run: async () => {
-                await kPost('stop', { node_ip: activeSess.node_ip, name: activeSess.name })
-                toast('已结束会话', { description: nm })
-                setTimeout(refresh, 1200)
-              },
+              run: () =>
+                killSession({
+                  nodeIp: activeSess.node_ip,
+                  name: activeSess.name,
+                  displayName: nm,
+                  onDone: refresh,
+                }),
             }),
         },
       )
@@ -792,9 +788,10 @@ function CommandPaletteContent({
       const nn = nodeName(sess.node_ip, nodes, labels)
       const st = effectiveState(sess, visible, fetchedAt)
       const quickActions: QuickAction[] = []
-      const terminalOnly = isTerminalOnlyProvider(sess.provider)
-      const provCaps = sess.provider ? resolveProviderCapabilities(sess.provider) : null
-      if (!terminalOnly) {
+      const effProv = effectiveSessionProvider(sess)
+      const canChat = sess.runtime === 'structured' || sessionSupportsChatToggle(sess)
+      const provCaps = effProv ? resolveProviderCapabilities(effProv) : null
+      if (canChat) {
         quickActions.push({
           title: '对话标签打开',
           icon: MessageSquare,
@@ -818,10 +815,10 @@ function CommandPaletteContent({
         id: 'sess:' + sess.node_ip + '/' + sess.name,
         group: '打开会话',
         label: nm,
-        sub: [provCaps && !terminalOnly ? provCaps.label : '', nn].filter(Boolean).join(' · '),
-        programIcon: sess.command || sess.provider || 'shell',
+        sub: [provCaps && effProv !== 'shell' ? provCaps.label : '', nn].filter(Boolean).join(' · '),
+        programIcon: sess.command || effProv || 'shell',
         stateDot: isSignalState(st) ? st : undefined,
-        keywords: `${nm} ${sess.name} ${nn} ${sess.provider || ''} ${sess.node_ip}`.toLowerCase(),
+        keywords: `${nm} ${sess.name} ${nn} ${effProv || ''} ${sess.node_ip}`.toLowerCase(),
         quickActions,
         run: () => openSession(sess),
       })

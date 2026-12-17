@@ -40,7 +40,6 @@ import { formatChordForDisplay, keybindingsStore, useKeybindings } from '@/lib/k
 import { buildNodes, emptyLabels, nodeName, nodeOrder } from '@/lib/kore'
 import { useRosterCtx } from '@/lib/roster-context'
 import { cn } from '@/lib/utils'
-import { wmStore } from '@/lib/wm/store'
 import { normUrl, proxyUrl } from '@/lib/wm/web'
 
 type LivePort = PortInfo
@@ -91,7 +90,7 @@ function shortHostLabel(u: string): string {
 }
 
 export function BrowserView({
-  winId,
+  winId: _winId,
   url: initial,
   onUrlChange,
 }: {
@@ -239,8 +238,7 @@ export function BrowserView({
   const commitUrl = (u: string) => {
     setValue(u)
     setUrl(u)
-    if (onUrlChange) onUrlChange(u)
-    else wmStore.setWin(winId, 'web', { url: u })
+    onUrlChange?.(u)
   }
 
   const navigate = (raw: string) => {
@@ -289,8 +287,7 @@ export function BrowserView({
     setValue('')
     setLoading(false)
     setLoadErr('')
-    if (onUrlChange) onUrlChange('')
-    else wmStore.setWin(winId, 'web', { url: '' })
+    onUrlChange?.('')
   }
 
   const reload = () => {

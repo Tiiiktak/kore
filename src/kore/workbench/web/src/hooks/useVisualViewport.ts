@@ -36,8 +36,38 @@ const baselineByOrient: { portrait: number; landscape: number } = {
 let snapshot: VisualViewportSnapshot = readInitialSnapshot()
 const listeners = new Set<() => void>()
 
+// P1-3: Derive true physical orientation from screen.orientation / matchMedia / screen dims,
+// NEVER from `window.innerWidth > window.innerHeight` (which flips portrait -> landscape on Android
+// Chrome `resizes-content` when the soft keyboard shrinks `window.innerHeight` below `innerWidth`!).
 function getOrientation(): 'portrait' | 'landscape' {
   if (typeof window === 'undefined') return 'portrait'
+  try {
+    const orientType = window.screen?.orientation?.type
+    if (typeof orientType === 'string' && orientType) {
+      return orientType.startsWith('landscape') ? 'landscape' : 'portrait'
+    }
+  } catch {
+    /* ignore */
+  }
+  try {
+    if (typeof window.matchMedia === 'function') {
+      if (window.matchMedia('(orientation: landscape)').matches) return 'landscape'
+      if (window.matchMedia('(orientation: portrait)').matches) return 'portrait'
+    }
+  } catch {
+    /* ignore */
+  }
+  try {
+    if (
+      typeof window.screen !== 'undefined' &&
+      window.screen.width > 0 &&
+      window.screen.height > 0
+    ) {
+      return window.screen.width > window.screen.height ? 'landscape' : 'portrait'
+    }
+  } catch {
+    /* ignore */
+  }
   return window.innerWidth > window.innerHeight ? 'landscape' : 'portrait'
 }
 
@@ -101,24 +131,21 @@ function syncNow(): void {
   const offsetTop = Math.max(0, Math.round(rawTop))
 
   const orient = getOrientation()
+  const layoutDelta = Math.max(0, Math.round(window.innerHeight - height))
   const candidateBaseline = Math.max(window.innerHeight, height)
   // Update orientation baseline whenever viewport grows (e.g. browser chrome hides or keyboard closes).
   if (baselineByOrient[orient] === 0 || candidateBaseline > baselineByOrient[orient]) {
     baselineByOrient[orient] = candidateBaseline
   }
-  // If keyboard is clearly closed (no focused editable) and baseline drifted upward on a resize,
-  // re-anchor gently when height stabilizes within chrome jitter (<80px).
-  if (
-    !isEditableElement(document.activeElement) &&
-    baselineByOrient[orient] - height > 0 &&
-    baselineByOrient[orient] - height < KEYBOARD_OPEN_THRESHOLD_PX
-  ) {
-    baselineByOrient[orient] = Math.max(window.innerHeight, height)
+  // P1-3: When no editable element is focused and visual viewport matches layout viewport (layoutDelta === 0),
+  // unconditionally re-anchor baseline so split-screen, desktop window shrink, or Android keyboard dismiss
+  // can NEVER leave `keyboardOpen=true` stuck!
+  if (!isEditableElement(document.activeElement) && layoutDelta === 0) {
+    baselineByOrient[orient] = candidateBaseline
   }
 
   const rawKb = Math.max(0, Math.round(baselineByOrient[orient] - height))
   // Also consider classic iOS visual-vs-layout delta in case baseline wasn't captured pre-keyboard
-  const layoutDelta = Math.max(0, Math.round(window.innerHeight - height))
   const keyboardInset = Math.max(rawKb, layoutDelta)
   const keyboardOpen = keyboardInset > KEYBOARD_OPEN_THRESHOLD_PX
 
@@ -183,6 +210,7 @@ function attachGlobalListeners(): void {
   vv?.addEventListener('scroll', scheduleSync)
   window.addEventListener('resize', scheduleSync)
   window.addEventListener('orientationchange', onOrientationChange)
+  window.screen?.orientation?.addEventListener?.('change', onOrientationChange)
   window.addEventListener('focusout', onFocusOut)
   syncNow()
 }
@@ -195,6 +223,7 @@ function detachGlobalListeners(): void {
   vv?.removeEventListener('scroll', scheduleSync)
   window.removeEventListener('resize', scheduleSync)
   window.removeEventListener('orientationchange', onOrientationChange)
+  window.screen?.orientation?.removeEventListener?.('change', onOrientationChange)
   window.removeEventListener('focusout', onFocusOut)
   if (rafId) {
     cancelAnimationFrame(rafId)

@@ -6,9 +6,14 @@
 // - Guards `compositionstart` / `compositionend` against Gboard / Sogou / Baidu CJK double-char commits
 // - Manages REX `openKeyboardManually` lock so tapping `.xterm` on touch NEVER pops the OS keyboard
 //   unless explicitly summoned via `focusDirectKeyboard()` or user disables manual-keyboard mode
-// - Applies sticky `Ctrl` / `Alt` modifiers uniformly to BOTH toolbar keys AND OS keyboard input
+// - Single source of truth for tri-state `off | armed | locked` Ctrl & Alt modifiers (P0-3)
+//   and true `.xterm-helper-textarea` focus/unlock state (`directKeyboardActive`, P1-6)
 // - Formats Bracketed Paste (`\x1b[200~...\x1b[201~`) payloads safely when `?2004` is enabled
-import type { MobileKeyboardPrefs } from './mobile-display'
+import type {
+  MobileKeyboardPrefs,
+  ModifierState,
+  TerminalModifierStates,
+} from './mobile-display'
 
 export interface StickyModifiers {
   ctrl: boolean
@@ -20,11 +25,18 @@ export interface MobileImeBridgeOptions {
   isMobileEnv: () => boolean
   getPrefs: () => MobileKeyboardPrefs
   onDirectInput: (data: string) => void
+  onModifiersChange?: (next: TerminalModifierStates) => void
+  onDirectKeyboardChange?: (active: boolean) => void
   onStickyModifiersCleared?: (next: StickyModifiers) => void
 }
 
 const COMMIT_DEDUP_WINDOW_MS = 45
 const BACKSPACE_DEDUP_WINDOW_MS = 35
+
+function normalizeModifierState(v: boolean | ModifierState): ModifierState {
+  if (v === 'locked' || v === 'armed' || v === 'off') return v
+  return v ? 'armed' : 'off'
+}
 
 export function applyCtrlModifier(data: string): string {
   if (!data) return data
@@ -76,7 +88,9 @@ export class MobileImeBridge {
   private commitConsumedOnce = false
   private lastKeydownBackspaceTs = 0
   private directKeyboardUnlocked = false
-  private sticky: StickyModifiers = { ctrl: false, alt: false }
+  private directKeyboardFocused = false
+  private lastReportedDirectKb = false
+  private modifiers: TerminalModifierStates = { ctrl: 'off', alt: 'off' }
   private disposed = false
 
   constructor(opts: MobileImeBridgeOptions) {
@@ -88,8 +102,26 @@ export class MobileImeBridge {
       this.ta.addEventListener('keydown', this.onKeyDown)
       this.ta.addEventListener('compositionstart', this.onCompositionStart)
       this.ta.addEventListener('compositionend', this.onCompositionEnd)
+      this.ta.addEventListener('focus', this.onFocus)
       this.ta.addEventListener('blur', this.onBlur)
     }
+  }
+
+  private notifyDirectKeyboardIfChanged(): void {
+    const active = this.isDirectKeyboardActive()
+    if (active !== this.lastReportedDirectKb) {
+      this.lastReportedDirectKb = active
+      this.opts.onDirectKeyboardChange?.(active)
+    }
+  }
+
+  public isDirectKeyboardActive(): boolean {
+    if (this.disposed || !this.ta) return false
+    if (!this.directKeyboardFocused) return false
+    if (this.opts.isMobileEnv() && this.opts.getPrefs().openKeyboardManually && !this.directKeyboardUnlocked) {
+      return false
+    }
+    return true
   }
 
   public applyAttributes(): void {
@@ -113,9 +145,11 @@ export class MobileImeBridge {
       ta.readOnly = manualLocked
       ta.setAttribute('inputmode', manualLocked ? 'none' : 'text')
     } else {
+      this.directKeyboardUnlocked = false
       ta.readOnly = false
       ta.setAttribute('inputmode', 'text')
     }
+    this.notifyDirectKeyboardIfChanged()
   }
 
   public focusDirectKeyboard(): void {
@@ -132,18 +166,24 @@ export class MobileImeBridge {
         /* ignore */
       }
     }
+    if (typeof document === 'undefined' || document.activeElement === ta) {
+      this.directKeyboardFocused = true
+    }
+    this.notifyDirectKeyboardIfChanged()
   }
 
   public blurDirectKeyboard(): void {
     const ta = this.ta
     if (!ta || this.disposed) return
     this.directKeyboardUnlocked = false
+    this.directKeyboardFocused = false
     try {
       ta.blur()
     } catch {
       /* ignore */
     }
     this.applyAttributes()
+    this.notifyDirectKeyboardIfChanged()
   }
 
   public shouldBlockImplicitFocus(): boolean {
@@ -155,29 +195,63 @@ export class MobileImeBridge {
     return this.composing
   }
 
-  public setStickyModifiers(mods: StickyModifiers): void {
-    this.sticky = { ctrl: Boolean(mods.ctrl), alt: Boolean(mods.alt) }
+  public setModifierState(key: 'ctrl' | 'alt', state: ModifierState): void {
+    const clean = normalizeModifierState(state)
+    if (this.modifiers[key] === clean) return
+    this.modifiers = { ...this.modifiers, [key]: clean }
+    this.opts.onModifiersChange?.({ ...this.modifiers })
+  }
+
+  public setModifiers(mods: { ctrl: boolean | ModifierState; alt: boolean | ModifierState }): void {
+    const nextCtrl = normalizeModifierState(mods.ctrl)
+    const nextAlt = normalizeModifierState(mods.alt)
+    if (this.modifiers.ctrl === nextCtrl && this.modifiers.alt === nextAlt) return
+    this.modifiers = { ctrl: nextCtrl, alt: nextAlt }
+    this.opts.onModifiersChange?.({ ...this.modifiers })
+  }
+
+  public setStickyModifiers(
+    mods: { ctrl: boolean | ModifierState; alt: boolean | ModifierState },
+  ): void {
+    this.setModifiers(mods)
+  }
+
+  public getModifiers(): TerminalModifierStates {
+    return { ...this.modifiers }
   }
 
   public getStickyModifiers(): StickyModifiers {
-    return { ...this.sticky }
+    return {
+      ctrl: this.modifiers.ctrl !== 'off',
+      alt: this.modifiers.alt !== 'off',
+    }
   }
 
-  // Transform outgoing keystrokes when sticky Ctrl / Alt modifiers are armed
-  // (applies uniformly to BOTH toolbar keys AND OS keyboard keys) and auto-clear single-shot state.
+  // Transform outgoing keystrokes when Ctrl / Alt modifiers are armed or locked
+  // (applies uniformly to BOTH toolbar keys AND OS keyboard keys).
+  // P0-3: ONLY clears 'armed' -> 'off' while preserving 'locked'!
   public transformOutgoing(data: string): string {
-    if (!data || (!this.sticky.ctrl && !this.sticky.alt)) return data
+    if (!data || (this.modifiers.ctrl === 'off' && this.modifiers.alt === 'off')) return data
     if (isProtocolSequence(data)) return data
 
     let out = data
-    if (this.sticky.ctrl) {
+    if (this.modifiers.ctrl !== 'off') {
       out = applyCtrlModifier(out)
     }
-    if (this.sticky.alt) {
+    if (this.modifiers.alt !== 'off') {
       out = applyAltModifier(out)
     }
-    this.sticky = { ctrl: false, alt: false }
-    this.opts.onStickyModifiersCleared?.({ ctrl: false, alt: false })
+
+    const nextCtrl: ModifierState = this.modifiers.ctrl === 'armed' ? 'off' : this.modifiers.ctrl
+    const nextAlt: ModifierState = this.modifiers.alt === 'armed' ? 'off' : this.modifiers.alt
+    if (nextCtrl !== this.modifiers.ctrl || nextAlt !== this.modifiers.alt) {
+      this.modifiers = { ctrl: nextCtrl, alt: nextAlt }
+      this.opts.onModifiersChange?.({ ...this.modifiers })
+      this.opts.onStickyModifiersCleared?.({
+        ctrl: nextCtrl !== 'off',
+        alt: nextAlt !== 'off',
+      })
+    }
     return out
   }
 
@@ -237,11 +311,21 @@ export class MobileImeBridge {
     }
   }
 
+  private readonly onFocus = (): void => {
+    if (this.disposed) return
+    if (this.shouldBlockImplicitFocus()) return
+    this.directKeyboardFocused = true
+    this.notifyDirectKeyboardIfChanged()
+  }
+
   private readonly onBlur = (): void => {
     if (this.disposed) return
+    this.directKeyboardFocused = false
     if (this.opts.isMobileEnv() && this.opts.getPrefs().openKeyboardManually) {
       this.directKeyboardUnlocked = false
       this.applyAttributes()
+    } else {
+      this.notifyDirectKeyboardIfChanged()
     }
   }
 
@@ -253,6 +337,7 @@ export class MobileImeBridge {
       this.ta.removeEventListener('keydown', this.onKeyDown)
       this.ta.removeEventListener('compositionstart', this.onCompositionStart)
       this.ta.removeEventListener('compositionend', this.onCompositionEnd)
+      this.ta.removeEventListener('focus', this.onFocus)
       this.ta.removeEventListener('blur', this.onBlur)
     }
   }

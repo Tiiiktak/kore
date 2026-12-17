@@ -110,6 +110,14 @@ def _pty_sock_exists() -> bool:
     return os.path.exists(default_pty_socket_path(runtime_dir()))
 
 
+def _pty_client(*, auto_start: bool = False) -> NativePtyClient:
+    """Create a NativePtyClient defaulting to `auto_start=False` for all non-create ops."""
+    try:
+        return NativePtyClient(runtime_dir=runtime_dir(), auto_start=auto_start)
+    except TypeError:
+        return NativePtyClient(runtime_dir=runtime_dir())
+
+
 def get_pty_backend() -> NativePtyBackend:
     return NativePtyBackend(runtime_dir=runtime_dir())
 
@@ -179,6 +187,14 @@ _PTY_KEY_BYTES: dict[str, bytes] = {
     "acceptAlways": b"2",
     "decline": b"\x1b",
     "cancel": b"\x1b",
+    "allow": b"1",
+    "approve": b"1",
+    "allow_once": b"1",
+    "allow_always": b"2",
+    "deny": b"\x1b",
+    "reject": b"\x1b",
+    "reject_once": b"\x1b",
+    "reject_always": b"\x1b",
 }
 _SHELL_FG_RE = re.compile(r"^-?(bash|zsh|sh|fish|dash|csh|tcsh|ksh|ash)$", re.IGNORECASE)
 _ANSI_STRIP_RE = re.compile(r"\x1b\[[0-9;:?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[()][AB012]")
@@ -249,7 +265,7 @@ def inspect_pty_session(
         if not session or not _pty_sock_exists():
             return None
         try:
-            client = NativePtyClient(runtime_dir=runtime_dir())
+            client = _pty_client(auto_start=False)
             info = client.info(session)
         except Exception:  # noqa: BLE001
             return None
@@ -444,6 +460,7 @@ def _resolve_transcript_binding(
                 hooks={ekey: hook, pty_snap.session: hook},
                 screen_texts={ekey: screen_text} if screen_text else None,
                 screen_fn=_pty_screen_fn,
+                full_universe=False,
             )
             info = bound_map.get(ekey)
             if info is not None:
@@ -1202,22 +1219,39 @@ def pty_list(_params: dict[str, Any] | None = None) -> dict[str, Any]:
     if not _pty_sock_exists():
         return {"ok": True, "sessions": []}
     try:
-        client = NativePtyClient(runtime_dir=runtime_dir())
+        client = _pty_client(auto_start=False)
         rows = client.list_sessions()
         return {"ok": True, "sessions": rows}
     except Exception as exc:  # noqa: BLE001
-        return {"ok": True, "sessions": [], "warning": str(exc)}
+        return {"ok": False, "sessions": [], "error": f"{type(exc).__name__}: {exc}"}
 
 
 def pty_has(session: str) -> bool:
     if not _pty_sock_exists():
         return False
     try:
-        client = NativePtyClient(runtime_dir=runtime_dir())
+        client = _pty_client(auto_start=False)
         info = client.info(session)
         return bool(info)
     except Exception:  # noqa: BLE001
         return False
+
+
+def pty_info(params: dict[str, Any]) -> dict[str, Any]:
+    """Query live introspection metadata for a single native-pty session."""
+    session = str(params.get("session") or params.get("name") or "").strip()
+    if not session:
+        return {"ok": False, "error": "session required"}
+    if not _pty_sock_exists():
+        return {"ok": False, "error": f"session {session!r} not found"}
+    try:
+        client = _pty_client(auto_start=False)
+        info = client.info(session)
+        if not isinstance(info, dict) or not info:
+            return {"ok": False, "error": f"session {session!r} not found"}
+        return {"ok": True, "session": info}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
 def pty_create(params: dict[str, Any]) -> dict[str, Any]:
@@ -1300,10 +1334,12 @@ def pty_write(params: dict[str, Any]) -> dict[str, Any]:
     bracketed_paste = bool(params.get("bracketed_paste", False))
     if not session:
         return {"ok": False, "error": "session required"}
+    if not _pty_sock_exists():
+        return {"ok": False, "error": f"session {session!r} not found"}
     try:
         raw = base64.b64decode(data_b64.encode("ascii"))
+        client = _pty_client(auto_start=False)
         if submit or bracketed_paste:
-            client = NativePtyClient(runtime_dir=runtime_dir())
             if hasattr(client, "write_atomic"):
                 written = client.write_atomic(
                     session,
@@ -1312,8 +1348,8 @@ def pty_write(params: dict[str, Any]) -> dict[str, Any]:
                     bracketed_paste=bracketed_paste,
                 )
                 return {"ok": True, "sent_bytes": int(written)}
-        get_pty_backend().write(session, raw)
-        return {"ok": True, "sent_bytes": len(raw)}
+        written = client.write(session, raw)
+        return {"ok": True, "sent_bytes": int(written) if isinstance(written, int) else len(raw)}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": str(exc)}
 
@@ -1327,8 +1363,10 @@ def pty_resize(params: dict[str, Any]) -> dict[str, Any]:
     owner = str(params.get("owner") or "")
     force = bool(params.get("force", True))
     auto = bool(params.get("auto", False))
+    if not _pty_sock_exists():
+        return {"ok": False, "error": f"session {session!r} not found"}
     try:
-        client = NativePtyClient(runtime_dir=runtime_dir())
+        client = _pty_client(auto_start=False)
         if auto and owner:
             client.release_resize(session, owner)
             return {"ok": True, "cols": cols, "rows": rows, "auto": True}
@@ -1352,12 +1390,36 @@ def pty_resize(params: dict[str, Any]) -> dict[str, Any]:
 def pty_kill(params: dict[str, Any]) -> dict[str, Any]:
     session = str(params.get("session") or "").strip()
     if not session:
-        return {"ok": False, "error": "session required"}
+        return {"ok": False, "error": "session required", "killed": False}
+    if not _pty_sock_exists():
+        return {"ok": False, "session": session, "killed": False, "error": f"session {session!r} not found"}
     try:
-        get_pty_backend().kill(session)
-        return {"ok": True, "session": session}
+        client = _pty_client(auto_start=False)
+        killed = bool(client.kill(session))
+        res: dict[str, Any] = {"ok": killed, "session": session, "killed": killed}
+        if not killed:
+            res["error"] = f"session {session!r} not found"
+        return res
     except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": str(exc)}
+        return {"ok": False, "session": session, "killed": False, "error": str(exc)}
+
+
+def pty_kill_many(params: dict[str, Any]) -> dict[str, Any]:
+    raw_sessions = params.get("sessions") or params.get("names") or []
+    if not isinstance(raw_sessions, (list, tuple)):
+        return {"ok": False, "error": "sessions list required", "results": {}}
+    names = [str(s or "").strip() for s in raw_sessions if str(s or "").strip()]
+    if not names:
+        return {"ok": True, "results": {}}
+    if not _pty_sock_exists():
+        return {"ok": False, "error": "native-pty daemon not running", "results": {n: False for n in names}}
+    remove = bool(params.get("remove", True))
+    try:
+        client = _pty_client(auto_start=False)
+        results = client.kill_many(names, remove=remove)
+        return {"ok": True, "results": results}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc), "results": {n: False for n in names}}
 
 
 def pty_read(params: dict[str, Any]) -> dict[str, Any]:
@@ -1370,7 +1432,8 @@ def pty_read(params: dict[str, Any]) -> dict[str, Any]:
     ansi = bool(params.get("ansi", False))
     max_bytes = max(4096, min(2 * 1024 * 1024, int(params.get("max_bytes") or 262144)))
     try:
-        return get_pty_backend().read_tail(session, lines=lines, ansi=ansi, max_bytes=max_bytes)
+        client = _pty_client(auto_start=False)
+        return client.read_tail(session, lines=lines, ansi=ansi, max_bytes=max_bytes)
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": str(exc)}
 
@@ -1382,7 +1445,8 @@ def pty_promote(params: dict[str, Any]) -> dict[str, Any]:
     if not _pty_sock_exists():
         return {"ok": False, "error": f"session {session!r} not found"}
     try:
-        return get_pty_backend().promote(session)
+        client = _pty_client(auto_start=False)
+        return client.promote(session)
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": str(exc)}
 
@@ -1525,7 +1589,12 @@ def list_bound_terminals(params: dict[str, Any] | None = None) -> dict[str, Any]
             return str(rd.get("text") or "") if isinstance(rd, dict) and rd.get("ok") else ""
         return capture_pane_screen(s.session, s.pane_id, lines=60)
 
-    resolved = binder.resolve_batch(snaps, hooks=hooks_map, screen_fn=_screen_fn)
+    resolved = binder.resolve_batch(
+        snaps,
+        hooks=hooks_map,
+        screen_fn=_screen_fn,
+        full_universe=(include_tmux and include_pty),
+    )
     tmux_out: dict[str, dict[str, Any]] = {}
     pty_out: dict[str, dict[str, Any]] = {}
     for info in resolved.values():
@@ -1817,7 +1886,7 @@ def _pty_daemon_rpc(op: str, payload: dict[str, Any]) -> dict[str, Any]:
     if not _pty_sock_exists():
         return {"ok": False, "error": "native-pty daemon not running"}
     try:
-        client = NativePtyClient(runtime_dir=runtime_dir())
+        client = _pty_client(auto_start=False)
         rpc_fn = getattr(client, "_rpc", None)
         if callable(rpc_fn):
             res = rpc_fn({"op": op, **payload})
@@ -1835,7 +1904,7 @@ def pty_own_block(params: dict[str, Any]) -> dict[str, Any]:
     if not _pty_sock_exists():
         return {"ok": False, "error": "native-pty daemon not running"}
     try:
-        client = NativePtyClient(runtime_dir=runtime_dir())
+        client = _pty_client(auto_start=False)
         return client.own_block(
             session,
             client_id=str(params.get("client_id") or ""),
@@ -1858,7 +1927,7 @@ def pty_close(params: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "error": "native-pty daemon not running"}
     secs = max(0, min(600, int(params.get("undoable_for_secs") or 0)))
     try:
-        client = NativePtyClient(runtime_dir=runtime_dir())
+        client = _pty_client(auto_start=False)
         return client.close_session(session, undoable_for_secs=secs)
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -1869,7 +1938,7 @@ def pty_list_undoable(_params: dict[str, Any] | None = None) -> dict[str, Any]:
     if not _pty_sock_exists():
         return {"ok": True, "entries": []}
     try:
-        client = NativePtyClient(runtime_dir=runtime_dir())
+        client = _pty_client(auto_start=False)
         entries = client.list_undoable()
         return {"ok": True, "entries": entries}
     except Exception as exc:  # noqa: BLE001
@@ -1889,7 +1958,7 @@ def pty_undo_close(params: dict[str, Any]) -> dict[str, Any]:
     if not _pty_sock_exists():
         return {"ok": False, "error": "native-pty daemon not running"}
     try:
-        client = NativePtyClient(runtime_dir=runtime_dir())
+        client = _pty_client(auto_start=False)
         return client.undo_close(target)
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -1900,7 +1969,7 @@ def pty_activity(params: dict[str, Any] | None = None) -> dict[str, Any]:
     if not _pty_sock_exists():
         return {"ok": True, "records": []}
     try:
-        client = NativePtyClient(runtime_dir=runtime_dir())
+        client = _pty_client(auto_start=False)
         return client.activity(str((params or {}).get("session") or ""))
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "records": []}
@@ -1914,7 +1983,7 @@ def pty_activity_ack(params: dict[str, Any]) -> dict[str, Any]:
     if not _pty_sock_exists():
         return {"ok": False, "error": "native-pty daemon not running"}
     try:
-        client = NativePtyClient(runtime_dir=runtime_dir())
+        client = _pty_client(auto_start=False)
         rec_id = params.get("record_id")
         return client.activity_ack(session, record_id=None if rec_id is None else str(rec_id))
     except Exception as exc:  # noqa: BLE001
@@ -1934,7 +2003,45 @@ def pty_events_since(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def pty_snapshot(params: dict[str, Any]) -> dict[str, Any]:
-    """Fetch a viewport-first snapshot (with mode_bits & scrollback) from PtyDaemon."""
+    """Fetch a viewport-first snapshot (with mode_bits & optional scrollback) from PtyDaemon."""
+    session = str(params.get("session") or "").strip()
+    if not session:
+        return {"ok": False, "error": "session required"}
+    if not _pty_sock_exists():
+        return {"ok": False, "error": "native-pty daemon not running"}
+    compress = bool(params.get("compress", True))
+    fmt = str(params.get("format") or params.get("fmt") or "wire")
+    include_scrollback = bool(params.get("include_scrollback", True))
+    max_sb = params.get("max_scrollback_bytes")
+    try:
+        client = _pty_client(auto_start=False)
+        if not include_scrollback:
+            if hasattr(client, "snapshot"):
+                try:
+                    return client.snapshot(session, compress=compress, fmt=fmt, include_scrollback=False)
+                except TypeError:
+                    pass
+            return _pty_daemon_rpc("pty_snapshot", {
+                "session": session,
+                "compress": compress,
+                "format": fmt,
+                "include_scrollback": False,
+                "max_scrollback_bytes": 0,
+            })
+        if hasattr(client, "snapshot"):
+            if max_sb is not None:
+                try:
+                    return client.snapshot(session, compress=compress, fmt=fmt, max_scrollback_bytes=int(max_sb))
+                except TypeError:
+                    pass
+            return client.snapshot(session, compress=compress, fmt=fmt)
+        return _pty_daemon_rpc("pty_snapshot", {"session": session, "compress": compress, "format": fmt})
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def pty_recovery_snapshot(params: dict[str, Any]) -> dict[str, Any]:
+    """Fetch a viewport-only Mode-2026 recovery snapshot from PtyDaemon."""
     session = str(params.get("session") or "").strip()
     if not session:
         return {"ok": False, "error": "session required"}
@@ -1943,10 +2050,14 @@ def pty_snapshot(params: dict[str, Any]) -> dict[str, Any]:
     compress = bool(params.get("compress", True))
     fmt = str(params.get("format") or params.get("fmt") or "wire")
     try:
-        client = NativePtyClient(runtime_dir=runtime_dir())
-        if hasattr(client, "snapshot"):
-            return client.snapshot(session, compress=compress, fmt=fmt)
-        return _pty_daemon_rpc("snapshot", {"session": session, "compress": compress, "format": fmt})
+        client = _pty_client(auto_start=False)
+        if hasattr(client, "recovery_snapshot"):
+            return client.recovery_snapshot(session, compress=compress, fmt=fmt)
+        return _pty_daemon_rpc("pty_recovery_snapshot", {
+            "session": session,
+            "compress": compress,
+            "format": fmt,
+        })
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
@@ -1964,7 +2075,7 @@ def pty_format_slice(params: dict[str, Any]) -> dict[str, Any]:
     max_bytes = max(4096, min(8 * 1024 * 1024, int(params.get("max_bytes") or 262144)))
     inline_limit = max(4096, min(8 * 1024 * 1024, int(params.get("inline_limit") or 524288)))
     try:
-        client = NativePtyClient(runtime_dir=runtime_dir())
+        client = _pty_client(auto_start=False)
         if hasattr(client, "format_slice"):
             return client.format_slice(
                 session,
@@ -1996,7 +2107,7 @@ def pty_blob_read(params: dict[str, Any]) -> dict[str, Any]:
     offset = max(0, int(params.get("offset") or 0))
     max_bytes = max(1, min(4 * 1024 * 1024, int(params.get("max_bytes") or 65536)))
     try:
-        client = NativePtyClient(runtime_dir=runtime_dir())
+        client = _pty_client(auto_start=False)
         if hasattr(client, "blob_read"):
             return client.blob_read(blob_id, offset=offset, max_bytes=max_bytes)
         return _pty_daemon_rpc("blob_read", {"blob_id": blob_id, "offset": offset, "max_bytes": max_bytes})
@@ -2013,7 +2124,7 @@ def pty_client_disconnect(params: dict[str, Any]) -> dict[str, Any]:
         return {"ok": True, "disconnected": False}
     grace_s = float(params.get("grace_s") if params.get("grace_s") is not None else 60.0)
     try:
-        client = NativePtyClient(runtime_dir=runtime_dir())
+        client = _pty_client(auto_start=False)
         if hasattr(client, "client_disconnect"):
             return client.client_disconnect(client_id, grace_s=grace_s)
         return _pty_daemon_rpc("pty_client_disconnect", {"client_id": client_id, "grace_s": grace_s})
@@ -2029,7 +2140,7 @@ def pty_client_reconnect(params: dict[str, Any]) -> dict[str, Any]:
     if not _pty_sock_exists():
         return {"ok": True, "reconnected": False}
     try:
-        client = NativePtyClient(runtime_dir=runtime_dir())
+        client = _pty_client(auto_start=False)
         if hasattr(client, "client_reconnect"):
             return client.client_reconnect(client_id)
         return _pty_daemon_rpc("pty_client_reconnect", {"client_id": client_id})
@@ -2059,12 +2170,14 @@ _DISPATCH_TABLE = {
     "chat_handoff_to_structured": chat_handoff_to_structured,
     "chat_handoff_to_terminal": chat_handoff_to_terminal,
     "pty_list": pty_list,
+    "pty_info": pty_info,
     "pty_create": pty_create,
     "pty_write": pty_write,
     "pty_resize": pty_resize,
     "pty_read": pty_read,
     "pty_promote": pty_promote,
     "pty_kill": pty_kill,
+    "pty_kill_many": pty_kill_many,
     "pty_close": pty_close,
     "pty_own_block": pty_own_block,
     "pty_undo_close": pty_undo_close,
@@ -2073,6 +2186,7 @@ _DISPATCH_TABLE = {
     "pty_activity_ack": pty_activity_ack,
     "pty_events_since": pty_events_since,
     "pty_snapshot": pty_snapshot,
+    "pty_recovery_snapshot": pty_recovery_snapshot,
     "pty_format_slice": pty_format_slice,
     "pty_blob_read": pty_blob_read,
     "pty_client_disconnect": pty_client_disconnect,

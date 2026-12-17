@@ -40,6 +40,8 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
+import { useActivityStore } from '@/lib/activity'
+import { useClientRuntime } from '@/lib/runtime/client-runtime'
 import { useVisualViewport } from '@/hooks/useVisualViewport'
 import {
   clampMobileFontSize,
@@ -49,6 +51,7 @@ import {
   saveMobileKeyboardPrefs,
   type MobileDisplayMode,
   type MobileKeyboardPrefs,
+  type ModifierState,
   type TerminalMobileHandle,
   type TerminalMobileState,
 } from '@/lib/term/mobile-display'
@@ -79,6 +82,9 @@ export interface MobileTerminalDockProps {
   onUploadFiles?: (files: File[]) => Promise<string[] | UploadFilesResult>
   /** Optional live session status (e.g. 'waiting' | 'busy' | 'idle') for contextual approval strip. */
   sessionStatus?: string
+  /** Optional session coordinates used to resolve waiting/blocked status when sessionStatus is omitted. */
+  nodeIp?: string
+  name?: string
   /** Optional terminal window id for triggering search / copy mode events. */
   winId?: string
   /** Optional audio stream subscription resolver for PCM16k mic. */
@@ -87,7 +93,7 @@ export interface MobileTerminalDockProps {
   className?: string
 }
 
-type ModifierMode = 'off' | 'armed' | 'locked'
+type ModifierMode = ModifierState
 type SheetTab = 'settings' | 'ctrl' | 'slash' | 'symbols'
 
 interface AttachedFile {
@@ -197,6 +203,8 @@ function defaultMobileState(): TerminalMobileState {
     altScreen: false,
     bracketedPaste: false,
     keyboardPrefs: loadMobileKeyboardPrefs(),
+    modifiers: { ctrl: 'off', alt: 'off' },
+    directKeyboardActive: false,
   }
 }
 
@@ -216,7 +224,10 @@ function mobileStatesEqual(a: TerminalMobileState, b: TerminalMobileState): bool
     a.bracketedPaste === b.bracketedPaste &&
     a.keyboardPrefs.openKeyboardManually === b.keyboardPrefs.openKeyboardManually &&
     a.keyboardPrefs.autocorrect === b.keyboardPrefs.autocorrect &&
-    a.keyboardPrefs.keepKeyboardOpen === b.keyboardPrefs.keepKeyboardOpen
+    a.keyboardPrefs.keepKeyboardOpen === b.keyboardPrefs.keepKeyboardOpen &&
+    a.modifiers.ctrl === b.modifiers.ctrl &&
+    a.modifiers.alt === b.modifiers.alt &&
+    a.directKeyboardActive === b.directKeyboardActive
   )
 }
 
@@ -354,11 +365,15 @@ export function MobileTerminalDock({
   onComposeChange,
   onUploadFiles,
   sessionStatus,
+  nodeIp,
+  name,
   winId,
   audioSubId = 0,
   getAudioSubId,
   className,
 }: MobileTerminalDockProps) {
+  const activity = useActivityStore()
+  const runtime = useClientRuntime()
   const vv = useVisualViewport()
   const isKeyboardOpen = keyboardUp ?? vv.keyboardOpen
 
@@ -389,24 +404,27 @@ export function MobileTerminalDock({
   const [text, setText] = useState('')
   const [attachments, setAttachments] = useState<AttachedFile[]>([])
   const [uploading, setUploading] = useState(false)
-  const [directKbRequested, setDirectKbRequested] = useState(false)
-  const [ctrlModeState, setCtrlModeState] = useState<ModifierMode>(ctrlArmed ? 'armed' : 'off')
-  const [altMode, setAltMode] = useState<ModifierMode>('off')
+  // Fallback modifier state used ONLY when `mobileHandle` is absent; when `mobileHandle` exists,
+  // `termState.modifiers` is the single reactive source of truth (P0-3).
+  const [fallbackCtrlMode, setFallbackCtrlMode] = useState<ModifierMode>(ctrlArmed ? 'armed' : 'off')
+  const [fallbackAltMode, setFallbackAltMode] = useState<ModifierMode>('off')
   const [moreOpen, setMoreOpen] = useState(false)
   const [sheetTab, setSheetTab] = useState<SheetTab>('settings')
 
-  // Derive active states cleanly without synchronous setState inside effects
-  const directKbActive = directKbRequested && (isKeyboardOpen || vv.height === 0)
-  const ctrlMode: ModifierMode =
-    ctrlModeState === 'locked'
+  // P1-6: Read true `.xterm-helper-textarea` focus/unlock state directly from MobileImeBridge!
+  const directKbActive = termState.directKeyboardActive
+  const ctrlMode: ModifierMode = mobileHandle
+    ? termState.modifiers.ctrl
+    : fallbackCtrlMode === 'locked'
       ? 'locked'
-      : ctrlModeState === 'armed'
-        ? !mobileHandle && !ctrlArmed
-          ? 'off'
-          : 'armed'
+      : fallbackCtrlMode === 'armed'
+        ? ctrlArmed
+          ? 'armed'
+          : 'off'
         : ctrlArmed
           ? 'armed'
           : 'off'
+  const altMode: ModifierMode = mobileHandle ? termState.modifiers.alt : fallbackAltMode
 
   // PCM16k voice bridge state (moved cleanly into [⋯] sheet so Tier 2 stays clutter-free)
   const [micActive, setMicActive] = useState(false)
@@ -470,29 +488,33 @@ export function MobileTerminalDock({
 
   const syncModifiers = useCallback(
     (nextCtrl: ModifierMode, nextAlt: ModifierMode) => {
-      setCtrlModeState(nextCtrl)
-      setAltMode(nextAlt)
-      mobileHandle?.setStickyModifiers({
-        ctrl: nextCtrl !== 'off',
-        alt: nextAlt !== 'off',
-      })
-      setCtrl?.(nextCtrl !== 'off')
+      if (mobileHandle) {
+        mobileHandle.setStickyModifiers({
+          ctrl: nextCtrl,
+          alt: nextAlt,
+        })
+      } else {
+        setFallbackCtrlMode(nextCtrl)
+        setFallbackAltMode(nextAlt)
+        setCtrl?.(nextCtrl !== 'off')
+      }
     },
     [mobileHandle, setCtrl],
   )
 
-  const consumeSingleShotModifiers = useCallback(() => {
+  const consumeFallbackSingleShotModifiers = useCallback(() => {
+    if (mobileHandle) return
     const nextCtrl: ModifierMode = ctrlMode === 'armed' ? 'off' : ctrlMode
     const nextAlt: ModifierMode = altMode === 'armed' ? 'off' : altMode
     if (nextCtrl !== ctrlMode || nextAlt !== altMode) {
       syncModifiers(nextCtrl, nextAlt)
     }
-  }, [ctrlMode, altMode, syncModifiers])
+  }, [mobileHandle, ctrlMode, altMode, syncModifiers])
 
   const emitRaw = useCallback(
-    (seq: string) => {
+    (seq: string, bypassModifiers = false) => {
       if (mobileHandle) {
-        mobileHandle.sendRaw(seq)
+        mobileHandle.sendRaw(seq, bypassModifiers ? { bypassModifiers: true } : undefined)
       } else {
         send?.(seq)
       }
@@ -500,8 +522,14 @@ export function MobileTerminalDock({
     [mobileHandle, send],
   )
 
+  // P0-3: When `mobileHandle` exists, delegate modifier encoding solely to `MobileImeBridge`
+  // so symbols are NEVER double-transformed and armed/locked state never drifts!
   const emitWithModifiers = useCallback(
     (seq: string) => {
+      if (mobileHandle) {
+        mobileHandle.sendRaw(seq)
+        return
+      }
       let out = seq
       if (seq.length === 1) {
         const ch = seq
@@ -517,10 +545,10 @@ export function MobileTerminalDock({
       } else if (altMode !== 'off' && !seq.startsWith('\x1b')) {
         out = `\x1b${seq}`
       }
-      emitRaw(out)
-      consumeSingleShotModifiers()
+      send?.(out)
+      consumeFallbackSingleShotModifiers()
     },
-    [altMode, ctrlMode, emitRaw, consumeSingleShotModifiers],
+    [mobileHandle, altMode, ctrlMode, send, consumeFallbackSingleShotModifiers],
   )
 
   const emitArrow = useCallback(
@@ -530,10 +558,10 @@ export function MobileTerminalDock({
       } else {
         const seq = arrowFallbackSeq(dir)
         send?.(count > 1 ? seq.repeat(count) : seq)
+        consumeFallbackSingleShotModifiers()
       }
-      consumeSingleShotModifiers()
     },
-    [mobileHandle, send, consumeSingleShotModifiers],
+    [mobileHandle, send, consumeFallbackSingleShotModifiers],
   )
 
   const emitBracketed = useCallback(
@@ -589,17 +617,14 @@ export function MobileTerminalDock({
     haptic(8)
     if (directKbActive) {
       mobileHandle?.blurDirectKeyboard()
-      mobileHandle?.setKeyboardOpen(false)
       if (document.activeElement instanceof HTMLElement) {
         document.activeElement.blur()
       }
-      setDirectKbRequested(false)
       return
     }
     setMoreOpen(false)
     setComposeOpen(false)
-    setDirectKbRequested(true)
-    mobileHandle?.setKeyboardOpen(true)
+    // P1-6: Do NOT manually override `mobileHandle.setKeyboardOpen(true)` — let VisualViewport drive geometry.
     mobileHandle?.focusDirectKeyboard()
   }
 
@@ -607,11 +632,9 @@ export function MobileTerminalDock({
     haptic(6)
     if (isKeyboardOpen || directKbActive) {
       mobileHandle?.blurDirectKeyboard()
-      mobileHandle?.setKeyboardOpen(false)
       if (document.activeElement instanceof HTMLElement) {
         document.activeElement.blur()
       }
-      setDirectKbRequested(false)
     } else {
       quickTaRef.current?.focus({ preventScroll: true })
     }
@@ -738,7 +761,7 @@ export function MobileTerminalDock({
     const payload = prefix + text
     if (payload.length === 0) {
       // Tapping send on an empty bar sends a clean Return key
-      emitRaw('\r')
+      emitRaw('\r', true)
       haptic(8)
       return
     }
@@ -868,7 +891,23 @@ export function MobileTerminalDock({
     })
   }
 
-  const showApprovalStrip = sessionStatus === 'waiting'
+  // Derive contextual 'waiting' status from BOTH live roster session state (Claude/Codex/AGY
+  // waiting for tool approval) AND OSC 7501 ActivityStore (`blocked`) when not passed explicitly.
+  let resolvedStatus = sessionStatus
+  if (!resolvedStatus && nodeIp && name) {
+    const liveSession = runtime.roster?.sessions?.find(
+      (s) => s.node_ip === nodeIp && s.name === name,
+    )
+    if (liveSession?.state === 'waiting') {
+      resolvedStatus = 'waiting'
+    } else {
+      const recs = activity.bySession[`${nodeIp}/${name}`]
+      if (recs?.some((r) => r.state === 'blocked')) {
+        resolvedStatus = 'waiting'
+      }
+    }
+  }
+  const showApprovalStrip = resolvedStatus === 'waiting'
   const dimsLabel = useMemo(() => {
     if (termState.remoteCols > 0 && termState.remoteRows > 0) {
       return `${termState.remoteCols}×${termState.remoteRows}`
@@ -965,7 +1004,7 @@ export function MobileTerminalDock({
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => {
                 haptic(10)
-                emitRaw(chip.seq)
+                emitRaw(chip.seq, true)
               }}
               className={cn(
                 'h-[32px] shrink-0 rounded-full border px-3 text-[12px] font-medium transition-colors active:scale-[0.97]',
@@ -1222,7 +1261,7 @@ export function MobileTerminalDock({
                     onMouseDown={(e) => e.preventDefault()}
                     onClick={() => {
                       haptic(8)
-                      emitRaw(item.seq)
+                      emitRaw(item.seq, true)
                     }}
                     className="border-border/75 bg-secondary/85 text-foreground active:bg-accent flex min-h-[42px] flex-col items-center justify-center rounded-xl border px-1 py-1 font-mono dark:border-white/[0.08]"
                   >
@@ -1281,7 +1320,7 @@ export function MobileTerminalDock({
                   <RepeatKeyButton
                     label="Delete 键"
                     title="Delete（长按连发）"
-                    onTrigger={() => emitRaw('\x1b[3~')}
+                    onTrigger={() => emitRaw('\x1b[3~', true)}
                     className={keyBtnBase}
                   >
                     Del
@@ -1289,7 +1328,7 @@ export function MobileTerminalDock({
                   <RepeatKeyButton
                     label="Page Up"
                     title="PgUp（长按连发）"
-                    onTrigger={() => emitRaw('\x1b[5~')}
+                    onTrigger={() => emitRaw('\x1b[5~', true)}
                     className={keyBtnBase}
                   >
                     PgUp
@@ -1297,7 +1336,7 @@ export function MobileTerminalDock({
                   <RepeatKeyButton
                     label="Page Down"
                     title="PgDn（长按连发）"
-                    onTrigger={() => emitRaw('\x1b[6~')}
+                    onTrigger={() => emitRaw('\x1b[6~', true)}
                     className={keyBtnBase}
                   >
                     PgDn
@@ -1307,7 +1346,7 @@ export function MobileTerminalDock({
                     onMouseDown={(e) => e.preventDefault()}
                     onClick={() => {
                       haptic(6)
-                      emitRaw('\x1b[H')
+                      emitRaw('\x1b[H', true)
                     }}
                     className={keyBtnBase}
                   >
@@ -1318,7 +1357,7 @@ export function MobileTerminalDock({
                     onMouseDown={(e) => e.preventDefault()}
                     onClick={() => {
                       haptic(6)
-                      emitRaw('\x1b[F')
+                      emitRaw('\x1b[F', true)
                     }}
                     className={keyBtnBase}
                   >
@@ -1329,7 +1368,7 @@ export function MobileTerminalDock({
                     onMouseDown={(e) => e.preventDefault()}
                     onClick={() => {
                       haptic(6)
-                      emitRaw('\x1b\r')
+                      emitRaw('\x1b\r', true)
                     }}
                     title="Shift+Enter 终端换行"
                     className={keyBtnBase}
@@ -1556,7 +1595,6 @@ export function MobileTerminalDock({
                 rows={1}
                 value={text}
                 aria-label="快捷终端输入栏"
-                onFocus={() => setDirectKbRequested(false)}
                 onChange={(e) => {
                   setText(e.target.value)
                   autoResizeTextarea(e.currentTarget, 88)
@@ -1637,7 +1675,7 @@ export function MobileTerminalDock({
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => {
             haptic(6)
-            emitRaw('\x1b')
+            emitRaw('\x1b', true)
           }}
           aria-label="Esc"
           className={keyBtnBase}
@@ -1650,7 +1688,7 @@ export function MobileTerminalDock({
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => {
             haptic(6)
-            emitRaw('\t')
+            emitRaw('\t', true)
           }}
           aria-label="Tab"
           className={keyBtnBase}
@@ -1663,7 +1701,7 @@ export function MobileTerminalDock({
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => {
             haptic(6)
-            emitRaw('\x1b[Z')
+            emitRaw('\x1b[Z', true)
           }}
           aria-label="Shift+Tab"
           title="Shift+Tab（切换 Agent 模式）"
@@ -1737,7 +1775,7 @@ export function MobileTerminalDock({
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => {
             haptic(10)
-            emitRaw('\x03')
+            emitRaw('\x03', true)
           }}
           aria-label="Ctrl+C 中断"
           title="Ctrl+C 中断"
@@ -1753,7 +1791,7 @@ export function MobileTerminalDock({
         <RepeatKeyButton
           label="退格 Backspace"
           title="退格（支持长按连发）"
-          onTrigger={() => emitRaw('\x7f')}
+          onTrigger={() => emitRaw('\x7f', true)}
           className={cn(keyBtnBase, 'px-2')}
         >
           <Delete className="size-[16px]" />

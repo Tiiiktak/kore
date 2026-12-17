@@ -10,25 +10,35 @@ import {
 import { ChatView } from '@/components/chat/ChatView'
 import { Overview, type OpenPayload } from '@/components/overview/Overview'
 import { isSignalState, StatusDot } from '@/components/StatusDot'
+import { TerminalView } from '@/components/terminal/TerminalView'
 import { BrowserView } from '@/components/wm/BrowserView'
 import { FilesView } from '@/components/wm/FilesView'
 import { PaneGrid } from '@/components/wm/PaneGrid'
 import { TmuxStatusBar } from '@/components/wm/TmuxStatusBar'
 import { useQuickTerminal } from '@/hooks/useQuickTerminal'
-import { apiGet } from '@/lib/api'
-import { buildNodes, emptyLabels, nodeName, nodeOrder, sessKey, sessName, type NodeView } from '@/lib/kore'
+import {
+  buildNodes,
+  effectiveSessionProvider,
+  emptyLabels,
+  nodeName,
+  nodeOrder,
+  sessKey,
+  sessName,
+  sessionSupportsChatToggle,
+  type NodeView,
+} from '@/lib/kore'
 import type { TabDragPayload } from '@/lib/pane/dnd'
 import { paneStore, tabTitle, usePaneState } from '@/lib/pane/store'
 import { PANE_COMPACT_GAP, PANE_GAP, PANE_MIN_H, PANE_MIN_W, PANE_TABLET_MIN_W, type GroupRect } from '@/lib/pane/tree'
 import type { DropZone, PaneTab, TabGroup } from '@/lib/pane/types'
-import { resolveTerminalSurface, rexTermSettings, RexTerminalView } from '@/lib/rex-term-bridge'
 import { useRosterCtx } from '@/lib/roster-context'
-import { isTerminalOnlyProvider } from '@/lib/runtime/client-runtime'
 import { effectiveState, useSeenVersion } from '@/lib/seen'
-import { relativeLuminance } from '@/lib/term/themes'
+import { openProjectFiles } from '@/lib/session-actions'
+import { onThemeIdChange } from '@/lib/term/settings'
+import { relativeLuminance, resolveTerminalSurface } from '@/lib/term/themes'
 import type { Session } from '@/lib/types'
-import { openLaunch } from '@/lib/ui'
 import { cn } from '@/lib/utils'
+import { NewTabPopover } from './NewTabPopover'
 import { TabGroupHeaderStrip } from './TabGroupHeaderStrip'
 
 export interface TabGroupPanelProps {
@@ -110,7 +120,12 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
     ? sessions.find((s) => s.node_ip === contextTab.node_ip && s.name === contextTab.name) || null
     : null
 
-  const targetChatSession = contextSession || sessions[0] || null
+  const targetChatSession =
+    (contextSession && (contextSession.runtime === 'structured' || sessionSupportsChatToggle(contextSession))
+      ? contextSession
+      : null) ||
+    sessions.find((s) => s.runtime === 'structured' || sessionSupportsChatToggle(s)) ||
+    null
   const targetChatName = targetChatSession ? sessName(targetChatSession, labels, prefix) : null
   const termTarget = quickTerm.resolveTarget({ contextSession })
 
@@ -122,8 +137,9 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
         writable: s.writable,
         label: sessName(s, labels, prefix),
         node: nodeName(s.node_ip, nodes, labels),
-        provider: s.provider,
+        provider: effectiveSessionProvider(s),
         runtime: s.runtime,
+        chatCapable: sessionSupportsChatToggle(s),
         cwd: s.live_cwd || s.cwd,
         kind: s.runtime === 'structured' ? 'chat' : kind,
       },
@@ -133,34 +149,23 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
 
   const openDefaultFiles = async () => {
     const selfIp = Object.values(nodes).find((n) => n.self)?.ip || Object.keys(nodes)[0] || ''
-    const targetIp = targetChatSession?.node_ip || selfIp
+    const targetIp = contextSession?.node_ip || targetChatSession?.node_ip || selfIp
     if (!targetIp) return
     const targetNodeName = nodeName(targetIp, nodes, labels)
     const fallbackCwd =
-      targetChatSession?.node_ip === targetIp
-        ? targetChatSession.live_cwd || targetChatSession.cwd
-        : ''
-    if (fallbackCwd) {
-      paneStore.openFiles(
-        { node_ip: targetIp, root: fallbackCwd, path: fallbackCwd, nodeName: targetNodeName },
-        { groupId },
-      )
-      return
-    }
+      contextSession?.node_ip === targetIp
+        ? contextSession.live_cwd || contextSession.cwd
+        : targetChatSession?.node_ip === targetIp
+          ? targetChatSession.live_cwd || targetChatSession.cwd
+          : ''
     setOpeningFiles(true)
     try {
-      const d = await apiGet<{ ok: boolean; roots?: Array<{ path: string }> }>(
-        '/api/kore/fs/roots?node_ip=' + encodeURIComponent(targetIp),
-      )
-      const path = d.ok && d.roots?.[0]?.path ? d.roots[0].path : ''
-      if (path) {
-        paneStore.openFiles(
-          { node_ip: targetIp, root: path, path, nodeName: targetNodeName },
-          { groupId },
-        )
-      }
-    } catch {
-      /* ignore */
+      await openProjectFiles({
+        nodeIp: targetIp,
+        cwd: fallbackCwd,
+        nodeName: targetNodeName,
+        groupId,
+      })
     } finally {
       setOpeningFiles(false)
     }
@@ -180,23 +185,42 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
         </div>
 
         <div className="grid grid-cols-2 gap-2.5">
-          <button
-            type="button"
-            onClick={() =>
-              targetChatSession ? openSession(targetChatSession, 'chat') : openLaunch('new')
-            }
-            className="bg-card hover:bg-accent/70 border-border/65 dark:border-white/[0.08] flex items-center gap-2.5 rounded-2xl border px-3 py-2.5 text-left transition-colors"
-          >
-            <span className="bg-[var(--claude)]/12 text-[var(--claude)] flex size-8 shrink-0 items-center justify-center rounded-full">
-              <MessageSquare className="size-4" />
-            </span>
-            <span className="min-w-0">
-              <span className="block text-[13.5px] font-medium">对话</span>
-              <span className="text-muted-foreground block truncate text-xs">
-                {targetChatName ? `对话 · ${targetChatName}` : '结构化会话'}
+          {targetChatSession ? (
+            <button
+              type="button"
+              onClick={() => openSession(targetChatSession, 'chat')}
+              className="bg-card hover:bg-accent/70 border-border/65 dark:border-white/[0.08] flex items-center gap-2.5 rounded-2xl border px-3 py-2.5 text-left transition-colors"
+            >
+              <span className="bg-[var(--claude)]/12 text-[var(--claude)] flex size-8 shrink-0 items-center justify-center rounded-full">
+                <MessageSquare className="size-4" />
               </span>
-            </span>
-          </button>
+              <span className="min-w-0">
+                <span className="block text-[13.5px] font-medium">对话</span>
+                <span className="text-muted-foreground block truncate text-xs">
+                  {`对话 · ${targetChatName}`}
+                </span>
+              </span>
+            </button>
+          ) : (
+            <NewTabPopover
+              groupId={groupId}
+              initialAdvanced
+              trigger={
+                <button
+                  type="button"
+                  className="bg-card hover:bg-accent/70 border-border/65 dark:border-white/[0.08] flex items-center gap-2.5 rounded-2xl border px-3 py-2.5 text-left transition-colors"
+                >
+                  <span className="bg-[var(--claude)]/12 text-[var(--claude)] flex size-8 shrink-0 items-center justify-center rounded-full">
+                    <MessageSquare className="size-4" />
+                  </span>
+                  <span className="min-w-0">
+                    <span className="block text-[13.5px] font-medium">对话</span>
+                    <span className="text-muted-foreground block truncate text-xs">新建 Agent 对话</span>
+                  </span>
+                </button>
+              }
+            />
+          )}
 
           <button
             type="button"
@@ -264,6 +288,7 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
               {sessions.slice(0, 12).map((s) => {
                 const st = effectiveState(s, visible, fetchedAt)
                 const isStructured = s.runtime === 'structured'
+                const canChat = isStructured || sessionSupportsChatToggle(s)
                 return (
                   <div
                     key={sessKey(s)}
@@ -276,7 +301,7 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
                     >
                       {isSignalState(st) ? (
                         <StatusDot state={st} />
-                      ) : isTerminalOnlyProvider(s.provider) ? (
+                      ) : !canChat ? (
                         <Terminal className="size-3.5 shrink-0 text-muted-foreground/65" />
                       ) : (
                         <MessageSquare className="size-3.5 shrink-0 text-muted-foreground/65" />
@@ -289,13 +314,15 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
                       </span>
                     </button>
                     <div className="flex shrink-0 items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => openSession(s, 'chat')}
-                        className="text-muted-foreground hover:bg-card hover:text-foreground rounded-full px-2.5 py-1 text-xs transition-colors"
-                      >
-                        对话
-                      </button>
+                      {canChat && (
+                        <button
+                          type="button"
+                          onClick={() => openSession(s, 'chat')}
+                          className="text-muted-foreground hover:bg-card hover:text-foreground rounded-full px-2.5 py-1 text-xs transition-colors"
+                        >
+                          对话
+                        </button>
+                      )}
                       {!isStructured && (
                         <button
                           type="button"
@@ -313,14 +340,18 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
           </div>
         )}
 
-        <button
-          type="button"
-          onClick={() => openLaunch('new')}
-          className="border-border/80 hover:bg-accent/70 text-muted-foreground hover:text-foreground flex h-9 items-center justify-center gap-1.5 rounded-full border border-dashed text-[13px] font-medium transition-colors"
-        >
-          <Plus className="size-4" />
-          新建会话
-        </button>
+        <NewTabPopover
+          groupId={groupId}
+          trigger={
+            <button
+              type="button"
+              className="border-border/80 hover:bg-accent/70 text-muted-foreground hover:text-foreground flex h-9 items-center justify-center gap-1.5 rounded-full border border-dashed text-[13px] font-medium transition-colors"
+            >
+              <Plus className="size-4" />
+              新建终端 / Agent 会话
+            </button>
+          }
+        />
       </div>
     </div>
   )
@@ -400,8 +431,9 @@ function RetainedTabBody({
         writable: p.session.writable,
         label: p.labels.sessions[p.session.node_ip + '/' + p.session.name]?.name,
         node: nodeName(p.session.node_ip, p.nodes, p.labels),
-        provider: p.session.provider,
+        provider: effectiveSessionProvider(p.session),
         runtime: p.session.runtime,
+        chatCapable: sessionSupportsChatToggle(p.session),
         kind: p.session.runtime === 'structured' ? 'chat' : undefined,
         defaultKind: p.session.default_view,
       },
@@ -423,7 +455,7 @@ function RetainedTabBody({
           const session = roster?.sessions?.find(
             (s) => s.node_ip === tab.node_ip && s.name === tab.name,
           )
-          const provider = session?.provider || tab.provider
+          const provider = session ? effectiveSessionProvider(session) : tab.provider
           const runtime = session?.runtime || tab.runtime || 'tmux'
           const isStructured = runtime === 'structured'
           const writable = session ? session.writable : tab.writable
@@ -520,11 +552,12 @@ function RetainedTabBody({
                       window={termWindow}
                       writable={writable}
                       focused={effectiveFocused && isActive && !showChat}
+                      visible={termVisible}
                       mobile={mobile}
                       statusBar={statusBar}
                     />
                   ) : (
-                    <RexTerminalView
+                    <TerminalView
                       nodeIp={tab.node_ip}
                       name={tab.name}
                       writable={writable}
@@ -619,7 +652,7 @@ export function TabGroupPanel({
   useEffect(() => {
     const sync = () => setTermAppearance(resolveTerminalSurface().appearance)
     sync()
-    return rexTermSettings.onThemeIdChange(sync)
+    return onThemeIdChange(sync)
   }, [])
 
   const singlePane = groupCount <= 1
@@ -631,10 +664,9 @@ export function TabGroupPanel({
   const canSplitRow = mobile || rect.w >= 2 * effectiveMinW + paneGap
   const canSplitCol = mobile || rect.h >= 2 * PANE_MIN_H + paneGap
 
+  const fillEnabled = Boolean(pane.fillProgramColors) && pane.fillProgramColors !== 'off'
   const applyProgramBg =
-    activeTab?.kind === 'terminal' &&
-    activeProgramBg &&
-    pane.fillProgramColors !== 'off'
+    activeTab?.kind === 'terminal' && activeProgramBg && fillEnabled
       ? activeProgramBg
       : null
 

@@ -22,8 +22,10 @@ a leak is RCE on this node). Empty token is refused unless bound to localhost.
 from __future__ import annotations
 
 import base64
+import fcntl
 import hashlib
 import hmac
+import inspect
 import json
 import os
 import re
@@ -71,6 +73,7 @@ RUNTIME_DIR = os.environ.get("KORE_RUNTIME_DIR") or os.path.join(
     tempfile.gettempdir(), f"kore-{os.getuid()}")
 _HOST = (socket.gethostname() or "host").split(".")[0]
 PORTFILE = os.path.join(RUNTIME_DIR, f"agent-{_HOST}.port")
+LOCKFILE = os.path.join(RUNTIME_DIR, "agent.lock")
 # Outcome of the latest registration attempt, read by `kore client` / `kore status`.
 STATUSFILE = os.path.join(RUNTIME_DIR, f"client-{_HOST}.status")
 # Per-session agent-status files, written by the Claude Code hooks (see the hook section
@@ -444,44 +447,48 @@ class PaneTap:
                 stderr=subprocess.DEVNULL, bufsize=0)
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"起不来 tmux -C: {type(exc).__name__}: {exc}"}
-        with self.lock:
-            self._capturing = True
-            self._attach_chunks = []
-        threading.Thread(target=self._pump, daemon=True).start()
-        pr = self._probe() or pr
-        self.pane, self.geom = pr["pane"], f"{pr['cols']}x{pr['rows']}"
-        t_before = time.monotonic()
-        paint, pr_after = self._paint_with_probe(pr, hist=True)
-        t_after = time.monotonic()
-        if pr_after is not None:
-            pr = pr_after
+        try:
+            with self.lock:
+                self._capturing = True
+                self._attach_chunks = []
+            threading.Thread(target=self._pump, daemon=True).start()
+            pr = self._probe() or pr
             self.pane, self.geom = pr["pane"], f"{pr['cols']}x{pr['rows']}"
-        # Snapshot/stream sync boundary: drop only chunks guaranteed to predate the
-        # capture. On alternate screen OR when an inline `alt=0` TUI (Ink/Claude/AGY)
-        # emits cursor-positioning/erase/Mode-2026 redraws during the atomic capture,
-        # keep chunks from t_before onward so live redraws are never dropped.
-        with self.lock:
-            self._capturing = False
-            in_window = [chunk for ts_c, chunk in self._attach_chunks if t_before <= ts_c <= t_after]
-            has_tui_redraw = any(_TUI_REDRAW_RE.search(c) for c in in_window)
-            cutoff = t_before if (pr["alt"] or has_tui_redraw) else t_after
-            kept = bytearray()
-            for ts_c, chunk in self._attach_chunks:
-                if ts_c >= cutoff:
-                    kept += chunk
-            self._attach_chunks = []
-            if len(kept) > self.max_bytes:
-                self.buf = bytearray()
-                self.dropped = len(kept)
+            t_before = time.monotonic()
+            paint, pr_after = self._paint_with_probe(pr, hist=True)
+            t_after = time.monotonic()
+            if pr_after is not None:
+                pr = pr_after
+                self.pane, self.geom = pr["pane"], f"{pr['cols']}x{pr['rows']}"
+            # Snapshot/stream sync boundary: drop only chunks guaranteed to predate the
+            # capture. On alternate screen OR when an inline `alt=0` TUI (Ink/Claude/AGY)
+            # emits cursor-positioning/erase/Mode-2026 redraws during the atomic capture,
+            # keep chunks from t_before onward so live redraws are never dropped.
+            with self.lock:
+                self._capturing = False
+                in_window = [chunk for ts_c, chunk in self._attach_chunks if t_before <= ts_c <= t_after]
+                has_tui_redraw = any(_TUI_REDRAW_RE.search(c) for c in in_window)
+                cutoff = t_before if (pr["alt"] or has_tui_redraw) else t_after
+                kept = bytearray()
+                for ts_c, chunk in self._attach_chunks:
+                    if ts_c >= cutoff:
+                        kept += chunk
+                self._attach_chunks = []
+                if len(kept) > self.max_bytes:
+                    self.buf = bytearray()
+                    self.dropped = len(kept)
+                else:
+                    self.buf = kept
+                    self.dropped = 0
+            if self.buf or self.dropped:
+                self.ev.set()
             else:
-                self.buf = kept
-                self.dropped = 0
-        if self.buf or self.dropped:
-            self.ev.set()
-        else:
-            self.ev.clear()
-        return {"ok": True, "pane": self.pane, "cols": pr["cols"], "rows": pr["rows"],
-                "alt": pr["alt"], "paint": paint, "pid": self.proc.pid, "dead": self.dead}
+                self.ev.clear()
+            return {"ok": True, "pane": self.pane, "cols": pr["cols"], "rows": pr["rows"],
+                    "alt": pr["alt"], "paint": paint, "pid": self.proc.pid, "dead": self.dead}
+        except Exception:
+            self.close()
+            raise
 
     def pull(self, max_wait: float = 2.0):
         """Blocking read of the backlog: bytes come back the instant they exist, and
@@ -515,11 +522,32 @@ class PaneTap:
                 "dropped": dropped, "at": _t.time()}
 
     def close(self):
-        try:
-            if self.proc is not None:
-                self.proc.terminate()
-        except Exception:  # noqa: BLE001
-            pass
+        import subprocess
+
+        proc = self.proc
+        self.proc = None
+        if proc is not None:
+            for pipe in (proc.stdin, proc.stdout):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except (OSError, ValueError):
+                        pass
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=0.5)
+            except (subprocess.TimeoutExpired, OSError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=1.0)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
         self.dead = self.dead or "closed"
         self.ev.set()
         return True
@@ -1078,10 +1106,32 @@ def _is_our_group(group: object) -> bool:
 def _exec(cmd: str, timeout: int) -> dict:
     import subprocess
 
+    proc = subprocess.Popen(
+        cmd,
+        shell=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
     try:
-        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
-        return {"stdout": r.stdout, "stderr": r.stderr, "rc": r.returncode}
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return {"stdout": stdout, "stderr": stderr, "rc": proc.returncode}
     except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.communicate(timeout=2.0)
+        except Exception:  # noqa: BLE001
+            try:
+                proc.wait(timeout=1.0)
+            except Exception:  # noqa: BLE001
+                pass
         return {"stdout": "", "stderr": f"command timed out after {timeout}s", "rc": 124}
 
 
@@ -1103,13 +1153,30 @@ def _load_multihost():
     return _mh
 
 
-def _make_native_pty_tap(session: str, *, since_seq: int = 0):
+def _make_native_pty_tap(
+    session: str,
+    *,
+    since_seq: int = 0,
+    hist_lines: int = 400,
+    max_bytes: int = 262144,
+):
     pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if pkg_parent not in sys.path:
         sys.path.insert(0, pkg_parent)
     from kore.backends.native_pty import NativePtyTap  # noqa: PLC0415
+    tap_kw: dict = {"runtime_dir": RUNTIME_DIR}
     try:
-        return NativePtyTap(session, runtime_dir=RUNTIME_DIR, since_seq=since_seq)
+        sig_params = inspect.signature(NativePtyTap.__init__).parameters
+        if "since_seq" in sig_params:
+            tap_kw["since_seq"] = since_seq
+        if "hist_lines" in sig_params:
+            tap_kw["hist_lines"] = int(hist_lines)
+        if "max_bytes" in sig_params:
+            tap_kw["max_bytes"] = int(max_bytes)
+    except (TypeError, ValueError):
+        tap_kw["since_seq"] = since_seq
+    try:
+        return NativePtyTap(session, **tap_kw)
     except TypeError:
         return NativePtyTap(session, runtime_dir=RUNTIME_DIR)
 
@@ -1154,6 +1221,7 @@ def _check_agent_device_policy(*, reverse: bool = False, local_only: bool = Fals
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 75.0
 
     def log_message(self, fmt, *args):  # noqa: A003 - quiet; our own log() is enough
         return
@@ -1350,11 +1418,13 @@ class Handler(BaseHTTPRequestHandler):
         since_raw = (q.get("since_seq") or ["0"])[0]
         since_seq = int(since_raw) if since_raw.isdigit() else 0
 
+        self.close_connection = True
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Transfer-Encoding", "chunked")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Accel-Buffering", "no")  # no proxy may batch the frames
+        self.send_header("Connection", "close")
         self.end_headers()
 
         backend = (q.get("backend") or [""])[0].strip()
@@ -1367,7 +1437,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:  # noqa: BLE001
                 pass
         if use_pty:
-            tap = _make_native_pty_tap(session, since_seq=since_seq)
+            tap = _make_native_pty_tap(session, since_seq=since_seq, hist_lines=hist, max_bytes=max_bytes)
         else:
             tap = PaneTap(session, hist, max_bytes, window=window, pane=pane)
         last_beat = time.time()
@@ -1520,7 +1590,9 @@ def _reverse_tap_dispatch(_stream_id: str, req: dict, emit, stop_ev: threading.E
             use_pty = _load_node_runtime().pty_has(session)
         except Exception:  # noqa: BLE001
             use_pty = False
-    tap = _make_native_pty_tap(session, since_seq=since_seq) if use_pty else PaneTap(
+    tap = _make_native_pty_tap(
+        session, since_seq=since_seq, hist_lines=hist, max_bytes=max_bytes
+    ) if use_pty else PaneTap(
         session, hist, max_bytes, window=window, pane=pane
     )
     seq = since_seq
@@ -1531,7 +1603,7 @@ def _reverse_tap_dispatch(_stream_id: str, req: dict, emit, stop_ev: threading.E
             emit("e", seq, str(res.get("error") or "attach failed"))
             return
         if res.get("seq_gap"):
-            if not emit("s", seq, json.dumps(res["seq_gap"])):
+            if not emit("q", seq, json.dumps(res["seq_gap"])):
                 return
         if not emit("r", seq, f"{res['cols']}x{res['rows']}"):
             return
@@ -1544,7 +1616,7 @@ def _reverse_tap_dispatch(_stream_id: str, req: dict, emit, stop_ev: threading.E
             if stop_ev.is_set():
                 return
             if got.get("seq_gap"):
-                if not emit("s", seq, json.dumps(got["seq_gap"])):
+                if not emit("q", seq, json.dumps(got["seq_gap"])):
                     return
             if got.get("geom"):
                 if not emit("g", seq, str(got["geom"])):
@@ -1641,6 +1713,33 @@ def _run_reverse_mode(server_url: str, token: str, stop: threading.Event) -> int
     return rc
 
 
+def _acquire_agent_lock(lock_path: str | None = None):
+    """Acquire non-blocking host-local flock on `$RUNTIME_DIR/agent.lock` to refuse duplicate agents."""
+    lpath = lock_path or os.path.join(RUNTIME_DIR, "agent.lock")
+    os.makedirs(os.path.dirname(lpath) or RUNTIME_DIR, mode=0o700, exist_ok=True)
+    fh = open(lpath, "a+", encoding="utf-8")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        holder = ""
+        try:
+            fh.seek(0)
+            holder = fh.read().strip()
+        except OSError:
+            pass
+        fh.close()
+        log(f"REFUSING to start: another kore-agent holds {lpath}" + (f" (pid={holder})" if holder else ""))
+        return None
+    try:
+        fh.seek(0)
+        fh.truncate()
+        fh.write(f"{os.getpid()}\n")
+        fh.flush()
+    except OSError:
+        pass
+    return fh
+
+
 def main(argv: list[str] | None = None) -> int:
     global KORE_BRIDGE_URL, KORE_AGENT_TOKEN, KORE_AGENT_TLS_CERT, KORE_AGENT_TLS_KEY, KORE_AGENT_TLS_CA, KORE_AGENT_SCHEME
     opts = _parse_agent_cli_args(list(sys.argv[1:] if argv is None else argv))
@@ -1680,68 +1779,77 @@ def main(argv: list[str] | None = None) -> int:
         except (ValueError, OSError):
             pass
 
-    if opts["reverse"]:
-        return _run_reverse_mode(KORE_BRIDGE_URL, KORE_AGENT_TOKEN, stop)
-
-    if not KORE_AGENT_TOKEN and not local_only:
-        log(f"REFUSING to start: KORE_AGENT_TOKEN is empty and bind is {KORE_AGENT_BIND!r} "
-            f"(/exec would be unauthenticated RCE). Set KORE_AGENT_TOKEN, or bind "
-            f"KORE_AGENT_BIND=127.0.0.1 for a deliberately local-only agent.")
+    lock_fh = _acquire_agent_lock()
+    if lock_fh is None:
         return 2
-    if not KORE_AGENT_TOKEN:
-        log("WARNING: KORE_AGENT_TOKEN is empty — auth is OFF (bound to localhost only).")
 
     try:
-        httpd = _AgentServer((KORE_AGENT_BIND, KORE_AGENT_PORT), Handler)
-    except OSError as exc:
-        if not _port_env.strip() and KORE_AGENT_PORT == DEFAULT_AGENT_PORT:
-            # The default port is taken (another agent, or anything else): fall back to an
-            # OS-chosen one rather than fail. An explicit KORE_AGENT_PORT is honoured strictly.
-            log(f"port {DEFAULT_AGENT_PORT} unavailable ({exc}); using an OS-chosen port")
-            httpd = _AgentServer((KORE_AGENT_BIND, 0), Handler)
+        if opts["reverse"]:
+            return _run_reverse_mode(KORE_BRIDGE_URL, KORE_AGENT_TOKEN, stop)
+
+        if not KORE_AGENT_TOKEN and not local_only:
+            log(f"REFUSING to start: KORE_AGENT_TOKEN is empty and bind is {KORE_AGENT_BIND!r} "
+                f"(/exec would be unauthenticated RCE). Set KORE_AGENT_TOKEN, or bind "
+                f"KORE_AGENT_BIND=127.0.0.1 for a deliberately local-only agent.")
+            return 2
+        if not KORE_AGENT_TOKEN:
+            log("WARNING: KORE_AGENT_TOKEN is empty — auth is OFF (bound to localhost only).")
+
+        try:
+            httpd = _AgentServer((KORE_AGENT_BIND, KORE_AGENT_PORT), Handler)
+        except OSError as exc:
+            log(f"REFUSING to start: cannot bind {KORE_AGENT_BIND}:{KORE_AGENT_PORT} ({exc})")
+            return 2
+        if KORE_AGENT_TLS_CERT:
+            mh = _load_multihost()
+            ssl_ctx = mh.build_ssl_context(
+                server_side=True,
+                cert_file=KORE_AGENT_TLS_CERT,
+                key_file=KORE_AGENT_TLS_KEY,
+                ca_file=KORE_AGENT_TLS_CA,
+            )
+            if ssl_ctx is not None:
+                httpd.socket = ssl_ctx.wrap_socket(httpd.socket, server_side=True)
+        httpd.daemon_threads = True
+        port = httpd.server_address[1]
+        _write_portfile(port)
+        install_hooks()  # idempotent; opt out with KORE_NO_HOOKS=1
+        log(f"listening on {KORE_AGENT_BIND}:{port} (node_ip={NODE_IP}, "
+            f"url={KORE_AGENT_SCHEME}://{NODE_IP}:{port}, auth={'on' if KORE_AGENT_TOKEN else 'OFF'})")
+
+        # Serve FIRST, then register: the server probes this agent back while answering the
+        # registration (to tell the user whether server -> client works), so the agent must
+        # already be answering requests when the first POST goes out.
+        threading.Thread(target=httpd.serve_forever, daemon=True, name="kore-agent-http").start()
+
+        # Seed the registration before the first heartbeat interval elapses. A refused token is
+        # final (exit 3); any other failure is transient and the heartbeat keeps retrying.
+        rc = 0
+        if beat(port):
+            threading.Thread(target=heartbeat_loop, args=(port, stop, stop.set), daemon=True,
+                             name="kore-agent-heartbeat").start()
+            while not stop.wait(1.0):
+                pass
+            if os.path.exists(STATUSFILE) and _rejected_now():
+                rc = 3
         else:
-            raise
-    if KORE_AGENT_TLS_CERT:
-        mh = _load_multihost()
-        ssl_ctx = mh.build_ssl_context(
-            server_side=True,
-            cert_file=KORE_AGENT_TLS_CERT,
-            key_file=KORE_AGENT_TLS_KEY,
-            ca_file=KORE_AGENT_TLS_CA,
-        )
-        if ssl_ctx is not None:
-            httpd.socket = ssl_ctx.wrap_socket(httpd.socket, server_side=True)
-    httpd.daemon_threads = True
-    port = httpd.server_address[1]
-    _write_portfile(port)
-    install_hooks()  # idempotent; opt out with KORE_NO_HOOKS=1
-    log(f"listening on {KORE_AGENT_BIND}:{port} (node_ip={NODE_IP}, "
-        f"url={KORE_AGENT_SCHEME}://{NODE_IP}:{port}, auth={'on' if KORE_AGENT_TOKEN else 'OFF'})")
-
-    # Serve FIRST, then register: the server probes this agent back while answering the
-    # registration (to tell the user whether server -> client works), so the agent must
-    # already be answering requests when the first POST goes out.
-    threading.Thread(target=httpd.serve_forever, daemon=True, name="kore-agent-http").start()
-
-    # Seed the registration before the first heartbeat interval elapses. A refused token is
-    # final (exit 3); any other failure is transient and the heartbeat keeps retrying.
-    rc = 0
-    if beat(port):
-        threading.Thread(target=heartbeat_loop, args=(port, stop, stop.set), daemon=True,
-                         name="kore-agent-heartbeat").start()
-        while not stop.wait(1.0):
-            pass
-        if os.path.exists(STATUSFILE) and _rejected_now():
             rc = 3
-    else:
-        rc = 3
-    httpd.shutdown()
-    httpd.server_close()
-    try:
-        unpublish()
-    except Exception:  # noqa: BLE001
-        pass
-    return rc
+        httpd.shutdown()
+        httpd.server_close()
+        try:
+            unpublish()
+        except Exception:  # noqa: BLE001
+            pass
+        return rc
+    finally:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            lock_fh.close()
+        except OSError:
+            pass
 
 
 def _rejected_now() -> bool:

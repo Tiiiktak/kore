@@ -276,7 +276,7 @@ export function ArrowJoystick({
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
-      onPointerCancel={handlePointerUp}
+      onPointerCancel={resetAll}
       onLostPointerCapture={resetAll}
       onTouchStart={stopTouchPropagation}
       onTouchMove={stopTouchPropagation}

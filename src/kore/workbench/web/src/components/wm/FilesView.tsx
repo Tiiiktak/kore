@@ -60,7 +60,7 @@ import { Input } from '@/components/ui/input'
 import { apiGet, kFsReadB, kFsWrite, TOKEN } from '@/lib/api'
 import { copyText } from '@/lib/clipboard'
 import { cn } from '@/lib/utils'
-import { baseName } from '@/lib/wm/store'
+import { baseName } from '@/lib/kore'
 
 interface Entry {
   name: string

@@ -51,10 +51,10 @@ _PROVIDER_MAP: dict[str, type[TranscriptAdapter]] = {
     "ducx-max": CodexTranscriptAdapter,
 }
 
-_CLAUDE_RE = re.compile(r"(?:^|[\s/\\_-])claude(?:-code)?(?:$|[\s._-])", re.IGNORECASE)
-_AGY_RE = re.compile(r"(?:^|[\s/\\_-])(?:agy|antigravity)(?:$|[\s._-])", re.IGNORECASE)
-_CODEX_RE = re.compile(r"(?:^|[\s/\\_-])(?:codex|ducx|ducxmax)(?:$|[\s._-])", re.IGNORECASE)
-_ACP_RE = re.compile(r"(?:^|[\s/\\_-])(?:opencode|kiro(?:-cli)?|pi|muse|aider|acp)(?:$|[\s._-])", re.IGNORECASE)
+_CLAUDE_RE = re.compile(r"(?:^|[\s/\\])claude(?:-code)?(?:$|[\s])", re.IGNORECASE)
+_AGY_RE = re.compile(r"(?:^|[\s/\\])(?:agy|antigravity(?:-cli)?)(?:$|[\s])", re.IGNORECASE)
+_CODEX_RE = re.compile(r"(?:^|[\s/\\])(?:codex|ducx|ducxmax)(?:$|[\s])", re.IGNORECASE)
+_ACP_RE = re.compile(r"(?:^|[\s/\\])(?:opencode|kiro(?:-cli)?|pi|muse|aider|acp)(?:$|[\s])", re.IGNORECASE)
 
 
 def get_adapter(provider: str, *, allow_sidechain: bool = False) -> TranscriptAdapter:
@@ -90,7 +90,7 @@ def _detect_from_command(command: str) -> str:
     detected = get_default_registry().detect_from_command(command)
     if detected and detected != "shell":
         return detected
-    return _detect_from_text(command)
+    return ""
 
 
 def detect_provider(

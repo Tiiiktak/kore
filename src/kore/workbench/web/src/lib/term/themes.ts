@@ -1,7 +1,8 @@
-// REX-40: 41 curated terminal themes (including merino-dark / merino-light),
+// REX-40: 41 curated terminal themes (including merino-dark / merino-light / kore-onyx),
 // Ghostty & .itermcolors XML importer, WCAG auto minimum-contrast adjuster,
 // and Force Theme Palette ANSI remapper.
 import type { ITheme } from '@xterm/xterm'
+import { readJsonStorage, readStringStorage, writeJsonStorage } from '@/lib/storage'
 
 export interface TerminalPalette {
   background: string
@@ -37,6 +38,7 @@ export interface TerminalThemeMeta {
 }
 
 const CUSTOM_THEMES_KEY = 'kore.term.customThemes'
+const MAX_CUSTOM_THEMES = 32
 
 type CompactThemeDef = [
   id: string,
@@ -296,55 +298,177 @@ export const BUILTIN_THEMES: readonly TerminalThemeMeta[] = BUILTIN_DEFS.map((de
   palette: buildPalette(def),
 }))
 
-function loadCustomThemes(): TerminalThemeMeta[] {
-  try {
-    const raw = localStorage.getItem(CUSTOM_THEMES_KEY)
-    if (!raw) return []
-    const parsed = JSON.parse(raw)
-    if (!Array.isArray(parsed)) return []
-    return parsed.filter(
-      (t): t is TerminalThemeMeta =>
-        !!t && typeof t.id === 'string' && typeof t.name === 'string' && !!t.palette,
-    )
-  } catch {
-    return []
+const customThemeListeners = new Set<() => void>()
+
+export function onCustomThemesChange(fn: () => void): () => void {
+  customThemeListeners.add(fn)
+  return () => customThemeListeners.delete(fn)
+}
+
+function emitCustomThemesChange(): void {
+  for (const fn of customThemeListeners) {
+    try {
+      fn()
+    } catch {
+      /* ignore listener throw */
+    }
   }
 }
 
-function saveCustomThemes(list: TerminalThemeMeta[]): void {
-  try {
-    localStorage.setItem(CUSTOM_THEMES_KEY, JSON.stringify(list))
-  } catch {
-    /* ignore */
+const ANSI_KEYS = [
+  'black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white',
+  'brightBlack', 'brightRed', 'brightGreen', 'brightYellow', 'brightBlue',
+  'brightMagenta', 'brightCyan', 'brightWhite',
+] as const
+
+function normalizeStoredTheme(raw: unknown): TerminalThemeMeta | null {
+  if (!raw || typeof raw !== 'object') return null
+  const r = raw as Record<string, unknown>
+  if (typeof r.id !== 'string' || typeof r.name !== 'string') return null
+
+  if (r.palette && typeof r.palette === 'object' && !Array.isArray(r.palette)) {
+    const pal = r.palette as Partial<TerminalPalette>
+    const bg = typeof pal.background === 'string' && parseHexColor(pal.background) ? pal.background : '#10120f'
+    const appearance: 'dark' | 'light' =
+      r.appearance === 'light' || r.appearance === 'dark'
+        ? r.appearance
+        : relativeLuminance(bg) > 0.45
+          ? 'light'
+          : 'dark'
+    const base = BUILTIN_THEMES.find((t) => t.id === (appearance === 'light' ? 'merino-light' : 'merino-dark')) || BUILTIN_THEMES[0]
+    return {
+      id: r.id,
+      name: r.name,
+      appearance,
+      custom: true,
+      palette: { ...base.palette, ...pal, background: bg },
+    }
   }
+
+  // Backward-compatibility migration for legacy rex-term-bridge custom themes ({ bg, fg, accent, mode, palette?: string[] })
+  if (typeof r.bg === 'string' && parseHexColor(r.bg)) {
+    const appearance: 'dark' | 'light' =
+      r.mode === 'light' || r.mode === 'dark'
+        ? r.mode
+        : relativeLuminance(r.bg) > 0.45
+          ? 'light'
+          : 'dark'
+    const base = BUILTIN_THEMES.find((t) => t.id === (appearance === 'light' ? 'merino-light' : 'merino-dark')) || BUILTIN_THEMES[0]
+    const pal: TerminalPalette = {
+      ...base.palette,
+      background: r.bg,
+      foreground: typeof r.fg === 'string' && parseHexColor(r.fg) ? r.fg : base.palette.foreground,
+      cursor: typeof r.accent === 'string' && parseHexColor(r.accent) ? r.accent : base.palette.cursor,
+      cursorAccent: r.bg,
+    }
+    if (Array.isArray(r.palette)) {
+      for (let i = 0; i < Math.min(16, r.palette.length); i++) {
+        const c = r.palette[i]
+        if (typeof c === 'string' && parseHexColor(c)) {
+          pal[ANSI_KEYS[i]] = c
+        }
+      }
+    }
+    return {
+      id: r.id,
+      name: r.name,
+      appearance,
+      custom: true,
+      palette: pal,
+    }
+  }
+
+  return null
+}
+
+export function getCustomThemes(): TerminalThemeMeta[] {
+  const parsed = readJsonStorage<unknown[]>(CUSTOM_THEMES_KEY, [])
+  if (!Array.isArray(parsed)) return []
+  const out: TerminalThemeMeta[] = []
+  for (const item of parsed) {
+    const normalized = normalizeStoredTheme(item)
+    if (normalized) out.push(normalized)
+  }
+  return out
+}
+
+function saveCustomThemesList(list: TerminalThemeMeta[]): void {
+  writeJsonStorage(CUSTOM_THEMES_KEY, list.slice(0, MAX_CUSTOM_THEMES))
+  emitCustomThemesChange()
+}
+
+export function saveCustomTheme(theme: TerminalThemeMeta): TerminalThemeMeta {
+  const entry: TerminalThemeMeta = {
+    ...theme,
+    custom: true,
+  }
+  const existing = getCustomThemes().filter((t) => t.id !== entry.id)
+  saveCustomThemesList([entry, ...existing])
+  return entry
 }
 
 export function listThemes(): TerminalThemeMeta[] {
-  return [...BUILTIN_THEMES, ...loadCustomThemes()]
+  return [...BUILTIN_THEMES, ...getCustomThemes()]
+}
+
+export function listAllThemes(): TerminalThemeMeta[] {
+  return listThemes()
 }
 
 export function deleteCustomTheme(id: string): boolean {
-  const existing = loadCustomThemes()
+  const existing = getCustomThemes()
   const next = existing.filter((t) => t.id !== id)
   if (next.length === existing.length) return false
-  saveCustomThemes(next)
+  saveCustomThemesList(next)
   return true
+}
+
+export function resolveEffectiveThemeId(
+  id?: string,
+  resolvedMode?: 'light' | 'dark',
+): string {
+  const mode = resolvedMode ?? detectResolvedAppearance()
+  if (!id || id === 'auto') {
+    return mode === 'light' ? 'merino-light' : 'kore-onyx'
+  }
+  const all = listThemes()
+  if (all.some((t) => t.id === id)) return id
+  return mode === 'light' ? 'merino-light' : 'merino-dark'
 }
 
 export function getThemeById(
   id: string,
-  resolvedMode: 'light' | 'dark' = 'dark',
+  resolvedMode?: 'light' | 'dark',
 ): TerminalThemeMeta {
-  if (!id || id === 'auto') {
-    const fallbackId = resolvedMode === 'light' ? 'merino-light' : 'kore-onyx'
-    return BUILTIN_THEMES.find((t) => t.id === fallbackId) || BUILTIN_THEMES[0]
-  }
+  const mode = resolvedMode ?? detectResolvedAppearance()
+  const effectiveId = resolveEffectiveThemeId(id, mode)
   const all = listThemes()
   return (
-    all.find((t) => t.id === id) ||
-    BUILTIN_THEMES.find((t) => t.id === (resolvedMode === 'light' ? 'merino-light' : 'merino-dark')) ||
+    all.find((t) => t.id === effectiveId) ||
+    BUILTIN_THEMES.find((t) => t.id === (mode === 'light' ? 'merino-light' : 'merino-dark')) ||
     BUILTIN_THEMES[0]
   )
+}
+
+export function resolveTheme(
+  id?: string,
+  resolvedMode?: 'light' | 'dark',
+): TerminalThemeMeta {
+  return getThemeById(id || 'auto', resolvedMode)
+}
+
+export function resolveTerminalSurface(
+  themeId?: string,
+  resolvedMode?: 'light' | 'dark',
+): { bg: string; fg: string; cursor: string; appearance: 'light' | 'dark' } {
+  const effectiveId = themeId ?? readStringStorage('kore.term.themeId') ?? 'auto'
+  const meta = getThemeById(effectiveId, resolvedMode)
+  return {
+    bg: meta.palette.background,
+    fg: meta.palette.foreground,
+    cursor: meta.palette.cursor,
+    appearance: meta.appearance,
+  }
 }
 
 // --- Color & WCAG 2.1 Minimum Contrast Math ----------------------------------------------
@@ -428,12 +552,6 @@ export function adjustColorForContrast(fgHex: string, bgHex: string, minRatio: n
   return best
 }
 
-const ANSI_KEYS = [
-  'black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white',
-  'brightBlack', 'brightRed', 'brightGreen', 'brightYellow', 'brightBlue',
-  'brightMagenta', 'brightCyan', 'brightWhite',
-] as const
-
 export function resolveXtermTheme(
   themeId: string,
   opts: {
@@ -488,7 +606,7 @@ function detectResolvedAppearance(): 'light' | 'dark' {
     if (typeof document !== 'undefined') {
       return document.documentElement.classList.contains('dark') ? 'dark' : 'light'
     }
-    const stored = typeof localStorage !== 'undefined' ? localStorage.getItem('kore.theme') : null
+    const stored = readStringStorage('kore.theme')
     if (stored === 'dark' || stored === 'light') return stored
     if (typeof matchMedia === 'function' && matchMedia('(prefers-color-scheme: dark)').matches) {
       return 'dark'
@@ -504,23 +622,12 @@ export function syncTermCssVarsFromTheme(
   resolvedMode?: 'light' | 'dark',
   minContrast?: number,
 ): TerminalThemeMeta {
-  let effectiveId = themeId
-  if (!effectiveId) {
-    try {
-      effectiveId = localStorage.getItem('kore.term.themeId') || 'auto'
-    } catch {
-      effectiveId = 'auto'
-    }
-  }
+  const effectiveId = themeId || readStringStorage('kore.term.themeId') || 'auto'
   let effectiveContrast = minContrast
   if (effectiveContrast === undefined) {
-    try {
-      const raw = localStorage.getItem('kore.term.minContrast')
-      const parsed = raw !== null ? parseFloat(raw) : 4.5
-      effectiveContrast = Number.isFinite(parsed) ? Math.max(1, Math.min(21, parsed)) : 4.5
-    } catch {
-      effectiveContrast = 4.5
-    }
+    const raw = readStringStorage('kore.term.minContrast')
+    const parsed = raw !== null ? parseFloat(raw) : 4.5
+    effectiveContrast = Number.isFinite(parsed) ? Math.max(1, Math.min(21, parsed)) : 4.5
   }
   const effectiveMode = resolvedMode ?? detectResolvedAppearance()
   const { meta, xtermTheme } = resolveXtermTheme(effectiveId, {
@@ -682,9 +789,46 @@ function normalizeHex(raw: string): string | null {
   return parseHexColor(hex) ? hex.toLowerCase() : null
 }
 
-function parseGhosttyTheme(raw: string): { name: string; palette: Partial<TerminalPalette> } {
+function finalizeParsedTheme(
+  parsed: { name: string; palette: Partial<TerminalPalette> },
+  fallbackLabel: string,
+  customName?: string,
+): TerminalThemeMeta {
+  const bg = parsed.palette.background || '#10120f'
+  const appearance: 'dark' | 'light' = relativeLuminance(bg) > 0.45 ? 'light' : 'dark'
+  const base = getThemeById(appearance === 'light' ? 'merino-light' : 'merino-dark', appearance)
+  const palette: TerminalPalette = {
+    ...base.palette,
+    ...parsed.palette,
+  }
+  const name = (customName || parsed.name || fallbackLabel).trim()
+  const slug =
+    'custom-' +
+    (name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '')
+      .slice(0, 32) || 'theme') +
+    '-' +
+    Date.now().toString(36).slice(-4)
+
+  return {
+    id: slug,
+    name,
+    appearance,
+    custom: true,
+    palette,
+  }
+}
+
+export function parseGhosttyTheme(
+  raw: string,
+  customName?: string,
+): TerminalThemeMeta | null {
   const out: Partial<TerminalPalette> = {}
   let name = ''
+  let foundAny = false
+
   for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim()
     if (!trimmed || trimmed.startsWith('#')) continue
@@ -696,22 +840,40 @@ function parseGhosttyTheme(raw: string): { name: string; palette: Partial<Termin
       name = val.replace(/^['"]|['"]$/g, '')
     } else if (key === 'background') {
       const h = normalizeHex(val)
-      if (h) out.background = h
+      if (h) {
+        out.background = h
+        foundAny = true
+      }
     } else if (key === 'foreground') {
       const h = normalizeHex(val)
-      if (h) out.foreground = h
+      if (h) {
+        out.foreground = h
+        foundAny = true
+      }
     } else if (key === 'cursor-color') {
       const h = normalizeHex(val)
-      if (h) out.cursor = h
+      if (h) {
+        out.cursor = h
+        foundAny = true
+      }
     } else if (key === 'cursor-text') {
       const h = normalizeHex(val)
-      if (h) out.cursorAccent = h
+      if (h) {
+        out.cursorAccent = h
+        foundAny = true
+      }
     } else if (key === 'selection-background') {
       const h = normalizeHex(val)
-      if (h) out.selectionBackground = h
+      if (h) {
+        out.selectionBackground = h
+        foundAny = true
+      }
     } else if (key === 'selection-foreground') {
       const h = normalizeHex(val)
-      if (h) out.selectionForeground = h
+      if (h) {
+        out.selectionForeground = h
+        foundAny = true
+      }
     } else if (key === 'palette') {
       const peq = val.indexOf('=')
       if (peq > 0) {
@@ -719,14 +881,19 @@ function parseGhosttyTheme(raw: string): { name: string; palette: Partial<Termin
         const h = normalizeHex(val.slice(peq + 1))
         if (idx >= 0 && idx < 16 && h) {
           out[ANSI_KEYS[idx]] = h
+          foundAny = true
         }
       }
     }
   }
-  return { name, palette: out }
+  if (!foundAny) return null
+  return finalizeParsedTheme({ name, palette: out }, 'Imported (ghostty)', customName)
 }
 
-function parseItermColorsXml(raw: string): { name: string; palette: Partial<TerminalPalette> } {
+export function parseItermColors(
+  raw: string,
+  customName?: string,
+): TerminalThemeMeta | null {
   const out: Partial<TerminalPalette> = {}
   const keyMap: Record<string, keyof TerminalPalette> = {
     'Background Color': 'background',
@@ -772,14 +939,19 @@ function parseItermColorsXml(raw: string): { name: string; palette: Partial<Term
   // Regex extraction works cleanly in both browser and non-DOM test runtimes
   const entryRe = /<key>([^<]+)<\/key>\s*<dict>([\s\S]*?)<\/dict>/gi
   let match: RegExpExecArray | null
+  let foundAny = false
   while ((match = entryRe.exec(raw)) !== null) {
     const key = match[1].trim()
     const target = keyMap[key]
     if (!target) continue
     const hex = extractRgb(match[2])
-    if (hex) out[target] = hex
+    if (hex) {
+      out[target] = hex
+      foundAny = true
+    }
   }
-  return { name: '', palette: out }
+  if (!foundAny) return null
+  return finalizeParsedTheme({ name: '', palette: out }, 'Imported (itermcolors)', customName)
 }
 
 export function importThemeText(
@@ -787,35 +959,12 @@ export function importThemeText(
   format: 'ghostty' | 'itermcolors',
   customName?: string,
 ): TerminalThemeMeta {
-  const parsed = format === 'itermcolors' ? parseItermColorsXml(raw) : parseGhosttyTheme(raw)
-  const bg = parsed.palette.background || '#10120f'
-  const appearance: 'dark' | 'light' = relativeLuminance(bg) > 0.45 ? 'light' : 'dark'
-  const base = getThemeById(appearance === 'light' ? 'merino-light' : 'merino-dark', appearance)
-  const palette: TerminalPalette = {
-    ...base.palette,
-    ...parsed.palette,
-  }
-  const name = (customName || parsed.name || `Imported (${format})`).trim()
-  const slug =
-    'custom-' +
-    name
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-|-$/g, '')
-      .slice(0, 32) +
-    '-' +
-    Date.now().toString(36).slice(-4)
-
-  const entry: TerminalThemeMeta = {
-    id: slug,
-    name,
-    appearance,
-    custom: true,
-    palette,
-  }
-
-  const existing = loadCustomThemes().filter((t) => t.id !== entry.id)
-  existing.push(entry)
-  saveCustomThemes(existing)
-  return entry
+  const parsed =
+    format === 'itermcolors'
+      ? parseItermColors(raw, customName)
+      : parseGhosttyTheme(raw, customName)
+  const entry =
+    parsed ??
+    finalizeParsedTheme({ name: '', palette: {} }, `Imported (${format})`, customName)
+  return saveCustomTheme(entry)
 }

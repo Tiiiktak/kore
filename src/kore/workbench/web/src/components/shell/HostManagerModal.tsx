@@ -8,11 +8,11 @@ import {
   Copy,
   ExternalLink,
   Globe,
+  Import,
   Loader2,
   Pause,
   Play,
   Plus,
-  QrCode,
   Radio,
   RotateCw,
   Server,
@@ -20,7 +20,8 @@ import {
   Trash2,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { QrCodeSvg } from '@/components/QrCodeSvg'
+import { CopyLine } from '@/components/CopyLine'
+import { MobileQrPairCard } from '@/components/common/MobileQrPairCard'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -31,14 +32,14 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import {
+  apiGet,
   kPortsList,
-  kRemotePair,
+  kPost,
   kTunnelClose,
   kTunnelCreate,
   kTunnelsList,
   safeHttpUrl,
   type PortInfo,
-  type RemotePairResp,
   type TunnelRecord,
 } from '@/lib/api'
 import { copyText } from '@/lib/clipboard'
@@ -48,7 +49,31 @@ import { useRosterCtx } from '@/lib/roster-context'
 import { cn } from '@/lib/utils'
 import { proxyUrl } from '@/lib/wm/web'
 
-type HostTab = 'hosts' | 'tunnels' | 'ports'
+export type HostManagerTab = 'hosts' | 'adopt' | 'tunnels' | 'ports'
+
+interface JoinInfo {
+  ok: boolean
+  server: string
+  install: string
+  command: string
+  enabled: boolean
+  clients: Array<{
+    node_ip: string
+    hostname: string
+    online: boolean
+    last_seen_s: number
+    sessions: number
+  }>
+}
+
+interface UnmanagedTmux {
+  name: string
+  cwd?: string
+  windows?: number
+  attached?: boolean
+  adoptable?: boolean
+  why?: string
+}
 
 export function HostManagerModal({
   open,
@@ -57,17 +82,24 @@ export function HostManagerModal({
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
-  initialTab?: HostTab
+  initialTab?: HostManagerTab
 }) {
   const { roster, refresh } = useRosterCtx()
   const pane = usePaneState()
-  const [tab, setTab] = useState<HostTab>(initialTab)
+  const [tab, setTab] = useState<HostManagerTab>(initialTab)
 
-  // Add-Host Wizard state
+  // Add-Host Wizard & /api/join state
   const [sshTarget, setSshTarget] = useState('')
-  const [pairResp, setPairResp] = useState<RemotePairResp | null>(null)
-  const [pairBusy, setPairBusy] = useState(false)
   const [copiedId, setCopiedId] = useState('')
+  const [joinInfo, setJoinInfo] = useState<JoinInfo | null>(null)
+  const [joinErr, setJoinErr] = useState('')
+
+  // Adopt unmanaged tmux state
+  const [adoptNodeIp, setAdoptNodeIp] = useState('')
+  const [unmanagedList, setUnmanagedList] = useState<UnmanagedTmux[]>([])
+  const [unmanagedLoading, setUnmanagedLoading] = useState(false)
+  const [unmanagedErr, setUnmanagedErr] = useState('')
+  const [adoptingName, setAdoptingName] = useState('')
 
   // Tunnels state
   const [tunnels, setTunnels] = useState<TunnelRecord[]>([])
@@ -84,6 +116,7 @@ export function HostManagerModal({
   const [ports, setPorts] = useState<PortInfo[]>([])
   const [portsLoading, setPortsLoading] = useState(false)
 
+  const prefix = roster?.prefix || 'kore-'
   const labels = roster?.labels || emptyLabels
   const nodes = useMemo(() => buildNodes(roster?.nodes || []), [roster])
   const nodeIps = useMemo(
@@ -100,8 +133,53 @@ export function HostManagerModal({
       setTab(initialTab)
       if (!tunNodeIp && selfIp) setTunNodeIp(selfIp)
       if (!portNodeIp && selfIp) setPortNodeIp(selfIp)
+      if (!adoptNodeIp && selfIp) setAdoptNodeIp(selfIp)
     }
-  }, [open, initialTab, selfIp, tunNodeIp, portNodeIp])
+  }, [open, initialTab, selfIp, tunNodeIp, portNodeIp, adoptNodeIp])
+
+  const loadJoinInfo = useCallback(async () => {
+    setJoinErr('')
+    try {
+      const d = await apiGet<JoinInfo>('/api/join')
+      setJoinInfo(d)
+    } catch (e) {
+      setJoinErr((e as Error).message)
+    }
+  }, [])
+
+  const loadUnmanaged = useCallback(async (ip: string) => {
+    if (!ip) return
+    setUnmanagedLoading(true)
+    setUnmanagedErr('')
+    setUnmanagedList([])
+    try {
+      const d = await apiGet<{ ok: boolean; sessions: UnmanagedTmux[]; error?: string }>(
+        '/api/kore/unmanaged?node_ip=' + encodeURIComponent(ip),
+      )
+      if (!d.ok) throw new Error(d.error || '读取失败')
+      setUnmanagedList(d.sessions || [])
+    } catch (e) {
+      setUnmanagedErr((e as Error).message)
+    } finally {
+      setUnmanagedLoading(false)
+    }
+  }, [])
+
+  const handleAdopt = async (name: string) => {
+    const targetIp = adoptNodeIp || selfIp
+    if (!targetIp || adoptingName) return
+    setAdoptingName(name)
+    try {
+      await kPost('adopt', { node_ip: targetIp, name })
+      toast.success('已接管 tmux 会话', { description: `${name} → ${prefix}${name}` })
+      setUnmanagedList((prev) => prev.filter((x) => x.name !== name))
+      setTimeout(refresh, 1200)
+    } catch (e) {
+      toast.error('接管失败', { description: (e as Error).message })
+    } finally {
+      setAdoptingName('')
+    }
+  }
 
   const loadTunnels = useCallback(async () => {
     setTunnelsLoading(true)
@@ -130,9 +208,11 @@ export function HostManagerModal({
 
   useEffect(() => {
     if (!open) return
+    if (tab === 'hosts') void loadJoinInfo()
+    if (tab === 'adopt') void loadUnmanaged(adoptNodeIp || selfIp)
     if (tab === 'tunnels') void loadTunnels()
     if (tab === 'ports') void loadPorts(portNodeIp || selfIp)
-  }, [open, tab, loadTunnels, loadPorts, portNodeIp, selfIp])
+  }, [open, tab, loadJoinInfo, loadUnmanaged, adoptNodeIp, loadTunnels, loadPorts, portNodeIp, selfIp])
 
   const copyCmd = (id: string, text: string) => {
     void copyText(text).then((ok) => {
@@ -164,18 +244,6 @@ export function HostManagerModal({
   const wsServerUrl = serverOrigin.replace(/^http/, 'ws')
   const sshPreviewCmd = `kore node add ssh://${sshTarget.trim() || 'user@devbox'} --reverse`
   const reverseAgentCmd = `kore client --reverse --server ${wsServerUrl} --token "<KORE_AGENT_TOKEN>"`
-
-  const generatePairQr = async () => {
-    setPairBusy(true)
-    try {
-      const res = await kRemotePair(300)
-      setPairResp(res)
-    } catch (e) {
-      toast.error('生成配对二维码失败', { description: (e as Error).message })
-    } finally {
-      setPairBusy(false)
-    }
-  }
 
   const handleCreateTunnel = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -217,6 +285,7 @@ export function HostManagerModal({
 
   const HOST_TABS = [
     { id: 'hosts', label: '主机与接入', Icon: Server },
+    { id: 'adopt', label: '接管 tmux', Icon: Import },
     { id: 'tunnels', label: '端口隧道', Icon: ArrowRightLeft },
     { id: 'ports', label: '跨节点端口', Icon: Radio },
   ] as const
@@ -379,6 +448,46 @@ export function HostManagerModal({
                 </div>
               </section>
 
+              {/* Absorbed /api/join: Quick Join Command for New Client Nodes */}
+              <section className="flex flex-col gap-2.5 rounded-[14px] border border-border/65 bg-foreground/[0.02] p-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                    <Plus className="size-3.5 shrink-0 text-[var(--claude)]" />
+                    <span>添加机器（快速接入命令）</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void loadJoinInfo()}
+                    className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
+                  >
+                    <RotateCw className="size-3" />
+                    <span>刷新</span>
+                  </button>
+                </div>
+                {joinErr ? (
+                  <div className="rounded-lg border border-[var(--bad)]/25 bg-[var(--bad)]/[0.05] px-3 py-2 text-xs text-[var(--bad)]">
+                    {joinErr}
+                  </div>
+                ) : !joinInfo ? (
+                  <div className="py-3 text-center text-xs text-muted-foreground">正在获取接入命令…</div>
+                ) : joinInfo.enabled && joinInfo.command ? (
+                  <div className="flex flex-col gap-2.5">
+                    <CopyLine
+                      label="在新机器上运行（安装并加入）"
+                      text={`${joinInfo.install} && "$HOME/.local/bin/kore" ${joinInfo.command.replace(/^kore /, '')}`}
+                    />
+                    <CopyLine label="已装过 kore？只需加入" text={joinInfo.command} />
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-2">
+                    <div className="text-muted-foreground rounded-lg border border-border/60 bg-foreground/[0.03] px-3 py-2 text-xs">
+                      服务端未配置 <span className="font-mono">KORE_AGENT_TOKEN</span>，暂时无法自动生成接入命令。
+                    </div>
+                    <CopyLine label="安装 kore" text={joinInfo.install} />
+                  </div>
+                )}
+              </section>
+
               {/* SSH Bootstrap Wizard */}
               <section className="flex flex-col gap-2.5 rounded-[14px] border border-border/65 bg-foreground/[0.02] p-3.5">
                 <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
@@ -444,38 +553,99 @@ export function HostManagerModal({
                 </div>
               </section>
 
-              {/* QR Pairing */}
-              <section className="flex flex-col items-start justify-between gap-4 rounded-[14px] border border-border/65 bg-foreground/[0.02] p-3.5 sm:flex-row sm:items-center">
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
-                    <QrCode className="size-3.5 text-[var(--info)]" />
-                    <span>移动端 / 零 VPN 扫码配对</span>
+              {/* QR Pairing (shared MobileQrPairCard) */}
+              <MobileQrPairCard variant="section" qrSize={108} />
+            </div>
+          )}
+
+          {tab === 'adopt' && (
+            <div className="flex flex-col gap-3.5">
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                将机器上未带 <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">{prefix}</code> 前缀的 tmux 会话纳入管理（仅重命名会话，不影响内部进程）。
+              </p>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="shrink-0 text-xs text-muted-foreground">目标节点</span>
+                  <select
+                    aria-label="选择扫描 tmux 的节点"
+                    value={adoptNodeIp || selfIp}
+                    onChange={(e) => {
+                      setAdoptNodeIp(e.target.value)
+                      void loadUnmanaged(e.target.value)
+                    }}
+                    className="h-8 min-w-0 max-w-full rounded-lg border border-border/75 bg-background px-2.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    {nodeIps.map((ip) => {
+                      const label = nodeName(ip, nodes, labels)
+                      return (
+                        <option key={ip} value={ip}>
+                          {label === ip ? ip : `${label} (${ip})`}
+                        </option>
+                      )
+                    })}
+                  </select>
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={unmanagedLoading}
+                  onClick={() => void loadUnmanaged(adoptNodeIp || selfIp)}
+                  className="h-7.5 rounded-full text-xs"
+                >
+                  <RotateCw className={cn('size-3', unmanagedLoading && 'animate-spin')} />
+                  <span>重新扫描</span>
+                </Button>
+              </div>
+
+              <div className="flex flex-col gap-1.5">
+                {unmanagedLoading && (
+                  <div className="rounded-[12px] border border-dashed border-border/70 py-8 text-center text-xs text-muted-foreground">
+                    正在扫描未纳管 tmux 会话…
                   </div>
-                  <p className="mt-1 text-[11.5px] leading-relaxed text-muted-foreground">
-                    生成 5 分钟一次性安全配对码与二维码，手机/平板扫码即可直连当前工作台。
-                  </p>
-                  <div className="mt-2.5 flex items-center gap-2">
+                )}
+                {unmanagedErr && (
+                  <div className="rounded-[12px] border border-[var(--bad)]/25 bg-[var(--bad)]/[0.05] px-3.5 py-4 text-center text-xs text-[var(--bad)]">
+                    {unmanagedErr}
+                  </div>
+                )}
+                {!unmanagedLoading && !unmanagedErr && unmanagedList.length === 0 && (
+                  <div className="rounded-[12px] border border-dashed border-border/70 py-8 text-center text-xs text-muted-foreground">
+                    这台机器上没有未纳管的 tmux 会话
+                  </div>
+                )}
+                {unmanagedList.map((u) => (
+                  <div
+                    key={u.name}
+                    className="flex min-w-0 items-center gap-3 overflow-hidden rounded-[12px] border border-border/65 bg-card/70 px-3.5 py-2.5 transition-colors hover:bg-foreground/[0.04]"
+                  >
+                    <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-foreground/[0.05] text-muted-foreground">
+                      <Terminal className="size-3.5" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate font-mono text-[13px] font-medium text-foreground">
+                        {u.name}
+                      </div>
+                      <div className="mt-0.5 truncate text-[11px] text-muted-foreground">
+                        {[u.windows ? `${u.windows} 窗口` : '', u.attached ? '已连接' : '', u.cwd]
+                          .filter(Boolean)
+                          .join(' · ')}
+                        {u.adoptable === false && u.why ? ` · ${u.why}` : ''}
+                      </div>
+                    </div>
                     <Button
                       size="sm"
                       variant="outline"
-                      disabled={pairBusy}
-                      onClick={() => void generatePairQr()}
-                      className="h-7.5 rounded-full text-xs"
+                      disabled={Boolean(adoptingName) || u.adoptable === false}
+                      title={u.adoptable === false ? u.why : undefined}
+                      onClick={() => void handleAdopt(u.name)}
+                      className="h-7 shrink-0 rounded-full text-xs"
                     >
-                      {pairBusy ? <Loader2 className="size-3 animate-spin" /> : <QrCode className="size-3" />}
-                      <span>{pairResp ? '重新生成配对码' : '生成配对二维码'}</span>
+                      {adoptingName === u.name ? '接管中…' : '接管'}
                     </Button>
-                    {pairResp?.code && (
-                      <span className="rounded-md bg-foreground/[0.08] px-2 py-0.5 font-mono text-xs font-semibold tracking-widest">
-                        {pairResp.code}
-                      </span>
-                    )}
                   </div>
-                </div>
-                {pairResp && (
-                  <QrCodeSvg value={pairResp.pair_url || pairResp.lan_pair_url} size={108} className="shrink-0 rounded-lg" />
-                )}
-              </section>
+                ))}
+              </div>
             </div>
           )}
 

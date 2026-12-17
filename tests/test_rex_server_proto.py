@@ -777,12 +777,13 @@ class TestRexServerProto(unittest.TestCase):
         self.assertTrue(os.path.isfile(up_res["remote_path"]))
 
         # 4) Undo-close soft-close & restore
+        local_ip_uc = self.srv.state_mod.bridge()._local_node_ip()
         st_uc, uc, _ = self._http("POST", "/api/kore/undo-close", {
             "action": "close",
-            "node_ip": "10.0.0.1",
+            "node_ip": local_ip_uc,
             "name": "kore-tmp",
             "undoable_for_secs": 9999,
-            "confirm": "undo-close:10.0.0.1:kore-tmp",
+            "confirm": f"undo-close:{local_ip_uc}:kore-tmp",
         })
         self.assertEqual(st_uc, 200)
         self.assertEqual(uc["entry"]["undoable_for_secs"], 600)  # clamped to 600s hard cap!
@@ -1777,6 +1778,357 @@ class TestRexServerProto(unittest.TestCase):
         self.assertTrue(pty_w[0]["bracketed_paste"])
         self.assertTrue(pty_w[0]["submit"])
         self.assertEqual(base64.b64decode(pty_w[0]["data_b64"]), b"line1\nline2")
+
+    # ---- Deep audit P0/P1/P2 regression tests (EventStore, WS Gateway, koreops, kore-agent) ----
+
+    def test_audit_event_store_backup_releases_lock_and_shards_gpfs(self) -> None:
+        from kore.chat.event_store import EventStore, _machine_id, _sharded_backup_path
+
+        with tempfile.TemporaryDirectory() as td:
+            local_dir = os.path.join(td, "local_ssd")
+            gpfs_dir = os.path.join(td, "gpfs_home")
+            os.makedirs(local_dir, exist_ok=True)
+            os.makedirs(gpfs_dir, exist_ok=True)
+            mounts_file = os.path.join(td, "mounts")
+            with open(mounts_file, "w", encoding="utf-8") as fh:
+                fh.write("/dev/nvme0n1 / ext4 rw 0 0\n")
+                fh.write(f"gpfs0 {os.path.realpath(gpfs_dir)} gpfs rw 0 0\n")
+
+            local_db = os.path.join(local_dir, "events.db")
+            gpfs_bak = os.path.join(gpfs_dir, "events.db.bak")
+            store = EventStore(local_db, backup_path=gpfs_bak, mounts_path=mounts_file)
+            try:
+                store.ingest_batch(
+                    "10.0.0.1", "kore-es1",
+                    [{"id": "e-1", "type": "user_message", "ts": 1.0, "text": "hello"}],
+                )
+                lock_was_free = False
+                orig_qc = __import__("kore.chat.event_store", fromlist=["_quick_check_db"])._quick_check_db
+
+                def check_lock_free(p: str) -> bool:
+                    nonlocal lock_was_free
+                    # Acquire _lock from another thread: must succeed immediately because backup_to released it!
+                    acquired = threading.Event()
+                    def _try_lock() -> None:
+                        if store._lock.acquire(blocking=False):
+                            store._lock.release()
+                            acquired.set()
+                    t = threading.Thread(target=_try_lock)
+                    t.start()
+                    t.join(timeout=1.0)
+                    lock_was_free = acquired.is_set()
+                    return orig_qc(p)
+
+                with mock.patch("kore.chat.event_store._quick_check_db", side_effect=check_lock_free):
+                    self.assertTrue(store.backup_to(gpfs_bak))
+                self.assertTrue(lock_was_free, "backup_to MUST release self._lock before _quick_check_db and target copy")
+
+                sharded = _sharded_backup_path(gpfs_bak, mounts_path=mounts_file)
+                self.assertIn(_machine_id(), os.path.basename(sharded))
+                self.assertTrue(os.path.isfile(sharded))
+                self.assertFalse(os.path.exists(gpfs_bak))
+            finally:
+                store.close()
+
+            # Wipe local DB and verify auto-restore picks up the machine-ID sharded backup
+            for suf in ("", "-wal", "-shm"):
+                if os.path.exists(local_db + suf):
+                    os.unlink(local_db + suf)
+            restored = EventStore(local_db, backup_path=gpfs_bak, mounts_path=mounts_file)
+            try:
+                self.assertTrue(restored.restored_from_backup)
+                self.assertEqual(len(restored.read_events("10.0.0.1", "kore-es1")["events"]), 1)
+            finally:
+                restored.close()
+
+    def test_audit_undo_close_policy_ws_confirm_and_own_block_policy(self) -> None:
+        self_ip = self.srv.state_mod.bridge()._local_node_ip()
+        # 1) soft_close validates koreops policy (refuses protected_sessions / deny_nodes -> 403)
+        base_pol = self.srv.koreops.policy()
+        deny_pol = {**base_pol, "protected_sessions": ["kore-prot"], "deny_nodes": ["10.9.9.9"]}
+        with mock.patch.object(self.srv.koreops, "policy", return_value=deny_pol):
+            st_p, body_p, _ = self._http("POST", "/api/kore/undo-close", {
+                "action": "close", "node_ip": self_ip, "name": "kore-prot",
+                "undoable_for_secs": 30, "confirm": f"undo-close:{self_ip}:kore-prot",
+            })
+            self.assertEqual(st_p, 403)
+            self.assertIn("refused", body_p)
+
+            # Malformed undoable_for_secs handled cleanly via _qint (not 500)
+            st_bad, body_bad, _ = self._http("POST", "/api/kore/undo-close", {
+                "action": "close", "node_ip": self_ip, "name": "kore-ok",
+                "undoable_for_secs": "not-an-int", "confirm": f"undo-close:{self_ip}:kore-ok",
+            })
+            self.assertEqual(st_bad, 200)
+            self.assertEqual(body_bad["entry"]["undoable_for_secs"], 60)
+            self.srv.UNDO_MANAGER.restore(body_bad["entry"]["undo_id"])
+
+        # 2) WS undo_close unconditionally requires confirm even when undoable_for_secs == 60
+        ws = _TestWsClient("127.0.0.1", self.port, f"/ws?token={self.srv.TOKEN}")
+        try:
+            _h = ws.recv_json()
+            ws.send_json({
+                "t": "undo_close", "action": "close",
+                "node_ip": self_ip, "name": "kore-noconf", "undoable_for_secs": 60,
+            })
+            err_m = ws.recv_json()
+            self.assertEqual(err_m["t"], "err")
+            self.assertIn("confirm", err_m["error"])
+
+            # 3) WS own_block enforces koreops.policy() before forwarding pty_own_block
+            no_resize_pol = {**base_pol, "verbs": {**base_pol["verbs"], "resize": False}}
+            br = self.srv.state_mod.bridge()
+            with mock.patch.object(self.srv.koreops, "policy", return_value=no_resize_pol), \
+                 mock.patch.object(br, "node_runtime_call") as m_rt:
+                ws.send_json({
+                    "t": "own_block", "node_ip": "10.0.0.8", "name": "kore-blk",
+                    "action": "take", "cols": 100, "rows": 30,
+                })
+                err_o = ws.recv_json()
+                self.assertEqual(err_o["t"], "err")
+                self.assertIn("resize", err_o["error"])
+                m_rt.assert_not_called()
+
+            # 4) WS close code sanitization: never echo reserved 1005/1006/1015
+            ws.send_close(1006)
+            op_c, pl_c = ws.recv_frame(timeout=2.0)
+            self.assertEqual(op_c, 0x8)
+            echoed_code = struct.unpack("!H", pl_c[:2])[0]
+            self.assertEqual(echoed_code, 1000)
+        finally:
+            ws.close()
+
+    def test_audit_term_resume_buffer_dedups_authoritative_seq(self) -> None:
+        buf = self.srv._TermResumeBuffer(max_bytes=65536)
+        # K=5 concurrent viewers recording authoritative seq=42 MUST NOT duplicate or inflate head_seq
+        for _ in range(5):
+            eff = buf.append(42, b"authoritative-chunk")
+            self.assertEqual(eff, 42)
+        self.assertEqual(buf.head_seq, 42)
+        self.assertEqual(len(buf.chunks), 1)
+        # Non-authoritative seq=0 still appends monotonically
+        self.assertEqual(buf.append(0, b"tmux-1"), 43)
+        self.assertEqual(buf.append(0, b"tmux-2"), 44)
+        self.assertEqual(len(buf.chunks), 3)
+
+    def test_audit_dedup_split_upload_policy_titles_agents_and_reverse_seq_gap(self) -> None:
+        kops = self.srv.koreops
+        self_ip = self.srv.state_mod.bridge()._local_node_ip()
+
+        # 1) Split dedup: rate-limit refusal MUST NOT poison client_seq
+        cid = f"cli-dedup-{secrets.token_hex(4)}"
+        with mock.patch.object(kops, "_input_rate_ok", return_value=(False, 9999)), \
+             mock.patch.object(kops, "_audit_input"):
+            with self.assertRaises(kops.KoreOpsError):
+                kops.input_keys(self_ip, "kore-dedup1", hex_keys="61", client_id=cid, client_seq=11, who="t")
+        self.assertFalse(kops._dedup_is_seen(cid, f"{self_ip}/kore-dedup1", 11))
+        # Now rate-limit passes & write succeeds -> records client_seq=11 -> second call dedups!
+        with mock.patch.object(kops, "_input_rate_ok", return_value=(True, 0)), \
+             mock.patch.object(kops, "_agent_call", return_value={"ok": True, "sent_bytes": 1}) as m_call, \
+             mock.patch.object(kops, "_audit_input"):
+            r1 = kops.input_keys(self_ip, "kore-dedup1", hex_keys="61", client_id=cid, client_seq=11, who="t")
+            r2 = kops.input_keys(self_ip, "kore-dedup1", hex_keys="61", client_id=cid, client_seq=11, who="t")
+        self.assertFalse(r1.get("dedup", False))
+        self.assertTrue(r2.get("dedup", False))
+        m_call.assert_called_once()
+
+        # 2) Upload node-write policy enforcement + eff_cwd="/tmp" forwarding + prune on stop
+        base_pol = kops.policy()
+        with mock.patch.object(kops, "policy", return_value={**base_pol, "deny_nodes": ["10.8.8.8"]}):
+            st_dn, b_dn, _ = self._http("POST", "/api/kore/upload", {
+                "node_ip": "10.8.8.8", "name": "kore-u", "cwd": "/tmp",
+                "filename": "a.txt", "data_b64": base64.b64encode(b"hi").decode("ascii"),
+            })
+            self.assertEqual(st_dn, 403)
+            self.assertIn("refused", b_dn)
+            st_badip, _, _ = self._http("POST", "/api/kore/upload", {
+                "node_ip": "not-an-ip", "name": "kore-u", "cwd": "/tmp",
+                "filename": "a.txt", "data_b64": base64.b64encode(b"hi").decode("ascii"),
+            })
+            self.assertEqual(st_badip, 403)
+
+        rev_calls: list[dict] = []
+        fake_hub = mock.Mock()
+        fake_hub.has_node.side_effect = lambda ip: ip == "10.7.7.7"
+        def _fake_rpc(_ip, op, payload, timeout=30.0):
+            rev_calls.append(payload)
+            return {"ok": True, "remote_path": os.path.join(payload["cwd"], payload["filename"])}
+        fake_hub.rpc.side_effect = _fake_rpc
+        with mock.patch.object(self.srv, "_get_reverse_hub", return_value=fake_hub):
+            st_rcwd, b_rcwd, _ = self._http("POST", "/api/kore/upload", {
+                "node_ip": "10.7.7.7", "name": "kore-u", "cwd": "",
+                "filename": "b.txt", "data_b64": base64.b64encode(b"ok").decode("ascii"),
+            })
+        self.assertEqual(st_rcwd, 200)
+        self.assertEqual(rev_calls[0]["cwd"], "/tmp")
+        self.assertIn("10.7.7.7/kore-u", self.srv._UPLOAD_USAGE)
+        self.srv._prune_upload_usage("10.7.7.7/kore-u", "kore-u")
+        self.assertNotIn("10.7.7.7/kore-u", self.srv._UPLOAD_USAGE)
+
+        # 3) Session titles strict user > llm hierarchy & icon-only POST /api/labels preserves titles
+        skey_t = f"{self_ip}/kore-t-hier"
+        st_u, bu, _ = self._http("POST", "/api/kore/session/title", {
+            "session_key": skey_t, "title": "User Wins", "source": "user",
+        })
+        self.assertEqual(st_u, 200)
+        self.assertEqual(bu["title"], "User Wins")
+        st_l, bl, _ = self._http("POST", "/api/kore/session/title", {
+            "session_key": skey_t, "title": "LLM Subtitle", "source": "llm",
+        })
+        self.assertEqual(st_l, 200)
+        self.assertEqual(bl["title"], "User Wins")
+        self.assertEqual(bl["title_source"], "user")
+        # Icon-only POST /api/labels MUST NOT wipe session_titles.json
+        st_ic, _, _ = self._http("POST", "/api/labels", {
+            "kind": "session", "key": skey_t, "name": "", "icon": "rocket",
+        })
+        self.assertEqual(st_ic, 200)
+        self.assertEqual(self.srv._session_titles_load()[skey_t]["title"], "User Wins")
+        # Clearing user title falls back to preserved LLM title
+        st_cu, bcu, _ = self._http("POST", "/api/kore/session/title", {
+            "session_key": skey_t, "title": "", "source": "user",
+        })
+        self.assertEqual(st_cu, 200)
+        self.assertEqual(bcu["title"], "LLM Subtitle")
+        self.assertEqual(bcu["title_source"], "llm")
+
+        # 4) agents/register persists server_id and skips roster broadcast on identical 15s heartbeats
+        with tempfile.TemporaryDirectory() as td_ag, \
+             mock.patch.object(self.srv, "KORE_AGENTS_FILE", os.path.join(td_ag, "agents.json")), \
+             mock.patch.object(self.srv, "_probe_agent", return_value=(True, "")), \
+             mock.patch.object(self.srv, "_trigger_roster_broadcast") as m_bcast:
+            hdrs_ag = {"Authorization": f"Bearer {self.srv.KORE_AGENT_TOKEN}"}
+            reg_body = {
+                "node_ip": "10.6.6.6", "agent_url": "http://10.6.6.6:8199",
+                "sessions": ["kore-a"], "pid": 1234, "started_at": 100.0,
+                "hostname": "w6", "server_id": "srv_deadbeef1234",
+            }
+            st1, b1, _ = self._http("POST", "/api/agents/register", reg_body, headers=hdrs_ag, auth=False)
+            self.assertEqual(st1, 200)
+            self.assertEqual(b1["record"]["server_id"], "srv_deadbeef1234")
+            self.assertEqual(m_bcast.call_count, 1)
+            # Identical heartbeat -> NO broadcast
+            st2, _, _ = self._http("POST", "/api/agents/register", reg_body, headers=hdrs_ag, auth=False)
+            self.assertEqual(st2, 200)
+            self.assertEqual(m_bcast.call_count, 1)
+            # Sessions changed -> broadcast fires
+            st3, _, _ = self._http("POST", "/api/agents/register", {**reg_body, "sessions": ["kore-a", "kore-b"]}, headers=hdrs_ag, auth=False)
+            self.assertEqual(st3, 200)
+            self.assertEqual(m_bcast.call_count, 2)
+
+        # 5) _internal_reverse_agent maps both q and legacy s seq_gap cleanly to 'q base:req'
+        def _fake_gap_tap(_ip, _sess, since_seq=0, window=None, pane=None, stop_ev=None):
+            yield ("q", 0, json.dumps({"base_seq": 50, "requested_seq": 10}))
+            yield ("s", 0, json.dumps({"base_seq": 60, "requested_seq": 12}))
+            yield ("e", 0, "done")
+
+        gap_hub = mock.Mock()
+        gap_hub.has_node.side_effect = lambda ip: ip == "10.6.6.7"
+        gap_hub.open_tap.side_effect = _fake_gap_tap
+        with mock.patch.object(self.srv, "_get_reverse_hub", return_value=gap_hub):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            try:
+                conn.request(
+                    "GET", "/_internal/reverse-agent/10.6.6.7/tap?session=kore-g&since_seq=10",
+                    headers={"Authorization": f"Bearer {self.srv.KORE_AGENT_TOKEN}"},
+                )
+                resp = conn.getresponse()
+                txt = resp.read().decode("utf-8")
+            finally:
+                conn.close()
+        self.assertIn("q 50:10\n", txt)
+        self.assertIn("q 60:12\n", txt)
+        self.assertNotIn("\ns {", txt)
+
+        # 6) POST /api/kore/start whitelists service_tier
+        captured_start: list[dict] = []
+        def _fake_start(verb, nip, nm, **kw):
+            captured_start.append(kw)
+            return {"ok": True, "id": "j-st", "node_ip": nip, "name": kops.full_name(nm)}
+        with mock.patch.object(kops, "submit", side_effect=_fake_start):
+            st_sv, _, _ = self._http("POST", "/api/kore/start", {
+                "node_ip": self_ip, "name": "kore-tier", "cwd": "~",
+                "service_tier": "priority", "confirm": f"start:{self_ip}:kore-tier",
+            })
+        self.assertEqual(st_sv, 202)
+        self.assertEqual(captured_start[0].get("service_tier"), "priority")
+
+    def test_audit_koreops_and_kore_agent_hardening(self) -> None:
+        kops = self.srv.koreops
+        br = self.srv.state_mod.bridge()
+        self_ip = br._local_node_ip()
+
+        # 1) _get_entity_registry uses canonical default_entity_registry_path()
+        from kore.backends.native_pty import default_entity_registry_path
+        reg = kops._get_entity_registry()
+        self.assertEqual(getattr(reg, "path", ""), default_entity_registry_path())
+
+        # 2) read_audit tail-seeks large file accurately
+        with tempfile.TemporaryDirectory() as td:
+            alog = os.path.join(td, "audit.jsonl")
+            with open(alog, "w", encoding="utf-8") as fh:
+                for i in range(500):
+                    fh.write(json.dumps({"i": i, "pad": "x" * 60}) + "\n")
+            with mock.patch.object(kops, "AUDIT_LOG", alog):
+                tail = kops.read_audit(limit=3)
+            self.assertEqual([r["i"] for r in tail], [497, 498, 499])
+
+        # 3) _chat_write_exec routes set_model, compact, steer(interrupt=True) to native-pty
+        rt_calls: list[tuple[str, dict]] = []
+        def _fake_rt(_br, _ip, op, payload, timeout=10):
+            rt_calls.append((op, payload))
+            if op == "list_extra_sessions":
+                return {"structured": [], "native_pty": [{"name": "kore-npty"}]}
+            return {"ok": True, "sent_bytes": 8}
+
+        with mock.patch.object(kops, "_runtime_call", side_effect=_fake_rt):
+            r_sm = kops._chat_write_exec(br, self_ip, "kore-npty", {"op": "set_model", "model": "opus"})
+            r_cp = kops._chat_write_exec(br, self_ip, "kore-npty", {"op": "compact", "instructions": "focus"})
+            r_st = kops._chat_write_exec(br, self_ip, "kore-npty", {"op": "steer", "text": "stop now", "interrupt": True})
+        self.assertEqual(r_sm["runtime"], "native-pty")
+        self.assertEqual(r_cp["runtime"], "native-pty")
+        self.assertEqual(r_st["runtime"], "native-pty")
+        writes = [base64.b64decode(p["data_b64"]) for op, p in rt_calls if op == "pty_write"]
+        self.assertEqual(writes, [b"/model opus", b"/compact focus", b"\x1bstop now"])
+
+        # 4) resize_window preserves owner through _validate
+        seen_clean: list[dict] = []
+        with mock.patch.object(kops, "_agent_call", side_effect=lambda v, ip, nm, clean: (seen_clean.append(clean) or {"ok": True, "cols": 100, "rows": 30})), \
+             mock.patch.object(kops, "_audit_input"):
+            kops.resize_window(self_ip, "kore-rz", cols=100, rows=30, auto=True, owner="cli-own-1", who="t")
+        self.assertEqual(seen_clean[0].get("owner"), "cli-own-1")
+        self.assertTrue(seen_clean[0].get("auto"))
+
+        # 5) kore-agent.py checks: Handler.timeout, PaneTap.close, flock duplicate refusal, _exec killpg, seq_gap -> 'q'
+        agent = kops.agent_mod()
+        self.assertEqual(agent.Handler.timeout, 75.0)
+        with tempfile.TemporaryDirectory() as td:
+            lpath = os.path.join(td, "agent.lock")
+            fh1 = agent._acquire_agent_lock(lpath)
+            self.assertIsNotNone(fh1)
+            try:
+                fh2 = agent._acquire_agent_lock(lpath)
+                self.assertIsNone(fh2, "second agent must be refused while agent.lock is held")
+            finally:
+                fh1.close()
+
+        # _exec timeout returns rc=124 and kills process group
+        res_to = agent._exec("sleep 30", timeout=1)
+        self.assertEqual(res_to["rc"], 124)
+
+        # _reverse_tap_dispatch emits seq_gap as kind='q'
+        emitted_rev: list[tuple] = []
+        class _FakeTap:
+            def start(self):
+                return {"ok": True, "cols": 80, "rows": 24, "seq_gap": {"base_seq": 5, "requested_seq": 1}}
+            def pull(self, _w):
+                return {"dead": "done"}
+            def close(self):
+                return True
+        stop_rev = threading.Event()
+        with mock.patch.object(agent, "PaneTap", return_value=_FakeTap()):
+            agent._reverse_tap_dispatch("s1", {"session": "kore-g1", "since_seq": 1}, lambda k, s, p: (emitted_rev.append((k, s, p)) or True), stop_rev)
+        self.assertEqual(emitted_rev[0][0], "q")
 
 
 if __name__ == "__main__":

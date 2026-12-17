@@ -42,11 +42,14 @@ import {
 } from './binary-wire'
 import {
   copySheenGet,
+  cursorBlinkGet,
   cursorRoundedGet,
   cursorShaderGet,
+  cursorStyleGet,
   cursorThicknessGet,
   fontGet,
   forceThemePaletteGet,
+  lineHeightGet,
   minContrastGet,
   mouseModeGet,
   osc52ReadPolicyGet,
@@ -55,6 +58,9 @@ import {
   osc52WritePolicySet,
   predictiveEchoGet,
   rendererGet,
+  resolveTermFontFamily,
+  scrollbackGet,
+  subscribeTermSettings,
   themeIdGet,
   wantsWebgl,
   type CursorShaderMode,
@@ -80,6 +86,8 @@ import {
 import {
   applyMobileDisplayPresentation,
   clampMobileFontSize,
+  getMobileDisplayModeSnapshot,
+  getMobileKeyboardPrefsSnapshot,
   isCoarseTouchDevice,
   isMobileTerminalEnv,
   loadMobileDisplayMode,
@@ -87,8 +95,10 @@ import {
   saveMobileDisplayMode,
   saveMobileKeyboardPrefs,
   shouldClaimPtyOwnershipOnMobile,
+  subscribeMobilePrefs,
   type MobileDisplayMode,
   type MobileKeyboardPrefs,
+  type ModifierState,
   type TerminalMobileHandle,
   type TerminalMobileState,
 } from './mobile-display'
@@ -195,6 +205,7 @@ export interface CopyBlockOverlay {
 
 export interface KoreTerminalOptions {
   mobile?: boolean
+  visible?: boolean
   onWaitingState?: (state: WaitingState | null) => void
   onQueuedCount?: (chars: number) => void
   onCopyModeChange?: (state: CopyModeState) => void
@@ -214,11 +225,13 @@ export interface KoreTerminal {
   fit(): void
   reload(): void
   setVisible(visible: boolean): void
+  setMobile(mobile: boolean): void
   setWritable(writable: boolean): void
   setFont(px: number): void
   applyRenderer(): void
   applyMouseMode(): void
   applyTheme(): void
+  applySettings(): void
   send(data: string): void
   insertText(data: string): boolean
   setCtrl(on: boolean): void
@@ -352,15 +365,26 @@ if (typeof window !== 'undefined') {
   })
 }
 
+let broadcastingSettings = false
+
 export function broadcastTerminalSettings() {
-  syncTermCssVarsFromTheme(themeIdGet(), getResolvedTheme(), minContrastGet())
-  for (const t of registry) {
-    t.setFont(fontGet())
-    t.applyRenderer()
-    t.applyMouseMode()
-    t.applyTheme()
+  if (broadcastingSettings) return
+  broadcastingSettings = true
+  try {
+    syncTermCssVarsFromTheme(themeIdGet(), getResolvedTheme(), minContrastGet())
+    for (const t of registry) {
+      t.applySettings()
+    }
+  } finally {
+    broadcastingSettings = false
   }
 }
+
+// Single reactive source of truth: any setter in `lib/term/settings.ts` automatically pushes live
+// to every mounted terminal instance without needing any bridge adapter.
+subscribeTermSettings(() => {
+  broadcastTerminalSettings()
+})
 
 // Unicode wcwidth helper for safe canonical predictive echo column tracking (CJK / combining chars)
 function charDisplayWidth(cp: number): number {
@@ -655,15 +679,22 @@ export function createKoreTerminal(
   let resizeDebounceTimer: ReturnType<typeof setTimeout> | 0 = 0
   let retryEnableTimer: ReturnType<typeof setTimeout> | 0 = 0
   let bracketedSubmitTimer: ReturnType<typeof setTimeout> | 0 = 0
-  let visible = true
-  let renderingPaused = false
+  // P2-1: Honor initial `opts.visible` so hidden tabs NEVER mount WebGL2 or burn LRU slots on mount!
+  let visible = opts.visible !== false
+  let renderingPaused = !visible
   let pausedForHidden = false
   let pausedRenderChunks: Uint8Array[] = []
   let pausedRenderBytes = 0
   let lastUserInputEventAt = 0
 
-  // Mobile display sync, keyboard geometry, selection mode & prefs state
-  const isMobileActive = () => isMobileTerminalEnv(opts.mobile)
+  // P1-1: Monotonic subscription generation & FIFO queue while async zlib snapshot decode is pending
+  let subGen = 0
+  let inflightSnapshotGen: number | null = null
+  let inflightSnapshotQueue: DecodedBinaryFrame[] = []
+
+  // P0-4: Mutable mobile prop updated live via `engine.setMobile(nextMobile)`
+  let mobileFlag: boolean | undefined = opts.mobile
+  const isMobileActive = () => isMobileTerminalEnv(mobileFlag)
   let mobileDisplayMode: MobileDisplayMode = isMobileActive() ? loadMobileDisplayMode('pan') : 'fit'
   let mobileSelectionMode = false
   let mobileKeyboardOpen = false
@@ -762,13 +793,14 @@ export function createKoreTerminal(
     convertEol: false,
     rescaleOverlappingGlyphs: true,
     cursorBlink: false,
-    cursorStyle: 'block',
+    cursorStyle: cursorStyleGet(),
     cursorWidth: Math.max(1, Math.round(cursorThicknessGet())),
     cursorInactiveStyle: 'outline',
     disableStdin: true,
-    scrollback: 10000,
+    scrollback: scrollbackGet(),
     fontSize: fontGet(),
-    fontFamily: '"JetBrains Mono", Monaco, Menlo, "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace',
+    fontFamily: resolveTermFontFamily(),
+    lineHeight: lineHeightGet(),
     fontWeight: 400,
     fontWeightBold: 600,
     macOptionClickForcesSelection: true,
@@ -785,6 +817,37 @@ export function createKoreTerminal(
     term.options.theme = computeTheme()
     syncViewportTransparency()
     emitCursorMetric(true)
+  })
+
+  // Bidirectional live sync when mobile display mode or keyboard prefs are updated from Settings
+  const unsubMobilePrefs = subscribeMobilePrefs(() => {
+    if (disposed) return
+    let dirty = false
+    const nextPrefs = getMobileKeyboardPrefsSnapshot()
+    if (
+      nextPrefs.openKeyboardManually !== mobileKeyboardPrefs.openKeyboardManually ||
+      nextPrefs.autocorrect !== mobileKeyboardPrefs.autocorrect ||
+      nextPrefs.keepKeyboardOpen !== mobileKeyboardPrefs.keepKeyboardOpen
+    ) {
+      mobileKeyboardPrefs = { ...nextPrefs }
+      imeBridge?.applyAttributes()
+      dirty = true
+    }
+    if (isMobileActive()) {
+      const nextMode = getMobileDisplayModeSnapshot()
+      if (nextMode !== mobileDisplayMode) {
+        const wasFit = mobileDisplayMode === 'fit'
+        mobileDisplayMode = nextMode
+        if (wasFit && nextMode !== 'fit' && borrowed) {
+          release()
+        }
+        setGeom(localGeom())
+        if (nextMode === 'fit') fitGeom()
+        ensureCursorInHostView(true)
+        dirty = true
+      }
+    }
+    if (dirty) notifyMobileState()
   })
 
   const selDisp = term.onSelectionChange(() => {
@@ -807,15 +870,21 @@ export function createKoreTerminal(
     const hostRect = host.getBoundingClientRect()
     const screenRect = screen.getBoundingClientRect()
     if (screenRect.width <= 0 || screenRect.height <= 0) return null
+    const xtermEl = host.querySelector('.xterm') as HTMLElement | null
+    const isTransformed = Boolean(
+      xtermEl && xtermEl.style.transform && xtermEl.style.transform !== 'none',
+    )
     const cssCell = (term as any)._core?._renderService?.dimensions?.css?.cell as
       | { width?: number; height?: number }
       | undefined
+    // P2-2: When `.xterm` has a CSS scale transform (mobile `zoom` / scaled `pan`),
+    // derive exact visual cell dimensions from `screenRect.width / cols` and `screenRect.height / rows`.
     const cellW =
-      cssCell && typeof cssCell.width === 'number' && cssCell.width > 0
+      !isTransformed && cssCell && typeof cssCell.width === 'number' && cssCell.width > 0
         ? cssCell.width
         : screenRect.width / term.cols
     const cellH =
-      cssCell && typeof cssCell.height === 'number' && cssCell.height > 0
+      !isTransformed && cssCell && typeof cssCell.height === 'number' && cssCell.height > 0
         ? cssCell.height
         : screenRect.height / term.rows
     cachedCellMetrics = {
@@ -1086,6 +1155,10 @@ export function createKoreTerminal(
     const remoteRows = far?.rows ?? term.rows
     const altScreen =
       term.buffer.active.type === 'alternate' || (modeBits & SNAPSHOT_MODE_ALT_SCREEN) !== 0
+    const modifiers = imeBridge
+      ? imeBridge.getModifiers()
+      : { ctrl: (ctrlArmed ? 'armed' : 'off') as ModifierState, alt: 'off' as ModifierState }
+    const directKeyboardActive = imeBridge ? imeBridge.isDirectKeyboardActive() : false
     const prev = mobileStateSnapshot
     if (
       prev &&
@@ -1098,7 +1171,10 @@ export function createKoreTerminal(
       prev.bracketedPaste === bracketedPasteActive &&
       prev.keyboardPrefs.openKeyboardManually === mobileKeyboardPrefs.openKeyboardManually &&
       prev.keyboardPrefs.autocorrect === mobileKeyboardPrefs.autocorrect &&
-      prev.keyboardPrefs.keepKeyboardOpen === mobileKeyboardPrefs.keepKeyboardOpen
+      prev.keyboardPrefs.keepKeyboardOpen === mobileKeyboardPrefs.keepKeyboardOpen &&
+      prev.modifiers.ctrl === modifiers.ctrl &&
+      prev.modifiers.alt === modifiers.alt &&
+      prev.directKeyboardActive === directKeyboardActive
     ) {
       return prev
     }
@@ -1111,6 +1187,8 @@ export function createKoreTerminal(
       altScreen,
       bracketedPaste: bracketedPasteActive,
       keyboardPrefs: { ...mobileKeyboardPrefs },
+      modifiers,
+      directKeyboardActive,
     }
     return mobileStateSnapshot
   }
@@ -1133,6 +1211,42 @@ export function createKoreTerminal(
     applyMobileDisplayPresentation(host, mobileDisplayMode, {
       active: isMobileActive(),
     })
+  }
+
+  // P0-2: Keep active cursor row visible inside `host` whenever vertical overflow is active
+  // (e.g. mobile `pan` mode with 50-row desktop session or `fit`+keyboard frozen-rows mode).
+  let ensureCursorRaf = 0
+  function ensureCursorInHostView(force = false) {
+    if (disposed || !isMobileActive() || mobileSelectionMode) return
+    const run = () => {
+      ensureCursorRaf = 0
+      if (disposed || !isMobileActive() || mobileSelectionMode) return
+      const maxTop = host.scrollHeight - host.clientHeight
+      if (maxTop <= 2) return
+      const buf = term.buffer.active
+      // Never yank user back to bottom if they intentionally scrolled up in normal scrollback
+      if (!force && buf.type === 'normal' && buf.viewportY < buf.baseY) return
+      const metrics = refreshCellMetrics()
+      if (!metrics) return
+      const relY = buf.baseY + buf.cursorY - buf.viewportY
+      if (relY < 0 || relY >= term.rows) return
+      const cursorTop = host.scrollTop + metrics.offsetY + relY * metrics.cellH
+      const cursorBottom = cursorTop + metrics.cellH
+      const pad = Math.max(8, Math.round(metrics.cellH * 0.5))
+      if (cursorBottom + pad > host.scrollTop + host.clientHeight) {
+        host.scrollTop = Math.min(maxTop, cursorBottom + pad - host.clientHeight)
+      } else if (cursorTop - pad < host.scrollTop) {
+        host.scrollTop = Math.max(0, cursorTop - pad)
+      }
+    }
+    if (force) {
+      run()
+      if (!ensureCursorRaf) {
+        ensureCursorRaf = requestAnimationFrame(run)
+      }
+    } else if (!ensureCursorRaf) {
+      ensureCursorRaf = requestAnimationFrame(run)
+    }
   }
 
   const isOwnerCandidate = () => {
@@ -1186,7 +1300,11 @@ export function createKoreTerminal(
     }
     if (isMobileActive()) {
       applyMobilePresentation()
+      if (resized || mobileKeyboardOpen) {
+        ensureCursorInHostView(false)
+      }
     } else {
+      applyMobileDisplayPresentation(host, 'fit', { active: false })
       const box = boxDims()
       const wantScroll = !!box && (g.cols > box.cols || g.rows > box.rows)
       if (wantScroll !== host.classList.contains('scroll')) {
@@ -1274,16 +1392,20 @@ export function createKoreTerminal(
   function flushCoalescedFrame(frameBytes: Uint8Array, meta: SyncFrameMeta) {
     if (disposed || frameBytes.byteLength === 0) return
     reconcilePredictedEcho()
+    const onDone = () => {
+      emitCursorMetric()
+      if (isMobileActive()) ensureCursorInHostView(false)
+    }
     if (forceThemePaletteGet() && activeThemeMeta) {
       const str = utf8Decoder.decode(frameBytes, { stream: true })
       writeWithScrollGuard(
         term,
         remapAnsiToThemePalette(str, activeThemeMeta),
         meta.hasEd2,
-        () => emitCursorMetric(),
+        onDone,
       )
     } else {
-      writeWithScrollGuard(term, frameBytes, meta.hasEd2, () => emitCursorMetric())
+      writeWithScrollGuard(term, frameBytes, meta.hasEd2, onDone)
     }
   }
 
@@ -1341,7 +1463,10 @@ export function createKoreTerminal(
       forceThemePaletteGet() && activeThemeMeta
         ? remapAnsiToThemePalette(str, activeThemeMeta)
         : str
-    writeWithScrollGuard(term, payload, containsEd2String(payload), () => emitCursorMetric())
+    writeWithScrollGuard(term, payload, containsEd2String(payload), () => {
+      emitCursorMetric()
+      if (isMobileActive()) ensureCursorInHostView(false)
+    })
   }
 
   function applyDecodedSnapshot(snap: DecodedSnapshot, seq: number) {
@@ -1706,11 +1831,27 @@ export function createKoreTerminal(
     }
   }
 
+  function drainInflightSnapshotQueue(expectedGen: number) {
+    while (inflightSnapshotQueue.length > 0) {
+      if (disposed || subGen !== expectedGen || inflightSnapshotGen !== null) break
+      const next = inflightSnapshotQueue.shift()!
+      handleBinaryFrame(next)
+    }
+  }
+
   function handleBinaryFrame(frame: DecodedBinaryFrame) {
     if (disposed) return
     if (wdog) {
       clearTimeout(wdog)
       wdog = 0
+    }
+
+    // P1-1: While an async zlib `FTYPE_TERM_SNAPSHOT` decode is in flight for the current subscription
+    // generation, queue subsequent binary frames in strict FIFO order so live `FTYPE_TERM_DATA` /
+    // `FTYPE_TERM_RESUME_ACK` / `FTYPE_TERM_SEQ_GAP` are NEVER overwritten by late snapshot decode!
+    if (inflightSnapshotGen !== null && inflightSnapshotGen === subGen) {
+      inflightSnapshotQueue.push(frame)
+      return
     }
 
     switch (frame.ftype) {
@@ -1740,12 +1881,19 @@ export function createKoreTerminal(
         if (syncSnap) {
           applyDecodedSnapshot(syncSnap, frame.seq)
         } else {
+          const myGen = subGen
+          inflightSnapshotGen = myGen
           void decodeSnapshot(frame.payload)
             .then((snap) => {
+              if (disposed || subGen !== myGen) return
               if (snap) applyDecodedSnapshot(snap, frame.seq)
+              inflightSnapshotGen = null
+              drainInflightSnapshotQueue(myGen)
             })
             .catch(() => {
-              /* reject corrupt/oversized snapshots safely */
+              if (disposed || subGen !== myGen) return
+              inflightSnapshotGen = null
+              drainInflightSnapshotQueue(myGen)
             })
         }
         break
@@ -1816,6 +1964,7 @@ export function createKoreTerminal(
 
   function subscribe(isResume = false) {
     unsub()
+    subGen += 1
     clearSseRecovery()
     if (!isResume) {
       got = 0
@@ -2031,10 +2180,47 @@ export function createKoreTerminal(
       _up: () => {
         tapFresh = true
         geomAsked = ''
+        if (!visible && !disposed && wire === 'bytes' && stream && (stream as any).kind === 'ws') {
+          renderingPaused = true
+          if (pausedForHidden) {
+            kws.pauseTerm(id)
+          } else if (!hiddenPauseTimer) {
+            hiddenPauseTimer = setTimeout(() => {
+              hiddenPauseTimer = 0
+              if (!visible && !disposed && wire === 'bytes' && stream && (stream as any).kind === 'ws') {
+                pausedForHidden = true
+                kws.pauseTerm(id)
+              }
+            }, HIDDEN_PAUSE_MS)
+          }
+        }
         // Flush any buffered offline keystrokes in exact order; geometry is synced cleanly on server geom/snapshot.
         pumpInput()
       },
+      // P1-2: Clear transient WaitingCover immediately on heartbeat `pong` for idle terminals
+      _alive: () => {
+        if (disposed || !(stream && (stream as any).id === id)) return
+        emitWaiting(null)
+        say('')
+      },
     })
+
+    // P2-1: Re-pause hidden tabs on initial hidden mount or reconnect while hidden!
+    if (!visible && !disposed) {
+      renderingPaused = true
+      if (isResume) {
+        pausedForHidden = true
+        kws.pauseTerm(id)
+      } else if (!hiddenPauseTimer) {
+        hiddenPauseTimer = setTimeout(() => {
+          hiddenPauseTimer = 0
+          if (!visible && !disposed && wire === 'bytes' && stream && (stream as any).kind === 'ws') {
+            pausedForHidden = true
+            kws.pauseTerm(id)
+          }
+        }, HIDDEN_PAUSE_MS)
+      }
+    }
   }
 
   function subScreen() {
@@ -2063,6 +2249,9 @@ export function createKoreTerminal(
   }
 
   function unsub() {
+    subGen += 1
+    inflightSnapshotGen = null
+    inflightSnapshotQueue = []
     if (wdog) {
       clearTimeout(wdog)
       wdog = 0
@@ -2361,9 +2550,18 @@ export function createKoreTerminal(
     isMobileEnv: isMobileActive,
     getPrefs: () => mobileKeyboardPrefs,
     onDirectInput: (data) => input(data),
+    onModifiersChange: (mods) => {
+      ctrlArmed = mods.ctrl !== 'off'
+      onCtrl(ctrlArmed)
+      notifyMobileState()
+    },
+    onDirectKeyboardChange: () => {
+      notifyMobileState()
+    },
     onStickyModifiersCleared: (mods) => {
       ctrlArmed = mods.ctrl
       onCtrl(mods.ctrl)
+      notifyMobileState()
     },
   })
 
@@ -2391,29 +2589,42 @@ export function createKoreTerminal(
   const onFocusIn = () => {
     recordLastFocusedTerm(winId, ctl)
   }
+  // P2-2: Invalidate cached cell metrics & re-emit cursor metric on host scroll (mobile pan / desktop scroll)
+  const onHostScroll = () => {
+    if (disposed) return
+    cachedCellMetrics = null
+    emitCursorMetric(true)
+    if (copyMode.isActive() && copyMode.getBlockRange()) {
+      emitCopyBlockOverlay()
+    }
+  }
   window.addEventListener('keydown', onShiftKey, { passive: true })
   window.addEventListener('keyup', onShiftKey, { passive: true })
   window.addEventListener('blur', onWindowBlur)
   document.addEventListener('visibilitychange', onVisibilityChange)
   host.addEventListener('pointerdown', onPointerDown, { capture: true, passive: true })
   host.addEventListener('focusin', onFocusIn, { capture: true, passive: true })
+  host.addEventListener('scroll', onHostScroll, { passive: true })
 
   // Helper for mobile raw PTY output (works even when focus is in MobileTerminalDock textarea)
-  const sendRawToPty = (data: string) => {
+  const sendRawToPty = (data: string, sendOpts?: { bypassModifiers?: boolean }) => {
     if (disposed || !isWritable || typeof data !== 'string' || !data) return
     if (copyMode.isActive()) return
     if (data === '\x1b' && !kws.connected() && inputQueue.length > 0) {
       clearInputQueue()
       return
     }
-    const transformed = imeBridge ? imeBridge.transformOutgoing(data) : data
-    if (imeBridge) {
-      ctrlArmed = imeBridge.getStickyModifiers().ctrl
-    } else if (ctrlArmed) {
-      ctrlArmed = false
-      onCtrl(false)
+    let outgoing = data
+    if (!sendOpts?.bypassModifiers) {
+      outgoing = imeBridge ? imeBridge.transformOutgoing(data) : ctrlArmed ? ctrlify(data) : data
+      if (imeBridge) {
+        ctrlArmed = imeBridge.getStickyModifiers().ctrl
+      } else if (ctrlArmed) {
+        ctrlArmed = false
+        onCtrl(false)
+      }
     }
-    enqueueInputPayload(transformed)
+    enqueueInputPayload(outgoing)
   }
 
   // 120Hz Touch Craft Controller (axis-locked pan/scroll, Coast-Tap rule, alt-screen scroll synthesis,
@@ -2499,6 +2710,11 @@ export function createKoreTerminal(
     }
     host.removeEventListener('pointerdown', onPointerDown, { capture: true })
     host.removeEventListener('focusin', onFocusIn, { capture: true })
+    host.removeEventListener('scroll', onHostScroll)
+    if (ensureCursorRaf) {
+      cancelAnimationFrame(ensureCursorRaf)
+      ensureCursorRaf = 0
+    }
     touchGestures?.dispose()
     touchGestures = null
     imeBridge?.dispose()
@@ -2627,8 +2843,8 @@ export function createKoreTerminal(
   setGeom(localGeom())
 
   const mobileHandle: TerminalMobileHandle = {
-    sendRaw(data: string) {
-      sendRawToPty(data)
+    sendRaw(data: string, sendOpts?: { bypassModifiers?: boolean }) {
+      sendRawToPty(data, sendOpts)
     },
     sendBracketedText(text: string, submit = false) {
       if (disposed || !isWritable || typeof text !== 'string') return
@@ -2657,7 +2873,7 @@ export function createKoreTerminal(
       const code =
         dir === 'up' ? 'A' : dir === 'down' ? 'B' : dir === 'right' ? 'C' : 'D'
       const seq = decckmActive ? `\x1bO${code}` : `\x1b[${code}`
-      sendRawToPty(seq.repeat(n))
+      sendRawToPty(seq.repeat(n), { bypassModifiers: true })
     },
     focusDirectKeyboard() {
       if (disposed || !isWritable) return
@@ -2666,9 +2882,11 @@ export function createKoreTerminal(
       term.options.disableStdin = false
       imeBridge?.focusDirectKeyboard()
       emitCursorMetric(true)
+      notifyMobileState()
     },
     blurDirectKeyboard() {
       imeBridge?.blurDirectKeyboard()
+      notifyMobileState()
     },
     setDisplayMode(mode: MobileDisplayMode) {
       const clean = saveMobileDisplayMode(mode)
@@ -2682,6 +2900,7 @@ export function createKoreTerminal(
       if (clean === 'fit') {
         fitGeom()
       }
+      ensureCursorInHostView(true)
       notifyMobileState()
     },
     setSelectionMode(enabled: boolean) {
@@ -2699,19 +2918,26 @@ export function createKoreTerminal(
       if (mobileKeyboardOpen === clean) return
       mobileKeyboardOpen = clean
       if (isMobileActive()) {
-        // REX Dual Keyboard-Geometry Rule:
+        // P0-2 & REX Dual Keyboard-Geometry Rule:
+        // - Re-evaluate vertical overflow whenever viewport height changes with keyboard open/close
         // - In `fit` + Normal Screen: freeze PTY rows and keep cursor scrolled in view
         // - In `fit` + Alt-Screen (vim/htop): resize PTY rows cleanly above keyboard
         if (mobileDisplayMode === 'fit') {
           if (clean && term.buffer.active.type !== 'alternate') {
+            applyMobilePresentation()
             try {
               term.scrollToBottom()
             } catch {
               /* ignore */
             }
+            ensureCursorInHostView(true)
           } else {
             fitGeom()
+            if (clean) ensureCursorInHostView(true)
           }
+        } else {
+          applyMobilePresentation()
+          if (clean) ensureCursorInHostView(true)
         }
       }
     },
@@ -2729,11 +2955,23 @@ export function createKoreTerminal(
         notifyMobileState()
       }
     },
-    setStickyModifiers(mods: { ctrl: boolean; alt: boolean }) {
-      const clean = { ctrl: Boolean(mods.ctrl), alt: Boolean(mods.alt) }
-      ctrlArmed = clean.ctrl
-      imeBridge?.setStickyModifiers(clean)
-      onCtrl(clean.ctrl)
+    setModifierState(key: 'ctrl' | 'alt', state: ModifierState) {
+      if (imeBridge) {
+        imeBridge.setModifierState(key, state)
+      } else if (key === 'ctrl') {
+        ctrlArmed = state !== 'off'
+        onCtrl(ctrlArmed)
+        notifyMobileState()
+      }
+    },
+    setStickyModifiers(mods: { ctrl: boolean | ModifierState; alt: boolean | ModifierState }) {
+      if (imeBridge) {
+        imeBridge.setModifiers(mods)
+      } else {
+        ctrlArmed = mods.ctrl !== false && mods.ctrl !== 'off'
+        onCtrl(ctrlArmed)
+        notifyMobileState()
+      }
     },
     getState: getMobileState,
     subscribe(fn: (st: TerminalMobileState) => void) {
@@ -2749,7 +2987,7 @@ export function createKoreTerminal(
       focused = true
       recordLastFocusedTerm(winId, ctl)
       term.options.disableStdin = !isWritable
-      term.options.cursorBlink = isWritable && !hasCustomPersistentCursor()
+      term.options.cursorBlink = isWritable && cursorBlinkGet() && !hasCustomPersistentCursor()
       if (visible && wantsWebglForPane()) {
         mountWebgl()
       }
@@ -2788,12 +3026,24 @@ export function createKoreTerminal(
       isWritable = clean
       if (focused) {
         term.options.disableStdin = !isWritable
-        term.options.cursorBlink = isWritable && !hasCustomPersistentCursor()
+        term.options.cursorBlink = isWritable && cursorBlinkGet() && !hasCustomPersistentCursor()
         if (isWritable) {
           fitGeom()
           pumpInput()
         }
       }
+    },
+    // P0-4: Update live mobile flag when viewport crosses mobile breakpoint, re-sync IME attributes & geometry
+    setMobile(nextMobile: boolean) {
+      const clean = Boolean(nextMobile)
+      if (mobileFlag === clean) return
+      mobileFlag = clean
+      mobileKeyboardPrefs = loadMobileKeyboardPrefs()
+      mobileDisplayMode = isMobileActive() ? loadMobileDisplayMode('pan') : 'fit'
+      imeBridge?.applyAttributes()
+      setGeom(localGeom())
+      fitGeom()
+      notifyMobileState()
     },
     setVisible(nextVisible: boolean) {
       if (visible === nextVisible) return
@@ -2846,10 +3096,14 @@ export function createKoreTerminal(
     },
     insertText,
     setCtrl(on: boolean) {
-      ctrlArmed = !!on
-      const prevAlt = imeBridge?.getStickyModifiers().alt ?? false
-      imeBridge?.setStickyModifiers({ ctrl: ctrlArmed, alt: prevAlt })
-      onCtrl(ctrlArmed)
+      const nextState: ModifierState = on ? 'armed' : 'off'
+      if (imeBridge) {
+        imeBridge.setModifierState('ctrl', nextState)
+      } else {
+        ctrlArmed = !!on
+        onCtrl(ctrlArmed)
+        notifyMobileState()
+      }
     },
     getSelection() {
       try {
@@ -2975,10 +3229,54 @@ export function createKoreTerminal(
     applyTheme() {
       if (disposed) return
       term.options.theme = computeTheme()
+      term.options.cursorStyle = cursorStyleGet()
       term.options.cursorWidth = Math.max(1, Math.round(cursorThicknessGet()))
-      term.options.cursorBlink = focused && isWritable && !hasCustomPersistentCursor()
+      term.options.cursorBlink = focused && isWritable && cursorBlinkGet() && !hasCustomPersistentCursor()
       syncViewportTransparency()
       emitCursorMetric(true)
+    },
+    applySettings() {
+      if (disposed) return
+      let geometryDirty = false
+      const nextFont = fontGet()
+      if (term.options.fontSize !== nextFont) {
+        term.options.fontSize = nextFont
+        geometryDirty = true
+      }
+      const nextFontFamily = resolveTermFontFamily()
+      if (term.options.fontFamily !== nextFontFamily) {
+        term.options.fontFamily = nextFontFamily
+        geometryDirty = true
+      }
+      const nextLineHeight = lineHeightGet()
+      if (term.options.lineHeight !== nextLineHeight) {
+        term.options.lineHeight = nextLineHeight
+        geometryDirty = true
+      }
+      const nextScrollback = scrollbackGet()
+      if (term.options.scrollback !== nextScrollback) {
+        term.options.scrollback = nextScrollback
+      }
+      ctl.applyRenderer()
+      ctl.applyMouseMode()
+      ctl.applyTheme()
+      if (geometryDirty) {
+        cachedCellMetrics = null
+        lastEmittedCursor = null
+        try {
+          webgl?.clearTextureAtlas()
+        } catch {
+          /* ignore */
+        }
+        try {
+          term.clearTextureAtlas()
+        } catch {
+          /* ignore */
+        }
+        setGeom(localGeom())
+        fitGeom()
+        notifyMobileState()
+      }
     },
     dispose() {
       disposed = true
@@ -3008,6 +3306,7 @@ export function createKoreTerminal(
         bracketedSubmitTimer = 0
       }
       mobileSubscribers.clear()
+      unsubMobilePrefs()
       unsubTheme()
       try {
         disposeKittyParser?.()

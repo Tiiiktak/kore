@@ -2,7 +2,7 @@
 // powered by 126 zero-monogram verified official SVGs (240+ CLI/agent/tool aliases)
 // plus deterministic SVG ProgressPie helper for Activity Mode & Sidebar indicators.
 
-import { type CSSProperties, useId } from 'react'
+import { type CSSProperties, useId, useSyncExternalStore } from 'react'
 import { Bot, Container, Cpu, Terminal } from 'lucide-react'
 import {
   HEAVY_FALLBACK_BRANDS,
@@ -14,7 +14,17 @@ import {
   type OfficialSvgPath,
   type OfficialSvgSpec,
 } from '@/lib/icons/official-svgs'
+import { iconColorModeGet, subscribeTermSettings } from '@/lib/term/settings'
 import { cn } from '@/lib/utils'
+
+function useGlobalIconColored(): boolean {
+  const mode = useSyncExternalStore(
+    subscribeTermSettings,
+    iconColorModeGet,
+    iconColorModeGet,
+  )
+  return mode !== 'monochrome'
+}
 
 export interface ProgramBadgeMeta {
   iconId: string | null
@@ -183,10 +193,15 @@ export function resolveProgramMeta(program?: string | null): ProgramBadgeMeta {
   return makeBadgeMeta(null, '#94a3b8', base, true, 'terminal')
 }
 
-function renderOfficialSvg(spec: OfficialSvgSpec, px: number, gradId: string) {
+function renderOfficialSvg(
+  spec: OfficialSvgSpec,
+  px: number,
+  gradId: string,
+  colored = true,
+) {
   const viewBox = spec.vb || '0 0 24 24'
-  const isGradient = spec.cm === 'gradient' && spec.g && spec.g.length > 0
-  const isMulti = spec.cm === 'multi'
+  const isGradient = colored && spec.cm === 'gradient' && spec.g && spec.g.length > 0
+  const isMulti = colored && spec.cm === 'multi'
 
   return (
     <svg
@@ -218,7 +233,9 @@ function renderOfficialSvg(spec: OfficialSvgSpec, px: number, gradId: string) {
       {spec.p.map((rawPath, idx) => {
         const p: OfficialSvgPath = typeof rawPath === 'string' ? { d: rawPath } : rawPath
         let fill: string
-        if (isGradient) {
+        if (!colored) {
+          fill = 'currentColor'
+        } else if (isGradient) {
           fill = p.fill || `url(#${gradId})`
         } else if (isMulti) {
           fill = p.fill || 'currentColor'
@@ -271,7 +288,7 @@ function resolveBrandPx(size: number | 'xs' | 'sm' | 'md' | 'lg'): number {
 export function BrandIcon({
   name,
   size = 'sm',
-  colored = true,
+  colored,
   className,
   title,
 }: {
@@ -281,13 +298,15 @@ export function BrandIcon({
   className?: string
   title?: string
 }) {
+  const globalColored = useGlobalIconColored()
+  const effectiveColored = colored !== undefined ? colored : globalColored
   const rawUid = useId()
   const gradId = `kore-svg-${rawUid.replace(/[^a-zA-Z0-9_-]/g, '')}`
   const meta = resolveProgramMeta(name)
   const spec = meta.iconId ? OFFICIAL_SVGS[meta.iconId] : null
   const px = resolveBrandPx(size)
 
-  const style: CSSProperties | undefined = colored
+  const style: CSSProperties | undefined = effectiveColored
     ? ({
         '--prog-ink-dark': meta.color,
         '--prog-ink-light': meta.lightColor,
@@ -298,7 +317,7 @@ export function BrandIcon({
     : undefined
 
   // For multi-color icons with an adaptive path (like AWS wordmark), keep text-foreground on the container
-  const isMultiWithAdaptive = spec?.cm === 'multi'
+  const isMultiWithAdaptive = effectiveColored && spec?.cm === 'multi'
 
   return (
     <span
@@ -309,14 +328,14 @@ export function BrandIcon({
         'inline-flex shrink-0 items-center justify-center leading-none select-none',
         isMultiWithAdaptive
           ? 'text-zinc-900 dark:text-zinc-100'
-          : colored
+          : effectiveColored
             ? 'kore-prog-icon'
             : 'text-muted-foreground',
         className,
       )}
     >
       {spec ? (
-        renderOfficialSvg(spec, px, gradId)
+        renderOfficialSvg(spec, px, gradId, effectiveColored)
       ) : meta.fallbackKind === 'container' ? (
         <Container style={{ width: px, height: px }} className="shrink-0" strokeWidth={1.9} />
       ) : meta.fallbackKind === 'cpu' ? (
@@ -337,7 +356,7 @@ export function BrandIcon({
 export function ProgramIcon({
   program,
   size = 'sm',
-  colored = true,
+  colored,
   className,
 }: {
   program?: string | null
@@ -345,6 +364,8 @@ export function ProgramIcon({
   colored?: boolean
   className?: string
 }) {
+  const globalColored = useGlobalIconColored()
+  const effectiveColored = colored !== undefined ? colored : globalColored
   const rawUid = useId()
   const gradId = `kore-prog-${rawUid.replace(/[^a-zA-Z0-9_-]/g, '')}`
   const meta = resolveProgramMeta(program)
@@ -359,7 +380,7 @@ export function ProgramIcon({
   const svgPx = size === 'xs' ? 11.5 : size === 'md' ? 15.5 : 13
 
   const isMulti = spec?.cm === 'multi' || spec?.cm === 'gradient'
-  const style = colored
+  const style = effectiveColored
     ? ({
         '--prog-ink-dark': isMulti ? '#f4f4f5' : meta.color,
         '--prog-ink-light': isMulti ? '#18181b' : meta.lightColor,
@@ -376,14 +397,14 @@ export function ProgramIcon({
       className={cn(
         'inline-flex shrink-0 items-center justify-center leading-none select-none',
         dims,
-        colored
+        effectiveColored
           ? 'kore-prog-icon'
           : 'bg-foreground/[0.07] text-muted-foreground ring-1 ring-foreground/[0.08]',
         className,
       )}
     >
       {spec ? (
-        renderOfficialSvg(spec, svgPx, gradId)
+        renderOfficialSvg(spec, svgPx, gradId, effectiveColored)
       ) : meta.fallbackKind === 'container' ? (
         <Container style={{ width: svgPx, height: svgPx }} className="shrink-0" strokeWidth={2} />
       ) : meta.fallbackKind === 'cpu' ? (

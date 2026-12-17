@@ -886,7 +886,7 @@ def detect_live_agy_conversation(
     fd_hit = drv.match_open_fd_session(
         pids,
         proc_root=proc_root,
-        extra_roots=eff_extra,
+        extra_roots=extra_roots,
         live_cwd=live_cwd,
     )
     if fd_hit is not None:
@@ -1647,6 +1647,7 @@ def resolve_pane_binding(
                 chit = codex_drv.bind_from_cmdline(
                     ordered_pids,
                     tsnap,
+                    proc_root=proc_root,
                     extra_roots=extra_roots,
                 )
                 if chit is not None and (chit.transcript_path or chit.session_id):
@@ -1680,7 +1681,12 @@ def resolve_pane_binding(
                     tsnap,
                     proc_root=proc_root,
                     extra_roots=extra_roots,
-                ) or acp_drv.bind_from_cmdline(ordered_pids, tsnap, extra_roots=extra_roots)
+                ) or acp_drv.bind_from_cmdline(
+                    ordered_pids,
+                    tsnap,
+                    proc_root=proc_root,
+                    extra_roots=extra_roots,
+                )
                 if ahit is not None:
                     return SessionBinding(
                         provider="acp",

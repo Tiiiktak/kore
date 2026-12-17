@@ -12,8 +12,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
+import { useKeystrokeRecorder } from '@/hooks/useKeystrokeRecorder'
 import {
-  eventToChords,
   formatChordForDisplay,
   isMacPlatform,
   keybindingsStore,
@@ -39,7 +39,9 @@ export function ShortcutsDialog({
 }) {
   const kb = useKeybindings()
   const [filter, setFilter] = useState('')
-  const [recordingId, setRecordingId] = useState<string | null>(null)
+  const { recordingId, stopRecording, toggleRecording } = useKeystrokeRecorder({
+    requireModifierOnEnterSpace: true,
+  })
   const modEnterHint = formatChordForDisplay('mod+enter')
   const leaderRaw = keybindingsStore.getBindingForCommand('hosts.open')
   const leaderFirstStep = leaderRaw ? leaderRaw.split('>')[0] : ''
@@ -49,41 +51,11 @@ export function ShortcutsDialog({
 
   useEffect(() => {
     if (!open) {
-      setRecordingId(null)
+      stopRecording()
       setFilter('')
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
-
-  // Inline keystroke recorder for rebinding any command
-  useEffect(() => {
-    if (!recordingId) return
-    const onKey = (e: KeyboardEvent) => {
-      e.preventDefault()
-      e.stopPropagation()
-      if (e.repeat) return
-      if (e.key === 'Escape' && !e.metaKey && !e.ctrlKey && !e.altKey) {
-        setRecordingId(null)
-        return
-      }
-      if (e.key === 'Backspace' && !e.metaKey && !e.ctrlKey && !e.altKey) {
-        keybindingsStore.unbindCommand(recordingId)
-        toast('已取消绑定')
-        setRecordingId(null)
-        return
-      }
-      if (!e.metaKey && !e.ctrlKey && !e.altKey && (e.key === 'Enter' || e.key === ' ')) {
-        toast.error('请搭配修饰键（Ctrl / Alt / Cmd）设置全局快捷键')
-        return
-      }
-      const chords = eventToChords(e)
-      if (!chords) return
-      keybindingsStore.setUserBinding(recordingId, chords.logical)
-      toast.success('快捷键已更新', { description: formatChordForDisplay(chords.logical) })
-      setRecordingId(null)
-    }
-    window.addEventListener('keydown', onKey, true)
-    return () => window.removeEventListener('keydown', onKey, true)
-  }, [recordingId])
 
   const sections = useMemo(() => {
     const resolved = keybindingsStore.listResolved()
@@ -174,7 +146,7 @@ export function ShortcutsDialog({
                       <div className="flex shrink-0 items-center gap-1">
                         <button
                           type="button"
-                          onClick={() => setRecordingId(isRec ? null : row.def.id)}
+                          onClick={() => toggleRecording(row.def.id)}
                           aria-label={`修改「${row.def.label}」快捷键`}
                           title="点击录键改绑（Backspace 清除，Esc 取消）"
                           className={cn(

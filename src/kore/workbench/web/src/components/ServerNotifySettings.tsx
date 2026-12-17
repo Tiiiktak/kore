@@ -21,6 +21,7 @@ import {
   type NotificationReceipt,
 } from '@/lib/api'
 import { Button } from '@/components/ui/button'
+import { Switch } from '@/components/ui/switch'
 import { cn } from '@/lib/utils'
 
 const CHANNEL_PRESETS: Array<{
@@ -78,6 +79,10 @@ const DEFAULT_CFG: NotificationConfig = {
   channels: [],
 }
 
+function makeChannelId(): string {
+  return `ch_${Date.now().toString(36)}`
+}
+
 function fmtAgo(ts: number): string {
   const s = Math.max(0, Math.round(Date.now() / 1000 - ts))
   if (s < 60) return `${s}s 前`
@@ -127,7 +132,7 @@ export function ServerNotifySettings() {
   const addChannel = (kind: NotificationChannelKind) => {
     const preset = CHANNEL_PRESETS.find((p) => p.kind === kind)
     const ch: NotificationChannel = {
-      id: `ch_${Date.now().toString(36)}`,
+      id: makeChannelId(),
       name: preset?.label || kind,
       kind,
       enabled: true,
@@ -192,25 +197,12 @@ export function ServerNotifySettings() {
             无需保持浏览器打开：当任意机器上的 Agent 需要审批、完成任务或报错时，由 Kore 服务端直接推送并附上会话直达链接。
           </p>
         </div>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={cfg.enabled}
-          onClick={() => void saveConfig({ ...cfg, enabled: !cfg.enabled }, true)}
-          className={cn(
-            'relative mt-0.5 h-5.5 w-10 shrink-0 cursor-pointer rounded-full border transition-colors',
-            cfg.enabled
-              ? 'border-transparent bg-[var(--claude)]'
-              : 'border-border bg-muted dark:bg-zinc-700/80',
-          )}
-        >
-          <span
-            className={cn(
-              'absolute top-[2px] size-4 rounded-full shadow-xs transition-all',
-              cfg.enabled ? 'left-[20px] bg-white' : 'left-[2px] bg-white/90 dark:bg-zinc-300',
-            )}
-          />
-        </button>
+        <Switch
+          ariaLabel="启用服务端离线强提醒"
+          checked={cfg.enabled}
+          onCheckedChange={(v) => void saveConfig({ ...cfg, enabled: v }, true)}
+          className="mt-0.5"
+        />
       </div>
 
       {/* Trigger rules */}

@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import sqlite3
 import threading
 import time
@@ -89,6 +90,7 @@ _ACP_FD_RE = re.compile(
 )
 
 _PROMPT_HEAD_SCAN_BYTES = 64 * 1024
+_PROMPT_TAIL_SCAN_BYTES = 16 * 1024
 _AGY_PROMPT_HEAD_BYTES = 32 * 1024
 _SQLITE_RO_TIMEOUT_S = 0.5
 _NETWORK_FSTYPES: frozenset[str] = frozenset({
@@ -127,12 +129,40 @@ def clear_mounts_cache() -> None:
         _MOUNTS_CACHE.clear()
 
 
+def _cwd_equals(a: str, b: str) -> bool:
+    if not a or not b:
+        return False
+    na = a.rstrip("/") or "/"
+    nb = b.rstrip("/") or "/"
+    if na == nb:
+        return True
+    try:
+        return (os.path.realpath(na).rstrip("/") or "/") == (os.path.realpath(nb).rstrip("/") or "/")
+    except OSError:
+        return False
+
+
+def _agy_home_under_extra_roots(agy_home: str, extra_roots: Sequence[str] | None) -> bool:
+    """Return True if *agy_home* resides under any caller-provided extra root (or its parent if `/brain`)."""
+    if not agy_home or not extra_roots:
+        return False
+    real_home = os.path.realpath(os.path.expanduser(agy_home)).rstrip("/") or "/"
+    for root in extra_roots:
+        if not root or not isinstance(root, str) or "\x00" in root:
+            continue
+        real_r = os.path.realpath(os.path.expanduser(root)).rstrip("/") or "/"
+        allowed = os.path.dirname(real_r).rstrip("/") or "/" if os.path.basename(real_r) == "brain" else real_r
+        if real_home == allowed or real_home.startswith(allowed + "/"):
+            return True
+    return False
+
+
 def _load_mounts_cached(mounts_path: str = "/proc/mounts") -> tuple[tuple[str, str], ...]:
     with _MOUNTS_CACHE_LOCK:
         cached = _MOUNTS_CACHE.get(mounts_path)
         if cached is not None:
             return cached
-    entries: list[tuple[str, str]] = []
+    by_mp: dict[str, str] = {}
     try:
         with open(mounts_path, "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -143,11 +173,12 @@ def _load_mounts_cached(mounts_path: str = "/proc/mounts") -> tuple[tuple[str, s
                 fstype = parts[2].strip().lower()
                 if mp:
                     norm_mp = mp.rstrip("/") or "/"
-                    entries.append((norm_mp, fstype))
+                    # Keep LAST entry per mountpoint so later mounts (e.g. nfs/gpfs) shadow autofs.
+                    by_mp[norm_mp] = fstype
     except OSError:
-        entries = []
+        by_mp = {}
     # Longest mountpoint prefix wins.
-    entries.sort(key=lambda item: len(item[0]), reverse=True)
+    entries = sorted(by_mp.items(), key=lambda item: len(item[0]), reverse=True)
     result = tuple(entries)
     with _MOUNTS_CACHE_LOCK:
         _MOUNTS_CACHE[mounts_path] = result
@@ -376,7 +407,7 @@ def read_claude_pid_session_record(
             bases.append(os.path.join(h, ".claude"))
 
     seen_bases: set[str] = set()
-    data: Any = None
+    has_proc = bool(proc_root and os.path.isdir(proc_root))
     for base in bases:
         rb = os.path.realpath(base)
         if rb in seen_bases:
@@ -385,43 +416,41 @@ def read_claude_pid_session_record(
         path = os.path.join(base, "sessions", f"{pid}.json")
         try:
             with open(path, "r", encoding="utf-8") as fh:
-                parsed = json.load(fh)
-            if isinstance(parsed, dict):
-                data = parsed
-                break
+                data = json.load(fh)
         except (OSError, ValueError):
             continue
-    if not isinstance(data, dict):
-        return None
-    sid = str(data.get("sessionId") or data.get("session_id") or "").strip()
-    if not _is_safe_session_id(sid):
-        return None
+        if not isinstance(data, dict):
+            continue
+        sid = str(data.get("sessionId") or data.get("session_id") or "").strip()
+        if not _is_safe_session_id(sid):
+            continue
 
-    # Validate procStart against /proc/<pid>/stat field 22 to eliminate PID-reuse bugs!
-    raw_proc_start = data.get("procStart")
-    if raw_proc_start is not None and str(raw_proc_start).strip():
-        try:
-            expected_ticks = int(str(raw_proc_start).strip())
-        except ValueError:
-            expected_ticks = 0
-        if expected_ticks > 0 and proc_root and os.path.isdir(proc_root):
-            stat_path = os.path.join(proc_root, str(pid), "stat")
-            if not os.path.isfile(stat_path):
-                # PID does not exist in proc_root -> stale session file from a dead process!
-                return None
-            actual_ticks = read_pid_start_ticks(pid, proc_root=proc_root)
-            if actual_ticks > 0 and actual_ticks != expected_ticks:
-                # PID was reused by a different process!
-                return None
+        # Validate procStart against /proc/<pid>/stat field 22 to eliminate PID-reuse bugs!
+        raw_proc_start = data.get("procStart")
+        if raw_proc_start is not None and str(raw_proc_start).strip():
+            try:
+                expected_ticks = int(str(raw_proc_start).strip())
+            except ValueError:
+                expected_ticks = 0
+            if expected_ticks > 0 and has_proc:
+                stat_path = os.path.join(proc_root, str(pid), "stat")
+                if not os.path.isfile(stat_path):
+                    # PID does not exist in proc_root -> stale session file from a dead process!
+                    continue
+                actual_ticks = read_pid_start_ticks(pid, proc_root=proc_root)
+                if actual_ticks > 0 and actual_ticks != expected_ticks:
+                    # PID was reused by a different process -> continue checking remaining bases!
+                    continue
 
-    raw_pid = data.get("pid")
-    eff_pid = int(raw_pid) if isinstance(raw_pid, int) and raw_pid > 0 else pid
-    return {
-        **data,
-        "sessionId": sid,
-        "cwd": str(data.get("cwd") or "").strip(),
-        "pid": eff_pid,
-    }
+        raw_pid = data.get("pid")
+        eff_pid = int(raw_pid) if isinstance(raw_pid, int) and raw_pid > 0 else pid
+        return {
+            **data,
+            "sessionId": sid,
+            "cwd": str(data.get("cwd") or "").strip(),
+            "pid": eff_pid,
+        }
+    return None
 
 
 def _find_claude_transcript_path(
@@ -800,7 +829,7 @@ def _is_agy_remote_control_serve(argv: Sequence[str]) -> bool:
 class ClaudeDriver(ProviderDriver):
     driver_id = "claude"
     default_binary = "claude"
-    detect_pattern = re.compile(r"(?:^|[\s/\\_-])claude(?:-code)?(?:$|[\s._-])", re.IGNORECASE)
+    detect_pattern = re.compile(r"^claude(?:[-_]code)?$", re.IGNORECASE)
 
     def capabilities(self) -> ProviderCapabilities:
         return ProviderCapabilities(
@@ -1040,6 +1069,7 @@ class ClaudeDriver(ProviderDriver):
         agent_pids: Sequence[int],
         snapshot: TerminalProcessSnapshot,
         *,
+        proc_root: str = "/proc",
         extra_roots: Sequence[str] | None = None,
         claude_home: str = "",
     ) -> ProviderBindHit | None:
@@ -1047,6 +1077,7 @@ class ClaudeDriver(ProviderDriver):
             "claude",
             extra_roots,
             pids=agent_pids,
+            proc_root=proc_root,
             claude_home=claude_home,
         )
         for pid in agent_pids:
@@ -1063,6 +1094,10 @@ class ClaudeDriver(ProviderDriver):
                 claude_home=claude_home,
             )
             if tpath and not is_subagent_transcript_path(tpath):
+                ticks = (
+                    snapshot.descendant_start_ticks.get(pid, 0)
+                    or read_pid_start_ticks(pid, proc_root=proc_root)
+                )
                 return ProviderBindHit(
                     provider="claude",
                     session_id=sid,
@@ -1071,7 +1106,7 @@ class ClaudeDriver(ProviderDriver):
                     source="proc_cmdline",
                     verified=True,
                     agent_pid=pid,
-                    agent_start_ticks=snapshot.descendant_start_ticks.get(pid, 0),
+                    agent_start_ticks=ticks,
                     cwd=snapshot.live_cwd,
                 )
         return None
@@ -1171,7 +1206,10 @@ class ClaudeDriver(ProviderDriver):
         first_prompt = ""
         queue_fallback = ""
         native_title = ""
+        file_size = 0
         try:
+            st = os.stat(transcript_path)
+            file_size = int(st.st_size)
             with open(transcript_path, "rb") as fh:
                 head = fh.read(_PROMPT_HEAD_SCAN_BYTES)
         except OSError:
@@ -1206,6 +1244,34 @@ class ClaudeDriver(ProviderDriver):
             if first_prompt and native_title:
                 break
 
+        # Scan the last 16 KiB tail for late-appended custom-title/ai-title in long sessions.
+        if not native_title and file_size > _PROMPT_HEAD_SCAN_BYTES:
+            tail_start = max(_PROMPT_HEAD_SCAN_BYTES, file_size - _PROMPT_TAIL_SCAN_BYTES)
+            try:
+                with open(transcript_path, "rb") as fh:
+                    fh.seek(tail_start)
+                    tail = fh.read(_PROMPT_TAIL_SCAN_BYTES)
+                tail_lines = tail.split(b"\n")
+                if tail_start > 0 and tail_lines:
+                    tail_lines = tail_lines[1:]
+                for lb in reversed(tail_lines):
+                    if not lb.strip():
+                        continue
+                    try:
+                        rec = json.loads(lb.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    rtype = str(rec.get("type") or "")
+                    if rtype in ("custom-title", "ai-title"):
+                        tval = str(rec.get("customTitle") or rec.get("title") or "").strip()
+                        if tval:
+                            native_title = clean_prompt_preview(tval, max_chars=120)
+                            break
+            except OSError:
+                pass
+
         return (first_prompt or queue_fallback), native_title
 
 
@@ -1213,7 +1279,7 @@ class CodexDriver(ProviderDriver):
     driver_id = "codex"
     default_binary = "codex"
     detect_pattern = re.compile(
-        r"(?:^|[\s/\\_-])(?:codex|ducx|ducxmax)(?:$|[\s._-])",
+        r"^(?:codex|openai-codex|ducx(?:-?max.*)?)$",
         re.IGNORECASE,
     )
 
@@ -1366,6 +1432,9 @@ class CodexDriver(ProviderDriver):
         roots = allowed_transcript_roots(provider="codex", extra_roots=eff_extra)
 
         # Priority 1: open `thread-writer-locks/<uuid>.lock` FD (held even when rollout JSONL is closed!)
+        # Rank ALL non-subagent lock hits by (cwd_match, not archived, bool(tpath), mtime).
+        lock_hits: list[tuple[tuple[int, int, int, float], ProviderBindHit]] = []
+        seen_locks: set[tuple[str, str]] = set()
         for pid, target in fd_pairs:
             t_norm = target.replace("\\", "/")
             m_lock = _CODEX_LOCK_RE.match(t_norm)
@@ -1375,6 +1444,10 @@ class CodexDriver(ProviderDriver):
             tid = m_lock.group(2)
             if not _is_safe_session_id(tid):
                 continue
+            lkey = (os.path.realpath(codex_home), tid)
+            if lkey in seen_locks:
+                continue
+            seen_locks.add(lkey)
             row = _query_codex_thread_by_id(codex_home, tid)
             if row is not None and str(row.get("attached_thread_parent_id") or "").strip():
                 continue  # subagent thread
@@ -1400,13 +1473,31 @@ class CodexDriver(ProviderDriver):
             native_title = ""
             first_prompt = ""
             row_cwd = live_cwd
+            cwd_match = 0
+            not_archived = 1
+            mtime = 0.0
             if row is not None:
-                row_cwd = str(row.get("cwd") or "").strip() or live_cwd
+                raw_rcwd = str(row.get("cwd") or "").strip()
+                row_cwd = raw_rcwd or live_cwd
+                if _cwd_equals(raw_rcwd, live_cwd):
+                    cwd_match = 1
+                if row.get("archived"):
+                    not_archived = 0
                 native_title = clean_prompt_preview(
                     str(row.get("title") or row.get("name") or ""),
                     max_chars=120,
                 )
                 first_prompt = clean_prompt_preview(str(row.get("first_user_message") or ""))
+                try:
+                    upd = float(row.get("updated_at") or row.get("created_at") or 0.0)
+                    mtime = upd / 1000.0 if upd > 1e12 else upd
+                except (TypeError, ValueError):
+                    mtime = 0.0
+            if tpath:
+                try:
+                    mtime = max(mtime, float(os.stat(tpath).st_mtime))
+                except OSError:
+                    pass
             if not native_title:
                 native_title = _query_codex_session_index_title(codex_home, tid)
             ticks = (
@@ -1414,7 +1505,7 @@ class CodexDriver(ProviderDriver):
                 if snapshot
                 else 0
             ) or read_pid_start_ticks(pid, proc_root=proc_root)
-            return ProviderBindHit(
+            hit = ProviderBindHit(
                 provider="codex",
                 session_id=tid,
                 transcript_path=tpath,
@@ -1427,6 +1518,11 @@ class CodexDriver(ProviderDriver):
                 native_title=native_title,
                 first_prompt=first_prompt,
             )
+            lock_hits.append(((cwd_match, not_archived, 1 if tpath else 0, mtime), hit))
+
+        if lock_hits:
+            lock_hits.sort(key=lambda item: item[0], reverse=True)
+            return lock_hits[0][1]
 
         # Priority 2: open `sessions/.../rollout-*.jsonl` FD
         candidates: list[tuple[float, int, str]] = []
@@ -1481,13 +1577,18 @@ class CodexDriver(ProviderDriver):
         agent_pids: Sequence[int],
         snapshot: TerminalProcessSnapshot,
         *,
+        proc_root: str = "/proc",
         extra_roots: Sequence[str] | None = None,
         claude_home: str = "",
     ) -> ProviderBindHit | None:
         _ = claude_home
-        eff_extra = normalize_provider_extra_roots("codex", extra_roots, pids=agent_pids)
+        eff_extra = normalize_provider_extra_roots(
+            "codex", extra_roots, pids=agent_pids, proc_root=proc_root
+        )
         roots = allowed_transcript_roots(provider="codex", extra_roots=eff_extra)
-        homes = _codex_home_dirs(pids=agent_pids, extra_roots=eff_extra, for_sqlite=True)
+        homes = _codex_home_dirs(
+            pids=agent_pids, proc_root=proc_root, extra_roots=eff_extra, for_sqlite=True
+        )
         for pid in agent_pids:
             argv = snapshot.descendant_commands.get(pid)
             if not argv:
@@ -1531,6 +1632,10 @@ class CodexDriver(ProviderDriver):
                     except ValueError:
                         tpath = ""
             if tpath or sid:
+                ticks = (
+                    snapshot.descendant_start_ticks.get(pid, 0)
+                    or read_pid_start_ticks(pid, proc_root=proc_root)
+                )
                 return ProviderBindHit(
                     provider="codex",
                     session_id=sid,
@@ -1539,7 +1644,7 @@ class CodexDriver(ProviderDriver):
                     source="proc_cmdline",
                     verified=True,
                     agent_pid=pid,
-                    agent_start_ticks=snapshot.descendant_start_ticks.get(pid, 0),
+                    agent_start_ticks=ticks,
                     cwd=snapshot.live_cwd,
                     native_title=native_title,
                     first_prompt=first_prompt,
@@ -1621,7 +1726,9 @@ class CodexDriver(ProviderDriver):
                                 tpath = cand
                         except ValueError:
                             tpath = ""
-                    if tpath and tpath in claimed:
+                    if not tpath:
+                        continue
+                    if tpath in claimed:
                         continue
                     upd = float(row["updated_at"] or 0.0) if "updated_at" in wanted else 0.0
                     crt = float(row["created_at"] or 0.0) if "created_at" in wanted else upd
@@ -1759,7 +1866,7 @@ class CodexDriver(ProviderDriver):
 class AgyDriver(ProviderDriver):
     driver_id = "agy"
     default_binary = "agy"
-    detect_pattern = re.compile(r"(?:^|[\s/\\_-])(?:agy|antigravity)(?:$|[\s._-])", re.IGNORECASE)
+    detect_pattern = re.compile(r"^(?:agy|antigravity(?:-cli)?)$", re.IGNORECASE)
 
     def capabilities(self) -> ProviderCapabilities:
         return ProviderCapabilities(
@@ -1899,7 +2006,9 @@ class AgyDriver(ProviderDriver):
             t_norm = target.replace("\\", "/")
             m = _AGY_PRESENCE_LOCK_RE.match(t_norm)
             if m is None and extra_roots:
-                m = _AGY_GENERIC_PRESENCE_LOCK_RE.match(t_norm)
+                m_gen = _AGY_GENERIC_PRESENCE_LOCK_RE.match(t_norm)
+                if m_gen is not None and _agy_home_under_extra_roots(m_gen.group(1), extra_roots):
+                    m = m_gen
             if m is None:
                 continue
             agy_home = m.group(1)
@@ -2096,11 +2205,14 @@ class AgyDriver(ProviderDriver):
         agent_pids: Sequence[int],
         snapshot: TerminalProcessSnapshot,
         *,
+        proc_root: str = "/proc",
         extra_roots: Sequence[str] | None = None,
         claude_home: str = "",
     ) -> ProviderBindHit | None:
         _ = claude_home
-        eff_extra = normalize_provider_extra_roots("agy", extra_roots, pids=agent_pids)
+        eff_extra = normalize_provider_extra_roots(
+            "agy", extra_roots, pids=agent_pids, proc_root=proc_root
+        )
         for pid in agent_pids:
             argv = snapshot.descendant_commands.get(pid)
             if not argv:
@@ -2112,6 +2224,10 @@ class AgyDriver(ProviderDriver):
             if tp and is_agy_subagent_transcript(tp):
                 continue
             fp, nt = self.extract_prompt_and_title(tp, session_id=cid, extra_roots=eff_extra)
+            ticks = (
+                snapshot.descendant_start_ticks.get(pid, 0)
+                or read_pid_start_ticks(pid, proc_root=proc_root)
+            )
             return ProviderBindHit(
                 provider="agy",
                 session_id=cid,
@@ -2120,7 +2236,7 @@ class AgyDriver(ProviderDriver):
                 source="proc_cmdline",
                 verified=True,
                 agent_pid=pid,
-                agent_start_ticks=snapshot.descendant_start_ticks.get(pid, 0),
+                agent_start_ticks=ticks,
                 cwd=snapshot.live_cwd,
                 native_title=nt,
                 first_prompt=fp,
@@ -2202,7 +2318,9 @@ class AgyDriver(ProviderDriver):
                     if not _agy_workspace_matches_cwd(row["workspace_uris"], cwd):
                         continue
                     tp = resolve_provider_transcript("agy", session_id=cid, extra_roots=local_extra) or ""
-                    if tp and (tp in claimed or is_agy_subagent_transcript(tp)):
+                    if not tp or not os.path.isfile(tp):
+                        continue
+                    if tp in claimed or is_agy_subagent_transcript(tp):
                         continue
                     mtime = 0.0
                     if tp:
@@ -2328,7 +2446,7 @@ class AcpDriver(ProviderDriver):
     driver_id = "acp"
     default_binary = ""
     detect_pattern = re.compile(
-        r"(?:^|[\s/\\_-])(?:opencode|kiro(?:-cli)?|pi|muse|aider|acp)(?:$|[\s._-])",
+        r"^(?:opencode|kiro(?:-cli)?|pi|muse|aider|acp)$",
         re.IGNORECASE,
     )
 
@@ -2454,6 +2572,7 @@ class AcpDriver(ProviderDriver):
         agent_pids: Sequence[int],
         snapshot: TerminalProcessSnapshot,
         *,
+        proc_root: str = "/proc",
         extra_roots: Sequence[str] | None = None,
         claude_home: str = "",
     ) -> ProviderBindHit | None:
@@ -2464,6 +2583,10 @@ class AcpDriver(ProviderDriver):
                 continue
             sid = self.extract_cmdline_session_id(argv)
             if sid:
+                ticks = (
+                    snapshot.descendant_start_ticks.get(pid, 0)
+                    or read_pid_start_ticks(pid, proc_root=proc_root)
+                )
                 return ProviderBindHit(
                     provider="acp",
                     session_id=sid,
@@ -2472,7 +2595,7 @@ class AcpDriver(ProviderDriver):
                     source="proc_cmdline",
                     verified=True,
                     agent_pid=pid,
-                    agent_start_ticks=snapshot.descendant_start_ticks.get(pid, 0),
+                    agent_start_ticks=ticks,
                     cwd=snapshot.live_cwd,
                 )
         return None
@@ -2676,11 +2799,16 @@ class ProviderRegistry:
         for drv in self.ai_drivers():
             if drv.matches_command(command):
                 return drv.driver_id
-        low = command.strip().lower()
-        base = os.path.basename(low.split()[0]).lstrip("-") if low.split() else ""
-        if base and base in self._profile_bins:
+        try:
+            tokens = shlex.split(command)
+        except ValueError:
+            tokens = command.split()
+        idx, _cmd, base, _low = unwrap_argv(tokens)
+        if idx < 0 or not base:
+            return "shell"
+        if base in self._profile_bins:
             return self._profile_bins[base]
-        if profiles and base:
+        if profiles:
             for prof in profiles:
                 if not isinstance(prof, dict):
                     continue

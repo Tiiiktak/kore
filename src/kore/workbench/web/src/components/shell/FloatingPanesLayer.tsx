@@ -5,10 +5,13 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Dock,
   Maximize2,
+  MessageSquare,
   Minimize2,
+  Terminal,
   X,
 } from 'lucide-react'
 import { ChatView } from '@/components/chat/ChatView'
+import { TerminalView } from '@/components/terminal/TerminalView'
 import { BrowserView } from '@/components/wm/BrowserView'
 import { FilesView } from '@/components/wm/FilesView'
 import { useIsMobile } from '@/hooks/useIsMobile'
@@ -17,10 +20,14 @@ import {
   formatCommandShortcut,
   useKeybindings,
 } from '@/lib/keybindings'
-import { emptyLabels } from '@/lib/kore'
+import {
+  effectiveSessionProgram,
+  effectiveSessionProvider,
+  emptyLabels,
+  sessionSupportsChatToggle,
+} from '@/lib/kore'
 import { paneStore, tabTitle, usePaneState } from '@/lib/pane/store'
 import type { FloatingCorner, FloatingPaneItem } from '@/lib/pane/types'
-import { RexTerminalView } from '@/lib/rex-term-bridge'
 import { useRosterCtx } from '@/lib/roster-context'
 import { cn } from '@/lib/utils'
 import { ProgramIcon } from './ProgramIcon'
@@ -171,11 +178,68 @@ function FloatingPaneWindow({
     }
   }, [dragging, item.id])
 
+  const sessionTab =
+    item.tab.kind === 'chat' || item.tab.kind === 'terminal' ? item.tab : null
+  const liveSession = sessionTab
+    ? roster?.sessions?.find(
+        (s) => s.node_ip === sessionTab.node_ip && s.name === sessionTab.name,
+      )
+    : undefined
+  const effectiveProvider = liveSession
+    ? effectiveSessionProvider(liveSession)
+    : sessionTab?.provider
+  const effectiveRuntime = liveSession?.runtime || sessionTab?.runtime
+  const canToggleMode =
+    sessionTab !== null &&
+    effectiveRuntime !== 'structured' &&
+    sessionSupportsChatToggle(liveSession, effectiveProvider)
+
+  const toggleFloatingMode = (nextKind: 'chat' | 'terminal') => {
+    if (!sessionTab || sessionTab.kind === nextKind) return
+    paneStore.updateFloatingPane(item.id, {
+      tab:
+        nextKind === 'chat'
+          ? {
+              id: sessionTab.id,
+              kind: 'chat',
+              node_ip: sessionTab.node_ip,
+              name: sessionTab.name,
+              writable: sessionTab.writable,
+              label: sessionTab.label,
+              node: sessionTab.node,
+              provider: effectiveProvider,
+              runtime: effectiveRuntime,
+              chatCapable: canToggleMode,
+              cwd: sessionTab.cwd,
+            }
+          : {
+              id: sessionTab.id,
+              kind: 'terminal',
+              node_ip: sessionTab.node_ip,
+              name: sessionTab.name,
+              writable: sessionTab.writable,
+              label: sessionTab.label,
+              node: sessionTab.node,
+              provider: effectiveProvider,
+              runtime: effectiveRuntime,
+              chatCapable: canToggleMode,
+              cwd: sessionTab.cwd,
+            },
+    })
+  }
+
+  const requestCloseFloating = () => {
+    window.dispatchEvent(
+      new CustomEvent('kore:request-close-floating', { detail: { floatingId: item.id } }),
+    )
+  }
+
   const title = tabTitle(item.tab, labels, prefix)
-  const program =
-    item.tab.kind === 'chat' || item.tab.kind === 'terminal'
-      ? item.tab.provider || item.tab.name
-      : item.tab.kind
+  const program = sessionTab
+    ? liveSession
+      ? effectiveSessionProgram(liveSession)
+      : effectiveProvider || sessionTab.name
+    : item.tab.kind
 
   const bodyBgCls =
     item.tab.kind === 'terminal'
@@ -253,6 +317,21 @@ function FloatingPaneWindow({
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-0.5">
+          {canToggleMode && (
+            <button
+              type="button"
+              title={item.tab.kind === 'chat' ? '切换到终端视图' : '切换到对话视图'}
+              aria-label={item.tab.kind === 'chat' ? '切换到终端视图' : '切换到对话视图'}
+              onClick={() => toggleFloatingMode(item.tab.kind === 'chat' ? 'terminal' : 'chat')}
+              className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors sm:size-6"
+            >
+              {item.tab.kind === 'chat' ? (
+                <Terminal className="size-3.5" />
+              ) : (
+                <MessageSquare className="size-3.5" />
+              )}
+            </button>
+          )}
           <button
             type="button"
             title="停靠回分屏"
@@ -281,10 +360,7 @@ function FloatingPaneWindow({
             type="button"
             title="关闭悬浮窗"
             aria-label="关闭悬浮窗"
-            onClick={() => {
-              paneStore.closeFloatingPane(item.id)
-              window.dispatchEvent(new CustomEvent('kore:restore-terminal-focus'))
-            }}
+            onClick={requestCloseFloating}
             className="text-muted-foreground hover:bg-[var(--bad-bg)] hover:text-[var(--bad)] flex size-7 items-center justify-center rounded-full transition-colors sm:size-6"
           >
             <X className="size-3.5" />
@@ -295,14 +371,14 @@ function FloatingPaneWindow({
       {/* Body */}
       <div className={cn('relative min-h-0 flex-1 overflow-hidden', bodyBgCls)}>
         {item.tab.kind === 'terminal' ? (
-          <RexTerminalView
+          <TerminalView
             nodeIp={item.tab.node_ip}
             name={item.tab.name}
             writable={item.tab.writable}
             winId={`flt-${item.id}`}
             window={item.tab.window}
             pane={item.tab.pane}
-            cwd={item.tab.cwd}
+            cwd={liveSession?.live_cwd || liveSession?.cwd || item.tab.cwd}
             focused={focused}
             visible
             mobile={isMobile}
@@ -312,29 +388,12 @@ function FloatingPaneWindow({
             nodeIp={item.tab.node_ip}
             name={item.tab.name}
             writable={item.tab.writable}
-            provider={item.tab.provider}
-            runtime={item.tab.runtime}
-            pane={item.tab.pane}
+            provider={effectiveProvider}
+            runtime={effectiveRuntime}
+            pane={liveSession?.pane_id || item.tab.pane}
             active={focused}
             visible
-            onSwitchToTerminal={() => {
-              const chatTab = item.tab
-              if (chatTab.kind !== 'chat') return
-              paneStore.updateFloatingPane(item.id, {
-                tab: {
-                  id: chatTab.id,
-                  kind: 'terminal',
-                  node_ip: chatTab.node_ip,
-                  name: chatTab.name,
-                  writable: chatTab.writable,
-                  label: chatTab.label,
-                  node: chatTab.node,
-                  provider: chatTab.provider,
-                  runtime: chatTab.runtime,
-                  cwd: chatTab.cwd,
-                },
-              })
-            }}
+            onSwitchToTerminal={() => toggleFloatingMode('terminal')}
           />
         ) : item.tab.kind === 'browser' ? (
           <BrowserView
@@ -404,11 +463,19 @@ function MinimizedCapsule({ item }: { item: FloatingPaneItem }) {
   const { roster } = useRosterCtx()
   const prefix = roster?.prefix || 'kore-'
   const labels = roster?.labels || emptyLabels
+  const sessionTab =
+    item.tab.kind === 'chat' || item.tab.kind === 'terminal' ? item.tab : null
+  const liveSession = sessionTab
+    ? roster?.sessions?.find(
+        (s) => s.node_ip === sessionTab.node_ip && s.name === sessionTab.name,
+      )
+    : undefined
   const title = tabTitle(item.tab, labels, prefix)
-  const program =
-    item.tab.kind === 'chat' || item.tab.kind === 'terminal'
-      ? item.tab.provider || item.tab.name
-      : item.tab.kind
+  const program = sessionTab
+    ? liveSession
+      ? effectiveSessionProgram(liveSession)
+      : sessionTab.provider || sessionTab.name
+    : item.tab.kind
   const suppressClickRef = useRef(false)
 
   const onDragHandlePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
@@ -479,8 +546,9 @@ function MinimizedCapsule({ item }: { item: FloatingPaneItem }) {
         type="button"
         aria-label="关闭悬浮窗"
         onClick={() => {
-          paneStore.closeFloatingPane(item.id)
-          window.dispatchEvent(new CustomEvent('kore:restore-terminal-focus'))
+          window.dispatchEvent(
+            new CustomEvent('kore:request-close-floating', { detail: { floatingId: item.id } }),
+          )
         }}
         className="text-muted-foreground hover:bg-[var(--bad-bg)] hover:text-[var(--bad)] flex size-6 shrink-0 items-center justify-center rounded-full"
       >

@@ -16,7 +16,7 @@ import {
 import { Input } from '@/components/ui/input'
 import { kUiPromptReply, type UiPromptFrame } from '@/lib/api'
 import { formatChordForDisplay } from '@/lib/keybindings'
-import { kwsSendControl } from '@/lib/rex-term-bridge'
+import { kws } from '@/lib/term/kws'
 import { clientRuntime, useClientRuntime } from '@/lib/runtime/client-runtime'
 import { cn } from '@/lib/utils'
 
@@ -68,7 +68,7 @@ export function UiPromptModal() {
   const sendReply = async (value: string, cancelled: boolean) => {
     if (!prompt || submitting) return
     setSubmitting(true)
-    const sentWs = kwsSendControl({
+    const sentWs = kws.sendControl({
       t: 'ui_prompt_reply',
       prompt_id: prompt.prompt_id,
       cancelled,

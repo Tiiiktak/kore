@@ -16,18 +16,16 @@ import {
   Terminal,
   X,
 } from 'lucide-react'
-import { toast } from 'sonner'
+import { TerminalView } from '@/components/terminal/TerminalView'
 import { useIsMobile } from '@/hooks/useIsMobile'
 import { useKeyboardInset } from '@/hooks/useKeyboardInset'
-import { apiGet, kPost } from '@/lib/api'
+import { useSessionLauncher } from '@/hooks/useSessionLauncher'
 import {
   formatChordForDisplay,
   formatCommandShortcut,
   useKeybindings,
 } from '@/lib/keybindings'
 import { buildNodes, emptyLabels, nodeName, nodeOrder } from '@/lib/kore'
-import { paneStore } from '@/lib/pane/store'
-import { RexTerminalView } from '@/lib/rex-term-bridge'
 import { useRosterCtx } from '@/lib/roster-context'
 import { cn } from '@/lib/utils'
 
@@ -84,12 +82,12 @@ export function QuickTerminalOverlay({
   onOpenChange: (open: boolean) => void
   preferredNodeIp?: string
 }) {
-  const { roster, refresh } = useRosterCtx()
+  const { roster } = useRosterCtx()
   const isMobile = useIsMobile()
   const kbInset = useKeyboardInset()
+  const launcher = useSessionLauncher()
   useKeybindings()
   const [prefs, setPrefs] = useState<QuickTermPrefs>(loadPrefs)
-  const [spawning, setSpawning] = useState(false)
   const [sessionByHost, setSessionByHost] = useState<Record<string, string>>({})
   const [termFocused, setTermFocused] = useState(false)
   const [prevOpenMask, setPrevOpenMask] = useState({ open, mask: prefs.privacyMask })
@@ -144,47 +142,22 @@ export function QuickTerminalOverlay({
     return candidate?.name || existing || ''
   }, [activeNodeIp, sessionByHost, roster?.sessions])
 
+  const spawning = launcher.busy
+
   const spawnScratchOnHost = async (targetIp: string) => {
     if (!targetIp || spawning) return
-    setSpawning(true)
-    try {
-      const suffix = Math.random().toString(36).slice(2, 6)
-      const bareName = `quick-${suffix}`
-      const fullName = `${roster?.prefix || 'kore-'}${bareName}`
-      const res = await kPost<{ id?: string }>('start', {
-        node_ip: targetIp,
-        name: bareName,
-        cwd: '~',
-        role: '',
-        provider: 'shell',
-        runtime: 'native-pty',
-        view: 'terminal',
-        ephemeral: true,
-      })
-      if (res?.id) {
-        for (let i = 0; i < 30; i++) {
-          const j = await apiGet<{
-            state?: string
-            ok?: boolean
-            error?: string
-            result?: { ok?: boolean; error?: string }
-          }>('/api/kore/job?id=' + encodeURIComponent(res.id)).catch(() => null)
-          if (j?.state === 'failed' || j?.ok === false || j?.result?.ok === false) {
-            throw new Error(j.error || j.result?.error || '启动失败')
-          }
-          if (j?.state === 'done') {
-            break
-          }
-          await new Promise((r) => setTimeout(r, 250))
-        }
-      }
-      paneStore.protectSession(targetIp, fullName, 20_000)
-      setSessionByHost((prev) => ({ ...prev, [targetIp]: fullName }))
-      refresh()
-    } catch (e) {
-      toast.error('启动 Quick Terminal 失败', { description: (e as Error).message })
-    } finally {
-      setSpawning(false)
+    const res = await launcher.launch({
+      nodeIp: targetIp,
+      cwd: '~',
+      provider: 'shell',
+      runtime: 'native-pty',
+      view: 'terminal',
+      ephemeral: true,
+      openInPane: false,
+      silentToast: true,
+    })
+    if (res.ok && res.name) {
+      setSessionByHost((prev) => ({ ...prev, [res.node_ip || targetIp]: res.name! }))
     }
   }
 
@@ -424,7 +397,7 @@ export function QuickTerminalOverlay({
           }}
         >
           {hasMountedTerm ? (
-            <RexTerminalView
+            <TerminalView
               nodeIp={activeNodeIp}
               name={boundSessionName}
               writable

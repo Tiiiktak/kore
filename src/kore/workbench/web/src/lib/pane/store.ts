@@ -1,9 +1,15 @@
 import { useSyncExternalStore } from 'react'
 import { kHostPause, kLayoutSave, kPost, type LayoutSyncPayload } from '@/lib/api'
 import { keybindingsStore } from '@/lib/keybindings'
-import { nodeName as nodeNameOf, sessName, stripPrefix, type NodeView } from '@/lib/kore'
+import {
+  effectiveSessionProvider,
+  nodeName as nodeNameOf,
+  sessName,
+  sessionSupportsChatToggle,
+  stripPrefix,
+  type NodeView,
+} from '@/lib/kore'
 import { normalizeProjectPath } from '@/lib/projects'
-import { kwsClientId, kwsSendControl, rexTermSettings } from '@/lib/rex-term-bridge'
 import { isTerminalOnlyProvider } from '@/lib/runtime/client-runtime'
 import {
   getLastSessionView,
@@ -12,6 +18,9 @@ import {
   setLastSessionView,
   setSessionPref,
 } from '@/lib/session-prefs'
+import { kws } from '@/lib/term/kws'
+import { onThemeIdChange, themeIdGet, themeIdSet } from '@/lib/term/settings'
+import { broadcastTerminalSettings } from '@/lib/term/terminal'
 import { normUrl } from '@/lib/wm/web'
 import type { Labels, Session } from '@/lib/types'
 import {
@@ -636,7 +645,7 @@ function buildLayoutSyncPayload(s: PaneState): LayoutSyncPayload {
     density: s.density,
     fillProgramColors: s.fillProgramColors,
     fillIncludeHeader: s.fillIncludeHeader,
-    themeId: rexTermSettings.themeIdGet(),
+    themeId: themeIdGet(),
     keybindings: keybindingsStore.getSnapshot().userOverrides,
     pausedHosts: s.pausedHosts,
   }
@@ -648,8 +657,8 @@ function scheduleServerLayoutSync(): void {
   layoutSyncTimer = setTimeout(() => {
     layoutSyncTimer = null
     const payload = buildLayoutSyncPayload(state)
-    const clientId = kwsClientId()
-    const sentWs = kwsSendControl({
+    const clientId = kws.clientId()
+    const sentWs = kws.sendControl({
       t: 'layout_sync',
       revision: layoutRevision,
       profile: 'default',
@@ -707,7 +716,7 @@ function save(opts?: { skipServerSync?: boolean; deferPersist?: boolean }) {
 keybindingsStore.onUserOverridesChange(() => {
   scheduleServerLayoutSync()
 })
-rexTermSettings.onThemeIdChange(() => {
+onThemeIdChange(() => {
   scheduleServerLayoutSync()
 })
 
@@ -1441,9 +1450,9 @@ export const paneStore = {
     const prev = state.tabs[tabId]
     if (!prev || (prev.kind !== 'chat' && prev.kind !== 'terminal')) return
     const isStructured = prev.runtime === 'structured'
-    const isTerminalOnly = isTerminalOnlyProvider(prev.provider)
-    const nextKind: 'chat' | 'terminal' = isStructured ? 'chat' : isTerminalOnly ? 'terminal' : kind
-    if (!isStructured && !isTerminalOnly) {
+    const canChat = !isStructured && (!isTerminalOnlyProvider(prev.provider) || Boolean(prev.chatCapable))
+    const nextKind: 'chat' | 'terminal' = isStructured ? 'chat' : !canChat ? 'terminal' : kind
+    if (canChat) {
       setSessionPref(sessionPrefKey(prev.node_ip, prev.name), { view: nextKind })
       setLastSessionView(nextKind)
     }
@@ -1460,6 +1469,7 @@ export const paneStore = {
             node: prev.node,
             provider: prev.provider,
             runtime: prev.runtime,
+            chatCapable: prev.chatCapable,
             cwd: prev.cwd,
           }
         : {
@@ -1472,6 +1482,7 @@ export const paneStore = {
             node: prev.node,
             provider: prev.provider,
             runtime: prev.runtime,
+            chatCapable: prev.chatCapable,
             cwd: prev.cwd,
           }
     commit({
@@ -1489,6 +1500,7 @@ export const paneStore = {
       node?: string
       provider?: string
       runtime?: string
+      chatCapable?: boolean
       cwd?: string
       kind?: 'chat' | 'terminal'
       defaultKind?: 'chat' | 'terminal'
@@ -1497,13 +1509,14 @@ export const paneStore = {
   ): string {
     const prefKey = sessionPrefKey(session.node_ip, session.name)
     const isStructured = session.runtime === 'structured'
-    const isTerminalOnly = isTerminalOnlyProvider(session.provider)
+    const canChat =
+      !isStructured && (!isTerminalOnlyProvider(session.provider) || Boolean(session.chatCapable))
 
     // If explicitly targeting a split or a specific pane inside the CURRENT workspace
     if (opts?.split || opts?.groupId) {
       const kind: 'chat' | 'terminal' = isStructured
         ? 'chat'
-        : isTerminalOnly
+        : !canChat
           ? 'terminal'
           : (session.kind ??
               getSessionPref(prefKey).view ??
@@ -1521,6 +1534,7 @@ export const paneStore = {
               node: session.node,
               provider: session.provider,
               runtime: session.runtime,
+              chatCapable: session.chatCapable,
               cwd: session.cwd,
             }
           : {
@@ -1532,6 +1546,7 @@ export const paneStore = {
               node: session.node,
               provider: session.provider,
               runtime: session.runtime,
+              chatCapable: session.chatCapable,
               cwd: session.cwd,
             }
       return this.openTab(spec, { groupId: opts.groupId, split: opts.split, dedupe: !opts.split })
@@ -1554,6 +1569,16 @@ export const paneStore = {
     const existing = findSessionAcrossWorkspaces(state, session.node_ip, session.name)
     if (existing) {
       this.activateWorkspace(existing.workspaceId)
+      if (
+        (existing.tab.kind === 'chat' || existing.tab.kind === 'terminal') &&
+        ((session.provider && existing.tab.provider !== session.provider) ||
+          (session.chatCapable !== undefined && existing.tab.chatCapable !== session.chatCapable))
+      ) {
+        this.updateTab(existing.tabId, {
+          provider: session.provider ?? existing.tab.provider,
+          chatCapable: session.chatCapable ?? existing.tab.chatCapable,
+        })
+      }
       if (session.kind && existing.tab.kind !== session.kind) {
         this.setTabMode(existing.tabId, session.kind)
       }
@@ -1564,7 +1589,7 @@ export const paneStore = {
     // 2) Otherwise -> create a fresh Workspace for this session and switch to it!
     const kind: 'chat' | 'terminal' = isStructured
       ? 'chat'
-      : isTerminalOnly
+      : !canChat
         ? 'terminal'
         : (session.kind ??
             getSessionPref(prefKey).view ??
@@ -1582,6 +1607,7 @@ export const paneStore = {
             node: session.node,
             provider: session.provider,
             runtime: session.runtime,
+            chatCapable: session.chatCapable,
             cwd: session.cwd,
           }
         : {
@@ -1593,6 +1619,7 @@ export const paneStore = {
             node: session.node,
             provider: session.provider,
             runtime: session.runtime,
+            chatCapable: session.chatCapable,
             cwd: session.cwd,
           }
     const wsId = this.createWorkspaceWithTab(spec, {
@@ -1917,20 +1944,24 @@ export const paneStore = {
         const liveCwd = normalizeProjectPath(live.live_cwd || live.cwd || tab.cwd || '~')
         const liveLabel = sessName(live, labels, prefix)
         const liveNode = nodeNameOf(live.node_ip, nodes, labels)
+        const liveProvider = effectiveSessionProvider(live)
+        const liveChatCapable = sessionSupportsChatToggle(live)
         if (
           tab.cwd !== liveCwd ||
           tab.label !== liveLabel ||
           tab.node !== liveNode ||
-          tab.provider !== live.provider ||
-          tab.runtime !== live.runtime
+          tab.provider !== liveProvider ||
+          tab.runtime !== live.runtime ||
+          Boolean(tab.chatCapable) !== liveChatCapable
         ) {
           nextTabs[tab.id] = {
             ...tab,
             cwd: liveCwd,
             label: liveLabel,
             node: liveNode,
-            provider: live.provider,
+            provider: liveProvider,
             runtime: live.runtime,
+            chatCapable: liveChatCapable,
           }
           changed = true
         }
@@ -2009,12 +2040,15 @@ export const paneStore = {
         const liveCwd = normalizeProjectPath(live.live_cwd || live.cwd || flt.tab.cwd || '~')
         const liveLabel = sessName(live, labels, prefix)
         const liveNode = nodeNameOf(live.node_ip, nodes, labels)
+        const liveProvider = effectiveSessionProvider(live)
+        const liveChatCapable = sessionSupportsChatToggle(live)
         if (
           flt.tab.cwd !== liveCwd ||
           flt.tab.label !== liveLabel ||
           flt.tab.node !== liveNode ||
-          flt.tab.provider !== live.provider ||
-          flt.tab.runtime !== live.runtime
+          flt.tab.provider !== liveProvider ||
+          flt.tab.runtime !== live.runtime ||
+          Boolean(flt.tab.chatCapable) !== liveChatCapable
         ) {
           nextFloatingPanes.push({
             ...flt,
@@ -2023,8 +2057,9 @@ export const paneStore = {
               cwd: liveCwd,
               label: liveLabel,
               node: liveNode,
-              provider: live.provider,
+              provider: liveProvider,
               runtime: live.runtime,
+              chatCapable: liveChatCapable,
             },
           })
           changed = true
@@ -2047,10 +2082,12 @@ export const paneStore = {
       if (coveredSessions.has(key) || dismissedSet.has(key)) continue
       const prefKey = sessionPrefKey(s.node_ip, s.name)
       const isStructured = s.runtime === 'structured'
-      const isTerminalOnly = isTerminalOnlyProvider(s.provider)
+      const effProv = effectiveSessionProvider(s)
+      const liveChatCapable = sessionSupportsChatToggle(s)
+      const canChat = !isStructured && (!isTerminalOnlyProvider(effProv) || liveChatCapable)
       const kind: 'chat' | 'terminal' = isStructured
         ? 'chat'
-        : isTerminalOnly
+        : !canChat
           ? 'terminal'
           : (getSessionPref(prefKey).view ?? getLastSessionView() ?? s.default_view ?? 'terminal')
       const cwd = normalizeProjectPath(s.live_cwd || s.cwd || '~')
@@ -2063,8 +2100,9 @@ export const paneStore = {
               writable: s.writable,
               label: sessName(s, labels, prefix),
               node: nodeNameOf(s.node_ip, nodes, labels),
-              provider: s.provider,
+              provider: effProv,
               runtime: s.runtime,
+              chatCapable: liveChatCapable,
               cwd,
             }
           : {
@@ -2074,8 +2112,9 @@ export const paneStore = {
               writable: s.writable,
               label: sessName(s, labels, prefix),
               node: nodeNameOf(s.node_ip, nodes, labels),
-              provider: s.provider,
+              provider: effProv,
               runtime: s.runtime,
+              chatCapable: liveChatCapable,
               cwd,
             },
       )
@@ -2586,7 +2625,7 @@ export const paneStore = {
     originClientId?: string,
   ): void {
     if (!payload || typeof payload !== 'object') return
-    const myId = kwsClientId()
+    const myId = kws.clientId()
     if (originClientId && myId && originClientId === myId) {
       layoutRevision = Math.max(layoutRevision, revision)
       return
@@ -2646,8 +2685,9 @@ export const paneStore = {
         nextPatch.pausedHosts = payload.pausedHosts.filter((x): x is string => typeof x === 'string')
       }
       if (typeof payload.themeId === 'string' && payload.themeId) {
-        if (rexTermSettings.themeIdGet() !== payload.themeId) {
-          rexTermSettings.themeIdSet(payload.themeId)
+        if (themeIdGet() !== payload.themeId) {
+          themeIdSet(payload.themeId)
+          broadcastTerminalSettings()
         }
       }
       if (payload.keybindings && typeof payload.keybindings === 'object' && !Array.isArray(payload.keybindings)) {

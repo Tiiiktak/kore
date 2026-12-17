@@ -9,6 +9,7 @@ export interface ChatPaneTab {
   node?: string
   provider?: string
   runtime?: string
+  chatCapable?: boolean
   writable: boolean
   pane?: string
   cwd?: string
@@ -23,6 +24,7 @@ export interface TerminalPaneTab {
   node?: string
   provider?: string
   runtime?: string
+  chatCapable?: boolean
   writable: boolean
   window?: number
   pane?: number

@@ -13,6 +13,7 @@ import {
   MessageSquare,
   Minimize2,
   MoreVertical,
+  Pencil,
   PictureInPicture2,
   Pin,
   Plus,
@@ -22,7 +23,6 @@ import {
   Terminal,
   X,
 } from 'lucide-react'
-import { toast } from 'sonner'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -38,7 +38,6 @@ import { isSignalState, StatusDot } from '@/components/StatusDot'
 import { ShareMenu } from '@/components/wm/ShareMenu'
 import { useQuickTerminal } from '@/hooks/useQuickTerminal'
 import { activityStore, useActivityStore } from '@/lib/activity'
-import { kPtyPromote } from '@/lib/api'
 import { formatChordForDisplay, keybindingsStore } from '@/lib/keybindings'
 import {
   buildNodes,
@@ -62,8 +61,9 @@ import { projectBaseName } from '@/lib/projects'
 import { useRosterCtx } from '@/lib/roster-context'
 import { resolveProviderCapabilities } from '@/lib/runtime/client-runtime'
 import { effectiveState, useSeenVersion } from '@/lib/seen'
+import { activityToSignal, openProjectFiles as openProjectFilesAction, promoteSession } from '@/lib/session-actions'
 import { relativeLuminance } from '@/lib/term/themes'
-import { openNewSessionDialog } from '@/lib/ui'
+import { setUi } from '@/lib/ui'
 import { cn } from '@/lib/utils'
 
 export interface TabGroupHeaderStripProps {
@@ -176,14 +176,6 @@ function PaneLeadIcon({
   }
 }
 
-function mapActivityToSignal(actState?: string | null): string | undefined {
-  if (actState === 'blocked') return 'waiting'
-  if (actState === 'error') return 'dead'
-  if (actState === 'working') return 'busy'
-  if (actState === 'done') return 'done'
-  return undefined
-}
-
 export function TabGroupHeaderStrip({
   group,
   tabs,
@@ -209,6 +201,8 @@ export function TabGroupHeaderStrip({
   const { roster, fetchedAt, refresh } = useRosterCtx()
   const quickTerm = useQuickTerminal()
   const [promoting, setPromoting] = useState(false)
+  const [mobileNewOpen, setMobileNewOpen] = useState(false)
+  const pendingMobileNewRef = useRef(false)
   const shareHostRef = useRef<HTMLSpanElement>(null)
 
   const prefix = roster?.prefix || 'kore-'
@@ -248,7 +242,7 @@ export function TabGroupHeaderStrip({
       ? `${activeTitle} · ${effectiveSessionCwd(activeSession)} (${activeSession.name})`
       : activeTitle
   const activeRecord = activeSessionKey ? act.bySession[activeSessionKey]?.[0] ?? null : null
-  const activeSt = mapActivityToSignal(activeRecord?.state) || activeStBase
+  const activeSt = activityToSignal(activeRecord?.state) || activeStBase
   const isMuted = activeSessionKey ? act.mutedSessions.includes(activeSessionKey) : false
   const isUnread = activeSessionKey ? act.unreadSessions.includes(activeSessionKey) : false
   const activeProgram = activeSession
@@ -347,24 +341,40 @@ export function TabGroupHeaderStrip({
   }
 
   const openProjectFiles = () => {
-    if (!activeNodeIp || !activeCwd || !activeCwd.startsWith('/')) return
-    paneStore.openFiles(
-      { node_ip: activeNodeIp, root: activeCwd, path: activeCwd, nodeName: activeNode },
-      { groupId: group.id, split: 'right' },
-    )
+    if (!activeNodeIp) return
+    void openProjectFilesAction({
+      nodeIp: activeNodeIp,
+      cwd: activeCwd,
+      nodeName: activeNode,
+      groupId: group.id,
+      split: 'right',
+    })
+  }
+
+  const openRenameActive = () => {
+    if (!isSessionTab || !activeTab) return
+    const key = `${activeTab.node_ip}/${activeTab.name}`
+    setUi({
+      rename: {
+        kind: 'session',
+        key,
+        current: labels.sessions[key]?.name || '',
+        placeholder: activeTab.name,
+      },
+    })
   }
 
   const handlePromote = async () => {
     if (!activeTab || activeTab.kind !== 'terminal' || promoting) return
     setPromoting(true)
     try {
-      await kPtyPromote(activeTab.node_ip, activeTab.name)
-      paneStore.updateTab(activeTab.id, { ephemeral: false })
-      refresh()
-      setTimeout(refresh, 1000)
-      toast('已固定到侧栏', { description: `${activeTab.label || activeTab.name} · 现为持久终端` })
-    } catch (e) {
-      toast.error('固定失败', { description: (e as Error).message })
+      await promoteSession({
+        tabId: activeTab.id,
+        nodeIp: activeTab.node_ip,
+        name: activeTab.name,
+        label: activeTab.label || activeTab.name,
+        onDone: refresh,
+      })
     } finally {
       setPromoting(false)
     }
@@ -415,41 +425,72 @@ export function TabGroupHeaderStrip({
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <button
-                type="button"
-                aria-label="更多会话操作"
-                className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-10 items-center justify-center rounded-xl transition-colors"
-              >
-                <MoreVertical className="size-[18px]" strokeWidth={1.85} />
-              </button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-48">
-              <DropdownMenuItem onSelect={() => onOpenMobileMenu?.()}>
-                <Menu className="size-4" /> 打开工作区侧栏
-              </DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => openNewSessionDialog()}>
-                <Plus className="size-4" /> 新建会话
-              </DropdownMenuItem>
-              {activeTab?.kind === 'terminal' && (
-                <>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem onSelect={() => onReloadTerminal?.(activeTab.id)}>
-                    <RotateCw className="size-4" /> 重连终端
-                  </DropdownMenuItem>
-                </>
-              )}
-              {activeTab && (
-                <>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem onSelect={requestCloseGroup}>
-                    <X className="size-4" /> 关闭当前面板
-                  </DropdownMenuItem>
-                </>
-              )}
-            </DropdownMenuContent>
-          </DropdownMenu>
+          {/* Anchored unified NewTabPopover for mobile `⋯ -> 新建终端 / 会话` */}
+          <NewTabPopover
+            groupId={group.id}
+            activeTab={activeTab}
+            open={mobileNewOpen}
+            onOpenChange={setMobileNewOpen}
+            align="end"
+            anchor={
+              <div className="inline-flex">
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <button
+                      type="button"
+                      aria-label="更多会话操作"
+                      className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-10 items-center justify-center rounded-xl transition-colors"
+                    >
+                      <MoreVertical className="size-[18px]" strokeWidth={1.85} />
+                    </button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent
+                    align="end"
+                    className="w-48"
+                    onCloseAutoFocus={(e) => {
+                      if (pendingMobileNewRef.current) {
+                        e.preventDefault()
+                        pendingMobileNewRef.current = false
+                        setMobileNewOpen(true)
+                      }
+                    }}
+                  >
+                    <DropdownMenuItem onSelect={() => onOpenMobileMenu?.()}>
+                      <Menu className="size-4" /> 打开工作区侧栏
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      onSelect={() => {
+                        pendingMobileNewRef.current = true
+                      }}
+                    >
+                      <Plus className="size-4" /> 新建终端 / 会话
+                    </DropdownMenuItem>
+                    {isSessionTab && (
+                      <DropdownMenuItem onSelect={openRenameActive}>
+                        <Pencil className="size-4" /> 重命名会话
+                      </DropdownMenuItem>
+                    )}
+                    {activeTab?.kind === 'terminal' && (
+                      <>
+                        <DropdownMenuSeparator />
+                        <DropdownMenuItem onSelect={() => onReloadTerminal?.(activeTab.id)}>
+                          <RotateCw className="size-4" /> 重连终端
+                        </DropdownMenuItem>
+                      </>
+                    )}
+                    {activeTab && (
+                      <>
+                        <DropdownMenuSeparator />
+                        <DropdownMenuItem onSelect={requestCloseGroup}>
+                          <X className="size-4" /> 关闭当前面板
+                        </DropdownMenuItem>
+                      </>
+                    )}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              </div>
+            }
+          />
 
           {canToggleSessionMode && activeTab && isSessionTab && (
             <div data-session-mode-switch="" className="inline-flex items-center">
@@ -636,10 +677,18 @@ export function TabGroupHeaderStrip({
               </>
             )}
 
-            {/* Session / pane title */}
+            {/* Session / pane title (double-click to rename session) */}
             <span
+              onDoubleClick={
+                isSessionTab
+                  ? (e) => {
+                      e.stopPropagation()
+                      openRenameActive()
+                    }
+                  : undefined
+              }
               className="text-foreground/95 min-w-[48px] flex-1 truncate font-medium"
-              title={activeTitleTooltip}
+              title={isSessionTab ? `${activeTitleTooltip} · 双击重命名` : activeTitleTooltip}
             >
               {activeTitle}
             </span>
@@ -891,6 +940,11 @@ export function TabGroupHeaderStrip({
                       {isMuted ? '取消静音此标签' : '静音此标签通知'}
                     </DropdownMenuItem>
                   </>
+                )}
+                {isSessionTab && (
+                  <DropdownMenuItem onSelect={openRenameActive}>
+                    <Pencil className="size-3.5" /> 重命名会话
+                  </DropdownMenuItem>
                 )}
                 {isSessionTab && !isEphemeral && (
                   <DropdownMenuItem

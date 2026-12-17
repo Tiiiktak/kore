@@ -20,6 +20,7 @@ import json
 import os
 import secrets
 import shutil
+import socket
 import sqlite3
 import tempfile
 import threading
@@ -263,6 +264,40 @@ def default_db_path(*, mounts_path: str = "/proc/mounts") -> str:
     return os.path.join(_state_home_dir(), "events.db")
 
 
+def _machine_id() -> str:
+    """Stable short host identifier for sharding shared GPFS/NFS backup files."""
+    for p in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+        try:
+            with open(p, encoding="utf-8") as fh:
+                val = fh.read().strip()
+            if val:
+                clean = "".join(ch for ch in val if ch.isalnum() or ch in ("-", "_"))[:16]
+                if clean:
+                    return clean
+        except OSError:
+            continue
+    host = (socket.gethostname() or "host").split(".")[0]
+    clean = "".join(ch for ch in host if ch.isalnum() or ch in ("-", "_"))[:16]
+    return clean or "host"
+
+
+def _sharded_backup_path(target_path: str, *, mounts_path: str = "/proc/mounts") -> str:
+    """Shard backup target by machine-ID when targeting a shared network filesystem (GPFS/NFS)."""
+    abs_target = os.path.abspath(os.path.expanduser(target_path))
+    if not _is_network_fs(_detect_fs_type(abs_target, mounts_path=mounts_path)):
+        return abs_target
+    mid = _machine_id()
+    dname = os.path.dirname(abs_target)
+    bname = os.path.basename(abs_target)
+    if f".{mid}" in bname:
+        return abs_target
+    if bname.endswith(".bak"):
+        sharded = f"{bname[:-4]}.{mid}.bak"
+    else:
+        sharded = f"{bname}.{mid}"
+    return os.path.join(dname, sharded)
+
+
 def default_backup_path(db_path: str, *, mounts_path: str = "/proc/mounts") -> str:
     """Resolve optional durable backup mirror path when the primary DB lives on local disk."""
     raw = os.environ.get("KORE_EVENTS_DB_BACKUP")
@@ -270,7 +305,7 @@ def default_backup_path(db_path: str, *, mounts_path: str = "/proc/mounts") -> s
         clean = raw.strip()
         if not clean or clean.lower() in ("0", "off", "none", "false"):
             return ""
-        return os.path.abspath(os.path.expanduser(clean))
+        return _sharded_backup_path(clean, mounts_path=mounts_path)
 
     abs_db = os.path.abspath(os.path.expanduser(db_path))
     if _is_network_fs(_detect_fs_type(abs_db, mounts_path=mounts_path)):
@@ -279,7 +314,7 @@ def default_backup_path(db_path: str, *, mounts_path: str = "/proc/mounts") -> s
     primary_dir = os.path.dirname(abs_db)
     if _nearest_existing_realpath(primary_dir) == _nearest_existing_realpath(state_home):
         return ""
-    return os.path.join(state_home, "events.db.bak")
+    return _sharded_backup_path(os.path.join(state_home, "events.db.bak"), mounts_path=mounts_path)
 
 
 def _quick_check_db(path: str) -> bool:
@@ -386,14 +421,20 @@ class EventStore:
             needs_restore = True
         if not needs_restore:
             return
-        if not _quick_check_db(self.backup_path):
+        sharded_src = _sharded_backup_path(self.backup_path, mounts_path=self._mounts_path)
+        src_path = ""
+        for cand in (sharded_src, self.backup_path):
+            if cand and _quick_check_db(cand):
+                src_path = cand
+                break
+        if not src_path:
             return
         parent = os.path.dirname(self.db_path)
         if parent:
             os.makedirs(parent, exist_ok=True)
         tmp = f"{self.db_path}.restore.{os.getpid()}.{secrets.token_hex(4)}"
         try:
-            shutil.copy2(self.backup_path, tmp)
+            shutil.copy2(src_path, tmp)
             if _quick_check_db(tmp):
                 os.replace(tmp, self.db_path)
                 self.restored_from_backup = True
@@ -694,27 +735,60 @@ class EventStore:
     # ---- Backup & Lifecycle ----------------------------------------------------------------
 
     def backup_to(self, target_path: str) -> bool:
-        """Create a verified online SQLite backup at *target_path* via atomic os.replace."""
-        abs_target = os.path.abspath(os.path.expanduser(target_path))
-        parent = os.path.dirname(abs_target)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        tmp_path = f"{abs_target}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+        """Create a verified online SQLite backup at *target_path* via host-local staging.
+
+        Holds `self._lock` ONLY for the host-local `src.backup(local_tmp_dst)` step;
+        verification (`_quick_check_db`) and copy/atomic-replace to *target_path*
+        (machine-ID sharded when targeting GPFS/NFS) run completely outside `self._lock`
+        so slow network filesystems never stall live EventStore readers/writers.
+        """
+        eff_target = _sharded_backup_path(target_path, mounts_path=self._mounts_path)
+        local_dir = os.path.dirname(self.db_path) or tempfile.gettempdir()
+        os.makedirs(local_dir, exist_ok=True)
+        local_tmp = os.path.join(
+            local_dir,
+            f".events.backup.{os.getpid()}.{secrets.token_hex(4)}.tmp",
+        )
+        remote_tmp = ""
         dst: sqlite3.Connection | None = None
         try:
+            # 1. Host-local SQLite online backup (ONLY step holding self._lock)
             with self._lock:
                 src = self._connect()
-                dst = sqlite3.connect(tmp_path, timeout=10.0)
-                src.backup(dst)
-                dst.close()
-                dst = None
-            if not _quick_check_db(tmp_path):
+                dst = sqlite3.connect(local_tmp, timeout=10.0)
                 try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
+                    src.backup(dst)
+                finally:
+                    dst.close()
+                    dst = None
+
+            # 2. Verify staged local backup OUTSIDE self._lock
+            if not _quick_check_db(local_tmp):
                 return False
-            os.replace(tmp_path, abs_target)
+
+            # 3. Copy & atomic-replace to target OUTSIDE self._lock
+            parent = os.path.dirname(eff_target)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            same_fs = False
+            try:
+                same_fs = os.stat(local_dir).st_dev == os.stat(parent or ".").st_dev
+            except OSError:
+                same_fs = False
+
+            if same_fs:
+                try:
+                    os.replace(local_tmp, eff_target)
+                    local_tmp = ""
+                except OSError:
+                    same_fs = False
+
+            if not same_fs:
+                remote_tmp = f"{eff_target}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+                shutil.copy2(local_tmp, remote_tmp)
+                os.replace(remote_tmp, eff_target)
+                remote_tmp = ""
+
             with self._backup_mu:
                 self._last_backup_at = time.monotonic()
                 self._dirty = False
@@ -725,12 +799,15 @@ class EventStore:
                     dst.close()
                 except sqlite3.Error:
                     pass
-            try:
-                if os.path.exists(tmp_path):
-                    os.unlink(tmp_path)
-            except OSError:
-                pass
             return False
+        finally:
+            for p in (local_tmp, remote_tmp):
+                if p:
+                    try:
+                        if os.path.exists(p):
+                            os.unlink(p)
+                    except OSError:
+                        pass
 
     def flush_backup(self, *, force: bool = False) -> bool:
         """Flush a verified backup snapshot to `self.backup_path` if dirty (or forced)."""
@@ -772,12 +849,12 @@ class EventStore:
             ).start()
 
     def close(self) -> None:
+        try:
+            self.flush_backup()
+        except Exception:  # noqa: BLE001
+            pass
         with self._lock:
             if self._conn is not None:
-                try:
-                    self.flush_backup()
-                except Exception:  # noqa: BLE001
-                    pass
                 try:
                     self._conn.close()
                 except sqlite3.Error:

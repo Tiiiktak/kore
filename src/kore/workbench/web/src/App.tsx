@@ -5,7 +5,7 @@ import { SessionSidebar } from '@/components/shell/SessionSidebar'
 import { ActivityModeDrawer } from '@/components/shell/ActivityModeDrawer'
 import { BusyCloseDialog } from '@/components/shell/BusyCloseDialog'
 import { FloatingPanesLayer } from '@/components/shell/FloatingPanesLayer'
-import { HostManagerModal } from '@/components/shell/HostManagerModal'
+import { HostManagerModal, type HostManagerTab } from '@/components/shell/HostManagerModal'
 import {
   PathBrowserDialog,
   QuickLookModal,
@@ -28,9 +28,8 @@ import { Hint } from '@/components/Hint'
 import { ShortcutsDialog } from '@/components/ShortcutsDialog'
 import { SettingsDialog } from '@/components/SettingsMenu'
 import { useIsMobile } from '@/hooks/useIsMobile'
-import { useNotifier } from '@/hooks/useNotifier'
 import { useVisualViewport } from '@/hooks/useVisualViewport'
-import { activityStore, type BusyCloseItem } from '@/lib/activity'
+import { activityStore, useActivityRosterObserver, type BusyCloseItem } from '@/lib/activity'
 import {
   kUndoCloseRestore,
   kUndoCloseSoftClose,
@@ -44,18 +43,26 @@ import {
   RESIZE_KEY_MODE,
   useKeybindings,
 } from '@/lib/keybindings'
-import { buildNodes, emptyLabels, nodeName as nodeNameOf, sessKey, sessName } from '@/lib/kore'
+import {
+  buildNodes,
+  effectiveSessionProvider,
+  emptyLabels,
+  nodeName as nodeNameOf,
+  sessKey,
+  sessName,
+  sessionSupportsChatToggle,
+} from '@/lib/kore'
 import { paneStore, usePaneState } from '@/lib/pane/store'
-import { kwsSendControl, rexTermSettings } from '@/lib/rex-term-bridge'
 import { RosterProvider, useRosterCtx } from '@/lib/roster-context'
 import {
   clientRuntime,
-  isTerminalOnlyProvider,
   useClientRuntime,
   type OpenUrlNotice,
 } from '@/lib/runtime/client-runtime'
 import { effectiveState, seenStore, useSeenVersion } from '@/lib/seen'
 import { getSessionPref, sessionPrefKey } from '@/lib/session-prefs'
+import { kws } from '@/lib/term/kws'
+import { undoableForSecsGet } from '@/lib/term/settings'
 import { openLaunch, openSettings, setUi, useUi } from '@/lib/ui'
 import { cn } from '@/lib/utils'
 
@@ -253,6 +260,7 @@ function Shell() {
   const [pathBrowserMode, setPathBrowserMode] = useState<'insert' | 'goto'>('insert')
   const [quickLookTarget, setQuickLookTarget] = useState<QuickLookTarget | null>(null)
   const [hostManagerOpen, setHostManagerOpen] = useState(false)
+  const [hostManagerTab, setHostManagerTab] = useState<HostManagerTab>('hosts')
   const [busyCloseState, setBusyCloseState] = useState<
     | {
         kind: 'group'
@@ -263,6 +271,12 @@ function Shell() {
     | {
         kind: 'workspace'
         workspaceId: string
+        title: string
+        items: BusyCloseItem[]
+      }
+    | {
+        kind: 'floating'
+        floatingId: string
         title: string
         items: BusyCloseItem[]
       }
@@ -308,7 +322,7 @@ function Shell() {
     if (!mobile && mobileMenuOpen) setMobileMenuOpen(false)
   }
 
-  useNotifier()
+  useActivityRosterObserver(() => paneStore.visibleSessionKeys())
 
   // Convergent focus restoration: whenever ANY global overlay closes and focus falls to document.body,
   // restore keyboard focus to the active terminal (QuickTerminal / FloatingPane / active docked pane).
@@ -482,8 +496,9 @@ function Shell() {
       writable: live ? live.writable : true,
       label: live ? sessName(live, labels, prefix) : name,
       node: nodeNameOf(nodeIp, nodes, labels),
-      provider: live?.provider,
+      provider: live ? effectiveSessionProvider(live) : undefined,
       runtime: live?.runtime,
+      chatCapable: live ? sessionSupportsChatToggle(live) : undefined,
       cwd: live?.live_cwd || live?.cwd,
       defaultKind: live?.default_view,
     })
@@ -496,7 +511,7 @@ function Shell() {
   // Soft-close session tabs into server Undo-Close grace window and protect ephemeral PTYs from immediate `stop`
   const softCloseSessionTabs = useCallback(
     (tabs: Array<{ node_ip: string; name: string }>) => {
-      const graceSecs = rexTermSettings.undoableForSecsGet()
+      const graceSecs = undoableForSecsGet()
       if (graceSecs <= 0 || tabs.length === 0) return
       const seen = new Set<string>()
       for (const tab of tabs) {
@@ -504,7 +519,7 @@ function Shell() {
         if (seen.has(key)) continue
         seen.add(key)
         paneStore.markUndoProtected(tab.node_ip, tab.name, graceSecs)
-        const sentWs = kwsSendControl({
+        const sentWs = kws.sendControl({
           t: 'undo_close',
           action: 'close',
           node_ip: tab.node_ip,
@@ -616,6 +631,45 @@ function Shell() {
     [executeCloseWorkspace],
   )
 
+  const executeCloseFloating = useCallback(
+    (floatingId: string) => {
+      const s = paneStore.get()
+      const flt = s.floatingPanes.find((p) => p.id === floatingId)
+      if (!flt) return
+      if (flt.tab.kind === 'terminal' || flt.tab.kind === 'chat') {
+        softCloseSessionTabs([{ node_ip: flt.tab.node_ip, name: flt.tab.name }])
+      }
+      paneStore.closeFloatingPane(floatingId)
+      window.dispatchEvent(new CustomEvent('kore:restore-terminal-focus'))
+    },
+    [softCloseSessionTabs],
+  )
+
+  const requestCloseFloatingWithGuard = useCallback(
+    (floatingId: string) => {
+      const s = paneStore.get()
+      const flt = s.floatingPanes.find((p) => p.id === floatingId)
+      if (!flt) return
+      if (flt.tab.kind === 'chat' || flt.tab.kind === 'terminal') {
+        const busyItems = activityStore.getBusyCloseItems(
+          [{ node_ip: flt.tab.node_ip, name: flt.tab.name, label: flt.tab.label || flt.tab.name }],
+          rosterRef.current?.sessions || [],
+        )
+        if (busyItems.length > 0) {
+          setBusyCloseState({
+            kind: 'floating',
+            floatingId,
+            title: '关闭包含活跃任务的悬浮窗？',
+            items: busyItems,
+          })
+          return
+        }
+      }
+      executeCloseFloating(floatingId)
+    },
+    [executeCloseFloating],
+  )
+
   const restoreLatestUndoable = useCallback(
     async (undoId?: string) => {
       const entries = clientRuntime.getSnapshot().undoableEntries
@@ -625,7 +679,7 @@ function Shell() {
         return
       }
       try {
-        const sentWs = kwsSendControl({
+        const sentWs = kws.sendControl({
           t: 'undo_close',
           action: 'restore',
           undo_id: target.undo_id,
@@ -730,7 +784,11 @@ function Shell() {
       setPathBrowserMode(detail?.mode === 'goto' ? 'goto' : 'insert')
       setPathBrowserOpen(true)
     }
-    const onHostManagerOpen = () => setHostManagerOpen(true)
+    const onHostManagerOpen = (e: Event) => {
+      const detail = (e as CustomEvent<{ tab?: HostManagerTab }>).detail
+      setHostManagerTab(detail?.tab || 'hosts')
+      setHostManagerOpen(true)
+    }
     const onUndoClose = (e: Event) => {
       const detail = (e as CustomEvent<{ undoId?: string }>).detail
       void restoreLatestUndoable(detail?.undoId)
@@ -742,6 +800,10 @@ function Shell() {
     const onRequestCloseWorkspace = (e: Event) => {
       const detail = (e as CustomEvent<{ workspaceId?: string }>).detail
       if (detail?.workspaceId) requestCloseWorkspaceWithGuard(detail.workspaceId)
+    }
+    const onRequestCloseFloating = (e: Event) => {
+      const detail = (e as CustomEvent<{ floatingId?: string }>).detail
+      if (detail?.floatingId) requestCloseFloatingWithGuard(detail.floatingId)
     }
     const onJumpSession = (e: Event) => {
       const detail = (e as CustomEvent<{ sessionKey?: string }>).detail
@@ -770,6 +832,7 @@ function Shell() {
     window.addEventListener('kore:undo-close-trigger', onUndoClose)
     window.addEventListener('kore:request-close-group', onRequestCloseGroup)
     window.addEventListener('kore:request-close-workspace', onRequestCloseWorkspace)
+    window.addEventListener('kore:request-close-floating', onRequestCloseFloating)
     window.addEventListener('kore:jump-to-session', onJumpSession)
     window.addEventListener('kore:open-url', onOpenUrl)
     window.addEventListener('kore:open-shortcuts-dialog', onOpenShortcuts)
@@ -782,11 +845,18 @@ function Shell() {
       window.removeEventListener('kore:undo-close-trigger', onUndoClose)
       window.removeEventListener('kore:request-close-group', onRequestCloseGroup)
       window.removeEventListener('kore:request-close-workspace', onRequestCloseWorkspace)
+      window.removeEventListener('kore:request-close-floating', onRequestCloseFloating)
       window.removeEventListener('kore:jump-to-session', onJumpSession)
       window.removeEventListener('kore:open-url', onOpenUrl)
       window.removeEventListener('kore:open-shortcuts-dialog', onOpenShortcuts)
     }
-  }, [jumpToSessionKey, requestCloseGroupWithGuard, requestCloseWorkspaceWithGuard, restoreLatestUndoable])
+  }, [
+    jumpToSessionKey,
+    requestCloseFloatingWithGuard,
+    requestCloseGroupWithGuard,
+    requestCloseWorkspaceWithGuard,
+    restoreLatestUndoable,
+  ])
 
   // Alt-hold workspace number keycaps (1..9) detector
   useEffect(() => {
@@ -959,8 +1029,8 @@ function Shell() {
               (x) => x.node_ip === activeTab.node_ip && x.name === activeTab.name,
             )
             const runtimeKind = liveSess?.runtime || activeTab.runtime
-            const provider = liveSess?.provider || activeTab.provider
-            if (runtimeKind !== 'structured' && !isTerminalOnlyProvider(provider)) {
+            const provider = liveSess ? effectiveSessionProvider(liveSess) : activeTab.provider
+            if (runtimeKind !== 'structured' && sessionSupportsChatToggle(liveSess, provider)) {
               paneStore.setTabMode(activeTab.id, activeTab.kind === 'chat' ? 'terminal' : 'chat')
             }
           }
@@ -1088,19 +1158,27 @@ function Shell() {
     deepLinkHandledRef.current = true
     paneStore.setMainMode('workbench')
     const hitPrefKey = sessionPrefKey(hit.node_ip, hit.name)
+    const hitEffProv = effectiveSessionProvider(hit)
+    const hitChatCapable = sessionSupportsChatToggle(hit)
     const hitChatFirstMobile =
       mobile &&
-      !isTerminalOnlyProvider(hit.provider) &&
+      hitChatCapable &&
       !getSessionPref(hitPrefKey).view &&
-      Boolean(hit.chat_capable || hit.bound_session_id || hit.has_transcript)
+      Boolean(
+        hit.chat_capable ||
+          hit.bound_session_id ||
+          hit.has_transcript ||
+          (hit.detected_provider && hit.detected_provider !== 'shell'),
+      )
     paneStore.openSession({
       node_ip: hit.node_ip,
       name: hit.name,
       writable: hit.writable,
       label: labels.sessions[sessKey(hit)]?.name || sessName(hit, labels, prefix),
       node: nodeNameOf(hit.node_ip, nodes, labels),
-      provider: hit.provider,
+      provider: hitEffProv,
       runtime: hit.runtime,
+      chatCapable: hitChatCapable,
       cwd: hit.live_cwd || hit.cwd,
       kind: hit.runtime === 'structured' || hitChatFirstMobile ? 'chat' : undefined,
       defaultKind: hit.default_view,
@@ -1123,11 +1201,18 @@ function Shell() {
   const openSession = (p: OpenPayload) => {
     paneStore.setMainMode('workbench')
     const prefKey = sessionPrefKey(p.session.node_ip, p.session.name)
+    const effProv = effectiveSessionProvider(p.session)
+    const chatCapable = sessionSupportsChatToggle(p.session)
     const chatFirstMobile =
       mobile &&
-      !isTerminalOnlyProvider(p.session.provider) &&
+      chatCapable &&
       !getSessionPref(prefKey).view &&
-      Boolean(p.session.chat_capable || p.session.bound_session_id || p.session.has_transcript)
+      Boolean(
+        p.session.chat_capable ||
+          p.session.bound_session_id ||
+          p.session.has_transcript ||
+          (p.session.detected_provider && p.session.detected_provider !== 'shell'),
+      )
     paneStore.openSession({
       node_ip: p.session.node_ip,
       name: p.session.name,
@@ -1136,8 +1221,9 @@ function Shell() {
         p.labels.sessions[p.session.node_ip + '/' + p.session.name]?.name ||
         sessName(p.session, p.labels, p.prefix),
       node: nodeNameOf(p.session.node_ip, p.nodes, p.labels),
-      provider: p.session.provider,
+      provider: effProv,
       runtime: p.session.runtime,
+      chatCapable,
       cwd: p.session.live_cwd || p.session.cwd,
       kind: p.session.runtime === 'structured' || chatFirstMobile ? 'chat' : undefined,
       defaultKind: p.session.default_view,
@@ -1204,7 +1290,11 @@ function Shell() {
       <QuickLookModal target={quickLookTarget} onClose={() => setQuickLookTarget(null)} />
       <WhichKeyHud />
       <UiPromptModal />
-      <HostManagerModal open={hostManagerOpen} onOpenChange={setHostManagerOpen} />
+      <HostManagerModal
+        open={hostManagerOpen}
+        onOpenChange={setHostManagerOpen}
+        initialTab={hostManagerTab}
+      />
       <BusyCloseDialog
         open={Boolean(busyCloseState)}
         title={busyCloseState?.title || '关闭活跃窗格？'}
@@ -1215,6 +1305,8 @@ function Shell() {
             executeCloseGroup(busyCloseState.groupId)
           } else if (busyCloseState?.kind === 'workspace') {
             executeCloseWorkspace(busyCloseState.workspaceId)
+          } else if (busyCloseState?.kind === 'floating') {
+            executeCloseFloating(busyCloseState.floatingId)
           }
           setBusyCloseState(null)
         }}

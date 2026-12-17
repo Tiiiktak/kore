@@ -1124,5 +1124,610 @@ class TestNetworkSqliteAndLocalSsdPreference(unittest.TestCase):
             self.assertEqual(agy_gpfs_dirs[0], real_gpfs_agy)
 
 
+class TestAuditDefectRegressions(unittest.TestCase):
+    """Targeted regression tests for P0/P1/P2 SessionBinder, Driver, node_runtime, and bridge fixes."""
+
+    def setUp(self) -> None:
+        self.td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.td.name)
+        clear_prompt_cache()
+        clear_mounts_cache()
+
+    def tearDown(self) -> None:
+        clear_prompt_cache()
+        clear_mounts_cache()
+        self.td.cleanup()
+
+    def test_p0_2_partial_resolve_batch_preserves_other_live_claims_and_evicts_dead_pids(self) -> None:
+        proc_root = self.tmp / "proc"
+        _write_proc_btime(proc_root)
+        claude_home = self.tmp / ".claude"
+        cwd_a = str(self.tmp / "proj_a")
+        cwd_b = str(self.tmp / "proj_b")
+        Path(cwd_a).mkdir(parents=True)
+        Path(cwd_b).mkdir(parents=True)
+        sid_a = "aaaa0010-0000-0000-0000-000000000001"
+        sid_b = "bbbb0020-0000-0000-0000-000000000002"
+        slug_a = os.path.realpath(cwd_a).replace("/", "-")
+        slug_b = os.path.realpath(cwd_b).replace("/", "-")
+        _write_jsonl(claude_home / "projects" / slug_a / f"{sid_a}.jsonl", [{"type": "user", "message": {"content": "A"}}])
+        _write_jsonl(claude_home / "projects" / slug_b / f"{sid_b}.jsonl", [{"type": "user", "message": {"content": "B"}}])
+        (claude_home / "sessions").mkdir(parents=True, exist_ok=True)
+        _make_fake_proc(proc_root, 11001, 11000, "claude", ["claude"], start_ticks=1001)
+        _make_fake_proc(proc_root, 12001, 12000, "claude", ["claude"], start_ticks=1002)
+        (claude_home / "sessions" / "11001.json").write_text(
+            json.dumps({"pid": 11001, "sessionId": sid_a, "cwd": cwd_a, "procStart": "1001"}), encoding="utf-8"
+        )
+        (claude_home / "sessions" / "12001.json").write_text(
+            json.dumps({"pid": 12001, "sessionId": sid_b, "cwd": cwd_b, "procStart": "1002"}), encoding="utf-8"
+        )
+        snap_a = TerminalProcessSnapshot(
+            session="kore-a", runtime="tmux", entity_id="tmux:kore-a",
+            root_pid=11000, fg_pid=11001, fg_process="claude", live_cwd=cwd_a,
+            descendant_pids=(11000, 11001), descendant_commands={11000: ["bash"], 11001: ["claude"]},
+            descendant_start_ticks={11001: 1001},
+        )
+        snap_b = TerminalProcessSnapshot(
+            session="kore-b", runtime="native-pty", entity_id="ent-pty-b",
+            root_pid=12000, fg_pid=12001, fg_process="claude", live_cwd=cwd_b,
+            descendant_pids=(12000, 12001), descendant_commands={12000: ["bash"], 12001: ["claude"]},
+            descendant_start_ticks={12001: 1002},
+        )
+        binder = SessionBinder()
+        binder.resolve_batch([snap_a, snap_b], claude_home=str(claude_home), proc_root=str(proc_root))
+        self.assertIsNotNone(binder.claims.owner_of(f"claude:{sid_a}"))
+        self.assertIsNotNone(binder.claims.owner_of(f"claude:{sid_b}"))
+
+        # Partial batch with full_universe=False must NOT evict live ent-pty-b!
+        binder.resolve_batch(
+            [snap_a], claude_home=str(claude_home), proc_root=str(proc_root), full_universe=False
+        )
+        self.assertIsNotNone(binder.claims.owner_of(f"claude:{sid_b}"))
+
+        # Once PID 12001 dies, even full_universe=False evicts its dead PID claim!
+        (proc_root / "12001" / "stat").unlink()
+        binder.resolve_batch(
+            [snap_a], claude_home=str(claude_home), proc_root=str(proc_root), full_universe=False
+        )
+        self.assertIsNone(binder.claims.owner_of(f"claude:{sid_b}"))
+
+        # Verify list_bound_terminals passes full_universe=False for partial runtime queries
+        seen_full: list[bool] = []
+
+        class _FakeBinder:
+            def resolve_batch(self, snaps, **kwargs):
+                seen_full.append(bool(kwargs.get("full_universe", True)))
+                return {}
+
+        with mock.patch.object(node_runtime, "get_node_session_binder", return_value=_FakeBinder()), \
+             mock.patch.object(node_runtime, "_collect_local_tmux_snapshots", return_value=[]), \
+             mock.patch.object(node_runtime, "pty_list", return_value={"ok": True, "sessions": []}), \
+             mock.patch.object(node_runtime, "_read_all_hook_bindings", return_value={}):
+            node_runtime.list_bound_terminals({"include_tmux": True, "include_pty": False})
+            node_runtime.list_bound_terminals({"include_tmux": False, "include_pty": True})
+            node_runtime.list_bound_terminals({"include_tmux": True, "include_pty": True})
+        self.assertEqual(seen_full, [False, False, True])
+
+    def test_p0_7_p1_8_node_runtime_pty_ops_auto_start_false_dispatch_and_errors(self) -> None:
+        # 1. pty_kill without running daemon never auto-starts and returns ok=False, killed=False
+        with mock.patch.object(node_runtime, "_pty_sock_exists", return_value=False), \
+             mock.patch.object(node_runtime, "NativePtyClient") as mock_cli:
+            res = node_runtime.pty_kill({"session": "kore-missing"})
+            self.assertFalse(res["ok"])
+            self.assertFalse(res["killed"])
+            mock_cli.assert_not_called()
+
+        # 2. All non-create ops pass auto_start=False; pty_kill honors False from client.kill
+        init_kwargs: list[dict[str, Any]] = []
+        rpc_calls: list[dict[str, Any]] = []
+
+        class _RecordingClient:
+            def __init__(self, runtime_dir: str = "", **kw: Any) -> None:
+                init_kwargs.append({"runtime_dir": runtime_dir, **kw})
+
+            def kill(self, name: str) -> bool:
+                return name == "kore-exists"
+
+            def kill_many(self, names: list[str], *, remove: bool = True) -> dict[str, bool]:
+                return {n: (n == "kore-exists") for n in names}
+
+            def info(self, name: str) -> dict[str, Any] | None:
+                return {"name": name, "status": "running"} if name == "kore-exists" else None
+
+            def recovery_snapshot(self, name: str, *, compress: bool = True, fmt: str = "wire") -> dict[str, Any]:
+                return {"ok": True, "session": name, "recovery": True, "compress": compress, "format": fmt}
+
+            def snapshot(self, name: str, *, compress: bool = True, fmt: str = "wire") -> dict[str, Any]:
+                return {"ok": True, "session": name, "scrollback": "full"}
+
+            def _rpc(self, req: dict[str, Any], timeout: float = 5.0) -> dict[str, Any]:
+                rpc_calls.append(req)
+                return {"ok": True, "req": req}
+
+            def list_sessions(self) -> list[dict[str, Any]]:
+                raise RuntimeError("daemon busy")
+
+        with mock.patch.object(node_runtime, "_pty_sock_exists", return_value=True), \
+             mock.patch.object(node_runtime, "NativePtyClient", _RecordingClient):
+            k_miss = node_runtime.dispatch("pty_kill", {"session": "kore-nope"})
+            self.assertFalse(k_miss["ok"])
+            self.assertFalse(k_miss["killed"])
+
+            k_hit = node_runtime.dispatch("pty_kill", {"session": "kore-exists"})
+            self.assertTrue(k_hit["ok"])
+            self.assertTrue(k_hit["killed"])
+
+            km = node_runtime.dispatch("pty_kill_many", {"sessions": ["kore-exists", "kore-nope"]})
+            self.assertTrue(km["ok"])
+            self.assertEqual(km["results"], {"kore-exists": True, "kore-nope": False})
+
+            inf_ok = node_runtime.dispatch("pty_info", {"session": "kore-exists"})
+            self.assertTrue(inf_ok["ok"])
+            self.assertEqual(inf_ok["session"]["name"], "kore-exists")
+            self.assertFalse(node_runtime.dispatch("pty_info", {"session": "kore-nope"})["ok"])
+
+            rec = node_runtime.dispatch("pty_recovery_snapshot", {"session": "kore-exists"})
+            self.assertTrue(rec["ok"])
+            self.assertTrue(rec["recovery"])
+
+            # pty_snapshot with include_scrollback=False forwards include_scrollback=False via RPC
+            snap_no_sb = node_runtime.dispatch(
+                "pty_snapshot", {"session": "kore-exists", "include_scrollback": False}
+            )
+            self.assertTrue(snap_no_sb["ok"])
+            self.assertTrue(any(r.get("op") == "pty_snapshot" and r.get("include_scrollback") is False for r in rpc_calls))
+
+            # pty_list returns ok=False on RPC/busy error (never ok=True empty list!)
+            lst = node_runtime.dispatch("pty_list", {})
+            self.assertFalse(lst["ok"])
+            self.assertEqual(lst["sessions"], [])
+            self.assertIn("daemon busy", lst["error"])
+
+        self.assertTrue(init_kwargs)
+        for kw in init_kwargs:
+            self.assertIs(kw.get("auto_start"), False, f"expected auto_start=False, got {kw}")
+
+    def test_p1_2_claim_eviction_zero_ticks_cmdline_ticks_and_unbound_or_provider_switch_release(self) -> None:
+        proc_root = self.tmp / "proc"
+        _write_proc_btime(proc_root)
+
+        # 1. evict_stale evicts dead PID even when agent_start_ticks == 0
+        table = ExclusiveClaimTable()
+        table.claim(ClaimEntry("claude:s-dead", "ent-1", "s1", 77777, 0, "cmdline", 35, time.time(), "/tmp/x.jsonl"))
+        self.assertEqual(table.evict_stale({"ent-1"}, proc_root=str(proc_root)), 1)
+        self.assertIsNone(table.owner_of("claude:s-dead"))
+
+        # 2. bind_from_cmdline falls back to read_pid_start_ticks(pid, proc_root=proc_root)
+        claude_home = self.tmp / ".claude"
+        work_cwd = str(self.tmp / "work_cmd")
+        Path(work_cwd).mkdir(parents=True)
+        sid = "cccc0001-0000-0000-0000-000000000001"
+        slug = os.path.realpath(work_cwd).replace("/", "-")
+        _write_jsonl(claude_home / "projects" / slug / f"{sid}.jsonl", [{"type": "user", "message": {"content": "Hi"}}])
+        _make_fake_proc(proc_root, 22001, 22000, "claude", ["claude", "--resume", sid], start_ticks=445566)
+        snap = TerminalProcessSnapshot(
+            session="kore-c1", runtime="native-pty", entity_id="ent-c1",
+            root_pid=22000, fg_pid=22001, fg_process="claude", live_cwd=work_cwd,
+            descendant_pids=(22000, 22001),
+            descendant_commands={22000: ["bash"], 22001: ["claude", "--resume", sid]},
+            descendant_start_ticks={},  # intentionally empty -> must read from proc_root!
+        )
+        binder = SessionBinder()
+        res = binder.resolve_batch([snap], claude_home=str(claude_home), proc_root=str(proc_root))
+        self.assertEqual(res["ent-c1"].bound_session_id, sid)
+        self.assertEqual(res["ent-c1"].agent_start_ticks, 445566)
+        self.assertEqual(binder.claims.owner_of(f"claude:{sid}").agent_start_ticks, 445566)  # type: ignore[union-attr]
+
+        # 3. Switching provider on same entity releases old provider's claim
+        _make_fake_proc(proc_root, 22002, 22000, "codex", ["codex"], start_ticks=445577)
+        snap_switched = TerminalProcessSnapshot(
+            session="kore-c1", runtime="native-pty", entity_id="ent-c1",
+            root_pid=22000, fg_pid=22002, fg_process="codex", live_cwd=work_cwd,
+            descendant_pids=(22000, 22002),
+            descendant_commands={22000: ["bash"], 22002: ["codex"]},
+        )
+        res2 = binder.resolve_batch([snap_switched], claude_home=str(claude_home), proc_root=str(proc_root))
+        self.assertEqual(res2["ent-c1"].detected_provider, "codex")
+        self.assertEqual(res2["ent-c1"].bound_session_id, "")
+        self.assertIsNone(binder.claims.owner_of(f"claude:{sid}"))
+
+    def test_p1_3_historical_transcript_requires_screen_verification_when_older_than_agent_start(self) -> None:
+        proc_root = self.tmp / "proc"
+        now = time.time()
+        btime = int(now - 1000)
+        _write_proc_btime(proc_root, btime=btime)
+        claude_home = self.tmp / ".claude"
+        work_cwd = str(self.tmp / "hist_proj")
+        Path(work_cwd).mkdir(parents=True)
+        slug = os.path.realpath(work_cwd).replace("/", "-")
+        sid = "eeee0001-0000-0000-0000-000000000001"
+        old_file = claude_home / "projects" / slug / f"{sid}.jsonl"
+        _write_jsonl(
+            old_file,
+            [
+                {"type": "user", "message": {"content": "Investigate historical billing regression token_hist_99"}},
+                {"type": "assistant", "message": {"content": [{"type": "text", "text": "Checking token_hist_99 details"}]}},
+            ],
+        )
+        # Set file mtime to 500s ago; agent started 10s ago (mtime << agent_start_epoch - 5.0)
+        old_ts = now - 500.0
+        os.utime(old_file, (old_ts, old_ts))
+        clk = float(os.sysconf("SC_CLK_TCK"))
+        start_ticks = int((now - 10.0 - btime) * clk)
+        _make_fake_proc(proc_root, 33001, 33000, "claude", ["claude"], start_ticks=start_ticks)
+
+        snap = TerminalProcessSnapshot(
+            session="kore-hist", runtime="native-pty", entity_id="ent-hist",
+            root_pid=33000, fg_pid=33001, fg_process="claude", live_cwd=work_cwd,
+            descendant_pids=(33000, 33001),
+            descendant_commands={33000: ["bash"], 33001: ["claude"]},
+            descendant_start_ticks={33001: start_ticks},
+        )
+        # Without screen text -> MUST NOT blindly bind pre-existing historical transcript!
+        binder = SessionBinder()
+        res_blind = binder.resolve_batch([snap], claude_home=str(claude_home), proc_root=str(proc_root))
+        self.assertEqual(res_blind["ent-hist"].bound_session_id, "")
+        self.assertEqual(res_blind["ent-hist"].binding_source, "unbound")
+
+        # With matching screen text -> binds cleanly via screen_verified_cwd!
+        res_screen = binder.resolve_batch(
+            [snap],
+            screen_texts={"ent-hist": "Checking token_hist_99 details\nInvestigate historical billing regression token_hist_99"},
+            claude_home=str(claude_home),
+            proc_root=str(proc_root),
+        )
+        self.assertEqual(res_screen["ent-hist"].bound_session_id, sid)
+        self.assertEqual(res_screen["ent-hist"].binding_source, "screen_verified_cwd")
+        self.assertTrue(res_screen["ent-hist"].binding_verified)
+
+    def test_p1_4_pty_permission_synonyms(self) -> None:
+        sent: list[bytes] = []
+
+        def fake_pty_write(params: dict[str, Any]) -> dict[str, Any]:
+            sent.append(base64.b64decode(params["data_b64"]))
+            return {"ok": True, "sent_bytes": len(sent[-1])}
+
+        expected = {
+            "allow": b"1",
+            "approve": b"1",
+            "allow_once": b"1",
+            "allow_always": b"2",
+            "accept": b"1",
+            "acceptForSession": b"2",
+            "acceptAlways": b"2",
+            "deny": b"\x1b",
+            "reject": b"\x1b",
+            "reject_once": b"\x1b",
+            "reject_always": b"\x1b",
+            "decline": b"\x1b",
+            "cancel": b"\x1b",
+        }
+        with mock.patch.object(node_runtime, "pty_has", return_value=True), \
+             mock.patch.object(node_runtime, "_find_structured", return_value=None), \
+             mock.patch.object(node_runtime, "pty_write", side_effect=fake_pty_write):
+            for decision, exp_bytes in expected.items():
+                sent.clear()
+                r = node_runtime.chat_permission({
+                    "session": "kore-pty-perm",
+                    "request_id": "pty-screen",
+                    "decision": decision,
+                })
+                self.assertTrue(r["ok"], f"decision={decision!r} failed: {r}")
+                self.assertEqual(sent, [exp_bytes], f"decision={decision!r}")
+
+    def test_p1_6_mounts_last_entry_shadows_earlier_autofs(self) -> None:
+        mnt_dir = self.tmp / "automnt"
+        mnt_dir.mkdir(parents=True)
+        real_mnt = os.path.realpath(str(mnt_dir))
+        fake_mounts = self.tmp / "proc_mounts"
+        fake_mounts.write_text(
+            "\n".join([
+                f"systemd-1 {real_mnt} autofs rw 0 0",
+                f"filer:/vol {real_mnt} nfs4 rw 0 0",
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        self.assertTrue(is_network_filesystem(str(mnt_dir / "state_5.sqlite"), mounts_path=str(fake_mounts)))
+
+        # Reverse order: ext4 shadowing earlier nfs -> False
+        clear_mounts_cache()
+        fake_mounts.write_text(
+            "\n".join([
+                f"filer:/vol {real_mnt} nfs4 rw 0 0",
+                f"/dev/nvme0n1 {real_mnt} ext4 rw 0 0",
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        self.assertFalse(is_network_filesystem(str(mnt_dir / "state_5.sqlite"), mounts_path=str(fake_mounts)))
+
+    def test_p1_7_read_claude_pid_session_continues_to_next_base_on_mismatch(self) -> None:
+        proc_root = self.tmp / "proc"
+        _write_proc_btime(proc_root)
+        pid = 65432
+        _make_fake_proc(proc_root, pid, 65400, "claude", ["claude"], start_ticks=888888)
+
+        stale_base = self.tmp / "stale_claude"
+        good_home = self.tmp / "good_home"
+        good_base = good_home / ".claude"
+        (stale_base / "sessions").mkdir(parents=True)
+        (good_base / "sessions").mkdir(parents=True)
+
+        # First base (CLAUDE_CONFIG_DIR) has stale mismatched procStart!
+        (stale_base / "sessions" / f"{pid}.json").write_text(
+            json.dumps({"pid": pid, "sessionId": "stale-sid", "cwd": "/old", "procStart": "111111"}),
+            encoding="utf-8",
+        )
+        # Second base (HOME/.claude) has matching procStart!
+        (good_base / "sessions" / f"{pid}.json").write_text(
+            json.dumps({"pid": pid, "sessionId": "good-sid-42", "cwd": "/new", "procStart": "888888"}),
+            encoding="utf-8",
+        )
+        with mock.patch.dict(
+            os.environ,
+            {"CLAUDE_CONFIG_DIR": str(stale_base), "HOME": str(good_home), "DSHOK_HOT_ROOT": "", "DSHOK_HOME": "", "DSHOK_GPFS_HOME": ""},
+            clear=False,
+        ):
+            rec = read_claude_pid_session(pid, proc_root=str(proc_root))
+        self.assertIsNotNone(rec)
+        assert rec is not None
+        self.assertEqual(rec["sessionId"], "good-sid-42")
+
+    def test_p1_7_p1_10_p2_4_bridge_registry_flock_sh_killpg_and_native_pty_send_keys(self) -> None:
+        import concurrent.futures
+
+        bridge = _load_module("test_kore_bridge_fixes", "kore-bridge.py")
+
+        # 1. Concurrent register/unregister under flock -> zero lost updates, zero leftover tmp files
+        reg_path = self.tmp / "reg" / "sessions.json"
+        bridge.REGISTRY_FILE = str(reg_path)
+
+        def worker(idx: int) -> None:
+            bridge.register(f"kore-w{idx}", "127.0.0.1", f"/work/{idx}", f"role-{idx}")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(worker, range(16)))
+        raw = json.loads(reg_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(raw), 16)
+        self.assertEqual(list(reg_path.parent.glob("*.tmp*")), [])
+
+        bridge.unregister("kore-w0")
+        raw2 = json.loads(reg_path.read_text(encoding="utf-8"))
+        self.assertNotIn("kore-w0", raw2)
+        self.assertEqual(len(raw2), 15)
+
+        # 2. _sh_local kills entire process group on timeout (no surviving grandchild!)
+        pid_file = self.tmp / "grandchild.pid"
+        r = bridge._sh_local(
+            "127.0.0.1",
+            f"sleep 30 & echo $! > {pid_file}; wait",
+            timeout=1,
+        )
+        self.assertEqual(r["rc"], 124)
+        self.assertTrue(pid_file.is_file())
+        gpid = int(pid_file.read_text(encoding="utf-8").strip())
+        # Give kernel a brief moment to reap the killed grandchild
+        alive = True
+        for _ in range(20):
+            try:
+                os.kill(gpid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.05)
+        self.assertFalse(alive, f"grandchild PID {gpid} survived _sh_local timeout!")
+
+        # 3. kore_send and kore_keys route native-pty cleanly without tmux has_session or deadlock
+        written: list[tuple[str, bytes, bool]] = []
+
+        class _FakeRouter:
+            def is_native_pty(self, br, ip, full):
+                return full == "kore-pty-1"
+
+            def write_pty_input(self, br, ip, full, raw, count, *, submit=False, bracketed_paste=False):
+                if full != "kore-pty-1":
+                    return None
+                with br.session_lock(ip, full):
+                    written.append((full, raw, submit))
+                return {"ok": True, "runtime": "native-pty", "sent_bytes": len(raw)}
+
+            def read_pty(self, br, ip, full, *, lines=120, ansi=False):
+                return {"ok": True, "runtime": "native-pty", "status": "running", "text": "pty output ok\n"}
+
+        import kore.backends.router as router_mod
+
+        with mock.patch.object(router_mod, "default_router", _FakeRouter()), \
+             mock.patch.object(bridge, "has_session", side_effect=AssertionError("must not call tmux has_session")), \
+             mock.patch.object(bridge, "mark_busy"), \
+             mock.patch.object(bridge.time, "sleep"):
+            sres = bridge.kore_send("127.0.0.1", "pty-1", "hello world", wait=False)
+            self.assertTrue(sres["ok"], sres)
+            self.assertEqual(sres["runtime"], "native-pty")
+            self.assertEqual(written[-1], ("kore-pty-1", b"hello world", True))
+
+            kres = bridge.kore_keys("127.0.0.1", "pty-1", "C-c")
+            self.assertTrue(kres["ok"], kres)
+            self.assertEqual(kres["runtime"], "native-pty")
+            self.assertEqual(written[-1], ("kore-pty-1", b"\x03", False))
+
+    def test_p2_1_codex_lock_ranking_and_ghost_candidate_filtering(self) -> None:
+        proc_root = self.tmp / "proc"
+        _write_proc_btime(proc_root)
+        codex_home = self.tmp / ".codex"
+        cwd_target = str(self.tmp / "target_repo")
+        cwd_other = str(self.tmp / "other_repo")
+        Path(cwd_target).mkdir(parents=True)
+        Path(cwd_other).mkdir(parents=True)
+
+        tid_other = "019d0000-0001-7000-8000-111111111111"
+        tid_arch = "019d0000-0002-7000-8000-222222222222"
+        tid_best = "019d0000-0003-7000-8000-333333333333"
+        tid_ghost = "019d0000-0004-7000-8000-444444444444"
+
+        roll_other = codex_home / "sessions" / "2026" / "12" / "17" / f"rollout-2026-12-17T01-00-00-{tid_other}.jsonl"
+        roll_arch = codex_home / "sessions" / "2026" / "12" / "17" / f"rollout-2026-12-17T01-01-00-{tid_arch}.jsonl"
+        roll_best = codex_home / "sessions" / "2026" / "12" / "17" / f"rollout-2026-12-17T01-02-00-{tid_best}.jsonl"
+        for p, tid, c in ((roll_other, tid_other, cwd_other), (roll_arch, tid_arch, cwd_target), (roll_best, tid_best, cwd_target)):
+            _write_jsonl(p, [{"type": "session_meta", "payload": {"id": tid, "cwd": c}}])
+
+        locks_dir = codex_home / "thread-writer-locks"
+        locks_dir.mkdir(parents=True)
+        for tid in (tid_other, tid_arch, tid_best):
+            (locks_dir / f"{tid}.lock").write_text("", encoding="utf-8")
+
+        conn = sqlite3.connect(str(codex_home / "state_5.sqlite"))
+        conn.execute(
+            """CREATE TABLE threads (
+                id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, title TEXT,
+                first_user_message TEXT, attached_thread_parent_id TEXT,
+                created_at REAL, updated_at REAL, archived INTEGER
+            )"""
+        )
+        now = time.time()
+        conn.execute("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (tid_other, str(roll_other), cwd_other, "Other", "o", "", now, now, 0))
+        conn.execute("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (tid_arch, str(roll_arch), cwd_target, "Archived", "a", "", now, now + 10, 1))
+        conn.execute("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (tid_best, str(roll_best), cwd_target, "Best Active", "b", "", now, now, 0))
+        # Ghost candidate whose rollout_path does not exist on disk
+        conn.execute("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (tid_ghost, str(codex_home / "sessions" / "missing.jsonl"), cwd_target, "Ghost", "g", "", now, now + 50, 0))
+        conn.commit()
+        conn.close()
+
+        # Put wrong-cwd and archived locks FIRST in fd order -> ranking must still pick tid_best!
+        _make_fake_proc(
+            proc_root, 51001, 51000, "codex", ["codex"],
+            start_ticks=9101,
+            fds=[locks_dir / f"{tid_other}.lock", locks_dir / f"{tid_arch}.lock", locks_dir / f"{tid_best}.lock"],
+            env={"CODEX_HOME": str(codex_home)},
+        )
+        drv = create_default_registry().get("codex")
+        assert drv is not None
+        hit = drv.match_open_fd_session([51001], proc_root=str(proc_root), live_cwd=cwd_target)
+        self.assertIsNotNone(hit)
+        assert hit is not None
+        self.assertEqual(hit.session_id, tid_best)
+
+        # correlate_transcript skips ghost candidate with missing rollout_path!
+        cands = drv.correlate_transcript(cwd_target, extra_roots=[str(codex_home / "sessions")])
+        cand_ids = [c.session_id for c in cands]
+        self.assertIn(tid_best, cand_ids)
+        self.assertNotIn(tid_ghost, cand_ids)
+
+    def test_p2_2_agy_generic_presence_lock_restricted_and_ghost_filtered(self) -> None:
+        proc_root = self.tmp / "proc"
+        _write_proc_btime(proc_root)
+
+        unrelated_lock = self.tmp / "unrelated_app" / "presence" / "not-agy-conv.lock"
+        unrelated_lock.parent.mkdir(parents=True)
+        unrelated_lock.write_text("", encoding="utf-8")
+
+        custom_agy = self.tmp / "custom_agy_root"
+        custom_lock = custom_agy / "presence" / "custom-conv-1.lock"
+        custom_lock.parent.mkdir(parents=True)
+        custom_lock.write_text("", encoding="utf-8")
+
+        _make_fake_proc(proc_root, 52001, 52000, "agy", ["agy"], start_ticks=9201, fds=[unrelated_lock])
+        # Even via detect_live_agy_conversation (which normalizes extra_roots), unrelated lock MUST NOT match!
+        cid, tp = detect_live_agy_conversation([52001], proc_root=str(proc_root), extra_roots=[str(custom_agy / "brain")])
+        self.assertEqual((cid, tp), ("", ""))
+
+        # A lock actually under caller-provided extra_roots DOES match!
+        _make_fake_proc(proc_root, 52002, 52000, "agy", ["agy"], start_ticks=9202, fds=[custom_lock])
+        cid2, _ = detect_live_agy_conversation([52002], proc_root=str(proc_root), extra_roots=[str(custom_agy / "brain")])
+        self.assertEqual(cid2, "custom-conv-1")
+
+        # Ghost AGY candidate (in DB with no transcript file on disk) is skipped by correlate_transcript!
+        agy_home = self.tmp / "ghost_agy" / ".gemini" / "antigravity-cli"
+        agy_home.mkdir(parents=True)
+        work_cwd = str(self.tmp / "agy_proj")
+        Path(work_cwd).mkdir(parents=True)
+        conn = sqlite3.connect(str(agy_home / "conversation_summaries.db"))
+        conn.execute(
+            """CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT,
+                parent_conversation_id TEXT, nesting_depth INTEGER, workspace_uris TEXT,
+                killed INTEGER, updated_at REAL
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("ghost-cid-1", "Ghost", "preview", "", 0, json.dumps([f"file://{work_cwd}"]), 0, time.time()),
+        )
+        conn.commit()
+        conn.close()
+        agy_drv = create_default_registry().get("agy")
+        assert agy_drv is not None
+        self.assertEqual(agy_drv.correlate_transcript(work_cwd, extra_roots=[str(agy_home / "brain")]), [])
+
+    def test_p2_3_prompt_cache_empty_title_ttl_and_claude_tail_title_scan(self) -> None:
+        # 1. ClaudeDriver scans last 16 KiB tail for custom-title / ai-title in >64 KiB transcripts
+        big_claude = self.tmp / "big_claude.jsonl"
+        filler = "x" * 1000
+        records: list[dict[str, Any]] = [
+            {"type": "user", "message": {"content": "Initial prompt in large session"}},
+        ]
+        for i in range(80):
+            records.append({"type": "assistant", "message": {"content": [{"type": "text", "text": f"{i}:{filler}"}]}})
+        records.append({"type": "custom-title", "customTitle": "Renamed Late Session Title"})
+        _write_jsonl(big_claude, records)
+        self.assertGreater(big_claude.stat().st_size, 64 * 1024)
+        fp, nt = extract_prompt_and_title("claude", str(big_claude))
+        self.assertEqual(fp, "Initial prompt in large session")
+        self.assertEqual(nt, "Renamed Late Session Title")
+
+        # 2. _PROMPT_CACHE does not pin empty native_title indefinitely (short TTL)
+        codex_home = self.tmp / "ttl_codex"
+        tid = "019d0000-9999-7000-8000-999999999999"
+        roll = codex_home / "sessions" / "2026" / "12" / "17" / f"rollout-2026-12-17T01-00-00-{tid}.jsonl"
+        _write_jsonl(roll, [{"type": "event_msg", "payload": {"type": "user_message", "message": "Hello TTL"}}])
+        db_path = codex_home / "state_5.sqlite"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, first_user_message TEXT)")
+        conn.execute("INSERT INTO threads VALUES (?, ?, ?)", (tid, "", "Hello TTL"))
+        conn.commit()
+        conn.close()
+
+        t_now = [1000.0]
+        with mock.patch("kore.providers.session_binder.time.monotonic", side_effect=lambda: t_now[0]):
+            fp1, nt1 = extract_prompt_and_title("codex", str(roll), session_id=tid, extra_roots=[str(codex_home / "sessions")])
+            self.assertEqual((fp1, nt1), ("Hello TTL", ""))
+
+            # Title arrives asynchronously in SQLite WITHOUT touching rollout JSONL mtime/size!
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("UPDATE threads SET title = ? WHERE id = ?", ("Async Generated Title", tid))
+            conn.commit()
+            conn.close()
+
+            # Still cached within 5s TTL
+            t_now[0] = 1002.0
+            _, nt_mid = extract_prompt_and_title("codex", str(roll), session_id=tid, extra_roots=[str(codex_home / "sessions")])
+            self.assertEqual(nt_mid, "")
+
+            # Past 5s TTL -> re-reads and picks up new title!
+            t_now[0] = 1006.0
+            fp2, nt2 = extract_prompt_and_title("codex", str(roll), session_id=tid, extra_roots=[str(codex_home / "sessions")])
+            self.assertEqual((fp2, nt2), ("Hello TTL", "Async Generated Title"))
+
+    def test_p2_4_tightened_command_detection_rejects_ordinary_shell_commands(self) -> None:
+        reg = create_default_registry()
+        for shell_cmd in (
+            "vim claude_notes.md",
+            "python3 pi_calc.py",
+            "cat agy_log.txt",
+            "grep codex_config README.md",
+            "less opencode_notes.txt",
+            "nano aider_guide.md",
+        ):
+            self.assertEqual(reg.detect_from_command(shell_cmd), "shell", f"misclassified {shell_cmd!r}")
+            self.assertEqual(detect_provider(command=shell_cmd), "shell", f"detect_provider misclassified {shell_cmd!r}")
+            for drv in reg.ai_drivers():
+                self.assertFalse(drv.matches_command(shell_cmd), f"{drv.driver_id} matched {shell_cmd!r}")
+
+        # Real agent invocations still match cleanly!
+        self.assertEqual(reg.detect_from_command("claude --resume abc"), "claude")
+        self.assertEqual(reg.detect_from_command("env HTTP_PROXY=x /usr/local/bin/ducx --yolo"), "codex")
+        self.assertEqual(reg.detect_from_command("/opt/antigravity-cli/agy"), "agy")
+        self.assertEqual(reg.detect_from_command("opencode acp"), "acp")
+        self.assertEqual(reg.detect_from_command("python3 /usr/local/bin/pi"), "acp")
+
+
 if __name__ == "__main__":
     unittest.main()

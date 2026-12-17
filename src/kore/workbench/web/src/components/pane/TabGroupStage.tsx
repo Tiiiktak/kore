@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useIsMobile } from '@/hooks/useIsMobile'
 import { useVisualViewport } from '@/hooks/useVisualViewport'
-import { emptyLabels } from '@/lib/kore'
+import {
+  effectiveSessionProvider,
+  emptyLabels,
+  sessionSupportsChatToggle,
+} from '@/lib/kore'
 import {
   KORE_SESSION_MIME,
   KORE_TAB_MIME,
@@ -178,7 +182,7 @@ export function TabGroupStage({
     const ro = new ResizeObserver(update)
     ro.observe(el)
     return () => ro.disconnect()
-  }, [])
+  }, [mobile])
 
   // Always clear drag overlays on dragend / drop anywhere (including Esc cancel).
   useEffect(() => {
@@ -269,12 +273,17 @@ export function TabGroupStage({
         try {
           const payload = JSON.parse(rawSession) as SessionDragPayload
           if (!payload?.node_ip || !payload?.name) return
+          const liveSess = roster?.sessions?.find(
+            (s) => s.node_ip === payload.node_ip && s.name === payload.name,
+          )
+          const effProvider = liveSess ? effectiveSessionProvider(liveSess) : payload.provider
+          const chatCapable = sessionSupportsChatToggle(liveSess, effProvider)
           const prefKey = sessionPrefKey(payload.node_ip, payload.name)
-          const isStructured = payload.runtime === 'structured'
-          const isTerminalOnly = isTerminalOnlyProvider(payload.provider)
+          const isStructured = (liveSess?.runtime || payload.runtime) === 'structured'
+          const canChat = !isStructured && (!isTerminalOnlyProvider(effProvider) || chatCapable)
           const kind: 'chat' | 'terminal' = isStructured
             ? 'chat'
-            : isTerminalOnly
+            : !canChat
               ? 'terminal'
               : (getSessionPref(prefKey).view ??
                   (mobile ? 'chat' : getLastSessionView()) ??
@@ -289,8 +298,9 @@ export function TabGroupStage({
                 writable: payload.writable,
                 label: payload.label,
                 node: payload.node,
-                provider: payload.provider,
-                runtime: payload.runtime,
+                provider: effProvider,
+                runtime: liveSess?.runtime || payload.runtime,
+                chatCapable,
                 defaultKind: payload.preferredKind,
               },
               { groupId },
@@ -306,8 +316,9 @@ export function TabGroupStage({
                     writable: payload.writable,
                     label: payload.label,
                     node: payload.node,
-                    provider: payload.provider,
-                    runtime: payload.runtime,
+                    provider: effProvider,
+                    runtime: liveSess?.runtime || payload.runtime,
+                    chatCapable,
                   } as const)
                 : ({
                     kind: 'terminal',
@@ -316,8 +327,9 @@ export function TabGroupStage({
                     writable: payload.writable,
                     label: payload.label,
                     node: payload.node,
-                    provider: payload.provider,
-                    runtime: payload.runtime,
+                    provider: effProvider,
+                    runtime: liveSess?.runtime || payload.runtime,
+                    chatCapable,
                   } as const)
             paneStore.openTab(spec, { groupId, split, dedupe: false })
           }
@@ -326,7 +338,7 @@ export function TabGroupStage({
         }
       }
     },
-    [draggingTab, mobile],
+    [draggingTab, mobile, roster],
   )
 
   const groupIds = listGroupIds(state.root)
@@ -348,16 +360,16 @@ export function TabGroupStage({
     const liveSession = roster?.sessions?.find(
       (s) => s.node_ip === activeMobileTab.node_ip && s.name === activeMobileTab.name,
     )
-    const provider = liveSession?.provider || activeMobileTab.provider
-    if (isTerminalOnlyProvider(provider)) return
-    const isChatCapable = Boolean(
-      liveSession &&
-        (liveSession.chat_capable ||
-          liveSession.bound_session_id ||
-          liveSession.has_transcript ||
-          liveSession.runtime === 'structured'),
+    if (!liveSession) return
+    if (!sessionSupportsChatToggle(liveSession, activeMobileTab.provider)) return
+    const isBoundOrChatReady = Boolean(
+      liveSession.chat_capable ||
+        liveSession.bound_session_id ||
+        liveSession.has_transcript ||
+        liveSession.runtime === 'structured' ||
+        (liveSession.detected_provider && liveSession.detected_provider !== 'shell'),
     )
-    if (!isChatCapable) return
+    if (!isBoundOrChatReady) return
     mobileChatDefaultedRef.current.add(prefKey)
     paneStore.setTabMode(activeMobileTab.id, 'chat')
   }, [mobile, activeMobileTab, roster])

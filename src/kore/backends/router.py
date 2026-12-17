@@ -161,15 +161,18 @@ class BackendRouter:
             return cached == "native-pty"
         try:
             extra = br.node_runtime_call(node_ip, "pty_list", {}, timeout=5)
+            if not isinstance(extra, dict) or not extra.get("ok"):
+                # Do NOT negatively cache "tmux" on failed/transient pty_list RPCs.
+                return False
             pty_names = {str(s.get("name") or "") for s in (extra.get("sessions") or []) if s.get("name")}
             if pty_names:
                 self.cache.seed_node(node_ip, pty_names)
             if full_name in pty_names:
                 return True
-            # Cache negative result briefly so tmux keystrokes avoid repeated pty_list calls
+            # Cache negative result briefly only after an authoritative ok=True pty_list
             self.cache.set(node_ip, full_name, "tmux", ttl_s=_DEFAULT_NEG_TTL_S)
-        except Exception:  # noqa: BLE001 - legacy remote agent or daemon not started
-            self.cache.set(node_ip, full_name, "tmux", ttl_s=_DEFAULT_NEG_TTL_S)
+        except Exception:  # noqa: BLE001 - transient error or unreachable daemon; do not poison cache
+            return False
         return False
 
     def in_process_tap(
@@ -243,17 +246,62 @@ class BackendRouter:
         pixel_h: int = 0,
         auto: bool = False,
         owner: str = "",
+        force: bool | None = None,
     ) -> dict[str, Any] | None:
         """Route terminal resize to native-pty if owned by PtyDaemon; else return None."""
         if not self.is_native_pty(br, node_ip, full_name):
             return None
+        req_cols = int(cols)
+        req_rows = int(rows)
+        # auto=True with non-positive dimensions means release/auto-fit without forcing a 0x0 resize.
+        if auto and (req_cols <= 0 or req_rows <= 0):
+            if owner:
+                with br.session_lock(node_ip, full_name):
+                    rr = br.node_runtime_call(
+                        node_ip,
+                        "pty_own_block",
+                        {"session": full_name, "client_id": owner, "action": "disown"},
+                        timeout=15,
+                    )
+                if not rr.get("ok") and "not found" in str(rr.get("error") or "").lower():
+                    self.cache.invalidate(node_ip, full_name)
+                    return None
+                return {
+                    "ok": bool(rr.get("ok")),
+                    "runtime": "native-pty",
+                    "cols": int(rr.get("cols") or 0),
+                    "rows": int(rr.get("rows") or 0),
+                    "asked": {"cols": req_cols, "rows": req_rows, "auto": True},
+                    "error": str(rr.get("error") or ""),
+                }
+            info = self.inspect_pty(br, node_ip, full_name)
+            if info is None:
+                return None
+            sess = info.get("session") or {}
+            return {
+                "ok": True,
+                "runtime": "native-pty",
+                "cols": int(sess.get("cols") or 0),
+                "rows": int(sess.get("rows") or 0),
+                "asked": {"cols": req_cols, "rows": req_rows, "auto": True},
+                "error": "",
+            }
+
+        if force is not None:
+            eff_force = bool(force)
+        elif auto or owner:
+            # Never force-steal ownership when an explicit owner is provided or auto=True.
+            eff_force = False
+        else:
+            eff_force = True
+
         params: dict[str, Any] = {
             "session": full_name,
-            "cols": int(cols),
-            "rows": int(rows),
+            "cols": req_cols,
+            "rows": req_rows,
             "auto": bool(auto),
             "owner": owner,
-            "force": True,
+            "force": eff_force,
         }
         if pixel_w > 0:
             params["pixel_w"] = int(pixel_w)
@@ -264,14 +312,21 @@ class BackendRouter:
         if not rr.get("ok") and "not found" in str(rr.get("error") or "").lower():
             self.cache.invalidate(node_ip, full_name)
             return None
-        return {
+        res: dict[str, Any] = {
             "ok": bool(rr.get("ok")),
             "runtime": "native-pty",
-            "cols": int(cols),
-            "rows": int(rows),
-            "asked": {"cols": int(cols), "rows": int(rows), "auto": bool(auto)},
+            "cols": int(rr.get("cols") or req_cols),
+            "rows": int(rr.get("rows") or req_rows),
+            "asked": {"cols": req_cols, "rows": req_rows, "auto": bool(auto)},
             "error": str(rr.get("error") or ""),
         }
+        if rr.get("rejected"):
+            res["rejected"] = True
+        if rr.get("reason"):
+            res["reason"] = str(rr["reason"])
+        if rr.get("owner"):
+            res["owner"] = str(rr["owner"])
+        return res
 
     def own_block(
         self,

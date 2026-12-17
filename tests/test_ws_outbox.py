@@ -31,6 +31,7 @@ from kore.workbench.ws_outbox import (  # noqa: E402
     PRIO_CRITICAL,
     PRIO_FOCUSED_TERM,
     WsOutbox,
+    _force_close_ws_socket,
     classify_json_priority,
     configure_ws_socket,
     ws_xor_mask,
@@ -261,6 +262,182 @@ class TestWsOutbox(unittest.TestCase):
             peer.close()
             cli.close()
             srv.close()
+
+    def test_force_close_ws_socket_calls_shutdown_before_close(self) -> None:
+        calls: list[str] = []
+
+        class _FakeSock:
+            def shutdown(self, how: int) -> None:
+                calls.append(f"shutdown:{how}")
+
+            def close(self) -> None:
+                calls.append("close")
+
+        _force_close_ws_socket(_FakeSock())
+        self.assertEqual(calls, [f"shutdown:{socket.SHUT_RDWR}", "close"])
+
+        # OSError from shutdown must be ignored and close() must still run
+        calls2: list[str] = []
+
+        class _ErrSock:
+            def shutdown(self, _how: int) -> None:
+                calls2.append("shutdown_err")
+                raise OSError("already disconnected")
+
+            def close(self) -> None:
+                calls2.append("close")
+
+        _force_close_ws_socket(_ErrSock())
+        self.assertEqual(calls2, ["shutdown_err", "close"])
+
+    def test_stalled_writer_defers_recovery_ready_until_drain_and_cooldown(self) -> None:
+        gate = threading.Event()
+        parked = threading.Event()
+        sent: list[tuple[int, bytes]] = []
+
+        def gated_send(wire: bytes) -> None:
+            op, payload = _decode_wire_frame(wire)
+            if not parked.is_set():
+                parked.set()
+                gate.wait(5.0)
+            sent.append((op, payload))
+
+        ob = WsOutbox(
+            send_fn=gated_send,
+            term_sub_high_water=4096,
+            term_sub_low_water=1024,
+            total_term_budget=16384,
+            recovery_cooldown_s=0.25,
+        )
+        try:
+            ob.enqueue_json({"t": "hello"}, priority=PRIO_CRITICAL)
+            self.assertTrue(parked.wait(2.0))
+
+            # Overflow while writer is stalled inside gated_send
+            for _ in range(10):
+                ob.enqueue_term("s-stall", b"A" * 1024, opcode=0x2)
+
+            self.assertTrue(ob.needs_recovery("s-stall"))
+            # MUST NOT be recovery-ready while writer has not drained!
+            self.assertFalse(ob.is_recovery_ready("s-stall"))
+
+            # Unblock writer -> _drain_gen advances -> recovery becomes ready
+            gate.set()
+            self.assertTrue(ob.flush(timeout=2.0))
+            self.assertTrue(ob.is_recovery_ready("s-stall"))
+
+            # Emit snapshot -> clears recovery & starts 0.25s cooldown
+            self.assertTrue(ob.enqueue_term("s-stall", b"SNAP-1", opcode=0x2, is_snapshot=True))
+            self.assertTrue(ob.flush(timeout=2.0))
+            self.assertFalse(ob.needs_recovery("s-stall"))
+
+            # Re-park and overflow immediately within cooldown
+            parked.clear()
+            gate.clear()
+            ob.enqueue_json({"t": "hello"}, priority=PRIO_CRITICAL)
+            self.assertTrue(parked.wait(2.0))
+            for _ in range(10):
+                ob.enqueue_term("s-stall", b"B" * 1024, opcode=0x2)
+            gate.set()
+            self.assertTrue(ob.flush(timeout=2.0))
+            # Still within 0.25s cooldown -> NOT ready yet
+            self.assertFalse(ob.is_recovery_ready("s-stall"))
+            time.sleep(0.28)
+            self.assertTrue(ob.is_recovery_ready("s-stall"))
+        finally:
+            ob.abort()
+
+    def test_snapshot_purges_older_queued_snapshots(self) -> None:
+        gate = threading.Event()
+        parked = threading.Event()
+        sent: list[tuple[int, bytes]] = []
+
+        def gated_send(wire: bytes) -> None:
+            op, payload = _decode_wire_frame(wire)
+            if not parked.is_set():
+                parked.set()
+                gate.wait(5.0)
+            sent.append((op, payload))
+
+        ob = WsOutbox(send_fn=gated_send)
+        try:
+            ob.enqueue_json({"t": "hello"}, priority=PRIO_CRITICAL)
+            self.assertTrue(parked.wait(2.0))
+
+            ob.enqueue_term("sub-snap", b"SNAP-OLD-1", opcode=0x2, is_snapshot=True)
+            ob.enqueue_term("sub-snap", b"SNAP-OLD-2", opcode=0x2, is_snapshot=True)
+            ob.enqueue_term("sub-snap", b"SNAP-LATEST", opcode=0x2, is_snapshot=True)
+
+            gate.set()
+            self.assertTrue(ob.flush(timeout=2.0))
+            bin_payloads = [pl for op, pl in sent if op == 0x2]
+            self.assertEqual(bin_payloads, [b"SNAP-LATEST"])
+        finally:
+            ob.abort()
+
+    def test_prio_critical_hard_cap_and_pong_coalescing(self) -> None:
+        gate = threading.Event()
+        parked = threading.Event()
+        sent: list[tuple[int, bytes]] = []
+        errors: list[BaseException] = []
+        sock_events: list[str] = []
+
+        class _FakeSock:
+            def shutdown(self, how: int) -> None:
+                sock_events.append(f"shutdown:{how}")
+
+            def close(self) -> None:
+                sock_events.append("close")
+
+        def gated_send(wire: bytes) -> None:
+            op, payload = _decode_wire_frame(wire)
+            if not parked.is_set():
+                parked.set()
+                gate.wait(5.0)
+            sent.append((op, payload))
+
+        # 1) Duplicate pong frames coalesce to the newest pong
+        ob = WsOutbox(send_fn=gated_send, critical_max_frames=8)
+        try:
+            ob.enqueue_json({"t": "hello"}, priority=PRIO_CRITICAL)
+            self.assertTrue(parked.wait(2.0))
+            for i in range(1, 6):
+                self.assertTrue(ob.enqueue_json({"t": "pong", "ts": i}))
+            gate.set()
+            self.assertTrue(ob.flush(timeout=2.0))
+            pongs = [
+                json.loads(pl.decode("utf-8"))
+                for op, pl in sent
+                if op == 0x1 and json.loads(pl.decode("utf-8")).get("t") == "pong"
+            ]
+            self.assertEqual(len(pongs), 1)
+            self.assertEqual(pongs[0]["ts"], 5)
+        finally:
+            ob.abort()
+
+        # 2) Exceeding PRIO_CRITICAL hard cap aborts outbox & force-closes socket
+        parked.clear()
+        gate.clear()
+        ob2 = WsOutbox(
+            sock=_FakeSock(),  # type: ignore[arg-type]
+            send_fn=gated_send,
+            critical_max_frames=4,
+            on_error=errors.append,
+        )
+        try:
+            ob2.enqueue_json({"t": "hello"}, priority=PRIO_CRITICAL)
+            self.assertTrue(parked.wait(2.0))
+            for i in range(4):
+                self.assertTrue(ob2.enqueue_json({"t": "term_input_ack", "seq": i}))
+            # 5th queued P0 frame exceeds critical_max_frames=4 -> abort + force_close
+            self.assertFalse(ob2.enqueue_json({"t": "term_input_ack", "seq": 99}))
+            self.assertTrue(ob2.closed)
+            self.assertEqual(len(errors), 1)
+            self.assertIsInstance(errors[0], OverflowError)
+            self.assertEqual(sock_events, [f"shutdown:{socket.SHUT_RDWR}", "close"])
+        finally:
+            gate.set()
+            ob2.abort()
 
 
 if __name__ == "__main__":

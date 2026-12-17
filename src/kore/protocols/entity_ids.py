@@ -7,14 +7,16 @@ assumptions via a pluggable BlockTypeRegistry.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import Any, Callable, Iterator
 
 ENTITY_KINDS: tuple[str, ...] = ("session", "window", "block", "node", "tunnel")
 _KIND_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
@@ -59,29 +61,39 @@ class EntityRegistry:
     """Persistent immutable UUID registry mapping (kind, key) <-> entity_id + mutable label.
 
     NFS/GPFS discipline: loaded once at construction, served purely from memory on
-    reads, and persisted atomically (mode 0600) only when mutated.
+    reads, and serialized across processes via ``flock`` on a sibling ``.lock`` file
+    with reload-merge before atomic replace (mode 0600) only when mutated.
     """
 
-    def __init__(self, path: str) -> None:
+    def __init__(
+        self,
+        path: str,
+        *,
+        on_persist: Callable[[dict[str, dict[str, Any]]], None] | None = None,
+    ) -> None:
         self.path = os.path.abspath(os.path.expanduser(path))
+        self._lock_path = f"{self.path}.lock"
+        self._on_persist = on_persist
         self._mu = threading.Lock()
         self._by_id: dict[str, dict[str, Any]] = {}
         self._key_index: dict[tuple[str, str], str] = {}
         self._load()
 
-    def _load(self) -> None:
-        if not os.path.isfile(self.path):
-            return
+    @staticmethod
+    def _parse_entities_file(path: str) -> dict[str, dict[str, Any]]:
+        if not os.path.isfile(path):
+            return {}
         try:
-            with open(self.path, "r", encoding="utf-8") as fh:
+            with open(path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
         except (OSError, ValueError):
-            return
+            return {}
         if not isinstance(data, dict):
-            return
+            return {}
         entities = data.get("entities")
         if not isinstance(entities, dict):
-            return
+            return {}
+        parsed: dict[str, dict[str, Any]] = {}
         for eid, rec in entities.items():
             if not isinstance(rec, dict) or not is_valid_entity_id(eid):
                 continue
@@ -89,7 +101,7 @@ class EntityRegistry:
             key = str(rec.get("key") or "")
             if not kind or not key:
                 continue
-            entry = {
+            parsed[eid] = {
                 "entity_id": eid,
                 "kind": kind,
                 "key": key,
@@ -99,19 +111,48 @@ class EntityRegistry:
                 "created_at": float(rec.get("created_at") or 0.0),
                 "updated_at": float(rec.get("updated_at") or 0.0),
             }
-            self._by_id[eid] = entry
-            self._key_index[(kind, key)] = eid
+        return parsed
 
-    def _save_locked(self) -> None:
-        parent = os.path.dirname(self.path)
+    @staticmethod
+    def _ensure_parent_dir(path: str) -> None:
+        parent = os.path.dirname(path)
         if parent:
             os.makedirs(parent, mode=0o700, exist_ok=True)
             try:
                 os.chmod(parent, 0o700)
             except OSError:
                 pass
-        tmp = f"{self.path}.tmp.{os.getpid()}.{threading.get_ident()}"
-        payload = {"version": 1, "entities": self._by_id}
+
+    @classmethod
+    @contextmanager
+    def _flock_path(cls, lock_path: str) -> Iterator[None]:
+        cls._ensure_parent_dir(lock_path)
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(lock_path, flags, 0o600)
+        try:
+            try:
+                os.chmod(lock_path, 0o600)
+            except OSError:
+                pass
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    @classmethod
+    def _atomic_write_entities(cls, path: str, by_id: dict[str, dict[str, Any]]) -> None:
+        cls._ensure_parent_dir(path)
+        tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+        payload = {"version": 1, "entities": by_id}
         try:
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             try:
@@ -123,9 +164,9 @@ class EntityRegistry:
                 except OSError:
                     pass
                 raise
-            os.replace(tmp, self.path)
+            os.replace(tmp, path)
             try:
-                os.chmod(self.path, 0o600)
+                os.chmod(path, 0o600)
             except OSError:
                 pass
         except OSError:
@@ -133,6 +174,93 @@ class EntityRegistry:
                 if os.path.exists(tmp):
                     os.unlink(tmp)
             except OSError:
+                pass
+
+    @staticmethod
+    def _merge_maps(
+        base: dict[str, dict[str, Any]],
+        overlay: dict[str, dict[str, Any]],
+        *,
+        removed_ids: set[str] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Merge two entity maps preserving canonical IDs and latest metadata."""
+        merged: dict[str, dict[str, Any]] = {}
+        key_owner: dict[tuple[str, str], str] = {}
+
+        def _insert(eid: str, rec: dict[str, Any]) -> None:
+            if removed_ids and eid in removed_ids:
+                return
+            kpair = (str(rec["kind"]), str(rec["key"]))
+            existing_eid = merged.get(eid)
+            if existing_eid is not None:
+                if float(rec.get("updated_at") or 0.0) >= float(existing_eid.get("updated_at") or 0.0):
+                    old_kpair = (str(existing_eid["kind"]), str(existing_eid["key"]))
+                    if key_owner.get(old_kpair) == eid:
+                        key_owner.pop(old_kpair, None)
+                    merged[eid] = dict(rec)
+                    key_owner[kpair] = eid
+                return
+            conflict_eid = key_owner.get(kpair)
+            if conflict_eid is not None and conflict_eid != eid:
+                # Keep canonical ID with earlier created_at; on tie, prefer already-present disk ID
+                c_rec = merged[conflict_eid]
+                c_ts = float(c_rec.get("created_at") or 0.0)
+                r_ts = float(rec.get("created_at") or 0.0)
+                if r_ts > 0 and (c_ts <= 0 or r_ts < c_ts):
+                    merged.pop(conflict_eid, None)
+                    merged[eid] = dict(rec)
+                    key_owner[kpair] = eid
+                return
+            merged[eid] = dict(rec)
+            key_owner[kpair] = eid
+
+        for eid, rec in base.items():
+            _insert(eid, rec)
+        for eid, rec in overlay.items():
+            _insert(eid, rec)
+        return merged
+
+    @classmethod
+    def merge_entries_to_file(cls, path: str, entries: dict[str, dict[str, Any]]) -> None:
+        """Process-safe locked reload-merge of *entries* into *path* (for async GPFS mirroring)."""
+        target = os.path.abspath(os.path.expanduser(path))
+        lock_path = f"{target}.lock"
+        try:
+            with cls._flock_path(lock_path):
+                disk = cls._parse_entities_file(target)
+                merged = cls._merge_maps(disk, entries)
+                cls._atomic_write_entities(target, merged)
+        except OSError:
+            pass
+
+    def _rebuild_index_locked(self) -> None:
+        self._key_index.clear()
+        for eid, rec in self._by_id.items():
+            self._key_index[(str(rec["kind"]), str(rec["key"]))] = eid
+
+    def _load(self) -> None:
+        parsed = self._parse_entities_file(self.path)
+        if not parsed:
+            return
+        self._by_id = parsed
+        self._rebuild_index_locked()
+
+    def _reload_merge_locked(self, *, removed_ids: set[str] | None = None) -> None:
+        disk = self._parse_entities_file(self.path)
+        if not disk:
+            return
+        # Disk is base so concurrent entries written by other processes are preserved;
+        # our in-memory entries overlay with latest updated_at.
+        self._by_id = self._merge_maps(disk, self._by_id, removed_ids=removed_ids)
+        self._rebuild_index_locked()
+
+    def _save_locked(self) -> None:
+        self._atomic_write_entities(self.path, self._by_id)
+        if self._on_persist is not None:
+            snapshot = {eid: dict(rec) for eid, rec in self._by_id.items()}
+            try:
+                self._on_persist(snapshot)
+            except Exception:  # noqa: BLE001
                 pass
 
     def ensure(
@@ -154,41 +282,60 @@ class EntityRegistry:
 
         now = time.time()
         with self._mu:
+            # Fast read-only hit from memory (zero disk/flock I/O when no mutation is needed)
             existing = self._key_index.get((k, norm_key))
             if existing and existing in self._by_id:
                 rec = self._by_id[existing]
-                dirty = False
+                needs_update = False
                 if label and not rec.get("label"):
-                    rec["label"] = label
-                    dirty = True
+                    needs_update = True
                 if block_type and not rec.get("block_type"):
-                    rec["block_type"] = block_type
-                    dirty = True
+                    needs_update = True
                 if meta:
-                    merged = dict(rec.get("meta") or {})
-                    merged.update(meta)
-                    if merged != rec.get("meta"):
-                        rec["meta"] = merged
-                        dirty = True
-                if dirty:
-                    rec["updated_at"] = now
-                    self._save_locked()
-                return existing
+                    merged_meta = dict(rec.get("meta") or {})
+                    merged_meta.update(meta)
+                    if merged_meta != rec.get("meta"):
+                        needs_update = True
+                if not needs_update:
+                    return existing
 
-            eid = new_entity_id(k)
-            self._by_id[eid] = {
-                "entity_id": eid,
-                "kind": k,
-                "key": norm_key,
-                "label": label or norm_key,
-                "block_type": block_type,
-                "meta": dict(meta) if meta else {},
-                "created_at": now,
-                "updated_at": now,
-            }
-            self._key_index[(k, norm_key)] = eid
-            self._save_locked()
-            return eid
+            with self._flock_path(self._lock_path):
+                self._reload_merge_locked()
+                existing = self._key_index.get((k, norm_key))
+                if existing and existing in self._by_id:
+                    rec = self._by_id[existing]
+                    dirty = False
+                    if label and not rec.get("label"):
+                        rec["label"] = label
+                        dirty = True
+                    if block_type and not rec.get("block_type"):
+                        rec["block_type"] = block_type
+                        dirty = True
+                    if meta:
+                        merged = dict(rec.get("meta") or {})
+                        merged.update(meta)
+                        if merged != rec.get("meta"):
+                            rec["meta"] = merged
+                            dirty = True
+                    if dirty:
+                        rec["updated_at"] = now
+                        self._save_locked()
+                    return existing
+
+                eid = new_entity_id(k)
+                self._by_id[eid] = {
+                    "entity_id": eid,
+                    "kind": k,
+                    "key": norm_key,
+                    "label": label or norm_key,
+                    "block_type": block_type,
+                    "meta": dict(meta) if meta else {},
+                    "created_at": now,
+                    "updated_at": now,
+                }
+                self._key_index[(k, norm_key)] = eid
+                self._save_locked()
+                return eid
 
     def resolve(self, entity_id: str) -> dict[str, Any] | None:
         """Look up metadata for an immutable entity_id."""
@@ -205,45 +352,54 @@ class EntityRegistry:
 
     def set_label(self, entity_id: str, label: str) -> bool:
         """Update mutable human-readable label while keeping entity_id immutable."""
+        target = str(entity_id or "")
         with self._mu:
-            rec = self._by_id.get(str(entity_id or ""))
-            if rec is None:
-                return False
-            rec["label"] = str(label)
-            rec["updated_at"] = time.time()
-            self._save_locked()
-            return True
+            with self._flock_path(self._lock_path):
+                self._reload_merge_locked()
+                rec = self._by_id.get(target)
+                if rec is None:
+                    return False
+                rec["label"] = str(label)
+                rec["updated_at"] = time.time()
+                self._save_locked()
+                return True
 
     def rebind_key(self, entity_id: str, new_key: str) -> bool:
         """Rebind a renamed key to an existing immutable entity_id."""
         norm_new = str(new_key or "").strip()
         if not norm_new:
             return False
+        target = str(entity_id or "")
         with self._mu:
-            rec = self._by_id.get(str(entity_id or ""))
-            if rec is None:
-                return False
-            kind = str(rec["kind"])
-            old_key = str(rec["key"])
-            conflict = self._key_index.get((kind, norm_new))
-            if conflict is not None and conflict != entity_id:
-                return False
-            self._key_index.pop((kind, old_key), None)
-            rec["key"] = norm_new
-            rec["updated_at"] = time.time()
-            self._key_index[(kind, norm_new)] = entity_id
-            self._save_locked()
-            return True
+            with self._flock_path(self._lock_path):
+                self._reload_merge_locked()
+                rec = self._by_id.get(target)
+                if rec is None:
+                    return False
+                kind = str(rec["kind"])
+                old_key = str(rec["key"])
+                conflict = self._key_index.get((kind, norm_new))
+                if conflict is not None and conflict != target:
+                    return False
+                self._key_index.pop((kind, old_key), None)
+                rec["key"] = norm_new
+                rec["updated_at"] = time.time()
+                self._key_index[(kind, norm_new)] = target
+                self._save_locked()
+                return True
 
     def remove(self, entity_id: str) -> bool:
         """Remove an entity from the registry."""
+        target = str(entity_id or "")
         with self._mu:
-            rec = self._by_id.pop(str(entity_id or ""), None)
-            if rec is None:
-                return False
-            self._key_index.pop((str(rec["kind"]), str(rec["key"])), None)
-            self._save_locked()
-            return True
+            with self._flock_path(self._lock_path):
+                self._reload_merge_locked()
+                rec = self._by_id.pop(target, None)
+                if rec is None:
+                    return False
+                self._key_index.pop((str(rec["kind"]), str(rec["key"])), None)
+                self._save_locked()
+                return True
 
     def list_entities(self, kind: str | None = None) -> list[dict[str, Any]]:
         """List all registered entities (optionally filtered by kind)."""

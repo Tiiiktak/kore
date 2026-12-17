@@ -2,14 +2,29 @@
 // Favicon badge updater, Web Notifications click-to-jump, Mute Tab, Mark as Unread (⌥⌘U),
 // and 7-sound Web Audio + `kore:notify-sound` dispatcher.
 
-import { useSyncExternalStore } from 'react'
+import { useEffect, useRef, useSyncExternalStore } from 'react'
 import {
   kActivityAction,
   type ActivityRecord,
   type ActivityState,
 } from '@/lib/api'
-import { rexTermSettings } from '@/lib/rex-term-bridge'
-import type { Session } from '@/lib/types'
+import {
+  STATE_LABEL,
+  buildNodes,
+  emptyLabels,
+  nodeName,
+  sessKey,
+  sessName,
+} from '@/lib/kore'
+import { useRosterCtx } from '@/lib/roster-context'
+import { effectiveState } from '@/lib/seen'
+import { initAudioBridge } from '@/lib/term/audio-bridge'
+import { soundVolumeGet } from '@/lib/term/settings'
+import type { Labels, Session } from '@/lib/types'
+import type { NodeView } from '@/lib/kore'
+
+// Ensure the 7-sound Web Audio listener is active on `kore:notify-sound` even before a terminal mounts.
+initAudioBridge()
 
 export type NotifySoundName =
   | 'attention'
@@ -133,8 +148,8 @@ let jumpHandler: ((sessionKey: string) => void) | null = null
 
 export function triggerActivitySound(sound: NotifySoundName, volumeOverride?: number): void {
   if (sound === 'none' || typeof window === 'undefined') return
-  const volume = volumeOverride ?? rexTermSettings.soundVolumeGet()
-  // Dispatch to term-ux-eng's audio-bridge (`initAudioBridge()` registered in rex-term-bridge.ts)
+  const volume = volumeOverride ?? soundVolumeGet()
+  // Dispatch to audio-bridge (`initAudioBridge()` initialized above)
   window.dispatchEvent(new CustomEvent('kore:notify-sound', { detail: { sound, volume } }))
 }
 
@@ -482,6 +497,63 @@ export const activityStore = {
     }
     return out
   },
+  /**
+   * Deliver a unified notification for a roster state edge (`waiting` / `done` / `error`)
+   * using the single 4x4 Activity Notification Matrix (replacing legacy `notify.ts`/`useNotifier.ts`).
+   * Deduplicates against any active OSC 7501 record of the same state so zero double alerts fire.
+   */
+  notifyRosterEdge(opts: {
+    sessionKey: string
+    kind: 'waiting' | 'done' | 'error'
+    title: string
+    body: string
+    stretchKey: string
+  }): void {
+    const { sessionKey, kind, title, body, stretchKey } = opts
+    if (mutedSet.has(sessionKey)) return
+    const mapped: NotifiableState =
+      kind === 'waiting' ? 'blocked' : kind === 'error' ? 'error' : 'done'
+    const cfg = matrix[mapped]
+    if (!cfg) return
+    // If an OSC 7501 activity record already alerted this session in the same state, skip duplicate alert.
+    const topRec = this.topRecordForSession(sessionKey)
+    if (topRec && topRec.state === mapped) return
+    const stamp = `roster:${mapped}:${stretchKey}`
+    if (seenNotifyStamp.get(sessionKey) === stamp) return
+    seenNotifyStamp.set(sessionKey, stamp)
+
+    if (cfg.sound && cfg.sound !== 'none') {
+      triggerActivitySound(cfg.sound)
+    }
+    if (
+      cfg.webNotify &&
+      typeof window !== 'undefined' &&
+      'Notification' in window &&
+      window.isSecureContext &&
+      Notification.permission === 'granted'
+    ) {
+      try {
+        const n = new Notification(title, { body, tag: `kore-act:${sessionKey}` })
+        n.onclick = () => {
+          try {
+            window.focus()
+          } catch {
+            /* ignore */
+          }
+          if (jumpHandler) {
+            jumpHandler(sessionKey)
+          } else {
+            window.dispatchEvent(
+              new CustomEvent('kore:jump-to-session', { detail: { sessionKey } }),
+            )
+          }
+          n.close()
+        }
+      } catch {
+        /* ignore notification failure */
+      }
+    }
+  },
 }
 
 export function useActivityStore(): ActivitySnapshot {
@@ -490,6 +562,65 @@ export function useActivityStore(): ActivitySnapshot {
     activityStore.getSnapshot,
     activityStore.getSnapshot,
   )
+}
+
+/**
+ * Unified roster edge-detection observer (mounted once in AppShell).
+ * Watches roster polls for `waiting` / `done` / `error` transitions and routes alerts
+ * strictly through `activityStore.notifyRosterEdge` (the single 4x4 notification matrix).
+ * First roster snapshot only seeds `known` so page reloads never blast stale alerts.
+ */
+export function useActivityRosterObserver(getVisibleKeys: () => Set<string>): void {
+  const { roster, fetchedAt } = useRosterCtx()
+  const known = useRef<Map<string, string>>(new Map())
+  const seeded = useRef(false)
+  const getVisibleRef = useRef(getVisibleKeys)
+  useEffect(() => {
+    getVisibleRef.current = getVisibleKeys
+  }, [getVisibleKeys])
+
+  useEffect(() => {
+    if (!roster || roster.ok === false) return
+    const sessions = roster.sessions || []
+    const labels: Labels = roster.labels || emptyLabels
+    const prefix = roster.prefix || 'kore-'
+    const nodes: Record<string, NodeView> = buildNodes(roster.nodes || [])
+    const visible = getVisibleRef.current()
+
+    for (const s of sessions) {
+      const eff = effectiveState(s, visible, fetchedAt)
+      if (eff !== 'waiting' && eff !== 'done' && eff !== 'error') continue
+      const key = sessKey(s)
+      const stretch = `${eff}:${s.state_since ?? 0}`
+      if (known.current.get(key) === stretch) continue
+      known.current.set(key, stretch)
+      if (!seeded.current) continue
+      if (visible.has(key)) continue
+
+      const name = sessName(s, labels, prefix)
+      const node = nodeName(s.node_ip, nodes, labels)
+      const title =
+        eff === 'waiting'
+          ? `${name} ${STATE_LABEL.waiting}`
+          : eff === 'error'
+            ? `${name} ${STATE_LABEL.error}`
+            : `${name} ${STATE_LABEL.done}`
+      const body =
+        eff === 'waiting'
+          ? `${node} · 等待你回复`
+          : eff === 'error'
+            ? `${node} · 运行异常`
+            : `${node} · 刚完成一轮`
+      activityStore.notifyRosterEdge({
+        sessionKey: key,
+        kind: eff,
+        title,
+        body,
+        stretchKey: stretch,
+      })
+    }
+    seeded.current = true
+  }, [roster, fetchedAt])
 }
 
 // Auto-clear `Mark as Unread` whenever the user actively types into a terminal session.

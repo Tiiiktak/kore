@@ -1,6 +1,15 @@
-// Terminal settings & preferences (REX-33, REX-40, docs/rex-wire-contract.md §6.5).
+// Terminal settings & preferences — single reactive source of truth (REX-33, REX-40, §6.5).
 // Preserves all legacy localStorage keys so existing user prefs carry over cleanly.
-import { syncTermCssVarsFromTheme } from './themes'
+import {
+  readStringStorage,
+  removeStringStorage,
+  writeStringStorage,
+} from '@/lib/storage'
+import {
+  listAllThemes,
+  onCustomThemesChange,
+  syncTermCssVarsFromTheme,
+} from './themes'
 
 const FONT_KEY = 'kore.pane.font'
 const RENDERER_KEY = 'kore.pane.renderer'
@@ -19,8 +28,21 @@ const OSC52_POLICY_KEY = 'kore.term.osc52Policy'
 const OSC52_WRITE_POLICY_KEY = 'kore.term.osc52WritePolicy'
 const OSC52_READ_POLICY_KEY = 'kore.term.osc52ReadPolicy'
 
-const FONT_MIN = 8
-const FONT_MAX = 24
+// Essential terminal & UI settings
+const DEFAULT_CWD_KEY = 'kore.term.defaultCwd'
+const DEFAULT_NODE_IP_KEY = 'kore.term.defaultNodeIp'
+const FONT_FAMILY_KEY = 'kore.term.fontFamily'
+const LINE_HEIGHT_KEY = 'kore.term.lineHeight'
+const SCROLLBACK_KEY = 'kore.term.scrollback'
+const CURSOR_STYLE_KEY = 'kore.term.cursorStyle'
+const CURSOR_BLINK_KEY = 'kore.term.cursorBlink'
+const ICON_COLOR_MODE_KEY = 'kore.ui.iconColorMode'
+const AUTO_TITLE_MODE_KEY = 'kore.ui.autoTitleMode'
+
+export const TERM_FONT_MIN = 8
+export const TERM_FONT_MAX = 24
+export const DEFAULT_TERM_FONT_FAMILY =
+  '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace'
 
 const isTouch = (() => {
   try {
@@ -38,66 +60,196 @@ export function prefersReducedMotion(): boolean {
   }
 }
 
-function readStorage(key: string): string | null {
-  try {
-    return localStorage.getItem(key)
-  } catch {
-    return null
+// --- Reactive Subscription Layer ---------------------------------------------------------
+
+const settingsListeners = new Set<() => void>()
+const themeIdListeners = new Set<(id: string) => void>()
+
+export function subscribeTermSettings(fn: () => void): () => void {
+  settingsListeners.add(fn)
+  return () => settingsListeners.delete(fn)
+}
+
+export function onThemeIdChange(fn: (id: string) => void): () => void {
+  themeIdListeners.add(fn)
+  return () => themeIdListeners.delete(fn)
+}
+
+function notifyTermSettings(): void {
+  for (const fn of settingsListeners) {
+    try {
+      fn()
+    } catch {
+      /* ignore listener throw */
+    }
   }
 }
 
-function writeStorage(key: string, value: string): void {
-  try {
-    localStorage.setItem(key, value)
-  } catch {
-    /* ignore */
+function notifyThemeIdChange(id: string): void {
+  for (const fn of themeIdListeners) {
+    try {
+      fn(id)
+    } catch {
+      /* ignore listener throw */
+    }
   }
 }
 
-function removeStorage(key: string): void {
-  try {
-    localStorage.removeItem(key)
-  } catch {
-    /* ignore */
-  }
-}
+// --- Font Size & Typography --------------------------------------------------------------
 
 export function fontGet(): number {
-  const raw = readStorage(FONT_KEY) || ''
+  const raw = readStringStorage(FONT_KEY) || ''
   const f = parseFloat(raw)
   return Number.isFinite(f)
-    ? Math.max(FONT_MIN, Math.min(FONT_MAX, Math.round(f)))
+    ? Math.max(TERM_FONT_MIN, Math.min(TERM_FONT_MAX, Math.round(f)))
     : isTouch
       ? 13
       : 12
 }
 
 export function fontSet(px: number): number {
-  const want = Math.max(FONT_MIN, Math.min(FONT_MAX, Math.round(px)))
-  writeStorage(FONT_KEY, String(want))
+  const want = Number.isFinite(px)
+    ? Math.max(TERM_FONT_MIN, Math.min(TERM_FONT_MAX, Math.round(px)))
+    : fontGet()
+  writeStringStorage(FONT_KEY, String(want))
+  notifyTermSettings()
   return want
 }
+
+export const fontSizeGet = fontGet
+export const fontSizeSet = fontSet
+
+export function fontFamilyGet(): string {
+  return readStringStorage(FONT_FAMILY_KEY) ?? ''
+}
+
+export function fontFamilySet(v: string): string {
+  const clean = (v || '').trim()
+  writeStringStorage(FONT_FAMILY_KEY, clean)
+  notifyTermSettings()
+  return clean
+}
+
+export function resolveTermFontFamily(override?: string): string {
+  const custom = (override ?? fontFamilyGet()).trim()
+  return custom || DEFAULT_TERM_FONT_FAMILY
+}
+
+export function lineHeightGet(): number {
+  const raw = readStringStorage(LINE_HEIGHT_KEY)
+  if (raw === null) return 1.2
+  const n = parseFloat(raw)
+  if (!Number.isFinite(n)) return 1.2
+  return Math.max(1.0, Math.min(1.8, Math.round(n * 100) / 100))
+}
+
+export function lineHeightSet(v: number): number {
+  const clamped = Number.isFinite(v)
+    ? Math.max(1.0, Math.min(1.8, Math.round(v * 100) / 100))
+    : 1.2
+  writeStringStorage(LINE_HEIGHT_KEY, String(clamped))
+  notifyTermSettings()
+  return clamped
+}
+
+export function scrollbackGet(): number {
+  const raw = readStringStorage(SCROLLBACK_KEY)
+  if (raw === null) return 10000
+  const n = parseInt(raw, 10)
+  if (!Number.isFinite(n)) return 10000
+  return Math.max(1000, Math.min(50000, n))
+}
+
+export function scrollbackSet(v: number): number {
+  const clamped = Number.isFinite(v)
+    ? Math.max(1000, Math.min(50000, Math.round(v)))
+    : 10000
+  writeStringStorage(SCROLLBACK_KEY, String(clamped))
+  notifyTermSettings()
+  return clamped
+}
+
+// --- New Session Defaults ----------------------------------------------------------------
+
+export function defaultCwdGet(): string {
+  const raw = readStringStorage(DEFAULT_CWD_KEY)
+  if (raw === null) return '~'
+  const clean = raw.trim()
+  return clean || '~'
+}
+
+export function defaultCwdSet(v: string): string {
+  const clean = (v || '').trim() || '~'
+  writeStringStorage(DEFAULT_CWD_KEY, clean)
+  notifyTermSettings()
+  return clean
+}
+
+export function defaultNodeIpGet(): string {
+  return (readStringStorage(DEFAULT_NODE_IP_KEY) || '').trim()
+}
+
+export function defaultNodeIpSet(v: string): string {
+  const clean = (v || '').trim()
+  writeStringStorage(DEFAULT_NODE_IP_KEY, clean)
+  notifyTermSettings()
+  return clean
+}
+
+// --- UI Appearance Preferences -----------------------------------------------------------
+
+export type IconColorMode = 'colored' | 'monochrome'
+
+export function iconColorModeGet(): IconColorMode {
+  const v = readStringStorage(ICON_COLOR_MODE_KEY)
+  return v === 'monochrome' ? 'monochrome' : 'colored'
+}
+
+export function iconColorModeSet(v: IconColorMode): IconColorMode {
+  const clean: IconColorMode = v === 'monochrome' ? 'monochrome' : 'colored'
+  writeStringStorage(ICON_COLOR_MODE_KEY, clean)
+  notifyTermSettings()
+  return clean
+}
+
+export type AutoTitleMode = 'auto' | 'prompt' | 'cwd' | 'off'
+
+export function autoTitleModeGet(): AutoTitleMode {
+  const v = readStringStorage(AUTO_TITLE_MODE_KEY)
+  if (v === 'auto' || v === 'prompt' || v === 'cwd' || v === 'off') return v
+  return 'auto'
+}
+
+export function autoTitleModeSet(v: AutoTitleMode): AutoTitleMode {
+  const clean: AutoTitleMode =
+    v === 'prompt' || v === 'cwd' || v === 'off' || v === 'auto' ? v : 'auto'
+  writeStringStorage(AUTO_TITLE_MODE_KEY, clean)
+  notifyTermSettings()
+  return clean
+}
+
+// --- Renderer & GPU Fallback -------------------------------------------------------------
 
 export type Renderer = 'auto' | 'dom' | 'webgl'
 
 export function rendererGet(): Renderer {
-  const v = readStorage(RENDERER_KEY)
+  const v = readStringStorage(RENDERER_KEY)
   if (v === 'dom' || v === 'webgl' || v === 'auto') return v
   return 'auto'
 }
 
 export function rendererSet(mode: Renderer): Renderer {
-  writeStorage(RENDERER_KEY, mode)
-  if (mode !== 'dom') {
+  const clean: Renderer = mode === 'dom' || mode === 'webgl' || mode === 'auto' ? mode : 'auto'
+  writeStringStorage(RENDERER_KEY, clean)
+  if (clean !== 'dom') {
     webglContextLost = false
     setBackdropBlurDisabled(false)
   }
-  return mode
+  notifyTermSettings()
+  return clean
 }
 
 // Track runtime WebGL2 context loss / software fallback (REX-33).
-// When WebGL is unavailable or context is lost, automatically switch to software rendering
-// and disable expensive backdrop-blur styles to keep frames steady.
 let webglContextLost = false
 let cachedWebgl2Supported: boolean | null = null
 
@@ -142,16 +294,13 @@ function setBackdropBlurDisabled(disabled: boolean): void {
 export function markWebglContextLost(): void {
   webglContextLost = true
   setBackdropBlurDisabled(true)
+  notifyTermSettings()
 }
 
 export function isWebglFallbackActive(): boolean {
   return webglContextLost
 }
 
-// REX-33: HiDPI GPU rendering fix.
-// No longer unconditionally disables WebGL on dpr >= 2 Retina/4K displays.
-// Uses WebGL2 with proper DPR handling and automatically falls back to DOM + disables
-// backdrop-blur if GPU is unavailable or WebGL context is lost.
 export function wantsWebgl(mode: Renderer = rendererGet()): boolean {
   if (mode === 'dom') return false
   if (webglContextLost) return false
@@ -164,44 +313,50 @@ export function wantsWebgl(mode: Renderer = rendererGet()): boolean {
   return true
 }
 
+// --- Mouse Mode --------------------------------------------------------------------------
+
 export type MouseMode = 'select' | 'native'
 
 export function mouseModeGet(): MouseMode {
-  const v = readStorage(MOUSE_KEY)
+  const v = readStringStorage(MOUSE_KEY)
   if (v === 'native' || v === 'select') return v
-  // REX-38: native TUI mouse by default + Shift-hold bypass for browser text selection.
   return 'native'
 }
 
 export function mouseModeSet(m: MouseMode): MouseMode {
-  writeStorage(MOUSE_KEY, m)
-  return m
+  const clean: MouseMode = m === 'select' ? 'select' : 'native'
+  writeStringStorage(MOUSE_KEY, clean)
+  notifyTermSettings()
+  return clean
 }
 
-// --- §6.5 Extended Terminal Settings -----------------------------------------------------
+// --- §6.5 Theme, Contrast & Cursor Settings ----------------------------------------------
 
 export function themeIdGet(): string {
-  return readStorage(THEME_ID_KEY) || 'auto'
+  return readStringStorage(THEME_ID_KEY) || 'auto'
 }
 
 export function themeIdSet(id: string): string {
   const clean = (id || 'auto').trim() || 'auto'
-  writeStorage(THEME_ID_KEY, clean)
+  writeStringStorage(THEME_ID_KEY, clean)
   syncTermCssVarsFromTheme(clean)
+  notifyThemeIdChange(clean)
+  notifyTermSettings()
   return clean
 }
 
 export function forceThemePaletteGet(): boolean {
-  return readStorage(FORCE_PALETTE_KEY) === '1'
+  return readStringStorage(FORCE_PALETTE_KEY) === '1'
 }
 
 export function forceThemePaletteSet(on: boolean): boolean {
-  writeStorage(FORCE_PALETTE_KEY, on ? '1' : '0')
+  writeStringStorage(FORCE_PALETTE_KEY, on ? '1' : '0')
+  notifyTermSettings()
   return !!on
 }
 
 export function minContrastGet(): number {
-  const raw = readStorage(MIN_CONTRAST_KEY)
+  const raw = readStringStorage(MIN_CONTRAST_KEY)
   if (raw === null) return 4.5
   const n = parseFloat(raw)
   if (!Number.isFinite(n)) return 4.5
@@ -212,36 +367,65 @@ export function minContrastSet(ratio: number): number {
   const clamped = Number.isFinite(ratio)
     ? Math.max(1, Math.min(21, Math.round(ratio * 10) / 10))
     : 4.5
-  writeStorage(MIN_CONTRAST_KEY, String(clamped))
+  writeStringStorage(MIN_CONTRAST_KEY, String(clamped))
   syncTermCssVarsFromTheme(themeIdGet(), undefined, clamped)
+  notifyTermSettings()
   return clamped
+}
+
+export type CursorStyle = 'block' | 'bar' | 'underline'
+
+export function cursorStyleGet(): CursorStyle {
+  const v = readStringStorage(CURSOR_STYLE_KEY)
+  if (v === 'block' || v === 'bar' || v === 'underline') return v
+  return 'block'
+}
+
+export function cursorStyleSet(v: CursorStyle): CursorStyle {
+  const clean: CursorStyle = v === 'bar' || v === 'underline' ? v : 'block'
+  writeStringStorage(CURSOR_STYLE_KEY, clean)
+  notifyTermSettings()
+  return clean
+}
+
+export function cursorBlinkGet(): boolean {
+  return readStringStorage(CURSOR_BLINK_KEY) === '1'
+}
+
+export function cursorBlinkSet(v: boolean): boolean {
+  writeStringStorage(CURSOR_BLINK_KEY, v ? '1' : '0')
+  notifyTermSettings()
+  return !!v
 }
 
 export type CursorShaderMode = 'off' | 'warp' | 'sweep' | 'comet' | 'blaze' | 'gradient'
 
-const CURSOR_SHADERS = new Set<CursorShaderMode>([
+export const CURSOR_SHADER_MODES: readonly CursorShaderMode[] = [
   'off',
   'warp',
   'sweep',
   'comet',
   'blaze',
   'gradient',
-])
+]
+
+const CURSOR_SHADERS = new Set<CursorShaderMode>(CURSOR_SHADER_MODES)
 
 export function cursorShaderGet(): CursorShaderMode {
-  const v = readStorage(CURSOR_SHADER_KEY) as CursorShaderMode | null
+  const v = readStringStorage(CURSOR_SHADER_KEY) as CursorShaderMode | null
   if (v && CURSOR_SHADERS.has(v)) return v
   return 'off'
 }
 
 export function cursorShaderSet(mode: CursorShaderMode): CursorShaderMode {
   const clean: CursorShaderMode = CURSOR_SHADERS.has(mode) ? mode : 'off'
-  writeStorage(CURSOR_SHADER_KEY, clean)
+  writeStringStorage(CURSOR_SHADER_KEY, clean)
+  notifyTermSettings()
   return clean
 }
 
 export function cursorThicknessGet(): number {
-  const raw = readStorage(CURSOR_THICKNESS_KEY)
+  const raw = readStringStorage(CURSOR_THICKNESS_KEY)
   const n = raw ? parseFloat(raw) : 2
   if (!Number.isFinite(n)) return 2
   return Math.max(0.5, Math.min(3, Math.round(n * 2) / 2))
@@ -249,41 +433,45 @@ export function cursorThicknessGet(): number {
 
 export function cursorThicknessSet(px: number): number {
   const clamped = Number.isFinite(px) ? Math.max(0.5, Math.min(3, Math.round(px * 2) / 2)) : 2
-  writeStorage(CURSOR_THICKNESS_KEY, String(clamped))
+  writeStringStorage(CURSOR_THICKNESS_KEY, String(clamped))
+  notifyTermSettings()
   return clamped
 }
 
 export function cursorRoundedGet(): boolean {
-  const raw = readStorage(CURSOR_ROUNDED_KEY)
+  const raw = readStringStorage(CURSOR_ROUNDED_KEY)
   return raw === null ? true : raw === '1'
 }
 
 export function cursorRoundedSet(on: boolean): boolean {
-  writeStorage(CURSOR_ROUNDED_KEY, on ? '1' : '0')
+  writeStringStorage(CURSOR_ROUNDED_KEY, on ? '1' : '0')
+  notifyTermSettings()
   return !!on
 }
 
 export function copySheenGet(): boolean {
-  const raw = readStorage(COPY_SHEEN_KEY)
+  const raw = readStringStorage(COPY_SHEEN_KEY)
   return raw === null ? true : raw === '1'
 }
 
 export function copySheenSet(on: boolean): boolean {
-  writeStorage(COPY_SHEEN_KEY, on ? '1' : '0')
+  writeStringStorage(COPY_SHEEN_KEY, on ? '1' : '0')
+  notifyTermSettings()
   return !!on
 }
 
 export function predictiveEchoGet(): boolean {
-  return readStorage(PREDICTIVE_ECHO_KEY) === '1'
+  return readStringStorage(PREDICTIVE_ECHO_KEY) === '1'
 }
 
 export function predictiveEchoSet(on: boolean): boolean {
-  writeStorage(PREDICTIVE_ECHO_KEY, on ? '1' : '0')
+  writeStringStorage(PREDICTIVE_ECHO_KEY, on ? '1' : '0')
+  notifyTermSettings()
   return !!on
 }
 
 export function undoableForSecsGet(): number {
-  const raw = readStorage(UNDOABLE_SECS_KEY)
+  const raw = readStringStorage(UNDOABLE_SECS_KEY)
   if (raw === null) return 60
   const n = parseInt(raw, 10)
   if (!Number.isFinite(n)) return 60
@@ -292,12 +480,13 @@ export function undoableForSecsGet(): number {
 
 export function undoableForSecsSet(secs: number): number {
   const clamped = Number.isFinite(secs) ? Math.max(0, Math.min(300, Math.round(secs))) : 60
-  writeStorage(UNDOABLE_SECS_KEY, String(clamped))
+  writeStringStorage(UNDOABLE_SECS_KEY, String(clamped))
+  notifyTermSettings()
   return clamped
 }
 
 export function soundVolumeGet(): number {
-  const raw = readStorage(SOUND_VOLUME_KEY)
+  const raw = readStringStorage(SOUND_VOLUME_KEY)
   if (raw === null) return 0.6
   const n = parseFloat(raw)
   if (!Number.isFinite(n)) return 0.6
@@ -306,21 +495,21 @@ export function soundVolumeGet(): number {
 
 export function soundVolumeSet(vol: number): number {
   const clamped = Number.isFinite(vol) ? Math.max(0, Math.min(1, Math.round(vol * 100) / 100)) : 0.6
-  writeStorage(SOUND_VOLUME_KEY, String(clamped))
+  writeStringStorage(SOUND_VOLUME_KEY, String(clamped))
+  notifyTermSettings()
   return clamped
 }
+
+// --- OSC 52 Clipboard Security Policies (REX-38 / Sec H-5) -------------------------------
 
 export type Osc52WritePolicy = 'ask' | 'allow' | 'deny'
 export type Osc52ReadPolicy = 'deny' | 'ask'
 export type Osc52Policy = Osc52WritePolicy
 
-// REX-38 / Sec H-5: Independent write vs read OSC 52 clipboard policies.
-// Clicking "Always Allow" on a clipboard write MUST NEVER authorize OSC 52;c;? clipboard reads.
 export function osc52WritePolicyGet(): Osc52WritePolicy {
-  const v = readStorage(OSC52_WRITE_POLICY_KEY)
+  const v = readStringStorage(OSC52_WRITE_POLICY_KEY)
   if (v === 'ask' || v === 'allow' || v === 'deny') return v
-  // One-way legacy migration for write policy only
-  const legacy = readStorage(OSC52_POLICY_KEY)
+  const legacy = readStringStorage(OSC52_POLICY_KEY)
   if (legacy === 'ask' || legacy === 'allow' || legacy === 'deny') return legacy
   return 'ask'
 }
@@ -328,34 +517,68 @@ export function osc52WritePolicyGet(): Osc52WritePolicy {
 export function osc52WritePolicySet(policy: Osc52WritePolicy): Osc52WritePolicy {
   const safe: Osc52WritePolicy =
     policy === 'allow' || policy === 'deny' || policy === 'ask' ? policy : 'ask'
-  writeStorage(OSC52_WRITE_POLICY_KEY, safe)
+  writeStringStorage(OSC52_WRITE_POLICY_KEY, safe)
+  notifyTermSettings()
   return safe
 }
 
-// Read policy NEVER supports sticky 'allow' (default fail-safe: 'deny').
 export function osc52ReadPolicyGet(): Osc52ReadPolicy {
-  const v = readStorage(OSC52_READ_POLICY_KEY)
+  const v = readStringStorage(OSC52_READ_POLICY_KEY)
   if (v === 'ask' || v === 'deny') return v
   return 'deny'
 }
 
 export function osc52ReadPolicySet(policy: Osc52ReadPolicy): Osc52ReadPolicy {
   const safe: Osc52ReadPolicy = policy === 'ask' ? 'ask' : 'deny'
-  writeStorage(OSC52_READ_POLICY_KEY, safe)
+  writeStringStorage(OSC52_READ_POLICY_KEY, safe)
+  notifyTermSettings()
   return safe
 }
 
 export function osc52PolicyReset(): void {
-  writeStorage(OSC52_WRITE_POLICY_KEY, 'ask')
-  writeStorage(OSC52_READ_POLICY_KEY, 'deny')
-  removeStorage(OSC52_POLICY_KEY)
+  writeStringStorage(OSC52_WRITE_POLICY_KEY, 'ask')
+  writeStringStorage(OSC52_READ_POLICY_KEY, 'deny')
+  removeStringStorage(OSC52_POLICY_KEY)
+  notifyTermSettings()
 }
 
-// Legacy aliases routed strictly to write policy for backward compatibility
+export const osc52ResetAll = osc52PolicyReset
+
 export function osc52PolicyGet(): Osc52Policy {
   return osc52WritePolicyGet()
 }
 
 export function osc52PolicySet(policy: Osc52Policy): Osc52Policy {
   return osc52WritePolicySet(policy)
+}
+
+// Keep custom theme deletions consistent with the active themeId and reactive listeners.
+onCustomThemesChange(() => {
+  const currentId = themeIdGet()
+  if (currentId !== 'auto' && !listAllThemes().some((t) => t.id === currentId)) {
+    themeIdSet('auto')
+    return
+  }
+  syncTermCssVarsFromTheme(currentId)
+  notifyThemeIdChange(currentId)
+  notifyTermSettings()
+})
+
+// Keep --term-bg / --term-fg / data-term-appearance synchronized on boot and on html.dark toggles.
+if (typeof document !== 'undefined') {
+  syncTermCssVarsFromTheme(themeIdGet())
+  let lastDark = document.documentElement.classList.contains('dark')
+  if (typeof MutationObserver !== 'undefined') {
+    const obs = new MutationObserver(() => {
+      const nextDark = document.documentElement.classList.contains('dark')
+      if (nextDark !== lastDark) {
+        lastDark = nextDark
+        const id = themeIdGet()
+        syncTermCssVarsFromTheme(id)
+        notifyThemeIdChange(id)
+        notifyTermSettings()
+      }
+    })
+    obs.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
+  }
 }

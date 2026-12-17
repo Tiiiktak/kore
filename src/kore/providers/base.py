@@ -487,7 +487,7 @@ class ProviderDriver:
                     return True
                 break
         if self.detect_pattern is not None:
-            return bool(self.detect_pattern.search(cmd))
+            return bool(self.detect_pattern.search(base))
         return False
 
     def matches_command(self, command: str) -> bool:
@@ -497,11 +497,9 @@ class ProviderDriver:
             tokens = shlex.split(command)
         except ValueError:
             tokens = command.split()
-        if self.matches_argv(tokens):
-            return True
-        if self.detect_pattern is not None:
-            return bool(self.detect_pattern.search(command))
-        return False
+        if not tokens:
+            return False
+        return self.matches_argv(tokens)
 
     def detect_from_process(
         self,
@@ -569,10 +567,11 @@ class ProviderDriver:
         agent_pids: Sequence[int],
         snapshot: TerminalProcessSnapshot,
         *,
+        proc_root: str = "/proc",
         extra_roots: Sequence[str] | None = None,
         claude_home: str = "",
     ) -> ProviderBindHit | None:
-        _ = (agent_pids, snapshot, extra_roots, claude_home)
+        _ = (agent_pids, snapshot, proc_root, extra_roots, claude_home)
         return None
 
     def correlate_transcript(

@@ -21,11 +21,12 @@ import {
   X,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { kNode, kPost, type NodeMetrics } from '@/lib/api'
+import { kNode, type NodeMetrics } from '@/lib/api'
 import { useQuickTerminal } from '@/hooks/useQuickTerminal'
 import { useSysinfo } from '@/hooks/useSysinfo'
 import { useIsMobile } from '@/hooks/useIsMobile'
 import { BrandMark } from '@/components/BrandMark'
+import { NewTabPopover } from '@/components/pane/NewTabPopover'
 import { Segmented } from '@/components/Segmented'
 import { SettingsMenu } from '@/components/SettingsMenu'
 import { ProgramIcon } from '@/components/shell/ProgramIcon'
@@ -48,7 +49,13 @@ import { effectiveState, markActed, useSeenVersion } from '@/lib/seen'
 import { isTerminalOnlyProvider } from '@/lib/runtime/client-runtime'
 import { paneStore, usePaneVersion } from '@/lib/pane/store'
 import { projectBaseName } from '@/lib/projects'
-import { openLaunch, setUi } from '@/lib/ui'
+import {
+  activityToSignal,
+  computeNodeHealth,
+  killSession,
+  type NodeHealthItem,
+} from '@/lib/session-actions'
+import { setUi } from '@/lib/ui'
 import {
   STATE_LABEL,
   buildNodes,
@@ -129,19 +136,8 @@ function MobileStatusIndicator({
   ) : null
 }
 
-function activityToOverviewState(actState?: string | null): string | undefined {
-  switch (actState) {
-    case 'blocked':
-      return 'waiting'
-    case 'error':
-      return 'error'
-    case 'working':
-      return 'busy'
-    case 'done':
-      return 'done'
-    default:
-      return undefined
-  }
+function openHostManager(tab: 'hosts' | 'adopt' | 'tunnels' | 'ports' = 'hosts') {
+  window.dispatchEvent(new CustomEvent('kore:open-host-manager', { detail: { tab } }))
 }
 
 function overviewStateRank(st?: string): number {
@@ -211,7 +207,7 @@ export function Overview({
   const shownState = (s: Session) => {
     const base = effectiveState(s, visible, fetchedAt)
     const rec = act.bySession[sessKey(s)]?.[0]
-    const live = activityToOverviewState(rec?.state)
+    const live = activityToSignal(rec?.state, { errorAs: 'error' })
     if (!live) return base
     return overviewStateRank(live) < overviewStateRank(base) ? live : base
   }
@@ -369,14 +365,20 @@ export function Overview({
             >
               <RefreshCw className={cn('size-[18px]', refreshing && 'animate-spin')} strokeWidth={1.85} />
             </button>
-            <button
-              type="button"
-              onClick={() => openLaunch('new')}
-              aria-label="新建会话"
-              className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 items-center justify-center rounded-xl transition-colors"
-            >
-              <Plus className="size-[18px]" strokeWidth={1.85} />
-            </button>
+            <NewTabPopover
+              asNewWorkspace
+              align="end"
+              initialNodeIp={filter || undefined}
+              trigger={
+                <button
+                  type="button"
+                  aria-label="新建终端或会话"
+                  className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 items-center justify-center rounded-xl transition-colors"
+                >
+                  <Plus className="size-[18px]" strokeWidth={1.85} />
+                </button>
+              }
+            />
           </div>
         </header>
 
@@ -455,9 +457,9 @@ export function Overview({
                   </DropdownMenuItem>
                 ))}
                 <DropdownMenuSeparator />
-                <DropdownMenuItem onSelect={() => openLaunch('machine')}>
+                <DropdownMenuItem onSelect={() => openHostManager('hosts')}>
                   <Server className="size-3.5" />
-                  <span>添加机器…</span>
+                  <span>添加 / 管理机器…</span>
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
@@ -593,7 +595,7 @@ export function Overview({
               <div className="flex items-center gap-1">
                 <button
                   type="button"
-                  onClick={() => openLaunch('adopt')}
+                  onClick={() => openHostManager('adopt')}
                   aria-label="接管已有 tmux 会话"
                   className="text-muted-foreground hover:text-foreground flex size-7 items-center justify-center rounded-lg"
                 >
@@ -601,7 +603,7 @@ export function Overview({
                 </button>
                 <button
                   type="button"
-                  onClick={() => openLaunch('machine')}
+                  onClick={() => openHostManager('hosts')}
                   aria-label="添加机器"
                   className="text-muted-foreground hover:text-foreground flex size-7 items-center justify-center rounded-lg"
                 >
@@ -652,14 +654,20 @@ export function Overview({
                             <Server className="size-3.5 shrink-0 text-muted-foreground" />
                             <span className="truncate">{nLabel}</span>
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => openLaunch('new', { node_ip: g.ip })}
-                            aria-label={`在 ${nLabel} 新建会话`}
-                            className="text-muted-foreground hover:text-foreground flex size-7 items-center justify-center rounded-lg"
-                          >
-                            <Plus className="size-4" />
-                          </button>
+                          <NewTabPopover
+                            asNewWorkspace
+                            align="end"
+                            initialNodeIp={g.ip}
+                            trigger={
+                              <button
+                                type="button"
+                                aria-label={`在 ${nLabel} 新建终端`}
+                                className="text-muted-foreground hover:text-foreground flex size-7 items-center justify-center rounded-lg"
+                              >
+                                <Plus className="size-4" />
+                              </button>
+                            }
+                          />
                         </div>
 
                         {!isClosed && (
@@ -723,6 +731,54 @@ export function Overview({
                                   >
                                     <Star className={cn('size-3.5', isStarred && 'fill-current')} />
                                   </button>
+                                  <DropdownMenu>
+                                    <DropdownMenuTrigger asChild>
+                                      <button
+                                        type="button"
+                                        aria-label="更多操作"
+                                        onClick={(e) => e.stopPropagation()}
+                                        className="text-muted-foreground/60 hover:text-foreground flex size-7 shrink-0 items-center justify-center rounded-lg transition-colors"
+                                      >
+                                        <Ellipsis className="size-4" />
+                                      </button>
+                                    </DropdownMenuTrigger>
+                                    <DropdownMenuContent
+                                      align="end"
+                                      onClick={(e) => e.stopPropagation()}
+                                    >
+                                      <DropdownMenuItem
+                                        onSelect={() =>
+                                          setUi({
+                                            rename: {
+                                              kind: 'session',
+                                              key,
+                                              current: labels.sessions[key]?.name || '',
+                                              placeholder: s.name,
+                                            },
+                                          })
+                                        }
+                                      >
+                                        <Pencil className="size-3.5" /> 改备注名
+                                      </DropdownMenuItem>
+                                      <DropdownMenuItem onSelect={() => toggle(key)}>
+                                        <Star className="size-3.5" /> {isStarred ? '取消置顶' : '置顶会话'}
+                                      </DropdownMenuItem>
+                                      <DropdownMenuSeparator />
+                                      <DropdownMenuItem
+                                        variant="destructive"
+                                        onSelect={() =>
+                                          void killSession({
+                                            nodeIp: s.node_ip,
+                                            name: s.name,
+                                            displayName: title,
+                                            onDone: refresh,
+                                          })
+                                        }
+                                      >
+                                        <Trash2 className="size-3.5" /> 结束会话
+                                      </DropdownMenuItem>
+                                    </DropdownMenuContent>
+                                  </DropdownMenu>
                                   <MobileStatusIndicator
                                     state={st}
                                     provider={effectiveSessionProvider(s)}
@@ -806,7 +862,7 @@ export function Overview({
             ))}
             <button
               type="button"
-              onClick={() => openLaunch('machine')}
+              onClick={() => openHostManager('hosts')}
               className="text-muted-foreground hover:text-foreground hover:bg-accent flex items-center gap-1 rounded-full px-2.5 py-1 text-xs transition-colors"
             >
               <Plus className="size-3.5" />
@@ -843,7 +899,18 @@ export function Overview({
               {quickTerm.busy ? <Loader2 className="animate-spin" /> : <Terminal />}
               新建终端
             </Button>
-            <NewButton />
+            <NewTabPopover
+              asNewWorkspace
+              align="end"
+              initialNodeIp={filter || undefined}
+              initialAdvanced
+              trigger={
+                <Button size="sm" variant="outline">
+                  <Plus />
+                  更多启动
+                </Button>
+              }
+            />
           </div>
         </div>
 
@@ -965,9 +1032,12 @@ function OverviewSessionCard({
     .join(' · ')
 
   const kill = async () => {
-    await kPost('stop', { node_ip: s.node_ip, name: s.name })
-    toast('已结束会话', { description: title })
-    setTimeout(onChanged, 1200)
+    await killSession({
+      nodeIp: s.node_ip,
+      name: s.name,
+      displayName: title,
+      onDone: onChanged,
+    })
   }
 
   return (
@@ -1117,16 +1187,6 @@ function OverviewSessionCard({
   )
 }
 
-// Secondary creation entry — opens the unified LaunchDialog (高级启动 / 接管会话 / 添加机器).
-function NewButton() {
-  return (
-    <Button size="sm" variant="outline" onClick={() => openLaunch('new')}>
-      <Plus />
-      高级启动
-    </Button>
-  )
-}
-
 // Fixed-height placeholders while the first roster loads, so the grid doesn't jump.
 function SkeletonCards() {
   return (
@@ -1148,13 +1208,18 @@ function EmptyState() {
         <div className="text-muted-foreground text-xs">新建一个，或把机器上已有的 tmux 会话纳入管理。</div>
       </div>
       <div className="flex flex-wrap justify-center gap-2">
-        <Button size="sm" onClick={() => openLaunch('new')}>
-          <Plus /> 新建会话
-        </Button>
-        <Button variant="outline" size="sm" onClick={() => openLaunch('adopt')}>
+        <NewTabPopover
+          asNewWorkspace
+          trigger={
+            <Button size="sm">
+              <Plus /> 新建终端 / 会话
+            </Button>
+          }
+        />
+        <Button variant="outline" size="sm" onClick={() => openHostManager('adopt')}>
           <Import /> 接管已有会话
         </Button>
-        <Button variant="outline" size="sm" onClick={() => openLaunch('machine')}>
+        <Button variant="outline" size="sm" onClick={() => openHostManager('hosts')}>
           <Server /> 添加机器
         </Button>
       </div>
@@ -1204,41 +1269,9 @@ function Chip({
 
 // ---- per-machine health ---------------------------------------------------------------------
 
-type Level = 0 | 1 | 2 // ok / warn / bad
-const pctLevel = (pct: number): Level => (pct >= 90 ? 2 : pct >= 75 ? 1 : 0)
-const loadLevel = (ratio: number): Level => (ratio >= 1.5 ? 2 : ratio >= 1 ? 1 : 0)
 const LEVEL_TEXT = ['', 'text-warn', 'text-bad'] as const
 
-interface Health {
-  items: Array<{ label: string; value: string; sub?: string; level: Level }>
-  level: Level
-}
-
-function health(sys?: NodeMetrics): Health | null {
-  if (!sys) return null
-  const items: Health['items'] = []
-  if (sys.load1 != null) {
-    const ratio = sys.cpus ? sys.load1 / sys.cpus : 0
-    items.push({ label: '负载', value: sys.load1.toFixed(1), sub: sys.cpus ? '/' + sys.cpus : undefined, level: loadLevel(ratio) })
-  }
-  if (sys.mem_total_kb) {
-    const pct = Math.round((100 * (sys.mem_total_kb - (sys.mem_avail_kb ?? 0))) / sys.mem_total_kb)
-    items.push({ label: '内存', value: pct + '%', level: pctLevel(pct) })
-  }
-  if (sys.disk_total_kb) {
-    const pct = Math.round((100 * (sys.disk_used_kb ?? 0)) / sys.disk_total_kb)
-    items.push({ label: '磁盘', value: pct + '%', level: pctLevel(pct) })
-  }
-  const gpus = sys.gpus ?? []
-  if (gpus.length) {
-    const avg = Math.round(gpus.reduce((a, g) => a + g.util, 0) / gpus.length)
-    items.push({ label: 'GPU', value: avg + '%', sub: `×${gpus.length}`, level: pctLevel(avg) })
-  }
-  if (!items.length) return null
-  return { items, level: Math.max(...items.map((i) => i.level)) as Level }
-}
-
-function Metric({ item }: { item: Health['items'][number] }) {
+function Metric({ item }: { item: NodeHealthItem }) {
   return (
     <span className="bg-muted/70 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px]">
       <span className="text-muted-foreground">{item.label}</span>
@@ -1255,7 +1288,7 @@ function Metric({ item }: { item: Health['items'][number] }) {
 // numbers in a popover — and once anything crosses a threshold it says so in words.
 // Tinted blocks, no one-sided edges ([[kore-ui-no-one-sided-edges]]).
 function SysStrip({ sys }: { sys?: NodeMetrics }) {
-  const h = health(sys)
+  const h = computeNodeHealth(sys)
   if (!h) return null
   const dot = ['var(--ok)', 'var(--warn)', 'var(--bad)'][h.level]
   return (

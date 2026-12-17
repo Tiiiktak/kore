@@ -3,8 +3,10 @@ import { AlertCircle, CheckCircle2, ChevronRight, Download, RefreshCw, Sparkles 
 import { toast } from 'sonner'
 import { BrandMark } from '@/components/BrandMark'
 import { ConfirmPopover } from '@/components/ConfirmPopover'
+import { SettingRow } from '@/components/settings/SettingRow'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { Switch } from '@/components/ui/switch'
 import { kConfigGet, kConfigSet, kLatest, kNode, type LatestResp } from '@/lib/api'
 import { useRosterCtx } from '@/lib/roster-context'
 import { cn } from '@/lib/utils'
@@ -12,15 +14,59 @@ import { cn } from '@/lib/utils'
 const SEMVER = /^v?\d+\.\d+\.\d+$/
 
 /**
- * Version, upgrade check, rollback, and upgrade proxy controls.
+ * Version, upgrade check, rollback, upgrade proxy, and GPU metrics controls.
  * Embedded directly inside Settings → 系统 (no redundant standalone modal).
  */
-export function SystemUpgradeSection() {
+export function SystemUpgradeSection({ open = true }: { open?: boolean }) {
   return (
-    <div className="flex flex-col gap-3">
+    <div className="flex flex-col gap-3.5">
       <VersionSection />
       <AdvancedSection />
+      <div className="rounded-2xl border border-border/55 bg-foreground/[0.015] px-3.5 py-3 dark:border-white/[0.07] dark:bg-white/[0.02]">
+        <GpuMetricsSetting open={open} />
+      </div>
     </div>
+  )
+}
+
+export function GpuMetricsSetting({ open }: { open: boolean }) {
+  const [on, setOn] = useState<boolean | null>(null)
+
+  useEffect(() => {
+    if (!open) return
+    let alive = true
+    kConfigGet()
+      .then((r) => {
+        if (alive) setOn(r.config?.sysinfo_gpu === '1')
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [open])
+
+  const flip = async (v: boolean) => {
+    setOn(v)
+    try {
+      await kConfigSet({ sysinfo_gpu: v ? '1' : '' })
+    } catch (e) {
+      setOn(!v)
+      toast.error('保存失败', { description: (e as Error).message })
+    }
+  }
+
+  return (
+    <SettingRow
+      label="GPU 指标采集"
+      desc="在各机器上轮询 nvidia-smi；驱动异常的机器可能卡顿。此设置对所有设备生效。"
+    >
+      <Switch
+        checked={!!on}
+        disabled={on === null}
+        onCheckedChange={flip}
+        ariaLabel="GPU 指标采集"
+      />
+    </SettingRow>
   )
 }
 
