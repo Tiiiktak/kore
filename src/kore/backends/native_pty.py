@@ -97,6 +97,16 @@ except ModuleNotFoundError:
         strip_internal_daemon_env,
     )
 
+from kore.backends.shim_client import (
+    DirectPtyTransport,
+    PtyTransport,
+    ShimTransport,
+    attach_shim,
+    discover_live_shims,
+    ensure_shim_binary,
+    kill_shim_socket,
+    spawn_shim,
+)
 from kore.protocols.binary_wire import (
     MODE_ALT_SCREEN,
     MODE_BRACKETED_PASTE,
@@ -107,6 +117,7 @@ from kore.protocols.binary_wire import (
     encode_ghostsnp,
     encode_snapshot,
 )
+from kore.protocols.vt_store import VtCheckpoint, VtStore
 from kore.protocols.entity_ids import (
     DEFAULT_BLOCK_REGISTRY,
     AsyncEntityMirror,
@@ -159,6 +170,8 @@ CLIENT_BACKPRESSURE_EVICT_S = 15.0
 DEFAULT_VT_REPLY_MAX_BYTES = 65536
 DEFAULT_META_EVENT_RATE_HZ = 10.0
 QUIET_PTY_IDLE_S = 2.0
+VT_CHECKPOINT_INTERVAL_S = 5.0
+DAEMON_RELOADING_MAX_AGE_S = 15.0
 DEFAULT_BLOB_TTL_S = 300.0
 DEFAULT_CELL_WIDTH_PX = 8
 DEFAULT_CELL_HEIGHT_PX = 16
@@ -335,6 +348,20 @@ def default_pty_socket_path(runtime_dir: str | None = None) -> str:
 def pty_runtime_dir(runtime_dir: str | None = None) -> str:
     """Resolve the canonical host-local runtime directory for the PTY daemon."""
     return os.path.dirname(default_pty_socket_path(runtime_dir))
+
+
+def is_daemon_reloading(
+    runtime_dir: str | None = None, *, max_age_s: float = DAEMON_RELOADING_MAX_AGE_S
+) -> bool:
+    """Return True if ``<runtime_dir>/daemon.reloading`` exists and is fresher than *max_age_s*."""
+    try:
+        rdir = pty_runtime_dir(runtime_dir)
+        marker = os.path.join(rdir, "daemon.reloading")
+        st = os.stat(marker)
+        age = time.time() - float(st.st_mtime)
+        return age < max(0.5, float(max_age_s))
+    except OSError:
+        return False
 
 
 def _raw_pty_state_base_dir(
@@ -702,6 +729,7 @@ def probe_pty_foreground(
     master_fd: int | None,
     root_pid: int,
     *,
+    fg_pgid_override: int | None = None,
     osc7_cwd: str = "",
     osc7_host: str = "",
     osc7_is_local: bool = True,
@@ -714,8 +742,8 @@ def probe_pty_foreground(
 ) -> dict[str, Any]:
     """Probe live foreground process group, descendants, and CWD for a PTY session."""
     cur_mono = time.monotonic() if now_mono is None else float(now_mono)
-    fg_pgid = 0
-    if master_fd is not None and master_fd >= 0:
+    fg_pgid = int(fg_pgid_override) if (fg_pgid_override is not None and int(fg_pgid_override) > 0) else 0
+    if fg_pgid <= 0 and master_fd is not None and master_fd >= 0:
         try:
             fg_pgid = int(os.tcgetpgrp(master_fd))
         except OSError:
@@ -1205,7 +1233,7 @@ class EventRing:
         return max(0.0, 1.0 - (self.buffered_bytes / float(raw)))
 
     def _seal_cold_page_if_needed(self) -> None:
-        if self.max_bytes < self.page_size:
+        if self.max_bytes <= self.page_size:
             return
         while self._hot_bytes >= self.page_size and len(self._entries) > 1:
             batch: list[_RingEvent] = []
@@ -1271,6 +1299,14 @@ class EventRing:
                 trimmed = _trim_front_escape_safe(only.data, self.max_bytes)
                 self._hot_bytes -= len(only.data) - len(trimmed)
                 only.data = trimmed
+
+    def advance_seq_floor(self, ckpt_ring_seq: int) -> None:
+        """Advance monotonic sequence floor after crash/reload recovery so client since_seq never stalls."""
+        prev = max(0, int(ckpt_ring_seq))
+        if prev > self.base_seq:
+            self.base_seq = prev
+        if prev + 1 > self.seq:
+            self.seq = prev + 1
 
     def append_output(self, data: bytes, ts: float | None = None) -> _RingEvent:
         self.seq += 1
@@ -2334,7 +2370,7 @@ class _ClientConn:
 
 
 class _PtySession:
-    """One live (or recently exited / undoable) PTY child managed by PtyDaemon."""
+    """One live, dormant, undoable, or recently exited PTY session managed by PtyDaemon."""
 
     def __init__(
         self,
@@ -2354,11 +2390,32 @@ class _PtySession:
         default_view: SessionView,
         node_ip: str,
         command: list[str],
-        proc: subprocess.Popen,
-        master_fd: int,
         ring_max_bytes: int,
         resize_lease_ttl: float,
         osc7577_token: str,
+        transport: PtyTransport | None = None,
+        proc: subprocess.Popen | None = None,
+        master_fd: int | None = None,
+        status: str = "running",
+        pid: int = 0,
+        pgid: int = 0,
+        pid_start_ticks: int = 0,
+        shim_sock: str = "",
+        shim_pid: int = 0,
+        byte_seq: int = 0,
+        label: str = "",
+        title: str = "",
+        live_cwd: str = "",
+        fg_process: str = "",
+        detected_provider: str = "",
+        provider_session_id: str = "",
+        transcript_path: str = "",
+        binding_confidence: str = "",
+        first_prompt: str = "",
+        generated_title: str = "",
+        title_source: str = "",
+        resume_binary: str = "",
+        resume_argv: list[str] | None = None,
         ephemeral: bool = False,
         systemd_scoped: bool = False,
         kitty_rewriter: KittyGraphicsRewriter | None = None,
@@ -2368,7 +2425,7 @@ class _PtySession:
         self.entity_id = entity_id
         self.block_id = block_id
         self.block_type = block_type or "terminal"
-        self.label = name
+        self.label = label or name
         self.provider: AgentProvider = provider
         self.cwd = cwd
         self.resolved_cwd = resolved_cwd
@@ -2380,15 +2437,44 @@ class _PtySession:
         self.default_view: SessionView = default_view
         self.node_ip = node_ip
         self.command = list(command)
-        self.proc = proc
-        self.pid: int = proc.pid
-        self.pgid: int = proc.pid  # start_new_session=True makes pid == pgid
-        self.pid_start_ticks: int = read_pid_start_ticks(proc.pid)
-        self.master_fd: int | None = master_fd
+
+        if transport is None and proc is not None and master_fd is not None:
+            transport = DirectPtyTransport(master_fd, proc)
+        self.transport: PtyTransport | None = transport
+        self.proc: subprocess.Popen | None = (
+            proc if proc is not None else getattr(transport, "proc", None)
+        )
+        if transport is not None:
+            self.pid: int = int(transport.pid or pid)
+            self.pgid: int = int(transport.pgid or self.pid or pgid)
+            self.pid_start_ticks: int = int(
+                transport.pid_start_ticks or pid_start_ticks or (read_pid_start_ticks(self.pid) if self.pid > 0 else 0)
+            )
+            self.master_fd: int | None = transport.io_fd
+            self.shim_sock: str = str(transport.shim_sock or shim_sock)
+            self.shim_pid: int = int(transport.shim_pid or shim_pid)
+            self.byte_seq: int = max(int(byte_seq), int(transport.byte_seq))
+        elif proc is not None:
+            self.pid = int(proc.pid)
+            self.pgid = int(proc.pid)
+            self.pid_start_ticks = read_pid_start_ticks(proc.pid)
+            self.master_fd = master_fd
+            self.shim_sock = str(shim_sock)
+            self.shim_pid = int(shim_pid)
+            self.byte_seq = int(byte_seq)
+        else:
+            self.pid = int(pid)
+            self.pgid = int(pgid)
+            self.pid_start_ticks = int(pid_start_ticks)
+            self.master_fd = master_fd
+            self.shim_sock = str(shim_sock)
+            self.shim_pid = int(shim_pid)
+            self.byte_seq = int(byte_seq)
+
         self.created_at = time.time()
-        self.status: str = "running"  # "running" | "undoable" | "exited"
+        self.status: str = str(status or "running")  # "running" | "dormant" | "undoable" | "exited"
         self.exit_code: int | None = None
-        self._reaped: bool = False
+        self._reaped: bool = self.status == "exited"
         self.ring = EventRing(max_bytes=ring_max_bytes, initial_cols=cols, initial_rows=rows)
         self.write_buf = bytearray()
         self.vt_reply_queue = BoundedVtReplyQueue(max_bytes=DEFAULT_VT_REPLY_MAX_BYTES)
@@ -2397,8 +2483,17 @@ class _PtySession:
         self.resize_owner_ts: float = 0.0
         self.resize_lease_ttl: float = float(resize_lease_ttl)
         self.ownership = BlockOwnershipQueue(grace_s=DEFAULT_OWNERSHIP_GRACE_S)
-        self.provider_session_id: str = ""
-        self.transcript_path: str = ""
+
+        # SessionBinder / Provider resume persistence
+        self.detected_provider: str = str(detected_provider or "")
+        self.provider_session_id: str = str(provider_session_id or "")
+        self.transcript_path: str = str(transcript_path or "")
+        self.binding_confidence: str = str(binding_confidence or "")
+        self.first_prompt: str = str(first_prompt or "")
+        self.generated_title: str = str(generated_title or "")
+        self.title_source: str = str(title_source or "")
+        self.resume_binary: str = str(resume_binary or "")
+        self.resume_argv: list[str] = list(resume_argv) if resume_argv else []
         self.ephemeral: bool = bool(ephemeral)
         self.systemd_scoped: bool = bool(systemd_scoped)
 
@@ -2410,27 +2505,32 @@ class _PtySession:
         self.vt: VtEngine = create_vt_engine(cols=self.cols, rows=self.rows)
 
         # Live PTY foreground / CWD introspection state
-        self.root_pid: int = proc.pid
-        self.live_cwd: str = resolved_cwd
-        self.fg_pid: int = proc.pid
-        self.fg_pgid: int = proc.pid
-        self.fg_process: str = _normalize_fg_process("", list(command))
+        eff_live_cwd = str(live_cwd or resolved_cwd or cwd)
+        self.root_pid: int = self.pid
+        self.live_cwd: str = eff_live_cwd
+        self.fg_pid: int = self.pid
+        self.fg_pgid: int = self.pgid
+        self.fg_process: str = str(fg_process) if fg_process else _normalize_fg_process("", list(command))
         self.fg_cmdline: list[str] = list(command)
         self.fg_start_ticks: int = self.pid_start_ticks
         self.descendants: list[dict[str, Any]] = []
         self.osc7_cwd: str = ""
         self.osc7_host: str = ""
         self.osc7_is_local: bool = True
-        self._last_proc_cwd: str = resolved_cwd
+        self._last_proc_cwd: str = eff_live_cwd
         self._last_proc_cwd_mono: float = time.monotonic()
         self._last_fg_probe_mono: float = 0.0
 
         # REX-05 scheduling, backpressure & meta coalescing
         self.last_io_mono: float = time.monotonic()
-        self.quiet: bool = False
+        self.quiet: bool = self.status == "dormant"
         self.backpressured: bool = False
         self.meta_coalescer = MetaEventCoalescer(max_rate_hz=DEFAULT_META_EVENT_RATE_HZ)
-        self.title: str = ""
+        self.title: str = str(title or "")
+
+        # VtStore checkpoint tracking
+        self._vt_dirty: bool = False
+        self._last_vt_checkpoint_mono: float = time.monotonic()
 
         # REX-09 undo-close hold state
         self.undo_id: str = ""
@@ -2442,6 +2542,31 @@ class _PtySession:
         self.kitty_rewriter = (
             kitty_rewriter if kitty_rewriter is not None else KittyGraphicsRewriter()
         )
+
+    @property
+    def bound_session_id(self) -> str:
+        return self.provider_session_id
+
+    @bound_session_id.setter
+    def bound_session_id(self, value: str) -> None:
+        self.provider_session_id = str(value or "")
+
+    @property
+    def bound_transcript_path(self) -> str:
+        return self.transcript_path
+
+    @bound_transcript_path.setter
+    def bound_transcript_path(self, value: str) -> None:
+        self.transcript_path = str(value or "")
+
+    def is_process_alive(self) -> bool:
+        if self.status == "dormant" or self.pid <= 0:
+            return False
+        if self.proc is not None:
+            return self.proc.poll() is None
+        if self.transport is not None and self.transport.poll_exit() is not None:
+            return False
+        return is_same_process(self.pid, self.pid_start_ticks)
 
     def active_resize_owner(self, now: float | None = None) -> str:
         cur = time.time() if now is None else now
@@ -2491,10 +2616,14 @@ class _PtySession:
             "pixel_w": self.pixel_w,
             "pixel_h": self.pixel_h,
             "status": self.status,
+            "dormant": self.status == "dormant",
             "pid": self.pid,
             "root_pid": self.root_pid,
             "pgid": self.pgid,
             "pid_start_ticks": self.pid_start_ticks,
+            "shim_pid": self.shim_pid,
+            "shim_sock": self.shim_sock,
+            "byte_seq": self.byte_seq,
             "fg_pid": self.fg_pid,
             "fg_pgid": self.fg_pgid,
             "fg_process": self.fg_process,
@@ -2507,8 +2636,20 @@ class _PtySession:
             "created_at": self.created_at,
             "role": self.role,
             "default_view": self.default_view,
+            "detected_provider": self.detected_provider,
             "provider_session_id": self.provider_session_id,
+            "bound_session_id": self.provider_session_id,
             "transcript_path": self.transcript_path,
+            "bound_transcript_path": self.transcript_path,
+            "binding_confidence": self.binding_confidence,
+            "first_prompt": self.first_prompt,
+            "generated_title": self.generated_title,
+            "title_source": self.title_source,
+            "resume_binary": self.resume_binary,
+            "resume_argv": list(self.resume_argv),
+            "resume_capable": bool(
+                self.status == "dormant" or self.provider_session_id or self.provider == "shell"
+            ),
             "seq": self.ring.seq,
             "base_seq": self.ring.base_seq,
             "resize_owner": self.active_resize_owner(),
@@ -2817,16 +2958,23 @@ class PtyDaemon:
         auto_restore_resume: bool | None = None,
         backpressure_evict_s: float = CLIENT_BACKPRESSURE_EVICT_S,
         gpfs_seed_timeout_s: float = 0.25,
+        use_shim: bool | None = None,
     ) -> None:
         self._runtime_dir_arg = runtime_dir
         self.socket_path = default_pty_socket_path(runtime_dir)
         self.runtime_dir = os.path.dirname(self.socket_path)
         self.pid_path = os.path.join(self.runtime_dir, "daemon.pid")
         self.lock_path = os.path.join(self.runtime_dir, "daemon.lock")
+        self.reloading_marker_path = os.path.join(self.runtime_dir, "daemon.reloading")
         self.sessions_dir = os.path.join(self.runtime_dir, "sessions")
+        self.shims_dir = os.path.join(self.runtime_dir, "s")
+        self.vt_dir = os.path.join(self.runtime_dir, "vt")
+        self.vt_store = VtStore(self.vt_dir)
         self._local_state_dir = os.path.join(self.runtime_dir, "state")
         self._lock_fd: int | None = None
         self._owns_daemon_lock: bool = False
+        self._bound_sock_ino: int | None = None
+        self._use_shim: bool | None = use_shim
         if len(self.socket_path.encode("utf-8")) > MAX_UNIX_SOCK_PATH:
             raise ValueError(
                 f"Unix socket path too long ({len(self.socket_path)} bytes > {MAX_UNIX_SOCK_PATH}): "
@@ -2883,7 +3031,10 @@ class PtyDaemon:
         self._pending_kills: list[_PendingKillJob] = []
         self._pending_kill_names: set[str] = set()
         self._stop = False
-        self._kill_on_shutdown = True
+        # Immortal PTY default: SIGTERM/SIGINT detaches shims without killing sessions;
+        # only explicit op="shutdown" with kill_sessions=True sets this True.
+        self._kill_on_shutdown = False
+        self._reload_respawn = False
 
         # Bounded worker thread pool + selector wakeup pipe for non-blocking Kitty t=f/t=s
         self._kitty_executor = ThreadPoolExecutor(
@@ -2906,11 +3057,26 @@ class PtyDaemon:
 
     # ------------------------------------------------------------------ lifecycle & snapshots
 
+    def _should_use_shim(self) -> bool:
+        """Return True when sessions should run behind detached ``kore-pty-shim`` processes."""
+        if self._use_shim is not None:
+            return bool(self._use_shim)
+        env_val = os.environ.get("KORE_PTY_SHIM")
+        if env_val == "0":
+            return False
+        if env_val is not None:
+            return True
+        # Default ON for all live daemons (serve_forever() acquires daemon.lock);
+        # direct mode kept for bare in-process unit test fixtures that mock openpty/os.read/proc.
+        return bool(self._owns_daemon_lock)
+
     def _prepare_runtime_dir(self) -> None:
         # Strictly host-local dirs ONLY so _acquire_daemon_lock() never touches GPFS/NFS.
         os.makedirs(self.runtime_dir, mode=0o700, exist_ok=True)
         os.makedirs(self.sessions_dir, mode=0o700, exist_ok=True)
-        for d in (self.runtime_dir, self.sessions_dir):
+        os.makedirs(self.shims_dir, mode=0o700, exist_ok=True)
+        os.makedirs(self.vt_dir, mode=0o700, exist_ok=True)
+        for d in (self.runtime_dir, self.sessions_dir, self.shims_dir, self.vt_dir):
             try:
                 os.chmod(d, 0o700)
             except OSError:
@@ -2978,6 +3144,11 @@ class PtyDaemon:
                 self._cached_kore_bin_dir or "", os.environ.get("PATH", "")
             )
         self._cached_setsid_ctty_bin = _detect_setsid_ctty_bin()
+        if self._should_use_shim():
+            try:
+                ensure_shim_binary()
+            except Exception:  # noqa: BLE001
+                pass
         _sweep_stale_shell_init(self.runtime_dir)
         self._last_shell_init_sweep = time.monotonic()
         self._load_snapshot()
@@ -3284,6 +3455,338 @@ class PtyDaemon:
                 ev = sess.ring.append_output(part)
                 self._broadcast(sess, ev.to_wire(replay=False))
 
+    def _save_session_checkpoint(self, sess: _PtySession, *, force: bool = False) -> None:
+        """Persist host-local VtStore checkpoint (GHOSTSNP + session/binding metadata)."""
+        if sess.status == "undoable":
+            return
+        if sess.status == "exited" and not force:
+            return
+        try:
+            viewport_b, scrollback_b = sess.vt.serialize_viewport_and_scrollback(
+                max_scrollback_bytes=4 * 1024 * 1024
+            )
+            cx, cy = sess.vt.cursor
+            mode_bits = self._compute_session_mode_bits(sess)
+            ckpt = VtCheckpoint(
+                name=sess.name,
+                entity_id=sess.entity_id,
+                block_id=sess.block_id,
+                block_type=sess.block_type,
+                label=sess.label or sess.name,
+                provider=str(sess.provider or "shell"),
+                cwd=sess.cwd,
+                live_cwd=sess.live_cwd or sess.resolved_cwd or sess.cwd,
+                cols=sess.cols,
+                rows=sess.rows,
+                pixel_w=sess.pixel_w,
+                pixel_h=sess.pixel_h,
+                role=sess.role,
+                default_view=str(sess.default_view or "terminal"),
+                ephemeral=bool(sess.ephemeral),
+                title=sess.title,
+                detected_provider=sess.detected_provider,
+                bound_session_id=sess.provider_session_id,
+                bound_transcript_path=sess.transcript_path,
+                binding_confidence=sess.binding_confidence,
+                first_prompt=sess.first_prompt,
+                generated_title=sess.generated_title,
+                title_source=sess.title_source,
+                fg_process=sess.fg_process,
+                resume_binary=sess.resume_binary,
+                resume_argv=list(sess.resume_argv),
+                checkpoint_byte_seq=int(sess.byte_seq),
+                ring_seq=int(sess.ring.seq),
+                shim_sock=sess.shim_sock,
+                shim_pid=int(sess.shim_pid),
+                child_pid=int(sess.pid),
+                child_start_ticks=int(sess.pid_start_ticks),
+                saved_at=time.time(),
+                viewport=viewport_b,
+                scrollback=scrollback_b,
+                cx=int(cx),
+                cy=int(cy),
+                mode_bits=int(mode_bits),
+            )
+            self.vt_store.save(ckpt)
+            sess._vt_dirty = False
+            sess._last_vt_checkpoint_mono = time.monotonic()
+        except Exception as exc:  # noqa: BLE001
+            self._log_daemon_error(f"_save_session_checkpoint({sess.name})", exc)
+
+    def _save_all_checkpoints(self, *, force: bool = True) -> None:
+        for sess in list(self._sessions.values()):
+            if sess.status in ("running", "dormant"):
+                self._save_session_checkpoint(sess, force=force)
+
+    def _recover_immortal_sessions(self) -> None:
+        """Startup immortal recovery: re-attach live shims + materialize dormant checkpoints."""
+        self._ensure_state_loaded()
+        live_shims = discover_live_shims(self.shims_dir, cleanup_stale=True)
+        checkpoints = self.vt_store.load_all()
+        ckpt_by_name: dict[str, VtCheckpoint] = {c.name: c for c in checkpoints}
+        ckpt_by_sock: dict[str, VtCheckpoint] = {c.shim_sock: c for c in checkpoints if c.shim_sock}
+        recovered_names: set[str] = set()
+
+        # 1. Re-attach every live shim, hydrate VT from VtStore, and replay missed byte delta
+        for shim_info in live_shims:
+            sock_path = str(shim_info.get("sock_path") or "")
+            if not sock_path:
+                continue
+            meta = shim_info.get("meta") if isinstance(shim_info.get("meta"), dict) else {}
+            ckpt = ckpt_by_sock.get(sock_path)
+            if ckpt is None and meta.get("name"):
+                ckpt = ckpt_by_name.get(str(meta.get("name")))
+            name = (ckpt.name if ckpt is not None else "") or str(meta.get("name") or "")
+            if not name or name in self._sessions:
+                continue
+
+            shim_child_pid = int(shim_info.get("child_pid") or 0)
+            ckpt_matches_child = (
+                ckpt is not None
+                and (ckpt.child_pid == 0 or shim_child_pid == 0 or ckpt.child_pid == shim_child_pid)
+            )
+            since_byte_seq = (
+                int(ckpt.checkpoint_byte_seq)
+                if (ckpt is not None and ckpt_matches_child)
+                else 0
+            )
+            try:
+                transport, replay_chunks, ack = attach_shim(
+                    sock_path, since_byte_seq=since_byte_seq, timeout=3.0
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._log_daemon_error(f"_recover_immortal_sessions.attach({name})", exc)
+                continue
+
+            ack_meta = ack.get("meta") if isinstance(ack.get("meta"), dict) else meta
+            cols = max(2, int(ack.get("cols") or (ckpt.cols if ckpt else 0) or ack_meta.get("cols") or 120))
+            rows = max(1, int(ack.get("rows") or (ckpt.rows if ckpt else 0) or ack_meta.get("rows") or 36))
+            pixel_w = int((ckpt.pixel_w if ckpt else 0) or ack_meta.get("pixel_w") or 0)
+            pixel_h = int((ckpt.pixel_h if ckpt else 0) or ack_meta.get("pixel_h") or 0)
+            block_type = (ckpt.block_type if ckpt else "") or str(ack_meta.get("block_type") or "terminal")
+            provider: AgentProvider = (
+                (ckpt.provider if ckpt else "") or str(ack_meta.get("provider") or "shell")
+            )  # type: ignore[assignment]
+            default_view: SessionView = (
+                (ckpt.default_view if ckpt else "") or str(ack_meta.get("default_view") or "terminal")
+            )  # type: ignore[assignment]
+            cwd = (ckpt.cwd if ckpt else "") or str(ack_meta.get("cwd") or "~")
+            proc_cwd = read_process_cwd(transport.pid) if transport.pid > 0 else ""
+            live_cwd = proc_cwd or (ckpt.live_cwd if ckpt else "") or os.path.expanduser(cwd)
+            entity_id = (ckpt.entity_id if ckpt else "") or str(ack_meta.get("entity_id") or "")
+            if not entity_id and self.entities is not None:
+                entity_id = self.entities.ensure(
+                    "session", f"{self.node_ip}/{name}", label=name, block_type=block_type
+                )
+            block_id = (ckpt.block_id if ckpt else "") or str(ack_meta.get("block_id") or "")
+            if not block_id and self.entities is not None:
+                block_id = (
+                    entity_id
+                    if entity_id.startswith("block:")
+                    else self.entities.ensure(
+                        "block", f"{self.node_ip}/{name}/0", label=name, block_type=block_type
+                    )
+                )
+
+            kitty_rw = KittyGraphicsRewriter(
+                allowed_roots=self._kitty_allowed_roots,
+                executor=self._kitty_executor,
+                on_async_result=lambda data, sname=name: self._enqueue_kitty_result(sname, data),
+            )
+            sess = _PtySession(
+                name=name,
+                entity_id=entity_id,
+                block_id=block_id,
+                block_type=block_type,
+                provider=provider,
+                cwd=cwd,
+                resolved_cwd=live_cwd,
+                cols=cols,
+                rows=rows,
+                pixel_w=pixel_w,
+                pixel_h=pixel_h,
+                role=(ckpt.role if ckpt else "") or str(ack_meta.get("role") or ""),
+                default_view=default_view,
+                node_ip=self.node_ip,
+                command=list(ckpt.resume_argv) if (ckpt and ckpt.resume_argv) else [],
+                transport=transport,
+                status="running",
+                byte_seq=since_byte_seq,
+                label=(ckpt.label if ckpt else "") or name,
+                title=(ckpt.title if ckpt else ""),
+                live_cwd=live_cwd,
+                fg_process=(ckpt.fg_process if ckpt else ""),
+                detected_provider=(ckpt.detected_provider if ckpt else ""),
+                provider_session_id=(ckpt.bound_session_id if ckpt else ""),
+                transcript_path=(ckpt.bound_transcript_path if ckpt else ""),
+                binding_confidence=(ckpt.binding_confidence if ckpt else ""),
+                first_prompt=(ckpt.first_prompt if ckpt else ""),
+                generated_title=(ckpt.generated_title if ckpt else ""),
+                title_source=(ckpt.title_source if ckpt else ""),
+                resume_binary=(ckpt.resume_binary if ckpt else ""),
+                resume_argv=list(ckpt.resume_argv) if ckpt else [],
+                ring_max_bytes=self.ring_max_bytes,
+                resize_lease_ttl=self.resize_lease_ttl,
+                osc7577_token=generate_osc7577_token(),
+                ephemeral=bool(ckpt.ephemeral if ckpt else ack_meta.get("ephemeral", False)),
+                kitty_rewriter=kitty_rw,
+            )
+
+            # Hydrate pre-crash/pre-reload VT state BEFORE replaying missed shim bytes
+            if ckpt is not None and ckpt_matches_child and (ckpt.viewport or ckpt.scrollback):
+                try:
+                    sess.vt.hydrate_from_snapshot(
+                        cols=ckpt.cols or cols,
+                        rows=ckpt.rows or rows,
+                        viewport=ckpt.viewport,
+                        scrollback=ckpt.scrollback,
+                        mode_bits=ckpt.mode_bits,
+                        cx=ckpt.cx,
+                        cy=ckpt.cy,
+                    )
+                    if (cols, rows) != (sess.vt.cols, sess.vt.rows):
+                        sess.vt.resize(cols, rows)
+                except Exception as exc:  # noqa: BLE001
+                    self._log_daemon_error(f"_recover_immortal_sessions.hydrate({name})", exc)
+
+            # Advance monotonic EventRing seq floor so reconnecting clients never stall
+            sess.ring.advance_seq_floor(ckpt.ring_seq if ckpt is not None else 0)
+
+            # Replay every byte produced while PtyDaemon was down/reloading
+            for end_seq, chunk in replay_chunks:
+                sess.byte_seq = max(sess.byte_seq, int(end_seq))
+                if not chunk:
+                    continue
+                sess._vt_dirty = True
+                rewritten = sess.kitty_rewriter.feed(chunk)
+                if not rewritten:
+                    continue
+                self._inspect_pty_output(sess, rewritten)
+                sess.ring.append_output(rewritten)
+
+            sess.byte_seq = max(
+                sess.byte_seq,
+                int(transport.byte_seq),
+                int(ack.get("head_byte_seq") or 0),
+            )
+
+            self._sessions[name] = sess
+            self._restored_sessions.pop(name, None)
+            recovered_names.add(name)
+
+            if not ack.get("alive", True):
+                ec = int(ack.get("exit_code") or 0)
+                self._finalize_session_exit(sess, ec)
+            else:
+                fd = transport.io_fd
+                if fd is not None:
+                    sess.master_fd = fd
+                    self._fd_to_session[fd] = sess
+                    self._selector.register(fd, selectors.EVENT_READ, ("pty", sess))
+                try:
+                    self._probe_session_foreground(sess, emit_events=False)
+                except Exception:  # noqa: BLE001
+                    pass
+                if replay_chunks or ckpt is None:
+                    self._save_session_checkpoint(sess, force=True)
+                self._persist_session(sess)
+
+        # 2. Materialize checkpoints with NO live shim as non-destructive "dormant" sessions
+        for ckpt in checkpoints:
+            if ckpt.name in recovered_names or ckpt.name in self._sessions:
+                continue
+            if ckpt.ephemeral:
+                self.vt_store.remove(ckpt.name)
+                continue
+            entity_id = ckpt.entity_id
+            if not entity_id and self.entities is not None:
+                entity_id = self.entities.ensure(
+                    "session",
+                    f"{self.node_ip}/{ckpt.name}",
+                    label=ckpt.label or ckpt.name,
+                    block_type=ckpt.block_type or "terminal",
+                )
+            block_id = ckpt.block_id
+            if not block_id and self.entities is not None:
+                block_id = (
+                    entity_id
+                    if entity_id.startswith("block:")
+                    else self.entities.ensure(
+                        "block",
+                        f"{self.node_ip}/{ckpt.name}/0",
+                        label=ckpt.label or ckpt.name,
+                        block_type=ckpt.block_type or "terminal",
+                    )
+                )
+            res_cwd = ckpt.live_cwd or os.path.expanduser(ckpt.cwd or "~")
+            kitty_rw = KittyGraphicsRewriter(
+                allowed_roots=self._kitty_allowed_roots,
+                executor=self._kitty_executor,
+                on_async_result=lambda data, sname=ckpt.name: self._enqueue_kitty_result(sname, data),
+            )
+            sess = _PtySession(
+                name=ckpt.name,
+                entity_id=entity_id,
+                block_id=block_id,
+                block_type=ckpt.block_type or "terminal",
+                provider=(ckpt.provider or "shell"),  # type: ignore[arg-type]
+                cwd=ckpt.cwd or "~",
+                resolved_cwd=res_cwd,
+                cols=max(2, int(ckpt.cols or 120)),
+                rows=max(1, int(ckpt.rows or 36)),
+                pixel_w=int(ckpt.pixel_w or 0),
+                pixel_h=int(ckpt.pixel_h or 0),
+                role=ckpt.role,
+                default_view=(ckpt.default_view or "terminal"),  # type: ignore[arg-type]
+                node_ip=self.node_ip,
+                command=list(ckpt.resume_argv),
+                transport=None,
+                proc=None,
+                master_fd=None,
+                status="dormant",
+                pid=0,
+                pgid=0,
+                pid_start_ticks=0,
+                shim_sock="",
+                shim_pid=0,
+                byte_seq=int(ckpt.checkpoint_byte_seq or 0),
+                label=ckpt.label or ckpt.name,
+                title=ckpt.title,
+                live_cwd=res_cwd,
+                fg_process=ckpt.fg_process,
+                detected_provider=ckpt.detected_provider,
+                provider_session_id=ckpt.bound_session_id,
+                transcript_path=ckpt.bound_transcript_path,
+                binding_confidence=ckpt.binding_confidence,
+                first_prompt=ckpt.first_prompt,
+                generated_title=ckpt.generated_title,
+                title_source=ckpt.title_source,
+                resume_binary=ckpt.resume_binary,
+                resume_argv=list(ckpt.resume_argv),
+                ring_max_bytes=self.ring_max_bytes,
+                resize_lease_ttl=self.resize_lease_ttl,
+                osc7577_token=generate_osc7577_token(),
+                ephemeral=False,
+                kitty_rewriter=kitty_rw,
+            )
+            if ckpt.viewport or ckpt.scrollback:
+                try:
+                    sess.vt.hydrate_from_snapshot(
+                        cols=sess.cols,
+                        rows=sess.rows,
+                        viewport=ckpt.viewport,
+                        scrollback=ckpt.scrollback,
+                        mode_bits=ckpt.mode_bits,
+                        cx=ckpt.cx,
+                        cy=ckpt.cy,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    self._log_daemon_error(f"_recover_immortal_sessions.dormant_hydrate({ckpt.name})", exc)
+            sess.ring.advance_seq_floor(ckpt.ring_seq)
+            self._sessions[ckpt.name] = sess
+            self._restored_sessions.pop(ckpt.name, None)
+            self._persist_session(sess)
+
     def _probe_session_foreground(
         self,
         sess: _PtySession,
@@ -3292,12 +3795,16 @@ class PtyDaemon:
         emit_events: bool = True,
     ) -> None:
         """Probe live tcgetpgrp + /proc descendants + OSC 7 for *sess* and emit coalesced deltas."""
-        if sess.status != "running" or sess.pid <= 0:
+        if sess.status != "running" or sess.pid <= 0 or sess.transport is None:
             return
         cur_mono = time.monotonic() if now_mono is None else float(now_mono)
+        fg_override = (
+            sess.transport.probe_fg_pgid() if isinstance(sess.transport, ShimTransport) else None
+        )
         res = probe_pty_foreground(
-            sess.master_fd,
+            None if isinstance(sess.transport, ShimTransport) else sess.master_fd,
             sess.root_pid,
+            fg_pgid_override=fg_override,
             osc7_cwd=sess.osc7_cwd,
             osc7_host=sess.osc7_host,
             osc7_is_local=sess.osc7_is_local,
@@ -3383,6 +3890,16 @@ class PtyDaemon:
             if sess.status == "running" and not sess.quiet:
                 if (now_mono - sess.last_io_mono) >= QUIET_PTY_IDLE_S:
                     sess.quiet = True
+                    if sess._vt_dirty:
+                        self._save_session_checkpoint(sess)
+
+            # Periodic VtStore checkpointing for active dirty sessions
+            if (
+                sess.status == "running"
+                and sess._vt_dirty
+                and (now_mono - sess._last_vt_checkpoint_mono) >= VT_CHECKPOINT_INTERVAL_S
+            ):
+                self._save_session_checkpoint(sess)
 
             # Live foreground process + CWD tracking -> triggers coalesced meta events & snapshot
             if probe_cwd and sess.status == "running" and sess.pid > 0:
@@ -3511,6 +4028,10 @@ class PtyDaemon:
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv.bind(self.socket_path)
         os.chmod(self.socket_path, 0o600)
+        try:
+            self._bound_sock_ino = os.stat(self.socket_path).st_ino
+        except OSError:
+            self._bound_sock_ino = None
         srv.listen(256)
         srv.setblocking(False)
         self._server_sock = srv
@@ -3540,6 +4061,12 @@ class PtyDaemon:
             self._acquire_daemon_lock()
             self._bind_socket()
             self._ensure_state_loaded()
+            self._recover_immortal_sessions()
+            try:
+                if os.path.exists(self.reloading_marker_path):
+                    os.unlink(self.reloading_marker_path)
+            except OSError:
+                pass
             if self._auto_restore_resume and self._restore_trust_rules and self._restored_intents:
                 for sname in list(self._restored_intents.keys()):
                     if sname not in self._sessions:
@@ -3599,9 +4126,45 @@ class PtyDaemon:
         except OSError:
             pass
 
+    def _spawn_replacement_daemon(self) -> None:
+        """Spawn the replacement PtyDaemon after releasing daemon.lock and unlinking our socket."""
+        cmd = [
+            sys.executable or "python3",
+            "-I",
+            os.path.abspath(__file__),
+            "--daemon",
+            "--runtime-dir",
+            self.runtime_dir,
+            "--node-ip",
+            self.node_ip,
+            "--ring-max-bytes",
+            str(self.ring_max_bytes),
+            "--resize-lease-ttl",
+            str(self.resize_lease_ttl),
+        ]
+        if self._state_base_dir:
+            cmd.extend(["--state-dir", self._state_base_dir])
+        daemon_env = strip_internal_daemon_env(os.environ, keep_runtime_paths=True)
+        log_path = os.path.join(self.runtime_dir, "daemon.log")
+        try:
+            with open(log_path, "ab") as log_f:
+                subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_f,
+                    stderr=log_f,
+                    env=daemon_env,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+        except Exception as exc:  # noqa: BLE001
+            self._log_daemon_error("_spawn_replacement_daemon", exc)
+
     def cleanup(self) -> None:
-        # Never clobber live daemon's snapshot when we failed to acquire daemon.lock!
+        # Always flush VtStore checkpoints & snapshot before exit (never clobbering if we didn't win lock).
         if self._state_loaded and (self._owns_daemon_lock or self._sessions):
+            if not self._kill_on_shutdown:
+                self._save_all_checkpoints(force=True)
             self._flush_snapshot_now()
         if self._kill_on_shutdown and self._sessions:
             try:
@@ -3611,14 +4174,25 @@ class PtyDaemon:
             except Exception:  # noqa: BLE001
                 pass
         elif self._sessions:
-            # Release master_fds and native VtEngine handles cleanly when keeping children alive.
+            # Detach shims without harming live children; clean up direct in-process test fixtures cleanly.
+            direct_fixture_names: list[str] = []
             for sess in list(self._sessions.values()):
+                if not self._owns_daemon_lock and sess.proc is not None and not isinstance(sess.transport, ShimTransport):
+                    direct_fixture_names.append(sess.name)
+                    continue
                 try:
                     self._close_master_fd(sess)
                 except Exception:  # noqa: BLE001
                     pass
                 try:
                     sess.vt.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            if direct_fixture_names:
+                try:
+                    self._kill_sessions_parallel(
+                        direct_fixture_names, remove=True, flush_snapshot=False
+                    )
                 except Exception:  # noqa: BLE001
                     pass
             self._sessions.clear()
@@ -3666,17 +4240,25 @@ class PtyDaemon:
         except Exception:  # noqa: BLE001
             pass
         if self._owns_daemon_lock:
-            for path in (self.socket_path, self.pid_path):
-                try:
-                    if path == self.pid_path:
-                        recorded = _read_pidfile_int(path)
-                        if recorded is not None and recorded != os.getpid():
-                            continue
-                    if os.path.exists(path):
-                        os.unlink(path)
-                except OSError:
-                    pass
+            # Inode-checked socket unlink: an exiting old daemon can NEVER unlink a newly bound replacement's socket!
+            try:
+                if os.path.exists(self.socket_path):
+                    cur_ino = os.stat(self.socket_path).st_ino
+                    if self._bound_sock_ino is None or cur_ino == self._bound_sock_ino:
+                        os.unlink(self.socket_path)
+            except OSError:
+                pass
+            try:
+                recorded = _read_pidfile_int(self.pid_path)
+                if (recorded is None or recorded == os.getpid()) and os.path.exists(self.pid_path):
+                    os.unlink(self.pid_path)
+            except OSError:
+                pass
+        should_respawn = self._reload_respawn
+        self._reload_respawn = False
         self._release_daemon_lock()
+        if should_respawn:
+            self._spawn_replacement_daemon()
 
     # ------------------------------------------------------------------ selector helpers & backpressure
 
@@ -3697,7 +4279,10 @@ class PtyDaemon:
         mask = 0
         if not sess.backpressured:
             mask |= selectors.EVENT_READ
-        if sess.write_buf or sess.vt_reply_queue.buffered_bytes > 0:
+        has_shim_pending = (
+            isinstance(sess.transport, ShimTransport) and sess.transport.has_pending_write()
+        )
+        if sess.write_buf or sess.vt_reply_queue.buffered_bytes > 0 or has_shim_pending:
             mask |= selectors.EVENT_WRITE
         if mask == 0:
             # Keep registered with EVENT_WRITE off; re-enabled once any client drains
@@ -4027,27 +4612,17 @@ class PtyDaemon:
 
     def _on_pty_readable(self, sess: _PtySession) -> None:
         fd = sess.master_fd
-        if fd is None or sess.backpressured:
+        transport = sess.transport
+        if fd is None or transport is None or sess.backpressured:
             return
-        read_total = 0
-        max_per_tick = 262144
-        while read_total < max_per_tick and not sess.backpressured:
-            try:
-                chunk = os.read(fd, 65536)
-            except BlockingIOError:
-                break
-            except OSError as exc:
-                if exc.errno == errno.EIO:
-                    self._handle_pty_eof(sess)
-                    return
-                self._handle_pty_eof(sess)
-                return
+        chunks, eof, exit_code = transport.read_chunks(max_bytes=262144)
+        for end_seq, chunk in chunks:
+            sess.byte_seq = max(sess.byte_seq, int(end_seq))
             if not chunk:
-                self._handle_pty_eof(sess)
-                return
+                continue
             sess.last_io_mono = time.monotonic()
             sess.quiet = False
-            read_total += len(chunk)
+            sess._vt_dirty = True
 
             # REX-11: Kitty graphics t=f/t=s safe inline zlib rewrite
             chunk = sess.kitty_rewriter.feed(chunk)
@@ -4057,52 +4632,71 @@ class PtyDaemon:
             self._inspect_pty_output(sess, chunk)
             ev = sess.ring.append_output(chunk)
             self._broadcast(sess, ev.to_wire(replay=False))
+            if sess.backpressured:
+                break
+        if eof:
+            self._handle_pty_eof(sess, exit_code=exit_code)
 
     def _on_pty_writable(self, sess: _PtySession) -> None:
         fd = sess.master_fd
-        if fd is None:
+        transport = sess.transport
+        if fd is None or transport is None:
             return
+        if isinstance(transport, ShimTransport) and transport.has_pending_write():
+            transport.flush_writes()
         if not sess.write_buf and sess.vt_reply_queue.buffered_bytes > 0:
             sess.write_buf += sess.vt_reply_queue.drain(65536)
-        if not sess.write_buf:
+        if sess.write_buf:
+            try:
+                written = transport.write_bytes(bytes(sess.write_buf))
+            except BlockingIOError:
+                return
+            except OSError:
+                self._handle_pty_eof(sess)
+                return
+            if written > 0:
+                sess.last_io_mono = time.monotonic()
+                sess.quiet = False
+                del sess.write_buf[:written]
+        has_shim_pending = isinstance(transport, ShimTransport) and transport.has_pending_write()
+        if not sess.write_buf and sess.vt_reply_queue.buffered_bytes == 0 and not has_shim_pending:
             self._update_pty_events(sess)
-            return
-        try:
-            written = os.write(fd, sess.write_buf)
-        except BlockingIOError:
-            return
-        except OSError:
-            self._handle_pty_eof(sess)
-            return
-        if written > 0:
-            sess.last_io_mono = time.monotonic()
-            sess.quiet = False
-            del sess.write_buf[:written]
-        if not sess.write_buf and sess.vt_reply_queue.buffered_bytes == 0:
+        elif has_shim_pending:
             self._update_pty_events(sess)
 
-    def _close_master_fd(self, sess: _PtySession) -> None:
+    def _unregister_pty_fd(self, sess: _PtySession) -> int | None:
         fd = sess.master_fd
         if fd is None:
-            return
+            return None
         sess.master_fd = None
         self._fd_to_session.pop(fd, None)
         try:
             self._selector.unregister(fd)
         except Exception:  # noqa: BLE001
             pass
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        return fd
 
-    def _handle_pty_eof(self, sess: _PtySession) -> None:
+    def _close_master_fd(self, sess: _PtySession) -> None:
+        fd = self._unregister_pty_fd(sess)
+        if sess.transport is not None:
+            try:
+                sess.transport.detach()
+            except Exception:  # noqa: BLE001
+                pass
+        elif fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def _finalize_session_exit(self, sess: _PtySession, code: int) -> None:
+        if sess.transport is not None:
+            try:
+                sess.transport.ack_exit()
+            except Exception:  # noqa: BLE001
+                pass
         self._close_master_fd(sess)
-        if sess._reaped or sess.status == "exited" or sess.name in self._pending_kill_names:
-            return
-        code = sess.proc.poll()
-        if code is None:
-            # Non-blocking: let _reap_children() observe the child's actual exit code on next tick.
+        if sess._reaped or sess.status == "exited":
             return
         sess._reaped = True
         sess.exit_code = int(code)
@@ -4114,43 +4708,55 @@ class PtyDaemon:
             sess.status = "exited"
             self._broadcast(sess, ev.to_wire(replay=False))
             self._persist_session(sess)
+            self.vt_store.remove(sess.name)
+
+    def _handle_pty_eof(self, sess: _PtySession, *, exit_code: int | None = None) -> None:
+        if sess._reaped or sess.status in ("exited", "dormant") or sess.name in self._pending_kill_names:
+            self._close_master_fd(sess)
+            return
+        code = exit_code
+        if code is None and sess.transport is not None:
+            code = sess.transport.poll_exit()
+        if code is None and sess.proc is not None:
+            code = sess.proc.poll()
+        if code is None:
+            self._close_master_fd(sess)
+            if isinstance(sess.transport, ShimTransport) and not is_same_process(
+                sess.pid, sess.pid_start_ticks
+            ):
+                self._finalize_session_exit(sess, -signal.SIGKILL)
+            # Non-blocking: let _reap_children() observe the child's actual exit code on next tick.
+            return
+        self._finalize_session_exit(sess, int(code))
 
     def _reap_children(self) -> None:
         for sess in list(self._sessions.values()):
-            if sess._reaped or sess.status == "exited" or sess.name in self._pending_kill_names:
+            if (
+                sess._reaped
+                or sess.status in ("exited", "dormant")
+                or sess.name in self._pending_kill_names
+            ):
                 continue
-            code = sess.proc.poll()
+            code = (
+                sess.proc.poll()
+                if sess.proc is not None
+                else (sess.transport.poll_exit() if sess.transport is not None else None)
+            )
             if code is not None:
-                if sess.master_fd is not None:
+                if sess.master_fd is not None and sess.transport is not None:
                     # P1-3: Cap drain loop to 256 KiB per tick before closing master_fd.
-                    drained = 0
-                    while drained < MAX_REAP_DRAIN_BYTES:
-                        try:
-                            chunk = os.read(
-                                sess.master_fd,
-                                min(65536, MAX_REAP_DRAIN_BYTES - drained),
-                            )
-                        except (BlockingIOError, OSError):
-                            break
+                    chunks, _eof, _ec = sess.transport.read_chunks(max_bytes=MAX_REAP_DRAIN_BYTES)
+                    for end_seq, chunk in chunks:
+                        sess.byte_seq = max(sess.byte_seq, int(end_seq))
                         if not chunk:
-                            break
-                        drained += len(chunk)
+                            continue
+                        sess._vt_dirty = True
                         chunk = sess.kitty_rewriter.feed(chunk)
                         if chunk:
                             self._inspect_pty_output(sess, chunk)
                             ev = sess.ring.append_output(chunk)
                             self._broadcast(sess, ev.to_wire(replay=False))
-                self._close_master_fd(sess)
-                sess._reaped = True
-                sess.exit_code = int(code)
-                cleared_act = sess.osc7501.on_process_exit(sess.exit_code)
-                if cleared_act:
-                    self._broadcast_activity(sess, immediate=True)
-                ev = sess.ring.append_exit(sess.exit_code)
-                if sess.status != "undoable":
-                    sess.status = "exited"
-                    self._broadcast(sess, ev.to_wire(replay=False))
-                    self._persist_session(sess)
+                self._finalize_session_exit(sess, int(code))
 
     def _reap_undoable(self, now: float | None = None) -> None:
         cur = time.time() if now is None else float(now)
@@ -4170,7 +4776,15 @@ class PtyDaemon:
     def _compute_session_mode_bits(self, sess: _PtySession) -> int:
         """Combine authoritative VtEngine mode bits with live termios canonical/echo bit."""
         vt_bits = sess.vt.mode_bits()
-        tty_bits = probe_pty_mode_bits(sess.master_fd)
+        if sess.status == "dormant":
+            return vt_bits
+        if sess.transport is not None:
+            if isinstance(sess.transport, ShimTransport):
+                # Force live termios probe so password prompts (stty -echo) never read stale cached bits.
+                sess.transport._last_meta_probe = 0.0
+            tty_bits = sess.transport.probe_mode_bits()
+        else:
+            tty_bits = probe_pty_mode_bits(sess.master_fd)
         return (vt_bits & ~MODE_CANONICAL_ECHO) | (tty_bits & MODE_CANONICAL_ECHO)
 
     def _build_session_snapshot_response(
@@ -4228,6 +4842,8 @@ class PtyDaemon:
             out: dict[str, Any] = {
                 "ok": True,
                 "name": sess.name,
+                "status": sess.status,
+                "dormant": sess.status == "dormant",
                 "seq": sess.ring.seq,
                 "cols": sess.cols,
                 "rows": sess.rows,
@@ -4293,6 +4909,7 @@ class PtyDaemon:
             if op == "ping":
                 quiet_n = sum(1 for s in self._sessions.values() if s.quiet)
                 undo_n = sum(1 for s in self._sessions.values() if s.status == "undoable")
+                dormant_n = sum(1 for s in self._sessions.values() if s.status == "dormant")
                 self._queue_json(
                     conn,
                     {
@@ -4300,9 +4917,11 @@ class PtyDaemon:
                         "pid": os.getpid(),
                         "started_at": self.started_at,
                         "sessions": len(self._sessions) - undo_n,
+                        "dormant_sessions": dormant_n,
                         "undoable_sessions": undo_n,
                         "quiet_sessions": quiet_n,
                         "restored_sessions": len(self._restored_sessions),
+                        "shim_mode": self._should_use_shim(),
                         "runtime_dir": self.runtime_dir,
                         "state_dir": self.state_dir,
                     },
@@ -4344,6 +4963,21 @@ class PtyDaemon:
                 data = base64.b64decode(data_b64.encode("ascii")) if data_b64 else b""
                 submit = bool(req.get("submit", False))
                 bracketed = bool(req.get("bracketed_paste", False))
+                sess_w = self._find_session(name)
+                if sess_w is not None and sess_w.status == "dormant":
+                    if bool(req.get("auto_wake", False)):
+                        wake_res = self._wake_session(sess_w.name, req)
+                        if not wake_res.get("ok"):
+                            if conn.mode != "stream":
+                                self._queue_json(conn, wake_res)
+                            return
+                    else:
+                        if conn.mode != "stream":
+                            self._queue_json(
+                                conn,
+                                {"ok": False, "error": "session_dormant", "dormant": True},
+                            )
+                        return
                 n = self._write_session(name, data, submit=submit, bracketed_paste=bracketed)
                 if conn.mode != "stream":
                     self._queue_json(conn, {"ok": True, "written": n})
@@ -4490,6 +5124,16 @@ class PtyDaemon:
                     ansi = bool(req.get("ansi", False))
                     max_bytes = max(4096, min(2 * 1024 * 1024, int(req.get("max_bytes") or 262144)))
                     text = sess.ring.tail_text(lines=lines, ansi=ansi, max_bytes=max_bytes)
+                    if not text and sess.ring.raw_bytes == 0:
+                        vp_b, sb_b = sess.vt.serialize_viewport_and_scrollback(
+                            max_scrollback_bytes=max_bytes
+                        )
+                        raw_vt = (sb_b + (b"\n" if sb_b and not sb_b.endswith(b"\n") else b"") + vp_b)
+                        if raw_vt:
+                            vt_txt = raw_vt.decode("utf-8", errors="replace").replace("\r\n", "\n")
+                            if not ansi:
+                                vt_txt = _ANSI_STRIP_RE.sub("", vt_txt)
+                            text = "\n".join(vt_txt.split("\n")[-lines:])
                     self._queue_json(
                         conn,
                         {
@@ -4499,6 +5143,7 @@ class PtyDaemon:
                             "cols": sess.cols,
                             "rows": sess.rows,
                             "status": sess.status,
+                            "dormant": sess.status == "dormant",
                             "seq": sess.ring.seq,
                         },
                     )
@@ -4632,6 +5277,7 @@ class PtyDaemon:
                 )
                 self._queue_json(conn, res)
             elif op == "flush_snapshot":
+                self._save_all_checkpoints(force=True)
                 self._flush_snapshot_now()
                 resp_snap: dict[str, Any] = {
                     "ok": True,
@@ -4640,6 +5286,16 @@ class PtyDaemon:
                 if self._state_on_shared_fs and self.snapshot_path:
                     resp_snap["durable_snapshot_path"] = self.snapshot_path
                 self._queue_json(conn, resp_snap)
+            elif op in ("update_binding", "pty_update_binding"):
+                name = str(req.get("name") or req.get("session") or "")
+                res = self._update_session_binding(name, req)
+                self._queue_json(conn, res)
+            elif op in ("wake", "pty_wake"):
+                name = str(req.get("name") or req.get("session") or "")
+                res = self._wake_session(name, req)
+                self._queue_json(conn, res)
+            elif op in ("reload", "pty_reload"):
+                self._handle_reload(conn)
             elif op == "promote":
                 name = str(req.get("name") or req.get("session") or "")
                 sess = self._find_session(name)
@@ -4647,6 +5303,7 @@ class PtyDaemon:
                     self._queue_json(conn, {"ok": False, "error": f"session {name!r} not found"})
                 else:
                     sess.ephemeral = False
+                    self._save_session_checkpoint(sess, force=True)
                     self._persist_session(sess, immediate_snapshot=True)
                     self._queue_json(conn, {"ok": True, "session": sess.to_meta_dict()})
             elif op in ("attach", "stream"):
@@ -4656,6 +5313,8 @@ class PtyDaemon:
                 self._queue_json(conn, {"ok": True})
             elif op == "shutdown":
                 self._kill_on_shutdown = bool(req.get("kill_sessions", True))
+                if not self._kill_on_shutdown:
+                    self._save_all_checkpoints(force=True)
                 self._flush_snapshot_now()
                 self._queue_json(conn, {"ok": True, "shutting_down": True})
                 self._flush_conn_now(conn)
@@ -4685,6 +5344,442 @@ class PtyDaemon:
             return self._sessions.get(norm)
         except ValueError:
             return None
+
+    def _update_session_binding(self, name: str, req: dict[str, Any]) -> dict[str, Any]:
+        """Update SessionBinder persistence metadata on *name* and flush VtStore checkpoint."""
+        sess = self._find_session(name)
+        if sess is None or sess.status == "undoable":
+            return {"ok": False, "error": f"session {name!r} not found"}
+
+        if req.get("detected_provider") is not None:
+            sess.detected_provider = str(req.get("detected_provider") or "").strip().lower()
+        if req.get("provider") is not None:
+            prov_in = str(req.get("provider") or "").strip().lower()
+            if prov_in:
+                sess.provider = prov_in  # type: ignore[assignment]
+        bsid = req.get("bound_session_id")
+        if bsid is None:
+            bsid = req.get("provider_session_id")
+        if bsid is not None:
+            sess.provider_session_id = str(bsid or "").strip()
+        btr = req.get("bound_transcript_path")
+        if btr is None:
+            btr = req.get("transcript_path")
+        if btr is not None:
+            sess.transcript_path = str(btr or "").strip()
+        if req.get("binding_confidence") is not None:
+            sess.binding_confidence = str(req.get("binding_confidence") or "").strip()
+        if req.get("first_prompt") is not None:
+            sess.first_prompt = str(req.get("first_prompt") or "")
+        if req.get("generated_title") is not None:
+            sess.generated_title = str(req.get("generated_title") or "")
+        if req.get("title_source") is not None:
+            sess.title_source = str(req.get("title_source") or "")
+        if req.get("fg_process"):
+            sess.fg_process = str(req.get("fg_process") or "")
+        if req.get("resume_binary") is not None:
+            sess.resume_binary = str(req.get("resume_binary") or "")
+        if isinstance(req.get("resume_argv"), list):
+            sess.resume_argv = [str(a) for a in req["resume_argv"] if isinstance(a, str)]
+        if req.get("title"):
+            sess.title = str(req.get("title") or "")
+        if req.get("live_cwd"):
+            lc = str(req.get("live_cwd") or "")
+            sess.live_cwd = lc
+            sess.resolved_cwd = lc
+        elif req.get("cwd") and not sess.live_cwd:
+            sess.live_cwd = str(req.get("cwd") or "")
+
+        self._save_session_checkpoint(sess, force=True)
+        self._persist_session(sess)
+        return {"ok": True, "session": sess.to_meta_dict()}
+
+    def _resolve_wake_argv(
+        self,
+        sess: _PtySession,
+        req: dict[str, Any],
+        child_env: dict[str, str],
+    ) -> tuple[list[str], str, bool]:
+        """Resolve resume argv for waking a dormant session.
+
+        Precedence:
+        1. Explicit ``req["command"]``
+        2. Verified OSC 7577 intent if trusted by policy + rules
+        3. ``ProviderDriver.build_resume_argv()`` when ``session_id`` is bound
+        4. Login shell fallback (``[$SHELL or /bin/bash, "-l"]``)
+        Returns ``(argv, provider_label, resumed_provider_flag)``.
+        """
+        path_env = child_env.get("PATH", os.environ.get("PATH", ""))
+        prov = str(req.get("provider") or sess.detected_provider or sess.provider or "shell").strip().lower() or "shell"
+
+        # 1. Explicit command override
+        raw_cmd = req.get("command")
+        if isinstance(raw_cmd, list) and raw_cmd:
+            return [str(a) for a in raw_cmd], prov, True
+
+        # 2. Verified OSC 7577 intent (if trusted)
+        intent_pair = self._restored_intents.get(sess.name)
+        if intent_pair is not None:
+            intent, already_resumed = intent_pair
+            policy = _load_effective_device_policy()
+            policy_ok = (
+                policy is None
+                or (
+                    not getattr(policy, "is_fail_closed", False)
+                    and getattr(policy, "allow_resume_trust", True)
+                )
+            )
+            if policy_ok and self._restore_trust_rules:
+                allowed, sanitized_argv, _reason = evaluate_resume_trust(
+                    intent,
+                    list(self._restore_trust_rules),
+                    allow_root=(os.geteuid() == 0),
+                    spawn_path=path_env,
+                    already_resumed=already_resumed,
+                    require_resolved_binary=True,
+                )
+                if allowed and sanitized_argv:
+                    self._restored_intents[sess.name] = (intent, True)
+                    return sanitized_argv, prov, True
+
+        # 3. ProviderDriver.build_resume_argv() when bound session_id is present
+        eff_sid = str(req.get("resume_id") or sess.provider_session_id or "").strip()
+        if eff_sid and prov != "shell":
+            try:
+                from kore.providers.drivers import get_default_registry  # noqa: PLC0415
+
+                reg = get_default_registry()
+                driver = reg.get(prov)
+                if driver is not None:
+                    cand = driver.build_resume_argv(
+                        session_id=eff_sid,
+                        binary=sess.resume_binary,
+                        original_argv=sess.resume_argv or None,
+                    )
+                    if cand and _resolve_executable(cand[0], path_env) is not None:
+                        return cand, prov, True
+            except Exception:  # noqa: BLE001
+                pass
+
+        # 4. Login shell fallback
+        shell_bin = os.environ.get("SHELL", "").strip() or "/bin/bash"
+        if _resolve_executable(shell_bin, path_env) is None:
+            shell_bin = "/bin/bash" if os.path.isfile("/bin/bash") else "/bin/sh"
+        return [shell_bin, "-l"], prov, False
+
+    def _wake_session(self, name: str, req: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Wake a dormant session IN PLACE on the same _PtySession & monotonic EventRing."""
+        self._ensure_state_loaded()
+        req = req or {}
+        sess = self._find_session(name)
+        if sess is None or sess.status == "undoable":
+            return {"ok": False, "error": f"session {name!r} not found"}
+        if sess.status == "running" and sess.is_process_alive():
+            return {
+                "ok": True,
+                "session": sess.to_meta_dict(),
+                "woken": False,
+                "already_running": True,
+                "pid": sess.pid,
+                "resumed": False,
+            }
+        if sess.status != "dormant":
+            return {"ok": False, "error": f"session {sess.name!r} is {sess.status!r}, not dormant"}
+
+        # Optional geometry update before spawn
+        if req.get("cols") and req.get("rows"):
+            new_c = max(2, min(500, int(req["cols"])))
+            new_r = max(1, min(300, int(req["rows"])))
+            if (new_c, new_r) != (sess.cols, sess.rows):
+                sess.cols = new_c
+                sess.rows = new_r
+                sess.vt.resize(new_c, new_r)
+
+        wake_cwd = str(req.get("cwd") or sess.live_cwd or sess.resolved_cwd or sess.cwd or "~")
+        resolved_cwd = os.path.expanduser(wake_cwd)
+        if not os.path.isabs(resolved_cwd):
+            resolved_cwd = os.path.join(os.path.expanduser("~"), resolved_cwd)
+        if not _path_is_on_shared_mount(resolved_cwd, mounts_path=self._mounts_path):
+            if not os.path.isdir(resolved_cwd):
+                resolved_cwd = os.path.expanduser("~")
+
+        osc7577_token = generate_osc7577_token()
+        sess.osc7577_token = osc7577_token
+        sess.osc7577 = Osc7577Tracker(token=osc7577_token)
+
+        extra_env = req.get("env")
+        extra_env_dict = extra_env if isinstance(extra_env, dict) else {}
+        kore_bin_dir = (
+            str(req.get("bin_dir") or "").strip()
+            or str(extra_env_dict.get("KORE_BIN_DIR") or "").strip()
+            or os.environ.get("KORE_BIN_DIR", "").strip()
+            or self._cached_kore_bin_dir
+            or ""
+        )
+        eff_prov = str(req.get("provider") or sess.detected_provider or sess.provider or "shell")
+        child_env = build_kore_terminal_env(
+            session_name=sess.name,
+            block_id=sess.block_id,
+            entity_id=sess.entity_id,
+            backend="native-pty",
+            node_ip=sess.node_ip or self.node_ip,
+            osc7577_token=osc7577_token,
+            bin_dir=kore_bin_dir,
+            provider=eff_prov,  # type: ignore[arg-type]
+            base_env=os.environ,
+            extra_env=extra_env_dict,
+            include_base=True,
+            strip_tmux=True,
+            xterm_kore_ready=self._cached_xterm_kore_ready,
+            kore_open_exists=self._cached_kore_open_exists,
+        )
+
+        argv, prov_label, resumed_provider = self._resolve_wake_argv(sess, req, child_env)
+
+        shim_meta = {
+            "name": sess.name,
+            "entity_id": sess.entity_id,
+            "block_id": sess.block_id,
+            "block_type": sess.block_type,
+            "provider": str(sess.provider),
+            "cwd": resolved_cwd,
+            "role": sess.role,
+            "default_view": str(sess.default_view),
+            "cols": sess.cols,
+            "rows": sess.rows,
+            "pixel_w": sess.pixel_w,
+            "pixel_h": sess.pixel_h,
+            "ephemeral": sess.ephemeral,
+        }
+        transport, initial_replay, ack, systemd_scoped = self._spawn_pty_transport(
+            name=sess.name,
+            argv=argv,
+            resolved_cwd=resolved_cwd,
+            child_env=child_env,
+            cols=sess.cols,
+            rows=sess.rows,
+            pixel_w=sess.pixel_w,
+            pixel_h=sess.pixel_h,
+            systemd_scope_opt=req.get("systemd_scope"),
+            meta=shim_meta,
+        )
+
+        # Write subtle dim divider directly onto the SAME VtEngine & monotonic EventRing
+        # (NEVER clearing or resetting prior scrollback!)
+        divider = f"\r\n\x1b[2m─── session resumed ({prov_label}) ───\x1b[0m\r\n".encode("utf-8")
+        sess.vt.feed(divider)
+        div_ev = sess.ring.append_output(divider)
+        self._broadcast(sess, div_ev.to_wire(replay=False))
+
+        # Attach new live transport onto the SAME _PtySession
+        sess.transport = transport
+        sess.proc = getattr(transport, "proc", None)
+        sess.master_fd = transport.io_fd
+        sess.pid = int(transport.pid)
+        sess.root_pid = sess.pid
+        sess.pgid = int(transport.pgid or sess.pid)
+        sess.pid_start_ticks = int(transport.pid_start_ticks or read_pid_start_ticks(sess.pid))
+        sess.fg_pid = sess.pid
+        sess.fg_pgid = sess.pgid
+        sess.fg_start_ticks = sess.pid_start_ticks
+        sess.shim_sock = str(transport.shim_sock or "")
+        sess.shim_pid = int(transport.shim_pid or 0)
+        sess.byte_seq = int(transport.byte_seq or 0)
+        sess.command = list(argv)
+        sess.resolved_cwd = resolved_cwd
+        sess.live_cwd = resolved_cwd
+        sess.status = "running"
+        sess._reaped = False
+        sess.exit_code = None
+        sess.systemd_scoped = systemd_scoped
+        sess.last_io_mono = time.monotonic()
+        sess.quiet = False
+        sess._vt_dirty = True
+
+        # Process any initial bytes produced during shim startup
+        for end_seq, chunk in initial_replay:
+            sess.byte_seq = max(sess.byte_seq, int(end_seq))
+            if not chunk:
+                continue
+            rewritten = sess.kitty_rewriter.feed(chunk)
+            if rewritten:
+                self._inspect_pty_output(sess, rewritten)
+                ev = sess.ring.append_output(rewritten)
+                self._broadcast(sess, ev.to_wire(replay=False))
+
+        if not ack.get("alive", True):
+            self._finalize_session_exit(sess, int(ack.get("exit_code") or 0))
+        elif sess.master_fd is not None:
+            self._fd_to_session[sess.master_fd] = sess
+            self._selector.register(sess.master_fd, selectors.EVENT_READ, ("pty", sess))
+
+        self._save_session_checkpoint(sess, force=True)
+        self._persist_session(sess, immediate_snapshot=True)
+        self._broadcast(
+            sess,
+            {
+                "type": "session_woken",
+                "session": sess.name,
+                "pid": sess.pid,
+                "resumed": True,
+                "resumed_provider": resumed_provider,
+                "seq": sess.ring.seq,
+            },
+        )
+        return {
+            "ok": True,
+            "session": sess.to_meta_dict(),
+            "woken": True,
+            "pid": sess.pid,
+            "resumed": True,
+            "resumed_provider": resumed_provider,
+            "command": list(argv),
+        }
+
+    def _handle_reload(self, conn: _ClientConn) -> None:
+        """Hot-reload PtyDaemon with zero dropped shims, zero byte loss, and stream notification."""
+        old_pid = os.getpid()
+        # 1. Write 0600 daemon.reloading marker so clients/node_runtime know reload is in flight
+        try:
+            _write_file_atomic_0600(
+                self.reloading_marker_path,
+                f"{old_pid}\n{time.time():.6f}\n".encode("utf-8"),
+            )
+        except OSError:
+            pass
+        # 2. Flush all VtStore checkpoints & snapshot.json
+        self._save_all_checkpoints(force=True)
+        self._flush_snapshot_now()
+        # 3. Broadcast daemon_reloading to all attached stream clients and flush best-effort
+        reload_ev = {"type": "daemon_reloading", "reason": "hot_reload", "old_pid": old_pid}
+        for c in list(self._clients.values()):
+            if c is conn:
+                continue
+            if c.mode == "stream":
+                self._queue_json(c, reload_ev)
+                self._flush_conn_now(c)
+        # 4. Reply to caller and flush synchronously BEFORE exiting
+        self._queue_json(conn, {"ok": True, "reloading": True, "old_pid": old_pid})
+        self._flush_conn_now(conn)
+        # 5. Detach-only shutdown + spawn replacement daemon after releasing lock/socket in cleanup()
+        self._kill_on_shutdown = False
+        self._reload_respawn = True
+        self._stop = True
+
+    def _spawn_pty_transport(
+        self,
+        *,
+        name: str,
+        argv: list[str],
+        resolved_cwd: str,
+        child_env: dict[str, str],
+        cols: int,
+        rows: int,
+        pixel_w: int,
+        pixel_h: int,
+        systemd_scope_opt: Any = None,
+        meta: dict[str, Any] | None = None,
+    ) -> tuple[PtyTransport, list[tuple[int, bytes]], dict[str, Any], bool]:
+        """Spawn either a detached ``ShimTransport`` (default) or a ``DirectPtyTransport``."""
+        if self._should_use_shim():
+            use_scope = (
+                bool(systemd_scope_opt)
+                if systemd_scope_opt is not None
+                else (os.environ.get("KORE_PTY_SYSTEMD_SCOPE") == "1")
+            )
+            eff_pw = int(pixel_w) if int(pixel_w) > 0 else cols * DEFAULT_CELL_WIDTH_PX
+            eff_ph = int(pixel_h) if int(pixel_h) > 0 else rows * DEFAULT_CELL_HEIGHT_PX
+            transport, replay, ack = spawn_shim(
+                shims_dir=self.shims_dir,
+                session_name=name,
+                argv=argv,
+                cwd=resolved_cwd,
+                env=child_env,
+                cols=cols,
+                rows=rows,
+                pixel_w=eff_pw,
+                pixel_h=eff_ph,
+                ring_bytes=self.ring_max_bytes,
+                meta=meta or {"name": name},
+                use_systemd_scope=use_scope,
+            )
+            return transport, replay, ack, bool(use_scope)
+
+        # Direct kernel PTY fallback (KORE_PTY_SHIM=0 or bare in-process unit test fixture)
+        launch_argv = build_systemd_scope_command(
+            name, argv, enabled=None if systemd_scope_opt is None else bool(systemd_scope_opt)
+        )
+        systemd_scoped = launch_argv != argv
+
+        def _spawn_pty_child(cmd_argv: list[str], slave: int) -> subprocess.Popen:
+            # Prefer Linux `setsid -c -- <resolved_exe>` (zero Python preexec_fn -> posix_spawn safe
+            # in multi-threaded PtyDaemon!) when available and target executable resolves cleanly.
+            setsid_bin = self._cached_setsid_ctty_bin
+            if setsid_bin and cmd_argv:
+                resolved_exe = _resolve_executable(cmd_argv[0], child_env.get("PATH", ""))
+                if resolved_exe is None:
+                    raise FileNotFoundError(
+                        errno.ENOENT, os.strerror(errno.ENOENT), cmd_argv[0]
+                    )
+                return subprocess.Popen(
+                    [setsid_bin, "-c", "--", resolved_exe, *cmd_argv[1:]],
+                    stdin=slave,
+                    stdout=slave,
+                    stderr=slave,
+                    cwd=resolved_cwd,
+                    env=child_env,
+                    start_new_session=False,
+                    close_fds=True,
+                )
+            return subprocess.Popen(
+                cmd_argv,
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                cwd=resolved_cwd,
+                env=child_env,
+                start_new_session=True,
+                close_fds=True,
+                preexec_fn=_child_preexec,
+            )
+
+        master_fd: int | None
+        slave_fd: int | None
+        master_fd, slave_fd = pty.openpty()
+        try:
+            _set_winsize(slave_fd, cols, rows, pixel_w=pixel_w, pixel_h=pixel_h)
+            os.set_blocking(master_fd, False)
+            try:
+                proc = _spawn_pty_child(launch_argv, slave_fd)
+            except OSError:
+                if not systemd_scoped:
+                    raise
+                # Transparent fallback if systemd-run fails at exec time
+                systemd_scoped = False
+                proc = _spawn_pty_child(argv, slave_fd)
+        except BaseException:
+            if master_fd is not None:
+                try:
+                    os.close(master_fd)
+                except OSError:
+                    pass
+                master_fd = None
+            raise
+        finally:
+            if slave_fd is not None:
+                try:
+                    os.close(slave_fd)
+                except OSError:
+                    pass
+                slave_fd = None
+
+        assert master_fd is not None
+        try:
+            _set_winsize(master_fd, cols, rows, pixel_w=pixel_w, pixel_h=pixel_h)
+        except OSError:
+            pass
+        transport = DirectPtyTransport(master_fd, proc)
+        return transport, [], {"alive": True}, systemd_scoped
 
     def _create_session(
         self, req: dict[str, Any], *, _preserve_restored_intent: bool = False
@@ -4789,84 +5884,42 @@ class PtyDaemon:
                 except OSError:
                     pass
 
-        # REX-06: Opt-in per-terminal systemd scope cgroup OOM isolation
         systemd_scope_opt = req.get("systemd_scope")
-        launch_argv = build_systemd_scope_command(
-            name, argv, enabled=None if systemd_scope_opt is None else bool(systemd_scope_opt)
-        )
-        systemd_scoped = launch_argv != argv
-
-        def _spawn_pty_child(cmd_argv: list[str], slave: int) -> subprocess.Popen:
-            # Prefer Linux `setsid -c -- <resolved_exe>` (zero Python preexec_fn -> posix_spawn safe
-            # in multi-threaded PtyDaemon!) when available and target executable resolves cleanly.
-            setsid_bin = self._cached_setsid_ctty_bin
-            if setsid_bin and cmd_argv:
-                resolved_exe = _resolve_executable(cmd_argv[0], child_env.get("PATH", ""))
-                if resolved_exe is None:
-                    raise FileNotFoundError(
-                        errno.ENOENT, os.strerror(errno.ENOENT), cmd_argv[0]
-                    )
-                return subprocess.Popen(
-                    [setsid_bin, "-c", "--", resolved_exe, *cmd_argv[1:]],
-                    stdin=slave,
-                    stdout=slave,
-                    stderr=slave,
-                    cwd=resolved_cwd,
-                    env=child_env,
-                    start_new_session=False,
-                    close_fds=True,
-                )
-            return subprocess.Popen(
-                cmd_argv,
-                stdin=slave,
-                stdout=slave,
-                stderr=slave,
-                cwd=resolved_cwd,
-                env=child_env,
-                start_new_session=True,
-                close_fds=True,
-                preexec_fn=_child_preexec,
-            )
-
-        master_fd: int | None
-        slave_fd: int | None
-        master_fd, slave_fd = pty.openpty()
+        shim_meta = {
+            "name": name,
+            "entity_id": entity_id,
+            "block_id": block_id,
+            "block_type": block_type,
+            "provider": str(provider),
+            "cwd": resolved_cwd,
+            "role": role,
+            "default_view": str(view),
+            "cols": cols,
+            "rows": rows,
+            "pixel_w": pixel_w,
+            "pixel_h": pixel_h,
+            "ephemeral": bool(req.get("ephemeral", False)),
+        }
         try:
-            _set_winsize(slave_fd, cols, rows, pixel_w=pixel_w, pixel_h=pixel_h)
-            os.set_blocking(master_fd, False)
-            try:
-                proc = _spawn_pty_child(launch_argv, slave_fd)
-            except OSError:
-                if not systemd_scoped:
-                    raise
-                # Transparent fallback if systemd-run fails at exec time
-                systemd_scoped = False
-                proc = _spawn_pty_child(argv, slave_fd)
+            transport, initial_replay, ack, systemd_scoped = self._spawn_pty_transport(
+                name=name,
+                argv=argv,
+                resolved_cwd=resolved_cwd,
+                child_env=child_env,
+                cols=cols,
+                rows=rows,
+                pixel_w=pixel_w,
+                pixel_h=pixel_h,
+                systemd_scope_opt=systemd_scope_opt,
+                meta=shim_meta,
+            )
         except BaseException:
             _cleanup_shell_init_temps()
-            if master_fd is not None:
-                try:
-                    os.close(master_fd)
-                except OSError:
-                    pass
-                master_fd = None
             raise
-        finally:
-            if slave_fd is not None:
-                try:
-                    os.close(slave_fd)
-                except OSError:
-                    pass
-                slave_fd = None
 
-        assert master_fd is not None
         sess: _PtySession | None = None
+        io_fd = transport.io_fd
         try:
-            try:
-                _set_winsize(master_fd, cols, rows, pixel_w=pixel_w, pixel_h=pixel_h)
-            except OSError:
-                pass
-
             kitty_rw = KittyGraphicsRewriter(
                 allowed_roots=self._kitty_allowed_roots,
                 executor=self._kitty_executor,
@@ -4888,8 +5941,7 @@ class PtyDaemon:
                 default_view=view,
                 node_ip=eff_node_ip,
                 command=argv,
-                proc=proc,
-                master_fd=master_fd,
+                transport=transport,
                 ring_max_bytes=self.ring_max_bytes,
                 resize_lease_ttl=self.resize_lease_ttl,
                 osc7577_token=osc7577_token,
@@ -4902,23 +5954,38 @@ class PtyDaemon:
             self._restored_sessions.pop(name, None)
             if not _preserve_restored_intent:
                 self._restored_intents.pop(name, None)
-            self._fd_to_session[master_fd] = sess
-            self._selector.register(master_fd, selectors.EVENT_READ, ("pty", sess))
-            # New pane flushes snapshot immediately (REX-10)
+
+            # Process any bytes produced by the child during shim startup handshake
+            for end_seq, chunk in initial_replay:
+                sess.byte_seq = max(sess.byte_seq, int(end_seq))
+                if not chunk:
+                    continue
+                sess._vt_dirty = True
+                rewritten = sess.kitty_rewriter.feed(chunk)
+                if rewritten:
+                    self._inspect_pty_output(sess, rewritten)
+                    sess.ring.append_output(rewritten)
+
+            if not ack.get("alive", True):
+                self._finalize_session_exit(sess, int(ack.get("exit_code") or 0))
+            elif io_fd is not None:
+                self._fd_to_session[io_fd] = sess
+                self._selector.register(io_fd, selectors.EVENT_READ, ("pty", sess))
+
+            # New pane flushes VtStore checkpoint & snapshot immediately (REX-10 + Immortal PTY)
+            if sess.status == "running":
+                self._save_session_checkpoint(sess, force=True)
             self._persist_session(sess, immediate_snapshot=True)
             return sess
         except BaseException:
-            # Post-Popen failure cleanup: never leak master_fd, VtEngine, or orphan child process.
+            # Post-spawn failure cleanup: never leak io_fd, VtEngine, or orphan child/shim process.
             self._sessions.pop(name, None)
-            self._fd_to_session.pop(master_fd, None)
-            try:
-                self._selector.unregister(master_fd)
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                os.close(master_fd)
-            except OSError:
-                pass
+            if io_fd is not None:
+                self._fd_to_session.pop(io_fd, None)
+                try:
+                    self._selector.unregister(io_fd)
+                except Exception:  # noqa: BLE001
+                    pass
             if sess is not None:
                 sess.master_fd = None
                 try:
@@ -4926,15 +5993,21 @@ class PtyDaemon:
                 except Exception:  # noqa: BLE001
                     pass
             try:
-                if proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=0.5)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait(timeout=0.5)
+                transport.kill_and_close(grace_ms=200)
             except Exception:  # noqa: BLE001
                 pass
+            proc = getattr(transport, "proc", None)
+            if proc is not None:
+                try:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=0.5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=0.5)
+                except Exception:  # noqa: BLE001
+                    pass
             _cleanup_shell_init_temps()
             raise
 
@@ -4984,7 +6057,14 @@ class PtyDaemon:
         now = time.time()
         pw = int(pixel_w) if int(pixel_w) > 0 else cols * DEFAULT_CELL_WIDTH_PX
         ph = int(pixel_h) if int(pixel_h) > 0 else rows * DEFAULT_CELL_HEIGHT_PX
-        if sess.master_fd is not None:
+        if sess.transport is not None and sess.master_fd is not None:
+            try:
+                sess.transport.set_winsize(cols, rows, pixel_w=pw, pixel_h=ph)
+                if isinstance(sess.transport, ShimTransport) and sess.transport.has_pending_write():
+                    self._update_pty_events(sess)
+            except OSError as exc:
+                return {"ok": False, "error": f"TIOCSWINSZ failed: {exc}"}
+        elif sess.master_fd is not None:
             try:
                 _set_winsize(sess.master_fd, cols, rows, pixel_w=pw, pixel_h=ph)
             except OSError as exc:
@@ -5004,6 +6084,7 @@ class PtyDaemon:
         sess.pixel_w = pw
         sess.pixel_h = ph
         sess.vt.resize(cols, rows)
+        sess._vt_dirty = True
         ev = sess.ring.append_resize(cols, rows, owner=owner, ts=now)
         self._broadcast(sess, ev.to_wire(replay=False))
         self._persist_session(sess)
@@ -5230,7 +6311,12 @@ class PtyDaemon:
         if found is None:
             return {"ok": False, "error": f"undoable session {target!r} not found or expired"}
 
-        found.status = "running" if found.proc.poll() is None else "exited"
+        if found.is_process_alive():
+            found.status = "running"
+        elif found.transport is None and found.pid <= 0:
+            found.status = "dormant"
+        else:
+            found.status = "exited"
         found.undo_id = ""
         found.closed_at = 0.0
         found.undo_expires_at = 0.0
@@ -5262,9 +6348,21 @@ class PtyDaemon:
         return {"ok": True, "records": records}
 
     def _finalize_killed_session(self, sess: _PtySession, *, remove: bool) -> None:
-        code = sess.proc.poll()
-        self._close_master_fd(sess)
-        if not sess._reaped and sess.status != "exited":
+        was_dormant = sess.status == "dormant"
+        code = (
+            sess.proc.poll()
+            if sess.proc is not None
+            else (sess.transport.poll_exit() if sess.transport is not None else None)
+        )
+        if isinstance(sess.transport, ShimTransport):
+            self._unregister_pty_fd(sess)
+            try:
+                sess.transport.kill_and_close(grace_ms=350)
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            self._close_master_fd(sess)
+        if not was_dormant and not sess._reaped and sess.status != "exited":
             sess._reaped = True
             sess.exit_code = -signal.SIGTERM if code is None else int(code)
             sess.status = "exited"
@@ -5289,6 +6387,7 @@ class PtyDaemon:
             if self._sessions.get(sess.name) is sess:
                 self._sessions.pop(sess.name, None)
                 self._remove_session_file(sess.name)
+                self.vt_store.remove(sess.name)
         else:
             if self._sessions.get(sess.name) is sess:
                 self._persist_session(sess)
@@ -5324,12 +6423,22 @@ class PtyDaemon:
         pgids: dict[int, int] = dict(known_pgids or {})
         pids: dict[int, int] = dict(known_pids or {})
 
+        if sess.status == "dormant" or sess.pid <= 0:
+            return pgids, pids
+
         root_alive = is_same_process(sess.pid, sess.pid_start_ticks)
         if root_alive and sess.pgid > 0 and sess.pgid != my_pgrp:
             pgids[sess.pgid] = sess.pid_start_ticks
 
-        # 1. Live foreground pgrp directly from controlling PTY master_fd (before closing!)
-        if sess.master_fd is not None and sess.master_fd >= 0:
+        # 1. Live foreground pgrp directly from controlling PTY (before closing!)
+        if isinstance(sess.transport, ShimTransport) and sess.master_fd is not None:
+            try:
+                fg_pgid = int(sess.transport.probe_fg_pgid())
+                if fg_pgid > 0 and fg_pgid != my_pgrp and fg_pgid not in pgids:
+                    pgids[fg_pgid] = read_pid_start_ticks(fg_pgid)
+            except OSError:
+                pass
+        elif sess.master_fd is not None and sess.master_fd >= 0:
             try:
                 fg_pgid = int(os.tcgetpgrp(sess.master_fd))
                 if fg_pgid > 0 and fg_pgid != my_pgrp and fg_pgid not in pgids:
@@ -5387,7 +6496,7 @@ class PtyDaemon:
         """
         my_pid = os.getpid()
         my_pgrp = os.getpgrp()
-        root_alive = sess.proc.poll() is None and is_same_process(sess.pid, sess.pid_start_ticks)
+        root_alive = sess.is_process_alive() and is_same_process(sess.pid, sess.pid_start_ticks)
         live_pids: dict[int, int] = {}
         live_member_pgrps: set[int] = set()
         for dpid, dticks in pids.items():
@@ -5440,7 +6549,9 @@ class PtyDaemon:
 
     @staticmethod
     def _session_has_live_targets(sess: _PtySession, pids: dict[int, int]) -> bool:
-        if sess.proc.poll() is None:
+        if sess.status == "dormant":
+            return False
+        if sess.is_process_alive():
             return True
         my_pid = os.getpid()
         for dpid, dticks in pids.items():
@@ -5504,12 +6615,23 @@ class PtyDaemon:
         session_pgids: dict[str, dict[int, int]] = {}
         session_pids: dict[str, dict[int, int]] = {}
         any_signaled = False
+        grace_ms = int(max(0.05, float(grace_s)) * 1000)
         for sess in targets:
+            if sess.status == "dormant":
+                session_pgids[sess.name] = {}
+                session_pids[sess.name] = {}
+                continue
             pgids, pids = self._collect_session_kill_targets(sess)
             session_pgids[sess.name] = pgids
             session_pids[sess.name] = pids
             if self._signal_session_targets(sess, pgids, pids, (signal.SIGHUP, signal.SIGTERM)):
                 any_signaled = True
+            if isinstance(sess.transport, ShimTransport):
+                self._unregister_pty_fd(sess)
+                try:
+                    sess.transport.kill_and_close(grace_ms=grace_ms)
+                except Exception:  # noqa: BLE001
+                    pass
 
         new_pending_job: _PendingKillJob | None = None
         if targets:
@@ -5676,6 +6798,7 @@ class PtyDaemon:
                 "initial_cols": sess.ring.base_geom[0],
                 "initial_rows": sess.ring.base_geom[1],
                 "status": sess.status,
+                "dormant": sess.status == "dormant",
                 "exit_code": sess.exit_code,
                 "pid": sess.pid,
                 "seq": sess.ring.seq,
@@ -5701,6 +6824,18 @@ class PtyDaemon:
             self._queue_json(conn, ev)
         if conn.fd in self._clients:
             self._queue_json(conn, {"type": "replay_done", "seq": sess.ring.seq})
+        if conn.fd in self._clients and sess.status == "dormant":
+            self._queue_json(
+                conn,
+                {
+                    "type": "session_dormant",
+                    "session": sess.name,
+                    "provider": sess.detected_provider or sess.provider,
+                    "bound_session_id": sess.provider_session_id,
+                    "cwd": sess.live_cwd or sess.resolved_cwd or sess.cwd,
+                    "reason": "host_or_daemon_restart",
+                },
+            )
         if conn.fd in self._clients:
             if conn not in sess.subscribers:
                 sess.subscribers.append(conn)
@@ -6218,14 +7353,15 @@ class NativePtyClient:
             raise RuntimeError(err)
         return dict(res["session"])
 
-    def write(self, name: str, data: bytes) -> int:
-        res = self._rpc(
-            {
-                "op": "write",
-                "name": name,
-                "data_b64": base64.b64encode(data).decode("ascii"),
-            }
-        )
+    def write(self, name: str, data: bytes, *, auto_wake: bool = False) -> int:
+        req: dict[str, Any] = {
+            "op": "write",
+            "name": name,
+            "data_b64": base64.b64encode(data).decode("ascii"),
+        }
+        if auto_wake:
+            req["auto_wake"] = True
+        res = self._rpc(req)
         if not res.get("ok"):
             raise RuntimeError(str(res.get("error") or "write failed"))
         return int(res.get("written") or 0)
@@ -6237,16 +7373,18 @@ class NativePtyClient:
         *,
         submit: bool = False,
         bracketed_paste: bool = False,
+        auto_wake: bool = False,
     ) -> int:
-        res = self._rpc(
-            {
-                "op": "write_atomic",
-                "name": name,
-                "data_b64": base64.b64encode(data).decode("ascii"),
-                "submit": bool(submit),
-                "bracketed_paste": bool(bracketed_paste),
-            }
-        )
+        req: dict[str, Any] = {
+            "op": "write_atomic",
+            "name": name,
+            "data_b64": base64.b64encode(data).decode("ascii"),
+            "submit": bool(submit),
+            "bracketed_paste": bool(bracketed_paste),
+        }
+        if auto_wake:
+            req["auto_wake"] = True
+        res = self._rpc(req)
         if not res.get("ok"):
             raise RuntimeError(str(res.get("error") or "write_atomic failed"))
         return int(res.get("written") or 0)
@@ -6492,6 +7630,89 @@ class NativePtyClient:
 
     def promote(self, name: str) -> dict[str, Any]:
         return self._rpc({"op": "promote", "name": name}, timeout=5.0)
+
+    def update_binding(self, name: str, **kwargs: Any) -> dict[str, Any]:
+        payload: dict[str, Any] = {"op": "update_binding", "name": name, "session": name}
+        for k, v in kwargs.items():
+            if v is not None:
+                payload[k] = v
+        return self._rpc(payload, timeout=5.0)
+
+    pty_update_binding = update_binding
+
+    def wake(
+        self,
+        name: str,
+        *,
+        command: list[str] | None = None,
+        cwd: str | None = None,
+        provider: str | None = None,
+        resume_id: str | None = None,
+        cols: int | None = None,
+        rows: int | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"op": "wake", "name": name, "session": name}
+        if command is not None:
+            payload["command"] = list(command)
+        if cwd is not None:
+            payload["cwd"] = str(cwd)
+        if provider is not None:
+            payload["provider"] = str(provider)
+        if resume_id is not None:
+            payload["resume_id"] = str(resume_id)
+        if cols is not None:
+            payload["cols"] = int(cols)
+        if rows is not None:
+            payload["rows"] = int(rows)
+        for k, v in kwargs.items():
+            if v is not None and k not in payload:
+                payload[k] = v
+        return self._rpc(payload, timeout=10.0)
+
+    pty_wake = wake
+
+    def reload(self, *, timeout: float = 10.0) -> dict[str, Any]:
+        """Hot-reload PtyDaemon with zero dropped shims and wait for the replacement PID."""
+        budget = max(1.0, float(timeout))
+        deadline = time.monotonic() + budget
+        old_pid = 0
+        try:
+            p = self.ping(timeout=min(1.5, budget))
+            if p.get("ok"):
+                old_pid = int(p.get("pid") or 0)
+        except Exception:  # noqa: BLE001
+            old_pid = _read_pidfile_int(self.pid_path) or 0
+
+        try:
+            res = self._raw_rpc({"op": "reload"}, timeout=min(5.0, budget))
+            if res.get("old_pid"):
+                old_pid = int(res["old_pid"])
+        except Exception as exc:  # noqa: BLE001
+            # Connection drop right after reload request can happen if daemon exits quickly
+            if old_pid <= 0:
+                return {"ok": False, "error": f"reload failed: {type(exc).__name__}: {exc}"}
+
+        _reap_spawned_daemon(self.runtime_dir, timeout=1.0)
+        last_err = ""
+        while time.monotonic() < deadline:
+            try:
+                p2 = self.ping(timeout=0.8)
+                if p2.get("ok"):
+                    new_pid = int(p2.get("pid") or 0)
+                    if new_pid > 0 and new_pid != old_pid:
+                        return {"ok": True, "old_pid": old_pid, "new_pid": new_pid}
+            except Exception as exc:  # noqa: BLE001
+                last_err = f"{type(exc).__name__}: {exc}"
+            time.sleep(0.05)
+        return {
+            "ok": False,
+            "old_pid": old_pid,
+            "new_pid": 0,
+            "error": f"timed out waiting for reloaded PtyDaemon (last_err={last_err!r})",
+        }
+
+    pty_reload = reload
 
     def _open_stream_once(
         self,
@@ -6790,6 +8011,41 @@ class NativePtyBackend:
     def promote(self, session_id: str) -> dict[str, Any]:
         return self.client.promote(session_id)
 
+    def update_binding(self, session_id: str, **kwargs: Any) -> dict[str, Any]:
+        return self.client.update_binding(session_id, **kwargs)
+
+    pty_update_binding = update_binding
+
+    def wake(
+        self,
+        session_id: str,
+        *,
+        command: list[str] | None = None,
+        cwd: str | None = None,
+        provider: str | None = None,
+        resume_id: str | None = None,
+        cols: int | None = None,
+        rows: int | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return self.client.wake(
+            session_id,
+            command=command,
+            cwd=cwd,
+            provider=provider,
+            resume_id=resume_id,
+            cols=cols,
+            rows=rows,
+            **kwargs,
+        )
+
+    pty_wake = wake
+
+    def reload(self, *, timeout: float = 10.0) -> dict[str, Any]:
+        return self.client.reload(timeout=timeout)
+
+    pty_reload = reload
+
     def get_meta(self, session_id: str) -> SessionMeta | None:
         rec = self.client.info(session_id)
         return SessionMeta.from_dict(rec) if rec else None
@@ -6866,6 +8122,8 @@ class NativePtyTap:
         self.last_seq = self.since_seq
         self.truncated = False
         self.seq_gap: dict[str, int] | None = None
+        self.dormant = False
+        self._closed_by_user = False
 
     def drain_up_to(self, min_seq: int) -> int:
         """Advance minimum output seq floor and discard queued output chunks with ``seq <= min_seq``.
@@ -6902,6 +8160,49 @@ class NativePtyTap:
             except Exception:  # noqa: BLE001
                 pass
 
+    def _reconnect_stream(self, *, old_pid: int = 0, max_wait_s: float = 5.0) -> PtyStream | None:
+        """Reconnect to a reloaded/restarted PtyDaemon with since_seq=self.last_seq."""
+        old = self._stream
+        if old is not None:
+            try:
+                old.close()
+            except Exception:  # noqa: BLE001
+                pass
+        deadline = time.monotonic() + max(0.2, float(max_wait_s))
+        while time.monotonic() < deadline:
+            if self._closed_by_user or self.dead:
+                return None
+            if old_pid > 0:
+                try:
+                    p = self._client.ping(timeout=0.5)
+                    if not p.get("ok") or int(p.get("pid") or 0) == old_pid:
+                        time.sleep(0.08)
+                        continue
+                except Exception:  # noqa: BLE001
+                    time.sleep(0.1)
+                    continue
+            try:
+                with self.lock:
+                    cur_seq = self.last_seq
+                new_stream = self._client._open_stream_once(
+                    "attach",
+                    self.session,
+                    since_seq=cur_seq,
+                    client_id=self.client_id,
+                    timeout=1.5,
+                )
+                self._stream = new_stream
+                ready = new_stream.ready
+                r_seq = int(ready.get("seq") or 0)
+                if r_seq > 0:
+                    with self.lock:
+                        self.last_seq = max(self.last_seq, r_seq)
+                self.dormant = ready.get("status") == "dormant"
+                return new_stream
+            except Exception:  # noqa: BLE001
+                time.sleep(0.1)
+        return None
+
     def _pump(self) -> None:
         assert self._stream is not None
         stream = self._stream
@@ -6909,13 +8210,20 @@ class NativePtyTap:
             try:
                 ev = stream.read_event(timeout=0.5)
             except Exception as exc:  # noqa: BLE001
+                if self._closed_by_user:
+                    return
+                if is_daemon_reloading(self._client.runtime_dir):
+                    reconn = self._reconnect_stream(max_wait_s=5.0)
+                    if reconn is not None:
+                        stream = reconn
+                        continue
                 with self.lock:
                     if not self.dead:
                         self.dead = f"pty stream error: {type(exc).__name__}: {exc}"
                 self.ev.set()
                 return
             if ev is None:
-                if self.dead:
+                if self.dead or self._closed_by_user:
                     return
                 continue
             etype = ev.get("type")
@@ -6979,6 +8287,35 @@ class NativePtyTap:
                     self.truncated = True
                     self.seq_gap = gap
                 self._emit_callback({"type": "seq_gap", **gap})
+            elif etype == "replay_done":
+                continue
+            elif etype == "session_dormant":
+                with self.lock:
+                    self.dormant = True
+                self._emit_callback(ev)
+            elif etype == "session_woken":
+                with self.lock:
+                    self.dormant = False
+                self._emit_callback(ev)
+            elif etype == "daemon_reloading":
+                old_pid = int(ev.get("old_pid") or 0)
+                self._emit_callback(ev)
+                reconn = self._reconnect_stream(old_pid=old_pid, max_wait_s=5.0)
+                if reconn is not None:
+                    stream = reconn
+                    if stream.ready.get("status") == "exited":
+                        ec = stream.ready.get("exit_code")
+                        with self.lock:
+                            self.dead = self.dead or f"process exited (code={ec})"
+                        self._emit_callback({"type": "exit", "seq": self.last_seq, "code": ec})
+                        self.ev.set()
+                        return
+                    continue
+                with self.lock:
+                    self.dead = self.dead or "daemon_reloading timeout"
+                self._emit_callback({"type": "eof", "seq": self.last_seq})
+                self.ev.set()
+                return
             elif etype in ("activity", "meta"):
                 self._emit_callback(ev)
             elif etype == "exit":
@@ -6989,6 +8326,23 @@ class NativePtyTap:
                 self.ev.set()
                 return
             elif etype == "eof":
+                if self._closed_by_user:
+                    return
+                should_retry = is_daemon_reloading(self._client.runtime_dir) or _probe_existing_daemon(
+                    self._client.runtime_dir
+                )[0]
+                if should_retry:
+                    reconn = self._reconnect_stream(max_wait_s=5.0)
+                    if reconn is not None:
+                        stream = reconn
+                        if stream.ready.get("status") == "exited":
+                            ec = stream.ready.get("exit_code")
+                            with self.lock:
+                                self.dead = self.dead or f"process exited (code={ec})"
+                            self._emit_callback({"type": "exit", "seq": self.last_seq, "code": ec})
+                            self.ev.set()
+                            return
+                        continue
                 with self.lock:
                     self.dead = self.dead or "pty stream closed"
                 self._emit_callback({"type": "eof", "seq": self.last_seq})
@@ -7012,6 +8366,7 @@ class NativePtyTap:
         ready_base_seq = int(ready.get("base_seq") or 0)
         self.pane = str(ready.get("name") or self.session)
         self.geom = f"{cols}x{rows}"
+        self.dormant = bool(ready.get("dormant") or ready.get("status") == "dormant")
         self.truncated = bool(ready.get("truncated", False))
         if self.truncated:
             self.last_seq = ready_seq
@@ -7089,6 +8444,8 @@ class NativePtyTap:
             "rows": rows,
             "paint": paint,
             "pid": pid,
+            "status": str(ready.get("status") or ("dormant" if self.dormant else "running")),
+            "dormant": self.dormant,
             "dead": self.dead,
             "seq": self.last_seq,
             "base_seq": int(ready.get("base_seq") or 0),
@@ -7147,6 +8504,7 @@ class NativePtyTap:
 
     def close(self) -> bool:
         with self.lock:
+            self._closed_by_user = True
             self.dead = self.dead or "closed"
         self.ev.set()
         if self._stream is not None:
