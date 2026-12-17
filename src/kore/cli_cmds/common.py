@@ -79,6 +79,8 @@ class _FallbackStyle:
     def state(self, value: Any) -> str:
         s = str(value or "")
         low = s.strip().lower()
+        if low in ("dormant", "sleeping", "sleep"):
+            return self.cyan(s)
         if low in ("online", "working", "busy", "running", "current", "ok", "active", "connected", "reachable", "done", "installed", "pass", "ready"):
             return self.green(s)
         if low in ("blocked", "waiting", "outdated", "paused", "suspended", "grace", "away", "orphaned", "warn", "missing", "tmux_only"):

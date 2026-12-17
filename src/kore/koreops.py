@@ -1035,7 +1035,11 @@ def _term_read(br: Any, node_ip: str, name: str, lines: int,
                     "name": full,
                     "node_ip": node_ip,
                     "runtime": "native-pty",
-                    "state": "idle" if pty_res.get("status") == "running" else "dead",
+                    "state": (
+                        "dormant"
+                        if str(pty_res.get("status") or "").strip().lower() == "dormant"
+                        else ("idle" if pty_res.get("status") == "running" else "dead")
+                    ),
                     "output": text,
                     "cols": cols,
                     "rows": rows,
@@ -3916,6 +3920,9 @@ def _runtime_call(
     if op in (
         "chat_create",
         "pty_create",
+        "pty_wake",
+        "pty_reload",
+        "pty_update_binding",
         "chat_handoff_to_structured",
         "chat_handoff_to_terminal",
     ):
@@ -8068,6 +8075,60 @@ def pty_blob_read(
         "pty_blob_read",
         {"blob_id": bid, "offset": off_clean, "max_bytes": mb_clean},
     )
+
+
+def wake_session(
+    node_ip: str,
+    name: str,
+    *,
+    command: str | None = None,
+    cwd: str = "",
+    provider: str = "",
+    resume_id: str = "",
+    timeout: float = 25.0,
+) -> dict[str, Any]:
+    """Wake a dormant native-pty session locally (in-process PtyDaemon) or on a remote node."""
+    if not _is_valid_name(name):
+        raise KoreOpsError(f"refused: session name {name!r} must match {NAME_RE.pattern}")
+    br = bridge()
+    full = full_name(name)
+    payload: dict[str, Any] = {"session": full, "name": full}
+    if command is not None:
+        payload["command"] = command
+    if cwd:
+        payload["cwd"] = cwd
+    if provider:
+        payload["provider"] = provider
+    if resume_id:
+        payload["resume_id"] = resume_id
+    if node_ip == br._local_node_ip():
+        from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
+        cli = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir(), auto_start=False)
+        wake_fn = getattr(cli, "wake", None)
+        if callable(wake_fn):
+            kw: dict[str, Any] = {}
+            if command is not None:
+                kw["command"] = command
+            if cwd:
+                kw["cwd"] = cwd
+            if provider:
+                kw["provider"] = provider
+            if resume_id:
+                kw["resume_id"] = resume_id
+            try:
+                res = wake_fn(full, **kw)
+            except TypeError:
+                res = wake_fn(full)
+            return res if isinstance(res, dict) else {"ok": True, "session": full, "result": res}
+        rpc_fn = getattr(cli, "_rpc", None)
+        if callable(rpc_fn):
+            try:
+                res = rpc_fn({"op": "wake", **payload}, timeout=float(timeout))
+            except TypeError:
+                res = rpc_fn({"op": "wake", **payload})
+            return res if isinstance(res, dict) else {"ok": True, "session": full, "result": res}
+        return {"ok": False, "error": "NativePtyClient does not support wake"}
+    return _runtime_call(br, node_ip, "pty_wake", payload, timeout=int(max(1.0, float(timeout))))
 
 
 def _tap_http(br: Any, node_ip: str, sess: str, pol: dict[str, Any], window: int | None = None,

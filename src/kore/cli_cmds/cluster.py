@@ -69,6 +69,8 @@ class _FallbackStyle:
     def state(self, value: Any) -> str:
         s = str(value or "")
         low = s.strip().lower()
+        if low in ("dormant", "sleeping", "sleep"):
+            return self.cyan(s)
         if low in ("online", "working", "busy", "running", "current", "ok", "active", "connected", "reachable", "done", "installed", "pass", "ready"):
             return self.green(s)
         if low in ("blocked", "waiting", "outdated", "paused", "suspended", "grace", "away", "orphaned", "warn", "missing", "tmux_only"):
@@ -518,6 +520,408 @@ def cmd_status(argv: Sequence[str], ctx: CliContext) -> int:
     if tunnels_scoped:
         sys.stdout.write(f"\nActive tunnels: {len(tunnels_scoped)}\n")
     return EXIT_OK
+
+
+# ----------------------------------------------------------------- daemon
+
+
+def _local_pty_client(*, auto_start: bool = False) -> Any:
+    from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
+
+    raw_rt = (os.environ.get("KORE_RUNTIME_DIR") or "").strip() or None
+    if raw_rt:
+        return NativePtyClient(runtime_dir=raw_rt, auto_start=auto_start)
+    return NativePtyClient(auto_start=auto_start)
+
+
+def _daemon_runtime_paths() -> tuple[str, str]:
+    """Return ``(runtime_dir, socket_path)`` for the local PtyDaemon canonical path."""
+    import tempfile  # noqa: PLC0415
+
+    raw_rt = (os.environ.get("KORE_RUNTIME_DIR") or "").strip() or None
+    try:
+        from kore.backends import native_pty as npty  # noqa: PLC0415
+        sock = npty.default_pty_socket_path(raw_rt)
+        return os.path.dirname(sock), sock
+    except Exception:  # noqa: BLE001
+        base = os.path.abspath(os.path.expanduser(raw_rt)) if raw_rt else os.path.join(
+            tempfile.gettempdir(), f"kore-{os.getuid()}"
+        )
+        if os.path.basename(os.path.normpath(base)) == "pty":
+            return base, os.path.join(base, "daemon.sock")
+        d = os.path.join(base, "pty")
+        return d, os.path.join(d, "daemon.sock")
+
+
+def _peek_shim_binary() -> tuple[str, str, str]:
+    """Return ``(shim_binary_path, mode, compiler_path)`` without compiling anything."""
+    import hashlib  # noqa: PLC0415
+
+    if os.environ.get("KORE_PTY_SHIM", "1").strip() == "0":
+        return "", "disabled", ""
+    compiler = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang") or ""
+    try:
+        from kore.backends import shim_client as sc  # noqa: PLC0415
+        env_bin = os.environ.get("KORE_PTY_SHIM_BIN", "").strip()
+        if env_bin and os.path.isfile(env_bin) and os.access(env_bin, os.X_OK):
+            return env_bin, "c99", compiler
+        cached = getattr(sc, "_CACHED_SHIM_BIN", None)
+        if cached and os.path.isfile(cached) and os.access(cached, os.X_OK):
+            return str(cached), "c99", compiler
+        src = getattr(sc, "_SHIM_SOURCE_PATH", "")
+        if src and os.path.isfile(src):
+            with open(src, "rb") as fh:
+                h = hashlib.sha256(fh.read()).hexdigest()[:12]
+            d = sc._shim_cache_dir()
+            out = os.path.join(d, f"kore-pty-shim-{h}")
+            if os.path.isfile(out) and os.access(out, os.X_OK):
+                return out, "c99", compiler
+    except Exception:  # noqa: BLE001
+        pass
+    return "", "python-fallback", compiler
+
+
+def _daemon_status_info() -> dict[str, Any]:
+    """Collect local PtyDaemon, shim, vt_store and libghostty-vt health."""
+    rt_dir, sock_path = _daemon_runtime_paths()
+    pid_path = os.path.join(rt_dir, "daemon.pid")
+    lock_path = os.path.join(rt_dir, "daemon.lock")
+    alive = False
+    pid: int | None = None
+    probe_reason = "none"
+    try:
+        from kore.backends import native_pty as npty  # noqa: PLC0415
+        probe_fn = getattr(npty, "_probe_existing_daemon", None)
+        if callable(probe_fn):
+            alive, pid, probe_reason = probe_fn(rt_dir)
+    except Exception:  # noqa: BLE001
+        pass
+    socket_exists = os.path.exists(sock_path)
+    sessions: list[dict[str, Any]] = []
+    if socket_exists:
+        try:
+            client = _local_pty_client(auto_start=False)
+            sessions = [r for r in client.list_sessions() if isinstance(r, dict)]
+            if not alive:
+                try:
+                    if client.ping(timeout=0.6).get("ok"):
+                        alive = True
+                        probe_reason = "ping"
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception:  # noqa: BLE001
+            sessions = []
+    if pid is None:
+        try:
+            with open(pid_path, encoding="utf-8") as fh:
+                raw_pid = fh.read().strip()
+            pid = int(raw_pid) if raw_pid.lstrip("-").isdigit() else None
+        except (OSError, ValueError):
+            pid = None
+
+    active = 0
+    dormant = 0
+    for s in sessions:
+        is_d = str(s.get("status") or "").strip().lower() == "dormant" or bool(s.get("dormant"))
+        if is_d:
+            dormant += 1
+        else:
+            active += 1
+
+    reloading = False
+    try:
+        st = os.stat(os.path.join(rt_dir, "daemon.reloading"))
+        reloading = (time.time() - float(st.st_mtime)) < 15.0
+    except OSError:
+        reloading = False
+
+    shim_bin, shim_mode, shim_cc = _peek_shim_binary()
+
+    ghostty_available = False
+    ghostty_path = ""
+    try:
+        from kore.protocols import vt_engine as vte  # noqa: PLC0415
+        find_fn = getattr(vte, "find_libghostty_vt", None)
+        if callable(find_fn):
+            found = find_fn()
+            ghostty_path = str(found or "")
+            ghostty_available = bool(found)
+        elif hasattr(vte, "GhosttyVtEngine"):
+            ghostty_available = bool(vte.GhosttyVtEngine.is_available())
+    except Exception:  # noqa: BLE001
+        pass
+
+    vt_dir = os.path.join(rt_dir, "vt")
+    vt_count = 0
+    try:
+        from kore.protocols.vt_store import VtStore  # noqa: PLC0415
+        ckpts = VtStore(vt_dir).load_all()
+        vt_count = len(ckpts)
+    except Exception:  # noqa: BLE001
+        try:
+            if os.path.isdir(vt_dir):
+                vt_count = len([f for f in os.listdir(vt_dir) if f.endswith(".meta.json")])
+        except OSError:
+            vt_count = 0
+
+    return {
+        "ok": True,
+        "running": bool(alive),
+        "pid": pid,
+        "probe": probe_reason,
+        "runtime_dir": rt_dir,
+        "socket_path": sock_path,
+        "socket_exists": bool(socket_exists),
+        "pid_path": pid_path,
+        "lock_path": lock_path,
+        "lock_held": bool(alive and probe_reason in ("flock", "pidfile", "ping")),
+        "reloading": bool(reloading),
+        "sessions_total": len(sessions),
+        "sessions_active": active,
+        "sessions_dormant": dormant,
+        "shim_enabled": shim_mode != "disabled",
+        "shim_binary": shim_bin,
+        "shim_mode": shim_mode,
+        "shim_compiler": shim_cc,
+        "libghostty_vt": bool(ghostty_available),
+        "libghostty_vt_path": ghostty_path,
+        "vt_store_dir": vt_dir,
+        "vt_store_checkpoints": vt_count,
+    }
+
+
+def _daemon_status_line(info: dict[str, Any]) -> str:
+    if info.get("running"):
+        who = f"running (pid {info.get('pid') or '?'}, {info.get('probe') or 'live'})"
+    else:
+        who = "stopped"
+    shim = info.get("shim_mode") or "unknown"
+    if info.get("shim_binary"):
+        shim += f" ({info['shim_binary']})"
+    return (
+        f"PtyDaemon: {who}, socket={info.get('socket_path')}, "
+        f"sessions={info.get('sessions_active', 0)} active / {info.get('sessions_dormant', 0)} dormant, "
+        f"shim={shim}, vt_store={info.get('vt_store_checkpoints', 0)} checkpoint(s), "
+        f"libghostty-vt={'yes' if info.get('libghostty_vt') else 'no'}"
+    )
+
+
+def _daemon_pid_now(rt_dir: str) -> int | None:
+    try:
+        with open(os.path.join(rt_dir, "daemon.pid"), encoding="utf-8") as fh:
+            raw = fh.read().strip()
+        return int(raw) if raw.lstrip("-").isdigit() else None
+    except (OSError, ValueError):
+        return None
+
+
+def _wait_daemon_ready(client: Any, timeout: float) -> tuple[bool, int | None]:
+    deadline = time.monotonic() + max(0.5, float(timeout))
+    last_pid: int | None = None
+    while time.monotonic() < deadline:
+        try:
+            res = client.ping(timeout=0.8)
+            if res.get("ok"):
+                pid = res.get("pid")
+                if isinstance(pid, int):
+                    last_pid = pid
+                return True, last_pid
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(0.1)
+    return False, last_pid
+
+
+def cmd_daemon(argv: Sequence[str], ctx: CliContext) -> int:
+    pre_opts, rem = extract_global_flags(argv, base=ctx.opts, stop_at_positional=True)
+    if pre_opts != ctx.opts:
+        ctx = CliContext(pre_opts, env=ctx.env)
+    if rem and rem[0] in ("-h", "--help"):
+        sys.stdout.write(
+            "usage: kore daemon [status|reload|restart|stop] [options]\n\n"
+            "Subcommands:\n"
+            "  status     Show PtyDaemon PID, socket, sessions, kore-pty-shim & vt_store health\n"
+            "  reload     Hot-reload PtyDaemon in place keeping all shims/sessions alive\n"
+            "  restart    Reload when running, otherwise start a fresh PtyDaemon\n"
+            "  stop       Stop PtyDaemon (default preserves shims; --kill-sessions to kill)\n\n"
+            "Options:\n"
+            "  --kill-sessions   With `stop`, also terminate child PTY sessions\n"
+            "  --timeout SEC     Reload wait timeout (default: 10s)\n"
+            "  -h, --help        Show this help message and exit\n"
+        )
+        return EXIT_OK
+    rest = list(rem)
+    sub = "status"
+    if rest and not rest[0].startswith("-"):
+        sub = rest.pop(0).strip().lower()
+    if sub not in ("status", "reload", "restart", "stop"):
+        raise UsageError(f"kore daemon: unknown subcommand {sub!r} (expected status|reload|restart|stop)")
+
+    if sub == "status":
+        ap = _ArgParser(prog="kore daemon status", description="Show local PtyDaemon health.")
+        _, ctx = _parse_with_globals(ap, rest, ctx)
+        info = _daemon_status_info()
+        if ctx.opts.as_json:
+            emit_json(info)
+            return EXIT_OK if info.get("running") else 1
+        sys.stdout.write(_daemon_status_line(info) + "\n")
+        sys.stdout.write(
+            f"  runtime: {info.get('runtime_dir')}  pid_file: {info.get('pid_path')}\n"
+            f"  lock: {'held' if info.get('lock_held') else 'free'} ({info.get('probe')})"
+            f"  reloading: {'yes' if info.get('reloading') else 'no'}\n"
+            f"  kore-pty-shim: mode={info.get('shim_mode')} binary={info.get('shim_binary') or '-'}"
+            f" compiler={info.get('shim_compiler') or '-'}\n"
+            f"  libghostty-vt: {'available' if info.get('libghostty_vt') else 'fallback'} "
+            f"{info.get('libghostty_vt_path') or ''}\n".rstrip()
+        )
+        return EXIT_OK if info.get("running") else 1
+
+    if sub == "reload":
+        ap = _ArgParser(prog="kore daemon reload", description="Hot-reload local PtyDaemon.")
+        ap.add_argument("--timeout", type=float, default=10.0, help="wait timeout seconds (default: 10)")
+        args, ctx = _parse_with_globals(ap, rest, ctx)
+        info = _daemon_status_info()
+        client = _local_pty_client(auto_start=False)
+        old_pid = info.get("pid")
+        before = int(info.get("sessions_total") or 0)
+        res: dict[str, Any]
+        try:
+            reload_fn = getattr(client, "reload", None)
+            if callable(reload_fn):
+                try:
+                    res = reload_fn(timeout=args.timeout)
+                except TypeError:
+                    res = reload_fn()
+            else:
+                rpc_fn = getattr(client, "_raw_rpc", None) or getattr(client, "_rpc", None)
+                if not callable(rpc_fn):
+                    res = {"ok": False, "error": "NativePtyClient does not support reload"}
+                else:
+                    try:
+                        res = rpc_fn({"op": "reload", "timeout": args.timeout}, timeout=args.timeout)
+                    except TypeError:
+                        res = rpc_fn({"op": "reload", "timeout": args.timeout})
+            if not isinstance(res, dict):
+                res = {"ok": True, "reloading": True}
+        except Exception as exc:  # noqa: BLE001
+            res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        ok = bool(res.get("ok")) or bool(res.get("reloading"))
+        new_pid = _daemon_pid_now(info["runtime_dir"])
+        after = before
+        if ok:
+            ready, ping_pid = _wait_daemon_ready(client, float(args.timeout))
+            if ping_pid is not None:
+                new_pid = ping_pid
+            if not new_pid or new_pid == old_pid:
+                new_pid = _daemon_pid_now(info["runtime_dir"]) or new_pid
+            try:
+                after = len(client.list_sessions())
+            except Exception:  # noqa: BLE001
+                after = before
+            if not ready:
+                ok = False
+                res = {**res, "error": res.get("error") or "PtyDaemon did not answer after reload"}
+        dropped = max(0, before - after)
+        out = {
+            "ok": ok,
+            "action": "reload",
+            "old_pid": old_pid,
+            "new_pid": new_pid,
+            "reloading": bool(res.get("reloading", True)),
+            "sessions_before": before,
+            "sessions_after": after,
+            "sessions_dropped": dropped,
+            "result": res,
+        }
+        if ctx.opts.as_json:
+            emit_json(out)
+            return EXIT_OK if ok else 1
+        if ok:
+            sys.stdout.write(
+                f"PtyDaemon reloaded: {old_pid or '?'} -> {new_pid or '?'} "
+                f"({after} session(s) preserved, {dropped} dropped)\n"
+            )
+            return EXIT_OK
+        sys.stdout.write(f"PtyDaemon reload failed: {res.get('error') or 'unknown error'}\n")
+        return 1
+
+    if sub == "restart":
+        ap = _ArgParser(prog="kore daemon restart", description="Restart local PtyDaemon.")
+        ap.add_argument("--timeout", type=float, default=10.0, help="wait timeout seconds (default: 10)")
+        args, ctx = _parse_with_globals(ap, rest, ctx)
+        if _daemon_status_info().get("running"):
+            return cmd_daemon(["reload", "--timeout", str(args.timeout)], ctx)
+        client = _local_pty_client(auto_start=False)
+        try:
+            ensure_fn = getattr(client, "ensure_daemon", None)
+            res = ensure_fn() if callable(ensure_fn) else {"ok": True}
+            ready, ping_pid = _wait_daemon_ready(client, float(args.timeout))
+            pid = ping_pid or _daemon_pid_now(_daemon_runtime_paths()[0])
+            out = {"ok": bool(ready), "action": "restart", "old_pid": None, "new_pid": pid,
+                   "started": bool(ready), "result": res}
+        except Exception as exc:  # noqa: BLE001
+            out = {"ok": False, "action": "restart", "old_pid": None, "new_pid": None,
+                   "error": f"{type(exc).__name__}: {exc}"}
+        if ctx.opts.as_json:
+            emit_json(out)
+            return EXIT_OK if out.get("ok") else 1
+        if out.get("ok"):
+            sys.stdout.write(f"PtyDaemon started: pid {out.get('new_pid') or '?'}\n")
+            return EXIT_OK
+        sys.stdout.write(f"PtyDaemon restart failed: {out.get('error') or 'daemon did not start'}\n")
+        return 1
+
+    # stop
+    ap = _ArgParser(prog="kore daemon stop", description="Stop local PtyDaemon.")
+    ap.add_argument("--kill-sessions", action="store_true",
+                    help="Also terminate child PTY sessions (default: detach shims, preserve them)")
+    args, ctx = _parse_with_globals(ap, rest, ctx)
+    info = _daemon_status_info()
+    old_pid = info.get("pid")
+    if not info.get("running"):
+        out = {"ok": True, "action": "stop", "stopped": True, "was_running": False,
+               "kill_sessions": bool(args.kill_sessions), "old_pid": old_pid}
+        if ctx.opts.as_json:
+            emit_json(out)
+        else:
+            sys.stdout.write("PtyDaemon is not running.\n")
+        return EXIT_OK
+    client = _local_pty_client(auto_start=False)
+    res: dict[str, Any]
+    try:
+        shutdown_fn = getattr(client, "shutdown", None)
+        if callable(shutdown_fn):
+            try:
+                shutdown_fn(kill_sessions=bool(args.kill_sessions))
+                res = {"ok": True}
+            except TypeError:
+                res = {"ok": bool(shutdown_fn())}
+        else:
+            rpc_fn = getattr(client, "_raw_rpc", None) or getattr(client, "_rpc", None)
+            res = rpc_fn({"op": "shutdown", "kill_sessions": bool(args.kill_sessions)}, timeout=5.0) if callable(rpc_fn) else {"ok": False}
+    except Exception as exc:  # noqa: BLE001
+        res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    ok = bool(res.get("ok", True))
+    out = {
+        "ok": ok,
+        "action": "stop",
+        "stopped": ok,
+        "was_running": True,
+        "old_pid": old_pid,
+        "kill_sessions": bool(args.kill_sessions),
+        "result": res,
+    }
+    if ctx.opts.as_json:
+        emit_json(out)
+        return EXIT_OK if ok else 1
+    if ok:
+        sys.stdout.write(
+            f"PtyDaemon stopped (pid {old_pid or '?'}, "
+            f"{'sessions killed' if args.kill_sessions else 'shims preserved'})\n"
+        )
+        return EXIT_OK
+    sys.stdout.write(f"PtyDaemon stop failed: {res.get('error') or 'unknown error'}\n")
+    return 1
 
 
 # ----------------------------------------------------------------- hosts

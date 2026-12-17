@@ -248,6 +248,9 @@ _RED_STATES = frozenset({
 _DIM_STATES = frozenset({
     "idle", "missing", "unsupported", "stopped", "exited", "-", "",
 })
+_CYAN_STATES = frozenset({
+    "dormant", "sleeping", "sleep",
+})
 
 
 def strip_ansi(text: str) -> str:
@@ -352,6 +355,8 @@ def colorize_state(state: Any, enabled: bool = True) -> str:
     if not enabled or not s:
         return s
     low = s.strip().lower()
+    if low in _CYAN_STATES:
+        return f"\x1b[36m{s}\x1b[0m"
     if low in _GREEN_STATES:
         return f"\x1b[32m{s}\x1b[0m"
     if low in _YELLOW_STATES:

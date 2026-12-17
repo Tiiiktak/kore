@@ -4964,6 +4964,98 @@ def _is_known_tmux_session(node_ip: str, full_nm: str) -> bool:
     return _is_session_native_pty(node_ip, full_nm) is False
 
 
+_PTY_BIND_FWD_LOCK = threading.Lock()
+_PTY_BIND_FWD_PENDING: dict[str, dict] = {}
+_PTY_BIND_FWD_TIMER: threading.Timer | None = None
+_PTY_BIND_FWD_LAST: dict[str, str] = {}
+
+
+def _pty_bind_fwd_flush() -> None:
+    global _PTY_BIND_FWD_TIMER
+    with _PTY_BIND_FWD_LOCK:
+        pending = dict(_PTY_BIND_FWD_PENDING)
+        _PTY_BIND_FWD_PENDING.clear()
+        _PTY_BIND_FWD_TIMER = None
+    if not pending:
+        return
+    try:
+        from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
+        client = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir(), auto_start=False)
+        upd_fn = getattr(client, "update_binding", None)
+        rpc_fn = getattr(client, "_rpc", None)
+        for name, rec in pending.items():
+            try:
+                if callable(upd_fn):
+                    kw = {k: v for k, v in rec.items() if k not in ("session", "name")}
+                    try:
+                        upd_fn(name, **kw)
+                    except TypeError:
+                        upd_fn(name, kw)
+                elif callable(rpc_fn):
+                    rpc_fn({"op": "update_binding", **rec}, timeout=2.0)
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _forward_pty_bindings_to_daemon(sessions: list) -> None:
+    """Best-effort, debounced SessionBinder -> PtyDaemon update_binding forwarder."""
+    global _PTY_BIND_FWD_TIMER
+    try:
+        local_ip = str(state_mod.bridge()._local_node_ip() or "")
+        updates: dict[str, dict] = {}
+        for s in sessions:
+            if not isinstance(s, dict):
+                continue
+            if str(s.get("runtime") or "").strip().lower() != "native-pty":
+                continue
+            nip = str(s.get("node_ip") or "").strip()
+            if local_ip and nip and nip != local_ip:
+                continue
+            if str(s.get("status") or "").strip().lower() == "dormant" or bool(s.get("dormant")):
+                continue
+            name = str(s.get("name") or "").strip()
+            if not name:
+                continue
+            prov = str(s.get("detected_provider") or s.get("provider") or "").strip().lower()
+            bsid = str(s.get("bound_session_id") or s.get("provider_session_id") or "")
+            fp = str(s.get("first_prompt") or "")
+            gt = str(s.get("generated_title") or "")
+            if not (bsid or (prov and prov != "shell") or fp or gt):
+                continue
+            rec: dict = {"session": name, "name": name}
+            for k in (
+                "detected_provider", "provider", "bound_session_id",
+                "bound_transcript_path", "binding_confidence", "first_prompt",
+                "generated_title", "title_source", "fg_process", "cwd",
+                "live_cwd", "title",
+            ):
+                val = s.get(k)
+                if val not in (None, ""):
+                    rec[k] = val
+            if "provider" in rec and "detected_provider" not in rec:
+                rec["detected_provider"] = rec["provider"]
+            fingerprint = json.dumps(rec, sort_keys=True, default=str)
+            with _PTY_BIND_FWD_LOCK:
+                if _PTY_BIND_FWD_LAST.get(name) == fingerprint:
+                    continue
+                updates[name] = rec
+        if not updates:
+            return
+        with _PTY_BIND_FWD_LOCK:
+            for name, rec in updates.items():
+                _PTY_BIND_FWD_PENDING[name] = rec
+                _PTY_BIND_FWD_LAST[name] = json.dumps(rec, sort_keys=True, default=str)
+            if _PTY_BIND_FWD_TIMER is None:
+                t = threading.Timer(0.8, _pty_bind_fwd_flush)
+                t.daemon = True
+                _PTY_BIND_FWD_TIMER = t
+                t.start()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _build_roster_snapshot(scan: str = "cluster", force: bool = False) -> dict:
     r = koreops.roster(scan, force=force)
     if isinstance(r, dict):
@@ -4997,6 +5089,8 @@ def _build_roster_snapshot(scan: str = "cluster", force: bool = False) -> dict:
             )
         except Exception:  # noqa: BLE001
             pass
+        if isinstance(r.get("sessions"), list):
+            _forward_pty_bindings_to_daemon(r["sessions"])
     return r if isinstance(r, dict) else {"ok": False, "error": "roster unavailable"}
 
 _SEARCH_SKIP_DIRS = frozenset({
@@ -6001,18 +6095,38 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         pinfo = _local_pty_session_info(full_nm)
                         if isinstance(pinfo, dict):
                             p_status = str(pinfo.get("status") or "").strip().lower()
-                            p_alive = p_status == "running"
                             p_rc = pinfo.get("exit_code")
-                            res = {
-                                **res,
-                                "runtime": "native-pty",
-                                "tmux": False,
-                                "alive": p_alive,
-                                "exit_code": p_rc,
-                                "state": "exited" if (not p_alive or p_rc is not None) else (res.get("state") or "running"),
-                                "entity_id": str(pinfo.get("entity_id") or res.get("entity_id") or ""),
-                                "block_id": str(pinfo.get("block_id") or res.get("block_id") or ""),
-                            }
+                            if p_status == "dormant":
+                                res = {
+                                    **res,
+                                    "runtime": "native-pty",
+                                    "tmux": False,
+                                    "alive": False,
+                                    "dormant": True,
+                                    "status": "dormant",
+                                    "exit_code": p_rc,
+                                    "state": "dormant",
+                                    "provider": str(pinfo.get("detected_provider") or pinfo.get("provider") or res.get("provider") or ""),
+                                    "bound_session_id": str(pinfo.get("bound_session_id") or res.get("bound_session_id") or ""),
+                                    "bound_transcript_path": str(pinfo.get("bound_transcript_path") or res.get("bound_transcript_path") or ""),
+                                    "cwd": str(pinfo.get("cwd") or pinfo.get("live_cwd") or res.get("cwd") or ""),
+                                    "first_prompt": str(pinfo.get("first_prompt") or res.get("first_prompt") or ""),
+                                    "generated_title": str(pinfo.get("generated_title") or res.get("generated_title") or ""),
+                                    "entity_id": str(pinfo.get("entity_id") or res.get("entity_id") or ""),
+                                    "block_id": str(pinfo.get("block_id") or res.get("block_id") or ""),
+                                }
+                            else:
+                                p_alive = p_status == "running"
+                                res = {
+                                    **res,
+                                    "runtime": "native-pty",
+                                    "tmux": False,
+                                    "alive": p_alive,
+                                    "exit_code": p_rc,
+                                    "state": "exited" if (not p_alive or p_rc is not None) else (res.get("state") or "running"),
+                                    "entity_id": str(pinfo.get("entity_id") or res.get("entity_id") or ""),
+                                    "block_id": str(pinfo.get("block_id") or res.get("block_id") or ""),
+                                }
                 except Exception:  # noqa: BLE001
                     pass
             self._json(200, res)
@@ -8437,6 +8551,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     if not _send_bin(FTYPE_TERM_SNAPSHOT, local_seq, snap_pl, is_snapshot=True):
                         return False, snap_seq
                     snapshot_sent = True
+                    is_dormant_snap = (
+                        bool(s_res.get("dormant"))
+                        or str(s_res.get("status") or "").strip().lower() == "dormant"
+                    )
+                    if is_dormant_snap and use_bin:
+                        apc_d = encode_apc_event(apc_nonce, {
+                            "type": "session_dormant",
+                            "session": full,
+                            "provider": str(s_res.get("provider") or s_res.get("detected_provider") or ""),
+                            "bound_session_id": str(s_res.get("bound_session_id") or ""),
+                            "cwd": str(s_res.get("cwd") or s_res.get("live_cwd") or ""),
+                            "reason": "host_or_daemon_restart",
+                        })
+                        if not _send_bin(FTYPE_TERM_APC_EVENT, local_seq, apc_d, is_control_meta=True):
+                            return False, snap_seq
                     return True, snap_seq
 
             def _drain_inproc_up_to(seq_floor: int) -> None:
@@ -8542,6 +8671,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         recs_ev = ev.get("records")
                         if isinstance(recs_ev, list):
                             ACTIVITY.sync_pty_records(node_ip, full, recs_ev, broadcast=True)
+                    elif et in ("session_dormant", "session_woken"):
+                        if use_bin:
+                            ev_payload = dict(ev)
+                            ev_payload.setdefault("session", full)
+                            if et == "session_dormant":
+                                ev_payload.setdefault("reason", "host_or_daemon_restart")
+                            apc_ev = encode_apc_event(apc_nonce, ev_payload)
+                            _send_bin(FTYPE_TERM_APC_EVENT, local_seq, apc_ev, is_control_meta=True)
                     elif et == "exit":
                         ACTIVITY.sync_pty_records(node_ip, full, [], broadcast=True)
                         _prune_upload_usage(skey, full)
@@ -8654,7 +8791,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                     break
                             if got.get("dead"):
                                 msg_dead = str(got["dead"])
+                                low_dead = msg_dead.lower()
                                 _log_tap_end(node_ip, name, msg_dead)
+                                if "daemon_reloading" in low_dead or "session_dormant" in low_dead:
+                                    # Immortal PTY: daemon reload / dormant transition is NOT a
+                                    # child exit — preserve tunnels, staged uploads and parties.
+                                    if use_bin:
+                                        ev_type = (
+                                            "daemon_reloading"
+                                            if "daemon_reloading" in low_dead
+                                            else "session_dormant"
+                                        )
+                                        apc_d = encode_apc_event(apc_nonce, {
+                                            "type": ev_type,
+                                            "session": full,
+                                            "reason": msg_dead,
+                                        })
+                                        _send_bin(FTYPE_TERM_APC_EVENT, local_seq, apc_d, is_control_meta=True)
+                                    break
                                 ACTIVITY.sync_pty_records(node_ip, full, [], broadcast=True)
                                 _orphan_session_tunnels(skey, full)
                                 _prune_upload_usage(skey, full)
@@ -8744,6 +8898,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             break
                     elif kind_s == "e":
                         _log_tap_end(node_ip, name, payload_s)
+                        low_e = payload_s.lower()
+                        if "daemon_reloading" in low_e or "session_dormant" in low_e:
+                            if use_bin:
+                                ev_type = (
+                                    "daemon_reloading"
+                                    if "daemon_reloading" in low_e
+                                    else "session_dormant"
+                                )
+                                apc_e = encode_apc_event(apc_nonce, {
+                                    "type": ev_type,
+                                    "session": full,
+                                    "reason": payload_s,
+                                })
+                                _send_bin(FTYPE_TERM_APC_EVENT, local_seq, apc_e, is_control_meta=True)
+                            break
                         _orphan_session_tunnels(skey, full)
                         _prune_upload_usage(skey, full)
                         send_json({"t": "err", "id": sid, "error": payload_s}, priority=PRIO_CRITICAL)
@@ -8809,6 +8978,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 elif kind == b"e":
                     err_txt = rest.decode("utf8", "replace")
                     _log_tap_end(node_ip, name, err_txt)
+                    low_err = err_txt.lower()
+                    if "daemon_reloading" in low_err or "session_dormant" in low_err:
+                        if use_bin:
+                            ev_type = (
+                                "daemon_reloading"
+                                if "daemon_reloading" in low_err
+                                else "session_dormant"
+                            )
+                            apc_e = encode_apc_event(apc_nonce, {
+                                "type": ev_type,
+                                "session": full,
+                                "reason": err_txt,
+                            })
+                            _send_bin(FTYPE_TERM_APC_EVENT, local_seq, apc_e, is_control_meta=True)
+                        break
                     _orphan_session_tunnels(skey, full)
                     _prune_upload_usage(skey, full)
                     if use_bin:
@@ -9467,6 +9651,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             if path == "/api/kore/host/pause":
                 self._host_pause_endpoint(raw)
+                return
+            if path == "/api/kore/wake":
+                self._wake_endpoint(raw)
+                return
+            if path == "/api/kore/daemon/reload":
+                self._daemon_reload_endpoint(raw)
                 return
             if path == "/api/kore/ssh-agent":
                 self._ssh_agent_endpoint(raw)
@@ -10303,6 +10493,123 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "bytes": len(data_bytes),
             "sha256": hashlib.sha256(data_bytes).hexdigest(),
         })
+
+    def _wake_endpoint(self, raw: bytes) -> None:
+        """POST /api/kore/wake {node_ip?, name|session, command?} — non-destructive wake of a dormant PTY."""
+        try:
+            body = json.loads(raw.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self._json(400, {"ok": False, "error": f"bad JSON body: {exc}"})
+            return
+        if not isinstance(body, dict):
+            self._json(400, {"ok": False, "error": "body must be a JSON object"})
+            return
+        br = state_mod.bridge()
+        self_ip = str(br._local_node_ip() or "")
+        node_ip = str(body.get("node_ip") or self_ip).strip() or self_ip
+        raw_name = str(body.get("name") or body.get("session") or "").strip()
+        if not raw_name:
+            self._json(400, {"ok": False, "error": "name is required"})
+            return
+        command = body.get("command")
+        if command is not None:
+            command = str(command)
+        try:
+            koreops.validate_node_gate(koreops.policy(), node_ip)
+        except koreops.KoreOpsError as exc:
+            self._json(403, {"ok": False, "refused": str(exc)})
+            return
+        try:
+            res = koreops.wake_session(
+                node_ip,
+                raw_name,
+                command=command,
+                cwd=str(body.get("cwd") or ""),
+                provider=str(body.get("provider") or ""),
+                resume_id=str(body.get("resume_id") or ""),
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._json(502, {"ok": False, "error": f"wake failed: {exc}"})
+            return
+        ok = isinstance(res, dict) and bool(res.get("ok"))
+        if ok:
+            _trigger_roster_broadcast(delay_s=0.0, force=True)
+        self._json(200 if ok else 400, res if isinstance(res, dict) else {"ok": False, "error": "invalid response"})
+
+    def _daemon_reload_endpoint(self, raw: bytes) -> None:
+        """POST /api/kore/daemon/reload {timeout?} — hot-reload the local PtyDaemon keeping shims alive."""
+        try:
+            body = json.loads(raw.decode("utf-8") or "{}") if raw.strip() else {}
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self._json(400, {"ok": False, "error": f"bad JSON body: {exc}"})
+            return
+        if not isinstance(body, dict):
+            self._json(400, {"ok": False, "error": "body must be a JSON object"})
+            return
+        # Local-only control plane: reload acts on THIS host's PtyDaemon.
+        try:
+            timeout = float(body.get("timeout") or 10.0)
+        except (TypeError, ValueError):
+            timeout = 10.0
+        try:
+            old_pid = None
+            try:
+                with open(os.path.join(_canonical_pty_runtime_dir(), "daemon.pid"), encoding="utf-8") as fh:
+                    raw_pid = fh.read().strip()
+                if raw_pid.lstrip("-").isdigit():
+                    old_pid = int(raw_pid)
+            except (OSError, ValueError):
+                old_pid = None
+            from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
+            client = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir(), auto_start=False)
+            reload_fn = getattr(client, "reload", None)
+            if callable(reload_fn):
+                try:
+                    res = reload_fn(timeout=timeout)
+                except TypeError:
+                    res = reload_fn()
+            else:
+                rpc_fn = getattr(client, "_raw_rpc", None) or getattr(client, "_rpc", None)
+                if not callable(rpc_fn):
+                    res = {"ok": False, "error": "NativePtyClient does not support reload"}
+                else:
+                    try:
+                        res = rpc_fn({"op": "reload", "timeout": timeout}, timeout=timeout)
+                    except TypeError:
+                        res = rpc_fn({"op": "reload", "timeout": timeout})
+            if not isinstance(res, dict):
+                res = {"ok": True, "reloading": True}
+            new_pid = None
+            deadline = time.monotonic() + max(0.5, timeout)
+            while time.monotonic() < deadline:
+                try:
+                    ping = client.ping(timeout=0.8)
+                    if ping.get("ok"):
+                        if isinstance(ping.get("pid"), int):
+                            new_pid = int(ping["pid"])
+                        break
+                except Exception:  # noqa: BLE001
+                    pass
+                time.sleep(0.1)
+            if new_pid is None:
+                try:
+                    with open(os.path.join(_canonical_pty_runtime_dir(), "daemon.pid"), encoding="utf-8") as fh:
+                        raw_pid = fh.read().strip()
+                    if raw_pid.lstrip("-").isdigit():
+                        new_pid = int(raw_pid)
+                except (OSError, ValueError):
+                    new_pid = None
+            ok = bool(res.get("ok")) or bool(res.get("reloading"))
+            self._json(200 if ok else 500, {
+                "ok": ok,
+                "old_pid": old_pid,
+                "new_pid": new_pid,
+                "reloading": bool(res.get("reloading", ok)),
+                "old_pid_is_new": bool(old_pid is not None and new_pid == old_pid),
+                "result": res,
+            })
+        except Exception as exc:  # noqa: BLE001
+            self._json(500, {"ok": False, "error": f"daemon reload failed: {exc}"})
 
     def _host_pause_endpoint(self, raw: bytes) -> None:
         """POST /api/kore/host/pause {action: suspend|resume, node_ip} (REX-26)."""
