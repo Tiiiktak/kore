@@ -36,18 +36,22 @@ from kore.contracts.schema import (
 )
 from .base import (
     RUNTIME_BINS,
+    RESUME_PERMISSION_MODE_PRESERVE,
     ProviderBindHit,
     ProviderDriver,
     TerminalProcessSnapshot,
     TranscriptCandidate,
     candidate_home_dirs,
+    clean_extra_args,
     clean_prompt_preview,
     is_agy_subagent_transcript,
     is_subagent_transcript_path,
     iter_proc_fd_targets,
     read_pid_start_ticks,
     read_proc_environ,
+    resolve_resume_binary,
     unwrap_argv,
+    validate_resume_session_id,
 )
 
 # ------------------------------------------------------------------ shared regexes
@@ -948,6 +952,51 @@ class ClaudeDriver(ProviderDriver):
             default_models=("claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5"),
         )
 
+    resume_fork_flag = "--fork-session"
+
+    def build_resume_argv(
+        self,
+        *,
+        session_id: str = "",
+        binary: str = "",
+        extra_args: Sequence[str] | None = None,
+        model: str = "",
+        permission_mode: str = "",
+        original_argv: Sequence[str] | None = None,
+    ) -> list[str]:
+        """Claude resume argv preserving skip-permissions vs mapped permission-mode semantics.
+
+        ``permission_mode="preserve"`` emits no permission flag (resume-only callers that
+        inherited their permission posture from the original invocation).
+        """
+        sid = validate_resume_session_id(session_id)
+        exe = resolve_resume_binary(binary, original_argv, self.default_binary)
+        cmd = [exe]
+        pm = str(permission_mode or "").strip()
+        pm_low = pm.lower().replace("_", "-")
+        if pm_low != RESUME_PERMISSION_MODE_PRESERVE:
+            if not pm or pm_low in ("full-access", "bypasspermissions", "bypass", "yolo", "full-auto"):
+                cmd.append("--dangerously-skip-permissions")
+            else:
+                pm_map = {
+                    "approval-required": "default",
+                    "suggest": "default",
+                    "default": "default",
+                    "auto-accept-edits": "acceptEdits",
+                    "auto-edit": "acceptEdits",
+                    "acceptedits": "acceptEdits",
+                    "auto": "acceptEdits",
+                    "plan": "plan",
+                }
+                cmd.extend(["--permission-mode", pm_map.get(pm_low, pm)])
+        m = str(model or "").strip()
+        if m:
+            cmd.extend(["--model", m])
+        if sid:
+            cmd.extend(["--resume", sid])
+        cmd.extend(clean_extra_args(extra_args))
+        return cmd
+
     def matches_argv(self, argv: Sequence[str]) -> bool:
         idx, _cmd, base, low = unwrap_argv(argv)
         if idx < 0:
@@ -1397,6 +1446,28 @@ class CodexDriver(ProviderDriver):
             service_tiers=("default", "fast"),
             default_models=("gpt-5.3-codex", "gpt-5.2-codex", "o3"),
         )
+
+    def build_resume_argv(
+        self,
+        *,
+        session_id: str = "",
+        binary: str = "",
+        extra_args: Sequence[str] | None = None,
+        model: str = "",
+        permission_mode: str = "",
+        original_argv: Sequence[str] | None = None,
+    ) -> list[str]:
+        _ = permission_mode
+        sid = validate_resume_session_id(session_id)
+        exe = resolve_resume_binary(binary, original_argv, self.default_binary)
+        cmd = [exe]
+        if sid:
+            cmd.extend(["resume", sid])
+        m = str(model or "").strip()
+        if m:
+            cmd.extend(["--model", m])
+        cmd.extend(clean_extra_args(extra_args))
+        return cmd
 
     def matches_argv(self, argv: Sequence[str]) -> bool:
         idx, _cmd, base, low = unwrap_argv(argv)
@@ -1982,6 +2053,25 @@ class AgyDriver(ProviderDriver):
             permission_modes=("default", "acceptEdits", "plan", "yolo"),
             supported_runtime_modes=("approval-required", "auto-accept-edits", "auto", "full-access"),
         )
+
+    def build_resume_argv(
+        self,
+        *,
+        session_id: str = "",
+        binary: str = "",
+        extra_args: Sequence[str] | None = None,
+        model: str = "",
+        permission_mode: str = "",
+        original_argv: Sequence[str] | None = None,
+    ) -> list[str]:
+        _ = (model, permission_mode)
+        sid = validate_resume_session_id(session_id)
+        exe = resolve_resume_binary(binary, original_argv, self.default_binary)
+        cmd = [exe]
+        if sid:
+            cmd.extend(["--resume", sid])
+        cmd.extend(clean_extra_args(extra_args))
+        return cmd
 
     def matches_argv(self, argv: Sequence[str]) -> bool:
         idx, _cmd, base, low = unwrap_argv(argv)
@@ -2582,6 +2672,41 @@ class AcpDriver(ProviderDriver):
             supported_runtime_modes=("approval-required", "auto-accept-edits", "auto", "full-access"),
         )
 
+    handoff_includes_session_id = False
+
+    def build_resume_argv(
+        self,
+        *,
+        session_id: str = "",
+        binary: str = "",
+        extra_args: Sequence[str] | None = None,
+        model: str = "",
+        permission_mode: str = "",
+        original_argv: Sequence[str] | None = None,
+    ) -> list[str]:
+        _ = (model, permission_mode)
+        sid = validate_resume_session_id(session_id)
+        extras = clean_extra_args(extra_args)
+        exe = str(binary or "").strip()
+        if not exe and original_argv and len(original_argv) > 0:
+            exe = str(original_argv[0] or "").strip()
+        remaining = list(extras)
+        if not exe:
+            for idx, tok in enumerate(extras):
+                if not tok.startswith("-"):
+                    exe = tok
+                    remaining = extras[:idx] + extras[idx + 1 :]
+                    break
+        if not exe:
+            exe = "acp"
+        cmd = [exe]
+        if sid:
+            has_resume = any(t == "--resume" or t.startswith("--resume=") for t in remaining)
+            if not has_resume:
+                cmd.extend(["--resume", sid])
+        cmd.extend(remaining)
+        return cmd
+
     def matches_argv(self, argv: Sequence[str]) -> bool:
         idx, _cmd, base, low = unwrap_argv(argv)
         if idx < 0:
@@ -2782,6 +2907,22 @@ class ShellDriver(ProviderDriver):
             service_tiers=(),
             default_models=(),
         )
+
+    def build_resume_argv(
+        self,
+        *,
+        session_id: str = "",
+        binary: str = "",
+        extra_args: Sequence[str] | None = None,
+        model: str = "",
+        permission_mode: str = "",
+        original_argv: Sequence[str] | None = None,
+    ) -> list[str]:
+        _ = (session_id, model, permission_mode, original_argv)
+        shell_bin = str(binary or "").strip() or os.environ.get("SHELL") or "/bin/bash"
+        cmd = [shell_bin, "-l"]
+        cmd.extend(clean_extra_args(extra_args))
+        return cmd
 
 
 # ------------------------------------------------------------------ Registry

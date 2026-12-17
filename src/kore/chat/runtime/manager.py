@@ -1665,25 +1665,20 @@ class StructuredSessionManager:
         if not target_sid:
             raise RuntimeError(f"session {name!r} has no provider_session_id available for terminal handoff")
 
-        if provider == "claude":
-            cmd = [custom_bin or "claude", "--resume", target_sid]
-            if norm_mode == "fork":
-                cmd.append("--fork-session")
-            if custom_extra:
-                cmd.extend(custom_extra)
-        elif provider == "antigravity":
-            cmd = [custom_bin or "agy", "--resume", target_sid, *custom_extra]
-        elif provider == "codex":
-            cmd = [custom_bin or "codex", "resume", target_sid, *custom_extra]
-        elif provider == "acp":
-            if custom_bin:
-                cmd = [custom_bin, *custom_extra]
-            elif custom_extra:
-                cmd = list(custom_extra)
-            else:
-                cmd = ["acp"]
-        else:
+        from kore.providers.drivers import get_default_registry  # noqa: PLC0415
+
+        driver = get_default_registry().get(provider)
+        if driver is None:
             raise ValueError(f"unsupported provider for terminal handoff: {provider!r}")
+        handoff_extra = list(custom_extra)
+        if norm_mode == "fork" and driver.resume_fork_flag:
+            handoff_extra.insert(0, driver.resume_fork_flag)
+        cmd = driver.build_resume_argv(
+            session_id=target_sid if driver.handoff_includes_session_id else "",
+            binary=custom_bin,
+            extra_args=handoff_extra,
+            permission_mode="preserve",
+        )
 
         env_prefix = "".join(f"{k}={shlex.quote(str(v))} " for k, v in custom_env.items())
         return {
