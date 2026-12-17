@@ -4200,14 +4200,20 @@ def _chat_write_exec(br: Any, node_ip: str, name: str, p: dict[str, Any]) -> dic
                     suffix = " ".join(att_paths)
                     tmux_text = f"{tmux_text}\n{suffix}".strip() if tmux_text else suffix
             if full in pty_names:
-                payload = tmux_text.encode("utf-8") + b"\r"
+                payload = tmux_text.encode("utf-8")
                 wr = _runtime_call(
                     br, node_ip, "pty_write",
-                    {"session": full, "data_b64": base64.b64encode(payload).decode("ascii")},
+                    {
+                        "session": full,
+                        "data_b64": base64.b64encode(payload).decode("ascii"),
+                        "bracketed_paste": True,
+                        "submit": True,
+                    },
                     timeout=20,
                 )
                 return {"ok": bool(wr.get("ok")), "runtime": "native-pty",
-                        "error": str(wr.get("error") or ""), "sent_bytes": len(payload)}
+                        "error": str(wr.get("error") or ""),
+                        "sent_bytes": int(wr.get("sent_bytes") or len(payload))}
             if not br.has_session(node_ip, full):
                 return {"ok": False, "error": f"session {full!r} not found on {node_ip}"}
             return _tmux_deliver_chat_text(br, node_ip, full, tmux_text, pane=pane)
@@ -4689,6 +4695,39 @@ def alive_ips(force: bool = False) -> list[str]:
     return ips
 
 
+def _alive_ips_direct(br: Any) -> list[str]:
+    """In-process node liveness check (no nested `read-agent` subprocess fork).
+
+    Used by `koreops.py tap` children, which are already isolated processes and
+    previously spawned one throwaway `koreops.py read-agent` child per pane attach.
+    """
+    ips: list[str] = []
+    try:
+        nodes = br.kore_cluster().get("nodes", [])
+        for n in nodes:
+            if isinstance(n, dict) and node_live(n)[0]:
+                nip = str(n.get("node_ip") or "")
+                if IP_RE.match(nip) and nip not in ips:
+                    ips.append(nip)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        self_ip = str(br._local_node_ip() or "")
+        if IP_RE.match(self_ip) and self_ip not in ips:
+            ips.append(self_ip)
+    except Exception:  # noqa: BLE001
+        self_ip = ""
+    susp = _suspended_node_ips()
+    if susp:
+        ips = [ip for ip in ips if ip == self_ip or ip not in susp]
+    return ips
+
+
+def mint_session_name() -> str:
+    """Auto-mint an opaque internal session name `t-<8hex>` for zero-friction create."""
+    return f"t-{secrets.token_hex(4)}"
+
+
 def full_name(name: str) -> str:
     """The tmux session name bridge will actually use (adds the configured prefix,
     default `kore-`; see TMUX_PREFIX / KORE_BRIDGE_PREFIX)."""
@@ -4825,7 +4864,7 @@ def write_block_reason(nm: str, ip: str, protected: set[str] | list[str],
 
 
 def _validate(pol: dict[str, Any], verb: str, node_ip: str, name: str,
-              params: dict[str, Any]) -> dict[str, Any]:
+              params: dict[str, Any], *, direct_liveness: bool = False) -> dict[str, Any]:
     """Every rejection path lives here. Returns the cleaned params.
 
     Deliberately strict rather than clever: a value that does not match one of these
@@ -4851,7 +4890,7 @@ def _validate(pol: dict[str, Any], verb: str, node_ip: str, name: str,
     clean = _validate_params(pol, verb, params)
     allowed = pol.get("nodes") or []
     if "*" in allowed:
-        live = alive_ips()
+        live = _alive_ips_direct(bridge()) if direct_liveness else alive_ips()
         if node_ip not in live:
             raise KoreOpsError(f"refused: {node_ip} is not a routable node. routable: {', '.join(live)}")
     elif node_ip not in allowed:
@@ -4863,7 +4902,7 @@ def _validate_params(pol: dict[str, Any], verb: str, params: dict[str, Any]) -> 
     """Per-verb argument checks. Anything a caller types goes through here."""
     clean: dict[str, Any] = {}
     if verb == "start":
-        cwd = str(params.get("cwd") or "")
+        cwd = str(params.get("cwd") or "").strip() or "~"
         home = bool(HOME_CWD_RE.match(cwd))
         if not home and not CWD_RE.match(cwd):
             raise KoreOpsError(
@@ -5607,6 +5646,21 @@ def submit(verb: str, node_ip: str, name: str, *, who: str = "unknown",
     """
     pol = policy()
     at = time.time()
+    # Zero-friction REX-style start: auto-mint opaque `t-<8hex>` name and default node/cwd/runtime/provider
+    if verb == "start":
+        if not str(node_ip or "").strip():
+            try:
+                node_ip = str(bridge()._local_node_ip() or "")
+            except Exception:  # noqa: BLE001
+                node_ip = ""
+        if not str(name or "").strip():
+            name = mint_session_name()
+            if not str(params.get("runtime") or "").strip():
+                params["runtime"] = "native-pty"
+            if not str(params.get("provider") or "").strip():
+                params["provider"] = "shell"
+        if not str(params.get("cwd") or "").strip():
+            params["cwd"] = "~"
     msg = params.get("message")
     # Lifted out of `params` BEFORE validation on purpose: _validate() must not even see
     # it. _validate_params() builds `clean` from scratch per verb, so an extra key would
@@ -6683,8 +6737,12 @@ def _tap_say(kind: str, payload: str = "") -> bool:
         return False
 
 
+class _TapStop(BaseException):
+    """Internal clean-shutdown exception for `koreops.py tap` SIGTERM handling."""
+
+
 def _tap_sigterm(signum, frame):  # noqa: ARG001 - signal handler signature
-    raise KeyboardInterrupt
+    raise _TapStop()
 
 
 def tap_stream(node_ip: str, name: str, *, window: int | None = None, pane: int | None = None,
@@ -6705,27 +6763,30 @@ def tap_stream(node_ip: str, name: str, *, window: int | None = None, pane: int 
     except (ValueError, OSError):
         pass  # not the main thread: the finally still runs on every other exit
     try:
-        _validate(pol, "read", node_ip, name, {})
+        # Direct in-process liveness check: NEVER spawn a nested `read-agent` subprocess per tap!
+        _validate(pol, "read", node_ip, name, {}, direct_liveness=True)
+        sess = full_name(name)
+        # Written to the input ledger, NOT log.jsonl, and for the same reason keystrokes are:
+        # `_rate_ok()` counts accepted writes inside the last 400 rows of log.jsonl, so rows
+        # that are not writes would widen that window and make the write rate limit looser the
+        # more panes somebody watches. A tap is a read; it has no business in the write ledger.
+        _audit_input({"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "at_epoch": time.time(),
+                      "verb": "tap", "who": who, "node_ip": node_ip, "name": sess,
+                      "action": "attach", "ok": True, "since_seq": max(0, int(since_seq or 0))})
+        # Everything above here is node-agnostic (refusal gate + audit). The tail routes PER
+        # NODE exactly as the engine's `sh()` does — the server's own node taps in-process,
+        # any other node taps through its agent over HTTP — and both re-emit the IDENTICAL
+        # r/o/g/h/e protocol, so tap_spawn, server.py's _sse_bytes/_tap_relay and index.html
+        # never learn which backend produced the bytes.
+        br = bridge()
+        if node_ip == br._local_node_ip():
+            return _tap_local(br, node_ip, sess, pol, window, pane, since_seq=max(0, int(since_seq or 0)))
+        return _tap_http(br, node_ip, sess, pol, window, pane, since_seq=max(0, int(since_seq or 0)))
     except KoreOpsError as exc:
         _tap_say("e", str(exc))
         return 2
-    sess = full_name(name)
-    # Written to the input ledger, NOT log.jsonl, and for the same reason keystrokes are:
-    # `_rate_ok()` counts accepted writes inside the last 400 rows of log.jsonl, so rows
-    # that are not writes would widen that window and make the write rate limit looser the
-    # more panes somebody watches. A tap is a read; it has no business in the write ledger.
-    _audit_input({"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "at_epoch": time.time(),
-                  "verb": "tap", "who": who, "node_ip": node_ip, "name": sess,
-                  "action": "attach", "ok": True, "since_seq": max(0, int(since_seq or 0))})
-    # Everything above here is node-agnostic (refusal gate + audit). The tail routes PER
-    # NODE exactly as the engine's `sh()` does — the server's own node taps in-process,
-    # any other node taps through its agent over HTTP — and both re-emit the IDENTICAL
-    # r/o/g/h/e protocol, so tap_spawn, server.py's _sse_bytes/_tap_relay and index.html
-    # never learn which backend produced the bytes.
-    br = bridge()
-    if node_ip == br._local_node_ip():
-        return _tap_local(br, node_ip, sess, pol, window, pane, since_seq=max(0, int(since_seq or 0)))
-    return _tap_http(br, node_ip, sess, pol, window, pane, since_seq=max(0, int(since_seq or 0)))
+    except (_TapStop, KeyboardInterrupt):
+        return 0
 
 
 def validate_local_upload_path(dest_dir: str, filename: str = "", *, check_realpath: bool = True) -> str:
@@ -6928,7 +6989,7 @@ def _tap_http(br: Any, node_ip: str, sess: str, pol: dict[str, Any], window: int
     except _socket.timeout:
         _tap_say("e", f"agent 静默超时（{read_timeout:.0f}s 内没有任何帧，含心跳），tap 收了")
         return 0
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, _TapStop):
         _tap_say("e", "收到停手信号（Ctrl-C 或者板子撤了），tap 收了")
         return 0
     except Exception as exc:  # noqa: BLE001 - a mid-stream cut on teardown is normal
@@ -6948,10 +7009,22 @@ def _tap_local(br: Any, node_ip: str, sess: str, pol: dict[str, Any], window: in
     wait = float(pol.get("tap_pull_wait_s", 2.0))
     use_pty = False
     if window is None and pane is None:
-        try:
-            use_pty = bool(br._load_node_runtime().pty_has(sess))
-        except Exception:  # noqa: BLE001
-            use_pty = False
+        # Fast stat check BEFORE importing any PTY/runtime module (avoids cold GPFS import storm on tmux!)
+        base_rt = (os.environ.get("KORE_RUNTIME_DIR") or "").strip() or f"/tmp/kore-{os.getuid()}"
+        sock_candidates = (
+            os.path.join(base_rt, "pty", "daemon.sock"),
+            os.path.join(base_rt, "daemon.sock"),
+        )
+        if any(os.path.exists(p) for p in sock_candidates):
+            try:
+                pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                if pkg_parent not in sys.path:
+                    sys.path.insert(0, pkg_parent)
+                from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
+                ncli = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir(), auto_start=False)
+                use_pty = bool(ncli.info(sess))
+            except Exception:  # noqa: BLE001
+                use_pty = False
     if use_pty:
         pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         if pkg_parent not in sys.path:
@@ -7006,7 +7079,7 @@ def _tap_local(br: Any, node_ip: str, sess: str, pol: dict[str, Any], window: in
             if got.get("dead"):
                 _tap_say("e", str(got["dead"]))
                 return 0
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, _TapStop):
         _tap_say("e", "收到停手信号（Ctrl-C 或者板子撤了），tap 收了")
         return 0
     except Exception as exc:  # noqa: BLE001
@@ -7242,6 +7315,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"ok": False, "refused": str(exc)}, ensure_ascii=False, indent=2),
               file=sys.stderr)
         return 3
+    except (_TapStop, KeyboardInterrupt):
+        return 0
 
 
 if __name__ == "__main__":

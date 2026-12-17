@@ -1,6 +1,6 @@
 // REX-36, REX-37, REX-38, REX-39, REX-40, REX-41:
 // Full TerminalView implementing §6.1 TerminalViewProps & §6.3 CustomEvents:
-// - `visible` >15s auto-unsub & `since_seq` instant wake
+// - `visible` pause/resume flow control (`term_pause`/`term_resume` + `renderingPaused`, zero scrollback wipe)
 // - Non-destructive WaitingCover (scrollback stays 100% scrollable)
 // - TerminalSearchBar (⌘F / kore:term-search-open)
 // - Vim Copy Mode HUD (⇧⌘C / kore:term-copy-mode-toggle)
@@ -25,6 +25,7 @@ import {
 } from '@/lib/term/terminal'
 import type { ActivityRecord } from '@/lib/term/binary-wire'
 import type { CopyModeState } from '@/lib/term/copy-mode'
+import type { TerminalMobileHandle } from '@/lib/term/mobile-display'
 import { initAudioBridge } from '@/lib/term/audio-bridge'
 import { kws } from '@/lib/term/kws'
 import { TOKEN } from '@/lib/api'
@@ -52,6 +53,8 @@ export interface TerminalViewProps {
   focused?: boolean
   visible?: boolean
   mobile?: boolean
+  mobileKeyboardOpen?: boolean
+  onMobileHandle?: (handle: TerminalMobileHandle | null) => void
   reloadKey?: number
   statusBar?: ReactNode
   cwd?: string
@@ -181,6 +184,8 @@ export function TerminalView({
   focused = true,
   visible = true,
   mobile = false,
+  mobileKeyboardOpen,
+  onMobileHandle,
   reloadKey = 0,
   statusBar,
   cwd,
@@ -193,6 +198,8 @@ export function TerminalView({
   focusedRef.current = focused
   const writableRef = useRef(writable)
   writableRef.current = writable
+  const onMobileHandleRef = useRef(onMobileHandle)
+  onMobileHandleRef.current = onMobileHandle
 
   const [status, setStatus] = useState('')
   const [ctrlArmed, setCtrlArmed] = useState(false)
@@ -210,6 +217,8 @@ export function TerminalView({
   const [dragOver, setDragOver] = useState(false)
   const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null)
   const [hasProgramBg, setHasProgramBg] = useState(false)
+  const [pinchZoomFont, setPinchZoomFont] = useState<number | null>(null)
+  const [mobileHandle, setMobileHandle] = useState<TerminalMobileHandle | null>(null)
 
   // Imperative zero-re-render cursor channel for CursorShaderOverlay (REX-40 perf fix!)
   const cursorChannelRef = useRef<CursorMetricChannel | null>(null)
@@ -222,7 +231,9 @@ export function TerminalView({
   onActivityEventRef.current = onActivityEvent
 
   const kbInset = useKeyboardInset()
+  const effectiveMobileKbOpen = mobileKeyboardOpen ?? kbInset > 0
   const sheenTimerRef = useRef<ReturnType<typeof setTimeout> | 0>(0)
+  const pinchBadgeTimerRef = useRef<ReturnType<typeof setTimeout> | 0>(0)
   const dragDepthRef = useRef(0)
 
   // Wire global `kore:notify-sound` Web Audio listener once
@@ -247,13 +258,14 @@ export function TerminalView({
 
     const engine = createKoreTerminal(
       host,
-      { node_ip: nodeIp, name, writable, window: tmuxWindow, pane: tmuxPane },
+      { node_ip: nodeIp, name, writable: writableRef.current, window: tmuxWindow, pane: tmuxPane },
       (msg) => setStatus(formatTermStatus(msg)),
       winId,
       setCtrlArmed,
       () => setReady(true),
       (sel) => setSelectedText(sel.trim()),
       {
+        mobile,
         onWaitingState: setWaiting,
         onQueuedCount: setQueuedChars,
         onCopyModeChange: (st) => setCopyModeState(st.active ? st : null),
@@ -269,6 +281,20 @@ export function TerminalView({
           cursorChannelRef.current?.push(metric)
         },
         onSearchResults: setSearchMatch,
+        onPinchZoomBadge: (fontPx) => {
+          if (pinchBadgeTimerRef.current) {
+            clearTimeout(pinchBadgeTimerRef.current)
+            pinchBadgeTimerRef.current = 0
+          }
+          if (fontPx !== null) {
+            setPinchZoomFont(fontPx)
+          } else {
+            pinchBadgeTimerRef.current = setTimeout(() => {
+              pinchBadgeTimerRef.current = 0
+              setPinchZoomFont(null)
+            }, 650)
+          }
+        },
         onCopySheen: (rect) => {
           setSheenRect(rect)
           if (sheenTimerRef.current) clearTimeout(sheenTimerRef.current)
@@ -281,10 +307,14 @@ export function TerminalView({
     )
     engineRef.current = engine
     engine.setVisible(visible)
-    if (focused) engine.focus(!mobile)
+    const handle = engine.getMobileHandle()
+    handle.setKeyboardOpen(effectiveMobileKbOpen)
+    setMobileHandle(handle)
+    onMobileHandleRef.current?.(handle)
+    if (focusedRef.current) engine.focus(!mobile)
     else engine.blur()
 
-    // REX-37: 0-RTT immediate local reflow on ResizeObserver (debounced only for remote resize)
+    // Fit container dimensions cleanly on ResizeObserver (remote resize is debounced inside terminal.ts)
     let rafFit = 0
     const ro = new ResizeObserver(() => {
       if (rafFit) cancelAnimationFrame(rafFit)
@@ -301,14 +331,30 @@ export function TerminalView({
         clearTimeout(sheenTimerRef.current)
         sheenTimerRef.current = 0
       }
+      if (pinchBadgeTimerRef.current) {
+        clearTimeout(pinchBadgeTimerRef.current)
+        pinchBadgeTimerRef.current = 0
+      }
       ro.disconnect()
+      setMobileHandle(null)
+      onMobileHandleRef.current?.(null)
       onProgramBgChangeRef.current?.(null)
       cursorChannelRef.current?.push(null)
       engine.dispose()
       engineRef.current = null
     }
+    // `writable` is synced imperatively via `engine.setWritable(writable)` below so transient
+    // roster flickers NEVER destroy & recreate the live KoreTerminal instance!
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [nodeIp, name, writable, winId, tmuxWindow, tmuxPane, reloadKey])
+  }, [nodeIp, name, winId, tmuxWindow, tmuxPane, reloadKey])
+
+  useEffect(() => {
+    engineRef.current?.setWritable(writable)
+  }, [writable])
+
+  useEffect(() => {
+    engineRef.current?.getMobileHandle().setKeyboardOpen(effectiveMobileKbOpen)
+  }, [effectiveMobileKbOpen])
 
   useEffect(() => {
     const e = engineRef.current
@@ -534,8 +580,21 @@ export function TerminalView({
         <div
           ref={hostRef}
           data-ready={ready ? 'true' : 'false'}
-          className="tw-host absolute inset-0 overflow-hidden [&.scroll]:overflow-auto [&:not([data-ready='true'])_.xterm-cursor-layer]:opacity-0 [&_.xterm]:!bg-transparent [&_.xterm]:px-2.5 [&_.xterm]:pt-1.5 [&_.xterm-viewport]:!bg-transparent"
+          className={cn(
+            "tw-host absolute inset-0 overflow-hidden [&.scroll]:overflow-auto [&:not([data-ready='true'])_.xterm-cursor-layer]:opacity-0 [&[data-custom-cursor='true']_.xterm-cursor-layer]:opacity-0 [&_.xterm]:!bg-transparent [&_.xterm-viewport]:!bg-transparent",
+            mobile ? '[&_.xterm]:px-1 [&_.xterm]:pt-0.5' : '[&_.xterm]:px-2.5 [&_.xterm]:pt-1.5',
+          )}
         />
+
+        {/* 2-finger Pinch-to-Zoom live font size badge */}
+        {pinchZoomFont !== null && (
+          <div
+            aria-live="polite"
+            className="border-border/80 bg-popover/90 text-foreground pointer-events-none absolute top-3 left-1/2 z-[6] -translate-x-1/2 rounded-full border px-3 py-1 font-mono text-[12px] font-medium shadow-md backdrop-blur-md"
+          >
+            {pinchZoomFont}px
+          </div>
+        )}
 
         {/* REX-40: Imperative Zero-Re-Render Cursor Overlay & Trail Shaders */}
         <CursorShaderOverlay channel={cursorChannelRef.current} />
@@ -854,16 +913,20 @@ export function TerminalView({
 
       {/* Status bar sits ABOVE the mobile key row (which floats on top of the soft keyboard) */}
       {statusBar}
-      {mobile && writable && (
+      {mobile && writable && !onMobileHandle && (
         <MobileInput
           send={(d) => engineRef.current?.send(d)}
           setCtrl={(on) => engineRef.current?.setCtrl(on)}
           ctrlArmed={ctrlArmed}
-          keyboardUp={kbInset > 0}
+          keyboardUp={effectiveMobileKbOpen}
           compose={compose}
           onComposeChange={setCompose}
           onUploadFiles={(files) => uploadFiles(files, false)}
           getAudioSubId={getAudioSubId}
+          mobileHandle={mobileHandle}
+          winId={winId}
+          nodeIp={nodeIp}
+          name={name}
         />
       )}
     </div>

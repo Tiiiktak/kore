@@ -11,7 +11,7 @@ from typing import Any
 
 PROTOCOL_VERSION = 3
 SUPPORTED_PROTOCOL_VERSIONS: tuple[int, ...] = (2, 3)
-API_REVISION = 41
+API_REVISION = 42
 BINARY_WIRE_VERSION = 1
 
 BINARY_FRAME_TYPES: dict[str, int] = {
@@ -92,6 +92,21 @@ RESPONSE_CAPABILITIES: tuple[str, ...] = (
     "not_resumable",
 )
 
+BINDING_CONFIDENCES: tuple[str, ...] = (
+    "hook",
+    "fd",
+    "cmdline",
+    "correlated",
+    "none",
+)
+
+TITLE_SOURCES: tuple[str, ...] = (
+    "user",
+    "llm",
+    "first_prompt",
+    "cwd",
+)
+
 COMMAND_TYPES: tuple[str, ...] = (
     "chat.send",
     "chat.cancel",
@@ -151,6 +166,9 @@ CONTROL_FRAME_TYPES: tuple[str, ...] = (
     "ui_prompt_resolved",
     "layout_sync",
     "open_url",
+    # v42 frames (credit/pause flow control without subscription teardown)
+    "term_pause",
+    "term_resume",
 )
 
 
@@ -410,6 +428,17 @@ class SessionProjection:
     event_count: int = 0
     updated_at: float = 0.0
     meta: dict[str, Any] = field(default_factory=dict)
+    # v42 unified live terminal introspection, session binding & title fields
+    live_cwd: str = ""
+    detected_provider: str = ""
+    fg_process: str = ""
+    fg_pid: int | None = None
+    bound_session_id: str = ""
+    bound_transcript_path: str = ""
+    binding_confidence: str = "none"
+    first_prompt: str = ""
+    generated_title: str = ""
+    title_source: str = "cwd"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -644,6 +673,10 @@ export type PermissionDecision = {_ts_union(PERMISSION_DECISIONS)}
 
 export type ResponseCapability = {_ts_union(RESPONSE_CAPABILITIES)}
 
+export type BindingConfidence = {_ts_union(BINDING_CONFIDENCES)}
+
+export type TitleSource = {_ts_union(TITLE_SOURCES)}
+
 export type CommandType = {_ts_union(COMMAND_TYPES)}
 
 export type CommandStatus = {_ts_union(COMMAND_STATUSES)}
@@ -709,7 +742,20 @@ export interface CommandReceipt {{
   idempotent_hit?: boolean
 }}
 
-export interface SessionProjection {{
+export interface SessionMetadata {{
+  live_cwd?: string
+  detected_provider?: string
+  fg_process?: string
+  fg_pid?: number | null
+  bound_session_id?: string
+  bound_transcript_path?: string
+  binding_confidence?: BindingConfidence
+  first_prompt?: string
+  generated_title?: string
+  title_source?: TitleSource
+}}
+
+export interface SessionProjection extends SessionMetadata {{
   session_key: string
   node_ip: string
   name: string
@@ -951,6 +997,18 @@ export interface WsCapabilitiesFrame {{
   t: 'capabilities'
   seq: number
   manifest: CapabilitiesManifest
+}}
+
+export interface WsTermPauseFrame {{
+  t: 'term_pause'
+  id: string
+  sub_num?: number
+}}
+
+export interface WsTermResumeFrame {{
+  t: 'term_resume'
+  id: string
+  sub_num?: number
 }}
 
 export type ControlServerFrame =

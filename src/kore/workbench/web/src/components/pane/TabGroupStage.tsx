@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useIsMobile } from '@/hooks/useIsMobile'
-import { useKeyboardInset } from '@/hooks/useKeyboardInset'
+import { useVisualViewport } from '@/hooks/useVisualViewport'
 import { emptyLabels } from '@/lib/kore'
 import {
   KORE_SESSION_MIME,
@@ -158,7 +158,8 @@ export function TabGroupStage({
     chromeVisible ?? (state.chromeVisibility === 'always' && state.leftOpen)
   const { roster } = useRosterCtx()
   const mobile = useIsMobile()
-  const kbInset = useKeyboardInset()
+  const { keyboardOpen: mobileKbOpen } = useVisualViewport()
+  const mobileChatDefaultedRef = useRef<Set<string>>(new Set())
 
   const stageRef = useRef<HTMLDivElement>(null)
   const [box, setBox] = useState({ w: 0, h: 0 })
@@ -276,7 +277,7 @@ export function TabGroupStage({
             : isTerminalOnly
               ? 'terminal'
               : (getSessionPref(prefKey).view ??
-                  getLastSessionView() ??
+                  (mobile ? 'chat' : getLastSessionView()) ??
                   payload.preferredKind ??
                   'terminal')
 
@@ -325,25 +326,51 @@ export function TabGroupStage({
         }
       }
     },
-    [draggingTab],
+    [draggingTab, mobile],
   )
 
   const groupIds = listGroupIds(state.root)
   const groupCount = groupIds.length
   const zoomedId = paneStore.zoomedGroupId()
+  const activeMobileGid = state.groups[state.focusedGroupId] ? state.focusedGroupId : groupIds[0]
+  const activeMobileGroup = activeMobileGid ? state.groups[activeMobileGid] : null
+  const activeMobileTab = activeMobileGroup?.activeTabId
+    ? state.tabs[activeMobileGroup.activeTabId] ?? null
+    : null
+
+  // Chat-First Mobile Default: on narrow mobile screens, default chat-capable / bound Agent
+  // sessions to Chat view (with 1-tap [对话 | 终端] Terminal Peek in the header), while keeping
+  // pure shell sessions and user-pinned terminal sessions in Terminal view.
+  useEffect(() => {
+    if (!mobile || !activeMobileTab || activeMobileTab.kind !== 'terminal') return
+    const prefKey = sessionPrefKey(activeMobileTab.node_ip, activeMobileTab.name)
+    if (getSessionPref(prefKey).view || mobileChatDefaultedRef.current.has(prefKey)) return
+    const liveSession = roster?.sessions?.find(
+      (s) => s.node_ip === activeMobileTab.node_ip && s.name === activeMobileTab.name,
+    )
+    const provider = liveSession?.provider || activeMobileTab.provider
+    if (isTerminalOnlyProvider(provider)) return
+    const isChatCapable = Boolean(
+      liveSession &&
+        (liveSession.chat_capable ||
+          liveSession.bound_session_id ||
+          liveSession.has_transcript ||
+          liveSession.runtime === 'structured'),
+    )
+    if (!isChatCapable) return
+    mobileChatDefaultedRef.current.add(prefKey)
+    paneStore.setTabMode(activeMobileTab.id, 'chat')
+  }, [mobile, activeMobileTab, roster])
 
   if (mobile) {
-    const activeGid = state.groups[state.focusedGroupId] ? state.focusedGroupId : groupIds[0]
-    const activeGroup = activeGid ? state.groups[activeGid] : null
+    const activeGid = activeMobileGid
+    const activeGroup = activeMobileGroup
     const prefix = roster?.prefix || 'kore-'
     const labels = roster?.labels || emptyLabels
 
     return (
-      <div
-        className="bg-[var(--app-canvas)] absolute inset-0 flex flex-col"
-        style={{ bottom: kbInset }}
-      >
-        <div ref={stageRef} className="relative min-h-0 flex-1">
+      <div className="bg-[var(--app-canvas)] absolute inset-0 flex flex-col overflow-hidden">
+        <div ref={stageRef} className="relative min-h-0 flex-1 overflow-hidden">
           {activeGroup && box.w > 0 && box.h > 0 && (
             <TabGroupPanel
               key={activeGroup.id}
@@ -362,7 +389,10 @@ export function TabGroupStage({
         </div>
         {groupCount > 1 && (
           <div
-            className="bg-card border-border/70 flex min-h-[44px] shrink-0 items-center gap-1.5 overflow-x-auto border-t px-2 pt-1 pb-[max(4px,env(safe-area-inset-bottom,0px))] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+            className="kore-mobile-glass border-border/70 flex min-h-[44px] shrink-0 items-center gap-1.5 overflow-x-auto border-t px-2 pt-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden dark:border-white/[0.08]"
+            style={{
+              paddingBottom: mobileKbOpen ? '4px' : 'max(6px, env(safe-area-inset-bottom, 0px))',
+            }}
           >
             {groupIds.map((gid, i) => {
               const g = state.groups[gid]

@@ -1,8 +1,8 @@
 // REX-40: Zero-re-render imperative Canvas2D cursor overlay + trail shaders
 // Modes: off | warp | sweep | comet | blaze | gradient
 // - Subscribes imperatively via CursorMetricChannel (ZERO React re-renders of TerminalView!)
-// - Renders persistent crisp custom cursor whenever cursorThickness !== 2 || cursorRounded
-//   even when cursorShader === 'off' and when idle (stops rAF at 0% CPU once settled!)
+// - Strictly honors DECTCEM (`cursorVisible`) so hidden-cursor TUIs NEVER show a phantom cursor
+// - Suppresses native xterm cursor cleanly whenever custom persistent cursor is active (zero double-cursor!)
 // - Computes true 2D convex hull for warp/sweep ribbons (zero leftward bowtie inversion)
 // - Live matchMedia('(prefers-reduced-motion: reduce)') listener disables trails immediately
 import { useEffect, useRef } from 'react'
@@ -93,12 +93,24 @@ export function CursorShaderOverlay({ channel, cursor, mode }: CursorShaderOverl
       ctx?.clearRect(0, 0, c.width, c.height)
     }
 
+    const syncNativeCursorSuppression = (suppress: boolean) => {
+      const parent = canvasRef.current?.parentElement
+      if (!parent) return
+      const host = parent.querySelector('.tw-host') as HTMLElement | null
+      if (host) {
+        host.dataset.customCursor = suppress ? 'true' : 'false'
+      }
+    }
+
     const drawFrame = (now: number, immediate = false) => {
       rafRef.current = 0
       const canvas = canvasRef.current
       const target = targetRef.current
       if (!canvas) return
-      if (!target || !target.visible) {
+      const hasCustomCursor = Boolean(target && (target.thickness !== 2 || target.rounded))
+      syncNativeCursorSuppression(hasCustomCursor)
+
+      if (!target || !target.visible || target.cursorVisible === false) {
         trailRef.current = []
         clearCanvas()
         return
@@ -106,7 +118,6 @@ export function CursorShaderOverlay({ channel, cursor, mode }: CursorShaderOverl
 
       const activeMode = modeOverrideRef.current ?? target.shader ?? cursorShaderGet()
       const trailEnabled = activeMode !== 'off' && !reducedRef.current
-      const hasCustomCursor = target.thickness !== 2 || target.rounded
 
       if (!trailEnabled && !hasCustomCursor) {
         trailRef.current = []
@@ -260,7 +271,10 @@ export function CursorShaderOverlay({ channel, cursor, mode }: CursorShaderOverl
       const prev = targetRef.current
       targetRef.current = next
 
-      if (!next || !next.visible) {
+      const hasCustomCursor = Boolean(next && (next.thickness !== 2 || next.rounded))
+      syncNativeCursorSuppression(hasCustomCursor)
+
+      if (!next || !next.visible || next.cursorVisible === false) {
         trailRef.current = []
         if (rafRef.current) {
           cancelAnimationFrame(rafRef.current)
@@ -272,7 +286,6 @@ export function CursorShaderOverlay({ channel, cursor, mode }: CursorShaderOverl
 
       const activeMode = modeOverrideRef.current ?? next.shader ?? cursorShaderGet()
       const trailEnabled = activeMode !== 'off' && !reducedRef.current
-      const hasCustomCursor = next.thickness !== 2 || next.rounded
 
       if (!trailEnabled && !hasCustomCursor) {
         trailRef.current = []
@@ -332,7 +345,6 @@ export function CursorShaderOverlay({ channel, cursor, mode }: CursorShaderOverl
         }
         trailRef.current = []
         currentRef.current = null
-        targetRef.current = null
         const c = canvasRef.current
         if (c) {
           const dpr = Math.min(window.devicePixelRatio || 1, 3)
@@ -344,6 +356,13 @@ export function CursorShaderOverlay({ channel, cursor, mode }: CursorShaderOverl
           } else {
             clearCanvas()
           }
+        }
+        const latest = channel?.getLatest() ?? targetRef.current
+        if (latest && latest.visible && latest.cursorVisible !== false) {
+          targetRef.current = latest
+          rafRef.current = requestAnimationFrame((ts) => drawFrame(ts, true))
+        } else {
+          targetRef.current = null
         }
       })
       ro.observe(parentEl)
@@ -369,6 +388,7 @@ export function CursorShaderOverlay({ channel, cursor, mode }: CursorShaderOverl
     }
 
     return () => {
+      syncNativeCursorSuppression(false)
       unsubChannel?.()
       ro?.disconnect()
       mq?.removeEventListener('change', onMqChange)

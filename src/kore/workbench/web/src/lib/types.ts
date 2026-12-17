@@ -3,6 +3,9 @@
 export type SessionState = 'busy' | 'waiting' | 'idle' | 'tmux_only' | 'dead' | string
 export type Provider = 'claude' | 'agy' | 'codex' | 'acp' | 'shell'
 
+export type BindingConfidence = 'hook' | 'fd' | 'cmdline' | 'correlated' | 'none'
+export type TitleSource = 'user' | 'llm' | 'first_prompt' | 'cwd'
+
 export interface Session {
   name: string
   node_ip: string
@@ -18,12 +21,24 @@ export interface Session {
   role?: string
   cwd?: string // create-time value from the registry (often stale); prefer live_cwd
   summary?: string
-  // live tmux facts (active pane of the active window), surfaced on the overview cards
+  // live tmux / native-pty introspection facts (Contract v42)
   windows?: number // number of tmux windows in the session
   panes?: number // number of panes in the active window
   command?: string // active pane's current command (e.g. "claude", "vim")
   title?: string // active pane title
-  live_cwd?: string // active pane's current directory (fresh, unlike cwd)
+  live_cwd?: string // active pane/PTY current directory (fresh, unlike cwd)
+  detected_provider?: Provider | string // live detected AI agent provider or "shell"
+  fg_process?: string // live foreground executable basename (e.g. "claude", "nvim", "zsh")
+  fg_pid?: number | null // live foreground PID
+  bound_session_id?: string // exact bound agent conversation/session ID
+  bound_transcript_path?: string // validated on-node transcript path
+  binding_confidence?: BindingConfidence | string
+  binding_source?: string
+  binding_verified?: boolean
+  first_prompt?: string // clean truncated first user utterance sent to the bound agent
+  generated_title?: string // LLM or provider-native generated display title
+  title_source?: TitleSource | string
+  entity_id?: string
   // multi-agent / structured chat metadata
   provider?: Provider | string
   runtime?: 'tmux' | 'structured' | 'native-pty' | string

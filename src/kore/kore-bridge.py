@@ -1151,6 +1151,22 @@ def _stamp_session_entity(row: dict[str, Any], node_ip: str, full_name: str, run
         row.setdefault("block_type", bt)
 
 
+def _load_session_binder_mod():
+    pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if pkg_parent not in sys.path:
+        sys.path.insert(0, pkg_parent)
+    from kore.providers import session_binder as sb_mod  # noqa: PLC0415
+    return sb_mod
+
+
+def _load_provider_registry():
+    pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if pkg_parent not in sys.path:
+        sys.path.insert(0, pkg_parent)
+    from kore.providers.drivers import get_default_registry  # noqa: PLC0415
+    return get_default_registry()
+
+
 def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str, Any]:
     targets = [validate_ip(node_ip)] if node_ip else None
     if targets is None:
@@ -1161,6 +1177,15 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
     reg = load_registry()
     sessions: list[dict[str, Any]] = []
     unreachable: list[str] = []
+
+    try:
+        sb_mod = _load_session_binder_mod()
+    except Exception:  # noqa: BLE001
+        sb_mod = None
+    try:
+        prov_reg = _load_provider_registry()
+    except Exception:  # noqa: BLE001
+        prov_reg = None
 
     # One formatted list-sessions per node yields names AND the active-pane facts we surface on
     # the cards (window/pane counts, current command, live cwd, pane_id, pane_pid, pane title)
@@ -1176,28 +1201,12 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
             unreachable.append(ip)
             log(f"list: {ip} unreachable: {exc!r}")
             continue
+        is_local_ip = ip == _local_node_ip()
         if "NONE" not in r["stdout"]:
             facts = jm.get(ip, {})
             states = node_hook_states(ip)   # one round-trip; hook records for all this node's sessions
             raw_lines = [ln for ln in r["stdout"].strip().splitlines() if ln.strip()]
-            live_sess_names = {ln.split("\t", 1)[0].strip() for ln in raw_lines if ln.split("\t", 1)[0].strip()}
-            is_local_ip = ip == _local_node_ip()
-            chat_binding = None
-            local_proc_children = None
-            local_state_dir = ""
-            try:
-                chat_binding = _load_chat_binding()
-            except Exception:  # noqa: BLE001
-                chat_binding = None
-            if is_local_ip and chat_binding is not None:
-                try:
-                    local_proc_children = chat_binding.scan_proc_children()
-                    local_state_dir = os.path.join(
-                        os.environ.get("KORE_RUNTIME_DIR") or os.path.join(tempfile.gettempdir(), f"kore-{os.getuid()}"),
-                        "agent-state",
-                    )
-                except Exception:  # noqa: BLE001
-                    local_proc_children = None
+            parsed_tmux: list[dict[str, Any]] = []
             for line in raw_lines:
                 parts = line.split("\t")
                 name = parts[0].strip()
@@ -1216,9 +1225,9 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
                     pane_pid = 0
                     title = "\t".join(parts[5:]) if len(parts) > 5 else ""
 
-                pane = ""
+                pane_cap = ""
                 try:
-                    pane = capture(ip, name, 40)
+                    pane_cap = capture(ip, name, 40)
                 except Exception:  # noqa: BLE001
                     pass
                 reg_rec = reg.get(name) or {}
@@ -1235,39 +1244,163 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
                             rec = panes_map[pane_id]
                         else:
                             rec = base_rec
+                parsed_tmux.append({
+                    "name": name,
+                    "windows": windows,
+                    "panes": panes,
+                    "command": command,
+                    "live_cwd": live_cwd,
+                    "pane_id": pane_id,
+                    "pane_pid": pane_pid,
+                    "title": title,
+                    "pane_cap": pane_cap,
+                    "reg_rec": reg_rec,
+                    "rec": rec,
+                })
 
-                resolved_sid = ""
-                resolved_pane_id = pane_id
-                if is_local_ip and chat_binding is not None:
-                    snap = (
-                        chat_binding.build_pane_snapshot(
-                            name,
-                            pane_id,
-                            pane_pid,
-                            command,
-                            live_cwd,
-                            title,
-                            children_map=local_proc_children,
+            chat_binding = None
+            try:
+                chat_binding = _load_chat_binding()
+            except Exception:  # noqa: BLE001
+                chat_binding = None
+
+            # Run ONE batch SessionBinder pass across all tmux panes on the node (local OR remote!).
+            bound_by_name: dict[str, dict[str, Any]] = {}
+            if is_local_ip and sb_mod is not None and chat_binding is not None:
+                try:
+                    local_proc_children = chat_binding.scan_proc_children()
+                    from kore.providers.base import (  # noqa: PLC0415
+                        TerminalProcessSnapshot,
+                        normalize_fg_process,
+                        read_pid_start_ticks,
+                        read_proc_boot_time,
+                        read_proc_start_epoch,
+                    )
+                    btime = read_proc_boot_time()
+                    snaps: list[TerminalProcessSnapshot] = []
+                    hooks_batch: dict[str, dict[str, Any]] = {}
+                    screens_batch: dict[str, str] = {}
+                    for item in parsed_tmux:
+                        nm = item["name"]
+                        ppid = item["pane_pid"]
+                        desc_pids, desc_cmds = (
+                            chat_binding.collect_descendant_processes(
+                                ppid, children_map=local_proc_children
+                            )
+                            if ppid > 0
+                            else ((), {})
                         )
-                        if (pane_pid > 0 or pane_id)
-                        else None
+                        ticks_map: dict[int, int] = {}
+                        epoch_map: dict[int, float] = {}
+                        for dpid in desc_pids:
+                            t = read_pid_start_ticks(dpid)
+                            if t > 0:
+                                ticks_map[dpid] = t
+                                if btime > 0.0:
+                                    ep = read_proc_start_epoch(dpid, btime=btime)
+                                    if ep > 0.0:
+                                        epoch_map[dpid] = ep
+                        fg_pid = desc_pids[-1] if desc_pids else ppid
+                        fg_proc = (
+                            normalize_fg_process(desc_cmds.get(fg_pid), item["command"])
+                            if fg_pid in desc_cmds
+                            else normalize_fg_process([item["command"]], item["command"])
+                        )
+                        ekey = f"tmux:{nm}"
+                        snaps.append(
+                            TerminalProcessSnapshot(
+                                session=nm,
+                                runtime="tmux",
+                                entity_id=ekey,
+                                root_pid=ppid,
+                                fg_pid=fg_pid,
+                                fg_process=fg_proc,
+                                live_cwd=item["live_cwd"],
+                                pane_id=item["pane_id"],
+                                title=item["title"],
+                                command=item["command"],
+                                descendant_pids=desc_pids,
+                                descendant_commands=desc_cmds,
+                                descendant_start_ticks=ticks_map,
+                                descendant_start_epoch=epoch_map,
+                            )
+                        )
+                        if isinstance(item["rec"], dict):
+                            hooks_batch[ekey] = item["rec"]
+                            hooks_batch[nm] = item["rec"]
+                        if item["pane_cap"]:
+                            screens_batch[ekey] = item["pane_cap"]
+                            screens_batch[nm] = item["pane_cap"]
+                    binder = sb_mod.get_node_session_binder()
+                    resolved_batch = binder.resolve_batch(
+                        snaps,
+                        hooks=hooks_batch,
+                        screen_texts=screens_batch,
                     )
-                    bound = chat_binding.resolve_pane_binding(
-                        name,
-                        pane=pane_id,
-                        snapshot=snap,
-                        hook_meta=rec,
-                        agent_state_dir=local_state_dir,
-                        screen_text=pane,
-                        live_sessions=live_sess_names,
-                        provider_hint=str(reg_rec.get("provider") or ""),
-                        cwd_hint=str(reg_rec.get("cwd") or ""),
+                    for binfo in resolved_batch.values():
+                        bound_by_name[binfo.session] = {
+                            "detected_provider": binfo.detected_provider,
+                            "fg_process": binfo.fg_process,
+                            "fg_pid": binfo.fg_pid or None,
+                            "bound_session_id": binfo.bound_session_id,
+                            "bound_transcript_path": binfo.bound_transcript_path,
+                            "binding_confidence": binfo.binding_confidence,
+                            "binding_source": binfo.binding_source,
+                            "binding_verified": binfo.binding_verified,
+                            "first_prompt": binfo.first_prompt,
+                            "generated_title": binfo.generated_title,
+                            "title_source": binfo.title_source,
+                            "has_transcript": binfo.has_transcript,
+                            "chat_capable": binfo.chat_capable,
+                            "pane_id": binfo.pane_id,
+                            "live_cwd": binfo.live_cwd,
+                        }
+                except Exception:  # noqa: BLE001
+                    bound_by_name = {}
+            elif not is_local_ip:
+                try:
+                    remote_bound = node_runtime_call(
+                        ip,
+                        "list_bound_terminals",
+                        {"include_tmux": True, "include_pty": False, "prefix": TMUX_PREFIX},
+                        timeout=8,
                     )
-                    detected_provider = bound.provider
-                    has_transcript = bool(bound.transcript_path)
-                    resolved_sid = bound.provider_session_id
-                    resolved_pane_id = bound.pane_id or pane_id
+                    if isinstance(remote_bound, dict) and remote_bound.get("ok") and isinstance(remote_bound.get("tmux"), dict):
+                        bound_by_name = remote_bound["tmux"]
+                except Exception:  # noqa: BLE001 - older client agents without list_bound_terminals
+                    bound_by_name = {}
+
+            for item in parsed_tmux:
+                name = item["name"]
+                windows = item["windows"]
+                panes = item["panes"]
+                command = item["command"]
+                live_cwd = item["live_cwd"]
+                pane_id = item["pane_id"]
+                pane_pid = item["pane_pid"]
+                title = item["title"]
+                pane = item["pane_cap"]
+                reg_rec = item["reg_rec"]
+                rec = item["rec"]
+
+                b = bound_by_name.get(name)
+                if isinstance(b, dict):
+                    detected_provider = str(b.get("detected_provider") or "shell")
+                    has_transcript = bool(b.get("has_transcript"))
+                    resolved_sid = str(b.get("bound_session_id") or "")
+                    resolved_tpath = str(b.get("bound_transcript_path") or "")
+                    resolved_pane_id = str(b.get("pane_id") or pane_id)
+                    binding_confidence = str(b.get("binding_confidence") or "none")
+                    binding_source = str(b.get("binding_source") or "unbound")
+                    binding_verified = bool(b.get("binding_verified", False))
+                    fg_process = str(b.get("fg_process") or os.path.basename(command.strip()).lstrip("-").lower() or detected_provider)
+                    fg_pid = b.get("fg_pid")
+                    first_prompt = str(b.get("first_prompt") or "")
+                    generated_title = str(b.get("generated_title") or "")
+                    title_source = str(b.get("title_source") or "cwd")
+                    eff_live_cwd = str(b.get("live_cwd") or live_cwd)
                 else:
+                    # Graceful fallback when remote client predates `list_bound_terminals`.
                     hook_tpath = str(rec.get("transcript_path") or "") if isinstance(rec, dict) else ""
                     hook_tpath_low = hook_tpath.replace("\\", "/").lower()
                     hook_state = str(rec.get("state") or "").lower() if isinstance(rec, dict) else ""
@@ -1286,47 +1419,63 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
                             else ""
                         )
                     )
-                    cmd_base = os.path.basename(command.strip()).lower()
-                    cmd_low = f"{command} {title}".lower()
-                    if re.match(r"^-?(bash|zsh|sh|fish|dash)$", cmd_base):
+                    cmd_base = os.path.basename(command.strip()).lstrip("-").lower()
+                    fg_process = cmd_base or "shell"
+                    fg_pid = pane_pid or None
+                    eff_live_cwd = live_cwd
+                    resolved_pane_id = pane_id
+                    if re.match(r"^(bash|zsh|sh|fish|dash)$", cmd_base):
                         detected_provider = "shell"
                         has_transcript = False
                         resolved_sid = ""
-                    elif cmd_base in ("agy", "antigravity", "antigravity-cli"):
-                        detected_provider = "agy"
-                        if hook_ok and hook_prov == "agy" and hook_tpath:
-                            has_transcript = True
-                            resolved_sid = (
-                                chat_binding.extract_agy_conversation_id(hook_tpath)
-                                if chat_binding is not None
-                                else ""
-                            )
-                        else:
-                            has_transcript = False
-                            resolved_sid = ""
+                        resolved_tpath = ""
+                        binding_confidence = "none"
+                        binding_source = "proc_shell"
+                        binding_verified = True
                     else:
-                        if hook_ok and hook_prov == "agy":
-                            detected_provider = "agy"
+                        cmd_det = (
+                            prov_reg.detect_from_command(command)
+                            if prov_reg is not None
+                            else "shell"
+                        )
+                        if cmd_det != "shell":
+                            detected_provider = cmd_det
+                        elif hook_ok and hook_prov:
+                            detected_provider = hook_prov
                         else:
                             detected_provider = (
-                                (hook_prov if hook_ok else "")
-                                or str(reg_rec.get("provider") or "")
-                                or ("agy" if "agy" in cmd_low or "antigravity" in cmd_low
-                                    else "codex" if ("codex" in cmd_low or "ducx" in cmd_low)
-                                    else "claude" if "claude" in cmd_low
-                                    else "shell")
+                                str(reg_rec.get("provider") or "")
+                                or (prov_reg.detect_from_command(title) if prov_reg is not None else "shell")
+                                or "shell"
                             )
                         if hook_ok and (not hook_prov or hook_prov == detected_provider) and hook_tpath:
                             has_transcript = True
+                            resolved_tpath = hook_tpath
                             if detected_provider == "agy" and chat_binding is not None:
                                 resolved_sid = chat_binding.extract_agy_conversation_id(hook_tpath)
                             else:
                                 resolved_sid = str(rec.get("provider_session_id") or "")
+                            binding_confidence = "hook"
+                            binding_source = "hook_pane"
+                            binding_verified = True
                         else:
                             has_transcript = False
                             resolved_sid = ""
+                            resolved_tpath = ""
+                            binding_confidence = "none"
+                            binding_source = "proc_shell" if detected_provider == "shell" else "unbound"
+                            binding_verified = detected_provider == "shell"
                     if not resolved_pane_id and hook_ok and hook_pane:
                         resolved_pane_id = hook_pane
+                    first_prompt = ""
+                    if sb_mod is not None:
+                        generated_title, title_source = sb_mod.resolve_display_title(
+                            cwd=eff_live_cwd or str(reg_rec.get("cwd") or ""),
+                            session_name=name,
+                        )
+                    else:
+                        generated_title = os.path.basename((eff_live_cwd or "").rstrip("/")) or name
+                        title_source = "cwd"
 
                 entry = {
                     "name": name,
@@ -1340,9 +1489,20 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
                     "windows": windows,
                     "panes": panes,
                     "command": command,
-                    "live_cwd": live_cwd,
+                    "live_cwd": eff_live_cwd,
                     "title": title,
                     "provider": detected_provider,
+                    "detected_provider": detected_provider,
+                    "fg_process": fg_process,
+                    "fg_pid": fg_pid,
+                    "bound_session_id": resolved_sid,
+                    "bound_transcript_path": resolved_tpath,
+                    "binding_confidence": binding_confidence,
+                    "binding_source": binding_source,
+                    "binding_verified": binding_verified,
+                    "first_prompt": first_prompt,
+                    "generated_title": generated_title,
+                    "title_source": title_source,
                     "runtime": "tmux",
                     "default_view": str(reg_rec.get("default_view") or "terminal"),
                     "has_transcript": has_transcript,
@@ -1382,6 +1542,19 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
                     continue
                 seen_names.add(full)
                 reg_rec = reg.get(full) or {}
+                s_prov = str(sr.get("detected_provider") or sr.get("provider") or "agy")
+                s_sid = str(sr.get("bound_session_id") or sr.get("provider_session_id") or "")
+                s_cwd = str(sr.get("live_cwd") or sr.get("cwd") or reg_rec.get("cwd") or "")
+                s_fp = str(sr.get("first_prompt") or "")
+                s_gen_title = str(sr.get("generated_title") or "")
+                s_title_src = str(sr.get("title_source") or "cwd")
+                if not s_gen_title and sb_mod is not None:
+                    s_gen_title, s_title_src = sb_mod.resolve_display_title(
+                        native_title=str(sr.get("title") or ""),
+                        first_prompt=s_fp,
+                        cwd=s_cwd,
+                        session_name=full,
+                    )
                 s_row: dict[str, Any] = {
                     "name": full,
                     "node_ip": ip,
@@ -1392,13 +1565,24 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
                     "state": str(sr.get("state") or "idle"),
                     "windows": 1,
                     "panes": 1,
-                    "command": f"{sr.get('provider', 'agy')} (structured)",
-                    "live_cwd": str(sr.get("cwd") or ""),
-                    "title": f"{sr.get('provider', 'agy')} chat",
-                    "provider": str(sr.get("provider") or "agy"),
+                    "command": f"{s_prov} (structured)",
+                    "live_cwd": s_cwd,
+                    "title": str(sr.get("title") or s_gen_title or f"{s_prov} chat"),
+                    "provider": s_prov,
+                    "detected_provider": s_prov,
+                    "fg_process": str(sr.get("fg_process") or s_prov),
+                    "fg_pid": sr.get("fg_pid"),
                     "runtime": "structured",
                     "default_view": "chat",
-                    "provider_session_id": str(sr.get("provider_session_id") or ""),
+                    "provider_session_id": s_sid,
+                    "bound_session_id": s_sid,
+                    "bound_transcript_path": str(sr.get("bound_transcript_path") or ""),
+                    "binding_confidence": str(sr.get("binding_confidence") or "hook"),
+                    "binding_source": str(sr.get("binding_source") or "structured"),
+                    "binding_verified": bool(sr.get("binding_verified", True)),
+                    "first_prompt": s_fp,
+                    "generated_title": s_gen_title,
+                    "title_source": s_title_src,
                     "has_transcript": True,
                     "chat_capable": True,
                 }
@@ -1419,10 +1603,49 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
                     continue
                 seen_names.add(full)
                 reg_rec = reg.get(full) or {}
-                prov = str(pr.get("provider") or reg_rec.get("provider") or "shell")
+                detected_prov = str(
+                    pr.get("detected_provider") or pr.get("provider") or reg_rec.get("provider") or "shell"
+                )
+                fg_proc = str(pr.get("fg_process") or detected_prov)
+                fg_pid = pr.get("fg_pid")
                 pstatus = str(pr.get("status") or "running")
                 is_ephemeral = bool(pr.get("ephemeral", False))
-                resolved_cwd = str(pr.get("resolved_cwd") or pr.get("cwd") or reg_rec.get("cwd") or "")
+                resolved_cwd = str(
+                    pr.get("live_cwd") or pr.get("resolved_cwd") or pr.get("cwd") or reg_rec.get("cwd") or ""
+                )
+                bound_sid = str(pr.get("bound_session_id") or pr.get("provider_session_id") or "")
+                bound_tp = str(pr.get("bound_transcript_path") or "")
+                binding_conf = str(pr.get("binding_confidence") or "none")
+                binding_src = str(
+                    pr.get("binding_source")
+                    or ("proc_shell" if detected_prov == "shell" else "unbound")
+                )
+                binding_ver = bool(
+                    pr.get("binding_verified")
+                    if "binding_verified" in pr
+                    else (detected_prov == "shell")
+                )
+                has_tp = bool(pr.get("has_transcript", bool(bound_tp)))
+                chat_cap = bool(
+                    pr.get("chat_capable")
+                    or has_tp
+                    or detected_prov in ("claude", "agy", "codex", "acp")
+                )
+                first_prompt = str(pr.get("first_prompt") or "")
+                gen_title = str(pr.get("generated_title") or "")
+                title_src = str(pr.get("title_source") or "cwd")
+                if not gen_title and sb_mod is not None:
+                    gen_title, title_src = sb_mod.resolve_display_title(
+                        first_prompt=first_prompt,
+                        cwd=resolved_cwd,
+                        session_name=full,
+                    )
+                pty_state = (
+                    "dead"
+                    if pstatus != "running"
+                    else str(pr.get("state") or ("idle" if detected_prov == "shell" else "idle"))
+                )
+                pty_title = str(pr.get("title") or gen_title or f"{detected_prov} pty")
                 summary_text = ""
                 if with_summary and not is_ephemeral and pstatus == "running":
                     try:
@@ -1439,19 +1662,36 @@ def kore_list(node_ip: str | None = None, with_summary: bool = True) -> dict[str
                     "gpus": facts.get("gpus", 0),
                     "role": str(pr.get("role") or reg_rec.get("role") or ""),
                     "cwd": str(pr.get("cwd") or reg_rec.get("cwd") or ""),
-                    "state": "idle" if pstatus == "running" else "dead",
+                    "state": pty_state,
                     "windows": 1,
                     "panes": 1,
-                    "command": f"{prov} (pty)",
+                    "command": fg_proc or f"{detected_prov} (pty)",
                     "live_cwd": resolved_cwd,
-                    "title": f"{prov} pty",
-                    "provider": prov,
+                    "title": pty_title,
+                    "provider": detected_prov,
+                    "detected_provider": detected_prov,
+                    "fg_process": fg_proc,
+                    "fg_pid": fg_pid,
+                    "bound_session_id": bound_sid,
+                    "bound_transcript_path": bound_tp,
+                    "binding_confidence": binding_conf,
+                    "binding_source": binding_src,
+                    "binding_verified": binding_ver,
+                    "first_prompt": first_prompt,
+                    "generated_title": gen_title,
+                    "title_source": title_src,
                     "runtime": "native-pty",
                     "default_view": str(pr.get("default_view") or reg_rec.get("default_view") or "terminal"),
-                    "has_transcript": False,
-                    "chat_capable": prov in ("claude", "agy", "codex", "acp"),
+                    "has_transcript": has_tp,
+                    "chat_capable": chat_cap,
                     "ephemeral": is_ephemeral,
                 }
+                if bound_sid:
+                    row_obj["provider_session_id"] = bound_sid
+                if pr.get("state_since") is not None:
+                    row_obj["state_since"] = pr["state_since"]
+                if pr.get("state_detail"):
+                    row_obj["state_detail"] = pr["state_detail"]
                 if pr.get("entity_id"):
                     row_obj["entity_id"] = str(pr["entity_id"])
                 if pr.get("block_type"):

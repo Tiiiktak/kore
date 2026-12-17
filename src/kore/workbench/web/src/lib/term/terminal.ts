@@ -1,13 +1,14 @@
-// Per-window terminal engine (REX-33 .. REX-41):
-// - HiDPI WebGL2 with automatic software fallback + backdrop-blur disable on context loss
-// - Binary WS stream (PROTOCOL_VERSION = 3) with since_seq zero-flicker resume (term.reset ONLY on TERM_SEQ_GAP)
-// - 64-bit BigInt APC nonce verification
-// - WS pipelined input queue that NEVER drops buffered keystrokes + optional canonical predictive echo
-// - Waiting Cover state + 15s SSE->WS auto-recovery (no permanent SSE lock-in)
-// - Hidden-pane >15s auto-unsub + 0-RTT local reflow decoupled from remote Owner PTY resize
-// - @xterm/addon-search, @xterm/addon-web-links, OSC 133 prompt jump, OSC 52 permission gate, Shift-hold mouse bypass
-// - Client-side 0-RTT Vim Copy Mode, Selection Copy Sheen, 41 themes + WCAG contrast + Force Theme Palette
-// - Deduplicated mouse-motion & focus reporting (eliminates dropped TUI clicks)
+// Per-window terminal engine (Agent-Era Transport & Rendering):
+// - Pooled HiDPI WebGL2 LRU (MAX_WEBGL_PANES = 4) with per-pane local fallback (never global poison)
+//   + live DPR matchMedia & document.fonts.ready refit
+// - Raw VT100 byte stream (`convertEol: false`) + per-instance TextDecoder (zero cross-pane CJK corruption)
+// - DEC Mode 2026 (BSU/ESU) atomic frame coalescer + `xterm#5801` ED2 scroll-yank guard
+// - CJK-safe Kitty Keyboard Protocol (`CSI u`) encoder (`xterm#6112` safe)
+// - Binary WS stream (PROTOCOL_VERSION = 3) with `term_pause`/`term_resume` + `renderingPaused` buffer
+//   (no destructive hidden-tab unsub / scrollback wipes)
+// - Single authoritative debounced `own_block('take')` resize (zero duplicate kPost('resize') races,
+//   unfocused panes preserve `far` cols to eliminate Ink double-wrap corruption)
+// - DECTCEM (`?25l`/`?25h`) cursor visibility tracking & native cursor suppression when custom overlay active
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebglAddon } from '@xterm/addon-webgl'
@@ -27,7 +28,9 @@ import {
   FTYPE_TERM_SEQ_GAP,
   FTYPE_TERM_SNAPSHOT,
   SNAPSHOT_MODE_ALT_SCREEN,
+  SNAPSHOT_MODE_BRACKETED_PASTE,
   SNAPSHOT_MODE_CANONICAL_ECHO,
+  SNAPSHOT_MODE_CURSOR_VISIBLE,
   SNAPSHOT_MODE_MOUSE_ANY,
   decodeApcEvent,
   decodeSnapshot,
@@ -44,7 +47,6 @@ import {
   cursorThicknessGet,
   fontGet,
   forceThemePaletteGet,
-  markWebglContextLost,
   minContrastGet,
   mouseModeGet,
   osc52ReadPolicyGet,
@@ -52,6 +54,7 @@ import {
   osc52WritePolicyGet,
   osc52WritePolicySet,
   predictiveEchoGet,
+  rendererGet,
   themeIdGet,
   wantsWebgl,
   type CursorShaderMode,
@@ -66,6 +69,31 @@ import {
 } from './themes'
 export { syncTermCssVarsFromTheme }
 import { VimCopyModeController, type CopyModeState } from './copy-mode'
+import {
+  KittyKeyboardController,
+  SyncOutputCoalescer,
+  containsEd2String,
+  isImeComposingEvent,
+  writeWithScrollGuard,
+  type SyncFrameMeta,
+} from './sync-output'
+import {
+  applyMobileDisplayPresentation,
+  clampMobileFontSize,
+  isCoarseTouchDevice,
+  isMobileTerminalEnv,
+  loadMobileDisplayMode,
+  loadMobileKeyboardPrefs,
+  saveMobileDisplayMode,
+  saveMobileKeyboardPrefs,
+  shouldClaimPtyOwnershipOnMobile,
+  type MobileDisplayMode,
+  type MobileKeyboardPrefs,
+  type TerminalMobileHandle,
+  type TerminalMobileState,
+} from './mobile-display'
+import { TouchGestureController } from './touch-gestures'
+import { MobileImeBridge, formatBracketedPastePayload } from './mobile-ime'
 
 const COLS_MIN = 20
 const COLS_MAX = 400
@@ -73,8 +101,13 @@ const ROWS_MIN = 5
 const ROWS_MAX = 200
 const INPUT_BATCH_CODEPOINTS = 4096
 const MAX_WS_INFLIGHT = 16
-const HIDDEN_PAUSE_MS = 15_000
-const SSE_RECOVERY_MS = 15_000
+const HIDDEN_PAUSE_MS = 2_000
+const PAUSED_BUFFER_MAX_BYTES = 1024 * 1024
+const ATTACH_WATCHDOG_MS = 12_000
+const SSE_RECOVERY_INITIAL_MS = 30_000
+const SSE_RECOVERY_MAX_MS = 120_000
+const RESIZE_DEBOUNCE_MS = 120
+const MAX_WEBGL_PANES = 4
 const MAX_PROMPT_MARKS = 500
 
 export interface TermSession {
@@ -107,6 +140,7 @@ export interface CursorMetric {
   height: number
   color: string
   visible: boolean
+  cursorVisible: boolean
   thickness: number
   rounded: boolean
   shader: CursorShaderMode
@@ -160,6 +194,7 @@ export interface CopyBlockOverlay {
 }
 
 export interface KoreTerminalOptions {
+  mobile?: boolean
   onWaitingState?: (state: WaitingState | null) => void
   onQueuedCount?: (chars: number) => void
   onCopyModeChange?: (state: CopyModeState) => void
@@ -170,6 +205,7 @@ export interface KoreTerminalOptions {
   onCursorChange?: (metric: CursorMetric) => void
   onCopySheen?: (rect: CopySheenRect) => void
   onSearchResults?: (results: { resultIndex: number; resultCount: number }) => void
+  onPinchZoomBadge?: (fontPx: number | null) => void
 }
 
 export interface KoreTerminal {
@@ -178,6 +214,7 @@ export interface KoreTerminal {
   fit(): void
   reload(): void
   setVisible(visible: boolean): void
+  setWritable(writable: boolean): void
   setFont(px: number): void
   applyRenderer(): void
   applyMouseMode(): void
@@ -197,6 +234,7 @@ export interface KoreTerminal {
   exitCopyMode(): void
   triggerCopySelection(): void
   getCursorMetric(): CursorMetric | null
+  getMobileHandle(): TerminalMobileHandle
   dispose(): void
 }
 
@@ -205,6 +243,64 @@ export interface KoreTerminal {
 const registry = new Set<KoreTerminal>()
 let activeFocusedTerminal: KoreTerminal | null = null
 let lastFocusedTerminalWinId: string | null = null
+
+// WebGL2 LRU Pool (MAX_WEBGL_PANES = 4): prevents Chromium's 16-context limit exhaustion
+// across multi-pane workbenches without ever poisoning global GPU rendering / backdrop-blur.
+interface WebglPoolEntry {
+  key: string
+  isFocused: () => boolean
+  isVisible: () => boolean
+  release: () => void
+  lastUsedAt: number
+}
+
+const webglPool = new Map<string, WebglPoolEntry>()
+let webglPoolTick = 0
+
+function webglPoolTouch(key: string): void {
+  const entry = webglPool.get(key)
+  if (entry) entry.lastUsedAt = ++webglPoolTick
+}
+
+function webglPoolRemove(key: string): void {
+  webglPool.delete(key)
+}
+
+function webglPoolAcquire(entry: WebglPoolEntry): boolean {
+  const existing = webglPool.get(entry.key)
+  if (existing) {
+    existing.lastUsedAt = ++webglPoolTick
+    return true
+  }
+  while (webglPool.size >= MAX_WEBGL_PANES) {
+    let victim: WebglPoolEntry | null = null
+    for (const candidate of webglPool.values()) {
+      if (candidate.key === entry.key) continue
+      if (!victim) {
+        victim = candidate
+        continue
+      }
+      const candScore = (candidate.isVisible() ? 2 : 0) + (candidate.isFocused() ? 4 : 0)
+      const vicScore = (victim.isVisible() ? 2 : 0) + (victim.isFocused() ? 4 : 0)
+      if (
+        candScore < vicScore ||
+        (candScore === vicScore && candidate.lastUsedAt < victim.lastUsedAt)
+      ) {
+        victim = candidate
+      }
+    }
+    if (!victim) return false
+    webglPool.delete(victim.key)
+    try {
+      victim.release()
+    } catch {
+      /* ignore */
+    }
+  }
+  entry.lastUsedAt = ++webglPoolTick
+  webglPool.set(entry.key, entry)
+  return true
+}
 
 function recordLastFocusedTerm(winId: string, ctl: KoreTerminal): void {
   activeFocusedTerminal = ctl
@@ -480,8 +576,6 @@ interface PendingInput {
   sentAt: number
 }
 
-const utf8Decoder = new TextDecoder('utf-8', { fatal: false })
-
 function parseOscColorToHex(raw: string): string | null {
   const s = raw.trim()
   if (/^#[0-9a-fA-F]{6}$/.test(s)) return s.toLowerCase()
@@ -498,7 +592,8 @@ function decodeBase64Utf8(b64: string): string | null {
     const bin = atob(b64.replace(/\s+/g, ''))
     const u8 = new Uint8Array(bin.length)
     for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i) & 0xff
-    return utf8Decoder.decode(u8)
+    // One-shot local decoder (never share TextDecoder state across panes!)
+    return new TextDecoder('utf-8', { fatal: false }).decode(u8)
   } catch {
     return null
   }
@@ -543,32 +638,56 @@ export function createKoreTerminal(
   let tapFresh = false
   let pendingGapReset = false
   let lastSeq = 0
-  let modeBits = SNAPSHOT_MODE_CANONICAL_ECHO
+  let modeBits = SNAPSHOT_MODE_CANONICAL_ECHO | SNAPSHOT_MODE_CURSOR_VISIBLE
+  let cursorVisible = true
+  let decckmActive = false
+  let bracketedPasteActive = false
+  let isWritable = !!s.writable
   let got = 0
   let downs = 0
   let errRetries = 0
+  let sseRecoveryAttempt = 0
   let wdog: ReturnType<typeof setTimeout> | 0 = 0
   let retryTimer: ReturnType<typeof setTimeout> | 0 = 0
-  let sseRecoveryTimer: ReturnType<typeof setInterval> | 0 = 0
+  let sseRecoveryTimer: ReturnType<typeof setTimeout> | 0 = 0
   let hiddenPauseTimer: ReturnType<typeof setTimeout> | 0 = 0
   let httpRetryTimer: ReturnType<typeof setTimeout> | 0 = 0
   let resizeDebounceTimer: ReturnType<typeof setTimeout> | 0 = 0
   let retryEnableTimer: ReturnType<typeof setTimeout> | 0 = 0
+  let bracketedSubmitTimer: ReturnType<typeof setTimeout> | 0 = 0
   let visible = true
+  let renderingPaused = false
   let pausedForHidden = false
+  let pausedRenderChunks: Uint8Array[] = []
+  let pausedRenderBytes = 0
   let lastUserInputEventAt = 0
+
+  // Mobile display sync, keyboard geometry, selection mode & prefs state
+  const isMobileActive = () => isMobileTerminalEnv(opts.mobile)
+  let mobileDisplayMode: MobileDisplayMode = isMobileActive() ? loadMobileDisplayMode('pan') : 'fit'
+  let mobileSelectionMode = false
+  let mobileKeyboardOpen = false
+  let mobileKeyboardPrefs: MobileKeyboardPrefs = loadMobileKeyboardPrefs()
+  const mobileSubscribers = new Set<(st: TerminalMobileState) => void>()
+
+  // Per-instance UTF-8 stream decoder (isolates split multi-byte CJK sequences per pane!)
+  let utf8Decoder = new TextDecoder('utf-8', { fatal: false })
+  const kittyKeyboard = new KittyKeyboardController()
+  let disposeKittyParser: (() => void) | null = null
+  let imeBridge: MobileImeBridge | null = null
+  let touchGestures: TouchGestureController | null = null
 
   let inputQueue: PendingInput[] = []
   let httpSending = false
   let predictedEchoCols = 0
   let geomAsked = ''
-  let geomBusy = false
   let borrowed = false
   let focused = false
   let disposed = false
   let ctrlArmed = false
   let readyFired = false
   let activeThemeMeta: TerminalThemeMeta | null = null
+  let resolvedCursorColor = '#ffcb6b'
   let osc52ReqCounter = 1
   let sheenCounter = 1
 
@@ -608,6 +727,10 @@ export function createKoreTerminal(
     }
   }
 
+  function hasCustomPersistentCursor(): boolean {
+    return cursorThicknessGet() !== 2 || cursorRoundedGet()
+  }
+
   function computeTheme() {
     const resolvedMode = getResolvedTheme()
     const tid = themeIdGet()
@@ -617,13 +740,27 @@ export function createKoreTerminal(
       minContrast: contrast,
     })
     activeThemeMeta = meta
+    resolvedCursorColor =
+      (typeof xtermTheme.cursor === 'string' && xtermTheme.cursor) || '#ffcb6b'
+    const useCustomOverlay = hasCustomPersistentCursor()
+    host.dataset.customCursor = useCustomOverlay ? 'true' : 'false'
     syncTermCssVarsFromTheme(tid, resolvedMode, contrast)
+    if (useCustomOverlay) {
+      // Hide xterm's native cursor cleanly in BOTH WebGL2 and DOM renderers so
+      // CursorShaderOverlay renders a single crisp cursor with zero double-cursor ghosting.
+      return {
+        ...xtermTheme,
+        cursor: 'transparent',
+        cursorAccent: 'transparent',
+      }
+    }
     return xtermTheme
   }
 
   const term = new Terminal({
     allowProposedApi: true,
-    convertEol: true,
+    convertEol: false,
+    rescaleOverlappingGlyphs: true,
     cursorBlink: false,
     cursorStyle: 'block',
     cursorWidth: Math.max(1, Math.round(cursorThicknessGet())),
@@ -703,15 +840,15 @@ export function createKoreTerminal(
     const inViewport = relY >= 0 && relY < term.rows
     const x = metrics.offsetX + buf.cursorX * metrics.cellW
     const y = metrics.offsetY + relY * metrics.cellH
-    const color =
-      (typeof term.options.theme?.cursor === 'string' && term.options.theme.cursor) || '#ffcb6b'
+    const color = resolvedCursorColor || '#ffcb6b'
     return {
       x,
       y,
       width: metrics.cellW,
       height: metrics.cellH,
       color,
-      visible: readyFired && inViewport && focused && !copyMode.isActive(),
+      visible: readyFired && inViewport && focused && cursorVisible && !copyMode.isActive(),
+      cursorVisible,
       thickness: cursorThicknessGet(),
       rounded: cursorRoundedGet(),
       shader: cursorShaderGet(),
@@ -743,6 +880,7 @@ export function createKoreTerminal(
         Math.abs(prev.width - m.width) < 0.25 &&
         Math.abs(prev.height - m.height) < 0.25 &&
         prev.visible === m.visible &&
+        prev.cursorVisible === m.cursorVisible &&
         prev.color === m.color &&
         prev.thickness === m.thickness &&
         prev.rounded === m.rounded &&
@@ -940,9 +1078,103 @@ export function createKoreTerminal(
     }
   }
 
-  // REX-37: 0-RTT local reflow — ALWAYS fit visible terminal to its browser box on the
-  // very frame it resizes (do NOT wait for focus or server round-trip).
-  const localGeom = () => boxDims() || (farSure && far ? far : null)
+  let mobileStateSnapshot: TerminalMobileState | null = null
+
+  function getMobileState(): TerminalMobileState {
+    const fontSize = term.options.fontSize ?? fontGet()
+    const remoteCols = far?.cols ?? term.cols
+    const remoteRows = far?.rows ?? term.rows
+    const altScreen =
+      term.buffer.active.type === 'alternate' || (modeBits & SNAPSHOT_MODE_ALT_SCREEN) !== 0
+    const prev = mobileStateSnapshot
+    if (
+      prev &&
+      prev.displayMode === mobileDisplayMode &&
+      prev.selectionMode === mobileSelectionMode &&
+      prev.fontSize === fontSize &&
+      prev.remoteCols === remoteCols &&
+      prev.remoteRows === remoteRows &&
+      prev.altScreen === altScreen &&
+      prev.bracketedPaste === bracketedPasteActive &&
+      prev.keyboardPrefs.openKeyboardManually === mobileKeyboardPrefs.openKeyboardManually &&
+      prev.keyboardPrefs.autocorrect === mobileKeyboardPrefs.autocorrect &&
+      prev.keyboardPrefs.keepKeyboardOpen === mobileKeyboardPrefs.keepKeyboardOpen
+    ) {
+      return prev
+    }
+    mobileStateSnapshot = {
+      displayMode: mobileDisplayMode,
+      selectionMode: mobileSelectionMode,
+      fontSize,
+      remoteCols,
+      remoteRows,
+      altScreen,
+      bracketedPaste: bracketedPasteActive,
+      keyboardPrefs: { ...mobileKeyboardPrefs },
+    }
+    return mobileStateSnapshot
+  }
+
+  function notifyMobileState() {
+    if (disposed) return
+    const prev = mobileStateSnapshot
+    const next = getMobileState()
+    if (next === prev || mobileSubscribers.size === 0) return
+    for (const fn of mobileSubscribers) {
+      try {
+        fn(next)
+      } catch {
+        /* ignore subscriber throw */
+      }
+    }
+  }
+
+  function applyMobilePresentation() {
+    applyMobileDisplayPresentation(host, mobileDisplayMode, {
+      active: isMobileActive(),
+    })
+  }
+
+  const isOwnerCandidate = () => {
+    if (s.pane != null || !isWritable || !visible) return false
+    if (typeof document !== 'undefined' && document.hidden) return false
+    if (isMobileActive()) {
+      // On mobile/touch, REX `openKeyboardManually: true` keeps `.xterm-helper-textarea`
+      // unfocused until explicitly summoned; allow explicit `fit` mode (`重排至手机`) on a
+      // visible pane to claim ownership while still honoring the Dual Keyboard-Geometry Rule.
+      if (!focused && mobileDisplayMode !== 'fit') return false
+      return shouldClaimPtyOwnershipOnMobile({
+        mobileActive: true,
+        displayMode: mobileDisplayMode,
+        keyboardOpen: mobileKeyboardOpen,
+        altScreen:
+          term.buffer.active.type === 'alternate' || (modeBits & SNAPSHOT_MODE_ALT_SCREEN) !== 0,
+      })
+    }
+    return focused
+  }
+
+  // Authoritative geometry rule:
+  // - Desktop focused owner fits its browser tile (`boxDims()`).
+  // - Mobile in `'pan'` / `'zoom'` stays Passive Desktop Mirror (`far` cols/rows, ZERO `own_block`!).
+  // - Mobile in `'fit'` while keyboard is open in Normal Screen freezes current rows (REX Dual Rule).
+  // - Unfocused / read-only panes preserve `far` (`far.cols x far.rows`) so remote TUIs
+  //   (Claude Code / Codex / AGY / Ink) NEVER double-wrap or break relative `\x1b[nA` redraws!
+  const localGeom = () => {
+    if (
+      isMobileActive() &&
+      mobileDisplayMode === 'fit' &&
+      mobileKeyboardOpen &&
+      term.buffer.active.type !== 'alternate' &&
+      term.cols >= COLS_MIN &&
+      term.rows >= ROWS_MIN
+    ) {
+      return { cols: term.cols, rows: term.rows }
+    }
+    if (isOwnerCandidate()) return boxDims() || (farSure && far ? far : null)
+    if (farSure && far) return far
+    return boxDims()
+  }
 
   function setGeom(g: { cols: number; rows: number } | null) {
     if (!g) return
@@ -952,8 +1184,15 @@ export function createKoreTerminal(
       lastEmittedCursor = null
       term.resize(g.cols, g.rows)
     }
-    const box = boxDims()
-    host.classList.toggle('scroll', !!box && (g.cols > box.cols || g.rows > box.rows))
+    if (isMobileActive()) {
+      applyMobilePresentation()
+    } else {
+      const box = boxDims()
+      const wantScroll = !!box && (g.cols > box.cols || g.rows > box.rows)
+      if (wantScroll !== host.classList.contains('scroll')) {
+        host.classList.toggle('scroll', wantScroll)
+      }
+    }
     // Defer cell metric measurement to the next animation frame (emitCursorMetric uses rAF)
     // so xterm has finished updating `.xterm-screen` dimensions after `term.resize()`.
     cachedCellMetrics = null
@@ -961,66 +1200,66 @@ export function createKoreTerminal(
     emitCopyBlockOverlay()
   }
 
-  // Remote PTY resize is gated on owner status (focused pane claims 'take' ownership),
-  // debounced so continuous drag/slider resizing does not flood backend RPCs while 0-RTT local reflow stays instant.
+  // Single authoritative resize path (`own_block('take')` ONLY — zero duplicate `kPost('resize')` race):
+  // - Unfocused / non-owner panes stay locked to `far` cols/rows.
+  // - Focused owner sends ONE debounced (120ms) `own_block('take', { cols, rows, pixel_w, pixel_h })`
+  //   ONLY when `cols`/`rows` actually changed from `far`.
   function fitGeom() {
-    if (s.pane != null) return
+    if (s.pane != null || disposed) return
     const box = boxDims()
-    if (box) setGeom(box) // 0-RTT local reflow even when unfocused!
-    if (!s.writable || !box) return
-    if (!focused || (typeof document !== 'undefined' && document.hidden)) return
+    setGeom(localGeom())
+    if (!isOwnerCandidate() || !box) {
+      if (resizeDebounceTimer) {
+        clearTimeout(resizeDebounceTimer)
+        resizeDebounceTimer = 0
+      }
+      return
+    }
 
-    // Notify server Per-Block Ownership Queue (REX-08 / REX-37)
-    kws.ownBlock(s.node_ip, s.name, 'take', {
-      cols: box.cols,
-      rows: box.rows,
-      pixel_w: Math.round(host.clientWidth),
-      pixel_h: Math.round(host.clientHeight),
-    })
+    if (far && box.cols === far.cols && box.rows === far.rows) {
+      geomAsked = ''
+      if (resizeDebounceTimer) {
+        clearTimeout(resizeDebounceTimer)
+        resizeDebounceTimer = 0
+      }
+      return
+    }
 
-    if (!far) return
     const key = box.cols + 'x' + box.rows
-    if (box.cols === far.cols && box.rows === far.rows) return
     if (key === geomAsked) return
     if (resizeDebounceTimer) clearTimeout(resizeDebounceTimer)
     resizeDebounceTimer = setTimeout(() => {
       resizeDebounceTimer = 0
-      if (disposed || !focused || !s.writable) return
+      if (disposed || !isOwnerCandidate()) return
       const latestBox = boxDims()
-      if (!latestBox || !far) return
+      if (!latestBox) return
+      if (far && latestBox.cols === far.cols && latestBox.rows === far.rows) {
+        geomAsked = ''
+        return
+      }
       const latestKey = latestBox.cols + 'x' + latestBox.rows
-      if (latestBox.cols === far.cols && latestBox.rows === far.rows) return
-      if (geomBusy || latestKey === geomAsked) return
+      if (latestKey === geomAsked) return
       geomAsked = latestKey
-      geomBusy = true
       borrowed = true
-      kPost('resize', {
-        node_ip: s.node_ip,
-        name: s.name,
+      kws.ownBlock(s.node_ip, s.name, 'take', {
         cols: latestBox.cols,
         rows: latestBox.rows,
-        window: s.window,
+        pixel_w: Math.round(host.clientWidth),
+        pixel_h: Math.round(host.clientHeight),
       })
-        .catch((e: Error) => {
-          geomAsked = ''
-          say('贴合失败（可滚动看全）：' + e.message)
-        })
-        .finally(() => {
-          geomBusy = false
-        })
-    }, 120)
+    }, RESIZE_DEBOUNCE_MS)
   }
 
   function release() {
-    const box = boxDims() || far
-    geomAsked = ''
-    kws.ownBlock(s.node_ip, s.name, 'disown')
-    if (s.pane != null || !borrowed || !box || !s.writable) {
-      borrowed = false
-      return
+    if (resizeDebounceTimer) {
+      clearTimeout(resizeDebounceTimer)
+      resizeDebounceTimer = 0
     }
-    borrowed = false
-    kPost('resize', { node_ip: s.node_ip, name: s.name, cols: box.cols, rows: box.rows, auto: true, window: s.window }).catch(() => {})
+    geomAsked = ''
+    if (borrowed) {
+      borrowed = false
+      kws.ownBlock(s.node_ip, s.name, 'disown')
+    }
   }
 
   function reconcilePredictedEcho() {
@@ -1032,21 +1271,85 @@ export function createKoreTerminal(
     predictedEchoCols = 0
   }
 
-  function writeTerminalOutput(data: Uint8Array | string) {
+  function flushCoalescedFrame(frameBytes: Uint8Array, meta: SyncFrameMeta) {
+    if (disposed || frameBytes.byteLength === 0) return
     reconcilePredictedEcho()
     if (forceThemePaletteGet() && activeThemeMeta) {
-      const str = typeof data === 'string' ? data : utf8Decoder.decode(data, { stream: true })
-      term.write(remapAnsiToThemePalette(str, activeThemeMeta))
+      const str = utf8Decoder.decode(frameBytes, { stream: true })
+      writeWithScrollGuard(
+        term,
+        remapAnsiToThemePalette(str, activeThemeMeta),
+        meta.hasEd2,
+        () => emitCursorMetric(),
+      )
     } else {
-      term.write(data)
+      writeWithScrollGuard(term, frameBytes, meta.hasEd2, () => emitCursorMetric())
     }
-    emitCursorMetric()
+  }
+
+  const syncOutput = new SyncOutputCoalescer(flushCoalescedFrame)
+
+  function resetTerminalState() {
+    syncOutput.reset()
+    pausedRenderChunks = []
+    pausedRenderBytes = 0
+    kittyKeyboard.reset()
+    utf8Decoder = new TextDecoder('utf-8', { fatal: false })
+    predictedEchoCols = 0
+    cursorVisible = true
+    decckmActive = false
+    bracketedPasteActive = false
+    modeBits |= SNAPSHOT_MODE_CURSOR_VISIBLE
+    modeBits &= ~SNAPSHOT_MODE_BRACKETED_PASTE
+    term.reset()
+    emitCursorMetric(true)
+    notifyMobileState()
+  }
+
+  function feedPtyBytes(data: Uint8Array) {
+    if (disposed || data.byteLength === 0) return
+    if (renderingPaused) {
+      const copy = data.slice()
+      pausedRenderChunks.push(copy)
+      pausedRenderBytes += copy.byteLength
+      // Keep hidden buffer bounded if bytes arrive before server processes `term_pause`
+      while (pausedRenderBytes > PAUSED_BUFFER_MAX_BYTES && pausedRenderChunks.length > 1) {
+        const oldest = pausedRenderChunks.shift()!
+        pausedRenderBytes -= oldest.byteLength
+        syncOutput.feed(oldest)
+      }
+      return
+    }
+    syncOutput.feed(data)
+  }
+
+  function flushPausedRenderBuffer() {
+    if (pausedRenderChunks.length === 0) return
+    const chunks = pausedRenderChunks
+    pausedRenderChunks = []
+    pausedRenderBytes = 0
+    for (const chunk of chunks) {
+      syncOutput.feed(chunk)
+    }
+    syncOutput.flush()
+  }
+
+  function writeTerminalString(str: string) {
+    if (disposed || !str) return
+    reconcilePredictedEcho()
+    const payload =
+      forceThemePaletteGet() && activeThemeMeta
+        ? remapAnsiToThemePalette(str, activeThemeMeta)
+        : str
+    writeWithScrollGuard(term, payload, containsEd2String(payload), () => emitCursorMetric())
   }
 
   function applyDecodedSnapshot(snap: DecodedSnapshot, seq: number) {
     if (disposed) return
     far = { cols: snap.cols, rows: snap.rows }
     farSure = true
+    cursorVisible = (snap.modeBits & SNAPSHOT_MODE_CURSOR_VISIBLE) !== 0
+    bracketedPasteActive = (snap.modeBits & SNAPSHOT_MODE_BRACKETED_PASTE) !== 0
 
     // Preserve bit 5 (SNAPSHOT_MODE_CANONICAL_ECHO) in normal cooked mode when backend doesn't
     // populate bit 5; immediately disable on alt-screen or TUI mouse modes.
@@ -1066,28 +1369,33 @@ export function createKoreTerminal(
     if (seq > lastSeq) lastSeq = seq
     if (shouldReset) {
       pendingGapReset = false
-      predictedEchoCols = 0
-      term.reset()
+      resetTerminalState()
+      cursorVisible = (snap.modeBits & SNAPSHOT_MODE_CURSOR_VISIBLE) !== 0
+      bracketedPasteActive = (snap.modeBits & SNAPSHOT_MODE_BRACKETED_PASTE) !== 0
     }
-    setGeom(localGeom())
+    // Paint snapshot at its exact authored `far` dimensions BEFORE claiming local owner resize
+    setGeom(far)
 
     // Write scrollback BEFORE viewport so full history restores cleanly in xterm scrollback buffer
     if (snap.scrollback.byteLength > 0) {
-      writeTerminalOutput(snap.scrollback)
+      feedPtyBytes(snap.scrollback)
       got += snap.scrollback.byteLength
       if (
         snap.viewport.byteLength > 0 &&
         snap.scrollback[snap.scrollback.byteLength - 1] !== 0x0a
       ) {
-        term.write('\r\n')
+        feedPtyBytes(new Uint8Array([0x0d, 0x0a]))
       }
     }
     if (snap.viewport.byteLength > 0) {
-      writeTerminalOutput(snap.viewport)
+      feedPtyBytes(snap.viewport)
       got += snap.viewport.byteLength
     }
+    if (!renderingPaused) syncOutput.flush()
     markReady()
     fitGeom()
+    emitCursorMetric(true)
+    notifyMobileState()
   }
 
   function applyTerm(f: Frame) {
@@ -1095,21 +1403,25 @@ export function createKoreTerminal(
     const rows = Math.max(2, f.rows | 0)
     far = { cols, rows }
     if (!f.prime) farSure = true
-    setGeom(localGeom())
+    cursorVisible = f.cvis !== false
+    setGeom(far)
     let out = '\x1b[?25l'
     if (f.kind === 'full') {
-      term.reset()
-      out += f.text || ''
+      resetTerminalState()
+      cursorVisible = f.cvis !== false
+      // `convertEol` is false for raw PTY VT100 fidelity; normalize SSE screen-capture bare LFs here.
+      out += (f.text || '').replace(/\r?\n/g, '\r\n')
     } else {
       const k = Math.max(0, Math.min(rows, f.scroll! | 0))
-      if (k) out += `\x1b[m\x1b[${rows};1H` + '\n'.repeat(k)
+      if (k) out += `\x1b[m\x1b[${rows};1H` + '\r\n'.repeat(k)
       for (const row of f.dirty || []) out += `\x1b[m\x1b[${(row[0] | 0) + 1};1H${row[1]}\x1b[K`
     }
     out += `\x1b[m\x1b[${(f.cy | 0) + 1};${(f.cx | 0) + 1}H`
-    writeTerminalOutput(out + (f.cvis ? '\x1b[?25h' : ''))
+    writeTerminalString(out + (f.cvis ? '\x1b[?25h' : ''))
     if (f.kind === 'full') fitGeom()
     say(f.state || '')
     if (!f.prime) markReady()
+    emitCursorMetric(true)
   }
 
   const echoable = (d: string) => {
@@ -1159,8 +1471,8 @@ export function createKoreTerminal(
       lastFocusSent = false
       return false
     }
-    // Shift-hold mouse bypass: suppress any xterm mouse escape report while Shift is held
-    if (shiftHeld && (data.startsWith('\x1b[<') || data.startsWith('\x1b[M'))) {
+    // Shift-hold or Mobile Selection Mode mouse bypass: suppress any xterm mouse escape report
+    if ((shiftHeld || mobileSelectionMode) && (data.startsWith('\x1b[<') || data.startsWith('\x1b[M'))) {
       return true
     }
     // SGR mouse motion deduplication: ESC [ < Pb ; Px ; Py M where bit 5 (32) = motion
@@ -1229,9 +1541,10 @@ export function createKoreTerminal(
   }
 
   function input(data: string) {
-    if (!focused || !s.writable || typeof data !== 'string' || !data) return
+    if (!focused || !isWritable || typeof data !== 'string' || !data) return
     if (copyMode.isActive()) return
     if (shouldDropDuplicateReport(data)) return
+    if (imeBridge?.shouldSuppressDuplicateData(data)) return
 
     // If user presses Esc while disconnected and keys are buffered, clear the offline buffer
     if (data === '\x1b' && !kws.connected() && inputQueue.length > 0) {
@@ -1239,7 +1552,10 @@ export function createKoreTerminal(
       return
     }
 
-    if (ctrlArmed) {
+    if (imeBridge) {
+      data = imeBridge.transformOutgoing(data)
+      ctrlArmed = imeBridge.getStickyModifiers().ctrl
+    } else if (ctrlArmed) {
       data = ctrlify(data)
       ctrlArmed = false
       onCtrl(false)
@@ -1250,7 +1566,7 @@ export function createKoreTerminal(
 
   // Insert text into a writable terminal even if a modal (e.g. PathBrowserDialog) temporarily borrowed focus.
   function insertText(data: string): boolean {
-    if (disposed || !s.writable || typeof data !== 'string' || !data) return false
+    if (disposed || !isWritable || typeof data !== 'string' || !data) return false
     if (copyMode.isActive()) copyMode.exit()
     enqueueInputPayload(data)
     return true
@@ -1266,7 +1582,7 @@ export function createKoreTerminal(
 
   // REX-35: WS pipelined input queue that NEVER drops buffered keystrokes on transient error.
   function pumpInput() {
-    if (disposed || !s.writable || inputQueue.length === 0) return
+    if (disposed || !isWritable || inputQueue.length === 0) return
 
     // Prefer pipelined WS v3 input when socket is connected and on byte stream
     if (wire === 'bytes' && kws.connected() && (kws.protocolVersion() >= 3 || kws.hasServerCap('ws_term_input'))) {
@@ -1375,6 +1691,7 @@ export function createKoreTerminal(
         far = { cols, rows }
         farSure = true
         setGeom(localGeom())
+        notifyMobileState()
       }
     } else if (kind === 'theme') {
       const bg = typeof ev.bg === 'string' ? ev.bg : typeof ev.background === 'string' ? ev.background : null
@@ -1401,19 +1718,21 @@ export function createKoreTerminal(
         if (frame.seq > lastSeq) lastSeq = frame.seq
         if (pendingGapReset) {
           pendingGapReset = false
-          term.reset()
+          resetTerminalState()
         }
         tapFresh = false
         errRetries = 0
+        sseRecoveryAttempt = 0
         got += frame.payload.byteLength
         emitWaiting(null)
         say('')
-        writeTerminalOutput(frame.payload)
+        feedPtyBytes(frame.payload)
         markReady()
         break
       }
       case FTYPE_TERM_SNAPSHOT: {
         errRetries = 0
+        sseRecoveryAttempt = 0
         tapFresh = false
         emitWaiting(null)
         say('')
@@ -1437,21 +1756,28 @@ export function createKoreTerminal(
         tapFresh = false
         pendingGapReset = false
         errRetries = 0
+        sseRecoveryAttempt = 0
         emitWaiting(null)
         say('')
         if (info && typeof info.cols === 'number' && typeof info.rows === 'number') {
           far = { cols: Math.max(2, info.cols | 0), rows: Math.max(2, info.rows | 0) }
           farSure = true
+          geomAsked = ''
           setGeom(localGeom())
+          notifyMobileState()
         }
         markReady()
         break
       }
       case FTYPE_TERM_SEQ_GAP: {
-        // REX-34: ONLY call term.reset() on TERM_SEQ_GAP!
+        // arch-verifier P1 #1 fix: viewport-only `recovery_paint` frames MUST NOT wipe client scrollback!
+        const gapInfo = decodeUtf8Json<{ reason?: string }>(frame.payload)
+        if (gapInfo?.reason === 'recovery_paint') {
+          break
+        }
+        // ONLY call term.reset() on true ring-eviction TERM_SEQ_GAP (or explicit full non-delta paint)!
         pendingGapReset = true
-        predictedEchoCols = 0
-        term.reset()
+        resetTerminalState()
         break
       }
       case FTYPE_TERM_APC_EVENT: {
@@ -1467,9 +1793,25 @@ export function createKoreTerminal(
 
   function clearSseRecovery() {
     if (sseRecoveryTimer) {
-      clearInterval(sseRecoveryTimer)
+      clearTimeout(sseRecoveryTimer)
       sseRecoveryTimer = 0
     }
+  }
+
+  function scheduleSseRecovery() {
+    clearSseRecovery()
+    // Exponential backoff (30s -> 60s -> 120s) to prevent destructive 15s SSE->WS thrashing loops.
+    const delay = Math.min(SSE_RECOVERY_INITIAL_MS * 2 ** sseRecoveryAttempt, SSE_RECOVERY_MAX_MS)
+    sseRecoveryTimer = setTimeout(() => {
+      sseRecoveryTimer = 0
+      if (disposed || wire !== 'screen') return
+      if (!visible || (typeof document !== 'undefined' && document.hidden) || !kws.isOnline()) {
+        scheduleSseRecovery()
+        return
+      }
+      sseRecoveryAttempt = Math.min(sseRecoveryAttempt + 1, 3)
+      subscribe(lastSeq > 0)
+    }, delay)
   }
 
   function subscribe(isResume = false) {
@@ -1515,36 +1857,29 @@ export function createKoreTerminal(
         visible: true,
         mode: 'degraded',
         reason: '实时流无响应，正在切换抓屏…',
-        detail: '本地历史可自由滚动，15s 后自动尝试恢复实时流',
+        detail: '本地历史可自由滚动，稍后自动尝试恢复实时流',
         canRetry: true,
       })
       subScreen()
       say(msg)
-      // REX-36: Never permanently lock into SSE — auto-probe WS recovery every 15s!
-      clearSseRecovery()
-      sseRecoveryTimer = setInterval(() => {
-        if (disposed || pausedForHidden || wire !== 'screen') {
-          clearSseRecovery()
-          return
-        }
-        if (kws.isOnline()) {
-          subscribe(lastSeq > 0)
-        }
-      }, SSE_RECOVERY_MS)
+      scheduleSseRecovery()
     }
 
+    // Raised initial attach watchdog to 12_000ms (eliminates false SSE degradation on slow remote nodes)
     wdog = setTimeout(() => {
-      if (!got && stream && (stream as any).id === id) {
-        degradeToScreen('实时流无响应，临时切换抓屏（15s 后自动恢复）')
+      if (!got && stream && (stream as any).id === id && !pausedForHidden) {
+        degradeToScreen('实时流响应较慢，临时切换抓屏')
       }
-    }, 5000)
+    }, ATTACH_WATCHDOG_MS)
 
     const geom = (m: any) => {
       seen()
       far = { cols: Math.max(2, m.cols | 0), rows: Math.max(2, m.rows | 0) }
       farSure = true
+      geomAsked = ''
       setGeom(localGeom())
       fitGeom()
+      notifyMobileState()
     }
 
     kws.sub(id, s.node_ip, s.name, {
@@ -1570,9 +1905,10 @@ export function createKoreTerminal(
       },
       hello: geom,
       geom,
-      seq_gap: () => {
+      seq_gap: (m: any) => {
+        if (m && m.reason === 'recovery_paint') return
         pendingGapReset = true
-        term.reset()
+        resetTerminalState()
       },
       term_input_ack: (ack) => {
         const cseq = Number(ack.client_seq)
@@ -1592,18 +1928,20 @@ export function createKoreTerminal(
         const u8 = new Uint8Array(raw.length)
         for (let i = 0; i < raw.length; i++) u8[i] = raw.charCodeAt(i) & 0xff
         const frameSeq = typeof d.seq === 'number' ? d.seq : 0
-        // REX-34: Only reset on fresh attach (no prior seq) or explicit seq_gap!
-        if (pendingGapReset || (tapFresh && lastSeq === 0 && got === 0)) {
+        // Reset cleanly ONLY on explicit TERM_SEQ_GAP, explicit full non-delta tmux paint, or fresh attach
+        const isExplicitFullPaint = d.full === true || d.reset === true
+        if (pendingGapReset || isExplicitFullPaint || (tapFresh && lastSeq === 0 && got === 0)) {
           pendingGapReset = false
-          term.reset()
+          resetTerminalState()
         }
         tapFresh = false
         if (frameSeq > lastSeq) lastSeq = frameSeq
         got += u8.length
         errRetries = 0
+        sseRecoveryAttempt = 0
         emitWaiting(null)
         say('')
-        writeTerminalOutput(u8)
+        feedPtyBytes(u8)
         markReady()
       },
       err: (m) => {
@@ -1615,8 +1953,8 @@ export function createKoreTerminal(
         }
         kws.unsub(id)
         stream = null
-        if (disposed || pausedForHidden) return
-        // REX-36: Keep retrying WS with Waiting Cover instead of permanently locking to SSE!
+        if (disposed) return
+        // Keep retrying WS with Waiting Cover instead of thrashing SSE!
         const delay = Math.min(600 * 2 ** Math.min(errRetries, 4), 8000)
         errRetries += 1
         emitWaiting({
@@ -1629,13 +1967,32 @@ export function createKoreTerminal(
         say('连接中断，重连中…')
         retryTimer = setTimeout(() => {
           retryTimer = 0
-          if (!disposed && !stream && !pausedForHidden) subscribe(true)
+          if (!disposed && !stream) subscribe(true)
         }, delay)
       },
       end: () => {
-        if (stream && (stream as any).id === id && !got) {
+        if (!(stream && (stream as any).id === id)) return
+        if (!got) {
           degradeToScreen('字节流中断，临时抓屏（自动恢复中）')
+          return
         }
+        // Recover cleanly when a live tap ends unexpectedly (never leave a silently frozen pane!)
+        kws.unsub(id)
+        stream = null
+        if (disposed) return
+        const delay = Math.min(800 * 2 ** Math.min(errRetries, 4), 8000)
+        errRetries += 1
+        emitWaiting({
+          visible: true,
+          mode: 'reconnecting',
+          reason: '实时流已断开，正在重连…',
+          detail: '本地历史可自由滚动',
+          canRetry: true,
+        })
+        retryTimer = setTimeout(() => {
+          retryTimer = 0
+          if (!disposed && !stream) subscribe(true)
+        }, delay)
       },
       _offline: () => {
         emitWaiting({
@@ -1673,17 +2030,8 @@ export function createKoreTerminal(
       },
       _up: () => {
         tapFresh = true
-        // Re-claim or request block ownership on reconnect
-        const box = boxDims()
-        if (box) {
-          kws.ownBlock(s.node_ip, s.name, focused ? 'take' : 'request', {
-            cols: box.cols,
-            rows: box.rows,
-            pixel_w: Math.round(host.clientWidth),
-            pixel_h: Math.round(host.clientHeight),
-          })
-        }
-        // Flush any buffered offline keystrokes in exact order
+        geomAsked = ''
+        // Flush any buffered offline keystrokes in exact order; geometry is synced cleanly on server geom/snapshot.
         pumpInput()
       },
     })
@@ -1723,6 +2071,11 @@ export function createKoreTerminal(
       clearTimeout(retryTimer)
       retryTimer = 0
     }
+    if (hiddenPauseTimer) {
+      clearTimeout(hiddenPauseTimer)
+      hiddenPauseTimer = 0
+    }
+    pausedForHidden = false
     clearSseRecovery()
     if (stream) {
       if ((stream as any).kind === 'ws') kws.unsub((stream as any).id)
@@ -1761,7 +2114,8 @@ export function createKoreTerminal(
   }
 
   function installTerminalProtocols() {
-    // 1. Custom keyboard handling: Copy Mode, global Kore shortcuts, OSC 133 prompt jump, Cmd+C/Ctrl+C, Shift tracking
+    // 1. Custom keyboard handling: Copy Mode, CJK IME bypass, global Kore shortcuts,
+    //    OSC 133 prompt jump, Cmd+C/Ctrl+C, Kitty Keyboard Protocol (CSI u), Shift tracking
     term.attachCustomKeyEventHandler((ev) => {
       shiftHeld = ev.shiftKey
       if (copyMode.isActive()) {
@@ -1771,6 +2125,11 @@ export function createKoreTerminal(
         return false
       }
       if (ev.type !== 'keydown') return true
+
+      // CJK / IME safety gate (`xterm#6112` safe): NEVER intercept ANY IME composing event!
+      if (isImeComposingEvent(ev)) {
+        return true
+      }
 
       // Esc clears buffered offline keys if WS is disconnected
       if (ev.key === 'Escape' && !kws.connected() && inputQueue.length > 0) {
@@ -1816,14 +2175,47 @@ export function createKoreTerminal(
           return false
         }
       }
+
+      // CJK-safe Kitty Keyboard Protocol (`CSI u`) chords for Agent CLIs
+      // (Shift+Enter, Ctrl+Enter, Alt+Enter, Ctrl+Backspace)
+      const kittySeq = kittyKeyboard.encodeKeyEvent(ev, term.buffer.active.type === 'alternate')
+      if (kittySeq !== null) {
+        ev.preventDefault()
+        input(kittySeq)
+        return false
+      }
+
       return true
     })
 
-    // 2. DEC private mode tracking (mouse modes, alt-screen)
+    // 1b. Kitty Keyboard Protocol CSI parser handlers (`CSI > / < / = / ? u`)
+    disposeKittyParser = kittyKeyboard.registerParserHandlers(term, (reply) => {
+      if (isWritable && !disposed) {
+        enqueueInputPayload(reply)
+      }
+    })
+
+    // 2. DEC private mode tracking (DECCKM ?1, DECTCEM ?25, Bracketed Paste ?2004, mouse modes, alt-screen)
     const MOUSE_MODES = new Set([1000, 1001, 1002, 1003, 1005, 1006, 1015, 1016])
     const handleDecMode = (enable: boolean) => (params: (number | number[])[]) => {
+      let mobileStateDirty = false
       for (const p of params) {
         const n = Array.isArray(p) ? p[0] : p
+        if (n === 1) {
+          decckmActive = enable
+        }
+        if (n === 25) {
+          cursorVisible = enable
+          if (enable) modeBits |= SNAPSHOT_MODE_CURSOR_VISIBLE
+          else modeBits &= ~SNAPSHOT_MODE_CURSOR_VISIBLE
+          emitCursorMetric(true)
+        }
+        if (n === 2004) {
+          bracketedPasteActive = enable
+          if (enable) modeBits |= SNAPSHOT_MODE_BRACKETED_PASTE
+          else modeBits &= ~SNAPSHOT_MODE_BRACKETED_PASTE
+          mobileStateDirty = true
+        }
         if (n === 1049 || n === 1047 || n === 47) {
           if (enable) {
             modeBits |= SNAPSHOT_MODE_ALT_SCREEN
@@ -1835,6 +2227,7 @@ export function createKoreTerminal(
               modeBits |= SNAPSHOT_MODE_CANONICAL_ECHO
             }
           }
+          mobileStateDirty = true
         }
         if (MOUSE_MODES.has(n)) {
           if (enable) {
@@ -1849,9 +2242,16 @@ export function createKoreTerminal(
           }
         }
       }
-      // In 'native' mode (default per REX-38), pass DEC mouse tracking to fullscreen TUIs;
-      // in 'select' mode, swallow DEC mouse tracking so bare drags select text.
-      if (mouseModeGet() === 'native') return false
+      if (mobileStateDirty) {
+        notifyMobileState()
+        // If keyboard is open in mobile `fit` mode and app entered/exited alt-screen, re-evaluate Dual Keyboard-Geometry Rule!
+        if (isMobileActive() && mobileDisplayMode === 'fit' && mobileKeyboardOpen) {
+          fitGeom()
+        }
+      }
+      // In 'native' mode (default per REX-38) and not in Mobile Selection Mode, pass DEC mouse tracking to fullscreen TUIs;
+      // in 'select' mode or Mobile Selection Mode, swallow DEC mouse tracking so bare drags select text.
+      if (mouseModeGet() === 'native' && !mobileSelectionMode) return false
       let hit = false
       for (const p of params) {
         const n = Array.isArray(p) ? p[0] : p
@@ -1955,6 +2355,18 @@ export function createKoreTerminal(
   term.open(host)
   syncViewportTransparency()
 
+  // iOS Safari & Android Gboard / CJK IME Hardening Bridge + REX `openKeyboardManually` lock
+  imeBridge = new MobileImeBridge({
+    textarea: term.textarea ?? (host.querySelector('.xterm-helper-textarea') as HTMLTextAreaElement | null),
+    isMobileEnv: isMobileActive,
+    getPrefs: () => mobileKeyboardPrefs,
+    onDirectInput: (data) => input(data),
+    onStickyModifiersCleared: (mods) => {
+      ctrlArmed = mods.ctrl
+      onCtrl(mods.ctrl)
+    },
+  })
+
   // Track Shift key globally while pointer interacts with terminal for Shift-hold mouse bypass,
   // and always reset shiftHeld on window blur / visibility hide so Shift-hold never sticks.
   const onShiftKey = (ev: KeyboardEvent) => {
@@ -1964,7 +2376,13 @@ export function createKoreTerminal(
     shiftHeld = false
   }
   const onVisibilityChange = () => {
-    if (document.hidden) shiftHeld = false
+    if (document.hidden) {
+      shiftHeld = false
+      // Auto-disown mobile `fit` ownership when PWA/tab goes to background so desktop reclaims width!
+      if (isMobileActive() && borrowed) {
+        release()
+      }
+    }
   }
   const onPointerDown = (ev: PointerEvent) => {
     shiftHeld = ev.shiftKey
@@ -1980,51 +2398,111 @@ export function createKoreTerminal(
   host.addEventListener('pointerdown', onPointerDown, { capture: true, passive: true })
   host.addEventListener('focusin', onFocusIn, { capture: true, passive: true })
 
-  // Mobile touch scroll: single-finger vertical drags translate to scrollLines in normal buffer
-  // so mobile users can smoothly scroll scrollback even while WaitingCover is active.
-  // Skip scrollLines in alternate screen so TUI mouse/scroll apps work properly.
-  let touchY: number | null = null
-  let touchAccum = 0
-  let touchMoved = false
-  const cellPx = () => (term.rows ? host.clientHeight / term.rows : 0) || 18
-  const onTouchStart = (e: TouchEvent) => {
-    if (e.touches.length !== 1) return void (touchY = null)
-    touchY = e.touches[0].clientY
-    touchAccum = 0
-    touchMoved = false
-  }
-  const onTouchMove = (e: TouchEvent) => {
-    if (touchY === null || e.touches.length !== 1) return
-    if (term.buffer.active.type === 'alternate') return
-    const y = e.touches[0].clientY
-    touchAccum += y - touchY
-    touchY = y
-    if (!touchMoved && Math.abs(touchAccum) < 6) return
-    touchMoved = true
-    const h = cellPx()
-    const lines = Math.trunc(touchAccum / h)
-    if (lines !== 0) {
-      term.scrollLines(-lines)
-      touchAccum -= lines * h
+  // Helper for mobile raw PTY output (works even when focus is in MobileTerminalDock textarea)
+  const sendRawToPty = (data: string) => {
+    if (disposed || !isWritable || typeof data !== 'string' || !data) return
+    if (copyMode.isActive()) return
+    if (data === '\x1b' && !kws.connected() && inputQueue.length > 0) {
+      clearInputQueue()
+      return
     }
-    if (e.cancelable) e.preventDefault()
+    const transformed = imeBridge ? imeBridge.transformOutgoing(data) : data
+    if (imeBridge) {
+      ctrlArmed = imeBridge.getStickyModifiers().ctrl
+    } else if (ctrlArmed) {
+      ctrlArmed = false
+      onCtrl(false)
+    }
+    enqueueInputPayload(transformed)
   }
-  const endTouch = () => void (touchY = null)
-  host.addEventListener('touchstart', onTouchStart, { passive: true })
-  host.addEventListener('touchmove', onTouchMove, { passive: false })
-  host.addEventListener('touchend', endTouch, { passive: true })
-  host.addEventListener('touchcancel', endTouch, { passive: true })
+
+  // 120Hz Touch Craft Controller (axis-locked pan/scroll, Coast-Tap rule, alt-screen scroll synthesis,
+  // 2-finger pinch-to-zoom font scaling, and Selection Mode passthrough)
+  touchGestures = new TouchGestureController({
+    host,
+    getTerm: () => term,
+    getDisplayMode: () => mobileDisplayMode,
+    isSelectionMode: () => mobileSelectionMode,
+    isMouseTrackingActive: () =>
+      (modeBits & SNAPSHOT_MODE_MOUSE_ANY) !== 0 || term.modes.mouseTrackingMode !== 'none',
+    isDecckmActive: () => decckmActive,
+    getFontSize: () => term.options.fontSize ?? fontGet(),
+    onPinchFontChange: (nextFontPx, committed) => {
+      const clamped = clampMobileFontSize(nextFontPx)
+      if (term.options.fontSize !== clamped) {
+        term.options.fontSize = clamped
+        setGeom(localGeom())
+        if (mobileDisplayMode === 'fit') fitGeom()
+        notifyMobileState()
+      }
+      opts.onPinchZoomBadge?.(committed ? null : clamped)
+    },
+    onTapTerminal: () => {
+      // REX `openKeyboardManually`: tapping `.xterm` on touch does NOT pop soft keyboard unless opted out
+      if (isMobileActive() && !mobileKeyboardPrefs.openKeyboardManually && isWritable) {
+        imeBridge?.focusDirectKeyboard()
+      }
+    },
+    sendRaw: sendRawToPty,
+  })
+  // Live DPR (`window.matchMedia`) and webfont (`document.fonts.ready`) refit + texture atlas refresh
+  let dprMq: MediaQueryList | null = null
+  const refreshAtlasAndRefit = () => {
+    if (disposed) return
+    cachedCellMetrics = null
+    lastEmittedCursor = null
+    try {
+      webgl?.clearTextureAtlas()
+    } catch {
+      /* ignore */
+    }
+    try {
+      term.clearTextureAtlas()
+    } catch {
+      /* ignore */
+    }
+    setGeom(localGeom())
+    if (focused) fitGeom()
+    emitCursorMetric(true)
+  }
+  const onDprChange = () => {
+    if (disposed) return
+    bindDprListener()
+    refreshAtlasAndRefit()
+  }
+  const bindDprListener = () => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    if (dprMq) {
+      dprMq.removeEventListener('change', onDprChange)
+      dprMq = null
+    }
+    const dpr = window.devicePixelRatio || 1
+    dprMq = window.matchMedia(`(resolution: ${dpr}dppx)`)
+    dprMq.addEventListener('change', onDprChange)
+  }
+  bindDprListener()
+
+  if (typeof document !== 'undefined' && document.fonts?.ready) {
+    void document.fonts.ready.then(() => {
+      refreshAtlasAndRefit()
+    })
+  }
+
   const teardownDom = () => {
     window.removeEventListener('keydown', onShiftKey)
     window.removeEventListener('keyup', onShiftKey)
     window.removeEventListener('blur', onWindowBlur)
     document.removeEventListener('visibilitychange', onVisibilityChange)
+    if (dprMq) {
+      dprMq.removeEventListener('change', onDprChange)
+      dprMq = null
+    }
     host.removeEventListener('pointerdown', onPointerDown, { capture: true })
     host.removeEventListener('focusin', onFocusIn, { capture: true })
-    host.removeEventListener('touchstart', onTouchStart)
-    host.removeEventListener('touchmove', onTouchMove)
-    host.removeEventListener('touchend', endTouch)
-    host.removeEventListener('touchcancel', endTouch)
+    touchGestures?.dispose()
+    touchGestures = null
+    imeBridge?.dispose()
+    imeBridge = null
   }
 
   term.onData(input)
@@ -2080,25 +2558,65 @@ export function createKoreTerminal(
     /* ignore */
   }
 
+  // Default to crisp DOM renderer on coarse-touch / mobile devices when renderer === 'auto'
+  // (avoids DPR=3 4096px mobile GPU texture cap blank screens & iOS WebGL background evictions).
+  function wantsWebglForPane(): boolean {
+    if (isCoarseTouchDevice() && rendererGet() === 'auto') return false
+    return wantsWebgl()
+  }
+
+  // WebGL2 LRU Pool (`MAX_WEBGL_PANES = 4`):
+  // Focused panes acquire WebGL2; oldest unfocused/hidden panes release cleanly back to DOM/Canvas.
+  // NEVER calls global `markWebglContextLost()` to poison GPU rendering or `backdrop-blur`!
+  function releaseWebgl() {
+    webglPoolRemove(id)
+    if (!webgl) return
+    const gl = webgl
+    webgl = null
+    try {
+      gl.dispose()
+    } catch {
+      /* ignore */
+    }
+    cachedCellMetrics = null
+    emitCursorMetric(true)
+  }
+
   function mountWebgl() {
-    if (!wantsWebgl() || webgl) return
+    if (disposed || !visible || !wantsWebglForPane()) return
+    if (webgl) {
+      webglPoolTouch(id)
+      return
+    }
+    // Don't evict an active/focused pane just to give WebGL2 to an unfocused background tile
+    if (!focused && webglPool.size >= MAX_WEBGL_PANES) return
+    const acquired = webglPoolAcquire({
+      key: id,
+      isFocused: () => focused,
+      isVisible: () => visible,
+      release: releaseWebgl,
+      lastUsedAt: 0,
+    })
+    if (!acquired) return
     try {
       const gl = new WebglAddon()
       gl.onContextLoss(() => {
-        webgl = null
-        // REX-33: Graceful software fallback + disable expensive backdrop-blur
-        markWebglContextLost()
+        // Local per-pane fallback ONLY — never poison GPU / backdrop-blur globally!
+        webglPoolRemove(id)
+        if (webgl === gl) webgl = null
         try {
           gl.dispose()
         } catch {
           /* ignore */
         }
+        cachedCellMetrics = null
+        emitCursorMetric(true)
       })
       term.loadAddon(gl)
       webgl = gl
     } catch {
+      webglPoolRemove(id)
       webgl = null
-      markWebglContextLost()
     }
   }
   mountWebgl()
@@ -2108,13 +2626,134 @@ export function createKoreTerminal(
   subscribe(false)
   setGeom(localGeom())
 
+  const mobileHandle: TerminalMobileHandle = {
+    sendRaw(data: string) {
+      sendRawToPty(data)
+    },
+    sendBracketedText(text: string, submit = false) {
+      if (disposed || !isWritable || typeof text !== 'string') return
+      if (copyMode.isActive()) copyMode.exit()
+      const { payload, usedBracketedPaste } = formatBracketedPastePayload(
+        text,
+        bracketedPasteActive,
+      )
+      if (payload) {
+        enqueueInputPayload(payload)
+      }
+      if (submit) {
+        if (usedBracketedPaste) {
+          if (bracketedSubmitTimer) clearTimeout(bracketedSubmitTimer)
+          bracketedSubmitTimer = setTimeout(() => {
+            bracketedSubmitTimer = 0
+            if (!disposed && isWritable) enqueueInputPayload('\r')
+          }, 24)
+        } else {
+          enqueueInputPayload('\r')
+        }
+      }
+    },
+    sendArrow(dir: 'up' | 'down' | 'left' | 'right', count = 1) {
+      const n = Math.max(1, Math.min(32, Math.floor(count)))
+      const code =
+        dir === 'up' ? 'A' : dir === 'down' ? 'B' : dir === 'right' ? 'C' : 'D'
+      const seq = decckmActive ? `\x1bO${code}` : `\x1b[${code}`
+      sendRawToPty(seq.repeat(n))
+    },
+    focusDirectKeyboard() {
+      if (disposed || !isWritable) return
+      focused = true
+      recordLastFocusedTerm(winId, ctl)
+      term.options.disableStdin = false
+      imeBridge?.focusDirectKeyboard()
+      emitCursorMetric(true)
+    },
+    blurDirectKeyboard() {
+      imeBridge?.blurDirectKeyboard()
+    },
+    setDisplayMode(mode: MobileDisplayMode) {
+      const clean = saveMobileDisplayMode(mode)
+      if (mobileDisplayMode === clean) return
+      const wasFit = mobileDisplayMode === 'fit'
+      mobileDisplayMode = clean
+      if (wasFit && clean !== 'fit' && borrowed) {
+        release()
+      }
+      setGeom(localGeom())
+      if (clean === 'fit') {
+        fitGeom()
+      }
+      notifyMobileState()
+    },
+    setSelectionMode(enabled: boolean) {
+      const clean = Boolean(enabled)
+      if (mobileSelectionMode === clean) return
+      mobileSelectionMode = clean
+      host.dataset.selectionMode = clean ? 'true' : 'false'
+      if (clean) {
+        touchGestures?.stopMomentum()
+      }
+      notifyMobileState()
+    },
+    setKeyboardOpen(open: boolean) {
+      const clean = Boolean(open)
+      if (mobileKeyboardOpen === clean) return
+      mobileKeyboardOpen = clean
+      if (isMobileActive()) {
+        // REX Dual Keyboard-Geometry Rule:
+        // - In `fit` + Normal Screen: freeze PTY rows and keep cursor scrolled in view
+        // - In `fit` + Alt-Screen (vim/htop): resize PTY rows cleanly above keyboard
+        if (mobileDisplayMode === 'fit') {
+          if (clean && term.buffer.active.type !== 'alternate') {
+            try {
+              term.scrollToBottom()
+            } catch {
+              /* ignore */
+            }
+          } else {
+            fitGeom()
+          }
+        }
+      }
+    },
+    setKeyboardPrefs(prefs: Partial<MobileKeyboardPrefs>) {
+      mobileKeyboardPrefs = saveMobileKeyboardPrefs(prefs)
+      imeBridge?.applyAttributes()
+      notifyMobileState()
+    },
+    setFontSize(px: number) {
+      const clamped = clampMobileFontSize(px)
+      if (term.options.fontSize !== clamped) {
+        term.options.fontSize = clamped
+        setGeom(localGeom())
+        if (mobileDisplayMode === 'fit') fitGeom()
+        notifyMobileState()
+      }
+    },
+    setStickyModifiers(mods: { ctrl: boolean; alt: boolean }) {
+      const clean = { ctrl: Boolean(mods.ctrl), alt: Boolean(mods.alt) }
+      ctrlArmed = clean.ctrl
+      imeBridge?.setStickyModifiers(clean)
+      onCtrl(clean.ctrl)
+    },
+    getState: getMobileState,
+    subscribe(fn: (st: TerminalMobileState) => void) {
+      mobileSubscribers.add(fn)
+      return () => {
+        mobileSubscribers.delete(fn)
+      }
+    },
+  }
+
   const ctl: KoreTerminal = {
     focus(domFocus = true) {
       focused = true
       recordLastFocusedTerm(winId, ctl)
-      term.options.disableStdin = !s.writable
-      term.options.cursorBlink = !!s.writable
-      if (domFocus) {
+      term.options.disableStdin = !isWritable
+      term.options.cursorBlink = isWritable && !hasCustomPersistentCursor()
+      if (visible && wantsWebglForPane()) {
+        mountWebgl()
+      }
+      if (domFocus && !imeBridge?.shouldBlockImplicitFocus()) {
         try {
           term.focus()
         } catch {
@@ -2128,6 +2767,10 @@ export function createKoreTerminal(
       focused = false
       term.options.disableStdin = true
       term.options.cursorBlink = false
+      if (resizeDebounceTimer) {
+        clearTimeout(resizeDebounceTimer)
+        resizeDebounceTimer = 0
+      }
       // REX-35: Do NOT discard buffered keystrokes on blur!
       emitCursorMetric(true)
     },
@@ -2139,16 +2782,41 @@ export function createKoreTerminal(
       subscribe(false)
       say('重连中…')
     },
+    setWritable(nextWritable: boolean) {
+      const clean = !!nextWritable
+      if (isWritable === clean) return
+      isWritable = clean
+      if (focused) {
+        term.options.disableStdin = !isWritable
+        term.options.cursorBlink = isWritable && !hasCustomPersistentCursor()
+        if (isWritable) {
+          fitGeom()
+          pumpInput()
+        }
+      }
+    },
     setVisible(nextVisible: boolean) {
       if (visible === nextVisible) return
       visible = nextVisible
       if (!visible) {
-        if (!hiddenPauseTimer) {
+        // Pause DOM/WebGL painting immediately & release WebGL slot — NEVER unsub() or wipe scrollback!
+        renderingPaused = true
+        releaseWebgl()
+        touchGestures?.stopMomentum()
+        // Auto-disown mobile `fit` ownership on hide so desktop viewer immediately reclaims full width!
+        if (isMobileActive() && borrowed) {
+          release()
+        }
+        if (resizeDebounceTimer) {
+          clearTimeout(resizeDebounceTimer)
+          resizeDebounceTimer = 0
+        }
+        if (!hiddenPauseTimer && wire === 'bytes' && stream && (stream as any).kind === 'ws') {
           hiddenPauseTimer = setTimeout(() => {
             hiddenPauseTimer = 0
-            if (!visible && !disposed) {
+            if (!visible && !disposed && wire === 'bytes' && stream && (stream as any).kind === 'ws') {
               pausedForHidden = true
-              unsub()
+              kws.pauseTerm(id)
             }
           }, HIDDEN_PAUSE_MS)
         }
@@ -2157,32 +2825,30 @@ export function createKoreTerminal(
           clearTimeout(hiddenPauseTimer)
           hiddenPauseTimer = 0
         }
+        renderingPaused = false
         if (pausedForHidden && !disposed) {
           pausedForHidden = false
-          // REX-37: Instant wake with since_seq zero-flicker catchup
-          subscribe(lastSeq > 0)
+          if (wire === 'bytes' && stream && (stream as any).kind === 'ws') {
+            kws.resumeTerm(id)
+          }
+        }
+        flushPausedRenderBuffer()
+        if (wantsWebglForPane() && (focused || webglPool.size < MAX_WEBGL_PANES)) {
+          mountWebgl()
         }
         setGeom(localGeom())
         if (focused) fitGeom()
+        emitCursorMetric(true)
       }
     },
     send(data: string) {
-      if (disposed || !s.writable || typeof data !== 'string' || !data) return
-      if (copyMode.isActive()) return
-      if (data === '\x1b' && !kws.connected() && inputQueue.length > 0) {
-        clearInputQueue()
-        return
-      }
-      if (ctrlArmed) {
-        data = ctrlify(data)
-        ctrlArmed = false
-        onCtrl(false)
-      }
-      enqueueInputPayload(data)
+      sendRawToPty(data)
     },
     insertText,
     setCtrl(on: boolean) {
       ctrlArmed = !!on
+      const prevAlt = imeBridge?.getStickyModifiers().alt ?? false
+      imeBridge?.setStickyModifiers({ ctrl: ctrlArmed, alt: prevAlt })
       onCtrl(ctrlArmed)
     },
     getSelection() {
@@ -2278,24 +2944,23 @@ export function createKoreTerminal(
     getCursorMetric() {
       return computeCursorMetric(true)
     },
+    getMobileHandle() {
+      return mobileHandle
+    },
     setFont(px: number) {
       if (term.options.fontSize !== px) {
         term.options.fontSize = px
         setGeom(localGeom())
         fitGeom()
+        notifyMobileState()
       }
     },
     applyRenderer() {
-      const want = wantsWebgl()
-      if (want && !webgl) {
+      const want = wantsWebglForPane()
+      if (want && !webgl && visible) {
         mountWebgl()
       } else if (!want && webgl) {
-        try {
-          webgl.dispose()
-        } catch {
-          /* ignore */
-        }
-        webgl = null
+        releaseWebgl()
       }
     },
     applyMouseMode() {
@@ -2311,6 +2976,7 @@ export function createKoreTerminal(
       if (disposed) return
       term.options.theme = computeTheme()
       term.options.cursorWidth = Math.max(1, Math.round(cursorThicknessGet()))
+      term.options.cursorBlink = focused && isWritable && !hasCustomPersistentCursor()
       syncViewportTransparency()
       emitCursorMetric(true)
     },
@@ -2318,6 +2984,9 @@ export function createKoreTerminal(
       disposed = true
       registry.delete(ctl)
       if (activeFocusedTerminal === ctl) activeFocusedTerminal = null
+      syncOutput.dispose()
+      pausedRenderChunks = []
+      pausedRenderBytes = 0
       if (hiddenPauseTimer) {
         clearTimeout(hiddenPauseTimer)
         hiddenPauseTimer = 0
@@ -2334,8 +3003,15 @@ export function createKoreTerminal(
         clearTimeout(retryEnableTimer)
         retryEnableTimer = 0
       }
+      if (bracketedSubmitTimer) {
+        clearTimeout(bracketedSubmitTimer)
+        bracketedSubmitTimer = 0
+      }
+      mobileSubscribers.clear()
       unsubTheme()
       try {
+        disposeKittyParser?.()
+        disposeKittyParser = null
         selDisp.dispose()
         cursorDisp.dispose()
         scrollDisp.dispose()
@@ -2347,13 +3023,7 @@ export function createKoreTerminal(
       teardownDom()
       unsub()
       if (borrowed) release()
-      if (webgl) {
-        try {
-          webgl.dispose()
-        } catch {
-          /* ignore */
-        }
-      }
+      releaseWebgl()
       try {
         term.dispose()
       } catch {

@@ -173,6 +173,29 @@ def list_kore_sessions() -> list[str]:
 # process, so a pane renders identically whichever node it lives on.
 
 
+_TUI_REDRAW_RE = re.compile(rb"\x1b\[(?:\?2026[hl]|\d*[ABCDGHJK]|\d+;\d+[Hf])")
+
+
+def _parse_probe_fields(fields: list[str]) -> dict | None:
+    if len(fields) < 6:
+        return None
+    try:
+        return {
+            "pane": fields[0],
+            "cols": int(fields[1]),
+            "rows": int(fields[2]),
+            "cx": int(fields[3]),
+            "cy": int(fields[4]),
+            "alt": fields[5] == "1",
+            "cvis": (fields[6] != "0") if len(fields) > 6 else True,
+            "mouse_any": (fields[7] == "1") if len(fields) > 7 else False,
+            "mouse_sgr": (fields[8] == "1") if len(fields) > 8 else False,
+            "hist_size": int(fields[9]) if len(fields) > 9 and fields[9].isdigit() else 0,
+        }
+    except ValueError:
+        return None
+
+
 class PaneTap:
     def __init__(self, session: str, hist_lines: int, max_bytes: int, window: int | None = None, pane: int | None = None):
         import re as _re
@@ -229,53 +252,79 @@ class PaneTap:
             "display-message", "-p", "-t", self.tgt,
             "#{pane_id} #{pane_width} #{pane_height} #{cursor_x} #{cursor_y} "
             "#{?alternate_on,1,0} #{?cursor_flag,1,0} "
-            "#{?mouse_any_flag,1,0} #{?mouse_sgr_flag,1,0}")
+            "#{?mouse_any_flag,1,0} #{?mouse_sgr_flag,1,0} #{history_size}")
         if rc != 0:
             return None
-        f = out.decode("utf8", "replace").split()
-        if len(f) < 6:
-            return None
-        try:
-            return {
-                "pane": f[0],
-                "cols": int(f[1]),
-                "rows": int(f[2]),
-                "cx": int(f[3]),
-                "cy": int(f[4]),
-                "alt": f[5] == "1",
-                "cvis": (f[6] != "0") if len(f) > 6 else True,
-                "mouse_any": (f[7] == "1") if len(f) > 7 else False,
-                "mouse_sgr": (f[8] == "1") if len(f) > 8 else False,
-            }
-        except ValueError:
-            return None
+        return _parse_probe_fields(out.decode("utf8", "replace").split())
 
-    def _paint(self, pr=None, hist=False):
-        """One screenful of bytes that makes an emulator look like the far side.
+    def _atomic_capture_and_probe(self, pr: dict, *, hist: bool = False):
+        """Run capture-pane + display-message in ONE atomic tmux server command turn.
 
-        A byte stream only tells you what changed *since you connected*; the pane was
-        already running. So the first thing down the pipe is a capture: `hist=True`
-        replays scrollback as plain lines (it lands in xterm's scrollback the way it
-        did over there), then exactly `rows` lines of the visible screen so the
-        viewport lines up, then the cursor put back where tmux says it is. `-e` keeps
-        the colours. Joined with CRLF because this is going into an emulator, not into
-        a file.
-
-        A *re*paint (`hist=False`, after a resize or a dropped backlog) erases the
-        viewport and writes the screen in place instead. Replaying history a second
-        time would be the easy mistake: the browser already has those lines, and they
-        would come back as new ones every time somebody dragged the window.
-
-        Scrollback is skipped for the alternate screen (vim, claude-code's TUI) even
-        when asked, AND we explicitly restore DECSET 1049 (alternate vs normal screen),
-        cursor visibility (DECTCEM 25), and mouse tracking modes so a browser attaching
-        mid-fullscreen interprets subsequent incremental escape sequences in the right
-        screen buffer.
+        Returns `(pr_exact, scrollback_lines, screen_lines)` so cursor `(cx, cy)`,
+        screen buffer (`alt`), and visible cells cannot drift apart under active TUI redraws.
         """
+        want_hist = bool(hist and not pr["alt"] and self.hist_lines > 0)
+        sentinel = f"__KORE_PROBE_{os.getpid()}_{time.monotonic_ns()}__"
+        fmt = (
+            f"{sentinel} #{{pane_id}} #{{pane_width}} #{{pane_height}} #{{cursor_x}} "
+            f"#{{cursor_y}} #{{?alternate_on,1,0}} #{{?cursor_flag,1,0}} "
+            f"#{{?mouse_any_flag,1,0}} #{{?mouse_sgr_flag,1,0}} #{{history_size}}"
+        )
+        start_line = f"-{self.hist_lines}" if want_hist else "0"
+        rc, combined, _ = self._tmux(
+            "capture-pane", "-e", "-p", "-t", self.tgt, "-S", start_line, "-E", "-",
+            ";",
+            "display-message", "-p", "-t", self.tgt, fmt,
+        )
+        marker = sentinel.encode("ascii")
+        if rc == 0 and marker in combined:
+            idx = combined.rfind(marker)
+            cap_raw = combined[:idx]
+            probe_raw = combined[idx + len(marker):].decode("utf8", "replace").strip()
+            pr_exact = _parse_probe_fields(probe_raw.split()) or pr
+            all_lines = cap_raw.split(b"\n")
+            if all_lines and all_lines[-1] == b"":
+                all_lines.pop()
+            rows = max(1, pr_exact["rows"])
+            if want_hist and not pr_exact["alt"]:
+                # capture-pane -S -N -E - returns scrollback lines followed by `rows` viewport lines.
+                if len(all_lines) > rows:
+                    old_lines = all_lines[:-rows]
+                    screen_lines = all_lines[-rows:]
+                else:
+                    old_lines = []
+                    screen_lines = all_lines
+            else:
+                old_lines = []
+                screen_lines = all_lines
+            return pr_exact, old_lines, screen_lines
+
+        # Safe fallback for older tmux or test doubles that don't support `;` chaining.
+        old_lines = []
+        if want_hist:
+            rc_old, old, _ = self._tmux("capture-pane", "-e", "-p", "-t", self.tgt,
+                                        "-S", f"-{self.hist_lines}", "-E", "-1")
+            if rc_old == 0 and old.strip():
+                old_lines = old.split(b"\n")
+                if old_lines and old_lines[-1] == b"":
+                    old_lines.pop()
+        rc_scr, screen, _ = self._tmux("capture-pane", "-e", "-p", "-t", self.tgt,
+                                       "-S", "0", "-E", "-")
+        screen_lines = screen.split(b"\n") if rc_scr == 0 else []
+        if screen_lines and screen_lines[-1] == b"":
+            screen_lines.pop()
+        pr_exact = self._probe() or pr
+        return pr_exact, old_lines, screen_lines
+
+    def _paint_with_probe(self, pr=None, hist=False):
+        """Atomic screen capture returning `(paint_bytes, exact_probe_dict)`."""
         pr = pr or self._probe()
         if pr is None:
-            return b""
+            return b"", None
+        pr, old_lines, screen_lines = self._atomic_capture_and_probe(pr, hist=hist)
         out = bytearray()
+        # Wrap initial paint in DEC Mode 2026 synchronized output for atomic rendering.
+        out += b"\x1b[?2026h"
         replayed = False
         if pr["alt"]:
             # Explicitly enter alternate screen and home/clear viewport so incremental
@@ -284,26 +333,15 @@ class PaneTap:
         else:
             # Ensure we leave alternate screen if a previous paint or program used it.
             out += b"\x1b[?1049l"
-            if hist and self.hist_lines > 0:
-                rc, old, _ = self._tmux("capture-pane", "-e", "-p", "-t", self.tgt,
-                                        "-S", f"-{self.hist_lines}", "-E", "-1")
-                if rc == 0 and old.strip():
-                    lines = old.split(b"\n")
-                    if lines and lines[-1] == b"":
-                        lines.pop()
-                    out += b"\r\n".join(lines) + b"\x1b[0m\r\n"
-                    replayed = True
+            if hist and old_lines and any(ln.strip() for ln in old_lines):
+                out += b"\r\n".join(old_lines) + b"\x1b[0m\r\n"
+                replayed = True
             if not replayed:
                 out += b"\x1b[H\x1b[2J"  # erase the viewport, keep the scrollback
-        rc, screen, _ = self._tmux("capture-pane", "-e", "-p", "-t", self.tgt,
-                                   "-S", "0", "-E", "-")
-        lines = screen.split(b"\n") if rc == 0 else []
-        if lines and lines[-1] == b"":
-            lines.pop()
         # Exactly one screenful, padded if tmux trimmed trailing blank lines: the
         # cursor address below is viewport-relative, so a short screen would put the
         # cursor on the wrong row.
-        lines = (lines + [b""] * pr["rows"])[:pr["rows"]]
+        lines = (screen_lines + [b""] * pr["rows"])[:pr["rows"]]
         out += b"\r\n".join(lines) + b"\x1b[0m"
         out += b"\x1b[%d;%dH" % (pr["cy"] + 1, pr["cx"] + 1)
         out += b"\x1b[?25h" if pr.get("cvis", True) else b"\x1b[?25l"
@@ -311,7 +349,13 @@ class PaneTap:
             out += b"\x1b[?1000h\x1b[?1002h"
             if pr.get("mouse_sgr"):
                 out += b"\x1b[?1006h"
-        return bytes(out)
+        out += b"\x1b[?2026l"
+        return bytes(out), pr
+
+    def _paint(self, pr=None, hist=False):
+        """One screenful of bytes that makes an emulator look like the far side."""
+        paint, _ = self._paint_with_probe(pr=pr, hist=hist)
+        return paint
 
     def _line(self, line: bytes) -> None:
         """One control-mode notification. Everything we do not name here is ignored
@@ -407,15 +451,20 @@ class PaneTap:
         pr = self._probe() or pr
         self.pane, self.geom = pr["pane"], f"{pr['cols']}x{pr['rows']}"
         t_before = time.monotonic()
-        paint = self._paint(pr, hist=True)
+        paint, pr_after = self._paint_with_probe(pr, hist=True)
         t_after = time.monotonic()
+        if pr_after is not None:
+            pr = pr_after
+            self.pane, self.geom = pr["pane"], f"{pr['cols']}x{pr['rows']}"
         # Snapshot/stream sync boundary: drop only chunks guaranteed to predate the
-        # capture. On alternate screen keep chunks from t_before onward so an
-        # incremental mode-switch or redraw arriving during capture is never dropped;
-        # on normal screen keep chunks strictly after t_after to avoid duplicate lines.
-        cutoff = t_before if pr["alt"] else t_after
+        # capture. On alternate screen OR when an inline `alt=0` TUI (Ink/Claude/AGY)
+        # emits cursor-positioning/erase/Mode-2026 redraws during the atomic capture,
+        # keep chunks from t_before onward so live redraws are never dropped.
         with self.lock:
             self._capturing = False
+            in_window = [chunk for ts_c, chunk in self._attach_chunks if t_before <= ts_c <= t_after]
+            has_tui_redraw = any(_TUI_REDRAW_RE.search(c) for c in in_window)
+            cutoff = t_before if (pr["alt"] or has_tui_redraw) else t_after
             kept = bytearray()
             for ts_c, chunk in self._attach_chunks:
                 if ts_c >= cutoff:
@@ -680,6 +729,43 @@ def _resolve_tmux_context() -> tuple[str, str, int | None, int | None]:
     return "", pane, None, None
 
 
+def _read_pid_start_ticks(pid: int, proc_root: str = "/proc") -> int:
+    """Read Linux process starttime ticks (field 22 of /proc/<pid>/stat), or 0."""
+    if not isinstance(pid, int) or pid <= 0 or not proc_root:
+        return 0
+    try:
+        with open(os.path.join(proc_root, str(pid), "stat"), "r", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read(1024)
+        rparen = raw.rfind(")")
+        if rparen == -1:
+            return 0
+        fields = raw[rparen + 1:].split()
+        if len(fields) >= 20 and fields[19].isdigit():
+            return int(fields[19])
+    except OSError:
+        pass
+    return 0
+
+
+def _resolve_hook_context() -> tuple[str, str, int | None, int | None, str, str]:
+    """Resolve hook terminal context across BOTH `native-pty` and `tmux`.
+
+    Returns `(session_name, pane_id, window_index, pane_index, entity_id, backend)`.
+    """
+    entity_id = (os.environ.get("KORE_ENTITY_ID") or os.environ.get("KORE_SESSION_ID") or "").strip()
+    backend_env = (os.environ.get("KORE_BACKEND") or "").strip().lower()
+    pty_sess = (os.environ.get("KORE_PTY_NAME") or os.environ.get("KORE_SESSION") or "").strip()
+
+    # Native PTY hooks do not have TMUX / TMUX_PANE: bind via KORE_PTY_NAME / KORE_SESSION.
+    if pty_sess and (backend_env == "native-pty" or not os.environ.get("TMUX_PANE")):
+        return pty_sess, "", None, None, entity_id, "native-pty"
+
+    sess, pane_id, widx, pidx = _resolve_tmux_context()
+    if sess:
+        return sess, pane_id, widx, pidx, entity_id, "tmux"
+    return "", pane_id, widx, pidx, entity_id, ""
+
+
 def _resolve_tmux_session() -> str:
     """The tmux session name of the pane this hook fired in, or "" if not in tmux."""
     sess, _, _, _ = _resolve_tmux_context()
@@ -708,21 +794,32 @@ def _read_state(session: str, pane_id: str = "") -> dict | None:
 
 
 def _infer_hook_agent(payload: dict, transcript_path: str) -> str:
-    """Infer agent provider from hook payload or transcript path."""
+    """Infer canonical agent provider from hook payload or transcript path."""
     explicit = str(payload.get("agent") or payload.get("provider") or "").strip().lower()
     if explicit:
+        try:
+            from kore.providers.drivers import get_default_registry  # noqa: PLC0415
+            resolved = get_default_registry().resolve_id(explicit)
+            if resolved in ("claude", "agy", "codex", "acp"):
+                return resolved
+        except Exception:  # noqa: BLE001 - hook runs under `python3 -I` isolated mode
+            pass
         if explicit in ("agy", "antigravity", "antigravity-cli"):
             return "agy"
-        if explicit in ("codex", "openai-codex", "ducx"):
+        if explicit in ("codex", "openai-codex", "@openai/codex", "ducx", "ducxmax", "ducx-max") or explicit.startswith("ducxmax"):
             return "codex"
-        if explicit in ("claude", "claude-code", "claude_code"):
+        if explicit in ("claude", "claude-code", "claude_code", "@anthropic-ai/claude-code"):
             return "claude"
+        if explicit in ("acp", "opencode", "kiro", "kiro-cli", "pi", "muse", "aider"):
+            return "acp"
         return explicit
     tp = (transcript_path or "").replace("\\", "/").lower()
     if "antigravity-cli/brain/" in tp or "/.system_generated/logs/transcript" in tp:
         return "agy"
     if "/.codex/sessions/" in tp or "/.ducx/sessions/" in tp:
         return "codex"
+    if any(m in tp for m in ("/.local/share/opencode/", "/.opencode/", "/.kiro/", "/.pi/", "/.muse/")):
+        return "acp"
     return "claude"
 
 
@@ -739,6 +836,10 @@ def write_state(
     transcript_path: str = "",
     cwd: str = "",
     agent: str = "claude",
+    entity_id: str = "",
+    backend: str = "",
+    hook_pid: int = 0,
+    hook_pid_start_ticks: int = 0,
 ) -> None:
     os.makedirs(AGENT_STATE_DIR, mode=0o700, exist_ok=True)
     path = os.path.join(AGENT_STATE_DIR, session + ".json")
@@ -792,6 +893,14 @@ def write_state(
     }
     if pane_id:
         pane_entry["pane_id"] = pane_id
+    if entity_id:
+        pane_entry["entity_id"] = entity_id
+    if backend:
+        pane_entry["backend"] = backend
+    if hook_pid > 0:
+        pane_entry["hook_pid"] = int(hook_pid)
+    if hook_pid_start_ticks > 0:
+        pane_entry["hook_pid_start_ticks"] = int(hook_pid_start_ticks)
     if window_index is not None:
         pane_entry["window_index"] = window_index
     if pane_index is not None:
@@ -854,10 +963,14 @@ def _hook_work(event: str) -> None:
     except Exception:  # noqa: BLE001
         payload = {}
     try:
-        session, pane_id, window_index, pane_index = _resolve_tmux_context()
-        # Only record kore-managed sessions; the hooks are global but the server only ever
-        # reads prefixed names, so a plain claude session on this machine stays untouched.
-        if not session or not session.startswith(TMUX_PREFIX):
+        session, pane_id, window_index, pane_index, entity_id, backend = _resolve_hook_context()
+        if not session:
+            return
+        if backend == "native-pty":
+            if TMUX_PREFIX and not session.startswith(TMUX_PREFIX):
+                session = TMUX_PREFIX + session
+        elif not session.startswith(TMUX_PREFIX):
+            # Only record kore-managed tmux sessions; a plain external tmux session stays untouched.
             return
         state, detail = classify_hook(event, payload, _read_state(session, pane_id))
         if state is None:
@@ -866,6 +979,8 @@ def _hook_work(event: str) -> None:
         transcript_path = str(payload.get("transcript_path") or payload.get("transcriptPath") or "").strip()
         cwd = str(payload.get("cwd") or "").strip()
         agent = _infer_hook_agent(payload, transcript_path)
+        hook_pid = os.getppid()
+        hook_pid_start_ticks = _read_pid_start_ticks(hook_pid)
         write_state(
             session,
             state,
@@ -878,6 +993,10 @@ def _hook_work(event: str) -> None:
             transcript_path=transcript_path,
             cwd=cwd,
             agent=agent,
+            entity_id=entity_id,
+            backend=backend,
+            hook_pid=hook_pid,
+            hook_pid_start_ticks=hook_pid_start_ticks,
         )
     except Exception:  # noqa: BLE001 - a hook must never surface an error to Claude
         pass

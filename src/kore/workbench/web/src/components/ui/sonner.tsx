@@ -2,14 +2,17 @@
 
 import { Toaster as Sonner, type ToasterProps } from "sonner"
 import { CircleCheckIcon, InfoIcon, TriangleAlertIcon, OctagonXIcon, Loader2Icon } from "lucide-react"
+import { useIsMobile } from "@/hooks/useIsMobile"
 import { useResolvedTheme } from "@/lib/theme"
 
 const Toaster = ({ ...props }: ToasterProps) => {
   const theme = useResolvedTheme()
+  const mobile = useIsMobile()
 
   return (
     <Sonner
       theme={theme}
+      position={mobile ? "top-center" : "bottom-right"}
       className="toaster group"
       icons={{
         success: (

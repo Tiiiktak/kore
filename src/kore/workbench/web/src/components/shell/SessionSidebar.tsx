@@ -54,7 +54,6 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { BrandMark } from '@/components/BrandMark'
 import { openCommandPalette } from '@/components/CommandPalette'
-import { resolveProviderCapabilities } from '@/lib/runtime/client-runtime'
 import { Hint } from '@/components/Hint'
 import { Segmented } from '@/components/Segmented'
 import { SettingsMenu } from '@/components/SettingsMenu'
@@ -66,11 +65,16 @@ import { kFsRoots, kPost, type NodeMetrics } from '@/lib/api'
 import { formatChordForDisplay, keybindingsStore, useKeybindings } from '@/lib/keybindings'
 import {
   buildNodes,
+  effectiveSessionCwd,
+  effectiveSessionProgram,
+  effectiveSessionProvider,
   emptyLabels,
   nodeName,
   nodeOrder,
   sessKey,
   sessName,
+  sessionDisplayTitle,
+  sessionLiveStatusLabel,
   sessionStopConfirmText,
 } from '@/lib/kore'
 import {
@@ -93,6 +97,7 @@ import { effectiveState, markActed, useSeenVersion } from '@/lib/seen'
 import type { Session } from '@/lib/types'
 import { openNewSessionDialog, openSettings, setUi } from '@/lib/ui'
 import { cn } from '@/lib/utils'
+import { NewTabPopover } from '@/components/pane/NewTabPopover'
 import { AddProjectDialog } from './AddProjectDialog'
 import { ProgramIcon, ProgressPie } from './ProgramIcon'
 
@@ -128,11 +133,6 @@ function nodeHealthInfo(sys?: NodeMetrics): { level: 0 | 1 | 2; title: string } 
   }
   if (!parts.length) return null
   return { level, title: parts.join(' · ') }
-}
-
-function providerMicroLabel(provider?: string): string {
-  const caps = resolveProviderCapabilities(provider || 'shell')
-  return (caps.id || provider || 'shell').slice(0, 8)
 }
 
 function activityToSignalState(actState?: string | null): string | undefined {
@@ -277,23 +277,54 @@ export function SessionSidebar({
     return out
   }, [pane.workspaceOrder, pane.workspaces])
 
+  const workspacePrimarySession = useCallback(
+    (ws: Workspace): Session | undefined => {
+      const panes = workspaceOrderedTabs(ws)
+      const primaryTab =
+        panes.find((t) => t.kind === 'chat') ||
+        panes.find((t) => t.kind === 'terminal' && !t.ephemeral) ||
+        panes[0]
+      if (primaryTab && (primaryTab.kind === 'chat' || primaryTab.kind === 'terminal')) {
+        return sessionByKey.get(`${primaryTab.node_ip}/${primaryTab.name}`)
+      }
+      return undefined
+    },
+    [sessionByKey],
+  )
+
+  const workspaceEffectiveCwd = useCallback(
+    (ws: Workspace): string => {
+      const s = workspacePrimarySession(ws)
+      return s ? effectiveSessionCwd(s) : ws.cwd
+    },
+    [workspacePrimarySession],
+  )
+
   const workspaceMatchesFilter = useCallback(
     (ws: Workspace, q: string): boolean => {
       if (effectiveNodeFilter && ws.node_ip !== effectiveNodeFilter) return false
       if (!q) return true
-      const title = workspaceTitle(ws, labels, prefix)
+      const primarySess = workspacePrimarySession(ws)
+      const title = primarySess
+        ? sessionDisplayTitle(primarySess, labels.sessions[sessKey(primarySess)]?.name)
+        : workspaceTitle(ws, labels, prefix)
+      const liveCwd = workspaceEffectiveCwd(ws)
       const nLabel = nodeName(ws.node_ip, nodes, labels)
-      const pName = projectBaseName(ws.cwd)
+      const pName = projectBaseName(liveCwd)
       const tabParts = workspaceOrderedTabs(ws).map((t) => {
         if (t.kind === 'chat' || t.kind === 'terminal') {
-          return `${tabTitle(t, labels, prefix)} ${t.name} ${t.provider || ''}`
+          const s = sessionByKey.get(`${t.node_ip}/${t.name}`)
+          const sTitle = s
+            ? sessionDisplayTitle(s, labels.sessions[sessKey(s)]?.name)
+            : tabTitle(t, labels, prefix)
+          return `${sTitle} ${t.name} ${s ? effectiveSessionProvider(s) : t.provider || ''} ${s?.fg_process || ''} ${s?.first_prompt || ''}`
         }
         return tabTitle(t, labels, prefix)
       })
-      const hay = `${title} ${nLabel} ${ws.node_ip} ${pName} ${ws.cwd} ${tabParts.join(' ')}`.toLowerCase()
+      const hay = `${title} ${nLabel} ${ws.node_ip} ${pName} ${liveCwd} ${tabParts.join(' ')}`.toLowerCase()
       return hay.includes(q)
     },
-    [effectiveNodeFilter, labels, prefix, nodes],
+    [effectiveNodeFilter, labels, prefix, nodes, sessionByKey, workspaceEffectiveCwd, workspacePrimarySession],
   )
 
   const filteredWorkspaces = useMemo(() => {
@@ -362,7 +393,7 @@ export function SessionSidebar({
     }
 
     for (const ws of filteredWorkspaces) {
-      ensure(ws.node_ip, ws.cwd).workspaces.push(ws)
+      ensure(ws.node_ip, workspaceEffectiveCwd(ws)).workspaces.push(ws)
     }
 
     for (const flt of filteredFloatingPanes) {
@@ -372,8 +403,7 @@ export function SessionSidebar({
           ? sessionByKey.get(`${flt.tab.node_ip}/${flt.tab.name}`)
           : undefined
       const rawCwd =
-        sess?.live_cwd ||
-        sess?.cwd ||
+        (sess ? effectiveSessionCwd(sess) : '') ||
         (flt.tab.kind === 'chat' || flt.tab.kind === 'terminal'
           ? flt.tab.cwd
           : flt.tab.kind === 'files'
@@ -406,6 +436,7 @@ export function SessionSidebar({
     nodes,
     labels,
     sessionByKey,
+    workspaceEffectiveCwd,
   ])
 
   const nodeGroups = useMemo(() => {
@@ -495,7 +526,7 @@ export function SessionSidebar({
         .spawn({
           nodeIp: proj.node_ip,
           cwd: proj.cwd,
-          ephemeral: true,
+          ephemeral: false,
           asNewWorkspace: true,
         })
         .then((ok) => {
@@ -515,12 +546,12 @@ export function SessionSidebar({
         split: 'right',
         contextSession: liveSess,
         nodeIp: ws.node_ip || undefined,
-        cwd: ws.cwd || undefined,
-        ephemeral: true,
+        cwd: workspaceEffectiveCwd(ws) || undefined,
+        ephemeral: false,
       })
       if (mobile) onAfterSelect?.()
     },
-    [mobile, onAfterSelect, quickTerm, sessionByKey],
+    [mobile, onAfterSelect, quickTerm, sessionByKey, workspaceEffectiveCwd],
   )
 
   const confirmKill = async () => {
@@ -670,20 +701,25 @@ export function SessionSidebar({
       primaryTab && (primaryTab.kind === 'chat' || primaryTab.kind === 'terminal')
         ? sessionByKey.get(`${primaryTab.node_ip}/${primaryTab.name}`)
         : undefined
-    const title = workspaceTitle(ws, labels, prefix)
+    const primaryKey =
+      primaryTab && (primaryTab.kind === 'chat' || primaryTab.kind === 'terminal')
+        ? `${primaryTab.node_ip}/${primaryTab.name}`
+        : ''
+    const title = primarySession
+      ? sessionDisplayTitle(primarySession, labels.sessions[primaryKey]?.name)
+      : workspaceTitle(ws, labels, prefix)
+    const liveCwd = primarySession ? effectiveSessionCwd(primarySession) : ws.cwd
     const isActive = pane.mainMode === 'workbench' && pane.activeWorkspaceId === ws.id
     const menuId = `${opts.scopeId}:${ws.id}`
     const menuOpen = openMenuKey === menuId
     const isMultiPane = panes.length > 1
     const wsIndex = pane.workspaceOrder.indexOf(ws.id)
-    const primaryKey =
-      primaryTab && (primaryTab.kind === 'chat' || primaryTab.kind === 'terminal')
-        ? `${primaryTab.node_ip}/${primaryTab.name}`
-        : ''
     const primaryAct = primaryKey ? act.bySession[primaryKey]?.[0] ?? null : null
     const isMuted = primaryKey ? act.mutedSessions.includes(primaryKey) : false
     const isUnread = primaryKey ? act.unreadSessions.includes(primaryKey) : false
-    const primaryProgram = primarySession?.command || primaryAct?.app || primarySession?.provider || (primaryTab && 'provider' in primaryTab ? primaryTab.provider : '') || ''
+    const primaryProgram = primarySession
+      ? effectiveSessionProgram(primarySession, primaryAct?.app)
+      : primaryAct?.app || (primaryTab && 'provider' in primaryTab ? primaryTab.provider : '') || ''
 
     // Aggregate highest-priority live state across all panes in this workspace (roster + live OSC 7501 activityStore)
     let aggState: string | undefined
@@ -716,19 +752,29 @@ export function SessionSidebar({
     const showPrimaryProgress = Boolean(aggProgress)
     const showAggStatusDot =
       isSignalState(aggState) && activityStore.shouldShowTabBadge(aggState)
-    const projName = projectBaseName(ws.cwd)
-    const singleProv =
-      !isMultiPane && primaryTab && (primaryTab.kind === 'chat' || primaryTab.kind === 'terminal')
-        ? providerMicroLabel(primarySession?.provider || primaryTab.provider)
-        : ''
+    const projName = projectBaseName(liveCwd)
+    const liveStatusText = primarySession
+      ? sessionLiveStatusLabel(primarySession, aggState)
+      : ''
+    const oscNote = (primaryAct?.msg || primaryAct?.title || '').trim()
 
-    // Subtitle for single-pane workspaces (keeps session name visible for instant ID + E2E)
+    // Line 2: Human-first live status badge + project/node/OSC 7501 note (NEVER raw internal `kore-*`/`t-*` IDs)
     const subParts: string[] = []
-    if (opts.showProjectMeta && projName && projName !== title) subParts.push(projName)
+    if (liveStatusText) subParts.push(liveStatusText)
+    if (oscNote) subParts.push(oscNote)
+    else if (opts.showProjectMeta && projName && projName !== title) subParts.push(projName)
     if (opts.showNodeMeta && nodeIps.length > 1 && nLabel) subParts.push(nLabel)
-    if (!isMultiPane && primaryTab && (primaryTab.kind === 'chat' || primaryTab.kind === 'terminal')) {
-      subParts.push(primaryTab.name)
-    }
+
+    const tooltipText = [
+      title,
+      liveStatusText,
+      nLabel || '本机',
+      liveCwd,
+      isMultiPane ? `${panes.length} 分屏组合` : '',
+      primarySession ? `(${primarySession.name})` : '',
+    ]
+      .filter(Boolean)
+      .join(' · ')
 
     return (
       <div
@@ -749,14 +795,14 @@ export function SessionSidebar({
         <button
           type="button"
           onClick={() => selectWorkspace(ws)}
-          title={`${title} · ${nLabel || '本机'} · ${ws.cwd}${isMultiPane ? ` · ${panes.length} 分屏组合` : ''}`}
+          title={tooltipText}
           className={cn(
             'flex min-w-0 flex-1 cursor-pointer items-start gap-2 rounded-[8px] pr-2 text-left',
             mobileHome ? 'min-h-[46px] py-2 text-[14.5px]' : 'min-h-[38px] py-1.5 text-[13px]',
             opts.indent ? (mobileHome ? 'pl-6' : 'pl-5') : 'pl-2.5',
           )}
         >
-        <span className="mt-[3px] flex size-4 shrink-0 items-center justify-center">
+        <span className="relative mt-[2px] flex size-[18px] shrink-0 items-center justify-center">
           {altHeld && wsIndex >= 0 && wsIndex < 9 ? (
             <kbd className="inline-flex size-4 items-center justify-center rounded border border-foreground/30 bg-foreground text-background font-mono text-[10px] font-bold leading-none shadow-xs">
               {wsIndex + 1}
@@ -764,11 +810,9 @@ export function SessionSidebar({
           ) : showPrimaryProgress && aggProgress ? (
             <ProgressPie
               progress={aggProgress.progress}
-              size={14}
+              size={15}
               color={aggProgress.state === 'blocked' ? 'var(--st-waiting)' : 'var(--st-busy)'}
             />
-          ) : showAggStatusDot ? (
-            <StatusDot state={aggState!} />
           ) : isMultiPane ? (
             <Layers
               className={cn(
@@ -803,17 +847,18 @@ export function SessionSidebar({
             <Terminal
               className={cn(
                 'size-3.5 transition-colors',
-                primaryTab?.kind === 'terminal' && primaryTab.ephemeral
-                  ? 'text-emerald-500/80 dark:text-emerald-400/80'
-                  : isActive
-                    ? 'text-foreground/80'
-                    : 'text-muted-foreground/55',
+                isActive ? 'text-foreground/80' : 'text-muted-foreground/55',
               )}
             />
           )}
+          {showAggStatusDot && !showPrimaryProgress && !(altHeld && wsIndex >= 0 && wsIndex < 9) && (
+            <span className="bg-[var(--worktree-sidebar)] absolute -right-0.5 -bottom-0.5 flex items-center justify-center rounded-full p-[1px]">
+              <StatusDot state={aggState!} className="size-1.5" />
+            </span>
+          )}
         </span>
 
-        <div className="flex min-w-0 flex-1 flex-col gap-1">
+        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <div className="flex items-center gap-1.5">
             <span className="min-w-0 truncate leading-4.5">{title}</span>
             {hostPaused ? (
@@ -849,26 +894,24 @@ export function SessionSidebar({
             </div>
           ) : (
             subParts.length > 0 && (
-              <span className="text-muted-foreground/65 truncate font-mono text-[10.5px] leading-3.5">
+              <span className="text-muted-foreground/75 truncate text-[10.5px] leading-3.5">
                 {subParts.join(' · ')}
               </span>
             )
           )}
         </div>
 
-        {/* Quiet right indicator: pane count when grouped, else subtle provider micro-label */}
-        <span
-          data-menu-open={menuOpen ? 'true' : undefined}
-          className="text-muted-foreground/55 pointer-events-none mt-0.5 flex shrink-0 items-center gap-1 font-mono text-[10.5px] tracking-tight transition-opacity duration-100 group-hover:opacity-0 group-focus-within:opacity-0 data-[menu-open=true]:opacity-0 touch:opacity-0"
-        >
-          {isMultiPane ? (
+        {/* Quiet right indicator: pane count when grouped */}
+        {isMultiPane && (
+          <span
+            data-menu-open={menuOpen ? 'true' : undefined}
+            className="text-muted-foreground/55 pointer-events-none mt-0.5 flex shrink-0 items-center gap-1 font-mono text-[10.5px] tracking-tight transition-opacity duration-100 group-hover:opacity-0 group-focus-within:opacity-0 data-[menu-open=true]:opacity-0 touch:opacity-0"
+          >
             <span className="rounded-full bg-foreground/[0.06] px-1.5 py-0.5 text-[10px]">
               {panes.length}分屏
             </span>
-          ) : (
-            <span>{singleProv}</span>
-          )}
-        </span>
+          </span>
+        )}
         </button>
 
         {/* Workspace context menu (sibling to row button for valid WCAG 4.1.2 interactive semantics) */}
@@ -976,10 +1019,12 @@ export function SessionSidebar({
     opts: { scopeId: string; indent?: boolean },
   ) => {
     const tab = flt.tab
-    const title = tabTitle(tab, labels, prefix)
     const isSession = tab.kind === 'chat' || tab.kind === 'terminal'
     const key = isSession ? `${tab.node_ip}/${tab.name}` : ''
     const sess = key ? sessionByKey.get(key) : undefined
+    const title = sess
+      ? sessionDisplayTitle(sess, labels.sessions[key]?.name)
+      : tabTitle(tab, labels, prefix)
     const rec = key ? act.bySession[key]?.[0] ?? null : null
     const st =
       activityToSignalState(rec?.state) ||
@@ -989,7 +1034,12 @@ export function SessionSidebar({
       (rec.state === 'working' || rec.state === 'blocked') &&
       activityStore.shouldShowTabBadge(rec.state)
     const showDot = isSignalState(st) && activityStore.shouldShowTabBadge(st)
-    const prog = sess?.command || rec?.app || (isSession ? tab.provider : '') || ''
+    const prog = sess
+      ? effectiveSessionProgram(sess, rec?.app)
+      : rec?.app || (isSession ? tab.provider : '') || ''
+    const liveStatus = sess ? sessionLiveStatusLabel(sess, st) : ''
+    const oscNote = (rec?.msg || rec?.title || '').trim()
+    const subText = [liveStatus, oscNote].filter(Boolean).join(' · ')
     const menuId = `${opts.scopeId}:flt:${flt.id}`
     const menuOpen = openMenuKey === menuId
 
@@ -1012,26 +1062,29 @@ export function SessionSidebar({
             paneStore.bringFloatingToFront(flt.id)
             onAfterSelect?.()
           }}
-          title={`${title} · 悬浮窗${flt.minimized ? '（已最小化，点击展开）' : '（点击聚焦）'}`}
+          title={`${title} · 悬浮窗${flt.minimized ? '（已最小化，点击展开）' : '（点击聚焦）'}${isSession ? ` · (${tab.name})` : ''}`}
           className={cn(
             'flex min-w-0 flex-1 cursor-pointer items-start gap-2 rounded-[8px] pr-2 text-left',
             mobileHome ? 'min-h-[46px] py-2 text-[14.5px]' : 'min-h-[38px] py-1.5 text-[13px]',
             opts.indent ? (mobileHome ? 'pl-6' : 'pl-5') : 'pl-2.5',
           )}
         >
-          <span className="mt-[3px] flex size-4 shrink-0 items-center justify-center">
+          <span className="relative mt-[2px] flex size-[18px] shrink-0 items-center justify-center">
             {showProgress && rec ? (
               <ProgressPie
                 progress={rec.progress!}
-                size={14}
+                size={15}
                 color={rec.state === 'blocked' ? 'var(--st-waiting)' : 'var(--st-busy)'}
               />
-            ) : showDot ? (
-              <StatusDot state={st!} />
             ) : prog ? (
               <ProgramIcon program={prog} size="xs" />
             ) : (
               <PictureInPicture2 className="size-3.5 text-muted-foreground/70" />
+            )}
+            {showDot && !showProgress && (
+              <span className="bg-[var(--worktree-sidebar)] absolute -right-0.5 -bottom-0.5 flex items-center justify-center rounded-full p-[1px]">
+                <StatusDot state={st!} className="size-1.5" />
+              </span>
             )}
           </span>
           <div className="flex min-w-0 flex-1 flex-col gap-0.5">
@@ -1042,9 +1095,9 @@ export function SessionSidebar({
                 <span>{flt.minimized ? '已最小化' : '悬浮'}</span>
               </span>
             </div>
-            {isSession && (
-              <span className="text-muted-foreground/65 truncate font-mono text-[10.5px] leading-3.5">
-                {tab.name}
+            {subText && (
+              <span className="text-muted-foreground/75 truncate text-[10.5px] leading-3.5">
+                {subText}
               </span>
             )}
           </div>
@@ -1155,7 +1208,6 @@ export function SessionSidebar({
           <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
             {allWorkspaces.map((ws, idx) => {
               const isActive = pane.mainMode === 'workbench' && pane.activeWorkspaceId === ws.id
-              const title = workspaceTitle(ws, labels, prefix)
               const panes = workspaceOrderedTabs(ws)
               const primary =
                 panes.find((t) => t.kind === 'chat') ||
@@ -1166,13 +1218,15 @@ export function SessionSidebar({
                   ? `${primary.node_ip}/${primary.name}`
                   : ''
               const primarySess = primaryKey ? sessionByKey.get(primaryKey) : undefined
+              const title = primarySess
+                ? sessionDisplayTitle(primarySess, labels.sessions[primaryKey]?.name)
+                : workspaceTitle(ws, labels, prefix)
               const primaryAct = primaryKey ? act.bySession[primaryKey]?.[0] ?? null : null
-              const prog =
-                primarySess?.command ||
-                primaryAct?.app ||
-                primarySess?.provider ||
-                (primary && 'provider' in primary ? primary.provider : '') ||
-                ''
+              const prog = primarySess
+                ? effectiveSessionProgram(primarySess, primaryAct?.app)
+                : primaryAct?.app ||
+                  (primary && 'provider' in primary ? primary.provider : '') ||
+                  ''
 
               let aggState: string | undefined
               let aggProg: { progress: number; state: 'working' | 'blocked' } | null = null
@@ -1224,12 +1278,19 @@ export function SessionSidebar({
                       size={13}
                       color={aggProg.state === 'blocked' ? 'var(--st-waiting)' : 'var(--st-busy)'}
                     />
-                  ) : showHorizDot ? (
-                    <StatusDot state={aggState!} />
-                  ) : prog ? (
-                    <ProgramIcon program={prog} size="xs" />
                   ) : (
-                    <Terminal className="size-3 text-muted-foreground" />
+                    <span className="relative flex shrink-0 items-center justify-center">
+                      {prog ? (
+                        <ProgramIcon program={prog} size="xs" />
+                      ) : (
+                        <Terminal className="size-3 text-muted-foreground" />
+                      )}
+                      {showHorizDot && (
+                        <span className="bg-[var(--worktree-sidebar)] absolute -right-0.5 -bottom-0.5 flex items-center justify-center rounded-full p-[1px]">
+                          <StatusDot state={aggState!} className="size-1.5" />
+                        </span>
+                      )}
+                    </span>
                   )}
                   <span className="truncate">{title}</span>
                   {unread && <span className="size-1.5 shrink-0 rounded-full bg-[var(--st-done)]" />}
@@ -1239,10 +1300,12 @@ export function SessionSidebar({
 
             {pane.floatingPanes.map((flt) => {
               const tab = flt.tab
-              const title = tabTitle(tab, labels, prefix)
               const key =
                 tab.kind === 'chat' || tab.kind === 'terminal' ? `${tab.node_ip}/${tab.name}` : ''
               const sess = key ? sessionByKey.get(key) : undefined
+              const title = sess
+                ? sessionDisplayTitle(sess, labels.sessions[key]?.name)
+                : tabTitle(tab, labels, prefix)
               const rec = key ? act.bySession[key]?.[0] ?? null : null
               const st =
                 activityToSignalState(rec?.state) ||
@@ -1331,16 +1394,23 @@ export function SessionSidebar({
                 <PanelTop className="size-3.5" />
               </button>
             </Hint>
-            <Hint label="新建会话" side={tipSide}>
-              <button
-                type="button"
-                onClick={() => openNewSessionDialog()}
-                aria-label="新建会话"
-                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 items-center justify-center rounded-full"
-              >
-                <Plus className="size-3.5" />
-              </button>
-            </Hint>
+            <NewTabPopover
+              activeTab={paneStore.activeTab()}
+              asNewWorkspace
+              align="end"
+              hint="新建终端 / 会话"
+              hintSide={tipSide}
+              trigger={
+                <button
+                  type="button"
+                  data-new-tab-trigger=""
+                  aria-label="新建终端或会话"
+                  className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 items-center justify-center rounded-full"
+                >
+                  <Plus className="size-3.5" />
+                </button>
+              }
+            />
             <span className="inline-flex items-center [&_button]:size-7 [&_button]:rounded-full [&_svg]:size-3.5">
               <SettingsMenu placement="topbar" />
             </span>
@@ -1427,14 +1497,22 @@ export function SessionSidebar({
             >
               <RefreshCw className={cn('size-[18px]', refreshing && 'animate-spin')} strokeWidth={1.85} />
             </button>
-            <button
-              type="button"
-              onClick={() => openNewSessionDialog()}
-              aria-label="新建会话"
-              className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 items-center justify-center rounded-xl transition-colors"
-            >
-              <Plus className="size-[18px]" strokeWidth={1.85} />
-            </button>
+            <NewTabPopover
+              activeTab={paneStore.activeTab()}
+              asNewWorkspace
+              align="end"
+              onAfterAction={mobile ? onAfterSelect : undefined}
+              trigger={
+                <button
+                  type="button"
+                  data-new-tab-trigger=""
+                  aria-label="新建终端或会话"
+                  className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 items-center justify-center rounded-xl transition-colors"
+                >
+                  <Plus className="size-[18px]" strokeWidth={1.85} />
+                </button>
+              }
+            />
           </div>
         </header>
       ) : (
@@ -1540,19 +1618,24 @@ export function SessionSidebar({
           </div>
 
           {!mobileHome && (
-            <Hint label="新建 / 接入" side="bottom">
-              <button
-                type="button"
-                onClick={() => {
-                  if (mobile) onAfterSelect?.()
-                  openNewSessionDialog()
-                }}
-                aria-label="新建会话"
-                className="bg-white/90 hover:bg-white dark:bg-white/[0.07] dark:hover:bg-white/[0.13] text-foreground border-black/[0.08] dark:border-white/[0.08] flex size-8 shrink-0 items-center justify-center rounded-full border shadow-2xs dark:shadow-none transition-colors"
-              >
-                <Plus className="size-3.5" />
-              </button>
-            </Hint>
+            <NewTabPopover
+              activeTab={paneStore.activeTab()}
+              asNewWorkspace
+              align={effectiveDock === 'right' ? 'end' : 'start'}
+              hint="新建终端 / 会话"
+              hintSide="bottom"
+              onAfterAction={mobile ? onAfterSelect : undefined}
+              trigger={
+                <button
+                  type="button"
+                  data-new-tab-trigger=""
+                  aria-label="新建终端或会话"
+                  className="bg-white/90 hover:bg-white dark:bg-white/[0.07] dark:hover:bg-white/[0.13] text-foreground border-black/[0.08] dark:border-white/[0.08] flex size-8 shrink-0 items-center justify-center rounded-full border shadow-2xs dark:shadow-none transition-colors"
+                >
+                  <Plus className="size-3.5" />
+                </button>
+              }
+            />
           )}
         </div>
 
@@ -1735,10 +1818,18 @@ export function SessionSidebar({
           <div className="flex flex-col items-center gap-2 px-3 py-8 text-center">
             <div className="text-muted-foreground text-xs">暂无活跃工作区</div>
             <div className="flex items-center gap-1.5">
-              <Button size="sm" className="h-7 text-xs" onClick={() => openNewSessionDialog()}>
-                <Plus className="size-3.5" />
-                新建
-              </Button>
+              <NewTabPopover
+                activeTab={paneStore.activeTab()}
+                asNewWorkspace
+                align="center"
+                onAfterAction={mobile ? onAfterSelect : undefined}
+                trigger={
+                  <Button size="sm" className="h-7 text-xs" data-new-tab-trigger="">
+                    <Plus className="size-3.5" />
+                    新建终端
+                  </Button>
+                }
+              />
               <Button
                 size="sm"
                 variant="outline"
@@ -1861,34 +1952,16 @@ export function SessionSidebar({
                           {proj.workspaces.length + proj.floatingPanes.length}
                         </span>
 
-                        {/* Project inline quick actions: [+ New Agent] [>_ New Terminal Workspace] [···] */}
+                        {/* Project inline quick actions: [+ 1-click Native PTY Terminal] [···] */}
                         <div
                           data-menu-open={projMenuOpen ? 'true' : undefined}
                           className="absolute top-1/2 right-1 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-[var(--worktree-sidebar)]/95 pl-1 opacity-0 transition-opacity duration-100 group-hover/proj:opacity-100 group-focus-within/proj:opacity-100 data-[menu-open=true]:opacity-100 touch:opacity-100"
                         >
-                          <Hint label="新建 Agent" side="top">
-                            <button
-                              type="button"
-                              aria-label={`在 ${proj.name} 新建 Agent`}
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                if (mobile) onAfterSelect?.()
-                                openNewSessionDialog({
-                                  node_ip: proj.node_ip,
-                                  cwd: proj.cwd,
-                                  provider: 'claude',
-                                })
-                              }}
-                              className="text-muted-foreground hover:bg-foreground/10 hover:text-foreground flex size-5.5 items-center justify-center rounded-md transition-colors"
-                            >
-                              <Plus className="size-3.5" />
-                            </button>
-                          </Hint>
-                          <Hint label="新开终端" side="top">
+                          <Hint label="一键新建终端" side="top">
                             <button
                               type="button"
                               disabled={quickTerm.busy}
-                              aria-label={`在 ${proj.name} 新开终端`}
+                              aria-label={`在 ${proj.name} 新建终端`}
                               onClick={(e) => {
                                 e.stopPropagation()
                                 spawnProjectTerminalWorkspace(proj)
@@ -1898,7 +1971,7 @@ export function SessionSidebar({
                               {quickTerm.busy ? (
                                 <Loader2 className="size-3 animate-spin" />
                               ) : (
-                                <Terminal className="size-3" />
+                                <Plus className="size-3.5" />
                               )}
                             </button>
                           </Hint>
@@ -1916,7 +1989,10 @@ export function SessionSidebar({
                                 <MoreHorizontal className="size-3.5" />
                               </button>
                             </DropdownMenuTrigger>
-                            <DropdownMenuContent align="end" sideOffset={4} className="w-44">
+                            <DropdownMenuContent align="end" sideOffset={4} className="w-48">
+                              <DropdownMenuItem onSelect={() => spawnProjectTerminalWorkspace(proj)}>
+                                <Terminal className="size-3.5" /> 一键新建终端
+                              </DropdownMenuItem>
                               <DropdownMenuItem
                                 onSelect={() => {
                                   if (mobile) onAfterSelect?.()
@@ -1927,10 +2003,7 @@ export function SessionSidebar({
                                   })
                                 }}
                               >
-                                <Plus className="size-3.5" /> 新建 Agent
-                              </DropdownMenuItem>
-                              <DropdownMenuItem onSelect={() => spawnProjectTerminalWorkspace(proj)}>
-                                <Terminal className="size-3.5" /> 新开终端工作区
+                                <Plus className="size-3.5" /> 高级启动（Agent / tmux）
                               </DropdownMenuItem>
                               <DropdownMenuItem onSelect={() => openFilesAt(proj.node_ip, proj.cwd)}>
                                 <FolderOpen className="size-3.5" /> 浏览项目文件

@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
+  ChevronRight,
+  Folder,
   FolderOpen,
   Globe,
   LayoutGrid,
@@ -7,30 +9,57 @@ import {
   MessageSquare,
   Plus,
   Search,
+  Server,
+  SlidersHorizontal,
   Terminal,
 } from 'lucide-react'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
-import { isSignalState, StatusDot } from '@/components/StatusDot'
 import { Hint } from '@/components/Hint'
+import { BrandIcon, ProgramIcon } from '@/components/shell/ProgramIcon'
+import { isSignalState, StatusDot } from '@/components/StatusDot'
 import { useQuickTerminal } from '@/hooks/useQuickTerminal'
 import { apiGet } from '@/lib/api'
-import { buildNodes, emptyLabels, nodeName, nodeOrder, sessKey, sessName, type NodeView } from '@/lib/kore'
+import {
+  buildNodes,
+  effectiveSessionCwd,
+  effectiveSessionProgram,
+  effectiveSessionProvider,
+  emptyLabels,
+  nodeName,
+  nodeOrder,
+  sessKey,
+  sessionDisplayTitle,
+  sessionLiveStatusLabel,
+  sessionSupportsChatToggle,
+  type NodeView,
+} from '@/lib/kore'
 import { paneStore } from '@/lib/pane/store'
 import type { PaneTab } from '@/lib/pane/types'
+import { normalizeProjectPath, projectBaseName, useProjectsState } from '@/lib/projects'
 import { useRosterCtx } from '@/lib/roster-context'
-import { isTerminalOnlyProvider } from '@/lib/runtime/client-runtime'
 import { effectiveState, useSeenVersion } from '@/lib/seen'
 import type { Session } from '@/lib/types'
 import { openLaunch } from '@/lib/ui'
 import { cn } from '@/lib/utils'
 
 const QUICK_PORTS = ['3000', '5173', '8000', '8080', '8427']
+const ADVANCED_AGENTS = [
+  { id: 'claude', label: 'Claude', brand: 'claude' },
+  { id: 'codex', label: 'Codex', brand: 'codex' },
+  { id: 'agy', label: 'AGY', brand: 'agy' },
+  { id: 'acp', label: 'OpenCode', brand: 'opencode' },
+] as const
 
 export interface NewTabPopoverProps {
-  groupId: string
+  groupId?: string
   activeTab?: PaneTab | null
   trigger?: ReactNode
   align?: 'start' | 'center' | 'end'
+  side?: 'top' | 'right' | 'bottom' | 'left'
+  hint?: string
+  hintSide?: 'top' | 'right' | 'bottom' | 'left'
+  asNewWorkspace?: boolean
+  onAfterAction?: () => void
 }
 
 export function NewTabPopover({
@@ -38,25 +67,40 @@ export function NewTabPopover({
   activeTab = null,
   trigger,
   align = 'start',
+  side,
+  hint,
+  hintSide = 'bottom',
+  asNewWorkspace = false,
+  onAfterAction,
 }: NewTabPopoverProps) {
   useSeenVersion()
   const { roster, fetchedAt } = useRosterCtx()
+  const projState = useProjectsState()
   const [open, setOpen] = useState(false)
+  const [selectedNodeIp, setSelectedNodeIp] = useState('')
+  const [cwdInput, setCwdInput] = useState('~')
+  const [advancedOpen, setAdvancedOpen] = useState(false)
   const [query, setQuery] = useState('')
   const [browserMode, setBrowserMode] = useState(false)
   const [urlInput, setUrlInput] = useState('')
   const [openingFiles, setOpeningFiles] = useState(false)
   const quickTerm = useQuickTerminal()
+  const dirRef = useRef<HTMLInputElement>(null)
   const urlRef = useRef<HTMLInputElement>(null)
-  const searchRef = useRef<HTMLInputElement>(null)
 
-  const prefix = roster?.prefix || 'kore-'
   const labels = roster?.labels || emptyLabels
   const nodes = useMemo<Record<string, NodeView>>(() => buildNodes(roster?.nodes || []), [roster])
+  const nodeIps = useMemo(
+    () => Object.keys(nodes).sort((a, b) => (nodeOrder(a, nodes) < nodeOrder(b, nodes) ? -1 : 1)),
+    [nodes],
+  )
+  const unreachableSet = useMemo(
+    () => new Set(roster?.unreachable_nodes || []),
+    [roster?.unreachable_nodes],
+  )
   const sessions = useMemo(() => roster?.sessions || [], [roster])
   const visible = paneStore.visibleSessionKeys()
 
-  // Resolve the context session (from active tab in this group, else first session)
   const activeSession = useMemo<Session | null>(() => {
     if (activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')) {
       const hit = sessions.find(
@@ -67,24 +111,29 @@ export function NewTabPopover({
     return null
   }, [activeTab, sessions])
 
-  const termTarget = quickTerm.resolveTarget({
-    contextSession: activeSession,
-    nodeIp: activeTab?.kind === 'files' ? activeTab.node_ip : undefined,
-    cwd: activeTab?.kind === 'files' ? activeTab.path : undefined,
-  })
+  const defaultTarget = useMemo(
+    () =>
+      quickTerm.resolveTarget({
+        contextSession: activeSession,
+        nodeIp: activeTab?.kind === 'files' ? activeTab.node_ip : undefined,
+        cwd: activeTab?.kind === 'files' ? activeTab.path : undefined,
+      }),
+    [quickTerm, activeSession, activeTab],
+  )
 
-  const defaultChatSession = useMemo<Session | null>(() => {
-    return activeSession || sessions[0] || null
-  }, [activeSession, sessions])
-
-  useEffect(() => {
-    if (!open) {
+  const handleOpenChange = (nextOpen: boolean) => {
+    setOpen(nextOpen)
+    if (nextOpen) {
+      setSelectedNodeIp(defaultTarget.nodeIp)
+      setCwdInput(defaultTarget.cwd || '~')
+    } else {
       setQuery('')
       setBrowserMode(false)
+      setAdvancedOpen(false)
       setUrlInput('')
       setOpeningFiles(false)
     }
-  }, [open])
+  }
 
   useEffect(() => {
     if (browserMode) {
@@ -92,15 +141,45 @@ export function NewTabPopover({
     }
   }, [browserMode])
 
+  const effectiveNodeIp = selectedNodeIp || defaultTarget.nodeIp
+
+  // Recent/project directory pills for the chosen machine (saved projects + active session live_cwds + ~)
+  const recentDirs = useMemo(() => {
+    const seen = new Set<string>()
+    const out: Array<{ path: string; label: string }> = []
+    const push = (raw?: string, alias?: string) => {
+      const norm = normalizeProjectPath(raw)
+      if (!norm || seen.has(norm)) return
+      seen.add(norm)
+      out.push({ path: norm, label: alias || projectBaseName(norm) })
+    }
+    if (defaultTarget.cwd && defaultTarget.nodeIp === effectiveNodeIp) {
+      push(defaultTarget.cwd)
+    }
+    for (const sp of projState.savedProjects) {
+      if (!effectiveNodeIp || sp.node_ip === effectiveNodeIp) {
+        push(sp.cwd, sp.alias)
+      }
+    }
+    for (const s of sessions) {
+      if (!effectiveNodeIp || s.node_ip === effectiveNodeIp) {
+        push(effectiveSessionCwd(s))
+      }
+    }
+    push('~', '~')
+    return out.slice(0, 6)
+  }, [defaultTarget.cwd, defaultTarget.nodeIp, effectiveNodeIp, projState.savedProjects, sessions])
+
   const filteredSessions = useMemo(() => {
     const q = query.trim().toLowerCase()
     const base = q
       ? sessions.filter((s) => {
-          const hay = `${sessName(s, labels, prefix)} ${s.name} ${nodeName(s.node_ip, nodes, labels)} ${s.provider || ''}`.toLowerCase()
+          const title = sessionDisplayTitle(s, labels.sessions[sessKey(s)]?.name)
+          const hay = `${title} ${s.name} ${effectiveSessionCwd(s)} ${nodeName(s.node_ip, nodes, labels)} ${effectiveSessionProvider(s)} ${s.fg_process || ''} ${s.first_prompt || ''}`.toLowerCase()
           return hay.includes(q)
         })
       : sessions
-    const ctxIp = activeSession?.node_ip
+    const ctxIp = effectiveNodeIp || activeSession?.node_ip
     return [...base].sort((a, b) => {
       if (ctxIp) {
         const sameDiff = Number(b.node_ip === ctxIp) - Number(a.node_ip === ctxIp)
@@ -110,68 +189,81 @@ export function NewTabPopover({
       const nb = nodeOrder(b.node_ip, nodes)
       return na < nb ? -1 : na > nb ? 1 : 0
     })
-  }, [sessions, query, labels, prefix, nodes, activeSession])
+  }, [sessions, query, labels, nodes, effectiveNodeIp, activeSession])
+
+  const resolvedGroupId = groupId || paneStore.activeGroupId()
 
   const openSessionInGroup = (s: Session, kind?: 'chat' | 'terminal') => {
+    const label = sessionDisplayTitle(s, labels.sessions[sessKey(s)]?.name)
     paneStore.openSession(
       {
         node_ip: s.node_ip,
         name: s.name,
         writable: s.writable,
-        label: sessName(s, labels, prefix),
+        label,
         node: nodeName(s.node_ip, nodes, labels),
-        provider: s.provider,
+        provider: effectiveSessionProvider(s),
         runtime: s.runtime,
         kind: s.runtime === 'structured' ? 'chat' : kind,
       },
-      { groupId },
+      { groupId: resolvedGroupId },
     )
     setOpen(false)
+    onAfterAction?.()
   }
 
-  const handleQuickChat = () => {
-    if (defaultChatSession) {
-      openSessionInGroup(defaultChatSession, 'chat')
-    } else {
+  const handleLaunchTerminal = async (overrideCwd?: string) => {
+    const targetCwd = (overrideCwd ?? cwdInput).trim() || '~'
+    const ok = await quickTerm.spawn({
+      groupId: asNewWorkspace ? undefined : resolvedGroupId,
+      nodeIp: effectiveNodeIp || undefined,
+      cwd: targetCwd,
+      asNewWorkspace,
+    })
+    if (ok) {
       setOpen(false)
-      openLaunch('new')
+      onAfterAction?.()
     }
   }
 
-  const handleQuickTerminal = async () => {
-    const ok = await quickTerm.spawn({
-      groupId,
-      contextSession: activeSession,
-      nodeIp: activeTab?.kind === 'files' ? activeTab.node_ip : undefined,
-      cwd: activeTab?.kind === 'files' ? activeTab.path : undefined,
+  const handleAdvancedLaunch = (provider?: string) => {
+    const targetCwd = cwdInput.trim() || '~'
+    setOpen(false)
+    onAfterAction?.()
+    openLaunch('new', {
+      node_ip: effectiveNodeIp || undefined,
+      cwd: targetCwd,
+      provider,
     })
-    if (ok) setOpen(false)
   }
 
   const handleOpenBrowser = (raw?: string) => {
     const target = (raw ?? urlInput).trim()
-    paneStore.openBrowser(target, { groupId })
+    paneStore.openBrowser(target, { groupId: resolvedGroupId })
     setOpen(false)
+    onAfterAction?.()
   }
 
   const handleQuickFiles = async () => {
-    const selfIp = Object.values(nodes).find((n) => n.self)?.ip || Object.keys(nodes)[0] || ''
-    const targetIp =
-      activeSession?.node_ip ||
-      (activeTab && activeTab.kind === 'files' ? activeTab.node_ip : '') ||
-      selfIp
+    const targetIp = effectiveNodeIp
     if (!targetIp) {
       setOpen(false)
       return
     }
     const targetNodeName = nodeName(targetIp, nodes, labels)
-    const directCwd = activeSession?.live_cwd || activeSession?.cwd
-    if (directCwd) {
+    const directCwd =
+      cwdInput.trim().startsWith('/')
+        ? cwdInput.trim()
+        : activeSession && activeSession.node_ip === targetIp
+          ? effectiveSessionCwd(activeSession)
+          : ''
+    if (directCwd && directCwd.startsWith('/')) {
       paneStore.openFiles(
         { node_ip: targetIp, root: directCwd, path: directCwd, nodeName: targetNodeName },
-        { groupId },
+        { groupId: resolvedGroupId },
       )
       setOpen(false)
+      onAfterAction?.()
       return
     }
 
@@ -181,18 +273,11 @@ export function NewTabPopover({
         '/api/kore/fs/roots?node_ip=' + encodeURIComponent(targetIp),
       )
       const roots = d.ok && Array.isArray(d.roots) ? d.roots : []
-      let picked = roots[0]?.path || ''
-      if (activeSession) {
-        const bare = activeSession.name.startsWith(prefix)
-          ? activeSession.name.slice(prefix.length)
-          : activeSession.name
-        const matched = roots.find((r) => String(r.label || '').split(' · ')[0] === bare)
-        if (matched?.path) picked = matched.path
-      }
+      const picked = roots[0]?.path || ''
       if (picked) {
         paneStore.openFiles(
           { node_ip: targetIp, root: picked, path: picked, nodeName: targetNodeName },
-          { groupId },
+          { groupId: resolvedGroupId },
         )
       }
     } catch {
@@ -200,117 +285,249 @@ export function NewTabPopover({
     } finally {
       setOpeningFiles(false)
       setOpen(false)
+      onAfterAction?.()
     }
   }
 
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover open={open} onOpenChange={handleOpenChange}>
       {trigger ? (
-        <PopoverTrigger asChild>{trigger}</PopoverTrigger>
+        hint ? (
+          <Hint label={hint} side={hintSide}>
+            <PopoverTrigger asChild>{trigger}</PopoverTrigger>
+          </Hint>
+        ) : (
+          <PopoverTrigger asChild>{trigger}</PopoverTrigger>
+        )
       ) : (
-        <Hint label="新建标签">
+        <Hint label={hint || '新建终端 / 标签'} side={hintSide}>
           <PopoverTrigger asChild>
             <button
               type="button"
-              aria-label="新建标签"
-              className="text-muted-foreground hover:bg-muted/80 hover:text-foreground aria-expanded:bg-muted flex size-7 shrink-0 items-center justify-center rounded-lg transition-colors"
+              data-new-tab-trigger=""
+              aria-label="新建终端或标签"
+              className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground aria-expanded:bg-foreground/[0.1] flex size-7 shrink-0 items-center justify-center rounded-full transition-colors"
             >
-              <Plus className="size-4" />
+              <Plus className="size-3.5" />
             </button>
           </PopoverTrigger>
         </Hint>
       )}
       <PopoverContent
+        data-new-tab-popover=""
         align={align}
+        side={side}
         sideOffset={6}
-        className="w-[376px] p-3 shadow-lg"
+        className="w-[min(388px,calc(100vw-24px))] p-3 shadow-lg"
         onOpenAutoFocus={(e) => {
           e.preventDefault()
-          searchRef.current?.focus()
+          dirRef.current?.focus()
+          dirRef.current?.select()
         }}
       >
-        <div className="flex flex-col gap-2">
-          {/* 2x2 Quick-action tiles */}
-          <div className="grid grid-cols-2 gap-1.5">
-            <button
-              type="button"
-              onClick={handleQuickChat}
-              className="hover:bg-accent/80 border-border/60 bg-muted/35 flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors"
-            >
-              <span className="bg-[var(--claude)]/12 text-[var(--claude)] flex size-8 shrink-0 items-center justify-center rounded-lg">
-                <MessageSquare className="size-4" />
+        <div className="flex flex-col gap-2.5">
+          {/* REX-style Zero-Friction Terminal Launcher */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault()
+              void handleLaunchTerminal()
+            }}
+            className="bg-muted/35 border-border/60 flex flex-col gap-2 rounded-xl border p-2.5"
+          >
+            {/* Machine selector (defaults to current/self) */}
+            <div className="flex items-center gap-1.5">
+              <span className="text-muted-foreground flex shrink-0 items-center gap-1 text-[11.5px] font-medium">
+                <Server className="size-3 opacity-75" />
+                机器
               </span>
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-[13.5px] font-medium">对话</span>
-                <span className="text-muted-foreground block truncate text-xs">
-                  {defaultChatSession ? sessName(defaultChatSession, labels, prefix) : '新建会话'}
-                </span>
-              </span>
-            </button>
-
-            <button
-              type="button"
-              disabled={quickTerm.busy}
-              onClick={() => void handleQuickTerminal()}
-              className="hover:bg-accent/80 border-border/60 bg-muted/35 flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors disabled:opacity-60"
-            >
-              <span className="bg-ok-bg text-ok flex size-8 shrink-0 items-center justify-center rounded-lg">
-                {quickTerm.busy ? (
-                  <Loader2 className="size-4 animate-spin" />
+              <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                {nodeIps.length > 0 ? (
+                  nodeIps.map((ip) => {
+                    const active = ip === effectiveNodeIp
+                    const offline = unreachableSet.has(ip)
+                    return (
+                      <button
+                        key={ip}
+                        type="button"
+                        onClick={() => setSelectedNodeIp(ip)}
+                        className={cn(
+                          'inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[11.5px] transition-colors',
+                          active
+                            ? 'bg-foreground text-background font-medium shadow-2xs'
+                            : 'bg-background/80 text-muted-foreground hover:bg-accent hover:text-foreground border border-border/60',
+                          offline && 'opacity-55',
+                        )}
+                      >
+                        <span
+                          className="size-1.5 shrink-0 rounded-full"
+                          style={{
+                            background: offline
+                              ? 'var(--bad)'
+                              : active
+                                ? 'var(--ok)'
+                                : nodes[ip]?.color || 'var(--ok)',
+                          }}
+                          aria-hidden
+                        />
+                        <span className="max-w-[96px] truncate">{nodeName(ip, nodes, labels)}</span>
+                      </button>
+                    )
+                  })
                 ) : (
-                  <Terminal className="size-4" />
+                  <span className="text-muted-foreground text-[11.5px]">本机</span>
                 )}
-              </span>
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-[13.5px] font-medium">终端</span>
-                <span className="text-muted-foreground block truncate text-xs">
-                  {quickTerm.busy
-                    ? '正在启动新终端…'
-                    : termTarget.nodeIp
-                      ? `新开 Shell · ${termTarget.cwdBase}`
-                      : '新开独立终端'}
-                </span>
-              </span>
-            </button>
+              </div>
+            </div>
 
+            {/* Directory input (auto-focused; Enter spawns native-pty immediately) */}
+            <div className="flex items-center gap-1.5">
+              <div className="bg-card border-border/75 focus-within:border-ring flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-lg border px-2.5 transition-colors">
+                <Folder className="text-muted-foreground/70 size-3.5 shrink-0" />
+                <input
+                  ref={dirRef}
+                  value={cwdInput}
+                  onChange={(e) => setCwdInput(e.target.value)}
+                  spellCheck={false}
+                  autoComplete="off"
+                  placeholder="~ 或工作目录路径"
+                  aria-label="终端启动目录"
+                  className="text-foreground placeholder:text-muted-foreground/65 min-w-0 flex-1 bg-transparent font-mono text-[12px] outline-none"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={quickTerm.busy}
+                className="bg-primary text-primary-foreground hover:bg-primary/90 inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-3 text-xs font-medium shadow-xs transition-colors disabled:opacity-60"
+              >
+                {quickTerm.busy ? (
+                  <Loader2 className="size-3.5 animate-spin" />
+                ) : (
+                  <Terminal className="size-3.5" />
+                )}
+                <span>新建终端</span>
+              </button>
+            </div>
+
+            {/* Quick recent-project directory pills */}
+            {recentDirs.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1">
+                {recentDirs.map((dir) => {
+                  const isSelected = normalizeProjectPath(cwdInput) === dir.path
+                  return (
+                    <button
+                      key={dir.path}
+                      type="button"
+                      title={dir.path}
+                      onClick={() => {
+                        setCwdInput(dir.path)
+                        dirRef.current?.focus()
+                      }}
+                      className={cn(
+                        'inline-flex max-w-[140px] items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[10.5px] transition-colors',
+                        isSelected
+                          ? 'bg-foreground/[0.09] text-foreground border-foreground/20 font-medium'
+                          : 'bg-card/80 text-muted-foreground hover:bg-accent hover:text-foreground border-border/60',
+                      )}
+                    >
+                      <span className="truncate">{dir.label}</span>
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+
+            {/* Collapsed Advanced Launch Disclosure (Agent / Structured Chat / tmux) */}
+            <div className="border-border/50 border-t pt-1.5">
+              <button
+                type="button"
+                aria-expanded={advancedOpen}
+                onClick={() => setAdvancedOpen((v) => !v)}
+                className="text-muted-foreground hover:text-foreground flex w-full items-center gap-1 text-[11px] transition-colors"
+              >
+                <ChevronRight
+                  className={cn('size-3 transition-transform duration-150', advancedOpen && 'rotate-90')}
+                />
+                <SlidersHorizontal className="size-3 opacity-75" />
+                <span>高级启动（指定 Agent / 结构化对话 / tmux）</span>
+              </button>
+              {advancedOpen && (
+                <div className="mt-2 flex flex-col gap-1.5">
+                  <div className="grid grid-cols-2 gap-1">
+                    {ADVANCED_AGENTS.map((ag) => (
+                      <button
+                        key={ag.id}
+                        type="button"
+                        onClick={() => handleAdvancedLaunch(ag.id)}
+                        className="bg-card hover:bg-accent border-border/65 flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs font-medium text-foreground transition-colors"
+                      >
+                        <BrandIcon name={ag.brand} size={14} />
+                        <span className="truncate">{ag.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => handleAdvancedLaunch()}
+                      className="text-muted-foreground hover:bg-accent hover:text-foreground flex flex-1 items-center justify-center gap-1 rounded-md py-1 text-[11px] transition-colors"
+                    >
+                      <Plus className="size-3" />
+                      完整启动配置（结构化 / tmux）
+                    </button>
+                    <span className="bg-border/60 h-3 w-px" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpen(false)
+                        openLaunch('adopt')
+                      }}
+                      className="text-muted-foreground hover:bg-accent hover:text-foreground flex shrink-0 items-center justify-center gap-1 rounded-md px-2 py-1 text-[11px] transition-colors"
+                    >
+                      接管 tmux
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </form>
+
+          {/* Secondary pane utilities: Browser / Files / Overview */}
+          <div className="grid grid-cols-3 gap-1">
             <button
               type="button"
               onClick={() => setBrowserMode((v) => !v)}
               className={cn(
-                'hover:bg-accent/80 border-border/60 flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors',
-                browserMode ? 'bg-accent border-ring/50' : 'bg-muted/35',
+                'hover:bg-accent/80 border-border/60 flex h-8 items-center justify-center gap-1.5 rounded-lg border px-2 text-xs font-medium transition-colors',
+                browserMode ? 'bg-accent border-ring/50 text-foreground' : 'bg-muted/25 text-muted-foreground hover:text-foreground',
               )}
             >
-              <span className="bg-info-bg text-info flex size-8 shrink-0 items-center justify-center rounded-lg">
-                <Globe className="size-4" />
-              </span>
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-[13.5px] font-medium">浏览器</span>
-                <span className="text-muted-foreground block truncate text-xs">端口 / 内部页</span>
-              </span>
+              <Globe className="size-3.5 text-[var(--info)]" />
+              <span>浏览器</span>
             </button>
-
             <button
               type="button"
               disabled={openingFiles}
-              onClick={handleQuickFiles}
-              className="hover:bg-accent/80 border-border/60 bg-muted/35 flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors disabled:opacity-60"
+              onClick={() => void handleQuickFiles()}
+              className="hover:bg-accent/80 border-border/60 bg-muted/25 text-muted-foreground hover:text-foreground flex h-8 items-center justify-center gap-1.5 rounded-lg border px-2 text-xs font-medium transition-colors disabled:opacity-60"
             >
-              <span className="bg-brand-bg text-brand flex size-8 shrink-0 items-center justify-center rounded-lg">
-                {openingFiles ? (
-                  <Loader2 className="size-4 animate-spin" />
-                ) : (
-                  <FolderOpen className="size-4" />
-                )}
-              </span>
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-[13.5px] font-medium">文件</span>
-                <span className="text-muted-foreground block truncate text-xs">
-                  {activeSession?.live_cwd
-                    ? activeSession.live_cwd.split('/').filter(Boolean).pop() || '/'
-                    : '工作目录'}
-                </span>
-              </span>
+              {openingFiles ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : (
+                <FolderOpen className="size-3.5 text-[var(--brand)]" />
+              )}
+              <span>文件</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                paneStore.openTab({ kind: 'overview' }, { groupId: resolvedGroupId })
+                setOpen(false)
+                onAfterAction?.()
+              }}
+              className="hover:bg-accent/80 border-border/60 bg-muted/25 text-muted-foreground hover:text-foreground flex h-8 items-center justify-center gap-1.5 rounded-lg border px-2 text-xs font-medium transition-colors"
+            >
+              <LayoutGrid className="size-3.5" />
+              <span>总览</span>
             </button>
           </div>
 
@@ -365,105 +582,92 @@ export function NewTabPopover({
             </div>
           )}
 
-          {/* Searchable session list */}
-          <div className="relative">
-            <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2" />
-            <input
-              ref={searchRef}
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索会话或机器…"
-              aria-label="搜索会话"
-              className="bg-muted/45 text-foreground placeholder:text-muted-foreground border-border/60 h-8.5 w-full rounded-lg border pr-3 pl-8 text-[13px] outline-none focus:border-ring"
-            />
-          </div>
+          {/* Existing active sessions quick-switch */}
+          {sessions.length > 0 && (
+            <div className="border-border/55 flex flex-col gap-1.5 border-t pt-2">
+              <div className="relative">
+                <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2" />
+                <input
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="切换到已有终端或对话…"
+                  aria-label="搜索会话"
+                  className="bg-muted/40 text-foreground placeholder:text-muted-foreground border-border/55 h-7.5 w-full rounded-lg border pr-2.5 pl-8 text-xs outline-none focus:border-ring"
+                />
+              </div>
 
-          <div className="scrollbar-sleek flex max-h-[240px] flex-col gap-0.5 overflow-y-auto pr-0.5">
-            {filteredSessions.map((s) => {
-              const st = effectiveState(s, visible, fetchedAt)
-              const isStructured = s.runtime === 'structured'
-              return (
-                <div
-                  key={sessKey(s)}
-                  className="group/row hover:bg-accent/75 flex h-9 items-center gap-2 rounded-lg px-2 transition-colors"
-                >
-                  <button
-                    type="button"
-                    onClick={() => openSessionInGroup(s)}
-                    className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                  >
-                    {isSignalState(st) ? (
-                      <StatusDot state={st} />
-                    ) : isTerminalOnlyProvider(s.provider) ? (
-                      <Terminal className="size-3.5 shrink-0 text-muted-foreground/65" />
-                    ) : (
-                      <MessageSquare className="size-3.5 shrink-0 text-muted-foreground/65" />
-                    )}
-                    <span className="text-foreground min-w-0 truncate text-[13.5px] font-medium">
-                      {sessName(s, labels, prefix)}
-                    </span>
-                    <span className="text-muted-foreground/80 shrink-0 text-xs">
-                      {nodeName(s.node_ip, nodes, labels)}
-                    </span>
-                  </button>
-                  <div className="flex shrink-0 items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => openSessionInGroup(s, 'chat')}
-                      title="以对话标签打开"
-                      className="text-muted-foreground hover:bg-background hover:text-foreground border-transparent hover:border-border/70 flex h-6 items-center gap-1 rounded-md border px-2 text-xs transition-colors"
+              <div className="scrollbar-sleek flex max-h-[196px] flex-col gap-0.5 overflow-y-auto pr-0.5">
+                {filteredSessions.map((s) => {
+                  const st = effectiveState(s, visible, fetchedAt)
+                  const isStructured = s.runtime === 'structured'
+                  const canChat = isStructured || sessionSupportsChatToggle(s)
+                  const title = sessionDisplayTitle(s, labels.sessions[sessKey(s)]?.name)
+                  const statusSub = sessionLiveStatusLabel(s, st)
+                  const prog = effectiveSessionProgram(s)
+                  return (
+                    <div
+                      key={sessKey(s)}
+                      title={`${title} · ${effectiveSessionCwd(s)} (${s.name})`}
+                      className="group/row hover:bg-accent/75 flex min-h-9 items-center gap-2 rounded-lg px-2 py-1 transition-colors"
                     >
-                      <MessageSquare className="size-3.5 text-[var(--claude)]" />
-                      <span>对话</span>
-                    </button>
-                    {!isStructured && (
                       <button
                         type="button"
-                        onClick={() => openSessionInGroup(s, 'terminal')}
-                        title="以终端标签打开"
-                        className="text-muted-foreground hover:bg-background hover:text-foreground border-transparent hover:border-border/70 flex h-6 items-center gap-1 rounded-md border px-2 text-xs transition-colors"
+                        onClick={() => openSessionInGroup(s)}
+                        className="flex min-w-0 flex-1 items-center gap-2 text-left"
                       >
-                        <Terminal className="size-3.5" />
-                        <span>终端</span>
+                        <span className="relative flex shrink-0 items-center justify-center">
+                          <ProgramIcon program={prog} size="xs" />
+                          {isSignalState(st) && (
+                            <span className="absolute -top-0.5 -right-0.5">
+                              <StatusDot state={st} className="size-1.5" />
+                            </span>
+                          )}
+                        </span>
+                        <span className="flex min-w-0 flex-1 flex-col">
+                          <span className="text-foreground truncate text-[12.5px] font-medium leading-4">
+                            {title}
+                          </span>
+                          <span className="text-muted-foreground/75 truncate text-[10.5px] leading-3.5">
+                            {statusSub}
+                            {nodeIps.length > 1 ? ` · ${nodeName(s.node_ip, nodes, labels)}` : ''}
+                          </span>
+                        </span>
                       </button>
-                    )}
+                      <div className="flex shrink-0 items-center gap-1">
+                        {canChat && (
+                          <button
+                            type="button"
+                            onClick={() => openSessionInGroup(s, 'chat')}
+                            title="以对话视图打开"
+                            className="text-muted-foreground hover:bg-background hover:text-foreground border-transparent hover:border-border/70 flex h-6 items-center gap-1 rounded-md border px-1.5 text-[11px] transition-colors"
+                          >
+                            <MessageSquare className="size-3 text-[var(--claude)]" />
+                            <span>对话</span>
+                          </button>
+                        )}
+                        {!isStructured && (
+                          <button
+                            type="button"
+                            onClick={() => openSessionInGroup(s, 'terminal')}
+                            title="以终端视图打开"
+                            className="text-muted-foreground hover:bg-background hover:text-foreground border-transparent hover:border-border/70 flex h-6 items-center gap-1 rounded-md border px-1.5 text-[11px] transition-colors"
+                          >
+                            <Terminal className="size-3" />
+                            <span>终端</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )
+                })}
+                {filteredSessions.length === 0 && (
+                  <div className="text-muted-foreground py-4 text-center text-xs">
+                    没有匹配的会话
                   </div>
-                </div>
-              )
-            })}
-            {filteredSessions.length === 0 && (
-              <div className="text-muted-foreground py-5 text-center text-xs">
-                {sessions.length ? '没有匹配的会话' : '暂无活跃会话'}
+                )}
               </div>
-            )}
-          </div>
-
-          {/* Footer actions */}
-          <div className="border-border/60 flex items-center gap-1.5 border-t pt-2">
-            <button
-              type="button"
-              onClick={() => {
-                setOpen(false)
-                openLaunch('new')
-              }}
-              className="hover:bg-accent text-foreground flex flex-1 items-center justify-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium transition-colors"
-            >
-              <Plus className="size-3.5" />
-              新建会话
-            </button>
-            <div className="bg-border/70 h-4 w-px" />
-            <button
-              type="button"
-              onClick={() => {
-                paneStore.openTab({ kind: 'overview' }, { groupId })
-                setOpen(false)
-              }}
-              className="hover:bg-accent text-muted-foreground hover:text-foreground flex flex-1 items-center justify-center gap-1 rounded-md px-2 py-1.5 text-xs transition-colors"
-            >
-              <LayoutGrid className="size-3.5" />
-              打开总览标签
-            </button>
-          </div>
+            </div>
+          )}
         </div>
       </PopoverContent>
     </Popover>

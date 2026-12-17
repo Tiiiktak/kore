@@ -1372,6 +1372,412 @@ class TestRexServerProto(unittest.TestCase):
         self.assertEqual(st_u1, 400)
         self.assertIn("confirm", u1_b["error"])
 
+    # ---- v42 Gateway Rebuild: Zero-friction start, session title, split WS, term_pause/resume,
+    #      stop_sub clean replacement, own_block dedup & tmux skip, 1-hop direct PTY input ----
+
+    def test_v42_zero_friction_empty_name_start_and_session_title(self) -> None:
+        captured: list[tuple] = []
+
+        def fake_submit(verb, node_ip, name, **kwargs):
+            captured.append((verb, node_ip, name, kwargs))
+            return {"ok": True, "id": "j-auto", "state": "queued", "node_ip": node_ip, "name": self.srv.koreops.full_name(name)}
+
+        self_ip = self.srv.state_mod.bridge()._local_node_ip()
+        with mock.patch.object(self.srv.koreops, "submit", side_effect=fake_submit), \
+             mock.patch.object(self.srv, "_trigger_roster_broadcast"):
+            # 1) Empty body -> auto-mints t-<8hex>, defaults native-pty / shell / self_ip / ~
+            st, body, _ = self._http("POST", "/api/kore/start", {})
+            self.assertEqual(st, 202)
+            self.assertTrue(body["ok"])
+            self.assertEqual(body["node_ip"], self_ip)
+            self.assertEqual(body["runtime"], "native-pty")
+            self.assertEqual(body["provider"], "shell")
+            self.assertEqual(body["cwd"], "~")
+            self.assertRegex(body["short_name"], r"^t-[0-9a-f]{8}$")
+            self.assertTrue(body["name"].endswith(body["short_name"]))
+            self.assertEqual(len(captured), 1)
+            self.assertEqual(captured[0][0], "start")
+            self.assertEqual(captured[0][1], self_ip)
+            self.assertRegex(captured[0][2], r"^t-[0-9a-f]{8}$")
+            self.assertEqual(captured[0][3]["runtime"], "native-pty")
+            self.assertEqual(captured[0][3]["provider"], "shell")
+            self.assertEqual(captured[0][3]["cwd"], "~")
+
+            # 2) Explicit mismatched confirm is STILL refused (400) even when name is empty
+            st_bad, bad_body, _ = self._http("POST", "/api/kore/start", {
+                "name": "", "confirm": "start:1.2.3.4:wrong-target",
+            })
+            self.assertEqual(st_bad, 400)
+            self.assertIn("confirm", bad_body["error"])
+
+        # 3) POST /api/kore/session/title (user rename + LLM title persistence & roster enrichment)
+        st_t1, t1_body, _ = self._http("POST", "/api/kore/session/title", {
+            "node_ip": "10.0.0.1",
+            "name": "t-a1b2c3d4",
+            "title": "My Custom Terminal",
+            "source": "user",
+        })
+        self.assertEqual(st_t1, 200)
+        self.assertTrue(t1_body["ok"])
+        self.assertEqual(t1_body["title"], "My Custom Terminal")
+        self.assertEqual(t1_body["title_source"], "user")
+        self.assertEqual(t1_body["labels"]["sessions"]["10.0.0.1/kore-t-a1b2c3d4"]["name"], "My Custom Terminal")
+
+        st_t2, t2_body, _ = self._http("POST", "/api/kore/session/title", {
+            "session_key": "10.0.0.1/kore-t-deadbeef",
+            "title": "Debug WS Priority Outbox",
+            "source": "llm",
+        })
+        self.assertEqual(st_t2, 200)
+        self.assertEqual(t2_body["title_source"], "llm")
+        self.assertEqual(t2_body["title"], "Debug WS Priority Outbox")
+        # Roster snapshot picks up persisted generated_title & title_source (including GET /api/state!)
+        with mock.patch.object(self.srv.koreops, "roster", return_value={
+            "ok": True, "nodes": [],
+            "sessions": [{"node_ip": "10.0.0.1", "name": "kore-t-deadbeef", "runtime": "native-pty"}],
+        }):
+            snap = self.srv._build_roster_snapshot(scan="registry", force=False)
+            st_state, state_body, _ = self._http("GET", "/api/state")
+        self.assertEqual(snap["sessions"][0]["generated_title"], "Debug WS Priority Outbox")
+        self.assertEqual(snap["sessions"][0]["title_source"], "llm")
+        self.assertEqual(st_state, 200)
+        self.assertEqual(state_body["roster"]["sessions"][0]["generated_title"], "Debug WS Priority Outbox")
+
+        # Clearing a session label via POST /api/labels also clears session_titles.json!
+        st_clr, clr_body, _ = self._http("POST", "/api/labels", {
+            "kind": "session", "key": "10.0.0.1/kore-t-a1b2c3d4", "name": "", "icon": "",
+        })
+        self.assertEqual(st_clr, 200)
+        self.assertTrue(clr_body["ok"])
+        self.assertNotIn("10.0.0.1/kore-t-a1b2c3d4", self.srv._session_titles_load())
+
+        # Verify tmux viewport snapshot normalizes bare LF -> CRLF and wraps in Mode-2026
+        vp_tmux = self.srv._format_tmux_viewport_snapshot("row1\nrow2\r\nrow3", cx=4, cy=2)
+        self.assertTrue(vp_tmux.startswith(b"\x1b[?2026h\x1b[H\x1b[2J"))
+        self.assertIn(b"row1\r\nrow2\r\nrow3", vp_tmux)
+        self.assertTrue(vp_tmux.endswith(b"\x1b[3;5H\x1b[?2026l"))
+
+    def test_v42_split_ws_aliases_and_term_pause_resume(self) -> None:
+        # 1) /ws/control & /ws/data aliases handshake and announce api_revision == 42
+        ws_ctrl = _TestWsClient("127.0.0.1", self.port, f"/ws/control?token={self.srv.TOKEN}")
+        ws_data = _TestWsClient("127.0.0.1", self.port, f"/ws/data?token={self.srv.TOKEN}")
+        try:
+            hc = ws_ctrl.recv_json()
+            hd = ws_data.recv_json()
+            self.assertEqual(hc["t"], "hello")
+            self.assertEqual(hc["channel"], "control")
+            self.assertEqual(hc["api_revision"], 42)
+            self.assertEqual(hd["t"], "hello")
+            self.assertEqual(hd["channel"], "data")
+            self.assertEqual(hd["api_revision"], 42)
+
+            # 2) term_pause / term_resume on an inproc native-pty subscription emits viewport-only
+            #    atomic snapshot (NO TERM_SEQ_GAP so client scrollback is preserved!) and calls drain_up_to(seq)
+            self_ip = self.srv.state_mod.bridge()._local_node_ip()
+            pull_stage = [0]
+            emitted_while_paused = threading.Event()
+            drained_seqs: list[int] = []
+
+            class _FakeTap:
+                def start(self):
+                    return {"ok": True, "cols": 100, "rows": 30, "seq": 1, "paint": b""}
+
+                def pull(self, wait_s=0.3):
+                    pull_stage[0] += 1
+                    if pull_stage[0] == 2:
+                        emitted_while_paused.set()
+                        return {"bytes": b"hidden-output-chunk", "seq": 2}
+                    time.sleep(0.05)
+                    return {}
+
+                def drain_up_to(self, min_seq: int) -> None:
+                    drained_seqs.append(int(min_seq))
+
+                def close(self):
+                    pass
+
+            fake_ncli = mock.Mock()
+            fake_ncli.snapshot.return_value = {
+                "ok": True, "cols": 100, "rows": 30, "cx": 3, "cy": 1, "mode_bits": 0x22,
+                "seq": 1, "viewport": "INIT_SCREEN", "scrollback": "", "ground_state": True,
+            }
+            fake_ncli.recovery_snapshot.return_value = {
+                "ok": True, "cols": 100, "rows": 30, "cx": 3, "cy": 1, "mode_bits": 0x22,
+                "seq": 5, "viewport": "RECOVERED_SCREEN", "scrollback": "", "ground_state": True,
+            }
+
+            br = self.srv.state_mod.bridge()
+            nr = br._load_node_runtime()
+            with mock.patch.object(nr, "pty_has", return_value=True), \
+                 mock.patch("kore.backends.native_pty.NativePtyClient", return_value=fake_ncli), \
+                 mock.patch("kore.backends.native_pty.in_process_tap", return_value=_FakeTap()):
+                ws_data.send_json({"t": "client_hello", "protocol_version": 3, "binary": True, "zlib": False})
+                wel = ws_data.recv_json()
+                self.assertEqual(wel["t"], "welcome")
+                ws_data.send_json({
+                    "t": "sub", "id": "p1", "sub_num": 11, "node_ip": self_ip, "name": "kore-pause", "binary": True,
+                })
+                # Initial snapshot + initial APC resize
+                op_s, raw_s = ws_data.recv_frame(timeout=3.0)
+                self.assertEqual(op_s, 0x2)
+                self.assertEqual(self.srv.unpack_frame(raw_s)[1], self.srv.FTYPE_TERM_SNAPSHOT)
+                op_g, raw_g = ws_data.recv_frame(timeout=3.0)
+                self.assertEqual(op_g, 0x2)
+                self.assertEqual(self.srv.unpack_frame(raw_g)[1], self.srv.FTYPE_TERM_APC_EVENT)
+
+                # Pause -> wait for background burst to be dropped -> Resume -> MUST get viewport SNAPSHOT directly (NO SEQ_GAP)!
+                ws_data.send_json({"t": "term_pause", "id": "p1"})
+                self.assertTrue(emitted_while_paused.wait(2.0))
+                time.sleep(0.08)
+                ws_data.send_json({"t": "term_resume", "id": "p1"})
+
+                saw_gap_recovery = False
+                saw_snap_recovery = False
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and not saw_snap_recovery:
+                    op_r, raw_r = ws_data.recv_frame(timeout=2.0)
+                    if op_r != 0x2:
+                        continue
+                    _v, ft_r, sub_r, _sq_r, pl_r = self.srv.unpack_frame(raw_r)
+                    if ft_r == self.srv.FTYPE_TERM_SEQ_GAP and sub_r == 11:
+                        saw_gap_recovery = True
+                    elif ft_r == self.srv.FTYPE_TERM_SNAPSHOT and sub_r == 11:
+                        dec = self.srv.decode_snapshot(pl_r)
+                        if b"RECOVERED_SCREEN" in dec["viewport"]:
+                            saw_snap_recovery = True
+                self.assertFalse(saw_gap_recovery, "recovery_paint must NOT emit TERM_SEQ_GAP (preserves scrollback)")
+                self.assertTrue(saw_snap_recovery)
+                self.assertIn(5, drained_seqs, "inproc_tap.drain_up_to(snap_seq) must run after recovery_snapshot")
+
+            ws_ctrl.send_close(1000)
+            ws_data.send_close(1000)
+        finally:
+            ws_ctrl.close()
+            ws_data.close()
+
+    def test_v42_stop_sub_and_resub_clean_replacement_no_dup_drop(self) -> None:
+        spawned: list[object] = []
+
+        class _BlockingTapChild:
+            def __init__(self, idx: int) -> None:
+                self.idx = idx
+                self.terminated = threading.Event()
+                self._r_fd, self._w_fd = os.pipe()
+                self.stdout = os.fdopen(self._r_fd, "rb", buffering=0)
+                os.write(self._w_fd, f"r 100x30\no {base64.b64encode(f'GEN-{idx}'.encode()).decode()}\n".encode("ascii"))
+
+            def terminate(self) -> None:
+                self.terminated.set()
+                wfd = self._w_fd
+                if wfd >= 0:
+                    self._w_fd = -1
+                    try:
+                        os.close(wfd)
+                    except OSError:
+                        pass
+
+            def wait(self, timeout=None) -> int:
+                return 0
+
+            def kill(self) -> None:
+                self.terminate()
+
+            def poll(self) -> int:
+                return 0 if self.terminated.is_set() else None
+
+        def fake_tap_spawn(*_args, **_kwargs):
+            ch = _BlockingTapChild(len(spawned) + 1)
+            spawned.append(ch)
+            return ch
+
+        with mock.patch.object(self.srv.koreops, "tap_spawn", side_effect=fake_tap_spawn), \
+             mock.patch.object(self.srv.koreops, "read_verb") as m_read_verb:
+            ws = _TestWsClient("127.0.0.1", self.port, f"/ws?token={self.srv.TOKEN}")
+            try:
+                _hello = ws.recv_json()
+                # Subscribe #1 (tmux path: must NOT call blocking read_verb prime!)
+                ws.send_json({"t": "sub", "id": "same-sid", "node_ip": "10.0.0.2", "name": "kore-tmux"})
+                f1 = ws.recv_json(timeout=3.0)
+                f2 = ws.recv_json(timeout=3.0)
+                self.assertIn("hello", (f1["t"], f2["t"]))
+                self.assertIn("out", (f1["t"], f2["t"]))
+                self.assertEqual(len(spawned), 1)
+                m_read_verb.assert_not_called()
+
+                # Re-subscribe with the EXACT SAME sid while child #1 is still blocked on stdout!
+                ws.send_json({"t": "sub", "id": "same-sid", "node_ip": "10.0.0.2", "name": "kore-tmux"})
+                self.assertTrue(spawned[0].terminated.wait(2.0), "old tap child must be terminated immediately")
+
+                # Collect frames from replacement sub #2; MUST see GEN-2 and MUST NOT see stale `end`!
+                saw_gen2 = False
+                saw_spurious_end = False
+                deadline = time.monotonic() + 2.5
+                while time.monotonic() < deadline and not saw_gen2:
+                    msg = ws.recv_json(timeout=1.5)
+                    if msg.get("t") == "end" and msg.get("id") == "same-sid":
+                        saw_spurious_end = True
+                    if msg.get("t") == "out" and b"GEN-2" in base64.b64decode(msg.get("b64") or ""):
+                        saw_gen2 = True
+                self.assertTrue(saw_gen2, "re-sub with same sid must replace cleanly instead of dup=True drop")
+                self.assertFalse(saw_spurious_end, "replaced sub must NOT send spurious end frame")
+                self.assertEqual(len(spawned), 2)
+
+                # Explicit unsub MUST terminate child #2 immediately
+                ws.send_json({"t": "unsub", "id": "same-sid"})
+                self.assertTrue(spawned[1].terminated.wait(2.0), "unsub must immediately terminate tap child")
+                ws.send_close(1000)
+            finally:
+                ws.close()
+                for ch in spawned:
+                    ch.terminate()
+
+    def test_v42_own_block_dedup_and_skip_tmux_runtime_rpc(self) -> None:
+        # Seed roster so server knows 10.0.0.2/kore-demo is a tmux session
+        self.srv.BROKER.publish_roster({
+            "ok": True,
+            "nodes": [{"node_ip": "10.0.0.2"}],
+            "sessions": [{"node_ip": "10.0.0.2", "name": "kore-demo", "runtime": "tmux"}],
+            "labels": {},
+        }, force=True)
+
+        br = self.srv.state_mod.bridge()
+        resize_calls: list[tuple] = []
+
+        def fake_resize(nip, nm, *, cols=None, rows=None, who=""):
+            resize_calls.append((nip, nm, cols, rows))
+            return {"ok": True}
+
+        with mock.patch.object(br, "node_runtime_call") as m_rt_call, \
+             mock.patch.object(self.srv.koreops, "resize_window", side_effect=fake_resize):
+            ws = _TestWsClient("127.0.0.1", self.port, f"/ws?token={self.srv.TOKEN}")
+            try:
+                _hello = ws.recv_json()
+                # Fire 4 identical own_block frames (simulating the 4x resize storm on tab open)
+                for _ in range(4):
+                    ws.send_json({
+                        "t": "own_block",
+                        "node_ip": "10.0.0.2",
+                        "name": "kore-demo",
+                        "action": "take",
+                        "cols": 141,
+                        "rows": 52,
+                        "pixel_w": 1128,
+                        "pixel_h": 832,
+                    })
+                # Ping-pong fence to ensure all own_block frames were read & dispatched
+                ws.send_json({"t": "ping", "ts": 1})
+                self.assertEqual(ws.recv_json()["t"], "pong")
+                time.sleep(0.25)
+
+                # MUST resize ONCE (deduped!) and NEVER waste a /runtime pty_own_block call on known tmux!
+                self.assertEqual(len(resize_calls), 1)
+                self.assertEqual(resize_calls[0], ("10.0.0.2", "kore-demo", 141, 52))
+                m_rt_call.assert_not_called()
+
+                # Genuine geometry change MUST propagate
+                ws.send_json({
+                    "t": "own_block",
+                    "node_ip": "10.0.0.2",
+                    "name": "kore-demo",
+                    "action": "take",
+                    "cols": 150,
+                    "rows": 52,
+                    "pixel_w": 1200,
+                    "pixel_h": 832,
+                })
+                ws.send_json({"t": "ping", "ts": 2})
+                self.assertEqual(ws.recv_json()["t"], "pong")
+                time.sleep(0.25)
+                self.assertEqual(len(resize_calls), 2)
+                self.assertEqual(resize_calls[1], ("10.0.0.2", "kore-demo", 150, 52))
+                ws.send_close(1000)
+            finally:
+                ws.close()
+
+    def test_v42_direct_1hop_local_pty_ws_input_and_koreops_upgrades(self) -> None:
+        self_ip = self.srv.state_mod.bridge()._local_node_ip()
+        br = self.srv.state_mod.bridge()
+        nr = br._load_node_runtime()
+        direct_writes: list[tuple] = []
+
+        fake_ncli = mock.Mock()
+        fake_ncli.write_atomic.side_effect = lambda name, data, submit=False, bracketed_paste=False: (
+            direct_writes.append((name, data, submit, bracketed_paste)) or len(data)
+        )
+
+        # 1) WS term_input to local native-pty bypasses koreops.input_raw_bytes and calls write_atomic directly!
+        with mock.patch.object(nr, "pty_has", return_value=True), \
+             mock.patch("kore.backends.native_pty.NativePtyClient", return_value=fake_ncli), \
+             mock.patch.object(self.srv.koreops, "input_raw_bytes", side_effect=AssertionError("must use 1-hop direct pty")):
+            ws = _TestWsClient("127.0.0.1", self.port, f"/ws?token={self.srv.TOKEN}")
+            try:
+                _hello = ws.recv_json()
+                ws.send_json({
+                    "t": "term_input",
+                    "id": "fast-1",
+                    "sub_num": 3,
+                    "node_ip": self_ip,
+                    "name": "kore-fast",
+                    "client_seq": 77,
+                    "data_b64": base64.b64encode(b"ls -la").decode("ascii"),
+                    "submit": True,
+                })
+                ack1 = ws.recv_json()
+                self.assertEqual(ack1["t"], "term_input_ack")
+                self.assertTrue(ack1["ok"])
+                self.assertFalse(ack1["dedup"])
+                self.assertEqual(direct_writes, [("kore-fast", b"ls -la", True, False)])
+
+                # Duplicate client_seq=77 MUST dedup on the 1-hop fast path too!
+                ws.send_json({
+                    "t": "term_input",
+                    "id": "fast-1",
+                    "sub_num": 3,
+                    "node_ip": self_ip,
+                    "name": "kore-fast",
+                    "client_seq": 77,
+                    "data_b64": base64.b64encode(b"ls -la").decode("ascii"),
+                    "submit": True,
+                })
+                ack2 = ws.recv_json()
+                self.assertTrue(ack2["ok"])
+                self.assertTrue(ack2["dedup"])
+                self.assertEqual(len(direct_writes), 1)
+                ws.send_close(1000)
+            finally:
+                ws.close()
+
+        # 2) koreops.tap_stream validates node liveness IN-PROCESS (never spawns nested read-agent!)
+        #    and cleanly catches _TapStop (SIGTERM) with exit code 0
+        kops = self.srv.koreops
+        with mock.patch.object(kops, "_read_call", side_effect=AssertionError("tap_stream must NOT spawn read-agent")), \
+             mock.patch.object(kops, "_tap_local", return_value=0) as m_tap_local, \
+             mock.patch.object(kops, "_audit_input"):
+            rc = kops.tap_stream(self_ip, "kore-local-tap", who="test")
+        self.assertEqual(rc, 0)
+        m_tap_local.assert_called_once()
+        with mock.patch.object(kops, "_validate", side_effect=kops._TapStop()):
+            self.assertEqual(kops.tap_stream(self_ip, "kore-sigterm", who="test"), 0)
+
+        # 3) koreops._chat_write_exec("send") on native-pty uses bracketed_paste=True, submit=True
+        rt_calls: list[tuple] = []
+
+        def fake_rt_call(_br, _ip, op, payload, timeout=10):
+            rt_calls.append((op, payload))
+            if op == "list_extra_sessions":
+                return {"structured": [], "native_pty": [{"name": "kore-pchat"}]}
+            return {"ok": True, "sent_bytes": 12}
+
+        with mock.patch.object(kops, "_runtime_call", side_effect=fake_rt_call):
+            res_chat = kops._chat_write_exec(br, self_ip, "kore-pchat", {"op": "send", "text": "line1\nline2"})
+        self.assertTrue(res_chat["ok"])
+        self.assertEqual(res_chat["runtime"], "native-pty")
+        pty_w = [p for op, p in rt_calls if op == "pty_write"]
+        self.assertEqual(len(pty_w), 1)
+        self.assertTrue(pty_w[0]["bracketed_paste"])
+        self.assertTrue(pty_w[0]["submit"])
+        self.assertEqual(base64.b64decode(pty_w[0]["data_b64"]), b"line1\nline2")
+
 
 if __name__ == "__main__":
     unittest.main()

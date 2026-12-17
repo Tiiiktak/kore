@@ -92,8 +92,210 @@ export function buildNodes(nodes: NodeInfo[]): Record<string, NodeView> {
 
 export const emptyLabels: Labels = { nodes: {}, sessions: {} }
 
-export function sessName(s: Session, labels: Labels, prefix: string): string {
-  return labels.sessions[sessKey(s)]?.name || stripPrefix(s.name, prefix)
+const RUNTIME_WRAPPER_BINS = new Set([
+  'node',
+  'nodejs',
+  'python',
+  'python3',
+  'sh',
+  'bash',
+  'zsh',
+  'fish',
+  'dash',
+  'env',
+  'nohup',
+  'timeout',
+  'stdbuf',
+])
+
+const AGENT_FRIENDLY_LABELS: Record<string, string> = {
+  claude: 'Claude',
+  'claude-code': 'Claude',
+  codex: 'Codex',
+  ducx: 'Codex',
+  openai: 'Codex',
+  agy: 'AGY',
+  antigravity: 'AGY',
+  opencode: 'OpenCode',
+  kiro: 'Kiro',
+  gemini: 'Gemini',
+  aider: 'Aider',
+  cursor: 'Cursor',
+  copilot: 'Copilot',
+  acp: 'ACP',
+}
+
+/** Prefer live_cwd (from /proc + OSC 7 / tmux pane_current_path), falling back to create-time cwd or '~'. */
+export function effectiveSessionCwd(s?: Pick<Session, 'live_cwd' | 'cwd'> | null): string {
+  const raw = (s?.live_cwd || s?.cwd || '').trim()
+  if (!raw || raw === '~') return '~'
+  if (raw === '/') return '/'
+  return raw.replace(/\/+$/, '') || '/'
+}
+
+/** Prefer live detected_provider from SessionBinder over static launch provider. */
+export function effectiveSessionProvider(
+  s?: Pick<Session, 'detected_provider' | 'provider'> | null,
+): string {
+  const raw = (s?.detected_provider || s?.provider || 'shell').trim().toLowerCase()
+  return raw || 'shell'
+}
+
+/** Clean a raw command string like `shell (pty)`, `/usr/bin/zsh`, `-bash` into a concise process name. */
+export function cleanForegroundProcess(raw?: string | null): string {
+  const trimmed = (raw || '').trim()
+  if (!trimmed) return ''
+  // Strip legacy `(pty)` suffix from older nodes
+  const withoutParen = trimmed.replace(/\s*\(pty\)\s*$/i, '').trim()
+  const firstToken = withoutParen.split(/\s+/)[0] || withoutParen
+  return firstToken.slice(firstToken.lastIndexOf('/') + 1).replace(/^-+/, '')
+}
+
+/**
+ * Resolve the single most recognizable program token for Official SVG `<ProgramIcon>`.
+ * - When an AI agent is actively running inside the terminal, prefer the specific agent binary
+ *   (e.g. `opencode`, `ducx`, `claude`, `agy`) over generic wrappers (`node`, `sh`).
+ * - When in a plain shell, prefer live `fg_process` (e.g. `nvim`, `pytest`, `zsh`, `bash`).
+ */
+export function effectiveSessionProgram(
+  s?: Pick<Session, 'detected_provider' | 'provider' | 'fg_process' | 'command'> | null,
+  activityApp?: string | null,
+): string {
+  const prov = effectiveSessionProvider(s)
+  const fg = cleanForegroundProcess(s?.fg_process || s?.command)
+  const app = cleanForegroundProcess(activityApp)
+  if (prov && prov !== 'shell') {
+    if (fg && !RUNTIME_WRAPPER_BINS.has(fg.toLowerCase()) && fg.toLowerCase() !== 'shell') {
+      return fg
+    }
+    if (app && !RUNTIME_WRAPPER_BINS.has(app.toLowerCase())) {
+      return app
+    }
+    return prov
+  }
+  return fg || app || 'shell'
+}
+
+function cwdBasename(cwd: string): string {
+  if (!cwd || cwd === '~') return '~'
+  if (cwd === '/') return '/'
+  const parts = cwd.split('/').filter(Boolean)
+  return parts[parts.length - 1] || cwd
+}
+
+function truncatePromptTitle(raw?: string | null, maxChars = 48): string {
+  if (!raw) return ''
+  const oneLine = raw.replace(/\s+/g, ' ').trim()
+  if (!oneLine) return ''
+  // Prefer the first sentence when short and readable
+  const sentence = oneLine.split(/(?<=[。！？.!?])\s+/)[0] || oneLine
+  const chosen = sentence.length >= 6 && sentence.length <= maxChars ? sentence : oneLine
+  if (chosen.length <= maxChars) return chosen
+  return chosen.slice(0, Math.max(1, maxChars - 1)).trimEnd() + '…'
+}
+
+/**
+ * Human-first display title cascade (NEVER exposes internal `kore-main` / `t-a1b2c3d4` IDs as primary label):
+ * 1. Explicit user rename (`customLabel`)
+ * 2. LLM / provider-native generated title (`generated_title`, when `title_source !== 'cwd'`)
+ * 3. First user prompt sent to the bound Agent (`first_prompt`)
+ * 4. Live directory basename + active foreground process/agent (e.g. `kore · zsh`, `kore · Claude`, `kore · nvim`)
+ */
+export function sessionDisplayTitle(
+  s: Pick<
+    Session,
+    | 'name'
+    | 'live_cwd'
+    | 'cwd'
+    | 'detected_provider'
+    | 'provider'
+    | 'fg_process'
+    | 'command'
+    | 'first_prompt'
+    | 'generated_title'
+    | 'title_source'
+  >,
+  customLabel?: string | null,
+): string {
+  const custom = (customLabel || '').trim()
+  if (custom) return custom
+
+  const gen = (s.generated_title || '').trim()
+  if (gen && s.title_source !== 'cwd') return gen
+
+  const prompt = truncatePromptTitle(s.first_prompt)
+  if (prompt) return prompt
+
+  const dir = cwdBasename(effectiveSessionCwd(s))
+  const prov = effectiveSessionProvider(s)
+  const fg = cleanForegroundProcess(s.fg_process || s.command)
+  let procLabel = ''
+  if (prov !== 'shell') {
+    const fgLower = fg.toLowerCase()
+    if (fg && !RUNTIME_WRAPPER_BINS.has(fgLower) && fgLower !== 'shell') {
+      procLabel = AGENT_FRIENDLY_LABELS[fgLower] || fg
+    } else {
+      procLabel = AGENT_FRIENDLY_LABELS[prov] || prov
+    }
+  } else {
+    procLabel = fg && fg.toLowerCase() !== 'shell' ? fg : 'shell'
+  }
+
+  if (dir && procLabel && dir.toLowerCase() !== procLabel.toLowerCase()) {
+    return `${dir} · ${procLabel}`
+  }
+  return dir || procLabel || '终端'
+}
+
+/** Concise human-first live status badge for sidebar line 2 & overview cards. */
+export function sessionLiveStatusLabel(
+  s: Pick<Session, 'detected_provider' | 'provider' | 'fg_process' | 'command' | 'state'>,
+  displayState?: string,
+): string {
+  const prov = effectiveSessionProvider(s)
+  const st = displayState || s.state
+  if (prov !== 'shell') {
+    const fg = cleanForegroundProcess(s.fg_process || s.command)
+    const fgLower = fg.toLowerCase()
+    const agent =
+      (fg && !RUNTIME_WRAPPER_BINS.has(fgLower) && AGENT_FRIENDLY_LABELS[fgLower]) ||
+      AGENT_FRIENDLY_LABELS[prov] ||
+      prov
+    switch (st) {
+      case 'busy':
+        return `${agent} · 思考中`
+      case 'waiting':
+        return `${agent} · 等待确认`
+      case 'done':
+        return `${agent} · 刚完成`
+      case 'error':
+        return `${agent} · 异常`
+      case 'dead':
+        return `${agent} · 已断开`
+      default:
+        return `${agent} · 就绪`
+    }
+  }
+  const fg = cleanForegroundProcess(s.fg_process || s.command)
+  return fg && fg.toLowerCase() !== 'shell' ? fg : 'shell'
+}
+
+/** Whether a non-structured session can seamlessly toggle between `[对话 | 终端]`. */
+export function sessionSupportsChatToggle(
+  s?: Pick<
+    Session,
+    'runtime' | 'has_transcript' | 'bound_session_id' | 'chat_capable' | 'detected_provider' | 'provider'
+  > | null,
+  fallbackProvider?: string,
+): boolean {
+  if (s?.runtime === 'structured') return false
+  if (s?.has_transcript || s?.bound_session_id || s?.chat_capable) return true
+  const prov = s ? effectiveSessionProvider(s) : (fallbackProvider || 'shell').trim().toLowerCase()
+  return Boolean(prov && prov !== 'shell')
+}
+
+export function sessName(s: Session, labels: Labels, _prefix?: string): string {
+  return sessionDisplayTitle(s, labels.sessions[sessKey(s)]?.name)
 }
 
 export function nodeName(ip: string, nodes: Record<string, NodeView>, labels: Labels): string {

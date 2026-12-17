@@ -6,7 +6,7 @@ import type { Roster } from '@/lib/types'
 
 export const PROTOCOL_VERSION = 3 as const
 
-export const API_REVISION = 41 as const
+export const API_REVISION = 42 as const
 
 export const BINARY_WIRE_VERSION = 1 as const
 
@@ -39,13 +39,17 @@ export type PermissionDecision = 'accept' | 'acceptForSession' | 'acceptAlways' 
 
 export type ResponseCapability = 'live' | 'message' | 'not_resumable'
 
+export type BindingConfidence = 'hook' | 'fd' | 'cmdline' | 'correlated' | 'none'
+
+export type TitleSource = 'user' | 'llm' | 'first_prompt' | 'cwd'
+
 export type CommandType = 'chat.send' | 'chat.cancel' | 'chat.permission' | 'chat.handoff' | 'chat.set_mode' | 'chat.set_model' | 'chat.compact' | 'chat.steer' | 'queue.enqueue' | 'queue.update' | 'queue.delete' | 'queue.move' | 'queue.clear' | 'queue.steer_now' | 'session.start' | 'session.stop' | 'session.adopt' | 'session.promote'
 
 export type CommandStatus = 'accepted' | 'running' | 'completed' | 'failed' | 'retired'
 
 export type EffectStatus = 'pending' | 'running' | 'completed' | 'failed' | 'retired'
 
-export type ControlFrameType = 'hello' | 'roster_snapshot' | 'roster_update' | 'projection_update' | 'queue_update' | 'command_receipt' | 'capabilities' | 'welcome' | 'pong' | 'session.bootstrap_ok' | 'term_input_ack' | 'seq_gap' | 'own_block_update' | 'undo_close_update' | 'activity_update' | 'ui_prompt' | 'ui_prompt_resolved' | 'layout_sync' | 'open_url'
+export type ControlFrameType = 'hello' | 'roster_snapshot' | 'roster_update' | 'projection_update' | 'queue_update' | 'command_receipt' | 'capabilities' | 'welcome' | 'pong' | 'session.bootstrap_ok' | 'term_input_ack' | 'seq_gap' | 'own_block_update' | 'undo_close_update' | 'activity_update' | 'ui_prompt' | 'ui_prompt_resolved' | 'layout_sync' | 'open_url' | 'term_pause' | 'term_resume'
 
 export interface SlashCommandSpec {
   cmd: string
@@ -104,7 +108,20 @@ export interface CommandReceipt {
   idempotent_hit?: boolean
 }
 
-export interface SessionProjection {
+export interface SessionMetadata {
+  live_cwd?: string
+  detected_provider?: string
+  fg_process?: string
+  fg_pid?: number | null
+  bound_session_id?: string
+  bound_transcript_path?: string
+  binding_confidence?: BindingConfidence
+  first_prompt?: string
+  generated_title?: string
+  title_source?: TitleSource
+}
+
+export interface SessionProjection extends SessionMetadata {
   session_key: string
   node_ip: string
   name: string
@@ -346,6 +363,18 @@ export interface WsCapabilitiesFrame {
   t: 'capabilities'
   seq: number
   manifest: CapabilitiesManifest
+}
+
+export interface WsTermPauseFrame {
+  t: 'term_pause'
+  id: string
+  sub_num?: number
+}
+
+export interface WsTermResumeFrame {
+  t: 'term_resume'
+  id: string
+  sub_num?: number
 }
 
 export type ControlServerFrame =

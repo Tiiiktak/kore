@@ -29,6 +29,7 @@ import { ShortcutsDialog } from '@/components/ShortcutsDialog'
 import { SettingsDialog } from '@/components/SettingsMenu'
 import { useIsMobile } from '@/hooks/useIsMobile'
 import { useNotifier } from '@/hooks/useNotifier'
+import { useVisualViewport } from '@/hooks/useVisualViewport'
 import { activityStore, type BusyCloseItem } from '@/lib/activity'
 import {
   kUndoCloseRestore,
@@ -54,6 +55,7 @@ import {
   type OpenUrlNotice,
 } from '@/lib/runtime/client-runtime'
 import { effectiveState, seenStore, useSeenVersion } from '@/lib/seen'
+import { getSessionPref, sessionPrefKey } from '@/lib/session-prefs'
 import { openLaunch, openSettings, setUi, useUi } from '@/lib/ui'
 import { cn } from '@/lib/utils'
 
@@ -213,6 +215,16 @@ function Shell() {
   const ui = useUi()
   const { roster, error, fetchedAt, refresh } = useRosterCtx()
   const mobile = useIsMobile()
+  useVisualViewport()
+
+  // Lock root viewport & disable rubber-band bounce on mobile while keeping desktop untouched
+  useEffect(() => {
+    const root = document.documentElement
+    root.classList.toggle('kore-mobile-shell', mobile)
+    return () => {
+      root.classList.remove('kore-mobile-shell')
+    }
+  }, [mobile])
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [mobileHomeTab, setMobileHomeTabState] = useState<'projects' | 'overview'>(() => {
@@ -1075,6 +1087,12 @@ function Shell() {
     if (!hit) return
     deepLinkHandledRef.current = true
     paneStore.setMainMode('workbench')
+    const hitPrefKey = sessionPrefKey(hit.node_ip, hit.name)
+    const hitChatFirstMobile =
+      mobile &&
+      !isTerminalOnlyProvider(hit.provider) &&
+      !getSessionPref(hitPrefKey).view &&
+      Boolean(hit.chat_capable || hit.bound_session_id || hit.has_transcript)
     paneStore.openSession({
       node_ip: hit.node_ip,
       name: hit.name,
@@ -1084,13 +1102,13 @@ function Shell() {
       provider: hit.provider,
       runtime: hit.runtime,
       cwd: hit.live_cwd || hit.cwd,
-      kind: hit.runtime === 'structured' ? 'chat' : undefined,
+      kind: hit.runtime === 'structured' || hitChatFirstMobile ? 'chat' : undefined,
       defaultKind: hit.default_view,
     })
     qs.delete('session')
     const nextUrl = location.pathname + (qs.toString() ? `?${qs.toString()}` : '') + location.hash
     history.replaceState(null, '', nextUrl)
-  }, [roster])
+  }, [roster, mobile])
 
   // Clear one-shot "done" reminder for visible sessions
   useEffect(() => {
@@ -1104,6 +1122,12 @@ function Shell() {
 
   const openSession = (p: OpenPayload) => {
     paneStore.setMainMode('workbench')
+    const prefKey = sessionPrefKey(p.session.node_ip, p.session.name)
+    const chatFirstMobile =
+      mobile &&
+      !isTerminalOnlyProvider(p.session.provider) &&
+      !getSessionPref(prefKey).view &&
+      Boolean(p.session.chat_capable || p.session.bound_session_id || p.session.has_transcript)
     paneStore.openSession({
       node_ip: p.session.node_ip,
       name: p.session.name,
@@ -1115,7 +1139,7 @@ function Shell() {
       provider: p.session.provider,
       runtime: p.session.runtime,
       cwd: p.session.live_cwd || p.session.cwd,
-      kind: p.session.runtime === 'structured' ? 'chat' : undefined,
+      kind: p.session.runtime === 'structured' || chatFirstMobile ? 'chat' : undefined,
       defaultKind: p.session.default_view,
     })
   }
@@ -1206,7 +1230,7 @@ function Shell() {
           <div key={latestUndo.undo_id} role="status" aria-live="polite" className="sr-only">
             已软关闭「{latestUndo.label || latestUndo.name}」，可撤销关闭
           </div>
-          <div className="fixed top-14 left-1/2 z-[38] flex max-w-[calc(100vw-16px)] -translate-x-1/2 items-center gap-2 rounded-full border border-border/80 bg-popover/96 py-1.5 pr-1.5 pl-3 text-xs text-popover-foreground shadow-lg backdrop-blur-md sm:top-auto sm:bottom-4 sm:gap-2.5 sm:pr-2 sm:pl-3.5 dark:border-white/[0.12] dark:shadow-[0_12px_32px_-10px_rgba(0,0,0,0.55)]">
+          <div className="fixed top-[calc(env(safe-area-inset-top,0px)+56px)] left-1/2 z-[38] flex max-w-[calc(100vw-16px)] -translate-x-1/2 items-center gap-2 rounded-full border border-border/80 bg-popover/96 py-1.5 pr-1.5 pl-3 text-xs text-popover-foreground shadow-lg backdrop-blur-md sm:top-auto sm:bottom-4 sm:gap-2.5 sm:pr-2 sm:pl-3.5 dark:border-white/[0.12] dark:shadow-[0_12px_32px_-10px_rgba(0,0,0,0.55)]">
             <Undo2 className="size-3.5 shrink-0 text-[var(--claude)]" />
             <span className="min-w-0 max-w-[140px] truncate sm:max-w-[200px]">
               已软关闭「{latestUndo.label || latestUndo.name}」
@@ -1234,7 +1258,7 @@ function Shell() {
         const safeOpenUrl = safeHttpUrl(runtime.lastOpenUrl?.url)
         if (!safeOpenUrl) return null
         return (
-          <div className="fixed top-3 right-3 z-[35] flex max-w-[min(380px,calc(100vw-24px))] items-center gap-2 rounded-full border border-border/80 bg-popover/96 py-1.5 pr-2 pl-3 text-xs shadow-lg backdrop-blur-md sm:right-4 dark:shadow-xl">
+          <div className="fixed top-[calc(env(safe-area-inset-top,0px)+12px)] right-3 z-[35] flex max-w-[min(380px,calc(100vw-24px))] items-center gap-2 rounded-full border border-border/80 bg-popover/96 py-1.5 pr-2 pl-3 text-xs shadow-lg backdrop-blur-md sm:right-4 dark:shadow-xl">
             <ExternalLink className="size-3.5 shrink-0 text-[var(--info)]" />
             <span className="min-w-0 flex-1 truncate font-mono text-[11px]">
               {safeOpenUrl}
@@ -1272,7 +1296,10 @@ function Shell() {
 
     return (
       <>
-        <div className="bg-[var(--app-canvas)] flex h-dvh w-screen flex-col overflow-hidden">
+        <div
+          className="bg-[var(--app-canvas)] fixed inset-x-0 flex flex-col overflow-hidden"
+          style={{ top: 'var(--vv-top, 0px)', height: 'var(--vv-h, 100dvh)' }}
+        >
           <main className="relative min-h-0 flex-1 overflow-hidden">
             {pane.mainMode === 'overview' ? (
               mobileHomeTab === 'overview' ? (
@@ -1302,7 +1329,7 @@ function Shell() {
             <div
               data-overlay-modal="true"
               className="fixed inset-0 z-[45] flex bg-black/60 backdrop-blur-[2px]"
-              onMouseDown={(e) => {
+              onPointerDown={(e) => {
                 if (e.target === e.currentTarget) setMobileMenuOpen(false)
               }}
             >
@@ -1327,7 +1354,7 @@ function Shell() {
                   type="button"
                   onClick={() => setMobileMenuOpen(false)}
                   aria-label="关闭菜单"
-                  className="bg-popover/95 text-foreground border-border absolute top-3 -right-11 flex size-9 items-center justify-center rounded-full border shadow-lg"
+                  className="bg-popover/95 text-foreground border-border absolute top-[calc(env(safe-area-inset-top,0px)+12px)] -right-11 flex size-9 items-center justify-center rounded-full border shadow-lg"
                 >
                   <X className="size-4" />
                 </button>

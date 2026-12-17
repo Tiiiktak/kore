@@ -16,6 +16,7 @@ from kore.contracts.schema import (  # noqa: E402
     API_REVISION,
     BINARY_FRAME_TYPES,
     BINARY_WIRE_VERSION,
+    BINDING_CONFIDENCES,
     COMMAND_STATUSES,
     COMMAND_TYPES,
     CONTROL_FRAME_TYPES,
@@ -27,11 +28,13 @@ from kore.contracts.schema import (  # noqa: E402
     RESPONSE_CAPABILITIES,
     RUNTIME_MODES,
     SUPPORTED_PROTOCOL_VERSIONS,
+    TITLE_SOURCES,
     TUNNEL_STATES,
     UI_PROMPT_MODES,
     ActivityRecord,
     ProviderCapabilities,
     ServerCapabilities,
+    SessionProjection,
     TunnelSpec,
     UiPromptOption,
     UiPromptSpec,
@@ -47,7 +50,9 @@ class TestContracts(unittest.TestCase):
         self.assertEqual(PROTOCOL_VERSION, 3)
         self.assertIn(2, SUPPORTED_PROTOCOL_VERSIONS)
         self.assertIn(3, SUPPORTED_PROTOCOL_VERSIONS)
-        self.assertGreaterEqual(API_REVISION, 41)
+        self.assertGreaterEqual(API_REVISION, 42)
+        self.assertEqual(BINDING_CONFIDENCES, ("hook", "fd", "cmdline", "correlated", "none"))
+        self.assertEqual(TITLE_SOURCES, ("user", "llm", "first_prompt", "cwd"))
         self.assertEqual(BINARY_WIRE_VERSION, 1)
         self.assertEqual(BINARY_FRAME_TYPES["TERM_DATA"], 0x01)
         self.assertEqual(BINARY_FRAME_TYPES["TERM_SNAPSHOT"], 0x02)
@@ -125,8 +130,39 @@ class TestContracts(unittest.TestCase):
             "ui_prompt_resolved",
             "layout_sync",
             "open_url",
+            "term_pause",
+            "term_resume",
         ):
             self.assertIn(v3_frame, CONTROL_FRAME_TYPES)
+
+    def test_v42_session_projection_metadata_fields(self) -> None:
+        proj = SessionProjection(
+            session_key="10.0.0.1/kore-t-deadbeef",
+            node_ip="10.0.0.1",
+            name="kore-t-deadbeef",
+            provider="claude",
+            runtime="native-pty",
+            live_cwd="/tmp/repo",
+            detected_provider="claude",
+            fg_process="claude",
+            fg_pid=4242,
+            bound_session_id="sess-abc",
+            bound_transcript_path="/tmp/sess-abc.jsonl",
+            binding_confidence="fd",
+            first_prompt="Fix WebSocket disconnects",
+            generated_title="WS Outbox Rebuild",
+            title_source="llm",
+        ).to_dict()
+        self.assertEqual(proj["live_cwd"], "/tmp/repo")
+        self.assertEqual(proj["detected_provider"], "claude")
+        self.assertEqual(proj["fg_process"], "claude")
+        self.assertEqual(proj["fg_pid"], 4242)
+        self.assertEqual(proj["bound_session_id"], "sess-abc")
+        self.assertEqual(proj["bound_transcript_path"], "/tmp/sess-abc.jsonl")
+        self.assertEqual(proj["binding_confidence"], "fd")
+        self.assertEqual(proj["first_prompt"], "Fix WebSocket disconnects")
+        self.assertEqual(proj["generated_title"], "WS Outbox Rebuild")
+        self.assertEqual(proj["title_source"], "llm")
 
     def test_v3_dataclasses_serialization(self) -> None:
         caps = ServerCapabilities().to_dict()

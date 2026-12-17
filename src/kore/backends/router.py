@@ -398,14 +398,22 @@ class BackendRouter:
         *,
         compress: bool = True,
         fmt: str = "wire",
+        include_scrollback: bool = True,
     ) -> dict[str, Any] | None:
-        """Fetch a viewport-first snapshot + live termios mode_bits from native-pty."""
+        """Fetch an authoritative VtEngine viewport-first snapshot + mode_bits from native-pty."""
         if not self.is_native_pty(br, node_ip, full_name):
             return None
+        params: dict[str, Any] = {
+            "session": full_name,
+            "compress": bool(compress),
+            "format": fmt,
+        }
+        if not include_scrollback:
+            params["include_scrollback"] = False
         res = br.node_runtime_call(
             node_ip,
             "pty_snapshot",
-            {"session": full_name, "compress": bool(compress), "format": fmt},
+            params,
             timeout=10,
         )
         if not res.get("ok"):
@@ -413,6 +421,103 @@ class BackendRouter:
                 self.cache.invalidate(node_ip, full_name)
             return None
         return dict(res)
+
+    def recovery_snapshot_pty(
+        self,
+        br: Any,
+        node_ip: str,
+        full_name: str,
+        *,
+        compress: bool = True,
+        fmt: str = "wire",
+    ) -> dict[str, Any] | None:
+        """Fetch a viewport-only atomic Mode-2026 recovery snapshot for slow consumers."""
+        if not self.is_native_pty(br, node_ip, full_name):
+            return None
+        res = br.node_runtime_call(
+            node_ip,
+            "pty_recovery_snapshot",
+            {"session": full_name, "compress": bool(compress), "format": fmt},
+            timeout=10,
+        )
+        if not res.get("ok"):
+            err_low = str(res.get("error") or "").lower()
+            if "not found" in err_low:
+                self.cache.invalidate(node_ip, full_name)
+                return None
+            # Graceful fallback for older remote node agents without pty_recovery_snapshot
+            if "unknown" in err_low or "unsupported" in err_low:
+                return self.snapshot_pty(
+                    br,
+                    node_ip,
+                    full_name,
+                    compress=compress,
+                    fmt=fmt,
+                    include_scrollback=False,
+                )
+            return None
+        return dict(res)
+
+    def inspect_pty(
+        self,
+        br: Any,
+        node_ip: str,
+        full_name: str,
+    ) -> dict[str, Any] | None:
+        """Fetch live PTY introspection metadata (live_cwd, fg_pid, fg_process, descendants)."""
+        if not self.is_native_pty(br, node_ip, full_name):
+            return None
+        res = br.node_runtime_call(
+            node_ip,
+            "pty_info",
+            {"session": full_name},
+            timeout=10,
+        )
+        sess: dict[str, Any] | None = None
+        if isinstance(res, dict) and res.get("ok") and isinstance(res.get("session"), dict):
+            sess = dict(res["session"])
+        else:
+            err_low = str((res or {}).get("error") or "").lower() if isinstance(res, dict) else ""
+            if "not found" in err_low:
+                self.cache.invalidate(node_ip, full_name)
+                return None
+            # Fallback to pty_list if older agent lacks pty_info
+            lst = br.node_runtime_call(node_ip, "pty_list", {}, timeout=10)
+            if isinstance(lst, dict) and lst.get("ok"):
+                for item in lst.get("sessions") or []:
+                    if isinstance(item, dict) and str(item.get("name") or "") == full_name:
+                        sess = dict(item)
+                        break
+        if sess is None:
+            return None
+        return {
+            "ok": True,
+            "runtime": "native-pty",
+            "node_ip": node_ip,
+            "name": full_name,
+            "entity_id": str(sess.get("entity_id") or ""),
+            "live_cwd": str(sess.get("live_cwd") or sess.get("resolved_cwd") or sess.get("cwd") or ""),
+            "cwd": str(sess.get("cwd") or ""),
+            "resolved_cwd": str(sess.get("resolved_cwd") or ""),
+            "osc7_cwd": str(sess.get("osc7_cwd") or ""),
+            "osc7_host": str(sess.get("osc7_host") or ""),
+            "root_pid": int(sess.get("root_pid") or sess.get("pid") or 0),
+            "pid_start_ticks": int(sess.get("pid_start_ticks") or 0),
+            "fg_pid": int(sess.get("fg_pid") or sess.get("pid") or 0),
+            "fg_pgid": int(sess.get("fg_pgid") or sess.get("pgid") or 0),
+            "fg_process": str(sess.get("fg_process") or ""),
+            "fg_cmdline": list(sess.get("fg_cmdline") or []),
+            "fg_start_ticks": int(sess.get("fg_start_ticks") or 0),
+            "descendants": list(sess.get("descendants") or []),
+            "title": str(sess.get("title") or ""),
+            "status": str(sess.get("status") or "running"),
+            "alt_screen": bool(sess.get("alt_screen", False)),
+            "cursor_visible": bool(sess.get("cursor_visible", True)),
+            "cx": int(sess.get("cx") or 0),
+            "cy": int(sess.get("cy") or 0),
+            "ground_state": bool(sess.get("ground_state", True)),
+            "session": sess,
+        }
 
     def format_slice_pty(
         self,

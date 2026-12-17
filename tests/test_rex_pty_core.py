@@ -49,7 +49,10 @@ from kore.backends.native_pty import (
 )
 from kore.backends.router import BackendRouter, RuntimeRouteCache
 from kore.protocols.binary_wire import (
+    MODE_ALT_SCREEN,
+    MODE_BRACKETED_PASTE,
     MODE_CANONICAL_ECHO,
+    MODE_CURSOR_VISIBLE,
     decode_ghostsnp,
     decode_snapshot,
 )
@@ -467,6 +470,65 @@ class TestCanonicalSocketAndTapQueueGuards(unittest.TestCase):
         self.assertEqual(first["seq_gap"], {"requested_seq": 5, "base_seq": 42})
         self.assertIsNone(second["seq_gap"])
 
+    def test_native_pty_tap_drain_up_to_drops_stale_chunks_and_preserves_meta_exit(self) -> None:
+        # 1. Pre-queued items: drain_up_to(10) drops seq <= 10 output while preserving geom & seq > 10
+        seen_cb: list[dict[str, Any]] = []
+        tap = NativePtyTap(
+            "kore-drain1",
+            client=NativePtyClient(auto_start=False),
+            on_event=seen_cb.append,
+        )
+        tap._queue.append(("data", 8, b"STALE_8"))
+        tap._queue.append(("geom", 9, "120x36"))
+        tap._queue.append(("data", 10, b"STALE_10"))
+        tap._queue.append(("data", 11, b"FRESH_11"))
+        tap._queued_bytes = len(b"STALE_8") + len(b"STALE_10") + len(b"FRESH_11")
+
+        dropped = tap.drain_up_to(10)
+        self.assertEqual(dropped, len(b"STALE_8") + len(b"STALE_10"))
+        self.assertEqual(tap._queued_bytes, len(b"FRESH_11"))
+
+        # First pull yields preserved geom, second yields FRESH_11 (no STALE_8/STALE_10!)
+        p1 = tap.pull(0.05)
+        self.assertEqual(p1["geom"], "120x36")
+        self.assertEqual(p1["bytes"], b"FRESH_11")
+
+        # 2. Live pump after drain_up_to(10): incoming seq <= 10 output dropped,
+        #    while seq > 10 output, meta, resize, and exit events are ALL preserved!
+        events = [
+            {"type": "output", "seq": 9, "data_b64": base64.b64encode(b"LATE_STALE_9").decode("ascii")},
+            {"type": "output", "seq": 10, "data_b64": base64.b64encode(b"LATE_STALE_10").decode("ascii")},
+            {"type": "meta", "kind": "cwd", "session": "kore-drain1", "cwd": "/tmp/after"},
+            {"type": "resize", "seq": 10, "cols": 100, "rows": 30},
+            {"type": "output", "seq": 12, "data_b64": base64.b64encode(b"LIVE_FRESH_12").decode("ascii")},
+            {"type": "exit", "seq": 13, "code": 0},
+        ]
+
+        class _FakeStream:
+            def __init__(self, evs: list[dict[str, Any]]) -> None:
+                self._evs = list(evs)
+
+            def read_event(self, timeout: float | None = None) -> dict[str, Any] | None:
+                _ = timeout
+                return self._evs.pop(0) if self._evs else {"type": "eof"}
+
+            def close(self) -> None:
+                pass
+
+        tap._stream = _FakeStream(events)  # type: ignore[assignment]
+        tap._pump()
+
+        p2 = tap.pull(0.05)
+        self.assertEqual(p2["geom"], "100x30")
+        self.assertEqual(p2["bytes"], b"LIVE_FRESH_12")
+        self.assertIn("exited", p2["dead"])
+        self.assertEqual(p2["seq"], 13)
+
+        cb_types = [e.get("type") for e in seen_cb]
+        self.assertEqual(cb_types, ["meta", "resize", "output", "exit"])
+        self.assertEqual(seen_cb[2]["bytes"], b"LIVE_FRESH_12")
+        self.assertEqual(seen_cb[2]["seq"], 12)
+
 
 class TestLivePtyDaemonRexFeatures(unittest.TestCase):
     def setUp(self) -> None:
@@ -480,6 +542,7 @@ class TestLivePtyDaemonRexFeatures(unittest.TestCase):
             state_dir=self.sdir,
             node_ip="127.0.0.1",
             ring_max_bytes=65536,
+            daemon_timeout=15.0,
         )
         self.backend = NativePtyBackend(client=self.client)
 
@@ -1157,6 +1220,310 @@ class TestLivePtyDaemonRexFeatures(unittest.TestCase):
         self.assertTrue(kill_done.wait(timeout=3.0))
         self.assertEqual(kill_res, [True])
 
+    def test_vt_engine_snapshot_cx_cy_alt_recovery_and_detached_query_replies(self) -> None:
+        self.backend.create(
+            SessionSpec(
+                name="vtsnap",
+                cwd=self._td.name,
+                provider="shell",
+                runtime="native-pty",
+                cols=80,
+                rows=24,
+                command=["/bin/bash", "--noprofile", "--norc"],
+            )
+        )
+
+        # 1. Detached auto-reply: with ZERO subscribers attached, DA1 and DSR 6 (CPR) MUST
+        #    be answered automatically by PtyDaemon's VtEngine so unattended agents never hang!
+        cpr_script = os.path.join(self._td.name, "probe_cpr.py")
+        with open(cpr_script, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import os, select, sys, termios, tty\n"
+                "fd = sys.stdin.fileno()\n"
+                "old = termios.tcgetattr(fd)\n"
+                "tty.setraw(fd)\n"
+                "try:\n"
+                "    os.write(1, b'\\x1b[5;10H\\x1b[6n\\x1b[c')\n"
+                "    buf = b''\n"
+                "    for _ in range(30):\n"
+                "        r, _, _ = select.select([fd], [], [], 0.1)\n"
+                "        if not r:\n"
+                "            continue\n"
+                "        buf += os.read(fd, 128)\n"
+                "        if b'R' in buf and b'c' in buf:\n"
+                "            break\n"
+                "finally:\n"
+                "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n"
+                "print('CPR_REPLY=' + repr(buf.decode('ascii', 'replace')), flush=True)\n"
+            )
+        self.backend.write_atomic("kore-vtsnap", f"python3 {cpr_script}".encode("utf-8"), submit=True)
+        dl = time.monotonic() + 5.0
+        tail_txt = ""
+        while time.monotonic() < dl:
+            tail_txt = self.backend.read_tail("kore-vtsnap", lines=30)["text"]
+            if "CPR_REPLY=" in tail_txt:
+                break
+            time.sleep(0.05)
+        self.assertIn("CPR_REPLY=", tail_txt)
+        self.assertIn("\\x1b[5;10R", tail_txt)
+        self.assertIn("\\x1b[?62;22c", tail_txt)
+
+        # 2. Enter alt-screen (?1049h), hide cursor (?25l), enable bracketed paste (?2004h),
+        #    Kitty KB (>1u), position cursor at row 8 col 12 (1-indexed -> cx=11, cy=7)
+        with self.backend.attach("kore-vtsnap", since_seq=0) as stream:
+            stream.read_replay(timeout=2.0)
+            self.backend.write_atomic(
+                "kore-vtsnap",
+                b"printf '\\033[?1049h\\033[2J\\033[?25l\\033[?2004h\\033[>1u\\033[1;1HALT_SCREEN_BODY\\033[8;12H'; sleep 5",
+                submit=True,
+            )
+            _read_until(stream, b"ALT_SCREEN_BODY", timeout=5.0)
+            time.sleep(0.1)
+
+            snap = self.backend.pty_snapshot("kore-vtsnap", compress=True)
+            self.assertTrue(snap["ok"])
+            self.assertEqual((snap["cx"], snap["cy"]), (11, 7))
+            self.assertTrue(snap["alt_screen"])
+            self.assertFalse(snap["cursor_visible"])
+            self.assertTrue(snap["bracketed_paste"])
+            self.assertEqual(snap["kitty_kb_flags"], 1)
+            self.assertTrue(snap["ground_state"])
+            self.assertTrue(snap["mode_bits"] & MODE_ALT_SCREEN)
+            self.assertFalse(snap["mode_bits"] & MODE_CURSOR_VISIBLE)
+            self.assertTrue(snap["mode_bits"] & MODE_BRACKETED_PASTE)
+            dec = decode_snapshot(base64.b64decode(snap["snapshot_b64"]))
+            self.assertEqual((dec["cx"], dec["cy"]), (11, 7))
+            self.assertTrue(dec["viewport"].startswith(b"\x1b[?2026h"))
+            self.assertTrue(dec["viewport"].endswith(b"\x1b[?2026l"))
+            self.assertIn(b"ALT_SCREEN_BODY", dec["viewport"])
+
+            # 3. Viewport-only recovery_snapshot emits atomic Mode-2026 paint without CSI 3 J
+            rec = self.backend.recovery_snapshot("kore-vtsnap", compress=False)
+            self.assertTrue(rec["ok"])
+            self.assertTrue(rec["recovery"])
+            self.assertEqual((rec["cx"], rec["cy"]), (11, 7))
+            self.assertEqual(rec["scrollback"], "")
+            rec_vp = base64.b64decode(rec["viewport_b64"])
+            self.assertTrue(rec_vp.startswith(b"\x1b[?2026h"))
+            self.assertTrue(rec_vp.endswith(b"\x1b[?2026l"))
+            self.assertNotIn(b"\x1b[3J", rec_vp)
+
+    def test_live_tcgetpgrp_proc_cwd_fg_process_osc7_env_and_meta_events(self) -> None:
+        sub_dir = os.path.join(self._td.name, "sub_workspace")
+        os.makedirs(sub_dir, mode=0o700)
+        osc7_dir = os.path.join(self._td.name, "osc7_target")
+        os.makedirs(osc7_dir, mode=0o700)
+
+        meta = self.backend.create(
+            SessionSpec(
+                name="introspect1",
+                cwd=self._td.name,
+                provider="shell",
+                runtime="native-pty",
+                command=["/bin/bash", "--noprofile", "--norc"],
+            )
+        )
+        events: list[dict[str, Any]] = []
+        ev_lock = threading.Lock()
+
+        def _on_ev(ev: dict[str, Any]) -> None:
+            with ev_lock:
+                events.append(ev)
+
+        tap = in_process_tap("kore-introspect1", since_seq=0, client=self.client, on_event=_on_ev)
+        try:
+            res = tap.start()
+            self.assertTrue(res["ok"])
+
+            # 1. Verify KORE_PTY_NAME, KORE_SESSION, KORE_SESSION_ID, KORE_BACKEND=native-pty
+            #    and that TMUX/TMUX_PANE are stripped!
+            self.backend.write_atomic(
+                "kore-introspect1",
+                (
+                    b'printf "KENV:%s|%s|%s|%s|%s|%s\\n" '
+                    b'"$KORE_PTY_NAME" "$KORE_SESSION" "$KORE_SESSION_ID" '
+                    b'"$KORE_BACKEND" "${TMUX:-NONE}" "${TMUX_PANE:-NONE}"'
+                ),
+                submit=True,
+            )
+            dl = time.monotonic() + 5.0
+            tail = ""
+            while time.monotonic() < dl:
+                tail = self.backend.read_tail("kore-introspect1", lines=30)["text"]
+                if "KENV:kore-introspect1|" in tail:
+                    break
+                time.sleep(0.05)
+            expected_kenv = (
+                f"KENV:kore-introspect1|kore-introspect1|{meta.entity_id}|native-pty|NONE|NONE"
+            )
+            self.assertIn(expected_kenv, tail)
+
+            # 2. cd into sub_dir and launch a foreground python3 sleeper -> tcgetpgrp + /proc
+            #    MUST report live_cwd=sub_dir, fg_process="python3", fg_pid != root_pid, descendants!
+            self.backend.write_atomic(
+                "kore-introspect1",
+                f"cd {sub_dir} && python3 -c 'import time; print(\"FG_READY\", flush=True); time.sleep(15)'".encode(
+                    "utf-8"
+                ),
+                submit=True,
+            )
+            dl = time.monotonic() + 5.0
+            info: dict[str, Any] | None = None
+            while time.monotonic() < dl:
+                cand = self.client.info("kore-introspect1")
+                if (
+                    cand
+                    and cand.get("fg_process") == "python3"
+                    and os.path.realpath(str(cand.get("live_cwd") or "")) == os.path.realpath(sub_dir)
+                ):
+                    info = cand
+                    break
+                time.sleep(0.1)
+            self.assertIsNotNone(info)
+            assert info is not None
+            self.assertEqual(info["root_pid"], meta.pid)
+            self.assertNotEqual(info["fg_pid"], info["root_pid"])
+            self.assertEqual(info["fg_process"], "python3")
+            self.assertGreater(info["fg_start_ticks"], 0)
+            self.assertTrue(any("python3" in arg for arg in info["fg_cmdline"]))
+            self.assertTrue(any(d["pid"] == info["fg_pid"] for d in info["descendants"]))
+
+            # list_sessions() also exposes live_cwd, fg_pid, fg_process, descendants
+            listed = self.client.list_sessions()
+            row = next(s for s in listed if s["name"] == "kore-introspect1")
+            self.assertEqual(row["fg_process"], "python3")
+            self.assertEqual(os.path.realpath(row["live_cwd"]), os.path.realpath(sub_dir))
+
+            # Coalesced cwd & fg_process meta events emitted to live subscribers!
+            dl = time.monotonic() + 2.0
+            while time.monotonic() < dl:
+                with ev_lock:
+                    kinds = {e.get("kind") for e in events if e.get("type") == "meta"}
+                if "cwd" in kinds and "fg_process" in kinds:
+                    break
+                time.sleep(0.05)
+            with ev_lock:
+                meta_evs = [e for e in events if e.get("type") == "meta"]
+            self.assertTrue(any(e.get("kind") == "cwd" for e in meta_evs))
+            self.assertTrue(any(e.get("kind") == "fg_process" and e.get("fg_process") == "python3" for e in meta_evs))
+
+            # Interrupt sleeper, then emit OSC 7 to update live_cwd via OSC 7 tracker
+            self.backend.write("kore-introspect1", b"\x03")
+            time.sleep(0.2)
+            self.backend.write_atomic(
+                "kore-introspect1",
+                f"printf '\\033]7;file://localhost{osc7_dir}\\007OSC7_DONE\\n'".encode("utf-8"),
+                submit=True,
+            )
+            dl = time.monotonic() + 4.0
+            osc_info: dict[str, Any] | None = None
+            while time.monotonic() < dl:
+                cand = self.client.info("kore-introspect1")
+                if cand and cand.get("osc7_cwd") == osc7_dir:
+                    osc_info = cand
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(osc_info)
+            assert osc_info is not None
+            self.assertEqual(osc_info["live_cwd"], osc7_dir)
+        finally:
+            tap.close()
+
+    def test_legacy_daemon_attach_compat_and_stream_fallback(self) -> None:
+        # Spin up a mock legacy PtyDaemon socket that REJECTS op='stream' with
+        # "unknown op 'stream'" and ONLY accepts op='attach'!
+        legacy_dir = os.path.join(self._td.name, "legacy_pty")
+        os.makedirs(legacy_dir, mode=0o700)
+        sock_path = os.path.join(legacy_dir, "daemon.sock")
+        seen_ops: list[str] = []
+        stop_ev = threading.Event()
+
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock_path)
+        srv.listen(8)
+        srv.settimeout(0.2)
+
+        def _serve_legacy() -> None:
+            while not stop_ev.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    raw = b""
+                    while b"\n" not in raw:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        raw += chunk
+                    if not raw:
+                        conn.close()
+                        continue
+                    req = json.loads(raw.decode("utf-8"))
+                    op = str(req.get("op") or "")
+                    seen_ops.append(op)
+                    if op == "stream":
+                        resp = {"ok": False, "error": "unknown op 'stream'"}
+                        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                        conn.close()
+                    elif op == "attach":
+                        ready = {
+                            "type": "ready",
+                            "ok": True,
+                            "name": req.get("name") or "kore-term-1",
+                            "cols": 100,
+                            "rows": 30,
+                            "seq": 7,
+                            "base_seq": 0,
+                            "truncated": False,
+                            "client_id": req.get("client_id") or "c-1",
+                        }
+                        done = {"type": "replay_done", "seq": 7}
+                        conn.sendall(
+                            (json.dumps(ready) + "\n" + json.dumps(done) + "\n").encode("utf-8")
+                        )
+                        # Keep socket open briefly until client closes
+                        conn.settimeout(1.0)
+                        try:
+                            conn.recv(16)
+                        except OSError:
+                            pass
+                        conn.close()
+                    else:
+                        conn.sendall(
+                            (json.dumps({"ok": False, "error": f"unknown op {op!r}"}) + "\n").encode("utf-8")
+                        )
+                        conn.close()
+                except Exception:  # noqa: BLE001
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+
+        th = threading.Thread(target=_serve_legacy, daemon=True)
+        th.start()
+        try:
+            legacy_client = NativePtyClient(runtime_dir=legacy_dir, auto_start=False)
+            # 1. Default open_stream() sends op='attach' directly -> 1 RTT success on legacy daemon!
+            with legacy_client.open_stream("kore-term-1", since_seq=0) as st1:
+                self.assertEqual(st1.name, "kore-term-1")
+                self.assertEqual((st1.cols, st1.rows), (100, 30))
+                self.assertEqual(st1.read_replay(timeout=1.0), [])
+            self.assertEqual(seen_ops, ["attach"])
+
+            # 2. Explicit prefer_op='stream' hits "unknown op 'stream'" -> transparently falls back to 'attach'!
+            seen_ops.clear()
+            with legacy_client.open_stream("kore-term-1", since_seq=0, prefer_op="stream") as st2:
+                self.assertEqual(st2.name, "kore-term-1")
+                self.assertEqual(st2.read_replay(timeout=1.0), [])
+            self.assertEqual(seen_ops, ["stream", "attach"])
+        finally:
+            stop_ev.set()
+            srv.close()
+            th.join(timeout=2.0)
+
 
 class TestBackendRouterWiring(unittest.TestCase):
     def test_router_own_block_undo_close_and_entity_ids(self) -> None:
@@ -1223,6 +1590,61 @@ class TestBackendRouterWiring(unittest.TestCase):
                 self.assertEqual(resolved["block_type"], "terminal")
                 self.assertEqual(router.get_block_type("com.kore.terminal"), DEFAULT_BLOCK_REGISTRY.get("terminal"))
                 self.assertGreaterEqual(len(router.list_block_types()), 7)
+
+    def test_router_recovery_snapshot_and_inspect_pty(self) -> None:
+        calls: list[tuple[str, dict[str, Any]]] = []
+
+        class FakeBridge:
+            def session_lock(self, _ip: str, _name: str):
+                return nullcontext()
+
+            def node_runtime_call(self, _ip: str, op: str, params: dict[str, Any], timeout: int = 5):
+                calls.append((op, dict(params)))
+                if op == "pty_list":
+                    return {"ok": True, "sessions": [{"name": "kore-r2", "live_cwd": "/tmp", "fg_process": "bash"}]}
+                if op == "pty_recovery_snapshot":
+                    return {
+                        "ok": True,
+                        "recovery": True,
+                        "cx": 4,
+                        "cy": 2,
+                        "ground_state": True,
+                        "viewport": "\x1b[?2026hHI\x1b[?2026l",
+                    }
+                if op == "pty_info":
+                    return {
+                        "ok": True,
+                        "session": {
+                            "name": "kore-r2",
+                            "entity_id": "session:abc",
+                            "live_cwd": "/tmp/demo",
+                            "root_pid": 100,
+                            "fg_pid": 200,
+                            "fg_process": "claude",
+                            "fg_cmdline": ["claude", "--resume", "s1"],
+                            "fg_start_ticks": 98765,
+                            "descendants": [{"pid": 200, "process": "claude"}],
+                        },
+                    }
+                return {"ok": True}
+
+        router = BackendRouter(cache=RuntimeRouteCache(ttl_s=30.0))
+        br = FakeBridge()
+        rec = router.recovery_snapshot_pty(br, "127.0.0.1", "kore-r2", compress=True)
+        self.assertIsNotNone(rec)
+        assert rec is not None
+        self.assertTrue(rec["recovery"])
+        self.assertEqual((rec["cx"], rec["cy"]), (4, 2))
+
+        insp = router.inspect_pty(br, "127.0.0.1", "kore-r2")
+        self.assertIsNotNone(insp)
+        assert insp is not None
+        self.assertEqual(insp["live_cwd"], "/tmp/demo")
+        self.assertEqual(insp["fg_pid"], 200)
+        self.assertEqual(insp["fg_process"], "claude")
+        self.assertEqual(insp["fg_start_ticks"], 98765)
+        self.assertEqual(insp["root_pid"], 100)
+        self.assertEqual(len(insp["descendants"]), 1)
 
 
 if __name__ == "__main__":

@@ -1,17 +1,46 @@
 import { type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode, useEffect, useRef, useState } from 'react'
 import { TerminalView } from '@/components/terminal/TerminalView'
+import { useIsMobile } from '@/hooks/useIsMobile'
+import { useVisualViewport } from '@/hooks/useVisualViewport'
 import { apiGet, kPost } from '@/lib/api'
+import type { TerminalMobileHandle } from '@/lib/term/mobile-display'
 import { cn } from '@/lib/utils'
 
 type Pane = { index: number; active: boolean; left: number; top: number; width: number; height: number; command: string; title: string }
 type PanesResp = { ok: boolean; win_cols: number; win_rows: number; panes: Pane[] }
 
-// Composite view of ALL panes in a tmux window, laid out by tmux's own geometry — each pane is
-// an independent per-pane stream (window + pane targeting). Shown when a window is selected but
-// no single pane is pinned. Click a pane to focus it (keystrokes go only to the focused pane;
-// pane mode never resizes, so the user's tmux split layout is never disturbed). Falls back to a
-// single full-bleed terminal when the window has just one pane.
-export function PaneGrid({ winId, nodeIp, name, window: win, writable, focused, mobile, statusBar }: { winId: string; nodeIp: string; name: string; window: number; writable: boolean; focused: boolean; mobile?: boolean; statusBar?: ReactNode }) {
+// Composite view of ALL panes in a tmux window, laid out by tmux's own geometry on desktop.
+// On mobile (< 768px), NEVER crush multi-pane layouts into micro-splits with duplicate toolbars:
+// render ONLY the active pane full-width + a sleek floating glass Pane Switcher pill at bottom
+// while keeping the remote tmux split tree 100% untouched.
+export function PaneGrid({
+  winId,
+  nodeIp,
+  name,
+  window: win,
+  writable,
+  focused,
+  mobile,
+  statusBar,
+  onMobileHandle,
+  mobileKeyboardOpen,
+}: {
+  winId: string
+  nodeIp: string
+  name: string
+  window: number
+  writable: boolean
+  focused: boolean
+  mobile?: boolean
+  statusBar?: ReactNode
+  onMobileHandle?: (handle: TerminalMobileHandle | null) => void
+  mobileKeyboardOpen?: boolean
+}) {
+  const isCompactMobile = useIsMobile(767)
+  const vv = useVisualViewport()
+  const compactSinglePane = Boolean(mobile || isCompactMobile)
+  const effectiveKbOpen = mobileKeyboardOpen ?? vv.keyboardOpen
+
   const [data, setData] = useState<PanesResp | null>(null)
   const [focusIdx, setFocusIdx] = useState<number | null>(null)
   const [reload, setReload] = useState(0)
@@ -20,7 +49,6 @@ export function PaneGrid({ winId, nodeIp, name, window: win, writable, focused, 
 
   useEffect(() => {
     focusInit.current = false
-    setFocusIdx(null)
     let alive = true
     const load = async () => {
       try {
@@ -72,68 +100,162 @@ export function PaneGrid({ winId, nodeIp, name, window: win, writable, focused, 
   }
 
   if (!data) return <div className="text-muted-foreground absolute inset-0 flex items-center justify-center text-xs">读取分屏…</div>
+
   // Single pane (or geometry unavailable): one full terminal, no grid math.
   if (panes.length <= 1 || !cols || !rows) {
-    return <TerminalView nodeIp={nodeIp} name={name} writable={writable} winId={winId} window={win} pane={panes[0]?.index} focused={focused} mobile={mobile} statusBar={statusBar} />
+    return (
+      <TerminalView
+        nodeIp={nodeIp}
+        name={name}
+        writable={writable}
+        winId={winId}
+        window={win}
+        pane={panes[0]?.index}
+        focused={focused}
+        mobile={mobile}
+        mobileKeyboardOpen={compactSinglePane ? effectiveKbOpen : undefined}
+        onMobileHandle={onMobileHandle}
+        statusBar={statusBar}
+      />
+    )
   }
+
+  // REX Compact Mobile Form Factor (< 768px): render ONLY the active pane full-width +
+  // a sleek floating glass Pane Switcher pill at bottom (desktop split tree stays untouched!).
+  if (compactSinglePane) {
+    const activePane = panes.find((p) => p.index === focusIdx) || panes.find((p) => p.active) || panes[0]
+    const mobilePaneSwitcher = (
+      <>
+        <div
+          className="pointer-events-none relative z-[18] h-0 overflow-visible"
+          style={
+            !writable
+              ? { marginBottom: 'max(8px, env(safe-area-inset-bottom, 0px))' }
+              : undefined
+          }
+        >
+          <div className="absolute right-2 bottom-2.5 left-2 flex justify-center">
+            <div
+              role="tablist"
+              aria-label="分屏窗格切换"
+              className="kore-mobile-glass border-border/80 dark:border-white/[0.12] pointer-events-auto flex max-w-full items-center gap-1 overflow-x-auto rounded-full border p-1 shadow-[0_8px_24px_-6px_rgba(0,0,0,0.35)] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+            >
+              {panes.map((p) => {
+                const isSelected = p.index === activePane.index
+                const label = (p.command || p.title || `窗格 ${p.index}`).trim()
+                return (
+                  <button
+                    key={p.index}
+                    type="button"
+                    role="tab"
+                    aria-selected={isSelected}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => setFocusIdx(p.index)}
+                    className={cn(
+                      'flex h-7 max-w-[132px] shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[11.5px] font-medium transition-colors',
+                      isSelected
+                        ? 'bg-foreground text-background shadow-xs'
+                        : 'text-muted-foreground hover:text-foreground',
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'font-mono text-[10px]',
+                        isSelected ? 'opacity-80' : 'opacity-65',
+                      )}
+                    >
+                      {p.index}
+                    </span>
+                    <span className="truncate">{label}</span>
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+        </div>
+        {statusBar}
+      </>
+    )
+
+    return (
+      <div className="absolute inset-0 flex flex-col overflow-hidden">
+        <TerminalView
+          key={`${win}.${activePane.index}`}
+          nodeIp={nodeIp}
+          name={name}
+          writable={writable}
+          winId={`${winId}:${win}.${activePane.index}`}
+          window={win}
+          pane={activePane.index}
+          focused={focused}
+          mobile
+          mobileKeyboardOpen={effectiveKbOpen}
+          onMobileHandle={onMobileHandle}
+          statusBar={mobilePaneSwitcher}
+        />
+      </div>
+    )
+  }
+
+  // Desktop split layout (100% untouched)
   return (
     <div className="absolute inset-0 flex flex-col">
-    <div ref={boxRef} className="bg-background relative min-h-0 flex-1">
-      {panes.map((p) => {
-        const sel = p.index === focusIdx
-        // Abut neighbours (swallow tmux's 1-col/row border gap) so the divider is a single
-        // hairline drawn by the handle, not a fat band of background between two framed cells.
-        const w = p.width + (p.left + p.width < cols ? 1 : 0)
-        const h = p.height + (p.top + p.height < rows ? 1 : 0)
-        return (
-          <div
-            key={p.index}
-            onPointerDownCapture={() => setFocusIdx(p.index)}
-            className={cn('absolute overflow-hidden', sel ? 'z-[2]' : 'z-[1]')}
-            style={{
-              left: `${(p.left / cols) * 100}%`,
-              top: `${(p.top / rows) * 100}%`,
-              width: `${(w / cols) * 100}%`,
-              height: `${(h / rows) * 100}%`,
-              boxShadow: sel ? 'inset 0 0 0 1px var(--brand)' : undefined, // focus cue only
-            }}
-          >
-            <TerminalView
-              nodeIp={nodeIp}
-              name={name}
-              writable={writable}
-              winId={`${winId}:${win}.${p.index}`}
-              window={win}
-              pane={p.index}
-              focused={focused && sel}
-              mobile={mobile}
-            />
+      <div ref={boxRef} className="bg-background relative min-h-0 flex-1">
+        {panes.map((p) => {
+          const sel = p.index === focusIdx
+          // Abut neighbours (swallow tmux's 1-col/row border gap) so the divider is a single
+          // hairline drawn by the handle, not a fat band of background between two framed cells.
+          const w = p.width + (p.left + p.width < cols ? 1 : 0)
+          const h = p.height + (p.top + p.height < rows ? 1 : 0)
+          return (
+            <div
+              key={p.index}
+              onPointerDownCapture={() => setFocusIdx(p.index)}
+              className={cn('absolute overflow-hidden', sel ? 'z-[2]' : 'z-[1]')}
+              style={{
+                left: `${(p.left / cols) * 100}%`,
+                top: `${(p.top / rows) * 100}%`,
+                width: `${(w / cols) * 100}%`,
+                height: `${(h / rows) * 100}%`,
+                boxShadow: sel ? 'inset 0 0 0 1px var(--brand)' : undefined, // focus cue only
+              }}
+            >
+              <TerminalView
+                nodeIp={nodeIp}
+                name={name}
+                writable={writable}
+                winId={`${winId}:${win}.${p.index}`}
+                window={win}
+                pane={p.index}
+                focused={focused && sel}
+                mobile={false}
+              />
+            </div>
+          )
+        })}
+        {/* one hairline per divider; it's a drag handle only when writable (resizing is a write) */}
+        {panes.map((p) => (
+          <div key={`h${p.index}`}>
+            {p.left + p.width < cols && (
+              <DragHandle
+                orient="x"
+                writable={writable}
+                style={{ left: `${((p.left + p.width + 0.5) / cols) * 100}%`, top: `${(p.top / rows) * 100}%`, height: `${(p.height / rows) * 100}%` }}
+                onResize={(d) => resizePane(p, 'x', d)}
+              />
+            )}
+            {p.top + p.height < rows && (
+              <DragHandle
+                orient="y"
+                writable={writable}
+                style={{ top: `${((p.top + p.height + 0.5) / rows) * 100}%`, left: `${(p.left / cols) * 100}%`, width: `${(p.width / cols) * 100}%` }}
+                onResize={(d) => resizePane(p, 'y', d)}
+              />
+            )}
           </div>
-        )
-      })}
-      {/* one hairline per divider; it's a drag handle only when writable (resizing is a write) */}
-      {panes.map((p) => (
-        <div key={`h${p.index}`}>
-          {p.left + p.width < cols && (
-            <DragHandle
-              orient="x"
-              writable={writable}
-              style={{ left: `${((p.left + p.width + 0.5) / cols) * 100}%`, top: `${(p.top / rows) * 100}%`, height: `${(p.height / rows) * 100}%` }}
-              onResize={(d) => resizePane(p, 'x', d)}
-            />
-          )}
-          {p.top + p.height < rows && (
-            <DragHandle
-              orient="y"
-              writable={writable}
-              style={{ top: `${((p.top + p.height + 0.5) / rows) * 100}%`, left: `${(p.left / cols) * 100}%`, width: `${(p.width / cols) * 100}%` }}
-              onResize={(d) => resizePane(p, 'y', d)}
-            />
-          )}
-        </div>
-      ))}
-    </div>
-    {statusBar}
+        ))}
+      </div>
+      {statusBar}
     </div>
   )
 }

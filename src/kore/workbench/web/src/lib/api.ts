@@ -26,7 +26,7 @@ let korePrefix = 'kore-'
 export const setKorePrefix = (p?: string) => {
   if (p) korePrefix = p
 }
-const fullName = (name: string) => (name.startsWith(korePrefix) ? name : korePrefix + name)
+const fullName = (name: string) => (!name ? '' : name.startsWith(korePrefix) ? name : korePrefix + name)
 
 // Writes: POST /api/kore/<verb> with a Bearer header and a `confirm` that names the target.
 export async function kPost<T = unknown>(
@@ -374,6 +374,25 @@ export const kRemotePair = (ttl_s = 300) =>
 // Token appended for transports that cannot set a header (EventSource / WebSocket).
 export const withToken = (path: string): string =>
   TOKEN ? path + (path.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(TOKEN) : path
+
+// Update custom or generated session title — POST /api/kore/session/title.
+export async function kUpdateSessionTitle(
+  nodeIp: string,
+  name: string,
+  title: string,
+  source: 'user' | 'llm' = 'user',
+): Promise<{ ok: boolean; node_ip?: string; name?: string; title?: string; title_source?: string }> {
+  const targetName = fullName(name)
+  const confirm = `session-title:${nodeIp}:${targetName}`
+  const r = await kfetch('/api/kore/session/title', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({ node_ip: nodeIp, name: targetName, title, source, confirm }),
+  })
+  const d = await r.json().catch(() => ({ error: 'HTTP ' + r.status }))
+  if (!r.ok) throw new Error((d as any).refused || (d as any).error || 'HTTP ' + r.status)
+  return d as { ok: boolean; node_ip?: string; name?: string; title?: string; title_source?: string }
+}
 
 // Display label (rename) for a node or session — POST /api/labels. Empty name clears it.
 export async function setLabel(kind: 'node' | 'session', key: string, name: string): Promise<void> {

@@ -30,26 +30,39 @@ from .transcript import (
     IncrementalJsonlReader,
     validate_transcript_path,
 )
+from kore.providers.drivers import (
+    get_default_registry,
+    normalize_provider_extra_roots,
+)
 
 _PROVIDER_MAP: dict[str, type[TranscriptAdapter]] = {
     "claude": ClaudeTranscriptAdapter,
     "claude-code": ClaudeTranscriptAdapter,
     "claude_code": ClaudeTranscriptAdapter,
+    "@anthropic-ai/claude-code": ClaudeTranscriptAdapter,
     "agy": AgyTranscriptAdapter,
     "antigravity": AgyTranscriptAdapter,
+    "antigravity-cli": AgyTranscriptAdapter,
     "codex": CodexTranscriptAdapter,
     "openai-codex": CodexTranscriptAdapter,
+    "@openai/codex": CodexTranscriptAdapter,
+    "ducx": CodexTranscriptAdapter,
+    "ducxmax": CodexTranscriptAdapter,
+    "ducx-max": CodexTranscriptAdapter,
 }
 
 _CLAUDE_RE = re.compile(r"(?:^|[\s/\\_-])claude(?:-code)?(?:$|[\s._-])", re.IGNORECASE)
 _AGY_RE = re.compile(r"(?:^|[\s/\\_-])(?:agy|antigravity)(?:$|[\s._-])", re.IGNORECASE)
-_CODEX_RE = re.compile(r"(?:^|[\s/\\_-])codex(?:$|[\s._-])", re.IGNORECASE)
+_CODEX_RE = re.compile(r"(?:^|[\s/\\_-])(?:codex|ducx|ducxmax)(?:$|[\s._-])", re.IGNORECASE)
+_ACP_RE = re.compile(r"(?:^|[\s/\\_-])(?:opencode|kiro(?:-cli)?|pi|muse|aider|acp)(?:$|[\s._-])", re.IGNORECASE)
 
 
 def get_adapter(provider: str, *, allow_sidechain: bool = False) -> TranscriptAdapter:
     """Return a fresh TranscriptAdapter instance for *provider*."""
     key = (provider or "").strip().lower()
     cls = _PROVIDER_MAP.get(key)
+    if cls is None and key.startswith("ducxmax"):
+        cls = CodexTranscriptAdapter
     if cls is None:
         raise ValueError(f"unsupported chat provider: {provider!r}")
     if cls is ClaudeTranscriptAdapter:
@@ -66,32 +79,17 @@ def _detect_from_text(text: str) -> str:
         return "agy"
     if _CODEX_RE.search(text):
         return "codex"
+    if _ACP_RE.search(text):
+        return "acp"
     return ""
 
 
 def _detect_from_command(command: str) -> str:
     if not command or not isinstance(command, str):
         return ""
-    try:
-        tokens = shlex.split(command)
-    except ValueError:
-        tokens = command.split()
-
-    for tok in tokens:
-        if "=" in tok and not tok.startswith("-"):
-            # Skip leading env assignments like FOO=bar
-            continue
-        base = os.path.basename(tok).lower()
-        if base in ("claude", "claude-code", "@anthropic-ai/claude-code"):
-            return "claude"
-        if base in ("agy", "antigravity", "antigravity-cli"):
-            return "agy"
-        if base in ("codex", "@openai/codex"):
-            return "codex"
-        if base in ("env", "npx", "node", "python", "python3", "bash", "sh", "zsh"):
-            continue
-        break
-
+    detected = get_default_registry().detect_from_command(command)
+    if detected and detected != "shell":
+        return detected
     return _detect_from_text(command)
 
 
@@ -100,7 +98,8 @@ def detect_provider(
     title: str = "",
     hook_meta: dict[str, Any] | None = None,
 ) -> str:
-    """Detect chat provider ('claude', 'agy', 'codex', or 'shell')."""
+    """Detect chat provider ('claude', 'agy', 'codex', 'acp', or 'shell')."""
+    reg = get_default_registry()
     from_cmd = _detect_from_command(command)
 
     if isinstance(hook_meta, dict):
@@ -112,9 +111,9 @@ def detect_provider(
         if from_cmd == "agy":
             return "agy"
 
-        explicit = str(hook_meta.get("provider") or hook_meta.get("agent") or "").strip().lower()
-        if explicit in _PROVIDER_MAP:
-            return _PROVIDER_MAP[explicit].provider
+        explicit = reg.resolve_id(str(hook_meta.get("provider") or hook_meta.get("agent") or ""))
+        if explicit in ("claude", "agy", "codex", "acp"):
+            return explicit
 
         if "/.claude/projects/" in tpath:
             return "claude"
@@ -305,10 +304,11 @@ def read_chat_history(
     import json as _json  # noqa: PLC0415
 
     adapter = get_adapter(provider, allow_sidechain=allow_sidechain)
+    eff_extra = normalize_provider_extra_roots(adapter.provider, extra_roots)
     real_path = validate_transcript_path(
         transcript_path,
         provider=adapter.provider,
-        extra_roots=extra_roots,
+        extra_roots=eff_extra,
     )
     try:
         st = os.stat(real_path)
@@ -471,10 +471,11 @@ def read_chat_delta(
 ) -> dict[str, Any]:
     """Validate transcript path, read newly appended records from (offset, inode), and convert."""
     adapter = get_adapter(provider, allow_sidechain=allow_sidechain)
+    eff_extra = normalize_provider_extra_roots(adapter.provider, extra_roots)
     real_path = validate_transcript_path(
         transcript_path,
         provider=adapter.provider,
-        extra_roots=extra_roots,
+        extra_roots=eff_extra,
     )
     reader = IncrementalJsonlReader(real_path, offset=offset, inode=inode)
     chunk = reader.read_new(max_bytes=max_bytes)

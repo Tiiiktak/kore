@@ -83,13 +83,18 @@ except ModuleNotFoundError:
     )
 
 from kore.protocols.binary_wire import (
+    MODE_ALT_SCREEN,
+    MODE_BRACKETED_PASTE,
     MODE_CANONICAL_ECHO,
     MODE_CURSOR_VISIBLE,
+    MODE_MOUSE_ANY,
+    MODE_MOUSE_SGR,
     encode_ghostsnp,
     encode_snapshot,
 )
 from kore.protocols.entity_ids import DEFAULT_BLOCK_REGISTRY, EntityRegistry
 from kore.protocols.machine_id import resolve_sharded_state_dir
+from kore.protocols.osc7 import Osc7Tracker
 from kore.protocols.osc7501 import Osc7501Tracker
 from kore.protocols.osc7577 import (
     BUILTIN_TRUST_RULES,
@@ -99,6 +104,12 @@ from kore.protocols.osc7577 import (
     evaluate_resume_trust,
     generate_osc7577_token,
     read_pid_start_ticks,
+)
+from kore.protocols.vt_engine import (
+    MODE_KITTY_KB,
+    MODE_SYNC_OUTPUT,
+    VtEngine,
+    create_vt_engine,
 )
 
 DEFAULT_RING_MAX_BYTES = 4 * 1024 * 1024  # 4 MiB default (configurable up to 64 MiB)
@@ -318,14 +329,336 @@ def is_same_process(pid: int, expected_start_ticks: int) -> bool:
     return True
 
 
-def read_process_cwd(pid: int) -> str:
+def read_process_cwd(pid: int, *, proc_root: str = "/proc") -> str:
     """Best-effort live CWD probe for a child PID on Linux (/proc/<pid>/cwd)."""
     if pid <= 0:
         return ""
     try:
-        return os.readlink(f"/proc/{pid}/cwd")
+        return os.readlink(f"{proc_root}/{pid}/cwd")
     except OSError:
         return ""
+
+
+_WRAPPER_BINS: frozenset[str] = frozenset(
+    {
+        "env",
+        "nohup",
+        "stdbuf",
+        "timeout",
+        "nice",
+        "ionice",
+        "sudo",
+        "setsid",
+        "exec",
+        "time",
+    }
+)
+_INTERPRETER_BINS: frozenset[str] = frozenset(
+    {
+        "node",
+        "nodejs",
+        "bun",
+        "deno",
+        "npx",
+        "python",
+        "python3",
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "fish",
+    }
+)
+_WRAPPER_FLAG_WITH_ARG: frozenset[str] = frozenset({"-u", "-C", "-S", "-s", "-k", "-n", "-i", "-o", "-e"})
+
+
+def _read_proc_comm(pid: int, *, proc_root: str = "/proc") -> str:
+    if pid <= 0:
+        return ""
+    try:
+        with open(f"{proc_root}/{pid}/comm", "r", encoding="utf-8", errors="replace") as fh:
+            return fh.readline().strip()
+    except OSError:
+        return ""
+
+
+def _read_proc_cmdline(pid: int, *, proc_root: str = "/proc") -> list[str]:
+    if pid <= 0:
+        return []
+    try:
+        with open(f"{proc_root}/{pid}/cmdline", "rb") as fh:
+            raw = fh.read(4096)
+    except OSError:
+        return []
+    if not raw:
+        return []
+    parts = [p.decode("utf-8", errors="replace") for p in raw.split(b"\x00")]
+    while parts and not parts[-1]:
+        parts.pop()
+    return parts
+
+
+def _read_proc_stat_fields(pid: int, *, proc_root: str = "/proc") -> tuple[int, str, int]:
+    """Read ``(pgrp, state, start_ticks)`` from ``/proc/<pid>/stat`` in one syscall."""
+    if pid <= 0:
+        return 0, "", 0
+    try:
+        with open(f"{proc_root}/{pid}/stat", "r", encoding="utf-8", errors="replace") as fh:
+            data = fh.read()
+    except OSError:
+        return 0, "", 0
+    rparen = data.rfind(")")
+    if rparen < 0:
+        return 0, "", 0
+    rest = data[rparen + 2 :].split()
+    if len(rest) < 20:
+        return 0, "", 0
+    state = rest[0]
+    try:
+        pgrp = int(rest[2])
+    except ValueError:
+        pgrp = 0
+    try:
+        start_ticks = int(rest[19])
+    except ValueError:
+        start_ticks = 0
+    return pgrp, state, start_ticks
+
+
+def _normalize_fg_process(comm: str, cmdline: list[str]) -> str:
+    """Derive canonical foreground process name from cmdline + comm.
+
+    Strips leading ``-`` on login shells, unwraps launcher wrappers
+    (``env``/``nohup``/``timeout``/``stdbuf``), and extracts script/module targets
+    for runtime wrappers (e.g. ``node /.../claude`` -> ``claude``, ``python3 -m pytest``
+    -> ``pytest``, ``sh /.../ducx`` -> ``ducx``) while preserving interpreter names for
+    inline code flags (e.g. ``python3 -c ...`` -> ``python3``).
+    """
+    argv = [a for a in (cmdline or []) if a]
+    idx = 0
+    n = len(argv)
+
+    # Peel off launcher wrappers (env, nohup, stdbuf, timeout, etc.)
+    while idx < n:
+        base = os.path.basename(argv[idx]).lstrip("-")
+        low = base.lower()
+        if low not in _WRAPPER_BINS:
+            break
+        idx += 1
+        # Skip wrapper flags / VAR=VAL assignments / timeout duration
+        while idx < n:
+            arg = argv[idx]
+            if arg == "--":
+                idx += 1
+                break
+            if low == "env" and "=" in arg and not arg.startswith("-"):
+                idx += 1
+                continue
+            if low == "timeout" and not arg.startswith("-") and arg[0].isdigit():
+                idx += 1
+                continue
+            if arg.startswith("-"):
+                idx += 1
+                if arg in _WRAPPER_FLAG_WITH_ARG and idx < n:
+                    idx += 1
+                continue
+            break
+
+    if idx < n:
+        exe = os.path.basename(argv[idx]).lstrip("-")
+        low_exe = exe.lower()
+        is_interp = low_exe in _INTERPRETER_BINS or low_exe.startswith("python3.")
+        if is_interp and idx + 1 < n:
+            j = idx + 1
+            while j < n:
+                arg = argv[j]
+                if arg in ("-c", "-e", "--eval", "-p", "--print"):
+                    # Inline code execution: keep the interpreter itself
+                    return exe
+                if low_exe.startswith("python") and arg == "-m" and j + 1 < n:
+                    mod = os.path.basename(argv[j + 1]).split(".", 1)[0].strip()
+                    return mod or exe
+                if arg.startswith("-"):
+                    j += 1
+                    continue
+                # Non-flag script/binary path argument
+                cand = os.path.basename(arg).lstrip("-")
+                if cand:
+                    return cand
+                break
+        if exe:
+            return exe
+
+    clean_comm = str(comm or "").strip().lstrip("-")
+    return os.path.basename(clean_comm) if clean_comm else ""
+
+
+def collect_descendant_processes(
+    root_pid: int,
+    *,
+    proc_root: str = "/proc",
+    max_pids: int = 64,
+) -> list[dict[str, Any]]:
+    """Fast O(descendants) BFS over ``/proc/<pid>/task/*/children`` on Linux."""
+    if root_pid <= 0:
+        return []
+    visited: set[int] = {int(root_pid)}
+    queue: deque[tuple[int, int]] = deque([(int(root_pid), 0)])
+    descendants: list[dict[str, Any]] = []
+
+    while queue and len(descendants) < max_pids:
+        cur_pid, depth = queue.popleft()
+        task_dir = f"{proc_root}/{cur_pid}/task"
+        try:
+            tids = os.listdir(task_dir)
+        except OSError:
+            continue
+        child_pids: list[int] = []
+        for tid in tids[:32]:
+            try:
+                with open(f"{task_dir}/{tid}/children", "r", encoding="ascii", errors="ignore") as fh:
+                    raw_children = fh.read().strip()
+            except OSError:
+                continue
+            if not raw_children:
+                continue
+            for tok in raw_children.split():
+                if tok.isdigit():
+                    cpid = int(tok)
+                    if cpid > 0 and cpid not in visited:
+                        visited.add(cpid)
+                        child_pids.append(cpid)
+        for cpid in child_pids:
+            if len(descendants) >= max_pids:
+                break
+            pgrp, pstate, st_ticks = _read_proc_stat_fields(cpid, proc_root=proc_root)
+            comm = _read_proc_comm(cpid, proc_root=proc_root)
+            cmdline = _read_proc_cmdline(cpid, proc_root=proc_root)
+            cwd = read_process_cwd(cpid, proc_root=proc_root)
+            descendants.append(
+                {
+                    "pid": cpid,
+                    "ppid": cur_pid,
+                    "pgrp": pgrp,
+                    "state": pstate,
+                    "comm": comm,
+                    "process": _normalize_fg_process(comm, cmdline),
+                    "cmdline": cmdline,
+                    "cwd": cwd,
+                    "start_ticks": st_ticks,
+                    "depth": depth + 1,
+                }
+            )
+            queue.append((cpid, depth + 1))
+
+    return descendants
+
+
+def probe_pty_foreground(
+    master_fd: int | None,
+    root_pid: int,
+    *,
+    osc7_cwd: str = "",
+    osc7_host: str = "",
+    osc7_is_local: bool = True,
+    osc7_updated_mono: float = 0.0,
+    last_proc_cwd: str = "",
+    last_proc_cwd_mono: float = 0.0,
+    fallback_cwd: str = "",
+    now_mono: float | None = None,
+    proc_root: str = "/proc",
+) -> dict[str, Any]:
+    """Probe live foreground process group, descendants, and CWD for a PTY session."""
+    cur_mono = time.monotonic() if now_mono is None else float(now_mono)
+    fg_pgid = 0
+    if master_fd is not None and master_fd >= 0:
+        try:
+            fg_pgid = int(os.tcgetpgrp(master_fd))
+        except OSError:
+            fg_pgid = 0
+
+    descendants = collect_descendant_processes(root_pid, proc_root=proc_root)
+
+    # Select foreground PID: deepest live non-zombie process in fg_pgid, else fg_pgid, else root_pid
+    fg_entry: dict[str, Any] | None = None
+    if fg_pgid > 0:
+        in_fg_group = [
+            d for d in descendants if d.get("pgrp") == fg_pgid and d.get("state") != "Z"
+        ]
+        if in_fg_group:
+            # Prefer deepest descendant in the foreground pgrp (actual active leaf command)
+            in_fg_group.sort(key=lambda d: (int(d.get("depth", 0)), int(d.get("pid", 0))))
+            fg_entry = in_fg_group[-1]
+        elif fg_pgid != root_pid:
+            # Foreground pgrp leader not yet observed in /proc children: inspect directly
+            pgrp, pstate, st_ticks = _read_proc_stat_fields(fg_pgid, proc_root=proc_root)
+            if pstate and pstate != "Z":
+                comm = _read_proc_comm(fg_pgid, proc_root=proc_root)
+                cmdline = _read_proc_cmdline(fg_pgid, proc_root=proc_root)
+                cwd = read_process_cwd(fg_pgid, proc_root=proc_root)
+                fg_entry = {
+                    "pid": fg_pgid,
+                    "ppid": root_pid,
+                    "pgrp": pgrp or fg_pgid,
+                    "state": pstate,
+                    "comm": comm,
+                    "process": _normalize_fg_process(comm, cmdline),
+                    "cmdline": cmdline,
+                    "cwd": cwd,
+                    "start_ticks": st_ticks,
+                    "depth": 1,
+                }
+                descendants.append(fg_entry)
+
+    if fg_entry is not None:
+        fg_pid = int(fg_entry["pid"])
+        fg_comm = str(fg_entry["comm"])
+        fg_cmdline = list(fg_entry["cmdline"])
+        fg_process = str(fg_entry["process"])
+        fg_start_ticks = int(fg_entry["start_ticks"])
+        fg_proc_cwd = str(fg_entry.get("cwd") or "")
+    else:
+        fg_pid = int(root_pid) if root_pid > 0 else 0
+        _rpgrp, _rstate, fg_start_ticks = _read_proc_stat_fields(fg_pid, proc_root=proc_root)
+        fg_comm = _read_proc_comm(fg_pid, proc_root=proc_root)
+        fg_cmdline = _read_proc_cmdline(fg_pid, proc_root=proc_root)
+        fg_process = _normalize_fg_process(fg_comm, fg_cmdline)
+        fg_proc_cwd = read_process_cwd(fg_pid, proc_root=proc_root)
+
+    root_proc_cwd = read_process_cwd(root_pid, proc_root=proc_root) if root_pid > 0 else ""
+    proc_cwd = fg_proc_cwd or root_proc_cwd
+    proc_cwd_changed = bool(proc_cwd and proc_cwd != last_proc_cwd)
+    eff_proc_mono = cur_mono if proc_cwd_changed else last_proc_cwd_mono
+
+    # Strict live_cwd precedence:
+    # 1. Remote SSH with OSC 7 -> osc7_cwd
+    # 2. Fresh /proc change -> proc_cwd
+    # 3. More recent local OSC 7 -> osc7_cwd
+    # 4. /proc cwd -> osc7_cwd -> fallback_cwd
+    if fg_process == "ssh" and osc7_cwd:
+        live_cwd = osc7_cwd
+    elif proc_cwd_changed:
+        live_cwd = proc_cwd
+    elif osc7_cwd and osc7_is_local and osc7_updated_mono > eff_proc_mono:
+        live_cwd = osc7_cwd
+    else:
+        live_cwd = proc_cwd or (osc7_cwd if osc7_is_local else "") or fallback_cwd
+
+    return {
+        "live_cwd": live_cwd,
+        "proc_cwd": proc_cwd,
+        "proc_cwd_changed": proc_cwd_changed,
+        "proc_cwd_mono": eff_proc_mono,
+        "fg_pid": fg_pid,
+        "fg_pgid": fg_pgid if fg_pgid > 0 else fg_pid,
+        "fg_comm": fg_comm,
+        "fg_process": fg_process,
+        "fg_cmdline": fg_cmdline,
+        "fg_start_ticks": fg_start_ticks,
+        "root_pid": int(root_pid),
+        "descendants": descendants,
+        "osc7_host": osc7_host,
+    }
 
 
 def build_systemd_scope_command(
@@ -1651,10 +1984,28 @@ class _PtySession:
         self.ephemeral: bool = bool(ephemeral)
         self.systemd_scoped: bool = bool(systemd_scoped)
 
-        # REX-02 & REX-03 protocol trackers
+        # REX-02 & REX-03 protocol trackers + authoritative VtEngine & OSC 7
         self.osc7501 = Osc7501Tracker()
         self.osc7577_token = osc7577_token
         self.osc7577 = Osc7577Tracker(token=osc7577_token)
+        self.osc7 = Osc7Tracker()
+        self.vt: VtEngine = create_vt_engine(cols=self.cols, rows=self.rows)
+
+        # Live PTY foreground / CWD introspection state
+        self.root_pid: int = proc.pid
+        self.live_cwd: str = resolved_cwd
+        self.fg_pid: int = proc.pid
+        self.fg_pgid: int = proc.pid
+        self.fg_process: str = _normalize_fg_process("", list(command))
+        self.fg_cmdline: list[str] = list(command)
+        self.fg_start_ticks: int = self.pid_start_ticks
+        self.descendants: list[dict[str, Any]] = []
+        self.osc7_cwd: str = ""
+        self.osc7_host: str = ""
+        self.osc7_is_local: bool = True
+        self._last_proc_cwd: str = resolved_cwd
+        self._last_proc_cwd_mono: float = time.monotonic()
+        self._last_fg_probe_mono: float = 0.0
 
         # REX-05 scheduling, backpressure & meta coalescing
         self.last_io_mono: float = time.monotonic()
@@ -1701,6 +2052,7 @@ class _PtySession:
 
     def to_meta_dict(self) -> dict[str, Any]:
         highest = self.osc7501.highest_priority()
+        cx, cy = self.vt.cursor
         return {
             "id": self.id,
             "name": self.name,
@@ -1713,14 +2065,24 @@ class _PtySession:
             "node_ip": self.node_ip,
             "cwd": self.cwd,
             "resolved_cwd": self.resolved_cwd,
+            "live_cwd": self.live_cwd or self.resolved_cwd or self.cwd,
             "cols": self.cols,
             "rows": self.rows,
             "pixel_w": self.pixel_w,
             "pixel_h": self.pixel_h,
             "status": self.status,
             "pid": self.pid,
+            "root_pid": self.root_pid,
             "pgid": self.pgid,
             "pid_start_ticks": self.pid_start_ticks,
+            "fg_pid": self.fg_pid,
+            "fg_pgid": self.fg_pgid,
+            "fg_process": self.fg_process,
+            "fg_cmdline": list(self.fg_cmdline),
+            "fg_start_ticks": self.fg_start_ticks,
+            "descendants": list(self.descendants),
+            "osc7_cwd": self.osc7_cwd,
+            "osc7_host": self.osc7_host,
             "exit_code": self.exit_code,
             "created_at": self.created_at,
             "role": self.role,
@@ -1740,6 +2102,12 @@ class _PtySession:
             "activity_state": highest.state if highest else "",
             "undo_id": self.undo_id,
             "undo_expires_at": self.undo_expires_at,
+            "vt_backend": self.vt.backend_name,
+            "alt_screen": self.vt.in_alt_screen,
+            "cursor_visible": self.vt.cursor_visible,
+            "cx": cx,
+            "cy": cy,
+            "ground_state": self.vt.is_ground_state(),
         }
 
 
@@ -2119,6 +2487,85 @@ class PtyDaemon:
             ev = sess.ring.append_output(data)
             self._broadcast(sess, ev.to_wire(replay=False))
 
+    def _probe_session_foreground(
+        self,
+        sess: _PtySession,
+        *,
+        now_mono: float | None = None,
+        emit_events: bool = True,
+    ) -> None:
+        """Probe live tcgetpgrp + /proc descendants + OSC 7 for *sess* and emit coalesced deltas."""
+        if sess.status != "running" or sess.pid <= 0:
+            return
+        cur_mono = time.monotonic() if now_mono is None else float(now_mono)
+        res = probe_pty_foreground(
+            sess.master_fd,
+            sess.root_pid,
+            osc7_cwd=sess.osc7_cwd,
+            osc7_host=sess.osc7_host,
+            osc7_is_local=sess.osc7_is_local,
+            osc7_updated_mono=sess.osc7.updated_mono,
+            last_proc_cwd=sess._last_proc_cwd,
+            last_proc_cwd_mono=sess._last_proc_cwd_mono,
+            fallback_cwd=sess.live_cwd or sess.resolved_cwd or sess.cwd,
+            now_mono=cur_mono,
+        )
+        sess._last_fg_probe_mono = cur_mono
+        if res["proc_cwd"]:
+            sess._last_proc_cwd = res["proc_cwd"]
+            sess._last_proc_cwd_mono = res["proc_cwd_mono"]
+
+        prev_cwd = sess.live_cwd
+        prev_fg = (sess.fg_pid, sess.fg_process)
+
+        sess.fg_pid = int(res["fg_pid"])
+        sess.fg_pgid = int(res["fg_pgid"])
+        sess.fg_process = str(res["fg_process"])
+        sess.fg_cmdline = list(res["fg_cmdline"])
+        sess.fg_start_ticks = int(res["fg_start_ticks"])
+        sess.descendants = list(res["descendants"])
+
+        new_cwd = str(res["live_cwd"] or "")
+        if new_cwd and new_cwd != prev_cwd:
+            sess.live_cwd = new_cwd
+            if sess.fg_process != "ssh" or sess.osc7_is_local:
+                sess.resolved_cwd = new_cwd
+            if self._snapshot_dirty_since is None:
+                self._snapshot_dirty_since = cur_mono
+            if emit_events:
+                cev = sess.meta_coalescer.push(
+                    "cwd",
+                    {
+                        "type": "meta",
+                        "kind": "cwd",
+                        "session": sess.name,
+                        "cwd": new_cwd,
+                        "is_local": bool(sess.fg_process != "ssh" or sess.osc7_is_local),
+                    },
+                    now=cur_mono,
+                )
+                if cev is not None:
+                    self._broadcast(sess, cev)
+
+        new_fg = (sess.fg_pid, sess.fg_process)
+        if emit_events and new_fg != prev_fg:
+            fev = sess.meta_coalescer.push(
+                "fg_process",
+                {
+                    "type": "meta",
+                    "kind": "fg_process",
+                    "session": sess.name,
+                    "fg_pid": sess.fg_pid,
+                    "fg_pgid": sess.fg_pgid,
+                    "fg_process": sess.fg_process,
+                    "fg_cmdline": list(sess.fg_cmdline),
+                    "fg_start_ticks": sess.fg_start_ticks,
+                },
+                now=cur_mono,
+            )
+            if fev is not None:
+                self._broadcast(sess, fev)
+
     def _tick_housekeeping(self) -> None:
         now_mono = time.monotonic()
         now_wall = time.time()
@@ -2130,7 +2577,7 @@ class PtyDaemon:
         ):
             self._flush_snapshot_now()
 
-        # 2. Quiet-PTY scheduling (>2s idle) + coalesced meta-event flush + live CWD probe
+        # 2. Quiet-PTY scheduling (>2s idle) + coalesced meta-event flush + live foreground/CWD probe
         probe_cwd = (now_mono - self._last_cwd_probe) >= 1.0
         if probe_cwd:
             self._last_cwd_probe = now_mono
@@ -2140,20 +2587,16 @@ class PtyDaemon:
                 if (now_mono - sess.last_io_mono) >= QUIET_PTY_IDLE_S:
                     sess.quiet = True
 
+            # Live foreground process + CWD tracking -> triggers coalesced meta events & snapshot
+            if probe_cwd and sess.status == "running" and sess.pid > 0:
+                self._probe_session_foreground(sess, now_mono=now_mono, emit_events=True)
+
             # Flush any due rate-limited meta-events (<=10/s)
             for meta_ev in sess.meta_coalescer.flush_due(now=now_mono):
                 self._broadcast(sess, meta_ev)
 
             # Expire stale ownership reclaim slots
             sess.ownership.expire(now_wall)
-
-            # Live CWD tracking -> triggers ~1s debounced snapshot
-            if probe_cwd and sess.status == "running" and sess.pid > 0:
-                live_cwd = read_process_cwd(sess.pid)
-                if live_cwd and live_cwd != sess.resolved_cwd:
-                    sess.resolved_cwd = live_cwd
-                    if self._snapshot_dirty_since is None:
-                        self._snapshot_dirty_since = now_mono
 
         # 3. Reap expired undo-close hold buffer entries
         self._reap_undoable(now_wall)
@@ -2508,8 +2951,19 @@ class PtyDaemon:
             self._broadcast(sess, ev)
 
     def _inspect_pty_output(self, sess: _PtySession, chunk: bytes) -> None:
-        """Feed PTY output into OSC 7501, OSC 7577, and 10/s meta-event coalescer."""
+        """Feed PTY output into authoritative VtEngine, OSC 7, OSC 7501, OSC 7577 & meta coalescer."""
         now_mono = time.monotonic()
+
+        # 0. Authoritative server-side VtEngine state update + detached query auto-replies
+        sess.vt.feed(chunk)
+        vt_replies = sess.vt.pending_device_replies()
+        if vt_replies and len(sess.subscribers) == 0:
+            enqueued = False
+            for reply in vt_replies:
+                if sess.vt_reply_queue.enqueue(reply):
+                    enqueued = True
+            if enqueued:
+                self._update_pty_events(sess)
 
         # 1. OSC 7501 Program Status + probe replies (including OSC 133;A clear signals!)
         recs = sess.osc7501.feed_bytes(chunk)
@@ -2526,22 +2980,52 @@ class PtyDaemon:
             if self._snapshot_dirty_since is None:
                 self._snapshot_dirty_since = now_mono
 
-        # 3. Title changes (OSC 0 / OSC 2) coalesced <=10/s
-        if b"\x1b]" in chunk:
-            last_title: str | None = None
-            for m in _OSC_TITLE_RE.finditer(chunk):
-                last_title = m.group(2).decode("utf-8", errors="replace").strip()
-            if last_title is not None and last_title != sess.title:
-                sess.title = last_title
-                tev = sess.meta_coalescer.push(
-                    "title",
-                    {"type": "meta", "kind": "title", "session": sess.name, "title": last_title},
+        # 3. OSC 7 working directory updates (local & remote SSH)
+        osc7_recs = sess.osc7.feed_bytes(chunk, now_mono=now_mono)
+        if osc7_recs:
+            latest = osc7_recs[-1]
+            sess.osc7_cwd = latest.path
+            sess.osc7_host = latest.host
+            sess.osc7_is_local = latest.is_local
+            if (latest.is_local or sess.fg_process == "ssh") and latest.path != sess.live_cwd:
+                sess.live_cwd = latest.path
+                if latest.is_local:
+                    sess.resolved_cwd = latest.path
+                if self._snapshot_dirty_since is None:
+                    self._snapshot_dirty_since = now_mono
+                cev = sess.meta_coalescer.push(
+                    "cwd",
+                    {
+                        "type": "meta",
+                        "kind": "cwd",
+                        "session": sess.name,
+                        "cwd": latest.path,
+                        "host": latest.host,
+                        "is_local": latest.is_local,
+                    },
                     now=now_mono,
                 )
-                if tev is not None:
-                    self._broadcast(sess, tev)
+                if cev is not None:
+                    self._broadcast(sess, cev)
 
-        # 4. Standalone BEL (\x07 not ending an OSC sequence) coalesced <=10/s
+        # 4. Title changes (OSC 0 / OSC 2 via streaming VtEngine + inline regex) coalesced <=10/s
+        last_title: str | None = None
+        if sess.vt.title and sess.vt.title != sess.title:
+            last_title = sess.vt.title
+        elif b"\x1b]" in chunk:
+            for m in _OSC_TITLE_RE.finditer(chunk):
+                last_title = m.group(2).decode("utf-8", errors="replace").strip()
+        if last_title is not None and last_title != sess.title:
+            sess.title = last_title
+            tev = sess.meta_coalescer.push(
+                "title",
+                {"type": "meta", "kind": "title", "session": sess.name, "title": last_title},
+                now=now_mono,
+            )
+            if tev is not None:
+                self._broadcast(sess, tev)
+
+        # 5. Standalone BEL (\x07 not ending an OSC sequence) coalesced <=10/s
         if b"\x07" in chunk and b"\x1b]" not in chunk:
             bev = sess.meta_coalescer.push(
                 "bell",
@@ -2685,6 +3169,92 @@ class PtyDaemon:
         if expired:
             self._start_kill_sessions_parallel(expired, remove=True)
 
+    def _compute_session_mode_bits(self, sess: _PtySession) -> int:
+        """Combine authoritative VtEngine mode bits with live termios canonical/echo bit."""
+        vt_bits = sess.vt.mode_bits()
+        tty_bits = probe_pty_mode_bits(sess.master_fd)
+        return (vt_bits & ~MODE_CANONICAL_ECHO) | (tty_bits & MODE_CANONICAL_ECHO)
+
+    def _build_session_snapshot_response(
+        self,
+        sess: _PtySession,
+        *,
+        include_scrollback: bool,
+        compress: bool,
+        fmt: str,
+        max_sb: int,
+        recovery: bool = False,
+    ) -> dict[str, Any]:
+        cx, cy = sess.vt.cursor
+        mode_bits = self._compute_session_mode_bits(sess)
+        if include_scrollback:
+            viewport_b, scrollback_b = sess.vt.serialize_viewport_and_scrollback(
+                max_scrollback_bytes=max_sb
+            )
+        else:
+            viewport_b = sess.vt.serialize_vt_snapshot(include_scrollback=False)
+            scrollback_b = b""
+        if fmt == "ghostsnp":
+            snap = encode_ghostsnp(
+                sess.cols,
+                sess.rows,
+                cx,
+                cy,
+                mode_bits,
+                viewport_b,
+                scrollback_b,
+                compress=compress,
+            )
+        else:
+            snap = encode_snapshot(
+                sess.cols,
+                sess.rows,
+                cx,
+                cy,
+                mode_bits,
+                viewport_b,
+                scrollback_b,
+                compress=compress,
+            )
+        resp: dict[str, Any] = {
+            "ok": True,
+            "name": sess.name,
+            "seq": sess.ring.seq,
+            "cols": sess.cols,
+            "rows": sess.rows,
+            "cx": cx,
+            "cy": cy,
+            "mode_bits": mode_bits,
+            "alt_screen": sess.vt.in_alt_screen,
+            "cursor_visible": sess.vt.cursor_visible,
+            "mouse_any": bool(sess.vt.mouse_mode),
+            "mouse_sgr": sess.vt.mouse_sgr,
+            "bracketed_paste": sess.vt.bracketed_paste,
+            "canonical_echo": bool(mode_bits & MODE_CANONICAL_ECHO),
+            "kitty_kb_flags": sess.vt.kitty_kb_flags,
+            "mode_2026": sess.vt.mode_2026,
+            "mode_2027": sess.vt.mode_2027,
+            "ground_state": sess.vt.is_ground_state(),
+            "vt_backend": sess.vt.backend_name,
+            "format": fmt,
+            "compressed": compress,
+            "viewport": viewport_b.decode("utf-8", errors="replace"),
+            "scrollback": scrollback_b.decode("utf-8", errors="replace"),
+            "viewport_b64": base64.b64encode(viewport_b).decode("ascii"),
+            "scrollback_b64": base64.b64encode(scrollback_b).decode("ascii"),
+            "snapshot_b64": base64.b64encode(snap).decode("ascii"),
+        }
+        if recovery:
+            resp["recovery"] = True
+        return resp
+
+    def _refresh_stale_foreground(self, sess: _PtySession, *, min_age_s: float = 0.1) -> None:
+        if sess.status != "running" or sess.pid <= 0:
+            return
+        now_mono = time.monotonic()
+        if (now_mono - sess._last_fg_probe_mono) >= min_age_s:
+            self._probe_session_foreground(sess, now_mono=now_mono, emit_events=True)
+
     # ------------------------------------------------------------------ RPC operations
 
     def _handle_request(self, conn: _ClientConn, req: dict[str, Any]) -> None:
@@ -2709,15 +3279,17 @@ class PtyDaemon:
                 )
             elif op == "list":
                 include_undoable = bool(req.get("include_undoable", False))
+                sessions_out: list[dict[str, Any]] = []
+                for s in self._sessions.values():
+                    if not include_undoable and s.status == "undoable":
+                        continue
+                    self._refresh_stale_foreground(s)
+                    sessions_out.append(s.to_meta_dict())
                 self._queue_json(
                     conn,
                     {
                         "ok": True,
-                        "sessions": [
-                            s.to_meta_dict()
-                            for s in self._sessions.values()
-                            if include_undoable or s.status != "undoable"
-                        ],
+                        "sessions": sessions_out,
                     },
                 )
             elif op == "restored_sessions":
@@ -2731,6 +3303,7 @@ class PtyDaemon:
                 if sess is None or sess.status == "undoable":
                     self._queue_json(conn, {"ok": False, "error": f"session {name!r} not found"})
                 else:
+                    self._refresh_stale_foreground(sess)
                     self._queue_json(conn, {"ok": True, "session": sess.to_meta_dict()})
             elif op == "create":
                 sess = self._create_session(req)
@@ -2944,50 +3517,36 @@ class PtyDaemon:
                     compress = bool(req.get("compress", True))
                     fmt = str(req.get("format") or "wire")
                     max_sb = int(req.get("max_scrollback_bytes") or (4 * 1024 * 1024))
-                    mode_bits = probe_pty_mode_bits(sess.master_fd)
-                    viewport_b, scrollback_b = sess.ring.split_viewport_scrollback(
-                        sess.rows, max_scrollback_bytes=max_sb
-                    )
-                    if fmt == "ghostsnp":
-                        snap = encode_ghostsnp(
-                            sess.cols,
-                            sess.rows,
-                            0,
-                            0,
-                            mode_bits,
-                            viewport_b,
-                            scrollback_b,
-                            compress=compress,
-                        )
-                    else:
-                        snap = encode_snapshot(
-                            sess.cols,
-                            sess.rows,
-                            0,
-                            0,
-                            mode_bits,
-                            viewport_b,
-                            scrollback_b,
-                            compress=compress,
-                        )
+                    include_sb = bool(req.get("include_scrollback", True))
                     self._queue_json(
                         conn,
-                        {
-                            "ok": True,
-                            "name": sess.name,
-                            "seq": sess.ring.seq,
-                            "cols": sess.cols,
-                            "rows": sess.rows,
-                            "mode_bits": mode_bits,
-                            "canonical_echo": bool(mode_bits & MODE_CANONICAL_ECHO),
-                            "format": fmt,
-                            "compressed": compress,
-                            "viewport": viewport_b.decode("utf-8", errors="replace"),
-                            "scrollback": scrollback_b.decode("utf-8", errors="replace"),
-                            "viewport_b64": base64.b64encode(viewport_b).decode("ascii"),
-                            "scrollback_b64": base64.b64encode(scrollback_b).decode("ascii"),
-                            "snapshot_b64": base64.b64encode(snap).decode("ascii"),
-                        },
+                        self._build_session_snapshot_response(
+                            sess,
+                            include_scrollback=include_sb,
+                            compress=compress,
+                            fmt=fmt,
+                            max_sb=max_sb,
+                            recovery=False,
+                        ),
+                    )
+            elif op in ("recovery_snapshot", "pty_recovery_snapshot"):
+                name = str(req.get("name") or req.get("session") or conn.session_name or "")
+                sess = self._find_session(name)
+                if sess is None:
+                    self._queue_json(conn, {"ok": False, "error": f"session {name!r} not found"})
+                else:
+                    compress = bool(req.get("compress", True))
+                    fmt = str(req.get("format") or "wire")
+                    self._queue_json(
+                        conn,
+                        self._build_session_snapshot_response(
+                            sess,
+                            include_scrollback=False,
+                            compress=compress,
+                            fmt=fmt,
+                            max_sb=0,
+                            recovery=True,
+                        ),
                     )
             elif op in ("activity", "pty_activity"):
                 name = str(req.get("session") or req.get("name") or "")
@@ -3139,7 +3698,9 @@ class PtyDaemon:
         child_env["COLORTERM"] = "truecolor"
         child_env.setdefault("LANG", "en_US.UTF-8")
         child_env["BROWSER"] = "kore-open"
+        child_env["KORE_PTY_NAME"] = name
         child_env["KORE_SESSION"] = name
+        child_env["KORE_SESSION_ID"] = entity_id
         child_env["KORE_ENTITY_ID"] = entity_id
         child_env["KORE_BLOCK"] = block_id
         child_env["KORE_BACKEND"] = "native-pty"
@@ -3343,6 +3904,7 @@ class PtyDaemon:
         sess.rows = rows
         sess.pixel_w = pw
         sess.pixel_h = ph
+        sess.vt.resize(cols, rows)
         ev = sess.ring.append_resize(cols, rows, owner=owner, ts=now)
         self._broadcast(sess, ev.to_wire(replay=False))
         self._persist_session(sess)
@@ -3618,6 +4180,7 @@ class PtyDaemon:
         sess.subscribers.clear()
 
         if remove:
+            sess.vt.close()
             self._sessions.pop(sess.name, None)
             self._remove_session_file(sess.name)
         else:
@@ -3973,7 +4536,7 @@ class NativePtyClient:
         *,
         node_ip: str = "127.0.0.1",
         auto_start: bool = True,
-        daemon_timeout: float = 5.0,
+        daemon_timeout: float = 10.0,
         ring_max_bytes: int = DEFAULT_RING_MAX_BYTES,
         resize_lease_ttl: float = DEFAULT_RESIZE_LEASE_TTL,
         state_dir: str | None = None,
@@ -4365,6 +4928,25 @@ class NativePtyClient:
 
     pty_snapshot = snapshot
 
+    def recovery_snapshot(
+        self,
+        name: str,
+        *,
+        compress: bool = True,
+        fmt: str = "wire",
+    ) -> dict[str, Any]:
+        return self._rpc(
+            {
+                "op": "pty_recovery_snapshot",
+                "session": name,
+                "compress": bool(compress),
+                "format": fmt,
+            },
+            timeout=10.0,
+        )
+
+    pty_recovery_snapshot = recovery_snapshot
+
     def format_slice(
         self,
         name: str,
@@ -4439,21 +5021,25 @@ class NativePtyClient:
     def promote(self, name: str) -> dict[str, Any]:
         return self._rpc({"op": "promote", "name": name}, timeout=5.0)
 
-    def open_stream(
-        self, name: str, *, since_seq: int = 0, client_id: str = "", timeout: float = 5.0
+    def _open_stream_once(
+        self,
+        op: str,
+        name: str,
+        *,
+        since_seq: int,
+        client_id: str,
+        timeout: float,
     ) -> PtyStream:
-        if self.auto_start:
-            self.ensure_daemon()
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(timeout)
         try:
             sock.connect(self.socket_path)
             req = {
-                "op": "stream",
+                "op": op,
                 "session": name,
                 "name": name,
                 "since_seq": max(0, int(since_seq)),
-                "client_id": client_id or f"c-{secrets.token_hex(6)}",
+                "client_id": client_id,
             }
             sock.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
             buf = bytearray()
@@ -4478,6 +5064,39 @@ class NativePtyClient:
                 sock.close()
             except OSError:
                 pass
+            raise
+
+    def open_stream(
+        self,
+        name: str,
+        *,
+        since_seq: int = 0,
+        client_id: str = "",
+        timeout: float = 5.0,
+        prefer_op: str = "attach",
+    ) -> PtyStream:
+        """Open a live PTY event stream with zero-downtime legacy PtyDaemon compat.
+
+        Uses ``op='attach'`` by default (supported by both pre-upgrade legacy and
+        current daemons). If a caller requests ``prefer_op='stream'`` against a
+        legacy daemon returning ``unknown op 'stream'``, transparently falls back
+        to ``op='attach'`` (and vice versa).
+        """
+        if self.auto_start:
+            self.ensure_daemon()
+        cid = client_id or f"c-{secrets.token_hex(6)}"
+        primary_op = "stream" if prefer_op == "stream" else "attach"
+        fallback_op = "attach" if primary_op == "stream" else "stream"
+        try:
+            return self._open_stream_once(
+                primary_op, name, since_seq=since_seq, client_id=cid, timeout=timeout
+            )
+        except RuntimeError as exc:
+            msg = str(exc).lower()
+            if "unknown op" in msg and primary_op in msg:
+                return self._open_stream_once(
+                    fallback_op, name, since_seq=since_seq, client_id=cid, timeout=timeout
+                )
             raise
 
     def shutdown(self, *, kill_sessions: bool = True) -> bool:
@@ -4610,6 +5229,17 @@ class NativePtyBackend:
         )
 
     pty_snapshot = snapshot
+
+    def recovery_snapshot(
+        self,
+        session_id: str,
+        *,
+        compress: bool = True,
+        fmt: str = "wire",
+    ) -> dict[str, Any]:
+        return self.client.recovery_snapshot(session_id, compress=compress, fmt=fmt)
+
+    pty_recovery_snapshot = recovery_snapshot
 
     def format_slice(
         self,
@@ -4745,8 +5375,9 @@ class NativePtyTap:
 
         self._stream: PtyStream | None = None
         self._thread: threading.Thread | None = None
-        self._queue: deque[tuple[str, Any]] = deque()
+        self._queue: deque[tuple[str, int, Any]] = deque()
         self._queued_bytes = 0
+        self._min_seq = 0
         self.lock = threading.Lock()
         self.ev = threading.Event()
         self.pane = session
@@ -4756,6 +5387,34 @@ class NativePtyTap:
         self.last_seq = self.since_seq
         self.truncated = False
         self.seq_gap: dict[str, int] | None = None
+
+    def drain_up_to(self, min_seq: int) -> int:
+        """Advance minimum output seq floor and discard queued output chunks with ``seq <= min_seq``.
+
+        Prevents stale pre-snapshot bytes from replaying on top of an authoritative
+        ``recovery_snapshot`` while preserving non-output items (``geom``), ``meta``/
+        ``exit`` events, and output chunks with ``seq > min_seq``.
+        Returns the number of discarded output bytes.
+        """
+        floor = max(0, int(min_seq))
+        dropped_bytes = 0
+        with self.lock:
+            if floor > self._min_seq:
+                self._min_seq = floor
+            if floor > self.last_seq:
+                self.last_seq = floor
+            if self._min_seq > 0 and self._queue:
+                kept: deque[tuple[str, int, Any]] = deque()
+                for kind, item_seq, val in self._queue:
+                    if kind == "data" and item_seq > 0 and item_seq <= self._min_seq:
+                        self._queued_bytes -= len(val)
+                        dropped_bytes += len(val)
+                    else:
+                        kept.append((kind, item_seq, val))
+                self._queue = kept
+                if self._queued_bytes < 0:
+                    self._queued_bytes = 0
+        return dropped_bytes
 
     def _emit_callback(self, event: dict[str, Any]) -> None:
         if self._on_event is not None:
@@ -4781,11 +5440,15 @@ class NativePtyTap:
                     return
                 continue
             etype = ev.get("type")
+            ev_seq = 0
             if "seq" in ev:
                 try:
-                    self.last_seq = max(self.last_seq, int(ev["seq"]))
+                    ev_seq = int(ev["seq"])
                 except (TypeError, ValueError):
-                    pass
+                    ev_seq = 0
+            if ev_seq > 0:
+                with self.lock:
+                    self.last_seq = max(self.last_seq, ev_seq)
             if etype == "output":
                 data_b64 = ev.get("data_b64") or ""
                 if not data_b64:
@@ -4794,25 +5457,28 @@ class NativePtyTap:
                 if not chunk:
                     continue
                 with self.lock:
+                    if self._min_seq > 0 and ev_seq > 0 and ev_seq <= self._min_seq:
+                        continue
                     if self._queued_bytes + len(chunk) > self.max_bytes:
-                        saved_non_data: list[tuple[str, Any]] = []
+                        saved_non_data: list[tuple[str, int, Any]] = []
                         while self._queue and self._queued_bytes + len(chunk) > self.max_bytes:
-                            kind, val = self._queue.popleft()
+                            kind, item_seq, val = self._queue.popleft()
                             if kind == "data":
                                 self._queued_bytes -= len(val)
                                 self.dropped += len(val)
                             else:
                                 # Preserve the latest non-data item (e.g. geom) while draining stale data
-                                saved_non_data = [(kind, val)]
+                                saved_non_data = [(kind, item_seq, val)]
                         for item in reversed(saved_non_data):
                             self._queue.appendleft(item)
                         if len(chunk) > self.max_bytes:
                             trimmed = _trim_front_escape_safe(chunk, self.max_bytes)
                             self.dropped += len(chunk) - len(trimmed)
                             chunk = trimmed
-                    self._queue.append(("data", chunk))
+                    self._queue.append(("data", ev_seq, chunk))
                     self._queued_bytes += len(chunk)
-                self._emit_callback({"type": "output", "seq": self.last_seq, "bytes": chunk})
+                    cb_seq = ev_seq or self.last_seq
+                self._emit_callback({"type": "output", "seq": cb_seq, "bytes": chunk})
                 self.ev.set()
             elif etype == "resize":
                 cols = int(ev.get("cols") or 0)
@@ -4821,8 +5487,9 @@ class NativePtyTap:
                     g = f"{cols}x{rows}"
                     with self.lock:
                         self.geom = g
-                        self._queue.append(("geom", g))
-                    self._emit_callback({"type": "resize", "seq": self.last_seq, "cols": cols, "rows": rows})
+                        self._queue.append(("geom", ev_seq, g))
+                        cb_seq = ev_seq or self.last_seq
+                    self._emit_callback({"type": "resize", "seq": cb_seq, "cols": cols, "rows": rows})
                     self.ev.set()
             elif etype == "seq_gap":
                 gap = {
@@ -4935,7 +5602,7 @@ class NativePtyTap:
         out_parts: list[bytes] = []
         with self.lock:
             while self._queue:
-                kind, val = self._queue[0]
+                kind, _item_seq, val = self._queue[0]
                 if kind == "geom":
                     if out_parts:
                         break

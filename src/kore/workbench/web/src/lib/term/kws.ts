@@ -1,7 +1,8 @@
 // Multiplexed WebSocket transport (PROTOCOL_VERSION = 3, strictly backward-compatible with v2).
 // Handles RFC 6455 binary frames (12-byte !BBHQ header), hello/welcome reconnect_token + 64-bit
-// BigInt apc_nonce, 15s application-level ping/pong watchdog (10s timeout), instant
-// online/offline/visibilitychange recovery, pipelined WS terminal input, and own_block queue.
+// BigInt apc_nonce, passive any-frame liveness (`lastRxAt`) + visibility-safe heartbeat
+// (20s ping / 15s timeout, paused while `document.hidden`, 8s fresh wake probe),
+// `term_pause`/`term_resume` flow control, pipelined WS terminal input, and own_block queue.
 import { TOKEN } from '@/lib/api'
 import { BASE } from '@/lib/base'
 import {
@@ -12,12 +13,14 @@ import {
   unpackFrame,
   type DecodedBinaryFrame,
 } from './binary-wire'
+import { isMobileTerminalEnv } from './mobile-display'
 
 export const PROTOCOL_VERSION = 3
 
-const PING_INTERVAL_MS = 15_000
-const PONG_TIMEOUT_MS = 10_000
-const VISIBILITY_PROBE_TIMEOUT_MS = 4_000
+const PING_INTERVAL_MS = 20_000
+const PONG_TIMEOUT_MS = 15_000
+const VISIBILITY_PROBE_TIMEOUT_MS = 8_000
+const MOBILE_WAKE_PROBE_TIMEOUT_MS = 2_500
 const BACKOFF_INITIAL_MS = 500
 const BACKOFF_MAX_MS = 8_000
 
@@ -87,6 +90,8 @@ export interface KwsV3Api {
     action: 'take' | 'request' | 'disown',
     dims?: { cols: number; rows: number; pixel_w?: number; pixel_h?: number },
   ): boolean
+  pauseTerm(id: string): boolean
+  resumeTerm(id: string): boolean
   sendBinary(ftype: number, subId: number, seq: number, payload: Uint8Array): boolean
   onBinary(subId: number, handler: BinaryFrameHandler): () => void
   forceReconnect(): void
@@ -130,6 +135,8 @@ function makeKws() {
   let pingInterval: ReturnType<typeof setInterval> | null = null
   let pongTimeout: ReturnType<typeof setTimeout> | null = null
   let lastPingTs = 0
+  let pendingPingSentAt = 0
+  let lastRxAt = 0
   let rttMs: number | null = null
 
   let negotiatedProto = 2
@@ -145,6 +152,7 @@ function makeKws() {
   let browserListenersWired = false
 
   const subs = new Map<string, KwsHandlers>()
+  const pausedSubs = new Set<string>()
   const idToSubNum = new Map<string, number>()
   const subNumToId = new Map<number, string>()
   const chatSubs = new Map<string, KwsChatHandlers>()
@@ -190,36 +198,73 @@ function makeKws() {
     )
   }
 
+  function isDocumentHidden(): boolean {
+    return typeof document !== 'undefined' && document.hidden === true
+  }
+
+  function clearPongTimeout() {
+    if (pongTimeout) {
+      clearTimeout(pongTimeout)
+      pongTimeout = null
+    }
+    pendingPingSentAt = 0
+  }
+
   function clearHeartbeat() {
     if (pingInterval) {
       clearInterval(pingInterval)
       pingInterval = null
     }
+    clearPongTimeout()
+  }
+
+  // herdr-core style passive any-frame liveness: ANY inbound binary or text frame
+  // proves the TCP/WS link is alive and immediately disarms any pending pong watchdog.
+  function markFrameReceived() {
+    lastRxAt = Date.now()
     if (pongTimeout) {
-      clearTimeout(pongTimeout)
-      pongTimeout = null
+      clearPongTimeout()
     }
   }
 
-  function sendPing(timeoutMs: number = PONG_TIMEOUT_MS) {
+  function sendPing(timeoutMs: number = PONG_TIMEOUT_MS, forceReset = false) {
     if (!ws || !connected || ws.readyState !== WebSocket.OPEN) return
+    // Never arm a pong-kill timer while the tab is hidden (Chrome throttles hidden timers to 1/min).
+    if (isDocumentHidden()) {
+      clearPongTimeout()
+      return
+    }
+    if (forceReset) {
+      clearPongTimeout()
+    }
     const ts = Date.now()
     lastPingTs = ts
     rawsend({ t: 'ping', ts })
     if (!pongTimeout) {
+      const targetSock = ws
+      pendingPingSentAt = ts
       pongTimeout = setTimeout(() => {
         pongTimeout = null
-        // Half-open TCP socket detected — tear down and trigger immediate reconnect
-        if (ws) {
-          const stale = ws
-          try {
-            stale.close(4000, 'ping timeout')
-          } catch {
-            /* ignore */
-          }
-          // Force dropped path immediately in case onclose is delayed on dead TCP sockets
-          handleDropped(stale, 'Heartbeat timeout')
+        if (ws !== targetSock) return
+        // If tab became hidden while timer was pending, never kill the socket on a throttled timer!
+        if (isDocumentHidden()) {
+          pendingPingSentAt = 0
+          return
         }
+        // If ANY frame arrived since this probe was sent, the socket is alive.
+        if (lastRxAt >= pendingPingSentAt) {
+          pendingPingSentAt = 0
+          return
+        }
+        pendingPingSentAt = 0
+        // Half-open TCP socket confirmed (zero frames received while visible for timeoutMs)
+        try {
+          targetSock.close(4000, 'ping timeout')
+        } catch {
+          /* ignore */
+        }
+        // Force dropped path immediately in case onclose is delayed on dead TCP sockets
+        handleDropped(targetSock, 'Heartbeat timeout')
       }, timeoutMs)
     }
   }
@@ -227,8 +272,34 @@ function makeKws() {
   function startHeartbeat() {
     clearHeartbeat()
     pingInterval = setInterval(() => {
-      sendPing(PONG_TIMEOUT_MS)
+      if (isDocumentHidden()) {
+        clearPongTimeout()
+        return
+      }
+      sendPing(PONG_TIMEOUT_MS, false)
     }, PING_INTERVAL_MS)
+  }
+
+  function wakeProbeTimeoutMs(): number {
+    // Fast 2.5s wake probe on mobile/touch so dead iOS/cellular zombie sockets reconnect immediately!
+    return isMobileTerminalEnv() ? MOBILE_WAKE_PROBE_TIMEOUT_MS : VISIBILITY_PROBE_TIMEOUT_MS
+  }
+
+  function probeOrReconnectOnWake(forceFastMobileProbe = false) {
+    // ALWAYS clear any stale pongTimeout first so a background-throttled timer can never ambush wake!
+    clearPongTimeout()
+    if (!subs.size && !chatSubs.size && !controlSubs.size) return
+    backoff = BACKOFF_INITIAL_MS
+    if (!connected || !ws || ws.readyState !== WebSocket.OPEN) {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer)
+        reconnectTimer = null
+      }
+      connect()
+    } else {
+      const timeoutMs = forceFastMobileProbe ? MOBILE_WAKE_PROBE_TIMEOUT_MS : wakeProbeTimeoutMs()
+      sendPing(timeoutMs, true)
+    }
   }
 
   function wireBrowserNetworkListeners() {
@@ -236,6 +307,7 @@ function makeKws() {
     browserListenersWired = true
 
     window.addEventListener('offline', () => {
+      clearPongTimeout()
       for (const [, h] of subs) {
         h._offline?.()
         h._down?.('No internet connection')
@@ -264,23 +336,45 @@ function makeKws() {
         if (subs.size || chatSubs.size || controlSubs.size) connect()
       } else {
         // Probe existing socket immediately after network path switch (Wi-Fi <-> 5G)
-        sendPing(VISIBILITY_PROBE_TIMEOUT_MS)
+        sendPing(wakeProbeTimeoutMs(), true)
       }
     })
 
+    // iOS Safari bfcache wake recovery (`pageshow` with `persisted === true`)
+    window.addEventListener('pageshow', (ev) => {
+      if (ev.persisted) {
+        probeOrReconnectOnWake(true)
+      }
+    })
+
+    // Cellular / Wi-Fi handoff detection (Network Information API on Android Chrome / WebView)
+    try {
+      const conn = (navigator as unknown as {
+        connection?: { addEventListener?: (type: string, fn: () => void) => void }
+      }).connection
+      conn?.addEventListener?.('change', () => {
+        if (typeof document !== 'undefined' && document.hidden) return
+        probeOrReconnectOnWake(isMobileTerminalEnv())
+      })
+    } catch {
+      /* ignore unsupported navigator.connection */
+    }
+
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState !== 'visible') return
-        if (!subs.size && !chatSubs.size && !controlSubs.size) return
-        backoff = BACKOFF_INITIAL_MS
-        if (!connected) {
-          if (reconnectTimer) {
-            clearTimeout(reconnectTimer)
-            reconnectTimer = null
-          }
-          connect()
-        } else {
-          sendPing(VISIBILITY_PROBE_TIMEOUT_MS)
+        if (document.visibilityState !== 'visible') {
+          // Pause pong-kill timeout while tab is hidden
+          clearPongTimeout()
+          return
+        }
+        probeOrReconnectOnWake()
+      })
+      document.addEventListener('freeze', () => {
+        clearPongTimeout()
+      })
+      document.addEventListener('resume', () => {
+        if (document.visibilityState === 'visible') {
+          probeOrReconnectOnWake()
         }
       })
     }
@@ -401,6 +495,7 @@ function makeKws() {
     sock.onopen = () => {
       if (ws !== sock) return
       connected = true
+      lastRxAt = Date.now()
       backoff = BACKOFF_INITIAL_MS
       startHeartbeat()
 
@@ -416,6 +511,10 @@ function makeKws() {
 
       for (const [id, h] of subs) {
         sendSubFrame(id, h)
+        if (pausedSubs.has(id)) {
+          const subNum = idToSubNum.get(id) ?? 0
+          rawsend({ t: 'term_pause', id, ...(subNum > 0 ? { sub_num: subNum } : {}) })
+        }
         h._up?.()
       }
       for (const [id, h] of chatSubs) {
@@ -449,6 +548,9 @@ function makeKws() {
 
     sock.onmessage = (ev) => {
       if (ws !== sock) return
+      // Passive any-frame liveness: ANY incoming binary or text frame proves link liveness!
+      markFrameReceived()
+
       // Binary WS data plane (RFC 6455 Opcode 0x02)
       if (ev.data instanceof ArrayBuffer) {
         dispatchBinaryFrame(ev.data)
@@ -469,10 +571,7 @@ function makeKws() {
 
       // Application-level heartbeat reply
       if (m.t === 'pong') {
-        if (pongTimeout) {
-          clearTimeout(pongTimeout)
-          pongTimeout = null
-        }
+        clearPongTimeout()
         const sent = typeof m.ts === 'number' ? m.ts : lastPingTs
         if (sent > 0) rttMs = Math.max(0, Date.now() - sent)
         return
@@ -691,6 +790,28 @@ function makeKws() {
       })
     },
 
+    pauseTerm(id: string): boolean {
+      if (!subs.has(id)) return false
+      pausedSubs.add(id)
+      const subNum = idToSubNum.get(id) ?? 0
+      return rawsend({
+        t: 'term_pause',
+        id,
+        ...(subNum > 0 ? { sub_num: subNum } : {}),
+      })
+    },
+
+    resumeTerm(id: string): boolean {
+      pausedSubs.delete(id)
+      if (!subs.has(id)) return false
+      const subNum = idToSubNum.get(id) ?? 0
+      return rawsend({
+        t: 'term_resume',
+        id,
+        ...(subNum > 0 ? { sub_num: subNum } : {}),
+      })
+    },
+
     sendBinary,
 
     onBinary(subId: number, handler: BinaryFrameHandler): () => void {
@@ -744,6 +865,7 @@ function makeKws() {
 
     unsub(id: string) {
       const subNum = idToSubNum.get(id)
+      pausedSubs.delete(id)
       if (subs.delete(id)) {
         rawsend({ t: 'unsub', id, ...(subNum ? { sub_num: subNum } : {}) })
       }

@@ -39,6 +39,8 @@ import {
   Zap,
 } from 'lucide-react'
 import { toast } from 'sonner'
+import { useVisualViewport } from '@/hooks/useVisualViewport'
+import { isCoarseTouchDevice } from '@/lib/term/mobile-display'
 import { apiGet, kFsSearch, kFsWrite, TOKEN, type FsSearchItem } from '@/lib/api'
 import type {
   InteractionMode,
@@ -310,6 +312,18 @@ export function ChatComposer({
   const taRef = useRef<HTMLTextAreaElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const composingRef = useRef(false)
+  const { keyboardOpen: mobileKbOpen } = useVisualViewport()
+  const [isTouchMobile, setIsTouchMobile] = useState<boolean>(() => isCoarseTouchDevice())
+  useEffect(() => {
+    try {
+      const mq = window.matchMedia('(pointer: coarse)')
+      const sync = () => setIsTouchMobile(isCoarseTouchDevice())
+      mq.addEventListener('change', sync)
+      return () => mq.removeEventListener('change', sync)
+    } catch {
+      return undefined
+    }
+  }, [])
   const [slashPopoverOpen, setSlashPopoverOpen] = useState(false)
   const [slashIndex, setSlashIndex] = useState(0)
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false)
@@ -865,6 +879,9 @@ export function ChatComposer({
       return
     }
     if (e.key === 'Enter' && !e.shiftKey) {
+      // Touch devices have no Shift+Enter on soft keyboards: bare Enter inserts newline,
+      // and users tap the Send button (or Cmd/Ctrl+Enter on hardware keyboard) to submit.
+      if (isTouchMobile) return
       e.preventDefault()
       submit('auto')
     }
@@ -872,11 +889,17 @@ export function ChatComposer({
 
   const effectivePlaceholder = useMemo(() => {
     if (placeholder) return placeholder
-    if (busy) return '运行中… Enter 加入队列，⌘Enter 立即插话，@ 引用文件'
+    if (busy) {
+      return isTouchMobile
+        ? '运行中… 输入并点右侧发送加入队列，@ 引用文件'
+        : '运行中… Enter 加入队列，⌘Enter 立即插话，@ 引用文件'
+    }
     if (waiting) return '等待确认…'
     if (providerLabel) return `向 ${providerLabel} 发送消息… (@ 引用文件，/ 快捷命令)`
-    return '输入消息… Enter 发送，@ 引用文件，Shift+Enter 换行'
-  }, [placeholder, busy, waiting, providerLabel])
+    return isTouchMobile
+      ? '输入消息… 回车换行，点右侧按钮发送，@ 引用文件'
+      : '输入消息… Enter 发送，@ 引用文件，Shift+Enter 换行'
+  }, [placeholder, busy, waiting, providerLabel, isTouchMobile])
 
   const hasTmuxPrompt = Boolean(
     promptScreen && ((promptScreen.opts && promptScreen.opts.length > 0) || promptScreen.setup),
@@ -913,7 +936,9 @@ export function ChatComposer({
         'relative shrink-0 bg-gradient-to-t from-chat-canvas via-chat-canvas/95 to-transparent px-3 pt-2 sm:px-6',
         className,
       )}
-      style={{ paddingBottom: 'max(14px, env(safe-area-inset-bottom, 0px))' }}
+      style={{
+        paddingBottom: mobileKbOpen ? '6px' : 'max(14px, env(safe-area-inset-bottom, 0px))',
+      }}
     >
       <div className="@container mx-auto flex w-full max-w-[46rem] flex-col gap-2">
         {/* Docked Server-Persisted Follow-up Queue */}
@@ -1293,7 +1318,7 @@ export function ChatComposer({
                   onCompositionEnd={() => {
                     composingRef.current = false
                   }}
-                  enterKeyHint="send"
+                  enterKeyHint={isTouchMobile ? 'enter' : 'send'}
                   placeholder={effectivePlaceholder}
                   aria-label="对话输入框"
                   className="scrollbar-sleek block max-h-40 min-h-[46px] w-full resize-none bg-transparent px-4 pt-3.5 pb-1 text-[16px] leading-relaxed text-chat-foreground-strong placeholder:text-chat-foreground-faint/75 outline-none sm:text-[14.5px]"

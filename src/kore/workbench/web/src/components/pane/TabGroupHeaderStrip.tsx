@@ -31,6 +31,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { Hint } from '@/components/Hint'
+import { NewTabPopover } from '@/components/pane/NewTabPopover'
 import { SettingsMenu } from '@/components/SettingsMenu'
 import { ProgramIcon, ProgressPie } from '@/components/shell/ProgramIcon'
 import { isSignalState, StatusDot } from '@/components/StatusDot'
@@ -39,7 +40,16 @@ import { useQuickTerminal } from '@/hooks/useQuickTerminal'
 import { activityStore, useActivityStore } from '@/lib/activity'
 import { kPtyPromote } from '@/lib/api'
 import { formatChordForDisplay, keybindingsStore } from '@/lib/keybindings'
-import { buildNodes, emptyLabels, nodeName } from '@/lib/kore'
+import {
+  buildNodes,
+  effectiveSessionCwd,
+  effectiveSessionProgram,
+  effectiveSessionProvider,
+  emptyLabels,
+  nodeName,
+  sessionDisplayTitle,
+  sessionSupportsChatToggle,
+} from '@/lib/kore'
 import {
   KORE_SESSION_MIME,
   KORE_TAB_MIME,
@@ -50,10 +60,7 @@ import { paneStore, tabTitle, usePaneState } from '@/lib/pane/store'
 import type { PaneTab, TabGroup } from '@/lib/pane/types'
 import { projectBaseName } from '@/lib/projects'
 import { useRosterCtx } from '@/lib/roster-context'
-import {
-  isTerminalOnlyProvider,
-  resolveProviderCapabilities,
-} from '@/lib/runtime/client-runtime'
+import { resolveProviderCapabilities } from '@/lib/runtime/client-runtime'
 import { effectiveState, useSeenVersion } from '@/lib/seen'
 import { relativeLuminance } from '@/lib/term/themes'
 import { openNewSessionDialog } from '@/lib/ui'
@@ -216,21 +223,37 @@ export function TabGroupHeaderStrip({
     ? roster?.sessions?.find((s) => s.node_ip === activeTab.node_ip && s.name === activeTab.name)
     : undefined
   const activeRuntime = activeSession?.runtime || (isSessionTab ? activeTab.runtime : undefined)
-  const activeProvider = activeSession?.provider || (isSessionTab ? activeTab.provider : undefined)
+  const activeProvider = activeSession
+    ? effectiveSessionProvider(activeSession)
+    : isSessionTab
+      ? activeTab.provider
+      : undefined
   const isStructured = activeRuntime === 'structured'
   const isEphemeral =
     activeTab?.kind === 'terminal' && Boolean(activeTab.ephemeral ?? activeSession?.ephemeral)
   const canToggleSessionMode =
-    isSessionTab && !isStructured && !isTerminalOnlyProvider(activeProvider) && !isEphemeral
+    isSessionTab &&
+    !isStructured &&
+    sessionSupportsChatToggle(activeSession, activeProvider)
 
   const activeStBase = activeSession ? effectiveState(activeSession, visible, fetchedAt) : undefined
-  const activeTitle = activeTab ? tabTitle(activeTab, labels, prefix) : '空工作面板'
   const activeSessionKey = isSessionTab ? `${activeTab.node_ip}/${activeTab.name}` : ''
+  const activeTitle = activeSession
+    ? sessionDisplayTitle(activeSession, labels.sessions[activeSessionKey]?.name)
+    : activeTab
+      ? tabTitle(activeTab, labels, prefix)
+      : '空工作面板'
+  const activeTitleTooltip =
+    activeSession && activeSession.name
+      ? `${activeTitle} · ${effectiveSessionCwd(activeSession)} (${activeSession.name})`
+      : activeTitle
   const activeRecord = activeSessionKey ? act.bySession[activeSessionKey]?.[0] ?? null : null
   const activeSt = mapActivityToSignal(activeRecord?.state) || activeStBase
   const isMuted = activeSessionKey ? act.mutedSessions.includes(activeSessionKey) : false
   const isUnread = activeSessionKey ? act.unreadSessions.includes(activeSessionKey) : false
-  const activeProgram = activeSession?.command || activeRecord?.app || activeProvider || ''
+  const activeProgram = activeSession
+    ? effectiveSessionProgram(activeSession, activeRecord?.app)
+    : activeRecord?.app || activeProvider || ''
   const showActiveProgress =
     typeof activeRecord?.progress === 'number' &&
     (activeRecord.state === 'working' || activeRecord.state === 'blocked') &&
@@ -261,7 +284,7 @@ export function TabGroupHeaderStrip({
     : ''
   const activeNodeColor = activeNodeIp ? nodes[activeNodeIp]?.color : undefined
   const activeCwd = isSessionTab
-    ? activeSession?.live_cwd || activeSession?.cwd || activeTab.cwd || ''
+    ? (activeSession ? effectiveSessionCwd(activeSession) : activeTab.cwd || '')
     : activeTab?.kind === 'files'
       ? activeTab.path
       : ''
@@ -384,8 +407,9 @@ export function TabGroupHeaderStrip({
         </button>
 
         <div className="flex min-w-0 flex-1 items-center gap-2 px-1">
+          {isSessionTab && activeProgram && <ProgramIcon program={activeProgram} size="xs" />}
           {showActiveStatusDot && <StatusDot state={activeSt!} className="size-2 shrink-0" />}
-          <span className="text-foreground min-w-0 truncate text-[15.5px] font-medium">
+          <span className="text-foreground min-w-0 truncate text-[15.5px] font-medium" title={activeTitleTooltip}>
             {activeTitle}
           </span>
         </div>
@@ -615,7 +639,7 @@ export function TabGroupHeaderStrip({
             {/* Session / pane title */}
             <span
               className="text-foreground/95 min-w-[48px] flex-1 truncate font-medium"
-              title={activeTitle}
+              title={activeTitleTooltip}
             >
               {activeTitle}
             </span>
@@ -765,8 +789,15 @@ export function TabGroupHeaderStrip({
           </span>
         )}
 
-        {/* T3-style direct visual SVG split buttons + compact overflow menu */}
+        {/* T3-style direct visual SVG split buttons + REX zero-friction new terminal popover + compact overflow menu */}
         <div className="flex items-center gap-0.5" data-pane-layout-controls="">
+          <NewTabPopover
+            groupId={group.id}
+            activeTab={activeTab}
+            align="end"
+            hint="新建终端 / 标签"
+            hintSide="bottom"
+          />
           {!collapseSecondary && (
             <Hint label="向下分屏" side="bottom">
               <button

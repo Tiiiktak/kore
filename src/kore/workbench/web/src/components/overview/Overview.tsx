@@ -3,9 +3,12 @@ import {
   ChevronDown,
   ChevronRight,
   CircleFadingArrowUp,
+  Ellipsis,
   Folder,
   Import,
   LayoutGrid,
+  Loader2,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCw,
@@ -14,15 +17,19 @@ import {
   Star,
   Terminal,
   TerminalSquare,
+  Trash2,
   X,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { kNode, type NodeMetrics } from '@/lib/api'
+import { kNode, kPost, type NodeMetrics } from '@/lib/api'
+import { useQuickTerminal } from '@/hooks/useQuickTerminal'
 import { useSysinfo } from '@/hooks/useSysinfo'
 import { useIsMobile } from '@/hooks/useIsMobile'
 import { BrandMark } from '@/components/BrandMark'
 import { Segmented } from '@/components/Segmented'
 import { SettingsMenu } from '@/components/SettingsMenu'
+import { ProgramIcon } from '@/components/shell/ProgramIcon'
+import { isSignalState, STATE_TAG, StatusDot } from '@/components/StatusDot'
 import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
@@ -34,22 +41,27 @@ import {
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { ConfirmPopover } from '@/components/ConfirmPopover'
 import { Hint } from '@/components/Hint'
-import { SessionCard } from './SessionCard'
 import { useRosterCtx } from '@/lib/roster-context'
 import { useActivityStore } from '@/lib/activity'
 import { useStars } from '@/hooks/useStars'
 import { effectiveState, markActed, useSeenVersion } from '@/lib/seen'
 import { isTerminalOnlyProvider } from '@/lib/runtime/client-runtime'
 import { paneStore, usePaneVersion } from '@/lib/pane/store'
+import { projectBaseName } from '@/lib/projects'
 import { openLaunch, setUi } from '@/lib/ui'
 import {
   STATE_LABEL,
   buildNodes,
+  effectiveSessionCwd,
+  effectiveSessionProgram,
+  effectiveSessionProvider,
   emptyLabels,
   nodeName,
   nodeOrder,
   sessKey,
-  sessName,
+  sessionDisplayTitle,
+  sessionLiveStatusLabel,
+  sessionStopConfirmText,
   versionLt,
   type NodeView,
 } from '@/lib/kore'
@@ -176,6 +188,7 @@ export function Overview({
   const { roster, loading, error, refreshing, refresh, fetchedAt } = useRosterCtx()
   const act = useActivityStore()
   const sysinfo = useSysinfo()
+  const quickTerm = useQuickTerminal()
   const mobile = useIsMobile()
   const { stars, toggle } = useStars()
   useSeenVersion()
@@ -202,16 +215,16 @@ export function Overview({
     if (!live) return base
     return overviewStateRank(live) < overviewStateRank(base) ? live : base
   }
-  const enrichedSession = (s: Session): Session => {
-    if (s.summary && s.summary.trim()) return s
+  const enrichedSession = (s: Session): { session: Session; activityApp?: string } => {
     const rec = act.bySession[sessKey(s)]?.[0]
-    if (!rec) return s
+    if (!rec) return { session: s }
+    if (s.summary && s.summary.trim()) return { session: s, activityApp: rec.app }
     const parts: string[] = []
     if (typeof rec.progress === 'number') parts.push(`${Math.round(rec.progress)}%`)
     if (rec.title) parts.push(rec.title)
     if (rec.msg) parts.push(rec.msg)
     const liveSummary = parts.join(' · ')
-    return liveSummary ? { ...s, summary: liveSummary } : s
+    return { session: liveSummary ? { ...s, summary: liveSummary } : s, activityApp: rec.app }
   }
 
   // star-pinned stable sort, then group by node in node order
@@ -272,9 +285,9 @@ export function Overview({
     const q = mobileQuery.trim().toLowerCase()
     const matchQuery = (s: Session) => {
       if (!q) return true
-      const name = sessName(s, labels, prefix)
+      const name = sessionDisplayTitle(s, labels.sessions[sessKey(s)]?.name)
       const nLabel = nodeName(s.node_ip, nodes, labels)
-      const hay = `${name} ${s.name} ${s.live_cwd || ''} ${s.provider || ''} ${nLabel}`.toLowerCase()
+      const hay = `${name} ${s.name} ${effectiveSessionCwd(s)} ${effectiveSessionProvider(s)} ${s.fg_process || ''} ${s.first_prompt || ''} ${nLabel}`.toLowerCase()
       return hay.includes(q)
     }
     const mobileRows = rows.filter(matchQuery)
@@ -511,9 +524,13 @@ export function Overview({
                   {pinnedRows.map((s) => {
                     const key = sessKey(s)
                     const st = shownState(s)
-                    const title = sessName(s, labels, prefix)
-                    const cwdBase = s.live_cwd ? s.live_cwd.split('/').filter(Boolean).pop() || '' : ''
-                    const subtitle = cwdBase || nodeName(s.node_ip, nodes, labels)
+                    const rec = act.bySession[key]?.[0]
+                    const title = sessionDisplayTitle(s, labels.sessions[key]?.name)
+                    const cwd = effectiveSessionCwd(s)
+                    const cwdBase = projectBaseName(cwd)
+                    const liveStatus = sessionLiveStatusLabel(s, st)
+                    const prog = effectiveSessionProgram(s, rec?.app)
+                    const subtitleParts = [liveStatus, cwdBase !== '~' ? cwdBase : nodeName(s.node_ip, nodes, labels)].filter(Boolean)
                     return (
                       <div
                         key={`pin:${key}`}
@@ -528,21 +545,26 @@ export function Overview({
                         }}
                         className="active:bg-foreground/[0.06] -mx-2 flex items-center gap-3 rounded-xl px-2.5 py-2.5 transition-colors"
                       >
+                        <ProgramIcon program={prog} size="md" />
                         <div className="min-w-0 flex-1">
-                          <div className="truncate text-[16px] font-normal leading-snug text-foreground">
+                          <div className="truncate text-[15.5px] font-medium leading-snug text-foreground">
                             {title}
                           </div>
-                          <div className="mt-1 flex items-center gap-1.5 text-[13px] text-muted-foreground/80">
-                            {cwdBase ? (
-                              <Folder className="size-3.5 shrink-0 opacity-75" />
-                            ) : (
-                              <Server className="size-3.5 shrink-0 opacity-75" />
-                            )}
-                            <span className="truncate">{subtitle}</span>
+                          <div className="mt-0.5 flex items-center gap-1.5 text-[12.5px] text-muted-foreground/80">
+                            <span className="truncate">{subtitleParts.join(' · ')}</span>
                           </div>
+                          {s.first_prompt && s.first_prompt !== title && (
+                            <div className="mt-0.5 truncate text-[12px] text-muted-foreground/65">
+                              {s.first_prompt}
+                            </div>
+                          )}
                         </div>
                         <div className="flex shrink-0 items-center gap-3">
-                          <MobileStatusIndicator state={st} provider={s.provider} since={s.state_since} />
+                          <MobileStatusIndicator
+                            state={st}
+                            provider={effectiveSessionProvider(s)}
+                            since={s.state_since}
+                          />
                         </div>
                       </div>
                     )
@@ -645,11 +667,16 @@ export function Overview({
                             {g.rows.map((s) => {
                               const key = sessKey(s)
                               const st = shownState(s)
-                              const title = sessName(s, labels, prefix)
+                              const rec = act.bySession[key]?.[0]
+                              const title = sessionDisplayTitle(s, labels.sessions[key]?.name)
                               const isStarred = stars.has(key)
-                              const cwdBase = s.live_cwd
-                                ? s.live_cwd.split('/').filter(Boolean).pop() || ''
-                                : ''
+                              const cwd = effectiveSessionCwd(s)
+                              const cwdBase = projectBaseName(cwd)
+                              const liveStatus = sessionLiveStatusLabel(s, st)
+                              const prog = effectiveSessionProgram(s, rec?.app)
+                              const metaLine = [liveStatus, cwdBase && cwdBase !== title ? cwdBase : '']
+                                .filter(Boolean)
+                                .join(' · ')
                               return (
                                 <div
                                   key={key}
@@ -664,13 +691,19 @@ export function Overview({
                                   }}
                                   className="active:bg-foreground/[0.06] -mx-2 flex items-center gap-2.5 rounded-xl px-2.5 py-2.5 transition-colors"
                                 >
+                                  <ProgramIcon program={prog} size="md" />
                                   <div className="min-w-0 flex-1">
-                                    <div className="truncate text-[15.5px] font-normal leading-snug text-foreground">
+                                    <div className="truncate text-[15px] font-medium leading-snug text-foreground">
                                       {title}
                                     </div>
-                                    {cwdBase && cwdBase !== title && (
-                                      <div className="mt-0.5 truncate font-mono text-[12px] text-muted-foreground/70">
-                                        {cwdBase}
+                                    {metaLine && (
+                                      <div className="mt-0.5 truncate text-[12px] text-muted-foreground/75">
+                                        {metaLine}
+                                      </div>
+                                    )}
+                                    {s.first_prompt && s.first_prompt !== title && (
+                                      <div className="mt-0.5 truncate text-[11.5px] text-muted-foreground/60">
+                                        {s.first_prompt}
                                       </div>
                                     )}
                                   </div>
@@ -692,7 +725,7 @@ export function Overview({
                                   </button>
                                   <MobileStatusIndicator
                                     state={st}
-                                    provider={s.provider}
+                                    provider={effectiveSessionProvider(s)}
                                     since={s.state_since}
                                   />
                                 </div>
@@ -797,6 +830,19 @@ export function Overview({
                 <RefreshCw className={cn('size-4', refreshing && 'animate-spin')} />
               </Button>
             </Hint>
+            <Button
+              size="sm"
+              disabled={quickTerm.busy}
+              onClick={() =>
+                void quickTerm.spawn({
+                  nodeIp: filter || undefined,
+                  asNewWorkspace: true,
+                })
+              }
+            >
+              {quickTerm.busy ? <Loader2 className="animate-spin" /> : <Terminal />}
+              新建终端
+            </Button>
             <NewButton />
           </div>
         </div>
@@ -826,29 +872,32 @@ export function Overview({
                       }
                     />
                   </div>
-                  {g.rows.map((s) => (
-                    <SessionCard
-                      key={sessKey(s)}
-                      s={enrichedSession(s)}
-                      displayState={shownState(s)}
-                      labels={labels}
-                      prefix={prefix}
-                      starred={stars.has(sessKey(s))}
-                      onToggleStar={toggle}
-                      onOpen={openSession}
-                      onChanged={refresh}
-                      onRename={() =>
-                        setUi({
-                          rename: {
-                            kind: 'session',
-                            key: s.node_ip + '/' + s.name,
-                            current: labels.sessions[s.node_ip + '/' + s.name]?.name || '',
-                            placeholder: s.name,
-                          },
-                        })
-                      }
-                    />
-                  ))}
+                  {g.rows.map((s) => {
+                    const { session: enriched, activityApp } = enrichedSession(s)
+                    return (
+                      <OverviewSessionCard
+                        key={sessKey(s)}
+                        s={enriched}
+                        activityApp={activityApp}
+                        displayState={shownState(s)}
+                        labels={labels}
+                        starred={stars.has(sessKey(s))}
+                        onToggleStar={toggle}
+                        onOpen={openSession}
+                        onChanged={refresh}
+                        onRename={() =>
+                          setUi({
+                            rename: {
+                              kind: 'session',
+                              key: s.node_ip + '/' + s.name,
+                              current: labels.sessions[s.node_ip + '/' + s.name]?.name || '',
+                              placeholder: s.name,
+                            },
+                          })
+                        }
+                      />
+                    )
+                  })}
                 </div>
               ))}
             {!loading && !error && rows.length === 0 && (filtered && all.length ? <NoMatch onClear={clearFilters} /> : <EmptyState />)}
@@ -859,12 +908,221 @@ export function Overview({
   )
 }
 
-// Primary creation entry — opens the unified LaunchDialog (新建会话 / 接管会话 / 添加机器).
+// Hover-revealed card controls: visible on hover/focus/touch or while menu is open.
+const CARD_REVEAL =
+  'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 touch:opacity-100 data-[state=open]:opacity-100'
+
+function OverviewSessionCard({
+  s,
+  activityApp,
+  displayState,
+  labels,
+  starred,
+  onToggleStar,
+  onOpen,
+  onChanged,
+  onRename,
+}: {
+  s: Session
+  activityApp?: string
+  displayState?: string
+  labels: Labels
+  starred: boolean
+  onToggleStar: (id: string) => void
+  onOpen: (s: Session) => void
+  onChanged: () => void
+  onRename: () => void
+}) {
+  const st = displayState || s.state
+  const [confirmKill, setConfirmKill] = useState(false)
+  const id = sessKey(s)
+  const title = sessionDisplayTitle(s, labels.sessions[id]?.name)
+  const prog = effectiveSessionProgram(s, activityApp)
+  const liveStatus = sessionLiveStatusLabel(s, st)
+  const cwd = effectiveSessionCwd(s)
+  const lock = s.protected ? '受保护' : !s.writable ? '只读' : ''
+  const firstPrompt = (s.first_prompt || '').trim()
+  const summary = (s.summary || '')
+    .split('\n')
+    .map((l) => l.replace(/\s+$/, ''))
+    .filter((l) => l.trim())
+    .join('\n')
+  const previewBody = firstPrompt && firstPrompt !== title ? firstPrompt : summary
+  const runtimeLabel =
+    s.runtime === 'structured'
+      ? '原生对话'
+      : s.runtime === 'native-pty'
+        ? 'PTY'
+        : s.runtime === 'tmux'
+          ? 'tmux'
+          : ''
+  const meta = [s.job_name, s.gpus ? `${s.gpus} GPU` : '', s.role].filter(Boolean).join(' · ')
+  const wp = [
+    s.windows && s.windows > 1 ? `${s.windows} 窗口` : '',
+    s.panes && s.panes > 1 ? `${s.panes} 分屏` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ')
+
+  const kill = async () => {
+    await kPost('stop', { node_ip: s.node_ip, name: s.name })
+    toast('已结束会话', { description: title })
+    setTimeout(onChanged, 1200)
+  }
+
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      title={`${title} · ${cwd} (${s.name})`}
+      onClick={() => onOpen(s)}
+      onKeyDown={(e) => e.target === e.currentTarget && e.key === 'Enter' && onOpen(s)}
+      className="group bg-card hover:border-foreground/20 hover:bg-accent/35 relative flex h-[144px] cursor-pointer flex-col rounded-[14px] border border-border/75 p-3.5 text-left transition-colors"
+    >
+      <div className="flex items-center gap-2">
+        <span className="relative flex shrink-0 items-center justify-center">
+          <ProgramIcon program={prog} size="sm" />
+          {isSignalState(st) && (
+            <span className="bg-card absolute -right-0.5 -bottom-0.5 flex items-center justify-center rounded-full p-[1px]">
+              <StatusDot state={st} className="size-1.5" />
+            </span>
+          )}
+        </span>
+        <span
+          onDoubleClick={(e) => {
+            e.stopPropagation()
+            onRename()
+          }}
+          title={`双击改备注名 · ${s.name}`}
+          className="min-w-0 flex-1 truncate text-[14px] font-semibold tracking-tight"
+        >
+          {title}
+        </span>
+        <button
+          aria-label={starred ? '取消星标' : '星标（置顶）'}
+          onClick={(e) => {
+            e.stopPropagation()
+            onToggleStar(id)
+          }}
+          className={cn(
+            'flex size-6 shrink-0 items-center justify-center rounded-full transition-opacity',
+            starred
+              ? 'text-warn opacity-100'
+              : cn('text-muted-foreground hover:bg-muted hover:text-foreground', CARD_REVEAL),
+          )}
+        >
+          <Star className="size-4" fill={starred ? 'currentColor' : 'none'} />
+        </button>
+        <ConfirmPopover
+          anchorOnly
+          open={confirmKill}
+          onOpenChange={setConfirmKill}
+          title={`结束 ${title}？`}
+          desc={sessionStopConfirmText(s.runtime)}
+          confirmLabel="结束会话"
+          run={kill}
+        >
+          <span className="inline-flex shrink-0">
+            <DropdownMenu modal={false}>
+              <DropdownMenuTrigger asChild>
+                <button
+                  aria-label="更多操作"
+                  onClick={(e) => e.stopPropagation()}
+                  className={cn(
+                    'text-muted-foreground hover:bg-muted hover:text-foreground data-[state=open]:bg-muted flex size-6 items-center justify-center rounded-full transition-opacity',
+                    confirmKill ? 'opacity-100' : CARD_REVEAL,
+                  )}
+                >
+                  <Ellipsis className="size-4" />
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent
+                align="end"
+                className="min-w-36 whitespace-nowrap"
+                onClick={(e) => e.stopPropagation()}
+                onCloseAutoFocus={(e) => e.preventDefault()}
+              >
+                <DropdownMenuItem onSelect={onRename}>
+                  <Pencil /> 改备注名
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => onToggleStar(id)}>
+                  <Star /> {starred ? '取消星标' : '星标（置顶）'}
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  variant="destructive"
+                  onSelect={() => requestAnimationFrame(() => setConfirmKill(true))}
+                >
+                  <Trash2 /> 结束会话…
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </span>
+        </ConfirmPopover>
+        <span
+          className={cn(
+            'text-muted-foreground bg-foreground/[0.05] shrink-0 rounded-full px-2 py-0.5 text-[11px] whitespace-nowrap',
+            STATE_TAG[st],
+          )}
+        >
+          {liveStatus}
+        </span>
+      </div>
+
+      {previewBody ? (
+        <div className="mt-2 min-h-0 flex-1">
+          <div className="text-muted-foreground line-clamp-3 text-[12px] leading-[1.48] break-words whitespace-pre-wrap">
+            {previewBody}
+          </div>
+        </div>
+      ) : (
+        <div className="text-muted-foreground/55 mt-2 flex-1 font-mono text-[11.5px] truncate">
+          {cwd}
+        </div>
+      )}
+
+      {(runtimeLabel || meta || lock || wp || cwd) && (
+        <div className="mt-1.5 flex items-center gap-1.5 text-[10.5px] text-muted-foreground/85">
+          {runtimeLabel && (
+            <span className="shrink-0 font-medium text-muted-foreground">{runtimeLabel}</span>
+          )}
+          {lock && (
+            <span className="shrink-0 rounded border border-border/80 px-1 py-0 text-[10px] text-muted-foreground">
+              {lock}
+            </span>
+          )}
+          {wp && (
+            <span className="shrink-0 text-muted-foreground/80">
+              {(runtimeLabel || lock) && '· '}
+              {wp}
+            </span>
+          )}
+          {meta && (
+            <span className="min-w-0 shrink truncate text-muted-foreground/80">
+              {(runtimeLabel || lock || wp) && '· '}
+              {meta}
+            </span>
+          )}
+          {cwd && (
+            <span
+              title={cwd}
+              className="text-muted-foreground/65 ml-auto min-w-0 max-w-[56%] shrink-0 truncate pl-1 font-mono text-[10px] [direction:rtl]"
+            >
+              {cwd}
+            </span>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+// Secondary creation entry — opens the unified LaunchDialog (高级启动 / 接管会话 / 添加机器).
 function NewButton() {
   return (
-    <Button size="sm" onClick={() => openLaunch('new')}>
+    <Button size="sm" variant="outline" onClick={() => openLaunch('new')}>
       <Plus />
-      新建会话
+      高级启动
     </Button>
   )
 }

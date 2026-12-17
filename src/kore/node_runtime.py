@@ -36,12 +36,35 @@ from kore.backends.native_pty import (
 )
 from kore.chat.binding import (
     capture_pane_screen,
+    collect_descendant_processes,
     inspect_tmux_pane as inspect_pane_process,
     resolve_pane_binding,
+    scan_proc_children,
 )
 from kore.chat.registry import read_chat_delta, read_chat_history
 from kore.chat.subagents import list_session_subagents, resolve_subagent_transcript
-from kore.chat.tmux_probe import inspect_tmux_pane, send_tmux_screen_action
+from kore.chat.tmux_probe import (
+    inspect_tmux_pane,
+    parse_draft,
+    parse_footer_meta,
+    parse_prompt_screen,
+    parse_spinner,
+    send_tmux_screen_action,
+)
+from kore.providers.base import (
+    BoundTerminalInfo,
+    TerminalProcessSnapshot,
+    normalize_fg_process,
+    read_pid_start_ticks,
+    read_proc_boot_time,
+    read_proc_start_epoch,
+)
+from kore.providers.drivers import normalize_provider_extra_roots
+from kore.providers.session_binder import (
+    extract_prompt_and_title,
+    get_node_session_binder,
+    resolve_display_title,
+)
 from kore.chat.runtime.acp import probe_agy_acp
 from kore.chat.runtime.manager import (
     OwnershipConflictError,
@@ -132,6 +155,268 @@ def _live_tmux_sessions() -> set[str] | None:
     return None
 
 
+_PTY_KEY_BYTES: dict[str, bytes] = {
+    "1": b"1",
+    "2": b"2",
+    "3": b"3",
+    "4": b"4",
+    "5": b"5",
+    "6": b"6",
+    "7": b"7",
+    "8": b"8",
+    "9": b"9",
+    "Escape": b"\x1b",
+    "Enter": b"\r",
+    "Up": b"\x1b[A",
+    "Down": b"\x1b[B",
+    "Right": b"\x1b[C",
+    "Left": b"\x1b[D",
+    "Tab": b"\t",
+    "BTab": b"\x1b[Z",
+    "C-c": b"\x03",
+    "accept": b"1",
+    "acceptForSession": b"2",
+    "acceptAlways": b"2",
+    "decline": b"\x1b",
+    "cancel": b"\x1b",
+}
+_SHELL_FG_RE = re.compile(r"^-?(bash|zsh|sh|fish|dash|csh|tcsh|ksh|ash)$", re.IGNORECASE)
+_ANSI_STRIP_RE = re.compile(r"\x1b\[[0-9;:?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[()][AB012]")
+
+
+def _read_all_hook_bindings() -> dict[str, dict[str, Any]]:
+    """Read all host-local `agent-state/*.json` records in one scan."""
+    sdir = agent_state_dir()
+    out: dict[str, dict[str, Any]] = {}
+    if not sdir or not os.path.isdir(sdir):
+        return out
+    try:
+        entries = list(os.scandir(sdir))
+    except OSError:
+        return out
+    for entry in entries:
+        if not entry.name.endswith(".json"):
+            continue
+        try:
+            with open(entry.path, encoding="utf-8") as fh:
+                rec = json.load(fh)
+            if isinstance(rec, dict):
+                out[entry.name[:-5]] = rec
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def _read_proc_cwd_safe(pid: int, proc_root: str = "/proc") -> str:
+    if not isinstance(pid, int) or pid <= 0 or not proc_root:
+        return ""
+    try:
+        return os.readlink(os.path.join(proc_root, str(pid), "cwd"))
+    except OSError:
+        return ""
+
+
+def _build_snapshot_timing(
+    pids: tuple[int, ...],
+    *,
+    proc_root: str = "/proc",
+    btime: float = 0.0,
+) -> tuple[dict[int, int], dict[int, float]]:
+    ticks_map: dict[int, int] = {}
+    epoch_map: dict[int, float] = {}
+    for pid in pids:
+        t = read_pid_start_ticks(pid, proc_root=proc_root)
+        if t > 0:
+            ticks_map[pid] = t
+            if btime > 0.0:
+                ep = read_proc_start_epoch(pid, proc_root=proc_root, btime=btime)
+                if ep > 0.0:
+                    epoch_map[pid] = ep
+    return ticks_map, epoch_map
+
+
+def inspect_pty_session(
+    session: str,
+    *,
+    pty_info: dict[str, Any] | None = None,
+    children_map: dict[int, list[int]] | None = None,
+    proc_root: str = "/proc",
+    btime: float | None = None,
+) -> TerminalProcessSnapshot | None:
+    """Build a unified `TerminalProcessSnapshot` for a live `native-pty` session."""
+    info = pty_info
+    if info is None:
+        if not session or not _pty_sock_exists():
+            return None
+        try:
+            client = NativePtyClient(runtime_dir=runtime_dir())
+            info = client.info(session)
+        except Exception:  # noqa: BLE001
+            return None
+    if not isinstance(info, dict) or not info:
+        return None
+    status = str(info.get("status") or "running").strip().lower()
+    if status not in ("running", "alive", "active", ""):
+        return None
+
+    name = str(info.get("name") or session).strip()
+    root_pid = int(info.get("pid") or info.get("root_pid") or 0)
+    fg_pid = int(info.get("fg_pid") or 0) or root_pid
+    desc_pids, desc_cmds = (
+        collect_descendant_processes(root_pid, proc_root=proc_root, children_map=children_map)
+        if root_pid > 0
+        else ((), {})
+    )
+    boot = read_proc_boot_time(proc_root) if btime is None else btime
+    ticks_map, epoch_map = _build_snapshot_timing(desc_pids, proc_root=proc_root, btime=boot)
+
+    live_cwd = str(
+        info.get("live_cwd")
+        or info.get("resolved_cwd")
+        or _read_proc_cwd_safe(fg_pid, proc_root)
+        or _read_proc_cwd_safe(root_pid, proc_root)
+        or info.get("cwd")
+        or ""
+    ).strip()
+    fg_proc = str(info.get("fg_process") or "").strip()
+    if not fg_proc:
+        if fg_pid and fg_pid in desc_cmds:
+            fg_proc = normalize_fg_process(desc_cmds[fg_pid])
+        elif root_pid and root_pid in desc_cmds:
+            fg_proc = normalize_fg_process(desc_cmds[root_pid])
+        else:
+            fg_proc = str(info.get("provider") or "shell").strip()
+
+    return TerminalProcessSnapshot(
+        session=name,
+        runtime="native-pty",
+        entity_id=str(info.get("entity_id") or "").strip(),
+        root_pid=root_pid,
+        fg_pid=fg_pid,
+        fg_process=fg_proc,
+        live_cwd=live_cwd,
+        pane_id="",
+        title=str(info.get("title") or "").strip(),
+        command=fg_proc,
+        descendant_pids=desc_pids,
+        descendant_commands=desc_cmds,
+        descendant_start_ticks=ticks_map,
+        descendant_start_epoch=epoch_map,
+    )
+
+
+def probe_pty_screen(
+    session: str,
+    *,
+    fg_cmd: str = "",
+    hook_state: str = "idle",
+) -> dict[str, Any]:
+    """Backend-agnostic live screen probe for `native-pty` (spinner, draft, prompt menu, footer)."""
+    if fg_cmd and _SHELL_FG_RE.match(fg_cmd.strip()):
+        return {
+            "live": True,
+            "cmd": fg_cmd.strip(),
+            "away": {"cmd": fg_cmd.strip(), "shell": True},
+            "status": "idle",
+            "spinner": None,
+            "terminal_draft": "",
+            "prompt_screen": None,
+            "permission_mode": "",
+            "context_pct": None,
+        }
+    rd = pty_read({"session": session, "lines": 60, "ansi": True})
+    if not isinstance(rd, dict) or not rd.get("ok"):
+        return {
+            "live": False,
+            "cmd": fg_cmd,
+            "away": None,
+            "status": hook_state if hook_state in ("busy", "waiting", "idle") else "idle",
+            "spinner": None,
+            "terminal_draft": "",
+            "prompt_screen": None,
+            "permission_mode": "",
+            "context_pct": None,
+        }
+    ansi_cap = str(rd.get("text") or "")
+    plain_cap = _ANSI_STRIP_RE.sub("", ansi_cap)
+    spin = parse_spinner(plain_cap)
+    scr = parse_prompt_screen(plain_cap)
+    dr = parse_draft(ansi_cap)
+    mode, ctx_pct = parse_footer_meta(plain_cap)
+    tail_low = "\n".join(plain_cap.splitlines()[-6:]).lower() if plain_cap else ""
+    if scr is not None:
+        status = "waiting"
+    elif spin is not None:
+        status = "busy"
+    elif dr is not None:
+        status = "idle"
+    elif "esc to interrupt" in tail_low:
+        status = "busy"
+    else:
+        status = hook_state if hook_state in ("busy", "waiting", "idle") else "idle"
+    return {
+        "live": True,
+        "cmd": fg_cmd,
+        "away": None,
+        "status": status,
+        "spinner": spin,
+        "terminal_draft": dr or "",
+        "prompt_screen": scr,
+        "permission_mode": mode,
+        "context_pct": ctx_pct,
+    }
+
+
+def send_pty_screen_action(session: str, option_id: str) -> dict[str, Any]:
+    """Deliver interactive Chat View menu/permission/draft actions to a `native-pty` session."""
+    act = (option_id or "").strip()
+    if act == "send-draft":
+        raw = b"\r"
+    elif act == "clear-draft":
+        raw = b"\x1b\x1b"
+    elif act in _PTY_KEY_BYTES:
+        raw = _PTY_KEY_BYTES[act]
+    else:
+        return {"ok": False, "error": f"unsupported pty screen action {act!r}"}
+    res = pty_write({
+        "session": session,
+        "data_b64": base64.b64encode(raw).decode("ascii"),
+    })
+    if not res.get("ok"):
+        return res
+    return {"ok": True, "runtime": "native-pty", "action": act}
+
+
+def _bound_info_to_dict(info: BoundTerminalInfo) -> dict[str, Any]:
+    return {
+        "session": info.session,
+        "entity_id": info.entity_id,
+        "runtime": info.runtime,
+        "live_cwd": info.live_cwd,
+        "fg_pid": info.fg_pid or None,
+        "fg_process": info.fg_process,
+        "detected_provider": info.detected_provider,
+        "agent_pid": info.agent_pid,
+        "agent_start_ticks": info.agent_start_ticks,
+        "bound_session_id": info.bound_session_id,
+        "provider_session_id": info.bound_session_id,
+        "bound_transcript_path": info.bound_transcript_path,
+        "binding_confidence": info.binding_confidence,
+        "binding_source": info.binding_source,
+        "binding_verified": info.binding_verified,
+        "first_prompt": info.first_prompt,
+        "generated_title": info.generated_title,
+        "title_source": info.title_source,
+        "pane_id": info.pane_id,
+        "has_transcript": info.has_transcript,
+        "chat_capable": info.chat_capable,
+        "native_title": info.native_title,
+        "state": info.state,
+        "state_since": info.state_since,
+        "state_detail": info.state_detail,
+    }
+
+
 def _resolve_transcript_binding(
     session: str,
     *,
@@ -140,6 +425,55 @@ def _resolve_transcript_binding(
     cwd: str = "",
     screen_text: str = "",
 ) -> dict[str, Any]:
+    # 1. Native-PTY path: inspect PTY process tree & run SessionBinder!
+    if pty_has(session):
+        pty_snap = inspect_pty_session(session)
+        if pty_snap is not None:
+            hook = _read_hook_binding(session, "")
+            ekey = pty_snap.entity_id or f"native-pty:{pty_snap.session}"
+            binder = get_node_session_binder()
+
+            def _pty_screen_fn(_s: TerminalProcessSnapshot) -> str:
+                if screen_text:
+                    return screen_text
+                rd = pty_read({"session": session, "lines": 60, "ansi": False})
+                return str(rd.get("text") or "") if isinstance(rd, dict) and rd.get("ok") else ""
+
+            bound_map = binder.resolve_batch(
+                [pty_snap],
+                hooks={ekey: hook, pty_snap.session: hook},
+                screen_texts={ekey: screen_text} if screen_text else None,
+                screen_fn=_pty_screen_fn,
+            )
+            info = bound_map.get(ekey)
+            if info is not None:
+                extra_roots = normalize_provider_extra_roots(
+                    info.detected_provider,
+                    pids=pty_snap.descendant_pids,
+                )
+                return {
+                    "provider": info.detected_provider,
+                    "provider_session_id": info.bound_session_id,
+                    "bound_session_id": info.bound_session_id,
+                    "transcript_path": info.bound_transcript_path,
+                    "bound_transcript_path": info.bound_transcript_path,
+                    "cwd": info.live_cwd or cwd,
+                    "state": info.state,
+                    "pane_id": "",
+                    "source": info.binding_source,
+                    "verified": info.binding_verified,
+                    "binding_confidence": info.binding_confidence,
+                    "session_title": info.native_title or info.generated_title,
+                    "first_prompt": info.first_prompt,
+                    "generated_title": info.generated_title,
+                    "title_source": info.title_source,
+                    "fg_process": info.fg_process,
+                    "fg_pid": info.fg_pid,
+                    "extra_roots": extra_roots,
+                    "is_pty": True,
+                }
+
+    # 2. tmux path
     snap = inspect_pane_process(session, pane=pane)
     eff_pane = (snap.pane_id if snap and snap.pane_id else "") or pane
     hook = _read_hook_binding(session, eff_pane)
@@ -195,16 +529,53 @@ def _resolve_transcript_binding(
         ):
             hook_state_eff = raw_hstate
 
+    extra_roots = normalize_provider_extra_roots(
+        binding.provider,
+        pids=snap.descendant_pids if snap is not None else (),
+    )
+    fp, nt = (
+        extract_prompt_and_title(
+            binding.provider,
+            binding.transcript_path,
+            session_id=binding.provider_session_id,
+            extra_roots=extra_roots,
+        )
+        if (binding.transcript_path or binding.provider_session_id) and binding.provider != "shell"
+        else ("", "")
+    )
+    nt = binding.session_title or nt
+    gen_title, title_src = resolve_display_title(
+        native_title=nt,
+        first_prompt=fp,
+        cwd=binding.cwd or cwd,
+        session_name=session,
+    )
+    conf_map = {
+        "proc_session_file": "fd",
+        "proc_fd": "fd",
+        "proc_cmdline": "cmdline",
+        "hook_pane": "hook",
+        "screen_verified_cwd": "correlated",
+        "single_cwd_candidate": "correlated",
+    }
     return {
         "provider": binding.provider,
         "provider_session_id": binding.provider_session_id,
+        "bound_session_id": binding.provider_session_id,
         "transcript_path": binding.transcript_path,
+        "bound_transcript_path": binding.transcript_path,
         "cwd": binding.cwd,
         "state": hook_state_eff,
         "pane_id": binding.pane_id,
         "source": binding.source,
         "verified": binding.verified,
-        "session_title": binding.session_title,
+        "binding_confidence": conf_map.get(binding.source, "none"),
+        "session_title": nt,
+        "first_prompt": fp,
+        "generated_title": gen_title,
+        "title_source": title_src,
+        "extra_roots": extra_roots,
+        "is_pty": False,
     }
 
 
@@ -293,10 +664,9 @@ def chat_history(params: dict[str, Any]) -> dict[str, Any]:
 
     # 2. Terminal-backed transcript overlay (tmux or native-pty)
     bind = _resolve_transcript_binding(session, pane=pane, provider=provider, cwd=cwd)
-    is_pty = pty_has(session)
+    is_pty = bool(bind.get("is_pty")) or pty_has(session)
     probe = (
-        {"status": bind["state"], "spinner": None, "terminal_draft": "",
-         "prompt_screen": None, "permission_mode": "", "context_pct": None, "away": None}
+        probe_pty_screen(session, fg_cmd=str(bind.get("fg_process") or ""), hook_state=bind["state"])
         if is_pty
         else inspect_tmux_pane(session, pane_id=bind["pane_id"], hook_state=bind["state"])
     )
@@ -308,10 +678,15 @@ def chat_history(params: dict[str, Any]) -> dict[str, Any]:
             "runtime": "native-pty" if is_pty else "tmux",
             "session_id": session,
             "provider_session_id": bind["provider_session_id"],
+            "bound_session_id": bind.get("bound_session_id", bind["provider_session_id"]),
+            "binding_confidence": bind.get("binding_confidence", "none"),
             "binding_source": bind["source"],
             "binding_verified": bind["verified"],
             "pane_id": bind["pane_id"],
             "session_title": bind["session_title"],
+            "first_prompt": bind.get("first_prompt", ""),
+            "generated_title": bind.get("generated_title", ""),
+            "title_source": bind.get("title_source", "cwd"),
             "subagents": [],
             "events": [],
             "next_before_offset": None,
@@ -336,6 +711,7 @@ def chat_history(params: dict[str, Any]) -> dict[str, Any]:
             session_id=session,
             before_offset=before_int,
             limit=limit,
+            extra_roots=bind.get("extra_roots"),
         )
     except (ValueError, OSError) as exc:
         return {"ok": False, "error": f"transcript read failed: {exc}"}
@@ -343,10 +719,15 @@ def chat_history(params: dict[str, Any]) -> dict[str, Any]:
     res["runtime"] = "native-pty" if is_pty else "tmux"
     res["session_id"] = session
     res["provider_session_id"] = bind["provider_session_id"]
+    res["bound_session_id"] = bind.get("bound_session_id", bind["provider_session_id"])
+    res["binding_confidence"] = bind.get("binding_confidence", "none")
     res["binding_source"] = bind["source"]
     res["binding_verified"] = bind["verified"]
     res["pane_id"] = bind["pane_id"]
     res["session_title"] = bind["session_title"]
+    res["first_prompt"] = bind.get("first_prompt", "")
+    res["generated_title"] = bind.get("generated_title", "")
+    res["title_source"] = bind.get("title_source", "cwd")
     if before_int is None:
         res["subagents"] = list_session_subagents(bind["provider"], tpath)
     res["status"] = probe["status"]
@@ -404,10 +785,9 @@ def chat_delta(params: dict[str, Any]) -> dict[str, Any]:
         }
 
     bind = _resolve_transcript_binding(session, pane=pane, provider=provider, cwd=cwd)
-    is_pty = pty_has(session)
+    is_pty = bool(bind.get("is_pty")) or pty_has(session)
     probe = (
-        {"status": bind["state"], "spinner": None, "terminal_draft": "",
-         "prompt_screen": None, "permission_mode": "", "context_pct": None, "away": None}
+        probe_pty_screen(session, fg_cmd=str(bind.get("fg_process") or ""), hook_state=bind["state"])
         if is_pty
         else inspect_tmux_pane(session, pane_id=bind["pane_id"], hook_state=bind["state"])
     )
@@ -419,10 +799,15 @@ def chat_delta(params: dict[str, Any]) -> dict[str, Any]:
             "provider": bind["provider"],
             "runtime": "native-pty" if is_pty else "tmux",
             "provider_session_id": bind["provider_session_id"],
+            "bound_session_id": bind.get("bound_session_id", bind["provider_session_id"]),
+            "binding_confidence": bind.get("binding_confidence", "none"),
             "binding_source": bind["source"],
             "binding_verified": bind["verified"],
             "pane_id": bind["pane_id"],
             "session_title": bind["session_title"],
+            "first_prompt": bind.get("first_prompt", ""),
+            "generated_title": bind.get("generated_title", ""),
+            "title_source": bind.get("title_source", "cwd"),
             "subagents": [],
             "events": [],
             "offset": 0,
@@ -446,16 +831,22 @@ def chat_delta(params: dict[str, Any]) -> dict[str, Any]:
             session_id=session,
             offset=offset,
             inode=inode,
+            extra_roots=bind.get("extra_roots"),
         )
     except (ValueError, OSError) as exc:
         return {"ok": False, "error": f"transcript delta failed: {exc}"}
 
     res["runtime"] = "native-pty" if is_pty else "tmux"
     res["provider_session_id"] = bind["provider_session_id"]
+    res["bound_session_id"] = bind.get("bound_session_id", bind["provider_session_id"])
+    res["binding_confidence"] = bind.get("binding_confidence", "none")
     res["binding_source"] = bind["source"]
     res["binding_verified"] = bind["verified"]
     res["pane_id"] = bind["pane_id"]
     res["session_title"] = bind["session_title"]
+    res["first_prompt"] = bind.get("first_prompt", "")
+    res["generated_title"] = bind.get("generated_title", "")
+    res["title_source"] = bind.get("title_source", "cwd")
     if res.get("events") or res.get("compacted"):
         res["subagents"] = list_session_subagents(bind["provider"], tpath)
     res["status"] = probe["status"]
@@ -645,7 +1036,9 @@ def chat_permission(params: dict[str, Any]) -> dict[str, Any]:
     answers = params.get("answers") if isinstance(params.get("answers"), dict) else None
     interrupt = bool(params.get("interrupt", False))
     pane = str(params.get("pane") or "").strip()
-    if request_id in ("tmux-screen", "tmux-draft") or _find_structured(session) is None:
+    if request_id in ("tmux-screen", "tmux-draft", "pty-screen", "pty-draft") or _find_structured(session) is None:
+        if pty_has(session):
+            return send_pty_screen_action(session, option_id or decision)
         return send_tmux_screen_action(session, option_id or decision, pane_id=pane)
     key = _structured_key(session)
     try:
@@ -994,12 +1387,285 @@ def pty_promote(params: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "error": str(exc)}
 
 
+def _collect_local_tmux_snapshots(
+    *,
+    prefix: str = "",
+    children_map: dict[int, list[int]] | None = None,
+    proc_root: str = "/proc",
+    btime: float = 0.0,
+) -> list[TerminalProcessSnapshot]:
+    """Snapshot all live local tmux sessions (matching prefix if set) in one tmux call."""
+    fmt = (
+        "#{session_name}\t#{pane_id}\t#{pane_pid}\t"
+        "#{pane_current_command}\t#{pane_current_path}\t#{pane_title}"
+    )
+    try:
+        r = subprocess.run(
+            ["tmux", "list-sessions", "-F", fmt],
+            capture_output=True,
+            text=True,
+            timeout=4.0,
+        )
+    except Exception:  # noqa: BLE001
+        return []
+    if r.returncode != 0 or not r.stdout:
+        return []
+
+    eff_prefix = prefix if prefix else os.environ.get("KORE_BRIDGE_PREFIX", "kore-")
+    snaps: list[TerminalProcessSnapshot] = []
+    for line in r.stdout.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if len(parts) < 5:
+            continue
+        sname = parts[0].strip()
+        if not sname or (eff_prefix and not sname.startswith(eff_prefix)):
+            continue
+        pane_id = parts[1].strip()
+        pane_pid = int(parts[2].strip()) if parts[2].strip().isdigit() else 0
+        cmd = parts[3].strip()
+        live_cwd = parts[4].strip()
+        title = "\t".join(parts[5:]) if len(parts) > 5 else ""
+        desc_pids, desc_cmds = (
+            collect_descendant_processes(pane_pid, proc_root=proc_root, children_map=children_map)
+            if pane_pid > 0
+            else ((), {})
+        )
+        ticks_map, epoch_map = _build_snapshot_timing(desc_pids, proc_root=proc_root, btime=btime)
+        fg_pid = desc_pids[-1] if desc_pids else pane_pid
+        fg_proc = normalize_fg_process(desc_cmds.get(fg_pid), cmd) if fg_pid in desc_cmds else normalize_fg_process([cmd], cmd)
+        snaps.append(
+            TerminalProcessSnapshot(
+                session=sname,
+                runtime="tmux",
+                entity_id=f"tmux:{sname}",
+                root_pid=pane_pid,
+                fg_pid=fg_pid,
+                fg_process=fg_proc,
+                live_cwd=live_cwd,
+                pane_id=pane_id,
+                title=title,
+                command=cmd,
+                descendant_pids=desc_pids,
+                descendant_commands=desc_cmds,
+                descendant_start_ticks=ticks_map,
+                descendant_start_epoch=epoch_map,
+            )
+        )
+    return snaps
+
+
+def _build_hooks_lookup(all_hooks: dict[str, dict[str, Any]], snapshots: list[TerminalProcessSnapshot]) -> dict[str, dict[str, Any]]:
+    hooks_map: dict[str, dict[str, Any]] = {}
+    for snap in snapshots:
+        ekey = snap.entity_id or f"{snap.runtime}:{snap.session}"
+        rec: dict[str, Any] | None = None
+        if snap.pane_id:
+            clean_p = _PANE_CLEAN_RE.sub("", snap.pane_id.lstrip("%"))
+            if clean_p and isinstance(all_hooks.get(f"{snap.session}__p{clean_p}"), dict):
+                rec = all_hooks[f"{snap.session}__p{clean_p}"]
+        if rec is None:
+            base = all_hooks.get(snap.session)
+            if isinstance(base, dict):
+                panes_map = base.get("panes")
+                if snap.pane_id and isinstance(panes_map, dict) and isinstance(panes_map.get(snap.pane_id), dict):
+                    rec = panes_map[snap.pane_id]
+                else:
+                    rec = base
+        if rec is not None:
+            hooks_map[ekey] = rec
+            hooks_map[snap.session] = rec
+    return hooks_map
+
+
+def list_bound_terminals(params: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Run unified 2-pass `SessionBinder` across live `tmux` AND `native-pty` sessions on this node."""
+    p = params or {}
+    include_tmux = bool(p.get("include_tmux", True))
+    include_pty = bool(p.get("include_pty", True))
+    prefix = str(p.get("prefix") or "")
+
+    children_map = scan_proc_children()
+    btime = read_proc_boot_time()
+    snaps: list[TerminalProcessSnapshot] = []
+
+    if include_tmux:
+        snaps.extend(
+            _collect_local_tmux_snapshots(
+                prefix=prefix,
+                children_map=children_map,
+                btime=btime,
+            )
+        )
+    if include_pty:
+        pty_rows = pty_list().get("sessions", [])
+        for pr in pty_rows:
+            if not isinstance(pr, dict):
+                continue
+            pname = str(pr.get("name") or "").strip()
+            if not pname:
+                continue
+            psnap = inspect_pty_session(
+                pname,
+                pty_info=pr,
+                children_map=children_map,
+                btime=btime,
+            )
+            if psnap is not None:
+                snaps.append(psnap)
+
+    all_hooks = _read_all_hook_bindings()
+    hooks_map = _build_hooks_lookup(all_hooks, snaps)
+    binder = get_node_session_binder()
+
+    def _screen_fn(s: TerminalProcessSnapshot) -> str:
+        if s.runtime == "native-pty":
+            rd = pty_read({"session": s.session, "lines": 60, "ansi": False})
+            return str(rd.get("text") or "") if isinstance(rd, dict) and rd.get("ok") else ""
+        return capture_pane_screen(s.session, s.pane_id, lines=60)
+
+    resolved = binder.resolve_batch(snaps, hooks=hooks_map, screen_fn=_screen_fn)
+    tmux_out: dict[str, dict[str, Any]] = {}
+    pty_out: dict[str, dict[str, Any]] = {}
+    for info in resolved.values():
+        row = _bound_info_to_dict(info)
+        if info.runtime == "tmux":
+            tmux_out[info.session] = row
+        else:
+            pty_out[info.session] = row
+    return {"ok": True, "tmux": tmux_out, "native_pty": pty_out}
+
+
 def list_all_extra_sessions(_params: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Return both structured and native-pty sessions on this node in one call."""
+    """Return both structured and SessionBinder-enriched native-pty sessions on this node."""
+    structured_rows = chat_sessions().get("sessions", [])
+    enriched_structured: list[dict[str, Any]] = []
+    for sr in structured_rows:
+        if not isinstance(sr, dict):
+            continue
+        row = dict(sr)
+        prov = str(row.get("provider") or "agy")
+        sid = str(row.get("provider_session_id") or "")
+        cwd = str(row.get("cwd") or "")
+        fp = str(row.get("first_prompt") or "").strip()
+        nt = str(row.get("title") or "").strip()
+        gen_title, title_src = resolve_display_title(
+            native_title=nt,
+            first_prompt=fp,
+            cwd=cwd,
+            session_name=str(row.get("name") or ""),
+        )
+        row.setdefault("detected_provider", prov)
+        row.setdefault("fg_process", prov)
+        row.setdefault("fg_pid", None)
+        row.setdefault("live_cwd", cwd)
+        row.setdefault("bound_session_id", sid)
+        row.setdefault("bound_transcript_path", "")
+        row.setdefault("binding_confidence", "hook")
+        row.setdefault("binding_source", "structured")
+        row.setdefault("binding_verified", True)
+        row.setdefault("first_prompt", fp)
+        row.setdefault("generated_title", gen_title)
+        row.setdefault("title_source", title_src)
+        enriched_structured.append(row)
+
+    pty_rows = pty_list().get("sessions", [])
+    enriched_pty: list[dict[str, Any]] = []
+    if pty_rows:
+        children_map = scan_proc_children()
+        btime = read_proc_boot_time()
+        pty_snaps: list[TerminalProcessSnapshot] = []
+        snap_by_name: dict[str, TerminalProcessSnapshot] = {}
+        for pr in pty_rows:
+            if not isinstance(pr, dict):
+                continue
+            pname = str(pr.get("name") or "").strip()
+            if not pname:
+                continue
+            psnap = inspect_pty_session(
+                pname,
+                pty_info=pr,
+                children_map=children_map,
+                btime=btime,
+            )
+            if psnap is not None:
+                pty_snaps.append(psnap)
+                snap_by_name[pname] = psnap
+
+        # Include local tmux snapshots in the SAME batch pass so tmux and native-pty
+        # terminals in the same cwd share ExclusiveClaimTable with zero cross-binding!
+        tmux_snaps = _collect_local_tmux_snapshots(children_map=children_map, btime=btime)
+        all_snaps = [*tmux_snaps, *pty_snaps]
+        all_hooks = _read_all_hook_bindings()
+        hooks_map = _build_hooks_lookup(all_hooks, all_snaps)
+        binder = get_node_session_binder()
+
+        def _screen_fn(s: TerminalProcessSnapshot) -> str:
+            if s.runtime == "native-pty":
+                rd = pty_read({"session": s.session, "lines": 60, "ansi": False})
+                return str(rd.get("text") or "") if isinstance(rd, dict) and rd.get("ok") else ""
+            return capture_pane_screen(s.session, s.pane_id, lines=60)
+
+        resolved_map = binder.resolve_batch(all_snaps, hooks=hooks_map, screen_fn=_screen_fn)
+        by_pty_name: dict[str, BoundTerminalInfo] = {
+            info.session: info for info in resolved_map.values() if info.runtime == "native-pty"
+        }
+
+        for pr in pty_rows:
+            if not isinstance(pr, dict):
+                continue
+            row = dict(pr)
+            pname = str(row.get("name") or "").strip()
+            info = by_pty_name.get(pname)
+            if info is not None:
+                row["live_cwd"] = info.live_cwd or str(row.get("resolved_cwd") or row.get("cwd") or "")
+                row["resolved_cwd"] = row["live_cwd"]
+                row["fg_pid"] = info.fg_pid or None
+                row["fg_process"] = info.fg_process
+                row["detected_provider"] = info.detected_provider
+                row["provider"] = info.detected_provider
+                row["bound_session_id"] = info.bound_session_id
+                row["provider_session_id"] = info.bound_session_id
+                row["bound_transcript_path"] = info.bound_transcript_path
+                row["binding_confidence"] = info.binding_confidence
+                row["binding_source"] = info.binding_source
+                row["binding_verified"] = info.binding_verified
+                row["first_prompt"] = info.first_prompt
+                row["generated_title"] = info.generated_title
+                row["title_source"] = info.title_source
+                row["has_transcript"] = info.has_transcript
+                row["chat_capable"] = info.chat_capable
+                row["state"] = info.state
+                if info.state_since is not None:
+                    row["state_since"] = info.state_since
+                if info.state_detail:
+                    row["state_detail"] = info.state_detail
+            else:
+                prov = str(row.get("provider") or "shell")
+                lcwd = str(row.get("live_cwd") or row.get("resolved_cwd") or row.get("cwd") or "")
+                gen_title, title_src = resolve_display_title(cwd=lcwd, session_name=pname)
+                row.setdefault("live_cwd", lcwd)
+                row.setdefault("fg_pid", None)
+                row.setdefault("fg_process", str(row.get("fg_process") or prov))
+                row.setdefault("detected_provider", prov)
+                row.setdefault("bound_session_id", "")
+                row.setdefault("provider_session_id", "")
+                row.setdefault("bound_transcript_path", "")
+                row.setdefault("binding_confidence", "none")
+                row.setdefault("binding_source", "proc_shell" if prov == "shell" else "unbound")
+                row.setdefault("binding_verified", prov == "shell")
+                row.setdefault("first_prompt", "")
+                row.setdefault("generated_title", gen_title)
+                row.setdefault("title_source", title_src)
+                row.setdefault("has_transcript", False)
+                row.setdefault("chat_capable", prov in ("claude", "codex", "agy", "acp"))
+            enriched_pty.append(row)
+
     return {
         "ok": True,
-        "structured": chat_sessions().get("sessions", []),
-        "native_pty": pty_list().get("sessions", []),
+        "structured": enriched_structured,
+        "native_pty": enriched_pty,
     }
 
 
@@ -1412,6 +2078,7 @@ _DISPATCH_TABLE = {
     "pty_client_disconnect": pty_client_disconnect,
     "pty_client_reconnect": pty_client_reconnect,
     "list_extra_sessions": list_all_extra_sessions,
+    "list_bound_terminals": list_bound_terminals,
     "ports_list": ports_list,
     "upload_chunk": upload_chunk,
     "upload_commit": upload_commit,

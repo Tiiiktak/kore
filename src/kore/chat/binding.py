@@ -41,10 +41,30 @@ from .transcript import (
     resolve_provider_transcript,
     validate_transcript_path,
 )
+from kore.providers.base import (
+    TerminalProcessSnapshot,
+    is_agy_subagent_transcript as _base_is_agy_subagent_transcript,
+    is_subagent_transcript_path as _base_is_subagent_transcript_path,
+    read_pid_start_ticks,
+)
+from kore.providers.drivers import (
+    AcpDriver,
+    AgyDriver,
+    ClaudeDriver,
+    CodexDriver,
+    get_default_registry,
+    normalize_provider_extra_roots,
+    query_agy_conversation_summary,
+    read_claude_pid_session_record,
+)
 
 _PANE_ID_RE = re.compile(r"^%[0-9]{1,8}$")
 _SHELL_CMD_RE = re.compile(r"^-?(bash|zsh|sh|fish|dash|csh|tcsh|ksh|ash)$", re.IGNORECASE)
 _ANSI_RE = re.compile(r"\x1b\[[0-9;:?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[()][AB012]")
+_AGY_PRESENCE_LOCK_RE = re.compile(
+    r"antigravity-cli/presence/([A-Za-z0-9._-]+)\.lock$",
+    re.IGNORECASE,
+)
 _AGY_BRAIN_RE = re.compile(
     r"(?:antigravity-cli/)?brain/([A-Za-z0-9._-]+)/",
     re.IGNORECASE,
@@ -74,10 +94,23 @@ _PROVIDER_ALIASES: dict[str, str] = {
     "claude": "claude",
     "claude-code": "claude",
     "claude_code": "claude",
+    "@anthropic-ai/claude-code": "claude",
     "agy": "agy",
     "antigravity": "agy",
+    "antigravity-cli": "agy",
     "codex": "codex",
     "openai-codex": "codex",
+    "@openai/codex": "codex",
+    "ducx": "codex",
+    "ducxmax": "codex",
+    "ducx-max": "codex",
+    "acp": "acp",
+    "opencode": "acp",
+    "kiro": "acp",
+    "kiro-cli": "acp",
+    "pi": "acp",
+    "muse": "acp",
+    "aider": "acp",
 }
 
 _CLAUDE_NOISE_TYPES = frozenset({
@@ -535,93 +568,19 @@ def capture_pane_screen(session: str, pane: str = "", *, lines: int = 60) -> str
 
 
 def _normalize_provider(name: str) -> str:
+    reg = get_default_registry()
+    resolved = reg.resolve_id(name)
+    if resolved:
+        return _PROVIDER_ALIASES.get(resolved, resolved)
     key = (name or "").strip().lower()
     return _PROVIDER_ALIASES.get(key, key)
 
 
 def _classify_argv(argv: Sequence[str]) -> str:
-    """Classify a single process argv as `'claude'`, `'agy'`, `'codex'`, or `''`."""
+    """Classify a single process argv as `'claude'`, `'agy'`, `'codex'`, `'acp'`, or `''`."""
     if not argv:
         return ""
-    idx = 0
-    n = len(argv)
-    while idx < n:
-        tok = str(argv[idx] or "").strip()
-        if not tok:
-            idx += 1
-            continue
-        if "=" in tok and not tok.startswith("-"):
-            idx += 1
-            continue
-        base = os.path.basename(tok).lower()
-        if base in _WRAPPER_BINS:
-            idx += 1
-            while idx < n and str(argv[idx] or "").startswith("-"):
-                idx += 1
-            continue
-        break
-
-    if idx >= n:
-        return ""
-
-    cmd = str(argv[idx] or "").strip()
-    base = os.path.basename(cmd).lower()
-    low = cmd.replace("\\", "/").lower()
-
-    if base in ("claude", "claude-code", "@anthropic-ai/claude-code"):
-        return "claude"
-    if "/claude/versions/" in low or "/@anthropic-ai/claude-code/" in low:
-        return "claude"
-    if base in ("agy", "antigravity", "antigravity-cli"):
-        return "agy"
-    if "/antigravity-cli/" in low or "/antigravity/" in low:
-        return "agy"
-    if base in ("codex", "@openai/codex", "ducx", "ducxmax", "ducx-max") or base.startswith("ducxmax-"):
-        return "codex"
-    if "/@openai/codex/" in low or "/codex-du/" in low:
-        return "codex"
-
-    is_shell_interp = base in ("sh", "bash", "dash", "zsh", "ash", "ksh")
-    if base in _RUNTIME_BINS or is_shell_interp:
-        for arg in argv[idx + 1:]:
-            tok = str(arg or "").strip()
-            if not tok or tok == "--":
-                break
-            if tok.startswith("-"):
-                # Inline shell commands (`sh -c ...`, `bash -lc ...`) are not executable shims.
-                if is_shell_interp and "c" in tok.lstrip("-"):
-                    return ""
-                continue
-            ab = os.path.basename(tok).lower()
-            al = tok.replace("\\", "/").lower()
-            if (
-                ab in ("claude", "claude-code", "@anthropic-ai/claude-code")
-                or "@anthropic-ai/claude-code" in al
-                or "/claude-code/" in al
-                or al.endswith("/claude")
-            ):
-                return "claude"
-            if (
-                ab in ("agy", "antigravity", "antigravity-cli")
-                or "antigravity-cli" in al
-                or "/antigravity/" in al
-                or al.endswith("/agy")
-            ):
-                return "agy"
-            if (
-                ab in ("codex", "@openai/codex", "ducx", "ducxmax", "ducx-max")
-                or ab.startswith("ducxmax-")
-                or "@openai/codex" in al
-                or "/codex-du/" in al
-                or al.endswith("/codex")
-                or al.endswith("/ducx")
-                or al.endswith("/ducxmax")
-            ):
-                return "codex"
-            # Stop after inspecting the main script/package argument.
-            break
-
-    return ""
+    return get_default_registry().detect_from_argv(argv)
 
 
 def is_subagent_transcript_path(path: str) -> bool:
@@ -671,20 +630,27 @@ def _tmux_field_matches_pane(rec_tmux: str, snap_pane_id: str) -> bool:
 
 
 def extract_claude_resume_id(argv: Sequence[str]) -> str:
-    """Extract an explicit `--resume <id>` / `-r <id>` session ID from a Claude argv."""
-    if _classify_argv(argv) != "claude":
-        return ""
-    tokens = [str(t or "") for t in argv]
-    for i, tok in enumerate(tokens):
-        if tok in ("--resume", "-r") and i + 1 < len(tokens):
-            cand = tokens[i + 1].strip()
-            if not cand.startswith("-") and _is_safe_session_id(cand):
-                return cand
-        elif tok.startswith("--resume="):
-            cand = tok.split("=", 1)[1].strip()
-            if _is_safe_session_id(cand):
-                return cand
-    return ""
+    """Extract an explicit `--resume <id>`, `-r <id>`, or `--session-id <id>` from a Claude argv."""
+    drv = get_default_registry().get("claude")
+    if isinstance(drv, ClaudeDriver):
+        return drv.extract_cmdline_session_id(argv)
+    return ClaudeDriver().extract_cmdline_session_id(argv)
+
+
+def extract_codex_resume_id(argv: Sequence[str]) -> str:
+    """Extract an explicit `resume <id>`, `--session <id>`, or `-c thread_id=<id>` from a Codex/DUCX argv."""
+    drv = get_default_registry().get("codex")
+    if isinstance(drv, CodexDriver):
+        return drv.extract_cmdline_session_id(argv)
+    return CodexDriver().extract_cmdline_session_id(argv)
+
+
+def extract_agy_resume_id(argv: Sequence[str]) -> str:
+    """Extract an explicit `--resume <id>` / `--conversation <id>` from an AGY argv."""
+    drv = get_default_registry().get("agy")
+    if isinstance(drv, AgyDriver):
+        return drv.extract_cmdline_session_id(argv)
+    return AgyDriver().extract_cmdline_session_id(argv)
 
 
 def _infer_hook_provider(hook_meta: dict[str, Any]) -> str:
@@ -698,7 +664,7 @@ def _infer_hook_provider(hook_meta: dict[str, Any]) -> str:
     if "/.codex/sessions/" in tpath or "/.ducx/sessions/" in tpath:
         return "codex"
     explicit = _normalize_provider(str(hook_meta.get("provider") or hook_meta.get("agent") or ""))
-    if explicit in ("claude", "agy", "codex"):
+    if explicit in ("claude", "agy", "codex", "acp"):
         return explicit
     if hook_meta.get("hook_event_name") or hook_meta.get("claude_session_id"):
         return "claude"
@@ -714,59 +680,8 @@ def read_claude_pid_session(
     *,
     proc_root: str = "/proc",
 ) -> dict[str, Any] | None:
-    """O(1) direct read of `~/.claude/sessions/<pid>.json` for a live Claude process."""
-    if not isinstance(pid, int) or pid <= 0:
-        return None
-    bases: list[str] = []
-    if claude_home:
-        bases.append(os.path.expanduser(claude_home))
-    else:
-        env_dir = (os.environ.get("CLAUDE_CONFIG_DIR") or "").strip()
-        if env_dir:
-            bases.append(os.path.expanduser(env_dir))
-        if proc_root:
-            try:
-                with open(os.path.join(proc_root, str(pid), "environ"), "rb") as efh:
-                    raw_env = efh.read(65536)
-                for entry in raw_env.split(b"\x00"):
-                    if entry.startswith(b"CLAUDE_CONFIG_DIR="):
-                        val = entry.split(b"=", 1)[1].decode("utf-8", errors="ignore").strip()
-                        if val and os.path.isabs(val) and "\x00" not in val:
-                            bases.append(val)
-                        break
-            except OSError:
-                pass
-        bases.append(os.path.join(os.path.expanduser("~"), ".claude"))
-
-    seen_bases: set[str] = set()
-    data: Any = None
-    for base in bases:
-        rb = os.path.realpath(base)
-        if rb in seen_bases:
-            continue
-        seen_bases.add(rb)
-        path = os.path.join(base, "sessions", f"{pid}.json")
-        try:
-            with open(path, "r", encoding="utf-8") as fh:
-                parsed = json.load(fh)
-            if isinstance(parsed, dict):
-                data = parsed
-                break
-        except (OSError, ValueError):
-            continue
-    if not isinstance(data, dict):
-        return None
-    sid = str(data.get("sessionId") or data.get("session_id") or "").strip()
-    if not _is_safe_session_id(sid):
-        return None
-    raw_pid = data.get("pid")
-    eff_pid = int(raw_pid) if isinstance(raw_pid, int) and raw_pid > 0 else pid
-    return {
-        **data,
-        "sessionId": sid,
-        "cwd": str(data.get("cwd") or "").strip(),
-        "pid": eff_pid,
-    }
+    """O(1) direct read of `~/.claude/sessions/<pid>.json` with `procStart` PID-reuse validation."""
+    return read_claude_pid_session_record(pid, claude_home=claude_home, proc_root=proc_root)
 
 
 def _claude_extra_roots(
@@ -814,10 +729,13 @@ def find_claude_transcript_for_session_id(
 
 
 def extract_agy_conversation_id(path: str, extra_roots: list[str] | None = None) -> str:
-    """Extract Antigravity `<conv_id>` from a brain transcript or conversation DB path."""
+    """Extract Antigravity `<conv_id>` from a presence lock, brain transcript, or conversation DB path."""
     if not path or not isinstance(path, str):
         return ""
     norm = path.replace("\\", "/")
+    m = _AGY_PRESENCE_LOCK_RE.search(norm)
+    if m and _is_safe_session_id(m.group(1)):
+        return m.group(1)
     m = _AGY_BRAIN_RE.search(norm)
     if m and _is_safe_session_id(m.group(1)):
         return m.group(1)
@@ -839,6 +757,10 @@ def extract_agy_conversation_id(path: str, extra_roots: list[str] | None = None)
             parts = rel.replace("\\", "/").split("/")
             if len(parts) >= 2 and _is_safe_session_id(parts[0]):
                 return parts[0]
+            if len(parts) == 2 and parts[0] == "presence" and parts[1].endswith(".lock"):
+                stem = parts[1][:-5]
+                if _is_safe_session_id(stem):
+                    return stem
     return ""
 
 
@@ -927,64 +849,56 @@ def detect_live_agy_conversation(
 ) -> tuple[str, str]:
     """Resolve the active Antigravity `(conversation_id, transcript_path)` for live `agy` PIDs.
 
-    Inspects `/proc/<pid>/fd` for open `.gemini/antigravity-cli/conversations/<conv_id>.db`
-    or `.gemini/antigravity-cli/brain/<conv_id>/...` files, and validates any Antigravity
-    `hook_transcript_path` (preferring `transcript_full.jsonl`). Subagent transcripts are
-    strictly excluded and NEVER returned as the main session binding.
+    Priority:
+      1. Authoritative `/proc/<pid>/fd` `<agy_home>/presence/<MAIN_CONV_ID>.lock` open FD
+         (held open throughout interactive `agy` lifetime even while idle or running subagents).
+      2. Open `.gemini/antigravity-cli/conversations/<conv_id>.db` or `brain/<conv_id>/...` FDs
+         (strictly excluding subagents via `conversation_summaries.db` and transcript markers).
+      3. Validated non-subagent `hook_transcript_path` (preferring `transcript_full.jsonl`).
+    Normalizes GPFS vs `$DSHOK_HOT_ROOT` `$HOME` paths automatically via `extra_roots`.
     """
+    fd_targets = _iter_proc_fd_targets(pids, proc_root=proc_root)
+    eff_extra = normalize_provider_extra_roots(
+        "agy",
+        extra_roots,
+        pids=pids,
+        proc_root=proc_root,
+        fd_targets=fd_targets,
+    )
+
     hook_cid = ""
     hook_resolved = ""
     if hook_transcript_path and isinstance(hook_transcript_path, str):
         ht_low = hook_transcript_path.replace("\\", "/").lower()
-        cand_cid = extract_agy_conversation_id(hook_transcript_path, extra_roots=extra_roots)
+        cand_cid = extract_agy_conversation_id(hook_transcript_path, extra_roots=eff_extra)
         if ("antigravity-cli/brain/" in ht_low or (extra_roots and cand_cid)) and cand_cid:
             resolved = resolve_provider_transcript(
                 "agy",
                 transcript_path=hook_transcript_path,
-                extra_roots=extra_roots,
+                extra_roots=eff_extra,
             )
             if resolved and os.path.isfile(resolved) and not _is_agy_subagent_transcript(resolved):
                 hook_resolved = resolved
-                hook_cid = extract_agy_conversation_id(resolved, extra_roots=extra_roots) or cand_cid
+                hook_cid = extract_agy_conversation_id(resolved, extra_roots=eff_extra) or cand_cid
 
-    open_cids: list[str] = []
-    seen_cids: set[str] = set()
-    direct_paths: dict[str, str] = {}
-    for target in _iter_proc_fd_targets(pids, proc_root=proc_root):
-        cid = extract_agy_conversation_id(target, extra_roots=extra_roots)
-        if not cid:
-            continue
-        if cid not in seen_cids:
-            seen_cids.add(cid)
-            open_cids.append(cid)
-        if target.lower().endswith(".jsonl"):
-            prev = direct_paths.get(cid, "")
-            if not prev or os.path.basename(target) == "transcript_full.jsonl":
-                direct_paths[cid] = target
-
-    fd_candidates: list[tuple[str, str]] = []
-    for cid in open_cids:
-        tp = resolve_provider_transcript("agy", session_id=cid, extra_roots=extra_roots)
-        if not tp and cid in direct_paths:
-            tp = resolve_provider_transcript(
-                "agy",
-                transcript_path=direct_paths[cid],
-                extra_roots=extra_roots,
-            )
-        if tp and os.path.isfile(tp) and not _is_agy_subagent_transcript(tp):
-            fd_candidates.append((cid, tp))
-
-    # If a valid non-subagent AGY hook path matches an open fd (or no open fds were visible), trust it.
-    if hook_cid and hook_resolved:
-        if not fd_candidates or any(cid == hook_cid for cid, _ in fd_candidates):
+    agy_drv = get_default_registry().get("agy")
+    drv = agy_drv if isinstance(agy_drv, AgyDriver) else AgyDriver()
+    fd_hit = drv.match_open_fd_session(
+        pids,
+        proc_root=proc_root,
+        extra_roots=eff_extra,
+        live_cwd=live_cwd,
+    )
+    if fd_hit is not None:
+        if fd_hit.transcript_path and os.path.isfile(fd_hit.transcript_path):
+            # If hook agrees with open FD (or presence lock), prefer resolved transcript.
+            if hook_cid and hook_resolved and hook_cid == fd_hit.session_id:
+                return hook_cid, hook_resolved
+            return fd_hit.session_id, fd_hit.transcript_path
+        if hook_cid and hook_resolved and hook_cid == fd_hit.session_id:
             return hook_cid, hook_resolved
-
-    if fd_candidates:
-        best_cid, best_tp = max(
-            fd_candidates,
-            key=lambda item: _score_agy_candidate(item[0], item[1], live_cwd=live_cwd),
-        )
-        return best_cid, best_tp
+        if fd_hit.session_id:
+            return fd_hit.session_id, ""
 
     if hook_cid and hook_resolved:
         return hook_cid, hook_resolved
@@ -1058,35 +972,17 @@ def detect_live_codex_transcript(
     *,
     proc_root: str = "/proc",
 ) -> tuple[str, str]:
-    """Inspect `/proc/<pid>/fd` for open Codex/DUCX `sessions/.../rollout-*.jsonl` files."""
-    proc_codex_roots, _ = _read_proc_env_roots(pids, proc_root=proc_root)
-    eff_extra = list(extra_roots or [])
-    for r in proc_codex_roots:
-        if r not in eff_extra:
-            eff_extra.append(r)
-    candidates: list[tuple[float, str]] = []
-    seen: set[str] = set()
-    for target in _iter_proc_fd_targets(pids, proc_root=proc_root):
-        if not target.lower().endswith(".jsonl"):
-            continue
-        try:
-            validated = validate_transcript_path(target, provider="codex", extra_roots=eff_extra)
-        except ValueError:
-            continue
-        if validated in seen or not os.path.isfile(validated):
-            continue
-        seen.add(validated)
-        try:
-            mtime = float(os.stat(validated).st_mtime)
-        except OSError:
-            mtime = 0.0
-        candidates.append((mtime, validated))
-
-    if not candidates:
-        return "", ""
-    candidates.sort(key=lambda x: x[0], reverse=True)
-    best_path = candidates[0][1]
-    return _extract_codex_session_id(best_path), best_path
+    """Inspect `/proc/<pid>/fd` for Codex/DUCX `thread-writer-locks/<uuid>.lock` & `rollout-*.jsonl`."""
+    codex_drv = get_default_registry().get("codex")
+    drv = codex_drv if isinstance(codex_drv, CodexDriver) else CodexDriver()
+    hit = drv.match_open_fd_session(
+        pids,
+        proc_root=proc_root,
+        extra_roots=extra_roots,
+    )
+    if hit is not None and (hit.transcript_path or hit.session_id):
+        return hit.session_id, hit.transcript_path
+    return "", ""
 
 
 # ------------------------------------------------------------------ Tier 3 helpers
@@ -1550,18 +1446,28 @@ def resolve_pane_binding(
                 verified=True,
             )
         # Reject stale hooks left over from an exited prior agent process in the same pane.
-        # If the live agent process started strictly AFTER the hook was written (beyond 2s jitter),
-        # that hook cannot belong to the currently running agent.
+        # Verify hook_pid + hook_pid_start_ticks when recorded, else fall back to timestamp check.
         if hook_pane_ok:
-            agent_start_ts = _live_agent_start_time(
-                snapshot,
-                live_agent,
-                pid_sessions,
-                proc_root=proc_root,
-            )
-            hook_ts = _extract_hook_timestamp(hook)
-            if agent_start_ts > 0.0 and hook_ts > 0.0 and hook_ts < (agent_start_ts - 2.0):
-                hook_pane_ok = False
+            raw_hpid = hook.get("hook_pid")
+            raw_hticks = hook.get("hook_pid_start_ticks")
+            if isinstance(raw_hpid, int) and raw_hpid > 0:
+                all_snap_pids = set(_ordered_snapshot_pids(snapshot))
+                if all_snap_pids and raw_hpid not in all_snap_pids:
+                    hook_pane_ok = False
+                elif isinstance(raw_hticks, int) and raw_hticks > 0:
+                    actual_hticks = read_pid_start_ticks(raw_hpid, proc_root=proc_root)
+                    if actual_hticks > 0 and actual_hticks != raw_hticks:
+                        hook_pane_ok = False
+            if hook_pane_ok:
+                agent_start_ts = _live_agent_start_time(
+                    snapshot,
+                    live_agent,
+                    pid_sessions,
+                    proc_root=proc_root,
+                )
+                hook_ts = _extract_hook_timestamp(hook)
+                if agent_start_ts > 0.0 and hook_ts > 0.0 and hook_ts < (agent_start_ts - 2.0):
+                    hook_pane_ok = False
 
     # ------------------------------------------------------------ Tier 1: Live Process
     if snapshot is not None:
@@ -1672,7 +1578,7 @@ def resolve_pane_binding(
                 proc_root=proc_root,
                 live_cwd=live_cwd,
             )
-            if agy_path:
+            if agy_path or conv_id:
                 from_hook = bool(
                     agy_hook_tpath
                     and extract_agy_conversation_id(agy_hook_tpath, extra_roots=extra_roots) == conv_id
@@ -1686,6 +1592,27 @@ def resolve_pane_binding(
                     source="hook_pane" if from_hook else "proc_fd",
                     verified=True,
                 )
+            # Check explicit `--resume` / `--conversation` in live AGY cmdline.
+            for pid in ordered_pids:
+                argv = snapshot.descendant_commands.get(pid)
+                if not argv:
+                    continue
+                rcid = extract_agy_resume_id(argv)
+                if rcid:
+                    eff_extra = normalize_provider_extra_roots(
+                        "agy", extra_roots, pids=ordered_pids, proc_root=proc_root
+                    )
+                    tp = resolve_provider_transcript("agy", session_id=rcid, extra_roots=eff_extra) or ""
+                    if tp and not _is_agy_subagent_transcript(tp):
+                        return SessionBinding(
+                            provider="agy",
+                            provider_session_id=rcid,
+                            transcript_path=tp,
+                            cwd=live_cwd or cwd_hint,
+                            pane_id=eff_pane_id,
+                            source="proc_cmdline",
+                            verified=True,
+                        )
 
         elif live_agent == "codex":
             csid, cpath = detect_live_codex_transcript(
@@ -1693,7 +1620,7 @@ def resolve_pane_binding(
                 extra_roots=extra_roots,
                 proc_root=proc_root,
             )
-            if cpath:
+            if cpath or csid:
                 return SessionBinding(
                     provider="codex",
                     provider_session_id=csid,
@@ -1703,6 +1630,68 @@ def resolve_pane_binding(
                     source="proc_fd",
                     verified=True,
                 )
+            # Check explicit `codex resume <id>` / `ducx resume <id>` / `--session <id>` cmdline.
+            codex_drv = get_default_registry().get("codex")
+            if isinstance(codex_drv, CodexDriver):
+                tsnap = TerminalProcessSnapshot(
+                    session=snapshot.session,
+                    runtime="tmux",
+                    pane_id=snapshot.pane_id,
+                    root_pid=snapshot.pane_pid,
+                    live_cwd=snapshot.live_cwd,
+                    title=snapshot.title,
+                    command=snapshot.command,
+                    descendant_pids=snapshot.descendant_pids,
+                    descendant_commands=snapshot.descendant_commands,
+                )
+                chit = codex_drv.bind_from_cmdline(
+                    ordered_pids,
+                    tsnap,
+                    extra_roots=extra_roots,
+                )
+                if chit is not None and (chit.transcript_path or chit.session_id):
+                    return SessionBinding(
+                        provider="codex",
+                        provider_session_id=chit.session_id,
+                        transcript_path=chit.transcript_path,
+                        cwd=chit.cwd or live_cwd or cwd_hint,
+                        pane_id=eff_pane_id,
+                        source="proc_cmdline",
+                        verified=True,
+                        session_title=chit.native_title,
+                    )
+
+        elif live_agent == "acp":
+            acp_drv = get_default_registry().get("acp")
+            if isinstance(acp_drv, AcpDriver):
+                tsnap = TerminalProcessSnapshot(
+                    session=snapshot.session,
+                    runtime="tmux",
+                    pane_id=snapshot.pane_id,
+                    root_pid=snapshot.pane_pid,
+                    live_cwd=snapshot.live_cwd,
+                    title=snapshot.title,
+                    command=snapshot.command,
+                    descendant_pids=snapshot.descendant_pids,
+                    descendant_commands=snapshot.descendant_commands,
+                )
+                ahit = acp_drv.bind_from_pid_or_fd(
+                    ordered_pids,
+                    tsnap,
+                    proc_root=proc_root,
+                    extra_roots=extra_roots,
+                ) or acp_drv.bind_from_cmdline(ordered_pids, tsnap, extra_roots=extra_roots)
+                if ahit is not None:
+                    return SessionBinding(
+                        provider="acp",
+                        provider_session_id=ahit.session_id,
+                        transcript_path=ahit.transcript_path,
+                        cwd=live_cwd or cwd_hint,
+                        pane_id=eff_pane_id,
+                        source=ahit.source,
+                        verified=ahit.verified,
+                        session_title=ahit.native_title,
+                    )
 
     # Determine effective provider for Tier 2 & Tier 3.
     if snapshot is not None:
@@ -1711,7 +1700,7 @@ def resolve_pane_binding(
         norm_hint = _normalize_provider(provider_hint)
         if hook_provider == "agy" or norm_hint == "agy":
             eff_provider = "agy"
-        elif norm_hint in ("claude", "agy", "codex"):
+        elif norm_hint in ("claude", "agy", "codex", "acp"):
             eff_provider = norm_hint
         elif hook_provider:
             eff_provider = hook_provider
@@ -1719,16 +1708,16 @@ def resolve_pane_binding(
             eff_provider = "shell"
 
     # ------------------------------------------------------------ Tier 2: Consistent Hook
-    if hook_pane_ok and eff_provider in ("claude", "agy", "codex"):
+    if hook_pane_ok and eff_provider in ("claude", "agy", "codex", "acp"):
         provider_matches = (not hook_provider) or (hook_provider == eff_provider)
         if snapshot is not None:
             # Strict rule when live process is known: hook MUST match live provider.
             provider_matches = hook_provider == eff_provider
         if provider_matches:
-            eff_extra = (
-                _claude_extra_roots(extra_roots, claude_home)
-                if eff_provider == "claude"
-                else extra_roots
+            eff_extra = normalize_provider_extra_roots(
+                eff_provider,
+                _claude_extra_roots(extra_roots, claude_home) if eff_provider == "claude" else extra_roots,
+                claude_home=claude_home,
             )
             resolved = ""
             if hook_tpath and not (
