@@ -2167,30 +2167,73 @@ def _build_resume_argv_for_hook(
             return None
 
     aid = (agent_id or "").strip().lower()
-    if aid in ("", "claude"):
-        cmd = ["claude", "--resume", session_id]
+    from kore.providers.drivers import get_default_registry  # noqa: PLC0415
+
+    registry = get_default_registry()
+    if aid in ("", "claude", "claude-code", "claude_code"):
+        driver = registry.get("claude")
+        if driver is None:
+            return None
+        preserved: list[str] = []
         i = 1
         while i < len(owner_argv):
             tok = owner_argv[i]
             if tok in _CLAUDE_PRESERVED_VALUE_FLAGS and i + 1 < len(owner_argv):
-                cmd.extend([tok, owner_argv[i + 1]])
+                preserved.extend([tok, owner_argv[i + 1]])
                 i += 2
                 continue
             if any(tok.startswith(f"{f}=") for f in _CLAUDE_PRESERVED_VALUE_FLAGS):
-                cmd.append(tok)
+                preserved.append(tok)
                 i += 1
                 continue
             if tok in _CLAUDE_PRESERVED_BOOL_FLAGS:
-                cmd.append(tok)
+                preserved.append(tok)
             i += 1
-        return cmd
+        try:
+            return driver.build_resume_argv(
+                session_id=session_id,
+                extra_args=preserved,
+                permission_mode="preserve",
+                original_argv=owner_argv,
+            )
+        except ValueError:
+            return None
     if aid in ("codex", "ducx"):
-        bin_name = "ducx" if aid == "ducx" else "codex"
-        return [bin_name, "resume", session_id]
+        driver = registry.get("codex")
+        if driver is None:
+            return None
+        try:
+            return driver.build_resume_argv(
+                session_id=session_id,
+                binary="ducx" if aid == "ducx" else "",
+                original_argv=owner_argv,
+            )
+        except ValueError:
+            return None
     if aid in ("agy", "gemini"):
-        return [aid, "--resume", session_id]
+        driver = registry.get("agy")
+        if driver is None:
+            return None
+        try:
+            return driver.build_resume_argv(
+                session_id=session_id,
+                binary=aid if aid == "gemini" else "",
+                original_argv=owner_argv,
+            )
+        except ValueError:
+            return None
     if aid in ("opencode", "pi", "crush"):
-        return [aid, "--session", session_id]
+        driver = registry.get("acp")
+        if driver is None:
+            return None
+        try:
+            return driver.build_resume_argv(
+                session_id=session_id,
+                binary=aid,
+                original_argv=owner_argv,
+            )
+        except ValueError:
+            return None
     return None
 
 

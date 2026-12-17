@@ -441,6 +441,55 @@ def clean_prompt_preview(raw: str, max_chars: int = 160) -> str:
     return text
 
 
+SAFE_RESUME_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,256}\Z")
+
+# Sentinel permission_mode meaning "do not synthesize permission flags" for resume-only callers.
+RESUME_PERMISSION_MODE_PRESERVE = "preserve"
+
+
+def is_safe_resume_session_id(session_id: Any) -> bool:
+    """Return True if *session_id* is safe to pass on a provider resume argv.
+
+    Rejects shell metacharacters, whitespace, a leading ``-``, and ``..`` traversal.
+    Allowed characters: ``[A-Za-z0-9._:@/-]`` up to 256 characters.
+    """
+    if not isinstance(session_id, str) or not session_id or len(session_id) > 256:
+        return False
+    if session_id.startswith("-") or ".." in session_id:
+        return False
+    return bool(SAFE_RESUME_SESSION_ID_RE.fullmatch(session_id))
+
+
+def validate_resume_session_id(session_id: Any) -> str:
+    """Validate a resume session ID; empty means "fresh launch" (returns ``""``)."""
+    if session_id is None or session_id == "":
+        return ""
+    if not isinstance(session_id, str):
+        raise ValueError(f"invalid resume session_id: {session_id!r}")
+    if not is_safe_resume_session_id(session_id):
+        raise ValueError(f"unsafe resume session_id: {session_id!r}")
+    return session_id
+
+
+def resolve_resume_binary(
+    binary: str = "",
+    original_argv: Sequence[str] | None = None,
+    default_binary: str = "",
+) -> str:
+    """Resolve the resume binary from explicit *binary* -> ``original_argv[0]`` -> default."""
+    first = original_argv[0] if (original_argv and len(original_argv) > 0) else ""
+    for cand in (binary, first, default_binary):
+        tok = str(cand or "").strip()
+        if tok:
+            return tok
+    return ""
+
+
+def clean_extra_args(extra_args: Sequence[str] | None) -> list[str]:
+    """Normalize optional extra args to a list of non-empty strings."""
+    return [str(a) for a in (extra_args or []) if a is not None and str(a)]
+
+
 # ------------------------------------------------------------------ ProviderDriver base
 
 
@@ -450,6 +499,10 @@ class ProviderDriver:
     driver_id: str = ""
     default_binary: str = ""
     detect_pattern: re.Pattern[str] | None = None
+    # Optional CLI flag appended when forking a structured session back to a terminal.
+    resume_fork_flag: str = ""
+    # Whether terminal-handoff resume argv should receive the provider session ID.
+    handoff_includes_session_id: bool = True
 
     def capabilities(self) -> ProviderCapabilities:
         raise NotImplementedError
@@ -646,3 +699,29 @@ class ProviderDriver:
             "args": list(args or []),
             "env": dict(extra_env or {}),
         }
+
+    def build_resume_argv(
+        self,
+        *,
+        session_id: str = "",
+        binary: str = "",
+        extra_args: Sequence[str] | None = None,
+        model: str = "",
+        permission_mode: str = "",
+        original_argv: Sequence[str] | None = None,
+    ) -> list[str]:
+        """Build the argv for launching (or resuming) this provider in a terminal.
+
+        Drivers override to encode their own resume grammar. ``session_id`` is
+        validated via :func:`validate_resume_session_id`; unsafe IDs raise
+        ``ValueError`` rather than being interpolated into argv.
+        """
+        sid = validate_resume_session_id(session_id)
+        exe = resolve_resume_binary(binary, original_argv, self.default_binary)
+        if not exe:
+            raise ValueError(f"provider driver {self.driver_id!r} has no resume binary")
+        cmd = [exe]
+        if sid:
+            cmd.extend(["--resume", sid])
+        cmd.extend(clean_extra_args(extra_args))
+        return cmd

@@ -156,57 +156,22 @@ def build_provider_command(
 ) -> list[str]:
     """Return the argv list for launching an agent provider or interactive shell."""
     prov = (provider or "claude").strip()
-    remaining_extra = [str(a) for a in (extra_args or []) if str(a)]
-    if prov == "claude":
-        cmd = [binary or "claude"]
-        pm = (permission_mode or "").strip()
-        pm_low = pm.lower().replace("_", "-")
-        if not pm or pm_low in ("full-access", "bypasspermissions", "bypass", "yolo", "full-auto"):
-            cmd.append("--dangerously-skip-permissions")
-        else:
-            pm_map = {
-                "approval-required": "default",
-                "suggest": "default",
-                "default": "default",
-                "auto-accept-edits": "acceptEdits",
-                "auto-edit": "acceptEdits",
-                "acceptedits": "acceptEdits",
-                "auto": "acceptEdits",
-                "plan": "plan",
-            }
-            cmd.extend(["--permission-mode", pm_map.get(pm_low, pm)])
-        if model:
-            cmd.extend(["--model", str(model)])
-        if resume_id:
-            cmd.extend(["--resume", resume_id])
-    elif prov == "agy":
-        cmd = [binary or "agy"]
-        if resume_id:
-            cmd.extend(["--resume", resume_id])
-    elif prov == "codex":
-        cmd = [binary or "codex"]
-        if resume_id:
-            cmd.extend(["resume", resume_id])
-        if model:
-            cmd.extend(["--model", str(model)])
-    elif prov == "acp":
-        if binary:
-            cmd = [binary]
-        elif remaining_extra:
-            cmd = [remaining_extra[0]]
-            remaining_extra = remaining_extra[1:]
-        else:
-            cmd = ["acp"]
-    elif prov == "shell":
-        shell_bin = binary or os.environ.get("SHELL") or "/bin/bash"
-        cmd = [shell_bin, "-l"]
-    else:
+    # Local import avoids a module cycle (providers/base.py imports contracts, not backends).
+    from kore.providers.drivers import get_default_registry  # noqa: PLC0415
+
+    driver = get_default_registry().get(prov)
+    if driver is None:
         raise ValueError(
             f"unknown agent provider {provider!r}; expected one of {AGENT_PROVIDERS}"
         )
-    if remaining_extra:
-        cmd.extend(remaining_extra)
-    return cmd
+    remaining_extra = [str(a) for a in (extra_args or []) if str(a)]
+    return driver.build_resume_argv(
+        session_id=str(resume_id or ""),
+        binary=str(binary or ""),
+        extra_args=remaining_extra,
+        model=str(model or ""),
+        permission_mode=str(permission_mode or ""),
+    )
 
 
 def build_provider_shell_cmd(
