@@ -51,6 +51,8 @@ from .base import (
     read_proc_environ,
     resolve_resume_binary,
     unwrap_argv,
+    validate_flag_value,
+    validate_resume_binary,
     validate_resume_session_id,
 )
 
@@ -972,7 +974,7 @@ class ClaudeDriver(ProviderDriver):
         sid = validate_resume_session_id(session_id)
         exe = resolve_resume_binary(binary, original_argv, self.default_binary)
         cmd = [exe]
-        pm = str(permission_mode or "").strip()
+        pm = validate_flag_value(permission_mode, "permission_mode")
         pm_low = pm.lower().replace("_", "-")
         if pm_low != RESUME_PERMISSION_MODE_PRESERVE:
             if not pm or pm_low in ("full-access", "bypasspermissions", "bypass", "yolo", "full-auto"):
@@ -989,7 +991,7 @@ class ClaudeDriver(ProviderDriver):
                     "plan": "plan",
                 }
                 cmd.extend(["--permission-mode", pm_map.get(pm_low, pm)])
-        m = str(model or "").strip()
+        m = validate_flag_value(model, "model")
         if m:
             cmd.extend(["--model", m])
         if sid:
@@ -1457,13 +1459,13 @@ class CodexDriver(ProviderDriver):
         permission_mode: str = "",
         original_argv: Sequence[str] | None = None,
     ) -> list[str]:
-        _ = permission_mode
+        validate_flag_value(permission_mode, "permission_mode")
         sid = validate_resume_session_id(session_id)
         exe = resolve_resume_binary(binary, original_argv, self.default_binary)
         cmd = [exe]
         if sid:
             cmd.extend(["resume", sid])
-        m = str(model or "").strip()
+        m = validate_flag_value(model, "model")
         if m:
             cmd.extend(["--model", m])
         cmd.extend(clean_extra_args(extra_args))
@@ -2064,7 +2066,8 @@ class AgyDriver(ProviderDriver):
         permission_mode: str = "",
         original_argv: Sequence[str] | None = None,
     ) -> list[str]:
-        _ = (model, permission_mode)
+        validate_flag_value(model, "model")
+        validate_flag_value(permission_mode, "permission_mode")
         sid = validate_resume_session_id(session_id)
         exe = resolve_resume_binary(binary, original_argv, self.default_binary)
         cmd = [exe]
@@ -2684,26 +2687,34 @@ class AcpDriver(ProviderDriver):
         permission_mode: str = "",
         original_argv: Sequence[str] | None = None,
     ) -> list[str]:
-        _ = (model, permission_mode)
+        validate_flag_value(model, "model")
+        validate_flag_value(permission_mode, "permission_mode")
         sid = validate_resume_session_id(session_id)
         extras = clean_extra_args(extra_args)
-        exe = str(binary or "").strip()
-        if not exe and original_argv and len(original_argv) > 0:
-            exe = str(original_argv[0] or "").strip()
+        exe = validate_resume_binary(binary)
+        if not exe and original_argv:
+            try:
+                exe = resolve_resume_binary("", original_argv, "")
+            except ValueError:
+                exe = ""
         remaining = list(extras)
-        if not exe:
-            for idx, tok in enumerate(extras):
-                if not tok.startswith("-"):
-                    exe = tok
-                    remaining = extras[:idx] + extras[idx + 1 :]
-                    break
+        if not exe and remaining and not remaining[0].startswith("-"):
+            exe = validate_resume_binary(remaining[0])
+            remaining = remaining[1:]
         if not exe:
             exe = "acp"
+        base = os.path.basename(exe).lstrip("-").lower()
+        resume_flag = "--session" if base in ("opencode", "pi", "crush") else "--resume"
         cmd = [exe]
         if sid:
-            has_resume = any(t == "--resume" or t.startswith("--resume=") for t in remaining)
+            has_resume = any(
+                t in ("--resume", "--session", "-s")
+                or t.startswith("--resume=")
+                or t.startswith("--session=")
+                for t in remaining
+            )
             if not has_resume:
-                cmd.extend(["--resume", sid])
+                cmd.extend([resume_flag, sid])
         cmd.extend(remaining)
         return cmd
 
@@ -2918,8 +2929,10 @@ class ShellDriver(ProviderDriver):
         permission_mode: str = "",
         original_argv: Sequence[str] | None = None,
     ) -> list[str]:
-        _ = (session_id, model, permission_mode, original_argv)
-        shell_bin = str(binary or "").strip() or os.environ.get("SHELL") or "/bin/bash"
+        _ = (session_id, original_argv)
+        validate_flag_value(model, "model")
+        validate_flag_value(permission_mode, "permission_mode")
+        shell_bin = validate_resume_binary(binary) or os.environ.get("SHELL") or "/bin/bash"
         cmd = [shell_bin, "-l"]
         cmd.extend(clean_extra_args(extra_args))
         return cmd

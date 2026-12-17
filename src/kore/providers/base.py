@@ -38,6 +38,26 @@ RUNTIME_BINS: frozenset[str] = frozenset({
     "deno",
     "python",
     "python3",
+    # Wrapper bins (`unwrap_argv` strips these first; never adopt them as an executable).
+    "env",
+    "timeout",
+    "stdbuf",
+    "nohup",
+    "nice",
+    "ionice",
+    "caffeinate",
+    "exec",
+    "time",
+    # Shell interpreters (`sh -c ...` is not the agent executable itself).
+    "sh",
+    "bash",
+    "dash",
+    "zsh",
+    "ash",
+    "ksh",
+    "fish",
+    "csh",
+    "tcsh",
 })
 
 SHELL_INTERP_BINS: frozenset[str] = frozenset({
@@ -471,23 +491,90 @@ def validate_resume_session_id(session_id: Any) -> str:
     return session_id
 
 
+_BINARY_WS_CTRL_RE = re.compile(r"[\s\x00-\x1f\x7f]")
+
+
+def validate_resume_binary(binary: Any) -> str:
+    """Validate a resume executable token.
+
+    Empty/``None`` means "unspecified" (returns ``""``). Leading ``-`` (which would be
+    parsed as a flag rather than an executable), whitespace, and control/NUL bytes are
+    rejected with ``ValueError``.
+    """
+    if binary is None:
+        return ""
+    if not isinstance(binary, str):
+        raise ValueError(f"invalid resume binary: {binary!r}")
+    if not binary:
+        return ""
+    if binary.startswith("-") or _BINARY_WS_CTRL_RE.search(binary):
+        raise ValueError(f"unsafe resume binary: {binary!r}")
+    return binary
+
+
+def validate_flag_value(value: Any, field: str = "value") -> str:
+    """Validate an optional CLI flag value such as ``model`` or ``permission_mode``."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"invalid {field}: {value!r}")
+    if not value:
+        return ""
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ValueError(f"unsafe {field}: {value!r}")
+    cleaned = value.strip()
+    if cleaned.startswith("-"):
+        raise ValueError(f"unsafe {field}: {value!r}")
+    return cleaned
+
+
 def resolve_resume_binary(
     binary: str = "",
     original_argv: Sequence[str] | None = None,
     default_binary: str = "",
 ) -> str:
-    """Resolve the resume binary from explicit *binary* -> ``original_argv[0]`` -> default."""
-    first = original_argv[0] if (original_argv and len(original_argv) > 0) else ""
-    for cand in (binary, first, default_binary):
-        tok = str(cand or "").strip()
-        if tok:
-            return tok
-    return ""
+    """Resolve the resume binary from explicit *binary* -> unwrapped ``original_argv`` -> default.
+
+    An explicit *binary* that fails validation raises ``ValueError``. For *original_argv*,
+    wrappers/env assignments are skipped first via :func:`unwrap_argv`; the resulting
+    executable is adopted only when it passes validation AND its basename is not a
+    runtime/wrapper/shell binary (``node``, ``npx``, ``env``, ``python3``, ``sh``, ...),
+    in which case we fall back to *default_binary*.
+    """
+    explicit = validate_resume_binary(binary)
+    if explicit:
+        return explicit
+    if original_argv:
+        idx, cmd, base, _low = unwrap_argv(original_argv)
+        if idx >= 0 and cmd:
+            cand = ""
+            try:
+                cand = validate_resume_binary(cmd)
+            except ValueError:
+                cand = ""
+            if (
+                cand
+                and base not in RUNTIME_BINS
+                and base not in WRAPPER_BINS
+                and base not in SHELL_INTERP_BINS
+            ):
+                return cand
+    return validate_resume_binary(default_binary)
 
 
 def clean_extra_args(extra_args: Sequence[str] | None) -> list[str]:
-    """Normalize optional extra args to a list of non-empty strings."""
-    return [str(a) for a in (extra_args or []) if a is not None and str(a)]
+    """Normalize optional extra args to a list of non-empty, NUL-free strings."""
+    out: list[str] = []
+    for a in (extra_args or []):
+        if a is None:
+            continue
+        s = str(a)
+        if not s:
+            continue
+        if "\x00" in s:
+            raise ValueError("extra_args item contains NUL byte")
+        out.append(s)
+    return out
 
 
 # ------------------------------------------------------------------ ProviderDriver base
@@ -720,6 +807,8 @@ class ProviderDriver:
         exe = resolve_resume_binary(binary, original_argv, self.default_binary)
         if not exe:
             raise ValueError(f"provider driver {self.driver_id!r} has no resume binary")
+        validate_flag_value(model, "model")
+        validate_flag_value(permission_mode, "permission_mode")
         cmd = [exe]
         if sid:
             cmd.extend(["--resume", sid])

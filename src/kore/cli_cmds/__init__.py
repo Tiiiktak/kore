@@ -146,6 +146,7 @@ HELP_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         (
             ("whoami", "Verify live terminal identity, server metadata & cluster hosts"),
             ("status", "Local daemon status, or multi-host fleet & GPU dashboard (--cluster --gpu)"),
+            ("daemon", "Manage local PtyDaemon (status|reload|restart|stop)"),
             ("hosts", "Manage cluster & remote hosts (list|add|edit|remove|check|pause|resume)"),
             ("node", "Manage remote worker hosts (add|join|pause|resume|upgrade|restart)"),
             ("server", "Manage local Kore server (start|status|stop|restart|logs|install|uninstall)"),
@@ -209,6 +210,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     # Cluster & Server
     "whoami": cluster.cmd_whoami,
     "status": cluster.cmd_status,
+    "daemon": cluster.cmd_daemon,
     "hosts": cluster.cmd_hosts,
     "node": cluster.cmd_node,
     "server": cluster.cmd_server,
@@ -289,7 +291,7 @@ def render_root_help(version: str = "", *, style: Style | None = None) -> str:
 
 _GROUP_COMMANDS: frozenset[str] = frozenset({
     "session", "window", "block", "forward", "fwd",
-    "hosts", "node", "server", "config", "terminfo",
+    "hosts", "node", "server", "config", "daemon", "terminfo",
     "skill", "hook", "__internal",
 })
 

@@ -1997,6 +1997,10 @@ def _driver_start_command(
         if not argv:
             return ""
         return f"cd {quote_path(target)} && {env_prefix}" + " ".join(shlex.quote(a) for a in argv)
+    except ValueError:
+        # Unsafe/invalid resume session IDs or launch arguments MUST abort the launch rather
+        # than silently falling back to the legacy per-provider command builder.
+        raise
     except Exception:  # noqa: BLE001
         return ""
 
@@ -2045,6 +2049,13 @@ def kore_start(
     clean_tier = str(service_tier or "").strip()
     clean_sandbox = str(sandbox or "").strip()
     clean_profile = str(profile_id or "").strip()
+    if resume_id:
+        pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if pkg_parent not in sys.path:
+            sys.path.insert(0, pkg_parent)
+        from kore.providers.base import validate_resume_session_id  # noqa: PLC0415
+
+        resume_id = validate_resume_session_id(resume_id)
 
     with session_lock(node_ip, name):
         if runtime == "structured":

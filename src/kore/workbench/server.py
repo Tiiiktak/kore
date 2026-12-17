@@ -4968,6 +4968,7 @@ _PTY_BIND_FWD_LOCK = threading.Lock()
 _PTY_BIND_FWD_PENDING: dict[str, dict] = {}
 _PTY_BIND_FWD_TIMER: threading.Timer | None = None
 _PTY_BIND_FWD_LAST: dict[str, str] = {}
+_PTY_BIND_FWD_LOCAL: dict[str, bool] = {}
 
 
 def _pty_bind_fwd_flush() -> None:
@@ -4979,22 +4980,76 @@ def _pty_bind_fwd_flush() -> None:
     if not pending:
         return
     try:
-        from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
-        client = NativePtyClient(runtime_dir=_canonical_pty_runtime_dir(), auto_start=False)
-        upd_fn = getattr(client, "update_binding", None)
-        rpc_fn = getattr(client, "_rpc", None)
-        for name, rec in pending.items():
+        local_ip = ""
+        try:
+            local_ip = str(state_mod.bridge()._local_node_ip() or "")
+        except Exception:  # noqa: BLE001
+            local_ip = ""
+        local_client = None
+        local_client_inited = False
+
+        def _ok_result(res: object) -> bool:
+            if res is False:
+                return False
+            if isinstance(res, dict) and res.get("ok") is False:
+                return False
+            return True
+
+        for name, rec_raw in pending.items():
+            if not isinstance(rec_raw, dict):
+                continue
+            rec = dict(rec_raw)
+            node_ip = str(rec.pop("node_ip", "") or "")
+            fingerprint = json.dumps(rec_raw, sort_keys=True, default=str)
+            with _PTY_BIND_FWD_LOCK:
+                is_local = _PTY_BIND_FWD_LOCAL.pop(name, None)
+            if is_local is None:
+                is_local = (not node_ip) or (not local_ip) or (node_ip == local_ip)
+            ok = False
             try:
-                if callable(upd_fn):
-                    kw = {k: v for k, v in rec.items() if k not in ("session", "name")}
-                    try:
-                        upd_fn(name, **kw)
-                    except TypeError:
-                        upd_fn(name, kw)
-                elif callable(rpc_fn):
-                    rpc_fn({"op": "update_binding", **rec}, timeout=2.0)
+                if not is_local and node_ip:
+                    payload = {
+                        **rec,
+                        "session": rec.get("session", name),
+                        "name": name,
+                    }
+                    res = state_mod.bridge().node_runtime_call(
+                        node_ip, "pty_update_binding", payload, timeout=5.0
+                    )
+                    ok = _ok_result(res)
+                else:
+                    if not local_client_inited:
+                        local_client_inited = True
+                        try:
+                            from kore.backends.native_pty import NativePtyClient  # noqa: PLC0415
+                            local_client = NativePtyClient(
+                                runtime_dir=_canonical_pty_runtime_dir(), auto_start=False
+                            )
+                        except Exception:  # noqa: BLE001
+                            local_client = None
+                    if local_client is None:
+                        ok = False
+                    else:
+                        upd_fn = getattr(local_client, "update_binding", None)
+                        rpc_fn = getattr(local_client, "_rpc", None)
+                        res = None
+                        if callable(upd_fn):
+                            kw = {k: v for k, v in rec.items() if k not in ("session", "name")}
+                            try:
+                                res = upd_fn(name, **kw)
+                            except TypeError:
+                                res = upd_fn(name, kw)
+                            ok = _ok_result(res)
+                        elif callable(rpc_fn):
+                            res = rpc_fn({"op": "update_binding", **rec}, timeout=2.0)
+                            ok = _ok_result(res)
+                        else:
+                            ok = False
             except Exception:  # noqa: BLE001
-                pass
+                ok = False
+            if ok:
+                with _PTY_BIND_FWD_LOCK:
+                    _PTY_BIND_FWD_LAST[name] = fingerprint
     except Exception:  # noqa: BLE001
         pass
 
@@ -5011,8 +5066,6 @@ def _forward_pty_bindings_to_daemon(sessions: list) -> None:
             if str(s.get("runtime") or "").strip().lower() != "native-pty":
                 continue
             nip = str(s.get("node_ip") or "").strip()
-            if local_ip and nip and nip != local_ip:
-                continue
             if str(s.get("status") or "").strip().lower() == "dormant" or bool(s.get("dormant")):
                 continue
             name = str(s.get("name") or "").strip()
@@ -5027,26 +5080,31 @@ def _forward_pty_bindings_to_daemon(sessions: list) -> None:
             rec: dict = {"session": name, "name": name}
             for k in (
                 "detected_provider", "provider", "bound_session_id",
-                "bound_transcript_path", "binding_confidence", "first_prompt",
-                "generated_title", "title_source", "fg_process", "cwd",
-                "live_cwd", "title",
+                "provider_session_id", "bound_transcript_path", "binding_confidence",
+                "first_prompt", "generated_title", "title_source", "fg_process",
+                "cwd", "live_cwd", "title",
             ):
                 val = s.get(k)
                 if val not in (None, ""):
                     rec[k] = val
+            if bsid and not rec.get("bound_session_id"):
+                rec["bound_session_id"] = bsid
             if "provider" in rec and "detected_provider" not in rec:
                 rec["detected_provider"] = rec["provider"]
+            if nip:
+                rec["node_ip"] = nip
             fingerprint = json.dumps(rec, sort_keys=True, default=str)
+            is_local = (not nip) or (not local_ip) or (nip == local_ip)
             with _PTY_BIND_FWD_LOCK:
                 if _PTY_BIND_FWD_LAST.get(name) == fingerprint:
                     continue
                 updates[name] = rec
+                _PTY_BIND_FWD_LOCAL[name] = bool(is_local)
         if not updates:
             return
         with _PTY_BIND_FWD_LOCK:
             for name, rec in updates.items():
                 _PTY_BIND_FWD_PENDING[name] = rec
-                _PTY_BIND_FWD_LAST[name] = json.dumps(rec, sort_keys=True, default=str)
             if _PTY_BIND_FWD_TIMER is None:
                 t = threading.Timer(0.8, _pty_bind_fwd_flush)
                 t.daemon = True
@@ -8460,6 +8518,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "reason": reason,
             }))
 
+        def _emit_pty_event_apc(ev_obj: dict) -> bool:
+            """Forward a native-pty lifecycle event (dormant/woken/reloading) as an APC frame."""
+            et = str(ev_obj.get("type") or "")
+            if et not in ("session_dormant", "session_woken", "daemon_reloading"):
+                return True
+            if not use_bin:
+                return True
+            ev_payload = dict(ev_obj)
+            ev_payload.setdefault("session", full)
+            if et == "session_dormant":
+                ev_payload.setdefault("reason", "host_or_daemon_restart")
+            elif et == "daemon_reloading":
+                ev_payload.setdefault("reason", "hot_reload")
+            apc_ev = encode_apc_event(apc_nonce, ev_payload)
+            return _send_bin(FTYPE_TERM_APC_EVENT, local_seq, apc_ev, is_control_meta=True)
+
         try:
             hub = _get_reverse_hub()
             is_reverse = bool(hub is not None and hub.has_node(node_ip))
@@ -8828,6 +8902,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
             # Fast path 2: Reverse-connected remote agent over /ws/agent (REX-23)
             if is_reverse and hub is not None:
+                if is_native_pty and not resumed_from_buf and since_seq == 0 and use_bin:
+                    _send_pty_snapshot_once()
+                    if stop.is_set():
+                        return
                 tap_iter = _call_supported(
                     hub.open_tap,
                     node_ip,
@@ -8896,6 +8974,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             pass
                         if not _emit_seq_gap(base_s, req_s):
                             break
+                    elif kind_s in ("v", "m", "c", "meta", "a"):
+                        try:
+                            ev_obj = json.loads(payload_s) if payload_s else {}
+                        except (ValueError, TypeError):
+                            ev_obj = {}
+                        if isinstance(ev_obj, dict):
+                            if not _emit_pty_event_apc(ev_obj):
+                                break
                     elif kind_s == "e":
                         _log_tap_end(node_ip, name, payload_s)
                         low_e = payload_s.lower()
@@ -8922,6 +9008,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # Standard path: koreops.tap_spawn child (tmux / non-reverse remote).
             # NO blocking `read_verb` prime beforehand -> eliminates double initial paint AND cuts
             # attach latency dramatically so 5s/12s attach watchdogs never falsely degrade to SSE!
+            if is_native_pty and not resumed_from_buf and since_seq == 0 and use_bin:
+                _send_pty_snapshot_once()
+                if stop.is_set():
+                    return
             child = koreops.tap_spawn(
                 node_ip, name, window=window, pane=pane, who=self._who(), since_seq=since_seq,
             )
@@ -8975,6 +9065,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         break
                 elif kind == b"h":
                     continue
+                elif kind in (b"v", b"m", b"c", b"meta", b"a"):
+                    try:
+                        ev_obj = json.loads(rest.decode("utf-8", "replace")) if rest else {}
+                    except (ValueError, TypeError):
+                        ev_obj = {}
+                    if isinstance(ev_obj, dict):
+                        if not _emit_pty_event_apc(ev_obj):
+                            break
                 elif kind == b"e":
                     err_txt = rest.decode("utf8", "replace")
                     _log_tap_end(node_ip, name, err_txt)
@@ -10495,7 +10593,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         })
 
     def _wake_endpoint(self, raw: bytes) -> None:
-        """POST /api/kore/wake {node_ip?, name|session, command?} — non-destructive wake of a dormant PTY."""
+        """POST /api/kore/wake {node_ip?, name|session, cwd?, provider?, resume_id?}.
+
+        Non-destructive wake of a dormant PTY. Enforces the full write policy and rejects
+        untrusted HTTP ``command`` overrides (resume argv comes only from the daemon
+        checkpoint / verified OSC 7577 intent / ProviderDriver.build_resume_argv()).
+        """
         try:
             body = json.loads(raw.decode("utf-8") or "{}")
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -10504,6 +10607,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not isinstance(body, dict):
             self._json(400, {"ok": False, "error": "body must be a JSON object"})
             return
+        if "command" in body:
+            self._json(400, {"ok": False, "error": "command override is not allowed over HTTP"})
+            return
         br = state_mod.bridge()
         self_ip = str(br._local_node_ip() or "")
         node_ip = str(body.get("node_ip") or self_ip).strip() or self_ip
@@ -10511,27 +10617,79 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not raw_name:
             self._json(400, {"ok": False, "error": "name is required"})
             return
-        command = body.get("command")
-        if command is not None:
-            command = str(command)
-        try:
-            koreops.validate_node_gate(koreops.policy(), node_ip)
-        except koreops.KoreOpsError as exc:
-            self._json(403, {"ok": False, "refused": str(exc)})
+        raw_cwd = body.get("cwd")
+        raw_resume = body.get("resume_id")
+        raw_provider = body.get("provider")
+        if raw_cwd is not None and not isinstance(raw_cwd, str):
+            self._json(400, {"ok": False, "error": "cwd must be a string"})
             return
+        if raw_resume is not None and not isinstance(raw_resume, str):
+            self._json(400, {"ok": False, "error": "resume_id must be a string"})
+            return
+        if raw_provider is not None and not isinstance(raw_provider, str):
+            self._json(400, {"ok": False, "error": "provider must be a string"})
+            return
+
+        who = self._who() if hasattr(self, "_who") else "unknown"
+        audit_at = time.time()
+        audit_base = {
+            "at": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(audit_at)),
+            "at_epoch": audit_at,
+            "verb": "wake",
+            "who": who,
+            "node_ip": node_ip,
+            "name": koreops.full_name(raw_name) if koreops._is_valid_name(raw_name) else raw_name[:64],
+        }
+
+        def _audit(action: str, **extra: object) -> None:
+            try:
+                koreops._audit({**audit_base, "action": action, **extra})
+            except Exception:  # noqa: BLE001
+                pass
+
+        pol = koreops.policy()
+        try:
+            koreops.wake_policy_gate(pol, node_ip, raw_name, local_ip=self_ip)
+            cwd = koreops.validate_wake_cwd(pol, raw_cwd if raw_cwd is not None else "")
+            resume_id = koreops.validate_wake_resume_id(raw_resume if raw_resume is not None else "")
+        except ValueError as exc:
+            _audit("refused", ok=False, reason=str(exc)[:500])
+            self._json(400, {"ok": False, "error": str(exc)})
+            return
+        except koreops.KoreOpsError as exc:
+            _audit("refused", ok=False, reason=str(exc)[:500])
+            self._json(403, {"ok": False, "refused": str(exc), "error": str(exc)})
+            return
+        provider = str(raw_provider or "").strip()
+        _audit("accepted", cwd=cwd, provider=provider, resume_id=resume_id, has_command=False)
         try:
             res = koreops.wake_session(
                 node_ip,
                 raw_name,
-                command=command,
-                cwd=str(body.get("cwd") or ""),
-                provider=str(body.get("provider") or ""),
-                resume_id=str(body.get("resume_id") or ""),
+                cwd=cwd,
+                provider=provider,
+                resume_id=resume_id,
+                who=who,
+                record_audit=False,
             )
+        except koreops.KoreOpsError as exc:
+            _audit("refused", ok=False, reason=str(exc)[:500])
+            self._json(403, {"ok": False, "refused": str(exc), "error": str(exc)})
+            return
+        except ValueError as exc:
+            _audit("refused", ok=False, reason=str(exc)[:500])
+            self._json(400, {"ok": False, "error": str(exc)})
+            return
         except Exception as exc:  # noqa: BLE001
+            _audit("finished", ok=False, error=str(exc)[:500])
             self._json(502, {"ok": False, "error": f"wake failed: {exc}"})
             return
         ok = isinstance(res, dict) and bool(res.get("ok"))
+        _audit(
+            "finished",
+            ok=ok,
+            error="" if ok else str((res or {}).get("error") or "")[:500] if isinstance(res, dict) else "invalid response",
+        )
         if ok:
             _trigger_roster_broadcast(delay_s=0.0, force=True)
         self._json(200 if ok else 400, res if isinstance(res, dict) else {"ok": False, "error": "invalid response"})
@@ -10546,11 +10704,53 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not isinstance(body, dict):
             self._json(400, {"ok": False, "error": "body must be a JSON object"})
             return
-        # Local-only control plane: reload acts on THIS host's PtyDaemon.
+
+        who = self._who() if hasattr(self, "_who") else "unknown"
+        audit_at = time.time()
         try:
-            timeout = float(body.get("timeout") or 10.0)
-        except (TypeError, ValueError):
+            self_ip = str(state_mod.bridge()._local_node_ip() or "")
+        except Exception:  # noqa: BLE001
+            self_ip = ""
+        audit_base = {
+            "at": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(audit_at)),
+            "at_epoch": audit_at,
+            "verb": "daemon",
+            "op": "reload",
+            "who": who,
+            "node_ip": self_ip,
+        }
+
+        def _audit(action: str, **extra: object) -> None:
+            try:
+                koreops._audit({**audit_base, "action": action, **extra})
+            except Exception:  # noqa: BLE001
+                pass
+
+        # Local-only control plane: reload acts on THIS host's PtyDaemon.
+        pol = koreops.policy()
+        na = pol.get("node_actions")
+        verbs = pol.get("verbs")
+        allowed_policy = (
+            bool(pol.get("enabled", True))
+            and not (isinstance(na, dict) and not bool(na.get("enabled", True)))
+            and not (isinstance(verbs, dict) and not bool(verbs.get("start", True)))
+        )
+        if not allowed_policy:
+            _audit("refused", ok=False, reason="refused: policy disables writes/node actions")
+            self._json(403, {"ok": False, "refused": "refused: policy disables writes/node actions",
+                             "error": "refused: policy disables writes/node actions"})
+            return
+        _audit("accepted")
+        raw_timeout = body.get("timeout")
+        timeout = 10.0
+        if raw_timeout not in (None, "") and not isinstance(raw_timeout, bool):
+            try:
+                timeout = float(raw_timeout)
+            except (TypeError, ValueError):
+                timeout = 10.0
+        if not math.isfinite(timeout):
             timeout = 10.0
+        timeout = max(1.0, min(30.0, timeout))
         try:
             old_pid = None
             try:
@@ -10579,18 +10779,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         res = rpc_fn({"op": "reload", "timeout": timeout})
             if not isinstance(res, dict):
                 res = {"ok": True, "reloading": True}
-            new_pid = None
-            deadline = time.monotonic() + max(0.5, timeout)
-            while time.monotonic() < deadline:
-                try:
-                    ping = client.ping(timeout=0.8)
-                    if ping.get("ok"):
-                        if isinstance(ping.get("pid"), int):
-                            new_pid = int(ping["pid"])
-                        break
-                except Exception:  # noqa: BLE001
-                    pass
-                time.sleep(0.1)
+            explicit_fail = res.get("ok") is False
+            final_new_pid: int | None = None
+            for pid_key in ("new_pid", "pid"):
+                raw_np = res.get(pid_key)
+                if isinstance(raw_np, int) and not isinstance(raw_np, bool) and raw_np > 0:
+                    final_new_pid = raw_np
+                    break
+            new_pid: int | None = final_new_pid
+            pid_changed = bool(
+                final_new_pid is not None and (old_pid is None or final_new_pid != old_pid)
+            )
+            if not explicit_fail and not pid_changed:
+                deadline = time.monotonic() + max(0.5, timeout)
+                while time.monotonic() < deadline:
+                    try:
+                        ping = client.ping(timeout=0.8)
+                        if isinstance(ping, dict) and ping.get("ok"):
+                            try:
+                                ping_pid = int(ping.get("pid") or 0)
+                            except (TypeError, ValueError):
+                                ping_pid = 0
+                            # Never match the dying old daemon (or a missing PID).
+                            if ping_pid not in (0, old_pid):
+                                new_pid = ping_pid
+                                break
+                    except Exception:  # noqa: BLE001
+                        pass
+                    time.sleep(0.1)
             if new_pid is None:
                 try:
                     with open(os.path.join(_canonical_pty_runtime_dir(), "daemon.pid"), encoding="utf-8") as fh:
@@ -10599,7 +10815,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         new_pid = int(raw_pid)
                 except (OSError, ValueError):
                     new_pid = None
-            ok = bool(res.get("ok")) or bool(res.get("reloading"))
+            ok = (not explicit_fail) and (
+                bool(res.get("ok"))
+                or bool(res.get("reloading"))
+                or pid_changed
+            )
+            _audit("finished", ok=ok, old_pid=old_pid, new_pid=new_pid,
+                   error="" if ok else str(res.get("error") or "")[:500])
             self._json(200 if ok else 500, {
                 "ok": ok,
                 "old_pid": old_pid,
@@ -10609,6 +10831,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "result": res,
             })
         except Exception as exc:  # noqa: BLE001
+            _audit("finished", ok=False, error=str(exc)[:500])
             self._json(500, {"ok": False, "error": f"daemon reload failed: {exc}"})
 
     def _host_pause_endpoint(self, raw: bytes) -> None:

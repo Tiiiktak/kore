@@ -1251,6 +1251,7 @@ def _make_native_pty_tap(
     since_seq: int = 0,
     hist_lines: int = 400,
     max_bytes: int = 262144,
+    on_event=None,
 ):
     pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if pkg_parent not in sys.path:
@@ -1265,12 +1266,45 @@ def _make_native_pty_tap(
             tap_kw["hist_lines"] = int(hist_lines)
         if "max_bytes" in sig_params:
             tap_kw["max_bytes"] = int(max_bytes)
+        if "on_event" in sig_params and on_event is not None:
+            tap_kw["on_event"] = on_event
     except (TypeError, ValueError):
         tap_kw["since_seq"] = since_seq
     try:
         return NativePtyTap(session, **tap_kw)
     except TypeError:
         return NativePtyTap(session, runtime_dir=RUNTIME_DIR)
+
+
+_TAP_FORWARDED_EVENT_TYPES = ("session_dormant", "session_woken", "daemon_reloading")
+
+
+def _make_tap_event_sink():
+    """Return `(events_list, lock, on_event_callback)` for NativePtyTap lifecycle events."""
+    events: list[dict] = []
+    lock = threading.Lock()
+
+    def _on_event(ev: dict) -> None:
+        if not isinstance(ev, dict):
+            return
+        if ev.get("type") in _TAP_FORWARDED_EVENT_TYPES:
+            with lock:
+                events.append(dict(ev))
+
+    return events, lock, _on_event
+
+
+def _drain_tap_events(events: list[dict], lock: threading.Lock) -> list[str]:
+    with lock:
+        evs = list(events)
+        events.clear()
+    out: list[str] = []
+    for ev in evs:
+        try:
+            out.append(json.dumps(ev, separators=(",", ":")))
+        except (TypeError, ValueError):
+            continue
+    return out
 
 
 _MAX_JSON_BODY = 16 * 1024 * 1024        # 16 MiB cap on /exec & /runtime JSON bodies
@@ -1536,8 +1570,12 @@ class Handler(BaseHTTPRequestHandler):
                     use_pty = True
             except Exception:  # noqa: BLE001
                 pass
+        tap_events, tap_ev_lock, tap_on_event = _make_tap_event_sink()
         if use_pty:
-            tap = _make_native_pty_tap(session, since_seq=since_seq, hist_lines=hist, max_bytes=max_bytes)
+            tap = _make_native_pty_tap(
+                session, since_seq=since_seq, hist_lines=hist, max_bytes=max_bytes,
+                on_event=tap_on_event,
+            )
         else:
             tap = PaneTap(session, hist, max_bytes, window=window, pane=pane)
         last_beat = time.time()
@@ -1552,6 +1590,12 @@ class Handler(BaseHTTPRequestHandler):
                 return True
             except (BrokenPipeError, ConnectionResetError, OSError, ValueError):
                 return False
+
+        def emit_tap_events() -> bool:
+            for raw_ev in _drain_tap_events(tap_events, tap_ev_lock):
+                if not emit("v", raw_ev):
+                    return False
+            return True
 
         try:
             res = tap.start()
@@ -1569,8 +1613,12 @@ class Handler(BaseHTTPRequestHandler):
             if res.get("paint") and not emit(
                     "o", base64.b64encode(res["paint"]).decode("ascii")):
                 return
+            if not emit_tap_events():
+                return
             while True:
                 got = tap.pull(TAP_PULL_WAIT_S)
+                if not emit_tap_events():
+                    return
                 if got.get("seq_gap") and not emitted_gap:
                     gap = got["seq_gap"] if isinstance(got["seq_gap"], dict) else {}
                     if not emit("q", f"{int(gap.get('base_seq') or 0)}:{int(gap.get('requested_seq') or since_seq)}"):
@@ -1709,13 +1757,22 @@ def _reverse_tap_dispatch(_stream_id: str, req: dict, emit, stop_ev: threading.E
             use_pty = _load_node_runtime().pty_has(session)
         except Exception:  # noqa: BLE001
             use_pty = False
+    tap_events, tap_ev_lock, tap_on_event = _make_tap_event_sink()
     tap = _make_native_pty_tap(
-        session, since_seq=since_seq, hist_lines=hist, max_bytes=max_bytes
+        session, since_seq=since_seq, hist_lines=hist, max_bytes=max_bytes,
+        on_event=tap_on_event,
     ) if use_pty else PaneTap(
         session, hist, max_bytes, window=window, pane=pane
     )
     seq = since_seq
     last_beat = time.time()
+
+    def emit_tap_events() -> bool:
+        for raw_ev in _drain_tap_events(tap_events, tap_ev_lock):
+            if not emit("v", seq, raw_ev):
+                return False
+        return True
+
     try:
         res = tap.start()
         if not res.get("ok"):
@@ -1730,9 +1787,13 @@ def _reverse_tap_dispatch(_stream_id: str, req: dict, emit, stop_ev: threading.E
             seq = int(res.get("seq") or (seq + 1))
             if not emit("o", seq, base64.b64encode(res["paint"]).decode("ascii")):
                 return
+        if not emit_tap_events():
+            return
         while not stop_ev.is_set():
             got = tap.pull(TAP_PULL_WAIT_S)
             if stop_ev.is_set():
+                return
+            if not emit_tap_events():
                 return
             if got.get("seq_gap"):
                 if not emit("q", seq, json.dumps(got["seq_gap"])):
