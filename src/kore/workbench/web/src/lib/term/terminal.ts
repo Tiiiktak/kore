@@ -2370,8 +2370,16 @@ export function createKoreTerminal(
       }
       if (ev.type !== 'keydown') return true
 
+      // CJK / IME safety gate (`xterm#6112` safe): NEVER intercept ANY IME composing event!
+      // Must run BEFORE dormant key interception so confirming an IME candidate with Enter
+      // (`isComposing` / `keyCode === 229`) never triggers wake or calls preventDefault().
+      if (isImeComposingEvent(ev)) {
+        return true
+      }
+
       // Immortal dormant mode: wheel / PageUp / PageDown / Copy Mode scrolling and selection copy
-      // stay 100% functional; bare Enter requests wake; stray printable keys never reach the dead PTY.
+      // stay 100% functional; bare Enter requests wake on writable sessions; stray printable keys
+      // never reach the dead PTY.
       if (dormantState?.active) {
         if (isGlobalKoreShortcut(ev)) return false
         if (
@@ -2389,17 +2397,12 @@ export function createKoreTerminal(
         }
         if (ev.key === 'Enter' && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey) {
           ev.preventDefault()
-          opts.onRequestWake?.()
+          if (isWritable) opts.onRequestWake?.()
           return false
         }
-        // Block everything else (including IME composing) from queuing stray input.
+        // Block everything else from queuing stray input.
         ev.preventDefault()
         return false
-      }
-
-      // CJK / IME safety gate (`xterm#6112` safe): NEVER intercept ANY IME composing event!
-      if (isImeComposingEvent(ev)) {
-        return true
       }
 
       // Esc clears buffered offline keys if WS is disconnected
@@ -2695,7 +2698,9 @@ export function createKoreTerminal(
     if (disposed || !isWritable || typeof data !== 'string' || !data) return
     if (copyMode.isActive()) return
     if (dormantState?.active) {
-      if (data === '\r') opts.onRequestWake?.()
+      // Wake on submit (bare Enter, mobile compose payload with newline, etc.) instead of
+      // silently dropping the user's intent; all other input is discarded until woken.
+      if (data.includes('\r') || data.includes('\n')) opts.onRequestWake?.()
       return
     }
     if (data === '\x1b' && !kws.connected() && inputQueue.length > 0) {
@@ -2964,6 +2969,11 @@ export function createKoreTerminal(
     },
     sendBracketedText(text: string, submit = false) {
       if (disposed || !isWritable || typeof text !== 'string') return
+      if (dormantState?.active) {
+        // Mobile compose submission while dormant wakes instead of silently dropping.
+        if (submit || text.includes('\r') || text.includes('\n')) opts.onRequestWake?.()
+        return
+      }
       if (copyMode.isActive()) copyMode.exit()
       const { payload, usedBracketedPaste } = formatBracketedPastePayload(
         text,
