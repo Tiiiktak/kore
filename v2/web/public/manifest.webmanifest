@@ -1,0 +1,19 @@
+{
+  "name": "Kore",
+  "short_name": "Kore",
+  "description": "Kore v2 Native Multi-Host Agent Terminal & Workbench",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "theme_color": "#0B0C0F",
+  "background_color": "#0B0C0F",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

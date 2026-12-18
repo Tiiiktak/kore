@@ -1,0 +1,198 @@
+@import "tailwindcss";
+@import "@fontsource-variable/geist";
+@import "@xterm/xterm/css/xterm.css";
+
+:root {
+  /* Soft Onyx Obsidian Dark (default) */
+  --bg-canvas: #0B0C0F;
+  --bg-rail: #121419;
+  --bg-elevated: #181B22;
+  --bg-hover: rgba(255, 255, 255, 0.055);
+  --bg-selected: rgba(215, 119, 87, 0.15);
+  --border: rgba(255, 255, 255, 0.085);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --text: #ECEEF2;
+  --text-muted: #8E95A5;
+  --brand: #D77757;
+  --brand-soft: rgba(215, 119, 87, 0.16);
+  --ok: #34D399;
+  --warn: #F59E0B;
+  --bad: #F87171;
+  --info: #60A5FA;
+  --shadow-pop: 0 14px 38px rgba(0, 0, 0, 0.58);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.14);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.26);
+  --font-sans: "Geist Variable", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  color-scheme: dark;
+}
+
+html.light {
+  /* Paper Light */
+  --bg-canvas: #F7F7F5;
+  --bg-rail: #EFEFED;
+  --bg-elevated: #FFFFFF;
+  --bg-hover: rgba(15, 23, 42, 0.048);
+  --bg-selected: rgba(200, 101, 69, 0.13);
+  --border: rgba(15, 23, 42, 0.095);
+  --border-strong: rgba(15, 23, 42, 0.18);
+  --text: #16181D;
+  --text-muted: #5F6675;
+  --brand: #C86545;
+  --brand-soft: rgba(200, 101, 69, 0.13);
+  --ok: #059669;
+  --warn: #D97706;
+  --bad: #DC2626;
+  --info: #2563EB;
+  --shadow-pop: 0 12px 30px rgba(15, 23, 42, 0.13);
+  --scrollbar-thumb: rgba(15, 23, 42, 0.16);
+  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.28);
+  color-scheme: light;
+}
+
+@layer base {
+  *, *::before, *::after {
+    box-sizing: border-box;
+    border-color: var(--border);
+  }
+
+  html, body, #root {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    height: 100dvh;
+    overflow: hidden;
+    overscroll-behavior: none;
+    background-color: var(--bg-canvas);
+    color: var(--text);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  ::selection {
+    background: var(--brand-soft);
+    color: var(--text);
+  }
+
+  code, pre, kbd, .font-mono {
+    font-family: var(--font-mono);
+  }
+
+  button, input, select, textarea {
+    font: inherit;
+    color: inherit;
+  }
+}
+
+/* Crisp scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+}
+
+/* BrandMark diagonal pixel sweep */
+@keyframes termPixelWave {
+  0%, 100% {
+    opacity: 0.18;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+/* Subtle live status pulse */
+@keyframes kore-blink {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.28;
+  }
+}
+
+.kore-blink {
+  animation: kore-blink 1.4s ease-in-out infinite;
+}
+
+/* Mobile safe-area utilities */
+.safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.safe-x {
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+}
+
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom, 0px));
+}
+
+/* Xterm integration */
+.xterm {
+  height: 100%;
+  width: 100%;
+  padding: 2px 0 0 2px;
+}
+
+.xterm .xterm-viewport {
+  background-color: transparent !important;
+  overscroll-behavior: contain;
+}
+
+.xterm .xterm-helper-textarea {
+  opacity: 0 !important;
+}
+
+.xterm:focus,
+.xterm-screen:focus {
+  outline: none;
+}
+
+/* Split gutter hover indicator */
+.kore-split-gutter {
+  position: relative;
+  flex-shrink: 0;
+  background: var(--border);
+  transition: background-color 120ms ease;
+}
+
+.kore-split-gutter:hover,
+.kore-split-gutter[data-dragging="true"] {
+  background: var(--brand);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .kore-blink {
+    animation: none;
+  }
+}

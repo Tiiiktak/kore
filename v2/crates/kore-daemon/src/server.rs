@@ -44,6 +44,9 @@ const WEB_DEV_HTML: &str = include_str!("../../../web-dev/index.html");
 const VENDOR_XTERM_JS: &str = include_str!("../../../web-dev/vendor/xterm.js");
 const VENDOR_XTERM_CSS: &str = include_str!("../../../web-dev/vendor/xterm.css");
 const VENDOR_FIT_JS: &str = include_str!("../../../web-dev/vendor/addon-fit.js");
+const PWA_MANIFEST: &str = include_str!("../../../web/public/manifest.webmanifest");
+const PWA_ICON_SVG: &str = include_str!("../../../web/public/icon.svg");
+const PWA_SW_JS: &str = include_str!("../../../web/public/sw.js");
 const MAX_WS_MSG_BYTES: usize = 4 * 1024 * 1024;
 const UDS_SECRET_HDR: &str = "x-kore-local-uds";
 
@@ -221,6 +224,9 @@ async fn inject_uds_ext(
 pub fn build_router(state: DaemonState) -> Router {
     Router::new()
         .route("/", get(index_handler))
+        .route("/manifest.webmanifest", get(pwa_manifest_handler))
+        .route("/icon.svg", get(pwa_icon_handler))
+        .route("/sw.js", get(pwa_sw_handler))
         .route("/dev", get(dev_index_handler))
         .route("/vendor/xterm.js", get(vendor_xterm_js))
         .route("/vendor/xterm.css", get(vendor_xterm_css))
@@ -335,6 +341,30 @@ struct WsQuery {
 
 async fn index_handler() -> impl IntoResponse {
     Html(EMBEDDED_WORKBENCH_HTML)
+}
+
+async fn pwa_manifest_handler() -> impl IntoResponse {
+    ([(axum::http::header::CONTENT_TYPE, "application/manifest+json; charset=utf-8")], PWA_MANIFEST)
+}
+
+async fn pwa_icon_handler() -> impl IntoResponse {
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "image/svg+xml"),
+            (axum::http::header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        PWA_ICON_SVG,
+    )
+}
+
+async fn pwa_sw_handler() -> impl IntoResponse {
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (axum::http::header::CACHE_CONTROL, "no-cache"),
+        ],
+        PWA_SW_JS,
+    )
 }
 
 async fn dev_index_handler() -> impl IntoResponse {
