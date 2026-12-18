@@ -1,57 +1,23 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none" role="img" aria-label="Kore logo">
-  <defs>
-    <linearGradient id="kore-bg" x1="8" y1="8" x2="120" y2="120" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#0F172A"/>
-      <stop offset="100%" stop-color="#111C33"/>
-    </linearGradient>
-    <linearGradient id="kore-border" x1="12" y1="12" x2="116" y2="116" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.7"/>
-      <stop offset="50%" stop-color="#38BDF8" stop-opacity="0.35"/>
-      <stop offset="100%" stop-color="#06B6D4" stop-opacity="0.7"/>
-    </linearGradient>
-    <linearGradient id="kore-left" x1="24" y1="24" x2="60" y2="104" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#818CF8"/>
-      <stop offset="50%" stop-color="#6366F1"/>
-      <stop offset="100%" stop-color="#4338CA"/>
-    </linearGradient>
-    <linearGradient id="kore-tr" x1="66" y1="24" x2="104" y2="62" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#38BDF8"/>
-      <stop offset="100%" stop-color="#06B6D4"/>
-    </linearGradient>
-    <linearGradient id="kore-br-stroke" x1="66" y1="68" x2="104" y2="104" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#6366F1"/>
-      <stop offset="100%" stop-color="#06B6D4"/>
-    </linearGradient>
-    <linearGradient id="kore-core" x1="54" y1="54" x2="74" y2="74" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#E0F2FE"/>
-      <stop offset="55%" stop-color="#22D3EE"/>
-      <stop offset="100%" stop-color="#6366F1"/>
-    </linearGradient>
-  </defs>
-
-  <!-- Rounded dark obsidian badge with crisp gradient border (high contrast on light & dark backgrounds) -->
-  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#kore-bg)" stroke="url(#kore-border)" stroke-width="2.5"/>
-
-  <!-- Subtle internal ambient grid lines -->
-  <path d="M62 24V104M24 64H104" stroke="#334155" stroke-width="1.5" stroke-linecap="round" opacity="0.5"/>
-
-  <!-- Left primary terminal pane -->
-  <rect x="24" y="24" width="34" height="80" rx="10" fill="url(#kore-left)"/>
-  <!-- Crisp terminal prompt chevron inside left pane -->
-  <path d="M35 55L44 63.5L35 72" stroke="#F8FAFC" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
-  <rect x="44" y="70" width="8" height="3.5" rx="1.75" fill="#CFFAFE"/>
-
-  <!-- Top-right split pane -->
-  <rect x="66" y="24" width="38" height="36" rx="10" fill="url(#kore-tr)"/>
-  <rect x="74" y="34" width="16" height="4" rx="2" fill="#0F172A" opacity="0.32"/>
-  <rect x="74" y="43" width="22" height="4" rx="2" fill="#F8FAFC" opacity="0.88"/>
-
-  <!-- Bottom-right node/agent pane -->
-  <rect x="67.5" y="69.5" width="35" height="33" rx="9" fill="#172540" stroke="url(#kore-br-stroke)" stroke-width="3"/>
-  <circle cx="85" cy="86" r="6.5" fill="#06B6D4" opacity="0.25"/>
-  <circle cx="85" cy="86" r="3.8" fill="#22D3EE"/>
-
-  <!-- Central split-junction core node tying all panes together -->
-  <circle cx="62" cy="64" r="9.5" fill="#0F172A"/>
-  <circle cx="62" cy="64" r="5.5" fill="url(#kore-core)"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none" role="img" aria-label="kore">
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="#050506" stroke="#26262a" stroke-width="2"/>
+  <g fill="#d77757" transform="translate(24 24) scale(10)" shape-rendering="crispEdges">
+    <rect x="2" y="0" width="1" height="2"/>
+    <rect x="3" y="0" width="1" height="2"/>
+    <rect x="4" y="0" width="1" height="2"/>
+    <rect x="5" y="0" width="1" height="2"/>
+    <rect x="6" y="0" width="1" height="2"/>
+    <rect x="7" y="0" width="1" height="2"/>
+    <rect x="2" y="2" width="1" height="2"/>
+    <rect x="3" y="2" width="1" height="2"/>
+    <rect x="6" y="2" width="1" height="2"/>
+    <rect x="7" y="2" width="1" height="2"/>
+    <rect x="0" y="4" width="1" height="2"/>
+    <rect x="1" y="4" width="1" height="2"/>
+    <rect x="2" y="4" width="1" height="2"/>
+    <rect x="3" y="4" width="1" height="2"/>
+    <rect x="4" y="4" width="1" height="2"/>
+    <rect x="5" y="4" width="1" height="2"/>
+    <rect x="2" y="6" width="1" height="2"/>
+    <rect x="3" y="6" width="1" height="2"/>
+  </g>
 </svg>

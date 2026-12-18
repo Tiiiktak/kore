@@ -195,7 +195,7 @@ function formatRecDuration(secs: number): string {
 
 function defaultMobileState(): TerminalMobileState {
   return {
-    displayMode: loadMobileDisplayMode('pan'),
+    displayMode: loadMobileDisplayMode(),
     selectionMode: false,
     fontSize: 13,
     remoteCols: 0,

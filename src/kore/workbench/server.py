@@ -6376,6 +6376,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/kore/config":
             # Platform settings the user edits in the dashboard (upgrade proxy, sysinfo_gpu).
             self._json(200, {"ok": True, "config": _config_load()})
+        elif path == "/api/kore/telemetry":
+            from kore.telemetry import get_telemetry_store  # noqa: PLC0415
+            self._json(
+                200,
+                get_telemetry_store().query(
+                    limit=_qint(one("limit"), 100, 1, 500),
+                    event_type=one("type", ""),
+                    tab_id=one("tab_id", ""),
+                    include_summary=one("summary", "1") not in ("0", "false", "no"),
+                ),
+            )
         elif path == "/api/kore/sysinfo":
             # Per-node load / cpu / mem / disk (+ gpu if `?gpu=1` or `sysinfo_gpu`) for the overview.
             # Short-TTL cached; ?force=1 recollects. Never 500s — an unreachable node is just {}.
@@ -6748,6 +6759,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
             threading.Thread(target=drain, args=(child.stdout, lines), daemon=True,
                              name="wb-tap-relay").start()
+            last_ping = time.time()
             while True:
                 # 0.5s is not a cadence — nothing is fetched here. It is how often this
                 # thread gets to ask whether the viewer is still there, which it cannot do
@@ -6757,6 +6769,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 try:
                     raw = lines.get(timeout=0.5)
                 except queue.Empty:
+                    if time.time() - last_ping >= STREAM_PING_S:
+                        self.wfile.write(b": ping\n\n")
+                        self.wfile.flush()
+                        last_ping = time.time()
                     continue
                 if not raw:
                     _log_tap_end(node_ip, name, f"tap 子进程 stdout 到头，没有 e 行（rc={child.poll()}）")
@@ -6766,6 +6782,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     _log_tap_end(node_ip, name, raw[1:].strip().decode("utf8", "replace"))
                 if not self._tap_relay(raw):
                     return
+                last_ping = time.time()
         except (BrokenPipeError, ConnectionResetError, OSError):
             return                              # the viewer closed the pane; normal
         except Exception as exc:                # noqa: BLE001 - say why, then stop
@@ -9898,6 +9915,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path == "/api/kore/ssh-agent":
                 self._ssh_agent_endpoint(raw)
                 return
+            if path == "/api/kore/telemetry":
+                self._telemetry_endpoint(raw)
+                return
             verb = path.rsplit("/", 1)[1] if path.startswith("/api/kore/") else ""
             if verb not in koreops.WRITE_VERBS:
                 self._json(404, {"ok": False, "error": f"no write endpoint {path!r}"})
@@ -11092,6 +11112,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
             koreops.invalidate_alive_cache()
         _trigger_roster_broadcast(delay_s=0.0, force=True)
         self._json(200, {"ok": True, "action": action, "node_ip": node_ip, "changed": ok})
+
+    def _telemetry_endpoint(self, raw: bytes) -> None:
+        """POST /api/kore/telemetry — bounded, privacy-sanitized client diagnostics batch."""
+        from kore.telemetry import MAX_BATCH_BYTES, get_telemetry_store  # noqa: PLC0415
+
+        if len(raw) > MAX_BATCH_BYTES:
+            self._json(413, {"ok": False, "error": f"telemetry batch exceeds {MAX_BATCH_BYTES} bytes"})
+            return
+        try:
+            body = json.loads(raw.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self._json(400, {"ok": False, "error": f"bad JSON body: {exc}"})
+            return
+        if not isinstance(body, dict):
+            self._json(400, {"ok": False, "error": "body must be a JSON object"})
+            return
+        remote_addr = str(self.client_address[0]) if getattr(self, "client_address", None) else ""
+        user_agent = str(self.headers.get("User-Agent") or "") if getattr(self, "headers", None) else ""
+        try:
+            res = get_telemetry_store().ingest_batch(
+                body,
+                remote_addr=remote_addr,
+                user_agent=user_agent,
+            )
+        except ValueError as exc:
+            self._json(400, {"ok": False, "error": str(exc)})
+            return
+        self._json(200, res)
 
     def _ssh_agent_endpoint(self, raw: bytes) -> None:
         """POST /api/kore/ssh-agent {node_ip?, session, target_sock?} (REX-29)."""

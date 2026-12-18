@@ -106,6 +106,7 @@ import {
 } from './mobile-display'
 import { TouchGestureController } from './touch-gestures'
 import { MobileImeBridge, formatBracketedPastePayload } from './mobile-ime'
+import { trackTelemetry } from '@/lib/telemetry'
 
 const COLS_MIN = 20
 const COLS_MAX = 400
@@ -116,8 +117,6 @@ const MAX_WS_INFLIGHT = 16
 const HIDDEN_PAUSE_MS = 2_000
 const PAUSED_BUFFER_MAX_BYTES = 1024 * 1024
 const ATTACH_WATCHDOG_MS = 12_000
-const SSE_RECOVERY_INITIAL_MS = 30_000
-const SSE_RECOVERY_MAX_MS = 120_000
 const RESIZE_DEBOUNCE_MS = 120
 const MAX_WEBGL_PANES = 4
 const MAX_PROMPT_MARKS = 500
@@ -617,10 +616,10 @@ export function createKoreTerminal(
   let got = 0
   let downs = 0
   let errRetries = 0
-  let sseRecoveryAttempt = 0
+  let attachStartedAt = 0
+  let firstFrameLoggedGen = -1
   let wdog: ReturnType<typeof setTimeout> | 0 = 0
   let retryTimer: ReturnType<typeof setTimeout> | 0 = 0
-  let sseRecoveryTimer: ReturnType<typeof setTimeout> | 0 = 0
   let hiddenPauseTimer: ReturnType<typeof setTimeout> | 0 = 0
   let httpRetryTimer: ReturnType<typeof setTimeout> | 0 = 0
   let resizeDebounceTimer: ReturnType<typeof setTimeout> | 0 = 0
@@ -642,7 +641,7 @@ export function createKoreTerminal(
   // P0-4: Mutable mobile prop updated live via `engine.setMobile(nextMobile)`
   let mobileFlag: boolean | undefined = opts.mobile
   const isMobileActive = () => isMobileTerminalEnv(mobileFlag)
-  let mobileDisplayMode: MobileDisplayMode = isMobileActive() ? loadMobileDisplayMode('pan') : 'fit'
+  let mobileDisplayMode: MobileDisplayMode = isMobileActive() ? loadMobileDisplayMode() : 'fit'
   let mobileSelectionMode = false
   let mobileKeyboardOpen = false
   let mobileKeyboardPrefs: MobileKeyboardPrefs = loadMobileKeyboardPrefs()
@@ -1913,8 +1912,8 @@ export function createKoreTerminal(
         }
         tapFresh = false
         errRetries = 0
-        sseRecoveryAttempt = 0
         got += frame.payload.byteLength
+        noteFirstFrame('bytes', frame.payload.byteLength)
         emitWaiting(null)
         say('')
         feedPtyBytes(frame.payload)
@@ -1923,8 +1922,8 @@ export function createKoreTerminal(
       }
       case FTYPE_TERM_SNAPSHOT: {
         errRetries = 0
-        sseRecoveryAttempt = 0
         tapFresh = false
+        noteFirstFrame('bytes', frame.payload.byteLength)
         emitWaiting(null)
         say('')
         const syncSnap = decodeSnapshotSync(frame.payload)
@@ -1954,7 +1953,7 @@ export function createKoreTerminal(
         tapFresh = false
         pendingGapReset = false
         errRetries = 0
-        sseRecoveryAttempt = 0
+        noteFirstFrame('bytes', frame.payload.byteLength)
         emitWaiting(null)
         say('')
         if (info && typeof info.cols === 'number' && typeof info.rows === 'number') {
@@ -1989,33 +1988,40 @@ export function createKoreTerminal(
     }
   }
 
-  function clearSseRecovery() {
-    if (sseRecoveryTimer) {
-      clearTimeout(sseRecoveryTimer)
-      sseRecoveryTimer = 0
-    }
+  function noteFirstFrame(activeWire: string, bytes = 0) {
+    if (firstFrameLoggedGen === subGen) return
+    firstFrameLoggedGen = subGen
+    trackTelemetry('term_first_frame', {
+      session: s.name,
+      wire: activeWire,
+      ttff_ms: attachStartedAt > 0 ? Math.max(0, Date.now() - attachStartedAt) : 0,
+      bytes,
+      mobile_mode: mobileDisplayMode,
+    })
   }
 
-  function scheduleSseRecovery() {
-    clearSseRecovery()
-    // Exponential backoff (30s -> 60s -> 120s) to prevent destructive 15s SSE->WS thrashing loops.
-    const delay = Math.min(SSE_RECOVERY_INITIAL_MS * 2 ** sseRecoveryAttempt, SSE_RECOVERY_MAX_MS)
-    sseRecoveryTimer = setTimeout(() => {
-      sseRecoveryTimer = 0
-      if (disposed || wire !== 'screen') return
-      if (!visible || (typeof document !== 'undefined' && document.hidden) || !kws.isOnline()) {
-        scheduleSseRecovery()
-        return
-      }
-      sseRecoveryAttempt = Math.min(sseRecoveryAttempt + 1, 3)
+  let activeDegradeToScreen: ((msg: string, reason?: string) => void) | null = null
+
+  // Modular REX-style transport coupling:
+  // - If WS degrades before first frame arrives, immediately switch to HTTP SSE (zero 12s hang).
+  // - While running smoothly on HTTP SSE, NEVER tear it down to guess-retry WS; upgrade back
+  //   to binary WS ONLY once `kws` actually succeeds a background WS handshake (`ws_open`).
+  const unsubscribeTransport = kws.onTransportChange((nextState, reason) => {
+    if (disposed) return
+    if (nextState === 'ws_degraded' && wire === 'bytes' && !got && !dormantState?.active) {
+      activeDegradeToScreen?.('实时流不可用，已切换 HTTP 流', reason || 'ws_degraded')
+      return
+    }
+    if (nextState === 'ws_open' && wire === 'screen' && visible && !dormantState?.active) {
+      trackTelemetry('term_upgrade_ws', { session: s.name, from_wire: wire })
       subscribe(lastSeq > 0)
-    }, delay)
-  }
+    }
+  })
 
   function subscribe(isResume = false) {
     unsub()
     subGen += 1
-    clearSseRecovery()
+    attachStartedAt = Date.now()
     if (!isResume) {
       got = 0
       lastSeq = 0
@@ -2026,8 +2032,17 @@ export function createKoreTerminal(
     tapFresh = true
     wire = 'bytes'
 
-    if (typeof WebSocket !== 'function') {
-      subScreen()
+    const wsState = kws.transportState()
+    trackTelemetry('term_attach_start', {
+      session: s.name,
+      ws_state: wsState,
+      resume: isResume,
+      mobile_mode: mobileDisplayMode,
+    })
+
+    // Zero-wait HTTP SSE fast-path when WebSockets are unsupported or already known degraded
+    if (typeof WebSocket !== 'function' || wsState === 'ws_degraded') {
+      subScreen(typeof WebSocket !== 'function' ? 'websocket_unsupported' : 'ws_already_degraded', true)
       return
     }
 
@@ -2048,31 +2063,33 @@ export function createKoreTerminal(
         wdog = 0
       }
     }
-    const degradeToScreen = (msg: string) => {
+    const degradeToScreen = (msg: string, reason = 'attach_watchdog') => {
       seen()
       if (dormantState?.active) {
         // Keep the binary WS stream open while dormant so `session_woken` still arrives live;
         // never downgrade to grab-screen or raise a WaitingCover over preserved scrollback.
         return
       }
+      if (wire === 'screen') return
+      activeDegradeToScreen = null
       kws.unsub(id)
       stream = null
       emitWaiting({
         visible: true,
         mode: 'degraded',
-        reason: '实时流无响应，正在切换抓屏…',
-        detail: '本地历史可自由滚动，稍后自动尝试恢复实时流',
+        reason: '实时流不可用，正在切换 HTTP 流…',
+        detail: '本地历史可自由滚动，网络支持 WS 后自动无感切回',
         canRetry: true,
       })
-      subScreen()
+      subScreen(reason, false)
       say(msg)
-      scheduleSseRecovery()
     }
+    activeDegradeToScreen = degradeToScreen
 
     // Raised initial attach watchdog to 12_000ms (eliminates false SSE degradation on slow remote nodes)
     wdog = setTimeout(() => {
       if (!got && stream && (stream as any).id === id && !pausedForHidden && !dormantState?.active) {
-        degradeToScreen('实时流响应较慢，临时切换抓屏')
+        degradeToScreen('实时流响应较慢，临时切换 HTTP 流', 'attach_watchdog')
       }
     }, ATTACH_WATCHDOG_MS)
 
@@ -2142,7 +2159,7 @@ export function createKoreTerminal(
         if (frameSeq > lastSeq) lastSeq = frameSeq
         got += u8.length
         errRetries = 0
-        sseRecoveryAttempt = 0
+        noteFirstFrame('bytes', u8.length)
         emitWaiting(null)
         say('')
         feedPtyBytes(u8)
@@ -2222,6 +2239,13 @@ export function createKoreTerminal(
         // Mark any inflight WS inputs as ready to retry upon reconnect (deduped by client_seq)
         for (const item of inputQueue) item.inflight = false
         emitQueued()
+        trackTelemetry('term_disconnect', {
+          session: s.name,
+          wire: 'bytes',
+          reason: reason || '',
+          downs,
+          had_data: got > 0,
+        })
         const isOffline = !kws.isOnline() || reason === 'No internet connection'
         emitWaiting({
           visible: true,
@@ -2278,8 +2302,15 @@ export function createKoreTerminal(
     }
   }
 
-  function subScreen() {
+  function subScreen(reason = 'fallback', fastPath = false) {
     wire = 'screen'
+    activeDegradeToScreen = null
+    trackTelemetry('term_fallback_sse', {
+      session: s.name,
+      reason,
+      fast_path: fastPath,
+      wait_ms: attachStartedAt > 0 ? Math.max(0, Date.now() - attachStartedAt) : 0,
+    })
     const url =
       `/api/kore/stream?node_ip=${encodeURIComponent(s.node_ip)}&name=${encodeURIComponent(s.name)}&lines=400&mode=term` +
       (s.window != null ? `&window=${s.window}` : '') +
@@ -2287,16 +2318,38 @@ export function createKoreTerminal(
       (TOKEN ? `&token=${encodeURIComponent(TOKEN)}` : '')
     const es = new EventSource(withBase(url))
     stream = es
+    es.onopen = () => {
+      if (stream !== es) return
+      trackTelemetry('term_sse_open', { session: s.name, fast_path: fastPath })
+    }
     es.addEventListener('term', (ev) => {
+      if (stream !== es) return
+      const rawData = (ev as MessageEvent).data
+      noteFirstFrame('screen', typeof rawData === 'string' ? rawData.length : 0)
       emitWaiting(null)
-      applyTerm(JSON.parse((ev as MessageEvent).data))
+      say('')
+      applyTerm(JSON.parse(rawData))
     })
-    es.addEventListener('err', () => say('读取失败'))
+    es.addEventListener('err', (ev) => {
+      if (stream !== es) return
+      trackTelemetry('term_sse_error', {
+        session: s.name,
+        kind: 'server_err',
+        detail: String((ev as MessageEvent).data || '').slice(0, 180),
+      })
+      say('读取失败')
+    })
     es.onerror = () => {
+      if (stream !== es) return
+      trackTelemetry('term_sse_error', {
+        session: s.name,
+        kind: 'transport_error',
+        ready_state: es.readyState,
+      })
       emitWaiting({
         visible: true,
         mode: 'degraded',
-        reason: '抓屏流断线重连中…',
+        reason: 'HTTP 流断线重连中…',
         canRetry: true,
       })
       say('断线重连中…')
@@ -2305,6 +2358,7 @@ export function createKoreTerminal(
 
   function unsub() {
     subGen += 1
+    activeDegradeToScreen = null
     inflightSnapshotGen = null
     inflightSnapshotQueue = []
     if (wdog) {
@@ -2320,7 +2374,6 @@ export function createKoreTerminal(
       hiddenPauseTimer = 0
     }
     pausedForHidden = false
-    clearSseRecovery()
     if (stream) {
       if ((stream as any).kind === 'ws') kws.unsub((stream as any).id)
       else (stream as EventSource).close()
@@ -2667,6 +2720,17 @@ export function createKoreTerminal(
       if (isMobileActive() && borrowed) {
         release()
       }
+      return
+    }
+    if (disposed || !visible) return
+    if (wire === 'screen' && stream && !(stream as any).kind) {
+      const es = stream as EventSource
+      if (es.readyState === EventSource.CLOSED) {
+        subScreen('visibility_resume_closed', true)
+      }
+    }
+    if (isMobileActive() && mobileDisplayMode === 'fit' && !dormantState?.active) {
+      fitGeom()
     }
   }
   const onPointerDown = (ev: PointerEvent) => {
@@ -2814,6 +2878,7 @@ export function createKoreTerminal(
   ensureFontsReadyHook()
 
   const teardownDom = () => {
+    unsubscribeTransport()
     webglModelResetters.delete(resetLocalWebglModel)
     window.removeEventListener('keydown', onShiftKey)
     window.removeEventListener('keyup', onShiftKey)
@@ -2933,6 +2998,7 @@ export function createKoreTerminal(
       const gl = new WebglAddon()
       gl.onContextLoss(() => {
         // Local per-pane fallback ONLY — never poison GPU / backdrop-blur globally!
+        trackTelemetry('term_webgl_fallback', { session: s.name, reason: 'context_loss' })
         webglPoolRemove(id)
         if (webgl === gl) webgl = null
         try {
@@ -3172,7 +3238,7 @@ export function createKoreTerminal(
       if (mobileFlag === clean) return
       mobileFlag = clean
       mobileKeyboardPrefs = loadMobileKeyboardPrefs()
-      mobileDisplayMode = isMobileActive() ? loadMobileDisplayMode('pan') : 'fit'
+      mobileDisplayMode = isMobileActive() ? loadMobileDisplayMode() : 'fit'
       imeBridge?.applyAttributes()
       setGeom(localGeom())
       fitGeom()

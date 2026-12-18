@@ -158,6 +158,8 @@ To prevent noisy stdout bursts from starving heartbeats, typing acks, or control
 
 Sockets are hardened with `TCP_NODELAY`, `SO_KEEPALIVE` (`15s/5s/3`), Linux `TCP_USER_TIMEOUT = 20000ms`, and C-backed 64 KiB vectorized big-int RFC 6455 XOR masking.
 
+For the full transport-agnostic client wire specification, non-destructive WS/SSE transport state machine, client diagnostics telemetry (`/api/kore/telemetry`), and the planned **Native iOS Client + Relay Server** gateway architecture, see [docs/CLIENT_PROTOCOL.md](CLIENT_PROTOCOL.md).
+
 ---
 
 ## 4. Live Workbench Layout & Client Action RPC

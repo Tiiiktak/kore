@@ -625,9 +625,9 @@ export function TerminalTab({ open = true }: { open?: boolean }) {
               broadcastTerminalSettings()
             }}
             options={[
+              { value: 'fit', label: '重排手机' },
               { value: 'pan', label: '桌面同步' },
               { value: 'zoom', label: '适配缩放' },
-              { value: 'fit', label: '重排手机' },
             ]}
           />
         </SettingRow>

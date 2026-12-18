@@ -15,14 +15,22 @@ import {
   type DecodedBinaryFrame,
 } from './binary-wire'
 import { isMobileTerminalEnv } from './mobile-display'
+import { setTelemetryClientId, trackTelemetry } from '@/lib/telemetry'
 
 export const PROTOCOL_VERSION = 3
+
+export type WsTransportState = 'idle' | 'connecting' | 'ws_open' | 'ws_degraded' | 'offline'
+export type WsTransportListener = (state: WsTransportState, reason?: string) => void
 
 const PING_INTERVAL_MS = 20_000
 const PONG_TIMEOUT_MS = 15_000
 const VISIBILITY_PROBE_TIMEOUT_MS = 8_000
 const MOBILE_WAKE_PROBE_TIMEOUT_MS = 2_500
+const INITIAL_HANDSHAKE_TIMEOUT_MS = 4_500
 const CONNECT_HANDSHAKE_TIMEOUT_MS = 10_000
+const WS_DEGRADED_THRESHOLD = 2
+const DEGRADED_PROBE_INITIAL_MS = 20_000
+const DEGRADED_PROBE_MAX_MS = 120_000
 const BACKOFF_INITIAL_MS = 500
 const BACKOFF_MAX_MS = 8_000
 const CLIENT_CAPS_DEBOUNCE_MS = 50
@@ -158,6 +166,13 @@ function toBase64Utf8(text: string): string {
 function makeKws() {
   let ws: WebSocket | null = null
   let connected = false
+  let transportState: WsTransportState = 'idle'
+  let everOpened = false
+  let consecutiveHandshakeFailures = 0
+  let connectStartedAt = 0
+  let openedAt = 0
+  let degradedProbeDelay = DEGRADED_PROBE_INITIAL_MS
+  const transportListeners = new Set<WsTransportListener>()
   let backoff = BACKOFF_INITIAL_MS
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
   let connectTimeout: ReturnType<typeof setTimeout> | null = null
@@ -190,6 +205,26 @@ function makeKws() {
     if (capsDebounceTimer) {
       clearTimeout(capsDebounceTimer)
       capsDebounceTimer = null
+    }
+  }
+
+  function setTransportState(next: WsTransportState, reason?: string): void {
+    if (next === transportState) return
+    const prev = transportState
+    transportState = next
+    trackTelemetry('ws_transport_state', {
+      from: prev,
+      to: next,
+      ...(reason ? { reason } : {}),
+      consecutive_failures: consecutiveHandshakeFailures,
+      ever_opened: everOpened,
+    })
+    for (const fn of transportListeners) {
+      try {
+        fn(next, reason)
+      } catch {
+        /* ignore listener throw */
+      }
     }
   }
 
@@ -446,13 +481,14 @@ function makeKws() {
         }
         pendingPingSentAt = 0
         // Half-open TCP socket confirmed (zero frames received while visible for timeoutMs)
+        trackTelemetry('ws_heartbeat_timeout', { timeout_ms: timeoutMs, rtt_ms: rttMs })
         try {
           targetSock.close(4000, 'ping timeout')
         } catch {
           /* ignore */
         }
         // Force dropped path immediately in case onclose is delayed on dead TCP sockets
-        handleDropped(targetSock, 'Heartbeat timeout')
+        handleDropped(targetSock, 'Heartbeat timeout', 4000)
       }, timeoutMs)
     }
   }
@@ -510,6 +546,8 @@ function makeKws() {
 
     window.addEventListener('offline', () => {
       clearPongTimeout()
+      trackTelemetry('net_offline')
+      setTransportState('offline', 'navigator_offline')
       for (const [, h] of subs) {
         h._offline?.()
         h._down?.('No internet connection')
@@ -519,6 +557,9 @@ function makeKws() {
     })
 
     window.addEventListener('online', () => {
+      trackTelemetry('net_online')
+      consecutiveHandshakeFailures = 0
+      degradedProbeDelay = DEGRADED_PROBE_INITIAL_MS
       for (const [, h] of subs) h._online?.()
       backoff = BACKOFF_INITIAL_MS
       if (reconnectTimer) {
@@ -546,6 +587,7 @@ function makeKws() {
     // iOS Safari bfcache wake recovery (`pageshow` with `persisted === true`)
     window.addEventListener('pageshow', (ev) => {
       if (ev.persisted) {
+        trackTelemetry('page_show_bfcache')
         probeOrReconnectOnWake(true)
       }
     })
@@ -553,10 +595,17 @@ function makeKws() {
     // Cellular / Wi-Fi handoff detection (Network Information API on Android Chrome / WebView)
     try {
       const conn = (navigator as unknown as {
-        connection?: { addEventListener?: (type: string, fn: () => void) => void }
+        connection?: { addEventListener?: (type: string, fn: () => void) => void; effectiveType?: string; type?: string }
       }).connection
       conn?.addEventListener?.('change', () => {
+        trackTelemetry('net_change', {
+          ...(conn.effectiveType ? { effective_type: conn.effectiveType } : {}),
+          ...(conn.type ? { type: conn.type } : {}),
+        })
         if (typeof document !== 'undefined' && document.hidden) return
+        // Network path changed (e.g. corporate Wi-Fi -> 5G): re-evaluate WS capability cleanly
+        consecutiveHandshakeFailures = 0
+        degradedProbeDelay = DEGRADED_PROBE_INITIAL_MS
         probeOrReconnectOnWake(isMobileTerminalEnv())
       })
     } catch {
@@ -565,9 +614,15 @@ function makeKws() {
 
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', () => {
+        trackTelemetry('page_visibility', { state: document.visibilityState })
         if (document.visibilityState !== 'visible') {
           // Pause pong-kill timeout while tab is hidden
           clearPongTimeout()
+          return
+        }
+        // When WS is already known degraded on this network, avoid blocking UI; let gentle probe schedule
+        if (transportState === 'ws_degraded') {
+          schedule()
           return
         }
         probeOrReconnectOnWake()
@@ -667,8 +722,15 @@ function makeKws() {
     controlBootstrapped = true
   }
 
-  function handleDropped(sock: WebSocket, reason?: string) {
+  function handleDropped(sock: WebSocket, reason?: string, closeCode?: number) {
     if (ws !== sock) return
+    const wasOpen = connected
+    const now = Date.now()
+    const durationMs = wasOpen && openedAt > 0
+      ? now - openedAt
+      : connectStartedAt > 0
+        ? now - connectStartedAt
+        : 0
     ws = null
     connected = false
     controlBootstrapped = false
@@ -678,8 +740,25 @@ function makeKws() {
     clearConnectTimeout()
     clearControlFallback()
     clearHeartbeat()
+    if (!wasOpen) {
+      consecutiveHandshakeFailures += 1
+    }
     const offline = typeof navigator !== 'undefined' && navigator.onLine === false
     const why = offline ? 'No internet connection' : reason
+    trackTelemetry('ws_close', {
+      code: closeCode ?? 0,
+      reason: why || '',
+      was_open: wasOpen,
+      duration_ms: durationMs,
+      consecutive_failures: consecutiveHandshakeFailures,
+    })
+    if (offline) {
+      setTransportState('offline', 'navigator_offline')
+    } else if (!wasOpen && consecutiveHandshakeFailures >= WS_DEGRADED_THRESHOLD) {
+      setTransportState('ws_degraded', why || 'ws_handshake_failed')
+    } else if (wasOpen) {
+      setTransportState('connecting', why || 'ws_dropped')
+    }
     for (const [, h] of subs) h._down?.(why)
     for (const [, h] of chatSubs) h._down?.()
     for (const [, ch] of controlSubs) ch._down?.()
@@ -689,17 +768,45 @@ function makeKws() {
   function connect() {
     wireBrowserNetworkListeners()
     if (ws) return
+    if (typeof WebSocket !== 'function') {
+      setTransportState('ws_degraded', 'websocket_unsupported')
+      return
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setTransportState('offline', 'navigator_offline')
+      return
+    }
+    connectStartedAt = Date.now()
+    openedAt = 0
+    if (transportState !== 'ws_degraded') {
+      setTransportState('connecting')
+    }
+    trackTelemetry('ws_connect_start', {
+      attempt: consecutiveHandshakeFailures + 1,
+      ever_opened: everOpened,
+      degraded_probe: transportState === 'ws_degraded',
+    })
     let sock: WebSocket
     try {
       sock = new WebSocket(wsUrl())
       sock.binaryType = 'arraybuffer'
-    } catch {
+    } catch (err) {
+      consecutiveHandshakeFailures += 1
+      trackTelemetry('ws_error', {
+        phase: 'construct',
+        message: err instanceof Error ? err.message : String(err || 'ws_construct_failed'),
+      })
+      if (consecutiveHandshakeFailures >= WS_DEGRADED_THRESHOLD) {
+        setTransportState('ws_degraded', 'ws_construct_failed')
+      }
       schedule()
       return
     }
     ws = sock
     clearConnectTimeout()
-    // P1-2: Bound WebSocket handshake so half-open CONNECTING sockets never wedge reconnects forever.
+    // Fast initial handshake bound (4.5s) when WS has never succeeded in this environment so
+    // non-WS WebViews/proxies degrade cleanly; full 10s budget once WS is proven available.
+    const handshakeBudgetMs = everOpened ? CONNECT_HANDSHAKE_TIMEOUT_MS : INITIAL_HANDSHAKE_TIMEOUT_MS
     connectTimeout = setTimeout(() => {
       connectTimeout = null
       if (ws !== sock || connected) return
@@ -708,8 +815,8 @@ function makeKws() {
       } catch {
         /* ignore */
       }
-      handleDropped(sock, 'Connection timeout')
-    }, CONNECT_HANDSHAKE_TIMEOUT_MS)
+      handleDropped(sock, 'Connection timeout', 4000)
+    }, handshakeBudgetMs)
 
     sock.onopen = () => {
       if (ws !== sock) return
@@ -718,8 +825,17 @@ function makeKws() {
       notifiedControlSubs.clear()
       lastSentCapsJson = ''
       connected = true
-      lastRxAt = Date.now()
+      openedAt = Date.now()
+      everOpened = true
+      consecutiveHandshakeFailures = 0
+      degradedProbeDelay = DEGRADED_PROBE_INITIAL_MS
+      lastRxAt = openedAt
       backoff = BACKOFF_INITIAL_MS
+      setTransportState('ws_open')
+      trackTelemetry('ws_open', {
+        handshake_ms: connectStartedAt > 0 ? openedAt - connectStartedAt : 0,
+        reconnect: Boolean(reconnectToken),
+      })
       startHeartbeat()
 
       // Negotiate v3 capabilities immediately (v2 servers safely ignore unknown frame types)
@@ -820,7 +936,10 @@ function makeKws() {
       // Server handshake metadata (v2 or v3 hello / v3 welcome)
       if ((m.t === 'hello' || m.t === 'welcome') && typeof m.id !== 'string') {
         if (typeof m.protocol_version === 'number') negotiatedProto = m.protocol_version
-        if (typeof m.client_id === 'string' && m.client_id) currentClientId = m.client_id
+        if (typeof m.client_id === 'string' && m.client_id) {
+          currentClientId = m.client_id
+          setTelemetryClientId(currentClientId)
+        }
         if (typeof m.reconnect_token === 'string' && m.reconnect_token) {
           reconnectToken = m.reconnect_token
         }
@@ -893,10 +1012,10 @@ function makeKws() {
         ev.code === 4008
           ? 'Stream fell behind — resyncing…'
           : ev.reason || (ev.code !== 1000 ? `Disconnected (${ev.code})` : undefined)
-      handleDropped(sock, reason)
+      handleDropped(sock, reason, ev.code)
     }
     sock.onerror = () => {
-      handleDropped(sock, 'Connection error')
+      handleDropped(sock, 'Connection error', 1006)
     }
   }
 
@@ -905,6 +1024,21 @@ function makeKws() {
       reconnectTimer ||
       (!subs.size && !chatSubs.size && !controlSubs.size && pendingActionReplies.length === 0)
     ) {
+      return
+    }
+    if (typeof WebSocket !== 'function') return
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return
+    if (transportState === 'ws_degraded') {
+      // Non-destructive low-frequency background WS probe (paused while hidden/offline).
+      // Active SSE panes stay undisturbed until a probe actually opens WS cleanly.
+      if (isDocumentHidden()) return
+      const delay = degradedProbeDelay + Math.floor(Math.random() * 1_000)
+      degradedProbeDelay = Math.min(degradedProbeDelay * 2, DEGRADED_PROBE_MAX_MS)
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null
+        if (isDocumentHidden()) return
+        connect()
+      }, delay)
       return
     }
     const jitter = Math.floor(Math.random() * 150)
@@ -965,6 +1099,8 @@ function makeKws() {
 
   const api: KwsV3Api & {
     connected(): boolean
+    transportState(): WsTransportState
+    onTransportChange(fn: WsTransportListener): () => void
     apcNonce(): bigint | null
     isOnline(): boolean
     hasServerCap(cap: string): boolean
@@ -977,6 +1113,13 @@ function makeKws() {
     unsubControl(id: string): void
   } = {
     connected: () => connected,
+    transportState: () => transportState,
+    onTransportChange(fn: WsTransportListener): () => void {
+      transportListeners.add(fn)
+      return () => {
+        transportListeners.delete(fn)
+      }
+    },
     clientId: () => currentClientId,
     protocolVersion: () => negotiatedProto,
     pingRttMs: () => rttMs,
@@ -1106,6 +1249,8 @@ function makeKws() {
 
     forceReconnect() {
       backoff = BACKOFF_INITIAL_MS
+      consecutiveHandshakeFailures = 0
+      degradedProbeDelay = DEGRADED_PROBE_INITIAL_MS
       if (reconnectTimer) {
         clearTimeout(reconnectTimer)
         reconnectTimer = null

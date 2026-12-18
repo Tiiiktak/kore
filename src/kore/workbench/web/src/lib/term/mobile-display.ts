@@ -9,6 +9,7 @@
 import { readJsonStorage, readStringStorage, writeJsonStorage, writeStringStorage } from '@/lib/storage'
 
 export type MobileDisplayMode = 'pan' | 'zoom' | 'fit'
+export const DEFAULT_MOBILE_DISPLAY_MODE: MobileDisplayMode = 'fit'
 export type ModifierState = 'off' | 'armed' | 'locked'
 
 export interface TerminalModifierStates {
@@ -112,7 +113,9 @@ function emitMobilePrefsChange(): void {
   }
 }
 
-function readDisplayModeUncached(fallback: MobileDisplayMode = 'pan'): MobileDisplayMode {
+function readDisplayModeUncached(
+  fallback: MobileDisplayMode = DEFAULT_MOBILE_DISPLAY_MODE,
+): MobileDisplayMode {
   const v = readStringStorage(MOBILE_DISPLAY_MODE_KEY)
   if (v === 'pan' || v === 'zoom' || v === 'fit') return v
   return fallback
@@ -141,12 +144,14 @@ function readKeyboardPrefsUncached(): MobileKeyboardPrefs {
   }
 }
 
-let cachedDisplayModeSnapshot: MobileDisplayMode = readDisplayModeUncached('pan')
+let cachedDisplayModeSnapshot: MobileDisplayMode = readDisplayModeUncached(
+  DEFAULT_MOBILE_DISPLAY_MODE,
+)
 let cachedKeyboardPrefsSnapshot: MobileKeyboardPrefs = readKeyboardPrefsUncached()
 
 function refreshCachedSnapshots(): boolean {
   let changed = false
-  const nextMode = readDisplayModeUncached('pan')
+  const nextMode = readDisplayModeUncached(DEFAULT_MOBILE_DISPLAY_MODE)
   if (nextMode !== cachedDisplayModeSnapshot) {
     cachedDisplayModeSnapshot = nextMode
     changed = true
@@ -219,9 +224,11 @@ export function saveMobileKeyboardPrefs(
   return { ...next }
 }
 
-export function loadMobileDisplayMode(fallback: MobileDisplayMode = 'pan'): MobileDisplayMode {
+export function loadMobileDisplayMode(
+  fallback: MobileDisplayMode = DEFAULT_MOBILE_DISPLAY_MODE,
+): MobileDisplayMode {
   const next = readDisplayModeUncached(fallback)
-  if (fallback === 'pan' && next !== cachedDisplayModeSnapshot) {
+  if (fallback === DEFAULT_MOBILE_DISPLAY_MODE && next !== cachedDisplayModeSnapshot) {
     cachedDisplayModeSnapshot = next
   }
   return next
@@ -229,7 +236,7 @@ export function loadMobileDisplayMode(fallback: MobileDisplayMode = 'pan'): Mobi
 
 export function saveMobileDisplayMode(mode: MobileDisplayMode): MobileDisplayMode {
   const clean: MobileDisplayMode =
-    mode === 'zoom' || mode === 'fit' || mode === 'pan' ? mode : 'pan'
+    mode === 'zoom' || mode === 'fit' || mode === 'pan' ? mode : DEFAULT_MOBILE_DISPLAY_MODE
   writeStringStorage(MOBILE_DISPLAY_MODE_KEY, clean)
   if (clean !== cachedDisplayModeSnapshot) {
     cachedDisplayModeSnapshot = clean
