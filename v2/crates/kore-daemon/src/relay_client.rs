@@ -19,6 +19,18 @@ use tracing::{info, warn};
 use crate::server::DaemonState;
 use crate::ws_mux::{run_client_session, WsEnvelope};
 
+fn pct_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// Spawn a resilient background task maintaining an outbound WSS tunnel to `relay_url`.
 pub fn spawn_relay_connector(state: DaemonState, relay_url: String, relay_token: String) {
     tokio::spawn(async move {
@@ -34,7 +46,9 @@ pub fn spawn_relay_connector(state: DaemonState, relay_url: String, relay_token:
             };
             let url = format!(
                 "{ws_base}/ws/host?host_id={}&label={}&token={}",
-                state.host_id, state.label, relay_token
+                pct_encode(&state.host_id),
+                pct_encode(&state.label),
+                pct_encode(&relay_token)
             );
             match tokio_tungstenite::connect_async(&url).await {
                 Ok((ws_stream, _)) => {

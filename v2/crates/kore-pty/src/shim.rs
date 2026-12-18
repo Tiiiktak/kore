@@ -154,7 +154,7 @@ pub async fn spawn_shim(
         fs::create_dir_all(parent)?;
     }
     let meta_json = serde_json::to_string(meta)?;
-    let mut cmd = Command::new(shim_bin);
+    let mut cmd = tokio::process::Command::new(shim_bin);
     cmd.arg("--sock")
         .arg(sock_path)
         .arg("--cols")
@@ -174,8 +174,8 @@ pub async fn spawn_shim(
         .arg("--")
         .args(command)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     // Isolate spawned PTY child from any inherited Kore/tmux parent env vars
     for k in ["TMUX", "TMUX_PANE", "KORE_PTY_SHIM"] {
@@ -185,25 +185,19 @@ pub async fn spawn_shim(
         cmd.env(k, v);
     }
 
-    // Detach into its own session so daemon exit/SIGKILL never touches the shim!
-    use std::os::unix::process::CommandExt;
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
+    // kore_pty_shim.c double-forks, binds & listens on sock_path, forks the PTY child,
+    // writes a 1-line JSON readiness handshake to stdout, and exits 0 cleanly!
+    let out = cmd.output().await.context("spawn kore-pty-shim")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!("kore-pty-shim failed ({}): {}", out.status, stderr.trim());
     }
-
-    let mut child = cmd.spawn().context("spawn kore-pty-shim")?;
-    // Poll until UDS is connectable (up to 5s)
-    for _ in 0..250 {
-        if let Ok(Some(st)) = child.try_wait() {
-            bail!("kore-pty-shim exited prematurely with {st}");
-        }
+    // Verify UDS is immediately connectable
+    for _ in 0..50 {
         if UnixStream::connect(sock_path).await.is_ok() {
             return Ok(());
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     bail!("timed out waiting for shim socket {}", sock_path.display())
 }
