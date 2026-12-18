@@ -1,0 +1,258 @@
+//! Raw C-ABI FFI bindings to official `libghostty-vt` (1.1.0+).
+//!
+//! Verified directly against `<ghostty/vt/*.h>` for 1.1.0.
+
+#![allow(dead_code, non_camel_case_types)]
+
+use std::ffi::{c_char, c_int, c_void};
+
+pub type GhosttyResult = c_int;
+
+pub const GHOSTTY_SUCCESS: GhosttyResult = 0;
+pub const GHOSTTY_OUT_OF_MEMORY: GhosttyResult = -1;
+pub const GHOSTTY_INVALID_VALUE: GhosttyResult = -2;
+pub const GHOSTTY_OUT_OF_SPACE: GhosttyResult = -3;
+pub const GHOSTTY_NO_VALUE: GhosttyResult = -4;
+
+#[repr(C)]
+pub struct GhosttyTerminalImpl {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub struct GhosttyFormatterImpl {
+    _opaque: [u8; 0],
+}
+
+pub type GhosttyTerminal = *mut GhosttyTerminalImpl;
+pub type GhosttyFormatter = *mut GhosttyFormatterImpl;
+pub type GhosttyAllocator = c_void;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GhosttyString {
+    pub ptr: *const u8,
+    pub len: usize,
+}
+
+impl Default for GhosttyString {
+    fn default() -> Self {
+        Self {
+            ptr: std::ptr::null(),
+            len: 0,
+        }
+    }
+}
+
+pub type GhosttyMode = u16;
+
+pub const fn ghostty_mode_new(value: u16, ansi: bool) -> GhosttyMode {
+    (value & 0x7FFF) | ((ansi as u16) << 15)
+}
+
+pub const MODE_CURSOR_KEYS: GhosttyMode = ghostty_mode_new(1, false);
+pub const MODE_WRAPAROUND: GhosttyMode = ghostty_mode_new(7, false);
+pub const MODE_CURSOR_VISIBLE: GhosttyMode = ghostty_mode_new(25, false);
+pub const MODE_MOUSE_EVENT_NORMAL: GhosttyMode = ghostty_mode_new(1000, false);
+pub const MODE_FOCUS_EVENT: GhosttyMode = ghostty_mode_new(1004, false);
+pub const MODE_MOUSE_FORMAT_SGR: GhosttyMode = ghostty_mode_new(1006, false);
+pub const MODE_BRACKETED_PASTE: GhosttyMode = ghostty_mode_new(2004, false);
+pub const MODE_SYNCHRONIZED_OUTPUT: GhosttyMode = ghostty_mode_new(2026, false);
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GhosttyTerminalModeConfig {
+    pub mode: GhosttyMode,
+    pub value: bool,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GhosttyPointCoordinate {
+    pub x: u16,
+    pub y: u32,
+}
+
+pub type GhosttyPointTag = c_int;
+pub const GHOSTTY_POINT_TAG_ACTIVE: GhosttyPointTag = 0;
+pub const GHOSTTY_POINT_TAG_VIEWPORT: GhosttyPointTag = 1;
+pub const GHOSTTY_POINT_TAG_SCREEN: GhosttyPointTag = 2;
+pub const GHOSTTY_POINT_TAG_HISTORY: GhosttyPointTag = 3;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union GhosttyPointValue {
+    pub coordinate: GhosttyPointCoordinate,
+    pub _padding: [u64; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GhosttyPoint {
+    pub tag: GhosttyPointTag,
+    pub value: GhosttyPointValue,
+}
+
+impl GhosttyPoint {
+    pub const fn new(tag: GhosttyPointTag, x: u16, y: u32) -> Self {
+        Self {
+            tag,
+            value: GhosttyPointValue {
+                coordinate: GhosttyPointCoordinate { x, y },
+            },
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GhosttyGridRef {
+    pub node: *mut c_void,
+    pub x: u16,
+    pub y: u16,
+}
+
+impl Default for GhosttyGridRef {
+    fn default() -> Self {
+        Self {
+            node: std::ptr::null_mut(),
+            x: 0,
+            y: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GhosttySelection {
+    pub start: GhosttyGridRef,
+    pub end: GhosttyGridRef,
+    pub rectangle: bool,
+}
+
+pub type GhosttyTerminalScreen = c_int;
+pub const GHOSTTY_TERMINAL_SCREEN_PRIMARY: GhosttyTerminalScreen = 0;
+pub const GHOSTTY_TERMINAL_SCREEN_ALTERNATE: GhosttyTerminalScreen = 1;
+
+pub type GhosttyTerminalOption = c_int;
+pub const GHOSTTY_TERMINAL_OPT_USERDATA: GhosttyTerminalOption = 1;
+pub const GHOSTTY_TERMINAL_OPT_WRITE_PTY: GhosttyTerminalOption = 2;
+pub const GHOSTTY_TERMINAL_OPT_TITLE_CHANGED: GhosttyTerminalOption = 6;
+pub const GHOSTTY_TERMINAL_OPT_TITLE: GhosttyTerminalOption = 10;
+pub const GHOSTTY_TERMINAL_OPT_PWD: GhosttyTerminalOption = 11;
+pub const GHOSTTY_TERMINAL_OPT_PWD_CHANGED: GhosttyTerminalOption = 26;
+pub const GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES: GhosttyTerminalOption = 28;
+pub const GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES: GhosttyTerminalOption = 29;
+pub const GHOSTTY_TERMINAL_OPT_MODE: GhosttyTerminalOption = 35;
+pub const GHOSTTY_TERMINAL_OPT_RESET: GhosttyTerminalOption = 44;
+
+pub type GhosttyTerminalData = c_int;
+pub const GHOSTTY_TERMINAL_DATA_COLS: GhosttyTerminalData = 1;
+pub const GHOSTTY_TERMINAL_DATA_ROWS: GhosttyTerminalData = 2;
+pub const GHOSTTY_TERMINAL_DATA_CURSOR_X: GhosttyTerminalData = 3;
+pub const GHOSTTY_TERMINAL_DATA_CURSOR_Y: GhosttyTerminalData = 4;
+pub const GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN: GhosttyTerminalData = 6;
+pub const GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE: GhosttyTerminalData = 7;
+pub const GHOSTTY_TERMINAL_DATA_KITTY_KEYBOARD_FLAGS: GhosttyTerminalData = 8;
+pub const GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING: GhosttyTerminalData = 11;
+pub const GHOSTTY_TERMINAL_DATA_TITLE: GhosttyTerminalData = 12;
+pub const GHOSTTY_TERMINAL_DATA_PWD: GhosttyTerminalData = 13;
+pub const GHOSTTY_TERMINAL_DATA_TOTAL_ROWS: GhosttyTerminalData = 14;
+pub const GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS: GhosttyTerminalData = 15;
+pub const GHOSTTY_TERMINAL_DATA_MODE: GhosttyTerminalData = 37;
+
+pub type GhosttyFormatterFormat = c_int;
+pub const GHOSTTY_FORMATTER_FORMAT_PLAIN: GhosttyFormatterFormat = 0;
+pub const GHOSTTY_FORMATTER_FORMAT_VT: GhosttyFormatterFormat = 1;
+pub const GHOSTTY_FORMATTER_FORMAT_HTML: GhosttyFormatterFormat = 2;
+
+pub type GhosttyFormatterOption = c_int;
+pub const GHOSTTY_FORMATTER_OPT_EMIT: GhosttyFormatterOption = 1;
+pub const GHOSTTY_FORMATTER_OPT_UNWRAP: GhosttyFormatterOption = 2;
+pub const GHOSTTY_FORMATTER_OPT_TRIM: GhosttyFormatterOption = 3;
+pub const GHOSTTY_FORMATTER_OPT_SELECTION: GhosttyFormatterOption = 4;
+pub const GHOSTTY_FORMATTER_OPT_EXTRAS: GhosttyFormatterOption = 5;
+
+pub type GhosttyFormatterExtras = u32;
+pub const GHOSTTY_FORMATTER_EXTRAS_NONE: GhosttyFormatterExtras = 0;
+
+pub type GhosttyTerminalWritePtyFn =
+    extern "C" fn(terminal: GhosttyTerminal, userdata: *mut c_void, data: *const u8, len: usize);
+pub type GhosttyTerminalTitleChangedFn =
+    extern "C" fn(terminal: GhosttyTerminal, userdata: *mut c_void);
+pub type GhosttyTerminalPwdChangedFn =
+    extern "C" fn(terminal: GhosttyTerminal, userdata: *mut c_void);
+pub type GhosttyTerminalResetFn = extern "C" fn(terminal: GhosttyTerminal, userdata: *mut c_void);
+
+extern "C" {
+    pub fn ghostty_version() -> *const c_char;
+    pub fn ghostty_free(allocator: *const GhosttyAllocator, ptr: *mut u8, len: usize);
+
+    pub fn ghostty_terminal_new(
+        allocator: *const GhosttyAllocator,
+        terminal: *mut GhosttyTerminal,
+        cols: u16,
+        rows: u16,
+    ) -> GhosttyResult;
+    pub fn ghostty_terminal_free(terminal: GhosttyTerminal);
+    pub fn ghostty_terminal_reset(terminal: GhosttyTerminal);
+    pub fn ghostty_terminal_resize(
+        terminal: GhosttyTerminal,
+        cols: u16,
+        rows: u16,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) -> GhosttyResult;
+    pub fn ghostty_terminal_set(
+        terminal: GhosttyTerminal,
+        option: GhosttyTerminalOption,
+        value: *const c_void,
+    ) -> GhosttyResult;
+    pub fn ghostty_terminal_get(
+        terminal: GhosttyTerminal,
+        data: GhosttyTerminalData,
+        out: *mut c_void,
+    ) -> GhosttyResult;
+    pub fn ghostty_terminal_vt_write(terminal: GhosttyTerminal, data: *const u8, len: usize);
+    pub fn ghostty_terminal_grid_ref(
+        terminal: GhosttyTerminal,
+        point: GhosttyPoint,
+        out_ref: *mut GhosttyGridRef,
+    ) -> GhosttyResult;
+
+    pub fn ghostty_formatter_terminal_new(
+        allocator: *const GhosttyAllocator,
+        formatter: *mut GhosttyFormatter,
+        terminal: GhosttyTerminal,
+    ) -> GhosttyResult;
+    pub fn ghostty_formatter_set(
+        formatter: GhosttyFormatter,
+        option: GhosttyFormatterOption,
+        value: *const c_void,
+    ) -> GhosttyResult;
+    pub fn ghostty_formatter_format_alloc(
+        formatter: GhosttyFormatter,
+        allocator: *const GhosttyAllocator,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> GhosttyResult;
+    pub fn ghostty_formatter_free(formatter: GhosttyFormatter);
+}
+
+#[cfg(test)]
+mod abi_tests {
+    use super::*;
+    use std::mem::size_of;
+
+    #[test]
+    fn frozen_64bit_struct_sizes_match_libghostty_headers() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(size_of::<GhosttyGridRef>(), 16);
+            assert_eq!(size_of::<GhosttySelection>(), 40);
+            assert_eq!(size_of::<GhosttyString>(), 16);
+            assert_eq!(size_of::<GhosttyTerminalModeConfig>(), 4);
+            assert_eq!(size_of::<GhosttyPoint>(), 24);
+        }
+    }
+}

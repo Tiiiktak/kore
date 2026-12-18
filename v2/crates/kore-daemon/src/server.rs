@@ -391,6 +391,7 @@ async fn health_handler(State(st): State<DaemonState>) -> impl IntoResponse {
     Json(serde_json::json!({
         "ok": true,
         "version": APP_VERSION,
+        "vt_engine": format!("libghostty-vt {}", kore_pty::vt_engine_version()),
         "host": st.host_info(),
     }))
 }

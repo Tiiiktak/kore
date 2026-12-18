@@ -3,8 +3,7 @@ name = "kore-vt"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+links = "ghostty-vt"
 
 [dependencies]
 kore-proto.workspace = true
-unicode-width.workspace = true
-vte.workspace = true

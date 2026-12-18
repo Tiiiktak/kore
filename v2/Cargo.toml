@@ -38,9 +38,7 @@ tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-unicode-width = "0.2"
 uuid = { version = "1", features = ["v4"] }
-vte = "0.13"
 
 kore-proto = { path = "crates/kore-proto" }
 kore-vt = { path = "crates/kore-vt" }

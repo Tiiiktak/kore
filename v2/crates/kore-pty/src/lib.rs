@@ -14,3 +14,8 @@ pub mod store;
 mod types;
 
 pub use manager::{BlockAttach, BlockEvent, CreateBlockOpts, PtyManager};
+
+/// Runtime version string of the statically linked `libghostty-vt` engine.
+pub fn vt_engine_version() -> &'static str {
+    kore_vt::libghostty_version()
+}
