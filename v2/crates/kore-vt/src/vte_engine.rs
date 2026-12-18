@@ -199,18 +199,19 @@ impl GridState {
         }
         let y = self.cy.min(self.rows.saturating_sub(1));
         let x = self.cx.min(self.cols.saturating_sub(1));
+        let cols = self.cols;
         let attr = self.attr;
         let g = self.grid_mut();
         if let Some(row) = g.get_mut(y) {
             // Clear overlapped wide-char partner if overwriting half of a wide glyph
             if row[x].width == 0 && x > 0 {
                 row[x - 1] = Cell::default();
-            } else if row[x].width == 2 && x + 1 < self.cols {
+            } else if row[x].width == 2 && x + 1 < cols {
                 row[x + 1] = Cell::default();
             }
             row[x] = Cell { ch: c, width: w as u8, attr };
-            if w == 2 && x + 1 < self.cols {
-                if row[x + 1].width == 2 && x + 2 < self.cols {
+            if w == 2 && x + 1 < cols {
+                if row[x + 1].width == 2 && x + 2 < cols {
                     row[x + 2] = Cell::default();
                 }
                 row[x + 1] = Cell { ch: ' ', width: 0, attr };
