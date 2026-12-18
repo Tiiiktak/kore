@@ -579,20 +579,14 @@ impl Perform for GridState {
                 self.cy = 0;
                 self.pending_wrap = false;
             }
-            'c' if intermediates.is_empty() => {
-                if self.replies.len() < 16 {
-                    self.replies.push(b"\x1b[?62;22c".to_vec());
-                }
+            'c' if intermediates.is_empty() && self.replies.len() < 16 => {
+                self.replies.push(b"\x1b[?62;22c".to_vec());
             }
-            'n' if intermediates.is_empty() => {
-                if self.replies.len() < 16 {
-                    match p0(0) {
-                        5 => self.replies.push(b"\x1b[0n".to_vec()),
-                        6 => self.replies.push(format!("\x1b[{};{}R", self.cy + 1, self.cx + 1).into_bytes()),
-                        _ => {}
-                    }
-                }
-            }
+            'n' if intermediates.is_empty() && self.replies.len() < 16 => match p0(0) {
+                5 => self.replies.push(b"\x1b[0n".to_vec()),
+                6 => self.replies.push(format!("\x1b[{};{}R", self.cy + 1, self.cx + 1).into_bytes()),
+                _ => {}
+            },
             _ => {}
         }
     }
