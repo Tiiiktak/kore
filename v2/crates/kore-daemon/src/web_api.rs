@@ -140,7 +140,7 @@ fn check_auth(
     }
 }
 
-fn remote_peer_for<'a>(st: &'a DaemonState, node_ip: Option<&str>) -> Option<PeerEntry> {
+fn remote_peer_for(st: &DaemonState, node_ip: Option<&str>) -> Option<PeerEntry> {
     let nip = node_ip?.trim();
     if nip.is_empty() || nip == st.self_ip {
         return None;

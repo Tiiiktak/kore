@@ -198,6 +198,7 @@ impl WebSubEntry {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_local_pump(
     st: &DaemonState,
     id: String,

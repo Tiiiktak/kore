@@ -787,27 +787,23 @@ impl Perform for GridState {
         let Some(first) = params.first() else { return };
         let cmd = std::str::from_utf8(first).unwrap_or("");
         match cmd {
-            "0" | "2" => {
-                if params.len() > 1 {
-                    let joined: String = params[1..]
-                        .iter()
-                        .filter_map(|p| std::str::from_utf8(p).ok())
-                        .collect::<Vec<_>>()
-                        .join(";");
-                    self.title = joined.chars().take(200).collect();
-                }
+            "0" | "2" if params.len() > 1 => {
+                let joined: String = params[1..]
+                    .iter()
+                    .filter_map(|p| std::str::from_utf8(p).ok())
+                    .collect::<Vec<_>>()
+                    .join(";");
+                self.title = joined.chars().take(200).collect();
             }
-            "7" => {
-                if params.len() > 1 {
-                    let joined: String = params[1..]
-                        .iter()
-                        .filter_map(|p| std::str::from_utf8(p).ok())
-                        .collect::<Vec<_>>()
-                        .join(";");
-                    if let Some(rest) = joined.strip_prefix("file://") {
-                        if let Some(idx) = rest.find('/') {
-                            self.cwd = pct_decode_osc7(&rest[idx..]).chars().take(400).collect();
-                        }
+            "7" if params.len() > 1 => {
+                let joined: String = params[1..]
+                    .iter()
+                    .filter_map(|p| std::str::from_utf8(p).ok())
+                    .collect::<Vec<_>>()
+                    .join(";");
+                if let Some(rest) = joined.strip_prefix("file://") {
+                    if let Some(idx) = rest.find('/') {
+                        self.cwd = pct_decode_osc7(&rest[idx..]).chars().take(400).collect();
                     }
                 }
             }
@@ -817,10 +813,7 @@ impl Perform for GridState {
 }
 
 fn repair_wide_at(row: &mut [Cell], idx: usize) {
-    if idx < row.len() && row[idx].width == 0 && idx > 0 {
-        row[idx - 1] = Cell::default();
-        row[idx] = Cell::default();
-    } else if idx > 0 && idx <= row.len() && row[idx - 1].width == 2 && idx < row.len() {
+    if idx > 0 && idx < row.len() && (row[idx].width == 0 || row[idx - 1].width == 2) {
         row[idx - 1] = Cell::default();
         row[idx] = Cell::default();
     }
