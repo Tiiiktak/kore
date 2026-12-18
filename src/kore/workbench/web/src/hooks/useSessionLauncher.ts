@@ -144,6 +144,20 @@ export async function waitForJob(jobId?: string, maxPolls = 168): Promise<StartJ
   return { ok: false, error: '启动超时（仍在运行中），请稍后刷新查看或检查日志' }
 }
 
+// Module-level synchronous launch mutex & short auto-launch dedup guard so double-clicks,
+// Enter+click form bounce, or concurrent hook instances NEVER spawn duplicate terminals!
+let globalLaunchInFlight = false
+let lastAutoLaunchAt = 0
+let lastAutoLaunchKey = ''
+const AUTO_LAUNCH_DEDUP_MS = 650
+
+function mintRequestId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  return `req-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+}
+
 export function useSessionLauncher() {
   const { roster } = useRosterCtx()
   const [busy, setBusy] = useState(false)
@@ -185,7 +199,7 @@ export function useSessionLauncher() {
 
   const launch = useCallback(
     async (opts: LaunchSessionOpts = {}): Promise<LaunchSessionResult> => {
-      if (busy) return { ok: false, error: '正在启动中' }
+      if (busy || globalLaunchInFlight) return { ok: false, error: '正在启动中' }
       const target = resolveTarget(opts)
       const provider = (opts.provider || 'shell').trim() || 'shell'
       const profiles = getAgentProfiles()
@@ -208,6 +222,12 @@ export function useSessionLauncher() {
       const wantEphemeral = runtime === 'native-pty' && opts.ephemeral === true
       const customName = (opts.name || '').trim()
 
+      const dedupKey = `${target.nodeIp}|${target.cwd}|${provider}|${runtime}|${wantEphemeral}`
+      const nowMs = Date.now()
+      if (!customName && dedupKey === lastAutoLaunchKey && nowMs - lastAutoLaunchAt < AUTO_LAUNCH_DEDUP_MS) {
+        return { ok: false, error: '请勿重复点击' }
+      }
+
       if (!target.nodeIp) {
         toast.error('暂无可用机器', { description: '请先添加或连接至少一台机器' })
         return { ok: false, error: '暂无可用机器' }
@@ -222,7 +242,9 @@ export function useSessionLauncher() {
         }
       }
 
+      globalLaunchInFlight = true
       setBusy(true)
+      const clientRequestId = mintRequestId()
       try {
         const sendStart = async (cwd: string, name: string) => {
           const payload: Record<string, unknown> = {
@@ -233,6 +255,7 @@ export function useSessionLauncher() {
             provider,
             runtime,
             view,
+            client_request_id: clientRequestId,
           }
           if (runtime === 'native-pty') {
             payload.ephemeral = wantEphemeral
@@ -387,6 +410,10 @@ export function useSessionLauncher() {
         void clientRuntime.refresh(true)
         setTimeout(() => void clientRuntime.refresh(true), 400)
         setTimeout(() => void clientRuntime.refresh(true), 1200)
+        if (!customName) {
+          lastAutoLaunchAt = Date.now()
+          lastAutoLaunchKey = dedupKey
+        }
         return {
           ok: true,
           node_ip: resolvedNodeIp,
@@ -400,6 +427,7 @@ export function useSessionLauncher() {
         toast.error('新建会话失败', { description: message })
         return { ok: false, error: message }
       } finally {
+        globalLaunchInFlight = false
         setBusy(false)
       }
     },

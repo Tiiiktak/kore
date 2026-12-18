@@ -720,6 +720,18 @@ async fn api_start(
         st.notify_roster();
         return resp;
     }
+    let req_id = body["client_request_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    if let Some(ref rid) = req_id {
+        let mut cache = st.recent_starts.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|_, (ts, _)| ts.elapsed() < std::time::Duration::from_secs(15));
+        if let Some((_, cached_resp)) = cache.get(rid) {
+            return (StatusCode::OK, Json(cached_resp.clone()));
+        }
+    }
     let command = match build_command_for_provider(&body) {
         Ok(c) => c,
         Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": msg }))),
@@ -750,21 +762,31 @@ async fn api_start(
         .await
     {
         Ok(blk) => {
+            tracing::info!(
+                block_id = %blk.id,
+                name = %blk.name,
+                cwd = %blk.cwd,
+                ephemeral = blk.ephemeral,
+                req_id = req_id.as_deref().unwrap_or(""),
+                "api_start created block"
+            );
             st.notify_roster();
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "ok": true,
-                    "state": "done",
-                    "name": blk.name,
-                    "session": blk.name,
-                    "node_ip": st.self_ip,
-                    "cwd": blk.cwd,
-                    "runtime": "native-pty",
-                    "ephemeral": blk.ephemeral,
-                    "entity_id": blk.id,
-                })),
-            )
+            let resp_val = json!({
+                "ok": true,
+                "state": "done",
+                "name": blk.name,
+                "session": blk.name,
+                "node_ip": st.self_ip,
+                "cwd": blk.cwd,
+                "runtime": "native-pty",
+                "ephemeral": blk.ephemeral,
+                "entity_id": blk.id,
+            });
+            if let Some(rid) = req_id {
+                let mut cache = st.recent_starts.lock().unwrap_or_else(|e| e.into_inner());
+                cache.insert(rid, (std::time::Instant::now(), resp_val.clone()));
+            }
+            (StatusCode::OK, Json(resp_val))
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,

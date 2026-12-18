@@ -607,8 +607,16 @@ impl PtyManager {
 
     /// Snapshot live blocks without holding `self.blocks` lock across `/proc` or `.jsonl` I/O!
     pub fn list_blocks(&self) -> Vec<BlockInfo> {
+        struct ProbeTarget {
+            id: String,
+            pid: u32,
+            fg_pgid: u32,
+            is_busy: bool,
+            cached: Option<(String, String)>,
+        }
+
         let now_inst = Instant::now();
-        let probe_targets: Vec<(String, u32, u32, bool, Option<(String, String)>)> = {
+        let probe_targets: Vec<ProbeTarget> = {
             let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
             map.values()
                 .filter_map(|blk| {
@@ -627,7 +635,13 @@ impl PtyManager {
                             None
                         }
                     });
-                    Some((blk.info.id.clone(), pid, blk.fg_pgid, is_busy, cached))
+                    Some(ProbeTarget {
+                        id: blk.info.id.clone(),
+                        pid,
+                        fg_pgid: blk.fg_pgid,
+                        is_busy,
+                        cached,
+                    })
                 })
                 .collect()
         };
@@ -635,10 +649,10 @@ impl PtyManager {
         // Run all /proc + transcript probes OUTSIDE the mutex!
         let probes: Vec<_> = probe_targets
             .into_iter()
-            .map(|(id, pid, fg, busy, cached)| {
-                let c_ref = cached.as_ref().map(|(p, fp)| (p.as_str(), fp.as_str()));
-                let res = probe_live_process(pid, fg, busy, c_ref);
-                (id, res)
+            .map(|t| {
+                let c_ref = t.cached.as_ref().map(|(p, fp)| (p.as_str(), fp.as_str()));
+                let res = probe_live_process(t.pid, t.fg_pgid, t.is_busy, c_ref);
+                (t.id, res)
             })
             .collect();
 

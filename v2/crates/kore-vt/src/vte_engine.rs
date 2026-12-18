@@ -846,6 +846,11 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+fn row_is_blank(row: &[Cell]) -> bool {
+    row.iter()
+        .all(|c| c.width == 0 || (c.ch == ' ' && c.attr == Attr::default()))
+}
+
 fn serialize_row_plain(row: &[Cell]) -> String {
     let mut s = String::with_capacity(row.len());
     for c in row {
@@ -968,8 +973,21 @@ impl VtEngine for RustVtEngine {
     }
 
     fn viewport_snapshot(&self, seq: u64, include_scrollback: bool) -> ViewportSnapshot {
-        let mut vp = String::with_capacity(self.state.rows * 64);
-        for (i, row) in self.state.grid().iter().enumerate() {
+        let grid = self.state.grid();
+        // Trim trailing blank rows below the last non-blank row (and cursor row on primary screen)
+        // so fresh terminals NEVER emit dozens of spurious `\r\n` blank lines!
+        let last_non_blank = grid.iter().rposition(|r| !row_is_blank(r));
+        let emit_count = if self.state.in_alt {
+            last_non_blank.map(|idx| idx + 1).unwrap_or(0)
+        } else {
+            match last_non_blank {
+                Some(idx) => idx.max(self.state.cy).min(grid.len().saturating_sub(1)) + 1,
+                None if self.state.cy > 0 => self.state.cy.min(grid.len().saturating_sub(1)) + 1,
+                None => 0,
+            }
+        };
+        let mut vp = String::with_capacity(emit_count * 64);
+        for (i, row) in grid.iter().take(emit_count).enumerate() {
             if i > 0 {
                 vp.push_str("\r\n");
             }
@@ -1019,9 +1037,15 @@ impl VtEngine for RustVtEngine {
     fn plain_text_tail(&self, lines: usize, screen_only: bool) -> String {
         let keep = lines.max(1);
         let grid = self.state.grid();
-        let mut out = Vec::with_capacity(keep.min(grid.len() + self.state.scrollback.len()));
+        let grid_end = if !self.state.in_alt {
+            grid.iter().rposition(|r| !row_is_blank(r)).map(|i| i + 1).unwrap_or(0)
+        } else {
+            grid.len()
+        };
+        let used_grid = &grid[..grid_end];
+        let mut out = Vec::with_capacity(keep.min(used_grid.len() + self.state.scrollback.len()));
         if !screen_only && !self.state.in_alt {
-            let need_sb = keep.saturating_sub(grid.len());
+            let need_sb = keep.saturating_sub(used_grid.len());
             if need_sb > 0 {
                 let sb_start = self.state.scrollback.len().saturating_sub(need_sb);
                 for r in self.state.scrollback.range(sb_start..) {
@@ -1029,7 +1053,7 @@ impl VtEngine for RustVtEngine {
                 }
             }
         }
-        for r in grid {
+        for r in used_grid {
             out.push(serialize_row_plain(r));
         }
         let start = out.len().saturating_sub(keep);
@@ -1039,9 +1063,15 @@ impl VtEngine for RustVtEngine {
     fn ansi_text_tail(&self, lines: usize, screen_only: bool) -> String {
         let keep = lines.max(1);
         let grid = self.state.grid();
-        let mut out = Vec::with_capacity(keep.min(grid.len() + self.state.scrollback.len()));
+        let grid_end = if !self.state.in_alt {
+            grid.iter().rposition(|r| !row_is_blank(r)).map(|i| i + 1).unwrap_or(0)
+        } else {
+            grid.len()
+        };
+        let used_grid = &grid[..grid_end];
+        let mut out = Vec::with_capacity(keep.min(used_grid.len() + self.state.scrollback.len()));
         if !screen_only && !self.state.in_alt {
-            let need_sb = keep.saturating_sub(grid.len());
+            let need_sb = keep.saturating_sub(used_grid.len());
             if need_sb > 0 {
                 let sb_start = self.state.scrollback.len().saturating_sub(need_sb);
                 for r in self.state.scrollback.range(sb_start..) {
@@ -1049,7 +1079,7 @@ impl VtEngine for RustVtEngine {
                 }
             }
         }
-        for r in grid {
+        for r in used_grid {
             out.push(serialize_row_ansi(r));
         }
         let start = out.len().saturating_sub(keep);
@@ -1141,5 +1171,24 @@ mod tests {
         assert_eq!(vt.mode_bits() & mode_bits::ALT_SCREEN, 0);
         assert_eq!(vt.cursor(), saved);
         assert!(vt.plain_text_tail(10, true).contains("primary-line"));
+    }
+
+    #[test]
+    fn fresh_viewport_has_no_trailing_blank_lines() {
+        let mut vt = RustVtEngine::new(PaneSize::clamped(120, 36, 960, 576), 2000);
+        // Brand-new blank terminal: 0 lines, 0 CRLFs
+        let empty = vt.viewport_snapshot(0, false);
+        assert!(empty.viewport_ansi.is_empty());
+        assert_eq!(empty.cursor.x, 0);
+        assert_eq!(empty.cursor.y, 0);
+
+        // Single prompt line at row 0: ZERO trailing `\r\n`s!
+        vt.feed(b"root@kore-host ~ $ ");
+        let vp = vt.viewport_snapshot(1, false);
+        assert_eq!(vp.viewport_ansi, "root@kore-host ~ $");
+        assert!(!vp.viewport_ansi.contains("\r\n"));
+        assert_eq!(vp.cursor.x, 19);
+        assert_eq!(vp.cursor.y, 0);
+        assert_eq!(vt.plain_text_tail(6, true), "root@kore-host ~ $");
     }
 }

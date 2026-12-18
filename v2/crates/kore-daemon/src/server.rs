@@ -1,8 +1,9 @@
 //! Axum HTTP + WebSocket v2 / Workbench WS v3 daemon server & REST endpoints.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -67,6 +68,9 @@ pub struct DaemonState {
     pub store: WorkbenchStore,
     pub cluster: ClusterRegistry,
     pub roster_tx: broadcast::Sender<()>,
+    /// Short-lived idempotency cache (`client_request_id` -> `(created_at, response_json)`)
+    /// preventing duplicate block spawns on double-click or network retry.
+    pub recent_starts: Arc<Mutex<HashMap<String, (Instant, serde_json::Value)>>>,
 }
 
 impl DaemonState {
@@ -100,6 +104,7 @@ impl DaemonState {
             store,
             cluster,
             roster_tx,
+            recent_starts: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 

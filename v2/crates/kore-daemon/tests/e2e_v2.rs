@@ -645,17 +645,19 @@ async fn e2e_multi_host_cluster_federation_and_security() {
         .unwrap();
     assert_eq!(reg["ok"], true);
 
-    // 2. Create a remote terminal on Peer (127.0.0.2) THROUGH Hub!
+    // 2. Create a remote terminal on Peer (127.0.0.2) THROUGH Hub (and verify idempotency)!
+    let start_body = serde_json::json!({
+        "node_ip": "127.0.0.2",
+        "name": "",
+        "cwd": "/tmp",
+        "provider": "shell",
+        "runtime": "native-pty",
+        "client_request_id": "idem-remote-001"
+    });
     let created: serde_json::Value = http
         .post(format!("{hub_base}/api/kore/start"))
         .bearer_auth(token)
-        .json(&serde_json::json!({
-            "node_ip": "127.0.0.2",
-            "name": "remote-shell",
-            "cwd": "/tmp",
-            "provider": "shell",
-            "runtime": "native-pty"
-        }))
+        .json(&start_body)
         .send()
         .await
         .unwrap()
@@ -667,8 +669,25 @@ async fn e2e_multi_host_cluster_federation_and_security() {
     assert_eq!(created["ok"], true);
     assert_eq!(created["node_ip"], "127.0.0.2");
     let remote_name = created["name"].as_str().unwrap().to_string();
+    let remote_entity = created["entity_id"].as_str().unwrap().to_string();
 
-    // 3. Hub roster aggregates BOTH nodes and the remote session!
+    // Re-sending identical client_request_id MUST return the exact same block (no duplicate spawn!)
+    let created_dup: serde_json::Value = http
+        .post(format!("{hub_base}/api/kore/start"))
+        .bearer_auth(token)
+        .json(&start_body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created_dup["name"], remote_name);
+    assert_eq!(created_dup["entity_id"], remote_entity);
+
+    // 3. Hub roster aggregates BOTH nodes and EXACTLY 1 remote session!
     let roster: serde_json::Value = http
         .get(format!("{hub_base}/api/kore/roster"))
         .bearer_auth(token)
@@ -679,6 +698,16 @@ async fn e2e_multi_host_cluster_federation_and_security() {
         .await
         .unwrap();
     assert_eq!(roster["nodes"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        roster["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["node_ip"] == "127.0.0.2")
+            .count(),
+        1,
+        "idempotent start must never create 2 identical terminals"
+    );
     assert!(roster["sessions"]
         .as_array()
         .unwrap()
@@ -717,6 +746,12 @@ async fn e2e_multi_host_cluster_federation_and_security() {
         {
             if raw.len() >= 12 && raw[0] == 1 && raw[1] == 0x02 && u16::from_be_bytes([raw[2], raw[3]]) == 5 {
                 assert!(raw[12..].starts_with(b"GHOSTSNP\x01\x00"));
+                // Fresh terminal snapshot must NOT contain 35 trailing blank CRLF lines!
+                let snap_str = String::from_utf8_lossy(&raw[12..]);
+                assert!(
+                    !snap_str.contains("\r\n\r\n\r\n\r\n"),
+                    "fresh terminal GHOSTSNP contained spurious trailing blank lines: {snap_str:?}"
+                );
                 break;
             }
         }
