@@ -202,7 +202,10 @@ pub async fn cmd_api(
     data: Option<&str>,
 ) -> Result<()> {
     let body: Option<Value> = match data {
-        Some(raw) => Some(serde_json::from_str(raw).context("parse --data JSON")?),
+        Some(raw) => Some(
+            serde_json::from_str(raw)
+                .map_err(|e| crate::exit::CliExitError::usage(format!("invalid --data JSON: {e}")))?,
+        ),
         None => None,
     };
     let resp = client.api(method, path, body.as_ref()).await?;
@@ -305,7 +308,7 @@ pub fn cmd_hosts_add(
 
 pub fn cmd_hosts_rm(cfg: &mut HostsConfig, alias: &str, json_out: bool) -> Result<()> {
     if !cfg.remove(alias) {
-        return Err(anyhow!("host alias '{alias}' not found"));
+        return Err(crate::exit::CliExitError::not_found(format!("host alias '{alias}' not found")).into());
     }
     cfg.save_default()?;
     if json_out {
@@ -338,8 +341,12 @@ pub async fn cmd_whoami(
     resolved: &ResolvedTarget,
     json_out: bool,
 ) -> Result<()> {
-    let env_block = std::env::var("KORE_BLOCK").ok();
-    let env_host = std::env::var("KORE_HOST").ok();
+    let env_block = crate::hosts::effective_kore_block(resolved.explicit_server);
+    let env_host = if resolved.explicit_server {
+        None
+    } else {
+        std::env::var("KORE_HOST").ok().filter(|s| !s.trim().is_empty())
+    };
     let host = client.host_info().await.ok();
     let out = json!({
         "server": resolved.server,

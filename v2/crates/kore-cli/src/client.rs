@@ -9,6 +9,39 @@ use tokio::net::UnixStream;
 
 const REQ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Typed HTTP error preserving status code for 5-level CLI exit code classification.
+#[derive(Debug)]
+pub struct HttpStatusError {
+    pub status: u16,
+    pub method: String,
+    pub path: String,
+    pub message: String,
+}
+
+impl HttpStatusError {
+    pub fn new(
+        status: u16,
+        method: impl Into<String>,
+        path: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            status,
+            method: method.into(),
+            path: path.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for HttpStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP {} {} {}: {}", self.status, self.method, self.path, self.message)
+    }
+}
+
+impl std::error::Error for HttpStatusError {}
+
 #[derive(Clone)]
 pub struct KoreClient {
     pub base_url: String,
@@ -68,7 +101,7 @@ impl KoreClient {
                 .as_str()
                 .or_else(|| parsed["raw"].as_str())
                 .unwrap_or("request failed");
-            return Err(anyhow!("HTTP {status} {method} {norm_path}: {msg}"));
+            return Err(HttpStatusError::new(status, method, norm_path, msg).into());
         }
         if parsed.get("ok") == Some(&Value::Bool(false)) {
             let msg = parsed["error"].as_str().unwrap_or("request returned ok=false");
@@ -140,7 +173,19 @@ impl KoreClient {
     }
 
     pub async fn kill_block(&self, name: &str, node_ip: Option<&str>) -> Result<Value> {
+        self.kill_block_opts(name, node_ip, false).await
+    }
+
+    pub async fn kill_block_opts(
+        &self,
+        name: &str,
+        node_ip: Option<&str>,
+        skip_undo: bool,
+    ) -> Result<Value> {
         let mut body = json!({ "name": name });
+        if skip_undo {
+            body["skip_undo"] = json!(true);
+        }
         if let Some(n) = self.effective_node(node_ip) {
             body["node_ip"] = json!(n);
         }

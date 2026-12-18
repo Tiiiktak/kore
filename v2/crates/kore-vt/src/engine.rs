@@ -166,6 +166,41 @@ impl GhosttyVtEngine {
         let rc = unsafe { ghostty_terminal_get(self.raw, key, (&mut val as *mut bool).cast()) };
         rc == GHOSTTY_SUCCESS && val
     }
+
+    /// Query `libghostty-vt` memory accounting (without decompressing scrollback pages).
+    pub fn memory_usage(&self) -> Option<GhosttyTerminalMemoryUsage> {
+        let mut usage = GhosttyTerminalMemoryUsage {
+            size: std::mem::size_of::<GhosttyTerminalMemoryUsage>(),
+            ..Default::default()
+        };
+        let rc = unsafe {
+            ghostty_terminal_get(
+                self.raw,
+                GHOSTTY_TERMINAL_DATA_MEMORY_USAGE,
+                (&mut usage as *mut GhosttyTerminalMemoryUsage).cast(),
+            )
+        };
+        if rc == GHOSTTY_SUCCESS { Some(usage) } else { None }
+    }
+
+    /// Run one bounded or full scrollback compression pass (`libghostty-vt` opportunistic page compression).
+    pub fn compress_scrollback(&mut self, full: bool) -> GhosttyTerminalCompressionResult {
+        let mode = if full {
+            GHOSTTY_TERMINAL_COMPRESSION_MODE_FULL
+        } else {
+            GHOSTTY_TERMINAL_COMPRESSION_MODE_INCREMENTAL
+        };
+        let mut res: GhosttyTerminalCompressionResult = GHOSTTY_TERMINAL_COMPRESSION_RESULT_UNSUPPORTED;
+        unsafe {
+            let _ = ghostty_terminal_compress(self.raw, mode, &mut res);
+        }
+        res
+    }
+
+    /// Borrow the underlying raw `GhosttyTerminal` handle (read-only FFI / diagnostics).
+    pub fn raw_handle(&self) -> GhosttyTerminal {
+        self.raw
+    }
 }
 
 impl Drop for GhosttyVtEngine {

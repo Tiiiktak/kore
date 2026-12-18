@@ -32,6 +32,19 @@ pub struct ResolvedTarget {
     pub token: String,
     pub node_ip: Option<String>,
     pub source: String,
+    /// True when `-S/--server` was explicitly passed (clears inherited local `KORE_BLOCK`).
+    pub explicit_server: bool,
+}
+
+/// Return inherited `KORE_BLOCK` only when NOT explicitly overriding target server via `-S`.
+pub fn effective_kore_block(explicit_server: bool) -> Option<String> {
+    if explicit_server {
+        return None;
+    }
+    std::env::var("KORE_BLOCK")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 pub fn hosts_config_path() -> PathBuf {
@@ -204,34 +217,37 @@ pub fn resolve_target_with(
     let tok_override = non_empty(explicit_token);
     let node_override = non_empty(explicit_node);
 
-    let resolve_entry = |entry: &HostEntry, source: String| ResolvedTarget {
+    let resolve_entry = |entry: &HostEntry, source: String, explicit: bool| ResolvedTarget {
         server: entry.url.trim_end_matches('/').to_string(),
         token: tok_override.clone().unwrap_or_else(|| entry.token.clone()),
         node_ip: node_override.clone().or_else(|| non_empty(Some(&entry.node_ip))),
         source,
+        explicit_server: explicit,
     };
 
     if let Some(raw) = non_empty(explicit_server) {
         if let Some(entry) = cfg.find(&raw) {
-            return resolve_entry(entry, format!("alias:{}", entry.alias));
+            return resolve_entry(entry, format!("alias:{}", entry.alias), true);
         }
         return ResolvedTarget {
             server: raw.trim_end_matches('/').to_string(),
             token: tok_override.unwrap_or_default(),
             node_ip: node_override,
             source: "flag:-S".into(),
+            explicit_server: true,
         };
     }
 
     if let Some(raw) = non_empty(env_server) {
         if let Some(entry) = cfg.find(&raw) {
-            return resolve_entry(entry, format!("env:alias:{}", entry.alias));
+            return resolve_entry(entry, format!("env:alias:{}", entry.alias), false);
         }
         return ResolvedTarget {
             server: raw.trim_end_matches('/').to_string(),
             token: tok_override.unwrap_or_default(),
             node_ip: node_override,
             source: "env:KORE_SERVER".into(),
+            explicit_server: false,
         };
     }
 
@@ -241,11 +257,12 @@ pub fn resolve_target_with(
             token: tok_override.unwrap_or_default(),
             node_ip: node_override,
             source: "uds:auto".into(),
+            explicit_server: false,
         };
     }
 
     if let Some(entry) = cfg.default_host() {
-        return resolve_entry(entry, format!("default:{}", entry.alias));
+        return resolve_entry(entry, format!("default:{}", entry.alias), false);
     }
 
     ResolvedTarget {
@@ -253,6 +270,7 @@ pub fn resolve_target_with(
         token: tok_override.unwrap_or_default(),
         node_ip: node_override,
         source: "fallback".into(),
+        explicit_server: false,
     }
 }
 

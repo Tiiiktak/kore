@@ -283,11 +283,19 @@ pub async fn serve(cfg: DaemonConfig) -> Result<()> {
     }
 
     let cp_pty = Arc::clone(&pty);
+    let cp_state = state.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(30));
         loop {
             tick.tick().await;
             cp_pty.flush_checkpoints();
+            let reaped = cp_pty.sweep_exited_ephemeral(15);
+            if !reaped.is_empty() {
+                for bid in reaped {
+                    cp_state.layout_remove_leaf(&bid);
+                }
+                cp_state.notify_roster();
+            }
         }
     });
 

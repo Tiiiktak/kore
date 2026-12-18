@@ -250,6 +250,29 @@ impl PtyManager {
             }
         }
     }
+
+    /// Reap exited ephemeral blocks past `grace_secs` so aborted `run --wait` commands never leak.
+    pub fn sweep_exited_ephemeral(&self, grace_secs: u64) -> Vec<String> {
+        let now = unix_now();
+        let stale: Vec<String> = {
+            let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+            map.values()
+                .filter(|b| {
+                    b.info.ephemeral
+                        && b.info.status == BlockStatus::Exited
+                        && now.saturating_sub(b.info.updated_at) >= grace_secs
+                })
+                .map(|b| b.info.id.clone())
+                .collect()
+        };
+        let mut reaped = Vec::new();
+        for id in stale {
+            if self.kill_block(&id).is_ok() {
+                reaped.push(id);
+            }
+        }
+        reaped
+    }
 }
 
 #[cfg(test)]

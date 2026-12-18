@@ -230,19 +230,24 @@ async fn api_kill_block(
     let Some(bid) = st.pty.resolve_block_id(name) else {
         return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": format!("block not found: {name}") })));
     };
+    let skip_undo = body["skip_undo"].as_bool().unwrap_or(false);
     let now = unix_now();
-    let undo_rec = st.pty.get_block(&bid).map(|blk| UndoCloseRecord {
-        undo_id: format!("undo_{}", &Uuid::new_v4().simple().to_string()[..10]),
-        node_ip: st.self_ip.clone(),
-        name: blk.name.clone(),
-        entity_id: blk.id.clone(),
-        label: blk.title.clone(),
-        provider: blk.agent.as_ref().map(|a| a.provider.clone()).unwrap_or_else(|| "shell".into()),
-        cwd: blk.cwd.clone(),
-        closed_at: now,
-        expires_at: now + 60,
-        undoable_for_secs: 60,
-    });
+    let undo_rec = if skip_undo {
+        None
+    } else {
+        st.pty.get_block(&bid).filter(|blk| !blk.ephemeral).map(|blk| UndoCloseRecord {
+            undo_id: format!("undo_{}", &Uuid::new_v4().simple().to_string()[..10]),
+            node_ip: st.self_ip.clone(),
+            name: blk.name.clone(),
+            entity_id: blk.id.clone(),
+            label: blk.title.clone(),
+            provider: blk.agent.as_ref().map(|a| a.provider.clone()).unwrap_or_else(|| "shell".into()),
+            cwd: blk.cwd.clone(),
+            closed_at: now,
+            expires_at: now + 60,
+            undoable_for_secs: 60,
+        })
+    };
     match st.pty.kill_block(&bid) {
         Ok(()) => {
             st.layout_remove_leaf(&bid);

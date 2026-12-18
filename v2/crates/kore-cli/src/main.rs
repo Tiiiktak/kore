@@ -2,6 +2,7 @@
 
 mod client;
 mod commands;
+mod exit;
 mod hooks;
 mod hosts;
 mod layout_cmds;
@@ -84,12 +85,14 @@ enum Command {
     Ls {
         #[arg(long)] node: Option<String>,
     },
-    /// Spawn a block running a command (--wait streams output and returns exit code)
+    /// Spawn a block running a command (--wait streams output, auto-removes temp block unless --keep, and returns exit code)
     Run {
         #[arg(short = 'd', long)] cwd: Option<String>,
         #[arg(short, long)] name: Option<String>,
         #[arg(long)] node: Option<String>,
         #[arg(short, long)] wait: bool,
+        /// Keep the terminal block after `run --wait` finishes instead of auto-removing it
+        #[arg(long)] keep: bool,
         #[arg(long)] ephemeral: bool,
         #[arg(trailing_var_arg = true, required = true, allow_hyphen_values = true)]
         command: Vec<String>,
@@ -158,8 +161,11 @@ enum Command {
     Hosts { #[command(subcommand)] action: Option<HostsAction> },
     /// Show resolved server, Kore environment variables, and target host info
     Whoami,
-    /// Show, inspect, or install agent skill guides and SessionStart hooks
+    /// Show, inspect, setup, or remove agent skill stubs and SessionStart hooks
     Skill { #[command(subcommand)] action: Option<SkillAction> },
+    /// Internal entrypoints invoked by skill stubs and SessionStart hooks
+    #[command(name = "__internal", hide = true)]
+    Internal { #[command(subcommand)] action: InternalAction },
 }
 
 #[derive(Subcommand)]
@@ -209,13 +215,36 @@ enum HostsAction {
 enum SkillAction {
     /// Print the complete Kore v2 CLI skill guide
     Show,
-    /// Check SKILL.md and SessionStart hook status across Claude, Codex, and Gemini
+    /// Check SKILL.md stubs and SessionStart hooks across supported agents
     Status,
-    /// Atomically install SKILL.md and merge SessionStart hooks without clobbering user hooks
-    Install,
-    /// Internal SessionStart hook entrypoint (emits Kore context when KORE_BLOCK is set)
+    /// Atomically install v2 SKILL.md stubs and merge SessionStart hooks without clobbering user hooks
+    #[command(alias = "install")]
+    Setup {
+        /// Overwrite foreign SKILL.md files not installed by Kore
+        #[arg(long)]
+        force: bool,
+    },
+    /// Remove Kore-owned SKILL.md stubs and SessionStart hooks (preserves user hooks)
+    Remove {
+        /// Also remove foreign SKILL.md files
+        #[arg(long)]
+        force: bool,
+    },
+    /// Legacy alias for `kore __internal session-start`
     #[command(name = "hook-env", hide = true)]
     HookEnv,
+}
+
+#[derive(Subcommand)]
+enum InternalAction {
+    /// Emit the live Kore CLI guide for the installed binary version
+    Skill,
+    /// Emit concise SessionStart context when inside a Kore terminal (silent otherwise)
+    #[command(name = "session-start")]
+    SessionStart {
+        #[arg(long)]
+        agent: Option<String>,
+    },
 }
 
 fn default_hostname() -> String {
@@ -279,7 +308,14 @@ fn make_client(
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() {
+    if let Err(err) = run_main().await {
+        eprintln!("error: {err:#}");
+        std::process::exit(exit::classify_error(&err));
+    }
+}
+
+async fn run_main() -> Result<()> {
     let Cli {
         server,
         token,
@@ -346,9 +382,9 @@ async fn main() -> Result<()> {
             let (c, _) = make_client(srv, tok, node.as_deref())?;
             commands::cmd_ls(&c, node.as_deref(), json).await
         }
-        Command::Run { cwd, name, node, wait, ephemeral, command } => {
+        Command::Run { cwd, name, node, wait, keep, ephemeral, command } => {
             let (c, _) = make_client(srv, tok, node.as_deref())?;
-            let code = commands::cmd_run(&c, name, cwd, node.as_deref(), wait, ephemeral, command, json).await?;
+            let code = commands::cmd_run(&c, name, cwd, node.as_deref(), wait, keep, ephemeral, command, json).await?;
             if code != 0 {
                 std::process::exit(code);
             }
@@ -476,9 +512,20 @@ async fn main() -> Result<()> {
                 skill::status(json);
                 Ok(())
             }
-            SkillAction::Install => skill::install(),
+            SkillAction::Setup { force } => skill::setup(force),
+            SkillAction::Remove { force } => skill::remove(force),
             SkillAction::HookEnv => {
-                hooks::hook_env();
+                hooks::session_start(None);
+                Ok(())
+            }
+        },
+        Command::Internal { action } => match action {
+            InternalAction::Skill => {
+                skill::show();
+                Ok(())
+            }
+            InternalAction::SessionStart { agent } => {
+                hooks::session_start(agent.as_deref());
                 Ok(())
             }
         },

@@ -178,13 +178,16 @@ pub async fn cmd_run(
     cwd: Option<String>,
     node: Option<&str>,
     wait: bool,
+    keep: bool,
     ephemeral: bool,
     command: Vec<String>,
     json_out: bool,
 ) -> Result<i32> {
+    let auto_gc = wait && !keep;
+    let effective_ephemeral = if auto_gc { true } else { ephemeral };
     let mut body = json!({
         "command": command,
-        "ephemeral": ephemeral,
+        "ephemeral": effective_ephemeral,
         "client_request_id": uuid::Uuid::new_v4().to_string(),
     });
     if let Some(n) = name {
@@ -210,7 +213,11 @@ pub async fn cmd_run(
         return Ok(0);
     }
 
-    let code = ws::wait_block(client, &target, node, None, !json_out).await?;
+    let wait_res = ws::wait_block(client, &target, node, None, !json_out).await;
+    if auto_gc {
+        let _ = client.kill_block_opts(&target, node, true).await;
+    }
+    let code = wait_res?;
     if json_out {
         println!(
             "{}",
@@ -218,6 +225,7 @@ pub async fn cmd_run(
                 "ok": true,
                 "name": target,
                 "exit_code": code,
+                "removed": auto_gc,
             }))?
         );
     }
