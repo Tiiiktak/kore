@@ -149,6 +149,11 @@ async fn api_layout_split(
 
     let tree_snap = {
         let mut tree = st.layout_tree.lock().unwrap_or_else(|e| e.into_inner());
+        if tree.root.is_none() {
+            if let Some(ref a) = anchor {
+                tree.ensure_leaf(a);
+            }
+        }
         if let Err(e) = tree.split(anchor.as_deref(), dir, ratio, &new_bid) {
             return bad_req(e.to_string());
         }

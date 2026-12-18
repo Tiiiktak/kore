@@ -90,25 +90,81 @@ export function reconcileWorkspacesWithRoster(
     byKey.set(sessionKey(s.node_ip, s.name), s)
     if (s.entity_id) byEntity.set(s.entity_id, s)
   }
+  const unreachable = new Set(roster.unreachable_nodes ?? [])
 
-  let workspaces = prevWorkspaces.map((ws) => {
+  let workspaces: Workspace[] = []
+  for (const ws of prevWorkspaces) {
+    let root = ws.root
+    const nextPanes: Record<string, PaneTab> = {}
     let changed = false
-    const nextPanes: Record<string, PaneTab> = { ...ws.panes }
+
     for (const [pid, pane] of Object.entries(ws.panes)) {
-      if (pane.kind !== 'terminal') continue
-      const live = byKey.get(sessionKey(pane.node_ip, pane.name)) || (pane.entity_id ? byEntity.get(pane.entity_id) : undefined)
-      if (!live) continue
+      if (pane.kind !== 'terminal') {
+        nextPanes[pid] = pane
+        continue
+      }
+      const live =
+        byKey.get(sessionKey(pane.node_ip, pane.name)) ||
+        (pane.entity_id ? byEntity.get(pane.entity_id) : undefined)
+      if (!live) {
+        if (unreachable.has(pane.node_ip)) {
+          nextPanes[pid] = pane
+        } else {
+          changed = true
+        }
+        continue
+      }
       const nextCwd = live.live_cwd || live.cwd || pane.cwd
       const nextProvider = live.detected_provider || live.provider || pane.provider
-      if (pane.entity_id !== live.entity_id || pane.cwd !== nextCwd || pane.provider !== nextProvider || pane.ephemeral !== live.ephemeral) {
-        nextPanes[pid] = { ...pane, entity_id: live.entity_id, cwd: nextCwd, provider: nextProvider, ephemeral: live.ephemeral }
+      if (
+        pane.entity_id !== live.entity_id ||
+        pane.cwd !== nextCwd ||
+        pane.provider !== nextProvider ||
+        pane.ephemeral !== live.ephemeral
+      ) {
+        nextPanes[pid] = {
+          ...pane,
+          entity_id: live.entity_id,
+          cwd: nextCwd,
+          provider: nextProvider,
+          ephemeral: live.ephemeral,
+        }
+        changed = true
+      } else {
+        nextPanes[pid] = pane
+      }
+    }
+
+    // Prune any tree leaves whose pane no longer exists in nextPanes
+    const treeIds = collectPaneIds(root)
+    let prunedRoot: typeof root | null = root
+    for (const tid of treeIds) {
+      if (!(tid in nextPanes)) {
+        prunedRoot = prunedRoot ? removePaneFromTree(prunedRoot, tid) : null
         changed = true
       }
     }
-    return changed ? { ...ws, panes: nextPanes } : ws
-  })
+    if (!prunedRoot || Object.keys(nextPanes).length === 0) continue
 
-  let activeWorkspaceId = prevActiveId
+    const remainingIds = collectPaneIds(prunedRoot)
+    const focusedPaneId = remainingIds.includes(ws.focusedPaneId)
+      ? ws.focusedPaneId
+      : (remainingIds[0] ?? '')
+    const zoomedPaneId =
+      ws.zoomedPaneId && remainingIds.includes(ws.zoomedPaneId) ? ws.zoomedPaneId : null
+
+    workspaces.push(
+      changed || focusedPaneId !== ws.focusedPaneId || zoomedPaneId !== ws.zoomedPaneId
+        ? { ...ws, root: prunedRoot, panes: nextPanes, focusedPaneId, zoomedPaneId }
+        : ws,
+    )
+  }
+
+  let activeWorkspaceId =
+    prevActiveId && workspaces.some((w) => w.id === prevActiveId)
+      ? prevActiveId
+      : (workspaces[0]?.id ?? null)
+
   if (workspaces.length === 0 && roster.sessions.length > 0) {
     const first = roster.sessions[0]
     const paneId = `pane-${first.entity_id || first.name}`

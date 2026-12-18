@@ -117,11 +117,7 @@ impl DaemonState {
         let relay = Arc::new(Mutex::new(RelayController::new(relay_url, relay_token)));
         let (roster_tx, _) = broadcast::channel(64);
         let (broadcast_tx, _) = broadcast::channel(128);
-        let mut init_tree = LayoutTree::new();
-        for blk in pty.list_blocks() {
-            init_tree.ensure_leaf(&blk.id);
-        }
-        let layout_tree = Arc::new(Mutex::new(init_tree));
+        let layout_tree = Arc::new(Mutex::new(LayoutTree::new()));
         Self {
             host_id,
             label,
@@ -154,16 +150,6 @@ impl DaemonState {
             "t": "layout_tree",
             "tree": tree,
         })));
-    }
-
-    pub fn layout_ensure_leaf(&self, block_id: &str) {
-        let snap = {
-            let mut tree = self.layout_tree.lock().unwrap_or_else(|e| e.into_inner());
-            tree.ensure_leaf(block_id).then(|| tree.clone())
-        };
-        if let Some(tree) = snap {
-            self.broadcast_layout_tree(&tree);
-        }
     }
 
     pub fn layout_remove_leaf(&self, block_id: &str) {

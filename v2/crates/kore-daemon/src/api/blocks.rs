@@ -184,7 +184,6 @@ async fn api_create_block(
             let _ = st.broadcast_tx.send(BroadcastEvent::BlockLifecycle(json!({
                 "t": "block_created", "node_ip": st.self_ip, "block": resp_val["block"],
             })));
-            st.layout_ensure_leaf(&blk.id);
             st.notify_roster();
             (StatusCode::OK, Json(resp_val))
         }

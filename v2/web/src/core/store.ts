@@ -147,18 +147,20 @@ function attachWsHandlers(): void {
     else if (t === 'layout_sync' && msg.profile === 'app_state') {
       const rev = typeof msg.revision === 'number' ? msg.revision : 0
       if (rev > state.cloudSyncRev && msg.payload && typeof msg.payload === 'object') mergeRemoteState(msg.payload as Partial<SyncedAppState>, rev)
-    } else if (t === 'layout_tree' && msg.tree && typeof msg.tree === 'object') appStore.applyServerLayoutTree(msg.tree as ServerLayoutTree)
+    } else if (t === 'layout_tree' && msg.tree && typeof msg.tree === 'object') {
+      const tree = msg.tree as ServerLayoutTree
+      if (tree.root && (tree.revision ?? 0) > 0) appStore.applyServerLayoutTree(tree)
+    }
     else if (t === 'ui_prompt' && typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('kore:ui-prompt', { detail: msg }))
   })
 }
 
 async function pullInitialData(): Promise<void> {
-  const [rosterRes, sysRes, layoutRes, actRes, treeRes] = await Promise.allSettled([
+  const [rosterRes, sysRes, layoutRes, actRes] = await Promise.allSettled([
     apiGet<RosterData>('/api/v2/roster'),
     apiGet<{ ok: boolean; nodes?: Record<string, NodeMetrics> }>('/api/v2/sysinfo'),
     apiGet<{ ok: boolean; revision?: number; payload?: Partial<SyncedAppState> | null }>('/api/v2/layout?profile=app_state'),
     apiGet<{ ok: boolean; records?: ActivityRecord[] }>('/api/v2/activity'),
-    apiGet<{ ok: boolean; tree?: ServerLayoutTree }>('/api/v2/layout/tree'),
   ])
   if (layoutRes.status === 'fulfilled' && layoutRes.value.payload) {
     const rev = layoutRes.value.revision ?? 0
@@ -167,7 +169,6 @@ async function pullInitialData(): Promise<void> {
   if (rosterRes.status === 'fulfilled' && rosterRes.value) applyRoster(rosterRes.value)
   if (sysRes.status === 'fulfilled' && sysRes.value.nodes) patch({ sysinfo: sysRes.value.nodes })
   if (actRes.status === 'fulfilled' && Array.isArray(actRes.value.records)) patch({ activities: actRes.value.records })
-  if (treeRes.status === 'fulfilled' && treeRes.value.tree?.root && state.workspaces.length === 0) appStore.applyServerLayoutTree(treeRes.value.tree)
   refreshTitleBadge()
 }
 
