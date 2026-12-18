@@ -388,19 +388,17 @@ fn handle_binary(
                 }
             }
         }
-        FrameType::PingPong => {
-            if (frame.flags & frame_flags::PONG_REPLY) == 0 {
-                send_bin(
-                    out_tx,
-                    BinaryFrame::with_flags(
-                        FrameType::PingPong,
-                        frame_flags::PONG_REPLY,
-                        frame.sub_id,
-                        frame.seq,
-                        frame.payload,
-                    ),
-                );
-            }
+        FrameType::PingPong if (frame.flags & frame_flags::PONG_REPLY) == 0 => {
+            send_bin(
+                out_tx,
+                BinaryFrame::with_flags(
+                    FrameType::PingPong,
+                    frame_flags::PONG_REPLY,
+                    frame.sub_id,
+                    frame.seq,
+                    frame.payload,
+                ),
+            );
         }
         _ => {}
     }

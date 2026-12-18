@@ -107,15 +107,17 @@ async fn e2e_viewport_first_ttff_and_lazy_scrollback() {
     sink.send(WsMsg::Text(sub_msg)).await.unwrap();
 
     let (vp, raw_len, ttff) = loop {
-        match tokio::time::timeout(Duration::from_secs(3), stream.next()).await.unwrap().unwrap().unwrap() {
-            WsMsg::Binary(raw) => {
-                let frame = BinaryFrame::decode(&raw).unwrap();
-                if frame.ftype == FrameType::TermViewport {
-                    let vp: ViewportSnapshot = serde_json::from_slice(&frame.payload).unwrap();
-                    break (vp, frame.payload.len(), t0.elapsed());
-                }
+        if let WsMsg::Binary(raw) = tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        {
+            let frame = BinaryFrame::decode(&raw).unwrap();
+            if frame.ftype == FrameType::TermViewport {
+                let vp: ViewportSnapshot = serde_json::from_slice(&frame.payload).unwrap();
+                break (vp, frame.payload.len(), t0.elapsed());
             }
-            _ => {}
         }
     };
 
