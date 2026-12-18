@@ -781,10 +781,10 @@ async fn e2e_multi_host_cluster_federation_and_security() {
                     }
                 }
             }
-            Ok(Some(Ok(WsMsg::Binary(raw)))) => {
-                if raw.len() >= 12 && raw[0] == 1 && raw[1] == 0x01 {
-                    rem_out.push_str(&String::from_utf8_lossy(&raw[12..]));
-                }
+            Ok(Some(Ok(WsMsg::Binary(raw))))
+                if raw.len() >= 12 && raw[0] == 1 && raw[1] == 0x01 =>
+            {
+                rem_out.push_str(&String::from_utf8_lossy(&raw[12..]));
             }
             _ => {}
         }
