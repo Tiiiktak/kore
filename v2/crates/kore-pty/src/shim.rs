@@ -140,6 +140,7 @@ pub fn ensure_shim_binary(runtime_dir: &Path) -> Result<PathBuf> {
 }
 
 /// Spawn a detached C99 `kore-pty-shim` process and wait until its UDS socket accepts connections.
+#[allow(clippy::too_many_arguments)]
 pub async fn spawn_shim(
     shim_bin: &Path,
     sock_path: &Path,

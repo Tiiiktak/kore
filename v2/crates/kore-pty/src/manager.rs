@@ -37,7 +37,7 @@ pub enum BlockEvent {
     Data { seq: u64, bytes: Bytes },
     Resized { size: PaneSize },
     Exited { exit_code: i32, seq: u64 },
-    Woken { block: BlockInfo },
+    Woken { block: Box<BlockInfo> },
 }
 
 /// Result of attaching to a block: immediate viewport-first snapshot + optional delta + live stream.
@@ -678,7 +678,7 @@ impl PtyManager {
         blk.info.seq = prev_seq;
         blk.info.updated_at = unix_now();
         let info = blk.info.clone();
-        let _ = blk.tx.send(BlockEvent::Woken { block: info.clone() });
+        let _ = blk.tx.send(BlockEvent::Woken { block: Box::new(info.clone()) });
         Ok(info)
     }
 

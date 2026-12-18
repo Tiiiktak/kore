@@ -328,7 +328,7 @@ async fn handle_control(
                             }
                         }
                         Ok(BlockEvent::Woken { block }) => {
-                            send_ctrl(&tx, &ServerControl::BlockUpdated { block });
+                            send_ctrl(&tx, &ServerControl::BlockUpdated { block: *block });
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             // Slow consumer recovery: send fresh compact viewport instead of killing WS!

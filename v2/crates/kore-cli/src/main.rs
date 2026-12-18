@@ -115,7 +115,7 @@ fn default_hostname() -> String {
         .unwrap_or_else(|| "localhost".into())
 }
 
-fn load_or_create_token(explicit: &str, runtime_dir: &PathBuf) -> Result<String> {
+fn load_or_create_token(explicit: &str, runtime_dir: &std::path::Path) -> Result<String> {
     if !explicit.trim().is_empty() {
         return Ok(explicit.trim().to_string());
     }
