@@ -5400,8 +5400,11 @@ class PtyDaemon:
                     )
                     if not text and sess.ring.raw_bytes > 0:
                         text = sess.ring.tail_text(lines=lines, ansi=ansi, max_bytes=max_bytes)
-                    vt_cx = max(0, min(max(0, sess.cols - 1), int(getattr(sess.vt, "cx", 0) or 0)))
-                    vt_cy = max(0, min(max(0, sess.rows - 1), int(getattr(sess.vt, "cy", 0) or 0)))
+                    vt_cur = getattr(sess.vt, "cursor", (0, 0))
+                    raw_cx = vt_cur[0] if isinstance(vt_cur, (tuple, list)) and len(vt_cur) >= 2 else 0
+                    raw_cy = vt_cur[1] if isinstance(vt_cur, (tuple, list)) and len(vt_cur) >= 2 else 0
+                    vt_cx = max(0, min(max(0, sess.cols - 1), int(raw_cx or 0)))
+                    vt_cy = max(0, min(max(0, sess.rows - 1), int(raw_cy or 0)))
                     vt_cvis = bool(getattr(sess.vt, "cursor_visible", True))
                     vt_alt = bool(getattr(sess.vt, "in_alt_screen", False))
                     self._queue_json(
