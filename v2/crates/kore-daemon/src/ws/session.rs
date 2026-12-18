@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 use crate::api::cluster::build_cluster_roster_json;
 use crate::server::DaemonState;
+use crate::ws::dedup::sanitize_client_id;
 use crate::ws::outbox::{OutboxTier, PriorityOutbox, WsFrame};
 use crate::ws::pump::{emit_attach_payload, spawn_broadcast_pusher, spawn_local_pump};
 use crate::ws::remote_bridge::RemoteBridge;
@@ -86,6 +87,7 @@ pub async fn run_ws_session(
             "node_ip": st.self_ip,
             "proto": 2,
             "client_id": client_id,
+            "boot_id": st.boot_id,
         }),
     );
 
@@ -174,6 +176,61 @@ impl SessionCtx {
         }
     }
 
+    /// Execute `TERM_INPUT` locally with `(client_id, block_id, client_seq)` deduplication.
+    ///
+    /// - `client_seq == 0`: unsequenced, always written (never stored in dedup cache).
+    /// - Duplicate `client_seq > 0`: skips PTY write, still replies Tier-0 ACK (`ok: true, deduped: true`).
+    /// - Failed PTY write: NOT recorded in dedup cache so caller retry succeeds once recovered.
+    fn write_local_input(
+        &self,
+        sub_key: &str,
+        sub_id: u16,
+        block_id: &str,
+        client_seq: u64,
+        bytes: Bytes,
+    ) {
+        let already_seen = self
+            .st
+            .input_dedup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_duplicate(&self.client_id, block_id, client_seq);
+        if already_seen {
+            self.outbox.send_json(
+                OutboxTier::Critical,
+                &json!({
+                    "t": "term_input_ack",
+                    "id": sub_key,
+                    "sub_id": sub_id,
+                    "client_seq": client_seq,
+                    "ok": true,
+                    "deduped": true,
+                }),
+            );
+            return;
+        }
+        let res = self.st.pty.write_input(block_id, bytes);
+        if res.is_ok() {
+            self.st
+                .input_dedup
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_success(&self.client_id, block_id, client_seq);
+        }
+        let mut ack = json!({
+            "t": "term_input_ack",
+            "id": sub_key,
+            "sub_id": sub_id,
+            "client_seq": client_seq,
+            "ok": res.is_ok(),
+            "deduped": false,
+        });
+        if let Err(e) = res {
+            ack["error"] = json!(e.to_string());
+        }
+        self.outbox.send_json(OutboxTier::Critical, &ack);
+    }
+
     fn handle_binary(&mut self, raw: &[u8]) {
         let Some((ftype, sub_id, seq, payload)) = unpack_frame(raw) else { return };
         if ftype == FTYPE_PING_PONG {
@@ -184,15 +241,7 @@ impl SessionCtx {
         let Some(entry) = self.subs_by_id.get(&id) else { return };
         match (ftype, &entry.backend) {
             (FTYPE_TERM_INPUT, SubBackend::Local { block_id, .. }) => {
-                let res = self.st.pty.write_input(block_id, Bytes::copy_from_slice(payload));
-                let mut ack = json!({
-                    "t": "term_input_ack", "id": id, "sub_id": sub_id,
-                    "client_seq": seq, "ok": res.is_ok(),
-                });
-                if let Err(e) = res {
-                    ack["error"] = json!(e.to_string());
-                }
-                self.outbox.send_json(OutboxTier::Critical, &ack);
+                self.write_local_input(&id, sub_id, block_id, seq, Bytes::copy_from_slice(payload));
             }
             (FTYPE_TERM_RESIZE, SubBackend::Local { block_id, .. }) => {
                 if let Ok(v) = serde_json::from_slice::<Value>(payload) {
@@ -235,6 +284,27 @@ impl SessionCtx {
             return;
         };
         match v["t"].as_str().unwrap_or("") {
+            "hello" => {
+                let requested = v["client_id"]
+                    .as_str()
+                    .or_else(|| v["reconnect_token"].as_str())
+                    .and_then(sanitize_client_id);
+                if let Some(cid) = requested {
+                    self.client_id = cid;
+                }
+                self.outbox.send_json(
+                    OutboxTier::Critical,
+                    &json!({
+                        "t": "hello",
+                        "version": APP_VERSION,
+                        "host_id": self.st.host_id,
+                        "node_ip": self.st.self_ip,
+                        "proto": 2,
+                        "client_id": self.client_id,
+                        "boot_id": self.st.boot_id,
+                    }),
+                );
+            }
             "ping" => {
                 self.outbox.send_json(OutboxTier::Critical, &json!({ "t": "pong", "ts": v["ts"].as_u64().unwrap_or(0) }));
             }
@@ -325,7 +395,7 @@ impl SessionCtx {
                 return;
             };
             let bridge = RemoteBridge::spawn(
-                peer.ws_v2_url(), id.clone(), sub_id, node_ip, name, since_seq, want_sb,
+                peer.ws_v2_url(), self.client_id.clone(), id.clone(), sub_id, node_ip, name, since_seq, want_sb,
                 Arc::clone(&self.focused), self.outbox.clone(),
             );
             self.num_to_id.insert(sub_id, id.clone());
@@ -391,15 +461,7 @@ impl SessionCtx {
         if let Some(entry) = self.subs_by_id.get(&id) {
             match &entry.backend {
                 SubBackend::Local { block_id, .. } => {
-                    let res = self.st.pty.write_input(block_id, Bytes::from(raw_bytes));
-                    let mut ack = json!({
-                        "t": "term_input_ack", "id": id, "sub_id": entry.sub_id,
-                        "client_seq": client_seq, "ok": res.is_ok(),
-                    });
-                    if let Err(e) = res {
-                        ack["error"] = json!(e.to_string());
-                    }
-                    self.outbox.send_json(OutboxTier::Critical, &ack);
+                    self.write_local_input(&id, entry.sub_id, block_id, client_seq, Bytes::from(raw_bytes));
                 }
                 SubBackend::Remote(b) => b.forward_text(raw_txt),
             }

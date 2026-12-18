@@ -28,6 +28,7 @@ impl RemoteBridge {
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         ws_url: String,
+        client_id: String,
         local_id: String,
         local_sub_id: u16,
         node_ip: String,
@@ -51,6 +52,16 @@ impl RemoteBridge {
                 return;
             };
             let (mut sink, mut stream) = ws.split();
+            if !client_id.is_empty() {
+                let hello_cmd = json!({
+                    "t": "hello",
+                    "client_id": client_id,
+                    "client_kind": "bridge",
+                });
+                if sink.send(TungMsg::Text(hello_cmd.to_string())).await.is_err() {
+                    return;
+                }
+            }
             let sub_cmd = json!({
                 "t": "sub",
                 "id": local_id,

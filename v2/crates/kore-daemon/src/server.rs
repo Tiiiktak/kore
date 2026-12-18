@@ -34,6 +34,7 @@ use crate::share_store::unix_now;
 use crate::state_store::WorkbenchStore;
 use crate::sysinfo::detect_self_ip;
 use crate::tunnels::TunnelManager;
+use crate::ws::dedup::InputDedupCache;
 use crate::ws::outbox::{PriorityOutbox, WsFrame};
 use crate::ws::session::run_ws_session;
 use crate::ws::BroadcastEvent;
@@ -81,6 +82,8 @@ pub struct DaemonState {
     pub uds_secret: String,
     pub started_at: Instant,
     pub started_epoch: u64,
+    /// Unique identifier for this daemon process lifetime (changes on daemon restart).
+    pub boot_id: String,
     pub pty: Arc<PtyManager>,
     pub store: WorkbenchStore,
     pub cluster: ClusterRegistry,
@@ -93,6 +96,8 @@ pub struct DaemonState {
     pub layout_tree: Arc<Mutex<LayoutTree>>,
     /// Short-lived 15s idempotency cache (`client_request_id` -> `(created_at, response_json)`).
     pub recent_starts: Arc<Mutex<HashMap<String, (Instant, serde_json::Value)>>>,
+    /// Bounded `(client_id, block_id)` input sequence deduplication cache for `TERM_INPUT`.
+    pub input_dedup: Arc<Mutex<InputDedupCache>>,
 }
 
 impl DaemonState {
@@ -128,6 +133,7 @@ impl DaemonState {
             uds_secret: generate_token(),
             started_at: Instant::now(),
             started_epoch: unix_now(),
+            boot_id: format!("boot_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
             pty,
             store,
             cluster,
@@ -138,6 +144,7 @@ impl DaemonState {
             broadcast_tx,
             layout_tree,
             recent_starts: Arc::new(Mutex::new(HashMap::new())),
+            input_dedup: Arc::new(Mutex::new(InputDedupCache::new())),
         }
     }
 
@@ -153,6 +160,10 @@ impl DaemonState {
     }
 
     pub fn layout_remove_leaf(&self, block_id: &str) {
+        self.input_dedup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .purge_block(block_id);
         let snap = {
             let mut tree = self.layout_tree.lock().unwrap_or_else(|e| e.into_inner());
             tree.remove_leaf(block_id).then(|| tree.clone())

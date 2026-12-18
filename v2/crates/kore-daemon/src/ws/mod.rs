@@ -5,6 +5,7 @@
 //! native `KORESNP1` viewport snapshots, 4-tier priority outbox, lazy scrollback
 //! pagination, and zero-copy multi-host remote bridging.
 
+pub mod dedup;
 pub mod outbox;
 pub mod pump;
 pub mod remote_bridge;

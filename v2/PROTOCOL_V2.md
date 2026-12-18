@@ -25,13 +25,23 @@ Single WS endpoint `/ws` serving Web UI, CLI, and future native iOS/macOS client
 |---|---|---|---|
 | `0x01` | `TERM_DATA` | S → C | Raw PTY UTF-8/VT bytes (`seq` = monotonic byte offset) |
 | `0x02` | `TERM_VIEWPORT` | S → C | `KORESNP1` binary snapshot (`[8B magic "KORESNP1"][u8 flags: bit0=zlib][u32 crc32 BE][payload]`). Payload is JSON `ViewportSnapshot` (compact: `size`, `cursor`, `mode_bits`, `seq`, `scrollback_lines`, `title`, `cwd`, `viewport_ansi`, `scrollback_ansi=""`). Trailing blank rows are trimmed! |
-| `0x03` | `TERM_INPUT` | C → S | Raw keystroke bytes (`seq` = `client_seq` for dedup & ACK). Server replies immediately on **Tier 0** with JSON `{"t":"term_input_ack","id":"<sub_id_str>","sub_id":<u16>,"client_seq":<u64>,"ok":true}`. |
+| `0x03` | `TERM_INPUT` | C → S | Raw keystroke bytes (`seq` = `client_seq` for at-most-once dedup & ACK; see §2.1.1). Server replies immediately on **Tier 0** with JSON `{"t":"term_input_ack","id":"<sub_id_str>","sub_id":<u16>,"client_seq":<u64>,"ok":true,"deduped":false}`. |
 | `0x04` | `TERM_RESIZE` | C ↔ S | JSON `{"cols":u16,"rows":u16,"pixel_w":u16,"pixel_h":u16,"lease":"take"|"request"|"disown"}` |
 | `0x05` | `TERM_RESUME_ACK` | S → C | JSON `{"resumed":true,"cols":u16,"rows":u16,"seq":u64}` |
 | `0x06` | `TERM_SCROLLBACK` | S → C | JSON `{"start_line":usize,"total_lines":usize,"lines":[...ansi strings...]}` |
 | `0x07` | `TERM_SCROLLBACK_REQ` | C → S | JSON `{"before_line":usize|null,"count":usize}` (default 200, max 2000) |
 | `0x08` | `TERM_EVENT` | S → C | JSON `{"type":"child_exited"|"session_dormant"|"session_woken"|"seq_gap"|"title"|"resize"|"osc7501"|"theme", ...}` |
 | `0x09` | `PING` / `PONG` | C ↔ S | 8-byte monotonic timestamp |
+
+### 2.1.1 `TERM_INPUT` (`0x03` & `"term_input"`) Deduplication & ACK Contract
+- **Scope**: Daemon maintains an in-memory bounded cache keyed by **`(client_id, block_id)`** (sliding window of the last **512** `client_seq` values per key, up to **4,096** keys, **5-minute** idle TTL; purged immediately when the block is killed).
+- **Client Identity (`hello`)**: Each new WS connection starts with an ephemeral random `ws_<12hex>` ID. To enable **cross-reconnect deduplication**, clients generate one stable `client_id` per running client process/tab and send `{"t":"hello","client_id":"<id>","client_kind":"macos|ios|web|cli"}` immediately after WS open (before `sub` / `TERM_INPUT`). `RemoteBridge` forwards `hello.client_id` to peer nodes so remote-bridged inputs deduplicate identically.
+- **Unsequenced Writes (`client_seq == 0`)**: Always written to PTY and never recorded in the dedup cache; ACKed with `ok: true, deduped: false`.
+- **Duplicate `client_seq > 0`**: If `(client_id, block_id)` already recorded `client_seq`, the daemon **skips writing to PTY** (zero duplicate execution) and immediately replies on **Tier 0** with `{"t":"term_input_ack","id":"...","sub_id":<u16>,"client_seq":<u64>,"ok":true,"deduped":true}` so the client can drain its retry buffer.
+- **Failed PTY Write**: Only **successful** `pty.write_input(...)` calls record `client_seq` in the dedup cache. On error, daemon replies `{"t":"term_input_ack",...,"ok":false,"deduped":false,"error":"..."}` and leaves `client_seq` unrecorded so client retries can succeed once the block recovers/wakes.
+- **Client Restart vs. Daemon Restart**:
+  - **Client restart / new tab**: Client mints a fresh `client_id` and resets `client_seq` to `1` — isolated from previous client instances.
+  - **Daemon restart**: Dedup cache is in-memory and resets on daemon boot. Server `hello` includes a per-boot `boot_id` (`boot_<12hex>`). If a reconnecting client observes a changed `boot_id`, it knows the daemon rebooted and should not blindly replay stale pre-reboot inputs.
 
 ### 2.2 Mode Bits (`ViewportSnapshot.mode_bits` — u32 bitmask)
 - `1 << 0` (`0x01`): `ALT_SCREEN`
@@ -45,29 +55,32 @@ Single WS endpoint `/ws` serving Web UI, CLI, and future native iOS/macOS client
 - `1 << 8` (`0x100`): `MOUSE_SGR`
 - `1 << 9` (`0x200`): `AUTO_WRAP`
 
-### 2.3 Control JSON Messages (WS Text Frames)
-- **Server → Client**:
-  - `{"t":"hello","version":"2.0.0-alpha.1","host_id":"...","node_ip":"...","proto":2}`
-  - `{"t":"term_input_ack","id":"...","sub_id":1,"client_seq":1,"ok":true}`
+### 2.3 Control JSON Messages (WS Text Frames — 1:1 with `kore_proto::wire::{ClientControl, ServerControl}` and `ws/session.rs::handle_text`)
+- **Server → Client (`ServerControl`)**:
+  - `{"t":"hello","version":"2.0.0-alpha.1","host_id":"...","node_ip":"...","proto":2,"client_id":"...","boot_id":"boot_..."}`
+  - `{"t":"term_input_ack","id":"...","sub_id":1,"client_seq":1,"ok":true,"deduped":false,"error":"..."?}`
   - `{"t":"roster","data":{...roster_json...}}`
-  - `{"t":"layout_sync","revision":u64,"payload":{...}}`
+  - `{"t":"layout_sync","profile":"default","revision":u64,"payload":{...}}`
+  - `{"t":"layout_tree","tree":{...}}`
   - `{"t":"undo_close","items":[...]}`
   - `{"t":"activity","records":[...]}`
   - `{"t":"ui_prompt","id":"...","title":"...","message":"...","kind":"info"|"confirm"|"input"}`
   - `{"t":"open_url","url":"..."}`
   - `{"t":"geom","id":"...","cols":u16,"rows":u16}`
   - `{"t":"err","id":"...","error":"..."}`
-- **Client → Server**:
-  - `{"t":"sub","id":"...","sub_id":u16,"node_ip":"...","name":"...","since_seq":u64,"want_scrollback":bool}` (also accepts `sub_num` alias for `sub_id`)
-  - `{"t":"unsub","id":"..."}`
+  - `{"t":"pong","ts":u64}`
+- **Client → Server (`ClientControl`)**:
+  - `{"t":"hello","client_id":"...","client_kind":"macos"|"ios"|"web"|"cli","protocol_version":2}` (optional; binds stable `client_id` for cross-reconnect dedup; server replies with updated `hello`)
+  - `{"t":"sub","id":"...","sub_id":u16,"node_ip":"...","name":"...","since_seq":u64,"want_scrollback":bool}` (aliases: `"t":"subscribe"`, `sub_num`, `block_id`)
+  - `{"t":"unsub","id":"..."}` (alias: `"t":"unsubscribe"`)
   - `{"t":"focus","id":"..."}` (promotes `sub_id` to **Tier 1** in 4-tier priority outbox!)
-  - `{"t":"term_pause","id":"..."}`
-  - `{"t":"term_resume","id":"...","since_seq":u64}`
-  - `{"t":"term_input","id":"...","data":"...","client_seq":u64}` (JSON fallback; still ACKs!)
+  - `{"t":"term_pause","id":"..."}` (alias: `"t":"pause"`)
+  - `{"t":"term_resume","id":"...","since_seq":u64}` (alias: `"t":"resume"`)
+  - `{"t":"term_input","id":"...","data":"...","data_b64":"..."?,"client_seq":u64}` (alias: `"t":"in"`; shares the exact same `client_seq` dedup & Tier-0 ACK path as binary `0x03`)
   - `{"t":"own_block","node_ip":"...","name":"...","action":"take"|"request"|"disown","cols":u16,"rows":u16,"pixel_w":u16,"pixel_h":u16}`
-  - `{"t":"resize","id":"...","cols":u16,"rows":u16}`
+  - `{"t":"resize","id":"...","cols":u16,"rows":u16,"pixel_w":u16?,"pixel_h":u16?}`
   - `{"t":"roster_sub"}` / `{"t":"roster_unsub"}`
-  - `{"t":"layout_sync","payload":{...}}`
+  - `{"t":"layout_sync","profile":"default"?,"payload":{...}}`
   - `{"t":"events_sub"}` (for CLI `kore events`: streams block lifecycle + roster + activity events)
   - `{"t":"ping","ts":u64}` -> `{"t":"pong","ts":u64}`
 

@@ -47,6 +47,7 @@ class KoreWsClient {
   private subIdToKey = new Map<number, string>()
   private nextSubId = 1
   private focusedId: string | null = null
+  private readonly clientId = `web_${typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID().replace(/-/g, '').slice(0, 12) : Math.random().toString(36).slice(2, 14)}`
 
   constructor() {
     if (typeof window === 'undefined') return
@@ -139,6 +140,7 @@ class KoreWsClient {
       this.setStatus('open')
       this.startHeartbeat()
 
+      this.sendJson({ t: 'hello', client_id: this.clientId, client_kind: 'web', protocol_version: 2 })
       this.sendJson({ t: 'roster_sub' })
       for (const sub of this.subsById.values()) {
         this.sendSub(sub)

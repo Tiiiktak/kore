@@ -2,9 +2,8 @@
 
 use bytes::{BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use thiserror::Error;
-
-use crate::model::{BlockInfo, HostInfo, PaneSize, SessionInfo};
 
 pub const WIRE_VERSION: u8 = 1;
 pub const HEADER_LEN: usize = 12;
@@ -138,70 +137,120 @@ impl BinaryFrame {
     }
 }
 
-/// Client -> Server JSON control messages over `/ws`.
+/// Client -> Server JSON control messages over `/ws` (authoritative 1:1 match with `ws/session.rs::handle_text`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ClientControl {
+    /// Optional client identity handshake; binds a stable `client_id` for cross-reconnect `TERM_INPUT` dedup.
     Hello {
-        protocol_version: u32,
         #[serde(default)]
-        client_kind: String,
+        client_id: Option<String>,
         #[serde(default)]
         reconnect_token: Option<String>,
+        #[serde(default)]
+        client_kind: Option<String>,
+        #[serde(default)]
+        protocol_version: Option<u32>,
     },
-    Subscribe {
-        sub_id: u16,
-        block_id: String,
+    Ping {
+        #[serde(default)]
+        ts: u64,
+    },
+    Focus {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default, alias = "sub_num")]
+        sub_id: Option<u16>,
+    },
+    #[serde(alias = "subscribe")]
+    Sub {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default, alias = "sub_num")]
+        sub_id: Option<u16>,
+        #[serde(default)]
+        node_ip: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        block_id: Option<String>,
         #[serde(default)]
         since_seq: u64,
         #[serde(default)]
         want_scrollback: bool,
     },
-    Unsubscribe {
-        sub_id: u16,
+    #[serde(alias = "unsubscribe")]
+    Unsub {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default, alias = "sub_num")]
+        sub_id: Option<u16>,
     },
-    Pause {
-        sub_id: u16,
+    #[serde(alias = "pause")]
+    TermPause {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default, alias = "sub_num")]
+        sub_id: Option<u16>,
     },
-    Resume {
-        sub_id: u16,
+    #[serde(alias = "resume")]
+    TermResume {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default, alias = "sub_num")]
+        sub_id: Option<u16>,
         #[serde(default)]
         since_seq: u64,
     },
-    OwnBlock {
-        block_id: String,
-        action: ResizeLeaseAction,
+    #[serde(alias = "in")]
+    TermInput {
         #[serde(default)]
-        size: Option<PaneSize>,
+        id: Option<String>,
+        #[serde(default, alias = "sub_num")]
+        sub_id: Option<u16>,
+        #[serde(default)]
+        data: Option<String>,
+        #[serde(default)]
+        data_b64: Option<String>,
+        #[serde(default)]
+        client_seq: u64,
     },
-    CreateBlock {
+    OwnBlock {
         #[serde(default)]
-        req_id: String,
+        node_ip: Option<String>,
         #[serde(default)]
         name: Option<String>,
         #[serde(default)]
-        cwd: Option<String>,
+        block_id: Option<String>,
+        action: ResizeLeaseAction,
         #[serde(default)]
-        command: Option<Vec<String>>,
+        cols: u16,
         #[serde(default)]
-        size: Option<PaneSize>,
+        rows: u16,
+        #[serde(default)]
+        pixel_w: u16,
+        #[serde(default)]
+        pixel_h: u16,
     },
-    KillBlock {
+    Resize {
         #[serde(default)]
-        req_id: String,
-        block_id: String,
-    },
-    WakeBlock {
+        id: Option<String>,
+        #[serde(default, alias = "sub_num")]
+        sub_id: Option<u16>,
+        cols: u16,
+        rows: u16,
         #[serde(default)]
-        req_id: String,
-        block_id: String,
-    },
-    ListBlocks {
+        pixel_w: u16,
         #[serde(default)]
-        req_id: String,
+        pixel_h: u16,
     },
-    Ping {
-        ts: u64,
+    RosterSub,
+    RosterUnsub,
+    EventsSub,
+    LayoutSync {
+        #[serde(default)]
+        profile: Option<String>,
+        payload: Value,
     },
 }
 
@@ -213,43 +262,68 @@ pub enum ResizeLeaseAction {
     Disown,
 }
 
-/// Server -> Client JSON control messages over `/ws`.
+/// Server -> Client JSON control messages over `/ws` (authoritative 1:1 match with `ws/session.rs` & `ws/pump.rs`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ServerControl {
-    Welcome {
-        protocol_version: u32,
+    Hello {
         version: String,
+        host_id: String,
+        node_ip: String,
+        proto: u32,
         client_id: String,
-        host: HostInfo,
-        blocks: Vec<BlockInfo>,
         #[serde(default)]
-        sessions: Vec<SessionInfo>,
+        boot_id: String,
     },
-    BlocksSnapshot {
-        #[serde(default)]
-        req_id: String,
-        blocks: Vec<BlockInfo>,
-    },
-    BlockUpdated {
-        block: BlockInfo,
-    },
-    BlockRemoved {
-        block_id: String,
-    },
-    ActionResult {
-        req_id: String,
+    TermInputAck {
+        id: String,
+        sub_id: u16,
+        client_seq: u64,
         ok: bool,
         #[serde(default)]
-        block: Option<BlockInfo>,
-        #[serde(default)]
+        deduped: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
     Pong {
         ts: u64,
     },
-    Error {
+    Geom {
+        id: String,
+        cols: u16,
+        rows: u16,
+    },
+    Err {
+        #[serde(default)]
+        id: String,
         error: String,
+    },
+    Roster {
+        data: Value,
+    },
+    LayoutSync {
+        #[serde(default)]
+        profile: Option<String>,
+        revision: u64,
+        payload: Value,
+    },
+    LayoutTree {
+        tree: Value,
+    },
+    UndoClose {
+        items: Value,
+    },
+    Activity {
+        records: Value,
+    },
+    UiPrompt {
+        id: String,
+        title: String,
+        message: String,
+        kind: String,
+    },
+    OpenUrl {
+        url: String,
     },
 }
 
@@ -301,21 +375,47 @@ mod tests {
 
     #[test]
     fn control_envelope_roundtrip() {
-        let msg = ClientControl::Subscribe {
-            sub_id: 3,
-            block_id: "blk-1".into(),
+        let msg = ClientControl::Sub {
+            id: Some("tab-1".into()),
+            sub_id: Some(3),
+            node_ip: None,
+            name: Some("blk-1".into()),
+            block_id: None,
             since_seq: 42,
             want_scrollback: false,
         };
         let s = serde_json::to_string(&msg).unwrap();
-        assert!(s.contains("\"t\":\"subscribe\""));
+        assert!(s.contains("\"t\":\"sub\""));
         let parsed: ClientControl = serde_json::from_str(&s).unwrap();
         match parsed {
-            ClientControl::Subscribe { sub_id, since_seq, .. } => {
-                assert_eq!(sub_id, 3);
+            ClientControl::Sub { sub_id, since_seq, .. } => {
+                assert_eq!(sub_id, Some(3));
                 assert_eq!(since_seq, 42);
             }
             other => panic!("unexpected variant: {other:?}"),
         }
+        // Alias `"subscribe"` also deserializes into `ClientControl::Sub`
+        let alias_parsed: ClientControl =
+            serde_json::from_str(r#"{"t":"subscribe","sub_num":5,"block_id":"b1","since_seq":9}"#)
+                .unwrap();
+        assert!(matches!(alias_parsed, ClientControl::Sub { sub_id: Some(5), since_seq: 9, .. }));
+
+        // Server `term_input_ack` roundtrip with `deduped` flag
+        let ack = ServerControl::TermInputAck {
+            id: "tab-1".into(),
+            sub_id: 3,
+            client_seq: 11,
+            ok: true,
+            deduped: true,
+            error: None,
+        };
+        let ack_json = serde_json::to_string(&ack).unwrap();
+        assert!(ack_json.contains("\"t\":\"term_input_ack\""));
+        assert!(ack_json.contains("\"deduped\":true"));
+        let ack_dec: ServerControl = serde_json::from_str(&ack_json).unwrap();
+        assert!(matches!(
+            ack_dec,
+            ServerControl::TermInputAck { client_seq: 11, ok: true, deduped: true, .. }
+        ));
     }
 }
