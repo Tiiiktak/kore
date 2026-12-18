@@ -149,8 +149,8 @@ pub async fn cmd_ls(client: &KoreClient, node: Option<&str>, json_out: bool) -> 
         return Ok(());
     }
     println!(
-        "{:<16} {:<20} {:<9} {:<7} {:<10} {}",
-        "ID", "NAME", "STATUS", "SIZE", "AGENT", "CWD"
+        "{:<16} {:<20} {:<9} {:<7} {:<10} CWD",
+        "ID", "NAME", "STATUS", "SIZE", "AGENT"
     );
     for b in blocks {
         let id = b["id"].as_str().unwrap_or("");

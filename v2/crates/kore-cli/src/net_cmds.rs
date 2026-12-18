@@ -135,7 +135,7 @@ pub async fn cmd_forward_list(
         println!("(no active tunnels)");
         return Ok(());
     }
-    println!("{:<14} {:<8} {:<24} {:<8} {}", "ID", "LISTEN", "TARGET", "ACTIVE", "TX/RX");
+    println!("{:<14} {:<8} {:<24} {:<8} TX/RX", "ID", "LISTEN", "TARGET", "ACTIVE");
     for t in tunnels {
         let id = t["id"].as_str().unwrap_or("");
         let lp = t["listen_port"].as_u64().unwrap_or(0);

@@ -99,7 +99,7 @@ pub fn status(json_out: bool) {
         return;
     }
 
-    println!("{:<8} {:<10} {:<10} {}", "AGENT", "SKILL", "HOOK", "PATHS");
+    println!("{:<8} {:<10} {:<10} PATHS", "AGENT", "SKILL", "HOOK");
     for ((agent, spath), htarget) in skills.iter().zip(hooks.iter()) {
         let s_state = if has_dangling_symlink(spath) {
             "dangling"
