@@ -90,9 +90,16 @@ impl ViewportSnapshot {
             return Err(SnapshotError::CrcMismatch { expected, actual });
         }
         let json_bytes = if (flags & FLAG_ZLIB) != 0 {
-            let mut dec = ZlibDecoder::new(body);
+            const MAX_DECOMPRESSED: u64 = 32 * 1024 * 1024;
+            let mut dec = ZlibDecoder::new(body).take(MAX_DECOMPRESSED + 1);
             let mut buf = Vec::new();
             dec.read_to_end(&mut buf)?;
+            if buf.len() as u64 > MAX_DECOMPRESSED {
+                return Err(SnapshotError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "decompressed snapshot exceeds 32 MiB limit",
+                )));
+            }
             buf
         } else {
             body.to_vec()

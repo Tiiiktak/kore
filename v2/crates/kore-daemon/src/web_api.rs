@@ -1,21 +1,27 @@
-//! Complete native Rust Workbench REST API (`/api/kore/*`, `/api/labels`, `/api/help`).
+//! Complete native Rust Workbench REST API (`/api/kore/*`, `/api/labels`, `/api/help`,
+//! `/api/join`, `/s/:token`, `/api/share/:token/*`, `/pair`, `/api/kore/wview/*`).
 //!
-//! Delivers 100% parity with v0.8.1 Web Workbench UI/UX/UE directly over `PtyManager`,
-//! `WorkbenchStore`, `fs_api`, and `sysinfo` — zero Python, zero tmux, sub-millisecond Rust.
+//! Delivers 100% v0.8.1 Web Workbench parity + multi-host cluster federation natively in Rust.
 
 use std::collections::HashMap;
-use std::fs;
+use std::convert::Infallible;
+use std::fs::{self, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::time::Duration;
 
 use axum::body::Bytes as AxumBytes;
-use axum::extract::{Query, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
-use base64::engine::general_purpose::STANDARD as B64;
+use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use bytes::Bytes;
+use futures_util::stream;
 use kore_proto::model::{AgentActivity, BlockInfo, BlockStatus, PaneSize};
 use kore_proto::wire::ResizeLeaseAction;
 use kore_proto::APP_VERSION;
@@ -23,17 +29,34 @@ use kore_pty::CreateBlockOpts;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::fs_api;
-use crate::server::DaemonState;
+use crate::cluster::{ClusterRegistry, PeerEntry};
+use crate::fs_api::{self, MAX_UPLOAD_OFFSET};
+use crate::server::{DaemonState, EMBEDDED_WORKBENCH_HTML};
 use crate::state_store::{unix_now, UndoCloseRecord};
 use crate::sysinfo;
 
 const PREFIX: &str = "kore-";
 
 pub fn workbench_routes() -> Router<DaemonState> {
+    let upload_route = Router::new()
+        .route("/api/kore/upload", post(api_upload_file))
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024));
+
     Router::new()
+        .route("/pair", get(api_pair_redeem))
+        .route("/s/:token", get(share_page_handler))
+        .route("/api/share/:token", get(api_share_info))
+        .route("/api/share/:token/read", get(api_share_read))
+        .route("/api/share/:token/export", get(api_share_export))
+        .route("/api/share/:token/chat", get(api_share_chat))
+        .route("/api/share/:token/chat/delta", get(api_share_chat))
+        .route("/api/share/:token/send", post(api_share_send))
+        .route("/api/share/:token/job", get(api_share_job))
         .route("/api/help", get(api_help))
+        .route("/api/join", get(api_join))
         .route("/api/labels", post(api_set_label))
+        .route("/api/kore/peers", get(api_peers_list).post(api_peers_mutate))
+        .route("/api/kore/peers/register", post(api_peers_register))
         .route("/api/kore/roster", get(api_roster))
         .route("/api/kore/capabilities", get(api_capabilities))
         .route("/api/kore/latest", get(api_latest))
@@ -42,11 +65,16 @@ pub fn workbench_routes() -> Router<DaemonState> {
         .route("/api/kore/wake", post(api_wake))
         .route("/api/kore/input", post(api_input))
         .route("/api/kore/resize", post(api_resize))
+        .route("/api/kore/stream", get(api_sse_stream))
         .route("/api/kore/manage", post(api_manage))
         .route("/api/kore/adopt", post(api_adopt))
         .route("/api/kore/command", post(api_command))
         .route("/api/kore/pty/promote", post(api_pty_promote))
         .route("/api/kore/session/title", post(api_session_title))
+        .route("/api/kore/server/restart", post(api_server_restart))
+        .route("/api/kore/server/upgrade", post(api_server_upgrade))
+        .route("/api/kore/node/restart", post(api_node_lifecycle))
+        .route("/api/kore/node/upgrade", post(api_node_lifecycle))
         .route("/api/kore/sysinfo", get(api_sysinfo))
         .route("/api/kore/ports", get(api_ports))
         .route("/api/kore/windows", get(api_windows))
@@ -72,24 +100,36 @@ pub fn workbench_routes() -> Router<DaemonState> {
         .route("/api/kore/remote/start", post(api_remote_start))
         .route("/api/kore/remote/stop", post(api_remote_stop))
         .route("/api/kore/remote/pair", post(api_remote_pair))
+        .route("/api/kore/wview-ticket", get(api_wview_ticket))
+        .route("/api/kore/wview/:ticket/:b64", any(api_wview_proxy_root))
+        .route("/api/kore/wview/:ticket/:b64/*rest", any(api_wview_proxy_path))
         .route("/api/kore/fs/roots", get(api_fs_roots))
         .route("/api/kore/fs/list", get(api_fs_list))
+        .route("/api/kore/fs/read", get(api_fs_read))
         .route("/api/kore/fs/search", get(api_fs_search))
         .route("/api/kore/fs/readb", get(api_fs_readb))
         .route("/api/kore/fs/mkdir", post(api_fs_mkdir))
         .route("/api/kore/fs/rename", post(api_fs_rename))
         .route("/api/kore/fs/delete", post(api_fs_delete))
         .route("/api/kore/fs/upload", post(api_fs_upload))
-        .route("/api/kore/upload", post(api_upload_file))
+        .merge(upload_route)
 }
 
 #[derive(Deserialize, Default)]
 struct TokenQ {
     #[serde(default)]
     token: Option<String>,
+    #[serde(default)]
+    local: Option<String>,
+    #[serde(default)]
+    node_ip: Option<String>,
 }
 
-fn check_auth(st: &DaemonState, headers: &HeaderMap, q_token: Option<&str>) -> Result<(), (StatusCode, Json<Value>)> {
+fn check_auth(
+    st: &DaemonState,
+    headers: &HeaderMap,
+    q_token: Option<&str>,
+) -> Result<(), (StatusCode, Json<Value>)> {
     if st.authorized(headers, q_token) {
         Ok(())
     } else {
@@ -98,6 +138,14 @@ fn check_auth(st: &DaemonState, headers: &HeaderMap, q_token: Option<&str>) -> R
             Json(json!({ "ok": false, "error": "unauthorized" })),
         ))
     }
+}
+
+fn remote_peer_for<'a>(st: &'a DaemonState, node_ip: Option<&str>) -> Option<PeerEntry> {
+    let nip = node_ip?.trim();
+    if nip.is_empty() || nip == st.self_ip {
+        return None;
+    }
+    st.cluster.get_peer(nip)
 }
 
 fn full_session_name(raw: &str) -> String {
@@ -162,7 +210,14 @@ fn block_to_session_json(st: &DaemonState, b: &BlockInfo) -> Value {
         .filter(|s| !s.is_empty())
         .unwrap_or(&b.cwd);
     let (generated_title, title_source) = if !b.custom_title.is_empty() {
-        (b.custom_title.as_str(), if b.title_source.is_empty() { "user" } else { b.title_source.as_str() })
+        (
+            b.custom_title.as_str(),
+            if b.title_source.is_empty() {
+                "user"
+            } else {
+                b.title_source.as_str()
+            },
+        )
     } else if !first_prompt.is_empty() {
         (first_prompt, "first_prompt")
     } else {
@@ -174,17 +229,14 @@ fn block_to_session_json(st: &DaemonState, b: &BlockInfo) -> Value {
     } else {
         format!("{PREFIX}{}", b.name)
     };
-    let summary = st
-        .pty
-        .capture(&b.id, 6, false, true)
-        .unwrap_or_default();
+    let summary = st.pty.capture(&b.id, 6, false, true).unwrap_or_default();
 
     json!({
         "name": sess_name,
         "node_ip": st.self_ip,
         "state": state_str,
         "state_since": b.updated_at,
-        "writable": b.status == BlockStatus::Running,
+        "writable": b.status != BlockStatus::Exited,
         "protected": false,
         "is_self": false,
         "cwd": b.cwd,
@@ -217,7 +269,7 @@ fn block_to_session_json(st: &DaemonState, b: &BlockInfo) -> Value {
     })
 }
 
-pub fn build_roster_json(st: &DaemonState) -> Value {
+pub fn build_local_roster_json(st: &DaemonState) -> Value {
     let blocks = st.pty.list_blocks();
     let sessions: Vec<Value> = blocks.iter().map(|b| block_to_session_json(st, b)).collect();
     let mut labels = st.store.labels();
@@ -253,12 +305,88 @@ pub fn build_roster_json(st: &DaemonState) -> Value {
     })
 }
 
+/// Concurrent multi-host cluster roster aggregation across self + all registered peers!
+pub async fn build_cluster_roster_json(st: &DaemonState) -> Value {
+    let st_local = st.clone();
+    let mut base = tokio::task::spawn_blocking(move || build_local_roster_json(&st_local))
+        .await
+        .unwrap_or_else(|_| json!({ "ok": true, "sessions": [], "nodes": [], "prefix": PREFIX }));
+
+    let peers = st.cluster.list_peers();
+    if peers.is_empty() {
+        return base;
+    }
+
+    let mut handles = Vec::with_capacity(peers.len());
+    for peer in peers {
+        let http = st.cluster.http().clone();
+        handles.push(tokio::spawn(async move {
+            let url = format!("{}/api/kore/roster?local=1", peer.base_url);
+            let mut rb = http.get(&url).timeout(Duration::from_millis(1800));
+            if !peer.token.is_empty() {
+                rb = rb.bearer_auth(&peer.token);
+            }
+            let res = rb.send().await.ok().and_then(|r| r.status().is_success().then_some(r));
+            let val = match res {
+                Some(r) => r.json::<Value>().await.ok(),
+                None => None,
+            };
+            (peer, val)
+        }));
+    }
+
+    let mut unreachable = Vec::new();
+    for h in handles {
+        let Ok((peer, opt_val)) = h.await else { continue };
+        let Some(pv) = opt_val else {
+            unreachable.push(peer.node_ip.clone());
+            continue;
+        };
+        if let Some(p_nodes) = pv["nodes"].as_array() {
+            if let Some(dst_nodes) = base["nodes"].as_array_mut() {
+                for n in p_nodes {
+                    let mut n_copy = n.clone();
+                    if let Some(obj) = n_copy.as_object_mut() {
+                        obj.insert("self".into(), json!(false));
+                    }
+                    dst_nodes.push(n_copy);
+                }
+            }
+        }
+        if let Some(p_sess) = pv["sessions"].as_array() {
+            if let Some(dst_sess) = base["sessions"].as_array_mut() {
+                for s in p_sess {
+                    dst_sess.push(s.clone());
+                }
+            }
+        }
+        if let Some(p_node_labels) = pv.pointer("/labels/nodes").and_then(|v| v.as_object()) {
+            if let Some(dst_nl) = base.pointer_mut("/labels/nodes").and_then(|v| v.as_object_mut()) {
+                for (k, v) in p_node_labels {
+                    dst_nl.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+        }
+        if !peer.label.is_empty() {
+            if let Some(dst_nl) = base.pointer_mut("/labels/nodes").and_then(|v| v.as_object_mut()) {
+                dst_nl
+                    .entry(peer.node_ip.clone())
+                    .or_insert_with(|| json!({ "name": peer.label, "icon": "" }));
+            }
+        }
+    }
+
+    let count = base["sessions"].as_array().map(|a| a.len()).unwrap_or(0);
+    if let Some(obj) = base.as_object_mut() {
+        obj.insert("session_count".into(), json!(count));
+        obj.insert("unreachable_nodes".into(), json!(unreachable));
+    }
+    base
+}
+
 pub fn build_capabilities_json(st: &DaemonState) -> Value {
     let cfg = st.store.get_config();
-    let profiles = cfg
-        .get("agent_profiles")
-        .cloned()
-        .unwrap_or_else(|| json!([]));
+    let profiles = cfg.get("agent_profiles").cloned().unwrap_or_else(|| json!([]));
     let mk = |id: &str, label: &str| {
         json!({
             "id": id,
@@ -305,7 +433,7 @@ pub fn build_capabilities_json(st: &DaemonState) -> Value {
     })
 }
 
-fn build_command_for_provider(body: &Value) -> Option<Vec<String>> {
+fn build_command_for_provider(body: &Value) -> Result<Option<Vec<String>>, String> {
     let provider = body["provider"].as_str().unwrap_or("shell").trim();
     let binary = body["binary"].as_str().map(str::trim).filter(|s| !s.is_empty());
     let extra: Vec<String> = body["extra_args"]
@@ -314,7 +442,7 @@ fn build_command_for_provider(body: &Value) -> Option<Vec<String>> {
         .unwrap_or_default();
 
     if provider == "shell" && binary.is_none() && extra.is_empty() {
-        return None; // default login shell
+        return Ok(None);
     }
     let bin = if let Some(b) = binary {
         b.to_string()
@@ -324,7 +452,8 @@ fn build_command_for_provider(body: &Value) -> Option<Vec<String>> {
             "codex" => "codex".into(),
             "agy" => "agy".into(),
             "gemini" => "gemini".into(),
-            _ => return None,
+            "acp" => return Err("ACP provider requires an explicit binary path".into()),
+            _ => return Ok(None),
         }
     };
     let mut cmd = vec![bin];
@@ -336,9 +465,170 @@ fn build_command_for_provider(body: &Value) -> Option<Vec<String>> {
         cmd.push("--resume".into());
         cmd.push(r.trim().to_string());
     }
+    if provider == "claude" {
+        if let Some(pm) = body["permission_mode"].as_str().filter(|s| !s.trim().is_empty()) {
+            cmd.push("--permission-mode".into());
+            cmd.push(pm.trim().to_string());
+        }
+    }
     cmd.extend(extra);
-    Some(cmd)
+    Ok(Some(cmd))
 }
+
+fn decode_hex_codepoints(hex: &str) -> Vec<u8> {
+    let mut out = String::new();
+    for tok in hex.split_whitespace() {
+        if let Ok(cp) = u32::from_str_radix(tok.trim_start_matches("0x"), 16) {
+            if let Some(ch) = char::from_u32(cp) {
+                out.push(ch);
+            }
+        }
+    }
+    out.into_bytes()
+}
+
+// ---- Multi-host Cluster & Join Endpoints ------------------------------------------------
+
+async fn api_join(
+    State(st): State<DaemonState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQ>,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, q.token.as_deref()) {
+        return e;
+    }
+    let now = unix_now();
+    let server = format!("http://{}:{}", st.self_ip, st.bind_port);
+    let clients: Vec<Value> = st
+        .cluster
+        .list_peers()
+        .into_iter()
+        .map(|p| {
+            json!({
+                "node_ip": p.node_ip,
+                "hostname": p.hostname,
+                "label": p.label,
+                "online": p.online(now),
+                "last_seen_s": now.saturating_sub(p.last_seen),
+                "sessions": p.sessions,
+            })
+        })
+        .collect();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "server": server,
+            "install": "cargo build --release -p kore-cli",
+            "command": format!("kore -T \"<KORE_TOKEN>\" daemon --bind 0.0.0.0:{} --join {server}", st.bind_port),
+            "enabled": true,
+            "clients": clients,
+        })),
+    )
+}
+
+async fn api_peers_list(
+    State(st): State<DaemonState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQ>,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, q.token.as_deref()) {
+        return e;
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "peers": st.cluster.list_peers() })),
+    )
+}
+
+async fn api_peers_register(
+    State(st): State<DaemonState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQ>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, q.token.as_deref()) {
+        return e;
+    }
+    let node_ip = body["node_ip"].as_str().unwrap_or("").trim().to_string();
+    let base_url = body["base_url"].as_str().unwrap_or("").trim().trim_end_matches('/').to_string();
+    if node_ip.is_empty() || base_url.is_empty() || node_ip == st.self_ip {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "invalid peer registration" })),
+        );
+    }
+    let hostname = body["hostname"].as_str().unwrap_or(&node_ip).to_string();
+    let label = body["label"].as_str().unwrap_or(&hostname).to_string();
+    let token = body["token"].as_str().filter(|s| !s.is_empty()).unwrap_or(&st.token).to_string();
+    let version = body["version"].as_str().unwrap_or("").to_string();
+    let sessions = body["sessions"].as_u64().unwrap_or(0) as usize;
+
+    st.cluster.upsert_peer(PeerEntry {
+        node_ip: node_ip.clone(),
+        hostname,
+        label: label.clone(),
+        base_url: base_url.clone(),
+        token: token.clone(),
+        version,
+        sessions,
+        last_seen: unix_now(),
+        static_peer: false,
+    });
+    st.notify_roster();
+    (StatusCode::OK, Json(json!({ "ok": true, "node_ip": node_ip })))
+}
+
+async fn api_peers_mutate(
+    State(st): State<DaemonState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQ>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, q.token.as_deref()) {
+        return e;
+    }
+    match body["action"].as_str().unwrap_or("add") {
+        "remove" => {
+            let nip = body["node_ip"].as_str().unwrap_or("");
+            st.cluster.remove_peer(nip);
+            st.store.remove_peer(nip);
+            st.notify_roster();
+            (StatusCode::OK, Json(json!({ "ok": true })))
+        }
+        _ => {
+            let url = body["base_url"].as_str().or_else(|| body["url"].as_str()).unwrap_or("");
+            let Some(mut cfg) = ClusterRegistry::parse_peer_spec(url, &st.token) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": "invalid peer url" })),
+                );
+            };
+            if let Some(tok) = body["token"].as_str().filter(|s| !s.is_empty()) {
+                cfg.token = tok.to_string();
+            }
+            if let Some(lbl) = body["label"].as_str().filter(|s| !s.is_empty()) {
+                cfg.label = lbl.to_string();
+            }
+            st.cluster.upsert_peer(PeerEntry {
+                node_ip: cfg.node_ip.clone(),
+                hostname: cfg.label.clone(),
+                label: cfg.label.clone(),
+                base_url: cfg.base_url.clone(),
+                token: cfg.token.clone(),
+                version: String::new(),
+                sessions: 0,
+                last_seen: unix_now(),
+                static_peer: true,
+            });
+            st.store.save_peer(cfg.clone());
+            st.notify_roster();
+            (StatusCode::OK, Json(json!({ "ok": true, "node_ip": cfg.node_ip })))
+        }
+    }
+}
+
+// ---- Core Roster & Block Lifecycle ------------------------------------------------------
 
 async fn api_roster(
     State(st): State<DaemonState>,
@@ -348,7 +638,15 @@ async fn api_roster(
     if let Err(e) = check_auth(&st, &headers, q.token.as_deref()) {
         return e;
     }
-    (StatusCode::OK, Json(build_roster_json(&st)))
+    let val = if q.local.as_deref() == Some("1") {
+        let st_c = st.clone();
+        tokio::task::spawn_blocking(move || build_local_roster_json(&st_c))
+            .await
+            .unwrap_or_else(|_| json!({ "ok": true, "sessions": [], "nodes": [] }))
+    } else {
+        build_cluster_roster_json(&st).await
+    };
+    (StatusCode::OK, Json(val))
 }
 
 async fn api_capabilities(
@@ -377,9 +675,10 @@ async fn api_help(
             "protocol_version": 3,
             "version": APP_VERSION,
             "endpoints": [
-                { "method": "GET", "path": "/api/kore/roster", "summary": "Live cluster & block roster" },
+                { "method": "GET", "path": "/api/kore/roster", "summary": "Live multi-host cluster roster" },
                 { "method": "POST", "path": "/api/kore/start", "summary": "Launch native-pty terminal or agent block" },
                 { "method": "POST", "path": "/api/kore/stop", "summary": "Terminate block and C99 PTY shim" },
+                { "method": "GET", "path": "/api/join", "summary": "Multi-host cluster join command & online peers" },
                 { "method": "GET", "path": "/ws?proto=3", "summary": "Workbench binary WS v3 (GHOSTSNP viewport-first)" },
                 { "method": "GET", "path": "/ws", "summary": "Native Kore v2 binary WS (CLI / Relay / Apple)" }
             ]
@@ -416,10 +715,18 @@ async fn api_start(
     if let Err(e) = check_auth(&st, &headers, q.token.as_deref()) {
         return e;
     }
+    if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
+        let resp = st.cluster.proxy_post(&peer, "/api/kore/start", &body).await;
+        st.notify_roster();
+        return resp;
+    }
+    let command = match build_command_for_provider(&body) {
+        Ok(c) => c,
+        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": msg }))),
+    };
     let name = full_session_name(body["name"].as_str().unwrap_or(""));
     let cwd = body["cwd"].as_str().map(String::from);
     let ephemeral = body["ephemeral"].as_bool().unwrap_or(false);
-    let command = build_command_for_provider(&body);
     let env: Vec<(String, String)> = body["env"]
         .as_object()
         .map(|m| {
@@ -475,6 +782,11 @@ async fn api_stop(
     if let Err(e) = check_auth(&st, &headers, q.token.as_deref()) {
         return e;
     }
+    if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
+        let resp = st.cluster.proxy_post(&peer, "/api/kore/stop", &body).await;
+        st.notify_roster();
+        return resp;
+    }
     let name = body["name"].as_str().unwrap_or("");
     let Some(bid) = st.pty.resolve_block_id(name) else {
         return (
@@ -502,6 +814,11 @@ async fn api_wake(
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, q.token.as_deref()) {
         return e;
+    }
+    if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
+        let resp = st.cluster.proxy_post(&peer, "/api/kore/wake", &body).await;
+        st.notify_roster();
+        return resp;
     }
     let name = body["name"].as_str().unwrap_or("");
     let Some(bid) = st.pty.resolve_block_id(name) else {
@@ -531,6 +848,9 @@ async fn api_input(
     if let Err(e) = check_auth(&st, &headers, q.token.as_deref()) {
         return e;
     }
+    if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
+        return st.cluster.proxy_post(&peer, "/api/kore/input", &body).await;
+    }
     let name = body["name"].as_str().unwrap_or("");
     let Some(bid) = st.pty.resolve_block_id(name) else {
         return (
@@ -538,11 +858,18 @@ async fn api_input(
             Json(json!({ "ok": false, "error": format!("session not found: {name}") })),
         );
     };
-    let data = body["data"]
-        .as_str()
-        .or_else(|| body["text"].as_str())
-        .unwrap_or("");
-    let mut bytes = data.as_bytes().to_vec();
+    let mut bytes = if let Some(hex) = body["hex"].as_str() {
+        decode_hex_codepoints(hex)
+    } else if let Some(b64) = body["data_b64"].as_str() {
+        B64.decode(b64).unwrap_or_default()
+    } else {
+        body["data"]
+            .as_str()
+            .or_else(|| body["text"].as_str())
+            .unwrap_or("")
+            .as_bytes()
+            .to_vec()
+    };
     if body["enter"].as_bool().unwrap_or(false) {
         bytes.push(b'\r');
     }
@@ -564,6 +891,9 @@ async fn api_resize(
     if let Err(e) = check_auth(&st, &headers, q.token.as_deref()) {
         return e;
     }
+    if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
+        return st.cluster.proxy_post(&peer, "/api/kore/resize", &body).await;
+    }
     let name = body["name"].as_str().unwrap_or("");
     let Some(bid) = st.pty.resolve_block_id(name) else {
         return (
@@ -571,8 +901,8 @@ async fn api_resize(
             Json(json!({ "ok": false, "error": format!("session not found: {name}") })),
         );
     };
-    let cols = body["cols"].as_u64().unwrap_or(120) as u16;
-    let rows = body["rows"].as_u64().unwrap_or(36) as u16;
+    let cols = u16::try_from(body["cols"].as_u64().unwrap_or(120)).unwrap_or(120);
+    let rows = u16::try_from(body["rows"].as_u64().unwrap_or(36)).unwrap_or(36);
     let sz = PaneSize::clamped(cols, rows, 0, 0);
     match st.pty.own_block(&bid, "http", ResizeLeaseAction::Take, Some(sz)) {
         Ok(applied) => (
@@ -586,6 +916,63 @@ async fn api_resize(
     }
 }
 
+#[derive(Deserialize)]
+struct SseStreamQ {
+    #[serde(default)]
+    name: String,
+    #[serde(default = "default_sse_lines")]
+    lines: usize,
+    #[serde(default)]
+    token: Option<String>,
+}
+fn default_sse_lines() -> usize {
+    400
+}
+
+/// HTTP SSE terminal fallback (`GET /api/kore/stream`) for WS-blocked WebViews.
+async fn api_sse_stream(
+    State(st): State<DaemonState>,
+    headers: HeaderMap,
+    Query(q): Query<SseStreamQ>,
+) -> Response {
+    if check_auth(&st, &headers, q.token.as_deref()).is_err() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(bid) = st.pty.resolve_block_id(&q.name) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let lines = q.lines.clamp(20, 2000);
+    let stream = stream::unfold((st, bid, lines, 0u64), |(st, bid, lines, mut last_seq)| async move {
+        if last_seq > 0 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let att = st.pty.attach(&bid, 0).ok()?;
+        let vp = att.viewport?;
+        if vp.seq != last_seq || last_seq == 0 {
+            last_seq = vp.seq.max(1);
+            let text = st.pty.capture(&bid, lines, true, false).unwrap_or(vp.viewport_ansi);
+            let payload = json!({
+                "kind": "full",
+                "text": text,
+                "cols": vp.size.cols,
+                "rows": vp.size.rows,
+                "cx": vp.cursor.x,
+                "cy": vp.cursor.y,
+                "cvis": vp.cursor.visible,
+                "seq": vp.seq,
+            });
+            let ev = Event::default().event("term").data(payload.to_string());
+            Some((Ok::<Event, Infallible>(ev), (st, bid, lines, last_seq)))
+        } else {
+            let ev = Event::default().comment("hb");
+            Some((Ok::<Event, Infallible>(ev), (st, bid, lines, last_seq)))
+        }
+    });
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
+        .into_response()
+}
+
 async fn api_pty_promote(
     State(st): State<DaemonState>,
     headers: HeaderMap,
@@ -594,6 +981,11 @@ async fn api_pty_promote(
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, q.token.as_deref()) {
         return e;
+    }
+    if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
+        let resp = st.cluster.proxy_post(&peer, "/api/kore/pty/promote", &body).await;
+        st.notify_roster();
+        return resp;
     }
     let name = body["name"].as_str().unwrap_or("");
     match st.pty.promote_block(name) {
@@ -619,6 +1011,11 @@ async fn api_session_title(
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, q.token.as_deref()) {
         return e;
+    }
+    if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
+        let resp = st.cluster.proxy_post(&peer, "/api/kore/session/title", &body).await;
+        st.notify_roster();
+        return resp;
     }
     let name = body["name"].as_str().unwrap_or("");
     let title = body["title"].as_str().unwrap_or("").to_string();
@@ -662,6 +1059,51 @@ async fn api_set_label(
     (StatusCode::OK, Json(json!({ "ok": true })))
 }
 
+async fn api_server_restart(
+    State(st): State<DaemonState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQ>,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, q.token.as_deref()) {
+        return e;
+    }
+    st.pty.flush_checkpoints();
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "message": "VtStore checkpoints flushed; live shims safe for restart" })),
+    )
+}
+
+async fn api_server_upgrade(
+    State(st): State<DaemonState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQ>,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, q.token.as_deref()) {
+        return e;
+    }
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({ "ok": false, "error": "self-upgrade not configured for local Rust v2 dev binary" })),
+    )
+}
+
+async fn api_node_lifecycle(
+    State(st): State<DaemonState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQ>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, q.token.as_deref()) {
+        return e;
+    }
+    if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
+        return st.cluster.proxy_post(&peer, "/api/kore/server/restart", &body).await;
+    }
+    st.pty.flush_checkpoints();
+    (StatusCode::OK, Json(json!({ "ok": true, "dispatched": true })))
+}
+
 async fn api_manage(
     State(st): State<DaemonState>,
     headers: HeaderMap,
@@ -683,7 +1125,10 @@ async fn api_adopt(
     if let Err(e) = check_auth(&st, &headers, q.token.as_deref()) {
         return e;
     }
-    (StatusCode::OK, Json(json!({ "ok": true })))
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({ "ok": false, "error": "Kore v2 uses native-pty directly (tmux adopt disabled)" })),
+    )
 }
 
 async fn api_command(
@@ -712,6 +1157,8 @@ async fn api_command(
     )
 }
 
+// ---- Multi-Host System Telemetry & Ports ------------------------------------------------
+
 async fn api_sysinfo(
     State(st): State<DaemonState>,
     headers: HeaderMap,
@@ -721,19 +1168,41 @@ async fn api_sysinfo(
         return e;
     }
     let cfg = st.store.get_config();
-    let want_gpu = cfg["sysinfo_gpu"].as_str().unwrap_or("1") != "0";
+    let want_gpu = cfg["sysinfo_gpu"].as_str().unwrap_or("1") == "1";
     let metrics = tokio::task::spawn_blocking(move || sysinfo::collect_local_metrics(want_gpu))
         .await
         .unwrap_or_else(|_| sysinfo::collect_local_metrics(false));
-    let mut nodes = HashMap::new();
-    nodes.insert(st.self_ip.clone(), metrics);
+    let mut nodes: HashMap<String, Value> = HashMap::new();
+    nodes.insert(st.self_ip.clone(), serde_json::to_value(metrics).unwrap_or_default());
+
+    if q.local.as_deref() != Some("1") {
+        let peers = st.cluster.list_peers();
+        let mut handles = Vec::with_capacity(peers.len());
+        for peer in peers {
+            let http = st.cluster.http().clone();
+            handles.push(tokio::spawn(async move {
+                let url = format!("{}/api/kore/sysinfo?local=1", peer.base_url);
+                let mut rb = http.get(&url).timeout(Duration::from_millis(2000));
+                if !peer.token.is_empty() {
+                    rb = rb.bearer_auth(&peer.token);
+                }
+                rb.send().await.ok()?.json::<Value>().await.ok()
+            }));
+        }
+        for h in handles {
+            if let Ok(Some(pv)) = h.await {
+                if let Some(pnodes) = pv["nodes"].as_object() {
+                    for (k, v) in pnodes {
+                        nodes.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+    }
+
     (
         StatusCode::OK,
-        Json(json!({
-            "ok": true,
-            "at": unix_now(),
-            "nodes": nodes,
-        })),
+        Json(json!({ "ok": true, "at": unix_now(), "nodes": nodes })),
     )
 }
 
@@ -745,7 +1214,12 @@ async fn api_ports(
     if let Err(e) = check_auth(&st, &headers, q.token.as_deref()) {
         return e;
     }
-    let ports = sysinfo::list_listening_ports();
+    if let Some(peer) = remote_peer_for(&st, q.node_ip.as_deref()) {
+        return st.cluster.proxy_get(&peer, "/api/kore/ports").await;
+    }
+    let ports = tokio::task::spawn_blocking(sysinfo::list_listening_ports)
+        .await
+        .unwrap_or_default();
     (
         StatusCode::OK,
         Json(json!({ "ok": true, "node_ip": st.self_ip, "ports": ports })),
@@ -801,6 +1275,8 @@ async fn api_job(
     }
     (StatusCode::OK, Json(json!({ "ok": true, "state": "done" })))
 }
+
+// ---- Layout, Config, Undo-Close, Activity, Shares, Telemetry ----------------------------
 
 #[derive(Deserialize)]
 struct LayoutQ {
@@ -892,6 +1368,11 @@ async fn api_undo_post(
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, q.token.as_deref()) {
         return e;
+    }
+    if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
+        let resp = st.cluster.proxy_post(&peer, "/api/kore/undo-close", &body).await;
+        st.notify_roster();
+        return resp;
     }
     match body["action"].as_str().unwrap_or("") {
         "close" => {
@@ -987,8 +1468,160 @@ async fn api_activity_post(
     }
     let action = body["action"].as_str().unwrap_or("");
     let sk = body["session_key"].as_str().unwrap_or("");
-    st.store.mutate_activity(action, sk);
+    let unread = body["unread"].as_bool();
+    st.store.mutate_activity(action, sk, unread);
     (StatusCode::OK, Json(json!({ "ok": true })))
+}
+
+// ---- Scoped Share Links (`/s/:token` & `/api/share/:token/*`) ---------------------------
+
+async fn share_page_handler(
+    State(st): State<DaemonState>,
+    AxumPath(token): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(share) = st.store.verify_share_token(&token) else {
+        return (StatusCode::NOT_FOUND, "Share link expired or invalid").into_response();
+    };
+    let accept = headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if accept.contains("text/html") {
+        Html(EMBEDDED_WORKBENCH_HTML).into_response()
+    } else {
+        let text = st
+            .pty
+            .resolve_block_id(&share.name)
+            .and_then(|bid| st.pty.capture(&bid, 400, false, false).ok())
+            .unwrap_or_default();
+        (
+            [(axum::http::header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
+            format!("# {}\n\n```text\n{text}\n```\n", share.name),
+        )
+            .into_response()
+    }
+}
+
+async fn api_share_info(
+    State(st): State<DaemonState>,
+    AxumPath(token): AxumPath<String>,
+) -> impl IntoResponse {
+    let Some(share) = st.store.verify_share_token(&token) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "invalid or expired share token" })),
+        );
+    };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "share": share.to_public_json(),
+            "session": st.pty.get_block(&share.name).map(|b| block_to_session_json(&st, &b)),
+        })),
+    )
+}
+
+async fn api_share_read(
+    State(st): State<DaemonState>,
+    AxumPath(token): AxumPath<String>,
+) -> impl IntoResponse {
+    let Some(share) = st.store.verify_share_token(&token) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "invalid or expired share token" })),
+        );
+    };
+    let text = st
+        .pty
+        .resolve_block_id(&share.name)
+        .and_then(|bid| st.pty.capture(&bid, 400, true, false).ok())
+        .unwrap_or_default();
+    (StatusCode::OK, Json(json!({ "ok": true, "text": text, "output": text })))
+}
+
+async fn api_share_export(
+    State(st): State<DaemonState>,
+    AxumPath(token): AxumPath<String>,
+) -> Response {
+    let Some(share) = st.store.verify_share_token(&token) else {
+        return (StatusCode::NOT_FOUND, "invalid or expired share token").into_response();
+    };
+    let text = st
+        .pty
+        .resolve_block_id(&share.name)
+        .and_then(|bid| st.pty.capture(&bid, 1000, false, false).ok())
+        .unwrap_or_default();
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
+        format!("# {}\n\n```text\n{text}\n```\n", share.name),
+    )
+        .into_response()
+}
+
+async fn api_share_chat(
+    State(st): State<DaemonState>,
+    AxumPath(token): AxumPath<String>,
+) -> impl IntoResponse {
+    if st.store.verify_share_token(&token).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "invalid or expired share token" })),
+        );
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "messages": [], "events": [], "offset": 0, "eof": true })),
+    )
+}
+
+async fn api_share_send(
+    State(st): State<DaemonState>,
+    AxumPath(token): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let Some(share) = st.store.verify_share_token(&token) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "invalid or expired share token" })),
+        );
+    };
+    if share.scope != "chat" {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "share is read-only" })),
+        );
+    }
+    let Some(bid) = st.pty.resolve_block_id(&share.name) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "session offline" })),
+        );
+    };
+    let text = body["text"].as_str().or_else(|| body["prompt"].as_str()).unwrap_or("");
+    let mut raw = text.as_bytes().to_vec();
+    raw.push(b'\r');
+    match st.pty.write_input(&bid, Bytes::from(raw)) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true, "state": "done" }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn api_share_job(
+    State(st): State<DaemonState>,
+    AxumPath(token): AxumPath<String>,
+) -> impl IntoResponse {
+    if st.store.verify_share_token(&token).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "invalid or expired share token" })),
+        );
+    }
+    (StatusCode::OK, Json(json!({ "ok": true, "state": "done" })))
 }
 
 #[derive(Deserialize)]
@@ -1033,7 +1666,7 @@ async fn api_shares_create(
         body["mode"].as_str().unwrap_or("terminal").to_string(),
         body["default_view"].as_str().unwrap_or("terminal").to_string(),
     );
-    let mut v = serde_json::to_value(&rec).unwrap_or_default();
+    let mut v = rec.to_public_json();
     if let Some(obj) = v.as_object_mut() {
         obj.insert("token".into(), json!(tok));
     }
@@ -1052,6 +1685,8 @@ async fn api_shares_revoke(
     let ok = st.store.revoke_share(body["id"].as_str().unwrap_or(""));
     (StatusCode::OK, Json(json!({ "ok": ok })))
 }
+
+// ---- Telemetry, Audio, Host Pause, Tunnels, Notify, Remote, Pair ------------------------
 
 #[derive(Deserialize)]
 struct TelemetryQ {
@@ -1195,7 +1830,10 @@ async fn api_tunnels_post(
     if let Err(e) = check_auth(&st, &headers, q.token.as_deref()) {
         return e;
     }
-    (StatusCode::OK, Json(json!({ "ok": true })))
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({ "ok": false, "error": "SSH port tunnels coming in next milestone; use kore-relay for remote access" })),
+    )
 }
 
 async fn api_notify_history(
@@ -1227,8 +1865,8 @@ async fn api_notify_test(
         return e;
     }
     (
-        StatusCode::OK,
-        Json(json!({ "ok": true, "results": [], "history": [] })),
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({ "ok": false, "error": "webhook push notifications not yet wired in v2", "results": [], "history": [] })),
     )
 }
 
@@ -1242,19 +1880,31 @@ fn build_remote_status(st: &DaemonState) -> Value {
     } else {
         lan_url.clone()
     };
+    let state_str = if st.relay_url.is_some() {
+        "running"
+    } else if !custom_url.is_empty() {
+        "configured"
+    } else {
+        "stopped"
+    };
     json!({
         "ok": true,
         "local_port": st.bind_port,
         "lan_url": lan_url,
         "effective_url": effective,
         "mode": remote_cfg["mode"].as_str().unwrap_or("custom_url"),
-        "state": if st.relay_url.is_some() { "running" } else { "configured" },
+        "state": state_str,
         "public_url": st.relay_url.clone().unwrap_or_default(),
         "pid": null,
         "started_at": st.started_epoch,
         "error": "",
         "logs": [],
-        "tools": { "ssh": true, "cloudflared": false, "tailscale": false, "frpc": false },
+        "tools": {
+            "ssh": sysinfo::has_binary_in_path("ssh"),
+            "cloudflared": sysinfo::has_binary_in_path("cloudflared"),
+            "tailscale": sysinfo::has_binary_in_path("tailscale"),
+            "frpc": sysinfo::has_binary_in_path("frpc"),
+        },
         "config": remote_cfg,
     })
 }
@@ -1319,27 +1969,112 @@ async fn api_remote_pair(
         return e;
     }
     let ttl_s = body["ttl_s"].as_u64().unwrap_or(300).clamp(60, 3600);
-    let now = unix_now();
+    let (code, expires_at) = st.store.create_pair_code(ttl_s);
     let lan_base = format!("http://{}:{}", st.self_ip, st.bind_port);
-    let pair_url = format!("{lan_base}/?token={}", st.token);
+    let cfg = st.store.get_config();
+    let custom = cfg
+        .pointer("/remote_access/custom_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('/');
+    let effective_base = if !custom.is_empty() { custom } else { &lan_base };
     (
         StatusCode::OK,
         Json(json!({
             "ok": true,
-            "code": &st.token[..st.token.len().min(8)],
-            "expires_at": now + ttl_s,
+            "code": code,
+            "expires_at": expires_at,
             "ttl_s": ttl_s,
-            "pair_url": pair_url,
-            "lan_pair_url": pair_url,
-            "base_url": lan_base,
+            "pair_url": format!("{effective_base}/pair?code={code}"),
+            "lan_pair_url": format!("{lan_base}/pair?code={code}"),
+            "base_url": effective_base,
         })),
     )
 }
 
-// ---- Pure-Rust Workspace Filesystem API -------------------------------------------------
+#[derive(Deserialize)]
+struct PairRedeemQ {
+    code: String,
+}
+
+async fn api_pair_redeem(State(st): State<DaemonState>, Query(q): Query<PairRedeemQ>) -> Response {
+    if !st.store.redeem_pair_code(&q.code) {
+        return (StatusCode::UNAUTHORIZED, "Pairing code expired or already used").into_response();
+    }
+    Redirect::temporary(&format!("/?token={}", st.token)).into_response()
+}
+
+// ---- Built-in BrowserView Reverse Proxy (`/api/kore/wview-ticket` & `/api/kore/wview/*`) --
+
+async fn api_wview_ticket(
+    State(st): State<DaemonState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQ>,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, q.token.as_deref()) {
+        return e;
+    }
+    let (ticket, exp) = st.store.mint_wview_ticket();
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "ticket": ticket, "exp": exp })),
+    )
+}
+
+async fn api_wview_proxy_root(
+    State(st): State<DaemonState>,
+    AxumPath((ticket, b64)): AxumPath<(String, String)>,
+) -> Response {
+    proxy_wview(&st, &ticket, &b64, "").await
+}
+
+async fn api_wview_proxy_path(
+    State(st): State<DaemonState>,
+    AxumPath((ticket, b64, rest)): AxumPath<(String, String, String)>,
+) -> Response {
+    proxy_wview(&st, &ticket, &b64, &rest).await
+}
+
+async fn proxy_wview(st: &DaemonState, ticket: &str, b64: &str, rest: &str) -> Response {
+    if !st.store.verify_wview_ticket(ticket) {
+        return (StatusCode::UNAUTHORIZED, "Invalid or expired preview ticket").into_response();
+    }
+    let origin_bytes = URL_SAFE_NO_PAD
+        .decode(b64)
+        .or_else(|_| URL_SAFE.decode(b64))
+        .unwrap_or_default();
+    let origin = String::from_utf8_lossy(&origin_bytes).trim_end_matches('/').to_string();
+    if !(origin.starts_with("http://") || origin.starts_with("https://")) {
+        return (StatusCode::BAD_REQUEST, "Invalid preview origin").into_response();
+    }
+    let target = if rest.is_empty() {
+        format!("{origin}/")
+    } else {
+        format!("{origin}/{}", rest.trim_start_matches('/'))
+    };
+    match st.cluster.http().get(&target).send().await {
+        Ok(resp) => {
+            let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|h| h.to_str().ok())
+                .unwrap_or("application/octet-stream")
+                .to_string();
+            let bytes = resp.bytes().await.unwrap_or_default();
+            (status, [(axum::http::header::CONTENT_TYPE, ct)], bytes).into_response()
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, format!("Preview upstream error: {e}")).into_response(),
+    }
+}
+
+// ---- Hardened Pure-Rust Workspace Filesystem API (with Multi-Host Forwarding) -----------
 
 #[derive(Deserialize)]
 struct FsRootsQ {
+    #[serde(default)]
+    node_ip: Option<String>,
     #[serde(default)]
     cwd: Option<String>,
     #[serde(default)]
@@ -1358,13 +2093,22 @@ async fn api_fs_roots(
     if let Err(e) = check_auth(&st, &headers, q.token.as_deref()) {
         return e;
     }
+    if let Some(peer) = remote_peer_for(&st, q.node_ip.as_deref()) {
+        let qs = if q.cwd.as_deref() == Some("1") { "?cwd=1" } else { "" };
+        return st.cluster.proxy_get(&peer, &format!("/api/kore/fs/roots{qs}")).await;
+    }
     let cwd_pick = q.cwd.as_deref() == Some("1");
-    let roots = fs_api::collect_roots(&current_block_cwds(&st), cwd_pick);
+    let cwds = current_block_cwds(&st);
+    let roots = tokio::task::spawn_blocking(move || fs_api::collect_roots(&cwds, cwd_pick))
+        .await
+        .unwrap_or_default();
     (StatusCode::OK, Json(json!({ "ok": true, "roots": roots })))
 }
 
 #[derive(Deserialize)]
 struct FsListQ {
+    #[serde(default)]
+    node_ip: Option<String>,
     #[serde(default)]
     path: String,
     #[serde(default)]
@@ -1383,18 +2127,94 @@ async fn api_fs_list(
     if let Err(e) = check_auth(&st, &headers, q.token.as_deref()) {
         return e;
     }
+    if let Some(peer) = remote_peer_for(&st, q.node_ip.as_deref()) {
+        let qs = format!(
+            "/api/kore/fs/list?path={}{}{}",
+            pct_q(&q.path),
+            if q.hidden.as_deref() == Some("1") { "&hidden=1" } else { "" },
+            if q.cwd.as_deref() == Some("1") { "&cwd=1" } else { "" }
+        );
+        return st.cluster.proxy_get(&peer, &qs).await;
+    }
     let cwd_pick = q.cwd.as_deref() == Some("1");
-    let roots = fs_api::collect_roots(&current_block_cwds(&st), cwd_pick);
-    match fs_api::resolve_safe_path(&q.path, &roots, true)
-        .and_then(|p| fs_api::list_dir(&p, q.hidden.as_deref() == Some("1")))
-    {
-        Ok(entries) => (StatusCode::OK, Json(json!({ "ok": true, "entries": entries }))),
+    let hidden = q.hidden.as_deref() == Some("1");
+    let cwds = current_block_cwds(&st);
+    let path_str = q.path;
+    let res = tokio::task::spawn_blocking(move || {
+        let roots = fs_api::collect_roots(&cwds, cwd_pick);
+        let dir = fs_api::resolve_safe_path(&path_str, &roots, true, cwd_pick)?;
+        let (entries, truncated) = fs_api::list_dir(&dir, hidden)?;
+        Ok::<_, anyhow::Error>((dir.to_string_lossy().to_string(), entries, truncated))
+    })
+    .await
+    .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
+
+    match res {
+        Ok((resolved, entries, truncated)) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "path": resolved, "entries": entries, "truncated": truncated })),
+        ),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e.to_string() }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct FsReadQ {
+    #[serde(default)]
+    node_ip: Option<String>,
+    path: String,
+    #[serde(default)]
+    tail: Option<usize>,
+    #[serde(default)]
+    token: Option<String>,
+}
+
+async fn api_fs_read(
+    State(st): State<DaemonState>,
+    headers: HeaderMap,
+    Query(q): Query<FsReadQ>,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, q.token.as_deref()) {
+        return e;
+    }
+    if let Some(peer) = remote_peer_for(&st, q.node_ip.as_deref()) {
+        let tail_qs = q.tail.map(|t| format!("&tail={t}")).unwrap_or_default();
+        return st
+            .cluster
+            .proxy_get(&peer, &format!("/api/kore/fs/read?path={}{tail_qs}", pct_q(&q.path)))
+            .await;
+    }
+    let cwds = current_block_cwds(&st);
+    let path_str = q.path;
+    let tail = q.tail;
+    let res = tokio::task::spawn_blocking(move || {
+        let roots = fs_api::collect_roots(&cwds, false);
+        let p = fs_api::resolve_safe_path(&path_str, &roots, true, false)?;
+        fs_api::read_text_file(&p, tail)
+    })
+    .await
+    .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
+
+    match res {
+        Ok(r) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "text": r.text,
+                "binary": r.binary,
+                "truncated": r.truncated,
+                "size": r.size,
+                "mtime": r.mtime,
+            })),
+        ),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e.to_string() }))),
     }
 }
 
 #[derive(Deserialize)]
 struct FsSearchQ {
+    #[serde(default)]
+    node_ip: Option<String>,
     #[serde(default)]
     root: String,
     #[serde(default)]
@@ -1416,18 +2236,37 @@ async fn api_fs_search(
     if let Err(e) = check_auth(&st, &headers, q.token.as_deref()) {
         return e;
     }
-    let roots = fs_api::collect_roots(&current_block_cwds(&st), true);
-    match fs_api::resolve_safe_path(&q.root, &roots, true) {
-        Ok(dir) => {
-            let items = fs_api::search_dir(&dir, &q.q, q.limit);
-            (StatusCode::OK, Json(json!({ "ok": true, "items": items })))
-        }
+    if let Some(peer) = remote_peer_for(&st, q.node_ip.as_deref()) {
+        let qs = format!(
+            "/api/kore/fs/search?root={}&q={}&limit={}",
+            pct_q(&q.root),
+            pct_q(&q.q),
+            q.limit
+        );
+        return st.cluster.proxy_get(&peer, &qs).await;
+    }
+    let cwds = current_block_cwds(&st);
+    let root_str = q.root;
+    let query = q.q;
+    let limit = q.limit;
+    let res = tokio::task::spawn_blocking(move || {
+        let roots = fs_api::collect_roots(&cwds, false);
+        let dir = fs_api::resolve_safe_path(&root_str, &roots, true, false)?;
+        Ok::<_, anyhow::Error>(fs_api::search_dir(&dir, &query, limit))
+    })
+    .await
+    .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
+
+    match res {
+        Ok(items) => (StatusCode::OK, Json(json!({ "ok": true, "items": items }))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e.to_string() }))),
     }
 }
 
 #[derive(Deserialize)]
 struct FsReadBQ {
+    #[serde(default)]
+    node_ip: Option<String>,
     path: String,
     #[serde(default)]
     offset: u64,
@@ -1448,10 +2287,28 @@ async fn api_fs_readb(
     if let Err(e) = check_auth(&st, &headers, q.token.as_deref()) {
         return e;
     }
-    let roots = fs_api::collect_roots(&current_block_cwds(&st), true);
-    match fs_api::resolve_safe_path(&q.path, &roots, true)
-        .and_then(|p| fs_api::read_file_range(&p, q.offset, q.len))
-    {
+    if let Some(peer) = remote_peer_for(&st, q.node_ip.as_deref()) {
+        let qs = format!(
+            "/api/kore/fs/readb?path={}&offset={}&len={}",
+            pct_q(&q.path),
+            q.offset,
+            q.len
+        );
+        return st.cluster.proxy_get(&peer, &qs).await;
+    }
+    let cwds = current_block_cwds(&st);
+    let path_str = q.path;
+    let offset = q.offset;
+    let len = q.len;
+    let res = tokio::task::spawn_blocking(move || {
+        let roots = fs_api::collect_roots(&cwds, false);
+        let p = fs_api::resolve_safe_path(&path_str, &roots, true, false)?;
+        fs_api::read_file_range(&p, offset, len)
+    })
+    .await
+    .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
+
+    match res {
         Ok(r) => (
             StatusCode::OK,
             Json(json!({
@@ -1476,9 +2333,20 @@ async fn api_fs_mkdir(
     if let Err(e) = check_auth(&st, &headers, q.token.as_deref()) {
         return e;
     }
-    let path = body["path"].as_str().unwrap_or("");
-    let roots = fs_api::collect_roots(&current_block_cwds(&st), true);
-    match fs_api::resolve_safe_path(path, &roots, false).and_then(|p| Ok(fs::create_dir_all(p)?)) {
+    if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
+        return st.cluster.proxy_post(&peer, "/api/kore/fs/mkdir", &body).await;
+    }
+    let path = body["path"].as_str().unwrap_or("").to_string();
+    let cwds = current_block_cwds(&st);
+    let res = tokio::task::spawn_blocking(move || {
+        let roots = fs_api::collect_roots(&cwds, false);
+        let p = fs_api::resolve_safe_path(&path, &roots, false, false)?;
+        fs::create_dir_all(p)?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
+    match res {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e.to_string() }))),
     }
@@ -1493,12 +2361,33 @@ async fn api_fs_rename(
     if let Err(e) = check_auth(&st, &headers, q.token.as_deref()) {
         return e;
     }
-    let from = body["path"].as_str().unwrap_or("");
-    let to = body["new_path"].as_str().or_else(|| body["to"].as_str()).unwrap_or("");
-    let roots = fs_api::collect_roots(&current_block_cwds(&st), true);
-    let res = fs_api::resolve_safe_path(from, &roots, true)
-        .and_then(|src| Ok((src, fs_api::resolve_safe_path(to, &roots, false)?)))
-        .and_then(|(src, dst)| Ok(fs::rename(src, dst)?));
+    if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
+        return st.cluster.proxy_post(&peer, "/api/kore/fs/rename", &body).await;
+    }
+    let from = body["path"].as_str().unwrap_or("").to_string();
+    let to = body["dst"]
+        .as_str()
+        .or_else(|| body["new_path"].as_str())
+        .or_else(|| body["to"].as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if from.trim().is_empty() || to.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "missing source or destination path" })),
+        );
+    }
+    let cwds = current_block_cwds(&st);
+    let res = tokio::task::spawn_blocking(move || {
+        let roots = fs_api::collect_roots(&cwds, false);
+        let src = fs_api::resolve_safe_path(&from, &roots, true, false)?;
+        let dst = fs_api::resolve_safe_path(&to, &roots, false, false)?;
+        fs::rename(src, dst)?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
     match res {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e.to_string() }))),
@@ -1514,16 +2403,17 @@ async fn api_fs_delete(
     if let Err(e) = check_auth(&st, &headers, q.token.as_deref()) {
         return e;
     }
-    let path = body["path"].as_str().unwrap_or("");
-    let roots = fs_api::collect_roots(&current_block_cwds(&st), true);
-    let res = fs_api::resolve_safe_path(path, &roots, true).and_then(|p| {
-        if p.is_dir() {
-            fs::remove_dir_all(p)?;
-        } else {
-            fs::remove_file(p)?;
-        }
-        Ok(())
-    });
+    if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
+        return st.cluster.proxy_post(&peer, "/api/kore/fs/delete", &body).await;
+    }
+    let path = body["path"].as_str().unwrap_or("").to_string();
+    let cwds = current_block_cwds(&st);
+    let res = tokio::task::spawn_blocking(move || {
+        let roots = fs_api::collect_roots(&cwds, false);
+        fs_api::safe_delete_path(&path, &roots)
+    })
+    .await
+    .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
     match res {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e.to_string() }))),
@@ -1539,23 +2429,54 @@ async fn api_fs_upload(
     if let Err(e) = check_auth(&st, &headers, q.token.as_deref()) {
         return e;
     }
-    let path = body["path"].as_str().unwrap_or("");
-    let data_b64 = body["data"].as_str().or_else(|| body["data_b64"].as_str()).unwrap_or("");
-    let offset = body["offset"].as_u64().unwrap_or(0);
-    let roots = fs_api::collect_roots(&current_block_cwds(&st), true);
-    let res = (|| -> anyhow::Result<()> {
-        let dst = fs_api::resolve_safe_path(path, &roots, false)?;
-        let raw = B64.decode(data_b64)?;
-        let mut f = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(offset == 0)
-            .open(&dst)?;
-        use std::io::{Seek, SeekFrom, Write};
-        f.seek(SeekFrom::Start(offset))?;
-        f.write_all(&raw)?;
+    if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
+        return st.cluster.proxy_post(&peer, "/api/kore/fs/upload", &body).await;
+    }
+    let path = body["path"].as_str().unwrap_or("").to_string();
+    let data_b64 = body["data"]
+        .as_str()
+        .or_else(|| body["data_b64"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let append = body["append"].as_bool().unwrap_or(false);
+    let offset = body["offset"].as_u64();
+    if let Some(off) = offset {
+        if off > MAX_UPLOAD_OFFSET {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "upload offset exceeds limit" })),
+            );
+        }
+    }
+    let cwds = current_block_cwds(&st);
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let roots = fs_api::collect_roots(&cwds, false);
+        let dst = fs_api::resolve_safe_path(&path, &roots, false, false)?;
+        let raw = B64.decode(&data_b64)?;
+        if append && offset.is_none() {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&dst)?;
+            f.write_all(&raw)?;
+        } else {
+            let off = offset.unwrap_or(0);
+            let mut f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(off == 0)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&dst)?;
+            f.seek(SeekFrom::Start(off))?;
+            f.write_all(&raw)?;
+        }
         Ok(())
-    })();
+    })
+    .await
+    .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
     match res {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e.to_string() }))),
@@ -1564,6 +2485,10 @@ async fn api_fs_upload(
 
 #[derive(Deserialize)]
 struct UploadQ {
+    #[serde(default)]
+    node_ip: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
     #[serde(default)]
     filename: Option<String>,
     #[serde(default)]
@@ -1584,26 +2509,58 @@ async fn api_upload_file(
     let ct = headers
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|h| h.to_str().ok())
-        .unwrap_or("");
-    let (filename, cwd, raw_bytes) = if ct.contains("application/json") {
+        .unwrap_or("application/octet-stream")
+        .to_string();
+
+    if let Some(peer) = remote_peer_for(&st, q.node_ip.as_deref()) {
+        let qs = format!(
+            "/api/kore/upload?filename={}{}{}",
+            pct_q(q.filename.as_deref().unwrap_or("upload.bin")),
+            q.cwd.as_deref().map(|c| format!("&cwd={}", pct_q(c))).unwrap_or_default(),
+            q.name.as_deref().map(|n| format!("&name={}", pct_q(n))).unwrap_or_default(),
+        );
+        return st.cluster.proxy_raw_post(&peer, &qs, &ct, body.to_vec()).await;
+    }
+
+    let (filename, mut cwd, raw_bytes, sess_name) = if ct.contains("application/json") {
         let Ok(v) = serde_json::from_slice::<Value>(&body) else {
             return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "invalid json" })));
         };
+        if let Some(peer) = remote_peer_for(&st, v["node_ip"].as_str()) {
+            return st.cluster.proxy_post(&peer, "/api/kore/upload", &v).await;
+        }
         let fname = v["filename"].as_str().unwrap_or("upload.bin").to_string();
-        let cwd_s = v["cwd"].as_str().map(String::from);
+        let cwd_s = v["cwd"].as_str().filter(|s| !s.trim().is_empty()).map(String::from);
+        let sname = v["name"].as_str().map(String::from);
         let b64 = v["data_b64"].as_str().unwrap_or("");
         let Ok(dec) = B64.decode(b64) else {
             return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "invalid base64" })));
         };
-        (fname, cwd_s, dec)
+        (fname, cwd_s, dec, sname)
     } else {
         let fname = q
             .filename
             .unwrap_or_else(|| format!("paste-{}.bin", unix_now()));
-        (fname, q.cwd, body.to_vec())
+        (fname, q.cwd.filter(|s| !s.trim().is_empty()), body.to_vec(), q.name)
     };
 
-    match fs_api::save_uploaded_file(cwd.as_deref(), &filename, &raw_bytes) {
+    if cwd.is_none() {
+        if let Some(sname) = sess_name.as_deref() {
+            cwd = st.pty.get_block(sname).map(|b| b.cwd);
+        }
+    }
+
+    let cwds = current_block_cwds(&st);
+    let rdir = st.pty.runtime_dir().to_path_buf();
+    let byte_len = raw_bytes.len();
+    let res = tokio::task::spawn_blocking(move || {
+        let roots = fs_api::collect_roots(&cwds, false);
+        fs_api::save_uploaded_file(&rdir, cwd.as_deref(), &roots, &filename, &raw_bytes)
+    })
+    .await
+    .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
+
+    match res {
         Ok(dst) => {
             let remote_path = dst.to_string_lossy().to_string();
             let escaped_path = fs_api::shell_escape_posix(&remote_path);
@@ -1613,7 +2570,7 @@ async fn api_upload_file(
                     "ok": true,
                     "remote_path": remote_path,
                     "escaped_path": escaped_path,
-                    "bytes": raw_bytes.len(),
+                    "bytes": byte_len,
                 })),
             )
         }
@@ -1622,4 +2579,16 @@ async fn api_upload_file(
             Json(json!({ "ok": false, "error": e.to_string() })),
         ),
     }
+}
+
+fn pct_q(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }

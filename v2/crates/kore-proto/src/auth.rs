@@ -24,12 +24,13 @@ pub fn ct_eq(a: &str, b: &str) -> bool {
     da.as_slice().ct_eq(db.as_slice()).into()
 }
 
-/// Extract a Bearer token from an `Authorization` header value.
+/// Extract a Bearer token from an `Authorization` header value (RFC 9110 case-insensitive).
 pub fn parse_bearer(header_value: &str) -> Option<&str> {
     let trimmed = header_value.trim();
-    let rest = trimmed
-        .strip_prefix("Bearer ")
-        .or_else(|| trimmed.strip_prefix("bearer "))?;
+    let (scheme, rest) = trimmed.split_once(char::is_whitespace)?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
     let tok = rest.trim();
     if tok.is_empty() {
         None

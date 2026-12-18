@@ -70,6 +70,8 @@ pub mod mode_bits {
     pub const SYNC_OUTPUT: u32 = 1 << 6;
     pub const FOCUS_EVENTS: u32 = 1 << 7;
     pub const KITTY_KEYBOARD: u32 = 1 << 8;
+    pub const MOUSE_SGR: u32 = 1 << 9;
+    pub const AUTO_WRAP: u32 = 1 << 10;
 }
 
 /// Lifecycle state of a PTY block.

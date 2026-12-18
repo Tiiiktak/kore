@@ -9,7 +9,7 @@ pub mod router;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicU32, AtomicU64, Ordering},
     Arc, Mutex,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -33,6 +33,9 @@ use crate::router::{
     OP_CLIENT_TEXT, OP_DAEMON_BIN, OP_DAEMON_TEXT,
 };
 
+const MAX_WS_MSG_BYTES: usize = 4 * 1024 * 1024;
+const BOUNDED_CH_CAP: usize = 512;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RelayHostSummary {
     pub host_id: String,
@@ -42,16 +45,18 @@ pub struct RelayHostSummary {
 }
 
 struct HostTunnel {
+    tunnel_id: u64,
     label: String,
     connected_at: u64,
-    tx_to_daemon: mpsc::UnboundedSender<Bytes>,
-    clients: HashMap<u32, mpsc::UnboundedSender<Message>>,
+    tx_to_daemon: mpsc::Sender<Bytes>,
+    clients: HashMap<u32, mpsc::Sender<Message>>,
 }
 
 #[derive(Clone)]
 pub struct RelayState {
     token: String,
     next_conn_id: Arc<AtomicU32>,
+    next_tunnel_id: Arc<AtomicU64>,
     hosts: Arc<Mutex<HashMap<String, HostTunnel>>>,
 }
 
@@ -60,12 +65,16 @@ impl RelayState {
         Self {
             token,
             next_conn_id: Arc::new(AtomicU32::new(1)),
+            next_tunnel_id: Arc::new(AtomicU64::new(1)),
             hosts: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     fn authorized(&self, headers: &HeaderMap, q_token: Option<&str>) -> bool {
-        if let Some(val) = headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        if let Some(val) = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+        {
             if let Some(b) = parse_bearer(val) {
                 if ct_eq(b, &self.token) {
                     return true;
@@ -79,7 +88,7 @@ impl RelayState {
     }
 
     pub fn list_hosts(&self) -> Vec<RelayHostSummary> {
-        let map = self.hosts.lock().unwrap();
+        let map = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<_> = map
             .iter()
             .map(|(id, t)| RelayHostSummary {
@@ -128,10 +137,11 @@ pub async fn serve(bind: SocketAddr, token: String) -> Result<()> {
 }
 
 async fn health_handler(State(st): State<RelayState>) -> impl IntoResponse {
+    let online = st.hosts.lock().unwrap_or_else(|e| e.into_inner()).len();
     Json(serde_json::json!({
         "ok": true,
         "role": "relay",
-        "hosts_online": st.hosts.lock().unwrap().len(),
+        "hosts_online": online,
     }))
 }
 
@@ -141,7 +151,10 @@ async fn hosts_handler(
     Query(q): Query<ClientQuery>,
 ) -> impl IntoResponse {
     if !st.authorized(&headers, q.token.as_deref()) {
-        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"ok": false, "error": "unauthorized"})));
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"ok": false, "error": "unauthorized"})),
+        );
     }
     (
         StatusCode::OK,
@@ -165,23 +178,30 @@ async fn ws_host_handler(
         return StatusCode::BAD_REQUEST.into_response();
     }
     let host_id = q.host_id;
-    let label = if q.label.trim().is_empty() { host_id.clone() } else { q.label.trim().to_string() };
-    ws.on_upgrade(move |socket| handle_host_socket(st, host_id, label, socket))
+    let label = if q.label.trim().is_empty() {
+        host_id.clone()
+    } else {
+        q.label.trim().to_string()
+    };
+    ws.max_message_size(MAX_WS_MSG_BYTES)
+        .on_upgrade(move |socket| handle_host_socket(st, host_id, label, socket))
 }
 
 async fn handle_host_socket(st: RelayState, host_id: String, label: String, socket: WebSocket) {
+    let tunnel_id = st.next_tunnel_id.fetch_add(1, Ordering::Relaxed);
     let (mut sink, mut stream) = socket.split();
-    let (tx_to_daemon, mut rx_to_daemon) = mpsc::unbounded_channel::<Bytes>();
+    let (tx_to_daemon, mut rx_to_daemon) = mpsc::channel::<Bytes>(BOUNDED_CH_CAP);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
     {
-        let mut map = st.hosts.lock().unwrap();
+        let mut map = st.hosts.lock().unwrap_or_else(|e| e.into_inner());
         map.insert(
             host_id.clone(),
             HostTunnel {
+                tunnel_id,
                 label: label.clone(),
                 connected_at: now,
                 tx_to_daemon,
@@ -189,9 +209,9 @@ async fn handle_host_socket(st: RelayState, host_id: String, label: String, sock
             },
         );
     }
-    info!(%host_id, %label, "host tunnel registered on relay");
+    info!(%host_id, %label, tunnel_id, "host tunnel registered on relay");
 
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         while let Some(frame) = rx_to_daemon.recv().await {
             if sink.send(Message::Binary(frame.to_vec())).await.is_err() {
                 break;
@@ -199,40 +219,47 @@ async fn handle_host_socket(st: RelayState, host_id: String, label: String, sock
         }
     });
 
-    while let Some(Ok(msg)) = stream.next().await {
-        match msg {
-            Message::Binary(raw) => {
-                if let Some((op, conn_id, payload)) = decode_tunnel_msg(&raw) {
-                    let client_tx = {
-                        let map = st.hosts.lock().unwrap();
-                        map.get(&host_id)
-                            .and_then(|t| t.clients.get(&conn_id).cloned())
-                    };
-                    if let Some(tx) = client_tx {
-                        let out = match op {
-                            OP_DAEMON_TEXT => {
-                                Some(Message::Text(String::from_utf8_lossy(payload).to_string()))
+    loop {
+        tokio::select! {
+            _ = &mut writer => break,
+            next = stream.next() => {
+                match next {
+                    Some(Ok(Message::Binary(raw))) => {
+                        if let Some((op, conn_id, payload)) = decode_tunnel_msg(&raw) {
+                            let client_tx = {
+                                let map = st.hosts.lock().unwrap_or_else(|e| e.into_inner());
+                                map.get(&host_id)
+                                    .filter(|t| t.tunnel_id == tunnel_id)
+                                    .and_then(|t| t.clients.get(&conn_id).cloned())
+                            };
+                            if let Some(tx) = client_tx {
+                                let out = match op {
+                                    OP_DAEMON_TEXT => Some(Message::Text(String::from_utf8_lossy(payload).to_string())),
+                                    OP_DAEMON_BIN => Some(Message::Binary(payload.to_vec())),
+                                    _ => None,
+                                };
+                                if let Some(m) = out {
+                                    let _ = tx.try_send(m);
+                                }
                             }
-                            OP_DAEMON_BIN => Some(Message::Binary(payload.to_vec())),
-                            _ => None,
-                        };
-                        if let Some(m) = out {
-                            let _ = tx.send(m);
                         }
                     }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
                 }
             }
-            Message::Close(_) => break,
-            _ => {}
         }
     }
 
     writer.abort();
     {
-        let mut map = st.hosts.lock().unwrap();
-        map.remove(&host_id);
+        let mut map = st.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        // Only remove if this socket is STILL the active tunnel (prevents reconnect race!)
+        if map.get(&host_id).is_some_and(|t| t.tunnel_id == tunnel_id) {
+            map.remove(&host_id);
+        }
     }
-    warn!(%host_id, "host tunnel disconnected from relay");
+    warn!(%host_id, tunnel_id, "host tunnel disconnected from relay");
 }
 
 async fn ws_client_handler(
@@ -245,29 +272,30 @@ async fn ws_client_handler(
     if !st.authorized(&headers, q.token.as_deref()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    if !st.hosts.lock().unwrap().contains_key(&host_id) {
+    if !st.hosts.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&host_id) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    ws.on_upgrade(move |socket| handle_client_socket(st, host_id, socket))
+    ws.max_message_size(MAX_WS_MSG_BYTES)
+        .on_upgrade(move |socket| handle_client_socket(st, host_id, socket))
 }
 
 async fn handle_client_socket(st: RelayState, host_id: String, socket: WebSocket) {
     let conn_id = st.next_conn_id.fetch_add(1, Ordering::Relaxed);
     let (mut sink, mut stream) = socket.split();
-    let (tx_to_client, mut rx_to_client) = mpsc::unbounded_channel::<Message>();
+    let (tx_to_client, mut rx_to_client) = mpsc::channel::<Message>(BOUNDED_CH_CAP);
 
-    let tx_to_daemon = {
-        let mut map = st.hosts.lock().unwrap();
+    let (tunnel_id, tx_to_daemon) = {
+        let mut map = st.hosts.lock().unwrap_or_else(|e| e.into_inner());
         let Some(tunnel) = map.get_mut(&host_id) else {
             return;
         };
         tunnel.clients.insert(conn_id, tx_to_client);
-        tunnel.tx_to_daemon.clone()
+        (tunnel.tunnel_id, tunnel.tx_to_daemon.clone())
     };
 
-    let _ = tx_to_daemon.send(encode_tunnel_msg(OP_CLIENT_OPEN, conn_id, &[]));
+    let _ = tx_to_daemon.send(encode_tunnel_msg(OP_CLIENT_OPEN, conn_id, &[])).await;
 
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         while let Some(msg) = rx_to_client.recv().await {
             if sink.send(msg).await.is_err() {
                 break;
@@ -275,23 +303,32 @@ async fn handle_client_socket(st: RelayState, host_id: String, socket: WebSocket
         }
     });
 
-    while let Some(Ok(msg)) = stream.next().await {
-        match msg {
-            Message::Text(txt) => {
-                let _ = tx_to_daemon.send(encode_tunnel_msg(OP_CLIENT_TEXT, conn_id, txt.as_bytes()));
+    loop {
+        tokio::select! {
+            _ = &mut writer => break,
+            next = stream.next() => {
+                match next {
+                    Some(Ok(Message::Text(txt))) => {
+                        if tx_to_daemon.try_send(encode_tunnel_msg(OP_CLIENT_TEXT, conn_id, txt.as_bytes())).is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Binary(bin))) => {
+                        if tx_to_daemon.try_send(encode_tunnel_msg(OP_CLIENT_BIN, conn_id, &bin)).is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                }
             }
-            Message::Binary(bin) => {
-                let _ = tx_to_daemon.send(encode_tunnel_msg(OP_CLIENT_BIN, conn_id, &bin));
-            }
-            Message::Close(_) => break,
-            _ => {}
         }
     }
 
     writer.abort();
-    let _ = tx_to_daemon.send(encode_tunnel_msg(OP_CLIENT_CLOSE, conn_id, &[]));
-    let mut map = st.hosts.lock().unwrap();
-    if let Some(tunnel) = map.get_mut(&host_id) {
+    let _ = tx_to_daemon.try_send(encode_tunnel_msg(OP_CLIENT_CLOSE, conn_id, &[]));
+    let mut map = st.hosts.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(tunnel) = map.get_mut(&host_id).filter(|t| t.tunnel_id == tunnel_id) {
         tunnel.clients.remove(&conn_id);
     }
 }

@@ -50,6 +50,12 @@ enum Command {
         relay: Option<String>,
         #[arg(long, env = "KORE_RELAY_TOKEN")]
         relay_token: Option<String>,
+        /// Static peer daemons (`http://ip:port` or `label=http://ip:port?token=...`)
+        #[arg(long = "peer")]
+        peers: Vec<String>,
+        /// Auto-join a cluster hub daemon (`http://hub-ip:8298`)
+        #[arg(long = "join", env = "KORE_JOIN_URL")]
+        join: Option<String>,
     },
     /// Run the stateless zero-knowledge kore-relay edge server
     Relay {
@@ -157,6 +163,8 @@ async fn main() -> Result<()> {
             runtime_dir,
             relay,
             relay_token,
+            peers,
+            join,
         } => {
             let rdir = runtime_dir.unwrap_or_else(|| {
                 let uid = unsafe { libc::geteuid() };
@@ -176,6 +184,8 @@ async fn main() -> Result<()> {
                 runtime_dir: rdir,
                 relay_url: relay,
                 relay_token,
+                peers,
+                join_url: join,
             })
             .await
         }

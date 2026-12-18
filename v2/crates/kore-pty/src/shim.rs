@@ -109,8 +109,12 @@ pub fn ensure_shim_binary(runtime_dir: &Path) -> Result<PathBuf> {
         return Ok(bin_path);
     }
 
-    let src_path = bin_dir.join(format!("kore_pty_shim_{hash12}.c"));
-    let tmp_bin = bin_dir.join(format!("kore-pty-shim-{hash12}.tmp.{}", std::process::id()));
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let src_path = bin_dir.join(format!("kore_pty_shim_{hash12}.{}.{nonce}.c", std::process::id()));
+    let tmp_bin = bin_dir.join(format!("kore-pty-shim-{hash12}.tmp.{}.{nonce}", std::process::id()));
     fs::write(&src_path, SHIM_C_SOURCE)?;
 
     let compiler = if Command::new("gcc").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() {
@@ -208,6 +212,9 @@ pub async fn write_frame<W: AsyncWriteExt + Unpin>(
     ftype: u8,
     payload: &[u8],
 ) -> Result<()> {
+    if payload.len() > MAX_FRAME_PAYLOAD {
+        bail!("shim frame payload too large ({} > {MAX_FRAME_PAYLOAD})", payload.len());
+    }
     let mut hdr = [0u8; FRAME_HDR_LEN];
     hdr[0] = ftype;
     hdr[4..8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -273,21 +280,25 @@ pub async fn read_frame<R: AsyncReadExt + Unpin>(r: &mut R) -> Result<Option<Shi
     Ok(Some(frame))
 }
 
-/// Non-disruptive probe of a live shim socket (`C2S_GET_META`).
+/// Non-disruptive probe of a live shim socket (`C2S_GET_META`) with 2s timeout.
 pub async fn probe_shim_meta(sock_path: &Path) -> Result<(ShimMetaBin, Option<ShimStoredMeta>)> {
-    let mut stream = UnixStream::connect(sock_path).await?;
-    write_frame(&mut stream, C2S_GET_META, &[]).await?;
-    match read_frame(&mut stream).await? {
-        Some(ShimFrame::Meta { bin, json }) => {
-            #[derive(Deserialize)]
-            struct Envelope {
-                meta: Option<ShimStoredMeta>,
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut stream = UnixStream::connect(sock_path).await?;
+        write_frame(&mut stream, C2S_GET_META, &[]).await?;
+        match read_frame(&mut stream).await? {
+            Some(ShimFrame::Meta { bin, json }) => {
+                #[derive(Deserialize)]
+                struct Envelope {
+                    meta: Option<ShimStoredMeta>,
+                }
+                let parsed = serde_json::from_str::<Envelope>(&json).ok().and_then(|e| e.meta);
+                Ok((bin, parsed))
             }
-            let parsed = serde_json::from_str::<Envelope>(&json).ok().and_then(|e| e.meta);
-            Ok((bin, parsed))
+            other => bail!("unexpected GET_META reply: {other:?}"),
         }
-        other => bail!("unexpected GET_META reply: {other:?}"),
-    }
+    })
+    .await
+    .map_err(|_| anyhow!("timed out probing shim socket {}", sock_path.display()))?
 }
 
 pub fn encode_resize(size: PaneSize) -> [u8; 8] {

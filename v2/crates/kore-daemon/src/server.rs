@@ -23,6 +23,7 @@ use serde::Deserialize;
 use tokio::sync::{broadcast, mpsc};
 use tracing::info;
 
+use crate::cluster::{spawn_hub_join_task, ClusterRegistry};
 use crate::relay_client::spawn_relay_connector;
 use crate::state_store::{unix_now, WorkbenchStore};
 use crate::sysinfo::detect_self_ip;
@@ -30,11 +31,13 @@ use crate::web_api::workbench_routes;
 use crate::web_ws::handle_workbench_ws;
 use crate::ws_mux::{run_client_session, WsEnvelope};
 
-const EMBEDDED_WORKBENCH_HTML: &str = include_str!(concat!(env!("OUT_DIR"), "/embedded_workbench.html"));
+pub const EMBEDDED_WORKBENCH_HTML: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/embedded_workbench.html"));
 const WEB_DEV_HTML: &str = include_str!("../../../web-dev/index.html");
 const VENDOR_XTERM_JS: &str = include_str!("../../../web-dev/vendor/xterm.js");
 const VENDOR_XTERM_CSS: &str = include_str!("../../../web-dev/vendor/xterm.css");
 const VENDOR_FIT_JS: &str = include_str!("../../../web-dev/vendor/addon-fit.js");
+const MAX_WS_MSG_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -45,6 +48,8 @@ pub struct DaemonConfig {
     pub runtime_dir: PathBuf,
     pub relay_url: Option<String>,
     pub relay_token: Option<String>,
+    pub peers: Vec<String>,
+    pub join_url: Option<String>,
 }
 
 #[derive(Clone)]
@@ -60,6 +65,7 @@ pub struct DaemonState {
     pub started_epoch: u64,
     pub pty: Arc<PtyManager>,
     pub store: WorkbenchStore,
+    pub cluster: ClusterRegistry,
     pub roster_tx: broadcast::Sender<()>,
 }
 
@@ -76,6 +82,9 @@ impl DaemonState {
         pty: Arc<PtyManager>,
         runtime_dir: &std::path::Path,
     ) -> Self {
+        let store = WorkbenchStore::open(runtime_dir);
+        let initial_peers = store.list_peers();
+        let cluster = ClusterRegistry::new(initial_peers, &token);
         let (roster_tx, _) = broadcast::channel(64);
         Self {
             host_id,
@@ -88,7 +97,8 @@ impl DaemonState {
             started_at: Instant::now(),
             started_epoch: unix_now(),
             pty,
-            store: WorkbenchStore::open(runtime_dir),
+            store,
+            cluster,
             roster_tx,
         }
     }
@@ -160,14 +170,44 @@ pub async fn serve(cfg: DaemonConfig) -> Result<()> {
     let state = DaemonState::new(
         cfg.host_id.clone(),
         cfg.label.clone(),
-        hostname,
-        self_ip,
+        hostname.clone(),
+        self_ip.clone(),
         cfg.bind.port(),
         cfg.token.clone(),
         cfg.relay_url.clone(),
         Arc::clone(&pty),
         &cfg.runtime_dir,
     );
+
+    // Register any static CLI `--peer` nodes into ClusterRegistry
+    for raw_peer in &cfg.peers {
+        if let Some(p) = ClusterRegistry::parse_peer_spec(raw_peer, &cfg.token) {
+            state.cluster.upsert_peer(crate::cluster::PeerEntry {
+                node_ip: p.node_ip.clone(),
+                hostname: p.label.clone(),
+                label: p.label.clone(),
+                base_url: p.base_url.clone(),
+                token: p.token.clone(),
+                version: String::new(),
+                sessions: 0,
+                last_seen: unix_now(),
+                static_peer: true,
+            });
+        }
+    }
+
+    // Optional auto-join heartbeat to a cluster hub (`--join http://hub:8298`)
+    if let Some(join_url) = cfg.join_url.filter(|s| !s.trim().is_empty()) {
+        spawn_hub_join_task(
+            join_url,
+            cfg.token.clone(),
+            self_ip,
+            hostname,
+            cfg.label.clone(),
+            cfg.bind.port(),
+            Arc::clone(&pty),
+        );
+    }
 
     // Periodic CRC32 VtStore checkpoint persistence
     let cp_pty = Arc::clone(&pty);
@@ -274,6 +314,7 @@ async fn ws_handler(
     if !st.authorized(&headers, q.token.as_deref()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let ws = ws.max_message_size(MAX_WS_MSG_BYTES);
     if q.proto == Some(3) {
         return ws.on_upgrade(move |socket| handle_workbench_ws(st, socket));
     }
@@ -285,7 +326,7 @@ async fn handle_direct_ws(st: DaemonState, socket: WebSocket) {
     let (in_tx, in_rx) = mpsc::unbounded_channel::<WsEnvelope>();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<WsEnvelope>();
 
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         while let Some(env) = out_rx.recv().await {
             let msg = match env {
                 WsEnvelope::Text(s) => Message::Text(s),
@@ -301,20 +342,25 @@ async fn handle_direct_ws(st: DaemonState, socket: WebSocket) {
         run_client_session(st, in_rx, out_tx).await;
     });
 
-    while let Some(Ok(msg)) = stream.next().await {
-        match msg {
-            Message::Text(txt) => {
-                if in_tx.send(WsEnvelope::Text(txt)).is_err() {
-                    break;
+    loop {
+        tokio::select! {
+            _ = &mut writer => break,
+            next = stream.next() => {
+                match next {
+                    Some(Ok(Message::Text(txt))) => {
+                        if in_tx.send(WsEnvelope::Text(txt)).is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Binary(bin))) => {
+                        if in_tx.send(WsEnvelope::Binary(Bytes::from(bin))).is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
                 }
             }
-            Message::Binary(bin) => {
-                if in_tx.send(WsEnvelope::Binary(Bytes::from(bin))).is_err() {
-                    break;
-                }
-            }
-            Message::Close(_) => break,
-            _ => {}
         }
     }
 
@@ -409,7 +455,8 @@ async fn capture_block_handler(
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"ok": false, "error": "unauthorized"})));
     }
     let resolved = st.pty.resolve_block_id(&id).unwrap_or(id);
-    match st.pty.capture(&resolved, q.lines, q.ansi, q.screen) {
+    let lines = q.lines.clamp(1, 10_000);
+    match st.pty.capture(&resolved, lines, q.ansi, q.screen) {
         Ok(text) => (StatusCode::OK, Json(serde_json::json!({"ok": true, "block_id": resolved, "text": text}))),
         Err(e) => (StatusCode::NOT_FOUND, Json(serde_json::json!({"ok": false, "error": e.to_string()}))),
     }

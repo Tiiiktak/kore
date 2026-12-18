@@ -4,12 +4,15 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use kore_proto::model::PaneSize;
 use kore_proto::snapshot::ViewportSnapshot;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredBlockMeta {
@@ -19,6 +22,10 @@ pub struct StoredBlockMeta {
     pub cwd: String,
     pub command: Vec<String>,
     pub provider: String,
+    #[serde(default)]
+    pub custom_title: String,
+    #[serde(default)]
+    pub title_source: String,
     pub size: PaneSize,
     pub checkpoint_seq: u64,
     pub created_at: u64,
@@ -50,18 +57,24 @@ impl VtStore {
     }
 
     fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .with_context(|| format!("open tmp {}", tmp.display()))?;
-        f.write_all(bytes)?;
-        f.flush()?;
-        fs::rename(&tmp, path)?;
-        Ok(())
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+        let res = (|| -> Result<()> {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+                .with_context(|| format!("open tmp {}", tmp.display()))?;
+            f.write_all(bytes)?;
+            f.sync_data()?;
+            fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        res
     }
 
     pub fn save(&self, meta: &StoredBlockMeta, snap: &ViewportSnapshot) -> Result<()> {

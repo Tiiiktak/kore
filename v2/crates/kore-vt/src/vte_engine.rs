@@ -75,6 +75,9 @@ struct GridState {
     scroll_top: usize,
     scroll_bottom: usize,
     modes: u32,
+    mouse_modes: u8,
+    auto_wrap: bool,
+    last_char: Option<char>,
     title: String,
     cwd: String,
     replies: Vec<Vec<u8>>,
@@ -82,10 +85,16 @@ struct GridState {
 
 impl GridState {
     fn new(size: PaneSize, max_scrollback: usize) -> Self {
-        let cols = size.cols as usize;
-        let rows = size.rows as usize;
+        let cols = (size.cols as usize).max(1);
+        let rows = (size.rows as usize).max(1);
+        let clamped_size = PaneSize {
+            cols: cols as u16,
+            rows: rows as u16,
+            pixel_w: size.pixel_w,
+            pixel_h: size.pixel_h,
+        };
         Self {
-            size,
+            size: clamped_size,
             cols,
             rows,
             primary: vec![vec![Cell::default(); cols]; rows],
@@ -101,7 +110,10 @@ impl GridState {
             saved_alt: None,
             scroll_top: 0,
             scroll_bottom: rows.saturating_sub(1),
-            modes: mode_bits::CURSOR_VISIBLE,
+            modes: mode_bits::CURSOR_VISIBLE | mode_bits::AUTO_WRAP,
+            mouse_modes: 0,
+            auto_wrap: true,
+            last_char: None,
             title: String::new(),
             cwd: String::new(),
             replies: Vec::new(),
@@ -189,11 +201,16 @@ impl GridState {
         if w == 0 {
             return;
         }
+        self.last_char = Some(c);
         if self.pending_wrap {
-            self.cx = 0;
-            self.linefeed();
+            if self.auto_wrap {
+                self.cx = 0;
+                self.linefeed();
+            } else {
+                self.pending_wrap = false;
+            }
         }
-        if w == 2 && self.cx + 1 >= self.cols && self.cols >= 2 {
+        if w == 2 && self.cx + 1 >= self.cols && self.cols >= 2 && self.auto_wrap {
             self.cx = 0;
             self.linefeed();
         }
@@ -219,7 +236,9 @@ impl GridState {
         }
         if self.cx + w >= self.cols {
             self.cx = self.cols.saturating_sub(1);
-            self.pending_wrap = true;
+            if self.auto_wrap {
+                self.pending_wrap = true;
+            }
         } else {
             self.cx += w;
         }
@@ -238,7 +257,13 @@ impl GridState {
                 1 => self.attr.flags |= ATTR_BOLD,
                 2 => self.attr.flags |= ATTR_DIM,
                 3 => self.attr.flags |= ATTR_ITALIC,
-                4 => self.attr.flags |= ATTR_UNDERLINE,
+                4 => {
+                    if p.get(1) == Some(&0) {
+                        self.attr.flags &= !ATTR_UNDERLINE;
+                    } else {
+                        self.attr.flags |= ATTR_UNDERLINE;
+                    }
+                }
                 7 => self.attr.flags |= ATTR_INVERSE,
                 9 => self.attr.flags |= ATTR_STRIKE,
                 22 => self.attr.flags &= !(ATTR_BOLD | ATTR_DIM),
@@ -254,21 +279,47 @@ impl GridState {
                 100..=107 => self.attr.bg = Color::Indexed((code - 100 + 8) as u8),
                 38 | 48 => {
                     let is_fg = code == 38;
-                    let sub = p.get(1).copied().or_else(|| iter.next().and_then(|n| n.first().copied()));
-                    match sub {
-                        Some(5) => {
-                            let idx = p.get(2).copied().or_else(|| iter.next().and_then(|n| n.first().copied())).unwrap_or(0);
-                            let col = Color::Indexed(idx.min(255) as u8);
-                            if is_fg { self.attr.fg = col } else { self.attr.bg = col }
+                    if p.len() > 1 {
+                        // ISO-8613-3 colon subparameters: 38:5:N or 38:2:CS:R:G:B or 38:2:R:G:B
+                        match p[1] {
+                            5 => {
+                                let idx = p.get(2).copied().unwrap_or(0);
+                                let col = Color::Indexed(idx.min(255) as u8);
+                                if is_fg { self.attr.fg = col } else { self.attr.bg = col }
+                            }
+                            2 => {
+                                let (r, g, b) = if p.len() >= 6 {
+                                    (p[3], p[4], p[5])
+                                } else {
+                                    (
+                                        p.get(2).copied().unwrap_or(0),
+                                        p.get(3).copied().unwrap_or(0),
+                                        p.get(4).copied().unwrap_or(0),
+                                    )
+                                };
+                                let col = Color::Rgb(r.min(255) as u8, g.min(255) as u8, b.min(255) as u8);
+                                if is_fg { self.attr.fg = col } else { self.attr.bg = col }
+                            }
+                            _ => {}
                         }
-                        Some(2) => {
-                            let r = p.get(2).copied().or_else(|| iter.next().and_then(|n| n.first().copied())).unwrap_or(0);
-                            let g = p.get(3).copied().or_else(|| iter.next().and_then(|n| n.first().copied())).unwrap_or(0);
-                            let b = p.get(4).copied().or_else(|| iter.next().and_then(|n| n.first().copied())).unwrap_or(0);
-                            let col = Color::Rgb(r.min(255) as u8, g.min(255) as u8, b.min(255) as u8);
-                            if is_fg { self.attr.fg = col } else { self.attr.bg = col }
+                    } else {
+                        // Standard semicolon parameters: 38;5;N or 38;2;R;G;B
+                        let sub = iter.next().and_then(|n| n.first().copied());
+                        match sub {
+                            Some(5) => {
+                                let idx = iter.next().and_then(|n| n.first().copied()).unwrap_or(0);
+                                let col = Color::Indexed(idx.min(255) as u8);
+                                if is_fg { self.attr.fg = col } else { self.attr.bg = col }
+                            }
+                            Some(2) => {
+                                let r = iter.next().and_then(|n| n.first().copied()).unwrap_or(0);
+                                let g = iter.next().and_then(|n| n.first().copied()).unwrap_or(0);
+                                let b = iter.next().and_then(|n| n.first().copied()).unwrap_or(0);
+                                let col = Color::Rgb(r.min(255) as u8, g.min(255) as u8, b.min(255) as u8);
+                                if is_fg { self.attr.fg = col } else { self.attr.bg = col }
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
                 _ => {}
@@ -286,11 +337,59 @@ impl GridState {
         };
         match mode {
             1 => toggle(mode_bits::APP_CURSOR_KEYS),
+            7 => {
+                self.auto_wrap = enabled;
+                toggle(mode_bits::AUTO_WRAP);
+            }
             25 => toggle(mode_bits::CURSOR_VISIBLE),
-            1000 | 1002 | 1003 | 1006 => toggle(mode_bits::MOUSE_ANY),
+            1000 | 1002 | 1003 => {
+                let bit = match mode {
+                    1000 => 1u8 << 0,
+                    1002 => 1u8 << 1,
+                    _ => 1u8 << 2,
+                };
+                if enabled {
+                    self.mouse_modes |= bit;
+                } else {
+                    self.mouse_modes &= !bit;
+                }
+                if self.mouse_modes != 0 {
+                    self.modes |= mode_bits::MOUSE_ANY;
+                } else {
+                    self.modes &= !mode_bits::MOUSE_ANY;
+                }
+            }
+            1006 => toggle(mode_bits::MOUSE_SGR),
             1004 => toggle(mode_bits::FOCUS_EVENTS),
             2004 => toggle(mode_bits::BRACKETED_PASTE),
             2026 => toggle(mode_bits::SYNC_OUTPUT),
+            1048 => {
+                if enabled {
+                    let sc = SavedCursor {
+                        x: self.cx,
+                        y: self.cy,
+                        attr: self.attr,
+                        pending_wrap: self.pending_wrap,
+                    };
+                    if self.in_alt {
+                        self.saved_alt = Some(sc);
+                    } else {
+                        self.saved_primary = Some(sc);
+                    }
+                } else {
+                    let sc = if self.in_alt {
+                        self.saved_alt.clone()
+                    } else {
+                        self.saved_primary.clone()
+                    };
+                    if let Some(sc) = sc {
+                        self.cx = sc.x.min(self.cols.saturating_sub(1));
+                        self.cy = sc.y.min(self.rows.saturating_sub(1));
+                        self.attr = sc.attr;
+                        self.pending_wrap = sc.pending_wrap;
+                    }
+                }
+            }
             47 | 1047 | 1049 => {
                 if enabled && !self.in_alt {
                     if mode == 1049 {
@@ -303,17 +402,19 @@ impl GridState {
                     }
                     self.in_alt = true;
                     self.modes |= mode_bits::ALT_SCREEN;
-                    self.alt = vec![vec![Cell::default(); self.cols]; self.rows];
-                    self.cx = 0;
-                    self.cy = 0;
-                    self.pending_wrap = false;
+                    if mode == 1049 {
+                        self.alt = vec![vec![Cell::default(); self.cols]; self.rows];
+                        self.cx = 0;
+                        self.cy = 0;
+                        self.pending_wrap = false;
+                    }
                     self.scroll_top = 0;
                     self.scroll_bottom = self.rows.saturating_sub(1);
                 } else if !enabled && self.in_alt {
                     self.in_alt = false;
                     self.modes &= !mode_bits::ALT_SCREEN;
                     if mode == 1049 {
-                        if let Some(sc) = self.saved_primary.take() {
+                        if let Some(sc) = self.saved_primary.clone() {
                             self.cx = sc.x.min(self.cols.saturating_sub(1));
                             self.cy = sc.y.min(self.rows.saturating_sub(1));
                             self.attr = sc.attr;
@@ -329,29 +430,45 @@ impl GridState {
     }
 
     fn resize(&mut self, new_size: PaneSize) {
-        let nc = new_size.cols as usize;
-        let nr = new_size.rows as usize;
-        self.size = new_size;
+        let nc = (new_size.cols as usize).max(1);
+        let nr = (new_size.rows as usize).max(1);
+        self.size = PaneSize {
+            cols: nc as u16,
+            rows: nr as u16,
+            pixel_w: new_size.pixel_w,
+            pixel_h: new_size.pixel_h,
+        };
         if nc == self.cols && nr == self.rows {
             return;
         }
+        let cur_cy = self.cy;
+        let mut pushed_top = 0usize;
         let mut resize_grid = |old: &[Vec<Cell>], push_overflow: bool| -> Vec<Vec<Cell>> {
             let mut next = Vec::with_capacity(nr);
+            // Trim blank bottom rows below cursor before pushing top rows into scrollback
             let skip = if push_overflow && old.len() > nr {
-                old.len() - nr
+                (cur_cy + 1).saturating_sub(nr).min(old.len() - nr)
             } else {
                 0
             };
-            if push_overflow && skip > 0 && self.max_scrollback > 0 {
-                for row in &old[..skip] {
-                    if self.scrollback.len() >= self.max_scrollback {
-                        self.scrollback.pop_front();
+            if push_overflow && skip > 0 {
+                pushed_top = skip;
+                if self.max_scrollback > 0 {
+                    for row in &old[..skip] {
+                        if self.scrollback.len() >= self.max_scrollback {
+                            self.scrollback.pop_front();
+                        }
+                        self.scrollback.push_back(row.clone());
                     }
-                    self.scrollback.push_back(row.clone());
                 }
             }
             for row in old.iter().skip(skip).take(nr) {
                 let mut r = row.iter().take(nc).copied().collect::<Vec<_>>();
+                if r.last().is_some_and(|c| c.width == 2) {
+                    if let Some(last) = r.last_mut() {
+                        *last = Cell::default();
+                    }
+                }
                 r.resize(nc, Cell::default());
                 next.push(r);
             }
@@ -366,6 +483,9 @@ impl GridState {
         self.alt = resize_grid(&old_alt, false);
         self.cols = nc;
         self.rows = nr;
+        if pushed_top > 0 {
+            self.cy = self.cy.saturating_sub(pushed_top);
+        }
         self.cx = self.cx.min(nc.saturating_sub(1));
         self.cy = self.cy.min(nr.saturating_sub(1));
         self.pending_wrap = false;
@@ -399,7 +519,10 @@ impl Perform for GridState {
         }
     }
 
-    fn esc_dispatch(&mut self, _intermediates: &[u8], _ignore: bool, byte: u8) {
+    fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+        if !intermediates.is_empty() {
+            return;
+        }
         match byte {
             b'7' => {
                 let sc = SavedCursor { x: self.cx, y: self.cy, attr: self.attr, pending_wrap: self.pending_wrap };
@@ -413,6 +536,11 @@ impl Perform for GridState {
                     self.attr = sc.attr;
                     self.pending_wrap = sc.pending_wrap;
                 }
+            }
+            b'D' => self.linefeed(),
+            b'E' => {
+                self.cx = 0;
+                self.linefeed();
             }
             b'M' => self.reverse_index(),
             b'c' => {
@@ -438,23 +566,65 @@ impl Perform for GridState {
         };
 
         if intermediates == b"?" {
-            match action {
-                'h' | 'l' => {
-                    let en = action == 'h';
-                    for item in params.iter() {
-                        if let Some(&m) = item.first() {
-                            self.set_dec_mode(m, en);
-                        }
+            if matches!(action, 'h' | 'l') {
+                let en = action == 'h';
+                for item in params.iter() {
+                    if let Some(&m) = item.first() {
+                        self.set_dec_mode(m, en);
                     }
                 }
-                _ => {}
             }
+            return;
+        }
+        if intermediates == b">" {
+            if action == 'c' && self.replies.len() < 16 {
+                // Secondary DA (CSI > c)
+                self.replies.push(b"\x1b[>0;276;0c".to_vec());
+            }
+            return;
+        }
+        if !intermediates.is_empty() {
+            // Ignore CSI > 4;2 m (modifyOtherKeys), CSI # P (XTPUSHCOLORS), etc. so SGR/grid are never corrupted!
             return;
         }
 
         match action {
-            'A' => { self.pending_wrap = false; self.cy = self.cy.saturating_sub(p(0, 1)); }
-            'B' | 'e' => { self.pending_wrap = false; self.cy = (self.cy + p(0, 1)).min(self.rows.saturating_sub(1)); }
+            'A' => {
+                self.pending_wrap = false;
+                let min_y = if self.cy >= self.scroll_top { self.scroll_top } else { 0 };
+                self.cy = self.cy.saturating_sub(p(0, 1)).max(min_y);
+            }
+            'B' | 'e' => {
+                self.pending_wrap = false;
+                let max_y = if self.cy <= self.scroll_bottom {
+                    self.scroll_bottom
+                } else {
+                    self.rows.saturating_sub(1)
+                };
+                self.cy = (self.cy + p(0, 1)).min(max_y);
+            }
+            'b' => {
+                // CSI Ps b (REP: repeat preceding graphic character)
+                if let Some(ch) = self.last_char {
+                    let count = p(0, 1).min(self.cols.saturating_mul(4));
+                    for _ in 0..count {
+                        self.put_char(ch);
+                    }
+                }
+            }
+            's' => {
+                let sc = SavedCursor { x: self.cx, y: self.cy, attr: self.attr, pending_wrap: self.pending_wrap };
+                if self.in_alt { self.saved_alt = Some(sc); } else { self.saved_primary = Some(sc); }
+            }
+            'u' => {
+                let sc = if self.in_alt { self.saved_alt.clone() } else { self.saved_primary.clone() };
+                if let Some(sc) = sc {
+                    self.cx = sc.x.min(self.cols.saturating_sub(1));
+                    self.cy = sc.y.min(self.rows.saturating_sub(1));
+                    self.attr = sc.attr;
+                    self.pending_wrap = sc.pending_wrap;
+                }
+            }
             'C' | 'a' => { self.pending_wrap = false; self.cx = (self.cx + p(0, 1)).min(self.cols.saturating_sub(1)); }
             'D' => { self.pending_wrap = false; self.cx = self.cx.saturating_sub(p(0, 1)); }
             'E' => { self.pending_wrap = false; self.cx = 0; self.cy = (self.cy + p(0, 1)).min(self.rows.saturating_sub(1)); }
@@ -501,14 +671,23 @@ impl Perform for GridState {
                 let (cx, cy, cols) = (self.cx, self.cy, self.cols);
                 if let Some(row) = self.grid_mut().get_mut(cy) {
                     match mode {
-                        0 => for c in row.iter_mut().skip(cx) { *c = blank; },
-                        1 => for c in row.iter_mut().take((cx + 1).min(cols)) { *c = blank; },
+                        0 => {
+                            repair_wide_at(row, cx);
+                            for c in row.iter_mut().skip(cx) { *c = blank; }
+                        }
+                        1 => {
+                            let end = (cx + 1).min(cols);
+                            repair_wide_at(row, end);
+                            for c in row.iter_mut().take(end) { *c = blank; }
+                        }
                         2 => row.fill(blank),
                         _ => {}
                     }
                 }
             }
             'L' => {
+                self.cx = 0;
+                self.pending_wrap = false;
                 let n = p(0, 1);
                 let cy = self.cy;
                 let bottom = self.scroll_bottom.min(self.rows.saturating_sub(1));
@@ -522,6 +701,8 @@ impl Perform for GridState {
                 }
             }
             'M' => {
+                self.cx = 0;
+                self.pending_wrap = false;
                 let n = p(0, 1);
                 let cy = self.cy;
                 let bottom = self.scroll_bottom.min(self.rows.saturating_sub(1));
@@ -540,6 +721,8 @@ impl Perform for GridState {
                 let blank = Cell { ch: ' ', width: 1, attr: Attr { bg: self.attr.bg, ..Attr::default() } };
                 if let Some(row) = self.grid_mut().get_mut(cy) {
                     let del = n.min(cols.saturating_sub(cx));
+                    repair_wide_at(row, cx);
+                    repair_wide_at(row, cx + del);
                     row.drain(cx..cx + del);
                     row.resize(cols, blank);
                 }
@@ -549,9 +732,15 @@ impl Perform for GridState {
                 let (cx, cy, cols) = (self.cx, self.cy, self.cols);
                 let blank = Cell { ch: ' ', width: 1, attr: Attr { bg: self.attr.bg, ..Attr::default() } };
                 if let Some(row) = self.grid_mut().get_mut(cy) {
+                    repair_wide_at(row, cx);
                     let ins = n.min(cols.saturating_sub(cx));
                     for _ in 0..ins { row.insert(cx, blank); }
                     row.truncate(cols);
+                    if row.last().is_some_and(|c| c.width == 2) {
+                        if let Some(last) = row.last_mut() {
+                            *last = blank;
+                        }
+                    }
                 }
             }
             'X' => {
@@ -559,7 +748,10 @@ impl Perform for GridState {
                 let (cx, cy, cols) = (self.cx, self.cy, self.cols);
                 let blank = Cell { ch: ' ', width: 1, attr: Attr { bg: self.attr.bg, ..Attr::default() } };
                 if let Some(row) = self.grid_mut().get_mut(cy) {
-                    for c in row.iter_mut().skip(cx).take(n.min(cols.saturating_sub(cx))) { *c = blank; }
+                    let end = (cx + n).min(cols);
+                    repair_wide_at(row, cx);
+                    repair_wide_at(row, end);
+                    for c in row.iter_mut().skip(cx).take(end.saturating_sub(cx)) { *c = blank; }
                 }
             }
             'S' => self.scroll_up(p(0, 1)),
@@ -596,25 +788,68 @@ impl Perform for GridState {
         let cmd = std::str::from_utf8(first).unwrap_or("");
         match cmd {
             "0" | "2" => {
-                if let Some(val) = params.get(1) {
-                    if let Ok(s) = std::str::from_utf8(val) {
-                        self.title = s.chars().take(200).collect();
-                    }
+                if params.len() > 1 {
+                    let joined: String = params[1..]
+                        .iter()
+                        .filter_map(|p| std::str::from_utf8(p).ok())
+                        .collect::<Vec<_>>()
+                        .join(";");
+                    self.title = joined.chars().take(200).collect();
                 }
             }
             "7" => {
-                if let Some(val) = params.get(1) {
-                    if let Ok(s) = std::str::from_utf8(val) {
-                        if let Some(rest) = s.strip_prefix("file://") {
-                            if let Some(idx) = rest.find('/') {
-                                self.cwd = rest[idx..].chars().take(400).collect();
-                            }
+                if params.len() > 1 {
+                    let joined: String = params[1..]
+                        .iter()
+                        .filter_map(|p| std::str::from_utf8(p).ok())
+                        .collect::<Vec<_>>()
+                        .join(";");
+                    if let Some(rest) = joined.strip_prefix("file://") {
+                        if let Some(idx) = rest.find('/') {
+                            self.cwd = pct_decode_osc7(&rest[idx..]).chars().take(400).collect();
                         }
                     }
                 }
             }
             _ => {}
         }
+    }
+}
+
+fn repair_wide_at(row: &mut [Cell], idx: usize) {
+    if idx < row.len() && row[idx].width == 0 && idx > 0 {
+        row[idx - 1] = Cell::default();
+        row[idx] = Cell::default();
+    } else if idx > 0 && idx <= row.len() && row[idx - 1].width == 2 && idx < row.len() {
+        row[idx - 1] = Cell::default();
+        row[idx] = Cell::default();
+    }
+}
+
+fn pct_decode_osc7(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -789,37 +1024,83 @@ impl VtEngine for RustVtEngine {
     }
 
     fn plain_text_tail(&self, lines: usize, screen_only: bool) -> String {
-        let mut out = Vec::new();
+        let keep = lines.max(1);
+        let grid = self.state.grid();
+        let mut out = Vec::with_capacity(keep.min(grid.len() + self.state.scrollback.len()));
         if !screen_only && !self.state.in_alt {
-            for r in &self.state.scrollback {
-                out.push(serialize_row_plain(r));
+            let need_sb = keep.saturating_sub(grid.len());
+            if need_sb > 0 {
+                let sb_start = self.state.scrollback.len().saturating_sub(need_sb);
+                for r in self.state.scrollback.range(sb_start..) {
+                    out.push(serialize_row_plain(r));
+                }
             }
         }
-        for r in self.state.grid() {
+        for r in grid {
             out.push(serialize_row_plain(r));
         }
-        let keep = lines.max(1);
         let start = out.len().saturating_sub(keep);
         out[start..].join("\n")
     }
 
     fn ansi_text_tail(&self, lines: usize, screen_only: bool) -> String {
-        let mut out = Vec::new();
+        let keep = lines.max(1);
+        let grid = self.state.grid();
+        let mut out = Vec::with_capacity(keep.min(grid.len() + self.state.scrollback.len()));
         if !screen_only && !self.state.in_alt {
-            for r in &self.state.scrollback {
-                out.push(serialize_row_ansi(r));
+            let need_sb = keep.saturating_sub(grid.len());
+            if need_sb > 0 {
+                let sb_start = self.state.scrollback.len().saturating_sub(need_sb);
+                for r in self.state.scrollback.range(sb_start..) {
+                    out.push(serialize_row_ansi(r));
+                }
             }
         }
-        for r in self.state.grid() {
+        for r in grid {
             out.push(serialize_row_ansi(r));
         }
-        let keep = lines.max(1);
         let start = out.len().saturating_sub(keep);
         out[start..].join("\n")
     }
 
     fn take_pending_replies(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.state.replies)
+    }
+
+    fn restore_snapshot(&mut self, snap: &ViewportSnapshot) {
+        self.reset();
+        if snap.size.cols > 0 && snap.size.rows > 0 {
+            self.resize(snap.size);
+        }
+        if !snap.scrollback_ansi.is_empty() {
+            self.feed(snap.scrollback_ansi.as_bytes());
+            self.feed(b"\r\n");
+        }
+        if (snap.mode_bits & mode_bits::ALT_SCREEN) != 0 {
+            self.feed(b"\x1b[?1049h");
+        }
+        if !snap.viewport_ansi.is_empty() {
+            self.feed(b"\x1b[0m\x1b[H\x1b[2J");
+            self.feed(snap.viewport_ansi.as_bytes());
+        }
+        self.state.cx = (snap.cursor.x as usize).min(self.state.cols.saturating_sub(1));
+        self.state.cy = (snap.cursor.y as usize).min(self.state.rows.saturating_sub(1));
+        self.state.modes = snap.mode_bits;
+        self.state.in_alt = (snap.mode_bits & mode_bits::ALT_SCREEN) != 0;
+        if !snap.title.is_empty() {
+            self.state.title = snap.title.clone();
+        }
+        if !snap.cwd.is_empty() {
+            self.state.cwd = snap.cwd.clone();
+        }
+        self.state.replies.clear();
+    }
+
+    fn reset(&mut self) {
+        let sz = self.state.size;
+        let max_sb = self.state.max_scrollback;
+        self.parser = Parser::new();
+        self.state = GridState::new(sz, max_sb);
     }
 }
 

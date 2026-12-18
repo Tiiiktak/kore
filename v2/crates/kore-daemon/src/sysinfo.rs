@@ -1,5 +1,5 @@
 //! Pure-Rust host system telemetry (`/proc/loadavg`, `/proc/meminfo`, `statvfs`,
-//! `/proc/net/tcp*` listening ports, and optional `nvidia-smi` GPU metrics).
+//! `/proc/net/tcp*` listening ports with PID/process resolution, and optional `nvidia-smi`).
 
 use std::collections::HashMap;
 use std::fs;
@@ -132,18 +132,52 @@ fn read_gpus() -> Vec<GpuMetric> {
         .collect()
 }
 
-/// Scan `/proc/net/tcp` and `/proc/net/tcp6` for local TCP LISTEN sockets (`st == 0A`).
+fn map_socket_inodes() -> HashMap<u64, (u32, String)> {
+    let mut out = HashMap::new();
+    let Ok(procs) = fs::read_dir("/proc") else { return out };
+    for ent in procs.flatten().take(1500) {
+        let fname = ent.file_name();
+        let Ok(pid) = fname.to_string_lossy().parse::<u32>() else { continue };
+        let fd_dir = ent.path().join("fd");
+        let Ok(fds) = fs::read_dir(&fd_dir) else { continue };
+        let mut comm: Option<String> = None;
+        for f in fds.flatten().take(256) {
+            if let Ok(link) = fs::read_link(f.path()) {
+                let s = link.to_string_lossy();
+                if let Some(rest) = s.strip_prefix("socket:[").and_then(|r| r.strip_suffix(']')) {
+                    if let Ok(ino) = rest.parse::<u64>() {
+                        let name = comm.get_or_insert_with(|| {
+                            fs::read_to_string(ent.path().join("comm"))
+                                .map(|c| c.trim().to_string())
+                                .unwrap_or_else(|_| "proc".into())
+                        });
+                        out.insert(ino, (pid, name.clone()));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Scan `/proc/net/tcp` and `/proc/net/tcp6` for local TCP LISTEN sockets (`st == 0A`) with PID/process.
 pub fn list_listening_ports() -> Vec<PortInfo> {
+    let inode_map = map_socket_inodes();
     let mut by_port: HashMap<u16, PortInfo> = HashMap::new();
     for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
         let Ok(txt) = fs::read_to_string(path) else { continue };
         for line in txt.lines().skip(1) {
             let cols: Vec<&str> = line.split_whitespace().collect();
-            if cols.len() < 4 || cols[3] != "0A" {
+            if cols.len() < 10 || cols[3] != "0A" {
                 continue;
             }
             let Some((ip_hex, port_hex)) = cols[1].split_once(':') else { continue };
             let Ok(port) = u16::from_str_radix(port_hex, 16) else { continue };
+            let inode = cols[9].parse::<u64>().unwrap_or(0);
+            let (pid, process) = inode_map
+                .get(&inode)
+                .map(|(p, c)| (Some(*p), c.clone()))
+                .unwrap_or((None, "listen".into()));
             let host = if ip_hex == "0100007F" || ip_hex.ends_with("01000000") {
                 "127.0.0.1".to_string()
             } else {
@@ -152,8 +186,8 @@ pub fn list_listening_ports() -> Vec<PortInfo> {
             by_port.entry(port).or_insert(PortInfo {
                 port,
                 host,
-                process: "listen".into(),
-                pid: None,
+                process,
+                pid,
             });
         }
     }
@@ -181,4 +215,12 @@ pub fn detect_self_ip() -> String {
         }
     }
     "127.0.0.1".to_string()
+}
+
+pub fn has_binary_in_path(bin: &str) -> bool {
+    let Ok(path_var) = std::env::var("PATH") else { return false };
+    path_var
+        .split(':')
+        .map(|d| std::path::Path::new(d).join(bin))
+        .any(|p| p.is_file())
 }

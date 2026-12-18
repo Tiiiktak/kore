@@ -53,6 +53,12 @@ pub trait VtEngine: Send {
 
     /// Drain any synthetic device query replies (DA1/DSR) generated while detached.
     fn take_pending_replies(&mut self) -> Vec<Vec<u8>>;
+
+    /// Restore full grid, cursor, DEC mode bits, alt-screen, title, and cwd from a checkpoint snapshot.
+    fn restore_snapshot(&mut self, snap: &ViewportSnapshot);
+
+    /// Reset emulator grid and modes cleanly (e.g. on ring gap or dormant wake).
+    fn reset(&mut self);
 }
 
 /// Construct the best available native VT engine (currently `RustVtEngine`;

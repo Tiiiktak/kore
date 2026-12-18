@@ -1,7 +1,8 @@
-//! Zero-subprocess native Linux `/proc` coding-agent, foreground process, transcript & CWD detector.
+//! Zero-subprocess native Linux `/proc` coding-agent, live `tpgid` foreground process,
+//! transcript FD, and CWD detector (runs outside global locks).
 
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 use kore_proto::model::{AgentActivity, AgentBinding};
@@ -11,25 +12,38 @@ pub struct LiveProcProbe {
     pub cwd: Option<String>,
     pub fg_process: String,
     pub fg_pid: Option<u32>,
+    pub fg_pgid: u32,
     pub agent: Option<AgentBinding>,
 }
 
-/// Inspect shell PID + foreground process group + descendant tree via `/proc` in microseconds.
-pub fn probe_live_process(pid: u32, fg_pgid: u32, is_busy: bool) -> LiveProcProbe {
-    let root_pid = if fg_pgid > 1 { fg_pgid } else { pid };
-    if root_pid <= 1 {
+/// Inspect shell PID + live kernel `tpgid` foreground group + descendant tree via `/proc`.
+pub fn probe_live_process(
+    pid: u32,
+    fallback_fg_pgid: u32,
+    is_busy: bool,
+    cached_transcript: Option<(&str, &str)>,
+) -> LiveProcProbe {
+    if pid <= 1 {
         return LiveProcProbe::default();
     }
 
-    // Collect candidate PIDs: fg_pgid, shell pid, and direct/grandchild descendants (depth <= 3)
-    let mut candidates = Vec::with_capacity(12);
+    // Read live kernel `tpgid` from `/proc/{pid}/stat` so foreground detection is NEVER stale!
+    let live_tpgid = read_proc_tpgid(pid).unwrap_or(fallback_fg_pgid);
+    let root_pid = if live_tpgid > 1 && Path::new(&format!("/proc/{live_tpgid}")).exists() {
+        live_tpgid
+    } else {
+        pid
+    };
+
+    // Collect candidate PIDs: live foreground group leader, shell pid, and descendants (depth <= 6)
+    let mut candidates = Vec::with_capacity(24);
     candidates.push(root_pid);
-    if pid > 1 && pid != root_pid {
+    if pid != root_pid {
         candidates.push(pid);
     }
-    collect_descendants(root_pid, 3, &mut candidates);
+    collect_descendants(root_pid, 6, &mut candidates);
     if pid != root_pid {
-        collect_descendants(pid, 2, &mut candidates);
+        collect_descendants(pid, 4, &mut candidates);
     }
 
     let mut fg_pid = root_pid;
@@ -61,7 +75,15 @@ pub fn probe_live_process(pid: u32, fg_pgid: u32, is_busy: bool) -> LiveProcProb
                 confidence = "fd";
             }
             let first_prompt = if !transcript_path.is_empty() {
-                read_first_prompt_from_jsonl(&transcript_path).unwrap_or_default()
+                if let Some((c_path, c_prompt)) = cached_transcript {
+                    if c_path == transcript_path && !c_prompt.is_empty() {
+                        c_prompt.to_string()
+                    } else {
+                        read_first_prompt_from_jsonl(&transcript_path).unwrap_or_default()
+                    }
+                } else {
+                    read_first_prompt_from_jsonl(&transcript_path).unwrap_or_default()
+                }
             } else {
                 String::new()
             };
@@ -71,7 +93,11 @@ pub fn probe_live_process(pid: u32, fg_pgid: u32, is_busy: bool) -> LiveProcProb
                 transcript_path,
                 title: first_prompt.clone(),
                 first_prompt,
-                activity: if is_busy { AgentActivity::Working } else { AgentActivity::Idle },
+                activity: if is_busy {
+                    AgentActivity::Working
+                } else {
+                    AgentActivity::Idle
+                },
                 fg_process: comm,
                 fg_pid: Some(cpid),
                 binding_confidence: confidence.to_string(),
@@ -80,7 +106,7 @@ pub fn probe_live_process(pid: u32, fg_pgid: u32, is_busy: bool) -> LiveProcProb
         }
     }
 
-    // If no agent detected, prefer deepest non-shell foreground child if available
+    // If no agent detected, prefer deepest non-shell foreground child in live tpgid
     if detected_agent.is_none() {
         for &cpid in candidates.iter().rev() {
             let comm = read_proc_comm(cpid);
@@ -99,33 +125,54 @@ pub fn probe_live_process(pid: u32, fg_pgid: u32, is_busy: bool) -> LiveProcProb
         cwd: best_cwd,
         fg_process: fg_comm,
         fg_pid: Some(fg_pid),
+        fg_pgid: live_tpgid,
         agent: detected_agent,
     }
 }
 
 /// Backward-compatible helper retained for startup recovery.
 pub fn probe_agent_binding(pid: u32, fg_pgid: u32) -> (Option<String>, Option<AgentBinding>) {
-    let p = probe_live_process(pid, fg_pgid, false);
+    let p = probe_live_process(pid, fg_pgid, false, None);
     (p.cwd, p.agent)
 }
 
+/// Read live kernel `tpgid` (field 8 after comm `)`) from `/proc/{pid}/stat`.
+fn read_proc_tpgid(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rsplit_once(')')?.1;
+    // Fields after ')': 0:state, 1:ppid, 2:pgrp, 3:session, 4:tty_nr, 5:tpgid
+    let tpgid_str = after_comm.split_whitespace().nth(5)?;
+    let val: i32 = tpgid_str.parse().ok()?;
+    if val > 1 { Some(val as u32) } else { None }
+}
+
 fn collect_descendants(pid: u32, depth: usize, out: &mut Vec<u32>) {
-    if depth == 0 || out.len() >= 24 {
+    if depth == 0 || out.len() >= 64 {
         return;
     }
-    let task_dir = format!("/proc/{pid}/task");
-    let Ok(entries) = fs::read_dir(&task_dir) else {
-        return;
-    };
-    for ent in entries.flatten() {
-        let ch_path = ent.path().join("children");
-        if let Ok(txt) = fs::read_to_string(&ch_path) {
-            for tok in txt.split_whitespace() {
-                if let Ok(child) = tok.parse::<u32>() {
-                    if child > 1 && !out.contains(&child) {
-                        out.push(child);
-                        collect_descendants(child, depth - 1, out);
-                    }
+    let ch_path = format!("/proc/{pid}/task/{pid}/children");
+    let txt = fs::read_to_string(&ch_path).or_else(|_| {
+        // Fallback: scan first few tids if main tid file unavailable
+        let mut combined = String::new();
+        if let Ok(entries) = fs::read_dir(format!("/proc/{pid}/task")) {
+            for ent in entries.flatten().take(8) {
+                if let Ok(t) = fs::read_to_string(ent.path().join("children")) {
+                    combined.push(' ');
+                    combined.push_str(&t);
+                }
+            }
+        }
+        Ok::<String, std::io::Error>(combined)
+    });
+    if let Ok(txt) = txt {
+        for tok in txt.split_whitespace() {
+            if out.len() >= 64 {
+                break;
+            }
+            if let Ok(child) = tok.parse::<u32>() {
+                if child > 1 && !out.contains(&child) {
+                    out.push(child);
+                    collect_descendants(child, depth - 1, out);
                 }
             }
         }
@@ -135,7 +182,7 @@ fn collect_descendants(pid: u32, depth: usize, out: &mut Vec<u32>) {
 fn find_open_transcript_fd(pid: u32) -> Option<(String, String)> {
     let fd_dir = format!("/proc/{pid}/fd");
     let entries = fs::read_dir(&fd_dir).ok()?;
-    for ent in entries.flatten().take(96) {
+    for ent in entries.flatten().take(512) {
         if let Ok(target) = fs::read_link(ent.path()) {
             let s = target.to_string_lossy();
             if s.ends_with(".jsonl")
@@ -159,8 +206,13 @@ fn find_open_transcript_fd(pid: u32) -> Option<(String, String)> {
 
 fn read_first_prompt_from_jsonl(path: &str) -> Option<String> {
     let file = fs::File::open(path).ok()?;
-    let reader = BufReader::new(file);
-    for line in reader.lines().take(60).flatten() {
+    // Cap total bytes inspected to 256 KiB so huge transcripts never stall probing
+    let limited = file.take(256 * 1024);
+    let reader = BufReader::new(limited);
+    for line in reader.lines().take(80).flatten() {
+        if line.len() > 65_536 {
+            continue;
+        }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
@@ -168,20 +220,21 @@ fn read_first_prompt_from_jsonl(path: &str) -> Option<String> {
             .get("role")
             .or_else(|| v.get("type"))
             .or_else(|| v.pointer("/message/role"))
+            .or_else(|| v.pointer("/payload/role"))
+            .or_else(|| v.pointer("/payload/type"))
             .and_then(|x| x.as_str())
             .unwrap_or("");
-        if !matches!(role, "user" | "human") {
+        if !matches!(role, "user" | "human" | "user_message") {
             continue;
         }
         let raw_text = v
             .pointer("/message/content")
+            .or_else(|| v.pointer("/payload/content"))
+            .or_else(|| v.pointer("/payload/message"))
             .or_else(|| v.get("content"))
             .or_else(|| v.get("text"))
             .and_then(extract_text_value)?;
-        let cleaned: String = raw_text
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let cleaned: String = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
         if cleaned.len() >= 2 && !cleaned.starts_with("<system") && !cleaned.starts_with("<command") {
             let mut trunc: String = cleaned.chars().take(96).collect();
             if cleaned.chars().count() > 96 {
@@ -199,7 +252,11 @@ fn extract_text_value(val: &serde_json::Value) -> Option<String> {
     }
     if let Some(arr) = val.as_array() {
         for item in arr {
-            if let Some(s) = item.get("text").and_then(|t| t.as_str()) {
+            if let Some(s) = item
+                .get("text")
+                .or_else(|| item.get("input_text"))
+                .and_then(|t| t.as_str())
+            {
                 if !s.trim().is_empty() {
                     return Some(s.to_string());
                 }
@@ -232,27 +289,40 @@ fn read_proc_cmdline(pid: u32) -> Vec<String> {
         .collect()
 }
 
+/// Strictly match executable (`comm`, `argv[0]`, and `argv[1]` only when `argv[0]` is a runtime/interpreter)
+/// to avoid false-positives on commands like `vim claude-code.md` or `grep /.ducx/`.
 fn detect_provider(comm: &str, argv: &[String]) -> Option<&'static str> {
-    let joined = argv.join(" ").to_ascii_lowercase();
     let base = Path::new(comm)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(comm)
         .to_ascii_lowercase();
 
-    if base == "claude" || joined.contains("claude-code") || joined.contains("@anthropic-ai/claude") {
+    let argv0 = argv.first().map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+    let argv0_base = Path::new(&argv0)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&argv0);
+    let is_runtime = matches!(
+        argv0_base,
+        "node" | "nodejs" | "bun" | "deno" | "npx" | "tsx" | "python" | "python3" | "env"
+    );
+    let target = if is_runtime {
+        argv.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_default()
+    } else {
+        argv0.clone()
+    };
+
+    if base == "claude" || target.contains("claude-code") || target.contains("@anthropic-ai/claude") || target.ends_with("/claude") {
         return Some("claude");
     }
-    if base.starts_with("ducx") || joined.contains("/.ducx/") || joined.contains("codex-du") {
+    if base.starts_with("ducx") || target.contains("/.ducx/") || target.contains("codex-du") || base == "codex" || target.contains("@openai/codex") || target.ends_with("/codex") {
         return Some("codex");
     }
-    if base == "codex" || joined.contains("@openai/codex") {
-        return Some("codex");
-    }
-    if base == "agy" || joined.contains("antigravity") {
+    if base == "agy" || target.contains("antigravity") || target.ends_with("/agy") {
         return Some("agy");
     }
-    if base == "gemini" || joined.contains("gemini-cli") {
+    if base == "gemini" || target.contains("gemini-cli") || target.ends_with("/gemini") {
         return Some("gemini");
     }
     None

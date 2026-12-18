@@ -1,14 +1,19 @@
-//! Pure-Rust workspace file browser, directory picker, search, chunked read, and drag-drop upload.
+//! Hardened pure-Rust workspace file browser, directory picker, search, text/range read,
+//! and drag-drop upload with strict canonical sandbox & symlink-escape protection.
 
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use anyhow::{bail, Result};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use serde::Serialize;
+
+pub const MAX_UPLOAD_OFFSET: u64 = 128 * 1024 * 1024; // 128 MiB cap against sparse-file DoS
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FsRoot {
@@ -20,6 +25,11 @@ pub struct FsRoot {
 pub struct FsEntry {
     pub name: String,
     pub kind: &'static str,
+    pub size: u64,
+    pub mtime: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub broken: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -36,7 +46,8 @@ pub fn home_dir() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("/tmp"))
 }
 
-/// Build allowed root directories (`$HOME`, live block cwds, plus `/` when picking cwd).
+/// Build allowed workspace roots (`$HOME`, live block cwds; `cwd_pick=true` widens ONLY for
+/// read-only directory browsing in the new-session picker).
 pub fn collect_roots(block_cwds: &[String], cwd_pick: bool) -> Vec<FsRoot> {
     let mut seen = HashSet::new();
     let mut roots = Vec::new();
@@ -50,7 +61,7 @@ pub fn collect_roots(block_cwds: &[String], cwd_pick: bool) -> Vec<FsRoot> {
     };
 
     let home = home_dir();
-    push("~".into(), home.clone());
+    push("~".into(), home);
 
     for cwd in block_cwds {
         if cwd.trim().is_empty() {
@@ -75,67 +86,187 @@ pub fn collect_roots(block_cwds: &[String], cwd_pick: bool) -> Vec<FsRoot> {
     roots
 }
 
-/// Resolve and sandbox-validate a user-supplied path against allowed roots.
-pub fn resolve_safe_path(raw: &str, allowed_roots: &[FsRoot], must_exist: bool) -> Result<PathBuf> {
+fn expand_tilde(raw: &str) -> PathBuf {
     let home = home_dir();
-    let expanded = match raw.trim() {
-        "" | "~" => home.clone(),
+    match raw.trim() {
+        "" | "~" => home,
         s if s.starts_with("~/") => home.join(&s[2..]),
         s => PathBuf::from(s),
-    };
-    let resolved = if must_exist {
-        fs::canonicalize(&expanded)?
-    } else if let Some(parent) = expanded.parent() {
-        let cp = fs::canonicalize(parent)?;
-        match expanded.file_name() {
-            Some(fname) => cp.join(fname),
-            None => cp,
-        }
-    } else {
-        expanded
-    };
+    }
+}
 
+fn is_within_roots(resolved: &Path, allowed_roots: &[FsRoot], allow_root_wildcard: bool) -> bool {
     if allowed_roots.iter().any(|r| {
         let rp = Path::new(&r.path);
-        rp == Path::new("/") || resolved.starts_with(rp)
+        if rp == Path::new("/") {
+            allow_root_wildcard
+        } else {
+            resolved.starts_with(rp)
+        }
     }) {
-        return Ok(resolved);
+        return true;
     }
-    // Always allow /tmp and $HOME even if caller passed an empty block list
-    if resolved.starts_with(&home) || resolved.starts_with("/tmp") {
+    if let Ok(chome) = fs::canonicalize(home_dir()) {
+        if resolved.starts_with(&chome) {
+            return true;
+        }
+    }
+    if let Ok(ctmp) = fs::canonicalize("/tmp") {
+        if resolved.starts_with(&ctmp) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolve and sandbox-validate a user-supplied path against allowed roots.
+/// Never allows `/` wildcard unless `allow_root_wildcard` is explicitly `true` (read-only cwd picker).
+pub fn resolve_safe_path(
+    raw: &str,
+    allowed_roots: &[FsRoot],
+    must_exist: bool,
+    allow_root_wildcard: bool,
+) -> Result<PathBuf> {
+    let expanded = expand_tilde(raw);
+    let resolved = if must_exist {
+        fs::canonicalize(&expanded)?
+    } else {
+        // Walk up to the deepest existing ancestor, canonicalize it, and validate suffix components
+        let mut cur = expanded.as_path();
+        let mut suffix_parts = Vec::new();
+        while !cur.exists() {
+            let Some(name) = cur.file_name() else {
+                bail!("cannot resolve non-existent root path");
+            };
+            suffix_parts.push(name.to_os_string());
+            let Some(parent) = cur.parent() else {
+                bail!("invalid path parent");
+            };
+            cur = parent;
+        }
+        let mut base = fs::canonicalize(cur)?;
+        for part in suffix_parts.into_iter().rev() {
+            let p = Path::new(&part);
+            if p.components().any(|c| !matches!(c, Component::Normal(_))) {
+                bail!("illegal path component");
+            }
+            base.push(part);
+        }
+        // Reject existing symlink at destination pointing outside sandbox
+        if let Ok(meta) = fs::symlink_metadata(&base) {
+            if meta.file_type().is_symlink() {
+                bail!("refusing to write through symlink: {}", base.display());
+            }
+        }
+        base
+    };
+
+    if is_within_roots(&resolved, allowed_roots, allow_root_wildcard) {
         return Ok(resolved);
     }
     bail!("path outside allowed workspace roots: {}", resolved.display())
 }
 
-pub fn list_dir(path: &Path, include_hidden: bool) -> Result<Vec<FsEntry>> {
+/// Safely delete a file, symlink, or directory inside allowed roots WITHOUT following a final symlink
+/// and refusing to delete any allowed root (or ancestor of a root).
+pub fn safe_delete_path(raw: &str, allowed_roots: &[FsRoot]) -> Result<()> {
+    let expanded = expand_tilde(raw);
+    let Some(parent) = expanded.parent() else {
+        bail!("refusing to delete root path");
+    };
+    let Some(fname) = expanded.file_name() else {
+        bail!("refusing to delete root path");
+    };
+    if Path::new(fname).components().any(|c| !matches!(c, Component::Normal(_))) {
+        bail!("illegal delete target name");
+    }
+    let canon_parent = fs::canonicalize(parent)?;
+    let target = canon_parent.join(fname);
+    if !is_within_roots(&target, allowed_roots, false) {
+        bail!("path outside allowed workspace roots: {}", target.display());
+    }
+    // Never delete an allowed root itself or any ancestor of a root (e.g. $HOME or /tmp)
+    for r in allowed_roots {
+        let rp = Path::new(&r.path);
+        if rp.starts_with(&target) {
+            bail!("refusing to delete workspace root or ancestor: {}", target.display());
+        }
+    }
+    if let Ok(chome) = fs::canonicalize(home_dir()) {
+        if chome.starts_with(&target) {
+            bail!("refusing to delete home directory");
+        }
+    }
+    if let Ok(ctmp) = fs::canonicalize("/tmp") {
+        if ctmp.starts_with(&target) {
+            bail!("refusing to delete /tmp");
+        }
+    }
+
+    let meta = fs::symlink_metadata(&target)?;
+    if meta.file_type().is_symlink() || meta.file_type().is_file() {
+        fs::remove_file(&target)?;
+    } else if meta.file_type().is_dir() {
+        fs::remove_dir_all(&target)?;
+    } else {
+        bail!("unsupported file type for delete");
+    }
+    Ok(())
+}
+
+pub fn list_dir(path: &Path, include_hidden: bool) -> Result<(Vec<FsEntry>, bool)> {
     let mut entries = Vec::new();
+    let mut truncated = false;
     for ent in fs::read_dir(path)? {
         let Ok(ent) = ent else { continue };
         let name = ent.file_name().to_string_lossy().to_string();
         if !include_hidden && name.starts_with('.') {
             continue;
         }
-        let kind = match ent.file_type() {
-            Ok(ft) if ft.is_dir() => "dir",
-            Ok(ft) if ft.is_file() => "file",
-            Ok(ft) if ft.is_symlink() => {
-                if ent.path().is_dir() {
-                    "dir"
-                } else {
-                    "link"
-                }
-            }
+        if entries.len() >= 2000 {
+            truncated = true;
+            break;
+        }
+        let p = ent.path();
+        let smeta = fs::symlink_metadata(&p).ok();
+        let is_link = smeta.as_ref().is_some_and(|m| m.file_type().is_symlink());
+        let target = if is_link {
+            fs::read_link(&p).ok().map(|t| t.to_string_lossy().to_string())
+        } else {
+            None
+        };
+        let fmeta = fs::metadata(&p).ok();
+        let broken = is_link && fmeta.is_none();
+        let kind = match (&fmeta, is_link) {
+            (Some(m), _) if m.is_dir() => "dir",
+            (Some(m), false) if m.is_file() => "file",
+            (_, true) => "link",
             _ => "other",
         };
-        entries.push(FsEntry { name, kind });
+        let meta_for_stat = fmeta.as_ref().or(smeta.as_ref());
+        let size = meta_for_stat.map(|m| m.len()).unwrap_or(0);
+        let mtime = meta_for_stat
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        entries.push(FsEntry {
+            name,
+            kind,
+            size,
+            mtime,
+            target,
+            broken,
+        });
     }
     entries.sort_by(|a, b| {
         let a_dir = a.kind == "dir";
         let b_dir = b.kind == "dir";
-        b_dir.cmp(&a_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        b_dir
+            .cmp(&a_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
-    Ok(entries)
+    Ok((entries, truncated))
 }
 
 pub fn search_dir(root: &Path, query: &str, limit: usize) -> Vec<FsSearchItem> {
@@ -159,7 +290,9 @@ pub fn search_dir(root: &Path, query: &str, limit: usize) -> Vec<FsSearchItem> {
                 break;
             }
             let name = ent.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') || matches!(name.as_str(), "node_modules" | "target" | "__pycache__" | ".git") {
+            if name.starts_with('.')
+                || matches!(name.as_str(), "node_modules" | "target" | "__pycache__" | ".git")
+            {
                 continue;
             }
             let path = ent.path();
@@ -184,6 +317,72 @@ pub fn search_dir(root: &Path, query: &str, limit: usize) -> Vec<FsSearchItem> {
     out
 }
 
+pub struct ReadTextOut {
+    pub text: String,
+    pub binary: bool,
+    pub truncated: bool,
+    pub size: u64,
+    pub mtime: u64,
+}
+
+/// Safe text/code/Markdown file reader for `FilesView` (`GET /api/kore/fs/read`).
+pub fn read_text_file(path: &Path, tail_lines: Option<usize>) -> Result<ReadTextOut> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() {
+        bail!("not a regular file");
+    }
+    let size = meta.len();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    const MAX_READ: usize = 512 * 1024;
+    let mut f = File::open(path)?;
+    let (buf, truncated) = if tail_lines.is_some() && size as usize > MAX_READ {
+        f.seek(SeekFrom::Start(size - MAX_READ as u64))?;
+        let mut b = vec![0u8; MAX_READ];
+        let n = f.read(&mut b)?;
+        b.truncate(n);
+        (b, true)
+    } else {
+        let to_read = (size as usize).min(MAX_READ);
+        let mut b = vec![0u8; to_read];
+        let n = f.read(&mut b)?;
+        b.truncate(n);
+        (b, size as usize > MAX_READ)
+    };
+
+    let sample_len = buf.len().min(8192);
+    let binary = buf[..sample_len].contains(&0);
+    if binary {
+        return Ok(ReadTextOut {
+            text: String::new(),
+            binary: true,
+            truncated,
+            size,
+            mtime,
+        });
+    }
+
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if let Some(n_lines) = tail_lines.filter(|&n| n > 0) {
+        let lines: Vec<&str> = text.lines().collect();
+        if lines.len() > n_lines {
+            text = lines[lines.len() - n_lines..].join("\n");
+        }
+    }
+    Ok(ReadTextOut {
+        text,
+        binary: false,
+        truncated,
+        size,
+        mtime,
+    })
+}
+
 pub struct ReadRangeOut {
     pub data_b64: String,
     pub len: usize,
@@ -193,8 +392,12 @@ pub struct ReadRangeOut {
 }
 
 pub fn read_file_range(path: &Path, offset: u64, len: usize) -> Result<ReadRangeOut> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() {
+        bail!("not a regular file");
+    }
     let mut f = File::open(path)?;
-    let size = f.metadata()?.len();
+    let size = meta.len();
     let clamped_len = len.clamp(1, 2 * 1024 * 1024);
     if offset >= size {
         return Ok(ReadRangeOut {
@@ -224,11 +427,17 @@ pub fn sanitize_filename(raw: &str) -> String {
         .chars()
         .filter(|&c| {
             let u = c as u32;
-            u > 0x1f && u != 0x7f && c != '/' && c != '\\' && !(0x202a..=0x202e).contains(&u)
+            u > 0x1f
+                && u != 0x7f
+                && c != '/'
+                && c != '\\'
+                && !(0x202a..=0x202e).contains(&u)
+                && !(0x2066..=0x2069).contains(&u)
         })
+        .take(180)
         .collect();
     let trimmed = clean.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         format!("upload-{}.bin", crate::state_store::unix_now())
     } else {
         trimmed.to_string()
@@ -237,9 +446,10 @@ pub fn sanitize_filename(raw: &str) -> String {
 
 pub fn shell_escape_posix(path: &str) -> String {
     if !path.is_empty()
-        && path
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b':' | b'@' | b'+' | b'-'))
+        && path.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'_' | b'.' | b'/' | b':' | b'@' | b'+' | b'-')
+        })
     {
         path.to_string()
     } else {
@@ -247,16 +457,29 @@ pub fn shell_escape_posix(path: &str) -> String {
     }
 }
 
-pub fn save_uploaded_file(cwd: Option<&str>, filename: &str, bytes: &[u8]) -> Result<PathBuf> {
+pub fn save_uploaded_file(
+    runtime_dir: &Path,
+    cwd: Option<&str>,
+    allowed_roots: &[FsRoot],
+    filename: &str,
+    bytes: &[u8],
+) -> Result<PathBuf> {
     let dir = cwd
-        .map(PathBuf::from)
+        .and_then(|c| resolve_safe_path(c, allowed_roots, true, false).ok())
         .filter(|p| p.is_dir())
         .map(|p| p.join(".kore-uploads"))
-        .unwrap_or_else(|| PathBuf::from("/tmp/kore-uploads"));
+        .unwrap_or_else(|| runtime_dir.join("uploads"));
     fs::create_dir_all(&dir)?;
+    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
     let safe_name = sanitize_filename(filename);
     let dst = dir.join(safe_name);
-    let mut f = File::create(&dst)?;
+    let mut f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&dst)?;
     f.write_all(bytes)?;
     Ok(dst)
 }
