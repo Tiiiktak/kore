@@ -52,7 +52,9 @@ export function FilePreviewPane({
         if (!res.ok) throw new Error(res.error || '下载失败')
         if (res.data) {
           const bytes = base64ToBytes(res.data)
-          chunks.push(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer)
+          chunks.push(
+            bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer,
+          )
         }
         offset += res.len ?? 0
         if (res.eof || !res.len) break
@@ -72,15 +74,15 @@ export function FilePreviewPane({
 
   if (!preview) {
     return (
-      <div className="h-full flex flex-col items-center justify-center text-xs text-[var(--text-muted)] gap-2 p-6">
+      <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-xs text-muted-foreground">
         {loading ? (
           <>
-            <Loader2 className="w-5 h-5 animate-spin text-[var(--brand)]" />
+            <Loader2 className="size-5 animate-spin text-foreground" />
             <span>正在加载文件…</span>
           </>
         ) : (
           <>
-            <FileIcon className="w-7 h-7 opacity-35" />
+            <FileIcon className="size-7 opacity-35" />
             <span>选择左侧文件以预览或下载</span>
           </>
         )}
@@ -90,58 +92,60 @@ export function FilePreviewPane({
 
   return (
     <>
-      <div className="h-10 px-3 border-b border-[var(--border)] bg-[var(--bg-elevated)] flex items-center gap-2 shrink-0">
-        <FileIcon className="w-3.5 h-3.5 text-[var(--brand)] shrink-0" />
-        <span className="text-xs font-mono truncate flex-1" title={preview.path}>
+      <div className="flex h-10 shrink-0 items-center gap-2 border-b border-border/70 bg-muted/30 px-3">
+        <FileIcon className="size-3.5 shrink-0 text-muted-foreground" />
+        <span className="flex-1 truncate font-mono text-xs text-foreground" title={preview.path}>
           {preview.path}
         </span>
-        <span className="text-[11px] text-[var(--text-muted)] font-mono shrink-0">
+        <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
           {formatBytes(preview.size)}
         </span>
         <button
           type="button"
           onClick={() => void copyText(preview.path, '路径已复制')}
-          className="h-7 px-2 rounded-md border border-[var(--border)] hover:bg-[var(--bg-hover)] text-xs flex items-center gap-1 cursor-pointer"
+          className="inline-flex h-7 items-center gap-1 rounded-lg border border-border bg-card px-2 text-xs text-foreground transition-colors hover:bg-accent cursor-pointer"
         >
-          <Copy className="w-3 h-3" />
+          <Copy className="size-3" />
           <span className="hidden sm:inline">复制路径</span>
         </button>
         <button
           type="button"
           disabled={downloading}
           onClick={() => void handleDownload()}
-          className="h-7 px-2 rounded-md bg-[var(--brand)] text-white text-xs flex items-center gap-1 disabled:opacity-60 cursor-pointer"
+          className="inline-flex h-7 items-center gap-1 rounded-lg bg-primary px-2.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50 cursor-pointer"
         >
-          {downloading ? <Loader2 className="w-3 h-3 animate-spin" /> : <Download className="w-3 h-3" />}
+          {downloading ? <Loader2 className="size-3 animate-spin" /> : <Download className="size-3" />}
           <span className="hidden sm:inline">下载</span>
         </button>
       </div>
 
       {preview.truncated && (
-        <div className="px-3 py-1.5 text-[11px] bg-[var(--warn)]/10 text-[var(--warn)] border-b border-[var(--border)]">
+        <div className="border-b border-border/70 bg-[var(--warn-bg)] px-3 py-1.5 text-[11px] text-[var(--warn)]">
           文件较大，当前仅预览部分内容；请点击「下载」获取完整文件。
         </div>
       )}
 
-      <div className="flex-1 overflow-auto p-3">
+      <div className="scrollbar-sleek flex-1 overflow-auto p-3.5">
         {loading ? (
-          <div className="h-full flex items-center justify-center text-xs text-[var(--text-muted)] gap-2">
-            <Loader2 className="w-4 h-4 animate-spin" />
+          <div className="flex h-full items-center justify-center gap-2 text-xs text-muted-foreground">
+            <Loader2 className="size-4 animate-spin" />
             <span>正在读取…</span>
           </div>
         ) : preview.binary ? (
-          <div className="h-full flex flex-col items-center justify-center gap-2 text-xs text-[var(--text-muted)]">
+          <div className="flex h-full flex-col items-center justify-center gap-2.5 text-xs text-muted-foreground">
             <span>二进制文件暂不支持文本预览</span>
             <button
               type="button"
               onClick={() => void handleDownload()}
-              className="px-3 py-1.5 rounded-lg bg-[var(--brand)] text-white cursor-pointer"
+              className="rounded-lg bg-primary px-3 py-1.5 font-medium text-primary-foreground transition-opacity hover:opacity-90 cursor-pointer"
             >
               下载文件 ({formatBytes(preview.size)})
             </button>
           </div>
         ) : (
-          <pre className="text-xs font-mono leading-5 whitespace-pre select-text">{preview.content}</pre>
+          <pre className="select-text font-mono text-xs leading-5 whitespace-pre text-foreground">
+            {preview.content}
+          </pre>
         )}
       </div>
     </>

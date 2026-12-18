@@ -32,14 +32,15 @@ const CTRL_QUICK: ReadonlyArray<{ label: string; seq: string }> = [
 ];
 
 const KEY_BTN =
-  'shrink-0 h-8 min-w-[34px] px-2 rounded-md text-[12px] font-medium select-none ' +
-  'flex items-center justify-center gap-1 border transition-colors active:scale-95 ' +
-  'bg-[var(--bg-elevated)] border-[var(--border)] text-[var(--text)]';
+  'flex h-[36px] min-w-[36px] shrink-0 items-center justify-center gap-1 rounded-xl border px-2.5 ' +
+  'font-mono text-[12px] font-semibold select-none transition-colors active:scale-[0.97] ' +
+  'border-border/75 bg-secondary/95 text-foreground active:bg-accent ' +
+  'dark:border-white/[0.09] dark:bg-[#1e1f26] dark:active:bg-[#2a2b34]';
 
 const KEY_BTN_ACTIVE =
-  'shrink-0 h-8 min-w-[34px] px-2 rounded-md text-[12px] font-semibold select-none ' +
-  'flex items-center justify-center gap-1 border transition-colors active:scale-95 ' +
-  'bg-[var(--brand)] border-[var(--brand)] text-white';
+  'flex h-[36px] min-w-[36px] shrink-0 items-center justify-center gap-1 rounded-xl border px-2.5 ' +
+  'font-mono text-[12px] font-semibold select-none transition-colors active:scale-[0.97] ' +
+  'border-foreground bg-foreground text-background';
 
 export function MobileKeyDock({
   modifiers,
@@ -135,35 +136,40 @@ export function MobileKeyDock({
 
   return (
     <div
-      className="z-30 w-full border-t border-[var(--border)] bg-[var(--bg-rail)]/95 backdrop-blur-md transition-[bottom] duration-100"
+      data-mobile-terminal-dock=""
+      className="kore-mobile-glass border-border/80 dark:border-white/[0.09] relative z-30 flex w-full shrink-0 flex-col border-t transition-[bottom] duration-100"
       style={
         kbInset > 0
           ? { position: 'fixed', left: 0, right: 0, bottom: `${kbInset}px`, paddingBottom: '4px' }
-          : { paddingBottom: 'max(4px, env(safe-area-inset-bottom))' }
+          : { paddingBottom: 'max(8px, env(safe-area-inset-bottom, 0px))' }
       }
     >
       {imeOpen && (
-        <div className="flex items-center gap-1.5 px-2 pt-1.5 pb-1 border-b border-[var(--border)]">
+        <div className="border-border/70 dark:border-white/[0.07] flex items-center gap-1.5 border-b px-2 pt-1.5 pb-1.5">
           <input
             ref={imeInputRef}
             type="text"
             value={imeText}
             onChange={(e) => setImeText(e.target.value)}
-            onCompositionStart={() => { composingRef.current = true; }}
-            onCompositionEnd={() => { composingRef.current = false; }}
+            onCompositionStart={() => {
+              composingRef.current = true;
+            }}
+            onCompositionEnd={() => {
+              composingRef.current = false;
+            }}
             onKeyDown={handleImeKeyDown}
             placeholder="中文输入（拼音 / 五笔）回车发送…"
             autoComplete="off"
             autoCorrect="off"
             spellCheck={false}
-            className="flex-1 h-8 px-2.5 rounded-md text-[13px] bg-[var(--bg-canvas)] border border-[var(--border)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--brand)]"
+            className="border-border/80 bg-card/90 text-foreground placeholder:text-muted-foreground focus:border-foreground/30 h-9 flex-1 rounded-xl border px-3 text-[13px] focus:outline-none dark:border-white/[0.09]"
           />
           <button
             type="button"
             onPointerDown={keepFocus}
             onClick={() => sendIme(false)}
             disabled={!imeText}
-            className={`${KEY_BTN} px-2.5 disabled:opacity-40`}
+            className={`${KEY_BTN} font-sans px-2.5 disabled:opacity-40`}
             title="仅发送文本"
           >
             输入
@@ -172,24 +178,24 @@ export function MobileKeyDock({
             type="button"
             onPointerDown={keepFocus}
             onClick={() => sendIme(true)}
-            className={`${KEY_BTN_ACTIVE} px-2.5`}
+            className={`${KEY_BTN_ACTIVE} font-sans px-2.5`}
             title="发送并回车"
           >
-            <CornerDownLeft className="w-3.5 h-3.5" />
+            <CornerDownLeft className="size-3.5" />
             发送
           </button>
         </div>
       )}
 
-      <div className="flex items-center gap-1 px-1.5 pt-1.5 pb-1 overflow-x-auto no-scrollbar">
+      <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto px-2 pt-1.5 pb-1">
         <button
           type="button"
           onPointerDown={keepFocus}
           onClick={() => setImeOpen((v) => !v)}
-          className={imeOpen ? KEY_BTN_ACTIVE : KEY_BTN}
+          className={`${imeOpen ? KEY_BTN_ACTIVE : KEY_BTN} font-sans`}
           title="切换中文输入栏"
         >
-          <Languages className="w-3.5 h-3.5" />
+          <Languages className="size-3.5" />
           <span>中文</span>
         </button>
 
@@ -220,7 +226,7 @@ export function MobileKeyDock({
                 onSendData(item.seq);
                 onFocusTerminal();
               }}
-              className="shrink-0 h-8 px-2 rounded-md text-[12px] font-mono font-semibold border border-[var(--brand)]/50 bg-[var(--brand)]/15 text-[var(--brand)] active:scale-95"
+              className="flex h-[36px] shrink-0 items-center justify-center rounded-xl border border-[var(--claude)]/50 bg-[var(--claude)]/15 px-2.5 font-mono text-[12px] font-semibold text-[var(--claude)] active:scale-[0.97]"
             >
               {item.label}
             </button>
@@ -237,16 +243,16 @@ export function MobileKeyDock({
         </button>
 
         <button type="button" onPointerDown={keepFocus} onClick={() => sendKey('\x1b[A', false)} className={KEY_BTN} aria-label="Up">
-          <ArrowUp className="w-3.5 h-3.5" />
+          <ArrowUp className="size-3.5" />
         </button>
         <button type="button" onPointerDown={keepFocus} onClick={() => sendKey('\x1b[B', false)} className={KEY_BTN} aria-label="Down">
-          <ArrowDown className="w-3.5 h-3.5" />
+          <ArrowDown className="size-3.5" />
         </button>
         <button type="button" onPointerDown={keepFocus} onClick={() => sendKey('\x1b[D', false)} className={KEY_BTN} aria-label="Left">
-          <ArrowLeft className="w-3.5 h-3.5" />
+          <ArrowLeft className="size-3.5" />
         </button>
         <button type="button" onPointerDown={keepFocus} onClick={() => sendKey('\x1b[C', false)} className={KEY_BTN} aria-label="Right">
-          <ArrowRight className="w-3.5 h-3.5" />
+          <ArrowRight className="size-3.5" />
         </button>
 
         <button type="button" onPointerDown={keepFocus} onClick={() => sendKey('\x1b[H', false)} className={KEY_BTN}>
@@ -262,29 +268,29 @@ export function MobileKeyDock({
             type="button"
             onPointerDown={keepFocus}
             onClick={() => sendKey(ch)}
-            className={`${KEY_BTN} font-mono`}
+            className={KEY_BTN}
           >
             {ch}
           </button>
         ))}
 
         <button type="button" onPointerDown={keepFocus} onClick={onPaste} className={KEY_BTN} title="粘贴">
-          <ClipboardPaste className="w-3.5 h-3.5" />
+          <ClipboardPaste className="size-3.5" />
         </button>
         <button type="button" onPointerDown={keepFocus} onClick={onToggleSearch} className={KEY_BTN} title="搜索 (⌘F)">
-          <Search className="w-3.5 h-3.5" />
+          <Search className="size-3.5" />
         </button>
 
-        <div className="w-px h-5 bg-[var(--border)] mx-0.5 shrink-0" />
+        <div className="bg-border mx-0.5 h-5 w-px shrink-0" />
 
         <button type="button" onPointerDown={keepFocus} onClick={() => bumpFont(-1)} className={KEY_BTN} title="减小字号">
-          <Minus className="w-3 h-3" />
+          <Minus className="size-3" />
         </button>
-        <span className="shrink-0 text-[11px] font-mono text-[var(--text-muted)] px-0.5 select-none">
+        <span className="text-muted-foreground shrink-0 px-0.5 font-mono text-[11px] tabular-nums select-none">
           {prefs.fontSize}
         </span>
         <button type="button" onPointerDown={keepFocus} onClick={() => bumpFont(1)} className={KEY_BTN} title="增大字号">
-          <Plus className="w-3 h-3" />
+          <Plus className="size-3" />
         </button>
 
         <button
@@ -295,7 +301,7 @@ export function MobileKeyDock({
           title={prefs.mobileReflow ? '移动重排: 开' : '移动重排: 关'}
           aria-pressed={prefs.mobileReflow}
         >
-          <WrapText className="w-3.5 h-3.5" />
+          <WrapText className="size-3.5" />
         </button>
       </div>
     </div>

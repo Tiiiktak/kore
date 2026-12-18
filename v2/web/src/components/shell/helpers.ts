@@ -1,6 +1,23 @@
-import type { HostNode, SavedProject, SessionBlock, SessionState } from '@/core/types'
+import type {
+  ActivityRecord,
+  HostNode,
+  SavedProject,
+  SessionBlock,
+  SessionState,
+  WsConnState,
+} from '@/core/types'
 
 const RAW_BLOCK_RE = /^kore[-_](?:t[-_])?[0-9a-z]{3,}$/i
+
+const NODE_COLORS = [
+  '#3b82f6',
+  '#10b981',
+  '#f59e0b',
+  '#8b5cf6',
+  '#ec4899',
+  '#06b6d4',
+  '#f97316',
+]
 
 export interface SidebarGroup {
   key: string
@@ -8,6 +25,7 @@ export interface SidebarGroup {
   cwd: string
   label: string
   sublabel?: string
+  nodeColor?: string
   pinned: boolean
   offline?: boolean
   sessions: SessionBlock[]
@@ -30,9 +48,31 @@ export function shortCwd(path?: string | null): string {
   return parts.length <= 3 ? path : `…/${parts.slice(-2).join('/')}`
 }
 
+export function nodeDotColor(ip: string, idx?: number): string {
+  if (typeof idx === 'number' && idx >= 0) return NODE_COLORS[idx % NODE_COLORS.length]
+  let h = 0
+  for (let i = 0; i < ip.length; i++) h = (h * 31 + ip.charCodeAt(i)) | 0
+  return NODE_COLORS[Math.abs(h) % NODE_COLORS.length]
+}
+
 export function sessionProvider(s?: SessionBlock | null): string | undefined {
   if (!s) return undefined
-  return s.provider || s.detected_provider || s.fg_process || s.command || undefined
+  return s.detected_provider || s.provider || s.fg_process || s.command || undefined
+}
+
+export function providerDisplayLabel(provider?: string | null): string {
+  const raw = (provider || '').trim().toLowerCase()
+  if (!raw || raw === 'shell' || raw === 'bash' || raw === 'zsh' || raw === 'fish' || raw === 'sh') {
+    return 'Shell'
+  }
+  if (raw.includes('claude')) return 'Claude'
+  if (raw.includes('codex')) return 'Codex'
+  if (raw.includes('gemini')) return 'Gemini'
+  if (raw.includes('antigravity') || raw === 'agy') return 'Antigravity'
+  if (raw.includes('opencode')) return 'OpenCode'
+  if (raw.includes('aider')) return 'Aider'
+  if (raw.includes('cursor')) return 'Cursor'
+  return raw.charAt(0).toUpperCase() + raw.slice(1)
 }
 
 export function humanSessionTitle(s: SessionBlock, storeTitle?: string): string {
@@ -44,23 +84,38 @@ export function humanSessionTitle(s: SessionBlock, storeTitle?: string): string 
   return basenameOf(s.live_cwd || s.cwd) || 'Terminal'
 }
 
-export function statusDotClass(state?: SessionState, dormant?: boolean): string {
-  if (dormant || state === 'dormant') return 'border border-[var(--text-muted)]/60 bg-transparent'
+export function effectiveSessionState(session?: SessionBlock | null, activity?: ActivityRecord): string {
+  if (activity) {
+    if (activity.state === 'blocked') return 'waiting'
+    if (activity.state === 'error') return 'error'
+    if (activity.state === 'working') return 'busy'
+    if (activity.state === 'done') return 'done'
+  }
+  if (!session) return 'idle'
+  if (session.dormant || session.state === 'dormant') return 'dormant'
+  if (session.state === 'exited') return 'dead'
+  return session.state || 'idle'
+}
+
+export function statusDotClass(state?: SessionState | string, dormant?: boolean): string {
+  if (dormant || state === 'dormant') return 'border border-[var(--st-dormant)] bg-transparent'
   switch (state) {
     case 'busy':
-      return 'bg-[var(--brand)] shadow-[0_0_6px_var(--brand)] animate-pulse'
+      return 'bg-[var(--st-busy)] kore-pulse'
     case 'waiting':
-      return 'bg-[var(--warn)] shadow-[0_0_6px_var(--warn)] animate-pulse'
+      return 'bg-[var(--st-waiting)] kore-blink'
     case 'done':
-      return 'bg-[var(--ok)]'
+      return 'bg-[var(--st-done)]'
     case 'exited':
-      return 'bg-[var(--bad)]/80'
+    case 'dead':
+    case 'error':
+      return 'bg-[var(--st-dead)]'
     default:
-      return 'bg-[var(--text-muted)]/45'
+      return 'bg-[var(--st-idle)]'
   }
 }
 
-export function statusLabel(state?: SessionState, dormant?: boolean): string {
+export function statusLabel(state?: SessionState | string, dormant?: boolean): string {
   if (dormant || state === 'dormant') return '休眠'
   switch (state) {
     case 'busy':
@@ -68,11 +123,43 @@ export function statusLabel(state?: SessionState, dormant?: boolean): string {
     case 'waiting':
       return '等待输入'
     case 'done':
-      return '已完成'
+      return '刚完成'
     case 'exited':
+    case 'dead':
       return '已退出'
+    case 'error':
+      return '出错'
     default:
       return '空闲'
+  }
+}
+
+export function wsHealthMeta(
+  wsState: WsConnState,
+  rttMs: number | null,
+  version?: string,
+): { dotClass: string; label: string; title: string } {
+  const fullVer = version ? (version.startsWith('v') ? version : `v${version}`) : 'v2'
+  const shortVer = fullVer.replace(/^v(\d+\.\d+).*$/, 'v$1')
+  const rttStr = rttMs != null ? `${Math.round(rttMs)}ms` : ''
+  if (wsState === 'open') {
+    return {
+      dotClass: 'bg-[var(--ok)]',
+      label: rttStr ? `${shortVer} · ${rttStr}` : shortVer,
+      title: `已连接 ${fullVer}${rttStr ? ` · RTT ${rttStr}` : ''}`,
+    }
+  }
+  if (wsState === 'connecting' || wsState === 'reconnecting') {
+    return {
+      dotClass: 'bg-[var(--warn)] kore-blink',
+      label: `${shortVer} · 重连中`,
+      title: `正在连接 WebSocket (${wsState})`,
+    }
+  }
+  return {
+    dotClass: 'bg-[var(--bad)]',
+    label: `${shortVer} · 离线`,
+    title: 'WebSocket 已断开',
   }
 }
 
@@ -102,6 +189,9 @@ export function buildSidebarGroups(opts: {
   const { groupBy, sessions, nodes, savedProjects, unreachable, nodeFilter, nodeLabel } = opts
   const q = opts.query.trim().toLowerCase()
   const multiHost = nodes.length > 1
+  const nodeColorMap = new Map<string, string>()
+  nodes.forEach((n, idx) => nodeColorMap.set(n.node_ip, nodeDotColor(n.node_ip, idx)))
+  const colorOf = (ip: string) => nodeColorMap.get(ip) ?? nodeDotColor(ip)
 
   if (groupBy === 'node') {
     const byNode = new Map<string, SidebarGroup>()
@@ -113,6 +203,7 @@ export function buildSidebarGroups(opts: {
         cwd: '~',
         label: nodeLabel(n.node_ip),
         sublabel: n.node_ip,
+        nodeColor: colorOf(n.node_ip),
         pinned: Boolean(n.self),
         offline: unreachable.has(n.node_ip),
         sessions: [],
@@ -127,6 +218,7 @@ export function buildSidebarGroups(opts: {
           cwd: '~',
           label: nodeLabel(s.node_ip),
           sublabel: s.node_ip,
+          nodeColor: colorOf(s.node_ip),
           pinned: false,
           offline: unreachable.has(s.node_ip),
           sessions: [],
@@ -149,7 +241,8 @@ export function buildSidebarGroups(opts: {
       nodeIp: sp.node_ip,
       cwd: sp.cwd,
       label,
-      sublabel: multiHost ? nodeLabel(sp.node_ip) : shortCwd(sp.cwd),
+      sublabel: multiHost ? nodeLabel(sp.node_ip) : undefined,
+      nodeColor: colorOf(sp.node_ip),
       pinned: true,
       sessions: [],
     })
@@ -165,7 +258,8 @@ export function buildSidebarGroups(opts: {
         nodeIp: s.node_ip,
         cwd: dir,
         label: sp?.alias || basenameOf(dir),
-        sublabel: multiHost ? nodeLabel(s.node_ip) : shortCwd(dir),
+        sublabel: multiHost ? nodeLabel(s.node_ip) : undefined,
+        nodeColor: colorOf(s.node_ip),
         pinned: Boolean(sp?.pinned),
         sessions: [],
       }

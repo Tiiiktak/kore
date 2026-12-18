@@ -1,10 +1,10 @@
 import { useMemo, useRef, useState } from 'react'
 import {
-  ChevronDown,
-  ChevronRight,
-  FolderOpen,
-  Pin,
+  Folder,
+  LayoutGrid,
+  PanelLeftClose,
   Plus,
+  RefreshCw,
   Search,
   Server,
   Settings,
@@ -14,23 +14,45 @@ import { toast } from 'sonner'
 import { killBlock } from '@/core/api'
 import { appStore, useAppStore } from '@/core/store'
 import type { ActivityRecord, SessionBlock } from '@/core/types'
+import { cn } from '@/core/utils'
+import { BrandMark } from '@/components/icons/BrandMark'
 import { NewTerminalPopover } from '@/components/shell/NewTerminalPopover'
-import { SidebarSessionRow } from '@/components/shell/SidebarSessionRow'
-import { buildSidebarGroups, humanSessionTitle, sessionProvider } from '@/components/shell/helpers'
+import { ServerProfileMenu } from '@/components/shell/ServerProfileMenu'
+import { SidebarFilterControls } from '@/components/shell/SidebarFilterControls'
+import { SidebarGroupList } from '@/components/shell/SidebarGroupList'
+import {
+  buildSidebarGroups,
+  humanSessionTitle,
+  sessionProvider,
+  wsHealthMeta,
+} from '@/components/shell/helpers'
+
+const MIN_W = 228
+const MAX_W = 420
+const DEFAULT_W = 264
 
 export function Sidebar({
   mobile,
+  mobileHome = false,
+  onAfterSelect,
+  onOpenOverview,
+  onOpenPalette,
   onOpenHosts,
   onOpenSettings,
   onOpenShare,
 }: {
   mobile: boolean
+  mobileHome?: boolean
+  onAfterSelect?: () => void
+  onOpenOverview?: () => void
+  onOpenPalette: () => void
   onOpenHosts: () => void
   onOpenSettings: () => void
   onOpenShare: (s: SessionBlock) => void
 }) {
   const snap = useAppStore()
   const [newOpen, setNewOpen] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
   const [confirmKill, setConfirmKill] = useState<string | null>(null)
   const [killingKey, setKillingKey] = useState<string | null>(null)
@@ -38,6 +60,7 @@ export function Sidebar({
   const dragRef = useRef<{ x: number; width: number } | null>(null)
 
   const nodes = snap.roster?.nodes ?? []
+  const allSessions = snap.roster?.sessions ?? []
   const unreachable = useMemo(
     () => new Set(snap.roster?.unreachable_nodes ?? []),
     [snap.roster?.unreachable_nodes],
@@ -61,12 +84,20 @@ export function Sidebar({
       ? `${focusedTab.node_ip}/${focusedTab.name}`
       : null
 
+  const needsYou = useMemo(
+    () =>
+      allSessions.some((s) => s.state === 'waiting') ||
+      snap.activities.some((a) => a.state === 'blocked' || a.state === 'error'),
+    [allSessions, snap.activities],
+  )
+  const doneSomewhere = useMemo(() => allSessions.some((s) => s.state === 'done'), [allSessions])
+
   const filteredSessions = useMemo(() => {
     const q = snap.searchQuery.trim().toLowerCase()
-    return (snap.roster?.sessions ?? []).filter((s) => {
+    return allSessions.filter((s) => {
       if (snap.nodeFilter && s.node_ip !== snap.nodeFilter) return false
       if (!q) return true
-      const hay = [
+      return [
         humanSessionTitle(s, appStore.sessionTitle(s)),
         s.live_cwd || s.cwd,
         appStore.nodeLabel(s.node_ip),
@@ -75,9 +106,9 @@ export function Sidebar({
       ]
         .join(' ')
         .toLowerCase()
-      return hay.includes(q)
+        .includes(q)
     })
-  }, [snap.roster?.sessions, snap.nodeFilter, snap.searchQuery])
+  }, [allSessions, snap.nodeFilter, snap.searchQuery])
 
   const groups = useMemo(
     () =>
@@ -96,16 +127,17 @@ export function Sidebar({
 
   if (!mobile && snap.sidebarCollapsed) return null
 
-  const onlineCount = nodes.filter((n) => !unreachable.has(n.node_ip)).length
-  const totalCount = nodes.length
+  const health = wsHealthMeta(snap.wsState, snap.rttMs, snap.roster?.version)
+  const widthPx = Math.max(MIN_W, Math.min(MAX_W, snap.sidebarWidth || DEFAULT_W))
+  const defaultNodeIp = nodes.find((n) => n.self)?.node_ip || nodes[0]?.node_ip || ''
 
   const startResize = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault()
-    dragRef.current = { x: e.clientX, width: snap.sidebarWidth }
+    dragRef.current = { x: e.clientX, width: widthPx }
     setResizing(true)
     const onMove = (ev: PointerEvent) => {
       if (!dragRef.current) return
-      appStore.setSidebarWidth(Math.max(220, Math.min(440, dragRef.current.width + (ev.clientX - dragRef.current.x))))
+      appStore.setSidebarWidth(Math.max(MIN_W, Math.min(MAX_W, dragRef.current.width + (ev.clientX - dragRef.current.x))))
     }
     const onUp = () => {
       setResizing(false)
@@ -120,7 +152,12 @@ export function Sidebar({
   const openSession = (s: SessionBlock, split?: 'right' | 'down') => {
     appStore.openSession(s, split ? { split } : undefined)
     appStore.markSeen(`${s.node_ip}/${s.name}`)
-    if (mobile) appStore.setMobileTab('stage')
+    onAfterSelect?.()
+  }
+
+  const handleRefresh = async () => {
+    setRefreshing(true)
+    try { await appStore.refreshRoster() } finally { setRefreshing(false) }
   }
 
   const handleKill = async (s: SessionBlock) => {
@@ -131,9 +168,7 @@ export function Sidebar({
       if (res.ok) {
         toast.success(`已关闭 ${humanSessionTitle(s, appStore.sessionTitle(s))}`)
         void appStore.refreshRoster()
-      } else {
-        toast.error('关闭终端失败')
-      }
+      } else toast.error('关闭终端失败')
     } catch {
       toast.error('关闭终端失败')
     } finally {
@@ -144,256 +179,274 @@ export function Sidebar({
 
   return (
     <aside
-      style={mobile ? undefined : { width: snap.sidebarWidth }}
-      className={`relative flex shrink-0 flex-col bg-[var(--bg-rail)] text-[var(--text)] select-none ${
-        mobile ? 'h-full w-full' : 'h-full border-r border-[var(--border)]'
-      }`}
+      aria-label="工作区与项目列表"
+      style={mobile ? undefined : { width: widthPx }}
+      className={cn(
+        'relative flex shrink-0 flex-col select-none',
+        mobileHome
+          ? 'bg-[var(--app-canvas)] h-full w-full'
+          : mobile
+            ? 'bg-[var(--worktree-sidebar)] border-[var(--worktree-sidebar-border)] h-full w-full border-r'
+            : 'bg-[var(--worktree-sidebar)] h-full',
+      )}
     >
-      {/* Top search + Coral [+] */}
-      <div className="flex items-center gap-1.5 border-b border-[var(--border)] p-2">
-        <div className="relative flex flex-1 items-center">
-          <Search className="pointer-events-none absolute left-2 size-3.5 text-[var(--text-muted)]" />
-          <input
-            type="text"
-            value={snap.searchQuery}
-            onChange={(e) => appStore.setSearchQuery(e.target.value)}
-            placeholder="筛选会话、项目、机器…"
-            className="h-7 w-full rounded-md border border-[var(--border)] bg-[var(--bg-canvas)] pr-6 pl-7 text-[12px] text-[var(--text)] placeholder:text-[var(--text-muted)]/70 outline-none focus:border-[var(--brand)]"
-          />
-          {snap.searchQuery && (
+      {mobileHome ? (
+        <header className="safe-top border-border/40 bg-[var(--app-canvas)] flex min-h-[52px] shrink-0 items-center gap-2 border-b px-3.5">
+          <BrandMark animate="hover" className="size-5 shrink-0 text-[var(--claude)]" />
+          <div
+            role="group"
+            aria-label="切换首页视图"
+            className="inline-flex h-[30px] items-center rounded-full bg-foreground/[0.055] p-[2px] text-[12px] ring-1 ring-foreground/[0.06] dark:bg-white/[0.055] dark:ring-white/[0.07]"
+          >
             <button
               type="button"
-              onClick={() => appStore.setSearchQuery('')}
-              className="absolute right-1.5 rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text)]"
+              aria-pressed
+              className="inline-flex h-[26px] items-center gap-1 rounded-full bg-background px-2.5 font-medium text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.12)] dark:bg-white/[0.13] dark:text-zinc-50 dark:shadow-[0_1px_3px_rgba(0,0,0,0.35)]"
             >
-              <X className="size-3" />
+              <Folder className="size-3.5" />
+              <span>项目</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenOverview?.()}
+              className="text-muted-foreground/80 hover:text-foreground inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 transition-colors"
+            >
+              <LayoutGrid className="size-3.5" />
+              <span>总览</span>
+              {(needsYou || doneSomewhere) && (
+                <span
+                  className={cn('size-1.5 shrink-0 rounded-full', needsYou && 'kore-blink')}
+                  style={{ background: needsYou ? 'var(--st-waiting)' : 'var(--st-done)' }}
+                  aria-hidden
+                />
+              )}
+            </button>
+          </div>
+
+          <div className="ml-auto flex items-center gap-0.5">
+            <button
+              type="button"
+              onClick={() => void handleRefresh()}
+              disabled={refreshing}
+              aria-label="刷新"
+              className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 items-center justify-center rounded-xl transition-colors disabled:opacity-50"
+            >
+              <RefreshCw className={cn('size-[18px]', refreshing && 'animate-spin')} strokeWidth={1.85} />
+            </button>
+            <button
+              type="button"
+              onClick={() => setNewOpen((v) => !v)}
+              aria-label="新建终端或会话"
+              className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 items-center justify-center rounded-xl transition-colors"
+            >
+              <Plus className="size-[18px]" strokeWidth={1.85} />
+            </button>
+          </div>
+        </header>
+      ) : (
+        <div className="flex h-[var(--chrome-header-h)] shrink-0 items-center justify-between px-3">
+          <ServerProfileMenu />
+          {!mobile && (
+            <button
+              type="button"
+              onClick={() => appStore.toggleSidebar()}
+              title="收起工作区栏 (⌘B)"
+              aria-label="折叠工作区栏"
+              className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors"
+            >
+              <PanelLeftClose className="size-4" />
             </button>
           )}
         </div>
-        <button
-          type="button"
-          onClick={() => setNewOpen((v) => !v)}
-          title="新建终端"
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-[var(--brand)] text-white shadow-xs transition hover:brightness-110 active:scale-95"
-        >
-          <Plus className="size-4" />
-        </button>
-      </div>
+      )}
 
-      <NewTerminalPopover open={newOpen} onClose={() => setNewOpen(false)} mobile={mobile} />
-
-      {/* Grouping segmented pill + multi-host filter pills */}
-      <div className="space-y-1.5 border-b border-[var(--border)] px-2 py-1.5">
-        <div className="grid grid-cols-2 rounded-md border border-[var(--border)] bg-[var(--bg-canvas)]/80 p-0.5 text-[11px] font-medium">
-          {(['project', 'node'] as const).map((mode) => (
-            <button
-              key={mode}
-              type="button"
-              onClick={() => appStore.setPrefs({ sidebarGroupBy: mode })}
-              className={`rounded py-1 transition-colors ${
-                snap.prefs.sidebarGroupBy === mode
-                  ? 'bg-[var(--bg-elevated)] text-[var(--text)] shadow-xs'
-                  : 'text-[var(--text-muted)] hover:text-[var(--text)]'
-              }`}
-            >
-              {mode === 'project' ? '按项目' : '按机器'}
-            </button>
-          ))}
-        </div>
-
-        {multiHost && (
-          <div className="flex gap-1 overflow-x-auto pb-0.5">
-            <button
-              type="button"
-              onClick={() => appStore.setNodeFilter(null)}
-              className={`shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
-                snap.nodeFilter === null
-                  ? 'bg-[var(--brand)]/18 text-[var(--brand)]'
-                  : 'bg-[var(--bg-canvas)] text-[var(--text-muted)] hover:text-[var(--text)]'
-              }`}
-            >
-              全部
-            </button>
-            {nodes.map((n) => {
-              const active = snap.nodeFilter === n.node_ip
-              return (
+      <div className={cn('flex shrink-0 flex-col pb-2', mobileHome ? 'gap-2 px-3.5 pt-2.5' : 'gap-1.5 px-2 pt-1')}>
+        <div className="flex items-center gap-1.5">
+          <div
+            className={cn(
+              'bg-foreground/[0.04] hover:bg-foreground/[0.06] focus-within:bg-foreground/[0.065] focus-within:border-border/80 relative flex min-w-0 flex-1 items-center gap-1.5 rounded-full border border-transparent transition-colors',
+              mobileHome ? 'h-9 px-3' : 'h-8 px-2.5',
+            )}
+          >
+            <Search className="text-muted-foreground/60 size-3.5 shrink-0" />
+            <input
+              value={snap.searchQuery}
+              onChange={(e) => appStore.setSearchQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape' && snap.searchQuery) {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  appStore.setSearchQuery('')
+                }
+              }}
+              placeholder="搜索项目或工作区…"
+              aria-label="筛选工作区"
+              className="text-foreground placeholder:text-muted-foreground/60 min-w-0 flex-1 bg-transparent text-[16px] sm:text-[12.5px] outline-none"
+            />
+            {snap.searchQuery ? (
+              <button
+                type="button"
+                onClick={() => appStore.setSearchQuery('')}
+                aria-label="清除筛选"
+                className="text-muted-foreground hover:text-foreground flex size-4 shrink-0 items-center justify-center rounded-full"
+              >
+                <X className="size-3" />
+              </button>
+            ) : (
+              !mobileHome && (
                 <button
-                  key={n.node_ip}
                   type="button"
-                  onClick={() => appStore.setNodeFilter(active ? null : n.node_ip)}
-                  className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
-                    active
-                      ? 'bg-[var(--brand)]/18 text-[var(--brand)]'
-                      : 'bg-[var(--bg-canvas)] text-[var(--text-muted)] hover:text-[var(--text)]'
-                  }`}
+                  onClick={onOpenPalette}
+                  title="命令面板 (⌘K)"
+                  aria-label="打开命令面板"
+                  className="bg-foreground/[0.06] text-muted-foreground/75 hover:bg-foreground/[0.12] hover:text-foreground inline-flex h-[18px] shrink-0 items-center rounded-full px-1.5 font-mono text-[10px] leading-none transition-colors"
                 >
-                  <span className={`size-1.5 rounded-full ${unreachable.has(n.node_ip) ? 'bg-[var(--bad)]' : 'bg-[var(--ok)]'}`} />
-                  <span className="max-w-[90px] truncate">{appStore.nodeLabel(n.node_ip)}</span>
+                  ⌘K
                 </button>
               )
-            })}
+            )}
           </div>
-        )}
-      </div>
 
-      {/* Session tree */}
-      <div className="flex-1 overflow-y-auto px-1.5 py-2">
-        {groups.length === 0 ? (
-          <div className="flex flex-col items-center justify-center gap-2 px-4 py-10 text-center">
-            <p className="text-[12px] text-[var(--text-muted)]">
-              {snap.searchQuery ? '没有匹配的会话' : '暂无活跃终端会话'}
-            </p>
+          {!mobileHome && (
             <button
               type="button"
-              onClick={() => setNewOpen(true)}
-              className="inline-flex items-center gap-1 rounded-md bg-[var(--brand)]/15 px-2.5 py-1 text-[11.5px] font-medium text-[var(--brand)] hover:bg-[var(--brand)]/25"
+              data-new-tab-trigger=""
+              onClick={() => setNewOpen((v) => !v)}
+              title="新建终端 / 会话"
+              aria-label="新建终端或会话"
+              className="bg-white/90 hover:bg-white dark:bg-white/[0.07] dark:hover:bg-white/[0.13] text-foreground border-black/[0.08] dark:border-white/[0.08] flex size-8 shrink-0 items-center justify-center rounded-full border shadow-2xs dark:shadow-none transition-colors"
             >
               <Plus className="size-3.5" />
-              <span>新建终端</span>
             </button>
-          </div>
-        ) : (
-          <div className="space-y-2.5">
-            {groups.map((g) => {
-              const isCollapsed = Boolean(collapsed[g.key])
-              return (
-                <section key={g.key}>
-                  <div className="group/hdr flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-[var(--text-muted)] hover:bg-[var(--bg-hover)]/70">
-                    <button
-                      type="button"
-                      onClick={() => setCollapsed((m) => ({ ...m, [g.key]: !m[g.key] }))}
-                      className="flex min-w-0 flex-1 items-center gap-1 text-left"
-                    >
-                      {isCollapsed ? <ChevronRight className="size-3 shrink-0 opacity-70" /> : <ChevronDown className="size-3 shrink-0 opacity-70" />}
-                      {snap.prefs.sidebarGroupBy === 'node' && (
-                        <span className={`size-1.5 shrink-0 rounded-full ${g.offline ? 'bg-[var(--bad)]' : 'bg-[var(--ok)]'}`} />
-                      )}
-                      <span className="truncate font-semibold text-[var(--text)]/90">{g.label}</span>
-                      {g.sublabel && (
-                        <span className="hidden truncate font-mono text-[10px] text-[var(--text-muted)]/70 sm:inline">
-                          {g.sublabel}
-                        </span>
-                      )}
-                      <span className="ml-0.5 rounded bg-[var(--bg-canvas)] px-1 font-mono text-[9.5px] text-[var(--text-muted)]">
-                        {g.sessions.length}
-                      </span>
-                    </button>
+          )}
+        </div>
 
-                    <div className="flex shrink-0 items-center gap-0.5 opacity-80 group-hover/hdr:opacity-100">
-                      {snap.prefs.sidebarGroupBy === 'project' && (
-                        <button
-                          type="button"
-                          onClick={() => appStore.togglePinProject(g.nodeIp, g.cwd)}
-                          title={g.pinned ? '取消置顶' : '置顶项目'}
-                          className={`rounded p-1 hover:bg-[var(--bg-elevated)] ${g.pinned ? 'text-[var(--brand)]' : 'text-[var(--text-muted)] hover:text-[var(--text)]'}`}
-                        >
-                          <Pin className="size-3" />
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          appStore.openFiles(g.nodeIp, g.cwd)
-                          if (mobile) appStore.setMobileTab('stage')
-                        }}
-                        title="浏览目录文件"
-                        className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text)]"
-                      >
-                        <FolderOpen className="size-3" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const ok = await appStore.launchTerminal({ node_ip: g.nodeIp, cwd: g.cwd })
-                          if (ok && mobile) appStore.setMobileTab('stage')
-                          if (!ok) toast.error('创建终端失败')
-                        }}
-                        title="在此新建终端"
-                        className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--brand)]"
-                      >
-                        <Plus className="size-3.5" />
-                      </button>
-                    </div>
-                  </div>
-
-                  {!isCollapsed && (
-                    <div className="mt-0.5 space-y-0.5 pl-1">
-                      {g.sessions.map((s) => {
-                        const sKey = `${s.node_ip}/${s.name}`
-                        const isActive = activeTermKey === sKey
-                        const act = activityMap.get(sKey)
-                        const seenAt = snap.seenSeqs[sKey] ?? 0
-                        const isUnread =
-                          !isActive &&
-                          (s.state === 'waiting' ||
-                            Boolean(act && act.updated_at > seenAt && (act.state === 'blocked' || act.state === 'done' || act.state === 'error')))
-                        return (
-                          <SidebarSessionRow
-                            key={sKey}
-                            session={s}
-                            storeTitle={appStore.sessionTitle(s)}
-                            activity={act}
-                            isActive={isActive}
-                            isUnread={isUnread}
-                            mobile={mobile}
-                            confirming={confirmKill === sKey}
-                            killing={killingKey === sKey}
-                            onOpen={() => openSession(s)}
-                            onSplitRight={() => openSession(s, 'right')}
-                            onShare={() => onOpenShare(s)}
-                            onAskKill={() => setConfirmKill(sKey)}
-                            onConfirmKill={() => void handleKill(s)}
-                            onCancelKill={() => setConfirmKill(null)}
-                          />
-                        )
-                      })}
-                    </div>
-                  )}
-                </section>
-              )
-            })}
-          </div>
+        {!mobileHome && (
+          <button
+            type="button"
+            onClick={() => {
+              if (onOpenOverview) onOpenOverview()
+              else appStore.setMainView(snap.mainView === 'overview' ? 'workspace' : 'overview')
+              if (mobile) onAfterSelect?.()
+            }}
+            aria-pressed={snap.mainView === 'overview'}
+            className={cn(
+              'flex h-8 w-full items-center gap-2 rounded-[8px] px-2.5 text-[13px] transition-colors',
+              snap.mainView === 'overview'
+                ? 'bg-[var(--onyx-selected)] text-foreground font-medium'
+                : 'text-muted-foreground hover:bg-[var(--onyx-selected)]/65 hover:text-foreground',
+            )}
+          >
+            <LayoutGrid className="size-3.5 shrink-0" />
+            <span>总览</span>
+            <span className="ml-auto flex items-center gap-1.5">
+              {(needsYou || doneSomewhere) && (
+                <span
+                  className={cn('size-1.5 shrink-0 rounded-full', needsYou && 'kore-blink')}
+                  style={{ background: needsYou ? 'var(--st-waiting)' : 'var(--st-done)' }}
+                  aria-hidden
+                />
+              )}
+              <span className="text-muted-foreground/65 font-mono text-[11px] tabular-nums">
+                {allSessions.length}
+              </span>
+            </span>
+          </button>
         )}
+
+        <SidebarFilterControls
+          groupBy={snap.prefs.sidebarGroupBy}
+          nodeFilter={snap.nodeFilter}
+          nodes={nodes}
+          unreachable={unreachable}
+          totalSessions={allSessions.length}
+          defaultNodeIp={defaultNodeIp}
+        />
       </div>
 
-      {/* Bottom status footer */}
-      <div className="flex h-9 shrink-0 items-center justify-between border-t border-[var(--border)] px-2.5 text-[11px] text-[var(--text-muted)]">
+      <NewTerminalPopover
+        open={newOpen}
+        onClose={() => setNewOpen(false)}
+        mobile={mobile}
+        onAfterAction={mobile ? onAfterSelect : undefined}
+      />
+
+      <div className={cn('scrollbar-sleek min-h-0 flex-1 overflow-y-auto pb-2', mobileHome ? 'px-3.5' : 'px-2')}>
+        <SidebarGroupList
+          groups={groups}
+          groupBy={snap.prefs.sidebarGroupBy}
+          searchQuery={snap.searchQuery}
+          multiHost={multiHost}
+          mobile={mobile}
+          mobileHome={mobileHome}
+          collapsed={collapsed}
+          activeTermKey={activeTermKey}
+          activityMap={activityMap}
+          seenSeqs={snap.seenSeqs}
+          confirmKill={confirmKill}
+          killingKey={killingKey}
+          onToggleCollapse={(k) => setCollapsed((m) => ({ ...m, [k]: !m[k] }))}
+          onOpenNew={() => setNewOpen(true)}
+          onOpenOverview={onOpenOverview}
+          onOpenSession={openSession}
+          onAfterSelect={onAfterSelect}
+          onOpenShare={onOpenShare}
+          onAskKill={(k) => setConfirmKill(k)}
+          onConfirmKill={(s) => void handleKill(s)}
+          onCancelKill={() => setConfirmKill(null)}
+        />
+      </div>
+
+      <div
+        className={cn(
+          'safe-bottom text-muted-foreground flex shrink-0 items-center gap-1 pt-1.5',
+          mobileHome ? 'border-border/40 border-t px-3.5 pb-1.5' : 'px-2',
+        )}
+      >
         <button
           type="button"
-          onClick={onOpenHosts}
-          className="flex min-w-0 items-center gap-1.5 rounded-md px-1.5 py-1 transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text)]"
+          onClick={() => { if (mobile) onAfterSelect?.(); onOpenSettings() }}
+          aria-label="设置"
+          className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2 text-[13px] font-normal transition-colors"
         >
-          <span
-            className={`size-2 shrink-0 rounded-full ${
-              totalCount > 0 && onlineCount === totalCount
-                ? 'bg-[var(--ok)]'
-                : onlineCount > 0
-                  ? 'bg-[var(--warn)]'
-                  : 'bg-[var(--bad)]'
-            }`}
-          />
-          <Server className="size-3 shrink-0 opacity-75" />
-          <span className="truncate font-medium">
-            {onlineCount}/{totalCount} 机器在线
-          </span>
+          <Settings className="size-4 shrink-0" />
+          <span>设置</span>
         </button>
+
+        {!mobileHome && (
+          <button
+            type="button"
+            onClick={() => { if (mobile) onAfterSelect?.(); onOpenHosts() }}
+            title="主机、端口与隧道管理"
+            aria-label="主机与隧道管理"
+            className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-8 shrink-0 items-center justify-center rounded-lg transition-colors"
+          >
+            <Server className="size-4" />
+          </button>
+        )}
+
         <button
           type="button"
-          onClick={onOpenSettings}
-          title="应用设置"
-          className="rounded-md p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text)]"
+          onClick={() => { if (mobile) onAfterSelect?.(); onOpenSettings() }}
+          title={health.title}
+          aria-label={health.title}
+          className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground ml-auto inline-flex h-7 min-w-0 max-w-[126px] items-center gap-1.5 rounded-full px-2 font-mono text-[11px] tabular-nums transition-colors"
         >
-          <Settings className="size-3.5" />
+          <span className={cn('size-1.5 shrink-0 rounded-full', health.dotClass)} aria-hidden />
+          <span className="truncate">{health.label}</span>
         </button>
       </div>
 
       {!mobile && (
         <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整侧栏宽度"
+          data-dragging={resizing ? 'true' : undefined}
           onPointerDown={startResize}
-          title="拖拽调整侧边栏宽度"
-          className={`absolute top-0 -right-0.5 bottom-0 z-20 w-1.5 cursor-col-resize transition-colors hover:bg-[var(--brand)]/60 ${
-            resizing ? 'bg-[var(--brand)]' : 'bg-transparent'
-          }`}
+          onDoubleClick={() => appStore.setSidebarWidth(DEFAULT_W)}
+          title="拖拽调整宽度 · 双击还原"
+          className="shell-sidebar-resizer -right-[2px]"
         />
       )}
     </aside>

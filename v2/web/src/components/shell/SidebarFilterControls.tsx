@@ -1,0 +1,181 @@
+import { useEffect, useRef, useState } from 'react'
+import { FolderPlus, Server, X } from 'lucide-react'
+import { toast } from 'sonner'
+import { appStore } from '@/core/store'
+import type { HostNode } from '@/core/types'
+import { cn } from '@/core/utils'
+import { nodeDotColor } from '@/components/shell/helpers'
+
+export function SidebarFilterControls({
+  groupBy,
+  nodeFilter,
+  nodes,
+  unreachable,
+  totalSessions,
+  defaultNodeIp,
+}: {
+  groupBy: 'project' | 'node'
+  nodeFilter: string | null
+  nodes: HostNode[]
+  unreachable: Set<string>
+  totalSessions: number
+  defaultNodeIp: string
+}) {
+  const [nodeMenuOpen, setNodeMenuOpen] = useState(false)
+  const [addProjOpen, setAddProjOpen] = useState(false)
+  const [addProjPath, setAddProjPath] = useState('~')
+  const [addProjNode, setAddProjNode] = useState('')
+  const nodeMenuRef = useRef<HTMLDivElement>(null)
+  const multiHost = nodes.length > 1
+
+  useEffect(() => {
+    if (!nodeMenuOpen) return
+    const onDown = (e: MouseEvent) => {
+      if (nodeMenuRef.current && !nodeMenuRef.current.contains(e.target as Node)) setNodeMenuOpen(false)
+    }
+    window.addEventListener('mousedown', onDown)
+    return () => window.removeEventListener('mousedown', onDown)
+  }, [nodeMenuOpen])
+
+  const handleAddProject = (e: React.FormEvent) => {
+    e.preventDefault()
+    const path = addProjPath.trim()
+    if (!path) return
+    appStore.togglePinProject(addProjNode || defaultNodeIp, path)
+    setAddProjOpen(false)
+    setAddProjPath('~')
+    toast.success('已添加到侧栏项目')
+  }
+
+  return (
+    <>
+      <div className="flex items-center justify-between gap-1 pt-0.5">
+        <div
+          role="group"
+          aria-label="侧栏分组方式"
+          className="inline-flex h-[26px] items-center rounded-full bg-foreground/[0.055] p-[2px] text-[11.5px] ring-1 ring-foreground/[0.06] dark:bg-white/[0.055] dark:ring-white/[0.07]"
+        >
+          {(['project', 'node'] as const).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              aria-pressed={groupBy === mode}
+              onClick={() => appStore.setPrefs({ sidebarGroupBy: mode })}
+              className={cn(
+                'inline-flex h-[22px] items-center rounded-full px-2.5 transition-all duration-150',
+                groupBy === mode
+                  ? 'bg-background text-foreground font-medium shadow-[0_1px_2px_rgba(0,0,0,0.12)] dark:bg-white/[0.13] dark:text-zinc-50 dark:shadow-[0_1px_3px_rgba(0,0,0,0.35)]'
+                  : 'text-muted-foreground/80 hover:text-foreground',
+              )}
+            >
+              {mode === 'project' ? '按项目' : '按机器'}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex items-center gap-0.5">
+          {multiHost && (
+            <div ref={nodeMenuRef} className="relative">
+              <button
+                type="button"
+                aria-label="按机器筛选"
+                onClick={() => setNodeMenuOpen((v) => !v)}
+                className={cn(
+                  'hover:bg-[var(--onyx-selected)] inline-flex h-6.5 max-w-[84px] items-center gap-1 rounded-[7px] px-1.5 text-[11px] transition-colors',
+                  nodeFilter
+                    ? 'bg-[var(--onyx-selected)] text-foreground font-medium'
+                    : 'text-muted-foreground hover:text-foreground',
+                )}
+              >
+                {nodeFilter ? (
+                  <span className="size-1.5 shrink-0 rounded-full" style={{ background: nodeDotColor(nodeFilter) }} aria-hidden />
+                ) : (
+                  <Server className="size-3 shrink-0 opacity-70" />
+                )}
+                <span className="truncate">{nodeFilter ? appStore.nodeLabel(nodeFilter) : '全部机器'}</span>
+              </button>
+
+              {nodeMenuOpen && (
+                <div className="border-border bg-popover text-popover-foreground absolute top-[calc(100%+4px)] right-0 z-40 w-44 rounded-xl border p-1 shadow-lg">
+                  <button
+                    type="button"
+                    onClick={() => { appStore.setNodeFilter(null); setNodeMenuOpen(false) }}
+                    className={cn(
+                      'flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors',
+                      !nodeFilter ? 'bg-[var(--onyx-selected)] text-foreground font-medium' : 'text-muted-foreground hover:bg-accent hover:text-foreground',
+                    )}
+                  >
+                    <span>全部机器 ({totalSessions})</span>
+                  </button>
+                  <div className="bg-border/70 my-1 h-px" />
+                  {nodes.map((n, idx) => (
+                    <button
+                      key={n.node_ip}
+                      type="button"
+                      onClick={() => { appStore.setNodeFilter(n.node_ip); setNodeMenuOpen(false) }}
+                      className={cn(
+                        'flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors',
+                        nodeFilter === n.node_ip ? 'bg-[var(--onyx-selected)] text-foreground font-medium' : 'text-foreground/80 hover:bg-accent hover:text-foreground',
+                      )}
+                    >
+                      <span
+                        className="size-2 shrink-0 rounded-full"
+                        style={{ background: unreachable.has(n.node_ip) ? 'var(--bad)' : nodeDotColor(n.node_ip, idx) }}
+                        aria-hidden
+                      />
+                      <span className="truncate">{appStore.nodeLabel(n.node_ip)}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          <button
+            type="button"
+            aria-label="添加项目"
+            title="添加项目"
+            onClick={() => { setAddProjNode(nodeFilter || defaultNodeIp); setAddProjOpen((v) => !v) }}
+            className="text-muted-foreground hover:bg-[var(--onyx-selected)] hover:text-foreground flex size-6.5 items-center justify-center rounded-full transition-colors"
+          >
+            <FolderPlus className="size-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {addProjOpen && (
+        <form onSubmit={handleAddProject} className="border-border bg-popover flex flex-col gap-1.5 rounded-xl border p-2 shadow-md">
+          <div className="text-muted-foreground flex items-center justify-between text-[11px] font-medium">
+            <span>置顶项目目录</span>
+            <button type="button" onClick={() => setAddProjOpen(false)} className="hover:text-foreground rounded p-0.5">
+              <X className="size-3" />
+            </button>
+          </div>
+          {multiHost && (
+            <select
+              value={addProjNode}
+              onChange={(e) => setAddProjNode(e.target.value)}
+              aria-label="选择机器"
+              className="bg-card border-border/75 text-foreground h-7 rounded-md border px-2 text-[11.5px] outline-none"
+            >
+              {nodes.map((n) => (
+                <option key={n.node_ip} value={n.node_ip}>{appStore.nodeLabel(n.node_ip)}</option>
+              ))}
+            </select>
+          )}
+          <div className="flex items-center gap-1">
+            <input
+              value={addProjPath}
+              onChange={(e) => setAddProjPath(e.target.value)}
+              placeholder="/path/to/project"
+              className="bg-card border-border/75 text-foreground focus:border-ring h-7 min-w-0 flex-1 rounded-md border px-2 font-mono text-[11.5px] outline-none"
+            />
+            <button type="submit" className="bg-primary text-primary-foreground hover:bg-primary/90 h-7 shrink-0 rounded-md px-2.5 text-[11.5px] font-medium">
+              添加
+            </button>
+          </div>
+        </form>
+      )}
+    </>
+  )
+}

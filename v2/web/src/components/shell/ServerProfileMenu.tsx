@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Check, ChevronDown, Plus, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { appStore, useAppStore } from '@/core/store'
+import { cn } from '@/core/utils'
 import { BrandMark } from '@/components/icons/BrandMark'
 
 function cleanHostUrl(url: string): string {
@@ -41,6 +42,7 @@ export function ServerProfileMenu() {
   }, [open])
 
   const activeProfile = snap.profiles.find((p) => p.id === snap.activeProfileId)
+  const hasMultiple = snap.profiles.length > 1
 
   const handleSwitch = async (id: string) => {
     setOpen(false)
@@ -71,34 +73,43 @@ export function ServerProfileMenu() {
   }
 
   return (
-    <div ref={ref} className="relative">
+    <div ref={ref} className="relative min-w-0">
       <button
         type="button"
         onClick={() => {
           setOpen((v) => !v)
           setAdding(false)
         }}
-        className="group flex h-7 items-center gap-1.5 rounded-md px-1.5 transition-colors hover:bg-[var(--bg-hover)]"
-        title="切换服务器配置"
+        title={`服务器配置${activeProfile ? ` · ${activeProfile.name}` : ''}`}
+        aria-label="切换服务器配置"
+        aria-expanded={open}
+        className="group -ml-1.5 flex h-7 max-w-full items-center gap-2 rounded-lg px-1.5 transition-colors hover:bg-[var(--worktree-sidebar-accent)]"
       >
-        <BrandMark animate="hover" className="size-4 shrink-0" />
-        <span className="font-semibold tracking-tight text-[var(--text)]">Kore</span>
-        <span className="hidden text-[var(--text-muted)]/50 sm:inline">/</span>
-        <span className="max-w-[96px] truncate rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-muted)] group-hover:text-[var(--text)]">
-          {activeProfile?.name || 'Local'}
-        </span>
-        <ChevronDown className="size-3 text-[var(--text-muted)]" />
+        <BrandMark animate="hover" className="size-4 shrink-0 text-[var(--claude)]" />
+        <span className="text-foreground font-mono text-[14px] font-semibold tracking-tight">kore</span>
+        {hasMultiple && activeProfile && (
+          <span className="text-muted-foreground/75 max-w-[78px] truncate rounded bg-foreground/[0.05] px-1.5 py-0.5 text-[10.5px] font-normal">
+            {activeProfile.name}
+          </span>
+        )}
+        <ChevronDown
+          className={cn(
+            'size-3 shrink-0 text-muted-foreground/65 transition-opacity',
+            open || hasMultiple ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
+          )}
+        />
       </button>
 
       {open && (
-        <div className="absolute top-[calc(100%+6px)] left-0 z-50 w-[288px] overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] shadow-2xl">
-          <div className="flex items-center justify-between border-b border-[var(--border)] px-3 py-2 text-[11px] font-medium text-[var(--text-muted)]">
+        <div className="border-border bg-popover text-popover-foreground absolute top-[calc(100%+6px)] left-0 z-50 w-[280px] overflow-hidden rounded-xl border shadow-lg">
+          <div className="border-border/70 text-muted-foreground flex items-center justify-between border-b px-3 py-2 text-[11.5px] font-medium">
             <span>服务器配置</span>
             {adding && (
               <button
                 type="button"
                 onClick={() => setAdding(false)}
-                className="rounded p-0.5 hover:bg-[var(--bg-hover)] hover:text-[var(--text)]"
+                aria-label="返回列表"
+                className="text-muted-foreground hover:bg-accent hover:text-foreground rounded p-0.5 transition-colors"
               >
                 <X className="size-3.5" />
               </button>
@@ -107,9 +118,9 @@ export function ServerProfileMenu() {
 
           {!adding ? (
             <>
-              <div className="max-h-[220px] overflow-y-auto p-1.5">
+              <div className="scrollbar-sleek max-h-[220px] overflow-y-auto p-1.5">
                 {snap.profiles.length === 0 ? (
-                  <div className="px-2.5 py-3 text-center text-[11px] text-[var(--text-muted)]">
+                  <div className="text-muted-foreground px-2.5 py-3 text-center text-xs">
                     暂无已保存服务器
                   </div>
                 ) : (
@@ -120,32 +131,33 @@ export function ServerProfileMenu() {
                         key={p.id}
                         type="button"
                         onClick={() => void handleSwitch(p.id)}
-                        className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
+                        className={cn(
+                          'flex w-full items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-left transition-colors',
                           isCur
-                            ? 'bg-[var(--bg-selected)] text-[var(--text)]'
-                            : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text)]'
-                        }`}
+                            ? 'bg-[var(--onyx-selected)] text-foreground font-medium'
+                            : 'text-foreground/80 hover:bg-[var(--onyx-selected)]/65 hover:text-foreground',
+                        )}
                       >
                         <div className="min-w-0 flex-1">
-                          <div className="truncate text-[12px] font-medium text-[var(--text)]">{p.name}</div>
-                          <div className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                          <div className="truncate text-[12.5px]">{p.name}</div>
+                          <div className="text-muted-foreground truncate font-mono text-[10.5px]">
                             {cleanHostUrl(p.baseUrl)}
                           </div>
                         </div>
-                        {isCur && <Check className="size-3.5 shrink-0 text-[var(--brand)]" />}
+                        {isCur && <Check className="size-3.5 shrink-0 text-[var(--claude)]" />}
                       </button>
                     )
                   })
                 )}
               </div>
-              <div className="border-t border-[var(--border)] p-1.5">
+              <div className="border-border/70 border-t p-1.5">
                 <button
                   type="button"
                   onClick={() => setAdding(true)}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[12px] font-medium text-[var(--brand)] transition-colors hover:bg-[var(--bg-hover)]"
+                  className="text-muted-foreground hover:bg-[var(--onyx-selected)] hover:text-foreground flex w-full items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-[12px] font-medium transition-colors"
                 >
                   <Plus className="size-3.5" />
-                  <span>Connect another server…</span>
+                  <span>连接其他服务器…</span>
                 </button>
               </div>
             </>
@@ -156,7 +168,7 @@ export function ServerProfileMenu() {
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="名称（可选，如 GPU 集群）"
-                className="w-full rounded-md border border-[var(--border)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[12px] text-[var(--text)] outline-none focus:border-[var(--brand)]"
+                className="bg-card border-border/75 text-foreground placeholder:text-muted-foreground/65 focus:border-ring h-8 w-full rounded-lg border px-2.5 text-xs outline-none"
               />
               <input
                 type="url"
@@ -164,7 +176,7 @@ export function ServerProfileMenu() {
                 value={url}
                 onChange={(e) => setUrl(e.target.value)}
                 placeholder="https://host:port"
-                className="w-full rounded-md border border-[var(--border)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text)] outline-none focus:border-[var(--brand)]"
+                className="bg-card border-border/75 text-foreground placeholder:text-muted-foreground/65 focus:border-ring h-8 w-full rounded-lg border px-2.5 font-mono text-[11.5px] outline-none"
               />
               <input
                 type="password"
@@ -172,12 +184,12 @@ export function ServerProfileMenu() {
                 value={token}
                 onChange={(e) => setToken(e.target.value)}
                 placeholder="Bearer Token"
-                className="w-full rounded-md border border-[var(--border)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text)] outline-none focus:border-[var(--brand)]"
+                className="bg-card border-border/75 text-foreground placeholder:text-muted-foreground/65 focus:border-ring h-8 w-full rounded-lg border px-2.5 font-mono text-[11.5px] outline-none"
               />
               <button
                 type="submit"
                 disabled={connecting}
-                className="w-full rounded-md bg-[var(--brand)] py-1.5 text-[12px] font-medium text-white transition hover:brightness-110 disabled:opacity-50"
+                className="bg-primary text-primary-foreground hover:bg-primary/90 h-8 w-full rounded-lg text-xs font-medium shadow-xs transition-colors disabled:opacity-50"
               >
                 {connecting ? '连接中…' : '连接并保存'}
               </button>

@@ -1,42 +1,45 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN" class="dark" data-density="comfortable">
   <head>
     <meta charset="UTF-8" />
     <meta
       name="viewport"
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content"
     />
-    <meta name="theme-color" content="#0B0C0F" />
+    <meta name="theme-color" content="#111114" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <meta name="apple-mobile-web-app-title" content="Kore" />
+    <meta name="apple-mobile-web-app-title" content="kore" />
     <meta name="mobile-web-app-capable" content="yes" />
-    <title>Kore</title>
+    <title>kore</title>
     <link rel="manifest" href="/manifest.webmanifest" />
     <link
       rel="icon"
       type="image/svg+xml"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Crect width='128' height='128' rx='28' fill='%230B0C0F'/%3E%3Cg fill='%23d77757' transform='translate(24 24) scale(10)' shape-rendering='crispEdges'%3E%3Crect x='2' y='0' width='1' height='2'/%3E%3Crect x='3' y='0' width='1' height='2'/%3E%3Crect x='4' y='0' width='1' height='2'/%3E%3Crect x='5' y='0' width='1' height='2'/%3E%3Crect x='6' y='0' width='1' height='2'/%3E%3Crect x='7' y='0' width='1' height='2'/%3E%3Crect x='2' y='2' width='1' height='2'/%3E%3Crect x='3' y='2' width='1' height='2'/%3E%3Crect x='6' y='2' width='1' height='2'/%3E%3Crect x='7' y='2' width='1' height='2'/%3E%3Crect x='0' y='4' width='1' height='2'/%3E%3Crect x='1' y='4' width='1' height='2'/%3E%3Crect x='2' y='4' width='1' height='2'/%3E%3Crect x='3' y='4' width='1' height='2'/%3E%3Crect x='4' y='4' width='1' height='2'/%3E%3Crect x='5' y='4' width='1' height='2'/%3E%3Crect x='2' y='6' width='1' height='2'/%3E%3Crect x='3' y='6' width='1' height='2'/%3E%3C/g%3E%3C/svg%3E"
+      href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA4IDgiIHNoYXBlLXJlbmRlcmluZz0iY3Jpc3BFZGdlcyI+PGcgZmlsbD0iI2Q3Nzc1NyIgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoMC40IDAuNCkgc2NhbGUoMC45KSI+PHJlY3QgeD0iMiIgeT0iMCIgd2lkdGg9IjEiIGhlaWdodD0iMiIvPjxyZWN0IHg9IjMiIHk9IjAiIHdpZHRoPSIxIiBoZWlnaHQ9IjIiLz48cmVjdCB4PSI0IiB5PSIwIiB3aWR0aD0iMSIgaGVpZ2h0PSIyIi8+PHJlY3QgeD0iNSIgeT0iMCIgd2lkdGg9IjEiIGhlaWdodD0iMiIvPjxyZWN0IHg9IjYiIHk9IjAiIHdpZHRoPSIxIiBoZWlnaHQ9IjIiLz48cmVjdCB4PSI3IiB5PSIwIiB3aWR0aD0iMSIgaGVpZ2h0PSIyIi8+PHJlY3QgeD0iMiIgeT0iMiIgd2lkdGg9IjEiIGhlaWdodD0iMiIvPjxyZWN0IHg9IjMiIHk9IjIiIHdpZHRoPSIxIiBoZWlnaHQ9IjIiLz48cmVjdCB4PSI2IiB5PSIyIiB3aWR0aD0iMSIgaGVpZ2h0PSIyIi8+PHJlY3QgeD0iNyIgeT0iMiIgd2lkdGg9IjEiIGhlaWdodD0iMiIvPjxyZWN0IHg9IjAiIHk9IjQiIHdpZHRoPSIxIiBoZWlnaHQ9IjIiLz48cmVjdCB4PSIxIiB5PSI0IiB3aWR0aD0iMSIgaGVpZ2h0PSIyIi8+PHJlY3QgeD0iMiIgeT0iNCIgd2lkdGg9IjEiIGhlaWdodD0iMiIvPjxyZWN0IHg9IjMiIHk9IjQiIHdpZHRoPSIxIiBoZWlnaHQ9IjIiLz48cmVjdCB4PSI0IiB5PSI0IiB3aWR0aD0iMSIgaGVpZ2h0PSIyIi8+PHJlY3QgeD0iNSIgeT0iNCIgd2lkdGg9IjEiIGhlaWdodD0iMiIvPjxyZWN0IHg9IjIiIHk9IjYiIHdpZHRoPSIxIiBoZWlnaHQ9IjIiLz48cmVjdCB4PSIzIiB5PSI2IiB3aWR0aD0iMSIgaGVpZ2h0PSIyIi8+PC9nPjwvc3ZnPg=="
     />
     <link
       rel="apple-touch-icon"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Crect width='128' height='128' rx='28' fill='%230B0C0F'/%3E%3Cg fill='%23d77757' transform='translate(24 24) scale(10)' shape-rendering='crispEdges'%3E%3Crect x='2' y='0' width='1' height='2'/%3E%3Crect x='3' y='0' width='1' height='2'/%3E%3Crect x='4' y='0' width='1' height='2'/%3E%3Crect x='5' y='0' width='1' height='2'/%3E%3Crect x='6' y='0' width='1' height='2'/%3E%3Crect x='7' y='0' width='1' height='2'/%3E%3Crect x='2' y='2' width='1' height='2'/%3E%3Crect x='3' y='2' width='1' height='2'/%3E%3Crect x='6' y='2' width='1' height='2'/%3E%3Crect x='7' y='2' width='1' height='2'/%3E%3Crect x='0' y='4' width='1' height='2'/%3E%3Crect x='1' y='4' width='1' height='2'/%3E%3Crect x='2' y='4' width='1' height='2'/%3E%3Crect x='3' y='4' width='1' height='2'/%3E%3Crect x='4' y='4' width='1' height='2'/%3E%3Crect x='5' y='4' width='1' height='2'/%3E%3Crect x='2' y='6' width='1' height='2'/%3E%3Crect x='3' y='6' width='1' height='2'/%3E%3C/g%3E%3C/svg%3E"
+      href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA4IDgiIHNoYXBlLXJlbmRlcmluZz0iY3Jpc3BFZGdlcyI+PHJlY3Qgd2lkdGg9IjgiIGhlaWdodD0iOCIgZmlsbD0iIzExMTExNCIvPjxnIGZpbGw9IiNkNzc3NTciIHRyYW5zZm9ybT0idHJhbnNsYXRlKDEuMiAxLjIpIHNjYWxlKDAuNykiPjxyZWN0IHg9IjIiIHk9IjAiIHdpZHRoPSIxIiBoZWlnaHQ9IjIiLz48cmVjdCB4PSIzIiB5PSIwIiB3aWR0aD0iMSIgaGVpZ2h0PSIyIi8+PHJlY3QgeD0iNCIgeT0iMCIgd2lkdGg9IjEiIGhlaWdodD0iMiIvPjxyZWN0IHg9IjUiIHk9IjAiIHdpZHRoPSIxIiBoZWlnaHQ9IjIiLz48cmVjdCB4PSI2IiB5PSIwIiB3aWR0aD0iMSIgaGVpZ2h0PSIyIi8+PHJlY3QgeD0iNyIgeT0iMCIgd2lkdGg9IjEiIGhlaWdodD0iMiIvPjxyZWN0IHg9IjIiIHk9IjIiIHdpZHRoPSIxIiBoZWlnaHQ9IjIiLz48cmVjdCB4PSIzIiB5PSIyIiB3aWR0aD0iMSIgaGVpZ2h0PSIyIi8+PHJlY3QgeD0iNiIgeT0iMiIgd2lkdGg9IjEiIGhlaWdodD0iMiIvPjxyZWN0IHg9IjciIHk9IjIiIHdpZHRoPSIxIiBoZWlnaHQ9IjIiLz48cmVjdCB4PSIwIiB5PSI0IiB3aWR0aD0iMSIgaGVpZ2h0PSIyIi8+PHJlY3QgeD0iMSIgeT0iNCIgd2lkdGg9IjEiIGhlaWdodD0iMiIvPjxyZWN0IHg9IjIiIHk9IjQiIHdpZHRoPSIxIiBoZWlnaHQ9IjIiLz48cmVjdCB4PSIzIiB5PSI0IiB3aWR0aD0iMSIgaGVpZ2h0PSIyIi8+PHJlY3QgeD0iNCIgeT0iNCIgd2lkdGg9IjEiIGhlaWdodD0iMiIvPjxyZWN0IHg9IjUiIHk9IjQiIHdpZHRoPSIxIiBoZWlnaHQ9IjIiLz48cmVjdCB4PSIyIiB5PSI2IiB3aWR0aD0iMSIgaGVpZ2h0PSIyIi8+PHJlY3QgeD0iMyIgeT0iNiIgd2lkdGg9IjEiIGhlaWdodD0iMiIvPjwvZz48L3N2Zz4="
     />
+    <!-- Apply Antigravity Onyx Dark/Light theme before first paint (zero white flash). -->
     <script>
       ;(function () {
         try {
-          var t = localStorage.getItem('kore.v2.theme') || 'dark'
-          var isLight = t === 'light'
-          if (isLight) document.documentElement.classList.add('light')
-          else document.documentElement.classList.remove('light')
+          var t = localStorage.getItem('kore.v2.theme') || localStorage.getItem('kore.theme') || 'dark'
+          var dark =
+            t === 'dark' ||
+            (t === 'auto' && window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches)
+          document.documentElement.classList.toggle('dark', dark)
+          document.documentElement.classList.toggle('light', !dark)
           var m = document.querySelector('meta[name="theme-color"]')
-          if (m) m.setAttribute('content', isLight ? '#F7F7F5' : '#0B0C0F')
+          if (m) m.setAttribute('content', dark ? '#111114' : '#f3f4f6')
         } catch (e) {}
       })()
     </script>
     <style>
-      html { background: #0B0C0F; color: #ECEEF2; }
-      html.light { background: #F7F7F5; color: #16181D; }
+      html { background: #f3f4f6; color: #111113; }
+      html.dark { background: #111114; color: #e8e9ed; }
       #kore-boot {
         position: fixed;
         inset: 0;
@@ -44,17 +47,17 @@
         display: flex;
         align-items: center;
         justify-content: center;
-        animation: koreBootIn 0.18s ease 0.12s both;
+        animation: koreBootIn 0.2s ease 0.18s both;
       }
       #kore-boot svg {
         width: 44px;
         height: 44px;
         color: #d77757;
-        filter: drop-shadow(0 0 8px rgba(215, 119, 87, 0.45));
+        filter: drop-shadow(0 0 7px color-mix(in oklch, #d77757 60%, transparent));
       }
-      html.light #kore-boot svg { color: #c86545; }
+      html.dark #kore-boot svg { color: #e0a080; }
       #kore-boot rect { fill: currentColor; animation: koreBootWave 1.5s ease-in-out infinite; }
-      @keyframes koreBootWave { 0%, 100% { opacity: 0.18; } 50% { opacity: 1; } }
+      @keyframes koreBootWave { 0%, 100% { opacity: 0.16; } 50% { opacity: 1; } }
       @keyframes koreBootIn { from { opacity: 0; } to { opacity: 1; } }
       @media (prefers-reduced-motion: reduce) {
         #kore-boot { animation: none; }

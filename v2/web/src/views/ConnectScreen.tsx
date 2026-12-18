@@ -63,36 +63,33 @@ export function ConnectScreen() {
   }
 
   return (
-    <div className="min-h-dvh w-full bg-[var(--bg-canvas)] text-[var(--text)] flex items-center justify-center p-4 sm:p-6 relative overflow-hidden">
-      <div
-        className="pointer-events-none absolute -top-40 left-1/2 -translate-x-1/2 w-[560px] h-[320px] rounded-full opacity-20 blur-3xl"
-        style={{ background: 'radial-gradient(circle, var(--brand), transparent 70%)' }}
-      />
-
+    <div className="relative flex min-h-dvh w-full items-center justify-center overflow-hidden bg-[var(--app-canvas)] p-4 text-foreground sm:p-6">
       <div className="relative w-full max-w-[440px] space-y-4">
-        <div className="rounded-2xl border border-[var(--border)] bg-[var(--bg-elevated)] p-6 shadow-2xl">
-          <div className="flex items-center gap-3.5 mb-6">
-            <div className="w-11 h-11 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border)] flex items-center justify-center shrink-0">
-              <BrandMark animate="hover" className="w-6 h-6 text-[var(--brand)]" />
+        <div className="rounded-[20px] border border-border bg-popover p-6 text-popover-foreground shadow-2xl">
+          <div className="mb-6 flex items-center gap-3.5">
+            <div className="flex size-11 shrink-0 items-center justify-center rounded-xl border border-border bg-card">
+              <BrandMark animate="hover" className="size-6 text-[var(--claude)]" />
             </div>
             <div className="min-w-0">
-              <h1 className="text-lg font-semibold tracking-tight leading-tight">Kore</h1>
-              <p className="text-xs text-[var(--text-muted)] mt-0.5">
+              <h1 className="text-lg leading-tight font-semibold tracking-tight text-foreground">
+                Kore
+              </h1>
+              <p className="mt-0.5 text-xs text-muted-foreground">
                 连接到您的多机终端与 Agent 工作台
               </p>
             </div>
           </div>
 
           {errorText && (
-            <div className="mb-4 flex items-start gap-2 rounded-lg border border-[var(--bad)]/40 bg-[var(--bad)]/10 px-3 py-2 text-xs text-[var(--bad)]">
-              <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+            <div className="mb-4 flex items-start gap-2 rounded-xl border border-[var(--bad)]/30 bg-[var(--bad-bg)] px-3 py-2 text-xs text-[var(--bad)]">
+              <ShieldAlert className="mt-0.5 size-4 shrink-0" />
               <span className="break-words">{errorText}</span>
             </div>
           )}
 
           <form onSubmit={handleSubmit} className="space-y-3.5">
             <div>
-              <label className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">
+              <label className="mb-1 block text-[11px] font-medium text-muted-foreground">
                 服务器地址 (Server URL)
               </label>
               <input
@@ -101,12 +98,12 @@ export function ConnectScreen() {
                 onChange={(e) => setBaseUrl(e.target.value)}
                 placeholder="http://127.0.0.1:8198"
                 autoComplete="url"
-                className="w-full h-9 rounded-lg border border-[var(--border)] bg-[var(--bg-canvas)] px-3 text-sm outline-none focus:border-[var(--brand)] transition-colors font-mono"
+                className="h-9 w-full rounded-lg border border-border bg-background px-3 font-mono text-sm text-foreground placeholder:text-muted-foreground/70 outline-none transition-colors focus:border-foreground/30"
               />
             </div>
 
             <div>
-              <label className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">
+              <label className="mb-1 block text-[11px] font-medium text-muted-foreground">
                 访问令牌 (Bearer Token)
               </label>
               <div className="relative">
@@ -116,46 +113,46 @@ export function ConnectScreen() {
                   onChange={(e) => setToken(e.target.value)}
                   placeholder="输入 Daemon Bearer Token"
                   autoComplete="current-password"
-                  className="w-full h-9 rounded-lg border border-[var(--border)] bg-[var(--bg-canvas)] pl-3 pr-9 text-sm outline-none focus:border-[var(--brand)] transition-colors font-mono"
+                  className="h-9 w-full rounded-lg border border-border bg-background pr-9 pl-3 font-mono text-sm text-foreground placeholder:text-muted-foreground/70 outline-none transition-colors focus:border-foreground/30"
                 />
                 <button
                   type="button"
                   onClick={() => setShowToken((v) => !v)}
                   aria-label={showToken ? '隐藏 Token' : '显示 Token'}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-[var(--text-muted)] hover:text-[var(--text)]"
+                  className="absolute top-1/2 right-2 -translate-y-1/2 p-1 text-muted-foreground hover:text-foreground cursor-pointer"
                 >
-                  {showToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  {showToken ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
                 </button>
               </div>
             </div>
 
             <div>
-              <label className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">
-                配置名称 <span className="opacity-60">(可选)</span>
+              <label className="mb-1 block text-[11px] font-medium text-muted-foreground">
+                配置名称 <span className="opacity-65">(可选)</span>
               </label>
               <input
                 type="text"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="例如：主工作站 / GPU 集群"
-                className="w-full h-9 rounded-lg border border-[var(--border)] bg-[var(--bg-canvas)] px-3 text-sm outline-none focus:border-[var(--brand)] transition-colors"
+                className="h-9 w-full rounded-lg border border-border bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground/70 outline-none transition-colors focus:border-foreground/30"
               />
             </div>
 
             <button
               type="submit"
               disabled={busy}
-              className="w-full h-10 mt-1 rounded-lg bg-[var(--brand)] hover:brightness-110 active:scale-[0.99] disabled:opacity-60 text-white text-sm font-medium flex items-center justify-center gap-2 transition cursor-pointer"
+              className="mt-1 flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-primary text-sm font-medium text-primary-foreground transition-opacity hover:opacity-90 active:scale-[0.99] disabled:opacity-60 cursor-pointer"
             >
               {busy ? (
                 <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <Loader2 className="size-4 animate-spin" />
                   <span>正在连接…</span>
                 </>
               ) : (
                 <>
                   <span>连接并保存</span>
-                  <ArrowRight className="w-4 h-4" />
+                  <ArrowRight className="size-4" />
                 </>
               )}
             </button>
@@ -163,35 +160,37 @@ export function ConnectScreen() {
         </div>
 
         {sortedProfiles.length > 0 && (
-          <div className="rounded-2xl border border-[var(--border)] bg-[var(--bg-elevated)] p-4">
-            <div className="flex items-center justify-between mb-2.5 px-1">
-              <span className="text-xs font-medium text-[var(--text-muted)]">已保存的服务器</span>
-              <span className="text-[11px] text-[var(--text-muted)]">{sortedProfiles.length} 个</span>
+          <div className="rounded-[20px] border border-border bg-popover p-4 text-popover-foreground shadow-xl">
+            <div className="mb-2.5 flex items-center justify-between px-1">
+              <span className="text-xs font-medium text-muted-foreground">已保存的服务器</span>
+              <span className="text-[11px] text-muted-foreground">{sortedProfiles.length} 个</span>
             </div>
-            <div className="space-y-2 max-h-56 overflow-y-auto pr-0.5">
+            <div className="scrollbar-sleek max-h-56 space-y-2 overflow-y-auto pr-0.5">
               {sortedProfiles.map((p) => {
                 const isLoading = switchingId === p.id
                 return (
                   <div
                     key={p.id}
-                    className="group flex items-center gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--bg-canvas)] px-3 py-2.5 hover:border-[var(--brand)]/50 transition-colors"
+                    className="group flex items-center gap-2.5 rounded-xl border border-border/75 bg-card px-3 py-2.5 transition-colors hover:border-foreground/20 hover:bg-accent/40"
                   >
                     <button
                       type="button"
                       disabled={isLoading || busy}
                       onClick={() => handleReconnect(p.id)}
-                      className="flex-1 min-w-0 flex items-center gap-2.5 text-left cursor-pointer disabled:opacity-60"
+                      className="flex min-w-0 flex-1 items-center gap-2.5 text-left disabled:opacity-60 cursor-pointer"
                     >
-                      <div className="w-8 h-8 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border)] flex items-center justify-center shrink-0 text-[var(--brand)]">
+                      <div className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-muted/50 text-foreground">
                         {isLoading ? (
-                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <Loader2 className="size-4 animate-spin" />
                         ) : (
-                          <Server className="w-4 h-4" />
+                          <Server className="size-4" />
                         )}
                       </div>
                       <div className="min-w-0 flex-1">
-                        <div className="text-xs font-medium truncate">{p.name || p.baseUrl}</div>
-                        <div className="text-[11px] text-[var(--text-muted)] truncate font-mono">
+                        <div className="truncate text-xs font-medium text-foreground">
+                          {p.name || p.baseUrl}
+                        </div>
+                        <div className="truncate font-mono text-[11px] text-muted-foreground">
                           {p.baseUrl} · {formatRelTime(Math.floor(p.lastUsedAt / 1000))}
                         </div>
                       </div>
@@ -200,9 +199,9 @@ export function ConnectScreen() {
                       type="button"
                       onClick={() => handleRemove(p.id, p.name || p.baseUrl)}
                       aria-label="删除服务器配置"
-                      className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-[var(--bad)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+                      className="rounded-lg p-1.5 text-muted-foreground transition-colors hover:bg-[var(--bad-bg)] hover:text-[var(--bad)] cursor-pointer"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
+                      <Trash2 className="size-3.5" />
                     </button>
                   </div>
                 )

@@ -1,13 +1,14 @@
-import { useCallback, useEffect, useState } from 'react'
-import { ExternalLink, FolderKanban, LayoutGrid, Terminal, X } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { ExternalLink, LayoutGrid, PanelLeft, Search, X } from 'lucide-react'
 import { Toaster, toast } from 'sonner'
 import { BrandMark } from '@/components/icons/BrandMark'
-import { AppTopBar } from '@/components/shell/AppTopBar'
 import { CommandPalette } from '@/components/shell/CommandPalette'
 import { Sidebar } from '@/components/shell/Sidebar'
+import { wsHealthMeta } from '@/components/shell/helpers'
 import { SplitStage } from '@/components/stage/SplitStage'
 import { appStore, useAppStore } from '@/core/store'
 import type { PaneTab, SessionBlock } from '@/core/types'
+import { cn } from '@/core/utils'
 import { koreWs } from '@/core/ws'
 import { BrowserView } from '@/views/BrowserView'
 import { ConnectScreen } from '@/views/ConnectScreen'
@@ -19,7 +20,12 @@ import { ShareModal } from '@/views/ShareModal'
 import { ShareView } from '@/views/ShareView'
 import type { BeforeInstallPromptEvent } from '@/views/viewUtils'
 
-interface UiPromptState { id: string; title: string; message: string; kind: 'info' | 'confirm' | 'input' }
+interface UiPromptState {
+  id: string
+  title: string
+  message: string
+  kind: 'info' | 'confirm' | 'input'
+}
 
 function useIsMobile(): boolean {
   const [mobile, setMobile] = useState(() =>
@@ -53,18 +59,37 @@ function WorkbenchApp() {
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [hostsOpen, setHostsOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [mobileHomeTab, setMobileHomeTab] = useState<'projects' | 'overview'>('projects')
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [shareSession, setShareSession] = useState<SessionBlock | null>(null)
   const [uiPrompt, setUiPrompt] = useState<UiPromptState | null>(null)
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null)
 
-  useEffect(() => { void appStore.bootstrap() }, [])
-
   useEffect(() => {
-    document.documentElement.classList.toggle('light', state.prefs.theme === 'light')
+    void appStore.bootstrap()
+  }, [])
+
+  // Sync Antigravity Onyx .dark class + theme-color + mobile shell lock on <html>
+  useEffect(() => {
+    const isDark = state.prefs.theme !== 'light'
+    document.documentElement.classList.toggle('dark', isDark)
+    document.documentElement.classList.toggle('light', !isDark)
+    const meta = document.querySelector('meta[name="theme-color"]')
+    if (meta) meta.setAttribute('content', isDark ? '#111114' : '#f3f4f6')
   }, [state.prefs.theme])
 
   useEffect(() => {
-    const onBeforeInstall = (e: Event) => { e.preventDefault(); setInstallPrompt(e as BeforeInstallPromptEvent) }
+    document.documentElement.classList.toggle('kore-mobile-shell', mobile)
+    return () => {
+      document.documentElement.classList.remove('kore-mobile-shell')
+    }
+  }, [mobile])
+
+  useEffect(() => {
+    const onBeforeInstall = (e: Event) => {
+      e.preventDefault()
+      setInstallPrompt(e as BeforeInstallPromptEvent)
+    }
     const onInstalled = () => setInstallPrompt(null)
     window.addEventListener('beforeinstallprompt', onBeforeInstall)
     window.addEventListener('appinstalled', onInstalled)
@@ -99,16 +124,31 @@ function WorkbenchApp() {
     if (!state.authenticated) return
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey
-      if (mod && e.key.toLowerCase() === 'k') { e.preventDefault(); setPaletteOpen((v) => !v); return }
+      if (mod && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setPaletteOpen((v) => !v)
+        return
+      }
       if (mod && e.key === '\\') {
         e.preventDefault()
         void appStore.launchTerminal({ split: e.shiftKey ? 'down' : 'right' })
         appStore.setMainView('workspace')
         return
       }
-      if (mod && !e.shiftKey && e.key.toLowerCase() === 'b') { e.preventDefault(); appStore.toggleSidebar(); return }
-      if (e.altKey && !mod && e.key === 'ArrowLeft') { e.preventDefault(); appStore.navigateBack(); return }
-      if (e.altKey && !mod && e.key === 'ArrowRight') { e.preventDefault(); appStore.navigateForward() }
+      if (mod && !e.shiftKey && e.key.toLowerCase() === 'b') {
+        e.preventDefault()
+        appStore.toggleSidebar()
+        return
+      }
+      if (e.altKey && !mod && e.key === 'ArrowLeft') {
+        e.preventDefault()
+        appStore.navigateBack()
+        return
+      }
+      if (e.altKey && !mod && e.key === 'ArrowRight') {
+        e.preventDefault()
+        appStore.navigateForward()
+      }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
@@ -122,12 +162,19 @@ function WorkbenchApp() {
         setInstallPrompt(null)
         toast.success('已开始安装 Kore 应用')
       }
-    } catch { /* ignored */ }
+    } catch {
+      /* ignored */
+    }
   }, [installPrompt])
 
   const renderFiles = useCallback(
     (tab: Extract<PaneTab, { kind: 'files' }>) => (
-      <FilesView key={`${tab.id}:${tab.node_ip}:${tab.path}`} nodeIp={tab.node_ip} initialPath={tab.path || tab.root || '~'} initialSelectedFile={tab.selectedFile} />
+      <FilesView
+        key={`${tab.id}:${tab.node_ip}:${tab.path}`}
+        nodeIp={tab.node_ip}
+        initialPath={tab.path || tab.root || '~'}
+        initialSelectedFile={tab.selectedFile}
+      />
     ),
     [],
   )
@@ -139,11 +186,21 @@ function WorkbenchApp() {
     [],
   )
 
+  const sessions = state.roster?.sessions ?? []
+  const needsYou = useMemo(
+    () =>
+      sessions.some((s) => s.state === 'waiting') ||
+      state.activities.some((a) => a.state === 'blocked' || a.state === 'error'),
+    [sessions, state.activities],
+  )
+  const doneSomewhere = useMemo(() => sessions.some((s) => s.state === 'done'), [sessions])
+  const health = wsHealthMeta(state.wsState, state.rttMs, state.roster?.version)
+
   if (!state.ready) {
     return (
-      <div className="h-dvh w-full bg-[var(--bg-canvas)] text-[var(--text)] flex flex-col items-center justify-center gap-3">
-        <BrandMark animate="loop" className="w-9 h-9 text-[var(--brand)]" />
-        <span className="text-xs text-[var(--text-muted)] tracking-wide">正在唤醒 Kore…</span>
+      <div className="bg-[var(--app-canvas)] text-foreground flex h-dvh w-full flex-col items-center justify-center gap-3">
+        <BrandMark animate="loop" className="size-9 text-[var(--claude)]" />
+        <span className="text-muted-foreground text-xs tracking-wide">正在唤醒 Kore…</span>
       </div>
     )
   }
@@ -157,79 +214,69 @@ function WorkbenchApp() {
     )
   }
 
-  const waitingCount = (state.roster?.sessions ?? []).filter((s) => s.state === 'waiting').length
-
-  return (
-    <div className="h-dvh w-full flex flex-col bg-[var(--bg-canvas)] text-[var(--text)] overflow-hidden">
-      <AppTopBar mobile={mobile} onOpenPalette={() => setPaletteOpen(true)} onOpenHosts={() => setHostsOpen(true)} onOpenSettings={() => setSettingsOpen(true)} />
-
-      {mobile ? (
-        <>
-          <main className="flex-1 min-h-0 overflow-hidden relative">
-            {state.mobileTab === 'projects' && <Sidebar mobile onOpenHosts={() => setHostsOpen(true)} onOpenSettings={() => setSettingsOpen(true)} onOpenShare={(s) => setShareSession(s)} />}
-            {state.mobileTab === 'stage' && <SplitStage mobile onOpenShare={(s) => setShareSession(s)} renderFiles={renderFiles} renderBrowser={renderBrowser} />}
-            {state.mobileTab === 'overview' && <OverviewView />}
-          </main>
-          <nav aria-label="主导航" className="shrink-0 border-t border-[var(--border)] bg-[var(--bg-rail)] pb-[env(safe-area-inset-bottom)]">
-            <div className="h-12 grid grid-cols-3">
-              {([
-                { id: 'projects', label: '项目', Icon: FolderKanban, badge: waitingCount },
-                { id: 'stage', label: '终端', Icon: Terminal, badge: 0 },
-                { id: 'overview', label: '总览', Icon: LayoutGrid, badge: 0 },
-              ] as const).map(({ id, label, Icon, badge }) => (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => {
-                    appStore.setMobileTab(id)
-                    if (id === 'overview') appStore.setMainView('overview')
-                    else if (id === 'stage') appStore.setMainView('workspace')
-                  }}
-                  className={`flex flex-col items-center justify-center gap-0.5 text-[11px] cursor-pointer ${state.mobileTab === id ? 'text-[var(--brand)] font-medium' : 'text-[var(--text-muted)]'}`}
-                >
-                  <div className="relative">
-                    <Icon className="w-4 h-4" />
-                    {badge > 0 && (
-                      <span className="absolute -top-1 -right-2 min-w-[14px] h-[14px] px-1 rounded-full bg-[var(--warn)] text-[9px] text-black font-bold flex items-center justify-center">
-                        {badge}
-                      </span>
-                    )}
-                  </div>
-                  <span>{label}</span>
-                </button>
-              ))}
-            </div>
-          </nav>
-        </>
-      ) : (
-        <div className="flex-1 min-h-0 flex overflow-hidden">
-          {!state.sidebarCollapsed && <Sidebar mobile={false} onOpenHosts={() => setHostsOpen(true)} onOpenSettings={() => setSettingsOpen(true)} onOpenShare={(s) => setShareSession(s)} />}
-          <main className="flex-1 min-w-0 min-h-0 overflow-hidden relative">
-            {state.mainView === 'overview' ? <OverviewView /> : <SplitStage mobile={false} onOpenShare={(s) => setShareSession(s)} renderFiles={renderFiles} renderBrowser={renderBrowser} />}
-          </main>
-        </div>
-      )}
-
-      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} onOpenHosts={() => setHostsOpen(true)} onOpenSettings={() => setSettingsOpen(true)} />
+  const globalDialogs = (
+    <>
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        onOpenHosts={() => setHostsOpen(true)}
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
       <HostManagerModal open={hostsOpen} onClose={() => setHostsOpen(false)} />
-      <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} installPrompt={installPrompt} onInstallPwa={() => void handleInstallPwa()} />
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        installPrompt={installPrompt}
+        onInstallPwa={() => void handleInstallPwa()}
+      />
       <ShareModal session={shareSession} onClose={() => setShareSession(null)} />
 
       {uiPrompt && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4" onMouseDown={(e) => e.target === e.currentTarget && setUiPrompt(null)}>
-          <div className="w-full max-w-sm rounded-2xl border border-[var(--border)] bg-[var(--bg-elevated)] p-5 shadow-2xl space-y-3">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+          onMouseDown={(e) => e.target === e.currentTarget && setUiPrompt(null)}
+        >
+          <div className="border-border bg-popover text-popover-foreground w-full max-w-sm space-y-3 rounded-2xl border p-5 shadow-2xl">
             <div className="flex items-start justify-between gap-2">
-              <div className="text-sm font-semibold flex items-center gap-2"><ExternalLink className="w-4 h-4 text-[var(--brand)] shrink-0" /> {uiPrompt.title}</div>
-              <button type="button" onClick={() => setUiPrompt(null)} className="p-1 text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer"><X className="w-4 h-4" /></button>
+              <div className="flex items-center gap-2 text-sm font-semibold">
+                <ExternalLink className="size-4 shrink-0 text-[var(--claude)]" />
+                <span>{uiPrompt.title}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setUiPrompt(null)}
+                aria-label="关闭"
+                className="text-muted-foreground hover:text-foreground rounded p-1 transition-colors"
+              >
+                <X className="size-4" />
+              </button>
             </div>
-            {uiPrompt.message && <p className="text-xs text-[var(--text-muted)] whitespace-pre-wrap break-words leading-relaxed">{uiPrompt.message}</p>}
+            {uiPrompt.message && (
+              <p className="text-muted-foreground text-xs leading-relaxed whitespace-pre-wrap break-words">
+                {uiPrompt.message}
+              </p>
+            )}
             <div className="flex justify-end gap-2 pt-1">
               {uiPrompt.kind === 'confirm' && (
-                <button type="button" onClick={() => { koreWs.sendJson({ t: 'ui_prompt_reply', id: uiPrompt.id, ok: false }); setUiPrompt(null) }} className="h-8 px-3 rounded-lg border border-[var(--border)] hover:bg-[var(--bg-hover)] text-xs cursor-pointer">
+                <button
+                  type="button"
+                  onClick={() => {
+                    koreWs.sendJson({ t: 'ui_prompt_reply', id: uiPrompt.id, ok: false })
+                    setUiPrompt(null)
+                  }}
+                  className="border-border hover:bg-accent h-8 rounded-lg border px-3 text-xs transition-colors"
+                >
                   取消
                 </button>
               )}
-              <button type="button" onClick={() => { koreWs.sendJson({ t: 'ui_prompt_reply', id: uiPrompt.id, ok: true }); setUiPrompt(null) }} className="h-8 px-3.5 rounded-lg bg-[var(--brand)] hover:brightness-110 text-white text-xs font-medium cursor-pointer">
+              <button
+                type="button"
+                onClick={() => {
+                  koreWs.sendJson({ t: 'ui_prompt_reply', id: uiPrompt.id, ok: true })
+                  setUiPrompt(null)
+                }}
+                className="bg-primary text-primary-foreground hover:bg-primary/90 h-8 rounded-lg px-3.5 text-xs font-medium transition-colors"
+              >
                 确定
               </button>
             </div>
@@ -238,7 +285,213 @@ function WorkbenchApp() {
       )}
 
       <Toaster position="bottom-right" theme={state.prefs.theme} richColors />
-    </div>
+    </>
+  )
+
+  if (mobile) {
+    const mobileHasAlert: 'waiting' | 'done' | null = needsYou
+      ? 'waiting'
+      : doneSomewhere
+        ? 'done'
+        : null
+
+    return (
+      <>
+        <div className="bg-[var(--app-canvas)] text-foreground fixed inset-0 flex h-dvh flex-col overflow-hidden">
+          <main className="relative min-h-0 flex-1 overflow-hidden">
+            {state.mainView === 'overview' ? (
+              mobileHomeTab === 'overview' ? (
+                <OverviewView
+                  mobile
+                  onSwitchToProjects={() => setMobileHomeTab('projects')}
+                />
+              ) : (
+                <Sidebar
+                  mobile
+                  mobileHome
+                  onOpenOverview={() => setMobileHomeTab('overview')}
+                  onOpenPalette={() => setPaletteOpen(true)}
+                  onOpenHosts={() => setHostsOpen(true)}
+                  onOpenSettings={() => setSettingsOpen(true)}
+                  onOpenShare={(s) => setShareSession(s)}
+                />
+              )
+            ) : (
+              <SplitStage
+                mobile
+                sidebarOpen={false}
+                mobileHasAlert={mobileHasAlert}
+                onOpenMobileMenu={() => setMobileMenuOpen(true)}
+                onOpenSettings={() => setSettingsOpen(true)}
+                onOpenShare={(s) => setShareSession(s)}
+                renderFiles={renderFiles}
+                renderBrowser={renderBrowser}
+              />
+            )}
+          </main>
+
+          {mobileMenuOpen && (
+            <div
+              data-overlay-modal="true"
+              className="fixed inset-0 z-[45] flex bg-black/60 backdrop-blur-[2px]"
+              onPointerDown={(e) => {
+                if (e.target === e.currentTarget) setMobileMenuOpen(false)
+              }}
+            >
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-label="工作区导航菜单"
+                className="relative flex h-full w-[min(304px,calc(100vw-52px))] shadow-2xl"
+              >
+                <Sidebar
+                  mobile
+                  onAfterSelect={() => setMobileMenuOpen(false)}
+                  onOpenOverview={() => {
+                    setMobileHomeTab('overview')
+                    appStore.setMainView('overview')
+                    setMobileMenuOpen(false)
+                  }}
+                  onOpenPalette={() => {
+                    setMobileMenuOpen(false)
+                    setPaletteOpen(true)
+                  }}
+                  onOpenHosts={() => {
+                    setMobileMenuOpen(false)
+                    setHostsOpen(true)
+                  }}
+                  onOpenSettings={() => {
+                    setMobileMenuOpen(false)
+                    setSettingsOpen(true)
+                  }}
+                  onOpenShare={(s) => {
+                    setMobileMenuOpen(false)
+                    setShareSession(s)
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => setMobileMenuOpen(false)}
+                  aria-label="关闭菜单"
+                  className="bg-popover/95 text-foreground border-border absolute top-[calc(env(safe-area-inset-top,0px)+12px)] -right-11 flex size-9 items-center justify-center rounded-full border shadow-lg"
+                >
+                  <X className="size-4" />
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+        {globalDialogs}
+      </>
+    )
+  }
+
+  // Desktop Shell — 1:1 Antigravity Onyx layout (NO AppTopBar)
+  return (
+    <>
+      <div className="bg-[var(--app-canvas)] text-foreground relative flex h-dvh w-screen flex-row overflow-hidden">
+        {!state.sidebarCollapsed && (
+          <div className="flex h-full shrink-0">
+            <Sidebar
+              mobile={false}
+              onOpenPalette={() => setPaletteOpen(true)}
+              onOpenHosts={() => setHostsOpen(true)}
+              onOpenSettings={() => setSettingsOpen(true)}
+              onOpenShare={(s) => setShareSession(s)}
+            />
+          </div>
+        )}
+
+        {state.sidebarCollapsed && (
+          <div className="fixed top-[4px] left-2.5 z-[25] flex h-8 items-center gap-1">
+            <button
+              type="button"
+              onClick={() => appStore.toggleSidebar()}
+              title="展开工作区栏 (⌘B)"
+              aria-label="展开工作区栏"
+              className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-8 items-center justify-center rounded-lg transition-colors"
+            >
+              <PanelLeft className="size-4" />
+            </button>
+            {state.mainView === 'workspace' && (
+              <button
+                type="button"
+                onClick={() => appStore.setMainView('overview')}
+                title="总览"
+                aria-label="总览"
+                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground relative flex size-8 items-center justify-center rounded-lg transition-colors"
+              >
+                <LayoutGrid className="size-4" />
+                {(needsYou || doneSomewhere) && (
+                  <span
+                    className={cn('absolute top-1.5 right-1.5 size-1.5 rounded-full', needsYou && 'kore-blink')}
+                    style={{ background: needsYou ? 'var(--st-waiting)' : 'var(--st-done)' }}
+                    aria-hidden
+                  />
+                )}
+              </button>
+            )}
+          </div>
+        )}
+
+        <main className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          {state.mainView === 'overview' ? (
+            <>
+              <header
+                className={cn(
+                  'flex h-[var(--chrome-header-h)] shrink-0 items-center justify-between bg-transparent pr-3 select-none',
+                  !state.sidebarCollapsed ? 'pl-2' : 'pl-[52px]',
+                )}
+              >
+                <div className="flex items-center gap-2">
+                  <BrandMark className="size-4 shrink-0 text-[var(--claude)]" />
+                  <span className="text-foreground text-[13.5px] font-medium">集群总览</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setPaletteOpen(true)}
+                    title="命令面板 (⌘K)"
+                    aria-label="打开命令面板"
+                    className="text-muted-foreground hover:bg-accent hover:text-foreground border-border/60 inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs transition-colors"
+                  >
+                    <Search className="size-3.5" />
+                    <span className="font-mono text-[11px]">⌘K</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSettingsOpen(true)}
+                    title={health.title}
+                    aria-label={health.title}
+                    className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 font-mono text-[11.5px] tabular-nums transition-colors"
+                  >
+                    <span className={cn('size-1.5 shrink-0 rounded-full', health.dotClass)} aria-hidden />
+                    <span>{health.label}</span>
+                  </button>
+                </div>
+              </header>
+              <div
+                className={cn(
+                  'agy-inset-card bg-card relative mr-2 mb-2 min-h-0 flex-1 overflow-hidden rounded-[12px]',
+                  state.sidebarCollapsed && 'ml-2',
+                )}
+              >
+                <OverviewView />
+              </div>
+            </>
+          ) : (
+            <SplitStage
+              mobile={false}
+              sidebarOpen={!state.sidebarCollapsed}
+              onOpenShare={(s) => setShareSession(s)}
+              renderFiles={renderFiles}
+              renderBrowser={renderBrowser}
+            />
+          )}
+        </main>
+      </div>
+      {globalDialogs}
+    </>
   )
 }
 

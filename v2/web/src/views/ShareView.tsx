@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Copy, Download, Eye, Loader2, Pause, Play, RefreshCw, ShieldAlert } from 'lucide-react'
 import { BrandMark } from '@/components/icons/BrandMark'
+import { cn } from '@/core/utils'
 import { copyText, formatExpiry, stripAnsi } from '@/views/viewUtils'
 
 interface PublicShare {
@@ -32,7 +33,11 @@ export function ShareView() {
       try {
         if (initial) {
           const infoRes = await fetch(`/api/v2/share/${encodeURIComponent(token)}`)
-          const info = (await infoRes.json()) as { ok?: boolean; share?: PublicShare; error?: string }
+          const info = (await infoRes.json()) as {
+            ok?: boolean
+            share?: PublicShare
+            error?: string
+          }
           if (!infoRes.ok || !info.ok || !info.share) {
             throw new Error(info.error || '分享链接不存在或已过期')
           }
@@ -80,10 +85,11 @@ export function ShareView() {
 
   if (loading) {
     return (
-      <div className="min-h-dvh w-full bg-[var(--bg-canvas)] text-[var(--text)] flex flex-col items-center justify-center gap-3">
-        <BrandMark animate="loop" className="w-8 h-8 text-[var(--brand)]" />
-        <div className="text-xs text-[var(--text-muted)] flex items-center gap-1.5">
-          <Loader2 className="w-3.5 h-3.5 animate-spin" /> 正在加载只读终端…
+      <div className="flex min-h-dvh w-full flex-col items-center justify-center gap-3 bg-[var(--app-canvas)] text-foreground">
+        <BrandMark animate="loop" className="size-8 text-[var(--claude)]" />
+        <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+          <Loader2 className="size-3.5 animate-spin" />
+          <span>正在加载只读终端…</span>
         </div>
       </div>
     )
@@ -91,62 +97,63 @@ export function ShareView() {
 
   if (error || !share) {
     return (
-      <div className="min-h-dvh w-full bg-[var(--bg-canvas)] text-[var(--text)] flex items-center justify-center p-4">
-        <div className="max-w-sm w-full rounded-2xl border border-[var(--border)] bg-[var(--bg-elevated)] p-6 text-center space-y-3">
-          <ShieldAlert className="w-8 h-8 text-[var(--bad)] mx-auto" />
-          <div className="text-sm font-semibold">无法访问分享链接</div>
-          <div className="text-xs text-[var(--text-muted)]">{error || '该链接已失效或被撤销'}</div>
+      <div className="flex min-h-dvh w-full items-center justify-center bg-[var(--app-canvas)] p-4 text-foreground">
+        <div className="w-full max-w-sm space-y-3 rounded-[20px] border border-border bg-popover p-6 text-center text-popover-foreground shadow-2xl">
+          <ShieldAlert className="mx-auto size-8 text-[var(--bad)]" />
+          <div className="text-sm font-semibold text-foreground">无法访问分享链接</div>
+          <div className="text-xs text-muted-foreground">{error || '该链接已失效或被撤销'}</div>
         </div>
       </div>
     )
   }
 
   return (
-    <div className="h-dvh w-full flex flex-col bg-[var(--bg-canvas)] text-[var(--text)]">
-      <header className="h-12 px-4 border-b border-[var(--border)] bg-[var(--bg-elevated)] flex items-center gap-3 shrink-0">
-        <BrandMark className="w-5 h-5 text-[var(--brand)] shrink-0" />
+    <div className="flex h-dvh w-full flex-col bg-[var(--app-canvas)] text-foreground">
+      <header className="flex h-12 shrink-0 items-center gap-3 border-b border-border/70 bg-card/85 px-4">
+        <BrandMark className="size-5 shrink-0 text-[var(--claude)]" />
         <div className="min-w-0 flex-1">
-          <div className="text-xs font-semibold truncate flex items-center gap-2">
-            <span>{share.label || share.name}</span>
-            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] bg-[var(--brand)]/15 text-[var(--brand)]">
-              <Eye className="w-3 h-3" /> 只读分享
+          <div className="flex items-center gap-2 truncate text-xs font-semibold text-foreground">
+            <span className="truncate">{share.label || share.name}</span>
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--info-bg)] px-2 py-0.5 text-[10px] font-medium text-[var(--info)]">
+              <Eye className="size-3" />
+              <span>只读分享</span>
             </span>
           </div>
-          <div className="text-[11px] text-[var(--text-muted)] font-mono truncate">
+          <div className="truncate font-mono text-[11px] text-muted-foreground">
             {share.node_ip} · {formatExpiry(share.expires_at)}
           </div>
         </div>
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex shrink-0 items-center gap-1.5">
           <button
             type="button"
             onClick={() => setLive((v) => !v)}
-            className="h-7 px-2.5 rounded-lg border border-[var(--border)] hover:bg-[var(--bg-hover)] text-xs flex items-center gap-1 cursor-pointer"
+            className="inline-flex h-7 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs text-foreground transition-colors hover:bg-accent cursor-pointer"
           >
-            {live ? <Pause className="w-3 h-3 text-[var(--ok)]" /> : <Play className="w-3 h-3" />}
+            {live ? <Pause className="size-3 text-[var(--ok)]" /> : <Play className="size-3" />}
             <span className="hidden sm:inline">{live ? '实时跟踪' : '已暂停'}</span>
           </button>
           <button
             type="button"
             onClick={() => void fetchContent(false)}
-            className="h-7 w-7 rounded-lg border border-[var(--border)] hover:bg-[var(--bg-hover)] flex items-center justify-center cursor-pointer"
+            className="flex size-7 items-center justify-center rounded-lg border border-border bg-card text-muted-foreground transition-colors hover:bg-accent hover:text-foreground cursor-pointer"
             title="立即刷新"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+            <RefreshCw className={cn('size-3.5', refreshing && 'animate-spin')} />
           </button>
           <button
             type="button"
             onClick={() => void copyText(output, '终端输出已复制')}
-            className="h-7 px-2.5 rounded-lg border border-[var(--border)] hover:bg-[var(--bg-hover)] text-xs flex items-center gap-1 cursor-pointer"
+            className="inline-flex h-7 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs text-foreground transition-colors hover:bg-accent cursor-pointer"
           >
-            <Copy className="w-3 h-3" />
+            <Copy className="size-3" />
             <span className="hidden sm:inline">复制</span>
           </button>
           <a
             href={`/api/v2/share/${encodeURIComponent(token)}/export`}
             download={`${share.name || 'session'}.md`}
-            className="h-7 px-2.5 rounded-lg bg-[var(--brand)] text-white text-xs flex items-center gap-1"
+            className="inline-flex h-7 items-center gap-1 rounded-lg bg-primary px-2.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90"
           >
-            <Download className="w-3 h-3" />
+            <Download className="size-3" />
             <span className="hidden sm:inline">导出 MD</span>
           </a>
         </div>
@@ -154,7 +161,7 @@ export function ShareView() {
 
       <pre
         ref={scrollRef}
-        className="flex-1 overflow-auto p-4 text-xs font-mono leading-5 whitespace-pre-wrap break-all select-text"
+        className="scrollbar-sleek flex-1 select-text overflow-auto bg-card p-4 font-mono text-xs leading-5 break-all whitespace-pre-wrap text-foreground"
       >
         {output || '（终端暂无输出）'}
       </pre>

@@ -21,55 +21,77 @@ export const SEARCH_DECORATIONS = {
   activeMatchColorOverviewRuler: '#D77757',
 };
 
+// Exact 1:1 match to original `kore-onyx` (Kore Soft Onyx Dark)
 export const DARK_THEME: ITheme = {
-  background: '#0B0C0F',
-  foreground: '#E6E8EE',
-  cursor: '#D77757',
-  cursorAccent: '#0B0C0F',
-  selectionBackground: 'rgba(215, 119, 87, 0.30)',
-  selectionForeground: '#FFFFFF',
-  black: '#181B22',
-  red: '#F87171',
-  green: '#34D399',
-  yellow: '#FBBF24',
-  blue: '#60A5FA',
-  magenta: '#C084FC',
-  cyan: '#22D3EE',
-  white: '#D4D8E2',
-  brightBlack: '#646B7A',
-  brightRed: '#FCA5A5',
-  brightGreen: '#6EE7B7',
-  brightYellow: '#FDE68A',
-  brightBlue: '#93C5FD',
-  brightMagenta: '#D8B4FE',
-  brightCyan: '#67E8F9',
-  brightWhite: '#F8FAFC',
+  background: '#070708',
+  foreground: '#eeffff',
+  cursor: '#ffcb6b',
+  cursorAccent: '#070708',
+  selectionBackground: '#2f5d8a',
+  selectionForeground: '#ffffff',
+  black: '#111114',
+  red: '#ff5370',
+  green: '#c3e88d',
+  yellow: '#ffcb6b',
+  blue: '#82aaff',
+  magenta: '#c792ea',
+  cyan: '#89ddff',
+  white: '#e4e4e7',
+  brightBlack: '#52525b',
+  brightRed: '#ff6e87',
+  brightGreen: '#d1f0a3',
+  brightYellow: '#ffd685',
+  brightBlue: '#9ec0ff',
+  brightMagenta: '#d6aaf2',
+  brightCyan: '#a3e6ff',
+  brightWhite: '#ffffff',
 };
 
+// Exact 1:1 match to original `merino-light` (Merino Light)
 export const LIGHT_THEME: ITheme = {
-  background: '#F7F7F5',
-  foreground: '#1A1D23',
-  cursor: '#C86545',
-  cursorAccent: '#F7F7F5',
-  selectionBackground: 'rgba(200, 101, 69, 0.24)',
-  selectionForeground: '#111318',
-  black: '#1A1D23',
-  red: '#DC2626',
-  green: '#059669',
-  yellow: '#B45309',
-  blue: '#2563EB',
-  magenta: '#9333EA',
-  cyan: '#0891B2',
-  white: '#E5E7EB',
-  brightBlack: '#6B7280',
-  brightRed: '#EF4444',
-  brightGreen: '#10B981',
-  brightYellow: '#D97706',
-  brightBlue: '#3B82F6',
-  brightMagenta: '#A855F7',
-  brightCyan: '#06B6D4',
-  brightWhite: '#FFFFFF',
+  background: '#f6f4ef',
+  foreground: '#1c1e1a',
+  cursor: '#2c5e3b',
+  cursorAccent: '#f6f4ef',
+  selectionBackground: '#d8e3db',
+  selectionForeground: '#000000',
+  black: '#1c1e1a',
+  red: '#b8322a',
+  green: '#2d6a3e',
+  yellow: '#946200',
+  blue: '#1d5fa3',
+  magenta: '#7c3f99',
+  cyan: '#166e75',
+  white: '#d6d6d0',
+  brightBlack: '#63675f',
+  brightRed: '#d13d34',
+  brightGreen: '#39804d',
+  brightYellow: '#ad7400',
+  brightBlue: '#2772c2',
+  brightMagenta: '#9450b5',
+  brightCyan: '#1d858e',
+  brightWhite: '#ffffff',
 };
+
+export function resolveTermTheme(mode: 'dark' | 'light'): ITheme {
+  return mode === 'light' ? LIGHT_THEME : DARK_THEME;
+}
+
+/** Sync `--term-bg`, `--term-fg`, `--term-cursor`, and tone attributes on `:root`. */
+export function syncTermCssVars(mode: 'dark' | 'light'): void {
+  if (typeof document === 'undefined') return;
+  const theme = resolveTermTheme(mode);
+  const root = document.documentElement;
+  if (theme.background) root.style.setProperty('--term-bg', theme.background);
+  if (theme.foreground) root.style.setProperty('--term-fg', theme.foreground);
+  if (theme.cursor) root.style.setProperty('--term-cursor', theme.cursor);
+  root.style.setProperty(
+    '--term-sheen',
+    mode === 'light' ? 'rgba(20, 20, 28, 0.22)' : 'rgba(255, 255, 255, 0.28)',
+  );
+  root.setAttribute('data-term-tone', mode);
+  root.setAttribute('data-term-appearance', mode);
+}
 
 const utf8Dec = new TextDecoder();
 

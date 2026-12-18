@@ -261,6 +261,15 @@ export class TerminalEngine {
 
   private tryEnableWebgl(): void {
     try {
+      const probe = document.createElement('canvas');
+      const ctx = probe.getContext('webgl2');
+      if (!ctx) { this.webgl = null; return; }
+      const dbg = ctx.getExtension('WEBGL_debug_renderer_info');
+      const renderer = dbg ? String(ctx.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '') : '';
+      if (/swiftshader|llvmpipe|software|basic render/i.test(renderer)) {
+        this.webgl = null;
+        return;
+      }
       const gl = new WebglAddon();
       gl.onContextLoss(() => { try { gl.dispose(); } catch { /* ignore */ } this.webgl = null; });
       this.term.loadAddon(gl);
@@ -375,6 +384,7 @@ export class TerminalEngine {
     this.term.write(buildViewportRestoreAnsi(vp), () => {
       if (this.disposed || gen !== this.frameGen) return;
       for (const q of queued) if (q.seq > this.lastSeq || q.seq === 0) this.applyLiveData(q);
+      this.term.refresh(0, Math.max(0, this.term.rows - 1));
       this.fit(this.focused ? 'take' : 'request');
       this.scheduleCacheSave();
       this.pager.startIfNeeded(this.subId);

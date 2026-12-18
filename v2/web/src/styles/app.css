@@ -1,66 +1,556 @@
 @import "tailwindcss";
-@import "@fontsource-variable/geist";
 @import "@xterm/xterm/css/xterm.css";
 
+/* Geist Variable — Latin subset only (~29KB) for crisp UI typography without CJK/Cyrillic bloat */
+@font-face {
+  font-family: 'Geist Variable';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url('@fontsource-variable/geist/files/geist-latin-wght-normal.woff2') format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@custom-variant dark (&:is(.dark *));
+/* touch screens have no hover: anything revealed on hover must be shown outright there */
+@custom-variant touch (@media (hover: none) and (pointer: coarse));
+
+/* Text shimmer custom properties */
+@property --shimmer-angle {
+  syntax: '<angle>';
+  inherits: true;
+  initial-value: 20deg;
+}
+@property --shimmer-image {
+  syntax: '*';
+  inherits: false;
+}
+@property --shimmer-text-fill {
+  syntax: '*';
+  inherits: false;
+}
+
+/* Kore design tokens exposed as Tailwind v4 utilities. */
+@theme inline {
+  --font-sans: 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC',
+    'Microsoft YaHei', 'Noto Sans CJK SC', Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: 'SF Mono', 'IBM Plex Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  --font-heading: var(--font-sans);
+
+  /* Kore feedback & status tokens */
+  --color-ok: var(--ok);
+  --color-warn: var(--warn);
+  --color-bad: var(--bad);
+  --color-info: var(--info);
+  --color-claude: var(--claude);
+  --color-brand: var(--brand);
+  --color-ok-bg: var(--ok-bg);
+  --color-warn-bg: var(--warn-bg);
+  --color-bad-bg: var(--bad-bg);
+  --color-info-bg: var(--info-bg);
+  --color-brand-bg: var(--brand-bg);
+  --color-st-busy: var(--st-busy);
+  --color-st-waiting: var(--st-waiting);
+  --color-st-done: var(--st-done);
+  --color-st-idle: var(--st-idle);
+  --color-st-dead: var(--st-dead);
+  --color-st-tmux: var(--st-tmux);
+  --color-st-dormant: var(--st-dormant);
+  --color-st-busy-bg: var(--st-busy-bg);
+  --color-st-waiting-bg: var(--st-waiting-bg);
+  --color-st-done-bg: var(--st-done-bg);
+  --color-st-dead-bg: var(--st-dead-bg);
+  --color-st-dormant-bg: var(--st-dormant-bg);
+
+  /* Recessed app canvas & sidebar surfaces */
+  --color-app-canvas: var(--app-canvas);
+  --color-worktree-sidebar: var(--worktree-sidebar);
+  --color-worktree-sidebar-foreground: var(--worktree-sidebar-foreground);
+  --color-worktree-sidebar-accent: var(--worktree-sidebar-accent);
+  --color-worktree-sidebar-border: var(--worktree-sidebar-border);
+
+  /* Color-mix chat tokens */
+  --color-chat-canvas: var(--chat-canvas);
+  --color-chat-pane: var(--chat-pane);
+  --color-chat-sheet: var(--chat-sheet);
+  --color-chat-foreground: var(--chat-foreground);
+  --color-chat-foreground-strong: var(--chat-foreground-strong);
+  --color-chat-foreground-faint: var(--chat-foreground-faint);
+  --color-chat-hint: var(--chat-hint);
+  --color-chat-unread: var(--chat-unread);
+  --color-chat-user-surface: var(--chat-user-surface);
+  --color-chat-user-border: var(--chat-user-border);
+  --color-chat-code-foreground: var(--chat-code-foreground);
+  --color-chat-code-surface: var(--chat-code-surface);
+  --color-chat-code-border: var(--chat-code-border);
+  --color-chat-inline-code-surface: var(--chat-inline-code-surface);
+  --color-chat-inline-code-border: var(--chat-inline-code-border);
+  --color-chat-composer-surface: var(--chat-composer-surface);
+  --color-chat-composer-border: var(--chat-composer-border);
+  --color-chat-warning: var(--chat-warning);
+  --color-chat-diff-added: var(--chat-diff-added);
+  --color-chat-diff-removed: var(--chat-diff-removed);
+  --color-chat-focus-ring: var(--chat-focus-ring);
+  --color-diff-added-background: var(--diff-added-background);
+  --color-diff-removed-background: var(--diff-removed-background);
+
+  /* Shadcn semantic tokens */
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar: var(--sidebar);
+  --color-chart-5: var(--chart-5);
+  --color-chart-4: var(--chart-4);
+  --color-chart-3: var(--chart-3);
+  --color-chart-2: var(--chart-2);
+  --color-chart-1: var(--chart-1);
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  --color-foreground: var(--foreground);
+  --color-background: var(--background);
+
+  --radius-sm: calc(var(--radius) * 0.75);
+  --radius-md: var(--radius);
+  --radius-lg: calc(var(--radius) * 1.5);
+  --radius-xl: calc(var(--radius) * 2);
+
+  @keyframes tw-shimmer {
+    from {
+      background-position: 100% 0;
+    }
+    to {
+      background-position: 0 0;
+    }
+  }
+}
+
 :root {
-  /* Soft Onyx Obsidian Dark (default) */
-  --bg-canvas: #0B0C0F;
-  --bg-rail: #121419;
-  --bg-elevated: #181B22;
-  --bg-hover: rgba(255, 255, 255, 0.055);
-  --bg-selected: rgba(215, 119, 87, 0.15);
-  --border: rgba(255, 255, 255, 0.085);
-  --border-strong: rgba(255, 255, 255, 0.16);
-  --text: #ECEEF2;
-  --text-muted: #8E95A5;
-  --brand: #D77757;
-  --brand-soft: rgba(215, 119, 87, 0.16);
-  --ok: #34D399;
-  --warn: #F59E0B;
-  --bad: #F87171;
-  --info: #60A5FA;
-  --shadow-pop: 0 14px 38px rgba(0, 0, 0, 0.58);
-  --scrollbar-thumb: rgba(255, 255, 255, 0.14);
-  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.26);
-  --font-sans: "Geist Variable", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
-  --font-mono: "JetBrains Mono", "SF Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  color-scheme: light;
+  --radius: 0.5rem;
+  /* Antigravity Onyx Light: calm matte outer shell + crisp white inset session cards */
+  --app-canvas: #f3f4f6;
+  --background: #f3f4f6;
+  --foreground: #111113;
+  --card: #ffffff;
+  --card-foreground: #111113;
+  --popover: #ffffff;
+  --popover-foreground: #111113;
+  --primary: #111113;
+  --primary-foreground: #fafafa;
+  --secondary: #eceef1;
+  --secondary-foreground: #171717;
+  --muted: #eceef1;
+  --muted-foreground: #686870;
+  --accent: #e6e8ec;
+  --accent-foreground: #111113;
+  --destructive: #cf222e;
+  --border: rgba(10, 10, 12, 0.08);
+  --input: rgba(10, 10, 12, 0.12);
+  --ring: #a1a1aa;
+
+  /* Shell geometry & Onyx surface tokens (light) */
+  --chrome-header-h: 40px;
+  --pane-edge: rgba(10, 10, 12, 0.09);
+  --pane-edge-focused: rgba(10, 10, 12, 0.18);
+  --onyx-selected: rgba(10, 10, 12, 0.065);
+  --onyx-well: rgba(10, 10, 12, 0.055);
+  --onyx-key: #ffffff;
+  --segment-active: #ffffff;
+  --segment-active-border: rgba(10, 10, 12, 0.08);
+
+  /* Multi-pane layout & divider metrics */
+  --pane-card-gap: 8px;
+  --divider-grab-reach: 8px;
+  --pane-card-border: rgba(10, 10, 12, 0.09);
+  --pane-card-border-active: rgba(10, 10, 12, 0.18);
+  --split-divider: #868690;
+  --split-divider-hover: #71717a;
+
+  /* Chat mix percentages (light) */
+  --chat-canvas-mix: 0%;
+  --chat-sheet-mix: 0%;
+  --chat-foreground-mix: 92%;
+  --chat-strong-mix: 100%;
+  --chat-faint-mix: 92%;
+  --chat-hint-mix: 72%;
+  --chat-user-mix: 4.5%;
+  --chat-user-border-mix: 6%;
+  --chat-code-mix: 2.5%;
+  --chat-code-base: var(--chat-canvas);
+  --chat-inline-code-mix: 6%;
+  --chat-inline-code-base: var(--chat-canvas);
+  --chat-inline-code-border-mix: 0%;
+  --chat-inline-code-bg: #eef2f8;
+  --chat-inline-code-fg: #1d3b66;
+  --chat-composer-mix: 0%;
+  --chat-composer-base: var(--chat-canvas);
+  --chat-composer-border-mix: 12%;
+  --chat-content-max-width: 46rem;
+
+  /* Diff & callout bases (light) */
+  --callout-note: #0969da;
+  --status-warning: #ca8a04;
+  --diff-added: #1a7f37;
+  --diff-removed: #cf222e;
+  --diff-added-background: color-mix(in srgb, var(--diff-added) 13%, transparent);
+  --diff-removed-background: color-mix(in srgb, var(--diff-removed) 11%, transparent);
+
+  /* generic feedback tones (metrics, results, warnings) — NOT session state */
+  --ok: #1a7f37;
+  --warn: #9a6700;
+  --bad: #cf222e;
+  --info: #0969da;
+  --ok-bg: #e9f5ec;
+  --warn-bg: #fdf4e0;
+  --bad-bg: #fcebec;
+  --info-bg: #e9f2fd;
+
+  /* session state — the ONE palette for dots, tags, KPI tiles and tab badges (StatusDot) */
+  --st-busy: #1a7f37;
+  --st-waiting: #9a6700;
+  --st-done: #0969da;
+  --st-idle: #6e7781;
+  --st-dead: #cf222e;
+  --st-tmux: #8c959f;
+  --st-busy-bg: #e9f5ec;
+  --st-waiting-bg: #fdf4e0;
+  --st-done-bg: #e9f2fd;
+  --st-dead-bg: #fcebec;
+  --st-dormant: #4f5d95;
+  --st-dormant-bg: #eef0f8;
+
+  /* brand */
+  --claude: #d77757;
+  --brand: #8250df;
+  --brand-bg: #f2ecfd;
+
+  /* Terminal surface tokens (dynamically synced by terminal/theme.ts) */
+  --term-bg: #f6f4ef;
+  --term-fg: #1c1e1a;
+  --term-cursor: #2c5e3b;
+  --focus-ring-light-surface: rgba(17, 17, 19, 0.36);
+  --focus-ring-dark-surface: rgba(255, 255, 255, 0.34);
+
+  --chart-1: #8250df;
+  --chart-2: #0969da;
+  --chart-3: #1a7f37;
+  --chart-4: #9a6700;
+  --chart-5: #bf3989;
+
+  /* Seamless matte left rail matching outer --app-canvas */
+  --worktree-sidebar: #f3f4f6;
+  --worktree-sidebar-foreground: #141416;
+  --worktree-sidebar-accent: #e6e8ec;
+  --worktree-sidebar-border: rgba(10, 10, 12, 0.07);
+
+  --sidebar: #f3f4f6;
+  --sidebar-foreground: #141416;
+  --sidebar-primary: #171717;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #e6e8ec;
+  --sidebar-accent-foreground: #141416;
+  --sidebar-border: rgba(10, 10, 12, 0.07);
+  --sidebar-ring: #a1a1aa;
+
+  --tab-bar: transparent;
+  --tab-active: rgba(10, 10, 12, 0.065);
+  --tab-contrast-mix: 6%;
+  --sidebar-resizer-hover: rgba(130, 80, 223, 0.5);
+
+  /* Legacy v2 aliases so zero components break */
+  --bg-canvas: var(--app-canvas);
+  --bg-rail: var(--worktree-sidebar);
+  --bg-elevated: var(--popover);
+  --bg-hover: var(--onyx-selected);
+  --bg-selected: var(--onyx-selected);
+  --border-strong: var(--pane-edge-focused);
+  --text: var(--foreground);
+  --text-muted: var(--muted-foreground);
+  --brand-soft: color-mix(in srgb, var(--claude) 14%, transparent);
+  --shadow-pop: 0 12px 30px rgba(10, 10, 12, 0.12);
+  --scrollbar-thumb: color-mix(in srgb, var(--muted-foreground) 24%, transparent);
+  --scrollbar-thumb-hover: color-mix(in srgb, var(--muted-foreground) 48%, transparent);
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-right: env(safe-area-inset-right, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
   --safe-left: env(safe-area-inset-left, 0px);
-  color-scheme: dark;
 }
 
-html.light {
-  /* Paper Light */
-  --bg-canvas: #F7F7F5;
-  --bg-rail: #EFEFED;
-  --bg-elevated: #FFFFFF;
-  --bg-hover: rgba(15, 23, 42, 0.048);
-  --bg-selected: rgba(200, 101, 69, 0.13);
-  --border: rgba(15, 23, 42, 0.095);
-  --border-strong: rgba(15, 23, 42, 0.18);
-  --text: #16181D;
-  --text-muted: #5F6675;
-  --brand: #C86545;
-  --brand-soft: rgba(200, 101, 69, 0.13);
-  --ok: #059669;
-  --warn: #D97706;
-  --bad: #DC2626;
-  --info: #2563EB;
-  --shadow-pop: 0 12px 30px rgba(15, 23, 42, 0.13);
-  --scrollbar-thumb: rgba(15, 23, 42, 0.16);
-  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.28);
-  color-scheme: light;
+.dark {
+  color-scheme: dark;
+  /* Antigravity Onyx Dark: matte #111114 shell/sidebar + deep #070708 rounded session containers */
+  --app-canvas: #111114;
+  --background: #111114;
+  --foreground: #e8e9ed;
+  --card: #070708;
+  --card-foreground: #e8e9ed;
+  --popover: #16161b;
+  --popover-foreground: #f2f3f6;
+  --primary: #f4f4f6;
+  --primary-foreground: #09090b;
+  --secondary: #1b1b20;
+  --secondary-foreground: #e8e9ed;
+  --muted: #17171c;
+  --muted-foreground: #8f939e;
+  --accent: #1f1f24;
+  --accent-foreground: #f7f8fb;
+  --destructive: #f85149;
+  --border: rgb(255 255 255 / 0.065);
+  --input: rgb(255 255 255 / 0.13);
+  --ring: #71717a;
+
+  /* Shell geometry & Onyx surface tokens (dark) */
+  --chrome-header-h: 40px;
+  --pane-edge: rgb(255 255 255 / 0.085);
+  --pane-edge-focused: rgb(255 255 255 / 0.15);
+  --onyx-selected: #1f1f24;
+  --onyx-well: #16161b;
+  --onyx-key: #24252a;
+  --segment-active: #24252a;
+  --segment-active-border: rgba(255, 255, 255, 0.1);
+
+  /* Multi-pane borders & divider tones (dark) */
+  --pane-card-border: rgb(255 255 255 / 0.085);
+  --pane-card-border-active: rgb(255 255 255 / 0.16);
+  --split-divider: #52525b;
+  --split-divider-hover: #a1a1aa;
+
+  /* Chat mix percentages (dark) */
+  --chat-canvas-mix: 0%;
+  --chat-sheet-mix: 2%;
+  --chat-foreground-mix: 93%;
+  --chat-strong-mix: 100%;
+  --chat-faint-mix: 86%;
+  --chat-hint-mix: 68%;
+  --chat-user-mix: 7.5%;
+  --chat-user-border-mix: 8%;
+  --chat-code-mix: 3.5%;
+  --chat-code-base: transparent;
+  --chat-inline-code-mix: 6%;
+  --chat-inline-code-base: transparent;
+  --chat-inline-code-border-mix: 0%;
+  --chat-inline-code-bg: #161d2b;
+  --chat-inline-code-fg: #a5c4f5;
+  --chat-composer-mix: 5.5%;
+  --chat-composer-base: transparent;
+  --chat-composer-border-mix: 11%;
+  --chat-content-max-width: 46rem;
+
+  /* Diff & callout bases (dark) */
+  --callout-note: #4493f8;
+  --status-warning: #eab308;
+  --diff-added: #81b88b;
+  --diff-removed: #e06c65;
+  --diff-added-background: color-mix(in srgb, var(--diff-added) 16%, transparent);
+  --diff-removed-background: color-mix(in srgb, var(--diff-removed) 18%, transparent);
+
+  --ok: #3fb950;
+  --warn: #d29922;
+  --bad: #f85149;
+  --info: #58a6ff;
+  --ok-bg: #122119;
+  --warn-bg: #241c0e;
+  --bad-bg: #2b1416;
+  --info-bg: #10203a;
+
+  /* waiting is a clean yellow here so it never reads as the (peach) brand colour */
+  --st-busy: #3fb950;
+  --st-waiting: #e3b341;
+  --st-done: #58a6ff;
+  --st-idle: #8b949e;
+  --st-dead: #f85149;
+  --st-tmux: #6e7681;
+  --st-busy-bg: #122119;
+  --st-waiting-bg: #2a2111;
+  --st-done-bg: #10203a;
+  --st-dead-bg: #2b1416;
+  --st-dormant: #8f9fe8;
+  --st-dormant-bg: #1a1d2e;
+
+  --claude: #e0a080;
+  --brand: #a371f7;
+  --brand-bg: #1e1830;
+
+  --term-bg: #070708;
+  --term-fg: #eeffff;
+  --term-cursor: #ffcb6b;
+
+  --chart-1: #a371f7;
+  --chart-2: #58a6ff;
+  --chart-3: #3fb950;
+  --chart-4: #d29922;
+  --chart-5: #bf3989;
+
+  /* Seamless matte Antigravity Onyx sidebar matching outer --app-canvas (#111114) */
+  --worktree-sidebar: #111114;
+  --worktree-sidebar-foreground: #e8e9ed;
+  --worktree-sidebar-accent: #1f1f24;
+  --worktree-sidebar-border: rgb(255 255 255 / 0.06);
+
+  --sidebar: #111114;
+  --sidebar-foreground: #e8e9ed;
+  --sidebar-primary: #f4f4f6;
+  --sidebar-primary-foreground: #09090b;
+  --sidebar-accent: #1f1f24;
+  --sidebar-accent-foreground: #f2f3f6;
+  --sidebar-border: rgb(255 255 255 / 0.06);
+  --sidebar-ring: #71717a;
+
+  --tab-bar: transparent;
+  --tab-active: #1f1f24;
+  --tab-contrast-mix: 8%;
+  --sidebar-resizer-hover: rgba(255, 255, 255, 0.22);
+
+  /* Legacy v2 aliases so zero components break */
+  --bg-canvas: var(--app-canvas);
+  --bg-rail: var(--worktree-sidebar);
+  --bg-elevated: var(--popover);
+  --bg-hover: var(--onyx-selected);
+  --bg-selected: var(--onyx-selected);
+  --border-strong: var(--pane-edge-focused);
+  --text: var(--foreground);
+  --text-muted: var(--muted-foreground);
+  --brand-soft: color-mix(in srgb, var(--claude) 16%, transparent);
+  --shadow-pop: 0 14px 38px rgba(0, 0, 0, 0.58);
+  --scrollbar-thumb: color-mix(in srgb, var(--muted-foreground) 24%, transparent);
+  --scrollbar-thumb-hover: color-mix(in srgb, var(--muted-foreground) 48%, transparent);
+}
+
+/* Re-evaluate color-mix chat tokens in both light and dark themes.
+   Anchored on --card so chat panes sit crisply on elevated floating cards above --app-canvas. */
+:root,
+.dark {
+  --chat-source-background: var(--card);
+  --chat-source-foreground: var(--foreground);
+  --chat-source-muted-foreground: var(--muted-foreground);
+  --chat-canvas: color-mix(
+    in srgb,
+    var(--chat-source-foreground) var(--chat-canvas-mix),
+    var(--chat-source-background)
+  );
+  --chat-pane: var(--chat-canvas);
+  --chat-sheet: color-mix(
+    in srgb,
+    var(--chat-source-foreground) var(--chat-sheet-mix),
+    var(--chat-canvas)
+  );
+  --chat-foreground: color-mix(
+    in srgb,
+    var(--chat-source-foreground) var(--chat-foreground-mix),
+    var(--chat-canvas)
+  );
+  --chat-foreground-strong: color-mix(
+    in srgb,
+    var(--chat-source-foreground) var(--chat-strong-mix),
+    var(--chat-canvas)
+  );
+  --chat-foreground-faint: color-mix(
+    in srgb,
+    var(--chat-source-muted-foreground) var(--chat-faint-mix),
+    var(--chat-canvas)
+  );
+  --chat-hint: color-mix(
+    in srgb,
+    var(--chat-foreground-faint) var(--chat-hint-mix),
+    var(--chat-canvas)
+  );
+  --chat-user-surface: color-mix(
+    in srgb,
+    var(--chat-source-foreground) var(--chat-user-mix),
+    var(--chat-canvas)
+  );
+  --chat-user-border: color-mix(
+    in srgb,
+    var(--chat-source-foreground) var(--chat-user-border-mix),
+    transparent
+  );
+  --chat-code-foreground: color-mix(
+    in srgb,
+    var(--chat-source-foreground) 85%,
+    var(--chat-canvas)
+  );
+  --chat-code-surface: color-mix(
+    in srgb,
+    var(--chat-source-foreground) var(--chat-code-mix),
+    var(--chat-code-base)
+  );
+  --chat-code-border: color-mix(
+    in srgb,
+    var(--chat-source-foreground) 7%,
+    transparent
+  );
+  --chat-inline-code-surface: color-mix(
+    in srgb,
+    var(--chat-source-foreground) var(--chat-inline-code-mix),
+    var(--chat-inline-code-base)
+  );
+  --chat-inline-code-border: color-mix(
+    in srgb,
+    var(--chat-source-foreground) var(--chat-inline-code-border-mix),
+    transparent
+  );
+  --chat-composer-surface: color-mix(
+    in srgb,
+    var(--chat-source-foreground) var(--chat-composer-mix),
+    var(--chat-composer-base)
+  );
+  --chat-composer-border: color-mix(
+    in srgb,
+    var(--chat-source-foreground) var(--chat-composer-border-mix),
+    transparent
+  );
+  --chat-focus-ring: color-mix(
+    in srgb,
+    var(--chat-source-foreground) 50%,
+    var(--chat-canvas)
+  );
+  --chat-warning: color-mix(
+    in srgb,
+    var(--status-warning) 70%,
+    var(--chat-source-foreground)
+  );
+  --chat-unread: color-mix(
+    in srgb,
+    var(--callout-note) 70%,
+    var(--chat-source-foreground)
+  );
+  --chat-diff-added: color-mix(
+    in srgb,
+    var(--diff-added) 70%,
+    var(--chat-source-foreground)
+  );
+  --chat-diff-removed: color-mix(
+    in srgb,
+    var(--diff-removed) 70%,
+    var(--chat-source-foreground)
+  );
 }
 
 @layer base {
-  *, *::before, *::after {
-    box-sizing: border-box;
-    border-color: var(--border);
+  * {
+    @apply border-border outline-ring/50;
   }
-
-  html, body, #root {
+  html,
+  body,
+  #root {
     margin: 0;
     padding: 0;
     width: 100%;
@@ -68,84 +558,162 @@ html.light {
     height: 100dvh;
     overflow: hidden;
     overscroll-behavior: none;
-    background-color: var(--bg-canvas);
-    color: var(--text);
-    font-family: var(--font-sans);
+  }
+  body {
+    @apply bg-background text-foreground;
+  }
+  html {
+    @apply font-sans;
+    font-size: 16px;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     text-rendering: optimizeLegibility;
   }
-
-  ::selection {
-    background: var(--brand-soft);
-    color: var(--text);
-  }
-
-  code, pre, kbd, .font-mono {
-    font-family: var(--font-mono);
-  }
-
-  button, input, select, textarea {
-    font: inherit;
-    color: inherit;
+  /* Quality floor: visible keyboard focus on native and custom interactive elements.
+     Living in @layer base with :where() (0 specificity) lets Tailwind focus utilities win. */
+  :where(button, a[href], summary, select, input[type="checkbox"], input[type="radio"], input[type="range"], [tabindex="0"], [role="button"], [role="option"], [role="tab"], [role="menuitem"], [role="separator"], [role="switch"]):focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
   }
 }
 
-/* Crisp scrollbars */
-* {
+/* ---- Text Shimmer Utilities ---- */
+@utility shimmer {
+  --_spread: var(--shimmer-spread, calc(3ch + 40px));
+  --_base: currentColor;
+  --_highlight: var(--shimmer-color, color-mix(in srgb, currentColor 22%, transparent));
+
+  background-image: var(
+    --shimmer-image,
+    linear-gradient(
+      calc(90deg + var(--shimmer-angle)),
+      var(--_base) calc(50% - var(--_spread)),
+      color-mix(in srgb, var(--_highlight), var(--_base) 50%) calc(50% - var(--_spread) * 0.5),
+      var(--_highlight) 50%,
+      color-mix(in srgb, var(--_highlight), var(--_base) 50%) calc(50% + var(--_spread) * 0.5),
+      var(--_base) calc(50% + var(--_spread))
+    )
+  );
+  background-repeat: no-repeat;
+  background-size: calc(200% + var(--_spread) * 2) 100%;
+  background-position: 0 0;
+  background-clip: text;
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: var(--shimmer-text-fill, transparent);
+  animation: tw-shimmer var(--shimmer-duration, 2s) var(--shimmer-timing, linear) infinite;
+
+  @variant dark {
+    --_highlight: var(--shimmer-color, #ffffff);
+  }
+
+  &:where([dir='rtl'], [dir='rtl'] *) {
+    animation-direction: reverse;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    animation: none;
+    background-image: none;
+    -webkit-text-fill-color: currentColor;
+  }
+}
+
+@utility shimmer-once {
+  animation-iteration-count: 1;
+}
+
+@utility shimmer-reverse {
+  animation-direction: reverse;
+}
+
+@utility shimmer-none {
+  --shimmer-image: none;
+  --shimmer-text-fill: currentColor;
+}
+
+@utility shimmer-duration-* {
+  --shimmer-duration: calc(--value(integer) * 1ms);
+}
+
+@utility shimmer-steps-* {
+  --shimmer-timing: steps(--value(integer));
+}
+
+@utility shimmer-spread-* {
+  --shimmer-spread: calc(var(--spacing) * --value(integer));
+  --shimmer-spread: --value([length], [percentage]);
+}
+
+@utility shimmer-angle-* {
+  --shimmer-angle: calc(--value(integer) * 1deg);
+}
+
+/* ---- Sleek 6px Scrollbar (T3-calibrated) ---- */
+.scrollbar-sleek {
   scrollbar-width: thin;
-  scrollbar-color: var(--scrollbar-thumb) transparent;
+  scrollbar-color: color-mix(in srgb, var(--muted-foreground, #737373) 28%, transparent) transparent;
 }
 
-*::-webkit-scrollbar {
+.scrollbar-sleek::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 
-*::-webkit-scrollbar-track {
+.scrollbar-sleek::-webkit-scrollbar-track {
   background: transparent;
 }
 
-*::-webkit-scrollbar-thumb {
-  background: var(--scrollbar-thumb);
-  border-radius: 999px;
+.scrollbar-sleek::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--muted-foreground, #737373) 24%, transparent);
+  border: 1px solid transparent;
+  border-radius: 9999px;
+  background-clip: padding-box;
+  min-height: 28px;
 }
 
-*::-webkit-scrollbar-thumb:hover {
-  background: var(--scrollbar-thumb-hover);
+.scrollbar-sleek::-webkit-scrollbar-thumb:hover {
+  background-color: color-mix(in srgb, var(--muted-foreground, #737373) 48%, transparent);
 }
 
-/* BrandMark diagonal pixel sweep */
-@keyframes termPixelWave {
-  0%, 100% {
-    opacity: 0.18;
-  }
-  50% {
-    opacity: 1;
-  }
+.scrollbar-sleek::-webkit-scrollbar-thumb:active {
+  background-color: color-mix(in srgb, var(--foreground, #171717) 38%, transparent);
 }
 
-/* Subtle live status pulse */
-@keyframes kore-blink {
-  0%, 100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.28;
-  }
+.scrollbar-sleek-parent:hover .scrollbar-sleek,
+.scrollbar-sleek:hover {
+  scrollbar-color: color-mix(in srgb, var(--muted-foreground, #737373) 45%, transparent) transparent;
 }
 
-.kore-blink {
-  animation: kore-blink 1.4s ease-in-out infinite;
+.no-scrollbar {
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
 }
 
-/* Mobile safe-area utilities */
+/* ---- T3-style Top Scroll Fade & Safe-Area Utilities ---- */
+.chat-scroll-fade {
+  -webkit-mask-image:
+    linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.25) 10px, rgba(0, 0, 0, 0.85) 20px, #000 28px),
+    linear-gradient(#000, #000),
+    linear-gradient(#000, #000);
+  -webkit-mask-position: top, bottom, right top;
+  -webkit-mask-repeat: no-repeat;
+  -webkit-mask-size: 100% 28px, 100% calc(100% - 28px), 8px 100%;
+  mask-image:
+    linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.25) 10px, rgba(0, 0, 0, 0.85) 20px, #000 28px),
+    linear-gradient(#000, #000),
+    linear-gradient(#000, #000);
+  mask-position: top, bottom, right top;
+  mask-repeat: no-repeat;
+  mask-size: 100% 28px, 100% calc(100% - 28px), 8px 100%;
+}
+
 .safe-top {
   padding-top: env(safe-area-inset-top, 0px);
 }
 
 .safe-bottom {
-  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom, 0px));
 }
 
 .safe-x {
@@ -157,15 +725,426 @@ html.light {
   padding-bottom: max(0.5rem, env(safe-area-inset-bottom, 0px));
 }
 
-/* Xterm integration */
+/* Bottom sheet enter animation for mobile drawers */
+@keyframes sheetSlideUp {
+  from { transform: translateY(100%); }
+  to { transform: translateY(0); }
+}
+
+.sheet-slide-up {
+  animation: sheetSlideUp 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Prevent iOS Safari automatic page zoom when focusing real form inputs (<16px triggers zoom),
+   while exempting xterm's invisible `.xterm-helper-textarea`. */
+@media (hover: none), (pointer: coarse) {
+  input:not([type='checkbox']):not([type='radio']),
+  textarea:not(.xterm-helper-textarea),
+  select {
+    font-size: max(16px, 1em) !important;
+  }
+}
+
+/* Bulletproof iOS Safari + Android Chrome mobile viewport lock & zero rubber-band bounce */
+html.kore-mobile-shell,
+html.kore-mobile-shell body {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+  -webkit-text-size-adjust: 100%;
+}
+
+/* Flush 0px gap between last terminal row and Mobile Terminal Dock */
+html.kore-mobile-shell .tw-host .xterm {
+  padding-bottom: 0 !important;
+}
+
+/* Safe-area utilities for floating mobile pills, headers, and bottom navs */
+.safe-top-offset {
+  top: calc(env(safe-area-inset-top, 0px) + 12px);
+}
+
+.safe-bottom-pad {
+  padding-bottom: max(8px, env(safe-area-inset-bottom, 0px));
+}
+
+[data-kb-open='1'] .safe-bottom-pad {
+  padding-bottom: 4px;
+}
+
+/* REX Liquid-Glass / Soft-Onyx mobile dock & floating pill surface */
+.kore-mobile-glass {
+  background: color-mix(in srgb, var(--card) 88%, transparent);
+  backdrop-filter: blur(18px) saturate(1.25);
+  -webkit-backdrop-filter: blur(18px) saturate(1.25);
+}
+
+.dark .kore-mobile-glass {
+  background: color-mix(in srgb, #121216 86%, transparent);
+}
+
+/* Subtle Copy Shine keyframe animation */
+@keyframes kore-copy-shine {
+  0% {
+    background-position: -140% 0;
+    opacity: 0.92;
+  }
+  100% {
+    background-position: 210% 0;
+    opacity: 0;
+  }
+}
+
+.kore-copy-shine {
+  pointer-events: none;
+  background: linear-gradient(
+    112deg,
+    transparent 24%,
+    rgba(255, 255, 255, 0.34) 50%,
+    transparent 76%
+  );
+  background-size: 220% 100%;
+  background-repeat: no-repeat;
+  animation: kore-copy-shine 520ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+[data-term-appearance='light'] .kore-copy-shine {
+  background: linear-gradient(
+    112deg,
+    transparent 24%,
+    rgba(17, 17, 19, 0.16) 50%,
+    transparent 76%
+  );
+}
+
+/* ---- Floating Pane Cards, Dividers & Drag-to-Split Overlay ---- */
+.pane-card {
+  border: 1px solid var(--pane-card-border);
+  border-radius: var(--radius-md);
+  transition: border-color 150ms ease, box-shadow 150ms ease, opacity 150ms ease;
+}
+
+.pane-card[data-active-pane]:not([data-single-pane]) {
+  border-color: var(--pane-card-border-active);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.05);
+}
+
+.dark .pane-card[data-active-pane]:not([data-single-pane]) {
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.35);
+}
+
+.pane-card[data-pane-zoomed] {
+  border-color: var(--pane-card-border-active);
+}
+
+.pane-divider {
+  z-index: 15;
+  background: transparent;
+}
+
+.pane-divider.is-vertical {
+  width: var(--pane-card-gap, 6px);
+  cursor: col-resize;
+}
+
+.pane-divider.is-horizontal {
+  height: var(--pane-card-gap, 6px);
+  cursor: row-resize;
+}
+
+.pane-divider::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+}
+
+.pane-divider.is-vertical::before {
+  left: calc(-1 * var(--divider-grab-reach, 7px) * 0.5);
+  right: calc(-1 * var(--divider-grab-reach, 7px) * 0.5);
+}
+
+.pane-divider.is-horizontal::before {
+  top: calc(-1 * var(--divider-grab-reach, 7px) * 0.5);
+  bottom: calc(-1 * var(--divider-grab-reach, 7px) * 0.5);
+}
+
+.pane-divider__pill {
+  position: absolute;
+  border-radius: 9999px;
+  background: transparent;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 140ms ease 120ms, background-color 140ms ease 120ms, transform 140ms ease 120ms;
+}
+
+.pane-divider.is-vertical > .pane-divider__pill {
+  top: 50%;
+  left: 50%;
+  width: 3px;
+  height: min(44px, 38%);
+  transform: translate(-50%, -50%) scaleY(0.8);
+}
+
+.pane-divider.is-horizontal > .pane-divider__pill {
+  top: 50%;
+  left: 50%;
+  height: 3px;
+  width: min(44px, 38%);
+  transform: translate(-50%, -50%) scaleX(0.8);
+}
+
+.pane-divider:hover > .pane-divider__pill,
+.pane-divider[data-on] > .pane-divider__pill {
+  opacity: 1;
+  background: var(--split-divider-hover);
+  transform: translate(-50%, -50%) scale(1);
+}
+
+.pane-divider[data-on] > .pane-divider__pill {
+  background: var(--brand);
+  transition-delay: 0ms;
+}
+
+.tab-drop-overlay {
+  position: absolute;
+  z-index: 45;
+  background: rgba(59, 130, 246, 0.16);
+  border: 2px solid rgba(59, 130, 246, 0.58);
+  border-radius: var(--radius-md);
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition:
+    top 100ms cubic-bezier(0.2, 0, 0, 1),
+    left 100ms cubic-bezier(0.2, 0, 0, 1),
+    width 100ms cubic-bezier(0.2, 0, 0, 1),
+    height 100ms cubic-bezier(0.2, 0, 0, 1),
+    opacity 120ms ease;
+}
+
+.dark .tab-drop-overlay {
+  background: rgba(59, 130, 246, 0.2);
+  border-color: rgba(96, 165, 250, 0.65);
+}
+
+.tab-drop-overlay__label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: #ffffff;
+  background: rgba(37, 99, 235, 0.92);
+  box-shadow: 0 2px 10px rgb(0 0 0 / 0.18);
+  padding: 3px 10px;
+  border-radius: 9999px;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+/* ---- Kore Status Animations & View Transitions ---- */
+/* busy status dot: one breathing ring (transform/opacity only — compositor cheap).
+   Self-contained: .kore-pulse ALWAYS establishes its own containing block so ::after
+   can never escape to an ancestor container. */
+@keyframes kore-pulse {
+  0% { transform: scale(1); opacity: 0.7; }
+  100% { transform: scale(2.4); opacity: 0; }
+}
+.kore-pulse {
+  position: relative;
+}
+.kore-pulse::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  border: 1.5px solid currentColor;
+  pointer-events: none;
+  animation: kore-pulse 1.6s ease-out infinite;
+}
+/* needs-you: urgent on/off flash (急闪) on the dot itself */
+@keyframes kore-blink {
+  0%, 44% { opacity: 1; }
+  50%, 94% { opacity: 0.2; }
+  100% { opacity: 1; }
+}
+.kore-blink {
+  animation: kore-blink 0.85s steps(1, end) infinite;
+}
+
+/* terminal "Connecting…" overlay: fade in after a 0.3s delay (set in the utility class), so a
+   fast local connect that readies within 300ms never flashes the mark. */
+@keyframes termLoadIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+/* brand-mark loader: each sub-pixel breathes, offset by its diagonal position, so a wave of
+   light sweeps across the mark and loops. */
+@keyframes termPixelWave {
+  0%, 100% { opacity: 0.16; }
+  50% { opacity: 1; }
+}
+/* view switch: the multi-window stage eases in (fade + slight rise) when it overlays the overview. */
+@keyframes viewIn {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+/* Honor reduced-motion preference globally. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+  .kore-pulse::after, .kore-blink { animation: none !important; }
+  .shimmer {
+    animation: none !important;
+    background-image: none !important;
+    -webkit-text-fill-color: currentColor !important;
+  }
+}
+
+/* ---- Shell Rail, Tab-Bar, Onyx Inset Cards & Composer Surface ---- */
+/* Antigravity inset rounded session container: crisp inner hairline overlay via ::after so
+   terminal canvases and scrolled content never bleed over the rounded rim.
+   Kore Soft Onyx Invariant: unfocused panes ALWAYS stay 100% full brightness (never dimmed);
+   active focus cue uses a uniform 1px currentColor gliding frame. */
+.agy-inset-card {
+  position: relative;
+  opacity: 1;
+}
+.agy-inset-card::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 25;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--pane-edge);
+  pointer-events: none;
+  transition: box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1), border-color 180ms ease;
+}
+.agy-inset-card[data-focused='true']::after {
+  box-shadow: inset 0 0 0 1px var(--focus-ring-light-surface);
+}
+.dark .agy-inset-card[data-focused='true']::after {
+  box-shadow: inset 0 0 0 1px var(--focus-ring-dark-surface);
+}
+/* High-contrast focus frame when a dark terminal sits in Light Mode (or light terminal in Dark Mode) */
+.agy-inset-card[data-surface-tone='dark'][data-focused='true']::after {
+  box-shadow:
+    inset 0 0 0 1.5px var(--focus-ring-dark-surface),
+    0 0 0 1px rgba(17, 17, 19, 0.22);
+}
+.dark .agy-inset-card[data-surface-tone='light'][data-focused='true']::after {
+  box-shadow:
+    inset 0 0 0 1.5px var(--focus-ring-light-surface),
+    0 0 0 1px rgba(255, 255, 255, 0.26);
+}
+
+/* ProgramIcon adaptive Light/Dark contrast tokens (100% >= 4.5:1 on both #f3f4f6 and #111114) */
+.kore-prog-icon {
+  color: var(--prog-ink-light);
+  background-color: var(--prog-bg-light);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--prog-ink-light) 26%, transparent);
+}
+.dark .kore-prog-icon {
+  color: var(--prog-ink-dark);
+  background-color: var(--prog-bg-dark);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--prog-ink-dark) 28%, transparent);
+}
+/* Dark-mode contrast fix when fillIncludeHeader paints a light programBg onto the pane header */
+.dark [data-program-tone='light'] .kore-prog-icon,
+[data-program-tone='light'] .kore-prog-icon {
+  color: var(--prog-ink-light);
+  background-color: var(--prog-bg-light);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--prog-ink-light) 26%, transparent);
+}
+
+/* Comfortable (10px card, 8px gap) vs Compact density mode (4px radius, 4px gap, tighter chrome) */
+[data-density='comfortable'] .agy-inset-card {
+  border-radius: 10px;
+}
+[data-density='compact'] {
+  --pane-card-gap: 4px;
+}
+[data-density='compact'] .agy-inset-card {
+  border-radius: 4px;
+}
+@media (min-width: 768px) {
+  [data-density='compact'] [data-pane-header]:not([data-mobile-header]) {
+    height: 30px;
+  }
+}
+[data-density='compact'] [data-workspace-row] {
+  min-height: 30px;
+  padding-top: 3px;
+  padding-bottom: 3px;
+}
+
+/* GPU fallback: disable expensive backdrop-blur layers when WebGL2 is unavailable or context is lost */
+.kore-no-backdrop-blur *,
+.kore-no-backdrop-blur *::before,
+.kore-no-backdrop-blur *::after,
+[data-kore-gpu-fallback='1'] *,
+[data-kore-gpu-fallback='1'] *::before,
+[data-kore-gpu-fallback='1'] *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* Selection Copy Sheen sweep animation */
+@keyframes kore-copy-sheen {
+  0% {
+    background-position: -150% 0;
+    opacity: 0.9;
+  }
+  100% {
+    background-position: 200% 0;
+    opacity: 0;
+  }
+}
+.kore-copy-sheen {
+  pointer-events: none;
+  background: linear-gradient(
+    110deg,
+    transparent 20%,
+    rgba(255, 255, 255, 0.28) 50%,
+    transparent 80%
+  );
+  background-size: 200% 100%;
+  background-repeat: no-repeat;
+  animation: kore-copy-sheen 480ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+[data-term-appearance='light'] .kore-copy-sheen {
+  background: linear-gradient(
+    110deg,
+    transparent 20%,
+    rgba(17, 17, 19, 0.16) 50%,
+    transparent 80%
+  );
+  background-size: 200% 100%;
+  background-repeat: no-repeat;
+}
+
+/* Override @xterm/xterm/css/xterm.css default `.xterm .xterm-viewport { background-color: #000 }`
+   so WebGL2 padding around `.xterm-screen` seamlessly matches `--term-bg` (Light/Dark)
+   with zero pitch-black outer bezel in Light Mode. */
+.tw-host .xterm,
+.tw-host .xterm .xterm-viewport,
+.xterm .xterm-viewport {
+  background-color: var(--term-bg) !important;
+}
+
 .xterm {
   height: 100%;
   width: 100%;
-  padding: 2px 0 0 2px;
 }
 
 .xterm .xterm-viewport {
-  background-color: transparent !important;
   overscroll-behavior: contain;
 }
 
@@ -173,26 +1152,179 @@ html.light {
   opacity: 0 !important;
 }
 
+.xterm .xterm-viewport {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--muted-foreground, #737373) 26%, transparent) transparent;
+}
+.xterm .xterm-viewport::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.xterm .xterm-viewport::-webkit-scrollbar-track {
+  background: transparent;
+}
+.xterm .xterm-viewport::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--muted-foreground, #737373) 24%, transparent);
+  border: 1px solid transparent;
+  border-radius: 9999px;
+  background-clip: padding-box;
+  min-height: 28px;
+}
+.xterm .xterm-viewport::-webkit-scrollbar-thumb:hover {
+  background-color: color-mix(in srgb, var(--muted-foreground, #737373) 48%, transparent);
+}
+.xterm .xterm-viewport::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
 .xterm:focus,
 .xterm-screen:focus {
   outline: none;
 }
 
-/* Split gutter hover indicator */
-.kore-split-gutter {
-  position: relative;
-  flex-shrink: 0;
-  background: var(--border);
-  transition: background-color 120ms ease;
+/* Activity Mode blocked/error bounce & long-message marquee */
+@keyframes kore-activity-bounce {
+  0%, 100% { transform: translateY(0); }
+  40% { transform: translateY(-2.5px); }
+  70% { transform: translateY(0.5px); }
+}
+.kore-activity-bounce {
+  animation: kore-activity-bounce 1.2s ease-in-out infinite;
 }
 
-.kore-split-gutter:hover,
-.kore-split-gutter[data-dragging="true"] {
-  background: var(--brand);
+@keyframes kore-marquee {
+  0%, 15% { transform: translateX(0); }
+  85%, 100% { transform: translateX(-35%); }
+}
+.kore-marquee-wrap {
+  overflow: hidden;
+  white-space: nowrap;
+}
+.kore-marquee-text {
+  animation: kore-marquee 7s linear infinite alternate;
+}
+
+/* Mobile top-center toast override: keeps toasts completely clear of MobileKeyDock & safe areas */
+html.kore-mobile-shell [data-sonner-toaster],
+html.kore-mobile-shell[data-toast-anchor] [data-sonner-toaster] {
+  top: calc(env(safe-area-inset-top, 0px) + 56px) !important;
+  bottom: auto !important;
+  left: 50% !important;
+  right: auto !important;
+  width: min(356px, calc(100vw - 24px)) !important;
+  transform: translateX(-50%) !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .kore-blink {
-    animation: none;
+  .kore-activity-bounce,
+  .kore-marquee-text,
+  .kore-copy-sheen,
+  .kore-copy-shine {
+    animation: none !important;
+    transform: none !important;
   }
+}
+
+/* Antigravity Onyx segmented control (对话 | 终端) */
+.agy-onyx-well {
+  background-color: var(--onyx-well);
+  border: 1px solid rgba(10, 10, 12, 0.06);
+  box-shadow: inset 0 1px 2px rgba(10, 10, 12, 0.025);
+}
+.dark .agy-onyx-well {
+  background-color: var(--onyx-well);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.28);
+}
+.agy-onyx-key {
+  background-color: var(--onyx-key);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 0 0 0.5px rgba(10, 10, 12, 0.07),
+    0 1px 2px rgba(10, 10, 12, 0.05);
+}
+.dark .agy-onyx-key {
+  background-color: var(--onyx-key);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.11),
+    0 0 0 0.5px rgba(0, 0, 0, 0.65),
+    0 1px 2px rgba(0, 0, 0, 0.28);
+}
+
+/* Antigravity Onyx double-bevel floating composer frame */
+.agy-composer-frame {
+  border-radius: 21px;
+  padding: 1px;
+  background-color: #f4f5f7;
+  box-shadow:
+    0 0 0 3px var(--card),
+    0 0 0 4px rgba(10, 10, 12, 0.06),
+    0 12px 28px -10px rgba(10, 10, 12, 0.06),
+    0 2px 6px -1px rgba(10, 10, 12, 0.03);
+  transition: box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.dark .agy-composer-frame {
+  background-color: #0d0d11;
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.275),
+    0 0 0 3px var(--card),
+    0 0 0 4px rgba(255, 255, 255, 0.065),
+    0 18px 40px -12px rgba(0, 0, 0, 0.45),
+    0 2px 8px -2px rgba(0, 0, 0, 0.28);
+}
+.agy-composer-frame:focus-within {
+  box-shadow:
+    0 0 0 3px var(--card),
+    0 0 0 4px rgba(10, 10, 12, 0.13),
+    0 14px 32px -10px rgba(10, 10, 12, 0.09);
+}
+.dark .agy-composer-frame:focus-within {
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.275),
+    0 0 0 3px var(--card),
+    0 0 0 4px rgba(255, 255, 255, 0.12),
+    0 18px 44px -10px rgba(0, 0, 0, 0.62);
+}
+.agy-composer-card {
+  border-radius: 20px;
+  background-color: #ffffff;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 0 0 1px rgba(10, 10, 12, 0.06);
+}
+.dark .agy-composer-card {
+  background-color: #15151a;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 0 0 1px rgba(255, 255, 255, 0.075),
+    0 3px 10px -2px rgba(0, 0, 0, 0.28);
+}
+
+.shell-sidebar-resizer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 5px;
+  cursor: col-resize;
+  z-index: 20;
+  background: transparent;
+}
+
+.shell-sidebar-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 1.5px;
+  border-radius: 9999px;
+  background: transparent;
+  transition: background-color 140ms ease;
+}
+
+.shell-sidebar-resizer:hover::after,
+.shell-sidebar-resizer[data-dragging='true']::after {
+  background: var(--sidebar-resizer-hover);
 }

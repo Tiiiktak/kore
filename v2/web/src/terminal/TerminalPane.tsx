@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type DragEvent } from 'react';
-import { AlertCircle, Check, Copy, Loader2, Play, Upload, WifiOff } from 'lucide-react';
+import { AlertCircle, Check, Copy, Loader2, Moon, Play, Upload, WifiOff } from 'lucide-react';
 import { toast } from 'sonner';
 import type { SessionBlock } from '@/core/types';
 import { uploadFileToSession, wakeBlock } from '@/core/api';
 import { appStore, useAppStore } from '@/core/store';
 import { BrandMark } from '@/components/icons/BrandMark';
 import { TerminalEngine, type StickyModifiers } from './engine';
+import { syncTermCssVars } from './theme';
 import { MobileKeyDock } from './MobileKeyDock';
 import { SearchOverlay } from './SearchOverlay';
 
@@ -30,6 +31,7 @@ export function TerminalPane({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef(0);
 
+  const [ready, setReady] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [caseSensitive, setCaseSensitive] = useState(false);
@@ -48,6 +50,10 @@ export function TerminalPane({
 
   const isDormant = Boolean(session?.dormant || session?.state === 'dormant' || runtimeDormant);
   const effectiveCwd = cwd || session?.live_cwd || session?.cwd;
+
+  useEffect(() => {
+    syncTermCssVars(prefs.theme);
+  }, [prefs.theme]);
 
   useEffect(() => {
     if (session && !session.dormant && session.state !== 'dormant') setRuntimeDormant(false);
@@ -89,6 +95,7 @@ export function TerminalPane({
   useEffect(() => {
     const el = hostRef.current;
     if (!el) return;
+    setReady(false);
     setTermError(null);
     setHasSelection(false);
     const engine = new TerminalEngine({
@@ -98,17 +105,22 @@ export function TerminalPane({
         onOpenSearch: openSearch,
         onSelectionChange: (has) => { setHasSelection(has); if (!has) setCopiedSel(false); },
         onSearchResults: (idx, count) => { setMatchIdx(idx); setMatchCount(count); },
-        onError: (err) => setTermError(err),
+        onError: (err) => {
+          setTermError(err);
+          if (err === null) setReady(true);
+        },
         onModifiersConsumed: () => setModifiers({ ctrl: false, alt: false }),
         onEvent: (ev) => {
           if (ev.type === 'session_dormant') setRuntimeDormant(true);
-          if (ev.type === 'session_woken') { setRuntimeDormant(false); setTermError(null); }
+          if (ev.type === 'session_woken') { setRuntimeDormant(false); setTermError(null); setReady(true); }
         },
       },
     });
     engineRef.current = engine;
+    const writeDisp = engine.term.onWriteParsed(() => setReady(true));
     engine.mount(el);
     return () => {
+      writeDisp.dispose();
       engine.dispose();
       if (engineRef.current === engine) engineRef.current = null;
     };
@@ -247,46 +259,73 @@ export function TerminalPane({
 
   return (
     <div
-      className="relative flex flex-col w-full h-full min-h-0 overflow-hidden bg-[var(--bg-canvas)] select-none"
+      className="relative flex size-full min-h-0 flex-col overflow-hidden bg-[var(--term-bg)] select-none"
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
       onPasteCapture={handlePasteCapture}
     >
-      <div className="relative flex-1 min-h-0 w-full overflow-hidden">
+      <div className="relative min-h-0 flex-1 w-full overflow-hidden">
+        {/* Main xterm host (exact padding & full-brightness Soft Onyx invariant) */}
         <div
           ref={hostRef}
-          className={`w-full h-full px-1.5 py-1 ${mobile && !prefs.mobileReflow ? 'overflow-x-auto' : 'overflow-hidden'}`}
+          data-ready={ready ? 'true' : 'false'}
+          className={
+            'tw-host absolute inset-0 ' +
+            (mobile && !prefs.mobileReflow ? 'overflow-x-auto overflow-y-hidden ' : 'overflow-hidden ') +
+            "[&:not([data-ready='true'])_.xterm-cursor-layer]:opacity-0 [&_.xterm]:!bg-transparent [&_.xterm-viewport]:!bg-transparent " +
+            (mobile ? '[&_.xterm]:px-1 [&_.xterm]:pt-0.5' : '[&_.xterm]:px-2.5 [&_.xterm]:pt-1.5')
+          }
         />
+
+        {/* Subtle BrandMark Connecting overlay (delayed 300ms via termLoadIn so fast local connects never flash) */}
+        {!ready && !isDormant && !termError && (
+          <div
+            aria-hidden
+            className="pointer-events-none absolute inset-0 z-[1] flex flex-col items-center justify-center gap-4 [animation:termLoadIn_.2s_ease_.3s_both]"
+            style={{ transform: 'translateY(-5%)' }}
+          >
+            <BrandMark
+              animate="loop"
+              className="size-11 text-[var(--claude)] select-none"
+              style={{
+                filter: 'drop-shadow(0 0 7px color-mix(in oklch, var(--claude) 60%, transparent))',
+              }}
+            />
+            <div className="text-muted-foreground text-[10px] font-medium tracking-[0.3em] uppercase">
+              Connecting…
+            </div>
+          </div>
+        )}
 
         {(connPill || termError || uploading) && (
           <div className="pointer-events-none absolute top-2 left-2.5 z-20 flex flex-wrap items-center gap-1.5">
             {connPill && (
               <div
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border backdrop-blur-md shadow-sm ${
+                className={`bg-popover/95 inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium shadow-sm backdrop-blur-md ${
                   connPill.tone === 'bad'
-                    ? 'bg-[var(--bg-elevated)]/90 border-[var(--bad)]/40 text-[var(--bad)]'
-                    : 'bg-[var(--bg-elevated)]/90 border-[var(--warn)]/40 text-[var(--warn)]'
+                    ? 'border-bad/40 text-bad'
+                    : 'border-warn/40 text-warn'
                 }`}
               >
                 {connPill.tone === 'bad' ? (
-                  <WifiOff className="w-3 h-3" />
+                  <WifiOff className="size-3" />
                 ) : (
-                  <span className="w-1.5 h-1.5 rounded-full bg-[var(--warn)] animate-pulse" />
+                  <span className="bg-warn size-1.5 animate-pulse rounded-full" />
                 )}
                 <span>{connPill.text}</span>
               </div>
             )}
             {uploading && (
-              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border border-[var(--brand)]/40 bg-[var(--bg-elevated)]/90 text-[var(--brand)] backdrop-blur-md shadow-sm">
-                <Loader2 className="w-3 h-3 animate-spin" />
+              <div className="border-border/80 bg-popover/95 text-popover-foreground dark:border-white/[0.12] inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11.5px] shadow-lg backdrop-blur-md">
+                <Loader2 className="size-3.5 animate-spin text-sky-500 dark:text-sky-400" />
                 <span>上传文件中…</span>
               </div>
             )}
             {termError && !connPill && (
-              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border border-[var(--bad)]/40 bg-[var(--bg-elevated)]/90 text-[var(--bad)] backdrop-blur-md shadow-sm max-w-[320px] truncate">
-                <AlertCircle className="w-3 h-3 shrink-0" />
+              <div className="border-bad/40 bg-popover/95 text-bad inline-flex max-w-[320px] items-center gap-1.5 truncate rounded-full border px-2.5 py-1 text-[11px] font-medium shadow-sm backdrop-blur-md">
+                <AlertCircle className="size-3 shrink-0" />
                 <span className="truncate">{termError}</span>
               </div>
             )}
@@ -311,43 +350,72 @@ export function TerminalPane({
         )}
 
         {hasSelection && !isDormant && (
-          <button
-            type="button"
-            onPointerDown={(e) => e.preventDefault()}
-            onClick={() => void handleCopySelection()}
-            className="absolute bottom-3 right-3 z-20 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] font-medium border border-[var(--border)] bg-[var(--bg-elevated)]/95 text-[var(--text)] shadow-md hover:border-[var(--brand)]/60 hover:text-[var(--brand)] transition-colors backdrop-blur-md"
-          >
-            {copiedSel ? <Check className="w-3.5 h-3.5 text-[var(--ok)]" /> : <Copy className="w-3.5 h-3.5" />}
-            <span>{copiedSel ? '已复制' : '复制选中'}</span>
-          </button>
+          <div className="border-border/80 bg-popover/95 text-popover-foreground dark:border-white/[0.12] absolute right-3 bottom-3 z-20 flex items-center gap-1 rounded-full border p-1 text-[11.5px] shadow-lg backdrop-blur-md">
+            <button
+              type="button"
+              onPointerDown={(e) => e.preventDefault()}
+              onClick={() => void handleCopySelection()}
+              className="bg-foreground/10 text-foreground hover:bg-foreground/16 inline-flex min-h-[28px] items-center gap-1.5 rounded-full px-2.5 font-medium transition-colors touch:min-h-[36px]"
+            >
+              {copiedSel ? <Check className="text-ok size-3.5" /> : <Copy className="size-3.5" />}
+              <span>{copiedSel ? '已复制' : '复制选区'}</span>
+            </button>
+          </div>
         )}
 
         {dragging && (
-          <div className="pointer-events-none absolute inset-2 z-30 rounded-xl border-2 border-dashed border-[var(--brand)] bg-[var(--bg-canvas)]/85 backdrop-blur-sm flex flex-col items-center justify-center gap-2 text-[var(--text)]">
-            <Upload className="w-7 h-7 text-[var(--brand)]" />
-            <div className="text-[13px] font-medium">松开上传文件并注入转义路径</div>
-            <div className="text-[11px] text-[var(--text-muted)]">{effectiveCwd || name}</div>
+          <div className="pointer-events-none absolute inset-2 z-30 flex flex-col items-center justify-center gap-2 rounded-[12px] border-2 border-dashed border-sky-500/70 bg-sky-500/15 text-sky-950 backdrop-blur-[2px] dark:bg-sky-950/40 dark:text-sky-100">
+            <Upload className="size-7 text-sky-600 dark:text-sky-300" />
+            <div className="text-[13px] font-medium">松开上传文件并插入转义路径</div>
+            {effectiveCwd && (
+              <div className="max-w-[80%] truncate font-mono text-[11px] text-sky-800/80 dark:text-sky-200/80">
+                {effectiveCwd}
+              </div>
+            )}
           </div>
         )}
 
         {isDormant && (
-          <div className="absolute inset-0 z-25 bg-[var(--bg-canvas)]/82 backdrop-blur-sm flex flex-col items-center justify-center gap-3 p-6 text-center">
-            <BrandMark animate={waking ? 'loop' : 'hover'} className="w-9 h-9" />
-            <div className="space-y-1">
-              <div className="text-[14px] font-semibold text-[var(--text)]">会话已休眠</div>
-              <div className="text-[12px] text-[var(--text-muted)] max-w-[260px]">
-                点击唤醒或按任意键立即恢复终端进程与历史上下文
-              </div>
-            </div>
-            <button
-              type="button"
-              disabled={waking}
-              onClick={() => void handleWake()}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-[13px] font-medium bg-[var(--brand)] text-white hover:opacity-90 active:scale-[0.98] disabled:opacity-60 transition cursor-pointer shadow-sm"
+          <div className="pointer-events-none absolute inset-x-0 bottom-3 z-[25] flex justify-center px-3">
+            <div
+              role="status"
+              aria-live="polite"
+              className="border-border/80 bg-popover/95 text-popover-foreground dark:border-white/[0.12] pointer-events-auto flex max-w-full items-center gap-2 rounded-full border py-1 pr-1 pl-2.5 text-[11.5px] shadow-xl backdrop-blur-md"
             >
-              {waking ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5 fill-current" />}
-              <span>{waking ? '正在唤醒…' : '唤醒会话'}</span>
-            </button>
+              <span className="text-st-dormant bg-st-dormant-bg inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold">
+                <Moon className="size-3 shrink-0" aria-hidden />
+                <span>已休眠</span>
+              </span>
+              <span className="text-muted-foreground hidden shrink-0 sm:inline">历史已保留</span>
+              {effectiveCwd && (
+                <>
+                  <span aria-hidden className="bg-border/80 hidden h-3.5 w-px shrink-0 sm:inline-block" />
+                  <span className="text-foreground/85 hidden min-w-0 truncate font-mono text-[11px] md:inline">
+                    {effectiveCwd}
+                  </span>
+                </>
+              )}
+              <button
+                type="button"
+                disabled={waking}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleWake();
+                }}
+                onMouseDown={(e) => e.preventDefault()}
+                className="bg-st-dormant text-background inline-flex min-h-[26px] shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium transition-opacity hover:opacity-90 disabled:opacity-70 touch:min-h-[34px]"
+              >
+                {waking ? (
+                  <Loader2 className="size-3 shrink-0 animate-spin" aria-hidden />
+                ) : (
+                  <Play className="size-3 shrink-0 fill-current" aria-hidden />
+                )}
+                <span className="sm:hidden">{waking ? '正在唤醒…' : '点击唤醒'}</span>
+                <span className="hidden sm:inline">
+                  {waking ? '正在唤醒…' : '按任意键或点击唤醒'}
+                </span>
+              </button>
+            </div>
           </div>
         )}
       </div>

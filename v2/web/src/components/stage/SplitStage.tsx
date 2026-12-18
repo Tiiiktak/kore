@@ -1,19 +1,32 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Plus } from 'lucide-react'
 import { appStore, useAppStore } from '@/core/store'
-import type { PaneTab, SessionBlock, UiSplitNode, Workspace } from '@/core/types'
-import { BrandMark } from '@/components/icons/BrandMark'
+import type { ActivityRecord, PaneTab, SessionBlock, UiSplitNode, Workspace } from '@/core/types'
+import { cn, collectPaneIds } from '@/core/utils'
+import { basenameOf, humanSessionTitle } from '@/components/shell/helpers'
 import { PaneLeaf } from '@/components/stage/PaneLeaf'
+import { SplitPaneLanding } from '@/components/stage/SplitPaneLanding'
 
 const MAX_MOUNTED_WORKSPACES = 6
 
+function findTopLeftPaneId(node: UiSplitNode): string {
+  return node.type === 'pane' ? node.paneId : findTopLeftPaneId(node.a)
+}
+
 export function SplitStage({
   mobile,
+  sidebarOpen,
+  mobileHasAlert = null,
+  onOpenMobileMenu,
+  onOpenSettings,
   onOpenShare,
   renderFiles,
   renderBrowser,
 }: {
   mobile: boolean
+  sidebarOpen: boolean
+  mobileHasAlert?: 'waiting' | 'done' | null
+  onOpenMobileMenu?: () => void
+  onOpenSettings?: () => void
   onOpenShare: (s: SessionBlock) => void
   renderFiles: (tab: Extract<PaneTab, { kind: 'files' }>) => React.ReactNode
   renderBrowser: (tab: Extract<PaneTab, { kind: 'browser' }>) => React.ReactNode
@@ -39,13 +52,17 @@ export function SplitStage({
     return map
   }, [snap.roster?.sessions])
 
-  const nodes = snap.roster?.nodes ?? []
-  const multiHost = nodes.length > 1
-  const unreachable = useMemo(
-    () => new Set(snap.roster?.unreachable_nodes ?? []),
-    [snap.roster?.unreachable_nodes],
-  )
+  const activityMap = useMemo(() => {
+    const map = new Map<string, ActivityRecord>()
+    for (const a of snap.activities) {
+      const k = a.session_key || `${a.node_ip}/${a.name}`
+      const prev = map.get(k)
+      if (!prev || a.updated_at > prev.updated_at) map.set(k, a)
+    }
+    return map
+  }, [snap.activities])
 
+  const multiHost = (snap.roster?.nodes ?? []).length > 1
   const activeWs = snap.workspaces.find((w) => w.id === snap.activeWorkspaceId)
   const hasActivePanes = Boolean(activeWs && Object.keys(activeWs.panes).length > 0)
 
@@ -59,99 +76,136 @@ export function SplitStage({
   const bumpReload = (paneId: string) =>
     setReloadKeys((m) => ({ ...m, [paneId]: (m[paneId] ?? 0) + 1 }))
 
-  return (
-    <main className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-[var(--bg-canvas)]">
-      {!hasActivePanes && (
-        <div className="relative z-10 flex flex-1 items-center justify-center p-6">
-          <div className="w-full max-w-[440px] rounded-2xl border border-[var(--border)] bg-[var(--bg-elevated)]/90 p-6 text-center shadow-xl">
-            <div className="mx-auto mb-3 flex size-12 items-center justify-center rounded-2xl border border-[var(--border)] bg-[var(--bg-canvas)]">
-              <BrandMark animate="hover" className="size-6" />
-            </div>
-            <h1 className="text-[16px] font-semibold tracking-tight text-[var(--text)]">Kore Workbench</h1>
-            <p className="mt-1 text-[12px] text-[var(--text-muted)]">
-              多主机实时终端与 Agent 工作台 · 0ms 切换、原生分屏
-            </p>
+  if (mobile) {
+    const paneIds = activeWs ? collectPaneIds(activeWs.root).filter((id) => Boolean(activeWs.panes[id])) : []
+    const activePaneId =
+      activeWs && activeWs.panes[activeWs.focusedPaneId] ? activeWs.focusedPaneId : paneIds[0]
+    const activeTab = activeWs && activePaneId ? activeWs.panes[activePaneId] : null
 
-            <div className="mt-5 flex justify-center">
-              <button
-                type="button"
-                onClick={() =>
-                  void appStore.launchTerminal({
-                    node_ip: snap.prefs.defaultNodeIp || undefined,
-                    cwd: snap.prefs.defaultCwd || '~',
-                  })
+    return (
+      <div className="bg-[var(--app-canvas)] absolute inset-0 flex flex-col overflow-hidden">
+        {!hasActivePanes || !activeTab ? (
+          <SplitPaneLanding mobile onOpenMobileMenu={onOpenMobileMenu} reserveLeftSpacer={false} />
+        ) : (
+          <>
+            <div className="relative flex min-h-0 flex-1 overflow-hidden">
+              <PaneLeaf
+                tab={activeTab}
+                focused
+                visible={snap.mainView === 'workspace'}
+                zoomed={false}
+                otherZoomed={false}
+                paneCount={1}
+                mobile
+                mobileHasAlert={mobileHasAlert}
+                multiHost={multiHost}
+                session={
+                  activeTab.kind === 'terminal'
+                    ? sessionMap.get(`${activeTab.node_ip}/${activeTab.name}`) ?? null
+                    : null
                 }
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--brand)] px-4 py-2 text-[12.5px] font-medium text-white shadow-sm transition hover:brightness-110 active:scale-95"
-              >
-                <Plus className="size-4" />
-                <span>新建终端</span>
-              </button>
+                activity={
+                  activeTab.kind === 'terminal'
+                    ? activityMap.get(`${activeTab.node_ip}/${activeTab.name}`)
+                    : undefined
+                }
+                reloadKey={reloadKeys[activeTab.id] ?? 0}
+                onReload={() => bumpReload(activeTab.id)}
+                onOpenMobileMenu={onOpenMobileMenu}
+                onOpenSettings={onOpenSettings}
+                onOpenShare={onOpenShare}
+                renderFiles={renderFiles}
+                renderBrowser={renderBrowser}
+              />
             </div>
 
-            {nodes.length > 0 && (
-              <div className="mt-5 border-t border-[var(--border)] pt-4">
-                <div className="mb-2 text-[11px] font-medium text-[var(--text-muted)]">在指定机器快速启动</div>
-                <div className="flex flex-wrap justify-center gap-1.5">
-                  {nodes.map((n) => (
+            {paneIds.length > 1 && activeWs && (
+              <div className="kore-mobile-glass border-border/70 safe-bottom flex min-h-[44px] shrink-0 items-center gap-1.5 overflow-x-auto border-t px-2 pt-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden dark:border-white/[0.08]">
+                {paneIds.map((pid, idx) => {
+                  const t = activeWs.panes[pid]
+                  if (!t) return null
+                  const s = t.kind === 'terminal' ? sessionMap.get(`${t.node_ip}/${t.name}`) : null
+                  const label =
+                    t.kind === 'terminal'
+                      ? s
+                        ? humanSessionTitle(s, appStore.sessionTitle(s))
+                        : t.label || t.name
+                      : t.kind === 'files'
+                        ? basenameOf(t.path)
+                        : t.kind === 'browser'
+                          ? t.url || '浏览器'
+                          : `面板 ${idx + 1}`
+                  return (
                     <button
-                      key={n.node_ip}
+                      key={pid}
                       type="button"
-                      onClick={() =>
-                        void appStore.launchTerminal({
-                          node_ip: n.node_ip,
-                          cwd: snap.prefs.defaultCwd || '~',
-                        })
-                      }
-                      className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11px] font-medium text-[var(--text)] transition-colors hover:border-[var(--brand)]/60 hover:bg-[var(--bg-hover)]"
+                      onClick={() => appStore.focusPane(pid)}
+                      className={cn(
+                        'flex h-9 shrink-0 items-center rounded-lg px-3 text-xs transition-colors',
+                        pid === activePaneId
+                          ? 'bg-accent text-foreground font-medium'
+                          : 'text-muted-foreground hover:text-foreground',
+                      )}
                     >
-                      <span className={`size-1.5 rounded-full ${unreachable.has(n.node_ip) ? 'bg-[var(--bad)]' : 'bg-[var(--ok)]'}`} />
-                      <span>{appStore.nodeLabel(n.node_ip)}</span>
+                      {label}
                     </button>
-                  ))}
-                </div>
+                  )
+                })}
               </div>
             )}
+          </>
+        )}
+      </div>
+    )
+  }
 
-            {!mobile && (
-              <div className="mt-5 flex items-center justify-center gap-3 text-[10.5px] text-[var(--text-muted)]">
-                <span><kbd className="rounded border border-[var(--border)] bg-[var(--bg-canvas)] px-1 py-0.5 font-mono">⌘K</kbd> 命令面板</span>
-                <span><kbd className="rounded border border-[var(--border)] bg-[var(--bg-canvas)] px-1 py-0.5 font-mono">⌘\</kbd> 分屏</span>
-                <span><kbd className="rounded border border-[var(--border)] bg-[var(--bg-canvas)] px-1 py-0.5 font-mono">⌘B</kbd> 侧边栏</span>
-              </div>
-            )}
-          </div>
-        </div>
+  return (
+    <div
+      className={cn(
+        'bg-[var(--app-canvas)] absolute inset-0 overflow-hidden p-2 pt-0',
+        sidebarOpen && 'pl-0',
       )}
+    >
+      <div className="relative flex size-full flex-col">
+        {!hasActivePanes && <SplitPaneLanding mobile={false} reserveLeftSpacer={!sidebarOpen} />}
 
-      {mountedWorkspaces.map((ws) => {
-        const isActiveWs = ws.id === snap.activeWorkspaceId && snap.mainView === 'workspace'
-        return (
-          <div
-            key={ws.id}
-            aria-hidden={!isActiveWs}
-            className={`absolute inset-0 flex min-h-0 min-w-0 ${
-              isActiveWs ? 'visible z-10 opacity-100' : 'pointer-events-none invisible z-0 opacity-0'
-            }`}
-          >
-            <SplitNodeView
-              node={ws.root}
-              ws={ws}
-              isActiveWs={isActiveWs}
-              mobile={mobile}
-              multiHost={multiHost}
-              sessionMap={sessionMap}
-              reloadKeys={reloadKeys}
-              draggingId={draggingId}
-              onDraggingChange={setDraggingId}
-              onReload={bumpReload}
-              onOpenShare={onOpenShare}
-              renderFiles={renderFiles}
-              renderBrowser={renderBrowser}
-            />
-          </div>
-        )
-      })}
-    </main>
+        {mountedWorkspaces.map((ws) => {
+          const isActiveWs = ws.id === snap.activeWorkspaceId && snap.mainView === 'workspace'
+          const paneCount = Object.keys(ws.panes).length
+          const topLeftId = ws.zoomedPaneId || findTopLeftPaneId(ws.root)
+          return (
+            <div
+              key={ws.id}
+              aria-hidden={!isActiveWs}
+              className={cn(
+                'absolute inset-0 flex min-h-0 min-w-0',
+                isActiveWs ? 'visible z-10' : 'pointer-events-none invisible z-0',
+              )}
+            >
+              <SplitNodeView
+                node={ws.root}
+                ws={ws}
+                isActiveWs={isActiveWs}
+                paneCount={paneCount}
+                topLeftPaneId={topLeftId}
+                sidebarOpen={sidebarOpen}
+                inLowerSplit={false}
+                multiHost={multiHost}
+                sessionMap={sessionMap}
+                activityMap={activityMap}
+                reloadKeys={reloadKeys}
+                draggingId={draggingId}
+                onDraggingChange={setDraggingId}
+                onReload={bumpReload}
+                onOpenShare={onOpenShare}
+                renderFiles={renderFiles}
+                renderBrowser={renderBrowser}
+              />
+            </div>
+          )
+        })}
+      </div>
+    </div>
   )
 }
 
@@ -159,9 +213,13 @@ function SplitNodeView({
   node,
   ws,
   isActiveWs,
-  mobile,
+  paneCount,
+  topLeftPaneId,
+  sidebarOpen,
+  inLowerSplit,
   multiHost,
   sessionMap,
+  activityMap,
   reloadKeys,
   draggingId,
   onDraggingChange,
@@ -173,9 +231,13 @@ function SplitNodeView({
   node: UiSplitNode
   ws: Workspace
   isActiveWs: boolean
-  mobile: boolean
+  paneCount: number
+  topLeftPaneId: string
+  sidebarOpen: boolean
+  inLowerSplit: boolean
   multiHost: boolean
   sessionMap: Map<string, SessionBlock>
+  activityMap: Map<string, ActivityRecord>
   reloadKeys: Record<string, number>
   draggingId: string | null
   onDraggingChange: (id: string | null) => void
@@ -198,9 +260,13 @@ function SplitNodeView({
         visible={isActiveWs && !otherZoomed}
         zoomed={zoomed}
         otherZoomed={otherZoomed}
-        mobile={mobile}
+        paneCount={paneCount}
+        reserveLeftSpacer={!sidebarOpen && tab.id === topLeftPaneId}
+        compactHeader={inLowerSplit && !zoomed}
+        mobile={false}
         multiHost={multiHost}
         session={tab.kind === 'terminal' ? sessionMap.get(`${tab.node_ip}/${tab.name}`) ?? null : null}
+        activity={tab.kind === 'terminal' ? activityMap.get(`${tab.node_ip}/${tab.name}`) : undefined}
         reloadKey={reloadKeys[tab.id] ?? 0}
         onReload={() => onReload(tab.id)}
         onOpenShare={onOpenShare}
@@ -214,6 +280,7 @@ function SplitNodeView({
   const ratio = Math.max(0.15, Math.min(0.85, node.ratio || 0.5))
 
   const startDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return
     e.preventDefault()
     const rect = containerRef.current?.getBoundingClientRect()
     if (!rect) return
@@ -233,51 +300,34 @@ function SplitNodeView({
     window.addEventListener('pointerup', onUp)
   }
 
+  const shared = {
+    ws, isActiveWs, paneCount, topLeftPaneId, sidebarOpen, multiHost,
+    sessionMap, activityMap, reloadKeys, draggingId, onDraggingChange,
+    onReload, onOpenShare, renderFiles, renderBrowser,
+  }
+
   return (
-    <div ref={containerRef} className={`flex min-h-0 min-w-0 flex-1 ${isRow ? 'flex-row' : 'flex-col'}`}>
+    <div ref={containerRef} className={cn('flex min-h-0 min-w-0 flex-1', isRow ? 'flex-row' : 'flex-col')}>
       <div style={{ flexBasis: `${ratio * 100}%` }} className="flex min-h-0 min-w-0 shrink-0 grow-0">
-        <SplitNodeView
-          node={node.a}
-          ws={ws}
-          isActiveWs={isActiveWs}
-          mobile={mobile}
-          multiHost={multiHost}
-          sessionMap={sessionMap}
-          reloadKeys={reloadKeys}
-          draggingId={draggingId}
-          onDraggingChange={onDraggingChange}
-          onReload={onReload}
-          onOpenShare={onOpenShare}
-          renderFiles={renderFiles}
-          renderBrowser={renderBrowser}
-        />
+        <SplitNodeView node={node.a} inLowerSplit={inLowerSplit} {...shared} />
       </div>
       <div
         role="separator"
         aria-orientation={isRow ? 'vertical' : 'horizontal'}
-        title="拖拽调整分屏比例 · 双击重置 50/50"
+        aria-label="调整分屏比例"
+        data-on={draggingId === node.id ? '1' : undefined}
+        title="拖拽调整分屏比例 · 双击均分"
         onPointerDown={startDrag}
         onDoubleClick={() => appStore.setSplitRatio(node.id, 0.5)}
-        className={`shrink-0 transition-colors ${isRow ? 'w-[3px] cursor-col-resize' : 'h-[3px] cursor-row-resize'} ${
-          draggingId === node.id ? 'bg-[var(--brand)]' : 'bg-[var(--border)] hover:bg-[var(--brand)]/75'
-        }`}
-      />
+        className={cn(
+          'pane-divider relative shrink-0 touch-none select-none',
+          isRow ? 'is-vertical' : 'is-horizontal',
+        )}
+      >
+        <span className="pane-divider__pill" aria-hidden="true" />
+      </div>
       <div style={{ flexBasis: `${(1 - ratio) * 100}%` }} className="flex min-h-0 min-w-0 flex-1">
-        <SplitNodeView
-          node={node.b}
-          ws={ws}
-          isActiveWs={isActiveWs}
-          mobile={mobile}
-          multiHost={multiHost}
-          sessionMap={sessionMap}
-          reloadKeys={reloadKeys}
-          draggingId={draggingId}
-          onDraggingChange={onDraggingChange}
-          onReload={onReload}
-          onOpenShare={onOpenShare}
-          renderFiles={renderFiles}
-          renderBrowser={renderBrowser}
-        />
+        <SplitNodeView node={node.b} inLowerSplit={inLowerSplit || !isRow} {...shared} />
       </div>
     </div>
   )

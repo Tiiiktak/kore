@@ -7,6 +7,7 @@ import { toast } from 'sonner'
 import { apiGet, apiPost } from '@/core/api'
 import { appStore } from '@/core/store'
 import type { FsEntry } from '@/core/types'
+import { cn } from '@/core/utils'
 import { FilePreviewPane, type PreviewData } from '@/views/FilePreviewPane'
 import { bytesToBase64, errMsg, formatBytes, formatRelTime, joinRemotePath } from '@/views/viewUtils'
 
@@ -49,20 +50,12 @@ export function FilesView({
       setLoadingDir(true)
       setDirError(null)
       try {
-        const qs = [qNode, `path=${encodeURIComponent(targetPath || '~')}`, hidden ? 'hidden=1' : '']
-          .filter(Boolean)
-          .join('&')
-        const res = await apiGet<{ ok: boolean; path?: string; entries?: FsEntry[]; error?: string }>(
-          `/api/v2/fs/list?${qs}`,
-        )
+        const qs = [qNode, `path=${encodeURIComponent(targetPath || '~')}`, hidden ? 'hidden=1' : ''].filter(Boolean).join('&')
+        const res = await apiGet<{ ok: boolean; path?: string; entries?: FsEntry[]; error?: string }>(`/api/v2/fs/list?${qs}`)
         if (!res.ok) throw new Error(res.error || '读取目录失败')
         setCurrentPath(res.path || targetPath)
         setEntries(res.entries ?? [])
-      } catch (e) {
-        setDirError(errMsg(e))
-      } finally {
-        setLoadingDir(false)
-      }
+      } catch (e) { setDirError(errMsg(e)) } finally { setLoadingDir(false) }
     },
     [qNode, showHidden],
   )
@@ -106,16 +99,10 @@ export function FilesView({
     const t = window.setTimeout(async () => {
       setSearching(true)
       try {
-        const qs = [qNode, `root=${encodeURIComponent(currentPath)}`, `q=${encodeURIComponent(q)}`, 'limit=30']
-          .filter(Boolean)
-          .join('&')
+        const qs = [qNode, `root=${encodeURIComponent(currentPath)}`, `q=${encodeURIComponent(q)}`, 'limit=30'].filter(Boolean).join('&')
         const res = await apiGet<{ ok: boolean; items?: FsSearchItem[] }>(`/api/v2/fs/search?${qs}`)
         if (!cancelled && res.ok) setSearchHits(res.items ?? [])
-      } catch {
-        if (!cancelled) setSearchHits([])
-      } finally {
-        if (!cancelled) setSearching(false)
-      }
+      } catch { if (!cancelled) setSearchHits([]) } finally { if (!cancelled) setSearching(false) }
     }, 240)
     return () => { cancelled = true; window.clearTimeout(t) }
   }, [searchQ, currentPath, qNode])
@@ -124,14 +111,10 @@ export function FilesView({
     const name = mkdirName.trim()
     if (!name) return
     try {
-      const res = await apiPost<{ ok: boolean; error?: string }>('/api/v2/fs/mkdir', {
-        node_ip: nodeIp,
-        path: joinRemotePath(currentPath, name),
-      })
+      const res = await apiPost<{ ok: boolean; error?: string }>('/api/v2/fs/mkdir', { node_ip: nodeIp, path: joinRemotePath(currentPath, name) })
       if (!res.ok) throw new Error(res.error || '创建目录失败')
       toast.success(`已创建目录 ${name}`)
-      setMkdirName('')
-      setMkdirOpen(false)
+      setMkdirName(''); setMkdirOpen(false)
       void loadDir(currentPath)
     } catch (e) { toast.error(errMsg(e)) }
   }
@@ -143,9 +126,7 @@ export function FilesView({
     try {
       const src = joinRemotePath(currentPath, renameTarget.name)
       const dst = joinRemotePath(currentPath, next)
-      const res = await apiPost<{ ok: boolean; error?: string }>('/api/v2/fs/rename', {
-        node_ip: nodeIp, path: src, dst,
-      })
+      const res = await apiPost<{ ok: boolean; error?: string }>('/api/v2/fs/rename', { node_ip: nodeIp, path: src, dst })
       if (!res.ok) throw new Error(res.error || '重命名失败')
       toast.success('重命名成功')
       setRenameTarget(null)
@@ -156,9 +137,7 @@ export function FilesView({
 
   async function handleDelete(entryPath: string) {
     try {
-      const res = await apiPost<{ ok: boolean; error?: string }>('/api/v2/fs/delete', {
-        node_ip: nodeIp, path: entryPath,
-      })
+      const res = await apiPost<{ ok: boolean; error?: string }>('/api/v2/fs/delete', { node_ip: nodeIp, path: entryPath })
       if (!res.ok) throw new Error(res.error || '删除失败')
       toast.success('已删除')
       setDeleteTarget(null)
@@ -193,21 +172,19 @@ export function FilesView({
     }
   }
 
-  const breadcrumbs = currentPath.split('/').filter(Boolean).map((seg, i, arr) => ({
-    name: seg, path: '/' + arr.slice(0, i + 1).join('/'),
-  }))
+  const breadcrumbs = currentPath.split('/').filter(Boolean).map((seg, i, arr) => ({ name: seg, path: '/' + arr.slice(0, i + 1).join('/') }))
   const parentPath = currentPath.includes('/') && currentPath !== '/' ? currentPath.replace(/\/[^/]+\/?$/, '') || '/' : '/'
 
   return (
-    <div className="h-full w-full flex flex-col md:flex-row bg-[var(--bg-canvas)] text-[var(--text)] overflow-hidden">
-      <div className="w-full md:w-[44%] md:max-w-[460px] md:min-w-[290px] h-1/2 md:h-full flex flex-col border-b md:border-b-0 md:border-r border-[var(--border)] bg-[var(--bg-rail)]">
-        <div className="p-2.5 border-b border-[var(--border)] space-y-2">
-          <div className="flex items-center gap-1.5 flex-wrap">
+    <div className="flex h-full w-full flex-col overflow-hidden bg-card text-foreground md:flex-row">
+      <div className="flex h-1/2 w-full flex-col border-b border-border/75 bg-background/60 md:h-full md:w-[44%] md:min-w-[290px] md:max-w-[460px] md:border-r md:border-b-0">
+        <div className="space-y-2 border-b border-border/70 p-2.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             {roots.length > 0 && (
               <select
                 value={roots.find((r) => currentPath.startsWith(r.path))?.path || ''}
                 onChange={(e) => e.target.value && void loadDir(e.target.value)}
-                className="h-7 max-w-[130px] rounded-md border border-[var(--border)] bg-[var(--bg-canvas)] px-2 text-xs outline-none focus:border-[var(--brand)]"
+                className="h-7 max-w-[130px] rounded-lg border border-border bg-card px-2 text-xs text-foreground outline-none focus:border-foreground/30"
               >
                 <option value="">根目录</option>
                 {roots.map((r) => <option key={r.path} value={r.path}>{r.label}</option>)}
@@ -216,58 +193,58 @@ export function FilesView({
             <button
               type="button"
               onClick={() => void appStore.launchTerminal({ node_ip: nodeIp, cwd: currentPath })}
-              className="h-7 px-2 rounded-md bg-[var(--brand)]/15 text-[var(--brand)] hover:bg-[var(--brand)]/25 text-xs font-medium flex items-center gap-1 cursor-pointer"
+              className="inline-flex h-7 items-center gap-1 rounded-lg bg-primary px-2.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 cursor-pointer"
             >
-              <Terminal className="w-3.5 h-3.5" />
+              <Terminal className="size-3.5" />
               <span>在此开终端</span>
             </button>
-            <div className="ml-auto flex items-center gap-1">
-              <button type="button" onClick={() => setMkdirOpen((v) => !v)} className="p-1.5 rounded-md hover:bg-[var(--bg-hover)] text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer" title="新建文件夹">
-                <FolderPlus className="w-3.5 h-3.5" />
+            <div className="ml-auto flex items-center gap-0.5">
+              <button type="button" onClick={() => setMkdirOpen((v) => !v)} className="flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground cursor-pointer" title="新建文件夹">
+                <FolderPlus className="size-3.5" />
               </button>
-              <button type="button" onClick={() => fileInputRef.current?.click()} className="p-1.5 rounded-md hover:bg-[var(--bg-hover)] text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer" title="上传文件">
-                <Upload className="w-3.5 h-3.5" />
+              <button type="button" onClick={() => fileInputRef.current?.click()} className="flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground cursor-pointer" title="上传文件">
+                <Upload className="size-3.5" />
               </button>
               <input ref={fileInputRef} type="file" multiple className="hidden" onChange={(e) => void handleUploadFiles(e.target.files)} />
               <button
                 type="button"
                 onClick={() => { const next = !showHidden; setShowHidden(next); void loadDir(currentPath, next) }}
-                className="p-1.5 rounded-md hover:bg-[var(--bg-hover)] text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer"
+                className="flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground cursor-pointer"
                 title={showHidden ? '隐藏点文件' : '显示隐藏文件'}
               >
-                {showHidden ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                {showHidden ? <Eye className="size-3.5" /> : <EyeOff className="size-3.5" />}
               </button>
-              <button type="button" onClick={() => void loadDir(currentPath)} className="p-1.5 rounded-md hover:bg-[var(--bg-hover)] text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer" title="刷新">
-                <RefreshCw className={`w-3.5 h-3.5 ${loadingDir ? 'animate-spin' : ''}`} />
+              <button type="button" onClick={() => void loadDir(currentPath)} className="flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground cursor-pointer" title="刷新">
+                <RefreshCw className={cn('size-3.5', loadingDir && 'animate-spin')} />
               </button>
             </div>
           </div>
 
-          <div className="flex items-center gap-1 text-[11px] font-mono overflow-x-auto pb-0.5">
-            <button type="button" onClick={() => void loadDir(parentPath)} className="p-1 rounded hover:bg-[var(--bg-hover)] text-[var(--text-muted)] shrink-0 cursor-pointer" title="上级">
-              <ArrowUp className="w-3 h-3" />
+          <div className="scrollbar-sleek flex items-center gap-0.5 overflow-x-auto pb-0.5 font-mono text-[11px]">
+            <button type="button" onClick={() => void loadDir(parentPath)} className="shrink-0 rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer" title="上级">
+              <ArrowUp className="size-3" />
             </button>
-            <button type="button" onClick={() => void loadDir('/')} className="px-1 rounded hover:bg-[var(--bg-hover)] text-[var(--text-muted)] shrink-0 cursor-pointer">/</button>
+            <button type="button" onClick={() => void loadDir('/')} className="shrink-0 rounded px-1 text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer">/</button>
             {breadcrumbs.map((b) => (
-              <span key={b.path} className="flex items-center shrink-0">
-                <ChevronRight className="w-3 h-3 text-[var(--text-muted)] opacity-50" />
-                <button type="button" onClick={() => void loadDir(b.path)} className="px-1 rounded hover:bg-[var(--bg-hover)] hover:text-[var(--brand)] cursor-pointer">{b.name}</button>
+              <span key={b.path} className="flex shrink-0 items-center">
+                <ChevronRight className="size-3 text-muted-foreground/50" />
+                <button type="button" onClick={() => void loadDir(b.path)} className="rounded px-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground cursor-pointer">{b.name}</button>
               </span>
             ))}
           </div>
 
           <div className="relative">
-            <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]" />
+            <Search className="absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
             <input
               type="text"
               value={searchQ}
               onChange={(e) => setSearchQ(e.target.value)}
               placeholder="快速搜索文件名…"
-              className="w-full h-7 rounded-md border border-[var(--border)] bg-[var(--bg-canvas)] pl-7 pr-7 text-xs outline-none focus:border-[var(--brand)]"
+              className="h-7 w-full rounded-lg border border-border bg-card pr-7 pl-7 text-xs text-foreground placeholder:text-muted-foreground/70 outline-none focus:border-foreground/30"
             />
             {searchQ && (
-              <button type="button" onClick={() => setSearchQ('')} className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--text-muted)]">
-                <X className="w-3 h-3" />
+              <button type="button" onClick={() => setSearchQ('')} className="absolute top-1/2 right-2 -translate-y-1/2 text-muted-foreground hover:text-foreground cursor-pointer">
+                <X className="size-3" />
               </button>
             )}
           </div>
@@ -281,36 +258,36 @@ export function FilesView({
                 onChange={(e) => setMkdirName(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && void handleMkdir()}
                 placeholder="新文件夹名称"
-                className="flex-1 h-7 rounded-md border border-[var(--brand)] bg-[var(--bg-canvas)] px-2 text-xs outline-none"
+                className="h-7 flex-1 rounded-lg border border-foreground/30 bg-card px-2 text-xs text-foreground outline-none"
               />
-              <button type="button" onClick={() => void handleMkdir()} className="h-7 px-2.5 rounded-md bg-[var(--brand)] text-white text-xs cursor-pointer">创建</button>
+              <button type="button" onClick={() => void handleMkdir()} className="h-7 rounded-lg bg-primary px-2.5 text-xs font-medium text-primary-foreground hover:opacity-90 cursor-pointer">创建</button>
             </div>
           )}
           {uploadProgress && (
-            <div className="text-[11px] text-[var(--brand)] flex items-center gap-1.5">
-              <Loader2 className="w-3 h-3 animate-spin" />
+            <div className="flex items-center gap-1.5 text-[11px] text-[var(--info)]">
+              <Loader2 className="size-3 animate-spin" />
               <span className="truncate">{uploadProgress}</span>
             </div>
           )}
         </div>
 
-        <div className="flex-1 overflow-y-auto p-1.5 space-y-0.5">
-          {dirError && <div className="p-3 text-xs text-[var(--bad)] bg-[var(--bad)]/10 rounded-lg m-1">{dirError}</div>}
+        <div className="scrollbar-sleek flex-1 space-y-0.5 overflow-y-auto p-1.5">
+          {dirError && <div className="m-1 rounded-lg bg-[var(--bad-bg)] p-3 text-xs text-[var(--bad)]">{dirError}</div>}
           {searchQ.trim() ? (
             <>
-              <div className="px-2 py-1 text-[11px] text-[var(--text-muted)] flex items-center justify-between">
+              <div className="flex items-center justify-between px-2 py-1 text-[11px] text-muted-foreground">
                 <span>搜索结果 ({searchHits.length})</span>
-                {searching && <Loader2 className="w-3 h-3 animate-spin" />}
+                {searching && <Loader2 className="size-3 animate-spin" />}
               </div>
               {searchHits.map((hit) => (
                 <button
                   key={hit.path}
                   type="button"
                   onClick={() => { setSearchQ(''); if (hit.kind === 'dir') void loadDir(hit.path); else void loadPreview(hit.path) }}
-                  className="w-full flex items-center gap-2 px-2 py-1.5 rounded-md hover:bg-[var(--bg-hover)] text-left text-xs cursor-pointer"
+                  className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent cursor-pointer"
                 >
-                  {hit.kind === 'dir' ? <Folder className="w-3.5 h-3.5 text-[var(--brand)] shrink-0" /> : <FileIcon className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />}
-                  <span className="truncate font-mono">{hit.rel}</span>
+                  {hit.kind === 'dir' ? <Folder className="size-3.5 shrink-0 text-[var(--claude)]" /> : <FileIcon className="size-3.5 shrink-0 text-muted-foreground" />}
+                  <span className="truncate font-mono text-foreground">{hit.rel}</span>
                 </button>
               ))}
             </>
@@ -323,54 +300,52 @@ export function FilesView({
               return (
                 <div
                   key={entry.name}
-                  className={`group flex items-center gap-2 px-2 py-1.5 rounded-md text-xs transition-colors ${active ? 'bg-[var(--bg-selected)]' : 'hover:bg-[var(--bg-hover)]'}`}
+                  className={cn('group flex items-center gap-2 rounded-lg px-2 py-1.5 text-xs transition-colors', active ? 'bg-[var(--onyx-selected)]' : 'hover:bg-accent/70')}
                 >
                   {isRenaming ? (
-                    <div className="flex-1 flex items-center gap-1">
+                    <div className="flex flex-1 items-center gap-1">
                       <input
                         autoFocus
                         value={renameVal}
                         onChange={(e) => setRenameVal(e.target.value)}
                         onKeyDown={(e) => { if (e.key === 'Enter') void handleRename(); if (e.key === 'Escape') setRenameTarget(null) }}
-                        className="flex-1 h-6 rounded border border-[var(--brand)] bg-[var(--bg-canvas)] px-1.5 text-xs outline-none font-mono"
+                        className="h-6 flex-1 rounded-md border border-foreground/30 bg-card px-1.5 font-mono text-xs text-foreground outline-none"
                       />
-                      <button type="button" onClick={() => void handleRename()} className="p-1 text-[var(--ok)] cursor-pointer"><Check className="w-3.5 h-3.5" /></button>
-                      <button type="button" onClick={() => setRenameTarget(null)} className="p-1 text-[var(--text-muted)] cursor-pointer"><X className="w-3.5 h-3.5" /></button>
+                      <button type="button" onClick={() => void handleRename()} className="p-1 text-[var(--ok)] cursor-pointer"><Check className="size-3.5" /></button>
+                      <button type="button" onClick={() => setRenameTarget(null)} className="p-1 text-muted-foreground cursor-pointer"><X className="size-3.5" /></button>
                     </div>
                   ) : (
                     <>
                       <button
                         type="button"
                         onClick={() => (entry.kind === 'dir' ? void loadDir(full) : void loadPreview(full))}
-                        className="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer"
+                        className="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer"
                       >
                         {entry.kind === 'dir' ? (
-                          <Folder className="w-3.5 h-3.5 text-[var(--brand)] shrink-0" />
+                          <Folder className="size-3.5 shrink-0 text-[var(--claude)]" />
                         ) : entry.kind === 'link' ? (
-                          <Link2 className={`w-3.5 h-3.5 shrink-0 ${entry.broken ? 'text-[var(--bad)]' : 'text-[var(--info)]'}`} />
+                          <Link2 className={cn('size-3.5 shrink-0', entry.broken ? 'text-[var(--bad)]' : 'text-[var(--info)]')} />
                         ) : (
-                          <FileIcon className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
+                          <FileIcon className="size-3.5 shrink-0 text-muted-foreground" />
                         )}
-                        <span className="truncate font-mono">{entry.name}</span>
+                        <span className="truncate font-mono text-foreground">{entry.name}</span>
                       </button>
-                      <span className="text-[10px] text-[var(--text-muted)] font-mono shrink-0 hidden sm:inline">
+                      <span className="hidden shrink-0 font-mono text-[10px] text-muted-foreground sm:inline">
                         {entry.kind === 'dir' ? '' : formatBytes(entry.size)}
                       </span>
-                      <span className="text-[10px] text-[var(--text-muted)] shrink-0 hidden lg:inline">
-                        {formatRelTime(entry.mtime)}
-                      </span>
+                      <span className="hidden shrink-0 text-[10px] text-muted-foreground lg:inline">{formatRelTime(entry.mtime)}</span>
                       {isConfirmDel ? (
-                        <div className="flex items-center gap-1 shrink-0">
-                          <button type="button" onClick={() => void handleDelete(full)} className="px-1.5 py-0.5 rounded bg-[var(--bad)] text-white text-[10px] cursor-pointer">确认删</button>
-                          <button type="button" onClick={() => setDeleteTarget(null)} className="p-0.5 text-[var(--text-muted)] cursor-pointer"><X className="w-3 h-3" /></button>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button type="button" onClick={() => void handleDelete(full)} className="rounded bg-[var(--bad)] px-1.5 py-0.5 text-[10px] text-white cursor-pointer">确认删</button>
+                          <button type="button" onClick={() => setDeleteTarget(null)} className="p-0.5 text-muted-foreground cursor-pointer"><X className="size-3" /></button>
                         </div>
                       ) : (
-                        <div className="opacity-0 group-hover:opacity-100 flex items-center gap-0.5 shrink-0 transition-opacity">
-                          <button type="button" onClick={() => { setRenameTarget(entry); setRenameVal(entry.name) }} className="p-1 rounded hover:bg-[var(--bg-canvas)] text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer" title="重命名">
-                            <Pencil className="w-3 h-3" />
+                        <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+                          <button type="button" onClick={() => { setRenameTarget(entry); setRenameVal(entry.name) }} className="rounded p-1 text-muted-foreground hover:bg-card hover:text-foreground cursor-pointer" title="重命名">
+                            <Pencil className="size-3" />
                           </button>
-                          <button type="button" onClick={() => setDeleteTarget(full)} className="p-1 rounded hover:bg-[var(--bg-canvas)] text-[var(--text-muted)] hover:text-[var(--bad)] cursor-pointer" title="删除">
-                            <Trash2 className="w-3 h-3" />
+                          <button type="button" onClick={() => setDeleteTarget(full)} className="rounded p-1 text-muted-foreground hover:bg-[var(--bad-bg)] hover:text-[var(--bad)] cursor-pointer" title="删除">
+                            <Trash2 className="size-3" />
                           </button>
                         </div>
                       )}
@@ -383,7 +358,7 @@ export function FilesView({
         </div>
       </div>
 
-      <div className="flex-1 h-1/2 md:h-full flex flex-col min-w-0 bg-[var(--bg-canvas)]">
+      <div className="flex h-1/2 min-w-0 flex-1 flex-col bg-card md:h-full">
         <FilePreviewPane nodeIp={nodeIp} preview={preview} loading={loadingFile} />
       </div>
     </div>
