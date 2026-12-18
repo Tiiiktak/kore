@@ -1,6 +1,6 @@
 // Modular Client Telemetry & Transport Diagnostics Collector.
 // Batches privacy-sanitized environment, transport (WS/SSE), terminal attach/fallback,
-// resize, and JS runtime error diagnostics to `POST /api/kore/telemetry` using
+// resize, and JS runtime error diagnostics to `POST /api/v2/telemetry` using
 // Bearer-authenticated `fetch(..., { keepalive: true })` so flushes work even when
 // WebSockets are blocked or the page is transitioning to background/unload.
 import { TOKEN } from '@/lib/api'
@@ -179,7 +179,7 @@ export async function flushTelemetry(urgent = false): Promise<void> {
     payload.env = envSnapshot
   }
   const body = JSON.stringify(payload)
-  const url = withBase('/api/kore/telemetry')
+  const url = withBase('/api/v2/telemetry')
   inflight = true
   try {
     await fetch(url, {

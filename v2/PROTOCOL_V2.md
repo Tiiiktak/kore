@@ -1,0 +1,147 @@
+# Kore v2 Native Protocol & API Contract (Authoritative Single Source of Truth)
+
+All 4 layers (`kore-proto`, `kore-daemon`, `kore-cli`, `web/`) MUST adhere strictly to this contract. Zero v0.8.1 backward-compatibility shims.
+
+---
+
+## 1. Transport & Auth
+
+- **HTTP + WS Endpoint**: TCP `--bind 0.0.0.0:8198` (default) AND local `0600` Unix Domain Socket `<runtime_dir>/daemon.sock`.
+- **Auth**:
+  - Over TCP: `Authorization: Bearer <token>` (RFC 9110 case-insensitive) OR `?token=<token>` (for WS / SSE / download / img). Constant-time comparison (`ct_eq`).
+  - Over local `0600` UDS (`daemon.sock`): implicitly trusted (OS file-mode auth; token optional).
+- **Multi-Host Routing**: Any endpoint accepting `node_ip` (query param or JSON field) transparently proxies to the matching online peer in `ClusterRegistry` when `node_ip` is non-empty and `!= self_ip`.
+
+---
+
+## 2. Unified Binary WebSocket Protocol (`/ws`)
+
+Single WS endpoint `/ws` serving Web UI, CLI, and future native iOS/macOS clients.
+
+### 2.1 12-Byte Big-Endian Binary Header (`!BBHQ`)
+`[u8 version=1][u8 ftype][u16 sub_id BE][u64 seq BE][payload...]`
+
+| `ftype` | Name | Direction | Payload |
+|---|---|---|---|
+| `0x01` | `TERM_DATA` | S → C | Raw PTY UTF-8/VT bytes (`seq` = monotonic byte offset) |
+| `0x02` | `TERM_VIEWPORT` | S → C | `KORESNP1` binary snapshot (`[8B magic "KORESNP1"][u8 flags: bit0=zlib][u32 crc32 BE][payload]`). Payload is JSON `ViewportSnapshot` (compact: `size`, `cursor`, `mode_bits`, `seq`, `scrollback_lines`, `title`, `cwd`, `viewport_ansi`, `scrollback_ansi=""`). Trailing blank rows are trimmed! |
+| `0x03` | `TERM_INPUT` | C → S | Raw keystroke bytes (`seq` = `client_seq` for dedup & ACK). Server replies immediately on **Tier 0** with JSON `{"t":"term_input_ack","id":"<sub_id_str>","sub_id":<u16>,"client_seq":<u64>,"ok":true}`. |
+| `0x04` | `TERM_RESIZE` | C ↔ S | JSON `{"cols":u16,"rows":u16,"pixel_w":u16,"pixel_h":u16,"lease":"take"|"request"|"disown"}` |
+| `0x05` | `TERM_RESUME_ACK` | S → C | JSON `{"resumed":true,"cols":u16,"rows":u16,"seq":u64}` |
+| `0x06` | `TERM_SCROLLBACK` | S → C | JSON `{"start_line":usize,"total_lines":usize,"lines":[...ansi strings...]}` |
+| `0x07` | `TERM_SCROLLBACK_REQ` | C → S | JSON `{"before_line":usize|null,"count":usize}` (default 200, max 2000) |
+| `0x08` | `TERM_EVENT` | S → C | JSON `{"type":"child_exited"|"session_dormant"|"session_woken"|"seq_gap"|"title"|"resize"|"osc7501"|"theme", ...}` |
+| `0x09` | `PING` / `PONG` | C ↔ S | 8-byte monotonic timestamp |
+
+### 2.2 Mode Bits (`ViewportSnapshot.mode_bits` — u32 bitmask)
+- `1 << 0` (`0x01`): `ALT_SCREEN`
+- `1 << 1` (`0x02`): `CURSOR_VISIBLE`
+- `1 << 2` (`0x04`): `MOUSE_ANY`
+- `1 << 3` (`0x08`): `BRACKETED_PASTE`
+- `1 << 4` (`0x10`): `APP_CURSOR_KEYS`
+- `1 << 5` (`0x20`): `FOCUS_EVENTS`
+- `1 << 6` (`0x40`): `SYNC_OUTPUT`
+- `1 << 7` (`0x80`): `CANONICAL_ECHO`
+- `1 << 8` (`0x100`): `MOUSE_SGR`
+- `1 << 9` (`0x200`): `AUTO_WRAP`
+
+### 2.3 Control JSON Messages (WS Text Frames)
+- **Server → Client**:
+  - `{"t":"hello","version":"2.0.0-alpha.1","host_id":"...","node_ip":"...","proto":2}`
+  - `{"t":"term_input_ack","id":"...","sub_id":1,"client_seq":1,"ok":true}`
+  - `{"t":"roster","data":{...roster_json...}}`
+  - `{"t":"layout_sync","revision":u64,"payload":{...}}`
+  - `{"t":"undo_close","items":[...]}`
+  - `{"t":"activity","records":[...]}`
+  - `{"t":"ui_prompt","id":"...","title":"...","message":"...","kind":"info"|"confirm"|"input"}`
+  - `{"t":"open_url","url":"..."}`
+  - `{"t":"geom","id":"...","cols":u16,"rows":u16}`
+  - `{"t":"err","id":"...","error":"..."}`
+- **Client → Server**:
+  - `{"t":"sub","id":"...","sub_id":u16,"node_ip":"...","name":"...","since_seq":u64,"want_scrollback":bool}` (also accepts `sub_num` alias for `sub_id`)
+  - `{"t":"unsub","id":"..."}`
+  - `{"t":"focus","id":"..."}` (promotes `sub_id` to **Tier 1** in 4-tier priority outbox!)
+  - `{"t":"term_pause","id":"..."}`
+  - `{"t":"term_resume","id":"...","since_seq":u64}`
+  - `{"t":"term_input","id":"...","data":"...","client_seq":u64}` (JSON fallback; still ACKs!)
+  - `{"t":"own_block","node_ip":"...","name":"...","action":"take"|"request"|"disown","cols":u16,"rows":u16,"pixel_w":u16,"pixel_h":u16}`
+  - `{"t":"resize","id":"...","cols":u16,"rows":u16}`
+  - `{"t":"roster_sub"}` / `{"t":"roster_unsub"}`
+  - `{"t":"layout_sync","payload":{...}}`
+  - `{"t":"events_sub"}` (for CLI `kore events`: streams block lifecycle + roster + activity events)
+  - `{"t":"ping","ts":u64}` -> `{"t":"pong","ts":u64}`
+
+### 2.4 4-Tier Priority Outbox (`ws/outbox.rs`)
+- **Tier 0 (Critical, capacity 256)**: `term_input_ack`, `pong`, `hello`, `err`, `ui_prompt`, `open_url`
+- **Tier 1 (Active Pane, capacity 256)**: `TERM_DATA`, `TERM_VIEWPORT`, `TERM_RESUME_ACK`, `TERM_EVENT` for currently focused `sub_id`
+- **Tier 2 (Background, capacity 256)**: `TERM_DATA` for unfocused panes, `roster`, `layout_sync`, `activity`, `undo_close`
+- **Tier 3 (Bulk Scrollback, capacity 64)**: `TERM_SCROLLBACK` lazy history chunks
+- Single writer task drains strictly `Tier 0 -> Tier 1 -> Tier 2 -> Tier 3` using `tokio::sync::Notify` + `VecDeque` per tier so a flooding background pane NEVER delays keystroke ACKs or active pane rendering!
+
+---
+
+## 3. Native Rust v2 REST API (`/api/v2/*`)
+
+No legacy `confirm` field required. Clean JSON `{ "ok": true, ... }` or `{ "ok": false, "error": "..." }`.
+
+### Cluster & Host
+- `GET  /healthz` -> `{ ok, version, host }`
+- `GET  /api/v2/host` -> `HostInfo`
+- `GET  /api/v2/roster` -> `{ ok, sessions, nodes, prefix: "kore-", version, labels, stale, fetched_at, session_count, unreachable_nodes }`
+- `GET  /api/v2/sysinfo` -> `{ ok, at, nodes: { [ip]: { load1, load5, load15, cpus, mem_total_kb, mem_avail_kb, disk_used_kb, disk_total_kb, gpus, kore_version } } }`
+- `GET  /api/v2/join` -> `{ ok, enabled, server, command, install, clients }`
+- `GET  /api/v2/peers` -> `{ ok, peers }`
+- `POST /api/v2/peers` -> `{ action: "add"|"remove", url, node_ip?, label?, token? }`
+- `POST /api/v2/peers/register` -> peer heartbeat registration
+- `POST /api/v2/labels` -> `{ kind: "node"|"session", key, name, icon? }`
+- `POST /api/v2/host/pause` -> `{ node_ip, paused }`
+- `GET  /api/v2/ports?node_ip=...` -> `{ ok, node_ip, ports: [{ port, bind, pid, process }] }`
+- `GET  /api/v2/latest` -> `{ ok, current, latest, outdated, source }`
+- `GET  /api/v2/capabilities` -> `{ ok, runtime: "native-pty", providers: [...] }`
+
+### Blocks (Terminals)
+- `GET    /api/v2/blocks` -> `{ ok, blocks: [BlockInfo] }`
+- `POST   /api/v2/blocks` -> `{ node_ip?, name?, cwd?, provider?, command?, binary?, extra_args?, env?, model?, runtime_mode?, ephemeral?, client_request_id? }` -> `{ ok, state: "done", name, session, node_ip, cwd, runtime: "native-pty", ephemeral, entity_id, block }` (15s idempotency on `client_request_id`!)
+- `DELETE /api/v2/blocks/:id` -> kills local block
+- `POST   /api/v2/blocks/kill` -> `{ node_ip?, name }` (remote-aware, pushes undo-close entry)
+- `POST   /api/v2/blocks/wake` -> `{ node_ip?, name }` (remote-aware)
+- `POST   /api/v2/blocks/promote` -> `{ node_ip?, name }` (remote-aware, sets `ephemeral=false`)
+- `POST   /api/v2/blocks/input` -> `{ node_ip?, name, data?, text?, data_b64?, hex?, enter? }`
+- `POST   /api/v2/blocks/resize` -> `{ node_ip?, name, cols, rows, pixel_w?, pixel_h? }`
+- `GET    /api/v2/blocks/capture?node_ip=&name=&lines=200&ansi=0&screen=0` -> `{ ok, output, text, lines, cols, rows, cursor_x, cursor_y }`
+
+### Filesystem & Uploads
+- `GET  /api/v2/fs/roots?node_ip=&cwd=0|1` -> `{ ok, roots }`
+- `GET  /api/v2/fs/list?node_ip=&path=&hidden=0|1&cwd=0|1` -> `{ ok, entries: [{ name, kind, size, mtime, target?, broken? }] }`
+- `GET  /api/v2/fs/read?node_ip=&path=` -> `{ ok, path, content, size, truncated }`
+- `GET  /api/v2/fs/readb?node_ip=&path=&offset=0&len=65536` -> `{ ok, data, len, size, offset, eof }`
+- `GET  /api/v2/fs/search?node_ip=&root=&q=&limit=30` -> `{ ok, items }`
+- `POST /api/v2/fs/mkdir` -> `{ node_ip?, path }`
+- `POST /api/v2/fs/rename` -> `{ node_ip?, path, dst }` (also accepts `new_path` / `to`)
+- `POST /api/v2/fs/delete` -> `{ node_ip?, path }`
+- `POST /api/v2/fs/upload` -> `{ node_ip?, path, data_b64, offset?, append? }`
+- `POST /api/v2/upload` -> raw binary or JSON `data_b64` up to 64 MiB -> `{ ok, remote_path, escaped_path, size }`
+
+### Real Tunnels, Notifications, Remote Relay, Broadcast
+- `GET  /api/v2/tunnels` -> `{ ok, tunnels: [{ id, listen_port, target_host, target_port, node_ip, active, bytes_tx, bytes_rx, created_at }] }`
+- `POST /api/v2/tunnels` -> `{ action: "create"|"delete", id?, listen_port?, target_host?, target_port?, node_ip? }`
+- `GET/POST /api/v2/config` -> platform config (agent_profiles, notifications, remote, proxy)
+- `GET  /api/v2/notify/history` -> `{ ok, history, enabled }`
+- `POST /api/v2/notify/test` -> `{ channel_id?, title?, body? }` -> actually dispatches HTTP webhook and records result!
+- `GET  /api/v2/remote/status` -> `{ ok, running, connected, relay_url, host_id, label }`
+- `POST /api/v2/remote/config` -> update `relay_url`, `relay_token`
+- `POST /api/v2/remote/start` -> dynamically starts outbound `relay_client` task!
+- `POST /api/v2/remote/stop` -> stops live outbound `relay_client` task!
+- `POST /api/v2/remote/pair` -> mints single-use 15m `/pair?code=...` redemption URL
+- `GET  /pair?code=...` -> redeems single-use code -> redirects to `/?token=...`
+- `POST /api/v2/ui-prompt` -> broadcasts `ui_prompt` to all connected WS clients
+- `POST /api/v2/open-url` -> broadcasts `open_url` to all connected WS clients
+
+### State, Shares, WView, Activity, Undo, Telemetry, Audio
+- `GET/POST /api/v2/layout`
+- `GET/POST /api/v2/undo-close`
+- `GET/POST /api/v2/activity`
+- `GET/POST /api/v2/telemetry`
+- `GET/POST /api/v2/audio`
+- `GET/POST /api/v2/shares`, `POST /api/v2/shares/revoke`, `GET /s/:token`, `GET /api/v2/share/:token`, `GET /api/v2/share/:token/read`, `GET /api/v2/share/:token/export`
+- `GET /api/v2/wview-ticket`, `ANY /api/v2/wview/:ticket/:b64`, `ANY /api/v2/wview/:ticket/:b64/*rest`

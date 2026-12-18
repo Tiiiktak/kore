@@ -1,0 +1,360 @@
+//! Multi-host configuration (`~/.config/kore/hosts.json`) and local UDS auto-discovery.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, Context, Result};
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_FALLBACK_SERVER: &str = "http://127.0.0.1:8198";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostEntry {
+    pub alias: String,
+    pub url: String,
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub node_ip: String,
+    #[serde(default)]
+    pub default: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostsConfig {
+    #[serde(default)]
+    pub hosts: Vec<HostEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedTarget {
+    pub server: String,
+    pub token: String,
+    pub node_ip: Option<String>,
+    pub source: String,
+}
+
+pub fn hosts_config_path() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
+    hosts_config_path_in(Path::new(&home))
+}
+
+pub fn hosts_config_path_in(home: &Path) -> PathBuf {
+    home.join(".config").join("kore").join("hosts.json")
+}
+
+impl HostsConfig {
+    pub fn load_default() -> Self {
+        Self::load_from(&hosts_config_path()).unwrap_or_default()
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("read hosts config {}", path.display()))?;
+        if raw.trim().is_empty() {
+            return Ok(Self::default());
+        }
+        serde_json::from_str(&raw).with_context(|| format!("parse hosts config {}", path.display()))
+    }
+
+    pub fn save_default(&self) -> Result<()> {
+        self.save_to(&hosts_config_path())
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create config dir {}", parent.display()))?;
+        }
+        let body = serde_json::to_string_pretty(self)? + "\n";
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, body).with_context(|| format!("write temp hosts {}", tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        fs::rename(&tmp, path)
+            .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
+        Ok(())
+    }
+
+    pub fn find(&self, alias: &str) -> Option<&HostEntry> {
+        self.hosts.iter().find(|h| h.alias == alias)
+    }
+
+    pub fn default_host(&self) -> Option<&HostEntry> {
+        self.hosts.iter().find(|h| h.default)
+    }
+
+    pub fn add(&mut self, mut entry: HostEntry) -> Result<()> {
+        entry.alias = entry.alias.trim().to_string();
+        entry.url = entry.url.trim().trim_end_matches('/').to_string();
+        if entry.alias.is_empty() {
+            return Err(anyhow!("host alias must not be empty"));
+        }
+        if entry.url.is_empty() {
+            return Err(anyhow!("host url must not be empty"));
+        }
+        if entry.default {
+            for h in &mut self.hosts {
+                h.default = false;
+            }
+        }
+        if let Some(existing) = self.hosts.iter_mut().find(|h| h.alias == entry.alias) {
+            *existing = entry;
+        } else {
+            self.hosts.push(entry);
+        }
+        Ok(())
+    }
+
+    pub fn remove(&mut self, alias: &str) -> bool {
+        let before = self.hosts.len();
+        self.hosts.retain(|h| h.alias != alias);
+        self.hosts.len() < before
+    }
+
+    pub fn set_default(&mut self, alias: &str) -> Result<()> {
+        if !self.hosts.iter().any(|h| h.alias == alias) {
+            return Err(anyhow!("host alias '{alias}' not found in hosts.json"));
+        }
+        for h in &mut self.hosts {
+            h.default = h.alias == alias;
+        }
+        Ok(())
+    }
+}
+
+/// Candidate local Unix Domain Socket paths probed when no `-S` or `KORE_SERVER` is specified.
+pub fn candidate_uds_paths() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(rdir) = std::env::var("KORE_RUNTIME_DIR") {
+        if !rdir.trim().is_empty() {
+            out.push(PathBuf::from(rdir.trim()).join("daemon.sock"));
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+        if !xdg.trim().is_empty() {
+            out.push(PathBuf::from(xdg.trim()).join("kore").join("daemon.sock"));
+        }
+    }
+    out.push(PathBuf::from("/tmp/kore-v2-live/daemon.sock"));
+    #[cfg(unix)]
+    {
+        let uid = unsafe { libc::geteuid() };
+        out.push(PathBuf::from(format!("/tmp/kore-v2-{uid}/daemon.sock")));
+    }
+    out.push(PathBuf::from("/tmp/kore-0/daemon.sock"));
+    out
+}
+
+/// Return the first live, connectable local daemon UDS path.
+pub fn discover_local_uds() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        for p in candidate_uds_paths() {
+            if p.exists() && std::os::unix::net::UnixStream::connect(&p).is_ok() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn non_empty(s: Option<&str>) -> Option<String> {
+    s.map(str::trim).filter(|v| !v.is_empty()).map(String::from)
+}
+
+/// Resolve server URL, auth token, and optional `node_ip` following precedence:
+/// `-S <alias|url>` -> `KORE_SERVER` env -> local UDS -> `hosts.json` default -> `http://127.0.0.1:8198`.
+pub fn resolve_target(
+    explicit_server: Option<&str>,
+    explicit_token: Option<&str>,
+    explicit_node: Option<&str>,
+    cfg: &HostsConfig,
+) -> ResolvedTarget {
+    let env_server = std::env::var("KORE_SERVER").ok();
+    let local_uds = if non_empty(explicit_server).is_none() && non_empty(env_server.as_deref()).is_none() {
+        discover_local_uds()
+    } else {
+        None
+    };
+    resolve_target_with(
+        explicit_server,
+        env_server.as_deref(),
+        explicit_token,
+        explicit_node,
+        local_uds.as_deref(),
+        cfg,
+    )
+}
+
+pub fn resolve_target_with(
+    explicit_server: Option<&str>,
+    env_server: Option<&str>,
+    explicit_token: Option<&str>,
+    explicit_node: Option<&str>,
+    local_uds: Option<&Path>,
+    cfg: &HostsConfig,
+) -> ResolvedTarget {
+    let tok_override = non_empty(explicit_token);
+    let node_override = non_empty(explicit_node);
+
+    let resolve_entry = |entry: &HostEntry, source: String| ResolvedTarget {
+        server: entry.url.trim_end_matches('/').to_string(),
+        token: tok_override.clone().unwrap_or_else(|| entry.token.clone()),
+        node_ip: node_override.clone().or_else(|| non_empty(Some(&entry.node_ip))),
+        source,
+    };
+
+    if let Some(raw) = non_empty(explicit_server) {
+        if let Some(entry) = cfg.find(&raw) {
+            return resolve_entry(entry, format!("alias:{}", entry.alias));
+        }
+        return ResolvedTarget {
+            server: raw.trim_end_matches('/').to_string(),
+            token: tok_override.unwrap_or_default(),
+            node_ip: node_override,
+            source: "flag:-S".into(),
+        };
+    }
+
+    if let Some(raw) = non_empty(env_server) {
+        if let Some(entry) = cfg.find(&raw) {
+            return resolve_entry(entry, format!("env:alias:{}", entry.alias));
+        }
+        return ResolvedTarget {
+            server: raw.trim_end_matches('/').to_string(),
+            token: tok_override.unwrap_or_default(),
+            node_ip: node_override,
+            source: "env:KORE_SERVER".into(),
+        };
+    }
+
+    if let Some(sock) = local_uds {
+        return ResolvedTarget {
+            server: format!("unix://{}", sock.display()),
+            token: tok_override.unwrap_or_default(),
+            node_ip: node_override,
+            source: "uds:auto".into(),
+        };
+    }
+
+    if let Some(entry) = cfg.default_host() {
+        return resolve_entry(entry, format!("default:{}", entry.alias));
+    }
+
+    ResolvedTarget {
+        server: DEFAULT_FALLBACK_SERVER.into(),
+        token: tok_override.unwrap_or_default(),
+        node_ip: node_override,
+        source: "fallback".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_hosts_path(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "kore-cli-hosts-test-{}-{}-{}",
+            tag,
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        hosts_config_path_in(&dir)
+    }
+
+    #[test]
+    fn hosts_json_roundtrip_and_default_switch() {
+        let path = temp_hosts_path("roundtrip");
+        let mut cfg = HostsConfig::default();
+        cfg.add(HostEntry {
+            alias: "dev".into(),
+            url: "http://10.0.0.1:8198/".into(),
+            token: "tok-dev".into(),
+            node_ip: "10.0.0.1".into(),
+            default: true,
+        })
+        .unwrap();
+        cfg.add(HostEntry {
+            alias: "gpu".into(),
+            url: "https://gpu.example.com".into(),
+            token: "tok-gpu".into(),
+            node_ip: "10.0.0.2".into(),
+            default: true,
+        })
+        .unwrap();
+
+        assert!(!cfg.find("dev").unwrap().default);
+        assert!(cfg.find("gpu").unwrap().default);
+        assert_eq!(cfg.find("dev").unwrap().url, "http://10.0.0.1:8198");
+
+        cfg.save_to(&path).unwrap();
+        let loaded = HostsConfig::load_from(&path).unwrap();
+        assert_eq!(loaded, cfg);
+
+        let mut updated = loaded;
+        updated.set_default("dev").unwrap();
+        assert_eq!(updated.default_host().unwrap().alias, "dev");
+        assert!(updated.remove("gpu"));
+        assert!(!updated.remove("missing"));
+        updated.save_to(&path).unwrap();
+
+        let reloaded = HostsConfig::load_from(&path).unwrap();
+        assert_eq!(reloaded.hosts.len(), 1);
+        assert_eq!(reloaded.hosts[0].alias, "dev");
+
+        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn resolve_target_precedence_and_alias_lookup() {
+        let mut cfg = HostsConfig::default();
+        cfg.add(HostEntry {
+            alias: "prod".into(),
+            url: "http://10.1.2.3:8198".into(),
+            token: "secret-prod".into(),
+            node_ip: "10.1.2.3".into(),
+            default: true,
+        })
+        .unwrap();
+
+        // 1. Explicit alias resolves url + token + node_ip
+        let r = resolve_target_with(Some("prod"), None, None, None, None, &cfg);
+        assert_eq!(r.server, "http://10.1.2.3:8198");
+        assert_eq!(r.token, "secret-prod");
+        assert_eq!(r.node_ip.as_deref(), Some("10.1.2.3"));
+
+        // 2. Explicit token & node override alias defaults
+        let r2 = resolve_target_with(Some("prod"), None, Some("override-tok"), Some("10.9.9.9"), None, &cfg);
+        assert_eq!(r2.token, "override-tok");
+        assert_eq!(r2.node_ip.as_deref(), Some("10.9.9.9"));
+
+        // 3. KORE_SERVER beats UDS and hosts.json default
+        let uds = PathBuf::from("/tmp/kore-v2-live/daemon.sock");
+        let r3 = resolve_target_with(None, Some("http://127.0.0.1:9000"), None, None, Some(&uds), &cfg);
+        assert_eq!(r3.server, "http://127.0.0.1:9000");
+
+        // 4. Local UDS beats hosts.json default
+        let r4 = resolve_target_with(None, None, None, None, Some(&uds), &cfg);
+        assert_eq!(r4.server, "unix:///tmp/kore-v2-live/daemon.sock");
+        assert_eq!(r4.source, "uds:auto");
+
+        // 5. Default host beats fallback
+        let r5 = resolve_target_with(None, None, None, None, None, &cfg);
+        assert_eq!(r5.server, "http://10.1.2.3:8198");
+        assert_eq!(r5.source, "default:prod");
+
+        // 6. Empty config + no UDS falls back to 127.0.0.1:8198
+        let empty = HostsConfig::default();
+        let r6 = resolve_target_with(None, None, None, None, None, &empty);
+        assert_eq!(r6.server, DEFAULT_FALLBACK_SERVER);
+        assert_eq!(r6.source, "fallback");
+    }
+}

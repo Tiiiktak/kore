@@ -149,9 +149,9 @@ function groupShareTurns(events: ChatEvent[]): ShareTurn[] {
 }
 
 // Dual-mode (Chat + Terminal), Agent-friendly share page (/s/<token>).
-// Never holds a board token: every request goes exclusively through /api/share/<token>.
+// Never holds a board token: every request goes exclusively through /api/v2/share/<token>.
 export function SharePage({ token }: { token: string }) {
-  const base = `${BASE}/api/share/${token}`
+  const base = `${BASE}/api/v2/share/${token}`
   const [info, setInfo] = useState<ShareInfo | null>(null)
   const [dead, setDead] = useState('')
   const [view, setView] = useState<ShareView>('chat')

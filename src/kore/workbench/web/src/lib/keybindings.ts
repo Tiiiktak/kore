@@ -512,7 +512,7 @@ export const keybindingsStore = {
   },
 
   /**
-   * Effective non-default overrides to persist to `/api/kore/layout` (`server < user`).
+   * Effective non-default overrides to persist to `/api/v2/layout` (`server < user`).
    * Preserves remote server overrides from other browsers when this browser has empty
    * or disjoint local `userOverrides`, while keeping local `userOverrides` authoritative.
    */

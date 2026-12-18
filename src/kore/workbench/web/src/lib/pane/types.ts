@@ -144,7 +144,7 @@ export interface PaneState {
   /** Session keys (`node_ip/name`) explicitly removed from sidebar workspaces (still visible in Overview). */
   dismissedSessions: string[]
 
-  // Shell chrome state (persisted & synced via /api/kore/layout)
+  // Shell chrome state (persisted & synced via /api/v2/layout)
   mainMode: MainShellMode
   leftOpen: boolean
   leftWidth: number

@@ -1,38 +1,21 @@
 //! Atomic `0600` JSON persistence for workbench state: labels, layout sync, config,
-//! shares (SHA-256 hashed tokens), short-lived single-use QR pair codes, wview proxy tickets,
-//! undo-close, activity records, paused hosts, peers, and bounded client telemetry.
+//! undo-close, activity records, notification history ring, paused hosts, peers, and telemetry.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use kore_proto::auth::{ct_eq, generate_token};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
-static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+pub use crate::share_store::{unix_now, ShareRecord, ShareStore};
+use crate::share_store::{read_json, write_json_atomic};
+
 const MAX_TELEMETRY_FILE_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_SHARES: usize = 256;
-
-pub fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-fn sha256_hex(s: &str) -> String {
-    Sha256::digest(s.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
+const MAX_NOTIFY_HISTORY: usize = 100;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LabelsState {
@@ -54,40 +37,6 @@ pub struct LabelEntry {
 pub struct LayoutRecord {
     pub revision: u64,
     pub payload: Value,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ShareRecord {
-    pub id: String,
-    pub node_ip: String,
-    pub name: String,
-    pub scope: String,
-    #[serde(default)]
-    pub mode: String,
-    #[serde(default)]
-    pub default_view: String,
-    #[serde(default)]
-    pub label: String,
-    pub created_at: u64,
-    pub expires_at: u64,
-    #[serde(default)]
-    pub token_hash: String,
-}
-
-impl ShareRecord {
-    pub fn to_public_json(&self) -> Value {
-        json!({
-            "id": self.id,
-            "node_ip": self.node_ip,
-            "name": self.name,
-            "scope": self.scope,
-            "mode": self.mode,
-            "default_view": self.default_view,
-            "label": self.label,
-            "created_at": self.created_at,
-            "expires_at": self.expires_at,
-        })
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +79,21 @@ pub struct ActivityRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotifyHistoryEntry {
+    pub id: String,
+    pub channel_id: String,
+    pub channel_type: String,
+    pub event: String,
+    pub title: String,
+    pub body: String,
+    pub ok: bool,
+    pub status_code: u16,
+    #[serde(default)]
+    pub error: String,
+    pub ts: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerNodeConfig {
     pub node_ip: String,
     pub base_url: String,
@@ -143,9 +107,6 @@ struct Inner {
     labels: LabelsState,
     layouts: HashMap<String, LayoutRecord>,
     config: Value,
-    shares: Vec<ShareRecord>,
-    pair_codes: HashMap<String, u64>,    // code -> expires_at
-    wview_tickets: HashMap<String, u64>, // ticket -> expires_at
     undo_close: Vec<UndoCloseRecord>,
     activities: HashMap<String, ActivityRecord>,
     muted_sessions: HashSet<String>,
@@ -153,6 +114,7 @@ struct Inner {
     audio_enabled: bool,
     audio_codec: String,
     peers: Vec<PeerNodeConfig>,
+    notify_history: VecDeque<NotifyHistoryEntry>,
     broker_seq: u64,
 }
 
@@ -160,51 +122,16 @@ struct Inner {
 pub struct WorkbenchStore {
     state_dir: PathBuf,
     telemetry_path: PathBuf,
+    pub shares: ShareStore,
     inner: Arc<Mutex<Inner>>,
 }
 
 fn default_agent_profiles() -> Value {
     json!([
-        {
-            "id": "shell",
-            "label": "Terminal",
-            "driver": "shell",
-            "binary": "",
-            "default_runtime": "native-pty",
-            "default_view": "terminal",
-            "extra_args": [],
-            "env": {}
-        },
-        {
-            "id": "claude",
-            "label": "Claude Code",
-            "driver": "claude",
-            "binary": "claude",
-            "default_runtime": "native-pty",
-            "default_view": "terminal",
-            "extra_args": [],
-            "env": {}
-        },
-        {
-            "id": "codex",
-            "label": "Codex",
-            "driver": "codex",
-            "binary": "codex",
-            "default_runtime": "native-pty",
-            "default_view": "terminal",
-            "extra_args": [],
-            "env": {}
-        },
-        {
-            "id": "agy",
-            "label": "Antigravity",
-            "driver": "agy",
-            "binary": "agy",
-            "default_runtime": "native-pty",
-            "default_view": "terminal",
-            "extra_args": [],
-            "env": {}
-        }
+        { "id": "shell", "label": "Terminal", "driver": "shell", "binary": "", "default_runtime": "native-pty", "default_view": "terminal", "extra_args": [], "env": {} },
+        { "id": "claude", "label": "Claude Code", "driver": "claude", "binary": "claude", "default_runtime": "native-pty", "default_view": "terminal", "extra_args": [], "env": {} },
+        { "id": "codex", "label": "Codex", "driver": "codex", "binary": "codex", "default_runtime": "native-pty", "default_view": "terminal", "extra_args": [], "env": {} },
+        { "id": "agy", "label": "Antigravity", "driver": "agy", "binary": "agy", "default_runtime": "native-pty", "default_view": "terminal", "extra_args": [], "env": {} }
     ])
 }
 
@@ -214,6 +141,7 @@ impl WorkbenchStore {
         let _ = fs::create_dir_all(&state_dir);
         let _ = fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700));
         let telemetry_path = runtime_dir.join("telemetry.jsonl");
+        let shares = ShareStore::open(&state_dir);
 
         let labels: LabelsState = read_json(&state_dir.join("labels.json")).unwrap_or_default();
         let layouts: HashMap<String, LayoutRecord> =
@@ -232,20 +160,20 @@ impl WorkbenchStore {
                     "external_url": "",
                     "channels": []
                 },
+                "remote": {
+                    "relay_url": "",
+                    "relay_token": "",
+                    "auto_start": false
+                },
                 "remote_access": {
-                    "mode": "custom_url",
+                    "mode": "relay",
                     "custom_url": "",
-                    "ssh_target": "",
-                    "ssh_port": 22,
-                    "ssh_remote_bind": "127.0.0.1",
-                    "ssh_remote_port": 8298,
-                    "ssh_identity_file": "",
-                    "ssh_public_url": "",
+                    "relay_url": "",
+                    "relay_token": "",
                     "auto_start": false
                 }
             })
         });
-        // Ensure agent_profiles defaults to native-pty/terminal when empty
         if config
             .get("agent_profiles")
             .and_then(|v| v.as_array())
@@ -256,21 +184,17 @@ impl WorkbenchStore {
                 obj.insert("agent_profiles".into(), default_agent_profiles());
             }
         }
-        let shares: Vec<ShareRecord> =
-            read_json(&state_dir.join("shares.json")).unwrap_or_default();
         let peers: Vec<PeerNodeConfig> =
             read_json(&state_dir.join("peers.json")).unwrap_or_default();
 
         Self {
             state_dir,
             telemetry_path,
+            shares,
             inner: Arc::new(Mutex::new(Inner {
                 labels,
                 layouts,
                 config,
-                shares,
-                pair_codes: HashMap::new(),
-                wview_tickets: HashMap::new(),
                 undo_close: Vec::new(),
                 activities: HashMap::new(),
                 muted_sessions: HashSet::new(),
@@ -278,6 +202,7 @@ impl WorkbenchStore {
                 audio_enabled: false,
                 audio_codec: "pcm16k_mono".into(),
                 peers,
+                notify_history: VecDeque::with_capacity(MAX_NOTIFY_HISTORY),
                 broker_seq: 1,
             })),
         }
@@ -330,10 +255,7 @@ impl WorkbenchStore {
         let rev = g.layouts.get(profile).map(|r| r.revision + 1).unwrap_or(1);
         g.layouts.insert(
             profile.to_string(),
-            LayoutRecord {
-                revision: rev,
-                payload,
-            },
+            LayoutRecord { revision: rev, payload },
         );
         let _ = write_json_atomic(&self.state_dir.join("layouts.json"), &g.layouts);
         rev
@@ -352,117 +274,6 @@ impl WorkbenchStore {
         }
         let _ = write_json_atomic(&self.state_dir.join("config.json"), &g.config);
         g.config.clone()
-    }
-
-    pub fn list_shares(&self, node_ip: &str, name: &str) -> Vec<Value> {
-        let now = unix_now();
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.shares.retain(|s| s.expires_at > now);
-        g.shares
-            .iter()
-            .filter(|s| {
-                (node_ip.is_empty() || s.node_ip == node_ip) && (name.is_empty() || s.name == name)
-            })
-            .map(ShareRecord::to_public_json)
-            .collect()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn create_share(
-        &self,
-        node_ip: String,
-        name: String,
-        scope: String,
-        ttl_s: u64,
-        label: String,
-        mode: String,
-        default_view: String,
-    ) -> (ShareRecord, String) {
-        let now = unix_now();
-        let raw_token = generate_token();
-        let rec = ShareRecord {
-            id: format!("sh_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
-            node_ip,
-            name,
-            scope,
-            mode,
-            default_view,
-            label,
-            created_at: now,
-            expires_at: now + ttl_s.clamp(60, 30 * 86400),
-            token_hash: sha256_hex(&raw_token),
-        };
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.shares.retain(|s| s.expires_at > now);
-        if g.shares.len() >= MAX_SHARES {
-            g.shares.remove(0);
-        }
-        g.shares.push(rec.clone());
-        let _ = write_json_atomic(&self.state_dir.join("shares.json"), &g.shares);
-        (rec, raw_token)
-    }
-
-    pub fn verify_share_token(&self, raw_token: &str) -> Option<ShareRecord> {
-        if raw_token.trim().is_empty() {
-            return None;
-        }
-        let now = unix_now();
-        let digest = sha256_hex(raw_token.trim());
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.shares
-            .iter()
-            .find(|s| s.expires_at > now && !s.token_hash.is_empty() && ct_eq(&s.token_hash, &digest))
-            .cloned()
-    }
-
-    pub fn revoke_share(&self, id: &str) -> bool {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let before = g.shares.len();
-        g.shares.retain(|s| s.id != id);
-        let changed = g.shares.len() != before;
-        if changed {
-            let _ = write_json_atomic(&self.state_dir.join("shares.json"), &g.shares);
-        }
-        changed
-    }
-
-    pub fn create_pair_code(&self, ttl_s: u64) -> (String, u64) {
-        let now = unix_now();
-        let exp = now + ttl_s.clamp(60, 3600);
-        let code: String = generate_token().chars().take(16).collect();
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.pair_codes.retain(|_, &mut e| e > now);
-        if g.pair_codes.len() >= 64 {
-            g.pair_codes.clear();
-        }
-        g.pair_codes.insert(code.clone(), exp);
-        (code, exp)
-    }
-
-    pub fn redeem_pair_code(&self, code: &str) -> bool {
-        let now = unix_now();
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.pair_codes.retain(|_, &mut e| e > now);
-        g.pair_codes.remove(code.trim()).is_some()
-    }
-
-    pub fn mint_wview_ticket(&self) -> (String, u64) {
-        let now = unix_now();
-        let exp = now + 3600;
-        let ticket: String = generate_token().chars().take(24).collect();
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.wview_tickets.retain(|_, &mut e| e > now);
-        if g.wview_tickets.len() >= 128 {
-            g.wview_tickets.clear();
-        }
-        g.wview_tickets.insert(ticket.clone(), exp);
-        (ticket, exp)
-    }
-
-    pub fn verify_wview_ticket(&self, ticket: &str) -> bool {
-        let now = unix_now();
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.wview_tickets.get(ticket).is_some_and(|&exp| exp > now)
     }
 
     pub fn list_undo_close(&self) -> Vec<UndoCloseRecord> {
@@ -546,6 +357,24 @@ impl WorkbenchStore {
             }
             _ => {}
         }
+    }
+
+    pub fn push_notify_history(&self, entry: NotifyHistoryEntry) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.notify_history.len() >= MAX_NOTIFY_HISTORY {
+            g.notify_history.pop_front();
+        }
+        g.notify_history.push_back(entry);
+    }
+
+    pub fn list_notify_history(&self) -> Vec<NotifyHistoryEntry> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .notify_history
+            .iter()
+            .cloned()
+            .collect()
     }
 
     pub fn set_host_paused(&self, node_ip: &str, paused: bool) -> bool {
@@ -635,30 +464,4 @@ impl WorkbenchStore {
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .collect()
     }
-}
-
-fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
-    let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
-}
-
-fn write_json_atomic<T: Serialize>(path: &Path, val: &T) -> std::io::Result<()> {
-    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
-    let data = serde_json::to_vec_pretty(val).map_err(std::io::Error::other)?;
-    let res = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(&data)?;
-        f.sync_all()?;
-        fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    res
 }

@@ -6,7 +6,7 @@
 // - Vim Copy Mode HUD (⇧⌘C / kore:term-copy-mode-toggle)
 // - CursorShaderOverlay + Selection Copy Sheen animation
 // - OSC 52 clipboard permission gate banner (Ask / Allow / Deny)
-// - Drag-drop multi-file upload & ⌘V screenshot paste to /api/kore/upload with progress capsule
+// - Drag-drop multi-file upload & ⌘V screenshot paste to /api/v2/upload with progress capsule
 // - Preserves Kore Soft Onyx full-brightness unfocused panes & "引用到对话" composer quote pill
 import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from 'react'
 import { Copy, Loader2, MessageSquareQuote, Moon, Play, ShieldAlert, Upload, X } from 'lucide-react'
@@ -29,7 +29,7 @@ import type { CopyModeState } from '@/lib/term/copy-mode'
 import type { TerminalMobileHandle } from '@/lib/term/mobile-display'
 import { initAudioBridge } from '@/lib/term/audio-bridge'
 import { kws } from '@/lib/term/kws'
-import { kPost, TOKEN } from '@/lib/api'
+import { kBlockWake, TOKEN } from '@/lib/api'
 import { withBase } from '@/lib/base'
 import type { SessionState } from '@/lib/types'
 import { cn } from '@/lib/utils'
@@ -152,7 +152,7 @@ async function uploadSingleFileToSession(
   if (cwd) headers['X-Kore-Cwd'] = encodeURIComponent(cwd)
   if (TOKEN) headers.Authorization = 'Bearer ' + TOKEN
 
-  let res = await fetch(withBase(`/api/kore/upload?${qs.toString()}`), {
+  let res = await fetch(withBase(`/api/v2/upload?${qs.toString()}`), {
     method: 'POST',
     headers,
     body: file,
@@ -161,7 +161,7 @@ async function uploadSingleFileToSession(
   // Fallback to JSON base64 payload if backend rejects raw binary Content-Type
   if (res.status === 400 || res.status === 415) {
     const data_b64 = await fileToBase64(file)
-    res = await fetch(withBase('/api/kore/upload'), {
+    res = await fetch(withBase('/api/v2/upload'), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -277,7 +277,7 @@ export function TerminalView({
   const dragDepthRef = useRef(0)
 
   // Non-destructive wake: explicit `onWake` when wired by TabGroupPanel, otherwise a built-in
-  // POST /api/kore/wake fallback so PaneGrid / FloatingPanes / QuickTerminal work seamlessly.
+  // POST /api/v2/blocks/wake fallback so PaneGrid / FloatingPanes / QuickTerminal work seamlessly.
   const wakeUp = async () => {
     if (wakingRef.current) return
     if (!writableRef.current) return
@@ -288,7 +288,7 @@ export function TerminalView({
       if (onWakeRef.current) {
         await onWakeRef.current()
       } else {
-        await kPost('wake', { node_ip: nodeIp, name })
+        await kBlockWake(nodeIp, name)
       }
       // Wake accepted: immediately leave dormant UI and suppress a stale roster `dormant`
       // state so the banner never re-locks before the roster refreshes.
@@ -549,7 +549,7 @@ export function TerminalView({
     }
   }, [winId])
 
-  // REX-41: Parallel multi-file upload to `/api/kore/upload` preserving deterministic index order
+  // Parallel multi-file upload to `/api/v2/upload` preserving deterministic index order
   const uploadFiles = useCallback(
     async (files: File[], autoInject = true): Promise<UploadFilesResult> => {
       if (!writable || files.length === 0) {

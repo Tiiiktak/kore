@@ -4,10 +4,11 @@
 // - Raw VT100 byte stream (`convertEol: false`) + per-instance TextDecoder (zero cross-pane CJK corruption)
 // - DEC Mode 2026 (BSU/ESU) atomic frame coalescer + `xterm#5801` ED2 scroll-yank guard
 // - CJK-safe Kitty Keyboard Protocol (`CSI u`) encoder (`xterm#6112` safe)
-// - Binary WS stream (PROTOCOL_VERSION = 3) with `term_pause`/`term_resume` + `renderingPaused` buffer
-//   (no destructive hidden-tab unsub / scrollback wipes)
-// - Single authoritative debounced `own_block('take')` resize (zero duplicate kPost('resize') races,
-//   unfocused panes preserve `far` cols to eliminate Ink double-wrap corruption)
+// - Native Unified WS v2 transport (`PROTOCOL_V2.md`): 12B `!BBHQ` binary wire, atomic
+//   `KORESNP1` viewport-first snapshots (<1ms TTFF), true lazy `TERM_SCROLLBACK_REQ` pagination,
+//   4-tier priority focus promotion (`kws.focusTerm`), and `term_pause`/`term_resume` flow control
+// - Single authoritative debounced `own_block('take')` resize (unfocused panes preserve `far` cols
+//   to eliminate Ink double-wrap corruption)
 // - DECTCEM (`?25l`/`?25h`) cursor visibility tracking & native cursor suppression when custom overlay active
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
@@ -15,30 +16,37 @@ import { WebglAddon } from '@xterm/addon-webgl'
 import { Unicode11Addon } from '@xterm/addon-unicode11'
 import { SearchAddon, type ISearchOptions } from '@xterm/addon-search'
 import { WebLinksAddon } from '@xterm/addon-web-links'
-import { kPost, TOKEN } from '@/lib/api'
+import { kBlockInput, kBlockResize } from '@/lib/api'
 import { copyText } from '@/lib/clipboard'
 import { markActed } from '@/lib/seen'
-import { withBase } from '@/lib/base'
 import { getResolvedTheme, subscribeTheme } from '@/lib/theme'
 import { kws } from './kws'
 import {
-  FTYPE_TERM_APC_EVENT,
   FTYPE_TERM_DATA,
+  FTYPE_TERM_EVENT,
+  FTYPE_TERM_RESIZE,
   FTYPE_TERM_RESUME_ACK,
-  FTYPE_TERM_SEQ_GAP,
-  FTYPE_TERM_SNAPSHOT,
-  SNAPSHOT_MODE_ALT_SCREEN,
-  SNAPSHOT_MODE_BRACKETED_PASTE,
-  SNAPSHOT_MODE_CANONICAL_ECHO,
-  SNAPSHOT_MODE_CURSOR_VISIBLE,
-  SNAPSHOT_MODE_MOUSE_ANY,
-  decodeApcEvent,
-  decodeSnapshot,
-  decodeSnapshotSync,
+  FTYPE_TERM_SCROLLBACK,
+  FTYPE_TERM_VIEWPORT,
+  MODE_ALT_SCREEN,
+  MODE_APP_CURSOR_KEYS,
+  MODE_AUTO_WRAP,
+  MODE_BRACKETED_PASTE,
+  MODE_CANONICAL_ECHO,
+  MODE_CURSOR_VISIBLE,
+  MODE_FOCUS_EVENTS,
+  MODE_MOUSE_ANY,
   decodeUtf8Json,
+  decodeViewportSnapshot,
+  decodeViewportSnapshotSync,
+  encodeUtf8,
   type ActivityRecord,
   type DecodedBinaryFrame,
-  type DecodedSnapshot,
+  type ScrollbackChunk,
+  type TermEventFrame,
+  type TermResizeFrame,
+  type TermResumeAck,
+  type ViewportSnapshot,
 } from './binary-wire'
 import {
   copySheenGet,
@@ -80,7 +88,6 @@ import { VimCopyModeController, type CopyModeState } from './copy-mode'
 import {
   KittyKeyboardController,
   SyncOutputCoalescer,
-  containsEd2String,
   isImeComposingEvent,
   writeWithScrollGuard,
   type SyncFrameMeta,
@@ -116,10 +123,12 @@ const INPUT_BATCH_CODEPOINTS = 4096
 const MAX_WS_INFLIGHT = 16
 const HIDDEN_PAUSE_MS = 2_000
 const PAUSED_BUFFER_MAX_BYTES = 1024 * 1024
-const ATTACH_WATCHDOG_MS = 12_000
 const RESIZE_DEBOUNCE_MS = 120
 const MAX_WEBGL_PANES = 4
 const MAX_PROMPT_MARKS = 500
+const LAZY_SB_CHUNK_SIZE = 250
+const LAZY_SB_MAX_LINES = 2_000
+const LAZY_SB_LIVE_CAP_BYTES = 512 * 1024
 
 export interface TermSession {
   node_ip: string
@@ -523,20 +532,6 @@ function isGlobalKoreShortcut(ev: KeyboardEvent): boolean {
   return keybindingsStore.wouldMatchEvent(ev, false)
 }
 
-interface Frame {
-  kind: 'full' | 'rows'
-  text?: string
-  dirty?: Array<[number, string]>
-  scroll?: number
-  cols: number
-  rows: number
-  cx: number
-  cy: number
-  cvis: boolean
-  state?: string
-  prime?: boolean
-}
-
 interface PendingInput {
   clientSeq: number
   data: string
@@ -599,14 +594,13 @@ export function createKoreTerminal(
   let fit: FitAddon | null = null
   let webgl: WebglAddon | null = null
   let searchAddon: SearchAddon | null = null
-  let stream: { kind: 'ws'; id: string } | EventSource | null = null
-  let wire: '' | 'bytes' | 'screen' | 'text' = ''
+  let stream: { kind: 'ws'; id: string; subId: number } | null = null
+  let wire: '' | 'bytes' = ''
   let far: { cols: number; rows: number } | null = null
   let farSure = false
-  let tapFresh = false
   let pendingGapReset = false
   let lastSeq = 0
-  let modeBits = SNAPSHOT_MODE_CURSOR_VISIBLE
+  let modeBits = MODE_CURSOR_VISIBLE
   const activeMouseTrackingModes = new Set<number>()
   let pendingSnapshotScrollToBottom = false
   let cursorVisible = true
@@ -618,7 +612,6 @@ export function createKoreTerminal(
   let errRetries = 0
   let attachStartedAt = 0
   let firstFrameLoggedGen = -1
-  let wdog: ReturnType<typeof setTimeout> | 0 = 0
   let retryTimer: ReturnType<typeof setTimeout> | 0 = 0
   let hiddenPauseTimer: ReturnType<typeof setTimeout> | 0 = 0
   let httpRetryTimer: ReturnType<typeof setTimeout> | 0 = 0
@@ -633,10 +626,25 @@ export function createKoreTerminal(
   let pausedRenderBytes = 0
   let lastUserInputEventAt = 0
 
-  // P1-1: Monotonic subscription generation & FIFO queue while async zlib snapshot decode is pending
+  // Monotonic subscription generation & FIFO queue while async zlib KORESNP1 decode is pending
   let subGen = 0
   let inflightSnapshotGen: number | null = null
   let inflightSnapshotQueue: DecodedBinaryFrame[] = []
+
+  // True lazy scrollback pagination state (`FTYPE_TERM_SCROLLBACK_REQ (0x07)` -> `0x06`)
+  let lazySbGen = -1
+  let lazySbNextBefore: number | null = null
+  let lazySbFetchedLines = 0
+  let lazySbCommittedPages = 0
+  let lazySbPages: string[][] = []
+  let lazySbInFlight = false
+  let lazySbDone = true
+  let lazySbTimer: ReturnType<typeof setTimeout> | 0 = 0
+  let lazySbViewportSeq = ''
+  let lazySbSnapCols = 0
+  let lazySbSnapRows = 0
+  let lazySbLiveChunks: Uint8Array[] = []
+  let lazySbLiveBytes = 0
 
   // P0-4: Mutable mobile prop updated live via `engine.setMobile(nextMobile)`
   let mobileFlag: boolean | undefined = opts.mobile
@@ -1133,7 +1141,7 @@ export function createKoreTerminal(
     const remoteCols = far?.cols ?? term.cols
     const remoteRows = far?.rows ?? term.rows
     const altScreen =
-      term.buffer.active.type === 'alternate' || (modeBits & SNAPSHOT_MODE_ALT_SCREEN) !== 0
+      term.buffer.active.type === 'alternate' || (modeBits & MODE_ALT_SCREEN) !== 0
     const modifiers = imeBridge
       ? imeBridge.getModifiers()
       : { ctrl: (ctrlArmed ? 'armed' : 'off') as ModifierState, alt: 'off' as ModifierState }
@@ -1241,7 +1249,7 @@ export function createKoreTerminal(
         displayMode: mobileDisplayMode,
         keyboardOpen: mobileKeyboardOpen,
         altScreen:
-          term.buffer.active.type === 'alternate' || (modeBits & SNAPSHOT_MODE_ALT_SCREEN) !== 0,
+          term.buffer.active.type === 'alternate' || (modeBits & MODE_ALT_SCREEN) !== 0,
       })
     }
     return focused
@@ -1297,7 +1305,7 @@ export function createKoreTerminal(
     emitCopyBlockOverlay()
   }
 
-  // Single authoritative resize path (`own_block('take')` ONLY — zero duplicate `kPost('resize')` race):
+  // Single authoritative resize path (`own_block('take')` over WS v2, fallback `POST /api/v2/blocks/resize`):
   // - Unfocused / non-owner panes stay locked to `far` cols/rows.
   // - Focused owner sends ONE debounced (120ms) `own_block('take', { cols, rows, pixel_w, pixel_h })`
   //   ONLY when `cols`/`rows` actually changed from `far`.
@@ -1356,14 +1364,13 @@ export function createKoreTerminal(
         host_h: Math.round(host.clientHeight),
       })
       if (!sentWs) {
-        // Transport-agnostic fallback: when WS is degraded/unavailable (HTTP SSE mode),
-        // resize the remote PTY via `POST /api/kore/resize` so mobile `fit` reflow actually
-        // updates far cols×rows instead of clipping desktop-sized output in a narrow viewport!
-        void kPost<any>('resize', {
+        void kBlockResize({
           node_ip: s.node_ip,
           name: s.name,
           cols: latestBox.cols,
           rows: latestBox.rows,
+          pixel_w: Math.round(host.clientWidth),
+          pixel_h: Math.round(host.clientHeight),
           window: s.window,
           pane: s.pane,
         })
@@ -1373,15 +1380,12 @@ export function createKoreTerminal(
               if (geomAsked === latestKey) geomAsked = ''
               return
             }
-            const gotCols = Number(d.cols) || latestBox.cols
-            const gotRows = Number(d.rows) || latestBox.rows
+            const gotCols = Number(d.size?.cols ?? d.cols) || latestBox.cols
+            const gotRows = Number(d.size?.rows ?? d.rows) || latestBox.rows
             far = { cols: Math.max(2, gotCols), rows: Math.max(2, gotRows) }
             farSure = true
             setGeom(localGeom())
             notifyMobileState()
-            if (wire === 'screen' && typeof d.output === 'string' && d.output.length > 0) {
-              echo(d)
-            }
           })
           .catch(() => {
             if (geomAsked === latestKey) geomAsked = ''
@@ -1400,7 +1404,7 @@ export function createKoreTerminal(
       borrowed = false
       const sentWs = kws.ownBlock(s.node_ip, s.name, 'disown')
       if (!sentWs) {
-        void kPost<any>('resize', {
+        void kBlockResize({
           node_ip: s.node_ip,
           name: s.name,
           cols: Math.max(COLS_MIN, term.cols),
@@ -1444,7 +1448,27 @@ export function createKoreTerminal(
 
   const syncOutput = new SyncOutputCoalescer(flushCoalescedFrame)
 
+  function cancelLazyScrollback() {
+    if (lazySbTimer) {
+      clearTimeout(lazySbTimer)
+      lazySbTimer = 0
+    }
+    lazySbGen = -1
+    lazySbNextBefore = null
+    lazySbFetchedLines = 0
+    lazySbCommittedPages = 0
+    lazySbPages = []
+    lazySbInFlight = false
+    lazySbDone = true
+    lazySbViewportSeq = ''
+    lazySbSnapCols = 0
+    lazySbSnapRows = 0
+    lazySbLiveChunks = []
+    lazySbLiveBytes = 0
+  }
+
   function resetTerminalState() {
+    cancelLazyScrollback()
     syncOutput.reset()
     pausedRenderChunks = []
     pausedRenderBytes = 0
@@ -1456,8 +1480,8 @@ export function createKoreTerminal(
     decckmActive = false
     bracketedPasteActive = false
     activeMouseTrackingModes.clear()
-    modeBits |= SNAPSHOT_MODE_CURSOR_VISIBLE
-    modeBits &= ~(SNAPSHOT_MODE_BRACKETED_PASTE | SNAPSHOT_MODE_MOUSE_ANY)
+    modeBits |= MODE_CURSOR_VISIBLE
+    modeBits &= ~(MODE_BRACKETED_PASTE | MODE_MOUSE_ANY)
     term.reset()
     emitCursorMetric(true)
     notifyMobileState()
@@ -1490,172 +1514,279 @@ export function createKoreTerminal(
     }
   }
 
-  function writeTerminalString(str: string) {
-    if (disposed || !str) return
-    reconcilePredictedEcho()
-    const payload =
+  function buildAtomicViewportRestore(snap: ViewportSnapshot): string {
+    const cols = Math.max(2, snap.size.cols | 0)
+    const rows = Math.max(2, snap.size.rows | 0)
+    const cx = Math.max(0, Math.min(cols - 1, snap.cursor.x | 0))
+    const cy = Math.max(0, Math.min(rows - 1, snap.cursor.y | 0))
+    const inAlt = (snap.mode_bits & MODE_ALT_SCREEN) !== 0
+    const curVis = snap.cursor.visible || (snap.mode_bits & MODE_CURSOR_VISIBLE) !== 0
+    const autoWrap = (snap.mode_bits & MODE_AUTO_WRAP) !== 0 || snap.mode_bits === 0
+    const bracketed = (snap.mode_bits & MODE_BRACKETED_PASTE) !== 0
+    const appCursor = (snap.mode_bits & MODE_APP_CURSOR_KEYS) !== 0
+    const focusEv = (snap.mode_bits & MODE_FOCUS_EVENTS) !== 0
+
+    let vp = ''
+    if (inAlt) {
+      vp += '\x1b[?1049h'
+    }
+    vp += '\x1b[0m\x1b[2J\x1b[H'
+    vp += snap.viewport_ansi || ''
+    vp += '\x1b[0m'
+    vp += autoWrap ? '\x1b[?7h' : '\x1b[?7l'
+    if (bracketed) vp += '\x1b[?2004h'
+    if (appCursor) vp += '\x1b[?1h'
+    if (focusEv) vp += '\x1b[?1004h'
+    vp += `\x1b[${cy + 1};${cx + 1}H`
+    vp += curVis ? '\x1b[?25h' : '\x1b[?25l'
+    return vp
+  }
+
+  function requestNextScrollbackPage(expectedGen: number) {
+    if (disposed || subGen !== expectedGen || lazySbGen !== expectedGen) return
+    if (lazySbDone || lazySbInFlight) return
+    if ((modeBits & MODE_ALT_SCREEN) !== 0 || term.buffer.active.type === 'alternate') {
+      cancelLazyScrollback()
+      return
+    }
+    const remaining = LAZY_SB_MAX_LINES - lazySbFetchedLines
+    if (remaining <= 0) {
+      lazySbDone = true
+      lazySbLiveChunks = []
+      lazySbLiveBytes = 0
+      lazySbPages = []
+      return
+    }
+    const activeSubId = stream?.subId || kws.subNumFor(id)
+    if (!activeSubId || !kws.connected()) {
+      cancelLazyScrollback()
+      return
+    }
+    const count = Math.min(LAZY_SB_CHUNK_SIZE, remaining)
+    lazySbInFlight = true
+    const sent = kws.requestScrollback(activeSubId, lazySbNextBefore, count)
+    if (!sent) {
+      cancelLazyScrollback()
+    }
+  }
+
+  function rehydrateLazyScrollback(expectedGen: number) {
+    if (disposed || subGen !== expectedGen || lazySbGen !== expectedGen) return
+    if ((modeBits & MODE_ALT_SCREEN) !== 0 || term.buffer.active.type === 'alternate') {
+      cancelLazyScrollback()
+      return
+    }
+    if (lazySbPages.length === 0 || !lazySbViewportSeq) return
+    // If remote resized cols/rows after live output arrived, abort scrollback rewrite so live layout stays pristine
+    if (lazySbLiveChunks.length > 0 && (term.cols !== lazySbSnapCols || term.rows !== lazySbSnapRows)) {
+      cancelLazyScrollback()
+      return
+    }
+
+    // Flatten collected pages in oldest -> newest order
+    const allLines: string[] = []
+    for (const page of lazySbPages) {
+      for (const ln of page) allLines.push(ln)
+    }
+    if (allLines.length === 0) return
+
+    const buf = term.buffer.active
+    const wasAtBottom = buf.viewportY >= buf.baseY
+    const distFromBottom = Math.max(0, buf.baseY - buf.viewportY)
+
+    // Atomic single-write rehydration:
+    // 1. Clear scrollback (ED3) + viewport (ED2) without full term.reset()
+    // 2. Write collected scrollback lines + exactly `term.rows` CRLFs to push 100% into xterm scrollback (0 blank lines!)
+    // 3. Paint saved atomic viewport restore + replay any live bytes received since snap.seq
+    const sbPrefix = '\x1b[?25l\x1b[0m\x1b[r\x1b[?6l\x1b[?7l\x1b[?1049l\x1b[2J\x1b[3J\x1b[H'
+    const pushCrlfs = '\x1b[0m' + '\r\n'.repeat(Math.max(1, term.rows))
+    const headBytes = encodeUtf8(sbPrefix + allLines.join('\r\n') + pushCrlfs + lazySbViewportSeq)
+
+    let totalLen = headBytes.byteLength
+    for (const c of lazySbLiveChunks) totalLen += c.byteLength
+    const combined = new Uint8Array(totalLen)
+    combined.set(headBytes, 0)
+    let off = headBytes.byteLength
+    for (const c of lazySbLiveChunks) {
+      combined.set(c, off)
+      off += c.byteLength
+    }
+
+    syncOutput.flush()
+    lazySbCommittedPages = lazySbPages.length
+
+    const payload: Uint8Array | string =
       forceThemePaletteGet() && activeThemeMeta
-        ? remapAnsiToThemePalette(str, activeThemeMeta)
-        : str
-    writeWithScrollGuard(term, payload, containsEd2String(payload), () => {
-      emitCursorMetric()
-      if (isMobileActive()) ensureCursorInHostView(false)
+        ? remapAnsiToThemePalette(new TextDecoder('utf-8', { fatal: false }).decode(combined), activeThemeMeta)
+        : combined
+
+    term.write(payload, () => {
+      if (disposed || subGen !== expectedGen) return
+      const b = term.buffer.active
+      if (wasAtBottom) {
+        term.scrollToBottom()
+      } else {
+        term.scrollToLine(Math.max(0, b.baseY - distFromBottom))
+      }
+      emitCursorMetric(true)
     })
   }
 
-  function applyDecodedSnapshot(snap: DecodedSnapshot, seq: number) {
+  function handleScrollbackChunk(chunk: ScrollbackChunk | null) {
+    if (disposed || lazySbGen !== subGen || lazySbDone) return
+    lazySbInFlight = false
+    const expectedGen = subGen
+    if (!chunk || !Array.isArray(chunk.lines) || chunk.lines.length === 0) {
+      if (lazySbPages.length > lazySbCommittedPages) {
+        rehydrateLazyScrollback(expectedGen)
+      }
+      lazySbDone = true
+      lazySbLiveChunks = []
+      lazySbLiveBytes = 0
+      lazySbPages = []
+      return
+    }
+
+    // Chunks walk backward toward line 0 -> unshift to maintain oldest-first ordering
+    lazySbPages.unshift(chunk.lines)
+    lazySbFetchedLines += chunk.lines.length
+    lazySbNextBefore = chunk.start_line
+
+    const hasMore = chunk.start_line > 0 && lazySbFetchedLines < LAZY_SB_MAX_LINES
+
+    // Commit immediately on first page (recent 250 lines available in ~10ms) and on final page
+    if (lazySbCommittedPages === 0 || !hasMore) {
+      rehydrateLazyScrollback(expectedGen)
+    }
+
+    if (hasMore) {
+      if (lazySbTimer) clearTimeout(lazySbTimer)
+      lazySbTimer = setTimeout(() => {
+        lazySbTimer = 0
+        requestNextScrollbackPage(expectedGen)
+      }, 8)
+    } else {
+      lazySbDone = true
+      lazySbLiveChunks = []
+      lazySbLiveBytes = 0
+      lazySbPages = []
+    }
+  }
+
+  function applyViewportSnapshot(snap: ViewportSnapshot, frameSeq: number) {
     if (disposed) return
     const myGen = subGen
-    far = { cols: snap.cols, rows: snap.rows }
+    cancelLazyScrollback()
+
+    const cols = Math.max(2, snap.size.cols | 0)
+    const rows = Math.max(2, snap.size.rows | 0)
+    const inAlt = (snap.mode_bits & MODE_ALT_SCREEN) !== 0
+    const curVis = snap.cursor.visible || (snap.mode_bits & MODE_CURSOR_VISIBLE) !== 0
+    const bracketed = (snap.mode_bits & MODE_BRACKETED_PASTE) !== 0
+    const appCursor = (snap.mode_bits & MODE_APP_CURSOR_KEYS) !== 0
+
+    far = { cols, rows }
     farSure = true
     geomAsked = ''
-    cursorVisible = (snap.modeBits & SNAPSHOT_MODE_CURSOR_VISIBLE) !== 0
-    bracketedPasteActive = (snap.modeBits & SNAPSHOT_MODE_BRACKETED_PASTE) !== 0
-    if ((snap.modeBits & SNAPSHOT_MODE_MOUSE_ANY) === 0) {
+    cursorVisible = curVis
+    bracketedPasteActive = bracketed
+    decckmActive = appCursor
+    if ((snap.mode_bits & MODE_MOUSE_ANY) === 0) {
       activeMouseTrackingModes.clear()
     }
 
-    // Trust backend `snap.modeBits` for SNAPSHOT_MODE_CANONICAL_ECHO so sudo/ssh no-echo
-    // password prompts NEVER echo locally; immediately disable on alt-screen or TUI mouse modes.
-    const isAltOrMouse =
-      (snap.modeBits & (SNAPSHOT_MODE_ALT_SCREEN | SNAPSHOT_MODE_MOUSE_ANY)) !== 0
+    const isAltOrMouse = (snap.mode_bits & (MODE_ALT_SCREEN | MODE_MOUSE_ANY)) !== 0
     if (isAltOrMouse) {
-      modeBits = snap.modeBits & ~SNAPSHOT_MODE_CANONICAL_ECHO
+      modeBits = snap.mode_bits & ~MODE_CANONICAL_ECHO
       predictedEchoCols = 0
     } else {
-      modeBits = snap.modeBits
+      modeBits = snap.mode_bits
     }
 
-    // Check fresh-attach reset BEFORE updating lastSeq so manual reload() resets stale buffer
+    const effectiveSeq = Math.max(frameSeq, snap.seq || 0)
     const shouldReset = pendingGapReset || (!got && lastSeq === 0)
-    if (seq > lastSeq) lastSeq = seq
+    if (effectiveSeq > lastSeq) lastSeq = effectiveSeq
     if (shouldReset) {
       pendingGapReset = false
       resetTerminalState()
-      cursorVisible = (snap.modeBits & SNAPSHOT_MODE_CURSOR_VISIBLE) !== 0
-      bracketedPasteActive = (snap.modeBits & SNAPSHOT_MODE_BRACKETED_PASTE) !== 0
-      if (isAltOrMouse) {
-        modeBits = snap.modeBits & ~SNAPSHOT_MODE_CANONICAL_ECHO
-      } else {
-        modeBits = snap.modeBits
-      }
+      cursorVisible = curVis
+      bracketedPasteActive = bracketed
+      decckmActive = appCursor
+      modeBits = isAltOrMouse ? snap.mode_bits & ~MODE_CANONICAL_ECHO : snap.mode_bits
     }
-    // Paint snapshot at its exact authored `far` dimensions BEFORE claiming local owner resize
+
+    // Paint viewport at exact authored `far` dimensions BEFORE claiming local owner resize
     setGeom(far)
 
-    // Write scrollback BEFORE viewport so full history restores cleanly in xterm scrollback buffer.
-    // Note: snap.viewport begins with `\x1b[2J\x1b[H` (ED2 erases the primary viewport in-place
-    // WITHOUT pushing rows into scrollback). After writing K complete `\r\n`-terminated scrollback
-    // lines on a fresh primary screen of R rows, only max(0, K - (R - 1)) lines have scrolled off
-    // top while min(K, R - 1) lines still sit on the viewport. Emitting exactly (R - 1) additional
-    // `\r\n` pushes ALL K lines into xterm's scrollback buffer with 0 lost lines and 0 blank gaps!
-    if (snap.scrollback.byteLength > 0) {
-      const sbPrefix = new TextEncoder().encode(
-        '\x1b[?25l\x1b[0m\x1b[r\x1b[?6l\x1b[?7l\x1b[?1049l\x1b[2J\x1b[3J\x1b[H',
+    const vpRestore = buildAtomicViewportRestore(snap)
+    const vpBytes = encodeUtf8(vpRestore)
+
+    // If checkpoint snapshot already carries inline scrollback_ansi, push it cleanly before viewport
+    if (!inAlt && snap.scrollback_ansi && snap.scrollback_ansi.length > 0) {
+      const sbBytes = encodeUtf8(snap.scrollback_ansi)
+      const needsTrailingCrlf = sbBytes[sbBytes.byteLength - 1] !== 0x0a
+      const pushCount = Math.max(0, term.rows - 1) + (needsTrailingCrlf ? 1 : 0)
+      feedPtyBytes(
+        encodeUtf8('\x1b[?25l\x1b[0m\x1b[r\x1b[?6l\x1b[?7l\x1b[?1049l\x1b[2J\x1b[3J\x1b[H'),
       )
-      feedPtyBytes(sbPrefix)
-      feedPtyBytes(snap.scrollback)
-      got += snap.scrollback.byteLength
-      const needsTrailingCrlf =
-        snap.scrollback[snap.scrollback.byteLength - 1] !== 0x0a
-      if (snap.viewport.byteLength > 0) {
-        const pushCount = Math.max(0, term.rows - 1) + (needsTrailingCrlf ? 1 : 0)
-        const pushStr = '\x1b[0m' + '\r\n'.repeat(pushCount)
-        feedPtyBytes(new TextEncoder().encode(pushStr))
-      } else {
-        const tailStr = (needsTrailingCrlf ? '\r\n' : '') + '\x1b[?7h\x1b[?25h'
-        feedPtyBytes(new TextEncoder().encode(tailStr))
-      }
+      feedPtyBytes(sbBytes)
+      feedPtyBytes(encodeUtf8('\x1b[0m' + '\r\n'.repeat(pushCount)))
+      got += sbBytes.byteLength
     }
-    if (snap.viewport.byteLength > 0) {
-      feedPtyBytes(snap.viewport)
-      got += snap.viewport.byteLength
-    }
+
+    feedPtyBytes(vpBytes)
+    got += vpBytes.byteLength
+
     if (renderingPaused) {
-      if (shouldReset && snap.scrollback.byteLength > 0) {
+      if (shouldReset && (snap.scrollback_lines > 0 || snap.scrollback_ansi.length > 0)) {
         pendingSnapshotScrollToBottom = true
       }
       markReady()
       notifyMobileState()
       return
     }
+
     syncOutput.flush()
-    // P0-1: Write-completion barrier so xterm's async WriteBuffer finishes painting the `far`-authored
-    // snapshot & scrollback push BEFORE scrollToBottom() and fitGeom() / term.resize(box) run!
+    // Write-completion barrier: first paint finishes in <1ms, then kick off lazy scrollback pagination
     term.write('', () => {
       if (disposed || subGen !== myGen) return
-      if (shouldReset && snap.scrollback.byteLength > 0) {
+      if (shouldReset) {
         term.scrollToBottom()
       }
       markReady()
       fitGeom()
       emitCursorMetric(true)
       notifyMobileState()
-    })
-  }
 
-  function applyTerm(f: Frame) {
-    const myGen = subGen
-    const cols = Math.max(2, f.cols | 0)
-    const rows = Math.max(2, f.rows | 0)
-    far = { cols, rows }
-    if (!f.prime) farSure = true
-    cursorVisible = f.cvis !== false
-    setGeom(far)
-    let out = '\x1b[?25l'
-    if (f.kind === 'full') {
-      resetTerminalState()
-      cursorVisible = f.cvis !== false
-      // `convertEol` is false for raw PTY VT100 fidelity; normalize SSE screen-capture bare LFs here.
-      out += (f.text || '').replace(/\r?\n/g, '\r\n')
-    } else {
-      const k = Math.max(0, Math.min(rows, f.scroll! | 0))
-      if (k) out += `\x1b[m\x1b[${rows};1H` + '\r\n'.repeat(k)
-      for (const row of f.dirty || []) out += `\x1b[m\x1b[${(row[0] | 0) + 1};1H${row[1]}\x1b[K`
-    }
-    const targetCy = typeof f.cy === 'number' && Number.isFinite(f.cy) ? Math.max(0, Math.min(rows - 1, f.cy | 0)) : Math.max(0, rows - 1)
-    const targetCx = typeof f.cx === 'number' && Number.isFinite(f.cx) ? Math.max(0, Math.min(cols - 1, f.cx | 0)) : 0
-    out += `\x1b[m\x1b[${targetCy + 1};${targetCx + 1}H`
-    writeTerminalString(out + (f.cvis !== false ? '\x1b[?25h' : ''))
-    say(f.state || '')
-    term.write('', () => {
-      if (disposed || subGen !== myGen) return
-      if (f.kind === 'full') {
-        term.scrollToBottom()
+      // True lazy scrollback pagination (250-line chunks walking back to line 0, capped at 2,000 lines)
+      if (!inAlt && snap.scrollback_lines > 0 && !snap.scrollback_ansi) {
+        lazySbGen = myGen
+        lazySbNextBefore = null
+        lazySbFetchedLines = 0
+        lazySbCommittedPages = 0
+        lazySbPages = []
+        lazySbInFlight = false
+        lazySbDone = false
+        lazySbViewportSeq = vpRestore
+        lazySbSnapCols = cols
+        lazySbSnapRows = rows
+        lazySbLiveChunks = []
+        lazySbLiveBytes = 0
+        lazySbTimer = setTimeout(() => {
+          lazySbTimer = 0
+          requestNextScrollbackPage(myGen)
+        }, 16)
       }
-      const curBox = boxDims()
-      const needsResize =
-        f.kind === 'full' ||
-        (isOwnerCandidate() &&
-          curBox !== null &&
-          !geomAsked &&
-          (far?.cols !== curBox.cols || far?.rows !== curBox.rows))
-      if (needsResize) fitGeom()
-      if (isMobileActive()) {
-        applyMobilePresentation()
-        ensureCursorInHostView(f.kind === 'full')
-      }
-      if (!f.prime) markReady()
-      emitCursorMetric(true)
     })
-  }
-
-  const echoable = (d: string) => {
-    if (typeof d !== 'string' || !d) return false
-    for (let i = 0; i < d.length; i++) {
-      const code = d.charCodeAt(i)
-      if (code <= 0x1f || code === 0x7f) return false
-    }
-    return true
   }
 
   function canonicalPredictiveEchoCols(data: string): number {
     if (!predictiveEchoGet()) return 0
     if (wire !== 'bytes') return 0
     if (term.buffer.active.type !== 'normal') return 0
-    if ((modeBits & SNAPSHOT_MODE_ALT_SCREEN) !== 0) return 0
-    if ((modeBits & SNAPSHOT_MODE_MOUSE_ANY) !== 0) return 0
-    if ((modeBits & SNAPSHOT_MODE_CANONICAL_ECHO) === 0) return 0
+    if ((modeBits & MODE_ALT_SCREEN) !== 0) return 0
+    if ((modeBits & MODE_MOUSE_ANY) !== 0) return 0
+    if ((modeBits & MODE_CANONICAL_ECHO) === 0) return 0
     if (data.length > 64) return 0
     const cols = measureEchoColumns(data)
     if (cols <= 0) return 0
@@ -1737,15 +1868,10 @@ export function createKoreTerminal(
       dispatchUserInputEvent()
     }
 
-    const cps = [...data]
-    if (wire === 'screen' && echoable(data) && cps.length <= 256) {
+    const predCols = canonicalPredictiveEchoCols(data)
+    if (predCols > 0) {
       term.write(data)
-    } else {
-      const predCols = canonicalPredictiveEchoCols(data)
-      if (predCols > 0) {
-        term.write(data)
-        predictedEchoCols += predCols
-      }
+      predictedEchoCols += predCols
     }
 
     inputQueue.push({
@@ -1803,12 +1929,11 @@ export function createKoreTerminal(
     say('已清空待发按键缓存')
   }
 
-  // REX-35: WS pipelined input queue that NEVER drops buffered keystrokes on transient error.
+  // Native WS v2 pipelined input queue that NEVER drops buffered keystrokes on transient error.
   function pumpInput() {
     if (disposed || !isWritable || inputQueue.length === 0) return
 
-    // Prefer pipelined WS v3 input when socket is connected and on byte stream
-    if (wire === 'bytes' && kws.connected() && (kws.protocolVersion() >= 3 || kws.hasServerCap('ws_term_input'))) {
+    if (wire === 'bytes' && kws.connected()) {
       let inflightCount = inputQueue.filter((it) => it.inflight).length
       for (const item of inputQueue) {
         if (inflightCount >= MAX_WS_INFLIGHT) break
@@ -1830,11 +1955,10 @@ export function createKoreTerminal(
       return
     }
 
-    // Fallback: HTTP kPost('input') for v2 servers or SSE mode — preserving queue on error!
+    // HTTP fallback via POST /api/v2/blocks/input when WS is temporarily disconnected
     if (httpSending) return
     if (!kws.isOnline()) return
 
-    // Merge contiguous non-inflight items up to INPUT_BATCH_CODEPOINTS
     const batchItems: PendingInput[] = []
     let hexParts: string[] = []
     for (const item of inputQueue) {
@@ -1849,27 +1973,20 @@ export function createKoreTerminal(
     if (batchItems.length === 0) return
 
     httpSending = true
-    const tap = wire === 'bytes'
-    kPost<any>('input', {
+    kBlockInput({
       node_ip: s.node_ip,
       name: s.name,
       hex: hexParts.join(' '),
       window: s.window,
       pane: s.pane,
-      ...(tap ? { echo: false } : {}),
     })
       .then((d) => {
         const sentSet = new Set(batchItems)
         inputQueue = inputQueue.filter((it) => !sentSet.has(it))
         emitQueued()
-        if (!tap) {
-          echo(d)
-          return
-        }
         if (!d.ok) say('按键没落下去：' + (d.error || ''))
       })
       .catch((e: Error) => {
-        // REX-35: NEVER drop buffered keystrokes on error! Mark not-inflight and retry.
         for (const item of batchItems) item.inflight = false
         emitQueued()
         say('网络异常，按键已缓存重试：' + e.message)
@@ -1886,26 +2003,7 @@ export function createKoreTerminal(
       })
   }
 
-  function echo(d: any) {
-    if (!d || !d.ok) {
-      resub()
-      return
-    }
-    applyTerm({
-      kind: 'rows',
-      dirty: String(d.output || '')
-        .split('\n')
-        .map((ln: string, i: number) => [i, ln] as [number, string]),
-      cols: d.cols,
-      rows: d.rows,
-      cx: d.cursor_x,
-      cy: d.cursor_y,
-      cvis: d.cursor_vis,
-      state: d.state,
-    })
-  }
-
-  function handleApcEvent(ev: Record<string, unknown>) {
+  function handleTermEvent(ev: TermEventFrame) {
     const kind = String(ev.type || ev.t || '')
     if (kind === 'resize') {
       const cols = Number(ev.cols)
@@ -1917,6 +2015,10 @@ export function createKoreTerminal(
         setGeom(localGeom())
         notifyMobileState()
       }
+    } else if (kind === 'seq_gap') {
+      if (ev.reason === 'recovery_paint') return
+      pendingGapReset = true
+      resetTerminalState()
     } else if (kind === 'theme') {
       const bg = typeof ev.bg === 'string' ? ev.bg : typeof ev.background === 'string' ? ev.background : null
       opts.onProgramBgChange?.(bg)
@@ -1938,8 +2040,6 @@ export function createKoreTerminal(
         reason: typeof ev.reason === 'string' ? ev.reason : undefined,
       })
     } else if (kind === 'session_woken') {
-      // Wake continues on the same monotonic seq stream: live frames append directly below
-      // preserved scrollback with pendingGapReset === false (ZERO scrollback wipe).
       pendingGapReset = false
       applyDormantState(null)
       emitWaiting(null)
@@ -1957,14 +2057,9 @@ export function createKoreTerminal(
 
   function handleBinaryFrame(frame: DecodedBinaryFrame) {
     if (disposed) return
-    if (wdog) {
-      clearTimeout(wdog)
-      wdog = 0
-    }
 
-    // P1-1: While an async zlib `FTYPE_TERM_SNAPSHOT` decode is in flight for the current subscription
-    // generation, queue subsequent binary frames in strict FIFO order so live `FTYPE_TERM_DATA` /
-    // `FTYPE_TERM_RESUME_ACK` / `FTYPE_TERM_SEQ_GAP` are NEVER overwritten by late snapshot decode!
+    // While an async zlib `FTYPE_TERM_VIEWPORT` KORESNP1 decode is in flight for the current
+    // subscription generation, queue subsequent binary frames in strict FIFO order.
     if (inflightSnapshotGen !== null && inflightSnapshotGen === subGen) {
       inflightSnapshotQueue.push(frame)
       return
@@ -1980,32 +2075,40 @@ export function createKoreTerminal(
           pendingGapReset = false
           resetTerminalState()
         }
-        tapFresh = false
         errRetries = 0
         got += frame.payload.byteLength
         noteFirstFrame('bytes', frame.payload.byteLength)
         emitWaiting(null)
         say('')
+        // Record live bytes while lazy scrollback is still hydrating so rehydration never loses output
+        if (lazySbGen === subGen && !lazySbDone) {
+          if (lazySbLiveBytes + frame.payload.byteLength <= LAZY_SB_LIVE_CAP_BYTES) {
+            const copy = frame.payload.slice()
+            lazySbLiveChunks.push(copy)
+            lazySbLiveBytes += copy.byteLength
+          } else {
+            cancelLazyScrollback()
+          }
+        }
         feedPtyBytes(frame.payload)
         markReady()
         break
       }
-      case FTYPE_TERM_SNAPSHOT: {
+      case FTYPE_TERM_VIEWPORT: {
         errRetries = 0
-        tapFresh = false
         noteFirstFrame('bytes', frame.payload.byteLength)
         emitWaiting(null)
         say('')
-        const syncSnap = decodeSnapshotSync(frame.payload)
+        const syncSnap = decodeViewportSnapshotSync(frame.payload)
         if (syncSnap) {
-          applyDecodedSnapshot(syncSnap, frame.seq)
+          applyViewportSnapshot(syncSnap, frame.seq)
         } else {
           const myGen = subGen
           inflightSnapshotGen = myGen
-          void decodeSnapshot(frame.payload)
+          void decodeViewportSnapshot(frame.payload)
             .then((snap) => {
               if (disposed || subGen !== myGen) return
-              if (snap) applyDecodedSnapshot(snap, frame.seq)
+              if (snap) applyViewportSnapshot(snap, frame.seq)
               inflightSnapshotGen = null
               drainInflightSnapshotQueue(myGen)
             })
@@ -2017,10 +2120,21 @@ export function createKoreTerminal(
         }
         break
       }
+      case FTYPE_TERM_RESIZE: {
+        const sz = decodeUtf8Json<TermResizeFrame>(frame.payload)
+        if (sz && typeof sz.cols === 'number' && typeof sz.rows === 'number') {
+          far = { cols: Math.max(2, sz.cols | 0), rows: Math.max(2, sz.rows | 0) }
+          farSure = true
+          geomAsked = ''
+          setGeom(localGeom())
+          notifyMobileState()
+        }
+        break
+      }
       case FTYPE_TERM_RESUME_ACK: {
-        const info = decodeUtf8Json<{ resumed?: boolean; cols?: number; rows?: number }>(frame.payload)
-        if (frame.seq > lastSeq) lastSeq = frame.seq
-        tapFresh = false
+        const info = decodeUtf8Json<TermResumeAck>(frame.payload)
+        const ackSeq = Math.max(frame.seq, info?.seq || 0)
+        if (ackSeq > lastSeq) lastSeq = ackSeq
         pendingGapReset = false
         errRetries = 0
         noteFirstFrame('bytes', frame.payload.byteLength)
@@ -2036,21 +2150,14 @@ export function createKoreTerminal(
         markReady()
         break
       }
-      case FTYPE_TERM_SEQ_GAP: {
-        // arch-verifier P1 #1 fix: viewport-only `recovery_paint` frames MUST NOT wipe client scrollback!
-        const gapInfo = decodeUtf8Json<{ reason?: string }>(frame.payload)
-        if (gapInfo?.reason === 'recovery_paint') {
-          break
-        }
-        // ONLY call term.reset() on true ring-eviction TERM_SEQ_GAP (or explicit full non-delta paint)!
-        pendingGapReset = true
-        resetTerminalState()
+      case FTYPE_TERM_SCROLLBACK: {
+        const chunk = decodeUtf8Json<ScrollbackChunk>(frame.payload)
+        handleScrollbackChunk(chunk)
         break
       }
-      case FTYPE_TERM_APC_EVENT: {
-        // REX-34 & §7 #3: Strictly verify 64-bit BigInt APC nonce before trusting event!
-        const verified = decodeApcEvent(frame.payload, kws.apcNonce())
-        if (verified) handleApcEvent(verified)
+      case FTYPE_TERM_EVENT: {
+        const ev = decodeUtf8Json<TermEventFrame>(frame.payload)
+        if (ev) handleTermEvent(ev)
         break
       }
       default:
@@ -2070,24 +2177,6 @@ export function createKoreTerminal(
     })
   }
 
-  let activeDegradeToScreen: ((msg: string, reason?: string) => void) | null = null
-
-  // Modular REX-style transport coupling:
-  // - If WS degrades before first frame arrives, immediately switch to HTTP SSE (zero 12s hang).
-  // - While running smoothly on HTTP SSE, NEVER tear it down to guess-retry WS; upgrade back
-  //   to binary WS ONLY once `kws` actually succeeds a background WS handshake (`ws_open`).
-  const unsubscribeTransport = kws.onTransportChange((nextState, reason) => {
-    if (disposed) return
-    if (nextState === 'ws_degraded' && wire === 'bytes' && !got && !dormantState?.active) {
-      activeDegradeToScreen?.('实时流不可用，已切换 HTTP 流', reason || 'ws_degraded')
-      return
-    }
-    if (nextState === 'ws_open' && wire === 'screen' && visible && !dormantState?.active) {
-      trackTelemetry('term_upgrade_ws', { session: s.name, from_wire: wire })
-      subscribe(lastSeq > 0)
-    }
-  })
-
   function subscribe(isResume = false) {
     unsub()
     subGen += 1
@@ -2099,7 +2188,6 @@ export function createKoreTerminal(
       far = null
     }
     downs = 0
-    tapFresh = true
     wire = 'bytes'
 
     const wsState = kws.transportState()
@@ -2109,12 +2197,6 @@ export function createKoreTerminal(
       resume: isResume,
       mobile_mode: mobileDisplayMode,
     })
-
-    // Zero-wait HTTP SSE fast-path when WebSockets are unsupported or already known degraded
-    if (typeof WebSocket !== 'function' || wsState === 'ws_degraded') {
-      subScreen(typeof WebSocket !== 'function' ? 'websocket_unsupported' : 'ws_already_degraded', true)
-      return
-    }
 
     if (!kws.isOnline()) {
       emitWaiting({
@@ -2126,45 +2208,7 @@ export function createKoreTerminal(
       })
     }
 
-    stream = { kind: 'ws', id }
-    const seen = () => {
-      if (wdog) {
-        clearTimeout(wdog)
-        wdog = 0
-      }
-    }
-    const degradeToScreen = (msg: string, reason = 'attach_watchdog') => {
-      seen()
-      if (dormantState?.active) {
-        // Keep the binary WS stream open while dormant so `session_woken` still arrives live;
-        // never downgrade to grab-screen or raise a WaitingCover over preserved scrollback.
-        return
-      }
-      if (wire === 'screen') return
-      activeDegradeToScreen = null
-      kws.unsub(id)
-      stream = null
-      emitWaiting({
-        visible: true,
-        mode: 'degraded',
-        reason: '实时流不可用，正在切换 HTTP 流…',
-        detail: '本地历史可自由滚动，网络支持 WS 后自动无感切回',
-        canRetry: true,
-      })
-      subScreen(reason, false)
-      say(msg)
-    }
-    activeDegradeToScreen = degradeToScreen
-
-    // Raised initial attach watchdog to 12_000ms (eliminates false SSE degradation on slow remote nodes)
-    wdog = setTimeout(() => {
-      if (!got && stream && (stream as any).id === id && !pausedForHidden && !dormantState?.active) {
-        degradeToScreen('实时流响应较慢，临时切换 HTTP 流', 'attach_watchdog')
-      }
-    }, ATTACH_WATCHDOG_MS)
-
     const geom = (m: any) => {
-      seen()
       far = { cols: Math.max(2, m.cols | 0), rows: Math.max(2, m.rows | 0) }
       farSure = true
       geomAsked = ''
@@ -2173,34 +2217,13 @@ export function createKoreTerminal(
       notifyMobileState()
     }
 
-    kws.sub(id, s.node_ip, s.name, {
+    const subId = kws.sub(id, s.node_ip, s.name, {
       window: s.window,
       pane: s.pane,
-      binary: true,
+      wantScrollback: false,
       getSinceSeq: () => lastSeq,
       onBinaryFrame: handleBinaryFrame,
-      prime: (d) => {
-        seen()
-        if (got) return
-        applyTerm({
-          kind: 'full',
-          text: d.text || '',
-          cols: d.cols,
-          rows: d.rows,
-          cx: d.cx,
-          cy: d.cy,
-          cvis: true,
-          state: d.state || '连接中…',
-          prime: true,
-        })
-      },
-      hello: geom,
       geom,
-      seq_gap: (m: any) => {
-        if (m && m.reason === 'recovery_paint') return
-        pendingGapReset = true
-        resetTerminalState()
-      },
       term_input_ack: (ack) => {
         const cseq = Number(ack.client_seq)
         if (cseq > 0) {
@@ -2212,40 +2235,12 @@ export function createKoreTerminal(
           pumpInput()
         }
       },
-      out: (d) => {
-        seen()
-        const raw = atob(d.b64 || '')
-        if (!raw) return
-        const u8 = new Uint8Array(raw.length)
-        for (let i = 0; i < raw.length; i++) u8[i] = raw.charCodeAt(i) & 0xff
-        const frameSeq = typeof d.seq === 'number' ? d.seq : 0
-        // Reset cleanly ONLY on explicit TERM_SEQ_GAP, explicit full non-delta tmux paint, or fresh attach
-        const isExplicitFullPaint = d.full === true || d.reset === true
-        if (pendingGapReset || isExplicitFullPaint || (tapFresh && lastSeq === 0 && got === 0)) {
-          pendingGapReset = false
-          resetTerminalState()
-        }
-        tapFresh = false
-        if (frameSeq > lastSeq) lastSeq = frameSeq
-        got += u8.length
-        errRetries = 0
-        noteFirstFrame('bytes', u8.length)
-        emitWaiting(null)
-        say('')
-        feedPtyBytes(u8)
-        markReady()
-      },
       err: (m) => {
-        if (!(stream && (stream as any).id === id)) return
+        if (!(stream && stream.id === id)) return
         const errMsg = String(m.error || '实时流中断')
-        if (!got && !dormantState?.active) {
-          degradeToScreen('字节流起不来，临时抓屏（自动恢复中）：' + errMsg)
-          return
-        }
         kws.unsub(id)
         stream = null
         if (disposed) return
-        // Keep retrying WS with Waiting Cover instead of thrashing SSE!
         const delay = Math.min(600 * 2 ** Math.min(errRetries, 4), 8000)
         errRetries += 1
         emitWaiting({
@@ -2258,16 +2253,11 @@ export function createKoreTerminal(
         say('连接中断，重连中…')
         retryTimer = setTimeout(() => {
           retryTimer = 0
-          if (!disposed && !stream) subscribe(true)
+          if (!disposed && !stream) subscribe(lastSeq > 0)
         }, delay)
       },
       end: () => {
-        if (!(stream && (stream as any).id === id)) return
-        if (!got && !dormantState?.active) {
-          degradeToScreen('字节流中断，临时抓屏（自动恢复中）')
-          return
-        }
-        // Recover cleanly when a live tap ends unexpectedly (never leave a silently frozen pane!)
+        if (!(stream && stream.id === id)) return
         kws.unsub(id)
         stream = null
         if (disposed) return
@@ -2282,7 +2272,7 @@ export function createKoreTerminal(
         })
         retryTimer = setTimeout(() => {
           retryTimer = 0
-          if (!disposed && !stream) subscribe(true)
+          if (!disposed && !stream) subscribe(lastSeq > 0)
         }, delay)
       },
       _offline: () => {
@@ -2303,10 +2293,8 @@ export function createKoreTerminal(
         })
       },
       _down: (reason) => {
-        if (!(stream && (stream as any).id === id)) return
-        tapFresh = true
+        if (!(stream && stream.id === id)) return
         downs += 1
-        // Mark any inflight WS inputs as ready to retry upon reconnect (deduped by client_seq)
         for (const item of inputQueue) item.inflight = false
         emitQueued()
         trackTelemetry('term_disconnect', {
@@ -2327,34 +2315,39 @@ export function createKoreTerminal(
         say(isOffline ? '无网络连接' : '断线重连中…')
       },
       _up: () => {
-        tapFresh = true
         geomAsked = ''
-        if (!visible && !disposed && wire === 'bytes' && stream && (stream as any).kind === 'ws') {
+        if (focused && visible && !disposed) {
+          kws.focusTerm(id)
+        }
+        if (!visible && !disposed && wire === 'bytes' && stream) {
           renderingPaused = true
           if (pausedForHidden) {
             kws.pauseTerm(id)
           } else if (!hiddenPauseTimer) {
             hiddenPauseTimer = setTimeout(() => {
               hiddenPauseTimer = 0
-              if (!visible && !disposed && wire === 'bytes' && stream && (stream as any).kind === 'ws') {
+              if (!visible && !disposed && wire === 'bytes' && stream) {
                 pausedForHidden = true
                 kws.pauseTerm(id)
               }
             }, HIDDEN_PAUSE_MS)
           }
         }
-        // Flush any buffered offline keystrokes in exact order; geometry is synced cleanly on server geom/snapshot.
         pumpInput()
       },
-      // P1-2: Clear transient WaitingCover immediately on heartbeat `pong` for idle terminals
       _alive: () => {
-        if (disposed || !(stream && (stream as any).id === id)) return
+        if (disposed || !(stream && stream.id === id)) return
         emitWaiting(null)
         say('')
       },
     })
 
-    // P2-1: Re-pause hidden tabs on initial hidden mount or reconnect while hidden!
+    stream = { kind: 'ws', id, subId }
+    if (focused && visible && kws.connected()) {
+      kws.focusTerm(id)
+    }
+
+    // Re-pause hidden tabs on initial hidden mount or reconnect while hidden
     if (!visible && !disposed) {
       renderingPaused = true
       if (isResume) {
@@ -2363,7 +2356,7 @@ export function createKoreTerminal(
       } else if (!hiddenPauseTimer) {
         hiddenPauseTimer = setTimeout(() => {
           hiddenPauseTimer = 0
-          if (!visible && !disposed && wire === 'bytes' && stream && (stream as any).kind === 'ws') {
+          if (!visible && !disposed && wire === 'bytes' && stream) {
             pausedForHidden = true
             kws.pauseTerm(id)
           }
@@ -2372,69 +2365,11 @@ export function createKoreTerminal(
     }
   }
 
-  function subScreen(reason = 'fallback', fastPath = false) {
-    wire = 'screen'
-    activeDegradeToScreen = null
-    trackTelemetry('term_fallback_sse', {
-      session: s.name,
-      reason,
-      fast_path: fastPath,
-      wait_ms: attachStartedAt > 0 ? Math.max(0, Date.now() - attachStartedAt) : 0,
-    })
-    const url =
-      `/api/kore/stream?node_ip=${encodeURIComponent(s.node_ip)}&name=${encodeURIComponent(s.name)}&lines=400&mode=term` +
-      (s.window != null ? `&window=${s.window}` : '') +
-      (s.pane != null ? `&pane=${s.pane}` : '') +
-      (TOKEN ? `&token=${encodeURIComponent(TOKEN)}` : '')
-    const es = new EventSource(withBase(url))
-    stream = es
-    es.onopen = () => {
-      if (stream !== es) return
-      trackTelemetry('term_sse_open', { session: s.name, fast_path: fastPath })
-    }
-    es.addEventListener('term', (ev) => {
-      if (stream !== es) return
-      const rawData = (ev as MessageEvent).data
-      noteFirstFrame('screen', typeof rawData === 'string' ? rawData.length : 0)
-      emitWaiting(null)
-      say('')
-      applyTerm(JSON.parse(rawData))
-    })
-    es.addEventListener('err', (ev) => {
-      if (stream !== es) return
-      trackTelemetry('term_sse_error', {
-        session: s.name,
-        kind: 'server_err',
-        detail: String((ev as MessageEvent).data || '').slice(0, 180),
-      })
-      say('读取失败')
-    })
-    es.onerror = () => {
-      if (stream !== es) return
-      trackTelemetry('term_sse_error', {
-        session: s.name,
-        kind: 'transport_error',
-        ready_state: es.readyState,
-      })
-      emitWaiting({
-        visible: true,
-        mode: 'degraded',
-        reason: 'HTTP 流断线重连中…',
-        canRetry: true,
-      })
-      say('断线重连中…')
-    }
-  }
-
   function unsub() {
     subGen += 1
-    activeDegradeToScreen = null
+    cancelLazyScrollback()
     inflightSnapshotGen = null
     inflightSnapshotQueue = []
-    if (wdog) {
-      clearTimeout(wdog)
-      wdog = 0
-    }
     if (retryTimer) {
       clearTimeout(retryTimer)
       retryTimer = 0
@@ -2445,15 +2380,10 @@ export function createKoreTerminal(
     }
     pausedForHidden = false
     if (stream) {
-      if ((stream as any).kind === 'ws') kws.unsub((stream as any).id)
-      else (stream as EventSource).close()
+      kws.unsub(stream.id)
       stream = null
     }
     wire = ''
-  }
-
-  function resub() {
-    subscribe(lastSeq > 0)
   }
 
   function jumpPrompt(dir: 'prev' | 'next'): boolean {
@@ -2604,36 +2534,37 @@ export function createKoreTerminal(
         }
         if (n === 25) {
           cursorVisible = enable
-          if (enable) modeBits |= SNAPSHOT_MODE_CURSOR_VISIBLE
-          else modeBits &= ~SNAPSHOT_MODE_CURSOR_VISIBLE
+          if (enable) modeBits |= MODE_CURSOR_VISIBLE
+          else modeBits &= ~MODE_CURSOR_VISIBLE
           emitCursorMetric(true)
         }
         if (n === 2004) {
           bracketedPasteActive = enable
-          if (enable) modeBits |= SNAPSHOT_MODE_BRACKETED_PASTE
-          else modeBits &= ~SNAPSHOT_MODE_BRACKETED_PASTE
+          if (enable) modeBits |= MODE_BRACKETED_PASTE
+          else modeBits &= ~MODE_BRACKETED_PASTE
           mobileStateDirty = true
         }
         if (n === 1049 || n === 1047 || n === 47) {
           if (enable) {
-            modeBits |= SNAPSHOT_MODE_ALT_SCREEN
-            modeBits &= ~SNAPSHOT_MODE_CANONICAL_ECHO
+            modeBits |= MODE_ALT_SCREEN
+            modeBits &= ~MODE_CANONICAL_ECHO
             predictedEchoCols = 0
+            cancelLazyScrollback()
           } else {
-            modeBits &= ~SNAPSHOT_MODE_ALT_SCREEN
+            modeBits &= ~MODE_ALT_SCREEN
           }
           mobileStateDirty = true
         }
         if (MOUSE_TRACKING_MODES.has(n)) {
           if (enable) {
             activeMouseTrackingModes.add(n)
-            modeBits |= SNAPSHOT_MODE_MOUSE_ANY
-            modeBits &= ~SNAPSHOT_MODE_CANONICAL_ECHO
+            modeBits |= MODE_MOUSE_ANY
+            modeBits &= ~MODE_CANONICAL_ECHO
             predictedEchoCols = 0
           } else {
             activeMouseTrackingModes.delete(n)
             if (activeMouseTrackingModes.size === 0) {
-              modeBits &= ~SNAPSHOT_MODE_MOUSE_ANY
+              modeBits &= ~MODE_MOUSE_ANY
             }
           }
         }
@@ -2793,12 +2724,6 @@ export function createKoreTerminal(
       return
     }
     if (disposed || !visible) return
-    if (wire === 'screen' && stream && !(stream as any).kind) {
-      const es = stream as EventSource
-      if (es.readyState === EventSource.CLOSED) {
-        subScreen('visibility_resume_closed', true)
-      }
-    }
     if (isMobileActive() && mobileDisplayMode === 'fit' && !dormantState?.active) {
       fitGeom()
     }
@@ -2806,9 +2731,11 @@ export function createKoreTerminal(
   const onPointerDown = (ev: PointerEvent) => {
     shiftHeld = ev.shiftKey
     recordLastFocusedTerm(winId, ctl)
+    kws.focusTerm(id)
   }
   const onFocusIn = () => {
     recordLastFocusedTerm(winId, ctl)
+    kws.focusTerm(id)
   }
   // P2-2: Invalidate cached cell metrics & re-emit cursor metric on host scroll (mobile pan / desktop scroll)
   const onHostScroll = () => {
@@ -2862,7 +2789,7 @@ export function createKoreTerminal(
     getDisplayMode: () => mobileDisplayMode,
     isSelectionMode: () => mobileSelectionMode,
     isMouseTrackingActive: () =>
-      (modeBits & SNAPSHOT_MODE_MOUSE_ANY) !== 0 || term.modes.mouseTrackingMode !== 'none',
+      (modeBits & MODE_MOUSE_ANY) !== 0 || term.modes.mouseTrackingMode !== 'none',
     isDecckmActive: () => decckmActive,
     getFontSize: () => term.options.fontSize ?? fontGet(),
     onPinchFontChange: (nextFontPx, committed) => {
@@ -2948,7 +2875,6 @@ export function createKoreTerminal(
   ensureFontsReadyHook()
 
   const teardownDom = () => {
-    unsubscribeTransport()
     webglModelResetters.delete(resetLocalWebglModel)
     window.removeEventListener('keydown', onShiftKey)
     window.removeEventListener('keyup', onShiftKey)
@@ -3141,6 +3067,7 @@ export function createKoreTerminal(
       if (disposed || !isWritable) return
       focused = true
       recordLastFocusedTerm(winId, ctl)
+      kws.focusTerm(id)
       term.options.disableStdin = false
       imeBridge?.focusDirectKeyboard()
       emitCursorMetric(true)
@@ -3250,6 +3177,7 @@ export function createKoreTerminal(
     focus(domFocus = true) {
       focused = true
       recordLastFocusedTerm(winId, ctl)
+      kws.focusTerm(id)
       term.options.disableStdin = !isWritable
       term.options.cursorBlink = isWritable && cursorBlinkGet() && !hasCustomPersistentCursor()
       if (visible && wantsWebglForPane()) {
@@ -3330,10 +3258,10 @@ export function createKoreTerminal(
           clearTimeout(resizeDebounceTimer)
           resizeDebounceTimer = 0
         }
-        if (!hiddenPauseTimer && wire === 'bytes' && stream && (stream as any).kind === 'ws') {
+        if (!hiddenPauseTimer && wire === 'bytes' && stream) {
           hiddenPauseTimer = setTimeout(() => {
             hiddenPauseTimer = 0
-            if (!visible && !disposed && wire === 'bytes' && stream && (stream as any).kind === 'ws') {
+            if (!visible && !disposed && wire === 'bytes' && stream) {
               pausedForHidden = true
               kws.pauseTerm(id)
             }
@@ -3347,8 +3275,8 @@ export function createKoreTerminal(
         renderingPaused = false
         if (pausedForHidden && !disposed) {
           pausedForHidden = false
-          if (wire === 'bytes' && stream && (stream as any).kind === 'ws') {
-            kws.resumeTerm(id)
+          if (wire === 'bytes' && stream) {
+            kws.resumeTerm(id, lastSeq)
           }
         }
         flushPausedRenderBuffer()
@@ -3417,7 +3345,7 @@ export function createKoreTerminal(
       subscribe(lastSeq > 0)
       retryEnableTimer = setTimeout(() => {
         retryEnableTimer = 0
-        if (!disposed && !kws.connected() && wire !== 'screen') {
+        if (!disposed && !kws.connected()) {
           emitWaiting({
             visible: true,
             mode: 'reconnecting',
@@ -3562,6 +3490,7 @@ export function createKoreTerminal(
     },
     dispose() {
       disposed = true
+      cancelLazyScrollback()
       registry.delete(ctl)
       if (activeFocusedTerminal === ctl) activeFocusedTerminal = null
       syncOutput.dispose()

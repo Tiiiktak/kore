@@ -450,7 +450,7 @@ export function ChatComposer({
         try {
           const buf = new Uint8Array(await file.arrayBuffer())
           if (buf.length === 0) {
-            await kFsWrite('upload', { node_ip: nodeIp, path: remotePath, data: '', append: false })
+            await kFsWrite('upload', { node_ip: nodeIp, path: remotePath, data_b64: '', append: false })
           } else {
             let off = 0
             let first = true
@@ -459,7 +459,7 @@ export function ChatComposer({
               await kFsWrite('upload', {
                 node_ip: nodeIp,
                 path: remotePath,
-                data: base64FromBytes(slice),
+                data_b64: base64FromBytes(slice),
                 append: !first,
               })
               off += slice.length
@@ -495,7 +495,7 @@ export function ChatComposer({
       setFilePickerLoading(true)
       try {
         const res = await apiGet<{ ok: boolean; entries?: FsListEntry[] }>(
-          `/api/kore/fs/list?node_ip=${encodeURIComponent(nodeIp)}&path=${encodeURIComponent(dirPath)}`,
+          `/api/v2/fs/list?node_ip=${encodeURIComponent(nodeIp)}&path=${encodeURIComponent(dirPath)}`,
         )
         setFilePickerEntries(res.ok && Array.isArray(res.entries) ? res.entries : [])
       } catch {

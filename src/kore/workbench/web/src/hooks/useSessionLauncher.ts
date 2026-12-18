@@ -1,9 +1,8 @@
-// Unified session & terminal launcher consolidating useQuickTerminal, useSessionCreate,
-// and QuickTerminalOverlay's job poller into ONE canonical `waitForJob` + creation service.
+// Unified native Kore v2 session & terminal launcher backed synchronously by POST /api/v2/blocks.
 import { useCallback, useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import { getAgentProfiles } from '@/lib/agents'
-import { apiGet, kPost } from '@/lib/api'
+import { kBlockCreate } from '@/lib/api'
 import {
   buildNodes,
   effectiveSessionCwd,
@@ -31,27 +30,12 @@ interface StartResp {
   runtime?: string
   ephemeral?: boolean
   error?: string
-  result?: {
-    ok?: boolean
-    error?: string
+  block?: {
+    id?: string
     name?: string
-    session?: string
-    node_ip?: string
-    runtime?: string
-    ephemeral?: boolean
     cwd?: string
-    entity_id?: string
+    ephemeral?: boolean
   }
-}
-
-export interface StartJobResult {
-  ok: boolean
-  error?: string
-  name?: string
-  node_ip?: string
-  runtime?: string
-  ephemeral?: boolean
-  cwd?: string
 }
 
 export interface LaunchSessionOpts {
@@ -104,44 +88,6 @@ export interface LaunchSessionResult {
   cwd?: string
   runtime?: string
   ephemeral?: boolean
-}
-
-function mintFallbackAutoName(prefixHint = 't'): string {
-  const bytes = new Uint8Array(4)
-  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
-    crypto.getRandomValues(bytes)
-  } else {
-    for (let i = 0; i < 4; i++) bytes[i] = Math.floor(Math.random() * 256)
-  }
-  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
-  return `${prefixHint}-${hex}`
-}
-
-/** Single canonical background job poller for `/api/kore/job?id=...` (~45s budget). */
-export async function waitForJob(jobId?: string, maxPolls = 168): Promise<StartJobResult> {
-  if (!jobId) return { ok: true }
-  for (let i = 0; i < maxPolls; i++) {
-    await new Promise((r) => setTimeout(r, i < 10 ? 120 : 280))
-    try {
-      const j = await apiGet<StartResp>('/api/kore/job?id=' + encodeURIComponent(jobId))
-      if (j.state === 'failed' || j.ok === false || j.result?.ok === false) {
-        return { ok: false, error: j.error || j.result?.error || '新建会话失败' }
-      }
-      if (j.state === 'done') {
-        return {
-          ok: true,
-          name: j.result?.name || j.result?.session || j.name || j.session,
-          node_ip: j.result?.node_ip || j.node_ip,
-          runtime: j.result?.runtime || j.runtime,
-          ephemeral: j.result?.ephemeral ?? j.ephemeral,
-          cwd: j.result?.cwd || j.cwd,
-        }
-      }
-    } catch {
-      /* transient poll error — keep polling */
-    }
-  }
-  return { ok: false, error: '启动超时（仍在运行中），请稍后刷新查看或检查日志' }
 }
 
 // Module-level synchronous launch mutex & short auto-launch dedup guard so double-clicks,
@@ -272,7 +218,7 @@ export function useSessionLauncher() {
           if (opts.service_tier) payload.service_tier = opts.service_tier
           if (opts.interaction_mode) payload.interaction_mode = opts.interaction_mode
           if (opts.resume_id) payload.resume_id = opts.resume_id
-          return kPost<StartResp>('start', payload)
+          return kBlockCreate<StartResp>(payload)
         }
 
         let actualCwd = target.cwd
@@ -285,37 +231,19 @@ export function useSessionLauncher() {
           if (actualCwd !== '~' && msg.includes('cwd')) {
             actualCwd = '~'
             res = await sendStart('~', requestedName)
-          } else if (!requestedName && (msg.includes('name') || msg.includes('confirm'))) {
-            // Graceful fallback for older servers that don't yet auto-mint empty `name`
-            requestedName = mintFallbackAutoName(wantEphemeral ? 'quick' : 't')
-            res = await sendStart(actualCwd, requestedName)
           } else {
             throw err
           }
         }
 
-        const directName = res.name || res.session || res.result?.name || res.result?.session
-        let waited: StartJobResult
-        if (res.state === 'done' && directName) {
-          waited = {
-            ok: true,
-            name: directName,
-            node_ip: res.node_ip || res.result?.node_ip,
-            runtime: res.runtime || res.result?.runtime,
-            ephemeral: res.ephemeral ?? res.result?.ephemeral,
-            cwd: res.cwd || res.result?.cwd,
-          }
-        } else {
-          waited = await waitForJob(res?.id)
+        if (res.ok === false) {
+          const errMsg = res.error || '新建会话失败'
+          toast.error('新建会话失败', { description: errMsg })
+          return { ok: false, error: errMsg }
         }
 
-        if (!waited.ok) {
-          toast.error('新建会话失败', { description: waited.error || '未知原因' })
-          return { ok: false, error: waited.error || '新建会话失败' }
-        }
-
-        const resolvedNodeIp = waited.node_ip || res.node_ip || target.nodeIp
-        const rawReturnedName = waited.name || directName || requestedName
+        const resolvedNodeIp = res.node_ip || target.nodeIp
+        const rawReturnedName = res.name || res.session || res.block?.name || requestedName
         if (!rawReturnedName) {
           toast.error('新建会话失败', { description: '服务端未返回会话标识' })
           return { ok: false, error: '服务端未返回会话标识' }
@@ -323,10 +251,12 @@ export function useSessionLauncher() {
 
         const fullName =
           prefix && rawReturnedName.startsWith(prefix) ? rawReturnedName : prefix + rawReturnedName
-        const effectiveRuntime = waited.runtime || res.runtime || runtime
+        const effectiveRuntime = res.runtime || runtime
         const effectiveEphemeral =
-          effectiveRuntime === 'native-pty' ? (waited.ephemeral ?? wantEphemeral) : false
-        const finalCwd = waited.cwd || res.cwd || actualCwd || '~'
+          effectiveRuntime === 'native-pty'
+            ? (res.ephemeral ?? res.block?.ephemeral ?? wantEphemeral)
+            : false
+        const finalCwd = res.cwd || res.block?.cwd || actualCwd || '~'
 
         paneStore.protectSession(resolvedNodeIp, fullName, 20_000)
 

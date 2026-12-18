@@ -2,9 +2,9 @@
 // Overview, TabGroupPanel, CommandPalette, and RenameDialog.
 import { toast } from 'sonner'
 import {
+  kBlockKill,
+  kBlockPromote,
   kFsRoots,
-  kPost,
-  kPtyPromote,
   kUpdateSessionTitle,
   setLabel,
   type NodeMetrics,
@@ -100,7 +100,7 @@ export async function killSession(opts: {
   const { nodeIp, name, displayName, onDone } = opts
   try {
     paneStore.clearUndoProtected(nodeIp, name)
-    await kPost('stop', { node_ip: nodeIp, name })
+    await kBlockKill(nodeIp, name)
     toast('已结束会话', { description: displayName || name })
     if (onDone) {
       setTimeout(onDone, 1200)
@@ -114,9 +114,9 @@ export async function killSession(opts: {
 
 /**
  * Single canonical rename for sessions and nodes:
- * - For `'session'`: updates backend session title (`kUpdateSessionTitle`) AND syncs `/api/labels`
+ * - For `'session'`: updates backend session title (`kUpdateSessionTitle`) AND syncs `/api/v2/labels`
  *   so title stays consistent across roster, sidebar, headers, and multi-device clients.
- * - For `'node'`: updates `/api/labels`.
+ * - For `'node'`: updates `/api/v2/labels`.
  */
 export async function renameSession(opts: {
   kind: 'node' | 'session'
@@ -158,7 +158,7 @@ export async function promoteSession(opts: {
   onDone?: () => void
 }): Promise<boolean> {
   try {
-    await kPtyPromote(opts.nodeIp, opts.name)
+    await kBlockPromote(opts.nodeIp, opts.name)
     if (opts.tabId) {
       paneStore.updateTab(opts.tabId, { ephemeral: false })
     }

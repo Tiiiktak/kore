@@ -112,7 +112,7 @@ export function ShareMenu({
   }
 
   const link = made?.token ? `${location.origin}${BASE}/s/${made.token}` : ''
-  const api = made?.token ? `${location.origin}${BASE}/api/share/${made.token}` : ''
+  const api = made?.token ? `${location.origin}${BASE}/api/v2/share/${made.token}` : ''
   const madeMode: ShareMode = made?.mode || 'both'
 
   return (

@@ -1,0 +1,84 @@
+//! Native Kore v2 REST API router (`/api/v2/*`) + public share/pair endpoints.
+//!
+//! Zero legacy `/api/kore/*` routes and zero legacy `confirm` checks.
+//! Every handler trusts local `0600` UDS requests (`IsLocalUds(true)`) automatically
+//! and requires constant-time Bearer or `?token=` auth over TCP.
+
+pub mod blocks;
+pub mod cluster;
+pub mod fs;
+pub mod net;
+pub mod roster;
+pub mod state;
+
+use axum::http::{HeaderMap, StatusCode};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::cluster::PeerEntry;
+use crate::server::{DaemonState, IsLocalUds};
+
+pub const PREFIX: &str = "kore-";
+
+#[derive(Deserialize, Default)]
+pub struct TokenQ {
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub local: Option<String>,
+    #[serde(default)]
+    pub node_ip: Option<String>,
+}
+
+pub fn check_auth(
+    st: &DaemonState,
+    headers: &HeaderMap,
+    is_uds: IsLocalUds,
+    q_token: Option<&str>,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    if is_uds.0 || st.authorized(headers, q_token) {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "unauthorized" })),
+        ))
+    }
+}
+
+pub fn remote_peer_for(st: &DaemonState, node_ip: Option<&str>) -> Option<PeerEntry> {
+    let nip = node_ip?.trim();
+    if nip.is_empty() || nip == st.self_ip {
+        return None;
+    }
+    st.cluster.get_peer(nip)
+}
+
+pub fn parse_bool_q(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
+pub fn pct_q(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+pub fn v2_routes() -> Router<DaemonState> {
+    Router::new()
+        .merge(cluster::routes())
+        .merge(blocks::routes())
+        .merge(fs::routes())
+        .merge(net::routes())
+        .merge(state::routes())
+}

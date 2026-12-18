@@ -6,6 +6,7 @@ use thiserror::Error;
 
 use crate::model::{BlockInfo, HostInfo, PaneSize, SessionInfo};
 
+pub const WIRE_VERSION: u8 = 1;
 pub const HEADER_LEN: usize = 12;
 
 /// Binary WebSocket frame types (Opcode 0x02).
@@ -59,6 +60,8 @@ pub mod frame_flags {
 pub enum WireError {
     #[error("binary frame too short ({0} bytes, need >= 12)")]
     TooShort(usize),
+    #[error("unsupported wire version {0} (expected 1)")]
+    BadVersion(u8),
     #[error("unknown frame type 0x{0:02x}")]
     UnknownType(u8),
 }
@@ -100,22 +103,26 @@ impl BinaryFrame {
         }
     }
 
+    /// Encode as `[u8 version=1][u8 ftype][u16 sub_id BE][u64 seq BE][payload...]` (`!BBHQ`).
     pub fn encode(&self) -> Bytes {
         let mut buf = BytesMut::with_capacity(HEADER_LEN + self.payload.len());
+        buf.put_u8(WIRE_VERSION);
         buf.put_u8(self.ftype as u8);
-        buf.put_u8(self.flags);
         buf.put_u16(self.sub_id);
         buf.put_u64(self.seq);
         buf.put_slice(&self.payload);
         buf.freeze()
     }
 
+    /// Decode a 12-byte `!BBHQ` binary frame (`[u8 version=1][u8 ftype][u16 sub_id BE][u64 seq BE]`).
     pub fn decode(raw: &[u8]) -> Result<Self, WireError> {
         if raw.len() < HEADER_LEN {
             return Err(WireError::TooShort(raw.len()));
         }
-        let ftype = FrameType::from_u8(raw[0]).ok_or(WireError::UnknownType(raw[0]))?;
-        let flags = raw[1];
+        if raw[0] != WIRE_VERSION {
+            return Err(WireError::BadVersion(raw[0]));
+        }
+        let ftype = FrameType::from_u8(raw[1]).ok_or(WireError::UnknownType(raw[1]))?;
         let sub_id = u16::from_be_bytes([raw[2], raw[3]]);
         let seq = u64::from_be_bytes([
             raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11],
@@ -123,7 +130,7 @@ impl BinaryFrame {
         let payload = Bytes::copy_from_slice(&raw[HEADER_LEN..]);
         Ok(Self {
             ftype,
-            flags,
+            flags: frame_flags::NONE,
             sub_id,
             seq,
             payload,
@@ -274,17 +281,22 @@ mod tests {
 
     #[test]
     fn binary_frame_roundtrip() {
-        let f = BinaryFrame::with_flags(
+        let f = BinaryFrame::new(
             FrameType::TermViewport,
-            frame_flags::ZLIB_COMPRESSED,
             7,
             123_456_789,
             Bytes::from_static(b"hello-vt"),
         );
         let enc = f.encode();
         assert_eq!(enc.len(), HEADER_LEN + 8);
+        assert_eq!(enc[0], WIRE_VERSION);
+        assert_eq!(enc[1], FrameType::TermViewport as u8);
         let dec = BinaryFrame::decode(&enc).unwrap();
         assert_eq!(dec, f);
+
+        let mut bad_ver = enc.to_vec();
+        bad_ver[0] = 2;
+        assert!(matches!(BinaryFrame::decode(&bad_ver), Err(WireError::BadVersion(2))));
     }
 
     #[test]

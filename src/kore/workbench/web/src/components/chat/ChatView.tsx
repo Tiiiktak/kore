@@ -81,7 +81,7 @@ import {
   useSessionProjection,
 } from '@/lib/runtime/client-runtime'
 import { sessionPrefKey, setSessionPref, useSessionPref } from '@/lib/session-prefs'
-import { kPost } from '@/lib/api'
+import { kBlockWake } from '@/lib/api'
 import { useRosterCtx } from '@/lib/roster-context'
 import { copyText } from '@/lib/clipboard'
 import { cn } from '@/lib/utils'
@@ -737,7 +737,7 @@ export function ChatView({
       if (onWake) {
         await onWake()
       } else {
-        await kPost('wake', { node_ip: nodeIp, name })
+        await kBlockWake(nodeIp, name)
         refresh()
       }
       setWokenLocally(true)

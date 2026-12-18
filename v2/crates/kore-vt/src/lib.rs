@@ -5,6 +5,9 @@
 //! so the daemon achieves sub-millisecond viewport serialization with zero GIL.
 
 pub mod ghostty_ffi;
+mod grid;
+mod modes;
+mod serialize;
 pub mod vte_engine;
 
 use kore_proto::model::{CursorState, PaneSize};

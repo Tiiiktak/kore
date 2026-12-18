@@ -1,5 +1,4 @@
-// Binary WebSocket wire codec (PROTOCOL_VERSION = 3) matching src/kore/protocols/binary_wire.py
-// and docs/rex-wire-contract.md §3.3.
+// Native Kore v2 Binary WebSocket Wire Codec matching v2/PROTOCOL_V2.md §2.1–2.2.
 //
 // 12-byte big-endian fixed header (!BBHQ):
 //   [u8 version=1][u8 ftype][u16 sub_id BE][u64 seq BE][payload...]
@@ -7,23 +6,36 @@
 export const WIRE_VERSION = 1
 export const HEADER_SIZE = 12
 
+// §2.1 Binary frame opcodes
 export const FTYPE_TERM_DATA = 0x01
-export const FTYPE_TERM_SNAPSHOT = 0x02
+export const FTYPE_TERM_VIEWPORT = 0x02
 export const FTYPE_TERM_INPUT = 0x03
-export const FTYPE_TERM_RESUME_REQ = 0x04
+export const FTYPE_TERM_RESIZE = 0x04
 export const FTYPE_TERM_RESUME_ACK = 0x05
-export const FTYPE_TERM_SEQ_GAP = 0x06
-export const FTYPE_TERM_APC_EVENT = 0x07
-export const FTYPE_AUDIO_PCM = 0x08
+export const FTYPE_TERM_SCROLLBACK = 0x06
+export const FTYPE_TERM_SCROLLBACK_REQ = 0x07
+export const FTYPE_TERM_EVENT = 0x08
+export const FTYPE_PING = 0x09
+export const FTYPE_AUDIO_PCM = 0x0a
 
+// KORESNP1 snapshot header constants
+export const KORESNP1_MAGIC = [0x4b, 0x4f, 0x52, 0x45, 0x53, 0x4e, 0x50, 0x31] as const // "KORESNP1"
+export const KORESNP1_HEADER_SIZE = 13 // 8B magic + 1B flags + 4B CRC32 BE
 export const SNAPSHOT_FLAG_ZLIB = 0x01
+export const MAX_DECOMPRESSED_BYTES = 32 * 1024 * 1024 // 32 MiB decompression bomb guard
 
-export const SNAPSHOT_MODE_ALT_SCREEN = 1 << 0
-export const SNAPSHOT_MODE_CURSOR_VISIBLE = 1 << 1
-export const SNAPSHOT_MODE_MOUSE_ANY = 1 << 2
-export const SNAPSHOT_MODE_MOUSE_SGR = 1 << 3
-export const SNAPSHOT_MODE_BRACKETED_PASTE = 1 << 4
-export const SNAPSHOT_MODE_CANONICAL_ECHO = 1 << 5
+// §2.2 Mode Bits (ViewportSnapshot.mode_bits — u32 bitmask)
+export const MODE_ALT_SCREEN = 1 << 0
+export const MODE_CURSOR_VISIBLE = 1 << 1
+export const MODE_MOUSE_ANY = 1 << 2
+export const MODE_BRACKETED_PASTE = 1 << 3
+export const MODE_APP_CURSOR_KEYS = 1 << 4
+export const MODE_FOCUS_EVENTS = 1 << 5
+export const MODE_SYNC_OUTPUT = 1 << 6
+export const MODE_CANONICAL_ECHO = 1 << 7
+export const MODE_MOUSE_SGR = 1 << 8
+export const MODE_AUTO_WRAP = 1 << 9
+export const MODE_KITTY_KEYBOARD = 1 << 10
 
 export const AUDIO_CODEC_PCM16K_MONO = 1
 export const AUDIO_CODEC_PCM48K_STEREO = 2
@@ -70,16 +82,71 @@ export interface DecodedBinaryFrame {
   payload: Uint8Array
 }
 
-export interface DecodedSnapshot {
+export interface PaneSize {
   cols: number
   rows: number
-  cx: number
-  cy: number
-  modeBits: number
-  viewport: Uint8Array
-  scrollback: Uint8Array
-  compressed: boolean
-  format: 'kore' | 'ghostsnp'
+  pixel_w?: number
+  pixel_h?: number
+}
+
+export interface CursorState {
+  x: number
+  y: number
+  visible: boolean
+  style?: number
+}
+
+export interface ViewportSnapshot {
+  size: PaneSize
+  cursor: CursorState
+  mode_bits: number
+  seq: number
+  scrollback_lines: number
+  title: string
+  cwd: string
+  viewport_ansi: string
+  scrollback_ansi: string
+}
+
+export interface ScrollbackChunk {
+  start_line: number
+  total_lines: number
+  lines: string[]
+}
+
+export interface ScrollbackRequest {
+  before_line: number | null
+  count: number
+}
+
+export interface TermResumeAck {
+  resumed?: boolean
+  cols?: number
+  rows?: number
+  seq?: number
+}
+
+export interface TermResizeFrame {
+  cols: number
+  rows: number
+  pixel_w?: number
+  pixel_h?: number
+  lease?: 'take' | 'request' | 'disown'
+}
+
+export type TermEventType =
+  | 'child_exited'
+  | 'session_dormant'
+  | 'session_woken'
+  | 'seq_gap'
+  | 'title'
+  | 'resize'
+  | 'osc7501'
+  | 'theme'
+
+export interface TermEventFrame {
+  type: TermEventType | string
+  [key: string]: unknown
 }
 
 export interface DecodedAudioPcm {
@@ -125,16 +192,7 @@ export function unpackFrame(raw: ArrayBuffer | Uint8Array): DecodedBinaryFrame |
   return { version, ftype, subId, seq, seqBigInt, payload }
 }
 
-// GHOSTSNP\x01\x00 magic prefix (10 bytes) for REX-compatible viewport-first TLV snapshots
-// matching src/kore/protocols/binary_wire.py (lines 66-70, 198-214).
-const GHOSTSNP_MAGIC = [0x47, 0x48, 0x4f, 0x53, 0x54, 0x53, 0x4e, 0x50, 0x01, 0x00]
-export const GHOSTSNP_TAG_VIEWPORT = 1
-export const GHOSTSNP_TAG_SCROLLBACK = 2
-export const GHOSTSNP_TAG_MODES = 3
-export const GHOSTSNP_TAG_FINISH = 6
-export const MAX_DECOMPRESSED_BYTES = 32 * 1024 * 1024 // 32 MiB decompression bomb guard
-
-// Standard IEEE 802.3 CRC32 table matching Python zlib.crc32(data) & 0xFFFFFFFF
+// Standard IEEE 802.3 CRC32 table matching Rust crc32fast::hash()
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256)
   for (let i = 0; i < 256; i++) {
@@ -155,152 +213,12 @@ export function crc32(data: Uint8Array): number {
   return (crc ^ 0xffffffff) >>> 0
 }
 
-function hasGhostsnpMagic(buf: Uint8Array): boolean {
-  if (buf.byteLength < GHOSTSNP_MAGIC.length) return false
-  for (let i = 0; i < GHOSTSNP_MAGIC.length; i++) {
-    if (buf[i] !== GHOSTSNP_MAGIC[i]) return false
+function hasKoresnp1Magic(buf: Uint8Array): boolean {
+  if (buf.byteLength < KORESNP1_HEADER_SIZE) return false
+  for (let i = 0; i < KORESNP1_MAGIC.length; i++) {
+    if (buf[i] !== KORESNP1_MAGIC[i]) return false
   }
   return true
-}
-
-interface RawGhostsnpParts {
-  cols: number
-  rows: number
-  cx: number
-  cy: number
-  modeBits: number
-  compressed: boolean
-  viewportParts: Uint8Array[]
-  scrollbackParts: Uint8Array[]
-}
-
-function scanGhostsnpTlv(buf: Uint8Array): RawGhostsnpParts | null {
-  if (!hasGhostsnpMagic(buf)) return null
-  let off = GHOSTSNP_MAGIC.length
-  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
-  let cols = 80
-  let rows = 24
-  let cx = 0
-  let cy = 0
-  let modeBits = SNAPSHOT_MODE_CURSOR_VISIBLE
-  let compressed = false
-  let finished = false
-  const viewportParts: Uint8Array[] = []
-  const scrollbackParts: Uint8Array[] = []
-
-  // TLV records: [u8 tag][u32 len BE][val]
-  while (off + 5 <= buf.byteLength) {
-    const tagStart = off
-    const tag = view.getUint8(off)
-    const len = view.getUint32(off + 1, false)
-    off += 5
-    if (off + len > buf.byteLength) return null
-    const val = buf.subarray(off, off + len)
-    off += len
-    if (tag === GHOSTSNP_TAG_MODES) {
-      if (len < 10) return null
-      // Tag 3: 10-byte !HHHHBB (cols, rows, cx, cy, mode_bits, comp_flag)
-      const v = new DataView(val.buffer, val.byteOffset, val.byteLength)
-      cols = v.getUint16(0, false)
-      rows = v.getUint16(2, false)
-      cx = v.getUint16(4, false)
-      cy = v.getUint16(6, false)
-      modeBits = v.getUint8(8)
-      compressed = v.getUint8(9) !== 0
-    } else if (tag === GHOSTSNP_TAG_VIEWPORT) {
-      viewportParts.push(val)
-    } else if (tag === GHOSTSNP_TAG_SCROLLBACK) {
-      scrollbackParts.push(val)
-    } else if (tag === GHOSTSNP_TAG_FINISH) {
-      // Tag 6: FINISH + 4-byte big-endian CRC32 over all preceding bytes [0 .. tagStart)
-      if (len !== 4) return null
-      const expectedCrc = new DataView(val.buffer, val.byteOffset, val.byteLength).getUint32(0, false)
-      const actualCrc = crc32(buf.subarray(0, tagStart))
-      if (actualCrc !== expectedCrc) return null
-      finished = true
-      break
-    }
-  }
-
-  if (!finished) return null
-
-  return {
-    cols: Math.max(2, cols),
-    rows: Math.max(2, rows),
-    cx,
-    cy,
-    modeBits,
-    compressed,
-    viewportParts,
-    scrollbackParts,
-  }
-}
-
-function parseGhostsnpTlvSync(buf: Uint8Array): DecodedSnapshot | null {
-  const parts = scanGhostsnpTlv(buf)
-  if (!parts) return null
-  // Compressed tag 1/2 payloads require async zlib inflation via decodeSnapshot()
-  if (parts.compressed) return null
-  const viewport = concatBytes(parts.viewportParts)
-  const scrollback = concatBytes(parts.scrollbackParts)
-  if (viewport.byteLength + scrollback.byteLength > MAX_DECOMPRESSED_BYTES) return null
-  return {
-    cols: parts.cols,
-    rows: parts.rows,
-    cx: parts.cx,
-    cy: parts.cy,
-    modeBits: parts.modeBits,
-    viewport,
-    scrollback,
-    compressed: false,
-    format: 'ghostsnp',
-  }
-}
-
-async function parseGhostsnpTlvAsync(buf: Uint8Array): Promise<DecodedSnapshot | null> {
-  const parts = scanGhostsnpTlv(buf)
-  if (!parts) return null
-  let vpParts = parts.viewportParts
-  let sbParts = parts.scrollbackParts
-  if (parts.compressed) {
-    let remaining = MAX_DECOMPRESSED_BYTES
-    const inflatedVp: Uint8Array[] = []
-    try {
-      for (const chunk of vpParts) {
-        const dec = await inflateZlib(chunk, remaining)
-        if (!dec) return null
-        remaining -= dec.byteLength
-        if (remaining < 0) return null
-        inflatedVp.push(dec)
-      }
-      const inflatedSb: Uint8Array[] = []
-      for (const chunk of sbParts) {
-        const dec = await inflateZlib(chunk, remaining)
-        if (!dec) return null
-        remaining -= dec.byteLength
-        if (remaining < 0) return null
-        inflatedSb.push(dec)
-      }
-      vpParts = inflatedVp
-      sbParts = inflatedSb
-    } catch {
-      return null
-    }
-  }
-  const viewport = concatBytes(vpParts)
-  const scrollback = concatBytes(sbParts)
-  if (viewport.byteLength + scrollback.byteLength > MAX_DECOMPRESSED_BYTES) return null
-  return {
-    cols: parts.cols,
-    rows: parts.rows,
-    cx: parts.cx,
-    cy: parts.cy,
-    modeBits: parts.modeBits,
-    viewport,
-    scrollback,
-    compressed: parts.compressed,
-    format: 'ghostsnp',
-  }
 }
 
 function concatBytes(parts: Uint8Array[]): Uint8Array {
@@ -317,42 +235,6 @@ function concatBytes(parts: Uint8Array[]): Uint8Array {
   return out
 }
 
-function parseKoreSnapshotBody(body: Uint8Array, compressed: boolean): DecodedSnapshot | null {
-  // Body layout after flags byte:
-  // [u16 cols][u16 rows][u16 cx][u16 cy][u8 mode_bits][u32 viewport_len][viewport][u32 scrollback_len][scrollback]
-  if (body.byteLength < 13) return null
-  const view = new DataView(body.buffer, body.byteOffset, body.byteLength)
-  const cols = view.getUint16(0, false)
-  const rows = view.getUint16(2, false)
-  const cx = view.getUint16(4, false)
-  const cy = view.getUint16(6, false)
-  const modeBits = view.getUint8(8)
-  const vpLen = view.getUint32(9, false)
-  let off = 13
-  if (off + vpLen > body.byteLength) return null
-  const viewport = body.subarray(off, off + vpLen)
-  off += vpLen
-  let scrollback: Uint8Array = new Uint8Array(0)
-  if (off + 4 <= body.byteLength) {
-    const sbLen = view.getUint32(off, false)
-    off += 4
-    if (off + sbLen <= body.byteLength) {
-      scrollback = body.subarray(off, off + sbLen)
-    }
-  }
-  return {
-    cols: Math.max(2, cols),
-    rows: Math.max(2, rows),
-    cx,
-    cy,
-    modeBits,
-    viewport,
-    scrollback,
-    compressed,
-    format: 'kore',
-  }
-}
-
 export async function inflateZlib(
   data: Uint8Array,
   maxBytes: number = MAX_DECOMPRESSED_BYTES,
@@ -365,7 +247,6 @@ export async function inflateZlib(
   const copy = new Uint8Array(data.byteLength)
   copy.set(data)
 
-  // Write concurrently while draining readable so large streams cannot deadlock on backpressure
   const writePromise = writer
     .write(copy)
     .then(() => writer.close())
@@ -405,111 +286,82 @@ export async function inflateZlib(
   }
 }
 
-export function decodeSnapshotSync(payload: Uint8Array): DecodedSnapshot | null {
-  if (payload.byteLength === 0) return null
-  if (hasGhostsnpMagic(payload)) return parseGhostsnpTlvSync(payload)
-  const flags = payload[0]
-  if ((flags & SNAPSHOT_FLAG_ZLIB) !== 0) return null
-  return parseKoreSnapshotBody(payload.subarray(1), false)
+function parseViewportSnapshotJson(jsonBytes: Uint8Array): ViewportSnapshot | null {
+  try {
+    const raw = JSON.parse(textDecoder.decode(jsonBytes)) as Record<string, unknown>
+    if (!raw || typeof raw !== 'object') return null
+    const sizeRaw = (raw.size && typeof raw.size === 'object' ? raw.size : {}) as Record<string, unknown>
+    const cursorRaw = (raw.cursor && typeof raw.cursor === 'object' ? raw.cursor : {}) as Record<string, unknown>
+    const cols = Math.max(2, Number(sizeRaw.cols ?? 80) | 0)
+    const rows = Math.max(2, Number(sizeRaw.rows ?? 24) | 0)
+    return {
+      size: {
+        cols,
+        rows,
+        pixel_w: typeof sizeRaw.pixel_w === 'number' ? sizeRaw.pixel_w : undefined,
+        pixel_h: typeof sizeRaw.pixel_h === 'number' ? sizeRaw.pixel_h : undefined,
+      },
+      cursor: {
+        x: Math.max(0, Math.min(cols - 1, Number(cursorRaw.x ?? 0) | 0)),
+        y: Math.max(0, Math.min(rows - 1, Number(cursorRaw.y ?? 0) | 0)),
+        visible: cursorRaw.visible !== false,
+        style: typeof cursorRaw.style === 'number' ? cursorRaw.style : 0,
+      },
+      mode_bits: typeof raw.mode_bits === 'number' ? raw.mode_bits >>> 0 : MODE_CURSOR_VISIBLE,
+      seq: typeof raw.seq === 'number' && Number.isFinite(raw.seq) ? raw.seq : 0,
+      scrollback_lines: Math.max(0, Number(raw.scrollback_lines ?? 0) | 0),
+      title: typeof raw.title === 'string' ? raw.title : '',
+      cwd: typeof raw.cwd === 'string' ? raw.cwd : '',
+      viewport_ansi: typeof raw.viewport_ansi === 'string' ? raw.viewport_ansi : '',
+      scrollback_ansi: typeof raw.scrollback_ansi === 'string' ? raw.scrollback_ansi : '',
+    }
+  } catch {
+    return null
+  }
 }
 
-export async function decodeSnapshot(payload: Uint8Array): Promise<DecodedSnapshot | null> {
-  if (payload.byteLength === 0) return null
-  if (hasGhostsnpMagic(payload)) return parseGhostsnpTlvAsync(payload)
-  const flags = payload[0]
-  const body = payload.subarray(1)
-  if ((flags & SNAPSHOT_FLAG_ZLIB) !== 0) {
+interface VerifiedKoresnp1 {
+  compressed: boolean
+  body: Uint8Array
+}
+
+function verifyKoresnp1Header(payload: Uint8Array): VerifiedKoresnp1 | null {
+  if (!hasKoresnp1Magic(payload)) return null
+  const flags = payload[8]
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength)
+  const expectedCrc = view.getUint32(9, false)
+  const body = payload.subarray(KORESNP1_HEADER_SIZE)
+  const actualCrc = crc32(body)
+  if (actualCrc !== expectedCrc) return null
+  return {
+    compressed: (flags & SNAPSHOT_FLAG_ZLIB) !== 0,
+    body,
+  }
+}
+
+/** Synchronous fast-path KORESNP1 decoder for uncompressed snapshots (<1ms first paint). */
+export function decodeViewportSnapshotSync(payload: Uint8Array): ViewportSnapshot | null {
+  const verified = verifyKoresnp1Header(payload)
+  if (!verified || verified.compressed) return null
+  if (verified.body.byteLength > MAX_DECOMPRESSED_BYTES) return null
+  return parseViewportSnapshotJson(verified.body)
+}
+
+/** Full KORESNP1 decoder with CRC32 verification and optional RFC 1950 zlib inflation. */
+export async function decodeViewportSnapshot(payload: Uint8Array): Promise<ViewportSnapshot | null> {
+  const verified = verifyKoresnp1Header(payload)
+  if (!verified) return null
+  if (verified.compressed) {
     try {
-      const inflated = await inflateZlib(body, MAX_DECOMPRESSED_BYTES)
+      const inflated = await inflateZlib(verified.body, MAX_DECOMPRESSED_BYTES)
       if (!inflated) return null
-      if (hasGhostsnpMagic(inflated)) return parseGhostsnpTlvAsync(inflated)
-      return parseKoreSnapshotBody(inflated, true)
+      return parseViewportSnapshotJson(inflated)
     } catch {
       return null
     }
   }
-  return parseKoreSnapshotBody(body, false)
-}
-
-// 64-bit unsigned BigInt nonce parsing & strict APC event verification (§3.1 & §3.3 & §7 #3).
-const U64_MAX = 0xffffffffffffffffn
-
-export function parseNonceBigInt(raw: unknown): bigint | null {
-  if (typeof raw === 'bigint') {
-    return raw >= 0n && raw <= U64_MAX ? raw : null
-  }
-  if (typeof raw === 'number') {
-    if (!Number.isSafeInteger(raw) || raw < 0) return null
-    return BigInt(raw)
-  }
-  if (typeof raw === 'string') {
-    const s = raw.trim()
-    if (!/^\d{1,20}$/.test(s)) return null
-    try {
-      const n = BigInt(s)
-      return n >= 0n && n <= U64_MAX ? n : null
-    } catch {
-      return null
-    }
-  }
-  return null
-}
-
-// Verifies an incoming TERM_APC_EVENT (0x07) payload against the session's 64-bit BigInt nonce.
-// Supports both formats defined in §3.3:
-//   1. Text APC: `ESC _ kore1;<u64_nonce_dec>;<json> ESC \` (or `rex1;...`)
-//   2. Binary direct: `[u64_be nonce][utf8 json]`
-export function decodeApcEvent(
-  payload: Uint8Array,
-  expectedNonce: bigint | null,
-): Record<string, unknown> | null {
-  if (expectedNonce === null || payload.byteLength < 10) return null
-
-  // Format 1: ESC _ (0x1b 0x5f)
-  if (payload[0] === 0x1b && payload[1] === 0x5f) {
-    const raw = textDecoder.decode(payload)
-    const body = raw.endsWith('\x1b\\') ? raw.slice(2, -2) : raw.slice(2)
-    const semi1 = body.indexOf(';')
-    if (semi1 <= 0) return null
-    const prefix = body.slice(0, semi1)
-    if (prefix !== 'kore1' && prefix !== 'rex1') return null
-    const semi2 = body.indexOf(';', semi1 + 1)
-    if (semi2 <= semi1 + 1) return null
-    const nonceStr = body.slice(semi1 + 1, semi2)
-    const parsedNonce = parseNonceBigInt(nonceStr)
-    if (parsedNonce === null || parsedNonce !== expectedNonce) return null
-    const jsonText = body.slice(semi2 + 1)
-    try {
-      const parsed = JSON.parse(jsonText)
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-        ? (parsed as Record<string, unknown>)
-        : null
-    } catch {
-      return null
-    }
-  }
-
-  // Format 2: [u64_be nonce][utf8 json]
-  if (payload.byteLength > 8) {
-    const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength)
-    const nonce = view.getBigUint64(0, false)
-    if (nonce !== expectedNonce) return null
-    const jsonText = textDecoder.decode(payload.subarray(8))
-    try {
-      const parsed = JSON.parse(jsonText)
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-        ? (parsed as Record<string, unknown>)
-        : null
-    } catch {
-      return null
-    }
-  }
-
-  return null
-}
-
-export function encodeApcEvent(nonce: bigint, event: Record<string, unknown>): Uint8Array {
-  return textEncoder.encode(`\x1b_kore1;${nonce.toString(10)};${JSON.stringify(event)}\x1b\\`)
+  if (verified.body.byteLength > MAX_DECOMPRESSED_BYTES) return null
+  return parseViewportSnapshotJson(verified.body)
 }
 
 export function decodeUtf8Json<T = Record<string, unknown>>(payload: Uint8Array): T | null {
@@ -523,6 +375,36 @@ export function decodeUtf8Json<T = Record<string, unknown>>(payload: Uint8Array)
 
 export function encodeUtf8(text: string): Uint8Array {
   return textEncoder.encode(text)
+}
+
+export function encodeJsonPayload(obj: unknown): Uint8Array {
+  return textEncoder.encode(JSON.stringify(obj))
+}
+
+export function packScrollbackReq(
+  subId: number,
+  beforeLine: number | null,
+  count = 250,
+): Uint8Array<ArrayBuffer> {
+  const req: ScrollbackRequest = {
+    before_line: beforeLine,
+    count: Math.max(1, Math.min(2000, Math.floor(count))),
+  }
+  return packFrame(FTYPE_TERM_SCROLLBACK_REQ, subId, 0, encodeJsonPayload(req))
+}
+
+export function packTermResize(
+  subId: number,
+  payload: TermResizeFrame,
+): Uint8Array<ArrayBuffer> {
+  return packFrame(FTYPE_TERM_RESIZE, subId, 0, encodeJsonPayload(payload))
+}
+
+export function packBinaryPing(ts = Date.now()): Uint8Array<ArrayBuffer> {
+  const body = new Uint8Array(8)
+  const view = new DataView(body.buffer)
+  view.setBigUint64(0, BigInt(Math.max(0, Math.floor(ts))), false)
+  return packFrame(FTYPE_PING, 0, 0, body)
 }
 
 export function packAudioPcm(codec: number, dir: number, samples: Int16Array): Uint8Array {

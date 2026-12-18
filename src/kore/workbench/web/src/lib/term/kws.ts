@@ -1,23 +1,32 @@
-// Multiplexed WebSocket transport (PROTOCOL_VERSION = 3, strictly backward-compatible with v2).
-// Handles RFC 6455 binary frames (12-byte !BBHQ header), hello/welcome reconnect_token + 64-bit
-// BigInt apc_nonce, passive any-frame liveness (`lastRxAt`) + visibility-safe heartbeat
-// (20s ping / 15s timeout, paused while `document.hidden`, 8s fresh wake probe),
-// `term_pause`/`term_resume` flow control, pipelined WS terminal input, and own_block queue.
-import { TOKEN } from '@/lib/api'
+// Native Unified WebSocket v2 Transport matching v2/PROTOCOL_V2.md §2.
+//
+// Single `/ws` multiplexed endpoint carrying:
+// - 12-byte big-endian `!BBHQ` binary frames (`TERM_DATA`, `TERM_VIEWPORT` KORESNP1,
+//   `TERM_INPUT`, `TERM_RESIZE`, `TERM_RESUME_ACK`, `TERM_SCROLLBACK`, `TERM_SCROLLBACK_REQ`,
+//   `TERM_EVENT`, `PING`)
+// - JSON control messages (`hello`, `roster`, `layout_sync`, `undo_close`, `activity`,
+//   `ui_prompt`, `open_url`, `term_input_ack`, `geom`, `err`, `focus`, `sub`, `unsub`,
+//   `term_pause`, `term_resume`, `own_block`, `resize`, `roster_sub`, `ping`/`pong`)
+// - Passive any-frame liveness + visibility-safe heartbeat + mobile wake recovery
+import { safeHttpUrl, TOKEN } from '@/lib/api'
 import { BASE } from '@/lib/base'
 import type { WsClientActionFrame, WsClientActionReplyFrame } from '@/lib/contracts.generated'
 import {
+  FTYPE_PING,
   FTYPE_TERM_INPUT,
+  FTYPE_TERM_RESIZE,
+  FTYPE_TERM_SCROLLBACK_REQ,
+  encodeJsonPayload,
   encodeUtf8,
   packFrame,
-  parseNonceBigInt,
   unpackFrame,
   type DecodedBinaryFrame,
+  type TermResizeFrame,
 } from './binary-wire'
 import { isMobileTerminalEnv } from './mobile-display'
 import { setTelemetryClientId, trackTelemetry } from '@/lib/telemetry'
 
-export const PROTOCOL_VERSION = 3
+export const PROTOCOL_VERSION = 2
 
 export type WsTransportState = 'idle' | 'connecting' | 'ws_open' | 'ws_degraded' | 'offline'
 export type WsTransportListener = (state: WsTransportState, reason?: string) => void
@@ -26,29 +35,21 @@ const PING_INTERVAL_MS = 20_000
 const PONG_TIMEOUT_MS = 15_000
 const VISIBILITY_PROBE_TIMEOUT_MS = 8_000
 const MOBILE_WAKE_PROBE_TIMEOUT_MS = 2_500
-const INITIAL_HANDSHAKE_TIMEOUT_MS = 4_500
 const CONNECT_HANDSHAKE_TIMEOUT_MS = 10_000
-const WS_DEGRADED_THRESHOLD = 2
-const DEGRADED_PROBE_INITIAL_MS = 20_000
-const DEGRADED_PROBE_MAX_MS = 120_000
-const BACKOFF_INITIAL_MS = 500
+const BACKOFF_INITIAL_MS = 400
 const BACKOFF_MAX_MS = 8_000
 const CLIENT_CAPS_DEBOUNCE_MS = 50
 const ACTION_REPLY_TTL_MS = 30_000
 const MAX_PENDING_ACTION_REPLIES = 64
 
 export interface KwsHandlers {
-  prime?: (m: any) => void
-  hello?: (m: any) => void
   geom?: (m: any) => void
-  out?: (m: any) => void
   err?: (m: any) => void
   end?: (m: any) => void
-  seq_gap?: (m: any) => void
   term_input_ack?: (m: any) => void
   onBinaryFrame?: (frame: DecodedBinaryFrame) => void
   getSinceSeq?: () => number
-  binary?: boolean
+  wantScrollback?: boolean
   _down?: (reason?: string) => void
   _up?: () => void
   _alive?: () => void
@@ -103,8 +104,7 @@ export type ClientActionHandler = (
   frame: WsClientActionFrame,
 ) => Promise<ClientActionExecResult> | ClientActionExecResult
 
-// Full §6.2 KwsV3Api interface consumed by term-ux-eng and ui-layout-eng
-export interface KwsV3Api {
+export interface KwsV2Api {
   clientId(): string
   protocolVersion(): number
   pingRttMs(): number | null
@@ -119,6 +119,10 @@ export interface KwsV3Api {
     data: string,
     opts?: { window?: number; pane?: number; clientSeq?: number },
   ): number
+  focusTerm(id: string): boolean
+  requestScrollback(subId: number, beforeLine: number | null, count?: number): boolean
+  sendTermResize(subId: number, payload: TermResizeFrame): boolean
+  resizeTerm(id: string, cols: number, rows: number): boolean
   ownBlock(
     nodeIp: string,
     name: string,
@@ -126,7 +130,7 @@ export interface KwsV3Api {
     dims?: { cols: number; rows: number; pixel_w?: number; pixel_h?: number },
   ): boolean
   pauseTerm(id: string): boolean
-  resumeTerm(id: string): boolean
+  resumeTerm(id: string, sinceSeq?: number): boolean
   sendBinary(ftype: number, subId: number, seq: number, payload: Uint8Array): boolean
   onBinary(subId: number, handler: BinaryFrameHandler): () => void
   forceReconnect(): void
@@ -136,15 +140,17 @@ const CHAT_FRAMES = new Set(['chat_event', 'chat_delta', 'chat_err', 'chat_end']
 const CONTROL_FRAMES = new Set([
   'hello',
   'welcome',
-  'session.bootstrap_ok',
+  'roster',
   'roster_snapshot',
   'roster_update',
   'projection_update',
   'queue_update',
   'command_receipt',
   'capabilities',
+  'activity',
   'activity_update',
   'own_block_update',
+  'undo_close',
   'undo_close_update',
   'ui_prompt',
   'ui_prompt_resolved',
@@ -153,25 +159,14 @@ const CONTROL_FRAMES = new Set([
   'client_action',
 ])
 
-function toBase64Utf8(text: string): string {
-  const bytes = encodeUtf8(text)
-  let bin = ''
-  const chunk = 0x8000
-  for (let i = 0; i < bytes.length; i += chunk) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + chunk))
-  }
-  return btoa(bin)
-}
-
 function makeKws() {
   let ws: WebSocket | null = null
   let connected = false
   let transportState: WsTransportState = 'idle'
   let everOpened = false
-  let consecutiveHandshakeFailures = 0
+  let consecutiveFailures = 0
   let connectStartedAt = 0
   let openedAt = 0
-  let degradedProbeDelay = DEGRADED_PROBE_INITIAL_MS
   const transportListeners = new Set<WsTransportListener>()
   let backoff = BACKOFF_INITIAL_MS
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
@@ -183,23 +178,26 @@ function makeKws() {
   let lastRxAt = 0
   let rttMs: number | null = null
 
-  let negotiatedProto = 2
+  let negotiatedProto = PROTOCOL_VERSION
   let currentClientId = ''
-  let reconnectToken = ''
-  let currentApcNonce: bigint | null = null
-  let serverCaps: Record<string, boolean> = {}
-  let nextSubNum = 1
+  let nextSubId = 1
   let nextClientSeq = 1
-  let nextBootstrapReqId = 1
-  let controlBootstrapped = false
-  let controlFallbackTimer: ReturnType<typeof setTimeout> | null = null
   let browserListenersWired = false
   let clientMetaProvider: (() => ClientCapabilitiesMeta) | null = null
   let clientActionHandler: ClientActionHandler | null = null
   let lastSentCapsJson = ''
   let capsDebounceTimer: ReturnType<typeof setTimeout> | null = null
+  let lastFocusedSubId: string | null = null
   const pendingActionReplies: Array<{ frame: WsClientActionReplyFrame; expiresAt: number }> = []
   const notifiedControlSubs = new Set<string>()
+
+  const subs = new Map<string, KwsHandlers>()
+  const pausedSubs = new Set<string>()
+  const idToSubNum = new Map<string, number>()
+  const subNumToId = new Map<number, string>()
+  const chatSubs = new Map<string, KwsChatHandlers>()
+  const controlSubs = new Map<string, KwsControlHandlers>()
+  const binaryListeners = new Map<number, Set<BinaryFrameHandler>>()
 
   function clearCapsDebounce() {
     if (capsDebounceTimer) {
@@ -216,7 +214,7 @@ function makeKws() {
       from: prev,
       to: next,
       ...(reason ? { reason } : {}),
-      consecutive_failures: consecutiveHandshakeFailures,
+      consecutive_failures: consecutiveFailures,
       ever_opened: everOpened,
     })
     for (const fn of transportListeners) {
@@ -253,13 +251,8 @@ function makeKws() {
     const payload = buildClientMetaPayload()
     const serialized = JSON.stringify(payload)
     if (serialized === lastSentCapsJson) return true
-    const ok = rawsend({
-      t: 'client_caps',
-      ...payload,
-    })
-    if (ok) {
-      lastSentCapsJson = serialized
-    }
+    const ok = rawsend({ t: 'client_caps', ...payload })
+    if (ok) lastSentCapsJson = serialized
     return ok
   }
 
@@ -317,7 +310,7 @@ function makeKws() {
     try {
       ch._up?.()
     } catch {
-      /* ignore handler throw */
+      /* ignore */
     }
   }
 
@@ -353,9 +346,7 @@ function makeKws() {
       Promise.resolve()
         .then(() => handler(frame))
         .then(
-          (res) => {
-            sendReply(res && typeof res === 'object' ? res : { ok: true, result: res })
-          },
+          (res) => sendReply(res && typeof res === 'object' ? res : { ok: true, result: res }),
           (err) => {
             const msg = err instanceof Error ? err.message : String(err || 'client_action failed')
             sendReply({ ok: false, error: msg })
@@ -367,20 +358,12 @@ function makeKws() {
     }
   }
 
-  const subs = new Map<string, KwsHandlers>()
-  const pausedSubs = new Set<string>()
-  const idToSubNum = new Map<string, number>()
-  const subNumToId = new Map<number, string>()
-  const chatSubs = new Map<string, KwsChatHandlers>()
-  const controlSubs = new Map<string, KwsControlHandlers>()
-  const binaryListeners = new Map<number, Set<BinaryFrameHandler>>()
-
   function allocSubNum(id: string): number {
     const existing = idToSubNum.get(id)
     if (existing !== undefined) return existing
     for (let tries = 0; tries < 65535; tries++) {
-      const candidate = nextSubNum
-      nextSubNum = nextSubNum >= 65535 ? 1 : nextSubNum + 1
+      const candidate = nextSubId
+      nextSubId = nextSubId >= 65535 ? 1 : nextSubId + 1
       if (!subNumToId.has(candidate)) {
         idToSubNum.set(id, candidate)
         subNumToId.set(candidate, id)
@@ -398,11 +381,10 @@ function makeKws() {
     }
   }
 
+  // Native Unified WS v2 endpoint: `/ws?token=...` (no legacy `?proto=3` hack!)
   const wsUrl = () => {
     const params = new URLSearchParams()
     if (TOKEN) params.set('token', TOKEN)
-    params.set('proto', String(PROTOCOL_VERSION))
-    if (reconnectToken) params.set('reconnect_token', reconnectToken)
     const qs = params.toString()
     return (
       (location.protocol === 'https:' ? 'wss:' : 'ws:') +
@@ -441,8 +423,7 @@ function makeKws() {
     clearPongTimeout()
   }
 
-  // herdr-core style passive any-frame liveness: ANY inbound binary or text frame
-  // proves the TCP/WS link is alive and immediately disarms any pending pong watchdog.
+  // Passive any-frame liveness: any inbound binary or text frame proves the link is alive.
   function markFrameReceived() {
     lastRxAt = Date.now()
     if (pongTimeout) {
@@ -452,14 +433,11 @@ function makeKws() {
 
   function sendPing(timeoutMs: number = PONG_TIMEOUT_MS, forceReset = false) {
     if (!ws || !connected || ws.readyState !== WebSocket.OPEN) return
-    // Never arm a pong-kill timer while the tab is hidden (Chrome throttles hidden timers to 1/min).
     if (isDocumentHidden()) {
       clearPongTimeout()
       return
     }
-    if (forceReset) {
-      clearPongTimeout()
-    }
+    if (forceReset) clearPongTimeout()
     const ts = Date.now()
     lastPingTs = ts
     rawsend({ t: 'ping', ts })
@@ -469,25 +447,21 @@ function makeKws() {
       pongTimeout = setTimeout(() => {
         pongTimeout = null
         if (ws !== targetSock) return
-        // If tab became hidden while timer was pending, never kill the socket on a throttled timer!
         if (isDocumentHidden()) {
           pendingPingSentAt = 0
           return
         }
-        // If ANY frame arrived since this probe was sent, the socket is alive.
         if (lastRxAt >= pendingPingSentAt) {
           pendingPingSentAt = 0
           return
         }
         pendingPingSentAt = 0
-        // Half-open TCP socket confirmed (zero frames received while visible for timeoutMs)
         trackTelemetry('ws_heartbeat_timeout', { timeout_ms: timeoutMs, rtt_ms: rttMs })
         try {
           targetSock.close(4000, 'ping timeout')
         } catch {
           /* ignore */
         }
-        // Force dropped path immediately in case onclose is delayed on dead TCP sockets
         handleDropped(targetSock, 'Heartbeat timeout', 4000)
       }, timeoutMs)
     }
@@ -505,12 +479,10 @@ function makeKws() {
   }
 
   function wakeProbeTimeoutMs(): number {
-    // Fast 2.5s wake probe on mobile/touch so dead iOS/cellular zombie sockets reconnect immediately!
     return isMobileTerminalEnv() ? MOBILE_WAKE_PROBE_TIMEOUT_MS : VISIBILITY_PROBE_TIMEOUT_MS
   }
 
   function probeOrReconnectOnWake(forceFastMobileProbe = false) {
-    // ALWAYS clear any stale pongTimeout first so a background-throttled timer can never ambush wake!
     clearPongTimeout()
     if (!subs.size && !chatSubs.size && !controlSubs.size) return
     backoff = BACKOFF_INITIAL_MS
@@ -519,8 +491,6 @@ function makeKws() {
         clearTimeout(reconnectTimer)
         reconnectTimer = null
       }
-      // P1-2: Close and clear any hung CONNECTING / CLOSING / CLOSED socket before reconnecting
-      // so `connect()` never deadlocks on `if (ws) return`.
       if (ws && ws.readyState !== WebSocket.OPEN) {
         const stale = ws
         ws = null
@@ -558,8 +528,7 @@ function makeKws() {
 
     window.addEventListener('online', () => {
       trackTelemetry('net_online')
-      consecutiveHandshakeFailures = 0
-      degradedProbeDelay = DEGRADED_PROBE_INITIAL_MS
+      consecutiveFailures = 0
       for (const [, h] of subs) h._online?.()
       backoff = BACKOFF_INITIAL_MS
       if (reconnectTimer) {
@@ -579,12 +548,10 @@ function makeKws() {
         }
         if (subs.size || chatSubs.size || controlSubs.size) connect()
       } else {
-        // Probe existing socket immediately after network path switch (Wi-Fi <-> 5G)
         sendPing(wakeProbeTimeoutMs(), true)
       }
     })
 
-    // iOS Safari bfcache wake recovery (`pageshow` with `persisted === true`)
     window.addEventListener('pageshow', (ev) => {
       if (ev.persisted) {
         trackTelemetry('page_show_bfcache')
@@ -592,7 +559,6 @@ function makeKws() {
       }
     })
 
-    // Cellular / Wi-Fi handoff detection (Network Information API on Android Chrome / WebView)
     try {
       const conn = (navigator as unknown as {
         connection?: { addEventListener?: (type: string, fn: () => void) => void; effectiveType?: string; type?: string }
@@ -603,9 +569,7 @@ function makeKws() {
           ...(conn.type ? { type: conn.type } : {}),
         })
         if (typeof document !== 'undefined' && document.hidden) return
-        // Network path changed (e.g. corporate Wi-Fi -> 5G): re-evaluate WS capability cleanly
-        consecutiveHandshakeFailures = 0
-        degradedProbeDelay = DEGRADED_PROBE_INITIAL_MS
+        consecutiveFailures = 0
         probeOrReconnectOnWake(isMobileTerminalEnv())
       })
     } catch {
@@ -616,20 +580,12 @@ function makeKws() {
       document.addEventListener('visibilitychange', () => {
         trackTelemetry('page_visibility', { state: document.visibilityState })
         if (document.visibilityState !== 'visible') {
-          // Pause pong-kill timeout while tab is hidden
           clearPongTimeout()
-          return
-        }
-        // When WS is already known degraded on this network, avoid blocking UI; let gentle probe schedule
-        if (transportState === 'ws_degraded') {
-          schedule()
           return
         }
         probeOrReconnectOnWake()
       })
-      document.addEventListener('freeze', () => {
-        clearPongTimeout()
-      })
+      document.addEventListener('freeze', () => clearPongTimeout())
       document.addEventListener('resume', () => {
         if (document.visibilityState === 'visible') {
           probeOrReconnectOnWake()
@@ -642,13 +598,28 @@ function makeKws() {
     const frame = unpackFrame(buf)
     if (!frame) return
 
+    // Echo binary PING (0x09) if received from server
+    if (frame.ftype === FTYPE_PING) {
+      if (frame.payload.byteLength === 8 && frame.subId === 0) {
+        // Only reply if we didn't originate it or handle RTT cleanly
+        for (const [, h] of subs) {
+          try {
+            h._alive?.()
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      return
+    }
+
     const direct = binaryListeners.get(frame.subId)
     if (direct) {
       for (const fn of direct) {
         try {
           fn(frame.ftype, frame.seq, frame.payload)
         } catch {
-          /* ignore listener throw */
+          /* ignore */
         }
       }
     }
@@ -679,70 +650,35 @@ function makeKws() {
   }
 
   function sendSubFrame(id: string, h: KwsHandlers) {
-    const wantBinary = h.binary !== false
-    const subNum = wantBinary ? allocSubNum(id) : 0
+    const subId = allocSubNum(id)
     const sinceSeq = Math.max(0, Math.floor(h.getSinceSeq?.() ?? 0))
     rawsend({
       t: 'sub',
       id,
-      ...(subNum > 0 ? { sub_num: subNum, binary: true } : {}),
+      sub_id: subId,
       node_ip: h.node_ip,
       name: h.name,
-      window: h.window,
-      pane: h.pane,
       since_seq: sinceSeq,
+      want_scrollback: h.wantScrollback ?? false,
+      ...(h.window !== undefined ? { window: h.window } : {}),
+      ...(h.pane !== undefined ? { pane: h.pane } : {}),
     })
-  }
-
-  function clearControlFallback() {
-    if (controlFallbackTimer) {
-      clearTimeout(controlFallbackTimer)
-      controlFallbackTimer = null
-    }
-  }
-
-  function sendControlSubscribe(useV3Bootstrap: boolean) {
-    if (!ws || !connected || controlSubs.size === 0) return
-    clearControlFallback()
-    let minSeq = 0
-    for (const [, ch] of controlSubs) {
-      const s = ch.getAfterSeq?.() ?? 0
-      if (s > 0 && (minSeq === 0 || s < minSeq)) minSeq = s
-    }
-    if (useV3Bootstrap) {
-      rawsend({
-        t: 'session.bootstrap',
-        req_id: `bs_${nextBootstrapReqId++}`,
-        after_seq: minSeq,
-        want_tickets: 8,
-      })
-    } else {
-      rawsend({ t: 'roster_sub', after_seq: minSeq })
-    }
-    controlBootstrapped = true
   }
 
   function handleDropped(sock: WebSocket, reason?: string, closeCode?: number) {
     if (ws !== sock) return
     const wasOpen = connected
     const now = Date.now()
-    const durationMs = wasOpen && openedAt > 0
-      ? now - openedAt
-      : connectStartedAt > 0
-        ? now - connectStartedAt
-        : 0
+    const durationMs =
+      wasOpen && openedAt > 0 ? now - openedAt : connectStartedAt > 0 ? now - connectStartedAt : 0
     ws = null
     connected = false
-    controlBootstrapped = false
     notifiedControlSubs.clear()
     clearCapsDebounce()
     lastSentCapsJson = ''
     clearConnectTimeout()
-    clearControlFallback()
     clearHeartbeat()
-    if (!wasOpen) {
-      consecutiveHandshakeFailures += 1
-    }
+    if (!wasOpen) consecutiveFailures += 1
     const offline = typeof navigator !== 'undefined' && navigator.onLine === false
     const why = offline ? 'No internet connection' : reason
     trackTelemetry('ws_close', {
@@ -750,15 +686,9 @@ function makeKws() {
       reason: why || '',
       was_open: wasOpen,
       duration_ms: durationMs,
-      consecutive_failures: consecutiveHandshakeFailures,
+      consecutive_failures: consecutiveFailures,
     })
-    if (offline) {
-      setTransportState('offline', 'navigator_offline')
-    } else if (!wasOpen && consecutiveHandshakeFailures >= WS_DEGRADED_THRESHOLD) {
-      setTransportState('ws_degraded', why || 'ws_handshake_failed')
-    } else if (wasOpen) {
-      setTransportState('connecting', why || 'ws_dropped')
-    }
+    setTransportState(offline ? 'offline' : 'connecting', why || 'ws_dropped')
     for (const [, h] of subs) h._down?.(why)
     for (const [, h] of chatSubs) h._down?.()
     for (const [, ch] of controlSubs) ch._down?.()
@@ -778,35 +708,26 @@ function makeKws() {
     }
     connectStartedAt = Date.now()
     openedAt = 0
-    if (transportState !== 'ws_degraded') {
-      setTransportState('connecting')
-    }
+    setTransportState('connecting')
     trackTelemetry('ws_connect_start', {
-      attempt: consecutiveHandshakeFailures + 1,
+      attempt: consecutiveFailures + 1,
       ever_opened: everOpened,
-      degraded_probe: transportState === 'ws_degraded',
     })
     let sock: WebSocket
     try {
       sock = new WebSocket(wsUrl())
       sock.binaryType = 'arraybuffer'
     } catch (err) {
-      consecutiveHandshakeFailures += 1
+      consecutiveFailures += 1
       trackTelemetry('ws_error', {
         phase: 'construct',
         message: err instanceof Error ? err.message : String(err || 'ws_construct_failed'),
       })
-      if (consecutiveHandshakeFailures >= WS_DEGRADED_THRESHOLD) {
-        setTransportState('ws_degraded', 'ws_construct_failed')
-      }
       schedule()
       return
     }
     ws = sock
     clearConnectTimeout()
-    // Fast initial handshake bound (4.5s) when WS has never succeeded in this environment so
-    // non-WS WebViews/proxies degrade cleanly; full 10s budget once WS is proven available.
-    const handshakeBudgetMs = everOpened ? CONNECT_HANDSHAKE_TIMEOUT_MS : INITIAL_HANDSHAKE_TIMEOUT_MS
     connectTimeout = setTimeout(() => {
       connectTimeout = null
       if (ws !== sock || connected) return
@@ -816,7 +737,7 @@ function makeKws() {
         /* ignore */
       }
       handleDropped(sock, 'Connection timeout', 4000)
-    }, handshakeBudgetMs)
+    }, CONNECT_HANDSHAKE_TIMEOUT_MS)
 
     sock.onopen = () => {
       if (ws !== sock) return
@@ -827,41 +748,29 @@ function makeKws() {
       connected = true
       openedAt = Date.now()
       everOpened = true
-      consecutiveHandshakeFailures = 0
-      degradedProbeDelay = DEGRADED_PROBE_INITIAL_MS
+      consecutiveFailures = 0
       lastRxAt = openedAt
       backoff = BACKOFF_INITIAL_MS
       setTransportState('ws_open')
       trackTelemetry('ws_open', {
         handshake_ms: connectStartedAt > 0 ? openedAt - connectStartedAt : 0,
-        reconnect: Boolean(reconnectToken),
       })
       startHeartbeat()
 
-      // Negotiate v3 capabilities immediately (v2 servers safely ignore unknown frame types)
-      const helloMeta = buildClientMetaPayload()
-      const sentHello = rawsend({
-        t: 'client_hello',
-        protocol_version: PROTOCOL_VERSION,
-        reconnect_token: reconnectToken || undefined,
-        client_id: currentClientId || undefined,
-        binary: true,
-        zlib: false,
-        ...helloMeta,
-      })
-      if (sentHello) {
-        lastSentCapsJson = JSON.stringify(helloMeta)
-      }
       flushPendingActionReplies()
+      sendClientCapsIfChanged()
 
       for (const [id, h] of subs) {
         sendSubFrame(id, h)
         if (pausedSubs.has(id)) {
-          const subNum = idToSubNum.get(id) ?? 0
-          rawsend({ t: 'term_pause', id, ...(subNum > 0 ? { sub_num: subNum } : {}) })
+          rawsend({ t: 'term_pause', id })
         }
         h._up?.()
       }
+      if (lastFocusedSubId && subs.has(lastFocusedSubId)) {
+        rawsend({ t: 'focus', id: lastFocusedSubId })
+      }
+
       for (const [id, h] of chatSubs) {
         const cur = h.getCursor?.()
         rawsend({
@@ -876,27 +785,17 @@ function makeKws() {
         })
         h._up?.()
       }
+
       if (controlSubs.size > 0) {
-        controlBootstrapped = false
-        clearControlFallback()
-        // Wait briefly for server `hello` (sent immediately on upgrade) so v3 servers receive
-        // 1-RTT `session.bootstrap` while legacy v2 servers fall back to `roster_sub`.
-        controlFallbackTimer = setTimeout(() => {
-          controlFallbackTimer = null
-          if (ws === sock && connected && !controlBootstrapped && controlSubs.size > 0) {
-            sendControlSubscribe(negotiatedProto >= 3)
-            for (const [id, ch] of controlSubs) notifyControlSubUp(id, ch)
-          }
-        }, 200)
+        rawsend({ t: 'roster_sub' })
+        for (const [id, ch] of controlSubs) notifyControlSubUp(id, ch)
       }
     }
 
     sock.onmessage = (ev) => {
       if (ws !== sock) return
-      // Passive any-frame liveness: ANY incoming binary or text frame proves link liveness!
       markFrameReceived()
 
-      // Binary WS data plane (RFC 6455 Opcode 0x02)
       if (ev.data instanceof ArrayBuffer) {
         dispatchBinaryFrame(ev.data)
         return
@@ -914,7 +813,6 @@ function makeKws() {
       }
       if (!m || typeof m !== 'object') return
 
-      // Application-level heartbeat reply
       if (m.t === 'pong') {
         clearPongTimeout()
         const sent = typeof m.ts === 'number' ? m.ts : lastPingTs
@@ -933,76 +831,76 @@ function makeKws() {
         return
       }
 
-      // Server handshake metadata (v2 or v3 hello / v3 welcome)
-      if ((m.t === 'hello' || m.t === 'welcome') && typeof m.id !== 'string') {
-        if (typeof m.protocol_version === 'number') negotiatedProto = m.protocol_version
+      if (m.t === 'hello' || m.t === 'welcome') {
+        if (typeof m.proto === 'number') negotiatedProto = m.proto
+        else if (typeof m.protocol_version === 'number') negotiatedProto = m.protocol_version
         if (typeof m.client_id === 'string' && m.client_id) {
           currentClientId = m.client_id
           setTelemetryClientId(currentClientId)
         }
-        if (typeof m.reconnect_token === 'string' && m.reconnect_token) {
-          reconnectToken = m.reconnect_token
-        }
-        if (m.apc_nonce !== undefined && m.apc_nonce !== null) {
-          const parsed = parseNonceBigInt(m.apc_nonce)
-          if (parsed !== null) currentApcNonce = parsed
-        }
-        if (m.server_capabilities && typeof m.server_capabilities === 'object') {
-          serverCaps = { ...serverCaps, ...m.server_capabilities }
-        }
-        if (m.t === 'welcome' && typeof m.binary === 'boolean') {
-          serverCaps.binary_frames = m.binary
-        }
         flushPendingActionReplies()
-        if (m.t === 'hello') {
-          sendClientCapsIfChanged()
-          if (controlSubs.size > 0 && !controlBootstrapped) {
-            sendControlSubscribe(negotiatedProto >= 3)
-            for (const [id, ch] of controlSubs) notifyControlSubUp(id, ch)
-          }
-        }
       }
 
-      if (m.t === 'client_action' && typeof m.id !== 'string') {
+      if (m.t === 'client_action') {
         const targetId = typeof m.target_client_id === 'string' ? m.target_client_id.trim() : ''
-        // Never treat an unset `currentClientId` as a wildcard matching an explicit `target_client_id`!
         if (!targetId || (Boolean(currentClientId) && targetId === currentClientId)) {
           handleIncomingClientAction(m as WsClientActionFrame)
         }
       }
 
-      if (CONTROL_FRAMES.has(m.t) && typeof m.id !== 'string') {
+      // Broadcast notifications (`ui_prompt` carries `id` in PROTOCOL_V2.md §2.3!)
+      if (m.t === 'ui_prompt' && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('kore:ui-prompt', { detail: m }))
+      }
+      if (m.t === 'open_url' && controlSubs.size === 0 && typeof window !== 'undefined') {
+        const safeUrl = safeHttpUrl(typeof m.url === 'string' ? m.url : '')
+        if (safeUrl) {
+          window.dispatchEvent(
+            new CustomEvent('kore:open-url', { detail: { url: safeUrl, ts: Date.now() } }),
+          )
+        }
+      }
+
+      if (CONTROL_FRAMES.has(m.t)) {
         for (const [, ch] of controlSubs) {
           try {
             ch.onFrame?.(m)
           } catch {
-            /* ignore handler throw */
+            /* ignore */
           }
         }
         return
       }
 
-      if (typeof m.id !== 'string') return
+      // Subscription-scoped JSON frames (`term_input_ack`, `geom`, `err`, `end`, chat frames)
+      const resolvedId =
+        typeof m.id === 'string' && m.id
+          ? m.id
+          : typeof m.sub_id === 'number'
+            ? subNumToId.get(m.sub_id)
+            : undefined
+      if (!resolvedId) return
+
       if (CHAT_FRAMES.has(m.t)) {
-        const ch = chatSubs.get(m.id)
+        const ch = chatSubs.get(resolvedId)
         const fn = ch && (ch as any)[m.t]
         if (typeof fn === 'function') {
           try {
             fn(m)
           } catch {
-            /* ignore handler throw */
+            /* ignore */
           }
         }
         return
       }
 
-      const h = subs.get(m.id)
+      const h = subs.get(resolvedId)
       const fn = h && (h as any)[m.t]
       if (typeof fn === 'function') {
         try {
           fn(m)
         } catch {
-          /* ignore handler throw */
+          /* ignore */
         }
       }
     }
@@ -1028,19 +926,6 @@ function makeKws() {
     }
     if (typeof WebSocket !== 'function') return
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return
-    if (transportState === 'ws_degraded') {
-      // Non-destructive low-frequency background WS probe (paused while hidden/offline).
-      // Active SSE panes stay undisturbed until a probe actually opens WS cleanly.
-      if (isDocumentHidden()) return
-      const delay = degradedProbeDelay + Math.floor(Math.random() * 1_000)
-      degradedProbeDelay = Math.min(degradedProbeDelay * 2, DEGRADED_PROBE_MAX_MS)
-      reconnectTimer = setTimeout(() => {
-        reconnectTimer = null
-        if (isDocumentHidden()) return
-        connect()
-      }, delay)
-      return
-    }
     const jitter = Math.floor(Math.random() * 150)
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null
@@ -1097,13 +982,11 @@ function makeKws() {
     return false
   }
 
-  const api: KwsV3Api & {
+  const api: KwsV2Api & {
     connected(): boolean
     transportState(): WsTransportState
     onTransportChange(fn: WsTransportListener): () => void
-    apcNonce(): bigint | null
     isOnline(): boolean
-    hasServerCap(cap: string): boolean
     subNumFor(id: string): number
     sub(id: string, node_ip: string, name: string, handlers: KwsHandlers): number
     unsub(id: string): void
@@ -1123,9 +1006,7 @@ function makeKws() {
     clientId: () => currentClientId,
     protocolVersion: () => negotiatedProto,
     pingRttMs: () => rttMs,
-    apcNonce: () => currentApcNonce,
     isOnline: () => (typeof navigator === 'undefined' ? true : navigator.onLine !== false),
-    hasServerCap: (cap: string) => Boolean(serverCaps[cap]),
     subNumFor: (id: string) => idToSubNum.get(id) ?? 0,
 
     sendControl(frame: Record<string, unknown>): boolean {
@@ -1152,38 +1033,54 @@ function makeKws() {
 
     sendTermInput(
       id: string,
-      nodeIp: string,
-      name: string,
+      _nodeIp: string,
+      _name: string,
       data: string,
       opts?: { window?: number; pane?: number; clientSeq?: number },
     ): number {
       const clientSeq = opts?.clientSeq && opts.clientSeq > 0 ? opts.clientSeq : nextClientSeq++
       if (!ws || !connected || ws.readyState !== WebSocket.OPEN) return 0
 
-      const subNum = idToSubNum.get(id) ?? 0
-      // Prefer zero-overhead binary TERM_INPUT (0x03) when v3 binary frames are negotiated
-      if (negotiatedProto >= 3 && serverCaps.binary_frames && subNum > 0) {
-        const ok = sendBinary(FTYPE_TERM_INPUT, subNum, clientSeq, encodeUtf8(data))
+      const subId = idToSubNum.get(id) ?? 0
+      if (subId > 0) {
+        const ok = sendBinary(FTYPE_TERM_INPUT, subId, clientSeq, encodeUtf8(data))
         return ok ? clientSeq : 0
       }
 
-      // Otherwise use v3 JSON term_input (still pipelined over WS with client_seq dedup)
-      if (negotiatedProto >= 3 || serverCaps.ws_term_input) {
-        const ok = rawsend({
-          t: 'term_input',
-          id,
-          ...(subNum > 0 ? { sub_num: subNum } : {}),
-          node_ip: nodeIp,
-          name,
-          client_seq: clientSeq,
-          data_b64: toBase64Utf8(data),
-          window: opts?.window ?? null,
-          pane: opts?.pane ?? null,
-        })
-        return ok ? clientSeq : 0
-      }
+      const ok = rawsend({
+        t: 'term_input',
+        id,
+        data,
+        client_seq: clientSeq,
+      })
+      return ok ? clientSeq : 0
+    },
 
-      return 0
+    focusTerm(id: string): boolean {
+      if (!subs.has(id)) return false
+      lastFocusedSubId = id
+      return rawsend({ t: 'focus', id })
+    },
+
+    requestScrollback(subId: number, beforeLine: number | null, count = 250): boolean {
+      if (subId <= 0) return false
+      const clamped = Math.max(1, Math.min(2000, Math.floor(count)))
+      return sendBinary(
+        FTYPE_TERM_SCROLLBACK_REQ,
+        subId,
+        0,
+        encodeJsonPayload({ before_line: beforeLine, count: clamped }),
+      )
+    },
+
+    sendTermResize(subId: number, payload: TermResizeFrame): boolean {
+      if (subId <= 0) return false
+      return sendBinary(FTYPE_TERM_RESIZE, subId, 0, encodeJsonPayload(payload))
+    },
+
+    resizeTerm(id: string, cols: number, rows: number): boolean {
+      if (!subs.has(id)) return false
+      return rawsend({ t: 'resize', id, cols, rows })
     },
 
     ownBlock(
@@ -1211,23 +1108,18 @@ function makeKws() {
     pauseTerm(id: string): boolean {
       if (!subs.has(id)) return false
       pausedSubs.add(id)
-      const subNum = idToSubNum.get(id) ?? 0
-      return rawsend({
-        t: 'term_pause',
-        id,
-        ...(subNum > 0 ? { sub_num: subNum } : {}),
-      })
+      return rawsend({ t: 'term_pause', id })
     },
 
-    resumeTerm(id: string): boolean {
+    resumeTerm(id: string, sinceSeq?: number): boolean {
       pausedSubs.delete(id)
-      if (!subs.has(id)) return false
-      const subNum = idToSubNum.get(id) ?? 0
-      return rawsend({
-        t: 'term_resume',
-        id,
-        ...(subNum > 0 ? { sub_num: subNum } : {}),
-      })
+      const h = subs.get(id)
+      if (!h) return false
+      const seq =
+        typeof sinceSeq === 'number'
+          ? Math.max(0, Math.floor(sinceSeq))
+          : Math.max(0, Math.floor(h.getSinceSeq?.() ?? 0))
+      return rawsend({ t: 'term_resume', id, since_seq: seq })
     },
 
     sendBinary,
@@ -1249,8 +1141,7 @@ function makeKws() {
 
     forceReconnect() {
       backoff = BACKOFF_INITIAL_MS
-      consecutiveHandshakeFailures = 0
-      degradedProbeDelay = DEGRADED_PROBE_INITIAL_MS
+      consecutiveFailures = 0
       if (reconnectTimer) {
         clearTimeout(reconnectTimer)
         reconnectTimer = null
@@ -1259,7 +1150,6 @@ function makeKws() {
         const old = ws
         ws = null
         connected = false
-        controlBootstrapped = false
         notifiedControlSubs.clear()
         clearCapsDebounce()
         lastSentCapsJson = ''
@@ -1280,19 +1170,19 @@ function makeKws() {
       handlers.node_ip = node_ip
       handlers.name = name
       subs.set(id, handlers)
-      const subNum = handlers.binary !== false ? allocSubNum(id) : 0
+      const subId = allocSubNum(id)
       connect()
       if (connected) {
         sendSubFrame(id, handlers)
       }
-      return subNum
+      return subId
     },
 
     unsub(id: string) {
-      const subNum = idToSubNum.get(id)
       pausedSubs.delete(id)
+      if (lastFocusedSubId === id) lastFocusedSubId = null
       if (subs.delete(id)) {
-        rawsend({ t: 'unsub', id, ...(subNum ? { sub_num: subNum } : {}) })
+        rawsend({ t: 'unsub', id })
       }
       releaseSubNum(id)
       closeIfIdle()
@@ -1327,9 +1217,9 @@ function makeKws() {
       controlSubs.set(id, handlers)
       connect()
       if (connected && wasEmpty) {
-        sendControlSubscribe(negotiatedProto >= 3)
+        rawsend({ t: 'roster_sub' })
         notifyControlSubUp(id, handlers)
-      } else if (connected && controlBootstrapped) {
+      } else if (connected) {
         notifyControlSubUp(id, handlers)
       }
     },

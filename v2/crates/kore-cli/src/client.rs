@@ -1,329 +1,433 @@
-//! HTTP REST + WebSocket v2 client (including raw-mode POSIX PTY `attach`).
+//! HTTP + local Unix Domain Socket (`unix://`) REST transport client for Kore v2 `/api/v2/*`.
 
-use std::io::{self, Read, Write};
-use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
-use futures_util::{SinkExt, StreamExt};
-use kore_proto::model::{BlockInfo, HostInfo, PaneSize};
-use kore_proto::snapshot::ViewportSnapshot;
-use kore_proto::wire::{BinaryFrame, ClientControl, FrameType, ResizeLeaseAction};
-use serde_json::Value;
-use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::Message as WsMsg;
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+
+const REQ_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct KoreClient {
     pub base_url: String,
     pub token: String,
+    pub default_node: Option<String>,
     http: reqwest::Client,
 }
 
 impl KoreClient {
-    pub fn new(base_url: String, token: String) -> Result<Self> {
+    pub fn new(base_url: String, token: String, default_node: Option<String>) -> Result<Self> {
         let http = reqwest::Client::builder()
             .no_proxy()
-            .timeout(std::time::Duration::from_secs(15))
+            .timeout(REQ_TIMEOUT)
             .build()?;
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             token,
+            default_node: default_node.filter(|s| !s.trim().is_empty()),
             http,
         })
     }
 
-    fn url(&self, path: &str) -> String {
-        format!("{}{}", self.base_url, path)
+    pub fn uds_path(&self) -> Option<&str> {
+        self.base_url.strip_prefix("unix://")
     }
 
-    fn auth(&self, rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        if self.token.is_empty() {
-            rb
+    pub fn effective_node<'a>(&'a self, node_ip: Option<&'a str>) -> Option<&'a str> {
+        node_ip
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(self.default_node.as_deref())
+    }
+
+    /// Execute a raw JSON API call over either local UDS (`unix://`) or HTTP(S).
+    pub async fn api(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+        let norm_path = if path.starts_with('/') {
+            path.to_string()
         } else {
-            rb.bearer_auth(&self.token)
-        }
-    }
-
-    pub async fn host_info(&self) -> Result<HostInfo> {
-        let v: Value = self
-            .auth(self.http.get(self.url("/api/host")))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        Ok(serde_json::from_value(v["host"].clone())?)
-    }
-
-    pub async fn list_blocks(&self) -> Result<(HostInfo, Vec<BlockInfo>)> {
-        let v: Value = self
-            .auth(self.http.get(self.url("/api/blocks")))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        let host: HostInfo = serde_json::from_value(v["host"].clone())?;
-        let blocks: Vec<BlockInfo> = serde_json::from_value(v["blocks"].clone())?;
-        Ok((host, blocks))
-    }
-
-    pub async fn create_block(
-        &self,
-        name: Option<String>,
-        cwd: Option<String>,
-        command: Option<Vec<String>>,
-        size: Option<PaneSize>,
-    ) -> Result<BlockInfo> {
-        let body = serde_json::json!({
-            "name": name,
-            "cwd": cwd,
-            "command": command,
-            "size": size,
-        });
-        let v: Value = self
-            .auth(self.http.post(self.url("/api/blocks")).json(&body))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        Ok(serde_json::from_value(v["block"].clone())?)
-    }
-
-    pub async fn send_input(&self, block_id: &str, text: String, enter: bool) -> Result<()> {
-        let body = serde_json::json!({ "text": text, "enter": enter });
-        let resp = self
-            .auth(self.http.post(self.url(&format!("/api/blocks/{block_id}/input"))).json(&body))
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            return Err(anyhow!("input failed ({}): {}", resp.status(), resp.text().await.unwrap_or_default()));
-        }
-        Ok(())
-    }
-
-    pub async fn capture(&self, block_id: &str, lines: usize, ansi: bool, screen: bool) -> Result<String> {
-        let v: Value = self
-            .auth(self.http.get(self.url(&format!(
-                "/api/blocks/{block_id}/capture?lines={lines}&ansi={ansi}&screen={screen}"
-            ))))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        Ok(v["text"].as_str().unwrap_or_default().to_string())
-    }
-
-    pub async fn wake_block(&self, block_id: &str) -> Result<BlockInfo> {
-        let v: Value = self
-            .auth(self.http.post(self.url(&format!("/api/blocks/{block_id}/wake"))))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        Ok(serde_json::from_value(v["block"].clone())?)
-    }
-
-    pub async fn kill_block(&self, block_id: &str) -> Result<()> {
-        let resp = self
-            .auth(self.http.delete(self.url(&format!("/api/blocks/{block_id}"))))
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            return Err(anyhow!("kill failed ({}): {}", resp.status(), resp.text().await.unwrap_or_default()));
-        }
-        Ok(())
-    }
-
-    pub async fn relay_hosts(&self, relay_base: &str) -> Result<Value> {
-        let url = format!("{}/api/hosts", relay_base.trim_end_matches('/'));
-        let v: Value = self
-            .auth(self.http.get(url))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        Ok(v)
-    }
-
-    /// Raw-mode terminal attach over WS v2 (`Ctrl-]` to detach cleanly).
-    pub async fn attach(&self, block_id: &str, relay_host: Option<&str>) -> Result<()> {
-        let ws_base = self
-            .base_url
-            .replacen("https://", "wss://", 1)
-            .replacen("http://", "ws://", 1);
-        let ws_url = if let Some(hid) = relay_host {
-            format!("{ws_base}/ws/client/{hid}?token={}", self.token)
+            format!("/{path}")
+        };
+        let (status, bytes) = if let Some(sock) = self.uds_path() {
+            uds_http_request(sock, method, &norm_path, &self.token, body).await?
         } else {
-            format!("{ws_base}/ws?token={}", self.token)
+            self.tcp_http_request(method, &norm_path, body).await?
         };
 
-        let (ws, _) = tokio_tungstenite::connect_async(&ws_url)
+        let parsed: Value = if bytes.is_empty() {
+            json!({})
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+                json!({ "raw": String::from_utf8_lossy(&bytes).to_string() })
+            })
+        };
+
+        if status >= 400 {
+            let msg = parsed["error"]
+                .as_str()
+                .or_else(|| parsed["raw"].as_str())
+                .unwrap_or("request failed");
+            return Err(anyhow!("HTTP {status} {method} {norm_path}: {msg}"));
+        }
+        if parsed.get("ok") == Some(&Value::Bool(false)) {
+            let msg = parsed["error"].as_str().unwrap_or("request returned ok=false");
+            return Err(anyhow!("{method} {norm_path}: {msg}"));
+        }
+        Ok(parsed)
+    }
+
+    async fn tcp_http_request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<(u16, Vec<u8>)> {
+        let m = reqwest::Method::from_bytes(method.to_ascii_uppercase().as_bytes())
+            .with_context(|| format!("invalid HTTP method '{method}'"))?;
+        let url = format!("{}{}", self.base_url, path);
+        let mut rb = self.http.request(m, &url);
+        if !self.token.is_empty() {
+            rb = rb.bearer_auth(&self.token);
+        }
+        if let Some(b) = body {
+            rb = rb.json(b);
+        }
+        let resp = rb
+            .send()
             .await
-            .with_context(|| format!("connect WS {ws_url}"))?;
-        let (mut sink, mut stream) = ws.split();
+            .with_context(|| format!("HTTP {method} {url}"))?;
+        let status = resp.status().as_u16();
+        let bytes = resp.bytes().await?.to_vec();
+        Ok((status, bytes))
+    }
 
-        let _raw_guard = RawModeGuard::enter().ok();
-        let init_size = terminal_size().unwrap_or_default();
+    // ---- Cluster & Host ----
 
-        // 1. Hello + OwnBlock + Subscribe (viewport-first!)
-        let hello = serde_json::to_string(&ClientControl::Hello {
-            protocol_version: kore_proto::PROTOCOL_VERSION,
-            client_kind: "kore-cli".into(),
-            reconnect_token: None,
-        })?;
-        sink.send(WsMsg::Text(hello)).await?;
+    pub async fn host_info(&self) -> Result<Value> {
+        self.api("GET", "/api/v2/host", None).await
+    }
 
-        let own = serde_json::to_string(&ClientControl::OwnBlock {
-            block_id: block_id.to_string(),
-            action: ResizeLeaseAction::Take,
-            size: Some(init_size),
-        })?;
-        sink.send(WsMsg::Text(own)).await?;
+    pub async fn roster(&self) -> Result<Value> {
+        self.api("GET", "/api/v2/roster", None).await
+    }
 
-        let sub = serde_json::to_string(&ClientControl::Subscribe {
-            sub_id: 1,
-            block_id: block_id.to_string(),
-            since_seq: 0,
-            want_scrollback: false,
-        })?;
-        sink.send(WsMsg::Text(sub)).await?;
+    pub async fn join_info(&self) -> Result<Value> {
+        self.api("GET", "/api/v2/join", None).await
+    }
 
-        let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop_r = Arc::clone(&stop);
+    pub async fn relay_hosts(&self) -> Result<Value> {
+        self.api("GET", "/api/hosts", None).await
+    }
 
-        // Blocking stdin reader thread (exits on Ctrl-] 0x1d)
-        std::thread::spawn(move || {
-            let mut stdin = io::stdin();
-            let mut buf = [0u8; 1024];
-            while !stop_r.load(std::sync::atomic::Ordering::Relaxed) {
-                match stdin.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if buf[..n].contains(&0x1d) {
-                            let _ = in_tx.send(Vec::new());
-                            break;
-                        }
-                        if in_tx.send(buf[..n].to_vec()).is_err() {
-                            break;
-                        }
-                    }
-                }
+    // ---- Blocks ----
+
+    pub async fn list_blocks(&self, node_ip: Option<&str>) -> Result<Value> {
+        let path = match self.effective_node(node_ip) {
+            Some(n) => format!("/api/v2/blocks?node_ip={}", pct_encode(n)),
+            None => "/api/v2/blocks".to_string(),
+        };
+        self.api("GET", &path, None).await
+    }
+
+    pub async fn create_block(&self, mut body: Value, node_ip: Option<&str>) -> Result<Value> {
+        if let Some(n) = self.effective_node(node_ip) {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("node_ip".into(), json!(n));
             }
+        }
+        self.api("POST", "/api/v2/blocks", Some(&body)).await
+    }
+
+    pub async fn kill_block(&self, name: &str, node_ip: Option<&str>) -> Result<Value> {
+        let mut body = json!({ "name": name });
+        if let Some(n) = self.effective_node(node_ip) {
+            body["node_ip"] = json!(n);
+        }
+        self.api("POST", "/api/v2/blocks/kill", Some(&body)).await
+    }
+
+    pub async fn wake_block(&self, name: &str, node_ip: Option<&str>) -> Result<Value> {
+        let mut body = json!({ "name": name });
+        if let Some(n) = self.effective_node(node_ip) {
+            body["node_ip"] = json!(n);
+        }
+        self.api("POST", "/api/v2/blocks/wake", Some(&body)).await
+    }
+
+    pub async fn send_input(
+        &self,
+        name: &str,
+        node_ip: Option<&str>,
+        mut payload: Value,
+    ) -> Result<Value> {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("name".into(), json!(name));
+            if let Some(n) = self.effective_node(node_ip) {
+                obj.insert("node_ip".into(), json!(n));
+            }
+        }
+        self.api("POST", "/api/v2/blocks/input", Some(&payload)).await
+    }
+
+    pub async fn capture(
+        &self,
+        name: &str,
+        node_ip: Option<&str>,
+        lines: usize,
+        ansi: bool,
+        screen: bool,
+    ) -> Result<Value> {
+        let mut path = format!(
+            "/api/v2/blocks/capture?name={}&lines={}&ansi={}&screen={}",
+            pct_encode(name),
+            lines,
+            if ansi { 1 } else { 0 },
+            if screen { 1 } else { 0 },
+        );
+        if let Some(n) = self.effective_node(node_ip) {
+            path.push_str("&node_ip=");
+            path.push_str(&pct_encode(n));
+        }
+        self.api("GET", &path, None).await
+    }
+
+    // ---- Filesystem ----
+
+    pub async fn fs_readb(
+        &self,
+        remote_path: &str,
+        offset: u64,
+        len: usize,
+        node_ip: Option<&str>,
+    ) -> Result<Value> {
+        let mut path = format!(
+            "/api/v2/fs/readb?path={}&offset={}&len={}",
+            pct_encode(remote_path),
+            offset,
+            len
+        );
+        if let Some(n) = self.effective_node(node_ip) {
+            path.push_str("&node_ip=");
+            path.push_str(&pct_encode(n));
+        }
+        self.api("GET", &path, None).await
+    }
+
+    pub async fn fs_upload(
+        &self,
+        remote_path: &str,
+        data_b64: &str,
+        offset: u64,
+        append: bool,
+        node_ip: Option<&str>,
+    ) -> Result<Value> {
+        let mut body = json!({
+            "path": remote_path,
+            "data_b64": data_b64,
+            "offset": offset,
+            "append": append,
         });
+        if let Some(n) = self.effective_node(node_ip) {
+            body["node_ip"] = json!(n);
+        }
+        self.api("POST", "/api/v2/fs/upload", Some(&body)).await
+    }
 
-        let mut sigwinch = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
-        let mut seq: u64 = 1;
-        let mut stdout = io::stdout();
+    // ---- Tunnels & Broadcast ----
 
-        loop {
-            tokio::select! {
-                Some(bytes) = in_rx.recv() => {
-                    if bytes.is_empty() {
-                        break; // Ctrl-] detach
-                    }
-                    let frame = BinaryFrame::new(FrameType::TermInput, 1, seq, bytes);
-                    seq += 1;
-                    if sink.send(WsMsg::Binary(frame.encode().to_vec())).await.is_err() {
-                        break;
-                    }
-                }
-                _ = sigwinch.recv() => {
-                    if let Some(sz) = terminal_size() {
-                        let msg = serde_json::to_string(&ClientControl::OwnBlock {
-                            block_id: block_id.to_string(),
-                            action: ResizeLeaseAction::Take,
-                            size: Some(sz),
-                        })?;
-                        let _ = sink.send(WsMsg::Text(msg)).await;
-                    }
-                }
-                next = stream.next() => {
-                    match next {
-                        Some(Ok(WsMsg::Binary(raw))) => {
-                            if let Ok(frame) = BinaryFrame::decode(&raw) {
-                                match frame.ftype {
-                                    FrameType::TermViewport => {
-                                        if let Ok(vp) = serde_json::from_slice::<ViewportSnapshot>(&frame.payload) {
-                                            let vis = if vp.cursor.visible { "\x1b[?25h" } else { "\x1b[?25l" };
-                                            let _ = write!(
-                                                stdout,
-                                                "\x1b[?2026h\x1b[0m\x1b[H\x1b[2J{}{}\x1b[{};{}H\x1b[?2026l",
-                                                vp.viewport_ansi,
-                                                vis,
-                                                vp.cursor.y + 1,
-                                                vp.cursor.x + 1
-                                            );
-                                            let _ = stdout.flush();
-                                        }
-                                    }
-                                    FrameType::TermData => {
-                                        let _ = stdout.write_all(&frame.payload);
-                                        let _ = stdout.flush();
-                                    }
-                                    FrameType::TermEvent => {
-                                        if let Ok(v) = serde_json::from_slice::<Value>(&frame.payload) {
-                                            if v["event"] == "exited" {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        Some(Ok(WsMsg::Close(_))) | None => break,
-                        _ => {}
-                    }
-                }
+    pub async fn tunnels_list(&self, node_ip: Option<&str>) -> Result<Value> {
+        let path = match self.effective_node(node_ip) {
+            Some(n) => format!("/api/v2/tunnels?node_ip={}", pct_encode(n)),
+            None => "/api/v2/tunnels".to_string(),
+        };
+        self.api("GET", &path, None).await
+    }
+
+    pub async fn tunnels_add(
+        &self,
+        listen_port: u16,
+        target_host: &str,
+        target_port: u16,
+        node_ip: Option<&str>,
+    ) -> Result<Value> {
+        let mut body = json!({
+            "action": "create",
+            "listen_port": listen_port,
+            "target_host": target_host,
+            "target_port": target_port,
+        });
+        if let Some(n) = self.effective_node(node_ip) {
+            body["node_ip"] = json!(n);
+        }
+        self.api("POST", "/api/v2/tunnels", Some(&body)).await
+    }
+
+    pub async fn tunnels_rm(&self, id: &str, node_ip: Option<&str>) -> Result<Value> {
+        let mut body = json!({
+            "action": "delete",
+            "id": id,
+        });
+        if let Some(n) = self.effective_node(node_ip) {
+            body["node_ip"] = json!(n);
+        }
+        self.api("POST", "/api/v2/tunnels", Some(&body)).await
+    }
+
+    pub async fn open_url(&self, url: &str) -> Result<Value> {
+        let body = json!({ "url": url });
+        self.api("POST", "/api/v2/open-url", Some(&body)).await
+    }
+}
+
+/// Percent-encode a query parameter value per RFC 3986 unreserved set.
+pub fn pct_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                out.push_str(&format!("%{b:02X}"));
             }
         }
-
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let _ = write!(stdout, "\x1b[0m\x1b[?25h\r\n[kore detached]\r\n");
-        let _ = stdout.flush();
-        Ok(())
     }
+    out
 }
 
-fn terminal_size() -> Option<PaneSize> {
-    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) };
-    if rc == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
-        Some(PaneSize::clamped(ws.ws_col, ws.ws_row, ws.ws_xpixel, ws.ws_ypixel))
+/// Minimal HTTP/1.1 client over `tokio::net::UnixStream` (zero extra crates).
+async fn uds_http_request(
+    sock_path: &str,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<&Value>,
+) -> Result<(u16, Vec<u8>)> {
+    let payload = match body {
+        Some(v) => serde_json::to_vec(v)?,
+        None => Vec::new(),
+    };
+    let mut req = String::with_capacity(256 + payload.len());
+    req.push_str(&format!(
+        "{} {} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nConnection: close\r\n",
+        method.to_ascii_uppercase(),
+        path
+    ));
+    if !token.is_empty() {
+        req.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    if body.is_some() {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            payload.len()
+        ));
+    }
+    req.push_str("\r\n");
+
+    let mut req_bytes = req.into_bytes();
+    req_bytes.extend_from_slice(&payload);
+
+    let raw = tokio::time::timeout(REQ_TIMEOUT, async {
+        let mut stream = UnixStream::connect(sock_path)
+            .await
+            .with_context(|| format!("connect UDS {sock_path}"))?;
+        stream.write_all(&req_bytes).await?;
+        stream.flush().await?;
+        let mut buf = Vec::with_capacity(4096);
+        stream.read_to_end(&mut buf).await?;
+        Ok::<Vec<u8>, anyhow::Error>(buf)
+    })
+    .await
+    .map_err(|_| anyhow!("UDS request timed out ({sock_path})"))??;
+
+    parse_http_response(&raw)
+}
+
+fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>)> {
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| anyhow!("malformed HTTP response over UDS (missing header terminator)"))?;
+    let head = std::str::from_utf8(&raw[..sep]).context("invalid UTF-8 in HTTP response headers")?;
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().ok_or_else(|| anyhow!("empty HTTP status line"))?;
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| anyhow!("missing HTTP status code in '{status_line}'"))?
+        .parse()
+        .context("invalid HTTP status code")?;
+
+    let mut is_chunked = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            }
+        }
+    }
+
+    let body_slice = &raw[sep + 4..];
+    let body = if is_chunked {
+        decode_chunked(body_slice)?
     } else {
-        None
+        body_slice.to_vec()
+    };
+    Ok((status, body))
+}
+
+fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let Some(pos) = data.windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_str = std::str::from_utf8(&data[..pos])
+            .context("invalid chunk size")?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let size = usize::from_str_radix(size_str, 16)
+            .with_context(|| format!("bad chunk hex size '{size_str}'"))?;
+        data = &data[pos + 2..];
+        if size == 0 {
+            break;
+        }
+        if data.len() < size {
+            return Err(anyhow!("truncated HTTP chunk"));
+        }
+        out.extend_from_slice(&data[..size]);
+        data = &data[size..];
+        if data.starts_with(b"\r\n") {
+            data = &data[2..];
+        }
     }
+    Ok(out)
 }
 
-struct RawModeGuard {
-    orig: libc::termios,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl RawModeGuard {
-    fn enter() -> io::Result<Self> {
-        let mut orig: libc::termios = unsafe { std::mem::zeroed() };
-        if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut orig) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut raw = orig;
-        unsafe { libc::cfmakeraw(&mut raw) };
-        if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self { orig })
+    #[test]
+    fn parse_plain_and_chunked_http_responses() {
+        let plain = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+        let (st, body) = parse_http_response(plain).unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(body, b"{\"ok\":true}");
+
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let (st2, body2) = parse_http_response(chunked).unwrap();
+        assert_eq!(st2, 200);
+        assert_eq!(body2, b"hello world");
     }
-}
 
-impl Drop for RawModeGuard {
-    fn drop(&mut self) {
-        unsafe {
-            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.orig);
-        }
+    #[test]
+    fn pct_encode_handles_paths_and_spaces() {
+        assert_eq!(pct_encode("/tmp/a b/c?d=1"), "%2Ftmp%2Fa%20b%2Fc%3Fd%3D1");
     }
 }

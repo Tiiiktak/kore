@@ -1,0 +1,230 @@
+//! Roster JSON builders: local block -> session projection and concurrent multi-host peer fan-out.
+
+use std::path::Path;
+use std::time::Duration;
+
+use kore_proto::model::{AgentActivity, BlockInfo, BlockStatus};
+use kore_proto::APP_VERSION;
+use serde_json::{json, Value};
+
+use crate::api::PREFIX;
+use crate::server::DaemonState;
+use crate::share_store::unix_now;
+
+pub fn block_to_session_json(st: &DaemonState, b: &BlockInfo) -> Value {
+    let is_busy = st.pty.is_block_busy(&b.id);
+    let state_str = match b.status {
+        BlockStatus::Dormant => "dormant",
+        BlockStatus::Exited => "dead",
+        BlockStatus::Running => {
+            if let Some(ag) = &b.agent {
+                match ag.activity {
+                    AgentActivity::WaitingInput | AgentActivity::Blocked => "waiting",
+                    AgentActivity::Working => "busy",
+                    _ if is_busy => "busy",
+                    _ => "idle",
+                }
+            } else if is_busy {
+                "busy"
+            } else {
+                "idle"
+            }
+        }
+    };
+
+    let detected_provider = b
+        .agent
+        .as_ref()
+        .map(|a| a.provider.as_str())
+        .filter(|p| !p.is_empty())
+        .unwrap_or("shell");
+    let fg_process = if !b.fg_process.is_empty() {
+        b.fg_process.as_str()
+    } else if let Some(ag) = &b.agent {
+        ag.fg_process.as_str()
+    } else {
+        "bash"
+    };
+    let fg_pid = b.fg_pid.or(b.pid);
+    let first_prompt = b.agent.as_ref().map(|a| a.first_prompt.as_str()).unwrap_or("");
+    let bound_sid = b.agent.as_ref().map(|a| a.session_id.as_str()).unwrap_or("");
+    let bound_tp = b.agent.as_ref().map(|a| a.transcript_path.as_str()).unwrap_or("");
+    let conf = b
+        .agent
+        .as_ref()
+        .map(|a| a.binding_confidence.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("none");
+
+    let cwd_basename = Path::new(&b.cwd)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&b.cwd);
+    let (generated_title, title_source) = if !b.custom_title.is_empty() {
+        (
+            b.custom_title.as_str(),
+            if b.title_source.is_empty() { "user" } else { b.title_source.as_str() },
+        )
+    } else if !first_prompt.is_empty() {
+        (first_prompt, "first_prompt")
+    } else {
+        (cwd_basename, "cwd")
+    };
+
+    let sess_name = if b.name.starts_with(PREFIX) {
+        b.name.clone()
+    } else {
+        format!("{PREFIX}{}", b.name)
+    };
+    let summary = st.pty.capture(&b.id, 6, false, true).unwrap_or_default();
+
+    json!({
+        "name": sess_name,
+        "node_ip": st.self_ip,
+        "state": state_str,
+        "state_since": b.updated_at,
+        "writable": b.status != BlockStatus::Exited,
+        "protected": false,
+        "is_self": false,
+        "cwd": b.cwd,
+        "live_cwd": b.cwd,
+        "summary": summary,
+        "windows": 1,
+        "panes": 1,
+        "command": fg_process,
+        "title": b.title,
+        "detected_provider": detected_provider,
+        "provider": detected_provider,
+        "fg_process": fg_process,
+        "fg_pid": fg_pid,
+        "bound_session_id": bound_sid,
+        "bound_transcript_path": bound_tp,
+        "binding_confidence": conf,
+        "binding_source": if conf == "none" { "proc_shell" } else { conf },
+        "binding_verified": true,
+        "first_prompt": first_prompt,
+        "generated_title": generated_title,
+        "title_source": title_source,
+        "entity_id": b.id,
+        "runtime": "native-pty",
+        "default_view": "terminal",
+        "has_transcript": !bound_tp.is_empty(),
+        "chat_capable": false,
+        "ephemeral": b.ephemeral,
+        "dormant": b.status == BlockStatus::Dormant,
+        "resume_capable": b.status == BlockStatus::Dormant,
+    })
+}
+
+pub fn build_local_roster_json(st: &DaemonState) -> Value {
+    let blocks = st.pty.list_blocks();
+    let sessions: Vec<Value> = blocks.iter().map(|b| block_to_session_json(st, b)).collect();
+    let mut labels = st.store.labels();
+    if !st.label.is_empty() && !labels.nodes.contains_key(&st.self_ip) {
+        labels.nodes.insert(
+            st.self_ip.clone(),
+            crate::state_store::LabelEntry {
+                name: st.label.clone(),
+                icon: String::new(),
+            },
+        );
+    }
+
+    let nodes = vec![json!({
+        "node_ip": st.self_ip,
+        "self": true,
+        "hostname": st.hostname,
+        "agent_started": st.started_epoch,
+        "pid": std::process::id(),
+    })];
+
+    json!({
+        "ok": true,
+        "sessions": sessions,
+        "nodes": nodes,
+        "prefix": PREFIX,
+        "version": APP_VERSION,
+        "labels": labels,
+        "stale": false,
+        "fetched_at": unix_now(),
+        "session_count": sessions.len(),
+        "unreachable_nodes": [],
+    })
+}
+
+pub async fn build_cluster_roster_json(st: &DaemonState) -> Value {
+    let st_local = st.clone();
+    let mut base = tokio::task::spawn_blocking(move || build_local_roster_json(&st_local))
+        .await
+        .unwrap_or_else(|_| json!({ "ok": true, "sessions": [], "nodes": [], "prefix": PREFIX }));
+
+    let peers = st.cluster.list_peers();
+    if peers.is_empty() {
+        return base;
+    }
+
+    let mut handles = Vec::with_capacity(peers.len());
+    for peer in peers {
+        let http = st.cluster.http().clone();
+        handles.push(tokio::spawn(async move {
+            let url = format!("{}/api/v2/roster?local=1", peer.base_url);
+            let mut rb = http.get(&url).timeout(Duration::from_millis(1800));
+            if !peer.token.is_empty() {
+                rb = rb.bearer_auth(&peer.token);
+            }
+            let res = rb.send().await.ok().and_then(|r| r.status().is_success().then_some(r));
+            let val = match res {
+                Some(r) => r.json::<Value>().await.ok(),
+                None => None,
+            };
+            (peer, val)
+        }));
+    }
+
+    let mut unreachable = Vec::new();
+    for h in handles {
+        let Ok((peer, opt_val)) = h.await else { continue };
+        let Some(pv) = opt_val else {
+            unreachable.push(peer.node_ip.clone());
+            continue;
+        };
+        if let Some(p_nodes) = pv["nodes"].as_array() {
+            if let Some(dst_nodes) = base["nodes"].as_array_mut() {
+                for n in p_nodes {
+                    let mut n_copy = n.clone();
+                    if let Some(obj) = n_copy.as_object_mut() {
+                        obj.insert("self".into(), json!(false));
+                    }
+                    dst_nodes.push(n_copy);
+                }
+            }
+        }
+        if let Some(p_sess) = pv["sessions"].as_array() {
+            if let Some(dst_sess) = base["sessions"].as_array_mut() {
+                dst_sess.extend(p_sess.iter().cloned());
+            }
+        }
+        if let Some(p_nl) = pv.pointer("/labels/nodes").and_then(|v| v.as_object()) {
+            if let Some(dst_nl) = base.pointer_mut("/labels/nodes").and_then(|v| v.as_object_mut()) {
+                for (k, v) in p_nl {
+                    dst_nl.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+        }
+        if !peer.label.is_empty() {
+            if let Some(dst_nl) = base.pointer_mut("/labels/nodes").and_then(|v| v.as_object_mut()) {
+                dst_nl
+                    .entry(peer.node_ip.clone())
+                    .or_insert_with(|| json!({ "name": peer.label, "icon": "" }));
+            }
+        }
+    }
+
+    let count = base["sessions"].as_array().map(|a| a.len()).unwrap_or(0);
+    if let Some(obj) = base.as_object_mut() {
+        obj.insert("session_count".into(), json!(count));
+        obj.insert("unreachable_nodes".into(), json!(unreachable));
+    }
+    base
+}

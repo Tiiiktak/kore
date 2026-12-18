@@ -807,7 +807,7 @@ export function TerminalTab({ open = true }: { open?: boolean }) {
                 <>
                   开启{' '}
                   <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground">
-                    /api/kore/audio
+                    /api/v2/audio
                   </code>{' '}
                   通道，用于移动端 Push-to-Talk 语音编程。
                 </>

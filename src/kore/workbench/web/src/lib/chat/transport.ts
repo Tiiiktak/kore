@@ -29,7 +29,7 @@ export async function fetchChatHistory(
   if (typeof opts.limit === 'number') qs.set('limit', String(opts.limit))
   if (typeof opts.before_offset === 'number') qs.set('before_offset', String(opts.before_offset))
   if (opts.pane) qs.set('pane', opts.pane)
-  return apiGet<ChatHistoryResponse>('/api/kore/chat/history?' + qs.toString())
+  return apiGet<ChatHistoryResponse>('/api/v2/chat/history?' + qs.toString())
 }
 
 export async function fetchChatDelta(
@@ -44,7 +44,7 @@ export async function fetchChatDelta(
   qs.set('inode', String(opts.inode))
   if (typeof opts.after_seq === 'number') qs.set('after_seq', String(opts.after_seq))
   if (opts.pane) qs.set('pane', opts.pane)
-  return apiGet<ChatDeltaResponse>('/api/kore/chat/delta?' + qs.toString())
+  return apiGet<ChatDeltaResponse>('/api/v2/chat/delta?' + qs.toString())
 }
 
 export async function fetchSubagentHistory(
@@ -60,7 +60,7 @@ export async function fetchSubagentHistory(
   if (typeof opts.limit === 'number') qs.set('limit', String(opts.limit))
   if (typeof opts.before_offset === 'number') qs.set('before_offset', String(opts.before_offset))
   if (opts.pane) qs.set('pane', opts.pane)
-  return apiGet<SubagentHistoryResponse>('/api/kore/chat/subagent?' + qs.toString())
+  return apiGet<SubagentHistoryResponse>('/api/v2/chat/subagent?' + qs.toString())
 }
 
 export interface SendChatMessageOpts {
@@ -224,7 +224,7 @@ export async function fetchChatModels(
   qs.set('node_ip', nodeIp)
   qs.set('ip', nodeIp)
   qs.set('name', name)
-  return apiGet<ChatModelsResponse>('/api/kore/chat/models?' + qs.toString())
+  return apiGet<ChatModelsResponse>('/api/v2/chat/models?' + qs.toString())
 }
 
 export interface ChatQueueResponse {
@@ -237,7 +237,7 @@ export interface ChatQueueResponse {
 
 export async function fetchChatQueue(nodeIp: string, name: string): Promise<QueuedMessageItem[]> {
   const qs = new URLSearchParams({ node_ip: nodeIp, name })
-  const res = await apiGet<ChatQueueResponse>('/api/kore/chat/queue?' + qs.toString())
+  const res = await apiGet<ChatQueueResponse>('/api/v2/chat/queue?' + qs.toString())
   return Array.isArray(res.items) ? res.items : []
 }
 

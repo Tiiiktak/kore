@@ -1,0 +1,388 @@
+//! File transfer (`cp`), TCP port forwarding (`forward`/`fwd`), browser broadcast (`open`),
+//! host management (`hosts`), `whoami`, and raw REST (`api`) command handlers.
+
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, Context, Result};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
+use serde_json::{json, Value};
+
+use crate::client::KoreClient;
+use crate::hosts::{HostEntry, HostsConfig, ResolvedTarget};
+
+const READ_CHUNK_SIZE: usize = 65_536;
+const UPLOAD_CHUNK_SIZE: usize = 262_144;
+
+pub async fn cmd_cp(
+    client: &KoreClient,
+    src: &str,
+    dst: &str,
+    node: Option<&str>,
+    json_out: bool,
+) -> Result<()> {
+    let src_remote = src.starts_with(':');
+    let dst_remote = dst.starts_with(':');
+    if src_remote == dst_remote {
+        return Err(anyhow!(
+            "exactly one of <src> or <dst> must start with ':' (e.g. `kore cp :remote/f local/f` or `kore cp local/f :remote/f`)"
+        ));
+    }
+
+    if src_remote {
+        let remote = &src[1..];
+        let mut local_path = PathBuf::from(dst);
+        if local_path.is_dir() {
+            let fname = Path::new(remote)
+                .file_name()
+                .ok_or_else(|| anyhow!("cannot infer filename from remote path '{remote}'"))?;
+            local_path = local_path.join(fname);
+        }
+        let mut file = File::create(&local_path)
+            .with_context(|| format!("create local file {}", local_path.display()))?;
+        let mut offset: u64 = 0;
+        loop {
+            let resp = client.fs_readb(remote, offset, READ_CHUNK_SIZE, node).await?;
+            let b64 = resp["data"].as_str().unwrap_or("");
+            let chunk = B64.decode(b64).context("decode base64 chunk from fs/readb")?;
+            if !chunk.is_empty() {
+                file.write_all(&chunk)?;
+                offset += chunk.len() as u64;
+            }
+            if resp["eof"].as_bool().unwrap_or(false) || chunk.is_empty() {
+                break;
+            }
+        }
+        file.flush()?;
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "direction": "download",
+                    "remote": remote,
+                    "local": local_path.display().to_string(),
+                    "bytes": offset,
+                }))?
+            );
+        } else {
+            println!("downloaded {remote} -> {} ({offset} bytes)", local_path.display());
+        }
+    } else {
+        let remote = &dst[1..];
+        let mut file = File::open(src).with_context(|| format!("open local file {src}"))?;
+        let mut buf = vec![0u8; UPLOAD_CHUNK_SIZE];
+        let mut offset: u64 = 0;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                if offset == 0 {
+                    client.fs_upload(remote, "", 0, false, node).await?;
+                }
+                break;
+            }
+            let b64 = B64.encode(&buf[..n]);
+            client.fs_upload(remote, &b64, offset, offset > 0, node).await?;
+            offset += n as u64;
+        }
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "direction": "upload",
+                    "local": src,
+                    "remote": remote,
+                    "bytes": offset,
+                }))?
+            );
+        } else {
+            println!("uploaded {src} -> {remote} ({offset} bytes)");
+        }
+    }
+    Ok(())
+}
+
+pub fn parse_host_port(spec: &str) -> Result<(String, u16)> {
+    let (host, port_str) = spec
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow!("expected <target_host:port>, got '{spec}'"))?;
+    let clean_host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if clean_host.is_empty() {
+        return Err(anyhow!("empty target host in '{spec}'"));
+    }
+    let port: u16 = port_str
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid target port in '{spec}'"))?;
+    Ok((clean_host.to_string(), port))
+}
+
+pub async fn cmd_forward_list(
+    client: &KoreClient,
+    node: Option<&str>,
+    json_out: bool,
+) -> Result<()> {
+    let resp = client.tunnels_list(node).await?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        return Ok(());
+    }
+    let tunnels = resp["tunnels"].as_array().cloned().unwrap_or_default();
+    if tunnels.is_empty() {
+        println!("(no active tunnels)");
+        return Ok(());
+    }
+    println!("{:<14} {:<8} {:<24} {:<8} {}", "ID", "LISTEN", "TARGET", "ACTIVE", "TX/RX");
+    for t in tunnels {
+        let id = t["id"].as_str().unwrap_or("");
+        let lp = t["listen_port"].as_u64().unwrap_or(0);
+        let th = t["target_host"].as_str().unwrap_or("");
+        let tp = t["target_port"].as_u64().unwrap_or(0);
+        let active = t["active"].as_bool().unwrap_or(false);
+        let tx = t["bytes_tx"].as_u64().unwrap_or(0);
+        let rx = t["bytes_rx"].as_u64().unwrap_or(0);
+        println!("{id:<14} {lp:<8} {th}:{tp:<18} {active:<8} {tx}/{rx}");
+    }
+    Ok(())
+}
+
+pub async fn cmd_forward_add(
+    client: &KoreClient,
+    listen_port: u16,
+    target_spec: &str,
+    node: Option<&str>,
+    json_out: bool,
+) -> Result<()> {
+    let (host, port) = parse_host_port(target_spec)?;
+    let resp = client.tunnels_add(listen_port, &host, port, node).await?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+    } else {
+        let id = resp["tunnel"]["id"]
+            .as_str()
+            .or_else(|| resp["id"].as_str())
+            .unwrap_or("ok");
+        println!("tunnel {id}: 127.0.0.1:{listen_port} -> {host}:{port}");
+    }
+    Ok(())
+}
+
+pub async fn cmd_forward_rm(
+    client: &KoreClient,
+    id: &str,
+    node: Option<&str>,
+    json_out: bool,
+) -> Result<()> {
+    let resp = client.tunnels_rm(id, node).await?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+    } else {
+        println!("removed tunnel {id}");
+    }
+    Ok(())
+}
+
+pub async fn cmd_open(client: &KoreClient, url: &str, json_out: bool) -> Result<()> {
+    let resp = client.open_url(url).await?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+    } else {
+        println!("broadcast open-url: {url}");
+    }
+    Ok(())
+}
+
+pub async fn cmd_api(
+    client: &KoreClient,
+    method: &str,
+    path: &str,
+    data: Option<&str>,
+) -> Result<()> {
+    let body: Option<Value> = match data {
+        Some(raw) => Some(serde_json::from_str(raw).context("parse --data JSON")?),
+        None => None,
+    };
+    let resp = client.api(method, path, body.as_ref()).await?;
+    println!("{}", serde_json::to_string_pretty(&resp)?);
+    Ok(())
+}
+
+pub async fn cmd_hosts_list(
+    client: &KoreClient,
+    cfg: &HostsConfig,
+    json_out: bool,
+) -> Result<()> {
+    let roster = client.roster().await.ok();
+    let join = client.join_info().await.ok();
+    let relay = client.relay_hosts().await.ok();
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "configured": cfg.hosts,
+                "roster": roster,
+                "join": join,
+                "relay": relay,
+            }))?
+        );
+        return Ok(());
+    }
+
+    println!("Configured hosts (~/.config/kore/hosts.json):");
+    if cfg.hosts.is_empty() {
+        println!("  (none)");
+    } else {
+        for h in &cfg.hosts {
+            let star = if h.default { "*" } else { " " };
+            let nip = if h.node_ip.is_empty() { "-" } else { &h.node_ip };
+            println!("  {star} {:<16} {:<32} node={nip}", h.alias, h.url);
+        }
+    }
+
+    if let Some(ref r) = roster {
+        if let Some(nodes) = r["nodes"].as_array() {
+            println!("\nCluster nodes ({}):", client.base_url);
+            for n in nodes {
+                println!(
+                    "  {:<18} label={:<16} online={}",
+                    n["ip"].as_str().or_else(|| n["node_ip"].as_str()).unwrap_or(""),
+                    n["label"].as_str().unwrap_or(""),
+                    n["online"].as_bool().unwrap_or(true),
+                );
+            }
+        }
+    }
+    if let Some(ref j) = join {
+        if let Some(cmd) = j["command"].as_str().filter(|s| !s.is_empty()) {
+            println!("\nCluster join command:\n  {cmd}");
+        }
+    }
+    if let Some(ref rel) = relay {
+        if let Some(arr) = rel["hosts"].as_array() {
+            println!("\nRelay hosts ({}):", client.base_url);
+            for h in arr {
+                println!(
+                    "  {:<20} label={:<16} clients={}",
+                    h["host_id"].as_str().unwrap_or(""),
+                    h["label"].as_str().unwrap_or(""),
+                    h["clients"].as_u64().unwrap_or(0),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn cmd_hosts_add(
+    cfg: &mut HostsConfig,
+    alias: String,
+    url: String,
+    token: Option<String>,
+    node_ip: Option<String>,
+    default: bool,
+    json_out: bool,
+) -> Result<()> {
+    let entry = HostEntry {
+        alias: alias.clone(),
+        url,
+        token: token.unwrap_or_default(),
+        node_ip: node_ip.unwrap_or_default(),
+        default,
+    };
+    cfg.add(entry.clone())?;
+    cfg.save_default()?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&entry)?);
+    } else {
+        println!("saved host '{alias}'");
+    }
+    Ok(())
+}
+
+pub fn cmd_hosts_rm(cfg: &mut HostsConfig, alias: &str, json_out: bool) -> Result<()> {
+    if !cfg.remove(alias) {
+        return Err(anyhow!("host alias '{alias}' not found"));
+    }
+    cfg.save_default()?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({"ok": true, "removed": alias}))?
+        );
+    } else {
+        println!("removed host '{alias}'");
+    }
+    Ok(())
+}
+
+pub fn cmd_hosts_default(cfg: &mut HostsConfig, alias: &str, json_out: bool) -> Result<()> {
+    cfg.set_default(alias)?;
+    cfg.save_default()?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({"ok": true, "default": alias}))?
+        );
+    } else {
+        println!("default host set to '{alias}'");
+    }
+    Ok(())
+}
+
+pub async fn cmd_whoami(
+    client: &KoreClient,
+    resolved: &ResolvedTarget,
+    json_out: bool,
+) -> Result<()> {
+    let env_block = std::env::var("KORE_BLOCK").ok();
+    let env_host = std::env::var("KORE_HOST").ok();
+    let host = client.host_info().await.ok();
+    let out = json!({
+        "server": resolved.server,
+        "source": resolved.source,
+        "node_ip": resolved.node_ip,
+        "kore_block": env_block,
+        "kore_host": env_host,
+        "host": host,
+    });
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        println!("server: {} ({})", resolved.server, resolved.source);
+        if let Some(ref n) = resolved.node_ip {
+            println!("node:   {n}");
+        }
+        if let Some(ref b) = env_block {
+            println!("block:  {b}");
+        }
+        if let Some(ref h) = env_host {
+            println!("env:    KORE_HOST={h}");
+        }
+        if let Some(ref h) = host {
+            let info = if h.get("host").is_some() { &h["host"] } else { h };
+            println!(
+                "host:   {} ({}, {} blocks)",
+                info["label"].as_str().unwrap_or(""),
+                info["version"].as_str().unwrap_or(""),
+                info["blocks"].as_u64().unwrap_or(0),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_host_port_ipv4_and_ipv6() {
+        assert_eq!(parse_host_port("127.0.0.1:8080").unwrap(), ("127.0.0.1".into(), 8080));
+        assert_eq!(parse_host_port("[::1]:3000").unwrap(), ("::1".into(), 3000));
+        assert!(parse_host_port("missing_port").is_err());
+    }
+}

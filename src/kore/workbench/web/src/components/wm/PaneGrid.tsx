@@ -54,12 +54,12 @@ export function PaneGrid({
   }, [nodeIp, name, win])
 
   useEffect(() => {
-    // P2-1: Pause 2.5s `/api/kore/panes` layout polling while tab is hidden.
+    // P2-1: Pause 2.5s `/api/v2/panes` layout polling while tab is hidden.
     if (!visible) return
     let alive = true
     const load = async () => {
       try {
-        const d = await apiGet<PanesResp>(`/api/kore/panes?node_ip=${encodeURIComponent(nodeIp)}&name=${encodeURIComponent(name)}&window=${win}`)
+        const d = await apiGet<PanesResp>(`/api/v2/panes?node_ip=${encodeURIComponent(nodeIp)}&name=${encodeURIComponent(name)}&window=${win}`)
         if (!alive || !d.ok) return
         setData(d)
         if (!focusInit.current && d.panes.length) {

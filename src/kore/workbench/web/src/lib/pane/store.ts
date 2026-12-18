@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react'
-import { kHostPause, kLayoutSave, kPost, type LayoutSyncPayload } from '@/lib/api'
+import { kBlockKill, kHostPause, kLayoutSave, type LayoutSyncPayload } from '@/lib/api'
 import { keybindingsStore } from '@/lib/keybindings'
 import {
   effectiveSessionProvider,
@@ -92,7 +92,7 @@ const focusHistory: FocusHistEntry[] = []
 let focusHistoryIdx = -1
 let suppressHistoryPush = false
 
-// Server /api/kore/layout sync state
+// Server /api/v2/layout sync state
 let layoutRevision = 0
 let layoutSyncTimer: ReturnType<typeof setTimeout> | null = null
 let applyingRemoteLayout = false
@@ -757,7 +757,7 @@ function scheduleServerLayoutSync(): void {
         }
       })
       .catch(() => {
-        // Older v2 boards without /api/kore/layout stay silently localStorage-backed
+        // Keep localStorage-backed if server /api/v2/layout is unavailable
       })
   }, 900)
 }
@@ -796,7 +796,7 @@ function save(opts?: { skipServerSync?: boolean; deferPersist?: boolean }) {
   }
 }
 
-// Keep keybinding overrides & terminal theme changes synced with /api/kore/layout automatically
+// Keep keybinding overrides & terminal theme changes synced with /api/v2/layout automatically
 keybindingsStore.onUserOverridesChange(() => {
   scheduleServerLayoutSync()
 })
@@ -1047,7 +1047,7 @@ function cleanupClosedEphemeralTabs(
     undoProtectedSessions.delete(key)
     killed.add(key)
     protectedSessions.delete(key)
-    void kPost('stop', { node_ip: t.node_ip, name: t.name }).catch(() => {
+    void kBlockKill(t.node_ip, t.name).catch(() => {
       /* already exited or node unreachable */
     })
   }
@@ -2637,7 +2637,7 @@ export const paneStore = {
       : [...state.pausedHosts, nodeIp]
     commit({ ...state, pausedHosts: next }, { skipSyncActive: true })
     void kHostPause(nodeIp, nextPaused ? 'suspend' : 'resume').catch(() => {
-      /* older v2 server without /api/kore/host/pause */
+      /* server /api/v2/host/pause unavailable */
     })
     return nextPaused
   },
@@ -3099,7 +3099,7 @@ export const paneStore = {
     cleanupClosedEphemeralTabs([item.tab], state.workspaces, state.activeWorkspaceId, state.tabs, nextFloating)
   },
 
-  // ---- REX-48: Bidirectional /api/kore/layout Sync ----
+  // ---- Bidirectional /api/v2/layout Sync ----
 
   applyRemoteLayoutSync(
     payload: LayoutSyncPayload | null | undefined,

@@ -211,7 +211,7 @@ async function notifyServerAudio(enabled: boolean): Promise<{ ok: boolean; error
   try {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' }
     if (TOKEN) headers.Authorization = 'Bearer ' + TOKEN
-    const res = await fetch(withBase('/api/kore/audio'), {
+    const res = await fetch(withBase('/api/v2/audio'), {
       method: 'POST',
       headers,
       body: JSON.stringify({ enabled, codec: 'pcm16k_mono' }),

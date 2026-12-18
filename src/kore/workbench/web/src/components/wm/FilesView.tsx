@@ -345,7 +345,7 @@ export function FilesView({
   } | null>(null)
 
   const q = (p: string) =>
-    '/api/kore/fs/' + p + (p.includes('?') ? '&' : '?') + 'node_ip=' + encodeURIComponent(nodeIp)
+    '/api/v2/fs/' + p + (p.includes('?') ? '&' : '?') + 'node_ip=' + encodeURIComponent(nodeIp)
 
   const parentOf = (path: string) => {
     if (path === base) return base
@@ -523,7 +523,7 @@ export function FilesView({
   const writeTextFile = async (path: string, content: string) => {
     const buf = new TextEncoder().encode(content)
     if (buf.length === 0) {
-      await kFsWrite('upload', { node_ip: nodeIp, path, data: '', append: false })
+      await kFsWrite('upload', { node_ip: nodeIp, path, data_b64: '', append: false })
       return buf.length
     }
     let off = 0
@@ -533,7 +533,7 @@ export function FilesView({
       await kFsWrite('upload', {
         node_ip: nodeIp,
         path,
-        data: base64FromBytes(slice),
+        data_b64: base64FromBytes(slice),
         append: !first,
       })
       off += slice.length
@@ -718,7 +718,7 @@ export function FilesView({
       setUpload({ name: file.name, done: 0, total, nth: fi + 1, of: files.length })
       try {
         if (total === 0) {
-          await kFsWrite('upload', { node_ip: nodeIp, path, data: '', append: false })
+          await kFsWrite('upload', { node_ip: nodeIp, path, data_b64: '', append: false })
         } else {
           let off = 0
           let first = true
@@ -727,7 +727,7 @@ export function FilesView({
             await kFsWrite('upload', {
               node_ip: nodeIp,
               path,
-              data: base64FromBytes(slice),
+              data_b64: base64FromBytes(slice),
               append: !first,
             })
             off += slice.length

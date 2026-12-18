@@ -5,9 +5,12 @@
 //! detection, and resize leases.
 
 pub mod binder;
+mod checkpoint;
 pub mod manager;
+mod pump;
 pub mod ring;
 pub mod shim;
 pub mod store;
+mod types;
 
 pub use manager::{BlockAttach, BlockEvent, CreateBlockOpts, PtyManager};

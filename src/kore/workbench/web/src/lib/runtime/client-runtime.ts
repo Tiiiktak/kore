@@ -9,7 +9,7 @@
 //  3. Publishes capability manifests so UI components render strictly from capabilities
 //     rather than hardcoding provider names.
 //  4. Syncs live `queue_update` pushes straight into the chat session store.
-//  5. Provides idempotent `dispatchCommand()` targeting `POST /api/kore/command`.
+//  5. Provides idempotent `dispatchCommand()` targeting `POST /api/v2/command`.
 
 import { useSyncExternalStore } from 'react'
 import {
@@ -291,10 +291,22 @@ function normalizeProviderCapabilities(
 }
 
 function mergeProviders(
-  incoming?: Record<string, ProviderCapabilities>,
+  incoming?: Record<string, ProviderCapabilities> | Array<string | Partial<ProviderCapabilities>>,
 ): Record<string, ProviderCapabilities> {
   const out: Record<string, ProviderCapabilities> = { ...FALLBACK_PROVIDERS }
   if (!incoming) return out
+  if (Array.isArray(incoming)) {
+    for (const item of incoming) {
+      if (typeof item === 'string') {
+        const k = item.toLowerCase()
+        out[k] = normalizeProviderCapabilities({ id: k, label: item }, FALLBACK_PROVIDERS[k])
+      } else if (item && typeof item === 'object' && typeof item.id === 'string') {
+        const k = item.id.toLowerCase()
+        out[k] = normalizeProviderCapabilities(item, FALLBACK_PROVIDERS[k])
+      }
+    }
+    return out
+  }
   for (const [key, raw] of Object.entries(incoming)) {
     const k = key.toLowerCase()
     out[k] = normalizeProviderCapabilities(raw, FALLBACK_PROVIDERS[k])
@@ -403,7 +415,7 @@ async function fetchRosterHttp(force = false): Promise<void> {
   rosterInFlight = true
   if (force) updateState({ refreshing: true })
   try {
-    const r = await apiGet<Roster>(`/api/kore/roster?scan=cluster${force ? '&force=1' : ''}`)
+    const r = await apiGet<Roster>(`/api/v2/roster?scan=cluster${force ? '&force=1' : ''}`)
     applyRoster(r)
   } catch (e) {
     updateState({
@@ -418,7 +430,10 @@ async function fetchRosterHttp(force = false): Promise<void> {
 
 async function fetchCapabilitiesHttp(): Promise<void> {
   try {
-    const res = await apiGet<{ ok: boolean } & CapabilitiesManifest>('/api/kore/capabilities')
+    const res = await apiGet<
+      { ok: boolean; providers?: Record<string, ProviderCapabilities> | Array<string | Partial<ProviderCapabilities>> } &
+        Partial<CapabilitiesManifest>
+    >('/api/v2/capabilities')
     if (res && res.providers) {
       updateState({
         capabilities: {
@@ -429,7 +444,7 @@ async function fetchCapabilitiesHttp(): Promise<void> {
       })
     }
   } catch {
-    /* keep fallback manifest for older boards */
+    /* keep fallback manifest */
   }
 }
 
@@ -458,8 +473,13 @@ async function seedRexV3StateHttp(): Promise<void> {
 
   void kUndoCloseList()
     .then((res) => {
-      if (res.ok && Array.isArray(res.entries)) {
-        updateState({ undoableEntries: res.entries })
+      const list = Array.isArray(res.entries)
+        ? res.entries
+        : Array.isArray(res.items)
+          ? res.items
+          : null
+      if (res.ok && list) {
+        updateState({ undoableEntries: list })
       }
     })
     .catch(() => {})
@@ -489,12 +509,18 @@ function handleControlFrame(rawFrame: ControlServerFrame | Record<string, unknow
 
   switch (frameType) {
     case 'hello': {
-      const hf = rawFrame as Extract<ControlServerFrame, { t: 'hello' }>
+      const pv =
+        typeof f.proto === 'number'
+          ? f.proto
+          : typeof f.protocol_version === 'number'
+            ? f.protocol_version
+            : PROTOCOL_VERSION
+      const bseq = typeof f.broker_seq === 'number' ? f.broker_seq : 0
       updateState({
         connected: true,
         transport: 'ws',
-        protocolVersion: hf.protocol_version || PROTOCOL_VERSION,
-        brokerSeq: Math.max(state.brokerSeq, hf.broker_seq || 0),
+        protocolVersion: pv,
+        brokerSeq: Math.max(state.brokerSeq, bseq),
       })
       return
     }
@@ -565,6 +591,15 @@ function handleControlFrame(rawFrame: ControlServerFrame | Record<string, unknow
       return
     }
 
+    case 'roster': {
+      const payload = (f.data ?? f.roster) as Roster | undefined
+      if (payload && typeof payload === 'object') {
+        if (seqNum) state = { ...state, brokerSeq: Math.max(state.brokerSeq, seqNum) }
+        applyRoster(payload)
+      }
+      return
+    }
+
     case 'roster_snapshot':
     case 'roster_update': {
       const rf = rawFrame as Extract<ControlServerFrame, { t: 'roster_snapshot' | 'roster_update' }>
@@ -616,6 +651,7 @@ function handleControlFrame(rawFrame: ControlServerFrame | Record<string, unknow
       return
     }
 
+    case 'activity':
     case 'activity_update': {
       if (seqNum) updateState({ brokerSeq: Math.max(state.brokerSeq, seqNum) })
       const sk = typeof f.session_key === 'string' ? f.session_key : ''
@@ -628,8 +664,13 @@ function handleControlFrame(rawFrame: ControlServerFrame | Record<string, unknow
       return
     }
 
+    case 'undo_close':
     case 'undo_close_update': {
-      const entries = Array.isArray(f.entries) ? (f.entries as UndoableEntry[]) : []
+      const entries = Array.isArray(f.items)
+        ? (f.items as UndoableEntry[])
+        : Array.isArray(f.entries)
+          ? (f.entries as UndoableEntry[])
+          : []
       updateState({
         brokerSeq: Math.max(state.brokerSeq, seqNum),
         undoableEntries: entries,
@@ -638,13 +679,27 @@ function handleControlFrame(rawFrame: ControlServerFrame | Record<string, unknow
     }
 
     case 'ui_prompt': {
-      const promptId = typeof f.prompt_id === 'string' ? f.prompt_id : ''
+      const promptId =
+        typeof f.prompt_id === 'string' && f.prompt_id
+          ? f.prompt_id
+          : typeof f.id === 'string' && f.id
+            ? f.id
+            : ''
       if (!promptId) return
+      const rawKind = typeof f.mode === 'string' ? f.mode : typeof f.kind === 'string' ? f.kind : ''
+      const mode: UiPromptFrame['mode'] =
+        rawKind === 'pick' ? 'pick' : rawKind === 'confirm' || rawKind === 'info' ? 'confirm' : 'input'
       const prompt: UiPromptFrame = {
         prompt_id: promptId,
-        mode: f.mode === 'pick' || f.mode === 'confirm' ? f.mode : 'input',
+        mode,
         title: typeof f.title === 'string' ? f.title : '需要确认',
-        placeholder: typeof f.placeholder === 'string' ? f.placeholder : undefined,
+        message: typeof f.message === 'string' ? f.message : undefined,
+        placeholder:
+          typeof f.placeholder === 'string'
+            ? f.placeholder
+            : typeof f.message === 'string'
+              ? f.message
+              : undefined,
         options: Array.isArray(f.options)
           ? (f.options as UiPromptFrame['options'])
           : undefined,
@@ -783,8 +838,13 @@ export const clientRuntime = {
   refreshUndoable(): Promise<void> {
     return kUndoCloseList()
       .then((res) => {
-        if (res.ok && Array.isArray(res.entries)) {
-          updateState({ undoableEntries: res.entries })
+        const list = Array.isArray(res.entries)
+          ? res.entries
+          : Array.isArray(res.items)
+            ? res.items
+            : null
+        if (res.ok && list) {
+          updateState({ undoableEntries: list })
         }
       })
       .catch(() => {})
@@ -889,7 +949,6 @@ export async function dispatchCommand<T = Record<string, unknown>>(
 ): Promise<T & { ok: boolean; receipt?: CommandReceipt }> {
   const full = fullSessionName(name)
   const commandId = opts.commandId || generateCommandId()
-  const confirm = `command:${commandType}:${nodeIp}:${full}`
   const bodyStr = JSON.stringify({
     command_id: commandId,
     command_type: commandType,
@@ -897,7 +956,6 @@ export async function dispatchCommand<T = Record<string, unknown>>(
     ip: nodeIp,
     name: full,
     payload,
-    confirm,
     sync: opts.sync ?? true,
   })
   const headers: Record<string, string> = {
@@ -910,7 +968,7 @@ export async function dispatchCommand<T = Record<string, unknown>>(
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
-      const res = await fetch(withBase('/api/kore/command'), {
+      const res = await fetch(withBase('/api/v2/command'), {
         method: 'POST',
         headers,
         body: bodyStr,

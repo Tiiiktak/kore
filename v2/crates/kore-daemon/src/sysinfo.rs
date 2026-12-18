@@ -32,6 +32,7 @@ pub struct NodeMetrics {
 #[derive(Debug, Clone, Serialize)]
 pub struct PortInfo {
     pub port: u16,
+    pub bind: String,
     pub host: String,
     pub process: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -185,6 +186,7 @@ pub fn list_listening_ports() -> Vec<PortInfo> {
             };
             by_port.entry(port).or_insert(PortInfo {
                 port,
+                bind: host.clone(),
                 host,
                 process,
                 pid,

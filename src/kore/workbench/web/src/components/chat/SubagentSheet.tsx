@@ -35,7 +35,7 @@ export interface SubagentSheetProps {
 
 /**
  * Slide-over subagent inspection sheet anchored inside the ChatView pane.
- * Loads and renders a subagent's own isolated JSONL transcript via `/api/kore/chat/subagent`
+ * Loads and renders a subagent's own isolated JSONL transcript via `/api/v2/chat/subagent`
  * without mixing subagent turns into the main agent's conversation stream.
  */
 export function SubagentSheet({

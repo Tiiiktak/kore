@@ -8,7 +8,7 @@ let ticket: { ticket: string; exp: number } | null = null
 
 async function getTicket(): Promise<string> {
   if (ticket && ticket.exp * 1000 - Date.now() > 3600_000) return ticket.ticket
-  const d = await apiGet<{ ticket: string; exp: number }>('/api/kore/wview-ticket')
+  const d = await apiGet<{ ticket: string; exp: number }>('/api/v2/wview-ticket')
   ticket = { ticket: d.ticket, exp: d.exp }
   return d.ticket
 }
@@ -20,7 +20,7 @@ export async function proxyUrl(u: string): Promise<string> {
     .replace(/\//g, '_')
     .replace(/=+$/, '')
   return withBase(
-    '/api/kore/wview/' + (await getTicket()) + '/' + b64 + '/' + a.pathname.replace(/^\//, '') + (a.search || '') + (a.hash || '')
+    '/api/v2/wview/' + (await getTicket()) + '/' + b64 + '/' + a.pathname.replace(/^\//, '') + (a.search || '') + (a.hash || '')
   )
 }
 

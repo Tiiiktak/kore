@@ -1,0 +1,448 @@
+//! Terminal block lifecycle REST endpoints (`/api/v2/blocks*`).
+
+use std::time::{Duration, Instant};
+
+use axum::extract::{Extension, Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
+use bytes::Bytes;
+use kore_proto::model::PaneSize;
+use kore_proto::wire::ResizeLeaseAction;
+use kore_pty::CreateBlockOpts;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use crate::api::{check_auth, parse_bool_q, pct_q, remote_peer_for, TokenQ, PREFIX};
+use crate::server::{DaemonState, IsLocalUds};
+use crate::share_store::unix_now;
+use crate::state_store::UndoCloseRecord;
+use crate::ws::BroadcastEvent;
+
+pub fn routes() -> Router<DaemonState> {
+    Router::new()
+        .route("/api/v2/blocks", get(api_list_blocks).post(api_create_block))
+        .route("/api/v2/blocks/:id", delete(api_delete_block))
+        .route("/api/v2/blocks/kill", post(api_kill_block))
+        .route("/api/v2/blocks/wake", post(api_wake_block))
+        .route("/api/v2/blocks/promote", post(api_promote_block))
+        .route("/api/v2/blocks/title", post(api_set_title))
+        .route("/api/v2/blocks/input", post(api_input_block))
+        .route("/api/v2/blocks/resize", post(api_resize_block))
+        .route("/api/v2/blocks/capture", get(api_capture_block))
+}
+
+fn full_session_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        format!("{PREFIX}t-{}", &Uuid::new_v4().simple().to_string()[..8])
+    } else if trimmed.starts_with(PREFIX) {
+        trimmed.to_string()
+    } else {
+        format!("{PREFIX}{trimmed}")
+    }
+}
+
+fn block_name_arg(body: &Value) -> &str {
+    body["name"]
+        .as_str()
+        .or_else(|| body["block_id"].as_str())
+        .or_else(|| body["id"].as_str())
+        .unwrap_or("")
+}
+
+fn build_command(body: &Value) -> Result<Option<Vec<String>>, String> {
+    if let Some(arr) = body["command"].as_array() {
+        let cmd: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !cmd.is_empty() {
+            return Ok(Some(cmd));
+        }
+    }
+    let provider = body["provider"].as_str().unwrap_or("shell").trim();
+    let binary = body["binary"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let extra: Vec<String> = body["extra_args"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+
+    if provider == "shell" && binary.is_none() && extra.is_empty() {
+        return Ok(None);
+    }
+    let bin = match binary {
+        Some(b) => b.to_string(),
+        None => match provider {
+            "claude" => "claude".into(),
+            "codex" => "codex".into(),
+            "agy" => "agy".into(),
+            "gemini" => "gemini".into(),
+            "acp" => return Err("ACP provider requires an explicit binary path".into()),
+            _ => return Ok(None),
+        },
+    };
+    let mut cmd = vec![bin];
+    if let Some(m) = body["model"].as_str().filter(|s| !s.trim().is_empty()) {
+        cmd.extend(["--model".into(), m.trim().to_string()]);
+    }
+    if let Some(r) = body["resume_id"].as_str().filter(|s| !s.trim().is_empty()) {
+        cmd.extend(["--resume".into(), r.trim().to_string()]);
+    }
+    if provider == "claude" {
+        if let Some(pm) = body["permission_mode"].as_str().filter(|s| !s.trim().is_empty()) {
+            cmd.extend(["--permission-mode".into(), pm.trim().to_string()]);
+        }
+    }
+    cmd.extend(extra);
+    Ok(Some(cmd))
+}
+
+fn decode_hex_codepoints(hex: &str) -> Vec<u8> {
+    let mut out = String::new();
+    for tok in hex.split_whitespace() {
+        if let Ok(cp) = u32::from_str_radix(tok.trim_start_matches("0x"), 16) {
+            if let Some(ch) = char::from_u32(cp) {
+                out.push(ch);
+            }
+        }
+    }
+    out.into_bytes()
+}
+
+async fn api_list_blocks(
+    State(st): State<DaemonState>,
+    Extension(is_uds): Extension<IsLocalUds>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQ>,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
+    if let Some(peer) = remote_peer_for(&st, q.node_ip.as_deref()) {
+        return st.cluster.proxy_get(&peer, "/api/v2/blocks").await;
+    }
+    (StatusCode::OK, Json(json!({ "ok": true, "host": st.host_info(), "blocks": st.pty.list_blocks() })))
+}
+
+async fn api_create_block(
+    State(st): State<DaemonState>,
+    Extension(is_uds): Extension<IsLocalUds>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQ>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
+    if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
+        let resp = st.cluster.proxy_post(&peer, "/api/v2/blocks", &body).await;
+        st.notify_roster();
+        return resp;
+    }
+
+    let req_id = body["client_request_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    if let Some(ref rid) = req_id {
+        let mut cache = st.recent_starts.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|_, (ts, _)| ts.elapsed() < Duration::from_secs(15));
+        if let Some((_, cached)) = cache.get(rid) {
+            return (StatusCode::OK, Json(cached.clone()));
+        }
+    }
+
+    let command = match build_command(&body) {
+        Ok(c) => c,
+        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": msg }))),
+    };
+    let name = full_session_name(body["name"].as_str().unwrap_or(""));
+    let cwd = body["cwd"].as_str().filter(|s| !s.trim().is_empty()).map(String::from);
+    let ephemeral = body["ephemeral"].as_bool().unwrap_or(false);
+    let size = body.get("size").and_then(|v| serde_json::from_value::<PaneSize>(v.clone()).ok());
+    let env: Vec<(String, String)> = body["env"]
+        .as_object()
+        .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect())
+        .unwrap_or_default();
+
+    match st
+        .pty
+        .create_block(CreateBlockOpts { name: Some(name), session_id: None, cwd, command, size, env, ephemeral })
+        .await
+    {
+        Ok(blk) => {
+            let resp_val = json!({
+                "ok": true, "state": "done", "name": blk.name, "session": blk.name,
+                "node_ip": st.self_ip, "cwd": blk.cwd, "runtime": "native-pty",
+                "ephemeral": blk.ephemeral, "entity_id": blk.id, "block": blk,
+            });
+            if let Some(rid) = req_id {
+                st.recent_starts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(rid, (Instant::now(), resp_val.clone()));
+            }
+            let _ = st.broadcast_tx.send(BroadcastEvent::BlockLifecycle(json!({
+                "t": "block_created", "node_ip": st.self_ip, "block": resp_val["block"],
+            })));
+            st.notify_roster();
+            (StatusCode::OK, Json(resp_val))
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))),
+    }
+}
+
+async fn api_delete_block(
+    State(st): State<DaemonState>,
+    Extension(is_uds): Extension<IsLocalUds>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQ>,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
+    let resolved = st.pty.resolve_block_id(&id).unwrap_or(id);
+    match st.pty.kill_block(&resolved) {
+        Ok(()) => {
+            let _ = st.broadcast_tx.send(BroadcastEvent::BlockLifecycle(json!({
+                "t": "block_killed", "node_ip": st.self_ip, "block_id": resolved,
+            })));
+            st.notify_roster();
+            (StatusCode::OK, Json(json!({ "ok": true })))
+        }
+        Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": e.to_string() }))),
+    }
+}
+
+async fn api_kill_block(
+    State(st): State<DaemonState>,
+    Extension(is_uds): Extension<IsLocalUds>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQ>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
+    if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
+        let resp = st.cluster.proxy_post(&peer, "/api/v2/blocks/kill", &body).await;
+        st.notify_roster();
+        return resp;
+    }
+    let name = block_name_arg(&body);
+    let Some(bid) = st.pty.resolve_block_id(name) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": format!("block not found: {name}") })));
+    };
+    let now = unix_now();
+    let undo_rec = st.pty.get_block(&bid).map(|blk| UndoCloseRecord {
+        undo_id: format!("undo_{}", &Uuid::new_v4().simple().to_string()[..10]),
+        node_ip: st.self_ip.clone(),
+        name: blk.name.clone(),
+        entity_id: blk.id.clone(),
+        label: blk.title.clone(),
+        provider: blk.agent.as_ref().map(|a| a.provider.clone()).unwrap_or_else(|| "shell".into()),
+        cwd: blk.cwd.clone(),
+        closed_at: now,
+        expires_at: now + 60,
+        undoable_for_secs: 60,
+    });
+    match st.pty.kill_block(&bid) {
+        Ok(()) => {
+            if let Some(rec) = undo_rec {
+                st.store.push_undo_close(rec);
+                let _ = st.broadcast_tx.send(BroadcastEvent::UndoClose(json!({
+                    "t": "undo_close", "items": st.store.list_undo_close(),
+                })));
+            }
+            let _ = st.broadcast_tx.send(BroadcastEvent::BlockLifecycle(json!({
+                "t": "block_killed", "node_ip": st.self_ip, "block_id": bid,
+            })));
+            st.notify_roster();
+            (StatusCode::OK, Json(json!({ "ok": true })))
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))),
+    }
+}
+
+async fn api_wake_block(
+    State(st): State<DaemonState>,
+    Extension(is_uds): Extension<IsLocalUds>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQ>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
+    if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
+        let resp = st.cluster.proxy_post(&peer, "/api/v2/blocks/wake", &body).await;
+        st.notify_roster();
+        return resp;
+    }
+    let name = block_name_arg(&body);
+    let Some(bid) = st.pty.resolve_block_id(name) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": format!("block not found: {name}") })));
+    };
+    match st.pty.wake_block(&bid).await {
+        Ok(blk) => {
+            let _ = st.broadcast_tx.send(BroadcastEvent::BlockLifecycle(json!({
+                "t": "block_woken", "node_ip": st.self_ip, "block": blk,
+            })));
+            st.notify_roster();
+            (StatusCode::OK, Json(json!({ "ok": true, "block": blk })))
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e.to_string() }))),
+    }
+}
+
+async fn api_promote_block(
+    State(st): State<DaemonState>,
+    Extension(is_uds): Extension<IsLocalUds>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQ>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
+    if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
+        let resp = st.cluster.proxy_post(&peer, "/api/v2/blocks/promote", &body).await;
+        st.notify_roster();
+        return resp;
+    }
+    let name = block_name_arg(&body);
+    match st.pty.set_ephemeral(name, false) {
+        Ok(blk) => {
+            st.notify_roster();
+            (StatusCode::OK, Json(json!({ "ok": true, "node_ip": st.self_ip, "name": blk.name, "ephemeral": blk.ephemeral, "block": blk })))
+        }
+        Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": e.to_string() }))),
+    }
+}
+
+async fn api_set_title(
+    State(st): State<DaemonState>,
+    Extension(is_uds): Extension<IsLocalUds>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQ>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
+    if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
+        let resp = st.cluster.proxy_post(&peer, "/api/v2/blocks/title", &body).await;
+        st.notify_roster();
+        return resp;
+    }
+    let name = block_name_arg(&body);
+    let title = body["title"].as_str().unwrap_or("").to_string();
+    let source = body["source"].as_str().unwrap_or("user").to_string();
+    match st.pty.set_block_title(name, title.clone(), source.clone()) {
+        Ok(blk) => {
+            st.notify_roster();
+            (StatusCode::OK, Json(json!({ "ok": true, "node_ip": st.self_ip, "name": blk.name, "title": title, "title_source": source })))
+        }
+        Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": e.to_string() }))),
+    }
+}
+
+async fn api_input_block(
+    State(st): State<DaemonState>,
+    Extension(is_uds): Extension<IsLocalUds>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQ>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
+    if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
+        return st.cluster.proxy_post(&peer, "/api/v2/blocks/input", &body).await;
+    }
+    let name = block_name_arg(&body);
+    let Some(bid) = st.pty.resolve_block_id(name) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": format!("block not found: {name}") })));
+    };
+    let mut bytes = if let Some(hex) = body["hex"].as_str() {
+        decode_hex_codepoints(hex)
+    } else if let Some(b64) = body["data_b64"].as_str() {
+        B64.decode(b64).unwrap_or_default()
+    } else {
+        body["data"].as_str().or_else(|| body["text"].as_str()).unwrap_or("").as_bytes().to_vec()
+    };
+    if body["enter"].as_bool().unwrap_or(false) {
+        bytes.push(b'\r');
+    }
+    match st.pty.write_input(&bid, Bytes::from(bytes)) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e.to_string() }))),
+    }
+}
+
+async fn api_resize_block(
+    State(st): State<DaemonState>,
+    Extension(is_uds): Extension<IsLocalUds>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQ>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
+    if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
+        return st.cluster.proxy_post(&peer, "/api/v2/blocks/resize", &body).await;
+    }
+    let name = block_name_arg(&body);
+    let Some(bid) = st.pty.resolve_block_id(name) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": format!("block not found: {name}") })));
+    };
+    let cols = u16::try_from(body["cols"].as_u64().unwrap_or(120)).unwrap_or(120);
+    let rows = u16::try_from(body["rows"].as_u64().unwrap_or(36)).unwrap_or(36);
+    let pw = u16::try_from(body["pixel_w"].as_u64().unwrap_or(0)).unwrap_or(0);
+    let ph = u16::try_from(body["pixel_h"].as_u64().unwrap_or(0)).unwrap_or(0);
+    let sz = PaneSize::clamped(cols, rows, pw, ph);
+    match st.pty.own_block(&bid, "http", ResizeLeaseAction::Take, Some(sz)) {
+        Ok(applied) => (StatusCode::OK, Json(json!({ "ok": true, "cols": applied.cols, "rows": applied.rows }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e.to_string() }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct CaptureQ {
+    #[serde(default)]
+    node_ip: Option<String>,
+    #[serde(default)]
+    name: String,
+    #[serde(default = "default_cap_lines")]
+    lines: usize,
+    #[serde(default)]
+    ansi: Option<String>,
+    #[serde(default)]
+    screen: Option<String>,
+    #[serde(default)]
+    token: Option<String>,
+}
+fn default_cap_lines() -> usize { 200 }
+
+async fn api_capture_block(
+    State(st): State<DaemonState>,
+    Extension(is_uds): Extension<IsLocalUds>,
+    headers: HeaderMap,
+    Query(q): Query<CaptureQ>,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
+    let ansi = parse_bool_q(q.ansi.as_deref());
+    let screen = parse_bool_q(q.screen.as_deref());
+    if let Some(peer) = remote_peer_for(&st, q.node_ip.as_deref()) {
+        let qs = format!(
+            "/api/v2/blocks/capture?name={}&lines={}&ansi={}&screen={}",
+            pct_q(&q.name), q.lines, usize::from(ansi), usize::from(screen),
+        );
+        return st.cluster.proxy_get(&peer, &qs).await;
+    }
+    let Some(bid) = st.pty.resolve_block_id(&q.name) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": format!("block not found: {}", q.name) })));
+    };
+    let text = match st.pty.capture(&bid, q.lines.clamp(1, 10_000), ansi, screen) {
+        Ok(t) => t,
+        Err(e) => return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": e.to_string() }))),
+    };
+    let (cols, rows, cx, cy) = st
+        .pty
+        .attach(&bid, 0)
+        .ok()
+        .and_then(|att| att.viewport.map(|vp| (vp.size.cols, vp.size.rows, vp.cursor.x, vp.cursor.y)))
+        .unwrap_or((120, 36, 0, 0));
+    let line_count = text.lines().count();
+    (StatusCode::OK, Json(json!({
+        "ok": true, "output": text, "text": text, "lines": line_count,
+        "cols": cols, "rows": rows, "cursor_x": cx, "cursor_y": cy,
+    })))
+}

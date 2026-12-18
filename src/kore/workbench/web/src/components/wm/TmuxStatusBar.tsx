@@ -30,7 +30,7 @@ export function TmuxStatusBar({ winId, nodeIp, name, label, window: cur }: { win
     let alive = true
     const load = async () => {
       try {
-        const d = await apiGet<{ ok: boolean; windows: TmuxWindow[] }>(`/api/kore/windows?node_ip=${encodeURIComponent(nodeIp)}&name=${encodeURIComponent(name)}`)
+        const d = await apiGet<{ ok: boolean; windows: TmuxWindow[] }>(`/api/v2/windows?node_ip=${encodeURIComponent(nodeIp)}&name=${encodeURIComponent(name)}`)
         if (alive && d.ok) setWins(d.windows || [])
       } catch {
         /* ignore */

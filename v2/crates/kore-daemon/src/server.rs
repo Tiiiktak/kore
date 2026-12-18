@@ -1,36 +1,41 @@
-//! Axum HTTP + WebSocket v2 / Workbench WS v3 daemon server & REST endpoints.
+//! Axum HTTP + Unified WS v2 daemon server with dual TCP + `0600` Unix Domain Socket listeners.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{Html, IntoResponse};
-use axum::routing::{delete, get, post};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::get;
 use axum::{Json, Router};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use kore_proto::auth::{ct_eq, parse_bearer};
-use kore_proto::model::{HostInfo, PaneSize};
-use kore_proto::wire::ResizeLeaseAction;
+use kore_proto::auth::{ct_eq, generate_token, parse_bearer};
+use kore_proto::model::HostInfo;
 use kore_proto::APP_VERSION;
-use kore_pty::{CreateBlockOpts, PtyManager};
+use kore_pty::PtyManager;
 use serde::Deserialize;
+use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
 use tracing::info;
 
+use crate::api::v2_routes;
 use crate::cluster::{spawn_hub_join_task, ClusterRegistry};
-use crate::relay_client::spawn_relay_connector;
-use crate::state_store::{unix_now, WorkbenchStore};
+use crate::notify::NotifyDispatcher;
+use crate::relay_client::RelayController;
+use crate::share_store::unix_now;
+use crate::state_store::WorkbenchStore;
 use crate::sysinfo::detect_self_ip;
-use crate::web_api::workbench_routes;
-use crate::web_ws::handle_workbench_ws;
-use crate::ws_mux::{run_client_session, WsEnvelope};
+use crate::tunnels::TunnelManager;
+use crate::ws::outbox::{PriorityOutbox, WsFrame};
+use crate::ws::session::run_ws_session;
+use crate::ws::BroadcastEvent;
 
 pub const EMBEDDED_WORKBENCH_HTML: &str =
     include_str!(concat!(env!("OUT_DIR"), "/embedded_workbench.html"));
@@ -39,6 +44,14 @@ const VENDOR_XTERM_JS: &str = include_str!("../../../web-dev/vendor/xterm.js");
 const VENDOR_XTERM_CSS: &str = include_str!("../../../web-dev/vendor/xterm.css");
 const VENDOR_FIT_JS: &str = include_str!("../../../web-dev/vendor/addon-fit.js");
 const MAX_WS_MSG_BYTES: usize = 4 * 1024 * 1024;
+const UDS_SECRET_HDR: &str = "x-kore-local-uds";
+
+pub use crate::uds::spawn_uds_listener;
+
+/// Request extension injected by middleware indicating whether the connection
+/// arrived via the local `0600` Unix Domain Socket (`daemon.sock`).
+#[derive(Clone, Copy, Debug)]
+pub struct IsLocalUds(pub bool);
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -61,15 +74,18 @@ pub struct DaemonState {
     pub self_ip: String,
     pub bind_port: u16,
     pub token: String,
-    pub relay_url: Option<String>,
+    pub uds_secret: String,
     pub started_at: Instant,
     pub started_epoch: u64,
     pub pty: Arc<PtyManager>,
     pub store: WorkbenchStore,
     pub cluster: ClusterRegistry,
+    pub tunnels: TunnelManager,
+    pub notify: NotifyDispatcher,
+    pub relay: Arc<Mutex<RelayController>>,
     pub roster_tx: broadcast::Sender<()>,
-    /// Short-lived idempotency cache (`client_request_id` -> `(created_at, response_json)`)
-    /// preventing duplicate block spawns on double-click or network retry.
+    pub broadcast_tx: broadcast::Sender<BroadcastEvent>,
+    /// Short-lived 15s idempotency cache (`client_request_id` -> `(created_at, response_json)`).
     pub recent_starts: Arc<Mutex<HashMap<String, (Instant, serde_json::Value)>>>,
 }
 
@@ -83,13 +99,18 @@ impl DaemonState {
         bind_port: u16,
         token: String,
         relay_url: Option<String>,
+        relay_token: Option<String>,
         pty: Arc<PtyManager>,
-        runtime_dir: &std::path::Path,
+        runtime_dir: &Path,
     ) -> Self {
         let store = WorkbenchStore::open(runtime_dir);
         let initial_peers = store.list_peers();
         let cluster = ClusterRegistry::new(initial_peers, &token);
+        let notify = NotifyDispatcher::new(store.clone());
+        let tunnels = TunnelManager::new();
+        let relay = Arc::new(Mutex::new(RelayController::new(relay_url, relay_token)));
         let (roster_tx, _) = broadcast::channel(64);
+        let (broadcast_tx, _) = broadcast::channel(128);
         Self {
             host_id,
             label,
@@ -97,13 +118,17 @@ impl DaemonState {
             self_ip,
             bind_port,
             token,
-            relay_url,
+            uds_secret: generate_token(),
             started_at: Instant::now(),
             started_epoch: unix_now(),
             pty,
             store,
             cluster,
+            tunnels,
+            notify,
+            relay,
             roster_tx,
+            broadcast_tx,
             recent_starts: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -142,6 +167,21 @@ impl DaemonState {
     }
 }
 
+async fn inject_uds_ext(
+    State(st): State<DaemonState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let is_uds = req
+        .headers()
+        .get(UDS_SECRET_HDR)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| ct_eq(v, &st.uds_secret));
+    req.headers_mut().remove(UDS_SECRET_HDR);
+    req.extensions_mut().insert(IsLocalUds(is_uds));
+    next.run(req).await
+}
+
 pub fn build_router(state: DaemonState) -> Router {
     Router::new()
         .route("/", get(index_handler))
@@ -152,14 +192,8 @@ pub fn build_router(state: DaemonState) -> Router {
         .route("/health", get(health_handler))
         .route("/healthz", get(health_handler))
         .route("/ws", get(ws_handler))
-        .route("/api/host", get(host_handler))
-        .route("/api/blocks", get(list_blocks_handler).post(create_block_handler))
-        .route("/api/blocks/:id", delete(kill_block_handler))
-        .route("/api/blocks/:id/capture", get(capture_block_handler))
-        .route("/api/blocks/:id/input", post(input_block_handler))
-        .route("/api/blocks/:id/resize", post(resize_block_handler))
-        .route("/api/blocks/:id/wake", post(wake_block_handler))
-        .merge(workbench_routes())
+        .merge(v2_routes())
+        .layer(middleware::from_fn_with_state(state.clone(), inject_uds_ext))
         .with_state(state)
 }
 
@@ -172,19 +206,26 @@ pub async fn serve(cfg: DaemonConfig) -> Result<()> {
         .unwrap_or_else(|| cfg.label.clone());
     let self_ip = detect_self_ip();
 
+    let listener = TcpListener::bind(cfg.bind).await?;
+    let bound_addr = listener.local_addr()?;
+    pty.set_server_env(
+        format!("http://{self_ip}:{}", bound_addr.port()),
+        cfg.host_id.clone(),
+    );
+
     let state = DaemonState::new(
         cfg.host_id.clone(),
         cfg.label.clone(),
         hostname.clone(),
         self_ip.clone(),
-        cfg.bind.port(),
+        bound_addr.port(),
         cfg.token.clone(),
         cfg.relay_url.clone(),
+        cfg.relay_token.clone(),
         Arc::clone(&pty),
         &cfg.runtime_dir,
     );
 
-    // Register any static CLI `--peer` nodes into ClusterRegistry
     for raw_peer in &cfg.peers {
         if let Some(p) = ClusterRegistry::parse_peer_spec(raw_peer, &cfg.token) {
             state.cluster.upsert_peer(crate::cluster::PeerEntry {
@@ -201,7 +242,6 @@ pub async fn serve(cfg: DaemonConfig) -> Result<()> {
         }
     }
 
-    // Optional auto-join heartbeat to a cluster hub (`--join http://hub:8298`)
     if let Some(join_url) = cfg.join_url.filter(|s| !s.trim().is_empty()) {
         spawn_hub_join_task(
             join_url,
@@ -209,12 +249,11 @@ pub async fn serve(cfg: DaemonConfig) -> Result<()> {
             self_ip,
             hostname,
             cfg.label.clone(),
-            cfg.bind.port(),
+            bound_addr.port(),
             Arc::clone(&pty),
         );
     }
 
-    // Periodic CRC32 VtStore checkpoint persistence
     let cp_pty = Arc::clone(&pty);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(30));
@@ -224,33 +263,38 @@ pub async fn serve(cfg: DaemonConfig) -> Result<()> {
         }
     });
 
-    // Optional outbound Relay tunnel (zero inbound ports needed!)
     if let Some(relay_url) = cfg.relay_url.filter(|s| !s.trim().is_empty()) {
         let rtok = cfg.relay_token.unwrap_or_else(|| cfg.token.clone());
-        spawn_relay_connector(state.clone(), relay_url, rtok);
+        let _ = state
+            .relay
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .start(state.clone(), Some(relay_url), Some(rtok));
     }
 
-    let app = build_router(state);
-    let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
-    info!(bind = %cfg.bind, host_id = %cfg.host_id, "kore-daemon v2 listening");
+    let sock_path = cfg.runtime_dir.join("daemon.sock");
+    let uds_handle = spawn_uds_listener(state.clone(), bound_addr, sock_path.clone()).await?;
+    info!(bind = %bound_addr, uds = %sock_path.display(), host_id = %cfg.host_id, "kore-daemon v2 listening");
 
+    let app = build_router(state);
     let shutdown_pty = Arc::clone(&pty);
+    let shutdown_sock = sock_path.clone();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
             info!("kore-daemon shutting down; flushing VtStore checkpoints (live shims remain running)");
             shutdown_pty.flush_checkpoints();
+            let _ = std::fs::remove_file(&shutdown_sock);
         })
         .await?;
+    uds_handle.abort();
     Ok(())
 }
 
 #[derive(Deserialize)]
-struct TokenQuery {
+struct WsQuery {
     #[serde(default)]
     token: Option<String>,
-    #[serde(default)]
-    proto: Option<u32>,
 }
 
 async fn index_handler() -> impl IntoResponse {
@@ -299,43 +343,30 @@ async fn health_handler(State(st): State<DaemonState>) -> impl IntoResponse {
     }))
 }
 
-async fn host_handler(
-    State(st): State<DaemonState>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
-) -> impl IntoResponse {
-    if !st.authorized(&headers, q.token.as_deref()) {
-        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"ok": false, "error": "unauthorized"})));
-    }
-    (StatusCode::OK, Json(serde_json::json!({"ok": true, "host": st.host_info()})))
-}
-
 async fn ws_handler(
     ws: WebSocketUpgrade,
     State(st): State<DaemonState>,
+    Extension(is_uds): Extension<IsLocalUds>,
     headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
+    Query(q): Query<WsQuery>,
 ) -> impl IntoResponse {
-    if !st.authorized(&headers, q.token.as_deref()) {
+    if !is_uds.0 && !st.authorized(&headers, q.token.as_deref()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let ws = ws.max_message_size(MAX_WS_MSG_BYTES);
-    if q.proto == Some(3) {
-        return ws.on_upgrade(move |socket| handle_workbench_ws(st, socket));
-    }
-    ws.on_upgrade(move |socket| handle_direct_ws(st, socket))
+    ws.max_message_size(MAX_WS_MSG_BYTES)
+        .on_upgrade(move |socket| handle_unified_ws(st, socket))
 }
 
-async fn handle_direct_ws(st: DaemonState, socket: WebSocket) {
+async fn handle_unified_ws(st: DaemonState, socket: WebSocket) {
     let (mut sink, mut stream) = socket.split();
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<WsEnvelope>();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<WsEnvelope>();
+    let (in_tx, in_rx) = mpsc::unbounded_channel::<WsFrame>();
+    let (outbox, mut out_rx) = PriorityOutbox::new();
 
     let mut writer = tokio::spawn(async move {
-        while let Some(env) = out_rx.recv().await {
-            let msg = match env {
-                WsEnvelope::Text(s) => Message::Text(s),
-                WsEnvelope::Binary(b) => Message::Binary(b.to_vec()),
+        while let Some(frame) = out_rx.recv().await {
+            let msg = match frame {
+                WsFrame::Text(s) => Message::Text(s),
+                WsFrame::Binary(b) => Message::Binary(b.to_vec()),
             };
             if sink.send(msg).await.is_err() {
                 break;
@@ -344,7 +375,7 @@ async fn handle_direct_ws(st: DaemonState, socket: WebSocket) {
     });
 
     let session_task = tokio::spawn(async move {
-        run_client_session(st, in_rx, out_tx).await;
+        run_ws_session(st, in_rx, outbox).await;
     });
 
     loop {
@@ -353,12 +384,12 @@ async fn handle_direct_ws(st: DaemonState, socket: WebSocket) {
             next = stream.next() => {
                 match next {
                     Some(Ok(Message::Text(txt))) => {
-                        if in_tx.send(WsEnvelope::Text(txt)).is_err() {
+                        if in_tx.send(WsFrame::Text(txt)).is_err() {
                             break;
                         }
                     }
                     Some(Ok(Message::Binary(bin))) => {
-                        if in_tx.send(WsEnvelope::Binary(Bytes::from(bin))).is_err() {
+                        if in_tx.send(WsFrame::Binary(Bytes::from(bin))).is_err() {
                             break;
                         }
                     }
@@ -372,191 +403,4 @@ async fn handle_direct_ws(st: DaemonState, socket: WebSocket) {
     drop(in_tx);
     let _ = session_task.await;
     writer.abort();
-}
-
-async fn list_blocks_handler(
-    State(st): State<DaemonState>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
-) -> impl IntoResponse {
-    if !st.authorized(&headers, q.token.as_deref()) {
-        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"ok": false, "error": "unauthorized"})));
-    }
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "ok": true,
-            "host": st.host_info(),
-            "blocks": st.pty.list_blocks(),
-        })),
-    )
-}
-
-#[derive(Deserialize)]
-struct CreateBlockBody {
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    cwd: Option<String>,
-    #[serde(default)]
-    command: Option<Vec<String>>,
-    #[serde(default)]
-    size: Option<PaneSize>,
-}
-
-async fn create_block_handler(
-    State(st): State<DaemonState>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
-    Json(body): Json<CreateBlockBody>,
-) -> impl IntoResponse {
-    if !st.authorized(&headers, q.token.as_deref()) {
-        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"ok": false, "error": "unauthorized"})));
-    }
-    match st
-        .pty
-        .create_block(CreateBlockOpts {
-            name: body.name,
-            session_id: None,
-            cwd: body.cwd,
-            command: body.command,
-            size: body.size,
-            env: Vec::new(),
-            ephemeral: false,
-        })
-        .await
-    {
-        Ok(block) => {
-            st.notify_roster();
-            (StatusCode::CREATED, Json(serde_json::json!({"ok": true, "block": block})))
-        }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"ok": false, "error": e.to_string()}))),
-    }
-}
-
-#[derive(Deserialize)]
-struct CaptureQuery {
-    #[serde(default = "default_capture_lines")]
-    lines: usize,
-    #[serde(default)]
-    ansi: bool,
-    #[serde(default)]
-    screen: bool,
-    #[serde(default)]
-    token: Option<String>,
-}
-
-fn default_capture_lines() -> usize {
-    200
-}
-
-async fn capture_block_handler(
-    State(st): State<DaemonState>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    Query(q): Query<CaptureQuery>,
-) -> impl IntoResponse {
-    if !st.authorized(&headers, q.token.as_deref()) {
-        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"ok": false, "error": "unauthorized"})));
-    }
-    let resolved = st.pty.resolve_block_id(&id).unwrap_or(id);
-    let lines = q.lines.clamp(1, 10_000);
-    match st.pty.capture(&resolved, lines, q.ansi, q.screen) {
-        Ok(text) => (StatusCode::OK, Json(serde_json::json!({"ok": true, "block_id": resolved, "text": text}))),
-        Err(e) => (StatusCode::NOT_FOUND, Json(serde_json::json!({"ok": false, "error": e.to_string()}))),
-    }
-}
-
-#[derive(Deserialize)]
-struct InputBody {
-    text: String,
-    #[serde(default)]
-    enter: bool,
-}
-
-async fn input_block_handler(
-    State(st): State<DaemonState>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
-    Json(body): Json<InputBody>,
-) -> impl IntoResponse {
-    if !st.authorized(&headers, q.token.as_deref()) {
-        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"ok": false, "error": "unauthorized"})));
-    }
-    let resolved = st.pty.resolve_block_id(&id).unwrap_or(id);
-    let mut bytes = body.text.into_bytes();
-    if body.enter {
-        bytes.push(b'\r');
-    }
-    match st.pty.write_input(&resolved, Bytes::from(bytes)) {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"ok": false, "error": e.to_string()}))),
-    }
-}
-
-#[derive(Deserialize)]
-struct ResizeBody {
-    cols: u16,
-    rows: u16,
-    #[serde(default)]
-    pixel_w: u16,
-    #[serde(default)]
-    pixel_h: u16,
-}
-
-async fn resize_block_handler(
-    State(st): State<DaemonState>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
-    Json(body): Json<ResizeBody>,
-) -> impl IntoResponse {
-    if !st.authorized(&headers, q.token.as_deref()) {
-        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"ok": false, "error": "unauthorized"})));
-    }
-    let resolved = st.pty.resolve_block_id(&id).unwrap_or(id);
-    let sz = PaneSize::clamped(body.cols, body.rows, body.pixel_w, body.pixel_h);
-    match st.pty.own_block(&resolved, "http", ResizeLeaseAction::Take, Some(sz)) {
-        Ok(applied) => (StatusCode::OK, Json(serde_json::json!({"ok": true, "size": applied}))),
-        Err(e) => (StatusCode::NOT_FOUND, Json(serde_json::json!({"ok": false, "error": e.to_string()}))),
-    }
-}
-
-async fn wake_block_handler(
-    State(st): State<DaemonState>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
-) -> impl IntoResponse {
-    if !st.authorized(&headers, q.token.as_deref()) {
-        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"ok": false, "error": "unauthorized"})));
-    }
-    let resolved = st.pty.resolve_block_id(&id).unwrap_or(id);
-    match st.pty.wake_block(&resolved).await {
-        Ok(block) => {
-            st.notify_roster();
-            (StatusCode::OK, Json(serde_json::json!({"ok": true, "block": block})))
-        }
-        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"ok": false, "error": e.to_string()}))),
-    }
-}
-
-async fn kill_block_handler(
-    State(st): State<DaemonState>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
-) -> impl IntoResponse {
-    if !st.authorized(&headers, q.token.as_deref()) {
-        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"ok": false, "error": "unauthorized"})));
-    }
-    let resolved = st.pty.resolve_block_id(&id).unwrap_or(id);
-    match st.pty.kill_block(&resolved) {
-        Ok(()) => {
-            st.notify_roster();
-            (StatusCode::OK, Json(serde_json::json!({"ok": true})))
-        }
-        Err(e) => (StatusCode::NOT_FOUND, Json(serde_json::json!({"ok": false, "error": e.to_string()}))),
-    }
 }

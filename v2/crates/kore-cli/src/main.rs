@@ -1,7 +1,12 @@
-//! `kore` v2 — Single static Rust binary (Daemon + Relay + Multiplexer CLI).
+//! `kore` v2 — Single static Rust binary (Daemon + Relay + Full REX-Parity Multiplexer CLI).
 
 mod client;
+mod commands;
+mod hooks;
+mod hosts;
+mod net_cmds;
 mod skill;
+mod ws;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -14,17 +19,22 @@ use kore_proto::APP_VERSION;
 use kore_relay::serve as serve_relay;
 
 use crate::client::KoreClient;
+use crate::hosts::{resolve_target, HostsConfig, ResolvedTarget};
 
 #[derive(Parser)]
-#[command(name = "kore", version = APP_VERSION, about = "Kore v2 — Native Rust multi-host terminal multiplexer")]
+#[command(
+    name = "kore",
+    version = APP_VERSION,
+    about = "Kore v2 — Native Rust multi-host terminal multiplexer"
+)]
 struct Cli {
-    /// Target daemon or relay HTTP base URL
-    #[arg(short = 'S', long = "server", env = "KORE_SERVER", default_value = "http://127.0.0.1:8298")]
-    server: String,
+    /// Target host alias (from hosts.json), HTTP(S) URL, or unix:///path/to/daemon.sock
+    #[arg(short = 'S', long = "server", global = true)]
+    server: Option<String>,
 
-    /// Bearer authentication token
-    #[arg(short = 'T', long = "token", env = "KORE_TOKEN", default_value = "")]
-    token: String,
+    /// Bearer authentication token (optional over local 0600 UDS)
+    #[arg(short = 'T', long = "token", env = "KORE_TOKEN")]
+    token: Option<String>,
 
     /// Output JSON where supported
     #[arg(long, global = true)]
@@ -36,9 +46,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run the native Rust kore-daemon (PTY manager + VT engine + WS v2 + optional Relay tunnel)
+    /// Run the native Rust kore-daemon (PTY manager + VT engine + WS v2 + UDS + Relay)
     Daemon {
-        #[arg(long, default_value = "0.0.0.0:8298")]
+        #[arg(long, default_value = "0.0.0.0:8198")]
         bind: SocketAddr,
         #[arg(long, env = "KORE_HOST_ID")]
         host_id: Option<String>,
@@ -50,67 +60,147 @@ enum Command {
         relay: Option<String>,
         #[arg(long, env = "KORE_RELAY_TOKEN")]
         relay_token: Option<String>,
-        /// Static peer daemons (`http://ip:port` or `label=http://ip:port?token=...`)
         #[arg(long = "peer")]
         peers: Vec<String>,
-        /// Auto-join a cluster hub daemon (`http://hub-ip:8298`)
         #[arg(long = "join", env = "KORE_JOIN_URL")]
         join: Option<String>,
     },
     /// Run the stateless zero-knowledge kore-relay edge server
     Relay {
-        #[arg(long, default_value = "0.0.0.0:8299")]
+        #[arg(long, default_value = "0.0.0.0:8199")]
         bind: SocketAddr,
     },
     /// Create a new persistent terminal block
     New {
-        #[arg(short, long)]
-        name: Option<String>,
-        #[arg(short = 'd', long)]
-        cwd: Option<String>,
-        #[arg(last = true)]
-        command: Vec<String>,
+        #[arg(short, long)] name: Option<String>,
+        #[arg(short = 'd', long)] cwd: Option<String>,
+        #[arg(long)] node: Option<String>,
+        #[arg(long)] ephemeral: bool,
+        #[arg(last = true)] command: Vec<String>,
     },
     /// List terminal blocks on the target host
     #[command(alias = "list")]
-    Ls,
-    /// Attach interactively to a terminal block over binary WS v2 (Ctrl-] to detach)
-    Attach {
-        block: String,
-        /// Route attach through a Relay server to this host_id
-        #[arg(long)]
-        relay_host: Option<String>,
+    Ls {
+        #[arg(long)] node: Option<String>,
     },
-    /// Send text input to a terminal block
+    /// Spawn a block running a command (--wait streams output and returns exit code)
+    Run {
+        #[arg(short = 'd', long)] cwd: Option<String>,
+        #[arg(short, long)] name: Option<String>,
+        #[arg(long)] node: Option<String>,
+        #[arg(short, long)] wait: bool,
+        #[arg(long)] ephemeral: bool,
+        #[arg(trailing_var_arg = true, required = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// Attach interactively to a terminal block over unified WS v2 (Ctrl-] to detach)
+    Attach {
+        target: String,
+        #[arg(long)] relay_host: Option<String>,
+        #[arg(long)] node: Option<String>,
+    },
+    /// Send text input to a terminal block (reads stdin if text is omitted)
     Send {
-        block: String,
-        text: String,
-        #[arg(long)]
-        enter: bool,
+        target: String,
+        text: Option<String>,
+        #[arg(long, alias = "submit")] enter: bool,
+        #[arg(long)] raw: bool,
+        #[arg(long)] node: Option<String>,
+    },
+    /// Send named keys (Enter, Tab, Esc, BSpace, Up/Down/Left/Right, Home/End, PgUp/PgDn, C-a..C-z, Space)
+    #[command(name = "send-key")]
+    SendKey {
+        target: String,
+        #[arg(required = true)] keys: Vec<String>,
+        #[arg(long)] node: Option<String>,
     },
     /// Capture screen and/or scrollback text from a terminal block
     Capture {
-        block: String,
-        #[arg(short = 'n', long, default_value_t = 200)]
-        lines: usize,
-        #[arg(long)]
-        ansi: bool,
-        #[arg(long)]
-        screen: bool,
+        target: String,
+        #[arg(short = 'n', long, default_value_t = 200)] lines: usize,
+        #[arg(long)] ansi: bool,
+        #[arg(long)] screen: bool,
+        #[arg(long)] node: Option<String>,
     },
     /// Wake a dormant block restored from VtStore checkpoint
-    Wake { block: String },
+    Wake { target: String, #[arg(long)] node: Option<String> },
     /// Kill a terminal block and its PTY shim
-    Kill { block: String },
-    /// List online hosts connected to a Relay server
-    Hosts,
-    /// Show current Kore environment, host, and server info
+    Kill { target: String, #[arg(long)] node: Option<String> },
+    /// Copy files to/from a remote host (:remote/path local/path or local/path :remote/path)
+    Cp { src: String, dst: String, #[arg(long)] node: Option<String> },
+    /// Manage real TCP port forwards on the target host
+    #[command(alias = "fwd")]
+    Forward { #[command(subcommand)] action: Option<ForwardAction> },
+    /// Broadcast an open-url event to connected browser/workbench clients
+    Open { url: String },
+    /// Stream live WS v2 `events_sub` JSON lines until Ctrl-C
+    Events,
+    /// Wait for a terminal block to exit and exit with its child exit code
+    Wait { target: String, #[arg(long)] timeout: Option<u64>, #[arg(long)] node: Option<String> },
+    /// Send a raw REST request to any daemon endpoint (e.g. `kore api GET /api/v2/roster`)
+    Api { method: String, path: String, #[arg(short = 'd', long)] data: Option<String> },
+    /// Manage ~/.config/kore/hosts.json and query cluster/relay hosts
+    Hosts { #[command(subcommand)] action: Option<HostsAction> },
+    /// Show resolved server, Kore environment variables, and target host info
     Whoami,
-    /// Manage agent skill installation and show the Kore CLI guide
-    Skill {
-        #[arg(default_value = "show")]
-        action: String,
+    /// Show, inspect, or install agent skill guides and SessionStart hooks
+    Skill { #[command(subcommand)] action: Option<SkillAction> },
+}
+
+#[derive(Subcommand)]
+enum ForwardAction {
+    /// List active TCP tunnels
+    List {
+        #[arg(long)]
+        node: Option<String>,
     },
+    /// Create a TCP tunnel (`127.0.0.1:<listen_port>` -> `<target_host:port>`)
+    Add {
+        listen_port: u16,
+        target: String,
+        #[arg(long)]
+        node: Option<String>,
+    },
+    /// Remove an active TCP tunnel by ID
+    Rm {
+        id: String,
+        #[arg(long)]
+        node: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum HostsAction {
+    /// List configured hosts and query connected cluster/relay hosts
+    List,
+    /// Add or update a host alias in ~/.config/kore/hosts.json
+    Add {
+        alias: String,
+        url: String,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        node_ip: Option<String>,
+        #[arg(long)]
+        default: bool,
+    },
+    /// Remove a host alias from ~/.config/kore/hosts.json
+    Rm { alias: String },
+    /// Mark a configured host alias as the default
+    Default { alias: String },
+}
+
+#[derive(Subcommand)]
+enum SkillAction {
+    /// Print the complete Kore v2 CLI skill guide
+    Show,
+    /// Check SKILL.md and SessionStart hook status across Claude, Codex, and Gemini
+    Status,
+    /// Atomically install SKILL.md and merge SessionStart hooks without clobbering user hooks
+    Install,
+    /// Internal SessionStart hook entrypoint (emits Kore context when KORE_BLOCK is set)
+    #[command(name = "hook-env", hide = true)]
+    HookEnv,
 }
 
 fn default_hostname() -> String {
@@ -121,9 +211,9 @@ fn default_hostname() -> String {
         .unwrap_or_else(|| "localhost".into())
 }
 
-fn load_or_create_token(explicit: &str, runtime_dir: &std::path::Path) -> Result<String> {
-    if !explicit.trim().is_empty() {
-        return Ok(explicit.trim().to_string());
+fn load_or_create_token(explicit: Option<&str>, runtime_dir: &std::path::Path) -> Result<String> {
+    if let Some(t) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(t.to_string());
     }
     std::fs::create_dir_all(runtime_dir)?;
     let tok_path = runtime_dir.join("token");
@@ -143,19 +233,51 @@ fn load_or_create_token(explicit: &str, runtime_dir: &std::path::Path) -> Result
     Ok(tok)
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
+fn init_tracing(is_server: bool) {
+    let default_level = if is_server { "info" } else { "warn" };
+    let builder = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_level)),
         )
-        .with_target(false)
-        .init();
+        .with_target(false);
+    if is_server {
+        builder.init();
+    } else {
+        builder.with_writer(std::io::stderr).init();
+    }
+}
 
-    let cli = Cli::parse();
+fn make_client(
+    server: Option<&str>,
+    token: Option<&str>,
+    node_override: Option<&str>,
+) -> Result<(KoreClient, ResolvedTarget)> {
+    let cfg = HostsConfig::load_default();
+    let resolved = resolve_target(server, token, node_override, &cfg);
+    let client = KoreClient::new(
+        resolved.server.clone(),
+        resolved.token.clone(),
+        resolved.node_ip.clone(),
+    )?;
+    Ok((client, resolved))
+}
 
-    match cli.cmd {
+#[tokio::main]
+async fn main() -> Result<()> {
+    let Cli {
+        server,
+        token,
+        json,
+        cmd,
+    } = Cli::parse();
+    let is_server = matches!(cmd, Command::Daemon { .. } | Command::Relay { .. });
+    init_tracing(is_server);
+
+    let srv = server.as_deref();
+    let tok = token.as_deref();
+
+    match cmd {
         Command::Daemon {
             bind,
             host_id,
@@ -170,17 +292,17 @@ async fn main() -> Result<()> {
                 let uid = unsafe { libc::geteuid() };
                 PathBuf::from(format!("/tmp/kore-v2-{uid}"))
             });
-            let token = load_or_create_token(&cli.token, &rdir)?;
+            let daemon_token = load_or_create_token(tok, &rdir)?;
             let hn = default_hostname();
-            let hid = host_id.unwrap_or_else(|| hn.clone());
+            let hid = host_id.unwrap_or(hn);
             let lbl = label.unwrap_or_else(|| hid.clone());
             println!("kore-daemon v{APP_VERSION} starting on http://{bind} (host={hid})");
-            println!("token: {token}");
+            println!("token: {daemon_token}");
             serve_daemon(DaemonConfig {
                 bind,
                 host_id: hid,
                 label: lbl,
-                token,
+                token: daemon_token,
                 runtime_dir: rdir,
                 relay_url: relay,
                 relay_token,
@@ -190,137 +312,132 @@ async fn main() -> Result<()> {
             .await
         }
         Command::Relay { bind } => {
-            let token = if cli.token.trim().is_empty() {
-                let t = generate_token();
-                println!("generated relay token: {t}");
-                t
-            } else {
-                cli.token.clone()
+            let relay_tok = match tok.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(t) => t.to_string(),
+                None => {
+                    let t = generate_token();
+                    println!("generated relay token: {t}");
+                    t
+                }
             };
             println!("kore-relay v{APP_VERSION} listening on http://{bind}");
-            serve_relay(bind, token).await
+            serve_relay(bind, relay_tok).await
         }
-        Command::New { name, cwd, command } => {
-            let c = KoreClient::new(cli.server, cli.token)?;
-            let cmd = if command.is_empty() { None } else { Some(command) };
-            let blk = c.create_block(name, cwd, cmd, None).await?;
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&blk)?);
-            } else {
-                println!("{}  {}  {}", blk.id, blk.name, blk.cwd);
+        Command::New { name, cwd, node, ephemeral, command } => {
+            let (c, _) = make_client(srv, tok, node.as_deref())?;
+            commands::cmd_new(&c, name, cwd, node.as_deref(), ephemeral, command, json).await
+        }
+        Command::Ls { node } => {
+            let (c, _) = make_client(srv, tok, node.as_deref())?;
+            commands::cmd_ls(&c, node.as_deref(), json).await
+        }
+        Command::Run { cwd, name, node, wait, ephemeral, command } => {
+            let (c, _) = make_client(srv, tok, node.as_deref())?;
+            let code = commands::cmd_run(&c, name, cwd, node.as_deref(), wait, ephemeral, command, json).await?;
+            if code != 0 {
+                std::process::exit(code);
             }
             Ok(())
         }
-        Command::Ls => {
-            let c = KoreClient::new(cli.server, cli.token)?;
-            let (host, blocks) = c.list_blocks().await?;
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"host": host, "blocks": blocks}))?);
-            } else {
-                println!("HOST {} ({}) — {} block(s)", host.label, host.version, blocks.len());
-                for b in blocks {
-                    let ag = b
-                        .agent
-                        .as_ref()
-                        .map(|a| format!("[{}:{:?}]", a.provider, a.activity))
-                        .unwrap_or_default();
-                    println!("  {:<18} {:<10} {:>3}x{:<3} {} {}", b.id, format!("{:?}", b.status), b.size.cols, b.size.rows, b.cwd, ag);
-                }
+        Command::Attach { target, relay_host, node } => {
+            let (c, _) = make_client(srv, tok, node.as_deref())?;
+            ws::attach(&c, &target, node.as_deref(), relay_host.as_deref()).await
+        }
+        Command::Send { target, text, enter, raw, node } => {
+            let (c, _) = make_client(srv, tok, node.as_deref())?;
+            commands::cmd_send(&c, &target, text, enter, raw, node.as_deref(), json).await
+        }
+        Command::SendKey { target, keys, node } => {
+            let (c, _) = make_client(srv, tok, node.as_deref())?;
+            commands::cmd_send_key(&c, &target, &keys, node.as_deref(), json).await
+        }
+        Command::Capture { target, lines, ansi, screen, node } => {
+            let (c, _) = make_client(srv, tok, node.as_deref())?;
+            commands::cmd_capture(&c, &target, lines, ansi, screen, node.as_deref(), json).await
+        }
+        Command::Wake { target, node } => {
+            let (c, _) = make_client(srv, tok, node.as_deref())?;
+            commands::cmd_wake(&c, &target, node.as_deref(), json).await
+        }
+        Command::Kill { target, node } => {
+            let (c, _) = make_client(srv, tok, node.as_deref())?;
+            commands::cmd_kill(&c, &target, node.as_deref(), json).await
+        }
+        Command::Cp { src, dst, node } => {
+            let (c, _) = make_client(srv, tok, node.as_deref())?;
+            net_cmds::cmd_cp(&c, &src, &dst, node.as_deref(), json).await
+        }
+        Command::Forward { action } => match action.unwrap_or(ForwardAction::List { node: None }) {
+            ForwardAction::List { node } => {
+                let (c, _) = make_client(srv, tok, node.as_deref())?;
+                net_cmds::cmd_forward_list(&c, node.as_deref(), json).await
+            }
+            ForwardAction::Add { listen_port, target, node } => {
+                let (c, _) = make_client(srv, tok, node.as_deref())?;
+                net_cmds::cmd_forward_add(&c, listen_port, &target, node.as_deref(), json).await
+            }
+            ForwardAction::Rm { id, node } => {
+                let (c, _) = make_client(srv, tok, node.as_deref())?;
+                net_cmds::cmd_forward_rm(&c, &id, node.as_deref(), json).await
+            }
+        },
+        Command::Open { url } => {
+            let (c, _) = make_client(srv, tok, None)?;
+            net_cmds::cmd_open(&c, &url, json).await
+        }
+        Command::Events => {
+            let (c, _) = make_client(srv, tok, None)?;
+            ws::stream_events(&c).await
+        }
+        Command::Wait { target, timeout, node } => {
+            let (c, _) = make_client(srv, tok, node.as_deref())?;
+            let code = ws::wait_block(&c, &target, node.as_deref(), timeout, false).await?;
+            if code != 0 {
+                std::process::exit(code);
             }
             Ok(())
         }
-        Command::Attach { block, relay_host } => {
-            let c = KoreClient::new(cli.server, cli.token)?;
-            c.attach(&block, relay_host.as_deref()).await
+        Command::Api { method, path, data } => {
+            let (c, _) = make_client(srv, tok, None)?;
+            net_cmds::cmd_api(&c, &method, &path, data.as_deref()).await
         }
-        Command::Send { block, text, enter } => {
-            let c = KoreClient::new(cli.server, cli.token)?;
-            c.send_input(&block, text, enter).await
-        }
-        Command::Capture {
-            block,
-            lines,
-            ansi,
-            screen,
-        } => {
-            let c = KoreClient::new(cli.server, cli.token)?;
-            let txt = c.capture(&block, lines, ansi, screen).await?;
-            print!("{txt}");
-            if !txt.ends_with('\n') {
-                println!();
+        Command::Hosts { action } => match action.unwrap_or(HostsAction::List) {
+            HostsAction::List => {
+                let cfg = HostsConfig::load_default();
+                let (c, _) = make_client(srv, tok, None)?;
+                net_cmds::cmd_hosts_list(&c, &cfg, json).await
             }
-            Ok(())
-        }
-        Command::Wake { block } => {
-            let c = KoreClient::new(cli.server, cli.token)?;
-            let blk = c.wake_block(&block).await?;
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&blk)?);
-            } else {
-                println!("woken {} (pid={:?})", blk.id, blk.pid);
+            HostsAction::Add { alias, url, token: host_tok, node_ip, default } => {
+                let mut cfg = HostsConfig::load_default();
+                net_cmds::cmd_hosts_add(&mut cfg, alias, url, host_tok, node_ip, default, json)
             }
-            Ok(())
-        }
-        Command::Kill { block } => {
-            let c = KoreClient::new(cli.server, cli.token)?;
-            c.kill_block(&block).await?;
-            if !cli.json {
-                println!("killed {block}");
+            HostsAction::Rm { alias } => {
+                let mut cfg = HostsConfig::load_default();
+                net_cmds::cmd_hosts_rm(&mut cfg, &alias, json)
             }
-            Ok(())
-        }
-        Command::Hosts => {
-            let c = KoreClient::new(cli.server.clone(), cli.token)?;
-            let v = c.relay_hosts(&cli.server).await?;
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&v)?);
-            } else if let Some(arr) = v["hosts"].as_array() {
-                for h in arr {
-                    println!(
-                        "  {:<20} label={:<16} clients={}",
-                        h["host_id"].as_str().unwrap_or(""),
-                        h["label"].as_str().unwrap_or(""),
-                        h["clients"].as_u64().unwrap_or(0)
-                    );
-                }
+            HostsAction::Default { alias } => {
+                let mut cfg = HostsConfig::load_default();
+                net_cmds::cmd_hosts_default(&mut cfg, &alias, json)
             }
-            Ok(())
-        }
+        },
         Command::Whoami => {
-            let env_block = std::env::var("KORE_BLOCK").ok();
-            let env_host = std::env::var("KORE_HOST").ok();
-            let c = KoreClient::new(cli.server.clone(), cli.token)?;
-            let host = c.host_info().await.ok();
-            let out = serde_json::json!({
-                "server": cli.server,
-                "kore_block": env_block,
-                "kore_host": env_host,
-                "host": host,
-            });
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&out)?);
-            } else {
-                println!("server: {}", cli.server);
-                if let Some(b) = env_block {
-                    println!("block:  {b}");
-                }
-                if let Some(h) = host {
-                    println!("host:   {} ({}, {} blocks)", h.label, h.version, h.blocks);
-                }
-            }
-            Ok(())
+            let (c, resolved) = make_client(srv, tok, None)?;
+            net_cmds::cmd_whoami(&c, &resolved, json).await
         }
-        Command::Skill { action } => match action.as_str() {
-            "show" => {
+        Command::Skill { action } => match action.unwrap_or(SkillAction::Show) {
+            SkillAction::Show => {
                 skill::show();
                 Ok(())
             }
-            "status" => {
-                skill::status();
+            SkillAction::Status => {
+                skill::status(json);
                 Ok(())
             }
-            "install" => skill::install(),
-            other => anyhow::bail!("unknown skill action '{other}' (expected show|status|install)"),
+            SkillAction::Install => skill::install(),
+            SkillAction::HookEnv => {
+                hooks::hook_env();
+                Ok(())
+            }
         },
     }
 }

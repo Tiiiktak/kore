@@ -1,16 +1,21 @@
 //! High-concurrency async host daemon for Kore v2 (`tokio` + `axum`).
 //!
-//! Serves local/LAN direct WebSocket v2 + full Workbench WebSocket v3 (`GHOSTSNP`) + REST APIs,
-//! multi-host cluster federation (`--peer` / `--join`), AND optional outbound `kore-relay` tunnels.
+//! Serves native `/api/v2/*` REST routes, ONE unified WS v2 multiplexer (`/ws`)
+//! with 4-tier priority outbox and native `KORESNP1` viewport-first snapshots,
+//! dual TCP + `0600` local UDS listeners, real TCP tunnels, real webhook notifications,
+//! multi-host cluster federation, and dynamically controllable outbound `kore-relay` tunnels.
 
+pub mod api;
 pub mod cluster;
 pub mod fs_api;
+pub mod notify;
 pub mod relay_client;
 pub mod server;
+pub mod share_store;
 pub mod state_store;
 pub mod sysinfo;
-pub mod web_api;
-pub mod web_ws;
-pub mod ws_mux;
+pub mod tunnels;
+pub mod uds;
+pub mod ws;
 
-pub use server::{serve, DaemonConfig, DaemonState};
+pub use server::{serve, spawn_uds_listener, DaemonConfig, DaemonState, IsLocalUds};

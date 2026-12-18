@@ -88,7 +88,7 @@ export function HostManagerModal({
   const pane = usePaneState()
   const [tab, setTab] = useState<HostManagerTab>(initialTab)
 
-  // Add-Host Wizard & /api/join state
+  // Add-Host Wizard & /api/v2/join state
   const [sshTarget, setSshTarget] = useState('')
   const [copiedId, setCopiedId] = useState('')
   const [joinInfo, setJoinInfo] = useState<JoinInfo | null>(null)
@@ -140,7 +140,7 @@ export function HostManagerModal({
   const loadJoinInfo = useCallback(async () => {
     setJoinErr('')
     try {
-      const d = await apiGet<JoinInfo>('/api/join')
+      const d = await apiGet<JoinInfo>('/api/v2/join')
       setJoinInfo(d)
     } catch (e) {
       setJoinErr((e as Error).message)
@@ -154,7 +154,7 @@ export function HostManagerModal({
     setUnmanagedList([])
     try {
       const d = await apiGet<{ ok: boolean; sessions: UnmanagedTmux[]; error?: string }>(
-        '/api/kore/unmanaged?node_ip=' + encodeURIComponent(ip),
+        '/api/v2/unmanaged?node_ip=' + encodeURIComponent(ip),
       )
       if (!d.ok) throw new Error(d.error || '读取失败')
       setUnmanagedList(d.sessions || [])
@@ -448,7 +448,7 @@ export function HostManagerModal({
                 </div>
               </section>
 
-              {/* Absorbed /api/join: Quick Join Command for New Client Nodes */}
+              {/* Absorbed /api/v2/join: Quick Join Command for New Client Nodes */}
               <section className="flex flex-col gap-2.5 rounded-[14px] border border-border/65 bg-foreground/[0.02] p-3.5">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">

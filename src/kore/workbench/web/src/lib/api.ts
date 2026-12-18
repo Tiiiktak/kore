@@ -1,12 +1,11 @@
-// The one read/write client against the kore board, ported from the old board's apiGet/kPost.
-// Auth: reads send Authorization: Bearer <token> (server also accepts ?token=), writes REQUIRE
-// the Bearer header (never ?token=). Token comes from the page URL ?token=, same as before.
+// Native Kore v2 REST client (/api/v2/*) per PROTOCOL_V2.md.
+// Auth: Bearer token via Authorization header (reads/downloads/WS also accept ?token=).
 
 import { withBase } from '@/lib/base'
+import type { AgentProfile } from '@/lib/agents'
 
 export const TOKEN = new URLSearchParams(location.search).get('token') || ''
 
-// Every board request is root-relative; withBase() keeps it under a reverse-proxy sub-path.
 const kfetch = (path: string, init?: RequestInit) => fetch(withBase(path), init)
 
 const authHeaders = (): Record<string, string> =>
@@ -19,88 +18,163 @@ export async function apiGet<T = unknown>(path: string): Promise<T> {
   return d as T
 }
 
-// The live tmux prefix (from the roster). Writes must name their target with a `confirm` that
-// equals `<verb>:<node_ip>:<full_name>`, and full_name prefixes the name iff not already
-// prefixed (koreops.full_name). Defaults to 'kore-'; set from the roster so it can't drift.
+async function v2Post<T = unknown>(path: string, body: unknown = {}): Promise<T> {
+  const r = await kfetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(body),
+  })
+  const d = await r.json().catch(() => ({ error: 'HTTP ' + r.status }))
+  if (!r.ok) throw new Error((d as any).refused || (d as any).error || 'HTTP ' + r.status)
+  return d as T
+}
+
 let korePrefix = 'kore-'
 export const setKorePrefix = (p?: string) => {
   if (p) korePrefix = p
 }
 const fullName = (name: string) => (!name ? '' : name.startsWith(korePrefix) ? name : korePrefix + name)
 
-// Writes: POST /api/kore/<verb> with a Bearer header and a `confirm` that names the target.
+// ---- Blocks (Terminals): /api/v2/blocks* -----------------------------------------------
+
+export const kBlockCreate = <T = Record<string, unknown>>(body: Record<string, unknown>) =>
+  v2Post<T>('/api/v2/blocks', body)
+
+export const kBlockKill = (nodeIp: string, name: string) =>
+  v2Post<{ ok: boolean; error?: string }>('/api/v2/blocks/kill', {
+    node_ip: nodeIp,
+    name,
+  })
+
+export const kBlockWake = (nodeIp: string, name: string) =>
+  v2Post<{ ok: boolean; error?: string }>('/api/v2/blocks/wake', {
+    node_ip: nodeIp,
+    name,
+  })
+
+export const kBlockPromote = (nodeIp: string, name: string) =>
+  v2Post<{ ok: boolean; node_ip?: string; name?: string; error?: string }>('/api/v2/blocks/promote', {
+    node_ip: nodeIp,
+    name,
+  })
+
+export const kPtyPromote = kBlockPromote
+
+export const kBlockInput = <T = { ok: boolean; error?: string }>(body: {
+  node_ip?: string
+  name: string
+  data?: string
+  text?: string
+  data_b64?: string
+  hex?: string
+  enter?: boolean
+  window?: number
+  pane?: number
+}) => v2Post<T>('/api/v2/blocks/input', body)
+
+export const kBlockResize = <
+  T = { ok: boolean; cols?: number; rows?: number; size?: { cols: number; rows: number }; error?: string },
+>(body: {
+  node_ip?: string
+  name: string
+  cols: number
+  rows: number
+  pixel_w?: number
+  pixel_h?: number
+  auto?: boolean
+  window?: number
+  pane?: number
+}) => v2Post<T>('/api/v2/blocks/resize', body)
+
+export const kBlockCapture = (params: {
+  node_ip?: string
+  name: string
+  lines?: number
+  ansi?: boolean
+  screen?: boolean
+}) => {
+  const qs = new URLSearchParams()
+  if (params.node_ip) qs.set('node_ip', params.node_ip)
+  qs.set('name', params.name)
+  if (typeof params.lines === 'number') qs.set('lines', String(params.lines))
+  if (params.ansi) qs.set('ansi', '1')
+  if (params.screen) qs.set('screen', '1')
+  return apiGet<{
+    ok: boolean
+    output?: string
+    text?: string
+    lines?: number
+    cols?: number
+    rows?: number
+    cursor_x?: number
+    cursor_y?: number
+    error?: string
+  }>('/api/v2/blocks/capture?' + qs.toString())
+}
+
+const V2_VERB_ROUTES: Record<string, string> = {
+  start: '/api/v2/blocks',
+  stop: '/api/v2/blocks/kill',
+  kill: '/api/v2/blocks/kill',
+  wake: '/api/v2/blocks/wake',
+  promote: '/api/v2/blocks/promote',
+  input: '/api/v2/blocks/input',
+  resize: '/api/v2/blocks/resize',
+}
+
 export async function kPost<T = unknown>(
   verb: string,
   body: Record<string, unknown>,
 ): Promise<T> {
-  const confirm =
-    typeof body.node_ip === 'string' && typeof body.name === 'string'
-      ? `${verb}:${body.node_ip}:${fullName(body.name)}`
-      : undefined
-  const r = await kfetch('/api/kore/' + verb, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify(confirm !== undefined ? { ...body, confirm } : body),
-  })
-  const d = await r.json().catch(() => ({ error: 'HTTP ' + r.status }))
-  if (!r.ok) throw new Error((d as any).refused || (d as any).error || 'HTTP ' + r.status)
-  return d as T
+  const path = V2_VERB_ROUTES[verb] || '/api/v2/' + verb
+  return v2Post<T>(path, body)
 }
 
-// Promote an ephemeral native-pty scratch terminal into a persistent sidebar session.
-export async function kPtyPromote(
-  nodeIp: string,
-  name: string,
-): Promise<{ ok: boolean; node_ip: string; name: string }> {
-  const confirm = `pty-promote:${nodeIp}:${fullName(name)}`
-  const r = await kfetch('/api/kore/pty/promote', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify({ node_ip: nodeIp, name, confirm }),
-  })
-  const d = await r.json().catch(() => ({ error: 'HTTP ' + r.status }))
-  if (!r.ok) throw new Error((d as any).refused || (d as any).error || 'HTTP ' + r.status)
-  return d as { ok: boolean; node_ip: string; name: string }
-}
+// ---- Filesystem: /api/v2/fs/* ----------------------------------------------------------
 
-// ---- file-browser writes (Phase 2) -----------------------------------------------------
-// A separate door from kPost: the target is a PATH, not a tmux session, so the server keys
-// `confirm` and the audit by path. `op` is the URL route (upload is the chunked `put`).
 export type FsWriteOp = 'mkdir' | 'rename' | 'delete' | 'upload'
 
 export async function kFsWrite<T = unknown>(
   op: FsWriteOp,
   body: { node_ip: string; path: string } & Record<string, unknown>,
 ): Promise<T> {
-  const confirm = `fs-${op}:${body.node_ip}:${body.path}`
-  const r = await kfetch('/api/kore/fs/' + op, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify({ ...body, confirm }),
-  })
-  const d = await r.json().catch(() => ({ error: 'HTTP ' + r.status }))
-  if (!r.ok) throw new Error((d as any).refused || (d as any).error || 'HTTP ' + r.status)
-  return d as T
+  if (op === 'upload') {
+    const dataB64 =
+      typeof body.data_b64 === 'string'
+        ? body.data_b64
+        : typeof body.data === 'string'
+          ? body.data
+          : ''
+    const payload: Record<string, unknown> = {
+      node_ip: body.node_ip,
+      path: body.path,
+      data_b64: dataB64,
+      ...(typeof body.offset === 'number' ? { offset: body.offset } : {}),
+      ...(typeof body.append === 'boolean' ? { append: body.append } : {}),
+    }
+    return v2Post<T>('/api/v2/fs/upload', payload)
+  }
+  return v2Post<T>('/api/v2/fs/' + op, body)
 }
 
-// ---- file-browser reads (directory navigation) ----------------------------------------
-// Shared read helpers over the node's fs endpoints (path policy enforced node-side after
-// realpath): roots = $HOME + each session's live cwd; list returns a dir's entries.
 export interface FsEntry {
   name: string
   kind: 'dir' | 'file' | 'link' | 'other'
+  size?: number
+  mtime?: number
+  target?: string
+  broken?: boolean
 }
 export interface FsRoot {
   label: string
   path: string
 }
-// cwdPick=true widens the browsable roots to the node's cwd_roots (the range a new session's
-// cwd may use), for the new-session directory picker. The file manager omits it, keeping its
-// tighter sandbox (session cwds + $HOME).
+
 export const kFsRoots = (nodeIp: string, cwdPick = false) =>
   apiGet<{ ok: boolean; roots?: FsRoot[]; error?: string }>(
-    '/api/kore/fs/roots?node_ip=' + encodeURIComponent(nodeIp) + (cwdPick ? '&cwd=1' : ''),
+    '/api/v2/fs/roots?node_ip=' + encodeURIComponent(nodeIp) + (cwdPick ? '&cwd=1' : ''),
   )
+
 export interface FsSearchItem {
   path: string
   rel: string
@@ -110,7 +184,7 @@ export interface FsSearchItem {
 
 export const kFsSearch = (nodeIp: string, root: string, query: string, limit = 30) =>
   apiGet<{ ok: boolean; items?: FsSearchItem[]; error?: string }>(
-    '/api/kore/fs/search?node_ip=' +
+    '/api/v2/fs/search?node_ip=' +
       encodeURIComponent(nodeIp) +
       '&root=' +
       encodeURIComponent(root) +
@@ -122,12 +196,17 @@ export const kFsSearch = (nodeIp: string, root: string, query: string, limit = 3
 
 export const kFsList = (nodeIp: string, path: string, hidden = false, cwdPick = false) =>
   apiGet<{ ok: boolean; entries?: FsEntry[]; error?: string }>(
-    '/api/kore/fs/list?node_ip=' +
+    '/api/v2/fs/list?node_ip=' +
       encodeURIComponent(nodeIp) +
       '&path=' +
       encodeURIComponent(path) +
       (hidden ? '&hidden=1' : '') +
       (cwdPick ? '&cwd=1' : ''),
+  )
+
+export const kFsRead = (nodeIp: string, path: string) =>
+  apiGet<{ ok: boolean; path?: string; content?: string; size?: number; truncated?: boolean; error?: string }>(
+    '/api/v2/fs/read?node_ip=' + encodeURIComponent(nodeIp) + '&path=' + encodeURIComponent(path),
   )
 
 export interface ReadBResp {
@@ -140,7 +219,6 @@ export interface ReadBResp {
   error?: string
 }
 
-// One byte range of a file as base64. The caller loops on offset to pull any size.
 export async function kFsReadB(
   nodeIp: string,
   path: string,
@@ -156,10 +234,11 @@ export async function kFsReadB(
     offset +
     '&len=' +
     len
-  return apiGet<ReadBResp>('/api/kore/fs/readb?' + qs)
+  return apiGet<ReadBResp>('/api/v2/fs/readb?' + qs)
 }
 
-// ---- version + node lifecycle (production ops) -----------------------------------------
+// ---- Cluster, Peers, Version, Sysinfo --------------------------------------------------
+
 export interface LatestResp {
   ok: boolean
   current: string
@@ -169,31 +248,30 @@ export interface LatestResp {
   error?: string
 }
 
-// Installed build vs. newest release on the remote. `force` re-checks past the server cache.
 export const kLatest = (force = false): Promise<LatestResp> =>
-  apiGet<LatestResp>('/api/kore/latest' + (force ? '?force=1' : ''))
+  apiGet<LatestResp>('/api/v2/latest' + (force ? '?force=1' : ''))
 
-// A node lifecycle action. target 'server' acts on this board (confirm `server-<action>`);
-// target 'node' acts on a client (confirm `node-<action>:<node_ip>`, node_ip required). The
-// command is built server-side; we only name the target. May return 'dispatched' as the agent
-// is replaced mid-call — the caller then polls the roster for the node to come back.
+export const kJoin = <T = Record<string, unknown>>() => apiGet<T>('/api/v2/join')
+
+export const kPeersList = <T = { ok: boolean; peers: Array<Record<string, unknown>> }>() =>
+  apiGet<T>('/api/v2/peers')
+
+export const kPeerAction = (body: {
+  action: 'add' | 'remove'
+  url: string
+  node_ip?: string
+  label?: string
+  token?: string
+}) => v2Post<{ ok: boolean; error?: string }>('/api/v2/peers', body)
+
 export async function kNode<T = unknown>(
   target: 'server' | 'node',
   action: 'restart' | 'upgrade',
   opts: { node_ip?: string; version?: string } = {},
 ): Promise<T> {
-  const confirm = target === 'server' ? `server-${action}` : `node-${action}:${opts.node_ip ?? ''}`
-  const r = await kfetch(`/api/kore/${target}/${action}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify({ ...opts, confirm }),
-  })
-  const d = await r.json().catch(() => ({ error: 'HTTP ' + r.status }))
-  if (!r.ok) throw new Error((d as any).refused || (d as any).error || 'HTTP ' + r.status)
-  return d as T
+  return v2Post<T>(`/api/v2/${target}/${action}`, opts)
 }
 
-// ---- per-node system metrics (overview monitoring) -------------------------------------
 export interface GpuMetric {
   util: number
   mem_used: number
@@ -218,10 +296,9 @@ export interface SysinfoResp {
 }
 
 export const kSysinfo = (force = false): Promise<SysinfoResp> =>
-  apiGet<SysinfoResp>('/api/kore/sysinfo' + (force ? '?force=1' : ''))
+  apiGet<SysinfoResp>('/api/v2/sysinfo' + (force ? '?force=1' : ''))
 
-// ---- platform config (the upgrade proxy + Agent profiles + notifications + remote) -----
-import type { AgentProfile } from '@/lib/agents'
+// ---- Platform Config, Notifications, Remote Relay --------------------------------------
 
 export type NotificationChannelKind =
   | 'infoflow'
@@ -276,6 +353,8 @@ export interface RemoteAccessConfig {
   ssh_identity_file: string
   ssh_public_url: string
   auto_start: boolean
+  relay_url?: string
+  relay_token?: string
 }
 
 export interface RemoteStatusResp {
@@ -292,6 +371,11 @@ export interface RemoteStatusResp {
   logs: string[]
   tools: { ssh: boolean; cloudflared: boolean; tailscale: boolean; frpc: boolean }
   config: RemoteAccessConfig
+  running?: boolean
+  connected?: boolean
+  relay_url?: string
+  host_id?: string
+  label?: string
 }
 
 export interface RemotePairResp {
@@ -307,107 +391,77 @@ export interface RemotePairResp {
 export interface KoreConfig {
   upgrade_proxy: string
   no_proxy: string
-  sysinfo_gpu: string // "1" = overview metrics also query nvidia-smi
+  sysinfo_gpu: string
   agent_profiles?: AgentProfile[]
   notifications?: NotificationConfig
   remote_access?: RemoteAccessConfig
 }
 
 export const kConfigGet = (): Promise<{ ok: boolean; config: KoreConfig }> =>
-  apiGet('/api/kore/config')
+  apiGet('/api/v2/config')
 
 export async function kConfigSet(updates: Partial<KoreConfig>): Promise<KoreConfig> {
-  const r = await kfetch('/api/kore/config', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify(updates),
-  })
-  const d = await r.json().catch(() => ({ error: 'HTTP ' + r.status }))
-  if (!r.ok) throw new Error((d as any).refused || (d as any).error || 'HTTP ' + r.status)
-  return (d as any).config as KoreConfig
+  const d = await v2Post<{ ok: boolean; config?: KoreConfig }>('/api/v2/config', updates)
+  return (d.config ?? (d as unknown as KoreConfig))
 }
 
 export const kNotifyHistory = (): Promise<{
   ok: boolean
   history: NotificationReceipt[]
+  enabled?: boolean
   config: NotificationConfig
-}> => apiGet('/api/kore/notify/history')
+}> => apiGet('/api/v2/notify/history')
 
 export async function kNotifyTest(opts: {
   channel_id?: string
+  title?: string
+  body?: string
   config?: NotificationConfig
 } = {}): Promise<{ ok: boolean; results: NotificationReceipt[]; history: NotificationReceipt[]; error?: string }> {
-  const r = await kfetch('/api/kore/notify/test', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify(opts),
-  })
-  const d = await r.json().catch(() => ({ error: 'HTTP ' + r.status }))
-  if (!r.ok) throw new Error((d as any).refused || (d as any).error || 'HTTP ' + r.status)
-  return d as { ok: boolean; results: NotificationReceipt[]; history: NotificationReceipt[]; error?: string }
+  return v2Post('/api/v2/notify/test', opts)
 }
 
-export const kRemoteStatus = (): Promise<RemoteStatusResp> => apiGet('/api/kore/remote/status')
-
-async function remotePost<T>(path: string, body: unknown = {}): Promise<T> {
-  const r = await kfetch(path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify(body),
-  })
-  const d = await r.json().catch(() => ({ error: 'HTTP ' + r.status }))
-  if (!r.ok) throw new Error((d as any).refused || (d as any).error || 'HTTP ' + r.status)
-  return d as T
-}
+export const kRemoteStatus = (): Promise<RemoteStatusResp> => apiGet('/api/v2/remote/status')
 
 export const kRemoteConfig = (cfg: Partial<RemoteAccessConfig>) =>
-  remotePost<RemoteStatusResp>('/api/kore/remote/config', cfg)
+  v2Post<RemoteStatusResp>('/api/v2/remote/config', cfg)
 
 export const kRemoteStart = (cfg?: Partial<RemoteAccessConfig>) =>
-  remotePost<RemoteStatusResp>('/api/kore/remote/start', cfg ?? {})
+  v2Post<RemoteStatusResp>('/api/v2/remote/start', cfg ?? {})
 
-export const kRemoteStop = () => remotePost<RemoteStatusResp>('/api/kore/remote/stop', {})
+export const kRemoteStop = () => v2Post<RemoteStatusResp>('/api/v2/remote/stop', {})
 
 export const kRemotePair = (ttl_s = 300) =>
-  remotePost<RemotePairResp>('/api/kore/remote/pair', { ttl_s })
+  v2Post<RemotePairResp>('/api/v2/remote/pair', { ttl_s })
 
-// Token appended for transports that cannot set a header (EventSource / WebSocket).
+// Token appended for transports that cannot set a header (WebSocket / download / img).
 export const withToken = (path: string): string =>
   TOKEN ? path + (path.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(TOKEN) : path
 
-// Update custom or generated session title — POST /api/kore/session/title.
+// ---- Labels & Session Title: POST /api/v2/labels ---------------------------------------
+
+export async function setLabel(
+  kind: 'node' | 'session',
+  key: string,
+  name: string,
+  icon = '',
+): Promise<void> {
+  await v2Post<{ ok?: boolean }>('/api/v2/labels', { kind, key, name, icon })
+}
+
 export async function kUpdateSessionTitle(
   nodeIp: string,
   name: string,
   title: string,
-  source: 'user' | 'llm' = 'user',
+  _source: 'user' | 'llm' = 'user',
 ): Promise<{ ok: boolean; node_ip?: string; name?: string; title?: string; title_source?: string }> {
   const targetName = fullName(name)
-  const confirm = `session-title:${nodeIp}:${targetName}`
-  const r = await kfetch('/api/kore/session/title', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify({ node_ip: nodeIp, name: targetName, title, source, confirm }),
-  })
-  const d = await r.json().catch(() => ({ error: 'HTTP ' + r.status }))
-  if (!r.ok) throw new Error((d as any).refused || (d as any).error || 'HTTP ' + r.status)
-  return d as { ok: boolean; node_ip?: string; name?: string; title?: string; title_source?: string }
+  await setLabel('session', `${nodeIp}/${targetName}`, title)
+  return { ok: true, node_ip: nodeIp, name: targetName, title }
 }
 
-// Display label (rename) for a node or session — POST /api/labels. Empty name clears it.
-export async function setLabel(kind: 'node' | 'session', key: string, name: string): Promise<void> {
-  const r = await kfetch('/api/labels', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify({ kind, key, name, icon: '' }),
-  })
-  if (!r.ok) {
-    const d = await r.json().catch(() => ({}))
-    throw new Error((d as any).error || 'HTTP ' + r.status)
-  }
-}
+// ---- Share Links: /api/v2/shares* ------------------------------------------------------
 
-// ---- share links (owner side: board token) ---------------------------------------------
 export type ShareScope = 'read' | 'chat'
 export type ShareMode = 'both' | 'chat' | 'terminal'
 export type ShareView = 'chat' | 'terminal'
@@ -421,22 +475,11 @@ export interface Share {
   label: string
   created_at: number
   expires_at: number
-  token?: string // only in the create response, shown once
+  token?: string
 }
 
 export const kSharesList = (nodeIp: string, name: string): Promise<{ ok: boolean; shares: Share[] }> =>
-  apiGet(`/api/kore/shares?node_ip=${encodeURIComponent(nodeIp)}&name=${encodeURIComponent(name)}`)
-
-async function sharePost<T>(path: string, body: unknown): Promise<T> {
-  const r = await kfetch(path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify(body),
-  })
-  const d = await r.json().catch(() => ({ error: 'HTTP ' + r.status }))
-  if (!r.ok) throw new Error((d as any).refused || (d as any).error || 'HTTP ' + r.status)
-  return d as T
-}
+  apiGet(`/api/v2/shares?node_ip=${encodeURIComponent(nodeIp)}&name=${encodeURIComponent(name)}`)
 
 export const kShareCreate = (b: {
   node_ip: string
@@ -446,11 +489,11 @@ export const kShareCreate = (b: {
   label?: string
   mode?: ShareMode
   default_view?: ShareView
-}) => sharePost<{ ok: boolean; share: Share }>('/api/kore/shares', b).then((d) => d.share)
+}) => v2Post<{ ok: boolean; share: Share }>('/api/v2/shares', b).then((d) => d.share)
 
-export const kShareRevoke = (id: string) => sharePost<{ ok: boolean }>('/api/kore/shares/revoke', { id })
+export const kShareRevoke = (id: string) => v2Post<{ ok: boolean }>('/api/v2/shares/revoke', { id })
 
-// ---- REX Parity v3 REST endpoints (§5 of docs/rex-wire-contract.md) --------------------
+// ---- State, Tunnels, Ports, Activity, Undo, Broadcast, Audio ---------------------------
 
 export type ActivityState = 'blocked' | 'error' | 'done' | 'working' | 'idle'
 export type ActivityBlockedKind = 'permission' | 'question' | 'auth'
@@ -486,21 +529,56 @@ export interface UndoableEntry {
 export interface PortInfo {
   port: number
   host: string
+  bind?: string
   process: string
   pid?: number
 }
 
 export interface TunnelRecord {
+  id?: string
   tunnel_id: string
   node_ip: string
   direction: 'L' | 'R'
   bind_host: string
   bind_port: number
+  listen_port?: number
   target_host: string
   target_port: number
   state: 'active' | 'away' | 'orphaned' | 'stopped'
+  active?: boolean
+  bytes_tx?: number
+  bytes_rx?: number
   created_at: number
   ephemeral_oauth?: boolean
+}
+
+function normalizeTunnel(raw: Record<string, unknown>): TunnelRecord {
+  const id = String(raw.id ?? raw.tunnel_id ?? '')
+  const listenPort = Number(raw.listen_port ?? raw.bind_port ?? 0)
+  const active = typeof raw.active === 'boolean' ? raw.active : raw.state === 'active'
+  const state =
+    typeof raw.state === 'string' && raw.state
+      ? (raw.state as TunnelRecord['state'])
+      : active
+        ? 'active'
+        : 'stopped'
+  return {
+    id,
+    tunnel_id: id,
+    node_ip: String(raw.node_ip ?? ''),
+    direction: raw.direction === 'R' ? 'R' : 'L',
+    bind_host: String(raw.bind_host ?? '127.0.0.1'),
+    bind_port: listenPort,
+    listen_port: listenPort,
+    target_host: String(raw.target_host ?? '127.0.0.1'),
+    target_port: Number(raw.target_port ?? 0),
+    state,
+    active,
+    bytes_tx: typeof raw.bytes_tx === 'number' ? raw.bytes_tx : undefined,
+    bytes_rx: typeof raw.bytes_rx === 'number' ? raw.bytes_rx : undefined,
+    created_at: Number(raw.created_at ?? 0),
+    ephemeral_oauth: raw.ephemeral_oauth === true ? true : undefined,
+  }
 }
 
 export interface UiPromptOption {
@@ -513,6 +591,7 @@ export interface UiPromptFrame {
   prompt_id: string
   mode: 'input' | 'pick' | 'confirm'
   title: string
+  message?: string
   placeholder?: string
   options?: UiPromptOption[]
   default_value?: string
@@ -537,20 +616,9 @@ export interface LayoutSyncPayload {
   pausedHosts?: string[]
 }
 
-async function rexPost<T>(path: string, body: unknown = {}): Promise<T> {
-  const r = await kfetch(path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify(body),
-  })
-  const d = await r.json().catch(() => ({ error: 'HTTP ' + r.status }))
-  if (!r.ok) throw new Error((d as any).refused || (d as any).error || 'HTTP ' + r.status)
-  return d as T
-}
-
 export const kLayoutGet = (profile = 'default') =>
   apiGet<{ ok: boolean; revision: number; payload: LayoutSyncPayload | null }>(
-    `/api/kore/layout?profile=${encodeURIComponent(profile)}`,
+    `/api/v2/layout?profile=${encodeURIComponent(profile)}`,
   )
 
 export const kLayoutSave = (
@@ -559,59 +627,94 @@ export const kLayoutSave = (
   profile = 'default',
   clientId?: string,
 ) =>
-  rexPost<{ ok: boolean; revision: number }>('/api/kore/layout', {
+  v2Post<{ ok: boolean; revision: number }>('/api/v2/layout', {
     profile,
     revision,
     payload,
     ...(clientId ? { client_id: clientId } : {}),
   })
 
-export const kPortsList = (nodeIp?: string) =>
-  apiGet<{ ok: boolean; node_ip?: string; ports?: PortInfo[]; error?: string }>(
-    '/api/kore/ports' + (nodeIp ? `?node_ip=${encodeURIComponent(nodeIp)}` : ''),
+export const kPortsList = async (nodeIp?: string) => {
+  const res = await apiGet<{
+    ok: boolean
+    node_ip?: string
+    ports?: Array<{ port: number; bind?: string; host?: string; pid?: number; process: string }>
+    error?: string
+  }>('/api/v2/ports' + (nodeIp ? `?node_ip=${encodeURIComponent(nodeIp)}` : ''))
+  return {
+    ...res,
+    ports: Array.isArray(res.ports)
+      ? res.ports.map((p) => ({
+          port: p.port,
+          host: p.host || p.bind || '127.0.0.1',
+          bind: p.bind,
+          process: p.process || '',
+          pid: p.pid,
+        }))
+      : [],
+  }
+}
+
+export const kTunnelsList = async () => {
+  const res = await apiGet<{ ok: boolean; tunnels?: Array<Record<string, unknown>>; error?: string }>(
+    '/api/v2/tunnels',
   )
+  return {
+    ...res,
+    tunnels: Array.isArray(res.tunnels) ? res.tunnels.map(normalizeTunnel) : [],
+  }
+}
 
-export const kTunnelsList = () =>
-  apiGet<{ ok: boolean; tunnels?: TunnelRecord[]; error?: string }>('/api/kore/tunnels')
-
-export const kTunnelCreate = (spec: {
+export const kTunnelCreate = async (spec: {
   node_ip: string
-  direction: 'L' | 'R'
-  bind_port: number
+  direction?: 'L' | 'R'
+  bind_port?: number
+  listen_port?: number
   target_host: string
   target_port: number
-}) =>
-  rexPost<{ ok: boolean; tunnel?: TunnelRecord; error?: string }>('/api/kore/tunnels', {
-    action: 'create',
-    ...spec,
-  })
+}) => {
+  const res = await v2Post<{ ok: boolean; tunnel?: Record<string, unknown>; error?: string }>(
+    '/api/v2/tunnels',
+    {
+      action: 'create',
+      node_ip: spec.node_ip,
+      listen_port: spec.listen_port ?? spec.bind_port ?? 0,
+      target_host: spec.target_host,
+      target_port: spec.target_port,
+      ...(spec.direction ? { direction: spec.direction } : {}),
+    },
+  )
+  return {
+    ...res,
+    tunnel: res.tunnel ? normalizeTunnel(res.tunnel) : undefined,
+  }
+}
 
 export const kTunnelClose = (tunnelId: string) =>
-  rexPost<{ ok: boolean; error?: string }>('/api/kore/tunnels', {
-    action: 'close',
-    tunnel_id: tunnelId,
+  v2Post<{ ok: boolean; error?: string }>('/api/v2/tunnels', {
+    action: 'delete',
+    id: tunnelId,
   })
 
 export const kUndoCloseList = () =>
-  apiGet<{ ok: boolean; entries?: UndoableEntry[] }>('/api/kore/undo-close')
+  apiGet<{ ok: boolean; entries?: UndoableEntry[]; items?: UndoableEntry[] }>('/api/v2/undo-close')
 
 export const kUndoCloseSoftClose = (nodeIp: string, name: string, undoableForSecs = 60) =>
-  rexPost<{ ok: boolean; entry?: UndoableEntry; error?: string }>('/api/kore/undo-close', {
+  v2Post<{ ok: boolean; entry?: UndoableEntry; error?: string }>('/api/v2/undo-close', {
     action: 'close',
     node_ip: nodeIp,
     name: fullName(name),
     undoable_for_secs: undoableForSecs,
-    confirm: `undo-close:${nodeIp}:${fullName(name)}`,
   })
 
 export const kUndoCloseRestore = (undoId: string) =>
-  rexPost<{ ok: boolean; session?: Record<string, unknown>; error?: string }>(
-    '/api/kore/undo-close',
-    { action: 'restore', undo_id: undoId },
-  )
+  v2Post<{ ok: boolean; session?: Record<string, unknown>; error?: string }>('/api/v2/undo-close', {
+    action: 'restore',
+    undo_id: undoId,
+  })
 
 export const kActivityList = () =>
-  apiGet<{ ok: boolean; records?: ActivityRecord[] }>('/api/kore/activity')
+  apiGet<{ ok: boolean; records?: ActivityRecord[] }>('/api/v2/activity')
 
 export const kActivityAction = (
   action: 'ack' | 'clear' | 'mute' | 'unmute' | 'mark_unread',
@@ -619,7 +722,7 @@ export const kActivityAction = (
   extra?: string | { id?: string; muted?: boolean; unread?: boolean },
 ) => {
   const fields = typeof extra === 'string' ? (extra ? { id: extra } : {}) : (extra ?? {})
-  return rexPost<{ ok: boolean }>('/api/kore/activity', {
+  return v2Post<{ ok: boolean }>('/api/v2/activity', {
     action,
     session_key: sessionKey,
     ...fields,
@@ -627,33 +730,34 @@ export const kActivityAction = (
 }
 
 export const kUiPromptReply = (promptId: string, value: string, cancelled = false) =>
-  rexPost<{ ok: boolean }>('/api/kore/ui-prompt', {
+  v2Post<{ ok: boolean }>('/api/v2/ui-prompt', {
     action: 'reply',
+    id: promptId,
     prompt_id: promptId,
     value,
     cancelled,
   })
 
 export const kOpenUrl = (nodeIp: string, session: string, url: string) =>
-  rexPost<{ ok: boolean; tunnel_id?: string; open_url?: string }>('/api/kore/open-url', {
+  v2Post<{ ok: boolean; tunnel_id?: string; open_url?: string }>('/api/v2/open-url', {
     node_ip: nodeIp,
     session,
     url,
   })
 
 export const kAudioGet = () =>
-  apiGet<{ ok: boolean; enabled: boolean; codec?: string }>('/api/kore/audio')
+  apiGet<{ ok: boolean; enabled: boolean; codec?: string }>('/api/v2/audio')
 
 export const kAudioSet = (enabled: boolean, codec = 'pcm16k_mono') =>
-  rexPost<{ ok: boolean; enabled: boolean; codec?: string }>('/api/kore/audio', {
+  v2Post<{ ok: boolean; enabled: boolean; codec?: string }>('/api/v2/audio', {
     enabled,
     codec,
   })
 
 export const kHostPause = (nodeIp: string, action: 'suspend' | 'resume') =>
-  rexPost<{ ok: boolean; node_ip?: string; suspended?: boolean; error?: string }>(
-    '/api/kore/host/pause',
-    { node_ip: nodeIp, action },
+  v2Post<{ ok: boolean; node_ip?: string; paused?: boolean; suspended?: boolean; error?: string }>(
+    '/api/v2/host/pause',
+    { node_ip: nodeIp, paused: action === 'suspend' },
   )
 
 /** Validate that a URL uses strictly http: or https: scheme (rejects javascript:, data:, file:). */
@@ -673,7 +777,8 @@ export function safeHttpUrl(raw: string | null | undefined): string | null {
 export const kApiHelp = () =>
   apiGet<{
     ok: boolean
-    protocol_version: number
-    version: string
+    protocol_version?: number
+    version?: string
+    runtime?: string
     endpoints?: Array<{ method: string; path: string; summary: string }>
-  }>('/api/help')
+  }>('/api/v2/capabilities')

@@ -32,7 +32,7 @@ impl PeerEntry {
         self.static_peer || now.saturating_sub(self.last_seen) <= 45
     }
 
-    pub fn ws_v3_url(&self) -> String {
+    pub fn ws_v2_url(&self) -> String {
         let base = self.base_url.trim_end_matches('/');
         let ws_base = if let Some(rest) = base.strip_prefix("https://") {
             format!("wss://{rest}")
@@ -41,7 +41,7 @@ impl PeerEntry {
         } else {
             format!("ws://{base}")
         };
-        format!("{ws_base}/ws?token={}&proto=3", pct_encode_q(&self.token))
+        format!("{ws_base}/ws?token={}", pct_encode_q(&self.token))
     }
 }
 
@@ -275,7 +275,7 @@ pub fn spawn_hub_join_task(
             .timeout(Duration::from_secs(5))
             .build()
             .expect("join reqwest client");
-        let url = format!("{}/api/kore/peers/register", hub_url.trim_end_matches('/'));
+        let url = format!("{}/api/v2/peers/register", hub_url.trim_end_matches('/'));
         let self_base = format!("http://{self_ip}:{bind_port}");
         let mut tick = tokio::time::interval(Duration::from_secs(10));
         loop {

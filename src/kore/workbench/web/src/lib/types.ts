@@ -1,4 +1,4 @@
-// Shapes returned by the kore board backend (/api/kore/roster etc.).
+// Shapes returned by the kore v2 daemon backend (/api/v2/roster etc.).
 
 export type SessionState = 'busy' | 'waiting' | 'idle' | 'tmux_only' | 'dead' | 'dormant' | string
 export type Provider = 'claude' | 'agy' | 'codex' | 'acp' | 'shell'

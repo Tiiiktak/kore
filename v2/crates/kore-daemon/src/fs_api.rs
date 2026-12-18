@@ -325,7 +325,7 @@ pub struct ReadTextOut {
     pub mtime: u64,
 }
 
-/// Safe text/code/Markdown file reader for `FilesView` (`GET /api/kore/fs/read`).
+/// Safe text/code/Markdown file reader for `FilesView` (`GET /api/v2/fs/read`).
 pub fn read_text_file(path: &Path, tail_lines: Option<usize>) -> Result<ReadTextOut> {
     let meta = fs::metadata(path)?;
     if !meta.is_file() {

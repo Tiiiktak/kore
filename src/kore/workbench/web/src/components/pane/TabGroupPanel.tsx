@@ -32,7 +32,7 @@ import { paneStore, tabTitle, usePaneState } from '@/lib/pane/store'
 import { PANE_COMPACT_GAP, PANE_GAP, PANE_MIN_H, PANE_MIN_W, PANE_TABLET_MIN_W, type GroupRect } from '@/lib/pane/tree'
 import type { DropZone, PaneTab, TabGroup } from '@/lib/pane/types'
 import { useRosterCtx } from '@/lib/roster-context'
-import { kPost } from '@/lib/api'
+import { kBlockWake } from '@/lib/api'
 import { effectiveState, useSeenVersion } from '@/lib/seen'
 import { openProjectFiles } from '@/lib/session-actions'
 import { onThemeIdChange } from '@/lib/term/settings'
@@ -483,10 +483,7 @@ function RetainedTabBody({
 
           const handleWake = session
             ? async () => {
-                await kPost('wake', {
-                  node_ip: session.node_ip,
-                  name: session.name,
-                })
+                await kBlockWake(session.node_ip, session.name)
                 refresh()
               }
             : undefined
