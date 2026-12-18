@@ -7,6 +7,7 @@
 pub mod blocks;
 pub mod cluster;
 pub mod fs;
+pub mod layout;
 pub mod net;
 pub mod roster;
 pub mod state;
@@ -78,6 +79,7 @@ pub fn v2_routes() -> Router<DaemonState> {
     Router::new()
         .merge(cluster::routes())
         .merge(blocks::routes())
+        .merge(layout::routes())
         .merge(fs::routes())
         .merge(net::routes())
         .merge(state::routes())

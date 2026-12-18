@@ -5,7 +5,6 @@ import {
   CircleFadingArrowUp,
   Ellipsis,
   Folder,
-  Import,
   LayoutGrid,
   Loader2,
   Pencil,
@@ -145,7 +144,7 @@ function MobileStatusIndicator({
   ) : null
 }
 
-function openHostManager(tab: 'hosts' | 'adopt' | 'tunnels' | 'ports' = 'hosts') {
+function openHostManager(tab: 'hosts' | 'tunnels' | 'ports' = 'hosts') {
   window.dispatchEvent(new CustomEvent('kore:open-host-manager', { detail: { tab } }))
 }
 
@@ -608,14 +607,6 @@ export function Overview({
               <div className="flex items-center gap-1">
                 <button
                   type="button"
-                  onClick={() => openHostManager('adopt')}
-                  aria-label="接管已有 tmux 会话"
-                  className="text-muted-foreground hover:text-foreground flex size-7 items-center justify-center rounded-lg"
-                >
-                  <Import className="size-4" />
-                </button>
-                <button
-                  type="button"
                   onClick={() => openHostManager('hosts')}
                   aria-label="添加机器"
                   className="text-muted-foreground hover:text-foreground flex size-7 items-center justify-center rounded-lg"
@@ -1028,21 +1019,9 @@ function OverviewSessionCard({
     .filter((l) => l.trim())
     .join('\n')
   const previewBody = firstPrompt && firstPrompt !== title ? firstPrompt : summary
-  const runtimeLabel =
-    s.runtime === 'structured'
-      ? '原生对话'
-      : s.runtime === 'native-pty'
-        ? 'PTY'
-        : s.runtime === 'tmux'
-          ? 'tmux'
-          : ''
+  const runtimeLabel = s.runtime === 'native-pty' || !s.runtime ? 'PTY' : s.runtime
   const meta = [s.job_name, s.gpus ? `${s.gpus} GPU` : '', s.role].filter(Boolean).join(' · ')
-  const wp = [
-    s.windows && s.windows > 1 ? `${s.windows} 窗口` : '',
-    s.panes && s.panes > 1 ? `${s.panes} 分屏` : '',
-  ]
-    .filter(Boolean)
-    .join(' · ')
+  const wp = s.panes && s.panes > 1 ? `${s.panes} 分屏` : ''
 
   const kill = async () => {
     await killSession({
@@ -1222,7 +1201,7 @@ function EmptyState() {
       <TerminalSquare className="text-muted-foreground size-8" />
       <div className="flex flex-col gap-1">
         <div className="text-sm font-medium">还没有会话</div>
-        <div className="text-muted-foreground text-xs">新建一个，或把机器上已有的 tmux 会话纳入管理。</div>
+        <div className="text-muted-foreground text-xs">新建一个 Native PTY 终端或 Agent 会话，或接入更多机器。</div>
       </div>
       <div className="flex flex-wrap justify-center gap-2">
         <NewTabPopover
@@ -1233,9 +1212,6 @@ function EmptyState() {
             </Button>
           }
         />
-        <Button variant="outline" size="sm" onClick={() => openHostManager('adopt')}>
-          <Import /> 接管已有会话
-        </Button>
         <Button variant="outline" size="sm" onClick={() => openHostManager('hosts')}>
           <Server /> 添加机器
         </Button>
@@ -1511,7 +1487,7 @@ function NodeActions({ self, ip, agentStarted }: { self: boolean; ip: string; ag
         <NodeAction
           icon={RotateCw}
           title="重启 agent"
-          desc="重启这台机器的 kore agent。它会短暂掉线并自动重连；正在运行的 tmux / Claude 会话不受影响。"
+          desc="重启这台机器的 kore daemon。它会短暂掉线并自动重连；正在运行的 PTY 终端与 Agent 会话不受影响。"
           confirmLabel="重启"
           toastMsg="正在重启 agent"
           run={() => kNode('node', 'restart', { node_ip: ip })}
@@ -1523,8 +1499,8 @@ function NodeActions({ self, ip, agentStarted }: { self: boolean; ip: string; ag
         title={self ? '升级并重启 server' : '升级并重启该 client'}
         desc={
           self
-            ? '拉取最新 kore 代码并重启本机板子。看板会短暂断开并自动重连；tmux / Claude 会话不受影响。'
-            : '在这台机器上拉取最新 kore 代码并重启其 agent。期间它短暂掉线自动重连；tmux / Claude 会话不受影响。'
+            ? '升级并热重启本机 kore daemon。看板会短暂断开并自动重连；正在运行的 PTY 终端与 Agent 会话不受影响。'
+            : '在这台机器上升级并热重启 kore daemon。期间它短暂掉线自动重连；正在运行的 PTY 终端与 Agent 会话不受影响。'
         }
         confirmLabel="升级并重启"
         toastMsg={self ? '正在升级并重启 server' : '正在升级并重启该 client'}

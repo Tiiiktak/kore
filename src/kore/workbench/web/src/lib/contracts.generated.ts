@@ -1,8 +1,25 @@
 // AUTO-GENERATED from src/kore/contracts/schema.py — DO NOT EDIT MANUALLY.
 // Regenerate via: python3 scripts/gen_contracts.py
 
-import type { QueuedMessageItem } from '@/lib/chat/events'
 import type { Roster } from '@/lib/types'
+
+export type ServerSplitNode =
+  | { type: 'leaf'; block_id: string }
+  | {
+      type: 'split'
+      id: string
+      dir: 'row' | 'col'
+      ratio: number
+      a: ServerSplitNode
+      b: ServerSplitNode
+    }
+
+export interface ServerLayoutTree {
+  revision: number
+  root: ServerSplitNode | null
+  focused_block: string | null
+  zoomed_block: string | null
+}
 
 export const PROTOCOL_VERSION = 3 as const
 
@@ -43,13 +60,13 @@ export type BindingConfidence = 'hook' | 'fd' | 'cmdline' | 'correlated' | 'none
 
 export type TitleSource = 'user' | 'llm' | 'first_prompt' | 'cwd'
 
-export type CommandType = 'chat.send' | 'chat.cancel' | 'chat.permission' | 'chat.handoff' | 'chat.set_mode' | 'chat.set_model' | 'chat.compact' | 'chat.steer' | 'queue.enqueue' | 'queue.update' | 'queue.delete' | 'queue.move' | 'queue.clear' | 'queue.steer_now' | 'session.start' | 'session.stop' | 'session.adopt' | 'session.promote'
+export type CommandType = 'session.start' | 'session.stop' | 'session.promote'
 
 export type CommandStatus = 'accepted' | 'running' | 'completed' | 'failed' | 'retired'
 
 export type EffectStatus = 'pending' | 'running' | 'completed' | 'failed' | 'retired'
 
-export type ControlFrameType = 'hello' | 'roster_snapshot' | 'roster_update' | 'projection_update' | 'queue_update' | 'command_receipt' | 'capabilities' | 'welcome' | 'pong' | 'session.bootstrap_ok' | 'term_input_ack' | 'seq_gap' | 'own_block_update' | 'undo_close_update' | 'activity_update' | 'ui_prompt' | 'ui_prompt_resolved' | 'layout_sync' | 'open_url' | 'term_pause' | 'term_resume' | 'client_action' | 'client_action_reply'
+export type ControlFrameType = 'hello' | 'roster_snapshot' | 'roster_update' | 'projection_update' | 'command_receipt' | 'capabilities' | 'welcome' | 'pong' | 'session.bootstrap_ok' | 'term_input_ack' | 'seq_gap' | 'own_block_update' | 'undo_close_update' | 'activity_update' | 'ui_prompt' | 'ui_prompt_resolved' | 'layout_sync' | 'layout_tree' | 'open_url' | 'term_pause' | 'term_resume' | 'client_action' | 'client_action_reply'
 
 export interface SlashCommandSpec {
   cmd: string
@@ -322,6 +339,12 @@ export interface WsLayoutSyncFrame {
   payload: Record<string, unknown>
 }
 
+export interface WsLayoutTreeFrame {
+  t: 'layout_tree'
+  seq?: number
+  tree: ServerLayoutTree
+}
+
 export interface WsOpenUrlFrame {
   t: 'open_url'
   seq: number
@@ -343,15 +366,6 @@ export interface WsProjectionUpdateFrame {
   seq: number
   session_key: string
   projection: SessionProjection
-}
-
-export interface WsQueueUpdateFrame {
-  t: 'queue_update'
-  seq: number
-  session_key: string
-  node_ip: string
-  name: string
-  items: QueuedMessageItem[]
 }
 
 export interface WsCommandReceiptFrame {
@@ -410,11 +424,11 @@ export type ControlServerFrame =
   | WsUiPromptFrame
   | WsUiPromptResolvedFrame
   | WsLayoutSyncFrame
+  | WsLayoutTreeFrame
   | WsOpenUrlFrame
   | WsClientActionFrame
   | WsRosterFrame
   | WsProjectionUpdateFrame
-  | WsQueueUpdateFrame
   | WsCommandReceiptFrame
   | WsCapabilitiesFrame
 
@@ -470,7 +484,6 @@ export const KEYBINDING_SPECS: readonly KeybindingSpec[] = [
   { id: 'nav.forward', label: '焦点历史前进', category: '导航与会话', category_id: 'navigation', default_binding: 'alt+mod+]', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
   { id: 'workspace.prev', label: '上一个工作区', category: '导航与会话', category_id: 'navigation', default_binding: 'mod+shift+[', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
   { id: 'workspace.next', label: '下一个工作区', category: '导航与会话', category_id: 'navigation', default_binding: 'mod+shift+]', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
-  { id: 'session.toggle_mode', label: '切换对话 / 终端视图', category: '导航与会话', category_id: 'navigation', default_binding: 'mod+shift+m', non_mac_default_binding: '', mode: 'normal', allow_in_input: false },
   { id: 'session.mark_unread', label: '标记当前会话为未读', category: '导航与会话', category_id: 'navigation', default_binding: 'alt+mod+u', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
   { id: 'term.find', label: '在终端中搜索', category: '终端操作', category_id: 'terminal', default_binding: 'mod+f', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },
   { id: 'term.copy_mode', label: '切换 Vim Copy Mode', category: '终端操作', category_id: 'terminal', default_binding: 'mod+shift+c', non_mac_default_binding: '', mode: 'normal', allow_in_input: true },

@@ -12,7 +12,6 @@ import {
   LayoutGrid,
   Loader2,
   Maximize2,
-  MessageSquare,
   Minimize2,
   MoreHorizontal,
   PanelBottomClose,
@@ -244,10 +243,9 @@ export function SessionSidebar({
     (ws: Workspace): Session | undefined => {
       const panes = workspaceOrderedTabs(ws)
       const primaryTab =
-        panes.find((t) => t.kind === 'chat') ||
         panes.find((t) => t.kind === 'terminal' && !t.ephemeral) ||
         panes[0]
-      if (primaryTab && (primaryTab.kind === 'chat' || primaryTab.kind === 'terminal')) {
+      if (primaryTab && primaryTab.kind === 'terminal') {
         return sessionByKey.get(`${primaryTab.node_ip}/${primaryTab.name}`)
       }
       return undefined
@@ -275,7 +273,7 @@ export function SessionSidebar({
       const nLabel = nodeName(ws.node_ip, nodes, labels)
       const pName = projectBaseName(liveCwd)
       const tabParts = workspaceOrderedTabs(ws).map((t) => {
-        if (t.kind === 'chat' || t.kind === 'terminal') {
+        if (t.kind === 'terminal') {
           const s = sessionByKey.get(`${t.node_ip}/${t.name}`)
           const sTitle = s
             ? sessionDisplayTitle(s, labels.sessions[sessKey(s)]?.name)
@@ -306,7 +304,7 @@ export function SessionSidebar({
       const title = tabTitle(flt.tab, labels, prefix)
       const nLabel = nodeIp ? nodeName(nodeIp, nodes, labels) : '本机'
       const rawCwd =
-        flt.tab.kind === 'chat' || flt.tab.kind === 'terminal'
+        flt.tab.kind === 'terminal'
           ? flt.tab.cwd || ''
           : flt.tab.kind === 'files'
             ? flt.tab.path
@@ -364,12 +362,12 @@ export function SessionSidebar({
     for (const flt of filteredFloatingPanes) {
       const nodeIp = 'node_ip' in flt.tab ? flt.tab.node_ip : ''
       const sess =
-        flt.tab.kind === 'chat' || flt.tab.kind === 'terminal'
+        flt.tab.kind === 'terminal'
           ? sessionByKey.get(`${flt.tab.node_ip}/${flt.tab.name}`)
           : undefined
       const rawCwd =
         (sess ? effectiveSessionCwd(sess) : '') ||
-        (flt.tab.kind === 'chat' || flt.tab.kind === 'terminal'
+        (flt.tab.kind === 'terminal'
           ? flt.tab.cwd
           : flt.tab.kind === 'files'
             ? flt.tab.path
@@ -439,7 +437,7 @@ export function SessionSidebar({
     (ws: Workspace) => {
       // Mark any waiting sessions inside this workspace as acted when entering
       for (const tab of workspaceOrderedTabs(ws)) {
-        if (tab.kind === 'chat' || tab.kind === 'terminal') {
+        if (tab.kind === 'terminal') {
           const s = sessionByKey.get(`${tab.node_ip}/${tab.name}`)
           if (s && effectiveState(s, visible, fetchedAt) === 'waiting') {
             markActed(sessKey(s))
@@ -487,7 +485,7 @@ export function SessionSidebar({
     (ws: Workspace) => {
       paneStore.activateWorkspace(ws.id)
       const panes = workspaceOrderedTabs(ws)
-      const primary = panes.find((t) => t.kind === 'chat' || t.kind === 'terminal')
+      const primary = panes.find((t) => t.kind === 'terminal')
       const liveSess = primary ? sessionByKey.get(`${primary.node_ip}/${primary.name}`) : null
       void quickTerm.spawn({
         split: 'right',
@@ -569,17 +567,6 @@ export function SessionSidebar({
 
   const renderPaneChip = (tab: PaneTab, isPrimary: boolean) => {
     const title = tabTitle(tab, labels, prefix)
-    if (tab.kind === 'chat') {
-      return (
-        <span
-          key={tab.id}
-          className="inline-flex max-w-[110px] items-center gap-1 rounded bg-[var(--claude)]/10 px-1.5 py-0.5 text-[10.5px] text-[var(--claude)]"
-        >
-          <MessageSquare className="size-2.5 shrink-0" />
-          <span className="truncate">{isPrimary ? '对话' : title}</span>
-        </span>
-      )
-    }
     if (tab.kind === 'terminal') {
       return (
         <span
@@ -641,15 +628,14 @@ export function SessionSidebar({
   ) => {
     const panes = workspaceOrderedTabs(ws)
     const primaryTab =
-      panes.find((t) => t.kind === 'chat') ||
       panes.find((t) => t.kind === 'terminal' && !t.ephemeral) ||
       panes[0]
     const primarySession =
-      primaryTab && (primaryTab.kind === 'chat' || primaryTab.kind === 'terminal')
+      primaryTab && primaryTab.kind === 'terminal'
         ? sessionByKey.get(`${primaryTab.node_ip}/${primaryTab.name}`)
         : undefined
     const primaryKey =
-      primaryTab && (primaryTab.kind === 'chat' || primaryTab.kind === 'terminal')
+      primaryTab && primaryTab.kind === 'terminal'
         ? `${primaryTab.node_ip}/${primaryTab.name}`
         : ''
     const title = primarySession
@@ -672,7 +658,7 @@ export function SessionSidebar({
     let aggState: string | undefined
     let aggProgress: { progress: number; state: 'working' | 'blocked' } | null = null
     for (const t of panes) {
-      if (t.kind !== 'chat' && t.kind !== 'terminal') continue
+      if (t.kind !== 'terminal') continue
       const key = `${t.node_ip}/${t.name}`
       const s = sessionByKey.get(key)
       const rec = act.bySession[key]?.[0] ?? null
@@ -775,13 +761,6 @@ export function SessionSidebar({
             />
           ) : primaryProgram ? (
             <ProgramIcon program={primaryProgram} size="xs" />
-          ) : primaryTab?.kind === 'chat' ? (
-            <MessageSquare
-              className={cn(
-                'size-3.5 transition-colors',
-                isActive ? 'text-foreground/80' : 'text-muted-foreground/55',
-              )}
-            />
           ) : primaryTab?.kind === 'files' ? (
             <Folder
               className={cn(
@@ -976,7 +955,7 @@ export function SessionSidebar({
     opts: { scopeId: string; indent?: boolean },
   ) => {
     const tab = flt.tab
-    const isSession = tab.kind === 'chat' || tab.kind === 'terminal'
+    const isSession = tab.kind === 'terminal'
     const key = isSession ? `${tab.node_ip}/${tab.name}` : ''
     const sess = key ? sessionByKey.get(key) : undefined
     const title = sess
@@ -1185,11 +1164,10 @@ export function SessionSidebar({
               const isActive = pane.mainMode === 'workbench' && pane.activeWorkspaceId === ws.id
               const panes = workspaceOrderedTabs(ws)
               const primary =
-                panes.find((t) => t.kind === 'chat') ||
                 panes.find((t) => t.kind === 'terminal' && !t.ephemeral) ||
                 panes[0]
               const primaryKey =
-                primary && (primary.kind === 'chat' || primary.kind === 'terminal')
+                primary && primary.kind === 'terminal'
                   ? `${primary.node_ip}/${primary.name}`
                   : ''
               const primarySess = primaryKey ? sessionByKey.get(primaryKey) : undefined
@@ -1207,7 +1185,7 @@ export function SessionSidebar({
               let aggProg: { progress: number; state: 'working' | 'blocked' } | null = null
               let unread = false
               for (const t of panes) {
-                if (t.kind !== 'chat' && t.kind !== 'terminal') continue
+                if (t.kind !== 'terminal') continue
                 const k = `${t.node_ip}/${t.name}`
                 if (act.unreadSessions.includes(k)) unread = true
                 const s = sessionByKey.get(k)
@@ -1287,7 +1265,7 @@ export function SessionSidebar({
             {pane.floatingPanes.map((flt) => {
               const tab = flt.tab
               const key =
-                tab.kind === 'chat' || tab.kind === 'terminal' ? `${tab.node_ip}/${tab.name}` : ''
+                tab.kind === 'terminal' ? `${tab.node_ip}/${tab.name}` : ''
               const sess = key ? sessionByKey.get(key) : undefined
               const title = sess
                 ? sessionDisplayTitle(sess, labels.sessions[key]?.name)

@@ -5,12 +5,9 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Dock,
   Maximize2,
-  MessageSquare,
   Minimize2,
-  Terminal,
   X,
 } from 'lucide-react'
-import { ChatView } from '@/components/chat/ChatView'
 import { TerminalView } from '@/components/terminal/TerminalView'
 import { BrowserView } from '@/components/wm/BrowserView'
 import { FilesView } from '@/components/wm/FilesView'
@@ -24,7 +21,6 @@ import {
   effectiveSessionProgram,
   effectiveSessionProvider,
   emptyLabels,
-  sessionSupportsChatToggle,
 } from '@/lib/kore'
 import { paneStore, tabTitle, usePaneState } from '@/lib/pane/store'
 import type { FloatingCorner, FloatingPaneItem } from '@/lib/pane/types'
@@ -178,8 +174,7 @@ function FloatingPaneWindow({
     }
   }, [dragging, item.id])
 
-  const sessionTab =
-    item.tab.kind === 'chat' || item.tab.kind === 'terminal' ? item.tab : null
+  const sessionTab = item.tab.kind === 'terminal' ? item.tab : null
   const liveSession = sessionTab
     ? roster?.sessions?.find(
         (s) => s.node_ip === sessionTab.node_ip && s.name === sessionTab.name,
@@ -188,46 +183,7 @@ function FloatingPaneWindow({
   const effectiveProvider = liveSession
     ? effectiveSessionProvider(liveSession)
     : sessionTab?.provider
-  const effectiveRuntime = liveSession?.runtime || sessionTab?.runtime
   const effectiveWritable = liveSession ? liveSession.writable : Boolean(sessionTab?.writable)
-  const canToggleMode =
-    sessionTab !== null &&
-    effectiveRuntime !== 'structured' &&
-    sessionSupportsChatToggle(liveSession, effectiveProvider)
-
-  const toggleFloatingMode = (nextKind: 'chat' | 'terminal') => {
-    if (!sessionTab || sessionTab.kind === nextKind) return
-    paneStore.updateFloatingPane(item.id, {
-      tab:
-        nextKind === 'chat'
-          ? {
-              id: sessionTab.id,
-              kind: 'chat',
-              node_ip: sessionTab.node_ip,
-              name: sessionTab.name,
-              writable: effectiveWritable,
-              label: sessionTab.label,
-              node: sessionTab.node,
-              provider: effectiveProvider,
-              runtime: effectiveRuntime,
-              chatCapable: canToggleMode,
-              cwd: sessionTab.cwd,
-            }
-          : {
-              id: sessionTab.id,
-              kind: 'terminal',
-              node_ip: sessionTab.node_ip,
-              name: sessionTab.name,
-              writable: effectiveWritable,
-              label: sessionTab.label,
-              node: sessionTab.node,
-              provider: effectiveProvider,
-              runtime: effectiveRuntime,
-              chatCapable: canToggleMode,
-              cwd: sessionTab.cwd,
-            },
-    })
-  }
 
   const requestCloseFloating = () => {
     window.dispatchEvent(
@@ -243,11 +199,7 @@ function FloatingPaneWindow({
     : item.tab.kind
 
   const bodyBgCls =
-    item.tab.kind === 'terminal'
-      ? 'bg-[var(--term-bg)]'
-      : item.tab.kind === 'chat'
-        ? 'bg-chat-canvas'
-        : 'bg-card'
+    item.tab.kind === 'terminal' ? 'bg-[var(--term-bg)]' : 'bg-card'
 
   const minShortcut =
     formatCommandShortcut('pane.float.minimize') || formatChordForDisplay('alt+mod+m')
@@ -318,21 +270,6 @@ function FloatingPaneWindow({
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-0.5">
-          {canToggleMode && (
-            <button
-              type="button"
-              title={item.tab.kind === 'chat' ? '切换到终端视图' : '切换到对话视图'}
-              aria-label={item.tab.kind === 'chat' ? '切换到终端视图' : '切换到对话视图'}
-              onClick={() => toggleFloatingMode(item.tab.kind === 'chat' ? 'terminal' : 'chat')}
-              className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors sm:size-6"
-            >
-              {item.tab.kind === 'chat' ? (
-                <Terminal className="size-3.5" />
-              ) : (
-                <MessageSquare className="size-3.5" />
-              )}
-            </button>
-          )}
           <button
             type="button"
             title="停靠回分屏"
@@ -383,18 +320,6 @@ function FloatingPaneWindow({
             focused={focused}
             visible
             mobile={isMobile}
-          />
-        ) : item.tab.kind === 'chat' ? (
-          <ChatView
-            nodeIp={item.tab.node_ip}
-            name={item.tab.name}
-            writable={effectiveWritable}
-            provider={effectiveProvider}
-            runtime={effectiveRuntime}
-            pane={liveSession?.pane_id || item.tab.pane}
-            active={focused}
-            visible
-            onSwitchToTerminal={() => toggleFloatingMode('terminal')}
           />
         ) : item.tab.kind === 'browser' ? (
           <BrowserView
@@ -464,8 +389,7 @@ function MinimizedCapsule({ item }: { item: FloatingPaneItem }) {
   const { roster } = useRosterCtx()
   const prefix = roster?.prefix || 'kore-'
   const labels = roster?.labels || emptyLabels
-  const sessionTab =
-    item.tab.kind === 'chat' || item.tab.kind === 'terminal' ? item.tab : null
+  const sessionTab = item.tab.kind === 'terminal' ? item.tab : null
   const liveSession = sessionTab
     ? roster?.sessions?.find(
         (s) => s.node_ip === sessionTab.node_ip && s.name === sessionTab.name,

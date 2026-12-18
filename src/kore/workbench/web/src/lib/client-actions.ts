@@ -228,7 +228,7 @@ export function resolveSessionFromRoster(
 }
 
 function tabMatchesSessionKey(tab: PaneTab, sessionKey: string, prefix = 'kore-'): boolean {
-  if (tab.kind !== 'chat' && tab.kind !== 'terminal') return false
+  if (tab.kind !== 'terminal') return false
   if (`${tab.node_ip}/${tab.name}` === sessionKey) return true
   const parsed = parseEntityOrSessionRef(sessionKey, prefix)
   if (parsed) {
@@ -345,7 +345,7 @@ export function findGroupInState(
         if (!g) continue
         for (const tid of g.tabIds) {
           const tab = layout.tabs[tid]
-          if (!tab || (tab.kind !== 'chat' && tab.kind !== 'terminal')) continue
+          if (!tab || tab.kind !== 'terminal') continue
           if (opts.nodeIp && tab.node_ip !== opts.nodeIp) continue
           if (
             tab.name === target ||
@@ -1161,7 +1161,6 @@ const ACTION_SPECS: ClientActionSpec[] = [
       block_id: { type: 'string', description: 'Block or entity ID.' },
       name: { type: 'string', description: 'Session name or label.' },
       node_ip: { type: 'string', description: 'Optional node IP disambiguator.' },
-      kind: { type: 'string', enum: ['chat', 'terminal'], description: 'Optional view mode override.' },
     },
     defaultHandler: (args, meta) => {
       const s = paneStore.get()
@@ -1174,7 +1173,6 @@ const ACTION_SPECS: ClientActionSpec[] = [
       const blockId = asString(args.block_id) || asString(args.blockId) || meta.block_id || ''
       const name = asString(args.name)
       const nodeIp = asString(args.node_ip) || asString(args.nodeIp)
-      const reqKind = args.kind === 'chat' || args.kind === 'terminal' ? args.kind : undefined
 
       const live = resolveSessionFromRoster({
         sessionId: sessionId || undefined,
@@ -1191,8 +1189,6 @@ const ACTION_SPECS: ClientActionSpec[] = [
           name: live.name,
           writable: live.writable,
           cwd: live.live_cwd || live.cwd,
-          kind: reqKind,
-          defaultKind: live.default_view,
         })
         return {
           ok: true,
@@ -1227,7 +1223,6 @@ const ACTION_SPECS: ClientActionSpec[] = [
             node_ip: parsed.nodeIp,
             name: parsed.name,
             writable: true,
-            kind: reqKind,
           })
           return {
             ok: true,
@@ -1249,7 +1244,6 @@ const ACTION_SPECS: ClientActionSpec[] = [
           node_ip: nodeIp,
           name: fallbackName,
           writable: true,
-          kind: reqKind,
         })
         return {
           ok: true,

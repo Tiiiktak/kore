@@ -32,11 +32,10 @@ import {
   useAgentProfiles,
   type AgentProfile,
 } from '@/lib/agents'
-import type { AgentProvider, SessionRuntime, SessionView } from '@/lib/chat/events'
 import {
   isTerminalOnlyProvider,
-  resolveProviderCapabilities,
 } from '@/lib/runtime/client-runtime'
+import type { AgentProvider } from '@/lib/types'
 import {
   autoTitleModeGet,
   autoTitleModeSet,
@@ -46,34 +45,6 @@ import {
   type IconColorMode,
 } from '@/lib/term/settings'
 import { cn } from '@/lib/utils'
-
-type ModeKey = 'tmux-chat' | 'tmux-terminal' | 'structured' | 'native-pty'
-
-function profileModeKey(p: AgentProfile): ModeKey {
-  if (p.default_runtime === 'structured') return 'structured'
-  if (p.default_runtime === 'native-pty') return 'native-pty'
-  return p.default_view === 'chat' ? 'tmux-chat' : 'tmux-terminal'
-}
-
-function applyModeKey(k: ModeKey): { default_runtime: SessionRuntime; default_view: SessionView } {
-  switch (k) {
-    case 'structured':
-      return { default_runtime: 'structured', default_view: 'chat' }
-    case 'native-pty':
-      return { default_runtime: 'native-pty', default_view: 'terminal' }
-    case 'tmux-terminal':
-      return { default_runtime: 'tmux', default_view: 'terminal' }
-    default:
-      return { default_runtime: 'tmux', default_view: 'chat' }
-  }
-}
-
-const MODE_LABELS: Record<ModeKey, string> = {
-  'tmux-chat': '终端 + 对话（可切换）',
-  structured: '原生结构化对话',
-  'tmux-terminal': 'tmux 终端',
-  'native-pty': 'Native PTY 轻量终端',
-}
 
 const AUTO_TITLE_DESCRIPTIONS: Record<AutoTitleMode, string> = {
   auto: '优先显示用户自定义与智能摘要标题，自动回退至首句提示词或目录。',
@@ -299,9 +270,9 @@ export function AgentProfilesSettings() {
     <div className="flex flex-col gap-3.5">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <div className="text-[13px] font-medium text-foreground">多 Agent 实例与连接配置</div>
+          <div className="text-[13px] font-medium text-foreground">多 Agent CLI 启动配置</div>
           <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-            可为 Claude / AGY / Codex / 通用 ACP 添加多个独立实例，自定义可执行路径、启动参数、环境变量与默认运行模式，同时保留 Kore 终端↔对话双向切换。
+            可为 Claude / AGY / Codex / 自定义 Agent CLI 添加多个独立实例，自定义可执行路径、启动参数与环境变量，在 Native PTY 终端中一键启动。
           </p>
         </div>
 
@@ -352,7 +323,6 @@ export function AgentProfilesSettings() {
             argsText: formatArgsText(p.args),
             envRows: Object.entries(p.env || {}).map(([k, v]) => ({ k, v })),
           }
-          const modeKey = profileModeKey(p)
 
           return (
             <div
@@ -401,7 +371,7 @@ export function AgentProfilesSettings() {
                         {p.binary || (isTerminalOnlyProvider(p.driver) ? '$SHELL' : p.driver)}
                       </span>
                       <span>·</span>
-                      <span className="break-words">{MODE_LABELS[modeKey]}</span>
+                      <span>Native PTY</span>
                       {envCount > 0 && (
                         <>
                           <span>·</span>
@@ -454,23 +424,16 @@ export function AgentProfilesSettings() {
 
                     <label className="flex min-w-0 flex-col gap-1">
                       <span className="text-[11px] font-medium text-muted-foreground">
-                        协议驱动（决定对话解析与原生连接）
+                        Agent 类型（图标与默认命令预设）
                       </span>
                       <select
                         value={p.driver}
                         onChange={(e) => {
                           const drv = e.target.value as AgentProvider
-                          const caps = resolveProviderCapabilities(drv)
-                          const nextMode: ModeKey = isTerminalOnlyProvider(drv)
-                            ? 'native-pty'
-                            : caps.default_runtime === 'structured'
-                              ? 'structured'
-                              : modeKey === 'native-pty'
-                                ? 'tmux-chat'
-                                : modeKey
                           updateProfileField(p.id, {
                             driver: drv,
-                            ...applyModeKey(nextMode),
+                            default_runtime: 'native-pty',
+                            default_view: 'terminal',
                           })
                         }}
                         className="border-border/75 dark:border-white/[0.1] bg-foreground/[0.03] dark:bg-white/[0.035] text-foreground h-8 w-full min-w-0 rounded-[11px] border px-2.5 text-xs outline-none"
@@ -483,7 +446,7 @@ export function AgentProfilesSettings() {
                       </select>
                     </label>
 
-                    <label className="flex min-w-0 flex-col gap-1">
+                    <label className="flex min-w-0 flex-col gap-1 sm:col-span-2">
                       <span className="text-[11px] font-medium text-muted-foreground">
                         可执行文件路径 / 命令（Binary）
                       </span>
@@ -509,7 +472,7 @@ export function AgentProfilesSettings() {
                         }}
                         placeholder={
                           p.driver === 'acp'
-                            ? 'opencode / kiro / 或自定义 ACP CLI 路径'
+                            ? 'opencode / gemini / kiro / 自定义 CLI 路径'
                             : p.driver === 'codex'
                               ? 'codex 或自定义 Codex CLI 路径'
                               : p.driver === 'agy'
@@ -520,26 +483,6 @@ export function AgentProfilesSettings() {
                         }
                         className="h-8 font-mono text-xs"
                       />
-                    </label>
-
-                    <label className="flex min-w-0 flex-col gap-1">
-                      <span className="text-[11px] font-medium text-muted-foreground">默认运行模式</span>
-                      <select
-                        value={modeKey}
-                        onChange={(e) =>
-                          updateProfileField(p.id, applyModeKey(e.target.value as ModeKey))
-                        }
-                        className="border-border/75 dark:border-white/[0.1] bg-foreground/[0.03] dark:bg-white/[0.035] text-foreground h-8 w-full min-w-0 rounded-[11px] border px-2.5 text-xs outline-none"
-                      >
-                        {resolveProviderCapabilities(p.driver).supports_structured && (
-                          <>
-                            <option value="tmux-chat">终端 + 对话（tmux，可双向切换）</option>
-                            <option value="structured">原生结构化对话（ACP / Stream / App-Server）</option>
-                          </>
-                        )}
-                        <option value="tmux-terminal">tmux 终端</option>
-                        <option value="native-pty">Native PTY 轻量终端（无 tmux）</option>
-                      </select>
                     </label>
                   </div>
 

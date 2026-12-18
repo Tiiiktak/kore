@@ -10,7 +10,6 @@ import {
   Loader2,
   Maximize2,
   Menu,
-  MessageSquare,
   Minimize2,
   MoreVertical,
   Pencil,
@@ -47,7 +46,6 @@ import {
   emptyLabels,
   nodeName,
   sessionDisplayTitle,
-  sessionSupportsChatToggle,
 } from '@/lib/kore'
 import {
   KORE_SESSION_MIME,
@@ -135,10 +133,8 @@ function providerDisplay(provider?: string): string {
   return resolveProviderCapabilities(provider || 'shell').label
 }
 
-function runtimeDisplay(runtime?: string): string {
-  if (runtime === 'native-pty') return 'Native PTY'
-  if (runtime === 'structured') return '原生'
-  return 'tmux'
+function runtimeDisplay(_runtime?: string): string {
+  return 'Native PTY'
 }
 
 function PaneLeadIcon({
@@ -150,18 +146,14 @@ function PaneLeadIcon({
   sessionState?: string
   isEphemeral?: boolean
 }) {
-  if (tab.kind === 'chat' || tab.kind === 'terminal') {
+  if (tab.kind === 'terminal') {
     if (isEphemeral) {
       return <Terminal className="size-3.5 shrink-0 text-emerald-500 dark:text-emerald-400" />
     }
     if (isSignalState(sessionState)) {
       return <StatusDot state={sessionState!} className="size-2 shrink-0" />
     }
-    return tab.kind === 'chat' ? (
-      <MessageSquare className="size-3.5 shrink-0 text-muted-foreground/70" />
-    ) : (
-      <Terminal className="size-3.5 shrink-0 text-muted-foreground/70" />
-    )
+    return <Terminal className="size-3.5 shrink-0 text-muted-foreground/70" />
   }
   switch (tab.kind) {
     case 'browser':
@@ -213,8 +205,7 @@ export function TabGroupHeaderStrip({
   const visible = paneStore.visibleSessionKeys()
 
   const activeTab = group.activeTabId ? tabs[group.activeTabId] ?? null : null
-  const isSessionTab =
-    activeTab !== null && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')
+  const isSessionTab = activeTab !== null && activeTab.kind === 'terminal'
   const activeSession = isSessionTab
     ? roster?.sessions?.find((s) => s.node_ip === activeTab.node_ip && s.name === activeTab.name)
     : undefined
@@ -224,13 +215,8 @@ export function TabGroupHeaderStrip({
     : isSessionTab
       ? activeTab.provider
       : undefined
-  const isStructured = activeRuntime === 'structured'
   const isEphemeral =
     activeTab?.kind === 'terminal' && Boolean(activeTab.ephemeral ?? activeSession?.ephemeral)
-  const canToggleSessionMode =
-    isSessionTab &&
-    !isStructured &&
-    sessionSupportsChatToggle(activeSession, activeProvider)
 
   const activeStBase = activeSession ? effectiveState(activeSession, visible, fetchedAt) : undefined
   const activeSessionKey = isSessionTab ? `${activeTab.node_ip}/${activeTab.name}` : ''
@@ -322,7 +308,6 @@ export function TabGroupHeaderStrip({
             node: payload.node,
             provider: payload.provider,
             runtime: payload.runtime,
-            defaultKind: payload.preferredKind,
           },
           { groupId: group.id },
         )
@@ -383,10 +368,7 @@ export function TabGroupHeaderStrip({
   }
 
   if (mobile) {
-    const mobileHeaderBgCls =
-      activeTab?.kind === 'chat'
-        ? 'bg-chat-canvas text-foreground border-border/50'
-        : 'bg-background/95 text-foreground border-border/60'
+    const mobileHeaderBgCls = 'bg-background/95 text-foreground border-border/60'
 
     return (
       <header
@@ -494,40 +476,13 @@ export function TabGroupHeaderStrip({
             }
           />
 
-          {canToggleSessionMode && activeTab && isSessionTab && (
-            <div data-session-mode-switch="" className="inline-flex items-center">
-              {activeTab.kind === 'chat' ? (
-                <button
-                  type="button"
-                  aria-label="终端"
-                  title="切换到终端"
-                  onClick={() => paneStore.setTabMode(activeTab.id, 'terminal')}
-                  className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-10 items-center justify-center rounded-xl transition-colors"
-                >
-                  <Terminal className="size-[18px]" strokeWidth={1.85} />
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  aria-label="对话"
-                  title="切换到对话"
-                  onClick={() => paneStore.setTabMode(activeTab.id, 'chat')}
-                  className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-10 items-center justify-center rounded-xl transition-colors"
-                >
-                  <MessageSquare className="size-[18px]" strokeWidth={1.85} />
-                </button>
-              )}
-            </div>
-          )}
-
           <SettingsMenu placement="topbar" />
         </div>
       </header>
     )
   }
 
-  const hasLeftControls =
-    isEphemeral || canToggleSessionMode || activeTab?.kind === 'terminal'
+  const hasLeftControls = isEphemeral || activeTab?.kind === 'terminal'
 
   // Desktop: Unified single-row T3/Antigravity pane header (40px top row, compact 30px on lower vertical splits)
   // Soft Onyx invariant: NO unfocused opacity dimming on pane content or chrome clarity.
@@ -538,7 +493,6 @@ export function TabGroupHeaderStrip({
 
   const effectiveW = (paneWidth || 1000) - (reserveLeftSpacer ? 84 : 0)
   const collapseSecondary = effectiveW < 680
-  const iconOnlyModeSwitch = effectiveW < 470
   const showMachineCrumb = effectiveW >= 540
   const showProjectCrumb = effectiveW >= 410
   const showRuntimeTag = effectiveW >= 760
@@ -735,52 +689,7 @@ export function TabGroupHeaderStrip({
           </Hint>
         )}
 
-        {/* Redesigned sleek pill toggle for Chat <-> Terminal */}
-        {canToggleSessionMode && activeTab && isSessionTab && (
-          <div
-            role="group"
-            aria-label="切换对话或终端视图"
-            data-session-mode-switch=""
-            className="inline-flex h-[26px] shrink-0 items-center rounded-full bg-foreground/[0.055] p-[2px] ring-1 ring-foreground/[0.06]"
-          >
-            <button
-              type="button"
-              aria-pressed={activeTab.kind === 'chat'}
-              aria-label="对话视图"
-              title="对话"
-              onClick={() => paneStore.setTabMode(activeTab.id, 'chat')}
-              className={cn(
-                'inline-flex h-[22px] items-center gap-1 rounded-full text-[11.5px] font-medium transition-all duration-150',
-                iconOnlyModeSwitch ? 'px-2' : 'px-2.5',
-                activeTab.kind === 'chat'
-                  ? 'bg-background text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.14)] dark:bg-white/[0.12] dark:text-zinc-50 dark:shadow-[0_1px_3px_rgba(0,0,0,0.35)]'
-                  : 'text-muted-foreground/75 hover:text-foreground',
-              )}
-            >
-              <MessageSquare className="size-3 opacity-80" />
-              {!iconOnlyModeSwitch && <span>对话</span>}
-            </button>
-            <button
-              type="button"
-              aria-pressed={activeTab.kind === 'terminal'}
-              aria-label="终端视图"
-              title="终端"
-              onClick={() => paneStore.setTabMode(activeTab.id, 'terminal')}
-              className={cn(
-                'inline-flex h-[22px] items-center gap-1 rounded-full text-[11.5px] font-medium transition-all duration-150',
-                iconOnlyModeSwitch ? 'px-2' : 'px-2.5',
-                activeTab.kind === 'terminal'
-                  ? 'bg-background text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.14)] dark:bg-white/[0.12] dark:text-zinc-50 dark:shadow-[0_1px_3px_rgba(0,0,0,0.35)]'
-                  : 'text-muted-foreground/75 hover:text-foreground',
-              )}
-            >
-              <Terminal className="size-3 opacity-80" />
-              {!iconOnlyModeSwitch && <span>终端</span>}
-            </button>
-          </div>
-        )}
-
-        {!collapseSecondary && (activeTab?.kind === 'terminal' || activeTab?.kind === 'chat') && (
+        {!collapseSecondary && activeTab?.kind === 'terminal' && (
           <div className="flex items-center gap-0.5">
             {activeSessionKey && (
               <Hint label={isMuted ? '取消静音此标签' : '静音此标签通知'} side="bottom">
@@ -803,21 +712,19 @@ export function TabGroupHeaderStrip({
               <ShareMenu
                 nodeIp={activeTab.node_ip}
                 name={activeTab.name}
-                currentView={activeTab.kind === 'chat' ? 'chat' : 'terminal'}
+                currentView="terminal"
               />
             )}
-            {activeTab.kind === 'terminal' && (
-              <Hint label="重连终端" side="bottom">
-                <button
-                  type="button"
-                  onClick={() => onReloadTerminal?.(activeTab.id)}
-                  aria-label="重连终端"
-                  className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors"
-                >
-                  <RotateCw className="size-3.5" />
-                </button>
-              </Hint>
-            )}
+            <Hint label="重连终端" side="bottom">
+              <button
+                type="button"
+                onClick={() => onReloadTerminal?.(activeTab.id)}
+                aria-label="重连终端"
+                className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors"
+              >
+                <RotateCw className="size-3.5" />
+              </button>
+            </Hint>
           </div>
         )}
 
@@ -835,7 +742,7 @@ export function TabGroupHeaderStrip({
             <ShareMenu
               nodeIp={activeTab.node_ip}
               name={activeTab.name}
-              currentView={activeTab.kind === 'chat' ? 'chat' : 'terminal'}
+              currentView="terminal"
             />
           </span>
         )}

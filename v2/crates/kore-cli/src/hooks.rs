@@ -231,7 +231,8 @@ pub fn hook_env() {
     println!("{}", env_parts.join(" "));
     println!(
         "CLI: `kore ls`, `kore new`, `kore run --wait -- <cmd>`, `kore send <block> <text> --enter`, \
-         `kore send-key <block> C-c`, `kore capture <block>`, `kore cp :remote local`, \
+         `kore send-key <block> C-c`, `kore capture <block>`, \
+         `kore split/focus/zoom/move/swap/resize/layout`, `kore cp :remote local`, \
          `kore forward add <port> <host:port>`, `kore open <url>`, `kore wait <block>`."
     );
     println!("Run `kore skill show` for full Kore v2 CLI reference.");

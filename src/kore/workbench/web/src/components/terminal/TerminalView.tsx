@@ -7,9 +7,9 @@
 // - CursorShaderOverlay + Selection Copy Sheen animation
 // - OSC 52 clipboard permission gate banner (Ask / Allow / Deny)
 // - Drag-drop multi-file upload & ⌘V screenshot paste to /api/v2/upload with progress capsule
-// - Preserves Kore Soft Onyx full-brightness unfocused panes & "引用到对话" composer quote pill
+// - Preserves Kore Soft Onyx full-brightness unfocused panes & quick selection copy pill
 import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from 'react'
-import { Copy, Loader2, MessageSquareQuote, Moon, Play, ShieldAlert, Upload, X } from 'lucide-react'
+import { Copy, Loader2, Moon, Play, ShieldAlert, Upload, X } from 'lucide-react'
 import { toast } from 'sonner'
 import '@xterm/xterm/css/xterm.css'
 import {
@@ -43,8 +43,6 @@ import { CursorShaderOverlay } from './CursorShaderOverlay'
 import { useKeyboardInset } from '@/hooks/useKeyboardInset'
 import { BrandMark } from '@/components/BrandMark'
 import { copyText } from '@/lib/clipboard'
-import { getActiveComposerKey, pushComposerContext } from '@/lib/chat/composer-bridge'
-import { chatKey } from '@/lib/chat/store'
 
 // Exact §6.1 TerminalViewProps seam shared with ui-layout-eng
 export interface TerminalViewProps {
@@ -277,7 +275,7 @@ export function TerminalView({
   const dragDepthRef = useRef(0)
 
   // Non-destructive wake: explicit `onWake` when wired by TabGroupPanel, otherwise a built-in
-  // POST /api/v2/blocks/wake fallback so PaneGrid / FloatingPanes / QuickTerminal work seamlessly.
+  // POST /api/v2/blocks/wake fallback so FloatingPanes / QuickTerminal work seamlessly.
   const wakeUp = async () => {
     if (wakingRef.current) return
     if (!writableRef.current) return
@@ -488,7 +486,7 @@ export function TerminalView({
     }
   }, [sessionState])
 
-  // Sync roster-declared dormancy into the engine (covers PaneGrid/QuickTerminal and initial paint
+  // Sync roster-declared dormancy into the engine (covers QuickTerminal and initial paint
   // before the stream's `session_dormant` APC event arrives).
   useEffect(() => {
     const e = engineRef.current
@@ -991,32 +989,9 @@ export function TerminalView({
           </div>
         )}
 
-        {/* Selection Quote-to-Chat & Copy Floating Pill (Kore rich-block moat) */}
+        {/* Selection Quick-Copy Floating Pill */}
         {selectedText && !copyModeState && (
           <div className="border-border/80 bg-popover/95 text-popover-foreground dark:border-white/[0.12] absolute right-3 bottom-9 z-[4] flex items-center gap-1 rounded-full border p-1 text-[11.5px] shadow-lg backdrop-blur-md">
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
-                const lines = selectedText.split('\n').length
-                const target = getActiveComposerKey() || chatKey(nodeIp, name)
-                pushComposerContext(target, {
-                  kind: 'terminal',
-                  label: `终端选区 (${lines} 行)`,
-                  text: selectedText,
-                  source: name,
-                })
-                engineRef.current?.clearSelection()
-                setSelectedText('')
-                toast.success('已添加到对话上下文', {
-                  description: `已引用 ${lines} 行终端内容`,
-                })
-              }}
-              className="bg-foreground/10 text-foreground hover:bg-foreground/16 inline-flex min-h-[28px] items-center gap-1.5 rounded-full px-2.5 font-medium transition-colors touch:min-h-[36px]"
-            >
-              <MessageSquareQuote className="size-3.5" />
-              <span>引用到对话</span>
-            </button>
             <button
               type="button"
               onMouseDown={(e) => e.preventDefault()}
@@ -1029,9 +1004,10 @@ export function TerminalView({
                 setSelectedText('')
               }}
               aria-label="复制选区"
-              className="text-muted-foreground hover:bg-foreground/10 hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors touch:size-9"
+              className="bg-foreground/10 text-foreground hover:bg-foreground/16 inline-flex min-h-[28px] items-center gap-1.5 rounded-full px-2.5 font-medium transition-colors touch:min-h-[36px]"
             >
               <Copy className="size-3.5" />
+              <span>复制选区</span>
             </button>
           </div>
         )}

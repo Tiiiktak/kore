@@ -275,6 +275,8 @@ impl SessionCtx {
                 self.outbox.send_json(OutboxTier::Background, &json!({ "t": "roster", "data": data }));
                 self.outbox.send_json(OutboxTier::Background, &json!({ "t": "undo_close", "items": self.st.store.list_undo_close() }));
                 self.outbox.send_json(OutboxTier::Background, &json!({ "t": "activity", "records": self.st.store.list_activities() }));
+                let tree = self.st.layout_tree.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                self.outbox.send_json(OutboxTier::Background, &json!({ "t": "layout_tree", "tree": tree }));
             }
             "roster_unsub" => self.roster_sub.store(false, Ordering::Relaxed),
             "events_sub" => {

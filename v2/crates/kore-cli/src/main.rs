@@ -4,6 +4,7 @@ mod client;
 mod commands;
 mod hooks;
 mod hosts;
+mod layout_cmds;
 mod net_cmds;
 mod skill;
 mod ws;
@@ -126,6 +127,20 @@ enum Command {
     Wake { target: String, #[arg(long)] node: Option<String> },
     /// Kill a terminal block and its PTY shim
     Kill { target: String, #[arg(long)] node: Option<String> },
+    /// Split a layout pane (spawns a new block unless --new-block is passed)
+    Split(layout_cmds::SplitArgs),
+    /// Focus a block by ID or direction (left|right|up|down|next|prev)
+    Focus(layout_cmds::FocusArgs),
+    /// Toggle zoom on a block (defaults to focused block)
+    Zoom(layout_cmds::ZoomArgs),
+    /// Move a block next to another block in the split tree
+    Move(layout_cmds::MoveArgs),
+    /// Swap two blocks in-place inside the split tree
+    Swap(layout_cmds::SwapArgs),
+    /// Resize a split border by relative delta or explicit ratio
+    Resize(layout_cmds::ResizeArgs),
+    /// Print the authoritative split layout tree (--json for raw JSON)
+    Layout,
     /// Copy files to/from a remote host (:remote/path local/path or local/path :remote/path)
     Cp { src: String, dst: String, #[arg(long)] node: Option<String> },
     /// Manage real TCP port forwards on the target host
@@ -362,6 +377,34 @@ async fn main() -> Result<()> {
         Command::Kill { target, node } => {
             let (c, _) = make_client(srv, tok, node.as_deref())?;
             commands::cmd_kill(&c, &target, node.as_deref(), json).await
+        }
+        Command::Split(args) => {
+            let (c, _) = make_client(srv, tok, args.node.as_deref())?;
+            layout_cmds::cmd_split(&c, args, json).await
+        }
+        Command::Focus(args) => {
+            let (c, _) = make_client(srv, tok, None)?;
+            layout_cmds::cmd_focus(&c, args, json).await
+        }
+        Command::Zoom(args) => {
+            let (c, _) = make_client(srv, tok, None)?;
+            layout_cmds::cmd_zoom(&c, args, json).await
+        }
+        Command::Move(args) => {
+            let (c, _) = make_client(srv, tok, None)?;
+            layout_cmds::cmd_move(&c, args, json).await
+        }
+        Command::Swap(args) => {
+            let (c, _) = make_client(srv, tok, None)?;
+            layout_cmds::cmd_swap(&c, args, json).await
+        }
+        Command::Resize(args) => {
+            let (c, _) = make_client(srv, tok, None)?;
+            layout_cmds::cmd_resize(&c, args, json).await
+        }
+        Command::Layout => {
+            let (c, _) = make_client(srv, tok, None)?;
+            layout_cmds::cmd_layout(&c, json).await
         }
         Command::Cp { src, dst, node } => {
             let (c, _) = make_client(srv, tok, node.as_deref())?;

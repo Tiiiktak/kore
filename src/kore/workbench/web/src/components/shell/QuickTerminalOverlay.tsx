@@ -136,9 +136,7 @@ export function QuickTerminalOverlay({
     ) {
       return existing
     }
-    const candidate = roster?.sessions?.find(
-      (s) => s.node_ip === activeNodeIp && s.runtime !== 'structured',
-    )
+    const candidate = roster?.sessions?.find((s) => s.node_ip === activeNodeIp)
     return candidate?.name || existing || ''
   }, [activeNodeIp, sessionByHost, roster?.sessions])
 

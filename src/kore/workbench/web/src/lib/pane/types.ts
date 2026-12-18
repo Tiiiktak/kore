@@ -1,19 +1,4 @@
-export type PaneTabKind = 'chat' | 'terminal' | 'browser' | 'files' | 'overview'
-
-export interface ChatPaneTab {
-  id: string
-  kind: 'chat'
-  node_ip: string
-  name: string
-  label?: string
-  node?: string
-  provider?: string
-  runtime?: string
-  chatCapable?: boolean
-  writable: boolean
-  pane?: string
-  cwd?: string
-}
+export type PaneTabKind = 'terminal' | 'browser' | 'files' | 'overview'
 
 export interface TerminalPaneTab {
   id: string
@@ -24,7 +9,6 @@ export interface TerminalPaneTab {
   node?: string
   provider?: string
   runtime?: string
-  chatCapable?: boolean
   writable: boolean
   window?: number
   pane?: number
@@ -55,14 +39,12 @@ export interface OverviewPaneTab {
 }
 
 export type PaneTab =
-  | ChatPaneTab
   | TerminalPaneTab
   | BrowserPaneTab
   | FilesPaneTab
   | OverviewPaneTab
 
 export type NewPaneTab =
-  | Omit<ChatPaneTab, 'id'>
   | Omit<TerminalPaneTab, 'id'>
   | Omit<BrowserPaneTab, 'id'>
   | Omit<FilesPaneTab, 'id'>

@@ -36,7 +36,7 @@ pub fn routes() -> Router<DaemonState> {
         .route("/api/v2/blocks/capture", get(api_capture_block))
 }
 
-fn full_session_name(raw: &str) -> String {
+pub(crate) fn full_session_name(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         format!("{PREFIX}t-{}", &Uuid::new_v4().simple().to_string()[..8])
@@ -184,6 +184,7 @@ async fn api_create_block(
             let _ = st.broadcast_tx.send(BroadcastEvent::BlockLifecycle(json!({
                 "t": "block_created", "node_ip": st.self_ip, "block": resp_val["block"],
             })));
+            st.layout_ensure_leaf(&blk.id);
             st.notify_roster();
             (StatusCode::OK, Json(resp_val))
         }
@@ -202,6 +203,7 @@ async fn api_delete_block(
     let resolved = st.pty.resolve_block_id(&id).unwrap_or(id);
     match st.pty.kill_block(&resolved) {
         Ok(()) => {
+            st.layout_remove_leaf(&resolved);
             let _ = st.broadcast_tx.send(BroadcastEvent::BlockLifecycle(json!({
                 "t": "block_killed", "node_ip": st.self_ip, "block_id": resolved,
             })));
@@ -244,6 +246,7 @@ async fn api_kill_block(
     });
     match st.pty.kill_block(&bid) {
         Ok(()) => {
+            st.layout_remove_leaf(&bid);
             if let Some(rec) = undo_rec {
                 st.store.push_undo_close(rec);
                 let _ = st.broadcast_tx.send(BroadcastEvent::UndoClose(json!({

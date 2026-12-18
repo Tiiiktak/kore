@@ -29,7 +29,6 @@ import {
 } from '@/lib/api'
 import { activityStore } from '@/lib/activity'
 import { withBase } from '@/lib/base'
-import { chatKey, patchChatSession } from '@/lib/chat/store'
 import {
   PROTOCOL_VERSION,
   type CapabilitiesManifest,
@@ -38,6 +37,8 @@ import {
   type ControlServerFrame,
   type ProviderCapabilities,
   type RuntimeMode,
+  type ServerLayoutTree,
+  type ServerSplitNode,
   type SessionProjection,
 } from '@/lib/contracts.generated'
 import { kws } from '@/lib/term/kws'
@@ -55,11 +56,11 @@ const FALLBACK_PROVIDERS: Record<string, ProviderCapabilities> = {
     id: 'claude',
     label: 'Claude',
     aliases: ['claude-code', 'claude_code'],
-    supports_structured: true,
-    supports_tmux: true,
+    supports_structured: false,
+    supports_tmux: false,
     supports_native_pty: true,
-    supports_handoff: true,
-    supports_fork: true,
+    supports_handoff: false,
+    supports_fork: false,
     supports_cancel: true,
     supports_permissions: true,
     supports_subagents: true,
@@ -72,8 +73,8 @@ const FALLBACK_PROVIDERS: Record<string, ProviderCapabilities> = {
     supports_effort: true,
     supports_attachments: true,
     supports_questions: true,
-    default_runtime: 'tmux',
-    default_view: 'chat',
+    default_runtime: 'native-pty',
+    default_view: 'terminal',
     slash_commands: [
       { cmd: '/compact', desc: '压缩当前对话上下文', instant: true },
       { cmd: '/clear', desc: '清空对话上下文', instant: true },
@@ -93,11 +94,11 @@ const FALLBACK_PROVIDERS: Record<string, ProviderCapabilities> = {
     id: 'codex',
     label: 'Codex',
     aliases: ['openai-codex', 'ducx', 'ducxmax', 'ducx-max'],
-    supports_structured: true,
-    supports_tmux: true,
+    supports_structured: false,
+    supports_tmux: false,
     supports_native_pty: true,
-    supports_handoff: true,
-    supports_fork: true,
+    supports_handoff: false,
+    supports_fork: false,
     supports_cancel: true,
     supports_permissions: true,
     supports_subagents: true,
@@ -110,8 +111,8 @@ const FALLBACK_PROVIDERS: Record<string, ProviderCapabilities> = {
     supports_effort: true,
     supports_attachments: true,
     supports_questions: true,
-    default_runtime: 'tmux',
-    default_view: 'chat',
+    default_runtime: 'native-pty',
+    default_view: 'terminal',
     slash_commands: [
       { cmd: '/model', desc: '切换模型或思考深度', instant: false },
       { cmd: '/compact', desc: '压缩当前对话上下文', instant: true },
@@ -131,11 +132,11 @@ const FALLBACK_PROVIDERS: Record<string, ProviderCapabilities> = {
     id: 'agy',
     label: 'Antigravity',
     aliases: ['antigravity', 'antigravity-cli'],
-    supports_structured: true,
-    supports_tmux: true,
+    supports_structured: false,
+    supports_tmux: false,
     supports_native_pty: true,
-    supports_handoff: true,
-    supports_fork: true,
+    supports_handoff: false,
+    supports_fork: false,
     supports_cancel: true,
     supports_permissions: true,
     supports_subagents: true,
@@ -148,8 +149,8 @@ const FALLBACK_PROVIDERS: Record<string, ProviderCapabilities> = {
     supports_effort: false,
     supports_attachments: true,
     supports_questions: true,
-    default_runtime: 'tmux',
-    default_view: 'chat',
+    default_runtime: 'native-pty',
+    default_view: 'terminal',
     slash_commands: [
       { cmd: '/plan', desc: '先制定详细步骤方案再执行', instant: false },
       { cmd: '/compact', desc: '压缩当前对话上下文', instant: true },
@@ -170,10 +171,10 @@ const FALLBACK_PROVIDERS: Record<string, ProviderCapabilities> = {
     id: 'acp',
     label: 'ACP Agent',
     aliases: ['opencode', 'kiro', 'pi', 'muse', 'aider'],
-    supports_structured: true,
-    supports_tmux: true,
+    supports_structured: false,
+    supports_tmux: false,
     supports_native_pty: true,
-    supports_handoff: true,
+    supports_handoff: false,
     supports_fork: false,
     supports_cancel: true,
     supports_permissions: true,
@@ -187,8 +188,8 @@ const FALLBACK_PROVIDERS: Record<string, ProviderCapabilities> = {
     supports_effort: false,
     supports_attachments: true,
     supports_questions: true,
-    default_runtime: 'structured',
-    default_view: 'chat',
+    default_runtime: 'native-pty',
+    default_view: 'terminal',
     slash_commands: [
       { cmd: '/status', desc: '查看会话状态', instant: true },
       { cmd: '/compact', desc: '压缩当前对话上下文', instant: true },
@@ -205,7 +206,7 @@ const FALLBACK_PROVIDERS: Record<string, ProviderCapabilities> = {
     label: 'Shell',
     aliases: ['bash', 'zsh', 'sh', 'terminal'],
     supports_structured: false,
-    supports_tmux: true,
+    supports_tmux: false,
     supports_native_pty: true,
     supports_handoff: false,
     supports_fork: false,
@@ -235,8 +236,8 @@ const FALLBACK_PROVIDERS: Record<string, ProviderCapabilities> = {
 const UNKNOWN_PROVIDER_DEFAULTS: Omit<ProviderCapabilities, 'id' | 'label'> = {
   aliases: [],
   supports_structured: false,
-  supports_tmux: true,
-  supports_native_pty: false,
+  supports_tmux: false,
+  supports_native_pty: true,
   supports_handoff: false,
   supports_fork: false,
   supports_cancel: true,
@@ -251,8 +252,8 @@ const UNKNOWN_PROVIDER_DEFAULTS: Omit<ProviderCapabilities, 'id' | 'label'> = {
   supports_effort: false,
   supports_attachments: false,
   supports_questions: false,
-  default_runtime: 'tmux',
-  default_view: 'chat',
+  default_runtime: 'native-pty',
+  default_view: 'terminal',
   slash_commands: [],
   permission_modes: [],
   supported_runtime_modes: [],
@@ -621,21 +622,6 @@ function handleControlFrame(rawFrame: ControlServerFrame | Record<string, unknow
       return
     }
 
-    case 'queue_update': {
-      const qf = rawFrame as Extract<ControlServerFrame, { t: 'queue_update' }>
-      updateState({ brokerSeq: Math.max(state.brokerSeq, qf.seq || 0) })
-      if (qf.node_ip && qf.name && Array.isArray(qf.items)) {
-        // Sync both full-name and bare-name chat store keys so active panes update instantaneously
-        const fullKey = chatKey(qf.node_ip, qf.name)
-        patchChatSession(fullKey, { queue: qf.items })
-        if (prefixCache && qf.name.startsWith(prefixCache)) {
-          const bareKey = chatKey(qf.node_ip, qf.name.slice(prefixCache.length))
-          patchChatSession(bareKey, { queue: qf.items })
-        }
-      }
-      return
-    }
-
     case 'command_receipt': {
       const cr = rawFrame as Extract<ControlServerFrame, { t: 'command_receipt' }>
       if (cr.receipt) {
@@ -745,6 +731,36 @@ function handleControlFrame(rawFrame: ControlServerFrame | Record<string, unknow
       const payload =
         f.payload && typeof f.payload === 'object' ? (f.payload as LayoutSyncPayload) : null
       dispatchLayoutSyncEvent(payload, rev, origin)
+      return
+    }
+
+    case 'layout_tree': {
+      if (seqNum) updateState({ brokerSeq: Math.max(state.brokerSeq, seqNum) })
+      const tree =
+        f.tree && typeof f.tree === 'object' ? (f.tree as ServerLayoutTree) : null
+      if (!tree) return
+      // If any leaf block_id is missing from current roster, kick an immediate refresh
+      const leafIds: string[] = []
+      const walk = (n: ServerSplitNode | null | undefined) => {
+        if (!n) return
+        if (n.type === 'leaf' && n.block_id) leafIds.push(n.block_id)
+        else if (n.type === 'split') {
+          walk(n.a)
+          walk(n.b)
+        }
+      }
+      walk(tree.root)
+      const knownNames = new Set((state.roster?.sessions || []).map((s) => s.name))
+      if (leafIds.some((id) => !knownNames.has(id))) {
+        void fetchRosterHttp(false)
+      }
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('kore:layout-tree-received', {
+            detail: { tree, seq: seqNum },
+          }),
+        )
+      }
       return
     }
 

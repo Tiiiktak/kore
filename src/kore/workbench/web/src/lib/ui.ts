@@ -23,7 +23,7 @@ export type SettingsTab =
   | 'remote'
   | 'shortcuts'
   | 'system'
-export type LaunchTab = 'new' | 'adopt' | 'machine'
+export type LaunchTab = 'new' | 'machine'
 
 interface UiState {
   launchOpen: boolean

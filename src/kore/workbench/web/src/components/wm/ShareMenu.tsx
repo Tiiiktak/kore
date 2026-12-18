@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Bot, MessageSquare, Share2, Terminal } from 'lucide-react'
+import { Bot, Share2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -26,9 +26,9 @@ const TTLS: Array<{ s: number; label: string }> = [
 ]
 
 const MODE_LABELS: Record<ShareMode, string> = {
-  both: '对话+终端',
-  chat: '仅对话',
-  terminal: '仅终端',
+  both: '终端',
+  chat: '终端',
+  terminal: '终端',
 }
 
 function left(expiresAt: number): string {
@@ -45,14 +45,13 @@ function left(expiresAt: number): string {
 export function ShareMenu({
   nodeIp,
   name,
-  currentView = 'chat',
+  currentView = 'terminal',
 }: {
   nodeIp: string
   name: string
   currentView?: ShareView
 }) {
   const [open, setOpen] = useState(false)
-  const [mode, setMode] = useState<ShareMode>('both')
   const [scope, setScope] = useState<ShareScope>('read')
   const [ttl, setTtl] = useState(86400)
   const [label, setLabel] = useState('')
@@ -68,7 +67,6 @@ export function ShareMenu({
   useEffect(() => {
     if (!open) return
     setMade(null)
-    setMode('both')
     setScope('read')
     setTtl(86400)
     setLabel('')
@@ -79,15 +77,13 @@ export function ShareMenu({
   const create = async () => {
     setBusy(true)
     try {
-      const defaultView: ShareView =
-        mode === 'chat' ? 'chat' : mode === 'terminal' ? 'terminal' : currentView
       setMade(
         await kShareCreate({
           node_ip: nodeIp,
           name,
           scope,
-          mode,
-          default_view: defaultView,
+          mode: 'terminal',
+          default_view: currentView || 'terminal',
           ttl_s: ttl,
           label,
         }),
@@ -164,37 +160,6 @@ export function ShareMenu({
           ) : (
             <div className="flex min-w-0 flex-col gap-2.5">
               <div className="flex items-center justify-between gap-3">
-                <span className="text-xs text-muted-foreground">内容</span>
-                <Segmented<ShareMode>
-                  size="xs"
-                  ariaLabel="分享内容"
-                  value={mode}
-                  onChange={setMode}
-                  options={[
-                    { value: 'both', label: '对话 + 终端' },
-                    {
-                      value: 'chat',
-                      label: (
-                        <span className="inline-flex items-center gap-1">
-                          <MessageSquare className="size-3" />
-                          仅对话
-                        </span>
-                      ),
-                    },
-                    {
-                      value: 'terminal',
-                      label: (
-                        <span className="inline-flex items-center gap-1">
-                          <Terminal className="size-3" />
-                          仅终端
-                        </span>
-                      ),
-                    },
-                  ]}
-                />
-              </div>
-
-              <div className="flex items-center justify-between gap-3">
                 <span className="text-xs text-muted-foreground">权限</span>
                 <Segmented<ShareScope>
                   size="xs"
@@ -203,7 +168,7 @@ export function ShareMenu({
                   onChange={setScope}
                   options={[
                     { value: 'read', label: '只读' },
-                    { value: 'chat', label: '可对话' },
+                    { value: 'chat', label: '可交互' },
                   ]}
                 />
               </div>

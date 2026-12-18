@@ -1,0 +1,24 @@
+[Unit]
+Description=Kore v2 Stateless Edge Relay Server
+Documentation=https://github.com/Tiiiktak/kore
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Set KORE_TOKEN=<RELAY_TOKEN> in /etc/kore/relay.env for a stable shared secret.
+EnvironmentFile=-/etc/kore/relay.env
+ExecStart=/usr/local/bin/kore relay --bind 0.0.0.0:8199
+
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,29 @@
+[Unit]
+Description=Kore v2 Native Rust Terminal Multiplexer Daemon
+Documentation=https://github.com/Tiiiktak/kore
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Optional environment overrides (e.g. KORE_TOKEN=<KORE_TOKEN>, KORE_HOST_ID,
+# KORE_LABEL, KORE_JOIN_URL=http://<HOST_IP>:8198, KORE_RELAY_URL, KORE_RELAY_TOKEN).
+EnvironmentFile=-/etc/kore/daemon.env
+Environment=KORE_RUNTIME_DIR=/run/kore
+RuntimeDirectory=kore
+RuntimeDirectoryMode=0700
+ExecStart=/usr/local/bin/kore daemon --bind 0.0.0.0:8198 --runtime-dir /run/kore
+
+# Keep live immortal C99 PTY shims alive across daemon restarts/upgrades.
+KillMode=process
+KillSignal=SIGTERM
+TimeoutStopSec=10
+
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -6,8 +6,8 @@ import { cn } from '@/lib/utils'
 //   blue   = just finished (done)— calm breathing ring; a one-shot "去看看" that clears once seen
 //   grey   = idle                — steady
 //   yellow = needs you (waiting) — urgent flash (急闪)
-//   red    = Claude exited (dead)
-//   hollow = tmux only, Claude not running
+//   red    = exited / error (dead)
+//   hollow = dormant (sleeping PTY, ready to wake)
 const MAP: Record<string, { color: string; pulse?: boolean; blink?: boolean; hollow?: boolean }> = {
   busy: { color: 'var(--st-busy)', pulse: true },
   done: { color: 'var(--st-done)', pulse: true },
@@ -15,7 +15,6 @@ const MAP: Record<string, { color: string; pulse?: boolean; blink?: boolean; hol
   idle: { color: 'var(--st-idle)' },
   error: { color: 'var(--st-dead)' },
   dead: { color: 'var(--st-dead)' },
-  tmux_only: { color: 'var(--st-tmux)', hollow: true },
   dormant: { color: 'var(--st-dormant)', hollow: true },
 }
 
@@ -30,7 +29,7 @@ export const STATE_TAG: Record<string, string> = {
 }
 
 // Active states that deserve a glowing/blinking visual signal in compact chrome
-// (sidebar rows, pane headers). Resting states (`idle`, `tmux_only`) stay clean without gray dots.
+// (sidebar rows, pane headers). Resting states (`idle`, `dormant`) stay clean without gray dots.
 export function isSignalState(state?: string | null): boolean {
   return state === 'busy' || state === 'waiting' || state === 'done' || state === 'dead' || state === 'error'
 }

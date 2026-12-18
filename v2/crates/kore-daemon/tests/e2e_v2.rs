@@ -320,3 +320,127 @@ async fn e2e_dynamic_relay_start_stop_and_ws_roundtrip() {
     let _ = state.pty.kill_block(&blk.id);
     let _ = std::fs::remove_dir_all(&rdir);
 }
+
+#[tokio::test]
+async fn e2e_authoritative_layout_tree_ops_and_ws_broadcast() {
+    let rdir = temp_runtime_dir("layout-tree");
+    let token = "tok-layout-v2";
+    let (addr, state) = spawn_test_daemon("host-layout", token, rdir.clone()).await;
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let (ws, _) = tokio_tungstenite::connect_async(&format!("ws://{addr}/ws?token={token}")).await.unwrap();
+    let (_sink, mut stream) = ws.split();
+    let _ = stream.next().await; // hello
+
+    async fn wait_layout_ev<S>(stream: &mut S, expect_rev: u64) -> Value
+    where
+        S: futures_util::Stream<Item = Result<WsMsg, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    {
+        let end = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < end {
+            if let Ok(Some(Ok(WsMsg::Text(t)))) = tokio::time::timeout(Duration::from_millis(500), stream.next()).await {
+                if let Ok(v) = serde_json::from_str::<Value>(&t) {
+                    if v["t"] == "layout_tree" && v["tree"]["revision"].as_u64() == Some(expect_rev) {
+                        return v["tree"].clone();
+                    }
+                }
+            }
+        }
+        panic!("timed out waiting for WS layout_tree event rev={expect_rev}");
+    }
+
+    // Initial empty tree
+    let t0: Value = http.get(format!("{base}/api/v2/layout/tree")).bearer_auth(token)
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(t0["ok"], true);
+    assert!(t0["tree"]["root"].is_null());
+
+    // 1. Auto-spawn first block via split on empty tree
+    let s1: Value = http.post(format!("{base}/api/v2/layout/split")).bearer_auth(token)
+        .json(&json!({ "cwd": "/tmp", "name": "pane-a" }))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(s1["ok"], true);
+    let b1 = s1["block_id"].as_str().unwrap().to_string();
+    assert_eq!(s1["created_block"]["id"], b1);
+    let ws1 = wait_layout_ev(&mut stream, s1["tree"]["revision"].as_u64().unwrap()).await;
+    assert_eq!(ws1["focused_block"], b1);
+
+    // 2. Split right (auto-spawn b2) and down from b2 (auto-spawn b3)
+    let s2: Value = http.post(format!("{base}/api/v2/layout/split")).bearer_auth(token)
+        .json(&json!({ "block_id": b1, "dir": "right", "ratio": 0.6, "cwd": "/tmp", "name": "pane-b" }))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let b2 = s2["block_id"].as_str().unwrap().to_string();
+    assert_eq!(s2["created_block"]["id"], b2);
+    let ws2 = wait_layout_ev(&mut stream, s2["tree"]["revision"].as_u64().unwrap()).await;
+    assert_eq!(ws2["root"]["dir"], "row");
+
+    let s3: Value = http.post(format!("{base}/api/v2/layout/split")).bearer_auth(token)
+        .json(&json!({ "block_id": b2, "dir": "down", "ratio": 0.5, "cwd": "/tmp", "name": "pane-c" }))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let b3 = s3["block_id"].as_str().unwrap().to_string();
+    let ws3 = wait_layout_ev(&mut stream, s3["tree"]["revision"].as_u64().unwrap()).await;
+    assert_eq!(ws3["focused_block"], b3);
+
+    // 3. Directional focus: b3 -> up (b2) -> left (b1) -> next (b2)
+    let f1: Value = http.post(format!("{base}/api/v2/layout/focus")).bearer_auth(token)
+        .json(&json!({ "target": "up" }))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(f1["focused_block"], b2);
+    let _ = wait_layout_ev(&mut stream, f1["tree"]["revision"].as_u64().unwrap()).await;
+
+    let f2: Value = http.post(format!("{base}/api/v2/layout/focus")).bearer_auth(token)
+        .json(&json!({ "target": "left" }))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(f2["focused_block"], b1);
+    let _ = wait_layout_ev(&mut stream, f2["tree"]["revision"].as_u64().unwrap()).await;
+
+    // 4. Zoom toggle on/off
+    let z1: Value = http.post(format!("{base}/api/v2/layout/zoom")).bearer_auth(token)
+        .json(&json!({ "block_id": b1 }))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(z1["zoomed_block"], b1);
+    let ws_z1 = wait_layout_ev(&mut stream, z1["tree"]["revision"].as_u64().unwrap()).await;
+    assert_eq!(ws_z1["zoomed_block"], b1);
+
+    let z2: Value = http.post(format!("{base}/api/v2/layout/zoom")).bearer_auth(token)
+        .json(&json!({ "block_id": b1 }))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert!(z2["zoomed_block"].is_null());
+    let _ = wait_layout_ev(&mut stream, z2["tree"]["revision"].as_u64().unwrap()).await;
+
+    // 5. Swap b1 <-> b3
+    let sw: Value = http.post(format!("{base}/api/v2/layout/swap")).bearer_auth(token)
+        .json(&json!({ "block_a": b1, "block_b": b3 }))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(sw["tree"]["root"]["a"]["block_id"], b3);
+    let _ = wait_layout_ev(&mut stream, sw["tree"]["revision"].as_u64().unwrap()).await;
+
+    // 6. Resize inner col split for b1 to ratio 0.7
+    let rz: Value = http.post(format!("{base}/api/v2/layout/resize")).bearer_auth(token)
+        .json(&json!({ "block_id": b1, "dir": "col", "ratio": 0.7 }))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let col_ratio = rz["tree"]["root"]["b"]["ratio"].as_f64().unwrap();
+    assert!((col_ratio - 0.7).abs() < 1e-4, "unexpected col ratio: {col_ratio}");
+    let _ = wait_layout_ev(&mut stream, rz["tree"]["revision"].as_u64().unwrap()).await;
+
+    // 7. Move b3 above b2
+    let mv: Value = http.post(format!("{base}/api/v2/layout/move")).bearer_auth(token)
+        .json(&json!({ "block_id": b3, "target_block_id": b2, "dir": "up" }))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(mv["tree"]["focused_block"], b3);
+    let _ = wait_layout_ev(&mut stream, mv["tree"]["revision"].as_u64().unwrap()).await;
+
+    // 8. Deleting block b3 via /api/v2/blocks/:id collapses it out of layout_tree + broadcasts
+    let del_resp = http.delete(format!("{base}/api/v2/blocks/{b3}")).bearer_auth(token)
+        .send().await.unwrap();
+    assert!(del_resp.status().is_success());
+    let after_del: Value = http.get(format!("{base}/api/v2/layout/tree")).bearer_auth(token)
+        .send().await.unwrap().json().await.unwrap();
+    let ws_del = wait_layout_ev(&mut stream, after_del["tree"]["revision"].as_u64().unwrap()).await;
+    assert_ne!(ws_del["focused_block"], b3);
+
+    let _ = state.pty.kill_block(&b1);
+    let _ = state.pty.kill_block(&b2);
+    let _ = std::fs::remove_dir_all(&rdir);
+}

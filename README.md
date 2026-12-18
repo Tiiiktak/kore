@@ -1,29 +1,60 @@
 <p align="center">
-  <img src="docs/assets/kore-banner.svg" alt="kore — Immortal Multi-Node Terminal Multiplexer & Live Agent Workbench" width="960" />
+  <img src="docs/assets/kore-banner.svg" alt="Kore v2 — Native Rust Multi-Node Terminal Multiplexer" width="960" />
 </p>
 
 <p align="center">
-  <a href="https://github.com/Tiiiktak/kore/releases/tag/v0.8.1"><img src="https://img.shields.io/badge/version-v0.8.1-6366F1?style=flat-square" alt="Version v0.8.1" /></a>
-  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-%E2%89%A5%203.9-06B6D4?style=flat-square" alt="Python 3.9+" /></a>
-  <a href="pyproject.toml"><img src="https://img.shields.io/badge/runtime%20deps-0%20(stdlib%20only)-10B981?style=flat-square" alt="Zero Dependencies" /></a>
+  <img src="https://img.shields.io/badge/version-v2.0.0--alpha.1-6366F1?style=flat-square" alt="Version v2.0.0-alpha.1" />
+  <img src="https://img.shields.io/badge/rust-1.78%2B%20%7C%20static%20musl-F97316?style=flat-square" alt="Rust Static musl" />
+  <img src="https://img.shields.io/badge/binary-13%20MB%20single%20binary-10B981?style=flat-square" alt="13 MB Single Binary" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square" alt="MIT License" /></a>
-  <a href="https://github.com/Tiiiktak/kore/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Tiiiktak/kore/ci.yml?branch=main&style=flat-square&label=CI" alt="CI" /></a>
 </p>
 
 <p align="center">
-  <strong>kore</strong> is a zero-dependency multi-node terminal multiplexer and live browser workbench built for developers and AI coding agents. It keeps interactive shells and agent sessions alive across daemon reloads, server restarts, and network drops across one or many Linux/macOS hosts.
+  <strong>The native Rust multi-node multiplexer for AI agents and engineers.</strong><br />
+  One 13 MB static binary delivering immortal C99 PTY sessions, an authoritative server-side split tree, sub-millisecond local I/O, multi-host federation, and zero-noise agent hooks.
 </p>
 
 ---
 
-## Highlights
+## Verified Benchmarks
 
-- **Immortal Native-PTY with C99 Shim** — Each terminal session runs behind an ultra-minimal, crash-isolated `kore-pty-shim` process (<50 KiB C99 binary, with a transparent pure-Python stdlib fallback) paired with `PtyDaemon` and CRC32-verified host-local `VtStore` checkpoints. Live sessions survive daemon hot-reloads (`kore daemon reload`), OOMs, and server upgrades with zero byte loss; after a full host reboot, sessions resurface as non-destructive dormant snapshots ready to resume on Enter.
-- **Multi-Node Multiplexer CLI** — One unified `kore` CLI controls local and remote hosts across 6 command groups: session & pane lifecycle (`new`, `ls`, `run`, `split`, `send`, `send-key`, `capture`, `kill --undoable`), live browser layout RPC (`focus`, `zoom`, `move`, `swap`, `resize`), recursive file copy (`cp -r`), SSH-style port & `SSH_AUTH_SOCK` forwarding (`forward`), NDJSON event streaming (`events`, `wait`), and cluster/GPU fleet telemetry (`status --cluster --gpu`).
-- **Live Browser Workbench & Mobile Terminal** — A single-file React + xterm.js workbench served directly by Python's stdlib HTTP/WebSocket v3 server. Features saved per-workspace binary split layouts, unified Chat and Terminal views with live transcript binding, an IDE-grade file browser, a reverse-proxy web preview pane, and a touch-first mobile terminal with an analog arrow joystick and quick-key dock.
-- **Zero-Noise AI Agent Auto-Hooks & Dynamic Skills** — First-class `kore skill install` and `SessionStart` / activity hooks across 8 coding-agent harnesses (**Claude Code**, **Codex**, **DUCX**, **Antigravity**, **Gemini CLI**, **OpenCode**, **Cursor**, and **Pi**). Agents automatically receive live terminal identity (`KORE_SESSION`, `KORE_BLOCK`, `KORE_SERVER_URL`), real-time working/blocked/done status badges, and dynamic skill instructions with zero prompt noise.
-- **Zero-Dependency Python Stdlib + Single-File UI** — Zero third-party Python runtime dependencies (`dependencies = []`) and a self-contained single-file `index.html` frontend bundle. Installs in seconds with `curl | sh` or `uv tool install`, and joins worker nodes over direct HTTP or NAT-friendly outbound reverse WebSocket (`--reverse`) with zero inbound ports required.
-- **Defense-in-Depth Security** — Strict separation between the browser token domain (`WB_TOKEN_FILE`) and the node-agent secret (`KORE_AGENT_TOKEN`), fail-closed `/etc/kore/device-policy.json` enforcement, DNS-rebinding `Host` header guards, audited write allowlist (`dispatch-allowlist.json`), symlink-safe `realpath` file sandboxing, and expiring per-session share links.
+Measured on multi-host Linux deployments running the static `musl` release binary (`kore` v2):
+
+| Metric | Kore v2 Result | Notes |
+|---|---|---|
+| **Local TTFF (Time to First Frame)** | **`0.44 ms`** | Direct `0600` UDS + native Rust VT engine |
+| **Cross-Host Viewport Snapshot** | **`338 B`** | `KORESNP1` zlib-compressed binary frame with trailing blank-row trim |
+| **Daemon Memory Footprint (RSS)** | **`6.8 – 9.1 MB`** | Idle-to-active multi-pane Rust `kore-daemon` |
+| **Deployment Footprint** | **`13 MB`** | Single static `x86_64-unknown-linux-musl` binary (Daemon + Relay + CLI + embedded Web UI) |
+| **Hot-Restart Data Durability** | **`0 bytes lost`** | Live immortal C99 PTY shims survive daemon upgrades and restarts intact |
+
+---
+
+## Architecture
+
+Kore v2 converges the control plane, terminal emulation, binary WebSocket transport, and CLI into a single Rust workspace while isolating PTY ownership in minimal C99 shims:
+
+```mermaid
+flowchart LR
+    Clients["Web / CLI / Future Apple"]
+    Relay["kore-relay (Stateless Edge Relay)"]
+    Daemon["kore-daemon (4-Tier Outbox + UDS + LayoutTree + Tunnels + Notify)"]
+    Shim["C99 Immortal PTY Shim (0600 UDS + Ring Buffer)"]
+    Child["Interactive Shells & AI Coding Agents"]
+
+    Clients <-->|"Unified WS v2 (/ws) & REST (/api/v2/*)"| Relay
+    Clients <-->|"Direct TCP or Local 0600 UDS"| Daemon
+    Relay <-->|"Outbound Persistent WS"| Daemon
+    Daemon <-->|"Zero-Loss Reattach"| Shim
+    Shim <--> Child
+```
+
+- **4-Tier Priority Outbox (`ws/outbox.rs`)**: Strictly drains `Tier 0` (keystroke ACKs, `pong`, errors) → `Tier 1` (active focused pane) → `Tier 2` (background panes, roster, authoritative `layout_tree` broadcasts) → `Tier 3` (lazy scrollback chunks) so noisy background builds never stall interactive typing.
+- **Authoritative Server-Side `LayoutTree`**: Splits, focus moves, zooms, swaps, and resizes execute on the daemon (`/api/v2/layout/*`) and broadcast live `layout_tree` updates to every connected CLI and Web client.
+- **Immortal C99 PTY Shims**: Each block runs behind a crash-isolated C99 shim with host-local `VtStore` checkpoints. Restarting `kore-daemon` preserves every live shell and agent with zero dropped bytes.
+- **Zero-Token Local UDS**: Local CLI calls automatically discover `<runtime_dir>/daemon.sock` (`0600` OS permission auth), while remote TCP/Relay traffic enforces constant-time Bearer token validation.
+
+See **[v2/PROTOCOL_V2.md](v2/PROTOCOL_V2.md)** for the full binary WebSocket (`!BBHQ` + `KORESNP1`) and `/api/v2/*` REST contract.
 
 ---
 
@@ -34,164 +65,148 @@
     <td align="center" width="50%">
       <img src="docs/assets/workbench-desktop.png" alt="Kore Split-Pane Desktop Workbench" width="100%" />
       <br />
-      <sub><strong>Split-Pane Workbench</strong> — Multi-pane terminals, project-grouped sidebar, and live agent status</sub>
+      <sub><strong>Split-Pane Workbench</strong> — Native-PTY terminals, project/host sidebar, and live agent status</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/assets/workbench-overview.png" alt="Kore Multi-Node Fleet Overview" width="100%" />
       <br />
-      <sub><strong>Fleet Overview</strong> — Multi-node health, session states, and host metrics in one view</sub>
+      <sub><strong>Fleet Overview</strong> — Real-time multi-host health, CPU/GPU telemetry, and session roster</sub>
     </td>
   </tr>
   <tr>
     <td align="center" colspan="2">
-      <img src="docs/assets/workbench-mobile.png" alt="Kore Mobile Terminal with Touch Joystick and Quick-Key Dock" width="320" />
+      <img src="docs/assets/workbench-mobile.png" alt="Kore Mobile Terminal" width="320" />
       <br />
-      <sub><strong>Mobile Terminal</strong> — Touch arrow joystick, quick-key dock, and responsive workspace switcher</sub>
+      <sub><strong>Mobile Terminal</strong> — Touch arrow joystick, quick-key dock, and responsive pane switching</sub>
     </td>
   </tr>
 </table>
 
 ---
 
-## Architecture
-
-Kore separates durable terminal ownership, stateful VT emulation, and live UI/CLI multiplexing into clean, crash-isolated layers:
-
-```mermaid
-flowchart LR
-    subgraph Clients["Clients"]
-        Web["Browser Workbench / Mobile UI"]
-        CLI["kore CLI / MCP / AI Agents"]
-    end
-
-    subgraph ControlPlane["Workbench Server (Python stdlib)"]
-        HTTP["REST API & Auth Fence"]
-        WS["WS v3 (/ws/control & /ws/data) + 4-Tier WsOutbox"]
-        Layout["LayoutOps & Client Action RPC"]
-        Ops["koreops Write Door & Allowlist"]
-        RevHub["ReverseAgentHub (/ws/agent)"]
-    end
-
-    subgraph Nodes["Local & Remote Worker Nodes"]
-        Agent["kore-agent (Direct HTTP or Outbound Reverse WS)"]
-        Daemon["PtyDaemon + VtEngine + SessionBinder"]
-        Shim["C99 kore-pty-shim (0600 UDS + Byte Ring)"]
-        VtStore["Host-Local VtStore (GHOSTSNP Checkpoints)"]
-        Child["Shell / AI Agent + SessionStart Auto-Hooks"]
-    end
-
-    Web <--> HTTP
-    Web <--> WS
-    CLI <--> HTTP
-    CLI <--> WS
-    HTTP --> Layout
-    HTTP --> Ops
-    WS --> Layout
-    Ops --> Agent
-    Ops --> Daemon
-    RevHub <--> Agent
-    Agent <--> Daemon
-    Daemon <--> Shim
-    Daemon --> VtStore
-    Shim <--> Child
-    Child -. "kore CLI & OSC/Hooks" .-> HTTP
-```
-
-- **Local and remote symmetry:** The central server node is also a worker. Every operation routes uniformly per node—locally via `PtyDaemon` (or `tmux`) on the server host, and over persistent HTTP keep-alive or outbound `/ws/agent` reverse WebSockets on remote worker nodes.
-- **Hot vs. durable storage:** High-frequency state (sockets, `VtStore` checkpoints, logs, agent state, ledgers) stays strictly on host-local disk (`KORE_RUNTIME_DIR`, default `/tmp/kore-<uid>`), keeping shared NFS/GPFS home directories completely off the hot path.
-
-Read the complete protocol and subsystem specification in **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
-
----
-
 ## Quick Start
 
-### 1. Install and launch on a single machine
-
-Requires **Python ≥ 3.9** and `curl` or `wget` (optional: `gcc`/`cc` to auto-compile the C99 `kore-pty-shim`, and `tmux` if you also manage legacy tmux sessions).
+### 1. Build or Install the Single Binary
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Tiiiktak/kore/main/install.sh | sh
-kore
+# Build static release binary from source
+cd v2 && cargo build --release --bin kore
+
+# Install to ~/.local/bin/kore (or pass --system for /usr/local/bin/kore),
+# install agent skills/hooks, and hot-restart kore daemon with zero PTY loss
+./v2/scripts/install-v2.sh --binary v2/target/release/kore
 ```
 
-`kore` (equivalent to `kore server`) mints local secrets under `~/.kore/`, starts the workbench server in the background, installs agent hooks, and prints a one-click tokenized URL plus the join command for additional nodes.
-
-Alternative install methods:
+### 2. Start a Local Daemon
 
 ```bash
-# Via uv tool
-uv tool install git+https://github.com/Tiiiktak/kore@v0.8.1
-
-# From a local clone (no install required)
-git clone https://github.com/Tiiiktak/kore && cd kore
-./kore doctor
-./kore
+kore daemon --bind 0.0.0.0:8198
 ```
 
-### 2. Join additional worker machines
+`kore daemon` prints its generated Bearer token (persisted at `<runtime_dir>/token` with `0600` permissions), opens `<runtime_dir>/daemon.sock`, and serves both `/api/v2/*` and the embedded Web Workbench.
 
-Run the join command printed by `kore` (or copied from the workbench **Add Machine** dialog) on any worker host:
+### 3. Local Zero-Token CLI (Auto-UDS)
+
+On the daemon host, `kore` auto-discovers `<runtime_dir>/daemon.sock` with no `-S` or `-T` flags required:
 
 ```bash
-# Direct mode (mutual TCP reachability on :8198 and :8199)
-kore client --server <server-ip>:8198 --token <agent-token>
-
-# NAT / firewall mode (outbound persistent WebSocket, zero inbound ports on worker)
-kore client --server <server-ip>:8198 --token <agent-token> --reverse
+kore new --name build --cwd /workspace
+kore split --dir right --name logs
+kore send build "cargo test" --enter
+kore focus left
+kore layout
 ```
 
-Check fleet health and GPUs at any time:
+### 4. Multi-Host Federation (`--join`)
+
+Join worker hosts directly into a primary daemon so every CLI and Web operation routes transparently by `--node <HOST_IP>`:
 
 ```bash
-kore status --cluster --gpu
+# On each worker host
+kore daemon --bind 0.0.0.0:8198 \
+  --join http://<HOST_IP>:8198 \
+  --token <KORE_TOKEN> \
+  --label gpu-worker-1
 ```
+
+### 5. Outbound NAT Traversal (`kore relay`)
+
+When a host sits behind a firewall or NAT with no inbound ports, run the stateless edge relay on a reachable node and connect daemons outbound:
+
+```bash
+# On the edge relay server
+kore relay --bind 0.0.0.0:8199 --token <RELAY_TOKEN>
+
+# On any NAT-ed worker host
+kore daemon --bind 127.0.0.1:8198 \
+  --relay ws://<RELAY_HOST>:8199 \
+  --relay-token <RELAY_TOKEN>
+```
+
+### 6. Production systemd Supervision
+
+Ready-to-use systemd unit templates are provided in `v2/scripts/`:
+
+- **[v2/scripts/kore-daemon.service](v2/scripts/kore-daemon.service)** — uses `KillMode=process`, `Restart=always`, `LimitNOFILE=65536`, `RuntimeDirectory=kore`, and `EnvironmentFile=-/etc/kore/daemon.env` so `systemctl restart kore-daemon` never kills live immortal C99 PTY shims.
+- **[v2/scripts/kore-relay.service](v2/scripts/kore-relay.service)** — hardened stateless edge relay unit loading `EnvironmentFile=-/etc/kore/relay.env`.
 
 ---
 
-## CLI & Agent Multiplexer
+## REX-Class CLI Command Reference
 
-Inside any Kore terminal, `kore` resolves the active pane automatically via identity-first precedence (`KORE_BLOCK` > `KORE_SESSION` > sole session), while `-S <host>` targets any remote node cleanly.
+Global flags: `-S, --server <alias|url|unix://...>`, `-T, --token <KORE_TOKEN>` (env `KORE_TOKEN`), `--json`.
 
-| Group | Essential Commands | Purpose |
+| Category | Command | Description |
 |---|---|---|
-| **Common** | `new`, `ls`, `run`, `split`, `send`, `send-key`, `capture`, `kill`, `open`, `cp`, `forward`, `do`, `adopt` | Create/drive terminals, split panes, copy files (`-r`), forward ports, execute UI actions |
-| **Layout** | `focus`, `zoom`, `move`, `swap`, `resize` | Mutate live browser split trees and PTY dimensions from any terminal |
-| **Resources** | `session`, `window`, `block`, `client` | Full CRUD inspection, renaming, reordering, and `--undoable` close restoration |
-| **Automation** | `events`, `wait`, `api`, `actions`, `prompt` | Stream unbuffered NDJSON events, block on exit/state, call self-describing REST APIs, show HITL modals |
-| **Cluster & Server** | `whoami`, `status`, `daemon`, `hosts`, `node`, `server`, `config`, `keymap`, `down`, `doctor`, `upgrade`, `mcp`, `ops` | Inspect identity, fleet/GPU status, hot-reload `PtyDaemon`, manage nodes and config |
-| **Agent Enablement** | `skill`, `hook`, `terminfo`, `completion`, `version` | Install dynamic skills/hooks, compile `xterm-kore` terminfo, generate shell completions |
-
-### Enable AI Agent Skills & Hooks
-
-Install the dynamic v2 skill stub and `SessionStart` / activity hooks across detected agents with one command:
-
-```bash
-kore skill install                   # auto-detect and configure installed agents
-kore skill status                    # inspect skill & hook state per agent
-kore skill install --agent claude --agent codex --agent agy
-```
-
-Supported harnesses: **Claude Code** (`claude`), **Codex** (`codex`), **DUCX** (`ducx`), **Antigravity** (`agy`), **Gemini CLI** (`gemini`), **OpenCode** (`opencode`), **Cursor** (`cursor`), and **Pi** (`pi`).
-
-See **[docs/CLI.md](docs/CLI.md)** for the full flag reference, exit codes, key-chord syntax, and examples.
+| **Terminals** | `kore new [--name N] [--cwd DIR] [--node IP] [--ephemeral] [-- CMD...]` | Create a persistent (or ephemeral) native-PTY block |
+| | `kore ls [--node IP]` (`list`) | List terminal blocks, sizes, agent status, and CWD |
+| | `kore run [--wait] [--name N] [--cwd DIR] [--node IP] -- CMD...` | Spawn a command block (`--wait` streams output and propagates exit code) |
+| | `kore attach <target> [--node IP] [--relay-host HOST_ID]` | Interactive raw TTY attach over unified WS v2 (`Ctrl-]` to detach) |
+| | `kore send <target> [text] [--enter\|--submit] [--raw] [--node IP]` | Send text or stdin payload to a block |
+| | `kore send-key <target> <keys...> [--node IP]` | Send named keys (`Enter`, `Esc`, `Tab`, `Up`/`Down`, `C-c`, `M-x`) |
+| | `kore capture <target> [--lines 200] [--ansi] [--screen] [--node IP]` | Capture rendered screen or scrollback buffer |
+| | `kore wake <target> [--node IP]` / `kore kill <target> [--node IP]` | Wake a dormant checkpointed block or terminate a block |
+| **Layout Tree** | `kore layout [--json]` | Print the authoritative server-side split tree |
+| | `kore split [--dir right\|down\|left\|up] [--ratio 0.5] [--target B] [--new-block B] [--cwd DIR] [--name N] [--node IP]` | Split a pane in the authoritative tree (auto-spawns a block unless `--new-block` is given) |
+| | `kore focus <target>` | Focus a `block_id` or directional/cycle target (`left\|right\|up\|down\|next\|prev`) |
+| | `kore zoom [block]` | Toggle zoom on a block (defaults to focused block) |
+| | `kore move <block> <target> [--dir right\|down\|left\|up]` | Move a block next to another block in the split tree |
+| | `kore swap <block_a> <block_b>` | Swap two blocks in-place inside the split tree |
+| | `kore resize [block] [--dir right\|down\|left\|up] [--delta 0.05] [--ratio 0.5]` | Resize a split border by relative delta or explicit ratio |
+| **Files & Tunnels** | `kore cp :remote/path local/path [--node IP]` | Download or upload (`local :remote`) files via chunked `/api/v2/fs/*` |
+| | `kore forward [list \| add <port> <host:port> \| rm <id>] [--node IP]` (`fwd`) | Manage live TCP port forwards on the target host |
+| | `kore open <url>` | Broadcast an `open_url` action to connected Web clients |
+| **Automation** | `kore events` | Stream live WS v2 `events_sub` NDJSON events until `Ctrl-C` |
+| | `kore wait <target> [--timeout SECS] [--node IP]` | Block until a terminal exits and return its child exit code |
+| | `kore api <METHOD> <PATH> [--data JSON]` | Invoke any `/api/v2/*` endpoint directly |
+| **Fleet & Agents** | `kore hosts [list \| add <alias> <url> \| rm <alias> \| default <alias>]` | Manage `~/.config/kore/hosts.json` and inspect connected cluster/relay hosts |
+| | `kore whoami` | Show resolved server, transport source, `KORE_BLOCK`, and host info |
+| | `kore skill [show \| status \| install]` | Print, inspect, or install agent `SKILL.md` and `SessionStart` hooks |
+| **Servers** | `kore daemon [options]` / `kore relay [--bind ADDR]` | Run the native Rust daemon or stateless edge relay |
 
 ---
 
-## Documentation Index
+## Agent Auto-Hooks & Skill Integration
 
-| Document | Contents |
-|---|---|
-| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | 3-layer Immortal Native-PTY, multi-node federation & reverse WS, WS v3 & `WsOutbox`, live layout RPC, security model |
-| **[docs/CLI.md](docs/CLI.md)** | Complete 6-group CLI reference, target resolution, 5-tier exit codes, `daemon`, `keymap`, `cp`, `forward`, `skill` & hooks |
-| **[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)** | Local dev loop, contract generation, multi-agent E2E gates, `leakscan`, canary deploy, and release workflow |
-| **[docs/LESSONS.md](docs/LESSONS.md)** | Production incidents paired with enforced regression tests |
-| **[CHANGELOG.md](CHANGELOG.md)** | Release history and `v0.8.1` highlights |
-| **[CONTRIBUTING.md](CONTRIBUTING.md)** | Code layout, engineering standards, routing/token invariants, and PR checklist |
-| **[LICENSE](LICENSE)** | MIT License (plus bundled xterm.js MIT notices) |
+Every shell spawned by Kore v2 receives `KORE_BLOCK`, `KORE_HOST`, and `KORE_SERVER` automatically. Running a single command configures **Claude Code**, **Codex**, and **Gemini CLI**:
+
+```bash
+kore skill install   # atomically writes SKILL.md & merges SessionStart hooks
+kore skill status    # inspect skill & hook state across Claude, Codex, and Gemini
+```
+
+- **Non-destructive hook merge**: `kore skill install` merges `kore skill hook-env` into `hooks.SessionStart` (`~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.gemini/settings.json`) while preserving all existing user hooks and refusing to overwrite malformed JSON or dangling symlinks.
+- **Zero-noise context**: When an agent starts inside a Kore pane (`KORE_BLOCK` set), `kore skill hook-env` injects a concise 4-line terminal identity & CLI cheat sheet (`ls`, `new`, `run --wait`, `send`, `capture`, `split/focus/zoom/move/swap/resize/layout`, `cp`, `forward`, `wait`). Outside Kore, it exits silently with zero output.
+
+---
+
+## Roadmap
+
+- **Phase 1 (Current — v2.0.0-alpha.1)**: Native Rust `kore-daemon`, `kore-relay`, `kore-cli`, C99 immortal PTY shims, 4-Tier WS v2 outbox, `KORESNP1` viewports, authoritative `LayoutTree`, real TCP tunnels, outbound relay, and lean native-PTY Web Workbench.
+- **Phase 2 (Next — Native Apple Clients)**: Native **iOS and macOS SwiftUI + GhosttyKit** apps connecting directly to the same unified `/ws` binary protocol (`KORESNP1`, `TERM_SCROLLBACK_REQ`, 4-Tier Outbox, and live `layout_tree` sync) with hardware-accelerated Metal rendering and Continuity across desktop and mobile.
 
 ---
 
 ## License
 
-<img src="docs/assets/kore-logo.svg" alt="kore logo" width="20" align="absmiddle" /> **kore** is released under the MIT License — see [LICENSE](LICENSE). Bundles xterm.js under its own MIT license.
+<img src="docs/assets/kore-logo.svg" alt="kore logo" width="20" align="absmiddle" /> **Kore** is released under the MIT License — see [LICENSE](LICENSE).

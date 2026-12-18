@@ -1,28 +1,22 @@
 import { useSyncExternalStore } from 'react'
 import { kBlockKill, kHostPause, kLayoutSave, type LayoutSyncPayload } from '@/lib/api'
+import type { ServerLayoutTree, ServerSplitNode } from '@/lib/contracts.generated'
 import { keybindingsStore } from '@/lib/keybindings'
 import {
+  buildNodes,
   effectiveSessionProvider,
+  emptyLabels,
   nodeName as nodeNameOf,
   sessName,
-  sessionSupportsChatToggle,
   stripPrefix,
   type NodeView,
 } from '@/lib/kore'
 import { normalizeProjectPath } from '@/lib/projects'
-import { isTerminalOnlyProvider } from '@/lib/runtime/client-runtime'
-import {
-  getLastSessionView,
-  getSessionPref,
-  sessionPrefKey,
-  setLastSessionView,
-  setSessionPref,
-} from '@/lib/session-prefs'
 import { kws } from '@/lib/term/kws'
 import { onThemeIdChange, themeIdGet, themeIdSet } from '@/lib/term/settings'
 import { broadcastTerminalSettings } from '@/lib/term/terminal'
 import { normUrl } from '@/lib/wm/web'
-import type { Labels, Session } from '@/lib/types'
+import type { Labels, Roster, Session } from '@/lib/types'
 import {
   balanceSplitTree,
   collectGroupIds,
@@ -34,7 +28,6 @@ import {
   updateSplitRatio,
 } from './tree'
 import type {
-  ChatPaneTab,
   ChromeVisibility,
   DockPosition,
   DropZone,
@@ -92,8 +85,9 @@ const focusHistory: FocusHistEntry[] = []
 let focusHistoryIdx = -1
 let suppressHistoryPush = false
 
-// Server /api/v2/layout sync state
+// Server /api/v2/layout & /api/v2/layout/tree sync state
 let layoutRevision = 0
+let serverLayoutTreeRevision = 0
 let layoutSyncTimer: ReturnType<typeof setTimeout> | null = null
 let applyingRemoteLayout = false
 
@@ -392,22 +386,8 @@ function sanitizeTab(raw: unknown): PaneTab | null {
   const r = raw as Record<string, unknown>
   if (typeof r.id !== 'string' || !r.id) return null
   switch (r.kind) {
+    // Legacy v0.8.1 'chat' tabs transparently upgrade to native-pty 'terminal' tabs
     case 'chat':
-      if (typeof r.node_ip !== 'string' || typeof r.name !== 'string') return null
-      return {
-        id: r.id,
-        kind: 'chat',
-        node_ip: r.node_ip,
-        name: r.name,
-        label: typeof r.label === 'string' ? r.label : undefined,
-        node: typeof r.node === 'string' ? r.node : undefined,
-        provider: typeof r.provider === 'string' ? r.provider : undefined,
-        runtime: typeof r.runtime === 'string' ? r.runtime : undefined,
-        chatCapable: typeof r.chatCapable === 'boolean' ? r.chatCapable : undefined,
-        writable: r.writable !== false,
-        pane: typeof r.pane === 'string' ? r.pane : undefined,
-        cwd: typeof r.cwd === 'string' ? r.cwd : undefined,
-      }
     case 'terminal':
       if (typeof r.node_ip !== 'string' || typeof r.name !== 'string') return null
       return {
@@ -418,8 +398,7 @@ function sanitizeTab(raw: unknown): PaneTab | null {
         label: typeof r.label === 'string' ? r.label : undefined,
         node: typeof r.node === 'string' ? r.node : undefined,
         provider: typeof r.provider === 'string' ? r.provider : undefined,
-        runtime: typeof r.runtime === 'string' ? r.runtime : undefined,
-        chatCapable: typeof r.chatCapable === 'boolean' ? r.chatCapable : undefined,
+        runtime: typeof r.runtime === 'string' ? r.runtime : 'native-pty',
         writable: r.writable !== false,
         window: typeof r.window === 'number' ? r.window : undefined,
         pane: typeof r.pane === 'number' ? r.pane : undefined,
@@ -668,11 +647,11 @@ function restoreState(): PaneState {
       seq = maxNum + 1
       if (layout && Object.keys(layout.tabs).length > 0) {
         const firstTab = Object.values(layout.tabs).find(
-          (t) => t.kind === 'chat' || t.kind === 'terminal' || t.kind === 'files',
+          (t) => t.kind === 'terminal' || t.kind === 'files',
         )
         const node_ip = firstTab && 'node_ip' in firstTab ? firstTab.node_ip : ''
         const cwd =
-          firstTab && (firstTab.kind === 'chat' || firstTab.kind === 'terminal')
+          firstTab && firstTab.kind === 'terminal'
             ? firstTab.cwd || '~'
             : firstTab && firstTab.kind === 'files'
               ? firstTab.path
@@ -836,17 +815,17 @@ function commit(
       let nextCwd = activeWs.cwd
       if (!nextNodeIp) {
         const first = Object.values(syncedLayout.tabs).find(
-          (t) => t.kind === 'chat' || t.kind === 'terminal' || t.kind === 'files',
+          (t) => t.kind === 'terminal' || t.kind === 'files',
         )
         if (first && 'node_ip' in first) nextNodeIp = first.node_ip
       }
       if (!nextCwd || nextCwd === '~') {
         const first = Object.values(syncedLayout.tabs).find(
           (t) =>
-            ((t.kind === 'chat' || t.kind === 'terminal') && t.cwd && t.cwd !== '~') ||
+            (t.kind === 'terminal' && t.cwd && t.cwd !== '~') ||
             (t.kind === 'files' && t.path),
         )
-        if (first && (first.kind === 'chat' || first.kind === 'terminal') && first.cwd) {
+        if (first && first.kind === 'terminal' && first.cwd) {
           nextCwd = normalizeProjectPath(first.cwd)
         } else if (first && first.kind === 'files' && first.path) {
           nextCwd = normalizeProjectPath(first.path)
@@ -901,15 +880,11 @@ function normalizeZoom(root: PaneSplitNode, zoomed: string | null): string | nul
 }
 
 function matchesTab(existing: PaneTab, spec: NewPaneTab): boolean {
-  if (
-    (spec.kind === 'chat' || spec.kind === 'terminal') &&
-    (existing.kind === 'chat' || existing.kind === 'terminal')
-  ) {
+  if (spec.kind === 'terminal' && existing.kind === 'terminal') {
     return existing.node_ip === spec.node_ip && existing.name === spec.name
   }
   if (existing.kind !== spec.kind) return false
   switch (spec.kind) {
-    case 'chat':
     case 'terminal':
       return false
     case 'overview':
@@ -946,7 +921,7 @@ function findSessionAcrossWorkspaces(
   s: PaneState,
   nodeIp: string,
   name: string,
-): { workspaceId: string; groupId: string; tabId: string; tab: ChatPaneTab | TerminalPaneTab } | null {
+): { workspaceId: string; groupId: string; tabId: string; tab: TerminalPaneTab } | null {
   // Prefer active workspace first
   const order = [s.activeWorkspaceId, ...s.workspaceOrder.filter((id) => id !== s.activeWorkspaceId)]
   for (const wid of order) {
@@ -958,7 +933,7 @@ function findSessionAcrossWorkspaces(
       if (!g) continue
       for (const tid of g.tabIds) {
         const t = layout.tabs[tid]
-        if (t && (t.kind === 'chat' || t.kind === 'terminal') && t.node_ip === nodeIp && t.name === name) {
+        if (t && t.kind === 'terminal' && t.node_ip === nodeIp && t.name === name) {
           return { workspaceId: wid, groupId: gid, tabId: tid, tab: t }
         }
       }
@@ -977,13 +952,13 @@ function collectAllOpenSessionKeys(
   for (const ws of Object.values(workspaces)) {
     const tabs = ws.id === overrideActiveId && overrideActiveTabs ? overrideActiveTabs : ws.layout.tabs
     for (const t of Object.values(tabs)) {
-      if (t.kind === 'chat' || t.kind === 'terminal') {
+      if (t.kind === 'terminal') {
         out.add(`${t.node_ip}/${t.name}`)
       }
     }
   }
   for (const flt of floatingPanes) {
-    if (flt.tab.kind === 'chat' || flt.tab.kind === 'terminal') {
+    if (flt.tab.kind === 'terminal') {
       out.add(`${flt.tab.node_ip}/${flt.tab.name}`)
     }
   }
@@ -1008,7 +983,7 @@ function computeNextDismissedSessions(
   const dismissed = new Set(currentDismissed)
   let changed = false
   for (const t of removed) {
-    if ((t.kind === 'chat' || t.kind === 'terminal') && !(t.kind === 'terminal' && t.ephemeral)) {
+    if (t.kind === 'terminal' && !t.ephemeral) {
       const key = `${t.node_ip}/${t.name}`
       if (!stillOpen.has(key) && !dismissed.has(key)) {
         dismissed.add(key)
@@ -1111,7 +1086,7 @@ function absorbStandaloneWorkspaceForSession(
     const tabList = Object.values(ws.layout.tabs)
     if (
       tabList.length === 1 &&
-      (tabList[0].kind === 'chat' || tabList[0].kind === 'terminal') &&
+      tabList[0].kind === 'terminal' &&
       tabList[0].node_ip === nodeIp &&
       tabList[0].name === name
     ) {
@@ -1137,7 +1112,6 @@ export function workspaceOrderedTabs(ws: Workspace): PaneTab[] {
 
 export function tabTitle(tab: PaneTab, labels?: Labels, prefix: string = 'kore-'): string {
   switch (tab.kind) {
-    case 'chat':
     case 'terminal': {
       const key = `${tab.node_ip}/${tab.name}`
       return labels?.sessions?.[key]?.name || tab.label || stripPrefix(tab.name, prefix)
@@ -1154,7 +1128,6 @@ export function tabTitle(tab: PaneTab, labels?: Labels, prefix: string = 'kore-'
 
 export function tabSubtitle(tab: PaneTab): string {
   switch (tab.kind) {
-    case 'chat':
     case 'terminal':
       return tab.node || ''
     case 'files':
@@ -1170,7 +1143,6 @@ export function workspaceTitle(ws: Workspace, labels?: Labels, prefix: string = 
   if (ws.title) return ws.title
   const panes = workspaceOrderedTabs(ws)
   const primary =
-    panes.find((t) => t.kind === 'chat') ||
     panes.find((t) => t.kind === 'terminal' && !t.ephemeral) ||
     panes[0]
   if (!primary) return '空白工作区'
@@ -1199,7 +1171,7 @@ export const paneStore = {
     return state.tabs[g.activeTabId] ?? null
   },
 
-  contextSessionTab(excludeGroupId?: string): ChatPaneTab | TerminalPaneTab | null {
+  contextSessionTab(excludeGroupId?: string): TerminalPaneTab | null {
     const orderedIds = listGroupIds(state.root)
     const candidates: string[] = []
     const push = (gid: string | undefined) => {
@@ -1217,7 +1189,7 @@ export const paneStore = {
     for (const gid of candidates) {
       const g = state.groups[gid]
       const active = g?.activeTabId ? state.tabs[g.activeTabId] : null
-      if (active && (active.kind === 'chat' || active.kind === 'terminal')) {
+      if (active && active.kind === 'terminal') {
         return active
       }
     }
@@ -1358,7 +1330,7 @@ export const paneStore = {
       nextOrder = [ws.id]
     }
     const nextDismissed =
-      tabSpec.kind === 'chat' || tabSpec.kind === 'terminal'
+      tabSpec.kind === 'terminal'
         ? state.dismissedSessions.filter((k) => k !== `${tabSpec.node_ip}/${tabSpec.name}`)
         : state.dismissedSessions
     commit(
@@ -1495,7 +1467,7 @@ export const paneStore = {
     const targetGroupId = resolveGroupId(state, opts?.groupId)
     const dedupe = opts?.dedupe ?? true
     const nextDismissedForSpec =
-      tabSpec.kind === 'chat' || tabSpec.kind === 'terminal'
+      tabSpec.kind === 'terminal'
         ? state.dismissedSessions.filter((k) => k !== `${tabSpec.node_ip}/${tabSpec.name}`)
         : state.dismissedSessions
 
@@ -1505,13 +1477,10 @@ export const paneStore = {
         const g = state.groups[hit.groupId]
         const prevTab = state.tabs[hit.tabId]
         let nextTabs = state.tabs
-        if (
-          prevTab &&
-          (prevTab.kind === 'chat' || prevTab.kind === 'terminal') &&
-          (tabSpec.kind === 'chat' || tabSpec.kind === 'terminal')
-        ) {
-          const base = {
+        if (prevTab && prevTab.kind === 'terminal' && tabSpec.kind === 'terminal') {
+          const merged: PaneTab = {
             id: prevTab.id,
+            kind: 'terminal',
             node_ip: prevTab.node_ip,
             name: prevTab.name,
             writable: tabSpec.writable,
@@ -1519,19 +1488,11 @@ export const paneStore = {
             node: tabSpec.node ?? prevTab.node,
             provider: tabSpec.provider ?? prevTab.provider,
             runtime: tabSpec.runtime ?? prevTab.runtime,
-            chatCapable: tabSpec.chatCapable ?? prevTab.chatCapable,
             cwd: tabSpec.cwd ?? prevTab.cwd,
+            window: prevTab.window,
+            pane: prevTab.pane,
+            ephemeral: tabSpec.ephemeral ?? prevTab.ephemeral,
           }
-          const merged: PaneTab =
-            tabSpec.kind === 'chat'
-              ? { ...base, kind: 'chat', pane: prevTab.kind === 'chat' ? prevTab.pane : undefined }
-              : {
-                  ...base,
-                  kind: 'terminal',
-                  window: prevTab.kind === 'terminal' ? prevTab.window : undefined,
-                  pane: prevTab.kind === 'terminal' ? prevTab.pane : undefined,
-                  ephemeral: tabSpec.ephemeral ?? (prevTab.kind === 'terminal' ? prevTab.ephemeral : undefined),
-                }
           nextTabs = { ...state.tabs, [hit.tabId]: merged }
         }
         commit({
@@ -1554,7 +1515,7 @@ export const paneStore = {
     const tab = createTab(tabSpec)
     let nextWorkspaces = state.workspaces
     let nextOrder = state.workspaceOrder
-    if (tabSpec.kind === 'chat' || tabSpec.kind === 'terminal') {
+    if (tabSpec.kind === 'terminal') {
       const absorbed = absorbStandaloneWorkspaceForSession(
         nextWorkspaces,
         nextOrder,
@@ -1623,51 +1584,6 @@ export const paneStore = {
     return tab.id
   },
 
-  setTabMode(tabId: string, kind: 'chat' | 'terminal'): void {
-    const prev = state.tabs[tabId]
-    if (!prev || (prev.kind !== 'chat' && prev.kind !== 'terminal')) return
-    const isStructured = prev.runtime === 'structured'
-    const canChat = !isStructured && (!isTerminalOnlyProvider(prev.provider) || Boolean(prev.chatCapable))
-    const nextKind: 'chat' | 'terminal' = isStructured ? 'chat' : !canChat ? 'terminal' : kind
-    if (canChat) {
-      setSessionPref(sessionPrefKey(prev.node_ip, prev.name), { view: nextKind })
-      setLastSessionView(nextKind)
-    }
-    if (prev.kind === nextKind) return
-    const nextTab: PaneTab =
-      nextKind === 'chat'
-        ? {
-            id: prev.id,
-            kind: 'chat',
-            node_ip: prev.node_ip,
-            name: prev.name,
-            writable: prev.writable,
-            label: prev.label,
-            node: prev.node,
-            provider: prev.provider,
-            runtime: prev.runtime,
-            chatCapable: prev.chatCapable,
-            cwd: prev.cwd,
-          }
-        : {
-            id: prev.id,
-            kind: 'terminal',
-            node_ip: prev.node_ip,
-            name: prev.name,
-            writable: prev.writable,
-            label: prev.label,
-            node: prev.node,
-            provider: prev.provider,
-            runtime: prev.runtime,
-            chatCapable: prev.chatCapable,
-            cwd: prev.cwd,
-          }
-    commit({
-      ...state,
-      tabs: { ...state.tabs, [tabId]: nextTab },
-    })
-  },
-
   openSession(
     session: {
       node_ip: string
@@ -1677,55 +1593,24 @@ export const paneStore = {
       node?: string
       provider?: string
       runtime?: string
-      chatCapable?: boolean
       cwd?: string
-      kind?: 'chat' | 'terminal'
-      defaultKind?: 'chat' | 'terminal'
     },
     opts?: { groupId?: string; split?: 'right' | 'down' },
   ): string {
-    const prefKey = sessionPrefKey(session.node_ip, session.name)
-    const isStructured = session.runtime === 'structured'
-    const canChat =
-      !isStructured && (!isTerminalOnlyProvider(session.provider) || Boolean(session.chatCapable))
+    const spec: NewPaneTab = {
+      kind: 'terminal',
+      node_ip: session.node_ip,
+      name: session.name,
+      writable: session.writable,
+      label: session.label,
+      node: session.node,
+      provider: session.provider,
+      runtime: session.runtime || 'native-pty',
+      cwd: session.cwd,
+    }
 
     // If explicitly targeting a split or a specific pane inside the CURRENT workspace
     if (opts?.split || opts?.groupId) {
-      const kind: 'chat' | 'terminal' = isStructured
-        ? 'chat'
-        : !canChat
-          ? 'terminal'
-          : (session.kind ??
-              getSessionPref(prefKey).view ??
-              getLastSessionView() ??
-              session.defaultKind ??
-              'terminal')
-      const spec: NewPaneTab =
-        kind === 'chat'
-          ? {
-              kind: 'chat',
-              node_ip: session.node_ip,
-              name: session.name,
-              writable: session.writable,
-              label: session.label,
-              node: session.node,
-              provider: session.provider,
-              runtime: session.runtime,
-              chatCapable: session.chatCapable,
-              cwd: session.cwd,
-            }
-          : {
-              kind: 'terminal',
-              node_ip: session.node_ip,
-              name: session.name,
-              writable: session.writable,
-              label: session.label,
-              node: session.node,
-              provider: session.provider,
-              runtime: session.runtime,
-              chatCapable: session.chatCapable,
-              cwd: session.cwd,
-            }
       return this.openTab(spec, { groupId: opts.groupId, split: opts.split, dedupe: !opts.split })
     }
 
@@ -1733,7 +1618,7 @@ export const paneStore = {
     // 0) If this session is currently floating -> bring it to front & unminimize!
     const existingFloat = state.floatingPanes.find(
       (f) =>
-        (f.tab.kind === 'chat' || f.tab.kind === 'terminal') &&
+        f.tab.kind === 'terminal' &&
         f.tab.node_ip === session.node_ip &&
         f.tab.name === session.name,
     )
@@ -1746,59 +1631,16 @@ export const paneStore = {
     const existing = findSessionAcrossWorkspaces(state, session.node_ip, session.name)
     if (existing) {
       this.activateWorkspace(existing.workspaceId)
-      if (
-        (existing.tab.kind === 'chat' || existing.tab.kind === 'terminal') &&
-        ((session.provider && existing.tab.provider !== session.provider) ||
-          (session.chatCapable !== undefined && existing.tab.chatCapable !== session.chatCapable))
-      ) {
+      if (session.provider && existing.tab.provider !== session.provider) {
         this.updateTab(existing.tabId, {
-          provider: session.provider ?? existing.tab.provider,
-          chatCapable: session.chatCapable ?? existing.tab.chatCapable,
+          provider: session.provider,
         })
-      }
-      if (session.kind && existing.tab.kind !== session.kind) {
-        this.setTabMode(existing.tabId, session.kind)
       }
       this.focusGroup(existing.groupId)
       return existing.tabId
     }
 
     // 2) Otherwise -> create a fresh Workspace for this session and switch to it!
-    const kind: 'chat' | 'terminal' = isStructured
-      ? 'chat'
-      : !canChat
-        ? 'terminal'
-        : (session.kind ??
-            getSessionPref(prefKey).view ??
-            getLastSessionView() ??
-            session.defaultKind ??
-            'terminal')
-    const spec: NewPaneTab =
-      kind === 'chat'
-        ? {
-            kind: 'chat',
-            node_ip: session.node_ip,
-            name: session.name,
-            writable: session.writable,
-            label: session.label,
-            node: session.node,
-            provider: session.provider,
-            runtime: session.runtime,
-            chatCapable: session.chatCapable,
-            cwd: session.cwd,
-          }
-        : {
-            kind: 'terminal',
-            node_ip: session.node_ip,
-            name: session.name,
-            writable: session.writable,
-            label: session.label,
-            node: session.node,
-            provider: session.provider,
-            runtime: session.runtime,
-            chatCapable: session.chatCapable,
-            cwd: session.cwd,
-          }
     const wsId = this.createWorkspaceWithTab(spec, {
       node_ip: session.node_ip,
       cwd: session.cwd || '~',
@@ -2254,7 +2096,7 @@ export const paneStore = {
       let wsCwd = ws.cwd
 
       for (const tab of Object.values(layout.tabs)) {
-        if (tab.kind !== 'chat' && tab.kind !== 'terminal') continue
+        if (tab.kind !== 'terminal') continue
         const key = `${tab.node_ip}/${tab.name}`
         const live = byKey.get(key)
         if (!live) {
@@ -2272,15 +2114,13 @@ export const paneStore = {
         const liveLabel = sessName(live, labels, prefix)
         const liveNode = nodeNameOf(live.node_ip, nodes, labels)
         const liveProvider = effectiveSessionProvider(live)
-        const liveChatCapable = sessionSupportsChatToggle(live)
         if (
           tab.cwd !== liveCwd ||
           tab.label !== liveLabel ||
           tab.node !== liveNode ||
           tab.provider !== liveProvider ||
           tab.runtime !== live.runtime ||
-          Boolean(tab.writable) !== Boolean(live.writable) ||
-          Boolean(tab.chatCapable) !== liveChatCapable
+          Boolean(tab.writable) !== Boolean(live.writable)
         ) {
           nextTabs[tab.id] = {
             ...tab,
@@ -2290,7 +2130,6 @@ export const paneStore = {
             node: liveNode,
             provider: liveProvider,
             runtime: live.runtime,
-            chatCapable: liveChatCapable,
           }
           changed = true
         }
@@ -2353,7 +2192,7 @@ export const paneStore = {
     // Keep floating panes covered (and prune dead floating sessions on reachable nodes)
     const nextFloatingPanes: FloatingPaneItem[] = []
     for (const flt of state.floatingPanes) {
-      if (flt.tab.kind === 'chat' || flt.tab.kind === 'terminal') {
+      if (flt.tab.kind === 'terminal') {
         const key = `${flt.tab.node_ip}/${flt.tab.name}`
         const live = byKey.get(key)
         if (!live) {
@@ -2370,15 +2209,13 @@ export const paneStore = {
         const liveLabel = sessName(live, labels, prefix)
         const liveNode = nodeNameOf(live.node_ip, nodes, labels)
         const liveProvider = effectiveSessionProvider(live)
-        const liveChatCapable = sessionSupportsChatToggle(live)
         if (
           flt.tab.cwd !== liveCwd ||
           flt.tab.label !== liveLabel ||
           flt.tab.node !== liveNode ||
           flt.tab.provider !== liveProvider ||
           flt.tab.runtime !== live.runtime ||
-          Boolean(flt.tab.writable) !== Boolean(live.writable) ||
-          Boolean(flt.tab.chatCapable) !== liveChatCapable
+          Boolean(flt.tab.writable) !== Boolean(live.writable)
         ) {
           nextFloatingPanes.push({
             ...flt,
@@ -2390,7 +2227,6 @@ export const paneStore = {
               node: liveNode,
               provider: liveProvider,
               runtime: live.runtime,
-              chatCapable: liveChatCapable,
             },
           })
           changed = true
@@ -2411,44 +2247,19 @@ export const paneStore = {
     for (const s of persistent) {
       const key = `${s.node_ip}/${s.name}`
       if (coveredSessions.has(key) || dismissedSet.has(key)) continue
-      const prefKey = sessionPrefKey(s.node_ip, s.name)
-      const isStructured = s.runtime === 'structured'
       const effProv = effectiveSessionProvider(s)
-      const liveChatCapable = sessionSupportsChatToggle(s)
-      const canChat = !isStructured && (!isTerminalOnlyProvider(effProv) || liveChatCapable)
-      const kind: 'chat' | 'terminal' = isStructured
-        ? 'chat'
-        : !canChat
-          ? 'terminal'
-          : (getSessionPref(prefKey).view ?? getLastSessionView() ?? s.default_view ?? 'terminal')
       const cwd = normalizeProjectPath(s.live_cwd || s.cwd || '~')
-      const tab = createTab(
-        kind === 'chat'
-          ? {
-              kind: 'chat',
-              node_ip: s.node_ip,
-              name: s.name,
-              writable: s.writable,
-              label: sessName(s, labels, prefix),
-              node: nodeNameOf(s.node_ip, nodes, labels),
-              provider: effProv,
-              runtime: s.runtime,
-              chatCapable: liveChatCapable,
-              cwd,
-            }
-          : {
-              kind: 'terminal',
-              node_ip: s.node_ip,
-              name: s.name,
-              writable: s.writable,
-              label: sessName(s, labels, prefix),
-              node: nodeNameOf(s.node_ip, nodes, labels),
-              provider: effProv,
-              runtime: s.runtime,
-              chatCapable: liveChatCapable,
-              cwd,
-            },
-      )
+      const tab = createTab({
+        kind: 'terminal',
+        node_ip: s.node_ip,
+        name: s.name,
+        writable: s.writable,
+        label: sessName(s, labels, prefix),
+        node: nodeNameOf(s.node_ip, nodes, labels),
+        provider: effProv,
+        runtime: s.runtime || 'native-pty',
+        cwd,
+      })
       const gid = uid('g')
       const ws: Workspace = {
         id: uid('ws'),
@@ -2542,12 +2353,12 @@ export const paneStore = {
       const g = state.groups[gid]
       if (!g || !g.activeTabId) continue
       const tab = state.tabs[g.activeTabId]
-      if (tab && (tab.kind === 'chat' || tab.kind === 'terminal')) {
+      if (tab && tab.kind === 'terminal') {
         out.add(`${tab.node_ip}/${tab.name}`)
       }
     }
     for (const flt of state.floatingPanes) {
-      if (!flt.minimized && (flt.tab.kind === 'chat' || flt.tab.kind === 'terminal')) {
+      if (!flt.minimized && flt.tab.kind === 'terminal') {
         out.add(`${flt.tab.node_ip}/${flt.tab.name}`)
       }
     }
@@ -3015,7 +2826,7 @@ export const paneStore = {
     const tabId = baseState.tabs[item.tab.id] ? uid('t') : item.tab.id
     const dockedTab: PaneTab = { ...item.tab, id: tabId }
     const nextDismissed =
-      dockedTab.kind === 'chat' || dockedTab.kind === 'terminal'
+      dockedTab.kind === 'terminal'
         ? baseState.dismissedSessions.filter((k) => k !== `${dockedTab.node_ip}/${dockedTab.name}`)
         : baseState.dismissedSessions
 
@@ -3142,13 +2953,13 @@ export const paneStore = {
         )
         if (hydrated) {
           seq = Math.max(seq, maxNum + 1)
-          // Preserve live local tab metadata (label/node/provider/runtime/chatCapable/cwd/window/pane)
+          // Preserve live local tab metadata (label/node/provider/runtime/cwd/window/pane)
           // when server-generated layout ops omit optional UI fields, avoiding unnecessary TerminalView resets.
-          const localTabBySession = new Map<string, ChatPaneTab | TerminalPaneTab>()
+          const localTabBySession = new Map<string, TerminalPaneTab>()
           for (const ws of Object.values(state.workspaces)) {
             const wsTabs = ws.id === state.activeWorkspaceId ? state.tabs : ws.layout.tabs
             for (const t of Object.values(wsTabs)) {
-              if (t.kind === 'chat' || t.kind === 'terminal') {
+              if (t.kind === 'terminal') {
                 const k = `${t.node_ip}/${t.name}`
                 if (!localTabBySession.has(k)) localTabBySession.set(k, t)
               }
@@ -3158,7 +2969,7 @@ export const paneStore = {
           for (const ws of Object.values(hydrated.workspaces)) {
             const recentWs = Math.abs(now - ws.updatedAt) < 20_000
             for (const [tid, tab] of Object.entries(ws.layout.tabs)) {
-              if (tab.kind !== 'chat' && tab.kind !== 'terminal') continue
+              if (tab.kind !== 'terminal') continue
               const key = `${tab.node_ip}/${tab.name}`
               const prev = localTabBySession.get(key)
               // Protect CLI/remote-added session tabs not yet visible in our latest roster scan
@@ -3170,29 +2981,18 @@ export const paneStore = {
                 newlyAddedSessionKeys.add(key)
                 continue
               }
-              const mergedBase = {
+              ws.layout.tabs[tid] = {
                 ...tab,
+                kind: 'terminal',
                 label: tab.label ?? prev.label,
                 node: tab.node ?? prev.node,
                 provider: tab.provider ?? prev.provider,
                 runtime: tab.runtime ?? prev.runtime,
-                chatCapable: tab.chatCapable ?? prev.chatCapable,
                 cwd: tab.cwd ?? prev.cwd,
+                window: tab.window ?? prev.window,
+                pane: tab.pane ?? prev.pane,
+                ephemeral: tab.ephemeral ?? prev.ephemeral,
               }
-              ws.layout.tabs[tid] =
-                tab.kind === 'terminal'
-                  ? {
-                      ...mergedBase,
-                      kind: 'terminal',
-                      window: tab.window ?? (prev.kind === 'terminal' ? prev.window : undefined),
-                      pane: tab.pane ?? (prev.kind === 'terminal' ? prev.pane : undefined),
-                      ephemeral: tab.ephemeral ?? (prev.kind === 'terminal' ? prev.ephemeral : undefined),
-                    }
-                  : {
-                      ...mergedBase,
-                      kind: 'chat',
-                      pane: tab.pane ?? (prev.kind === 'chat' ? prev.pane : undefined),
-                    }
             }
           }
           if (newlyAddedSessionKeys.size > 0) {
@@ -3258,6 +3058,145 @@ export const paneStore = {
       }
     } finally {
       applyingRemoteLayout = false
+    }
+  },
+
+  // ---- Authoritative Server Split Tree Broadcast (`{"t":"layout_tree","tree":...}`) ----
+  applyServerLayoutTree(
+    tree: ServerLayoutTree | null | undefined,
+    roster: Roster | null,
+  ): { applied: boolean; focusedBlock: string | null; zoomedBlock: string | null } {
+    if (!tree || !tree.root) {
+      return { applied: false, focusedBlock: null, zoomedBlock: null }
+    }
+    if (tree.revision > 0 && tree.revision <= serverLayoutTreeRevision) {
+      return { applied: false, focusedBlock: tree.focused_block ?? null, zoomedBlock: tree.zoomed_block ?? null }
+    }
+    serverLayoutTreeRevision = Math.max(serverLayoutTreeRevision, tree.revision || 0)
+
+    const prefix = roster?.prefix || 'kore-'
+    const labels = roster?.labels || emptyLabels
+    const nodes = buildNodes(roster?.nodes || [])
+    const selfIp =
+      roster?.nodes?.find((n) => n.self)?.node_ip ||
+      roster?.nodes?.[0]?.node_ip ||
+      '127.0.0.1'
+
+    const rosterByName = new Map<string, Session>()
+    for (const s of roster?.sessions || []) {
+      rosterByName.set(s.name, s)
+      const bare = stripPrefix(s.name, prefix)
+      if (!rosterByName.has(bare)) rosterByName.set(bare, s)
+    }
+
+    // Reuse existing TerminalPaneTabs (and their active-workspace group IDs) so live xterm instances stay mounted
+    const existingTabByBlock = new Map<string, TerminalPaneTab>()
+    const existingGroupByTabId = new Map<string, string>()
+    for (const [gid, g] of Object.entries(state.groups)) {
+      for (const tid of g.tabIds) existingGroupByTabId.set(tid, gid)
+    }
+    for (const ws of Object.values(state.workspaces)) {
+      const wsTabs = ws.id === state.activeWorkspaceId ? state.tabs : ws.layout.tabs
+      for (const t of Object.values(wsTabs)) {
+        if (t.kind !== 'terminal') continue
+        if (!existingTabByBlock.has(t.name)) existingTabByBlock.set(t.name, t)
+        const bare = stripPrefix(t.name, prefix)
+        if (!existingTabByBlock.has(bare)) existingTabByBlock.set(bare, t)
+      }
+    }
+
+    const nextGroups: Record<string, TabGroup> = {}
+    const nextTabs: Record<string, PaneTab> = {}
+    const blockToGroupId = new Map<string, string>()
+    const usedGroupIds = new Set<string>()
+    const now = Date.now()
+    const addedKeys = new Set<string>()
+
+    const buildNode = (node: ServerSplitNode): PaneSplitNode => {
+      if (node.type === 'leaf') {
+        const blockId = node.block_id
+        const bareId = stripPrefix(blockId, prefix)
+        const live = rosterByName.get(blockId) || rosterByName.get(bareId)
+        const existing = existingTabByBlock.get(blockId) || existingTabByBlock.get(bareId)
+        const tab: TerminalPaneTab = existing
+          ? {
+              ...existing,
+              writable: live ? live.writable : existing.writable,
+              label: live ? sessName(live, labels, prefix) : existing.label,
+              node: live ? nodeNameOf(live.node_ip, nodes, labels) : existing.node,
+              provider: live ? effectiveSessionProvider(live) : existing.provider,
+              runtime: live?.runtime || existing.runtime || 'native-pty',
+              cwd: live ? normalizeProjectPath(live.live_cwd || live.cwd || existing.cwd || '~') : existing.cwd,
+            }
+          : {
+              id: uid('t'),
+              kind: 'terminal',
+              node_ip: live?.node_ip || selfIp,
+              name: live?.name || blockId,
+              writable: live ? live.writable : true,
+              label: live ? sessName(live, labels, prefix) : bareId,
+              node: nodeNameOf(live?.node_ip || selfIp, nodes, labels),
+              provider: live ? effectiveSessionProvider(live) : 'shell',
+              runtime: live?.runtime || 'native-pty',
+              cwd: normalizeProjectPath(live?.live_cwd || live?.cwd || '~'),
+            }
+        const sessKeyStr = `${tab.node_ip}/${tab.name}`
+        if (!lastRosterSessionKeys.has(sessKeyStr)) {
+          protectedSessions.set(sessKeyStr, Math.max(protectedSessions.get(sessKeyStr) ?? 0, now + 20_000))
+        }
+        addedKeys.add(sessKeyStr)
+        nextTabs[tab.id] = tab
+        const preferredGid = existingGroupByTabId.get(tab.id)
+        const gid = preferredGid && !usedGroupIds.has(preferredGid) ? preferredGid : uid('g')
+        usedGroupIds.add(gid)
+        nextGroups[gid] = { id: gid, tabIds: [tab.id], activeTabId: tab.id }
+        blockToGroupId.set(blockId, gid)
+        blockToGroupId.set(bareId, gid)
+        blockToGroupId.set(tab.name, gid)
+        return { type: 'group', groupId: gid }
+      }
+      return {
+        type: 'split',
+        id: node.id || uid('s'),
+        dir: node.dir === 'col' ? 'col' : 'row',
+        ratio: clamp(typeof node.ratio === 'number' && Number.isFinite(node.ratio) ? node.ratio : 0.5, 0.1, 0.9),
+        manualRatio: true,
+        a: buildNode(node.a),
+        b: buildNode(node.b),
+      }
+    }
+
+    const nextRoot = buildNode(tree.root)
+    const groupList = listGroupIds(nextRoot)
+    const focusedGid =
+      (tree.focused_block &&
+        (blockToGroupId.get(tree.focused_block) ||
+          blockToGroupId.get(stripPrefix(tree.focused_block, prefix)))) ||
+      groupList[0]
+    const zoomedGidRaw =
+      (tree.zoomed_block &&
+        (blockToGroupId.get(tree.zoomed_block) ||
+          blockToGroupId.get(stripPrefix(tree.zoomed_block, prefix)))) ||
+      null
+    const nextZoomed = normalizeZoom(nextRoot, zoomedGidRaw)
+
+    commit(
+      {
+        ...state,
+        root: nextRoot,
+        groups: nextGroups,
+        tabs: nextTabs,
+        focusedGroupId: focusedGid,
+        zoomedGroupId: nextZoomed,
+        dismissedSessions: state.dismissedSessions.filter((k) => !addedKeys.has(k)),
+        mainMode: 'workbench',
+      },
+      { skipServerSync: true },
+    )
+    return {
+      applied: true,
+      focusedBlock: tree.focused_block ?? null,
+      zoomedBlock: tree.zoomed_block ?? null,
     }
   },
 }

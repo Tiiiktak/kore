@@ -39,6 +39,8 @@ pub enum BroadcastEvent {
     OpenUrl(Value),
     /// Delivered on Tier 2 to roster/events subscribers.
     LayoutSync(Value),
+    /// Delivered on Tier 2 to ALL connected WS clients (`{"t":"layout_tree","tree":...}`).
+    LayoutTree(Value),
     /// Delivered on Tier 2 to roster/events subscribers.
     UndoClose(Value),
     /// Delivered on Tier 2 to roster/events subscribers.

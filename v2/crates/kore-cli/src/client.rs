@@ -278,6 +278,45 @@ impl KoreClient {
         let body = json!({ "url": url });
         self.api("POST", "/api/v2/open-url", Some(&body)).await
     }
+
+    // ---- Authoritative Layout Tree ----
+
+    pub async fn layout_tree(&self) -> Result<Value> {
+        self.api("GET", "/api/v2/layout/tree", None).await
+    }
+
+    pub async fn layout_split(&self, mut body: Value, node_ip: Option<&str>) -> Result<Value> {
+        if let Some(n) = self.effective_node(node_ip) {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("node_ip".into(), json!(n));
+            }
+        }
+        self.api("POST", "/api/v2/layout/split", Some(&body)).await
+    }
+
+    pub async fn layout_focus(&self, target: &str) -> Result<Value> {
+        self.api("POST", "/api/v2/layout/focus", Some(&json!({ "target": target })))
+            .await
+    }
+
+    pub async fn layout_zoom(&self, block_id: Option<&str>) -> Result<Value> {
+        let body = block_id.map_or_else(|| json!({}), |id| json!({ "block_id": id }));
+        self.api("POST", "/api/v2/layout/zoom", Some(&body)).await
+    }
+
+    pub async fn layout_move(&self, block_id: &str, target_block_id: &str, dir: &str) -> Result<Value> {
+        let body = json!({ "block_id": block_id, "target_block_id": target_block_id, "dir": dir });
+        self.api("POST", "/api/v2/layout/move", Some(&body)).await
+    }
+
+    pub async fn layout_swap(&self, block_a: &str, block_b: &str) -> Result<Value> {
+        let body = json!({ "block_a": block_a, "block_b": block_b });
+        self.api("POST", "/api/v2/layout/swap", Some(&body)).await
+    }
+
+    pub async fn layout_resize(&self, body: Value) -> Result<Value> {
+        self.api("POST", "/api/v2/layout/resize", Some(&body)).await
+    }
 }
 
 /// Percent-encode a query parameter value per RFC 3986 unreserved set.

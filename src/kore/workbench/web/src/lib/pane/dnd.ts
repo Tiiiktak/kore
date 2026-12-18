@@ -16,7 +16,6 @@ export interface SessionDragPayload {
   writable: boolean
   provider?: string
   runtime?: string
-  preferredKind?: 'chat' | 'terminal'
 }
 
 export function isKoreDragEvent(dt: DataTransfer | null): boolean {

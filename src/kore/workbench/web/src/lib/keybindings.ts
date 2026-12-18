@@ -141,7 +141,6 @@ export const DEFAULT_KEYBINDINGS: KeybindingDef[] = [
   { id: 'nav.forward', label: '焦点历史前进', category: '导航与会话', defaultBinding: 'alt+mod+]', allowInInput: true },
   { id: 'workspace.prev', label: '上一个工作区', category: '导航与会话', defaultBinding: 'mod+shift+[', allowInInput: true },
   { id: 'workspace.next', label: '下一个工作区', category: '导航与会话', defaultBinding: 'mod+shift+]', allowInInput: true },
-  { id: 'session.toggle_mode', label: '切换对话 / 终端视图', category: '导航与会话', defaultBinding: 'mod+shift+m', allowInInput: false },
   { id: 'session.mark_unread', label: '标记当前会话为未读', category: '导航与会话', defaultBinding: 'alt+mod+u', allowInInput: true },
 
   // Terminal UX & Leader Key Sequences (tmux-familiar chords)

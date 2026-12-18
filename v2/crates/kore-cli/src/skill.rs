@@ -37,6 +37,15 @@ Without `-S/--server`, `kore` auto-discovers: `KORE_SERVER` -> local `<runtime_d
 - `kore kill <target> [--node IP]` — terminate a terminal block
 - `kore wait <target> [--timeout SECS] [--node IP]` — wait until block exits and return its exit code
 
+## Layout & Split-Tree Commands
+- `kore layout [--json]` — print the authoritative split layout tree
+- `kore split [--dir right|down|left|up] [--ratio 0.5] [--target <block>] [--new-block <block>] [--cwd DIR] [--name NAME] [--node IP]` — split a pane (auto-spawns a new block unless `--new-block` is set)
+- `kore focus <target>` — focus a `block_id` or directional/cycle target (`left|right|up|down|next|prev`)
+- `kore zoom [block]` — toggle zoom on a block (defaults to focused block)
+- `kore move <block> <target> [--dir right|down|left|up]` — move a block relative to another block
+- `kore swap <block_a> <block_b>` — swap two blocks in-place
+- `kore resize [block] [--dir right|down|left|up] [--delta 0.05] [--ratio 0.5]` — adjust a split ratio
+
 ## Files, Tunnels, Events, Hosts & Raw API
 - `kore cp :remote/path local/path [--node IP]` — download remote file via `/api/v2/fs/readb`
 - `kore cp local/path :remote/path [--node IP]` — chunked upload via `/api/v2/fs/upload`

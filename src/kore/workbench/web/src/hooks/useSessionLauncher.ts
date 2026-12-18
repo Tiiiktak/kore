@@ -1,7 +1,6 @@
 // Unified native Kore v2 session & terminal launcher backed synchronously by POST /api/v2/blocks.
 import { useCallback, useMemo, useState } from 'react'
 import { toast } from 'sonner'
-import { getAgentProfiles } from '@/lib/agents'
 import { kBlockCreate } from '@/lib/api'
 import {
   buildNodes,
@@ -9,7 +8,6 @@ import {
   emptyLabels,
   nodeName,
   sessionDisplayTitle,
-  sessionSupportsChatToggle,
   type NodeView,
 } from '@/lib/kore'
 import { paneStore } from '@/lib/pane/store'
@@ -49,10 +47,10 @@ export interface LaunchSessionOpts {
   role?: string
   /** Agent/shell provider (`'shell' | 'claude' | 'codex' | 'agy' | 'acp' | ...`). Defaults to `'shell'`. */
   provider?: string
-  /** Runtime backend (`'native-pty' | 'tmux' | 'structured'`). Defaults to `'native-pty'`. */
+  /** Runtime backend (`'native-pty'`). */
   runtime?: string
-  /** Initial view (`'terminal' | 'chat'`). */
-  view?: 'terminal' | 'chat'
+  /** Initial view (`'terminal'`). */
+  view?: 'terminal'
   /** Ephemeral scratch PTY (hidden from sidebar until promoted). Defaults to `false`. */
   ephemeral?: boolean
   /** Optional advanced agent profile & model flags. */
@@ -148,24 +146,9 @@ export function useSessionLauncher() {
       if (busy || globalLaunchInFlight) return { ok: false, error: '正在启动中' }
       const target = resolveTarget(opts)
       const provider = (opts.provider || 'shell').trim() || 'shell'
-      const profiles = getAgentProfiles()
-      const matchedProfile =
-        (opts.profile_id ? profiles.find((p) => p.id === opts.profile_id) : undefined) ||
-        profiles.find((p) => p.driver === provider)
-      const rawRuntime =
-        opts.runtime ||
-        matchedProfile?.default_runtime ||
-        (provider === 'shell' ? 'native-pty' : 'tmux')
-      const runtime =
-        provider === 'shell' && rawRuntime === 'structured' ? 'native-pty' : rawRuntime
-      const view: 'terminal' | 'chat' =
-        opts.view ||
-        (runtime === 'structured'
-          ? 'chat'
-          : provider !== 'shell' && matchedProfile?.default_view === 'chat'
-            ? 'chat'
-            : 'terminal')
-      const wantEphemeral = runtime === 'native-pty' && opts.ephemeral === true
+      const runtime = 'native-pty'
+      const view = 'terminal' as const
+      const wantEphemeral = opts.ephemeral === true
       const customName = (opts.name || '').trim()
 
       const dedupKey = `${target.nodeIp}|${target.cwd}|${provider}|${runtime}|${wantEphemeral}`
@@ -272,45 +255,20 @@ export function useSessionLauncher() {
                 fg_process: provider === 'shell' ? 'shell' : provider,
               })
           const resolvedNodeLabel = nodeName(resolvedNodeIp, nodes, labels) || target.nodeLabel
-          const openKind: 'chat' | 'terminal' =
-            effectiveRuntime === 'structured'
-              ? 'chat'
-              : view === 'chat' && provider !== 'shell'
-                ? 'chat'
-                : 'terminal'
-          const chatCapable = sessionSupportsChatToggle(
-            { runtime: effectiveRuntime, provider, detected_provider: provider },
-            provider,
-          )
 
           paneStore.setMainMode('workbench')
-          const tabSpec =
-            openKind === 'chat'
-              ? {
-                  kind: 'chat' as const,
-                  node_ip: resolvedNodeIp,
-                  name: fullName,
-                  writable: true,
-                  label: displayLabel,
-                  node: resolvedNodeLabel,
-                  provider,
-                  runtime: effectiveRuntime,
-                  chatCapable,
-                  cwd: finalCwd,
-                }
-              : {
-                  kind: 'terminal' as const,
-                  node_ip: resolvedNodeIp,
-                  name: fullName,
-                  writable: true,
-                  label: displayLabel,
-                  node: resolvedNodeLabel,
-                  provider,
-                  runtime: effectiveRuntime,
-                  chatCapable,
-                  ephemeral: effectiveEphemeral || undefined,
-                  cwd: finalCwd,
-                }
+          const tabSpec = {
+            kind: 'terminal' as const,
+            node_ip: resolvedNodeIp,
+            name: fullName,
+            writable: true,
+            label: displayLabel,
+            node: resolvedNodeLabel,
+            provider,
+            runtime: effectiveRuntime,
+            ephemeral: effectiveEphemeral || undefined,
+            cwd: finalCwd,
+          }
 
           if (opts.asNewWorkspace) {
             paneStore.createWorkspaceWithTab(tabSpec, {
@@ -328,10 +286,7 @@ export function useSessionLauncher() {
 
         if (!opts.silentToast && provider !== 'shell') {
           toast('已新建会话', {
-            description:
-              effectiveRuntime === 'structured'
-                ? `${fullName} · 原生对话会话已创建`
-                : `${fullName} · 已启动 ${provider}`,
+            description: `${fullName} · 已启动 ${provider}`,
           })
         }
 

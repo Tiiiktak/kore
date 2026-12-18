@@ -27,6 +27,7 @@ use tracing::info;
 
 use crate::api::v2_routes;
 use crate::cluster::{spawn_hub_join_task, ClusterRegistry};
+use crate::layout_tree::LayoutTree;
 use crate::notify::NotifyDispatcher;
 use crate::relay_client::RelayController;
 use crate::share_store::unix_now;
@@ -85,6 +86,8 @@ pub struct DaemonState {
     pub relay: Arc<Mutex<RelayController>>,
     pub roster_tx: broadcast::Sender<()>,
     pub broadcast_tx: broadcast::Sender<BroadcastEvent>,
+    /// Authoritative server-side split layout tree.
+    pub layout_tree: Arc<Mutex<LayoutTree>>,
     /// Short-lived 15s idempotency cache (`client_request_id` -> `(created_at, response_json)`).
     pub recent_starts: Arc<Mutex<HashMap<String, (Instant, serde_json::Value)>>>,
 }
@@ -111,6 +114,11 @@ impl DaemonState {
         let relay = Arc::new(Mutex::new(RelayController::new(relay_url, relay_token)));
         let (roster_tx, _) = broadcast::channel(64);
         let (broadcast_tx, _) = broadcast::channel(128);
+        let mut init_tree = LayoutTree::new();
+        for blk in pty.list_blocks() {
+            init_tree.ensure_leaf(&blk.id);
+        }
+        let layout_tree = Arc::new(Mutex::new(init_tree));
         Self {
             host_id,
             label,
@@ -129,12 +137,40 @@ impl DaemonState {
             relay,
             roster_tx,
             broadcast_tx,
+            layout_tree,
             recent_starts: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     pub fn notify_roster(&self) {
         let _ = self.roster_tx.send(());
+    }
+
+    pub fn broadcast_layout_tree(&self, tree: &LayoutTree) {
+        let _ = self.broadcast_tx.send(BroadcastEvent::LayoutTree(serde_json::json!({
+            "t": "layout_tree",
+            "tree": tree,
+        })));
+    }
+
+    pub fn layout_ensure_leaf(&self, block_id: &str) {
+        let snap = {
+            let mut tree = self.layout_tree.lock().unwrap_or_else(|e| e.into_inner());
+            tree.ensure_leaf(block_id).then(|| tree.clone())
+        };
+        if let Some(tree) = snap {
+            self.broadcast_layout_tree(&tree);
+        }
+    }
+
+    pub fn layout_remove_leaf(&self, block_id: &str) {
+        let snap = {
+            let mut tree = self.layout_tree.lock().unwrap_or_else(|e| e.into_inner());
+            tree.remove_leaf(block_id).then(|| tree.clone())
+        };
+        if let Some(tree) = snap {
+            self.broadcast_layout_tree(&tree);
+        }
     }
 
     pub fn host_info(&self) -> HostInfo {

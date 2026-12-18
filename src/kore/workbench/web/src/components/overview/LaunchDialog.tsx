@@ -1,7 +1,6 @@
 // Converged compatibility bridge for legacy `openLaunch(...)` callers:
-// - `adopt` / `machine` delegate cleanly to the single unified `HostManagerModal`.
-// - `new` renders a zero-friction REX launcher backed by `useSessionLauncher` (optional custom name,
-//   dynamic Agent Profiles, native-pty / tmux / structured runtime, no mandatory naming gate).
+// - `machine` delegates cleanly to the single unified `HostManagerModal`.
+// - `new` renders a zero-friction native-PTY launcher backed by `useSessionLauncher`.
 import { useEffect, useMemo, useState } from 'react'
 import { Loader2, Server, Terminal, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -19,26 +18,11 @@ import { useSessionLauncher } from '@/hooks/useSessionLauncher'
 import { useAgentProfiles, type AgentProfile } from '@/lib/agents'
 import type { RuntimeMode } from '@/lib/contracts.generated'
 import { buildNodes, emptyLabels, nodeName, nodeOrder } from '@/lib/kore'
-import type { AgentProvider } from '@/lib/chat/events'
 import { isTerminalOnlyProvider, useProviderCapabilities } from '@/lib/runtime/client-runtime'
 import { defaultCwdGet } from '@/lib/term/settings'
-import type { Roster } from '@/lib/types'
+import type { AgentProvider, Roster } from '@/lib/types'
 import { setUi, useUi } from '@/lib/ui'
 import { cn } from '@/lib/utils'
-
-type RuntimeChoice = 'native-pty' | 'tmux' | 'structured'
-
-function defaultRuntimeForProfile(p?: AgentProfile): RuntimeChoice {
-  const isTermOnly = isTerminalOnlyProvider(p?.driver || 'shell')
-  const raw = p?.default_runtime as RuntimeChoice | undefined
-  if (isTermOnly) {
-    return raw === 'tmux' ? 'tmux' : 'native-pty'
-  }
-  if (raw === 'structured' || raw === 'tmux' || raw === 'native-pty') {
-    return raw
-  }
-  return 'tmux'
-}
 
 const RUNTIME_MODE_OPTIONS: Array<{ value: RuntimeMode | ''; label: string }> = [
   { value: '', label: '默认权限' },
@@ -71,14 +55,14 @@ export function LaunchDialog({
     [nodes],
   )
 
-  // Delegate legacy `adopt` and `machine` requests directly to the unified HostManagerModal
+  // Delegate `machine` requests directly to the unified HostManagerModal
   useEffect(() => {
     if (!open) return
-    if (tab === 'adopt' || tab === 'machine') {
+    if (tab === 'machine') {
       setUi({ launchOpen: false, launchPrefill: null })
       window.dispatchEvent(
         new CustomEvent('kore:open-host-manager', {
-          detail: { tab: tab === 'adopt' ? 'adopt' : 'hosts' },
+          detail: { tab: 'hosts' },
         }),
       )
     }
@@ -88,7 +72,6 @@ export function LaunchDialog({
   const [cwd, setCwd] = useState('~')
   const [customName, setCustomName] = useState('')
   const [profileId, setProfileId] = useState('shell')
-  const [runtime, setRuntime] = useState<RuntimeChoice>('native-pty')
   const [model, setModel] = useState('')
   const [runtimeMode, setRuntimeMode] = useState<RuntimeMode | ''>('')
 
@@ -118,7 +101,6 @@ export function LaunchDialog({
     setModel('')
     setRuntimeMode('')
     setProfileId(matched?.id || 'shell')
-    setRuntime(defaultRuntimeForProfile(matched))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, tab, prefill])
 
@@ -127,20 +109,13 @@ export function LaunchDialog({
   const close = () => setUi({ launchOpen: false, launchPrefill: null })
 
   const handleSubmit = async () => {
-    const effectiveRuntime: RuntimeChoice =
-      terminalOnly && runtime === 'structured' ? 'native-pty' : runtime
     const res = await launcher.launch({
       nodeIp: node || undefined,
       cwd: cwd.trim() || '~',
       name: customName.trim(),
       provider,
-      runtime: effectiveRuntime,
-      view:
-        effectiveRuntime === 'structured'
-          ? 'chat'
-          : !terminalOnly && activeProfile?.default_view === 'chat'
-            ? 'chat'
-            : 'terminal',
+      runtime: 'native-pty',
+      view: 'terminal',
       profile_id: activeProfile?.id,
       binary: activeProfile?.binary || undefined,
       extra_args: activeProfile?.args?.length ? activeProfile.args : undefined,
@@ -162,7 +137,7 @@ export function LaunchDialog({
               <span>新建终端 / 会话</span>
             </DialogTitle>
             <DialogDescription className="mt-0.5 text-xs">
-              留空名称即自动创建；可选择 Agent、运行时与启动目录。
+              留空名称即自动创建；可选择 Agent 与启动目录（Native PTY）。
             </DialogDescription>
           </div>
           <button
@@ -219,7 +194,6 @@ export function LaunchDialog({
                     type="button"
                     onClick={() => {
                       setProfileId(p.id)
-                      setRuntime(defaultRuntimeForProfile(p))
                     }}
                     className={cn(
                       'inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs transition-colors',
@@ -233,34 +207,6 @@ export function LaunchDialog({
                   </button>
                 )
               })}
-            </div>
-          </div>
-
-          {/* Runtime (structured hidden for terminal-only shell) */}
-          <div className="flex flex-col gap-1.5">
-            <span className="text-[11.5px] font-medium text-muted-foreground">运行时</span>
-            <div className="inline-flex items-center gap-0.5 rounded-lg bg-foreground/[0.05] p-0.5">
-              {(
-                [
-                  { id: 'native-pty', label: 'Native PTY' },
-                  { id: 'tmux', label: 'tmux' },
-                  ...(!terminalOnly ? [{ id: 'structured', label: '原生对话' } as const] : []),
-                ] as const
-              ).map((rt) => (
-                <button
-                  key={rt.id}
-                  type="button"
-                  onClick={() => setRuntime(rt.id)}
-                  className={cn(
-                    'flex-1 rounded-md px-2.5 py-1.5 text-xs transition-colors',
-                    runtime === rt.id
-                      ? 'bg-background font-medium text-foreground shadow-2xs dark:bg-white/[0.14]'
-                      : 'text-muted-foreground hover:text-foreground',
-                  )}
-                >
-                  {rt.label}
-                </button>
-              ))}
             </div>
           </div>
 

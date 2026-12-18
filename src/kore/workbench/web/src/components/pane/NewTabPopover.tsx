@@ -4,10 +4,8 @@ import {
   Folder,
   FolderOpen,
   Globe,
-  Import,
   LayoutGrid,
   Loader2,
-  MessageSquare,
   Plus,
   Search,
   Server,
@@ -32,7 +30,6 @@ import {
   sessKey,
   sessionDisplayTitle,
   sessionLiveStatusLabel,
-  sessionSupportsChatToggle,
   type NodeView,
 } from '@/lib/kore'
 import { paneStore } from '@/lib/pane/store'
@@ -51,20 +48,6 @@ import { cn } from '@/lib/utils'
 import { normUrl } from '@/lib/wm/web'
 
 const QUICK_PORTS = ['3000', '5173', '8000', '8080', '8427']
-
-type RuntimeChoice = 'native-pty' | 'tmux' | 'structured'
-
-function defaultRuntimeForProfile(p?: AgentProfile): RuntimeChoice {
-  const isTermOnly = isTerminalOnlyProvider(p?.driver || 'shell')
-  const raw = p?.default_runtime as RuntimeChoice | undefined
-  if (isTermOnly) {
-    return raw === 'tmux' ? 'tmux' : 'native-pty'
-  }
-  if (raw === 'structured' || raw === 'tmux' || raw === 'native-pty') {
-    return raw
-  }
-  return 'tmux'
-}
 
 const RUNTIME_MODE_OPTIONS: Array<{ value: RuntimeMode | ''; label: string }> = [
   { value: '', label: '默认权限' },
@@ -133,7 +116,6 @@ export function NewTabPopover({
   const [cwdInput, setCwdInput] = useState('~')
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [selectedProfileId, setSelectedProfileId] = useState<string>('shell')
-  const [runtimeChoice, setRuntimeChoice] = useState<RuntimeChoice>('native-pty')
   const [customName, setCustomName] = useState('')
   const [modelInput, setModelInput] = useState('')
   const [runtimeMode, setRuntimeMode] = useState<RuntimeMode | ''>('')
@@ -158,7 +140,7 @@ export function NewTabPopover({
   const visible = paneStore.visibleSessionKeys()
 
   const activeSession = useMemo<Session | null>(() => {
-    if (activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')) {
+    if (activeTab && activeTab.kind === 'terminal') {
       const hit = sessions.find(
         (s) => s.node_ip === activeTab.node_ip && s.name === activeTab.name,
       )
@@ -197,11 +179,9 @@ export function NewTabPopover({
     if (initialAdvanced) {
       const firstAgent = enabledProfiles.find((p) => p.driver !== 'shell') || enabledProfiles[0]
       setSelectedProfileId(firstAgent?.id || 'shell')
-      setRuntimeChoice(defaultRuntimeForProfile(firstAgent))
     } else {
       const shellProf = enabledProfiles.find((p) => p.driver === 'shell')
       setSelectedProfileId(shellProf?.id || 'shell')
-      setRuntimeChoice(defaultRuntimeForProfile(shellProf))
     }
     setCustomName('')
     setModelInput('')
@@ -241,7 +221,6 @@ export function NewTabPopover({
 
   const handleSelectProfile = (p: AgentProfile) => {
     setSelectedProfileId(p.id)
-    setRuntimeChoice(defaultRuntimeForProfile(p))
   }
 
   // Recent/project directory pills for the chosen machine (saved projects + active session live_cwds + ~)
@@ -296,7 +275,7 @@ export function NewTabPopover({
   const resolvedGroupId = groupId || paneStore.activeGroupId()
 
   // FIX P1-5: honor `asNewWorkspace` instead of silently clobbering active pane group!
-  const openSessionInGroup = (s: Session, kind?: 'chat' | 'terminal') => {
+  const openSessionInGroup = (s: Session) => {
     const label = sessionDisplayTitle(s, labels.sessions[sessKey(s)]?.name)
     paneStore.openSession(
       {
@@ -307,9 +286,7 @@ export function NewTabPopover({
         node: nodeName(s.node_ip, nodes, labels),
         provider: effectiveSessionProvider(s),
         runtime: s.runtime,
-        chatCapable: sessionSupportsChatToggle(s),
         cwd: s.live_cwd || s.cwd,
-        kind: s.runtime === 'structured' ? 'chat' : kind,
       },
       asNewWorkspace ? undefined : { groupId: resolvedGroupId },
     )
@@ -322,17 +299,6 @@ export function NewTabPopover({
     const prof = activeProfile
     const provider = prof?.driver || 'shell'
     const terminalOnly = isTerminalOnlyProvider(provider)
-    const rawRuntime: RuntimeChoice = advancedOpen
-      ? runtimeChoice
-      : defaultRuntimeForProfile(prof)
-    const effectiveRuntime: RuntimeChoice =
-      terminalOnly && rawRuntime === 'structured' ? 'native-pty' : rawRuntime
-    const view: 'terminal' | 'chat' =
-      effectiveRuntime === 'structured'
-        ? 'chat'
-        : !terminalOnly && prof?.default_view === 'chat'
-          ? 'chat'
-          : 'terminal'
 
     const res = await launcher.launch({
       groupId: asNewWorkspace ? undefined : resolvedGroupId,
@@ -340,8 +306,8 @@ export function NewTabPopover({
       cwd: targetCwd,
       name: advancedOpen ? customName.trim() : '',
       provider,
-      runtime: effectiveRuntime,
-      view,
+      runtime: 'native-pty',
+      view: 'terminal',
       profile_id: prof?.id,
       binary: prof?.binary || undefined,
       extra_args: prof?.args && prof.args.length > 0 ? prof.args : undefined,
@@ -574,7 +540,7 @@ export function NewTabPopover({
                   className={cn('size-3 transition-transform duration-150', advancedOpen && 'rotate-90')}
                 />
                 <SlidersHorizontal className="size-3 opacity-75" />
-                <span>高级选项（Agent / 运行时 / 模型与权限）</span>
+                <span>高级选项（Agent / 名称 / 模型与权限）</span>
               </button>
               {advancedOpen && (
                 <div className="mt-2 flex flex-col gap-2">
@@ -601,36 +567,8 @@ export function NewTabPopover({
                     })}
                   </div>
 
-                  {/* Runtime selector: native-pty / tmux / structured (hidden for shell) */}
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-muted-foreground shrink-0 text-[11px]">运行时</span>
-                    <div className="inline-flex flex-1 items-center gap-0.5 rounded-lg bg-foreground/[0.05] p-0.5">
-                      {(
-                        [
-                          { id: 'native-pty', label: 'Native PTY' },
-                          { id: 'tmux', label: 'tmux' },
-                          ...(!isTerminalOnly ? [{ id: 'structured', label: '原生对话' } as const] : []),
-                        ] as const
-                      ).map((rt) => (
-                        <button
-                          key={rt.id}
-                          type="button"
-                          onClick={() => setRuntimeChoice(rt.id)}
-                          className={cn(
-                            'flex-1 rounded-md px-2 py-1 text-[11px] transition-colors',
-                            runtimeChoice === rt.id
-                              ? 'bg-background text-foreground font-medium shadow-2xs dark:bg-white/[0.14]'
-                              : 'text-muted-foreground hover:text-foreground',
-                          )}
-                        >
-                          {rt.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
                   {/* Optional custom name + Model / Permission mode */}
-                  <div className="grid grid-cols-2 gap-1.5">
+                  <div className={cn('grid gap-1.5', !isTerminalOnly ? 'grid-cols-2' : 'grid-cols-1')}>
                     <input
                       value={customName}
                       onChange={(e) => setCustomName(e.target.value)}
@@ -638,7 +576,7 @@ export function NewTabPopover({
                       aria-label="自定义会话名"
                       className="bg-card border-border/70 text-foreground placeholder:text-muted-foreground/65 h-7 rounded-md border px-2 text-[11.5px] outline-none focus:border-ring"
                     />
-                    {!isTerminalOnly ? (
+                    {!isTerminalOnly && (
                       <select
                         aria-label="权限模式"
                         value={runtimeMode}
@@ -651,20 +589,6 @@ export function NewTabPopover({
                           </option>
                         ))}
                       </select>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setOpen(false)
-                          window.dispatchEvent(
-                            new CustomEvent('kore:open-host-manager', { detail: { tab: 'adopt' } }),
-                          )
-                        }}
-                        className="text-muted-foreground hover:bg-accent hover:text-foreground border-border/65 inline-flex h-7 items-center justify-center gap-1 rounded-md border px-2 text-[11px] transition-colors"
-                      >
-                        <Import className="size-3" />
-                        <span>接管 tmux</span>
-                      </button>
                     )}
                   </div>
 
@@ -685,19 +609,6 @@ export function NewTabPopover({
                           ))}
                         </datalist>
                       )}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setOpen(false)
-                          window.dispatchEvent(
-                            new CustomEvent('kore:open-host-manager', { detail: { tab: 'adopt' } }),
-                          )
-                        }}
-                        className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-[11px] transition-colors"
-                      >
-                        <Import className="size-3" />
-                        <span>接管 tmux</span>
-                      </button>
                     </div>
                   )}
                 </div>
@@ -813,7 +724,7 @@ export function NewTabPopover({
                 <input
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  placeholder="切换到已有终端或对话…"
+                  placeholder="切换到已有终端或会话…"
                   aria-label="搜索会话"
                   className="bg-muted/40 text-foreground placeholder:text-muted-foreground border-border/55 h-7.5 w-full rounded-lg border pr-2.5 pl-8 text-xs outline-none focus:border-ring"
                 />
@@ -822,8 +733,6 @@ export function NewTabPopover({
               <div className="scrollbar-sleek flex max-h-[196px] flex-col gap-0.5 overflow-y-auto pr-0.5">
                 {filteredSessions.map((s) => {
                   const st = effectiveState(s, visible, fetchedAt)
-                  const isStructured = s.runtime === 'structured'
-                  const canChat = isStructured || sessionSupportsChatToggle(s)
                   const title = sessionDisplayTitle(s, labels.sessions[sessKey(s)]?.name)
                   const statusSub = sessionLiveStatusLabel(s, st)
                   const prog = effectiveSessionProgram(s)
@@ -856,30 +765,6 @@ export function NewTabPopover({
                           </span>
                         </span>
                       </button>
-                      <div className="flex shrink-0 items-center gap-1">
-                        {canChat && (
-                          <button
-                            type="button"
-                            onClick={() => openSessionInGroup(s, 'chat')}
-                            title="以对话视图打开"
-                            className="text-muted-foreground hover:bg-background hover:text-foreground border-transparent hover:border-border/70 flex h-6 items-center gap-1 rounded-md border px-1.5 text-[11px] transition-colors"
-                          >
-                            <MessageSquare className="size-3 text-[var(--claude)]" />
-                            <span>对话</span>
-                          </button>
-                        )}
-                        {!isStructured && (
-                          <button
-                            type="button"
-                            onClick={() => openSessionInGroup(s, 'terminal')}
-                            title="以终端视图打开"
-                            className="text-muted-foreground hover:bg-background hover:text-foreground border-transparent hover:border-border/70 flex h-6 items-center gap-1 rounded-md border px-1.5 text-[11px] transition-colors"
-                          >
-                            <Terminal className="size-3" />
-                            <span>终端</span>
-                          </button>
-                        )}
-                      </div>
                     </div>
                   )
                 })}

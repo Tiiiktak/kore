@@ -53,6 +53,7 @@ import {
   RESIZE_KEY_MODE,
   useKeybindings,
 } from '@/lib/keybindings'
+import type { ServerLayoutTree } from '@/lib/contracts.generated'
 import {
   buildNodes,
   effectiveSessionProvider,
@@ -60,7 +61,6 @@ import {
   nodeName as nodeNameOf,
   sessKey,
   sessName,
-  sessionSupportsChatToggle,
 } from '@/lib/kore'
 import { paneStore, usePaneState } from '@/lib/pane/store'
 import { RosterProvider, useRosterCtx } from '@/lib/roster-context'
@@ -70,7 +70,6 @@ import {
   type OpenUrlNotice,
 } from '@/lib/runtime/client-runtime'
 import { effectiveState, seenStore, useSeenVersion } from '@/lib/seen'
-import { getSessionPref, sessionPrefKey } from '@/lib/session-prefs'
 import { kws } from '@/lib/term/kws'
 import { undoableForSecsGet, useAutoTitleMode } from '@/lib/term/settings'
 import { sendToFocusedTerminal } from '@/lib/term/terminal'
@@ -518,9 +517,7 @@ function Shell() {
       node: nodeNameOf(nodeIp, nodes, labels),
       provider: live ? effectiveSessionProvider(live) : undefined,
       runtime: live?.runtime,
-      chatCapable: live ? sessionSupportsChatToggle(live) : undefined,
       cwd: live?.live_cwd || live?.cwd,
-      defaultKind: live?.default_view,
     })
   }, [])
 
@@ -565,7 +562,7 @@ function Shell() {
       const sessionTabs: Array<{ node_ip: string; name: string }> = []
       for (const tid of g.tabIds) {
         const t = s.tabs[tid]
-        if (t && (t.kind === 'terminal' || t.kind === 'chat')) {
+        if (t && t.kind === 'terminal') {
           sessionTabs.push({ node_ip: t.node_ip, name: t.name })
         }
       }
@@ -585,7 +582,7 @@ function Shell() {
       )
       const sessionTabs: Array<{ node_ip: string; name: string }> = []
       for (const t of wsTabs) {
-        if (t && (t.kind === 'terminal' || t.kind === 'chat')) {
+        if (t && t.kind === 'terminal') {
           sessionTabs.push({ node_ip: t.node_ip, name: t.name })
         }
       }
@@ -603,7 +600,7 @@ function Shell() {
       const targets: Array<{ node_ip: string; name: string; label?: string }> = []
       for (const tid of g.tabIds) {
         const t = s.tabs[tid]
-        if (t && (t.kind === 'chat' || t.kind === 'terminal')) {
+        if (t && t.kind === 'terminal') {
           targets.push({ node_ip: t.node_ip, name: t.name, label: t.label || t.name })
         }
       }
@@ -633,7 +630,7 @@ function Shell() {
       )
       const targets: Array<{ node_ip: string; name: string; label?: string }> = []
       for (const t of wsTabs) {
-        if (t && (t.kind === 'chat' || t.kind === 'terminal')) {
+        if (t && t.kind === 'terminal') {
           targets.push({ node_ip: t.node_ip, name: t.name, label: t.label || t.name })
         }
       }
@@ -749,8 +746,6 @@ function Shell() {
           (typeof args.node_ip === 'string' && args.node_ip.trim()) ||
           (typeof args.nodeIp === 'string' && args.nodeIp.trim()) ||
           ''
-        const reqKind =
-          args.kind === 'chat' || args.kind === 'terminal' ? args.kind : undefined
 
         const live = resolveSessionFromRoster(
           {
@@ -776,10 +771,7 @@ function Shell() {
             node: nodeNameOf(live.node_ip, nodes, labels),
             provider: effectiveSessionProvider(live),
             runtime: live.runtime,
-            chatCapable: sessionSupportsChatToggle(live),
             cwd: live.live_cwd || live.cwd,
-            kind: reqKind,
-            defaultKind: live.default_view,
           })
           const next = paneStore.get()
           return {
@@ -810,7 +802,7 @@ function Shell() {
           const focusedGroup = next.groups[next.focusedGroupId]
           const activeTab = focusedGroup?.activeTabId ? next.tabs[focusedGroup.activeTabId] : null
           const sk =
-            activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')
+            activeTab && activeTab.kind === 'terminal'
               ? `${activeTab.node_ip}/${activeTab.name}`
               : reqSessionKey || undefined
           if (sk) activityStore.markRead(sk)
@@ -952,7 +944,7 @@ function Shell() {
       const s = paneStore.get()
       const flt = s.floatingPanes.find((p) => p.id === floatingId)
       if (!flt) return
-      if (flt.tab.kind === 'terminal' || flt.tab.kind === 'chat') {
+      if (flt.tab.kind === 'terminal') {
         softCloseSessionTabs([{ node_ip: flt.tab.node_ip, name: flt.tab.name }])
       }
       paneStore.closeFloatingPane(floatingId)
@@ -966,7 +958,7 @@ function Shell() {
       const s = paneStore.get()
       const flt = s.floatingPanes.find((p) => p.id === floatingId)
       if (!flt) return
-      if (flt.tab.kind === 'chat' || flt.tab.kind === 'terminal') {
+      if (flt.tab.kind === 'terminal') {
         const busyItems = activityStore.getBusyCloseItems(
           [{ node_ip: flt.tab.node_ip, name: flt.tab.name, label: flt.tab.label || flt.tab.name }],
           rosterRef.current?.sessions || [],
@@ -1085,6 +1077,20 @@ function Shell() {
         detail?.originClientId,
       )
     }
+    const onLayoutTree = (e: Event) => {
+      const detail = (
+        e as CustomEvent<{
+          tree?: ServerLayoutTree
+          seq?: number
+        }>
+      ).detail
+      if (!detail?.tree) return
+      const res = paneStore.applyServerLayoutTree(detail.tree, rosterRef.current)
+      if (res.applied) {
+        refresh()
+        window.dispatchEvent(new CustomEvent('kore:restore-terminal-focus'))
+      }
+    }
     const onActivityOpen = (e: Event) => {
       const detail = (e as CustomEvent<{ filter?: 'all' | 'blocked' | 'done' }>).detail
       if (detail?.filter) setActivityFilter(detail.filter)
@@ -1141,6 +1147,7 @@ function Shell() {
     const onOpenShortcuts = () => setShortcutsOpen(true)
 
     window.addEventListener('kore:layout-sync-received', onLayoutSync)
+    window.addEventListener('kore:layout-tree-received', onLayoutTree)
     window.addEventListener('kore:activity-open', onActivityOpen)
     window.addEventListener('kore:quick-terminal-toggle', onQuickTermToggle)
     window.addEventListener('kore:open-path-browser', onPathBrowserOpen)
@@ -1154,6 +1161,7 @@ function Shell() {
     window.addEventListener('kore:open-shortcuts-dialog', onOpenShortcuts)
     return () => {
       window.removeEventListener('kore:layout-sync-received', onLayoutSync)
+      window.removeEventListener('kore:layout-tree-received', onLayoutTree)
       window.removeEventListener('kore:activity-open', onActivityOpen)
       window.removeEventListener('kore:quick-terminal-toggle', onQuickTermToggle)
       window.removeEventListener('kore:open-path-browser', onPathBrowserOpen)
@@ -1168,6 +1176,7 @@ function Shell() {
     }
   }, [
     jumpToSessionKey,
+    refresh,
     requestCloseFloatingWithGuard,
     requestCloseGroupWithGuard,
     requestCloseWorkspaceWithGuard,
@@ -1340,20 +1349,8 @@ function Shell() {
             paneStore.activateWorkspace(s.workspaceOrder[nextIdx])
           }
           return
-        case 'session.toggle_mode':
-          if (s.mainMode === 'workbench' && activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')) {
-            const liveSess = rosterRef.current?.sessions?.find(
-              (x) => x.node_ip === activeTab.node_ip && x.name === activeTab.name,
-            )
-            const runtimeKind = liveSess?.runtime || activeTab.runtime
-            const provider = liveSess ? effectiveSessionProvider(liveSess) : activeTab.provider
-            if (runtimeKind !== 'structured' && sessionSupportsChatToggle(liveSess, provider)) {
-              paneStore.setTabMode(activeTab.id, activeTab.kind === 'chat' ? 'terminal' : 'chat')
-            }
-          }
-          return
         case 'session.mark_unread':
-          if (activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')) {
+          if (activeTab && activeTab.kind === 'terminal') {
             const sk = `${activeTab.node_ip}/${activeTab.name}`
             const unread = activityStore.toggleUnread(sk)
             toast(unread ? '已标记为未读' : '已取消未读标记', { description: activeTab.label || activeTab.name })
@@ -1418,7 +1415,7 @@ function Shell() {
       if (!res.matched) return
 
       // Special guard for `term.find` (⌘F): intercept when a terminal (QuickTerminal, FloatingPane,
-      // or active docked terminal tab) is focused/active; let ChatView handle its own ⌘F otherwise.
+      // or active docked terminal tab) is focused/active.
       if (res.commandId === 'term.find') {
         const winId = getFocusedTerminalWinId()
         const activeTab = paneStore.activeTab()
@@ -1482,36 +1479,20 @@ function Shell() {
     if (!hit) return
     deepLinkHandledRef.current = true
     paneStore.setMainMode('workbench')
-    const hitPrefKey = sessionPrefKey(hit.node_ip, hit.name)
-    const hitEffProv = effectiveSessionProvider(hit)
-    const hitChatCapable = sessionSupportsChatToggle(hit)
-    const hitChatFirstMobile =
-      mobile &&
-      hitChatCapable &&
-      !getSessionPref(hitPrefKey).view &&
-      Boolean(
-        hit.chat_capable ||
-          hit.bound_session_id ||
-          hit.has_transcript ||
-          (hit.detected_provider && hit.detected_provider !== 'shell'),
-      )
     paneStore.openSession({
       node_ip: hit.node_ip,
       name: hit.name,
       writable: hit.writable,
       label: labels.sessions[sessKey(hit)]?.name || sessName(hit, labels, prefix),
       node: nodeNameOf(hit.node_ip, nodes, labels),
-      provider: hitEffProv,
+      provider: effectiveSessionProvider(hit),
       runtime: hit.runtime,
-      chatCapable: hitChatCapable,
       cwd: hit.live_cwd || hit.cwd,
-      kind: hit.runtime === 'structured' || hitChatFirstMobile ? 'chat' : undefined,
-      defaultKind: hit.default_view,
     })
     qs.delete('session')
     const nextUrl = location.pathname + (qs.toString() ? `?${qs.toString()}` : '') + location.hash
     history.replaceState(null, '', nextUrl)
-  }, [roster, mobile])
+  }, [roster])
 
   // Clear one-shot "done" reminder for visible sessions
   useEffect(() => {
@@ -1525,19 +1506,6 @@ function Shell() {
 
   const openSession = (p: OpenPayload) => {
     paneStore.setMainMode('workbench')
-    const prefKey = sessionPrefKey(p.session.node_ip, p.session.name)
-    const effProv = effectiveSessionProvider(p.session)
-    const chatCapable = sessionSupportsChatToggle(p.session)
-    const chatFirstMobile =
-      mobile &&
-      chatCapable &&
-      !getSessionPref(prefKey).view &&
-      Boolean(
-        p.session.chat_capable ||
-          p.session.bound_session_id ||
-          p.session.has_transcript ||
-          (p.session.detected_provider && p.session.detected_provider !== 'shell'),
-      )
     paneStore.openSession({
       node_ip: p.session.node_ip,
       name: p.session.name,
@@ -1546,12 +1514,9 @@ function Shell() {
         p.labels.sessions[p.session.node_ip + '/' + p.session.name]?.name ||
         sessName(p.session, p.labels, p.prefix),
       node: nodeNameOf(p.session.node_ip, p.nodes, p.labels),
-      provider: effProv,
+      provider: effectiveSessionProvider(p.session),
       runtime: p.session.runtime,
-      chatCapable,
       cwd: p.session.live_cwd || p.session.cwd,
-      kind: p.session.runtime === 'structured' || chatFirstMobile ? 'chat' : undefined,
-      defaultKind: p.session.default_view,
     })
   }
 

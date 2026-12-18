@@ -8,22 +8,14 @@ export const STATE_LABEL: Record<string, string> = {
   waiting: '需要你',
   done: '刚完成',
   idle: '空闲',
-  tmux_only: 'Claude 未运行',
   error: '异常',
   dead: '已断开',
   dormant: '休眠',
 }
 export const stateLabel = (st: string) => STATE_LABEL[st] || st || ''
 
-export function sessionStopConfirmText(runtime?: string): string {
-  switch ((runtime || '').toLowerCase()) {
-    case 'structured':
-      return '关闭原生对话会话（终止当前会话进程），不可撤销。'
-    case 'native-pty':
-      return '终止 Native PTY 终端会话及进程，不可撤销。'
-    default:
-      return '终止整个 tmux 会话（含其中所有窗口和进程），不可撤销。'
-  }
+export function sessionStopConfirmText(_runtime?: string): string {
+  return '终止 Native PTY 终端会话及进程，不可撤销。'
 }
 
 // Compare two kore version strings ("v0.5.3" / "0.5.3"). Returns true iff a < b numerically.
@@ -115,7 +107,7 @@ const AGENT_FRIENDLY_LABELS: Record<string, string> = {
   acp: 'ACP',
 }
 
-/** Prefer live_cwd (from /proc + OSC 7 / tmux pane_current_path), falling back to create-time cwd or '~'. */
+/** Prefer live_cwd (from /proc + OSC 7), falling back to create-time cwd or '~'. */
 export function effectiveSessionCwd(s?: Pick<Session, 'live_cwd' | 'cwd'> | null): string {
   const raw = (s?.live_cwd || s?.cwd || '').trim()
   if (!raw || raw === '~') return '~'
@@ -280,20 +272,6 @@ export function sessionLiveStatusLabel(
   if (st === 'dormant') return 'shell · 待唤醒'
   const fg = cleanForegroundProcess(s.fg_process || s.command)
   return fg && fg.toLowerCase() !== 'shell' ? fg : 'shell'
-}
-
-/** Whether a non-structured session can seamlessly toggle between `[对话 | 终端]`. */
-export function sessionSupportsChatToggle(
-  s?: Pick<
-    Session,
-    'runtime' | 'has_transcript' | 'bound_session_id' | 'chat_capable' | 'detected_provider' | 'provider'
-  > | null,
-  fallbackProvider?: string,
-): boolean {
-  if (s?.runtime === 'structured') return false
-  if (s?.has_transcript || s?.bound_session_id || s?.chat_capable) return true
-  const prov = s ? effectiveSessionProvider(s) : (fallbackProvider || 'shell').trim().toLowerCase()
-  return Boolean(prov && prov !== 'shell')
 }
 
 export function sessName(s: Session, labels: Labels, _prefix?: string): string {

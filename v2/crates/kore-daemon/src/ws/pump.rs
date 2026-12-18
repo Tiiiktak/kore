@@ -39,7 +39,7 @@ pub(crate) fn spawn_broadcast_pusher(
                                 break;
                             }
                         }
-                        Ok(BroadcastEvent::LayoutSync(v)) => {
+                        Ok(BroadcastEvent::LayoutSync(v)) | Ok(BroadcastEvent::LayoutTree(v)) => {
                             if !outbox.send_json(OutboxTier::Background, &v) && outbox.is_closed() {
                                 break;
                             }

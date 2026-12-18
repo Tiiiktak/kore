@@ -61,22 +61,6 @@ export interface KwsHandlers {
   pane?: number
 }
 
-export interface KwsChatHandlers {
-  pane?: string
-  offset?: number
-  inode?: number
-  after_seq?: number
-  getCursor?: () => { offset: number; inode: number; after_seq: number }
-  chat_event?: (m: any) => void
-  chat_delta?: (m: any) => void
-  chat_err?: (m: any) => void
-  chat_end?: () => void
-  _up?: () => void
-  _down?: () => void
-  node_ip?: string
-  name?: string
-}
-
 export interface KwsControlHandlers {
   getAfterSeq?: () => number
   onFrame?: (frame: any) => void
@@ -136,7 +120,6 @@ export interface KwsV2Api {
   forceReconnect(): void
 }
 
-const CHAT_FRAMES = new Set(['chat_event', 'chat_delta', 'chat_err', 'chat_end'])
 const CONTROL_FRAMES = new Set([
   'hello',
   'welcome',
@@ -144,7 +127,6 @@ const CONTROL_FRAMES = new Set([
   'roster_snapshot',
   'roster_update',
   'projection_update',
-  'queue_update',
   'command_receipt',
   'capabilities',
   'activity',
@@ -155,6 +137,7 @@ const CONTROL_FRAMES = new Set([
   'ui_prompt',
   'ui_prompt_resolved',
   'layout_sync',
+  'layout_tree',
   'open_url',
   'client_action',
 ])
@@ -195,7 +178,6 @@ function makeKws() {
   const pausedSubs = new Set<string>()
   const idToSubNum = new Map<string, number>()
   const subNumToId = new Map<number, string>()
-  const chatSubs = new Map<string, KwsChatHandlers>()
   const controlSubs = new Map<string, KwsControlHandlers>()
   const binaryListeners = new Map<number, Set<BinaryFrameHandler>>()
 
@@ -484,7 +466,7 @@ function makeKws() {
 
   function probeOrReconnectOnWake(forceFastMobileProbe = false) {
     clearPongTimeout()
-    if (!subs.size && !chatSubs.size && !controlSubs.size) return
+    if (!subs.size && !controlSubs.size) return
     backoff = BACKOFF_INITIAL_MS
     if (!connected || !ws || ws.readyState !== WebSocket.OPEN) {
       if (reconnectTimer) {
@@ -522,7 +504,6 @@ function makeKws() {
         h._offline?.()
         h._down?.('No internet connection')
       }
-      for (const [, h] of chatSubs) h._down?.()
       for (const [, ch] of controlSubs) ch._down?.()
     })
 
@@ -546,7 +527,7 @@ function makeKws() {
             /* ignore */
           }
         }
-        if (subs.size || chatSubs.size || controlSubs.size) connect()
+        if (subs.size || controlSubs.size) connect()
       } else {
         sendPing(wakeProbeTimeoutMs(), true)
       }
@@ -690,7 +671,6 @@ function makeKws() {
     })
     setTransportState(offline ? 'offline' : 'connecting', why || 'ws_dropped')
     for (const [, h] of subs) h._down?.(why)
-    for (const [, h] of chatSubs) h._down?.()
     for (const [, ch] of controlSubs) ch._down?.()
     schedule()
   }
@@ -771,21 +751,6 @@ function makeKws() {
         rawsend({ t: 'focus', id: lastFocusedSubId })
       }
 
-      for (const [id, h] of chatSubs) {
-        const cur = h.getCursor?.()
-        rawsend({
-          t: 'chat_sub',
-          id,
-          node_ip: h.node_ip,
-          name: h.name,
-          pane: h.pane,
-          offset: cur?.offset ?? h.offset ?? 0,
-          inode: cur?.inode ?? h.inode ?? 0,
-          after_seq: cur?.after_seq ?? h.after_seq ?? 0,
-        })
-        h._up?.()
-      }
-
       if (controlSubs.size > 0) {
         rawsend({ t: 'roster_sub' })
         for (const [id, ch] of controlSubs) notifyControlSubUp(id, ch)
@@ -860,6 +825,13 @@ function makeKws() {
           )
         }
       }
+      if (m.t === 'layout_tree' && controlSubs.size === 0 && typeof window !== 'undefined' && m.tree) {
+        window.dispatchEvent(
+          new CustomEvent('kore:layout-tree-received', {
+            detail: { tree: m.tree, seq: typeof m.seq === 'number' ? m.seq : 0 },
+          }),
+        )
+      }
 
       if (CONTROL_FRAMES.has(m.t)) {
         for (const [, ch] of controlSubs) {
@@ -872,7 +844,7 @@ function makeKws() {
         return
       }
 
-      // Subscription-scoped JSON frames (`term_input_ack`, `geom`, `err`, `end`, chat frames)
+      // Subscription-scoped JSON frames (`term_input_ack`, `geom`, `err`, `end`)
       const resolvedId =
         typeof m.id === 'string' && m.id
           ? m.id
@@ -880,19 +852,6 @@ function makeKws() {
             ? subNumToId.get(m.sub_id)
             : undefined
       if (!resolvedId) return
-
-      if (CHAT_FRAMES.has(m.t)) {
-        const ch = chatSubs.get(resolvedId)
-        const fn = ch && (ch as any)[m.t]
-        if (typeof fn === 'function') {
-          try {
-            fn(m)
-          } catch {
-            /* ignore */
-          }
-        }
-        return
-      }
 
       const h = subs.get(resolvedId)
       const fn = h && (h as any)[m.t]
@@ -920,7 +879,7 @@ function makeKws() {
   function schedule() {
     if (
       reconnectTimer ||
-      (!subs.size && !chatSubs.size && !controlSubs.size && pendingActionReplies.length === 0)
+      (!subs.size && !controlSubs.size && pendingActionReplies.length === 0)
     ) {
       return
     }
@@ -935,7 +894,7 @@ function makeKws() {
   }
 
   function closeIfIdle() {
-    if (subs.size || chatSubs.size || controlSubs.size || pendingActionReplies.length > 0) return
+    if (subs.size || controlSubs.size || pendingActionReplies.length > 0) return
     clearConnectTimeout()
     clearCapsDebounce()
     clearHeartbeat()
@@ -990,8 +949,6 @@ function makeKws() {
     subNumFor(id: string): number
     sub(id: string, node_ip: string, name: string, handlers: KwsHandlers): number
     unsub(id: string): void
-    subChat(id: string, nodeIp: string, name: string, handlers: KwsChatHandlers): void
-    unsubChat(id: string): void
     subControl(id: string, handlers: KwsControlHandlers): void
     unsubControl(id: string): void
   } = {
@@ -1161,7 +1118,7 @@ function makeKws() {
           /* ignore */
         }
       }
-      if (subs.size || chatSubs.size || controlSubs.size || pendingActionReplies.length > 0) {
+      if (subs.size || controlSubs.size || pendingActionReplies.length > 0) {
         connect()
       }
     },
@@ -1185,29 +1142,6 @@ function makeKws() {
         rawsend({ t: 'unsub', id })
       }
       releaseSubNum(id)
-      closeIfIdle()
-    },
-
-    subChat(id: string, nodeIp: string, name: string, handlers: KwsChatHandlers) {
-      handlers.node_ip = nodeIp
-      handlers.name = name
-      chatSubs.set(id, handlers)
-      connect()
-      const cur = handlers.getCursor?.()
-      rawsend({
-        t: 'chat_sub',
-        id,
-        node_ip: nodeIp,
-        name,
-        pane: handlers.pane,
-        offset: cur?.offset ?? handlers.offset ?? 0,
-        inode: cur?.inode ?? handlers.inode ?? 0,
-        after_seq: cur?.after_seq ?? handlers.after_seq ?? 0,
-      })
-    },
-
-    unsubChat(id: string) {
-      if (chatSubs.delete(id)) rawsend({ t: 'chat_unsub', id })
       closeIfIdle()
     },
 

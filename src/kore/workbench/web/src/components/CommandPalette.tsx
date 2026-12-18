@@ -12,11 +12,9 @@ import {
   FolderOpen,
   Globe,
   History,
-  Import,
   Keyboard,
   LayoutGrid,
   Maximize2,
-  MessageSquare,
   Monitor,
   Moon,
   PanelLeft,
@@ -30,7 +28,6 @@ import {
   Sparkles,
   Sun,
   Terminal,
-  TerminalSquare,
   Trash2,
   Undo2,
 } from 'lucide-react'
@@ -58,7 +55,6 @@ import {
   sessKey,
   sessName,
   sessionStopConfirmText,
-  sessionSupportsChatToggle,
 } from '@/lib/kore'
 import { paneStore, tabTitle, usePaneVersion, workspaceOrderedTabs, workspaceTitle } from '@/lib/pane/store'
 import { useRosterCtx } from '@/lib/roster-context'
@@ -244,7 +240,7 @@ function CommandPaletteContent({
 
     const openSession = (
       sess: Session,
-      opts?: { kind?: 'chat' | 'terminal'; split?: 'right' | 'down' },
+      opts?: { split?: 'right' | 'down' },
     ) => {
       const st = effectiveState(sess, visible, fetchedAt)
       if (st === 'waiting') {
@@ -261,10 +257,7 @@ function CommandPaletteContent({
           node: nodeName(sess.node_ip, nodes, labels),
           provider: effectiveSessionProvider(sess),
           runtime: sess.runtime,
-          chatCapable: sessionSupportsChatToggle(sess),
           cwd: sess.live_cwd || sess.cwd,
-          kind: opts?.kind,
-          defaultKind: sess.default_view,
         },
         opts?.split ? { split: opts.split } : undefined,
       )
@@ -272,12 +265,12 @@ function CommandPaletteContent({
 
     const openFilesBrowser = () => {
       const activeNodeIp =
-        activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal' || activeTab.kind === 'files')
+        activeTab && (activeTab.kind === 'terminal' || activeTab.kind === 'files')
           ? activeTab.node_ip
           : (roster?.nodes || []).find((n) => n.self)?.node_ip || roster?.nodes?.[0]?.node_ip || ''
       const nLabel = activeNodeIp ? nodeName(activeNodeIp, nodes, labels) : ''
       const activeSess =
-        activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')
+        activeTab && activeTab.kind === 'terminal'
           ? sessions.find((x) => x.node_ip === activeTab.node_ip && x.name === activeTab.name)
           : undefined
       const directCwd = activeSess?.live_cwd || (activeSess?.cwd?.startsWith('/') ? activeSess.cwd : '')
@@ -363,7 +356,7 @@ function CommandPaletteContent({
         .sort((a, b) => (nodeOrder(a.node_ip, nodes) + a.name < nodeOrder(b.node_ip, nodes) + b.name ? -1 : 1))
       if (!filteredList.length) return
       const curKey =
-        inWorkbench && activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')
+        inWorkbench && activeTab && activeTab.kind === 'terminal'
           ? `${activeTab.node_ip}/${activeTab.name}`
           : ''
       const idx = curKey ? filteredList.findIndex((x) => sessKey(x) === curKey) : -1
@@ -504,7 +497,7 @@ function CommandPaletteContent({
         keywords: 'new terminal shell pty xinjian zhongduan',
         run: () => {
           const ctxSess =
-            activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')
+            activeTab && activeTab.kind === 'terminal'
               ? sessions.find((x) => x.node_ip === activeTab.node_ip && x.name === activeTab.name)
               : null
           void quickTerm.spawn({ contextSession: ctxSess, asNewWorkspace: !inWorkbench })
@@ -517,17 +510,6 @@ function CommandPaletteContent({
         icon: Plus,
         keywords: 'new session agent create xinjian huihua',
         run: () => openLaunch('new'),
-      },
-      {
-        id: 'adopt',
-        group: '快捷命令',
-        label: '接管已有 tmux 会话…',
-        icon: Import,
-        keywords: 'adopt existing tmux session jieguan huihua',
-        run: () =>
-          window.dispatchEvent(
-            new CustomEvent('kore:open-host-manager', { detail: { tab: 'adopt' } }),
-          ),
       },
       {
         id: 'addmachine',
@@ -716,26 +698,12 @@ function CommandPaletteContent({
     }
 
     const activeSess =
-      inWorkbench && activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')
+      inWorkbench && activeTab && activeTab.kind === 'terminal'
         ? sessions.find((x) => x.node_ip === activeTab.node_ip && x.name === activeTab.name)
         : undefined
 
-    if (activeSess && activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal')) {
+    if (activeSess && activeTab && activeTab.kind === 'terminal') {
       const nm = sessName(activeSess, labels, prefix)
-      const isStructured = activeSess.runtime === 'structured'
-      if (!isStructured && sessionSupportsChatToggle(activeSess)) {
-        const nextKind: 'chat' | 'terminal' = activeTab.kind === 'chat' ? 'terminal' : 'chat'
-        list.push({
-          id: 'switch-tab-kind',
-          commandId: 'session.toggle_mode',
-          group: '当前会话',
-          label: nextKind === 'chat' ? `以对话视图打开：${nm}` : `以终端视图打开：${nm}`,
-          sub: bindSub('session.toggle_mode'),
-          icon: nextKind === 'chat' ? MessageSquare : TerminalSquare,
-          keywords: 'switch chat terminal duihua zhongduan qiehuan',
-          run: () => openSession(activeSess, { kind: nextKind }),
-        })
-      }
       list.push(
         {
           id: 'rename',
@@ -789,22 +757,12 @@ function CommandPaletteContent({
       const st = effectiveState(sess, visible, fetchedAt)
       const quickActions: QuickAction[] = []
       const effProv = effectiveSessionProvider(sess)
-      const canChat = sess.runtime === 'structured' || sessionSupportsChatToggle(sess)
       const provCaps = effProv ? resolveProviderCapabilities(effProv) : null
-      if (canChat) {
-        quickActions.push({
-          title: '对话标签打开',
-          icon: MessageSquare,
-          run: () => openSession(sess, { kind: 'chat' }),
-        })
-      }
-      if (sess.runtime !== 'structured') {
-        quickActions.push({
-          title: '终端标签打开',
-          icon: Terminal,
-          run: () => openSession(sess, { kind: 'terminal' }),
-        })
-      }
+      quickActions.push({
+        title: '终端标签打开',
+        icon: Terminal,
+        run: () => openSession(sess),
+      })
       quickActions.push({
         title: '右侧分屏打开',
         icon: Columns2,

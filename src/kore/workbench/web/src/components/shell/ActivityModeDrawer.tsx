@@ -183,7 +183,6 @@ function ActivityModeDrawerInner({
       provider: s?.provider || rec.app,
       runtime: s?.runtime,
       cwd: s?.live_cwd || s?.cwd,
-      defaultKind: s?.default_view,
     })
     closeDrawer()
   }

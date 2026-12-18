@@ -145,3 +145,13 @@ No legacy `confirm` field required. Clean JSON `{ "ok": true, ... }` or `{ "ok":
 - `GET/POST /api/v2/audio`
 - `GET/POST /api/v2/shares`, `POST /api/v2/shares/revoke`, `GET /s/:token`, `GET /api/v2/share/:token`, `GET /api/v2/share/:token/read`, `GET /api/v2/share/:token/export`
 - `GET /api/v2/wview-ticket`, `ANY /api/v2/wview/:ticket/:b64`, `ANY /api/v2/wview/:ticket/:b64/*rest`
+
+### Authoritative Layout Tree (`/api/v2/layout/*`)
+Server-owned binary split tree (`{ revision, root: Leaf{block_id} | Split{id, dir:"row"|"col", ratio, a, b}, focused_block, zoomed_block }`). Every mutation broadcasts `{"t":"layout_tree","tree":...}` on Tier 2 to all connected `/ws` clients and stays synced with block create/kill.
+- `GET  /api/v2/layout/tree` -> `{ ok, tree }`
+- `POST /api/v2/layout/split` -> `{ block_id?, dir?: "right"|"down"|"left"|"up", ratio?: 0.5, new_block_id?, cwd?, name?, node_ip? }` (auto-spawns a PTY block if `new_block_id` omitted, returning `created_block`) -> `{ ok, block_id, created_block?, tree }`
+- `POST /api/v2/layout/focus` -> `{ target }` (`block_id` or `left|right|up|down|next|prev`) -> `{ ok, focused_block, tree }`
+- `POST /api/v2/layout/zoom` -> `{ block_id? }` (toggles zoom on target or `focused_block`) -> `{ ok, zoomed_block, tree }`
+- `POST /api/v2/layout/move` -> `{ block_id, target_block_id, dir?: "right"|"down"|"left"|"up" }` -> `{ ok, tree }`
+- `POST /api/v2/layout/swap` -> `{ block_a, block_b }` -> `{ ok, tree }`
+- `POST /api/v2/layout/resize` -> `{ block_id?, dir?, delta?, ratio? }` (adjusts nearest matching ancestor split ratio clamped `[0.1, 0.9]`) -> `{ ok, tree }`

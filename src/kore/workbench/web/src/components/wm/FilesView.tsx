@@ -38,7 +38,7 @@ import {
 } from 'lucide-react'
 import hljs from 'highlight.js/lib/common'
 import { toast } from 'sonner'
-import { MarkdownMessage } from '@/components/chat/MarkdownMessage'
+import { MarkdownMessage } from '@/components/common/MarkdownMessage'
 import { Hint } from '@/components/Hint'
 import { Button } from '@/components/ui/button'
 import {

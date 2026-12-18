@@ -4,7 +4,6 @@ import { useVisualViewport } from '@/hooks/useVisualViewport'
 import {
   effectiveSessionProvider,
   emptyLabels,
-  sessionSupportsChatToggle,
 } from '@/lib/kore'
 import {
   KORE_SESSION_MIME,
@@ -31,8 +30,6 @@ import {
 } from '@/lib/pane/tree'
 import type { DropZone } from '@/lib/pane/types'
 import { useRosterCtx } from '@/lib/roster-context'
-import { isTerminalOnlyProvider } from '@/lib/runtime/client-runtime'
-import { getLastSessionView, getSessionPref, sessionPrefKey } from '@/lib/session-prefs'
 import { cn } from '@/lib/utils'
 import { TabGroupPanel } from './TabGroupPanel'
 
@@ -163,7 +160,6 @@ export function TabGroupStage({
   const { roster } = useRosterCtx()
   const mobile = useIsMobile()
   const { keyboardOpen: mobileKbOpen } = useVisualViewport()
-  const mobileChatDefaultedRef = useRef<Set<string>>(new Set())
 
   const stageRef = useRef<HTMLDivElement>(null)
   const [box, setBox] = useState({ w: 0, h: 0 })
@@ -277,18 +273,6 @@ export function TabGroupStage({
             (s) => s.node_ip === payload.node_ip && s.name === payload.name,
           )
           const effProvider = liveSess ? effectiveSessionProvider(liveSess) : payload.provider
-          const chatCapable = sessionSupportsChatToggle(liveSess, effProvider)
-          const prefKey = sessionPrefKey(payload.node_ip, payload.name)
-          const isStructured = (liveSess?.runtime || payload.runtime) === 'structured'
-          const canChat = !isStructured && (!isTerminalOnlyProvider(effProvider) || chatCapable)
-          const kind: 'chat' | 'terminal' = isStructured
-            ? 'chat'
-            : !canChat
-              ? 'terminal'
-              : (getSessionPref(prefKey).view ??
-                  (mobile ? 'chat' : getLastSessionView()) ??
-                  payload.preferredKind ??
-                  'terminal')
 
           if (zone === 'center') {
             paneStore.openSession(
@@ -299,46 +283,32 @@ export function TabGroupStage({
                 label: payload.label,
                 node: payload.node,
                 provider: effProvider,
-                runtime: liveSess?.runtime || payload.runtime,
-                chatCapable,
-                defaultKind: payload.preferredKind,
+                runtime: liveSess?.runtime || payload.runtime || 'native-pty',
               },
               { groupId },
             )
           } else {
             const split = zone === 'top' ? 'up' : zone === 'bottom' ? 'down' : zone
-            const spec =
-              kind === 'chat'
-                ? ({
-                    kind: 'chat',
-                    node_ip: payload.node_ip,
-                    name: payload.name,
-                    writable: payload.writable,
-                    label: payload.label,
-                    node: payload.node,
-                    provider: effProvider,
-                    runtime: liveSess?.runtime || payload.runtime,
-                    chatCapable,
-                  } as const)
-                : ({
-                    kind: 'terminal',
-                    node_ip: payload.node_ip,
-                    name: payload.name,
-                    writable: payload.writable,
-                    label: payload.label,
-                    node: payload.node,
-                    provider: effProvider,
-                    runtime: liveSess?.runtime || payload.runtime,
-                    chatCapable,
-                  } as const)
-            paneStore.openTab(spec, { groupId, split, dedupe: false })
+            paneStore.openTab(
+              {
+                kind: 'terminal',
+                node_ip: payload.node_ip,
+                name: payload.name,
+                writable: payload.writable,
+                label: payload.label,
+                node: payload.node,
+                provider: effProvider,
+                runtime: liveSess?.runtime || payload.runtime || 'native-pty',
+              },
+              { groupId, split, dedupe: false },
+            )
           }
         } catch {
           /* ignore malformed session drag payload */
         }
       }
     },
-    [draggingTab, mobile, roster],
+    [draggingTab, roster],
   )
 
   const groupIds = listGroupIds(state.root)
@@ -346,33 +316,6 @@ export function TabGroupStage({
   const zoomedId = paneStore.zoomedGroupId()
   const activeMobileGid = state.groups[state.focusedGroupId] ? state.focusedGroupId : groupIds[0]
   const activeMobileGroup = activeMobileGid ? state.groups[activeMobileGid] : null
-  const activeMobileTab = activeMobileGroup?.activeTabId
-    ? state.tabs[activeMobileGroup.activeTabId] ?? null
-    : null
-
-  // Chat-First Mobile Default: on narrow mobile screens, default chat-capable / bound Agent
-  // sessions to Chat view (with 1-tap [对话 | 终端] Terminal Peek in the header), while keeping
-  // pure shell sessions and user-pinned terminal sessions in Terminal view.
-  useEffect(() => {
-    if (!mobile || !activeMobileTab || activeMobileTab.kind !== 'terminal') return
-    const prefKey = sessionPrefKey(activeMobileTab.node_ip, activeMobileTab.name)
-    if (getSessionPref(prefKey).view || mobileChatDefaultedRef.current.has(prefKey)) return
-    const liveSession = roster?.sessions?.find(
-      (s) => s.node_ip === activeMobileTab.node_ip && s.name === activeMobileTab.name,
-    )
-    if (!liveSession) return
-    if (!sessionSupportsChatToggle(liveSession, activeMobileTab.provider)) return
-    const isBoundOrChatReady = Boolean(
-      liveSession.chat_capable ||
-        liveSession.bound_session_id ||
-        liveSession.has_transcript ||
-        liveSession.runtime === 'structured' ||
-        (liveSession.detected_provider && liveSession.detected_provider !== 'shell'),
-    )
-    if (!isBoundOrChatReady) return
-    mobileChatDefaultedRef.current.add(prefKey)
-    paneStore.setTabMode(activeMobileTab.id, 'chat')
-  }, [mobile, activeMobileTab, roster])
 
   if (mobile) {
     const activeGid = activeMobileGid

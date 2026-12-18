@@ -8,6 +8,7 @@
 pub mod api;
 pub mod cluster;
 pub mod fs_api;
+pub mod layout_tree;
 pub mod notify;
 pub mod relay_client;
 pub mod server;

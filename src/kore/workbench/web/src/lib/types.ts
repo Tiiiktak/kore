@@ -1,7 +1,10 @@
 // Shapes returned by the kore v2 daemon backend (/api/v2/roster etc.).
 
-export type SessionState = 'busy' | 'waiting' | 'idle' | 'tmux_only' | 'dead' | 'dormant' | string
+export type SessionState = 'busy' | 'waiting' | 'idle' | 'dead' | 'dormant' | string
 export type Provider = 'claude' | 'agy' | 'codex' | 'acp' | 'shell'
+export type AgentProvider = Provider
+export type SessionRuntime = 'native-pty'
+export type SessionView = 'terminal'
 
 export type BindingConfidence = 'hook' | 'fd' | 'cmdline' | 'correlated' | 'none'
 export type TitleSource = 'user' | 'llm' | 'first_prompt' | 'cwd'
@@ -21,12 +24,11 @@ export interface Session {
   role?: string
   cwd?: string // create-time value from the registry (often stale); prefer live_cwd
   summary?: string
-  // live tmux / native-pty introspection facts (Contract v42)
-  windows?: number // number of tmux windows in the session
-  panes?: number // number of panes in the active window
-  command?: string // active pane's current command (e.g. "claude", "vim")
-  title?: string // active pane title
-  live_cwd?: string // active pane/PTY current directory (fresh, unlike cwd)
+  // live native-pty introspection facts
+  panes?: number // number of panes
+  command?: string // current command (e.g. "claude", "vim")
+  title?: string // terminal title
+  live_cwd?: string // PTY current directory (fresh, unlike cwd)
   detected_provider?: Provider | string // live detected AI agent provider or "shell"
   fg_process?: string // live foreground executable basename (e.g. "claude", "nvim", "zsh")
   fg_pid?: number | null // live foreground PID
@@ -39,13 +41,11 @@ export interface Session {
   generated_title?: string // LLM or provider-native generated display title
   title_source?: TitleSource | string
   entity_id?: string
-  // multi-agent / structured chat metadata
+  // multi-agent / native-pty metadata
   provider?: Provider | string
-  runtime?: 'tmux' | 'structured' | 'native-pty' | string
-  default_view?: 'terminal' | 'chat'
+  runtime?: 'native-pty' | string
+  default_view?: 'terminal'
   provider_session_id?: string
-  has_transcript?: boolean
-  chat_capable?: boolean
   pane_id?: string
   ephemeral?: boolean
   // immortal dormant session metadata

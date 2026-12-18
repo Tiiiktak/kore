@@ -82,7 +82,7 @@ export function PathBrowserDialog({
     nodeIps[0] ||
     ''
   const defaultCwd =
-    activeTab && (activeTab.kind === 'chat' || activeTab.kind === 'terminal') && activeTab.cwd
+    activeTab && activeTab.kind === 'terminal' && activeTab.cwd
       ? activeTab.cwd
       : activeTab && activeTab.kind === 'files'
         ? activeTab.path
