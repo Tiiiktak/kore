@@ -135,6 +135,7 @@ async fn handle_control(
                     command,
                     size,
                     env: Vec::new(),
+                    ephemeral: false,
                 })
                 .await
             {

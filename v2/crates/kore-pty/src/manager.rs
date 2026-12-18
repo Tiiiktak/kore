@@ -19,7 +19,7 @@ use tokio::sync::{broadcast, mpsc};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::binder::probe_agent_binding;
+use crate::binder::{probe_agent_binding, probe_live_process};
 use crate::ring::ByteRing;
 use crate::shim::{
     encode_resize, ensure_shim_binary, probe_shim_meta, read_frame, spawn_shim, write_frame,
@@ -50,7 +50,7 @@ pub struct BlockAttach {
     pub rx: broadcast::Receiver<BlockEvent>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CreateBlockOpts {
     pub name: Option<String>,
     pub session_id: Option<String>,
@@ -58,6 +58,7 @@ pub struct CreateBlockOpts {
     pub command: Option<Vec<String>>,
     pub size: Option<PaneSize>,
     pub env: Vec<(String, String)>,
+    pub ephemeral: bool,
 }
 
 enum ShimCmd {
@@ -82,6 +83,7 @@ struct ManagedBlock {
     cmd_tx: Option<mpsc::UnboundedSender<ShimCmd>>,
     lease: Option<ResizeLease>,
     fg_pgid: u32,
+    last_output_at: Option<Instant>,
 }
 
 pub struct PtyManager {
@@ -195,11 +197,16 @@ impl PtyManager {
                             host_id: self.host_id.clone(),
                             cwd: cwd_live.unwrap_or_else(|| meta.cwd.clone()),
                             title: meta.name.clone(),
+                            custom_title: String::new(),
+                            title_source: String::new(),
                             status: BlockStatus::Running,
                             size,
                             seq: bin.head_seq,
                             pid: Some(bin.child_pid),
+                            fg_process: String::new(),
+                            fg_pid: None,
                             exit_code: None,
+                            ephemeral: false,
                             agent,
                             created_at: if meta.created_at > 0 { meta.created_at } else { now },
                             updated_at: now,
@@ -216,6 +223,7 @@ impl PtyManager {
                             cmd_tx: Some(cmd_tx),
                             lease: None,
                             fg_pgid: bin.fg_pgid,
+                            last_output_at: None,
                         };
                         self.blocks.lock().unwrap().insert(meta.id.clone(), blk);
                         info!(block_id = %meta.id, pid = bin.child_pid, "re-attached live immortal shim");
@@ -254,11 +262,16 @@ impl PtyManager {
                 host_id: self.host_id.clone(),
                 cwd: meta.cwd.clone(),
                 title: snap_opt.as_ref().map(|s| s.title.clone()).filter(|t| !t.is_empty()).unwrap_or(meta.name.clone()),
+                custom_title: String::new(),
+                title_source: String::new(),
                 status: BlockStatus::Dormant,
                 size,
                 seq: meta.checkpoint_seq,
                 pid: None,
+                fg_process: String::new(),
+                fg_pid: None,
                 exit_code: None,
+                ephemeral: false,
                 agent: None,
                 created_at: meta.created_at,
                 updated_at: meta.updated_at,
@@ -273,6 +286,7 @@ impl PtyManager {
                 cmd_tx: None,
                 lease: None,
                 fg_pgid: 0,
+                last_output_at: None,
             };
             self.blocks.lock().unwrap().insert(id, blk);
         }
@@ -332,6 +346,7 @@ impl PtyManager {
                             let seq = blk.ring.push(&bytes);
                             blk.info.seq = seq;
                             blk.info.updated_at = unix_now();
+                            blk.last_output_at = Some(Instant::now());
                             let t = blk.vt.title();
                             if !t.is_empty() {
                                 blk.info.title = t.to_string();
@@ -440,11 +455,16 @@ impl PtyManager {
             host_id: self.host_id.clone(),
             cwd,
             title: name,
+            custom_title: String::new(),
+            title_source: String::new(),
             status: BlockStatus::Running,
             size,
             seq: 0,
             pid: if bin.child_pid > 0 { Some(bin.child_pid) } else { None },
+            fg_process: String::new(),
+            fg_pid: None,
             exit_code: None,
+            ephemeral: opts.ephemeral,
             agent: None,
             created_at: now,
             updated_at: now,
@@ -460,6 +480,7 @@ impl PtyManager {
             cmd_tx: None,
             lease: None,
             fg_pgid: bin.fg_pgid,
+            last_output_at: None,
         };
         {
             let mut map = self.blocks.lock().unwrap();
@@ -478,14 +499,21 @@ impl PtyManager {
     pub fn list_blocks(&self) -> Vec<BlockInfo> {
         let mut map = self.blocks.lock().unwrap();
         let mut out = Vec::with_capacity(map.len());
+        let now_inst = Instant::now();
         for blk in map.values_mut() {
             if blk.info.status == BlockStatus::Running {
                 if let Some(pid) = blk.info.pid {
-                    let (cwd, agent) = probe_agent_binding(pid, blk.fg_pgid);
-                    if let Some(c) = cwd {
+                    let is_busy = blk
+                        .last_output_at
+                        .map(|t| now_inst.duration_since(t) < Duration::from_secs(4))
+                        .unwrap_or(false);
+                    let probe = probe_live_process(pid, blk.fg_pgid, is_busy);
+                    if let Some(c) = probe.cwd {
                         blk.info.cwd = c;
                     }
-                    blk.info.agent = agent;
+                    blk.info.fg_process = probe.fg_process;
+                    blk.info.fg_pid = probe.fg_pid;
+                    blk.info.agent = probe.agent;
                 }
             }
             out.push(blk.info.clone());
@@ -494,13 +522,65 @@ impl PtyManager {
         out
     }
 
-    pub fn resolve_block_id(&self, query: &str) -> Option<String> {
+    pub fn get_block(&self, block_id: &str) -> Option<BlockInfo> {
+        let resolved = self.resolve_block_id(block_id)?;
         let map = self.blocks.lock().unwrap();
-        if map.contains_key(query) {
-            return Some(query.to_string());
+        map.get(&resolved).map(|b| b.info.clone())
+    }
+
+    pub fn promote_block(&self, block_id: &str) -> Result<BlockInfo> {
+        let resolved = self
+            .resolve_block_id(block_id)
+            .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        let mut map = self.blocks.lock().unwrap();
+        let blk = map
+            .get_mut(&resolved)
+            .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        blk.info.ephemeral = false;
+        blk.info.updated_at = unix_now();
+        Ok(blk.info.clone())
+    }
+
+    pub fn set_block_title(&self, block_id: &str, title: String, source: String) -> Result<BlockInfo> {
+        let resolved = self
+            .resolve_block_id(block_id)
+            .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        let mut map = self.blocks.lock().unwrap();
+        let blk = map
+            .get_mut(&resolved)
+            .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        blk.info.custom_title = title.clone();
+        if !title.is_empty() {
+            blk.info.title = title;
+        }
+        blk.info.title_source = source;
+        blk.info.updated_at = unix_now();
+        Ok(blk.info.clone())
+    }
+
+    pub fn is_block_busy(&self, block_id: &str) -> bool {
+        let map = self.blocks.lock().unwrap();
+        map.get(block_id)
+            .and_then(|b| b.last_output_at)
+            .map(|t| Instant::now().duration_since(t) < Duration::from_secs(4))
+            .unwrap_or(false)
+    }
+
+    pub fn resolve_block_id(&self, query: &str) -> Option<String> {
+        let q = query.trim();
+        let stripped = q.strip_prefix("kore-").unwrap_or(q);
+        let map = self.blocks.lock().unwrap();
+        if map.contains_key(q) {
+            return Some(q.to_string());
         }
         map.values()
-            .find(|b| b.info.name == query || b.info.id.ends_with(query))
+            .find(|b| {
+                let b_stripped = b.info.name.strip_prefix("kore-").unwrap_or(&b.info.name);
+                b.info.name == q
+                    || b_stripped == stripped
+                    || b.info.session_id == q
+                    || b.info.id.ends_with(q)
+            })
             .map(|b| b.info.id.clone())
     }
 

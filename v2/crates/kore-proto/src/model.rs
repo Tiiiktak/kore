@@ -105,9 +105,15 @@ pub struct AgentBinding {
     #[serde(default)]
     pub title: String,
     #[serde(default)]
+    pub first_prompt: String,
+    #[serde(default)]
     pub activity: AgentActivity,
     #[serde(default)]
     pub fg_process: String,
+    #[serde(default)]
+    pub fg_pid: Option<u32>,
+    #[serde(default)]
+    pub binding_confidence: String,
 }
 
 /// A terminal pane (`Block` in REX terminology).
@@ -119,13 +125,23 @@ pub struct BlockInfo {
     pub host_id: String,
     pub cwd: String,
     pub title: String,
+    #[serde(default)]
+    pub custom_title: String,
+    #[serde(default)]
+    pub title_source: String,
     pub status: BlockStatus,
     pub size: PaneSize,
     pub seq: u64,
     #[serde(default)]
     pub pid: Option<u32>,
     #[serde(default)]
+    pub fg_process: String,
+    #[serde(default)]
+    pub fg_pid: Option<u32>,
+    #[serde(default)]
     pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub ephemeral: bool,
     #[serde(default)]
     pub agent: Option<AgentBinding>,
     pub created_at: u64,

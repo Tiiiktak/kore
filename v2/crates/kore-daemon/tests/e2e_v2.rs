@@ -27,18 +27,21 @@ fn temp_runtime_dir(tag: &str) -> std::path::PathBuf {
 }
 
 async fn spawn_test_daemon(host_id: &str, token: &str, runtime_dir: std::path::PathBuf) -> (u16, DaemonState) {
-    let pty = PtyManager::boot(host_id.to_string(), runtime_dir).await.unwrap();
-    let state = DaemonState {
-        host_id: host_id.to_string(),
-        label: host_id.to_string(),
-        hostname: "test-host".into(),
-        token: token.to_string(),
-        started_at: Instant::now(),
-        pty,
-    };
-    let app = build_router(state.clone());
+    let pty = PtyManager::boot(host_id.to_string(), runtime_dir.clone()).await.unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let state = DaemonState::new(
+        host_id.to_string(),
+        host_id.to_string(),
+        "test-host".into(),
+        "127.0.0.1".into(),
+        port,
+        token.to_string(),
+        None,
+        pty,
+        &runtime_dir,
+    );
+    let app = build_router(state.clone());
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
@@ -60,6 +63,7 @@ async fn e2e_viewport_first_ttff_and_lazy_scrollback() {
             command: Some(vec!["/bin/sh".into()]),
             size: Some(PaneSize::clamped(100, 30, 800, 480)),
             env: Vec::new(),
+            ephemeral: false,
         })
         .await
         .unwrap();
@@ -207,6 +211,7 @@ async fn e2e_immortal_shim_survives_daemon_restart() {
             command: Some(vec!["/bin/sh".into()]),
             size: Some(PaneSize::clamped(80, 24, 640, 384)),
             env: Vec::new(),
+            ephemeral: false,
         })
         .await
         .unwrap();
@@ -260,14 +265,17 @@ async fn e2e_outbound_relay_tunnel_full_roundtrip() {
 
     // 2. Start kore-daemon dialing OUT to kore-relay (zero inbound daemon port needed!)
     let pty = PtyManager::boot("node-intranet".into(), rdir.clone()).await.unwrap();
-    let daemon_state = DaemonState {
-        host_id: "node-intranet".into(),
-        label: "Intranet Node".into(),
-        hostname: "intranet-box".into(),
-        token: relay_token.into(),
-        started_at: Instant::now(),
-        pty: Arc::clone(&pty),
-    };
+    let daemon_state = DaemonState::new(
+        "node-intranet".into(),
+        "Intranet Node".into(),
+        "intranet-box".into(),
+        "127.0.0.1".into(),
+        0,
+        relay_token.into(),
+        Some(format!("ws://127.0.0.1:{relay_port}")),
+        Arc::clone(&pty),
+        &rdir,
+    );
     spawn_relay_connector(
         daemon_state,
         format!("ws://127.0.0.1:{relay_port}"),
@@ -364,5 +372,221 @@ async fn e2e_outbound_relay_tunnel_full_roundtrip() {
     assert!(out.contains("TUNNEL_E2E_PASS_77"), "tunneled output missing marker; got {out:?}");
 
     let _ = pty.kill_block(&block_id);
+    let _ = std::fs::remove_dir_all(&rdir);
+}
+
+#[tokio::test]
+async fn e2e_workbench_v3_ghostsnp_and_rest_parity() {
+    let rdir = temp_runtime_dir("webv3");
+    let token = "tok-webv3-parity";
+    let (port, state) = spawn_test_daemon("host-webv3", token, rdir.clone()).await;
+
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base = format!("http://127.0.0.1:{port}");
+
+    // 1. POST /api/kore/start (instant native-pty launch!)
+    let start_resp: serde_json::Value = http
+        .post(format!("{base}/api/kore/start"))
+        .bearer_auth(token)
+        .json(&serde_json::json!({
+            "node_ip": "127.0.0.1",
+            "name": "",
+            "cwd": "/tmp",
+            "provider": "shell",
+            "runtime": "native-pty",
+            "ephemeral": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(start_resp["ok"], true);
+    assert_eq!(start_resp["state"], "done");
+    let sess_name = start_resp["name"].as_str().unwrap().to_string();
+    assert!(sess_name.starts_with("kore-"));
+
+    // 2. Promote + rename title + verify in GET /api/kore/roster
+    let prom: serde_json::Value = http
+        .post(format!("{base}/api/kore/pty/promote"))
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "node_ip": "127.0.0.1", "name": sess_name }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prom["ok"], true);
+
+    let ttl: serde_json::Value = http
+        .post(format!("{base}/api/kore/session/title"))
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "node_ip": "127.0.0.1", "name": sess_name, "title": "My Rust Tab", "source": "user" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ttl["ok"], true);
+
+    let roster: serde_json::Value = http
+        .get(format!("{base}/api/kore/roster"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(roster["ok"], true);
+    let sess = roster["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == sess_name)
+        .expect("session in roster");
+    assert_eq!(sess["ephemeral"], false);
+    assert_eq!(sess["generated_title"], "My Rust Tab");
+
+    // 3. FS + Sysinfo + Layout persistence
+    let fs_roots: serde_json::Value = http
+        .get(format!("{base}/api/kore/fs/roots?node_ip=127.0.0.1&cwd=1"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fs_roots["ok"], true);
+    assert!(!fs_roots["roots"].as_array().unwrap().is_empty());
+
+    let sys: serde_json::Value = http
+        .get(format!("{base}/api/kore/sysinfo"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sys["ok"], true);
+    assert!(sys["nodes"]["127.0.0.1"]["cpus"].as_u64().unwrap() >= 1);
+
+    let lay_save: serde_json::Value = http
+        .post(format!("{base}/api/kore/layout"))
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "profile": "default", "revision": 0, "payload": { "density": "compact" } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(lay_save["revision"], 1);
+
+    // 4. Workbench WS v3 (`/ws?proto=3`): hello -> session.bootstrap_ok -> GHOSTSNP TLV -> binary input -> live data!
+    let ws_url = format!("ws://127.0.0.1:{port}/ws?token={token}&proto=3");
+    let (ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let (mut sink, mut stream) = ws.split();
+
+    let hello_txt = match tokio::time::timeout(Duration::from_secs(3), stream.next()).await.unwrap().unwrap().unwrap() {
+        WsMsg::Text(t) => t,
+        other => panic!("expected v3 hello, got {other:?}"),
+    };
+    let hello: serde_json::Value = serde_json::from_str(&hello_txt).unwrap();
+    assert_eq!(hello["t"], "hello");
+    assert_eq!(hello["protocol_version"], 3);
+
+    sink.send(WsMsg::Text(
+        serde_json::json!({ "t": "session.bootstrap", "req_id": "bs_1", "after_seq": 0 }).to_string(),
+    ))
+    .await
+    .unwrap();
+
+    let bs_txt = match tokio::time::timeout(Duration::from_secs(3), stream.next()).await.unwrap().unwrap().unwrap() {
+        WsMsg::Text(t) => t,
+        other => panic!("expected bootstrap_ok, got {other:?}"),
+    };
+    let bs: serde_json::Value = serde_json::from_str(&bs_txt).unwrap();
+    assert_eq!(bs["t"], "session.bootstrap_ok");
+    assert_eq!(bs["roster"]["ok"], true);
+
+    // Subscribe in binary mode and verify GHOSTSNP\x01\x00 magic + valid CRC32!
+    sink.send(WsMsg::Text(
+        serde_json::json!({
+            "t": "sub",
+            "id": "tab-1",
+            "sub_num": 1,
+            "binary": true,
+            "node_ip": "127.0.0.1",
+            "name": sess_name,
+            "since_seq": 0
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+
+    let snap_frame = loop {
+        if let WsMsg::Binary(raw) = tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        {
+            if raw.len() >= 12 && raw[0] == 1 && raw[1] == 0x02 {
+                break raw;
+            }
+        }
+    };
+    let payload = &snap_frame[12..];
+    assert!(payload.starts_with(b"GHOSTSNP\x01\x00"), "must emit GHOSTSNP v1 TLV");
+    let finish_pos = payload.len() - 9;
+    assert_eq!(payload[finish_pos], 6, "last TLV must be FINISH tag 6");
+    let expected_crc = u32::from_be_bytes(payload[finish_pos + 5..finish_pos + 9].try_into().unwrap());
+    assert_eq!(crc32fast::hash(&payload[..finish_pos]), expected_crc, "GHOSTSNP CRC32 mismatch");
+
+    // Send binary FTYPE_TERM_INPUT (0x03) and assert live FTYPE_TERM_DATA (0x01) arrives!
+    let mut in_frame = Vec::with_capacity(12 + 24);
+    in_frame.push(1u8); // WIRE_VERSION
+    in_frame.push(0x03); // FTYPE_TERM_INPUT
+    in_frame.extend_from_slice(&1u16.to_be_bytes());
+    in_frame.extend_from_slice(&1u64.to_be_bytes());
+    in_frame.extend_from_slice(b"echo WEBV3_GHOSTSNP_OK\r");
+    sink.send(WsMsg::Binary(in_frame)).await.unwrap();
+
+    let mut live_out = String::new();
+    let end = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < end {
+        if let Ok(Some(Ok(WsMsg::Binary(raw)))) = tokio::time::timeout(Duration::from_millis(400), stream.next()).await {
+            if raw.len() >= 12 && raw[0] == 1 && raw[1] == 0x01 {
+                live_out.push_str(&String::from_utf8_lossy(&raw[12..]));
+                if live_out.contains("WEBV3_GHOSTSNP_OK") {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(live_out.contains("WEBV3_GHOSTSNP_OK"), "missing live output, got: {live_out:?}");
+
+    // Stop cleanly via POST /api/kore/stop
+    let stop_resp: serde_json::Value = http
+        .post(format!("{base}/api/kore/stop"))
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "node_ip": "127.0.0.1", "name": sess_name }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stop_resp["ok"], true);
+    let _ = state.pty.kill_block(&sess_name);
     let _ = std::fs::remove_dir_all(&rdir);
 }

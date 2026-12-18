@@ -32,3 +32,7 @@ agent.log
 
 # local screenshots
 shots/
+
+# Kore v2 generated web build output
+v2/web/dist/
+v2/web/node_modules/

@@ -1,4 +1,4 @@
-//! Axum HTTP + WebSocket v2 daemon server & REST endpoints.
+//! Axum HTTP + WebSocket v2 / Workbench WS v3 daemon server & REST endpoints.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -20,12 +20,17 @@ use kore_proto::wire::ResizeLeaseAction;
 use kore_proto::APP_VERSION;
 use kore_pty::{CreateBlockOpts, PtyManager};
 use serde::Deserialize;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tracing::info;
 
 use crate::relay_client::spawn_relay_connector;
+use crate::state_store::{unix_now, WorkbenchStore};
+use crate::sysinfo::detect_self_ip;
+use crate::web_api::workbench_routes;
+use crate::web_ws::handle_workbench_ws;
 use crate::ws_mux::{run_client_session, WsEnvelope};
 
+const EMBEDDED_WORKBENCH_HTML: &str = include_str!(concat!(env!("OUT_DIR"), "/embedded_workbench.html"));
 const WEB_DEV_HTML: &str = include_str!("../../../web-dev/index.html");
 const VENDOR_XTERM_JS: &str = include_str!("../../../web-dev/vendor/xterm.js");
 const VENDOR_XTERM_CSS: &str = include_str!("../../../web-dev/vendor/xterm.css");
@@ -47,12 +52,50 @@ pub struct DaemonState {
     pub host_id: String,
     pub label: String,
     pub hostname: String,
+    pub self_ip: String,
+    pub bind_port: u16,
     pub token: String,
+    pub relay_url: Option<String>,
     pub started_at: Instant,
+    pub started_epoch: u64,
     pub pty: Arc<PtyManager>,
+    pub store: WorkbenchStore,
+    pub roster_tx: broadcast::Sender<()>,
 }
 
 impl DaemonState {
+    pub fn new(
+        host_id: String,
+        label: String,
+        hostname: String,
+        self_ip: String,
+        bind_port: u16,
+        token: String,
+        relay_url: Option<String>,
+        pty: Arc<PtyManager>,
+        runtime_dir: &std::path::Path,
+    ) -> Self {
+        let (roster_tx, _) = broadcast::channel(64);
+        Self {
+            host_id,
+            label,
+            hostname,
+            self_ip,
+            bind_port,
+            token,
+            relay_url,
+            started_at: Instant::now(),
+            started_epoch: unix_now(),
+            pty,
+            store: WorkbenchStore::open(runtime_dir),
+            roster_tx,
+        }
+    }
+
+    pub fn notify_roster(&self) {
+        let _ = self.roster_tx.send(());
+    }
+
     pub fn host_info(&self) -> HostInfo {
         HostInfo {
             host_id: self.host_id.clone(),
@@ -65,8 +108,11 @@ impl DaemonState {
         }
     }
 
-    fn authorized(&self, headers: &HeaderMap, q_token: Option<&str>) -> bool {
-        if let Some(v) = headers.get(axum::http::header::AUTHORIZATION).and_then(|h| h.to_str().ok()) {
+    pub fn authorized(&self, headers: &HeaderMap, q_token: Option<&str>) -> bool {
+        if let Some(v) = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|h| h.to_str().ok())
+        {
             if let Some(b) = parse_bearer(v) {
                 if ct_eq(b, &self.token) {
                     return true;
@@ -83,10 +129,12 @@ impl DaemonState {
 pub fn build_router(state: DaemonState) -> Router {
     Router::new()
         .route("/", get(index_handler))
+        .route("/dev", get(dev_index_handler))
         .route("/vendor/xterm.js", get(vendor_xterm_js))
         .route("/vendor/xterm.css", get(vendor_xterm_css))
         .route("/vendor/addon-fit.js", get(vendor_fit_js))
         .route("/health", get(health_handler))
+        .route("/healthz", get(health_handler))
         .route("/ws", get(ws_handler))
         .route("/api/host", get(host_handler))
         .route("/api/blocks", get(list_blocks_handler).post(create_block_handler))
@@ -95,23 +143,30 @@ pub fn build_router(state: DaemonState) -> Router {
         .route("/api/blocks/:id/input", post(input_block_handler))
         .route("/api/blocks/:id/resize", post(resize_block_handler))
         .route("/api/blocks/:id/wake", post(wake_block_handler))
+        .merge(workbench_routes())
         .with_state(state)
 }
 
 pub async fn serve(cfg: DaemonConfig) -> Result<()> {
     let pty = PtyManager::boot(cfg.host_id.clone(), cfg.runtime_dir.clone()).await?;
     let hostname = std::fs::read_to_string("/etc/hostname")
+        .ok()
         .map(|s| s.trim().to_string())
-        .unwrap_or_else(|_| cfg.label.clone());
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| cfg.label.clone());
+    let self_ip = detect_self_ip();
 
-    let state = DaemonState {
-        host_id: cfg.host_id.clone(),
-        label: cfg.label.clone(),
+    let state = DaemonState::new(
+        cfg.host_id.clone(),
+        cfg.label.clone(),
         hostname,
-        token: cfg.token.clone(),
-        started_at: Instant::now(),
-        pty: Arc::clone(&pty),
-    };
+        self_ip,
+        cfg.bind.port(),
+        cfg.token.clone(),
+        cfg.relay_url.clone(),
+        Arc::clone(&pty),
+        &cfg.runtime_dir,
+    );
 
     // Periodic CRC32 VtStore checkpoint persistence
     let cp_pty = Arc::clone(&pty);
@@ -148,9 +203,15 @@ pub async fn serve(cfg: DaemonConfig) -> Result<()> {
 struct TokenQuery {
     #[serde(default)]
     token: Option<String>,
+    #[serde(default)]
+    proto: Option<u32>,
 }
 
 async fn index_handler() -> impl IntoResponse {
+    Html(EMBEDDED_WORKBENCH_HTML)
+}
+
+async fn dev_index_handler() -> impl IntoResponse {
     Html(WEB_DEV_HTML)
 }
 
@@ -211,6 +272,9 @@ async fn ws_handler(
 ) -> impl IntoResponse {
     if !st.authorized(&headers, q.token.as_deref()) {
         return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if q.proto == Some(3) {
+        return ws.on_upgrade(move |socket| handle_workbench_ws(st, socket));
     }
     ws.on_upgrade(move |socket| handle_direct_ws(st, socket))
 }
@@ -306,10 +370,14 @@ async fn create_block_handler(
             command: body.command,
             size: body.size,
             env: Vec::new(),
+            ephemeral: false,
         })
         .await
     {
-        Ok(block) => (StatusCode::CREATED, Json(serde_json::json!({"ok": true, "block": block}))),
+        Ok(block) => {
+            st.notify_roster();
+            (StatusCode::CREATED, Json(serde_json::json!({"ok": true, "block": block})))
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"ok": false, "error": e.to_string()}))),
     }
 }
@@ -413,7 +481,10 @@ async fn wake_block_handler(
     }
     let resolved = st.pty.resolve_block_id(&id).unwrap_or(id);
     match st.pty.wake_block(&resolved).await {
-        Ok(block) => (StatusCode::OK, Json(serde_json::json!({"ok": true, "block": block}))),
+        Ok(block) => {
+            st.notify_roster();
+            (StatusCode::OK, Json(serde_json::json!({"ok": true, "block": block})))
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"ok": false, "error": e.to_string()}))),
     }
 }
@@ -429,7 +500,10 @@ async fn kill_block_handler(
     }
     let resolved = st.pty.resolve_block_id(&id).unwrap_or(id);
     match st.pty.kill_block(&resolved) {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))),
+        Ok(()) => {
+            st.notify_roster();
+            (StatusCode::OK, Json(serde_json::json!({"ok": true})))
+        }
         Err(e) => (StatusCode::NOT_FOUND, Json(serde_json::json!({"ok": false, "error": e.to_string()}))),
     }
 }
