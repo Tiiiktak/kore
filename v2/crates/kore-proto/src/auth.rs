@@ -1,0 +1,66 @@
+//! Constant-time token generation and verification for Kore v2.
+
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+
+/// Verify two secret strings in constant time (via SHA-256 fixed-length comparison
+/// so token lengths never leak through timing).
+pub fn ct_eq(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let da = Sha256::digest(a.as_bytes());
+    let db = Sha256::digest(b.as_bytes());
+    da.as_slice().ct_eq(db.as_slice()).into()
+}
+
+/// Extract a Bearer token from an `Authorization` header value.
+pub fn parse_bearer(header_value: &str) -> Option<&str> {
+    let trimmed = header_value.trim();
+    let rest = trimmed
+        .strip_prefix("Bearer ")
+        .or_else(|| trimmed.strip_prefix("bearer "))?;
+    let tok = rest.trim();
+    if tok.is_empty() {
+        None
+    } else {
+        Some(tok)
+    }
+}
+
+/// Validate a session/block/host identifier (strict safe ASCII charset).
+pub fn is_valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 96
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ct_eq_rejects_empty_and_mismatch() {
+        assert!(!ct_eq("", ""));
+        assert!(!ct_eq("abc", "abd"));
+        assert!(ct_eq("secret-token-1234", "secret-token-1234"));
+    }
+
+    #[test]
+    fn parse_bearer_handles_case_and_whitespace() {
+        assert_eq!(parse_bearer("Bearer abc123"), Some("abc123"));
+        assert_eq!(parse_bearer("bearer  xyz  "), Some("xyz"));
+        assert_eq!(parse_bearer("Basic foo"), None);
+        assert_eq!(parse_bearer("Bearer "), None);
+    }
+
+    #[test]
+    fn valid_id_rejects_path_traversal() {
+        assert!(is_valid_id("block:01a2-bc_9.1"));
+        assert!(!is_valid_id(""));
+        assert!(!is_valid_id("../etc/passwd"));
+        assert!(!is_valid_id("foo bar"));
+    }
+}

@@ -1,0 +1,309 @@
+//! 12-byte big-endian binary wire framing (`!BBHQ`) and JSON control envelopes.
+
+use bytes::{BufMut, Bytes, BytesMut};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::model::{BlockInfo, HostInfo, PaneSize, SessionInfo};
+
+pub const HEADER_LEN: usize = 12;
+
+/// Binary WebSocket frame types (Opcode 0x02).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameType {
+    /// Raw PTY output bytes (Server -> Client).
+    TermData = 0x01,
+    /// Viewport-first snapshot (~3-6 KiB visible screen + cursor + modes; Server -> Client).
+    TermViewport = 0x02,
+    /// Pipelined keystroke bytes with `seq = client_seq` dedup (Client -> Server).
+    TermInput = 0x03,
+    /// Resize request/notification JSON payload (Client <-> Server).
+    TermResize = 0x04,
+    /// Confirms zero-wipe `since_seq` delta resume (Server -> Client).
+    TermResumeAck = 0x05,
+    /// Lazy-streamed scrollback slice chunk (Server -> Client).
+    TermScrollback = 0x06,
+    /// Client request for a scrollback slice (Client -> Server).
+    TermScrollbackReq = 0x07,
+    /// Block lifecycle / agent activity event JSON (Server -> Client).
+    TermEvent = 0x08,
+    /// Monotonic timestamp ping/pong (Client <-> Server).
+    PingPong = 0x09,
+}
+
+impl FrameType {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0x01 => Some(Self::TermData),
+            0x02 => Some(Self::TermViewport),
+            0x03 => Some(Self::TermInput),
+            0x04 => Some(Self::TermResize),
+            0x05 => Some(Self::TermResumeAck),
+            0x06 => Some(Self::TermScrollback),
+            0x07 => Some(Self::TermScrollbackReq),
+            0x08 => Some(Self::TermEvent),
+            0x09 => Some(Self::PingPong),
+            _ => None,
+        }
+    }
+}
+
+pub mod frame_flags {
+    pub const NONE: u8 = 0;
+    pub const ZLIB_COMPRESSED: u8 = 1 << 0;
+    pub const PONG_REPLY: u8 = 1 << 1;
+}
+
+#[derive(Debug, Error)]
+pub enum WireError {
+    #[error("binary frame too short ({0} bytes, need >= 12)")]
+    TooShort(usize),
+    #[error("unknown frame type 0x{0:02x}")]
+    UnknownType(u8),
+}
+
+/// Decoded 12-byte framed binary message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinaryFrame {
+    pub ftype: FrameType,
+    pub flags: u8,
+    pub sub_id: u16,
+    pub seq: u64,
+    pub payload: Bytes,
+}
+
+impl BinaryFrame {
+    pub fn new(ftype: FrameType, sub_id: u16, seq: u64, payload: impl Into<Bytes>) -> Self {
+        Self {
+            ftype,
+            flags: frame_flags::NONE,
+            sub_id,
+            seq,
+            payload: payload.into(),
+        }
+    }
+
+    pub fn with_flags(
+        ftype: FrameType,
+        flags: u8,
+        sub_id: u16,
+        seq: u64,
+        payload: impl Into<Bytes>,
+    ) -> Self {
+        Self {
+            ftype,
+            flags,
+            sub_id,
+            seq,
+            payload: payload.into(),
+        }
+    }
+
+    pub fn encode(&self) -> Bytes {
+        let mut buf = BytesMut::with_capacity(HEADER_LEN + self.payload.len());
+        buf.put_u8(self.ftype as u8);
+        buf.put_u8(self.flags);
+        buf.put_u16(self.sub_id);
+        buf.put_u64(self.seq);
+        buf.put_slice(&self.payload);
+        buf.freeze()
+    }
+
+    pub fn decode(raw: &[u8]) -> Result<Self, WireError> {
+        if raw.len() < HEADER_LEN {
+            return Err(WireError::TooShort(raw.len()));
+        }
+        let ftype = FrameType::from_u8(raw[0]).ok_or(WireError::UnknownType(raw[0]))?;
+        let flags = raw[1];
+        let sub_id = u16::from_be_bytes([raw[2], raw[3]]);
+        let seq = u64::from_be_bytes([
+            raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11],
+        ]);
+        let payload = Bytes::copy_from_slice(&raw[HEADER_LEN..]);
+        Ok(Self {
+            ftype,
+            flags,
+            sub_id,
+            seq,
+            payload,
+        })
+    }
+}
+
+/// Client -> Server JSON control messages over `/ws`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ClientControl {
+    Hello {
+        protocol_version: u32,
+        #[serde(default)]
+        client_kind: String,
+        #[serde(default)]
+        reconnect_token: Option<String>,
+    },
+    Subscribe {
+        sub_id: u16,
+        block_id: String,
+        #[serde(default)]
+        since_seq: u64,
+        #[serde(default)]
+        want_scrollback: bool,
+    },
+    Unsubscribe {
+        sub_id: u16,
+    },
+    Pause {
+        sub_id: u16,
+    },
+    Resume {
+        sub_id: u16,
+        #[serde(default)]
+        since_seq: u64,
+    },
+    OwnBlock {
+        block_id: String,
+        action: ResizeLeaseAction,
+        #[serde(default)]
+        size: Option<PaneSize>,
+    },
+    CreateBlock {
+        #[serde(default)]
+        req_id: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        command: Option<Vec<String>>,
+        #[serde(default)]
+        size: Option<PaneSize>,
+    },
+    KillBlock {
+        #[serde(default)]
+        req_id: String,
+        block_id: String,
+    },
+    WakeBlock {
+        #[serde(default)]
+        req_id: String,
+        block_id: String,
+    },
+    ListBlocks {
+        #[serde(default)]
+        req_id: String,
+    },
+    Ping {
+        ts: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResizeLeaseAction {
+    Take,
+    Request,
+    Disown,
+}
+
+/// Server -> Client JSON control messages over `/ws`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ServerControl {
+    Welcome {
+        protocol_version: u32,
+        version: String,
+        client_id: String,
+        host: HostInfo,
+        blocks: Vec<BlockInfo>,
+        #[serde(default)]
+        sessions: Vec<SessionInfo>,
+    },
+    BlocksSnapshot {
+        #[serde(default)]
+        req_id: String,
+        blocks: Vec<BlockInfo>,
+    },
+    BlockUpdated {
+        block: BlockInfo,
+    },
+    BlockRemoved {
+        block_id: String,
+    },
+    ActionResult {
+        req_id: String,
+        ok: bool,
+        #[serde(default)]
+        block: Option<BlockInfo>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    Pong {
+        ts: u64,
+    },
+    Error {
+        error: String,
+    },
+}
+
+/// Scrollback chunk payload for `FrameType::TermScrollback` (0x06).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScrollbackChunk {
+    pub start_line: usize,
+    pub total_lines: usize,
+    pub lines: Vec<String>,
+}
+
+/// Scrollback request payload for `FrameType::TermScrollbackReq` (0x07).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScrollbackRequest {
+    /// Request lines strictly before this 0-based scrollback index (`None` = tail).
+    #[serde(default)]
+    pub before_line: Option<usize>,
+    #[serde(default = "default_scrollback_count")]
+    pub count: usize,
+}
+
+fn default_scrollback_count() -> usize {
+    200
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_frame_roundtrip() {
+        let f = BinaryFrame::with_flags(
+            FrameType::TermViewport,
+            frame_flags::ZLIB_COMPRESSED,
+            7,
+            123_456_789,
+            Bytes::from_static(b"hello-vt"),
+        );
+        let enc = f.encode();
+        assert_eq!(enc.len(), HEADER_LEN + 8);
+        let dec = BinaryFrame::decode(&enc).unwrap();
+        assert_eq!(dec, f);
+    }
+
+    #[test]
+    fn control_envelope_roundtrip() {
+        let msg = ClientControl::Subscribe {
+            sub_id: 3,
+            block_id: "blk-1".into(),
+            since_seq: 42,
+            want_scrollback: false,
+        };
+        let s = serde_json::to_string(&msg).unwrap();
+        assert!(s.contains("\"t\":\"subscribe\""));
+        let parsed: ClientControl = serde_json::from_str(&s).unwrap();
+        match parsed {
+            ClientControl::Subscribe { sub_id, since_seq, .. } => {
+                assert_eq!(sub_id, 3);
+                assert_eq!(since_seq, 42);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+}
