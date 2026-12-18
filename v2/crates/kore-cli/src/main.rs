@@ -112,7 +112,7 @@ fn default_hostname() -> String {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|_| "localhost".into())
+        .unwrap_or_else(|| "localhost".into())
 }
 
 fn load_or_create_token(explicit: &str, runtime_dir: &PathBuf) -> Result<String> {
