@@ -109,6 +109,7 @@ enum Command {
 
 fn default_hostname() -> String {
     std::fs::read_to_string("/etc/hostname")
+        .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|_| "localhost".into())

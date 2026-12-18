@@ -1,7 +1,17 @@
 //! Constant-time token generation and verification for Kore v2.
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use rand::RngCore;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+
+/// Generate a 256-bit cryptographically random URL-safe Bearer token.
+pub fn generate_token() -> String {
+    let mut raw = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut raw);
+    URL_SAFE_NO_PAD.encode(raw)
+}
 
 /// Verify two secret strings in constant time (via SHA-256 fixed-length comparison
 /// so token lengths never leak through timing).
