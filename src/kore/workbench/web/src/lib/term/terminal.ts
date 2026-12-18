@@ -1338,12 +1338,55 @@ export function createKoreTerminal(
       if (latestKey === geomAsked) return
       geomAsked = latestKey
       borrowed = true
-      kws.ownBlock(s.node_ip, s.name, 'take', {
+      const sentWs = kws.ownBlock(s.node_ip, s.name, 'take', {
         cols: latestBox.cols,
         rows: latestBox.rows,
         pixel_w: Math.round(host.clientWidth),
         pixel_h: Math.round(host.clientHeight),
       })
+      trackTelemetry('term_resize', {
+        session: s.name,
+        via: sentWs ? 'ws' : 'http',
+        cols: latestBox.cols,
+        rows: latestBox.rows,
+        far_cols: far?.cols ?? 0,
+        far_rows: far?.rows ?? 0,
+        mobile_mode: mobileDisplayMode,
+        host_w: Math.round(host.clientWidth),
+        host_h: Math.round(host.clientHeight),
+      })
+      if (!sentWs) {
+        // Transport-agnostic fallback: when WS is degraded/unavailable (HTTP SSE mode),
+        // resize the remote PTY via `POST /api/kore/resize` so mobile `fit` reflow actually
+        // updates far cols×rows instead of clipping desktop-sized output in a narrow viewport!
+        void kPost<any>('resize', {
+          node_ip: s.node_ip,
+          name: s.name,
+          cols: latestBox.cols,
+          rows: latestBox.rows,
+          window: s.window,
+          pane: s.pane,
+        })
+          .then((d) => {
+            if (disposed) return
+            if (!d?.ok) {
+              if (geomAsked === latestKey) geomAsked = ''
+              return
+            }
+            const gotCols = Number(d.cols) || latestBox.cols
+            const gotRows = Number(d.rows) || latestBox.rows
+            far = { cols: Math.max(2, gotCols), rows: Math.max(2, gotRows) }
+            farSure = true
+            setGeom(localGeom())
+            notifyMobileState()
+            if (wire === 'screen' && typeof d.output === 'string' && d.output.length > 0) {
+              echo(d)
+            }
+          })
+          .catch(() => {
+            if (geomAsked === latestKey) geomAsked = ''
+          })
+      }
     }, RESIZE_DEBOUNCE_MS)
   }
 
@@ -1355,7 +1398,18 @@ export function createKoreTerminal(
     geomAsked = ''
     if (borrowed) {
       borrowed = false
-      kws.ownBlock(s.node_ip, s.name, 'disown')
+      const sentWs = kws.ownBlock(s.node_ip, s.name, 'disown')
+      if (!sentWs) {
+        void kPost<any>('resize', {
+          node_ip: s.node_ip,
+          name: s.name,
+          cols: Math.max(COLS_MIN, term.cols),
+          rows: Math.max(ROWS_MIN, term.rows),
+          auto: true,
+          window: s.window,
+          pane: s.pane,
+        }).catch(() => {})
+      }
     }
   }
 
@@ -1559,12 +1613,28 @@ export function createKoreTerminal(
       if (k) out += `\x1b[m\x1b[${rows};1H` + '\r\n'.repeat(k)
       for (const row of f.dirty || []) out += `\x1b[m\x1b[${(row[0] | 0) + 1};1H${row[1]}\x1b[K`
     }
-    out += `\x1b[m\x1b[${(f.cy | 0) + 1};${(f.cx | 0) + 1}H`
-    writeTerminalString(out + (f.cvis ? '\x1b[?25h' : ''))
+    const targetCy = typeof f.cy === 'number' && Number.isFinite(f.cy) ? Math.max(0, Math.min(rows - 1, f.cy | 0)) : Math.max(0, rows - 1)
+    const targetCx = typeof f.cx === 'number' && Number.isFinite(f.cx) ? Math.max(0, Math.min(cols - 1, f.cx | 0)) : 0
+    out += `\x1b[m\x1b[${targetCy + 1};${targetCx + 1}H`
+    writeTerminalString(out + (f.cvis !== false ? '\x1b[?25h' : ''))
     say(f.state || '')
     term.write('', () => {
       if (disposed || subGen !== myGen) return
-      if (f.kind === 'full') fitGeom()
+      if (f.kind === 'full') {
+        term.scrollToBottom()
+      }
+      const curBox = boxDims()
+      const needsResize =
+        f.kind === 'full' ||
+        (isOwnerCandidate() &&
+          curBox !== null &&
+          !geomAsked &&
+          (far?.cols !== curBox.cols || far?.rows !== curBox.rows))
+      if (needsResize) fitGeom()
+      if (isMobileActive()) {
+        applyMobilePresentation()
+        ensureCursorInHostView(f.kind === 'full')
+      }
       if (!f.prime) markReady()
       emitCursorMetric(true)
     })

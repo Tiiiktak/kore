@@ -1024,12 +1024,19 @@ def _term_read(br: Any, node_ip: str, name: str, lines: int,
             from kore.backends.router import default_router  # noqa: PLC0415
             pty_res = default_router.read_pty(
                 br, node_ip, full, lines=max(1, min(2000, lines)),
-                ansi=True, max_bytes=int(pol.get("term_max_bytes", 262144)),
+                ansi=True, screen=bool(screen_only),
+                max_bytes=int(pol.get("term_max_bytes", 262144)),
             )
             if pty_res is not None:
                 text = str(pty_res.get("text") or "")
                 cols = int(pty_res.get("cols") or 120)
                 rows = int(pty_res.get("rows") or 36)
+                cx_val = pty_res.get("cursor_x")
+                cy_val = pty_res.get("cursor_y")
+                cx = max(0, min(cols - 1, int(cx_val))) if isinstance(cx_val, int) else 0
+                cy = max(0, min(rows - 1, int(cy_val))) if isinstance(cy_val, int) else max(0, min(rows - 1, text.count("\n")))
+                cvis = bool(pty_res.get("cursor_vis", True))
+                alt = bool(pty_res.get("alt", False))
                 return {
                     "ok": True,
                     "name": full,
@@ -1043,9 +1050,13 @@ def _term_read(br: Any, node_ip: str, name: str, lines: int,
                     "output": text,
                     "cols": cols,
                     "rows": rows,
-                    "cx": 0,
-                    "cy": max(0, min(rows - 1, text.count("\n"))),
-                    "cvis": True,
+                    "cursor_x": cx,
+                    "cursor_y": cy,
+                    "cursor_vis": cvis,
+                    "alt": alt,
+                    "cx": cx,
+                    "cy": cy,
+                    "cvis": cvis,
                     "screen_only": screen_only,
                 }
         except Exception:  # noqa: BLE001 - fall through to tmux

@@ -470,6 +470,7 @@ class BackendRouter:
         *,
         lines: int = 120,
         ansi: bool = False,
+        screen: bool = False,
         max_bytes: int = 262144,
     ) -> dict[str, Any] | None:
         """Read trailing output from native-pty if owned by PtyDaemon; else return None."""
@@ -482,6 +483,7 @@ class BackendRouter:
                 "session": full_name,
                 "lines": max(1, int(lines or 120)),
                 "ansi": bool(ansi),
+                "screen": bool(screen),
                 "max_bytes": max(4096, int(max_bytes or 262144)),
             },
             timeout=10,
@@ -498,14 +500,22 @@ class BackendRouter:
                 "name": full_name,
                 "error": err or "pty read failed",
             }
+        cols = int(res.get("cols") or 120)
+        rows = int(res.get("rows") or 36)
+        cx_raw = res.get("cursor_x")
+        cy_raw = res.get("cursor_y")
         return {
             "ok": True,
             "runtime": "native-pty",
             "node_ip": node_ip,
             "name": full_name,
             "text": str(res.get("text") or ""),
-            "cols": int(res.get("cols") or 120),
-            "rows": int(res.get("rows") or 36),
+            "cols": cols,
+            "rows": rows,
+            "cursor_x": int(cx_raw) if isinstance(cx_raw, int) else 0,
+            "cursor_y": int(cy_raw) if isinstance(cy_raw, int) else max(0, rows - 1),
+            "cursor_vis": bool(res.get("cursor_vis", True)),
+            "alt": bool(res.get("alt", False)),
             "status": str(res.get("status") or "running"),
             "seq": int(res.get("seq") or 0),
         }
