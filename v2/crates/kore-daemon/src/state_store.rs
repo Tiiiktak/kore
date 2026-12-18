@@ -271,6 +271,7 @@ impl WorkbenchStore {
             .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn create_share(
         &self,
         node_ip: String,

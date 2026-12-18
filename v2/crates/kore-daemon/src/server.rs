@@ -64,6 +64,7 @@ pub struct DaemonState {
 }
 
 impl DaemonState {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         host_id: String,
         label: String,
