@@ -2437,6 +2437,86 @@ pub struct FocusHistoryReverseResponse {
     pub window_id: Option<WindowId>,
 }
 
+/// Entries one principal's focus history keeps; older ones are dropped.
+pub const FOCUS_HISTORY_MAX: usize = 256;
+
+/// Where focus is: a block, its window, and its session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FocusPlace {
+    pub session_id: SessionId,
+    pub window_id: WindowId,
+    pub block_id: BlockId,
+}
+
+/// One entry of a focus history. `seq` counts the principal's entries and
+/// is the `cursor` `focus_history.reverse` returns for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FocusEntry {
+    pub seq: u64,
+    pub place: FocusPlace,
+}
+
+/// One principal's focus history, across sessions and windows
+/// (rex-api/focus_history.reverse.txt: "the focus changes the calling
+/// principal made"). Runtime-only, keyed by [`PrincipalIdentity`].
+///
+/// The daemon calls [`Self::push`] after every call by the principal that
+/// leaves a different block focused in the active window of the session it
+/// acted on: the `session.focus_*` methods, creating methods with focus,
+/// `session.set_layer_state` with `focus`, `session.zoom_block`'s focus,
+/// a close or `detach_block` whose fallback moves focus,
+/// `session.transfer_window` with `focus`, and `client.undo_close`
+/// ("the place becomes the newest in the caller's focus history").
+/// `focus_history.reverse` moves focus without pushing, so successive
+/// calls with the returned `cursor` walk back, and a call without a
+/// cursor goes to the newest place that isn't the current one, so two
+/// such calls toggle between the last two places.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FocusHistory {
+    entries: std::collections::VecDeque<FocusEntry>,
+    next_seq: u64,
+}
+
+impl FocusHistory {
+    /// Records that the principal's call left focus at `place`. A repeat of
+    /// the newest entry adds nothing.
+    pub fn push(&mut self, place: FocusPlace) {
+        if self.entries.back().is_some_and(|e| e.place == place) {
+            return;
+        }
+        self.next_seq += 1;
+        self.entries.push_back(FocusEntry { seq: self.next_seq, place });
+        while self.entries.len() > FOCUS_HISTORY_MAX {
+            self.entries.pop_front();
+        }
+    }
+
+    /// The step `focus_history.reverse` takes. Entries are tried newest
+    /// first, below `req.cursor` when it is set. `locate` gives a block's
+    /// current place, or `None` if it was closed or detached since; an
+    /// entry is resolved to the block's current window, so a block that
+    /// moved is found where it is now. An entry is skipped if its block is
+    /// gone, is the `current` focus, or fails `req`'s filters. The result's
+    /// `seq` is the next `cursor`; `None` means `reversed: false`.
+    pub fn reverse(
+        &self,
+        req: &FocusHistoryReverseRequest,
+        current: Option<&BlockId>,
+        locate: impl Fn(&BlockId) -> Option<FocusPlace>,
+    ) -> Option<FocusEntry> {
+        let below_cursor = |seq: u64| !req.cursor.is_some_and(|c| seq >= c);
+        self.entries.iter().rev().filter(|e| below_cursor(e.seq)).find_map(|e| {
+            let place = locate(&e.place.block_id)?;
+            let ok = Some(&place.block_id) != current
+                && (req.session_id.is_none() || req.session_id.as_ref() == Some(&place.session_id))
+                && (req.window_id.is_none() || req.window_id.as_ref() == Some(&place.window_id))
+                && req.not_session_id.as_ref() != Some(&place.session_id)
+                && req.not_window_id.as_ref() != Some(&place.window_id);
+            ok.then(|| FocusEntry { seq: e.seq, place })
+        })
+    }
+}
+
 // --- block.* ---------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3863,6 +3943,10 @@ pub enum Attach {
     /// Joined `session_id` with `session.attach` or `session.bootstrap`
     /// (`data.connect`: `conflict`; `own_block`, `disown_block`: `bad_request`).
     Joined,
+    /// As [`Attach::Any`], but only when the request has a `session_id`:
+    /// `focus_history.reverse` ("The client must be attached to it").
+    /// Rex names no code; Kore uses `conflict`, as for [`Attach::Any`].
+    IfGiven,
 }
 
 /// Which principals may call a method.
@@ -3954,7 +4038,7 @@ pub const METHODS: &[MethodSpec] = &[
     m("session.focus_direction", true, A, B, true),
     m("session.focus_next_pane", true, A, B, true),
     m("session.focus_previous_pane", true, A, B, true),
-    m("focus_history.reverse", true, N, W, true),
+    m("focus_history.reverse", true, Attach::IfGiven, W, true),
     // floating layers
     m("session.new_layer", true, A, B, true),
     m("session.float_block", true, A, B, true),
@@ -5310,6 +5394,49 @@ mod tests {
         let info = hello.client.unwrap();
         assert_eq!(info.instance_id.as_deref(), Some("tab-7f3a"));
         assert_eq!(info.public().instance_id, None, "never shown to other clients");
+    }
+
+    #[test]
+    fn focus_history_walks_back_with_a_cursor_and_toggles_without_one() {
+        let (s1, s2) = (SessionId::from_uuid(1), SessionId::from_uuid(2));
+        let (w1, w3, w9) = (WindowId::from_uuid(1), WindowId::from_uuid(3), WindowId::from_uuid(9));
+        let place = |s: &SessionId, w: &WindowId, n| FocusPlace { session_id: s.clone(), window_id: w.clone(), block_id: b(n) };
+        let mut h = FocusHistory::default();
+        h.push(place(&s1, &w1, 1));
+        h.push(place(&s1, &w1, 2));
+        h.push(place(&s1, &w1, 2));
+        h.push(place(&s2, &w3, 3));
+        let mut where_now: BTreeMap<BlockId, FocusPlace> =
+            [(b(1), place(&s1, &w1, 1)), (b(2), place(&s1, &w1, 2)), (b(3), place(&s2, &w3, 3))].into();
+        let req = FocusHistoryReverseRequest::default();
+        let step = |h: &FocusHistory, req: &FocusHistoryReverseRequest, cur: u128, at: &BTreeMap<BlockId, FocusPlace>| {
+            h.reverse(req, Some(&b(cur)), |id| at.get(id).cloned()).map(|e| (e.seq, e.place.block_id))
+        };
+        // Focus is on b3. One step back is b2; the repeat push added nothing.
+        assert_eq!(step(&h, &req, 3, &where_now), Some((2, b(2))));
+        // Keep stepping with the cursor: reverse pushed nothing, so b1 is next.
+        let cont = FocusHistoryReverseRequest { cursor: Some(2), ..Default::default() };
+        assert_eq!(step(&h, &cont, 2, &where_now), Some((1, b(1))));
+        let past_start = FocusHistoryReverseRequest { cursor: Some(1), ..Default::default() };
+        assert_eq!(step(&h, &past_start, 1, &where_now), None, "reversed: false");
+        // Without a cursor, from b2 the newest other place is b3: a toggle.
+        assert_eq!(step(&h, &req, 2, &where_now), Some((3, b(3))));
+        // Filters apply to where the block is now.
+        let only_s1 = FocusHistoryReverseRequest { session_id: Some(s1.clone()), ..Default::default() };
+        assert_eq!(step(&h, &only_s1, 3, &where_now), Some((2, b(2))));
+        let not_s1 = FocusHistoryReverseRequest { not_session_id: Some(s1.clone()), ..Default::default() };
+        assert_eq!(step(&h, &not_s1, 3, &where_now), None, "b3 is current, the rest are in s1");
+        // A closed or detached block is skipped; a moved one is found where it is.
+        where_now.remove(&b(2));
+        where_now.insert(b(1), place(&s1, &w9, 1));
+        let got = h.reverse(&req, Some(&b(3)), |id| where_now.get(id).cloned()).unwrap();
+        assert_eq!((got.seq, got.place.window_id), (1, w9));
+        // The history is bounded.
+        for n in 0..(FOCUS_HISTORY_MAX as u128 + 10) {
+            h.push(place(&s1, &w1, 100 + n));
+        }
+        assert_eq!(h.entries.len(), FOCUS_HISTORY_MAX);
+        assert_eq!(method("focus_history.reverse").unwrap().attach, Attach::IfGiven);
     }
 
     #[test]

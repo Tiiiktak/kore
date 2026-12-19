@@ -535,7 +535,11 @@ Terminal block events. A `kore.terminal` block sends these as `block_event` with
 - `session.focus_direction` searches every block of the active window, floating layers included, by on-screen position; ties go to the front layer; `wrap` defaults to false (rex-api/session.focus_direction.txt).
 - Zoom: a window has a tiled zoom and a floating zoom. A zoomed tiled block stays zoomed behind a floating layer that takes focus, and ends when focus moves to a different tiled block. A zoomed floating block ends its zoom when focus moves anywhere else. Layout changes don't end a zoom unless they move focus or remove the block from the tiled layer (rex-api/session.zoom_block.txt, rex-api/session.focus_block.txt).
 - Closing or minimizing the focused layer returns focus to the layer focused before it (`WindowEntity::layer_focus_order`), at its last focused block (rex-api/session.close_layer.txt, rex-api/session.set_layer_state.txt).
-- Focus history is per principal, across sessions and windows. `focus_history.reverse` steps back, filtered by `session_id`, `window_id`, `not_session_id`, `not_window_id`, and returns `{reversed, block_id?, window_id?, session_id?, cursor?}`; pass `cursor` to keep stepping back. The window it lands in becomes that session's active window (rex-api/focus_history.reverse.txt). Undo makes the reopened place the newest history entry (rex-api/client.undo_close.txt).
+- Focus history is per principal, across sessions and windows: "the focus changes the calling principal made" (rex-api/focus_history.reverse.txt). `focus_history.reverse` steps back, filtered by `session_id`, `window_id`, `not_session_id`, `not_window_id`, and returns `{reversed, block_id?, window_id?, session_id?, cursor?}`; pass `cursor` to keep stepping back. The window it lands in becomes that session's active window. Undo makes the reopened place the newest history entry (rex-api/client.undo_close.txt). Rex gives no further model; Kore's (`FocusHistory`, Kore choice):
+  - An entry is `{session_id, window_id, block_id, seq}`, where `seq` counts the principal's entries. Principals are compared by `PrincipalIdentity`, so a principal's CLI and app clients share one history. It is runtime-only and holds at most 256 entries (`FOCUS_HISTORY_MAX`).
+  - An entry is pushed after every call by the principal that leaves a different block focused in the active window of the session it acted on: the `session.focus_*` methods, creating methods with focus, `session.set_layer_state` with `focus`, `session.zoom_block`, a close or `session.detach_block` whose fallback moves focus, `session.transfer_window` with `focus`, and `client.undo_close`. A repeat of the newest entry adds nothing. Focus changes made by other principals, and by no call (a program exit), push nothing.
+  - `focus_history.reverse` moves focus without pushing. It tries entries newest first, below `cursor` when one is given, resolves each block to its current window, and skips an entry whose block was closed or detached, whose block is focused now, or that fails the filters. `cursor` in the result is the landed entry's `seq`. So successive calls passing `cursor` walk back through the history, and a call without `cursor` goes to the newest place other than the current focus, so two such calls toggle between the last two places.
+  - With `session_id`, the caller must be attached to that session with either kind, else `conflict` (`Attach::IfGiven`; Rex says "the client must be attached to it" and names no code).
 
 ### Client attach, detach, and bootstrap
 
@@ -653,7 +657,7 @@ Focus
 | `session.focus_block` O | REST | `{session_id, block_id}` -> `{revision}` | `not_found` (3) detached or unknown | rex-api/session.focus_block.txt |
 | `session.focus_direction` O | REST | `{session_id, direction: left\|right\|up\|down, wrap?}` -> `{revision}` | `conflict` (1) no windows | rex-api/session.focus_direction.txt |
 | `session.focus_next_pane` O, `session.focus_previous_pane` O | REST | `{session_id, wrap?}` -> `{revision}` | `conflict` (1) no windows | rex-api/session.focus_next_pane.txt, rex-api/session.focus_previous_pane.txt |
-| `focus_history.reverse` O | WS | `{cursor?, session_id?, window_id?, not_session_id?, not_window_id?}` -> `{reversed, block_id?, window_id?, session_id?, cursor?}` | `conflict` (1) `session_id` not attached | rex-api/focus_history.reverse.txt |
+| `focus_history.reverse` O | WS | `{cursor?, session_id?, window_id?, not_session_id?, not_window_id?}` -> `{reversed, block_id?, window_id?, session_id?, cursor?}` | `conflict` (1) `session_id` not attached (Kore choice of code) | rex-api/focus_history.reverse.txt |
 
 Floating layers
 
@@ -746,6 +750,7 @@ Object model and events
 - Taking away a window's last visible blocks restores the frontmost minimized layer ("Last visible block leaves").
 - A session snapshot (`session.attach`, `session.bootstrap`) suppresses only the events whose effect is in the view; `block_event`, the client session events, `creator_changed`, and `block_*` events are applied in arrival order (ordering rule 3, Kore reading).
 - Program exit options use Kore's names until Rex's are known ("Program exit").
+- The focus history model (which changes push an entry, what `cursor` means) is Kore's, since Rex describes only the method ("Focus model and focus history").
 
 Methods and errors
 - REST: `POST /api/v2/call/<method>` and the read-only aliases, with a REST call acting as a short-lived `attach_all` client ("Kore surface"). Rex's HTTP surface is its two WebSocket endpoints plus `/api/help` and `/llms.txt` (study).
