@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import KoreProtocol
+import KoreTerminalCore
 
 struct KoreTerminalViewport: Equatable {
     var cols: Int = 0
@@ -12,6 +13,8 @@ struct KoreTerminalViewport: Equatable {
     var modeBits: UInt32 = 0
     var title: String = ""
     var cwd: String = ""
+    /// Snapshot plus appended output as one ANSI string. Only filled when
+    /// the VT engine is unavailable (see `TerminalStreamModel.usesEngine`).
     var ansi: String = ""
 }
 
@@ -20,8 +23,13 @@ struct KoreTerminalPaneState: Equatable {
     var subID: UInt16
     var viewport = KoreTerminalViewport()
     var scrollback = KoreScrollbackState()
-    var rawOutput = Data()
-    var sync = KoreTerminalSyncState()
+    /// The screen to draw, from the pane's VT engine; nil until the first
+    /// snapshot. Published at most once per display frame.
+    var grid: KoreTerminalGrid?
+    /// Selection in `grid` coordinates.
+    var selection: KoreGridSelection?
+    /// Rows scrolled back into history; 0 follows output.
+    var scrollOffset = 0
     var input = KoreInputTrackingState()
     var programStatus = KoreProgramStatusState()
     var progress = KoreTerminalProgressState()
@@ -38,6 +46,11 @@ struct KoreTerminalPaneState: Equatable {
 /// model binds a stable identity, keeps the server's authoritative layout tree
 /// live, restores terminal output by `since_seq`, and exposes a per-block input
 /// API with a retry queue keyed by `client_seq`.
+///
+/// Each tracked pane gets a `KoreTerminalPaneRenderState` (a libghostty-vt
+/// engine) that replays the stream; its grid is published into
+/// `panes[id].grid` at most once per display frame. Builds without the
+/// engine (x86_64 iOS simulator) keep the snapshot ANSI string instead.
 @MainActor
 final class TerminalStreamModel: ObservableObject {
     enum State: Equatable {
@@ -54,6 +67,9 @@ final class TerminalStreamModel: ObservableObject {
     @Published private(set) var lastBootID: String?
     @Published private(set) var lastRTTms: Int?
     @Published var selectedBlock: String?
+
+    /// Whether panes are rendered from the VT engine's grid.
+    static let usesEngine = KoreVTEngine.isSupported
 
     private let endpoint: KoreEndpoint
     private let session: URLSession
@@ -77,6 +93,15 @@ final class TerminalStreamModel: ObservableObject {
     private var lastKnownIdentity: String?
     private var isSocketOpen = false
     private var connectionGeneration: UInt64 = 0
+    /// Stream positions per block. Kept out of `panes` so that `TERM_DATA`
+    /// does not republish the panes on every frame.
+    private var syncStates: [String: KoreTerminalSyncState] = [:]
+    private var renderStates: [String: KoreTerminalPaneRenderState] = [:]
+    /// Last size each pane's view asked for, re-sent when the block is
+    /// (re)subscribed so a size reported before the socket opened is kept.
+    private var desiredSizes: [String: (cols: Int, rows: Int)] = [:]
+    private let frameClock = DisplayFrameClock()
+    private lazy var frames = KoreFrameCoalescer<String> { [weak self] in self?.frameClock.requestFrame() }
 
     init(endpoint: KoreEndpoint, identity: KoreClientIdentity, session: URLSession? = nil) {
         self.endpoint = endpoint
@@ -87,6 +112,9 @@ final class TerminalStreamModel: ObservableObject {
             let config = URLSessionConfiguration.ephemeral
             config.waitsForConnectivity = false
             self.session = URLSession(configuration: config, delegate: StreamRedirectGuard(), delegateQueue: nil)
+        }
+        frameClock.onFrame = { [weak self] in
+            MainActor.assumeIsolated { self?.publishFrame() }
         }
     }
 
@@ -130,6 +158,9 @@ final class TerminalStreamModel: ObservableObject {
         lastKnownIdentity = nil
         attempt = 0
         panes.removeAll()
+        syncStates.removeAll()
+        renderStates.removeAll()
+        frames.removeAll()
         layoutTree = nil
         lastLayoutRevision = 0
         pendingLayoutSubID = 0
@@ -158,14 +189,19 @@ final class TerminalStreamModel: ObservableObject {
                 panes[id]?.started = false
             }
             desiredBlocks.removeValue(forKey: id)
+            renderStates.removeValue(forKey: id)
+            syncStates.removeValue(forKey: id)
+            frames.remove(id)
         }
         desiredOrder = nextOrder
         for id in nextOrder where desiredBlocks[id] == nil {
             let subID = allocateSubID()
             desiredBlocks[id] = subID
-            var pane = KoreTerminalPaneState(blockID: id, subID: subID)
-            pane.sync = KoreTerminalSyncState()
-            panes[id] = pane
+            panes[id] = KoreTerminalPaneState(blockID: id, subID: subID)
+            syncStates[id] = KoreTerminalSyncState()
+            if Self.usesEngine {
+                renderStates[id] = KoreTerminalPaneRenderState()
+            }
         }
         if previousSet != nextSet {
             lastLayoutRevision = 0
@@ -191,6 +227,10 @@ final class TerminalStreamModel: ObservableObject {
     func sendInput(blockID: String, bytes: Data, sequenced: Bool = true) -> Bool {
         guard let pane = panes[blockID], pane.subID != 0, isSocketOpen, let socket else { return false }
         let subID = pane.subID
+        // Typing returns a scrolled-back view to the live screen.
+        if let state = renderStates[blockID], state.scrollToBottom() {
+            frames.markDirty(blockID)
+        }
         let item = panes[blockID]!.input.enqueue(bytes, sequenced: sequenced)
         let seq = item?.clientSeq ?? 0
         let payload = item?.bytes ?? bytes
@@ -210,7 +250,9 @@ final class TerminalStreamModel: ObservableObject {
     }
 
     func reportViewportSize(blockID: String, cols: Int, rows: Int) {
-        guard cols > 0, rows > 0, let pane = panes[blockID], pane.subID != 0, isSocketOpen, let socket else { return }
+        guard cols > 0, rows > 0 else { return }
+        desiredSizes[blockID] = (cols, rows)
+        guard let pane = panes[blockID], pane.subID != 0, isSocketOpen, let socket else { return }
         Task {
             do {
                 try await socket.ownBlock(name: blockID, action: "take", cols: UInt16(cols), rows: UInt16(rows))
@@ -225,9 +267,13 @@ final class TerminalStreamModel: ObservableObject {
     /// The request is deduplicated while a page is in flight. `count` is
     /// clamped by the protocol layer to the daemon's 1...2000 range.
     func loadScrollback(blockID: String, count: Int = 200) {
-        guard let pane = panes[blockID],
-              pane.subID != 0,
-              let beforeLine = panes[blockID]?.scrollback.beginLoadPage(count: count) else { return }
+        guard let pane = panes[blockID], pane.subID != 0 else { return }
+        // With the engine, history the engine already holds is not fetched:
+        // pages end where the engine's own scrollback begins.
+        let engineLine = renderStates[blockID].map { $0.nextHistoryRequestLine }
+        if case .some(.none) = engineLine { return }
+        guard let pageLine = panes[blockID]?.scrollback.beginLoadPage(count: count) else { return }
+        let beforeLine = engineLine.flatMap { $0 } ?? pageLine
         let subID = pane.subID
         guard let socket else {
             panes[blockID]?.scrollback.cancelLoadPage()
@@ -264,13 +310,13 @@ final class TerminalStreamModel: ObservableObject {
             resumeSubscription(blockID: blockID, socket: socket)
             return
         }
-        let since = panes[blockID]?.sync.resumeSinceSeq ?? 0
+        let since = syncStates[blockID]?.resumeSinceSeq ?? 0
         Task { try? await socket.resume(id: pane.blockID, sinceSeq: since) }
     }
 
     private func resumeSubscription(blockID: String, socket: KoreWebSocket) {
         guard let pane = panes[blockID], pane.subID != 0 else { return }
-        let since = pane.sync.resumeSinceSeq
+        let since = syncStates[blockID]?.resumeSinceSeq ?? 0
         Task { [weak self] in
             try? await socket.subscribe(
                 id: blockID,
@@ -285,6 +331,80 @@ final class TerminalStreamModel: ObservableObject {
 
     private func setPaused(_ paused: Bool, blockID: String) {
         panes[blockID]?.paused = paused
+    }
+
+    // MARK: - Scrolling and selection (engine panes)
+
+    /// Scrolls a pane `lines` rows toward older output (negative: newer),
+    /// fetching older daemon history when the top is reached.
+    func scroll(blockID: String, lines: Int) {
+        guard let state = renderStates[blockID] else { return }
+        if state.scroll(by: lines) {
+            frames.markDirty(blockID)
+        }
+        if lines > 0, state.needsOlderHistory {
+            loadScrollback(blockID: blockID)
+        }
+    }
+
+    func scrollToBottom(blockID: String) {
+        guard let state = renderStates[blockID], state.scrollToBottom() else { return }
+        frames.markDirty(blockID)
+    }
+
+    func beginSelection(blockID: String, at point: KoreGridPoint, rectangular: Bool) {
+        guard let state = renderStates[blockID] else { return }
+        state.beginSelection(at: point, rectangular: rectangular)
+        panes[blockID]?.selection = state.selection
+    }
+
+    func extendSelection(blockID: String, to point: KoreGridPoint) {
+        guard let state = renderStates[blockID] else { return }
+        state.extendSelection(to: point)
+        if panes[blockID]?.selection != state.selection {
+            panes[blockID]?.selection = state.selection
+        }
+    }
+
+    func clearSelection(blockID: String) {
+        guard let state = renderStates[blockID] else { return }
+        state.clearSelection()
+        if panes[blockID]?.selection != nil {
+            panes[blockID]?.selection = nil
+        }
+    }
+
+    func selectedText(blockID: String) -> String? {
+        renderStates[blockID]?.selectedText()
+    }
+
+    /// Display-frame callback: publishes the grids of panes that changed.
+    private func publishFrame() {
+        let ids = frames.takeFrame()
+        guard !ids.isEmpty else { return }
+        var updated = panes
+        var changed = false
+        for id in ids {
+            guard let state = renderStates[id], updated[id] != nil else { continue }
+            if let grid = state.publish() {
+                updated[id]?.grid = grid
+                updated[id]?.viewport.title = grid.title
+                updated[id]?.viewport.cwd = grid.cwd
+                // The engine's modes drive input encoding (cursor keys,
+                // bracketed paste, mouse reporting).
+                updated[id]?.viewport.modeBits = grid.modeBits
+                updated[id]?.viewport.cursorX = grid.cursor.col
+                updated[id]?.viewport.cursorY = grid.cursor.row
+                updated[id]?.viewport.cursorVisible = grid.cursor.visible
+                changed = true
+            }
+            if updated[id]?.selection != state.selection || updated[id]?.scrollOffset != state.scrollOffset {
+                updated[id]?.selection = state.selection
+                updated[id]?.scrollOffset = state.scrollOffset
+                changed = true
+            }
+        }
+        if changed { panes = updated }
     }
 
     // MARK: - Connection lifecycle
@@ -357,9 +477,14 @@ final class TerminalStreamModel: ObservableObject {
 
         if restarted || identityChanged {
             for id in desiredOrder {
-                panes[id]?.sync = KoreTerminalSyncState()
+                syncStates[id] = KoreTerminalSyncState()
                 panes[id]?.input.discardPending(reason: "daemon_or_identity_changed")
-                panes[id]?.rawOutput.removeAll()
+                if let state = renderStates[id] {
+                    state.resetForGap()
+                    state.updateServerHistory([:])
+                    frames.markDirty(id)
+                }
+                panes[id]?.selection = nil
                 panes[id]?.viewport = KoreTerminalViewport()
                 panes[id]?.scrollback.reset()
                 panes[id]?.programStatus.clear()
@@ -390,7 +515,7 @@ final class TerminalStreamModel: ObservableObject {
         scheduleLayoutRefresh(subID: layoutSubID)
         for blockID in desiredOrder {
             guard let pane = panes[blockID], pane.subID != 0 else { continue }
-            let since = pane.sync.resumeSinceSeq
+            let since = syncStates[blockID]?.resumeSinceSeq ?? 0
             try? await socket.subscribe(
                 id: blockID,
                 subID: pane.subID,
@@ -400,7 +525,10 @@ final class TerminalStreamModel: ObservableObject {
             )
             panes[blockID]?.started = true
             panes[blockID]?.paused = false
-            try? await socket.ownBlock(name: blockID, action: "take")
+            let size = desiredSizes[blockID]
+            try? await socket.ownBlock(name: blockID, action: "take",
+                                       cols: size.map { UInt16(clamping: $0.cols) },
+                                       rows: size.map { UInt16(clamping: $0.rows) })
             replayPendingInput(blockID: blockID, on: socket)
         }
     }
@@ -450,6 +578,7 @@ final class TerminalStreamModel: ObservableObject {
                   let rows = object["rows"] as? NSNumber else { return }
             panes[id]?.viewport.cols = cols.intValue
             panes[id]?.viewport.rows = rows.intValue
+            resizeEngine(blockID: id, cols: cols.intValue, rows: rows.intValue)
         case "err":
             let message = object["error"] as? String ?? "server error"
             if let id = object["id"] as? String, panes[id] != nil {
@@ -473,6 +602,16 @@ final class TerminalStreamModel: ObservableObject {
         case .termViewport:
             guard let snapshot = try? ViewportSnapshot.decode(frame.payload),
                   let blockID = blockID(for: frame.subID) else { return }
+            syncStates[blockID]?.observeViewport(seq: frame.seq)
+            if let state = renderStates[blockID] {
+                state.apply(snapshot)
+                frames.markDirty(blockID)
+                panes[blockID]?.viewport.cols = Int(snapshot.size.cols)
+                panes[blockID]?.viewport.rows = Int(snapshot.size.rows)
+                panes[blockID]?.viewport.cursorStyle = snapshot.cursor.style
+                panes[blockID]?.selection = nil
+                return
+            }
             panes[blockID]?.viewport = KoreTerminalViewport(
                 cols: Int(snapshot.size.cols),
                 rows: Int(snapshot.size.rows),
@@ -485,18 +624,17 @@ final class TerminalStreamModel: ObservableObject {
                 cwd: snapshot.cwd,
                 ansi: snapshot.viewportANSI
             )
-            panes[blockID]?.rawOutput = Data(snapshot.viewportANSI.utf8)
-            panes[blockID]?.sync.observeViewport(seq: frame.seq)
         case .termData:
             guard let blockID = blockID(for: frame.subID) else { return }
-            panes[blockID]?.rawOutput.append(frame.payload)
-            if let text = String(data: frame.payload, encoding: .utf8) {
+            syncStates[blockID]?.observeData(seq: frame.seq)
+            if let state = renderStates[blockID] {
+                if state.feed(frame.payload) { frames.markDirty(blockID) }
+            } else if let text = String(data: frame.payload, encoding: .utf8) {
                 panes[blockID]?.viewport.ansi += text
             }
-            panes[blockID]?.sync.observeData(seq: frame.seq)
         case .termResumeAck:
             guard let blockID = blockID(for: frame.subID) else { return }
-            panes[blockID]?.sync.observeViewport(seq: frame.seq)
+            syncStates[blockID]?.observeViewport(seq: frame.seq)
         case .termEvent:
             guard let decoded = try? KoreTerminalEvent(decoding: frame.payload),
                   let blockID = blockID(for: frame.subID) else { return }
@@ -505,8 +643,13 @@ final class TerminalStreamModel: ObservableObject {
                 applyTerminalMetadata(metadata, to: blockID)
             case let .lifecycle(type, _, _):
                 if type == "seq_gap" {
-                    guard panes[blockID]?.sync.observeGap(seq: frame.seq) == true else { break }
-                    panes[blockID]?.rawOutput.removeAll()
+                    guard syncStates[blockID]?.observeGap(seq: frame.seq) == true else { break }
+                    // The daemon follows a gap with a fresh TERM_VIEWPORT.
+                    if let state = renderStates[blockID] {
+                        state.resetForGap()
+                        frames.markDirty(blockID)
+                        panes[blockID]?.selection = nil
+                    }
                     panes[blockID]?.viewport.ansi.removeAll()
                     panes[blockID]?.programStatus.clear()
                     panes[blockID]?.progress.clear()
@@ -523,15 +666,27 @@ final class TerminalStreamModel: ObservableObject {
                   let size = try? JSONDecoder().decode(PaneSize.self, from: frame.payload) else { return }
             panes[blockID]?.viewport.cols = Int(size.cols)
             panes[blockID]?.viewport.rows = Int(size.rows)
+            resizeEngine(blockID: blockID, cols: Int(size.cols), rows: Int(size.rows))
         case .termScrollback:
             guard let chunk = try? JSONDecoder().decode(KoreScrollbackChunk.self, from: frame.payload),
                   let blockID = blockID(for: frame.subID) else { return }
             panes[blockID]?.scrollback.merge(chunk)
+            if let state = renderStates[blockID], let lines = panes[blockID]?.scrollback.linesByIndex {
+                state.updateServerHistory(lines)
+                frames.markDirty(blockID)
+            }
         case .pingPong:
             break
         default:
             break
         }
+    }
+
+    private func resizeEngine(blockID: String, cols: Int, rows: Int) {
+        guard let state = renderStates[blockID], cols > 0, rows > 0,
+              cols != state.cols || rows != state.rows else { return }
+        state.resize(cols: cols, rows: rows)
+        frames.markDirty(blockID)
     }
 
     private func blockID(for subID: UInt16) -> String? {

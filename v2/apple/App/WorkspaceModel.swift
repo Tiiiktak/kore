@@ -178,6 +178,30 @@ final class WorkspaceModel: ObservableObject {
         terminalStream?.loadScrollback(blockID: blockID, count: count)
     }
 
+    func scrollTerminal(blockID: String, lines: Int) {
+        terminalStream?.scroll(blockID: blockID, lines: lines)
+    }
+
+    func scrollTerminalToBottom(blockID: String) {
+        terminalStream?.scrollToBottom(blockID: blockID)
+    }
+
+    func beginTerminalSelection(blockID: String, at point: KoreGridPoint, rectangular: Bool) {
+        terminalStream?.beginSelection(blockID: blockID, at: point, rectangular: rectangular)
+    }
+
+    func extendTerminalSelection(blockID: String, to point: KoreGridPoint) {
+        terminalStream?.extendSelection(blockID: blockID, to: point)
+    }
+
+    func clearTerminalSelection(blockID: String) {
+        terminalStream?.clearSelection(blockID: blockID)
+    }
+
+    func terminalSelectedText(blockID: String) -> String? {
+        terminalStream?.selectedText(blockID: blockID)
+    }
+
     func reconnectTerminal() {
         terminalStream?.restart()
     }
