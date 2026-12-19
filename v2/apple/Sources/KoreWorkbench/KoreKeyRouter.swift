@@ -2,13 +2,25 @@ import Foundation
 
 /// A key event as the router sees it.
 public struct KoreKeyPress: Sendable, Equatable {
+    /// The key as the keyboard layout types it (`cmd+1`).
     public var chord: KoreKeyChord
+    /// The same press by position (`cmd+[Digit1]`), when the key has a code.
+    /// A press matches bindings written either way; when both match, the
+    /// binding from the higher layer wins.
+    public var physical: KoreKeyChord?
     /// True for an auto-repeat while the key is held down.
     public var isRepeat: Bool
 
-    public init(_ chord: KoreKeyChord, isRepeat: Bool = false) {
+    public init(_ chord: KoreKeyChord, physical: KoreKeyChord? = nil, isRepeat: Bool = false) {
         self.chord = chord
+        self.physical = physical
         self.isRepeat = isRepeat
+    }
+
+    /// The spellings to look up, layout first.
+    var chords: [KoreKeyChord] {
+        guard let physical, physical != chord else { return [chord] }
+        return [chord, physical]
     }
 }
 
@@ -182,11 +194,11 @@ public struct KoreKeyRouter: Sendable {
 
         if let current = pending {
             // A held prefix key repeating doesn't continue the sequence.
-            if press.isRepeat, current.prefix.last == press.chord { return .swallowed(.repeatIgnored) }
-            let prefix = current.prefix + [press.chord]
-            let candidates = performable(mode: current.mode, prefix: prefix)
-            if !candidates.isEmpty {
-                return decide(candidates, prefix: prefix, mode: current.mode, press: press)
+            if press.isRepeat, let last = current.prefix.last, press.chords.contains(last) {
+                return .swallowed(.repeatIgnored)
+            }
+            if let match = bestMatch(mode: current.mode, after: current.prefix, press) {
+                return decide(match.candidates, prefix: match.prefix, mode: current.mode, press: press)
             }
             pending = nil
             // Kore: Escape cancels a sequence that doesn't bind it. Any other
@@ -195,9 +207,8 @@ public struct KoreKeyRouter: Sendable {
         }
 
         if let mode = activeModes.last {
-            let candidates = performable(mode: mode.name, prefix: [press.chord])
-            if !candidates.isEmpty {
-                return decide(candidates, prefix: [press.chord], mode: mode.name, press: press)
+            if let match = bestMatch(mode: mode.name, after: [], press) {
+                return decide(match.candidates, prefix: match.prefix, mode: mode.name, press: press)
             }
             // Rex's migration rule: escape leaves a mode.
             if press.chord == KoreKeyRouter.escape {
@@ -212,11 +223,25 @@ public struct KoreKeyRouter: Sendable {
             }
         }
 
-        let candidates = performable(mode: nil, prefix: [press.chord])
-        if !candidates.isEmpty {
-            return decide(candidates, prefix: [press.chord], mode: nil, press: press)
+        if let match = bestMatch(mode: nil, after: [], press) {
+            return decide(match.candidates, prefix: match.prefix, mode: nil, press: press)
         }
         return .forward
+    }
+
+    /// The press's spelling whose top performable binding comes from the
+    /// highest layer, with its candidates.
+    private func bestMatch(mode: String?, after base: [KoreKeyChord],
+                           _ press: KoreKeyPress) -> (prefix: [KoreKeyChord], candidates: [KoreResolvedBinding])? {
+        var best: (prefix: [KoreKeyChord], candidates: [KoreResolvedBinding])?
+        for chord in press.chords {
+            let prefix = base + [chord]
+            let candidates = performable(mode: mode, prefix: prefix)
+            guard let top = candidates.first else { continue }
+            if let current = best?.candidates.first, current.order >= top.order { continue }
+            best = (prefix, candidates)
+        }
+        return best
     }
 
     /// The bindings that start with `prefix` and can run now, top first.

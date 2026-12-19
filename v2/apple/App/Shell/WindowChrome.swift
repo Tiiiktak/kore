@@ -10,9 +10,16 @@ import SwiftUI
 /// top, which is where AppKit places them for a unified toolbar; an empty
 /// toolbar gives that height without drawing anything.
 struct WorkspaceWindowChrome: NSViewRepresentable {
+    /// Called with the window once the view is in it.
+    var onWindow: ((NSWindow) -> Void)? = nil
+
     func makeNSView(context: Context) -> NSView {
         let view = ChromeProbeView()
-        view.onWindow = { window in Self.configure(window) }
+        let onWindow = onWindow
+        view.onWindow = { window in
+            Self.configure(window)
+            onWindow?(window)
+        }
         return view
     }
 

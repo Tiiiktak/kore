@@ -12,6 +12,12 @@ final class ShellState: ObservableObject {
     @Published var paletteVisible = false
     @Published var showConnection = false
     @Published var collapsedSessions: Set<String> = []
+    /// Points added to the terminal font size by `client.font.increase` and
+    /// `client.font.decrease`; `client.font.reset` clears it.
+    @Published var fontSizeOffset: Double = 0
+    /// The window this shell is drawn in, for routing keys and menu
+    /// commands to the frontmost workspace.
+    weak var window: NSWindow?
 
     func toggleSidebar() { sidebarVisible.toggle() }
     func toggleCollapsed(_ session: String) {
@@ -51,12 +57,17 @@ struct WorkspaceShellView: View {
         .background(backdrop.ignoresSafeArea())
         .ignoresSafeArea(.container, edges: .top)
         .animation(KoreAnimationStyle.snappy.animation(reduceMotion: reduceMotion), value: shell.sidebarVisible)
-        .background(WorkspaceWindowChrome())
+        .background(WorkspaceWindowChrome { window in
+            shell.window = window
+            WorkspaceActions.shared.register(shell)
+        })
         .environmentObject(shell)
         .environment(\.koreTheme, scheme == .dark ? .koreDark : .merinoLight)
-        .modifier(ShellSettingsEnvironment(settings: settings))
+        .modifier(ShellSettingsEnvironment(settings: settings, fontSizeOffset: shell.fontSizeOffset))
         .sheet(isPresented: $shell.showConnection) { ConnectionView() }
         .overlay(alignment: .top) { banners }
+        .overlay { if shell.paletteVisible { CommandPaletteView(shell: shell).transition(.opacity) } }
+        .overlay(alignment: .bottom) { SequenceHintView() }
         .frame(minWidth: 520, minHeight: 360)
     }
 
@@ -188,13 +199,22 @@ private struct SidebarResizeHandle: View {
 /// `interface.appearance.style`, `interface.appearance.scheme`).
 struct ShellSettingsEnvironment: ViewModifier {
     @ObservedObject var settings: KoreSettingsStore
+    var fontSizeOffset: Double = 0
 
     func body(content: Content) -> some View {
         content
+            .environment(\.koreTerminalFont, font)
             .environment(\.korePaneDensity, settings.choice(forKey: "interface.panes.density") == "compact" ? .compact : .comfortable)
             .environment(\.korePaneHeaderVisibility, headers)
             .environment(\.koreAppearanceStyle, settings.choice(forKey: "interface.appearance.style") == "classic" ? .classic : .glass)
             .preferredColorScheme(scheme)
+    }
+
+    /// Rex clamps the font size to the setting's 6...72 pt range.
+    private var font: KoreTerminalFontChoice {
+        let family = settings.string(forKey: "terminal.typography.font")
+        let size = min(max(settings.number(forKey: "terminal.typography.size") + fontSizeOffset, 6), 72)
+        return KoreTerminalFontChoice(name: family.isEmpty || family == "SF Mono" ? nil : family, size: size)
     }
 
     private var headers: KorePaneHeaderVisibility {

@@ -75,14 +75,7 @@ struct ShellSidebar: View {
         }
     }
 
-    /// v2.0 has one window per session, so each pane is shown as a tab
-    /// row, in layout order.
-    private func tabs(in session: String) -> [String] {
-        let ids = model.blocks.filter { $0.sessionID == session }.map(\.id)
-        guard let root = model.effectiveLayoutTree?.root else { return ids }
-        let ordered = SplitTree.leaves(root).filter(ids.contains)
-        return ordered + ids.filter { !ordered.contains($0) }
-    }
+    private func tabs(in session: String) -> [String] { model.tabs(in: session) }
 
     private var footer: some View {
         HStack(spacing: 2) {

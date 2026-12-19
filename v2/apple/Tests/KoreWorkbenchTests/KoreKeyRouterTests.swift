@@ -34,6 +34,37 @@ final class KoreKeyRouterTests: XCTestCase {
         XCTAssertEqual(r.route(press("cmd+3")), .forward, "cmd+[Digit3] names a physical key, not the 3 a layout types")
     }
 
+    /// A real key press carries both spellings: the layout's `cmd+1` and
+    /// the position `cmd+[Digit1]`. Either kind of binding matches it.
+    func testAPressMatchesLayoutAndPhysicalBindings() throws {
+        var r = try router()
+        let digit = KoreKeyPress(chord("cmd+1"), physical: chord("cmd+[Digit1]"))
+        XCTAssertEqual(performed(r.route(digit)), "client.tab.goto{\"index\":1}")
+        let d = KoreKeyPress(chord("cmd+d"), physical: chord("cmd+[KeyD]"))
+        XCTAssertEqual(performed(r.route(d)), "pane.split.right")
+        let plain = KoreKeyPress(chord("ctrl+c"), physical: chord("ctrl+[KeyC]"))
+        XCTAssertEqual(r.route(plain), .forward)
+    }
+
+    /// When both spellings are bound, the binding from the higher layer
+    /// wins, whichever spelling it uses.
+    func testTheHigherBindingWinsAcrossSpellings() throws {
+        var layout = try router(config: [KoreBinding(config: "cmd+1", action: "pane.zoom", source: "init.lua:1")])
+        let press = KoreKeyPress(chord("cmd+1"), physical: chord("cmd+[Digit1]"))
+        XCTAssertEqual(performed(layout.route(press)), "pane.zoom", "init.lua sits above the defaults' cmd+[Digit1]")
+
+        var physical = try router(config: [KoreBinding(config: "cmd+[KeyD]", action: "pane.zoom", source: "init.lua:1")])
+        let d = KoreKeyPress(chord("cmd+d"), physical: chord("cmd+[KeyD]"))
+        XCTAssertEqual(performed(physical.route(d)), "pane.zoom", "init.lua's cmd+[KeyD] sits above the defaults' cmd+d")
+    }
+
+    /// A sequence continues with either spelling of the next key.
+    func testASequenceContinuesWithAPhysicalKey() throws {
+        var r = try router(config: [KoreBinding(config: "ctrl+a>[KeyC]", action: "client.tab.new", source: "init.lua:1")])
+        XCTAssertNotNil(pendingHints(r.route(KoreKeyPress(chord("ctrl+a"), physical: chord("ctrl+[KeyA]")))))
+        XCTAssertEqual(performed(r.route(KoreKeyPress(chord("c"), physical: chord("[KeyC]")))), "client.tab.new")
+    }
+
     func testFirstAvailableBindingRuns() throws {
         var r = try router(isAvailable: { $0.action != "pane.close" && $0.action != "client.find.previous" })
         XCTAssertEqual(performed(r.route(press("cmd+w"))), "client.close")

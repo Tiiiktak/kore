@@ -8,6 +8,7 @@
 		A1000004 /* KoreProtocol */ = {isa = PBXBuildFile; productRef = A3000001 /* KoreProtocol */; };
 		A1000005 /* KoreTerminalCore */ = {isa = PBXBuildFile; productRef = A3000010 /* KoreTerminalCore */; };
 		A1000006 /* KoreDesign */ = {isa = PBXBuildFile; productRef = A3000011 /* KoreDesign */; };
+		A1000007 /* KoreWorkbench */ = {isa = PBXBuildFile; productRef = A3000012 /* KoreWorkbench */; };
 
 /* Begin PBXFileReference section */
 		A2000001 /* KoreApp.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = KoreApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -67,7 +68,7 @@
 				AA000001 /* App */,
 			);
 			name = KoreApp;
-			packageProductDependencies = ( A3000001 /* KoreProtocol */, A3000010 /* KoreTerminalCore */, A3000011 /* KoreDesign */, );
+			packageProductDependencies = ( A3000001 /* KoreProtocol */, A3000010 /* KoreTerminalCore */, A3000011 /* KoreDesign */, A3000012 /* KoreWorkbench */, );
 			productName = KoreApp;
 			productReference = A2000001 /* KoreApp.app */;
 			productType = "com.apple.product-type.application";
@@ -109,7 +110,7 @@
 		A6000002 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
-			files = ( A1000004 /* KoreProtocol */, A1000005 /* KoreTerminalCore */, A1000006 /* KoreDesign */, );
+			files = ( A1000004 /* KoreProtocol */, A1000005 /* KoreTerminalCore */, A1000006 /* KoreDesign */, A1000007 /* KoreWorkbench */, );
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXFrameworksBuildPhase section */
@@ -221,6 +222,7 @@
 		A3000001 /* KoreProtocol */ = { isa = XCSwiftPackageProductDependency; package = A8000001; productName = KoreProtocol; };
 		A3000010 /* KoreTerminalCore */ = { isa = XCSwiftPackageProductDependency; package = A8000001; productName = KoreTerminalCore; };
 		A3000011 /* KoreDesign */ = { isa = XCSwiftPackageProductDependency; package = A8000001; productName = KoreDesign; };
+		A3000012 /* KoreWorkbench */ = { isa = XCSwiftPackageProductDependency; package = A8000001; productName = KoreWorkbench; };
 /* End XCSwiftPackageProductDependency section */
 
 /* Begin XCLocalSwiftPackageReference section */

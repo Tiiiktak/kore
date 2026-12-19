@@ -2,6 +2,25 @@ import SwiftUI
 import KoreProtocol
 import KoreTerminalCore
 
+/// The terminal font: Settings' `terminal.typography.font` and `.size`,
+/// plus the window's `client.font.increase` / `.decrease` offset.
+struct KoreTerminalFontChoice: Equatable {
+    /// Nil is the system monospaced font (SF Mono).
+    var name: String?
+    var size: CGFloat = 13
+}
+
+private struct KoreTerminalFontKey: EnvironmentKey {
+    static let defaultValue = KoreTerminalFontChoice()
+}
+
+extension EnvironmentValues {
+    var koreTerminalFont: KoreTerminalFontChoice {
+        get { self[KoreTerminalFontKey.self] }
+        set { self[KoreTerminalFontKey.self] = newValue }
+    }
+}
+
 /// A live pane drawn by the Metal renderer from the pane's VT engine grid.
 ///
 /// The view reports how many cells fit (from the renderer's cell metrics)
@@ -32,6 +51,7 @@ private struct TerminalMetalScreenView: View {
     /// IME marked text and its caret (in Characters), drawn at the cursor.
     @State private var markedText = ""
     @State private var markedCaret: Int?
+    @Environment(\.koreTerminalFont) private var font
 
     init(id: String, screen: KoreTerminalPaneScreen?) {
         self.id = id
@@ -61,6 +81,8 @@ private struct TerminalMetalScreenView: View {
                 selection: screen.selection,
                 isFocused: isActive,
                 preedit: preedit,
+                fontName: font.name,
+                fontSize: font.size,
                 onLayoutChange: { next in
                     layout = next
                     reportSize(next)

@@ -1,0 +1,362 @@
+#if os(macOS)
+import AppKit
+import SwiftUI
+import KoreDesign
+import KoreProtocol
+import KoreWorkbench
+
+/// Binding arguments (KoreProtocol has its own `KoreJSONValue` for wire
+/// payloads).
+typealias ActionArgs = KoreWorkbench.KoreJSONValue
+
+/// Runs Rex's client actions (`pane.split.right`, `client.tab.new`, ...)
+/// against the workspace, and routes keys through the layered keymap
+/// before they reach the terminal, in the order of Rex's `KeyRouter`: the
+/// active mode, a pending sequence, the keymap, then the terminal.
+///
+/// One registry drives the keyboard, the menu bar and the command palette,
+/// as in Rex, so a menu always shows the live shortcut and a key and its
+/// menu item always do the same thing.
+@MainActor
+final class WorkspaceActions: ObservableObject {
+    static let shared = WorkspaceActions()
+
+    let catalog = KoreActionCatalog.rexMac
+    @Published private(set) var keymap: KoreKeymap
+    /// The sequence waiting for its next key, for the which-key hints.
+    @Published private(set) var pending: KoreSequencePending?
+    @Published private(set) var activeMode: String?
+    /// What building the keymap reported (Rex: `ConfigDiagnosticNotices`).
+    @Published private(set) var diagnostics: [KoreKeymapDiagnostic] = []
+
+    weak var model: WorkspaceModel?
+    /// Opens another workspace window (SwiftUI's `openWindow`).
+    var openWindow: (() -> Void)?
+    private var shells: [WeakShell] = []
+    private var router: KoreKeyRouter
+    private var monitor: Any?
+    private var pendingTimer: Timer?
+
+    /// How long a sequence waits for its next key. Rex keeps waiting; Kore
+    /// gives up so a stray prefix can't hold the keyboard.
+    static let sequenceTimeout: TimeInterval = 2
+
+    init() {
+        let map = (try? KoreKeymap()) ?? (try! KoreKeymap(defaults: [], actions: nil))
+        keymap = map
+        diagnostics = map.diagnostics
+        router = KoreKeyRouter(keymap: map, sequenceTimeout: Self.sequenceTimeout)
+        router.isAvailable = { invocation in
+            MainActor.assumeIsolated { WorkspaceActions.shared.canPerform(invocation) }
+        }
+    }
+
+    // MARK: Windows
+
+    private struct WeakShell { weak var shell: ShellState? }
+
+    func register(_ shell: ShellState) {
+        shells.removeAll { $0.shell == nil || $0.shell === shell }
+        shells.append(WeakShell(shell: shell))
+    }
+
+    /// The shell of the frontmost workspace window.
+    var shell: ShellState? {
+        let live = shells.compactMap(\.shell)
+        return live.first { $0.window?.isKeyWindow == true }
+            ?? live.first { $0.window?.isMainWindow == true }
+            ?? live.last
+    }
+
+    private func isWorkspaceWindow(_ window: NSWindow?) -> Bool {
+        guard let window else { return false }
+        return shells.contains { $0.shell?.window === window }
+    }
+
+    // MARK: Keyboard
+
+    /// Starts routing key-down events of workspace windows.
+    func install(model: WorkspaceModel) {
+        self.model = model
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            MainActor.assumeIsolated { WorkspaceActions.shared.handle(event) ? nil : event }
+        }
+    }
+
+    /// Returns true when the keymap took the key (performed it, or
+    /// swallowed it for a mode or a sequence), so the terminal never sees it.
+    func handle(_ event: NSEvent) -> Bool {
+        guard isWorkspaceWindow(event.window), event.window?.attachedSheet == nil else { return false }
+        let responder = event.window?.firstResponder
+        // Text fields (the palette, the connect form) keep their keys; the
+        // menus still see Command shortcuts.
+        if responder is NSText { return false }
+        // An input method composing owns every key until it commits.
+        if let client = responder as? NSTextInputClient, client.hasMarkedText() { return false }
+        guard let press = KoreMacKeyChord.press(for: event) else { return false }
+        let route = router.route(press, now: ProcessInfo.processInfo.systemUptime)
+        defer { syncRouterState() }
+        #if DEBUG
+        KoreKeyDrill.log("route \(press.chord) [\(press.physical.map(String.init(describing:)) ?? "-")] -> \(route)")
+        #endif
+        switch route {
+        case .forward:
+            return false
+        case .swallowed:
+            return true
+        case .pending:
+            schedulePendingTimeout()
+            return true
+        case .perform(let perform):
+            execute(perform.invocation)
+            return true
+        }
+    }
+
+    private func schedulePendingTimeout() {
+        pendingTimer?.invalidate()
+        guard let deadline = router.pendingDeadline else { return }
+        let delay = max(0, deadline - ProcessInfo.processInfo.systemUptime)
+        pendingTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { _ in
+            MainActor.assumeIsolated {
+                let actions = WorkspaceActions.shared
+                actions.router.expirePending(now: ProcessInfo.processInfo.systemUptime)
+                actions.syncRouterState()
+            }
+        }
+    }
+
+    private func syncRouterState() {
+        if pending != router.pending { pending = router.pending }
+        if activeMode != router.activeMode { activeMode = router.activeMode }
+    }
+
+    // MARK: Menus and the palette
+
+    /// The live shortcut of an action, for a menu item. Sequences and keys
+    /// a menu can't show have none.
+    func shortcut(_ action: String, _ args: ActionArgs? = nil) -> KeyboardShortcut? {
+        for keys in keymap.effectiveKeys(for: action, args: args) where !keys.isSequence {
+            if let chord = keys.keys.first?.chord, let shortcut = KoreMacKeyChord.keyboardShortcut(chord) {
+                return shortcut
+            }
+        }
+        return nil
+    }
+
+    /// The live keys of an action as glyphs (`⇧⌘D`, `⌃A C`), best first.
+    func shortcutLabel(_ action: String, _ args: ActionArgs? = nil) -> String? {
+        guard let keys = keymap.effectiveKeys(for: action, args: args).first else { return nil }
+        return keys.keys.compactMap { $0.chord.map(KoreMacKeyChord.glyphs) }.joined(separator: " ")
+    }
+
+    func title(_ action: String) -> String { catalog[action]?.title ?? action }
+
+    /// Runs an action from a menu item or the palette.
+    func perform(_ action: String, _ args: ActionArgs? = nil) {
+        let invocation = KoreActionInvocation(action: action, args: args)
+        router.perform(invocation)
+        syncRouterState()
+        execute(invocation)
+    }
+
+    // MARK: Availability
+
+    /// Whether the workspace can run an action now. A key whose top
+    /// binding can't run falls to the binding below it (Rex's `cmd+w` is
+    /// `pane.close` with a pane and `client.close` without one).
+    func canPerform(_ invocation: KoreActionInvocation) -> Bool {
+        let action = catalog.canonical(invocation).action
+        let connected = model?.connected == true
+        let pane = connected && model?.selectedBlock != nil
+        switch action {
+        case "pane.split", "pane.close", "pane.zoom", "pane.focus", "pane.focus_next", "pane.focus_previous",
+             "pane.move", "pane.send_key", "pane.select_all", "pane.copy", "pane.paste",
+             "client.scroll.top", "client.scroll.bottom", "client.scroll.page_up", "client.scroll.page_down",
+             "client.scroll.lines", "client.tab.close":
+            return pane
+        case "client.close":
+            return !pane
+        case "client.tab.new", "session.new", "session.refresh", "client.tab.next", "client.tab.previous",
+             "client.tab.goto", "client.host.disconnect":
+            return connected
+        case "session.undo_close":
+            return connected && model?.undoCloseEntries.isEmpty == false
+        case "client.sidebar.toggle", "client.sidebar.activity.toggle", "client.palette.toggle",
+             "client.settings", "client.window.close", "client.window.fullscreen.toggle",
+             "client.font.increase", "client.font.decrease", "client.font.reset", "client.host.connect",
+             "client.version.copy", "client.mode.enter", "client.mode.exit", "client.mode.exit_all",
+             "client.key.forward":
+            return true
+        case "client.window.new":
+            return openWindow != nil
+        default:
+            return action.hasPrefix("client.setting.")
+        }
+    }
+
+    // MARK: Performing
+
+    private func execute(_ invocation: KoreActionInvocation) {
+        guard canPerform(invocation), let model else { return }
+        let resolved = catalog.canonical(invocation)
+        let args = resolved.args
+        let selected = model.selectedBlock
+        let shell = self.shell
+        switch resolved.action {
+        case "pane.split":
+            guard let id = selected else { return }
+            var direction = args?["direction"]?.stringValue ?? "right"
+            if direction == "auto" { direction = longerSide(of: id) }
+            Task { await model.split(block: id, direction: direction) }
+        case "pane.close", "client.tab.close":
+            // A menu's Close in another window (Settings) closes that window.
+            if let key = NSApp.keyWindow, !isWorkspaceWindow(key) { key.performClose(nil); return }
+            if let id = selected { Task { await model.closeBlock(id) } }
+        case "client.close", "client.window.close":
+            (NSApp.keyWindow ?? shell?.window)?.performClose(nil)
+        case "pane.zoom":
+            if let id = selected { Task { await model.zoom(block: id) } }
+        case "pane.focus":
+            guard let direction = args?["direction"]?.stringValue.flatMap(KoreFocusDirection.init(rawValue:)),
+                  let window = focusWindow,
+                  let target = KoreFocusNavigation.neighbor(direction, in: window, wrap: args?["wrap"]?.boolValue ?? true)
+            else { return }
+            model.select(block: target)
+        case "pane.focus_next", "pane.focus_previous":
+            guard let window = focusWindow else { return }
+            let next = resolved.action == "pane.focus_next"
+                ? KoreFocusNavigation.nextPane(in: window, wrap: true)
+                : KoreFocusNavigation.previousPane(in: window, wrap: true)
+            if let next { model.select(block: next) }
+        case "pane.move":
+            guard let id = selected, let raw = args?["direction"]?.stringValue,
+                  let direction = KoreFocusDirection(rawValue: raw), let window = focusWindow,
+                  let target = KoreFocusNavigation.neighbor(direction, in: window, wrap: false) else { return }
+            Task { await model.moveBlock(id, beside: target, direction: raw) }
+        case "client.tab.new", "session.new":
+            Task { await model.createBlock() }
+        case "client.tab.next", "client.tab.previous":
+            let order = model.tabOrder
+            guard !order.isEmpty else { return }
+            let index = selected.flatMap(order.firstIndex(of:)) ?? 0
+            let step = resolved.action == "client.tab.next" ? 1 : order.count - 1
+            model.select(block: order[(index + step) % order.count])
+        case "client.tab.goto":
+            let order = model.tabOrder
+            guard let index = args?["index"]?.numberValue.map({ Int($0) }), !order.isEmpty else { return }
+            if index == -1 {
+                model.select(block: order[order.count - 1])
+            } else if (1...order.count).contains(index) {
+                model.select(block: order[index - 1])
+            }
+        case "session.refresh":
+            Task { await model.refresh() }
+        case "session.undo_close":
+            if let entry = model.undoCloseEntries.first { Task { await model.restoreUndoClose(entry) } }
+        case "client.sidebar.toggle":
+            shell?.toggleSidebar()
+        case "client.sidebar.activity.toggle":
+            shell?.showsActivity.toggle()
+        case "client.palette.toggle":
+            shell?.paletteVisible.toggle()
+        case "client.settings":
+            KoreSettingsWindowController.shared.show()
+        case "client.window.new":
+            openWindow?()
+        case "client.window.fullscreen.toggle":
+            (shell?.window ?? NSApp.keyWindow)?.toggleFullScreen(nil)
+        case "client.font.increase":
+            shell?.fontSizeOffset += 1
+        case "client.font.decrease":
+            shell?.fontSizeOffset -= 1
+        case "client.font.reset":
+            shell?.fontSizeOffset = 0
+        case "client.host.connect":
+            shell?.showConnection = true
+        case "client.host.disconnect":
+            model.disconnect()
+        case "client.scroll.top":
+            if let id = selected { model.scrollTerminal(blockID: id, lines: Int(Int32.max)) }
+        case "client.scroll.bottom":
+            if let id = selected { model.scrollTerminalToBottom(blockID: id) }
+        case "client.scroll.page_up":
+            if let id = selected { model.scrollTerminal(blockID: id, lines: pageRows(id)) }
+        case "client.scroll.page_down":
+            if let id = selected { model.scrollTerminal(blockID: id, lines: -pageRows(id)) }
+        case "client.scroll.lines":
+            // Rex counts down the screen; the terminal counts back in time.
+            if let id = selected, let count = args?["count"]?.numberValue {
+                model.scrollTerminal(blockID: id, lines: -Int(count))
+            }
+        case "pane.send_key":
+            if let id = selected, let key = args?["key"]?.stringValue,
+               let event = KoreMacKeyChord.keyEvent(forSpelling: key) {
+                model.sendTerminalKey(blockID: id, event)
+            }
+        case "pane.select_all":
+            if let id = selected { model.selectAllTerminal(blockID: id) }
+        case "pane.copy":
+            if let id = selected, let text = model.terminalSelectedText(blockID: id) {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+            }
+        case "pane.paste":
+            if let id = selected, let text = NSPasteboard.general.string(forType: .string) {
+                model.sendTerminalPaste(blockID: id, text)
+            }
+        case "client.version.copy":
+            let info = Bundle.main.infoDictionary
+            let short = info?["CFBundleShortVersionString"] as? String ?? "?"
+            let build = info?["CFBundleVersion"] as? String ?? "?"
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString("Kore \(short) (\(build))", forType: .string)
+        case "client.mode.enter", "client.mode.exit", "client.mode.exit_all", "client.key.forward":
+            break // The router keeps the mode state.
+        default:
+            if resolved.action.hasPrefix("client.setting.") {
+                let object = args?.objectValue?.mapValues(\.foundationValue) ?? [:]
+                _ = try? KoreSettingsWindowController.shared.store.perform(action: resolved.action, args: object)
+            }
+        }
+    }
+
+    // MARK: Helpers
+
+    /// The window with the client's focus, which leads the server's while
+    /// a focus change is on its way.
+    private var focusWindow: KoreWindowView? {
+        guard var window = model?.objectModel?.view.windows.first else { return nil }
+        if let selected = model?.selectedBlock { window.focusedBlockID = selected }
+        return window
+    }
+
+    /// `pane.split.auto` "splits the pane along its longer side".
+    private func longerSide(of id: String) -> String {
+        guard let viewport = model?.terminalPanes[id]?.viewport, viewport.rows > 0 else { return "right" }
+        // A cell is about twice as tall as it is wide.
+        return viewport.cols >= viewport.rows * 2 ? "right" : "down"
+    }
+
+    private func pageRows(_ id: String) -> Int {
+        max(1, (model?.terminalPanes[id]?.viewport.rows ?? 24) - 1)
+    }
+}
+
+extension KoreWorkbench.KoreJSONValue {
+    /// The value as JSONSerialization would decode it, for the Settings
+    /// store's untyped action arguments.
+    var foundationValue: Any {
+        switch self {
+        case .null: return NSNull()
+        case .bool(let b): return b
+        case .integer(let i): return i
+        case .number(let d): return d
+        case .string(let s): return s
+        case .array(let a): return a.map(\.foundationValue)
+        case .object(let o): return o.mapValues(\.foundationValue)
+        }
+    }
+}
+#endif

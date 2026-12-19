@@ -413,6 +413,30 @@ final class WorkspaceModel: ObservableObject {
 
     /// Starts a new shell. The v2.0 daemon has one layout per host, so
     /// this is how New Tab and New Session behave until v2.1 windows land.
+    /// v2.0 has one window per session, so each pane is a tab row in the
+    /// sidebar, in layout order.
+    func tabs(in session: String) -> [String] {
+        let ids = blocks.filter { $0.sessionID == session }.map(\.id)
+        guard let root = effectiveLayoutTree?.root else { return ids }
+        let ordered = Self.leaves(of: root).filter(ids.contains)
+        return ordered + ids.filter { !ordered.contains($0) }
+    }
+
+    /// Every tab in sidebar order, for `client.tab.next` and `.goto`.
+    var tabOrder: [String] { sessions.flatMap(tabs(in:)) }
+
+    /// `pane.move`: puts the block on the `direction` side of `target`.
+    func moveBlock(_ id: String, beside target: String, direction: String) async {
+        guard let resources else { return }
+        do {
+            let tree = try await resources.moveBlock(blockID: id, targetBlockID: target, dir: direction)
+            if tree.revision >= (terminalLayoutTree?.revision ?? 0) { terminalLayoutTree = tree }
+            await refresh()
+        } catch {
+            self.error = Self.message(error)
+        }
+    }
+
     func createBlock(cwd: String? = nil) async {
         guard let resources else { return }
         do {
