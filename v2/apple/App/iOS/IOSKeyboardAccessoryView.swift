@@ -1,6 +1,7 @@
 #if os(iOS)
 import UIKit
 import SwiftUI
+import Combine
 import KoreDesign
 import KoreTerminalCore
 
@@ -8,8 +9,8 @@ import KoreTerminalCore
 /// keyboard, built with official iOS 26 `UIGlassContainerEffect` and `UIGlassEffect`
 /// (with opaque fallback when Reduce Transparency is enabled).
 ///
-/// Keys: Esc, Tab, sticky Ctrl, Ctrl-C, ←, ↓, ↑, →, Paste, and Keyboard Dismiss.
-/// All keys route through `onKey` (`model.sendTerminalKey`) or `onText` (`model.sendTerminalText`).
+/// Keys: Esc, Tab, sticky Ctrl, Ctrl-C, ←, ↓, ↑, →, Paste (`UIPasteControl`), and Keyboard Dismiss.
+/// Sticky Ctrl state is owned solely by `IOSStickyModifierState.shared`.
 @MainActor
 final class IOSTerminalInputAccessoryView: UIInputView {
     var onKey: ((KoreKeyEvent) -> Void)?
@@ -17,20 +18,25 @@ final class IOSTerminalInputAccessoryView: UIInputView {
     var onPaste: (() -> Void)?
     var onDismissKeyboard: (() -> Void)?
     var onSwipeUpComposer: (() -> Void)?
-    var onCtrlToggle: ((Bool) -> Void)?
 
+    private weak var pasteTarget: (any UIPasteConfigurationSupporting)?
     private var ctrlButton: UIButton?
     private var ctrlGlassView: UIVisualEffectView?
-    private(set) var isCtrlLatched: Bool = false {
-        didSet { updateCtrlAppearance() }
-    }
+    private var stickyObserver: AnyCancellable?
 
-    init() {
+    init(pasteTarget: (any UIPasteConfigurationSupporting)? = nil) {
+        self.pasteTarget = pasteTarget
         super.init(frame: CGRect(x: 0, y: 0, width: 390, height: 48), inputViewStyle: .keyboard)
         allowsSelfSizing = true
         backgroundColor = .clear
         overrideUserInterfaceStyle = .dark
         buildLayout()
+        stickyObserver = IOSStickyModifierState.shared.$isCtrlLatched
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.updateCtrlAppearance()
+            }
+        updateCtrlAppearance()
     }
 
     @available(*, unavailable)
@@ -40,11 +46,6 @@ final class IOSTerminalInputAccessoryView: UIInputView {
 
     override var intrinsicContentSize: CGSize {
         CGSize(width: UIView.noIntrinsicMetric, height: 48)
-    }
-
-    func setCtrlLatched(_ latched: Bool) {
-        guard isCtrlLatched != latched else { return }
-        isCtrlLatched = latched
     }
 
     private func buildLayout() {
@@ -107,10 +108,10 @@ final class IOSTerminalInputAccessoryView: UIInputView {
         ])
 
         stack.addArrangedSubview(makeKeyPill(title: "Esc", minWidth: 44) { [weak self] in
-            self?.sendKey(KoreKeyEvent(key: .escape))
+            self?.sendKeyWithSticky(.escape)
         })
         stack.addArrangedSubview(makeKeyPill(title: "Tab", minWidth: 44) { [weak self] in
-            self?.sendKey(KoreKeyEvent(key: .tab))
+            self?.sendKeyWithSticky(.tab)
         })
 
         let (ctrlView, ctrlBtn, ctrlGlass) = makeCtrlPill()
@@ -119,26 +120,24 @@ final class IOSTerminalInputAccessoryView: UIInputView {
         stack.addArrangedSubview(ctrlView)
 
         stack.addArrangedSubview(makeKeyPill(title: "⌃C", minWidth: 44) { [weak self] in
-            self?.sendKey(KoreKeyEvent(key: .c, modifiers: .control, text: "c"))
+            self?.sendExplicitKey(KoreKeyEvent(key: .c, modifiers: .control, text: "c"))
         })
 
         // Arrows cluster: ← ↓ ↑ → (matches rex-ios-ui-spec §2.3)
         stack.addArrangedSubview(makeKeyPill(symbol: "arrow.left", label: "Left Arrow") { [weak self] in
-            self?.sendKey(KoreKeyEvent(key: .arrowLeft, modifiers: self?.activeModifiers ?? []))
+            self?.sendKeyWithSticky(.arrowLeft)
         })
         stack.addArrangedSubview(makeKeyPill(symbol: "arrow.down", label: "Down Arrow") { [weak self] in
-            self?.sendKey(KoreKeyEvent(key: .arrowDown, modifiers: self?.activeModifiers ?? []))
+            self?.sendKeyWithSticky(.arrowDown)
         })
         stack.addArrangedSubview(makeKeyPill(symbol: "arrow.up", label: "Up Arrow") { [weak self] in
-            self?.sendKey(KoreKeyEvent(key: .arrowUp, modifiers: self?.activeModifiers ?? []))
+            self?.sendKeyWithSticky(.arrowUp)
         })
         stack.addArrangedSubview(makeKeyPill(symbol: "arrow.right", label: "Right Arrow") { [weak self] in
-            self?.sendKey(KoreKeyEvent(key: .arrowRight, modifiers: self?.activeModifiers ?? []))
+            self?.sendKeyWithSticky(.arrowRight)
         })
 
-        stack.addArrangedSubview(makeKeyPill(symbol: "doc.on.clipboard", label: "Paste") { [weak self] in
-            self?.onPaste?()
-        })
+        stack.addArrangedSubview(makePastePill())
         stack.addArrangedSubview(makeKeyPill(symbol: "keyboard.chevron.compact.down", label: "Hide Keyboard") { [weak self] in
             self?.onDismissKeyboard?()
         })
@@ -149,16 +148,14 @@ final class IOSTerminalInputAccessoryView: UIInputView {
         containerEffectView.addGestureRecognizer(swipeUp)
     }
 
-    private var activeModifiers: KoreKeyModifiers {
-        isCtrlLatched ? .control : []
+    private func sendKeyWithSticky(_ key: KorePhysicalKey) {
+        let mods: KoreKeyModifiers = IOSStickyModifierState.shared.consumeCtrl() ? .control : []
+        onKey?(KoreKeyEvent(key: key, modifiers: mods))
     }
 
-    private func sendKey(_ event: KoreKeyEvent) {
+    private func sendExplicitKey(_ event: KoreKeyEvent) {
+        IOSStickyModifierState.shared.clear()
         onKey?(event)
-        if isCtrlLatched {
-            isCtrlLatched = false
-            onCtrlToggle?(false)
-        }
     }
 
     @objc private func handleSwipeUp() {
@@ -172,27 +169,44 @@ final class IOSTerminalInputAccessoryView: UIInputView {
         button.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
         button.tintColor = .white
         button.accessibilityLabel = "Control Modifier"
-        button.addAction(UIAction { [weak self] _ in
-            guard let self else { return }
-            self.isCtrlLatched.toggle()
-            self.onCtrlToggle?(self.isCtrlLatched)
+        button.addAction(UIAction { _ in
+            IOSStickyModifierState.shared.toggleCtrl()
         }, for: .touchUpInside)
-        let (wrapper, glassView) = wrapInGlassPill(button: button, minWidth: 46)
+        let (wrapper, glassView) = wrapInGlassPill(content: button, minWidth: 46, horizontalInset: 10)
         return (wrapper, button, glassView)
     }
 
+    private func makePastePill() -> UIView {
+        if let pasteTarget {
+            let config = UIPasteControl.Configuration()
+            config.displayMode = .iconOnly
+            config.cornerStyle = .capsule
+            config.baseBackgroundColor = .clear
+            config.baseForegroundColor = .white
+            let pasteControl = UIPasteControl(configuration: config)
+            pasteControl.translatesAutoresizingMaskIntoConstraints = false
+            pasteControl.target = pasteTarget
+            pasteControl.accessibilityLabel = "Paste"
+            return wrapInGlassPill(content: pasteControl, minWidth: 38, horizontalInset: 4).0
+        }
+        return makeKeyPill(symbol: "doc.on.clipboard", label: "Paste") { [weak self] in
+            self?.onPaste?()
+        }
+    }
+
     private func updateCtrlAppearance() {
+        let latched = IOSStickyModifierState.shared.isCtrlLatched
         if let ctrlGlassView {
             let effect = UIGlassEffect(style: .regular)
             effect.isInteractive = true
-            effect.tintColor = isCtrlLatched ? UIColor(red: 0, green: 0.40, blue: 1.0, alpha: 0.9) : nil
+            effect.tintColor = latched ? UIColor(red: 0, green: 0.40, blue: 1.0, alpha: 0.9) : nil
             ctrlGlassView.effect = effect
         } else if let button = ctrlButton {
-            button.superview?.backgroundColor = isCtrlLatched
+            button.superview?.backgroundColor = latched
                 ? UIColor(red: 0, green: 0.40, blue: 1.0, alpha: 1)
                 : UIColor(white: 0.20, alpha: 1)
         }
-        ctrlButton?.accessibilityTraits = isCtrlLatched ? [.button, .selected] : [.button]
+        ctrlButton?.accessibilityTraits = latched ? [.button, .selected] : [.button]
     }
 
     private func makeKeyPill(
@@ -215,10 +229,10 @@ final class IOSTerminalInputAccessoryView: UIInputView {
             button.accessibilityLabel = label ?? symbol
         }
         button.addAction(UIAction { _ in action() }, for: .touchUpInside)
-        return wrapInGlassPill(button: button, minWidth: minWidth).0
+        return wrapInGlassPill(content: button, minWidth: minWidth, horizontalInset: 10).0
     }
 
-    private func wrapInGlassPill(button: UIButton, minWidth: CGFloat) -> (UIView, UIVisualEffectView?) {
+    private func wrapInGlassPill(content: UIView, minWidth: CGFloat, horizontalInset: CGFloat) -> (UIView, UIVisualEffectView?) {
         let height: CGFloat = 34
         if !UIAccessibility.isReduceTransparencyEnabled {
             let glass = UIGlassEffect(style: .regular)
@@ -227,14 +241,14 @@ final class IOSTerminalInputAccessoryView: UIInputView {
             pill.translatesAutoresizingMaskIntoConstraints = false
             pill.layer.cornerRadius = height / 2
             pill.clipsToBounds = true
-            pill.contentView.addSubview(button)
+            pill.contentView.addSubview(content)
             NSLayoutConstraint.activate([
                 pill.heightAnchor.constraint(equalToConstant: height),
                 pill.widthAnchor.constraint(greaterThanOrEqualToConstant: minWidth),
-                button.leadingAnchor.constraint(equalTo: pill.contentView.leadingAnchor, constant: 10),
-                button.trailingAnchor.constraint(equalTo: pill.contentView.trailingAnchor, constant: -10),
-                button.topAnchor.constraint(equalTo: pill.contentView.topAnchor),
-                button.bottomAnchor.constraint(equalTo: pill.contentView.bottomAnchor),
+                content.leadingAnchor.constraint(equalTo: pill.contentView.leadingAnchor, constant: horizontalInset),
+                content.trailingAnchor.constraint(equalTo: pill.contentView.trailingAnchor, constant: -horizontalInset),
+                content.topAnchor.constraint(equalTo: pill.contentView.topAnchor),
+                content.bottomAnchor.constraint(equalTo: pill.contentView.bottomAnchor),
             ])
             return (pill, pill)
         } else {
@@ -244,135 +258,58 @@ final class IOSTerminalInputAccessoryView: UIInputView {
             pill.layer.cornerRadius = height / 2
             pill.layer.borderColor = UIColor.white.withAlphaComponent(0.14).cgColor
             pill.layer.borderWidth = 0.5
-            pill.addSubview(button)
+            pill.addSubview(content)
             NSLayoutConstraint.activate([
                 pill.heightAnchor.constraint(equalToConstant: height),
                 pill.widthAnchor.constraint(greaterThanOrEqualToConstant: minWidth),
-                button.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 10),
-                button.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -10),
-                button.topAnchor.constraint(equalTo: pill.topAnchor),
-                button.bottomAnchor.constraint(equalTo: pill.bottomAnchor),
+                content.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: horizontalInset),
+                content.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -horizontalInset),
+                content.topAnchor.constraint(equalTo: pill.topAnchor),
+                content.bottomAnchor.constraint(equalTo: pill.bottomAnchor),
             ])
             return (pill, nil)
         }
     }
 }
 
-/// SwiftUI Liquid Glass key accessory row & expandable composer bar for compact terminals
-/// (used when toggled from the bottom dock or when a hardware keyboard suppresses the software keyboard).
-struct IOSKeyboardKeyRowBar: View {
-    let onKey: (KoreKeyEvent) -> Void
-    let onSendText: (String) -> Void
-    let onDismiss: () -> Void
+/// Expandable multi-line composer bar that rides above the software keyboard on both iPhone and iPad.
+/// Submits via `sendTerminalPaste` (preserving bracketed paste and unsafe-paste confirmation)
+/// before sending Enter.
+struct IOSComposerBar: View {
+    let onSubmitPaste: (String) -> Void
+    let onClose: () -> Void
 
-    @State private var ctrlLatched = false
-    @State private var composerExpanded = false
     @State private var composerText = ""
-    @Namespace private var rowNS
+    @FocusState private var isFocused: Bool
 
     var body: some View {
-        VStack(spacing: 8) {
-            if composerExpanded {
-                composerBar
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-
-            KoreGlassContainer(spacing: 6) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        keyPill("Esc", id: "esc") {
-                            send(KoreKeyEvent(key: .escape))
-                        }
-                        keyPill("Tab", id: "tab") {
-                            send(KoreKeyEvent(key: .tab))
-                        }
-
-                        Button {
-                            withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
-                                ctrlLatched.toggle()
-                            }
-                        } label: {
-                            Text("Ctrl")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 10)
-                                .frame(minWidth: 38, minHeight: 34)
-                                .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .koreGlassSurface(
-                            ctrlLatched ? .tinted(Color(koreHex: KorePalette.ctaFill), interactive: true) : .interactive(),
-                            in: .capsule
-                        )
-                        .koreGlassID("ctrl", in: rowNS)
-                        .accessibilityLabel("Control Modifier")
-
-                        keyPill("⌃C", id: "ctrl-c") {
-                            send(KoreKeyEvent(key: .c, modifiers: .control, text: "c"))
-                        }
-
-                        // Arrow keys: ← ↓ ↑ → (spec §2.3)
-                        symbolPill("arrow.left", id: "left", label: "Left Arrow") {
-                            send(KoreKeyEvent(key: .arrowLeft, modifiers: ctrlLatched ? .control : []))
-                        }
-                        symbolPill("arrow.down", id: "down", label: "Down Arrow") {
-                            send(KoreKeyEvent(key: .arrowDown, modifiers: ctrlLatched ? .control : []))
-                        }
-                        symbolPill("arrow.up", id: "up", label: "Up Arrow") {
-                            send(KoreKeyEvent(key: .arrowUp, modifiers: ctrlLatched ? .control : []))
-                        }
-                        symbolPill("arrow.right", id: "right", label: "Right Arrow") {
-                            send(KoreKeyEvent(key: .arrowRight, modifiers: ctrlLatched ? .control : []))
-                        }
-
-                        symbolPill(
-                            composerExpanded ? "chevron.down" : "text.bubble",
-                            id: "composer",
-                            label: composerExpanded ? "Hide Composer" : "Open Composer"
-                        ) {
-                            withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
-                                composerExpanded.toggle()
-                            }
-                        }
-
-                        symbolPill("keyboard.chevron.compact.down", id: "dismiss", label: "Close Key Row") {
-                            onDismiss()
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                }
-            }
-            .gesture(
-                DragGesture(minimumDistance: 16)
-                    .onEnded { value in
-                        if value.translation.height < -24 {
-                            withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
-                                composerExpanded = true
-                            }
-                        } else if value.translation.height > 24 && composerExpanded {
-                            withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
-                                composerExpanded = false
-                            }
-                        }
-                    }
-            )
-        }
-        .padding(.bottom, 10)
-    }
-
-    private var composerBar: some View {
         HStack(alignment: .bottom, spacing: 8) {
+            Button {
+                isFocused = false
+                onClose()
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(0.75))
+                    .frame(width: 28, height: 34)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.leading, 8)
+            .padding(.bottom, 2)
+            .accessibilityLabel("Close Composer")
+
             TextField("Message or command…", text: $composerText, axis: .vertical)
-                .lineLimit(1...4)
+                .focused($isFocused)
+                .lineLimit(1...5)
                 .font(.system(size: 15))
                 .foregroundStyle(.white)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .padding(.vertical, 8)
-                .padding(.leading, 14)
 
             Button {
-                submitComposer()
+                submit()
             } label: {
                 Image(systemName: "arrow.up.circle.fill")
                     .font(.system(size: 26))
@@ -385,21 +322,122 @@ struct IOSKeyboardKeyRowBar: View {
         }
         .koreGlassSurface(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+        .environment(\.colorScheme, .dark)
+        .onAppear {
+            DispatchQueue.main.async {
+                isFocused = true
+            }
+        }
     }
 
-    private func submitComposer() {
+    private func submit() {
         let payload = composerText
         guard !payload.isEmpty else { return }
-        onSendText(payload)
-        onKey(KoreKeyEvent(key: .enter))
         composerText = ""
+        onSubmitPaste(payload)
+    }
+}
+
+/// SwiftUI Liquid Glass key accessory row for compact terminals
+/// (used when toggled from the bottom dock or when a hardware keyboard suppresses the software keyboard).
+/// Shares `IOSStickyModifierState.shared` with the UIKit accessory and terminal input view.
+struct IOSKeyboardKeyRowBar: View {
+    @ObservedObject private var sticky = IOSStickyModifierState.shared
+    @Binding var composerExpanded: Bool
+    let onKey: (KoreKeyEvent) -> Void
+    let onDismiss: () -> Void
+
+    @Namespace private var rowNS
+
+    var body: some View {
+        KoreGlassContainer(spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    keyPill("Esc", id: "esc") {
+                        sendWithSticky(.escape)
+                    }
+                    keyPill("Tab", id: "tab") {
+                        sendWithSticky(.tab)
+                    }
+
+                    Button {
+                        withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                            sticky.toggleCtrl()
+                        }
+                    } label: {
+                        Text("Ctrl")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .frame(minWidth: 38, minHeight: 34)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .koreGlassSurface(
+                        sticky.isCtrlLatched ? .tinted(Color(koreHex: KorePalette.ctaFill), interactive: true) : .interactive(),
+                        in: .capsule
+                    )
+                    .koreGlassID("ctrl", in: rowNS)
+                    .accessibilityLabel("Control Modifier")
+
+                    keyPill("⌃C", id: "ctrl-c") {
+                        sticky.clear()
+                        onKey(KoreKeyEvent(key: .c, modifiers: .control, text: "c"))
+                    }
+
+                    // Arrow keys: ← ↓ ↑ → (spec §2.3)
+                    symbolPill("arrow.left", id: "left", label: "Left Arrow") {
+                        sendWithSticky(.arrowLeft)
+                    }
+                    symbolPill("arrow.down", id: "down", label: "Down Arrow") {
+                        sendWithSticky(.arrowDown)
+                    }
+                    symbolPill("arrow.up", id: "up", label: "Up Arrow") {
+                        sendWithSticky(.arrowUp)
+                    }
+                    symbolPill("arrow.right", id: "right", label: "Right Arrow") {
+                        sendWithSticky(.arrowRight)
+                    }
+
+                    symbolPill(
+                        composerExpanded ? "chevron.down" : "text.bubble",
+                        id: "composer",
+                        label: composerExpanded ? "Hide Composer" : "Open Composer"
+                    ) {
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                            composerExpanded.toggle()
+                        }
+                    }
+
+                    symbolPill("keyboard.chevron.compact.down", id: "dismiss", label: "Close Key Row") {
+                        onDismiss()
+                    }
+                }
+                .padding(.horizontal, 12)
+            }
+        }
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 16)
+                .onEnded { value in
+                    guard abs(value.translation.height) > abs(value.translation.width) else { return }
+                    if value.translation.height < -24 {
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                            composerExpanded = true
+                        }
+                    } else if value.translation.height > 24 && composerExpanded {
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                            composerExpanded = false
+                        }
+                    }
+                }
+        )
+        .padding(.bottom, 10)
     }
 
-    private func send(_ event: KoreKeyEvent) {
-        onKey(event)
-        if ctrlLatched {
-            ctrlLatched = false
-        }
+    private func sendWithSticky(_ key: KorePhysicalKey) {
+        let mods: KoreKeyModifiers = sticky.consumeCtrl() ? .control : []
+        onKey(KoreKeyEvent(key: key, modifiers: mods))
     }
 
     private func keyPill(_ title: String, id: String, action: @escaping () -> Void) -> some View {
@@ -432,6 +470,7 @@ struct IOSKeyboardKeyRowBar: View {
 }
 
 /// Notification posted when the user swipes up on the UIKit input accessory row to open the composer.
+/// The notification's `object` is the originating `UIWindowScene` (when available).
 extension Notification.Name {
     static let koreIOSOpenComposer = Notification.Name("koreIOSOpenComposer")
 }

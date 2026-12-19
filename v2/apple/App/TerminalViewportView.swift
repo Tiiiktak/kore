@@ -697,13 +697,15 @@ struct TerminalInputBridge: UIViewRepresentable {
         uiView.blockID = blockID
         uiView.keyboard = keyboard
         uiView.pointer = pointer
-        let deactivated = !isActive && uiView.isActive
+        let wasActive = uiView.isActive
         uiView.isActive = isActive
-        // The keyboard comes up on an explicit tap on the terminal only;
-        // selecting a pane some other way does not raise it, and later view
-        // updates never bring back a keyboard the user dismissed.
-        if deactivated, uiView.isFirstResponder {
-            DispatchQueue.main.async { uiView.resignFirstResponder() }
+        // Hand off first responder cleanly to the newly active pane whenever the
+        // outgoing pane held focus or a hardware keyboard is attached; otherwise
+        // keep the tap-to-raise software keyboard behavior.
+        if wasActive && !isActive, uiView.isFirstResponder {
+            IOSTerminalFocusCoordinator.shared.noteDeactivatedFirstResponder(uiView)
+        } else if !wasActive && isActive {
+            IOSTerminalFocusCoordinator.shared.noteActivated(uiView)
         }
     }
 }
@@ -728,13 +730,23 @@ final class TerminalTextRange: UITextRange {
 /// committed text is sent as is (never as a paste), and hardware keys go
 /// through `pressesBegan`/`pressesEnded` and the key encoder.
 final class TerminalInputUIView: UIView, UITextInput {
-    /// Changing it drops an unfinished composition (pane reuse).
+    /// Changing it drops an unfinished composition (pane reuse) and clears sticky Ctrl.
     var blockID = "" {
-        didSet { if blockID != oldValue { endComposition() } }
+        didSet {
+            if blockID != oldValue {
+                endComposition()
+                IOSStickyModifierState.shared.clear()
+            }
+        }
     }
     var keyboard: TerminalKeyboardConfig?
     var isActive = false {
-        didSet { if !isActive, oldValue { endComposition() } }
+        didSet {
+            if !isActive, oldValue {
+                endComposition()
+                IOSStickyModifierState.shared.clear()
+            }
+        }
     }
     /// Setting a config installs the touch gestures (tap to focus, pan to
     /// scroll, long-press drag to select, edit menu to copy).
@@ -742,14 +754,14 @@ final class TerminalInputUIView: UIView, UITextInput {
         didSet { if pointer != nil, editMenu == nil { installGestures() } }
     }
     private var editMenu: UIEditMenuInteraction?
+    private var scrollPan: UIPanGestureRecognizer?
+    private lazy var scrollPanDelegate = ScrollPanDelegate(view: self)
     private var scrollRemainder: CGFloat = 0
     private var lastPanY: CGFloat = 0
     /// Presses the encoder handled, so their releases go to it too.
     private var encodedPresses: [ObjectIdentifier: KoreKeyEvent] = [:]
-    /// Sticky Ctrl latch controlled by the Liquid Glass keyboard accessory row.
-    private var isCtrlLatched = false
     private lazy var glassAccessoryView: IOSTerminalInputAccessoryView = {
-        let bar = IOSTerminalInputAccessoryView()
+        let bar = IOSTerminalInputAccessoryView(pasteTarget: self)
         bar.onKey = { [weak self] event in
             guard let self, self.isActive else { return }
             self.keyboard?.onKey(event)
@@ -762,18 +774,37 @@ final class TerminalInputUIView: UIView, UITextInput {
             self?.paste(nil)
         }
         bar.onDismissKeyboard = { [weak self] in
-            self?.resignFirstResponder()
+            _ = self?.resignFirstResponder()
         }
-        bar.onSwipeUpComposer = {
-            NotificationCenter.default.post(name: .koreIOSOpenComposer, object: nil)
-        }
-        bar.onCtrlToggle = { [weak self] latched in
-            self?.isCtrlLatched = latched
+        bar.onSwipeUpComposer = { [weak self] in
+            NotificationCenter.default.post(name: .koreIOSOpenComposer, object: self?.window?.windowScene)
         }
         return bar
     }()
     override var inputAccessoryView: UIView? { glassAccessoryView }
     override var canBecomeFirstResponder: Bool { true }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        pasteConfiguration = UIPasteConfiguration(forAccepting: String.self)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            IOSTerminalFocusCoordinator.shared.register(self)
+            if isActive {
+                IOSTerminalFocusCoordinator.shared.noteActivated(self)
+            }
+        } else {
+            IOSTerminalFocusCoordinator.shared.unregister(self)
+        }
+    }
 
     private(set) lazy var composer = KoreTextInputComposer { [weak self] output in
         self?.deliver(output)
@@ -801,6 +832,8 @@ final class TerminalInputUIView: UIView, UITextInput {
         addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(handleTap(_:))))
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
         pan.maximumNumberOfTouches = 1
+        pan.delegate = scrollPanDelegate
+        scrollPan = pan
         addGestureRecognizer(pan)
         let press = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
         press.minimumPressDuration = 0.35
@@ -870,19 +903,41 @@ final class TerminalInputUIView: UIView, UITextInput {
         keyboard?.onPaste(text)
     }
 
-    override func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
-        // Leave horizontal swipes to an enclosing paged TabView (swipe between panes)
-        // and vertical drags to an enclosing scroll view when the pane has no scrollback.
-        if let pan = gesture as? UIPanGestureRecognizer {
-            let velocity = pan.velocity(in: self)
-            if abs(velocity.x) > abs(velocity.y) { return false }
-            if pointer?.acceptsWheel() == false { return false }
+    override func paste(itemProviders: [NSItemProvider]) {
+        guard isActive else { return }
+        for provider in itemProviders where provider.canLoadObject(ofClass: String.self) {
+            _ = provider.loadObject(ofClass: String.self) { [weak self] object, _ in
+                guard let text = object, !text.isEmpty else { return }
+                DispatchQueue.main.async {
+                    guard let self, self.isActive else { return }
+                    self.keyboard?.onPaste(text)
+                }
+            }
+            return
         }
-        return super.gestureRecognizerShouldBegin(gesture)
+    }
+
+    /// Limits the horizontal-pan / no-scrollback veto strictly to this view's own `scrollPan`
+    /// recognizer so enclosing paging scroll views (`TabView(.page)`) are never blocked.
+    private final class ScrollPanDelegate: NSObject, UIGestureRecognizerDelegate {
+        weak var view: TerminalInputUIView?
+        init(view: TerminalInputUIView) { self.view = view }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let view, gestureRecognizer === view.scrollPan,
+                  let pan = gestureRecognizer as? UIPanGestureRecognizer else {
+                return true
+            }
+            let velocity = pan.velocity(in: view)
+            if abs(velocity.x) > abs(velocity.y) { return false }
+            if view.pointer?.acceptsWheel() == false { return false }
+            return true
+        }
     }
 
     override func resignFirstResponder() -> Bool {
         endComposition()
+        IOSStickyModifierState.shared.clear()
         return super.resignFirstResponder()
     }
 
@@ -919,13 +974,16 @@ final class TerminalInputUIView: UIView, UITextInput {
         guard isActive, let keyboard else { super.pressesBegan(presses, with: event); return }
         var passOn = Set<UIPress>()
         for press in presses {
-            if let key = press.key, IOSWorkspaceActions.shared.handleHardwareKey(key) {
+            if !composer.hasMarkedText, let key = press.key,
+               IOSWorkspaceActions.shared.handleHardwareKey(key, in: window?.windowScene) {
+                IOSStickyModifierState.shared.clear()
                 continue
             }
             guard let key = press.key, case let .encode(keyEvent) = route(key, action: .press) else {
                 passOn.insert(press)
                 continue
             }
+            IOSStickyModifierState.shared.clear()
             encodedPresses[ObjectIdentifier(press)] = keyEvent
             keyboard.onKey(keyEvent)
         }
@@ -990,23 +1048,26 @@ final class TerminalInputUIView: UIView, UITextInput {
                 }
             }
         }
-        // Sticky Ctrl from the software keyboard accessory row turns the next
-        // single ASCII character into a Ctrl-modified KoreKeyEvent.
-        if !wasMarked, isCtrlLatched, text.count == 1, let ch = text.lowercased().first,
-           let physical = Self.physicalKey(forASCIICharacter: ch) {
-            isCtrlLatched = false
-            glassAccessoryView.setCtrlLatched(false)
-            keyboard?.onKey(KoreKeyEvent(key: physical, modifiers: .control, text: String(ch)))
-            return
-        }
+        // Consume sticky Ctrl unconditionally on any non-composing insert so it
+        // never leaks onto a subsequent keystroke.
+        let hadStickyCtrl = !wasMarked ? IOSStickyModifierState.shared.consumeCtrl() : false
+        let stickyMods: KoreKeyModifiers = hadStickyCtrl ? .control : []
+
         // Return and Tab from the software keyboard are keys, so kitty
-        // modes and the encoder see them.
+        // modes and the encoder see them (with sticky Ctrl applied if latched).
         if !wasMarked, text == "\n" || text == "\r" {
-            keyboard?.onKey(KoreKeyEvent(key: .enter))
+            keyboard?.onKey(KoreKeyEvent(key: .enter, modifiers: stickyMods))
             return
         }
         if !wasMarked, text == "\t" {
-            keyboard?.onKey(KoreKeyEvent(key: .tab))
+            keyboard?.onKey(KoreKeyEvent(key: .tab, modifiers: stickyMods))
+            return
+        }
+        // Sticky Ctrl from the software keyboard accessory row turns the next
+        // single ASCII character into a Ctrl-modified KoreKeyEvent.
+        if hadStickyCtrl, text.count == 1, let ch = text.lowercased().first,
+           let physical = Self.physicalKey(forASCIICharacter: ch) {
+            keyboard?.onKey(KoreKeyEvent(key: physical, modifiers: .control, text: String(ch)))
             return
         }
         composer.insertText(text)
@@ -1025,7 +1086,8 @@ final class TerminalInputUIView: UIView, UITextInput {
         guard isActive else { return }
         // An input method edits its own marked text through setMarkedText.
         if composer.hasMarkedText { return }
-        keyboard?.onKey(KoreKeyEvent(key: .backspace))
+        let mods: KoreKeyModifiers = IOSStickyModifierState.shared.consumeCtrl() ? .control : []
+        keyboard?.onKey(KoreKeyEvent(key: .backspace, modifiers: mods))
     }
 
     // MARK: UITextInput
