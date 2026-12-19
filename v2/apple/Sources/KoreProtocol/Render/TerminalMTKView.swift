@@ -59,8 +59,18 @@ public final class KoreTerminalMTKView: MTKView {
         didSet { if contentInset != oldValue { reportLayout(); requestDraw() } }
     }
 
+    /// Called with the new layout after font, scale, inset or size change.
+    ///
+    /// Delivery is deferred to the main queue, never made from inside a
+    /// property setter or layout pass, so a SwiftUI host can update state
+    /// from it without mutating state during a view update. Changes made in
+    /// one run-loop turn coalesce into one call with the latest layout, and
+    /// a layout equal to the last delivered one is not reported again.
     public var onLayoutChange: ((KoreTerminalLayout) -> Void)?
+    /// The current layout, updated synchronously.
     public private(set) var layout: KoreTerminalLayout?
+    private var deliveredLayout: KoreTerminalLayout?
+    private var layoutDeliveryPending = false
 
     private var blinkTimer: Timer?
 
@@ -110,7 +120,16 @@ public final class KoreTerminalMTKView: MTKView {
         let next = KoreTerminalLayout(metrics: metrics, cols: size.cols, rows: size.rows)
         guard next != layout else { return }
         layout = next
-        onLayoutChange?(next)
+        guard !layoutDeliveryPending else { return }
+        layoutDeliveryPending = true
+        DispatchQueue.main.async { [weak self] in self?.deliverLayout() }
+    }
+
+    private func deliverLayout() {
+        layoutDeliveryPending = false
+        guard let layout, layout != deliveredLayout else { return }
+        deliveredLayout = layout
+        onLayoutChange?(layout)
     }
 
     private func requestDraw() {

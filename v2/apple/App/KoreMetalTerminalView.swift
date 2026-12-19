@@ -5,7 +5,9 @@ import KoreProtocol
 ///
 /// The caller owns the grid. `onLayoutChange` reports cell metrics and how
 /// many columns/rows fit the current view size, which is what a VT engine
-/// needs to send a resize to the PTY.
+/// needs to send a resize to the PTY. It runs asynchronously on the main
+/// queue (see `KoreTerminalMTKView.onLayoutChange`), so it may set `@State`
+/// even though `apply(to:)` runs inside `updateNSView`/`updateUIView`.
 struct KoreMetalTerminalView {
     var grid: KoreTerminalGrid
     var selection: KoreGridSelection? = nil

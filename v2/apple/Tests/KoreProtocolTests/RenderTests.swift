@@ -868,3 +868,39 @@ final class MetalRendererTests: XCTestCase {
     }
 }
 #endif
+
+#if canImport(MetalKit) && canImport(AppKit) && canImport(CoreText)
+import AppKit
+import MetalKit
+
+final class TerminalMTKViewTests: XCTestCase {
+    private func makeView() throws -> KoreTerminalMTKView {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("no Metal device") }
+        return try XCTUnwrap(KoreTerminalMTKView(fontSize: 13))
+    }
+
+    func testLayoutChangesAreDeliveredAsynchronouslyAndCoalesced() throws {
+        let view = try makeView()
+        var delivered: [KoreTerminalLayout] = []
+        view.onLayoutChange = { delivered.append($0) }
+
+        view.setFrameSize(NSSize(width: 300, height: 200))
+        view.setFrameSize(NSSize(width: 500, height: 320))
+        XCTAssertTrue(delivered.isEmpty, "never called from inside a setter or layout pass")
+        let latest = try XCTUnwrap(view.layout)
+
+        let drained = expectation(description: "main queue drained")
+        DispatchQueue.main.async { drained.fulfill() }
+        wait(for: [drained], timeout: 2)
+        XCTAssertEqual(delivered, [latest], "one call with the latest layout")
+
+        // Back and forth within one turn ends where it started: no call.
+        view.setFrameSize(NSSize(width: 300, height: 200))
+        view.setFrameSize(NSSize(width: 500, height: 320))
+        let drainedAgain = expectation(description: "main queue drained again")
+        DispatchQueue.main.async { drainedAgain.fulfill() }
+        wait(for: [drainedAgain], timeout: 2)
+        XCTAssertEqual(delivered.count, 1, "an unchanged layout is not reported again")
+    }
+}
+#endif
