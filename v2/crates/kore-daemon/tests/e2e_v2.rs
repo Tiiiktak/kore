@@ -126,10 +126,16 @@ async fn e2e_ws_v2_koresnp1_lazy_scrollback_delta_and_broadcast() {
     assert!(raw_len < 16_384, "viewport snapshot too big: {raw_len}");
     assert!(ttff < Duration::from_millis(250), "TTFF too high: {ttff:?}");
     assert!(vp.scrollback_lines >= 1500);
+    assert!(vp.scrollback_epoch >= 1);
     assert!(vp.viewport_ansi.contains("BURST_DONE_1800"));
 
-    // Lazy scrollback pagination (0x07 -> 0x06)
-    let req = serde_json::to_vec(&ScrollbackRequest { before_line: None, count: 100 }).unwrap();
+    // Lazy scrollback pagination (0x07 -> 0x06) with monotonic base_line & epoch
+    let req = serde_json::to_vec(&ScrollbackRequest {
+        before_line: None,
+        count: 100,
+        epoch: Some(vp.scrollback_epoch),
+    })
+    .unwrap();
     sink.send(WsMsg::Binary(pack_frame(FTYPE_TERM_SCROLLBACK_REQ, 7, 0, &req).to_vec())).await.unwrap();
     let chunk = loop {
         if let WsMsg::Binary(raw) = tokio::time::timeout(Duration::from_secs(3), stream.next()).await.unwrap().unwrap().unwrap() {
@@ -140,6 +146,26 @@ async fn e2e_ws_v2_koresnp1_lazy_scrollback_delta_and_broadcast() {
     };
     assert_eq!(chunk.lines.len(), 100);
     assert!(chunk.total_lines >= 1500);
+    assert_eq!(chunk.epoch, vp.scrollback_epoch);
+    assert_eq!(chunk.base_line, vp.scrollback_base_line);
+
+    // Stale epoch request returns empty lines with the current epoch so clients invalidate cache.
+    let stale_req = serde_json::to_vec(&ScrollbackRequest {
+        before_line: None,
+        count: 50,
+        epoch: Some(vp.scrollback_epoch + 99),
+    })
+    .unwrap();
+    sink.send(WsMsg::Binary(pack_frame(FTYPE_TERM_SCROLLBACK_REQ, 7, 0, &stale_req).to_vec())).await.unwrap();
+    let stale_chunk = loop {
+        if let WsMsg::Binary(raw) = tokio::time::timeout(Duration::from_secs(3), stream.next()).await.unwrap().unwrap().unwrap() {
+            if let Some((FTYPE_TERM_SCROLLBACK, 7, _, pl)) = unpack_frame(&raw) {
+                break serde_json::from_slice::<ScrollbackChunk>(pl).unwrap();
+            }
+        }
+    };
+    assert_eq!(stale_chunk.epoch, vp.scrollback_epoch);
+    assert!(stale_chunk.lines.is_empty());
 
     // Pause -> write -> Resume(since_seq) => zero-wipe TERM_RESUME_ACK + delta
     sink.send(WsMsg::Text(json!({ "t": "term_pause", "id": "tab-bench" }).to_string())).await.unwrap();
@@ -626,6 +652,8 @@ async fn e2e_layout_tree_restores_and_tracks_wake_and_terminal_exit() {
             mode_bits: 0,
             seq: 0,
             scrollback_lines: 0,
+            scrollback_base_line: 0,
+            scrollback_epoch: 1,
             title: String::new(),
             cwd: "/tmp".into(),
             viewport_ansi: String::new(),

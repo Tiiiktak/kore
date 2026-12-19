@@ -12,7 +12,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use bytes::Bytes;
 use kore_proto::model::PaneSize;
-use kore_proto::wire::{ResizeLeaseAction, ScrollbackChunk, ScrollbackRequest};
+use kore_proto::wire::{ResizeLeaseAction, ScrollbackRequest};
 use kore_proto::APP_VERSION;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -26,7 +26,7 @@ use crate::ws::outbox::{OutboxTier, PriorityOutbox, WsFrame};
 use crate::ws::pump::{emit_attach_payload, spawn_broadcast_pusher, spawn_local_pump};
 use crate::ws::remote_bridge::RemoteBridge;
 use crate::ws::{
-    pack_frame, tier_for_sub, unpack_frame, BroadcastEvent, FTYPE_PING_PONG, FTYPE_TERM_INPUT,
+    pack_frame, unpack_frame, BroadcastEvent, FTYPE_PING_PONG, FTYPE_TERM_INPUT,
     FTYPE_TERM_RESIZE, FTYPE_TERM_SCROLLBACK, FTYPE_TERM_SCROLLBACK_REQ,
 };
 
@@ -457,12 +457,14 @@ impl SessionCtx {
     async fn remove_sub(&mut self, id: &str) {
         if let Some(mut old) = self.subs_by_id.remove(id) {
             old.shutdown().await;
+            self.outbox.clear_sub(old.sub_id);
             if self.num_to_id.get(&old.sub_id).map(String::as_str) == Some(id) {
                 self.num_to_id.remove(&old.sub_id);
             }
             if self.focused.load(Ordering::Relaxed) == old.sub_id {
                 let next_focus = self.num_to_id.keys().copied().next().unwrap_or(0);
                 self.focused.store(next_focus, Ordering::Relaxed);
+                self.outbox.set_focused_sub(next_focus);
             }
             if let SubBackend::Local { block_id, .. } = old.backend {
                 let _ = self.st.pty.own_block(&block_id, &self.bound_client_id, ResizeLeaseAction::Disown, None);
@@ -573,10 +575,9 @@ impl SessionCtx {
             }
             (FTYPE_TERM_SCROLLBACK_REQ, SubBackend::Local { block_id, .. }) => {
                 let req: ScrollbackRequest = serde_json::from_slice(payload)
-                    .unwrap_or(ScrollbackRequest { before_line: None, count: 200 });
+                    .unwrap_or(ScrollbackRequest { before_line: None, count: 200, epoch: None });
                 let count = req.count.clamp(1, 2000);
-                if let Ok((start, total, lines)) = self.st.pty.scrollback_slice(block_id, req.before_line, count) {
-                    let chunk = ScrollbackChunk { start_line: start, total_lines: total, lines };
+                if let Ok(chunk) = self.st.pty.scrollback_slice(block_id, req.before_line, count, req.epoch) {
                     if let Ok(pl) = serde_json::to_vec(&chunk) {
                         self.outbox.send_binary(OutboxTier::Bulk, pack_frame(FTYPE_TERM_SCROLLBACK, sub_id, 0, &pl));
                     }
@@ -717,6 +718,7 @@ impl SessionCtx {
                 if let Some(id) = self.resolve_sub_key(&v) {
                     if let Some(e) = self.subs_by_id.get(&id) {
                         self.focused.store(e.sub_id, Ordering::Relaxed);
+                        self.outbox.set_focused_sub(e.sub_id);
                     }
                 }
             }
@@ -823,10 +825,11 @@ impl SessionCtx {
             };
             if self.focused.load(Ordering::Relaxed) == 0 {
                 self.focused.store(sub_id, Ordering::Relaxed);
+                self.outbox.set_focused_sub(sub_id);
             }
             let bridge = RemoteBridge::spawn(
                 peer.ws_v2_url(), self.bound_client_id.clone(), id.clone(), sub_id, node_ip, name, since_seq, want_sb,
-                Arc::clone(&self.focused), self.outbox.clone(),
+                self.outbox.clone(),
             );
             self.num_to_id.insert(sub_id, id.clone());
             self.subs_by_id.insert(id, SubEntry { sub_id, backend: SubBackend::Remote(bridge) });
@@ -846,17 +849,16 @@ impl SessionCtx {
         };
         if self.focused.load(Ordering::Relaxed) == 0 {
             self.focused.store(sub_id, Ordering::Relaxed);
+            self.outbox.set_focused_sub(sub_id);
         }
 
-        let tier = tier_for_sub(&self.focused, sub_id);
-        self.outbox.send_json(tier, &json!({ "t": "geom", "id": id, "cols": attach.block.size.cols, "rows": attach.block.size.rows }));
-        let init_seq = emit_attach_payload(&self.st, &block_id, sub_id, tier, want_sb, &attach, &self.outbox);
+        let init_seq = emit_attach_payload(&self.st, Some(&id), &block_id, sub_id, want_sb, &attach, &self.outbox);
 
         let paused = Arc::new(AtomicBool::new(false));
         let last_sent_seq = Arc::new(AtomicU64::new(init_seq));
         let task = spawn_local_pump(
             &self.st, id.clone(), sub_id, block_id.clone(), attach.rx,
-            Arc::clone(&paused), Arc::clone(&last_sent_seq), Arc::clone(&self.focused), self.outbox.clone(),
+            Arc::clone(&paused), Arc::clone(&last_sent_seq), self.outbox.clone(),
         );
         self.num_to_id.insert(sub_id, id.clone());
         self.subs_by_id.insert(id, SubEntry { sub_id, backend: SubBackend::Local { block_id, paused, last_sent_seq, task } });
@@ -876,12 +878,11 @@ impl SessionCtx {
                 paused.store(false, Ordering::Relaxed);
                 let eff_since = if explicit_since > 0 { explicit_since } else { last_sent_seq.load(Ordering::Relaxed) };
                 let Ok(att) = self.st.pty.attach(block_id, eff_since) else { return };
-                let tier = tier_for_sub(&self.focused, sub_id);
-                let new_seq = emit_attach_payload(&self.st, block_id, sub_id, tier, false, &att, &self.outbox);
+                let new_seq = emit_attach_payload(&self.st, None, block_id, sub_id, false, &att, &self.outbox);
                 last_sent_seq.store(new_seq, Ordering::Relaxed);
                 *task = spawn_local_pump(
                     &self.st, id.to_string(), sub_id, block_id.clone(), att.rx,
-                    Arc::clone(paused), Arc::clone(last_sent_seq), Arc::clone(&self.focused), self.outbox.clone(),
+                    Arc::clone(paused), Arc::clone(last_sent_seq), self.outbox.clone(),
                 );
             }
         }
