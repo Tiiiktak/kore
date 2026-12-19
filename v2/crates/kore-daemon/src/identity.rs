@@ -204,7 +204,27 @@ fn publish_private_file_atomic_new(path: &Path, content: &[u8]) -> std::io::Resu
             }
             Ok(())
         }
-        Err(e) if e.kind() == ErrorKind::Unsupported => write_private_file_new(path, content),
+        Err(e) if e.kind() == ErrorKind::Unsupported => {
+            // Take the same advisory lock used by `recover_empty_uuid_file` so
+            // a non-atomic fallback writer can never be overwritten mid-write (L4).
+            let lock_path = parent.join(format!(
+                ".{}.lock",
+                path.file_name().and_then(|n| n.to_str()).unwrap_or("id")
+            ));
+            let mut lock_opts = OpenOptions::new();
+            lock_opts.read(true).write(true).create(true);
+            #[cfg(unix)]
+            lock_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            let _guard = lock_opts.open(&lock_path)?;
+            #[cfg(unix)]
+            {
+                let rc = unsafe { libc::flock(_guard.as_raw_fd(), libc::LOCK_EX) };
+                if rc != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            write_private_file_new(path, content)
+        }
         Err(e) => Err(e),
     }
 }

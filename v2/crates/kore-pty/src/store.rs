@@ -6,6 +6,7 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use kore_proto::model::PaneSize;
@@ -44,6 +45,7 @@ pub struct StoredBlockMeta {
 
 pub struct VtStore {
     dir: PathBuf,
+    rekeys_lock: Arc<Mutex<()>>,
 }
 
 impl VtStore {
@@ -51,7 +53,10 @@ impl VtStore {
         kore_proto::fs_sec::ensure_private_dir(runtime_dir)?;
         let dir = runtime_dir.join("vt");
         kore_proto::fs_sec::ensure_private_dir(&dir)?;
-        Ok(Self { dir })
+        Ok(Self {
+            dir,
+            rekeys_lock: Arc::new(Mutex::new(())),
+        })
     }
 
     fn key_for(id: &str) -> String {
@@ -74,44 +79,59 @@ impl VtStore {
     /// Load persistent `old_block_id -> new_block_id` re-key aliases (used when
     /// a running pre-v2.1 shim without `C2S_SET_META`, or a shim rejecting
     /// `SET_META`, could not update its internal ID in place).
-    pub fn load_rekey_aliases(&self) -> BTreeMap<String, String> {
-        let p = self.rekeys_path();
-        if !p.exists() {
-            return BTreeMap::new();
-        }
-        if kore_proto::fs_sec::verify_private_file(&p).is_err() {
-            return BTreeMap::new();
-        }
-        fs::read(&p)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<BTreeMap<String, String>>(&b).ok())
-            .unwrap_or_default()
+    ///
+    /// Fails closed (returning `Err`) if `rekeys.json` exists with non-private
+    /// permissions, wrong owner, or corrupt JSON so boot aborts cleanly instead
+    /// of silently splitting live shims from their re-keyed store entries (N3).
+    pub fn load_rekey_aliases(&self) -> Result<BTreeMap<String, String>> {
+        let _guard = self.rekeys_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.load_rekey_aliases_locked()
     }
 
-    /// Persist `old_id -> new_id` atomically (`0600`), collapsing any transitive
-    /// chain (`a -> old_id` becomes `a -> new_id`).
+    fn load_rekey_aliases_locked(&self) -> Result<BTreeMap<String, String>> {
+        let p = self.rekeys_path();
+        if !p.exists() {
+            return Ok(BTreeMap::new());
+        }
+        kore_proto::fs_sec::verify_private_file(&p)
+            .with_context(|| format!("verify rekey aliases {}", p.display()))?;
+        let bytes = fs::read(&p).with_context(|| format!("read rekey aliases {}", p.display()))?;
+        serde_json::from_slice::<BTreeMap<String, String>>(&bytes)
+            .with_context(|| format!("parse rekey aliases {}", p.display()))
+    }
+
+    /// Persist `old_id -> new_id` atomically (`0600`), collapsing transitive
+    /// chains in BOTH directions (`a -> old_id` and `new_id -> c` become `-> c`).
     pub fn record_rekey_alias(&self, old_id: &str, new_id: &str) -> Result<()> {
         if old_id == new_id {
             return Ok(());
         }
-        let mut map = self.load_rekey_aliases();
+        let _guard = self.rekeys_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.load_rekey_aliases_locked()?;
+        let final_new = map
+            .get(new_id)
+            .cloned()
+            .unwrap_or_else(|| new_id.to_string());
         for v in map.values_mut() {
             if v == old_id {
-                *v = new_id.to_string();
+                *v = final_new.clone();
             }
         }
-        map.insert(old_id.to_string(), new_id.to_string());
+        map.insert(old_id.to_string(), final_new);
         let bytes = serde_json::to_vec_pretty(&map)?;
         Self::write_atomic_0600(&self.rekeys_path(), &bytes)
     }
 
     /// Remove any alias entries targeting or sourced from `id` when `id` is removed.
     pub fn remove_rekey_aliases_for(&self, id: &str) {
+        let _guard = self.rekeys_lock.lock().unwrap_or_else(|e| e.into_inner());
         let p = self.rekeys_path();
         if !p.exists() {
             return;
         }
-        let mut map = self.load_rekey_aliases();
+        let Ok(mut map) = self.load_rekey_aliases_locked() else {
+            return;
+        };
         let before = map.len();
         map.retain(|k, v| k != id && v != id);
         if map.len() != before {

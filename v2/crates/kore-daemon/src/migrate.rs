@@ -127,24 +127,63 @@ pub async fn migrate_from_v2_0(
     })
 }
 
+/// Return the newest existing `layout_tree.json.v2_0*` backup path alongside
+/// `layout_tree_path` (preferring the highest `.v2_0.<n>`, then `.v2_0`).
+pub fn latest_legacy_layout_backup(layout_tree_path: &Path) -> Option<PathBuf> {
+    let parent = layout_tree_path.parent()?;
+    let prefix = format!("{LEGACY_LAYOUT_TREE_BACKUP}.");
+    let mut best_num: Option<(u64, PathBuf)> = None;
+    if let Ok(rd) = fs::read_dir(parent) {
+        for ent in rd.flatten() {
+            let fname = ent.file_name();
+            let Some(name) = fname.to_str() else {
+                continue;
+            };
+            if let Some(rest) = name.strip_prefix(&prefix) {
+                if let Ok(n) = rest.parse::<u64>() {
+                    if best_num.as_ref().is_none_or(|(cur, _)| n > *cur) {
+                        best_num = Some((n, ent.path()));
+                    }
+                }
+            }
+        }
+    }
+    if let Some((_, p)) = best_num {
+        return Some(p);
+    }
+    let base = layout_tree_path.with_file_name(LEGACY_LAYOUT_TREE_BACKUP);
+    base.exists().then_some(base)
+}
+
 /// Rename `<runtime_dir>/state/layout_tree.json` → `layout_tree.json.v2_0`
 /// after `object_model.json` has been durably written (leaving `layouts.json`
 /// untouched). Never overwrites an existing `.v2_0` rollback copy — subsequent
-/// migrations archive to `.v2_0.1`, `.v2_0.2`, etc.
+/// migrations append strictly monotonically to `.v2_0.<max+1>` so numbering
+/// stays time-ordered even when earlier backups are deleted (L7).
 pub fn backup_legacy_layout_tree(layout_tree_path: &Path) -> Result<()> {
     if !layout_tree_path.exists() {
         return Ok(());
     }
     let mut backup_path = layout_tree_path.with_file_name(LEGACY_LAYOUT_TREE_BACKUP);
     if backup_path.exists() {
-        for n in 1u64.. {
-            let cand =
-                layout_tree_path.with_file_name(format!("{LEGACY_LAYOUT_TREE_BACKUP}.{n}"));
-            if !cand.exists() {
-                backup_path = cand;
-                break;
+        let prefix = format!("{LEGACY_LAYOUT_TREE_BACKUP}.");
+        let mut max_n = 0u64;
+        if let Some(parent) = layout_tree_path.parent() {
+            if let Ok(rd) = fs::read_dir(parent) {
+                for ent in rd.flatten() {
+                    let fname = ent.file_name();
+                    if let Some(rest) = fname.to_str().and_then(|s| s.strip_prefix(&prefix)) {
+                        if let Ok(n) = rest.parse::<u64>() {
+                            max_n = max_n.max(n);
+                        }
+                    }
+                }
             }
         }
+        backup_path = layout_tree_path.with_file_name(format!(
+            "{LEGACY_LAYOUT_TREE_BACKUP}.{}",
+            max_n.saturating_add(1)
+        ));
     }
     fs::rename(layout_tree_path, &backup_path).with_context(|| {
         format!(

@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::sync::Arc;
 
+use anyhow::Result;
 use kore_proto::model::{BlockInfo, BlockStatus, PaneSize};
 use kore_proto::snapshot::ViewportSnapshot;
 use kore_proto::terminal_event::ProgramStatusState;
@@ -23,14 +24,16 @@ use crate::types::{
 };
 
 impl PtyManager {
-    pub(crate) async fn recover_on_startup(self: &Arc<Self>) {
+    pub(crate) async fn recover_on_startup(self: &Arc<Self>) -> Result<()> {
+        // Verify and load rekey aliases BEFORE touching any shim socket so a
+        // corrupt or wrong-mode `rekeys.json` aborts boot cleanly (N3).
+        let rekey_aliases = self.store.load_rekey_aliases()?;
         let mut checkpoints: HashMap<String, (StoredBlockMeta, Option<ViewportSnapshot>)> =
             HashMap::new();
         for (meta, snap) in self.store.load_all() {
             checkpoints.insert(meta.id.clone(), (meta, snap));
         }
 
-        let rekey_aliases = self.store.load_rekey_aliases();
         let mut live_ids = HashSet::new();
         let sock_dir = self.runtime_dir.join("s");
         if let Ok(entries) = fs::read_dir(&sock_dir) {
@@ -145,6 +148,13 @@ impl PtyManager {
                     Ok((bin, _)) if !bin.child_alive => {
                         let _ = fs::remove_file(&sp);
                     }
+                    Ok((bin, None)) => {
+                        warn!(
+                            sock = %sp.display(),
+                            pid = bin.child_pid,
+                            "live shim reported empty/unparseable metadata; leaving socket untouched"
+                        );
+                    }
                     Ok(_) => {}
                     Err(e) => {
                         let msg = e.to_string();
@@ -229,6 +239,7 @@ impl PtyManager {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(id, blk);
         }
+        Ok(())
     }
 
     pub(crate) fn build_checkpoint(blk: &ManagedBlock) -> (StoredBlockMeta, ViewportSnapshot) {

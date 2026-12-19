@@ -284,6 +284,7 @@ impl PtyManager {
                         }
                         // Cleanly exited blocks must not resurrect as Dormant on the next daemon boot.
                         mgr.store.remove(&block_id);
+                        mgr.store.remove_rekey_aliases_for(&block_id);
                         break;
                     }
                     Ok(Some(ShimFrame::ReplayDone { .. })) => {

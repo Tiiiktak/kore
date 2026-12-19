@@ -193,31 +193,69 @@ pub(crate) fn apply_shim_canonical_echo(vp: &mut ViewportSnapshot, shim_mode_bit
     }
 }
 
+/// Bound a JSON-serialized string value so `serde_json::to_string(prefix).len()`
+/// (including quotes and JSON escapes like `\"` or `\u001b`) never exceeds
+/// `max_json_bytes`, cutting strictly on a UTF-8 char boundary (L5).
+pub(crate) fn bound_meta_str(s: &str, max_json_bytes: usize) -> String {
+    if serde_json::to_string(s)
+        .map(|j| j.len() <= max_json_bytes)
+        .unwrap_or(false)
+    {
+        return s.to_string();
+    }
+    // Binary search on char-boundary byte offsets in `0..=s.len()`.
+    let mut lo = 0usize;
+    let mut hi = s.len().min(max_json_bytes);
+    while hi > 0 && !s.is_char_boundary(hi) {
+        hi -= 1;
+    }
+    while lo < hi {
+        let mid_raw = lo + (hi - lo + 1) / 2;
+        let mut mid = mid_raw;
+        while mid > lo && !s.is_char_boundary(mid) {
+            mid -= 1;
+        }
+        if mid == lo {
+            // Try stepping forward to the next char boundary <= hi.
+            let mut next = mid_raw;
+            while next <= hi && !s.is_char_boundary(next) {
+                next += 1;
+            }
+            if next > hi {
+                break;
+            }
+            mid = next;
+        }
+        let fits = serde_json::to_string(&s[..mid])
+            .map(|j| j.len() <= max_json_bytes)
+            .unwrap_or(false);
+        if fits {
+            lo = mid;
+        } else {
+            hi = mid.saturating_sub(1);
+            while hi > lo && !s.is_char_boundary(hi) {
+                hi -= 1;
+            }
+        }
+    }
+    s[..lo].to_string()
+}
+
 pub(crate) fn bound_meta_command(cmd: &[String]) -> Vec<String> {
     let mut out = Vec::new();
-    let mut bytes = 0usize;
+    let mut json_bytes = 2usize; // `[]`
     for arg in cmd {
-        if bytes + arg.len() > 1500 {
+        let encoded_len = serde_json::to_string(arg)
+            .map(|j| j.len())
+            .unwrap_or(usize::MAX);
+        let sep = usize::from(!out.is_empty());
+        if json_bytes.saturating_add(sep).saturating_add(encoded_len) > 1500 {
             break;
         }
-        bytes += arg.len() + 3;
+        json_bytes += sep + encoded_len;
         out.push(arg.clone());
     }
     out
-}
-
-/// Truncate a string to at most `max_bytes` along a UTF-8 char boundary so
-/// serialized `ShimStoredMeta` JSON always fits well inside the shim's 4095-byte
-/// `meta_json` buffer even after JSON escaping and block-ID re-keying.
-pub(crate) fn bound_meta_str(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_string();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_string()
 }
 
 pub(crate) fn bound_meta_cwd(cwd: &str) -> String {
@@ -226,4 +264,27 @@ pub(crate) fn bound_meta_cwd(cwd: &str) -> String {
 
 pub(crate) fn bound_meta_name(name: &str) -> String {
     bound_meta_str(name, 256)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bound_meta_respects_json_escaped_size_on_quotes_and_controls() {
+        let quotes = "\"".repeat(1500);
+        let bounded_q = bound_meta_cwd(&quotes);
+        let json_q = serde_json::to_string(&bounded_q).unwrap();
+        assert!(json_q.len() <= 1500, "escaped quotes exceeded 1500: {}", json_q.len());
+
+        let ctrls = "\x1b".repeat(800);
+        let bounded_c = bound_meta_cwd(&ctrls);
+        let json_c = serde_json::to_string(&bounded_c).unwrap();
+        assert!(json_c.len() <= 1500, "escaped controls exceeded 1500: {}", json_c.len());
+
+        let cmd: Vec<String> = (0..10).map(|_| "\"".repeat(300)).collect();
+        let bounded_cmd = bound_meta_command(&cmd);
+        let json_cmd = serde_json::to_string(&bounded_cmd).unwrap();
+        assert!(json_cmd.len() <= 1500, "escaped command exceeded 1500: {}", json_cmd.len());
+    }
 }

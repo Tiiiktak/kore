@@ -270,7 +270,7 @@ async fn api_create_block(
         .await
     {
         Ok(blk) => {
-            if let Err(e) = st.model_register_local_block(&blk) {
+            if let Err(e) = st.model_register_local_block_async(blk.clone()).await {
                 let _ = st.pty.kill_block(&blk.id);
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -465,9 +465,18 @@ async fn api_promote_block(
         Ok(b) => b,
         Err(e) => return e,
     };
+    let was_ephemeral = st
+        .pty
+        .get_block(&bid)
+        .map(|b| b.ephemeral)
+        .unwrap_or(true);
     match st.pty.set_ephemeral(&bid, false) {
         Ok(blk) => {
-            if let Err(e) = st.model_register_local_block(&blk) {
+            if let Err(e) = st.model_register_local_block_async(blk.clone()).await {
+                // Roll back the PTY ephemeral flag & checkpoint on store write failure (N4).
+                if was_ephemeral {
+                    let _ = st.pty.set_ephemeral(&bid, true);
+                }
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(json!({ "ok": false, "error": format!("persist object_model: {e}") })),

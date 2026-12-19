@@ -728,10 +728,11 @@ async fn e2e_m1_http_api_blocks_survive_restart_and_get_real_kore_session() {
     }
     assert!(saw_ks, "shell did not receive real KORE_SESSION={default_sid}");
 
-    // M4: v2.0 `state/layout_tree.json` must NOT be recreated once v2.1 is active.
+    // N1: v2.0 `state/layout_tree.json` stays persisted while the v2.0 layout API
+    // remains active (original `.v2_0` rollback backups are never overwritten).
     assert!(
-        !legacy_layout_tree_path(&rt).exists(),
-        "state/layout_tree.json must not be written when model_store is active"
+        legacy_layout_tree_path(&rt).exists(),
+        "state/layout_tree.json must keep persisting while v2.0 layout API reads it (N1)"
     );
 
     // Verify object_model.json on disk already has b1 and b2, and NOT b3.
@@ -1133,5 +1134,356 @@ fn e2e_m1_identity_race_and_empty_file_recovery() {
     let recovered = NodeIdentity::load_or_init(&root.join("rtx"), Some(&cfg2), "x".into())
         .expect("empty host_id file should recover cleanly");
     assert!(Uuid::parse_str(&recovered.host_id.0).is_ok());
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Regression for M1 r2 N1: after v2.0 -> v2.1 upgrade, `GET /api/v2/layout/tree`
+/// preserves the migrated v2.0 split layout and revision, AND subsequent layout
+/// edits survive restarts while `.v2_0` rollback backup remains untouched.
+#[tokio::test]
+async fn e2e_m1_r2_layout_tree_preserved_across_upgrade_and_restart() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let root = tmp_root("r2-n1-layout");
+    let mut guard = common::TestRuntimeGuard::new(root.clone());
+    let cfg = root.join("cfg");
+    let rt = root.join("rt");
+
+    let pre = PtyManager::boot("box".into(), rt.clone()).await.unwrap();
+    guard.track(pre.clone());
+    let a = pre
+        .create_block(CreateBlockOpts {
+            block_id: Some("block:1111aaaa".into()),
+            command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let b = pre
+        .create_block(CreateBlockOpts {
+            block_id: Some("block:2222bbbb".into()),
+            command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    pre.flush_checkpoints();
+    drop(pre);
+
+    // Seed v2.0 `state/layout_tree.json` with rev=42, col split 0.30, focused on `b`.
+    let tree_path = legacy_layout_tree_path(&rt);
+    fs::create_dir_all(tree_path.parent().unwrap()).unwrap();
+    let seeded = json!({
+        "revision": 42,
+        "focused_block": b.id,
+        "zoomed_block": null,
+        "root": {
+            "type": "split",
+            "id": "s1",
+            "dir": "col",
+            "ratio": 0.30,
+            "a": { "type": "leaf", "block_id": a.id },
+            "b": { "type": "leaf", "block_id": b.id }
+        }
+    });
+    fs::write(&tree_path, serde_json::to_vec(&seeded).unwrap()).unwrap();
+
+    // Boot 1 (upgrade): `boot_v2_1` renames `state/layout_tree.json` -> `.v2_0`.
+    let b1 = boot_v2_1(&rt, Some(&cfg), "box".into(), &BTreeMap::new(), false, &[])
+        .await
+        .unwrap();
+    guard.track(b1.pty.clone());
+    let st1 = DaemonState::new(
+        "box".into(),
+        "box".into(),
+        "box".into(),
+        "127.0.0.1".into(),
+        0,
+        "tok".into(),
+        None,
+        None,
+        b1.pty.clone(),
+        &rt,
+    )
+    .with_v2_1(b1.identity.clone(), b1.model_store.clone());
+    let app1 = build_router(st1.clone());
+    let resp = app1
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v2/layout/tree")
+                .header("authorization", "Bearer tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body_bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    let v1: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(v1["tree"]["revision"].as_u64(), Some(42));
+    assert_eq!(v1["tree"]["root"]["dir"].as_str(), Some("col"));
+    assert_eq!(v1["tree"]["focused_block"].as_str(), Some(b.id.as_str()));
+
+    // Mutate focus to `a` via API (rev 42 -> 43), then restart daemon!
+    let resp_f = app1
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v2/layout/focus")
+                .header("authorization", "Bearer tok")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&json!({ "target": a.id })).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_f.status(), StatusCode::OK);
+    drop(st1);
+    drop(b1);
+
+    // Boot 2 (restart): edits MUST survive, and `.v2_0` rollback copy MUST remain untouched!
+    let b2 = boot_v2_1(&rt, Some(&cfg), "box".into(), &BTreeMap::new(), false, &[])
+        .await
+        .unwrap();
+    guard.track(b2.pty.clone());
+    let st2 = DaemonState::new(
+        "box".into(),
+        "box".into(),
+        "box".into(),
+        "127.0.0.1".into(),
+        0,
+        "tok".into(),
+        None,
+        None,
+        b2.pty.clone(),
+        &rt,
+    )
+    .with_v2_1(b2.identity.clone(), b2.model_store.clone());
+    let app2 = build_router(st2);
+    let resp2 = app2
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v2/layout/tree")
+                .header("authorization", "Bearer tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body2 = axum::body::to_bytes(resp2.into_body(), 1 << 20).await.unwrap();
+    let v2: serde_json::Value = serde_json::from_slice(&body2).unwrap();
+    assert_eq!(v2["tree"]["revision"].as_u64(), Some(43));
+    assert_eq!(v2["tree"]["focused_block"].as_str(), Some(a.id.as_str()));
+    let bak: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(tree_path.with_file_name(LEGACY_LAYOUT_TREE_BACKUP)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bak["revision"].as_u64(), Some(42));
+    assert_eq!(bak["focused_block"].as_str(), Some(b.id.as_str()));
+    let _ = b2.pty.reap_block(&a.id).await;
+    let _ = b2.pty.reap_block(&b.id).await;
+}
+
+/// Regression for M1 r2 N2 (ephemeral blocks survive restart) + N3 (corrupt or
+/// wrong-mode `rekeys.json` fails boot closed) + N4 (failed promote rolls back).
+#[tokio::test]
+async fn e2e_m1_r2_ephemeral_survives_restart_and_rekeys_fail_closed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tmp_root("r2-n2n3");
+    let mut guard = common::TestRuntimeGuard::new(root.clone());
+    let cfg = root.join("cfg");
+    let rt = root.join("rt");
+
+    let b1 = boot_v2_1(&rt, Some(&cfg), "box".into(), &BTreeMap::new(), false, &[])
+        .await
+        .unwrap();
+    guard.track(b1.pty.clone());
+    let st1 = DaemonState::new(
+        "box".into(),
+        "box".into(),
+        "box".into(),
+        "127.0.0.1".into(),
+        0,
+        "tok".into(),
+        None,
+        None,
+        b1.pty.clone(),
+        &rt,
+    )
+    .with_v2_1(b1.identity.clone(), b1.model_store.clone());
+
+    // N2: create ephemeral block (like `kore run --wait`) and register it in store.
+    let (bid, sid) = st1.mint_local_block_ids();
+    let blk = st1
+        .pty
+        .create_block(CreateBlockOpts {
+            block_id: bid,
+            home_node_id: Some(b1.identity.node_id.0.clone()),
+            session_id: sid,
+            name: Some("ephem-job".into()),
+            command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()]),
+            ephemeral: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    st1.model_register_local_block_async(blk.clone()).await.unwrap();
+    // N4: if `object_model.json` persist fails during `promote` (even as root,
+    // replacing the target path with a directory makes rename fail with EISDIR),
+    // the PTY block MUST roll back to `ephemeral=true` so state matches the 500.
+    {
+        use tower::ServiceExt;
+        let om = object_model_path(&rt);
+        let om_saved = rt.join("object_model.json.n4bak");
+        fs::rename(&om, &om_saved).unwrap();
+        fs::create_dir(&om).unwrap();
+        let app_n4 = build_router(st1.clone());
+        let resp = app_n4
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/blocks/promote")
+                    .header("authorization", "Bearer tok")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::to_vec(&json!({ "name": blk.id })).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        fs::remove_dir(&om).unwrap();
+        fs::rename(&om_saved, &om).unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            st1.pty.get_block(&blk.id).unwrap().ephemeral,
+            "failed promote must roll back ephemeral=true (N4)"
+        );
+    }
+    drop(st1);
+    drop(b1);
+
+    // Reboot: ephemeral block MUST survive (`reap=[]`, status Running).
+    let b2 = boot_v2_1(&rt, Some(&cfg), "box".into(), &BTreeMap::new(), false, &[])
+        .await
+        .unwrap();
+    guard.track(b2.pty.clone());
+    assert!(b2.plan.reap().is_empty(), "ephemeral block must not be reaped: {:?}", b2.plan.reap());
+    assert!(b2.pty.get_block(&blk.id).is_some(), "ephemeral block lost across restart");
+    drop(b2);
+
+    // N3a: corrupt `vt/rekeys.json` MUST fail boot cleanly!
+    let rekeys = rt.join("vt").join("rekeys.json");
+    write_private_file_new(&rekeys, b"{not valid json").unwrap();
+    assert!(
+        boot_v2_1(&rt, Some(&cfg), "box".into(), &BTreeMap::new(), false, &[])
+            .await
+            .is_err(),
+        "corrupt rekeys.json must fail boot"
+    );
+
+    // N3b: wrong-mode (0644) `vt/rekeys.json` MUST fail boot cleanly!
+    fs::write(&rekeys, b"{}").unwrap();
+    fs::set_permissions(&rekeys, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        boot_v2_1(&rt, Some(&cfg), "box".into(), &BTreeMap::new(), false, &[])
+            .await
+            .is_err(),
+        "0644 rekeys.json must fail boot"
+    );
+
+    // Cleanup valid state and reap block.
+    fs::remove_file(&rekeys).unwrap();
+    let b3 = boot_v2_1(&rt, Some(&cfg), "box".into(), &BTreeMap::new(), false, &[])
+        .await
+        .unwrap();
+    guard.track(b3.pty.clone());
+    let _ = b3.pty.reap_block(&blk.id).await;
+}
+
+/// Regression for M1 r2 L2 (concurrent alias removal), L3 (reverse-order chain
+/// collapse), L6 (non-canonical UUID normalization), and L7 (monotonic `.v2_0.<n>`).
+#[tokio::test]
+async fn e2e_m1_r2_rekeys_concurrency_uuid_norm_and_monotonic_backups() {
+    use kore_pty::store::VtStore;
+
+    let root = tmp_root("r2-lows");
+    let rt = root.join("rt");
+    let store = VtStore::open(&rt).unwrap();
+
+    // L3: reverse-order chain collapse (`B->C` then `A->B` => `A->C`).
+    store.record_rekey_alias("block:b", "block:c").unwrap();
+    store.record_rekey_alias("block:a", "block:b").unwrap();
+    let m = store.load_rekey_aliases().unwrap();
+    assert_eq!(m.get("block:a").map(String::as_str), Some("block:c"));
+    assert_eq!(m.get("block:b").map(String::as_str), Some("block:c"));
+    store.remove_rekey_aliases_for("block:c");
+    assert!(store.load_rekey_aliases().unwrap().is_empty());
+
+    // L2: 64 concurrent removals must lose zero updates.
+    for i in 0..64usize {
+        store
+            .record_rekey_alias(&format!("old-{i}"), &format!("new-{i}"))
+            .unwrap();
+    }
+    let store_arc = std::sync::Arc::new(store);
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(64));
+    let hs: Vec<_> = (0..64usize)
+        .map(|i| {
+            let s = store_arc.clone();
+            let b = barrier.clone();
+            std::thread::spawn(move || {
+                b.wait();
+                s.remove_rekey_aliases_for(&format!("new-{i}"));
+            })
+        })
+        .collect();
+    for h in hs {
+        h.join().unwrap();
+    }
+    assert!(
+        store_arc.load_rekey_aliases().unwrap().is_empty(),
+        "concurrent remove_rekey_aliases_for lost updates"
+    );
+
+    // L6: simple (no hyphens) and braced forms of own node_id are rejected by offline reap.
+    let cfg = root.join("cfg");
+    let ident = NodeIdentity::load_or_init(&rt, Some(&cfg), "n".into()).unwrap();
+    let own_uuid = Uuid::parse_str(&ident.node_id.0).unwrap();
+    for form in [
+        own_uuid.simple().to_string(),
+        own_uuid.braced().to_string(),
+        own_uuid.urn().to_string(),
+        own_uuid.hyphenated().to_string().to_uppercase(),
+    ] {
+        assert!(
+            reap_foreign_home_offline(&rt, &NodeId::from(form.as_str()))
+                .await
+                .is_err(),
+            "non-canonical own node_id form {form} must be rejected"
+        );
+    }
+
+    // L7: monotonic `.v2_0.<max+1>` even after deleting `.v2_0.1`.
+    let lt = legacy_layout_tree_path(&rt);
+    fs::create_dir_all(lt.parent().unwrap()).unwrap();
+    for tag in ["RUN0", "RUN1", "RUN2", "RUN3"] {
+        fs::write(&lt, tag).unwrap();
+        kore_daemon::migrate::backup_legacy_layout_tree(&lt).unwrap();
+    }
+    fs::remove_file(lt.with_file_name("layout_tree.json.v2_0.1")).unwrap();
+    fs::write(&lt, "RUN4").unwrap();
+    kore_daemon::migrate::backup_legacy_layout_tree(&lt).unwrap();
+    assert!(!lt.with_file_name("layout_tree.json.v2_0.1").exists());
+    assert_eq!(
+        fs::read_to_string(lt.with_file_name("layout_tree.json.v2_0.4")).unwrap(),
+        "RUN4"
+    );
     let _ = fs::remove_dir_all(&root);
 }

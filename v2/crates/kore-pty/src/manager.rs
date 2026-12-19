@@ -164,7 +164,7 @@ impl PtyManager {
             blocks: Arc::new(Mutex::new(HashMap::new())),
             global_tx,
         });
-        mgr.recover_on_startup().await;
+        mgr.recover_on_startup().await?;
         Ok(mgr)
     }
 
@@ -928,10 +928,11 @@ impl PtyManager {
         home: &NodeId,
         protected: &BTreeSet<String>,
     ) -> Result<(usize, usize)> {
-        let target = home.0.trim();
-        if Uuid::parse_str(target).is_err() {
-            bail!("bad_request: invalid home_node_id UUID: {target:?}");
-        }
+        let raw = home.0.trim();
+        let target = Uuid::parse_str(raw)
+            .map_err(|_| anyhow!("bad_request: invalid home_node_id UUID: {raw:?}"))?
+            .hyphenated()
+            .to_string();
         if target.eq_ignore_ascii_case(&self.host_id) {
             bail!("bad_request: refusing to reap this daemon's own node_id ({target})");
         }
@@ -943,7 +944,11 @@ impl PtyManager {
                 if protected.contains(&blk.info.id) {
                     continue;
                 }
-                if blk.home_node_id.as_deref() == Some(target) {
+                if blk
+                    .home_node_id
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(&target))
+                {
                     match blk.info.status {
                         BlockStatus::Running => live.push(blk.info.id.clone()),
                         BlockStatus::Dormant => cps.push(blk.info.id.clone()),
@@ -970,12 +975,13 @@ impl PtyManager {
         home: &NodeId,
         protected: &BTreeSet<String>,
     ) -> Result<(usize, usize)> {
-        let target = home.0.trim();
-        if Uuid::parse_str(target).is_err() {
-            bail!("bad_request: invalid home_node_id UUID: {target:?}");
-        }
+        let raw = home.0.trim();
+        let target = Uuid::parse_str(raw)
+            .map_err(|_| anyhow!("bad_request: invalid home_node_id UUID: {raw:?}"))?
+            .hyphenated()
+            .to_string();
         let store = VtStore::open(runtime_dir)?;
-        let rekey_aliases = store.load_rekey_aliases();
+        let rekey_aliases = store.load_rekey_aliases()?;
         let mut reaped_ptys = 0usize;
         let mut reaped_ids = std::collections::HashSet::new();
         let sock_dir = runtime_dir.join("s");
@@ -993,7 +999,12 @@ impl PtyManager {
                     if protected.contains(&effective_id) {
                         continue;
                     }
-                    if bin.child_alive && meta.home_node_id.as_deref() == Some(target) {
+                    if bin.child_alive
+                        && meta
+                            .home_node_id
+                            .as_deref()
+                            .is_some_and(|h| h.eq_ignore_ascii_case(&target))
+                    {
                         let _ = hangup_shim_socket(&sp).await;
                         store.remove_rekey_aliases_for(&effective_id);
                         reaped_ids.insert(effective_id);
@@ -1007,7 +1018,12 @@ impl PtyManager {
             if protected.contains(&meta.id) {
                 continue;
             }
-            if meta.home_node_id.as_deref() == Some(target) || reaped_ids.contains(&meta.id) {
+            if meta
+                .home_node_id
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case(&target))
+                || reaped_ids.contains(&meta.id)
+            {
                 store.remove(&meta.id);
                 store.remove_rekey_aliases_for(&meta.id);
                 if !reaped_ids.contains(&meta.id) {

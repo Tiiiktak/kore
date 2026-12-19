@@ -162,10 +162,11 @@ pub async fn reap_foreign_home_offline(
     runtime_dir: &Path,
     home: &NodeId,
 ) -> Result<(usize, usize)> {
-    let target = home.0.trim();
-    if uuid::Uuid::parse_str(target).is_err() {
-        bail!("bad_request: invalid home_node_id UUID: {target:?}");
-    }
+    let raw = home.0.trim();
+    let target = uuid::Uuid::parse_str(raw)
+        .map_err(|_| anyhow::anyhow!("bad_request: invalid home_node_id UUID: {raw:?}"))?
+        .hyphenated()
+        .to_string();
     kore_proto::fs_sec::ensure_private_dir(runtime_dir)?;
     let lock_path = runtime_dir.join("daemon.lock");
     let _lock = kore_proto::fs_sec::acquire_exclusive_lock(&lock_path)
@@ -173,7 +174,7 @@ pub async fn reap_foreign_home_offline(
     let node_id_path = runtime_dir.join("node_id");
     if node_id_path.exists() {
         if let Ok(own) = std::fs::read_to_string(&node_id_path) {
-            if own.trim().eq_ignore_ascii_case(target) {
+            if own.trim().eq_ignore_ascii_case(&target) {
                 bail!("bad_request: refusing to reap this daemon's own node_id ({target})");
             }
         }
@@ -185,5 +186,6 @@ pub async fn reap_foreign_home_offline(
             protected.insert(b.block_id.0);
         }
     }
-    PtyManager::reap_foreign_home_offline(runtime_dir, home, &protected).await
+    let canonical = NodeId::from(target.as_str());
+    PtyManager::reap_foreign_home_offline(runtime_dir, &canonical, &protected).await
 }

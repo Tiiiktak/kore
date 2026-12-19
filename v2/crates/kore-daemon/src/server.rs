@@ -303,10 +303,26 @@ impl DaemonState {
         let relay = Arc::new(Mutex::new(RelayController::new(relay_url, relay_token)));
         let (roster_tx, _) = broadcast::channel(64);
         let (broadcast_tx, _) = broadcast::channel(128);
-        let layout_tree = Arc::new(Mutex::new(
-            crate::share_store::read_json::<LayoutTree>(&store.layout_tree_path())
-                .unwrap_or_default(),
-        ));
+        let lt_path = store.layout_tree_path();
+        let (initial_tree, seeded_from_backup) =
+            if let Some(tree) = crate::share_store::read_json::<LayoutTree>(&lt_path) {
+                (tree, false)
+            } else if let Some(bak) = crate::migrate::latest_legacy_layout_backup(&lt_path) {
+                // First boot after v2.0 -> v2.1 migration: `boot_v2_1` archived
+                // `state/layout_tree.json` to `.v2_0`. Seed the in-memory v2.0
+                // layout API from the backup so Web / `kore layout` preserve the
+                // user's split layout and revisions across the upgrade (N1).
+                match crate::share_store::read_json::<LayoutTree>(&bak) {
+                    Some(tree) => (tree, true),
+                    None => (LayoutTree::default(), false),
+                }
+            } else {
+                (LayoutTree::default(), false)
+            };
+        if seeded_from_backup && initial_tree.root.is_some() {
+            store.save_layout_tree(&initial_tree);
+        }
+        let layout_tree = Arc::new(Mutex::new(initial_tree));
         let identity = NodeIdentity::ephemeral(host_id.clone());
         let state = Self {
             host_id,
@@ -347,32 +363,60 @@ impl DaemonState {
         self
     }
 
-    /// Mint a v2.1 `block:<uuidv7>` and look up the real `default` session ID
-    /// (`session:<uuidv7>`) from `object_model.json` so every shell created via
-    /// the HTTP API gets a valid v2.1 block ID and real `KORE_SESSION`.
+    /// Mint a v2.1 `block:<uuidv7>` and look up (or atomically create under the
+    /// store lock when zero sessions exist) the real `default` session ID
+    /// (`session:<uuidv7>`) from `object_model.json` so concurrent HTTP creates
+    /// always agree on the same `KORE_SESSION` (L8).
     pub fn mint_local_block_ids(&self) -> (Option<String>, Option<String>) {
         let Some(ref ms) = self.model_store else {
             return (None, None);
         };
         let block_id = BlockId::from_uuid(crate::identity::mint_uuid_v7()).0;
         let snap = ms.snapshot();
-        let session_id = snap
+        if let Some(s) = snap
             .sessions
             .iter()
             .find(|s| s.label == "default")
             .or_else(|| snap.sessions.first())
-            .map(|s| s.session_id.0.clone())
+        {
+            return (Some(block_id), Some(s.session_id.0.clone()));
+        }
+        // Zero sessions in store: create/lookup `"default"` atomically under the
+        // store lock so concurrent creates cannot mint disagreeing session IDs.
+        let mut chosen: Option<String> = None;
+        let _ = ms.mutate_sync(StoreChange::SyncRevision, |s| {
+            if let Some(existing) = s
+                .sessions
+                .iter()
+                .find(|sess| sess.label == "default")
+                .or_else(|| s.sessions.first())
+            {
+                chosen = Some(existing.session_id.0.clone());
+                return Ok(());
+            }
+            let sid = SessionId::from_uuid(crate::identity::mint_uuid_v7());
+            chosen = Some(sid.0.clone());
+            s.sessions.push(SessionEntity {
+                session_id: sid,
+                label: "default".into(),
+                auto_label: "default".into(),
+                revision: 1,
+                active_window_id: None,
+                windows: Vec::new(),
+                detached_block_ids: Vec::new(),
+            });
+            Ok(())
+        });
+        let session_id = chosen
             .unwrap_or_else(|| SessionId::from_uuid(crate::identity::mint_uuid_v7()).0);
         (Some(block_id), Some(session_id))
     }
 
-    /// Durably record a newly created (or promoted) non-ephemeral local PTY
-    /// block in `object_model.json` BEFORE returning the HTTP response so it
-    /// survives daemon restarts (boot step 4) without being reaped as an orphan.
+    /// Durably record a newly created (or promoted) local PTY block — including
+    /// ephemeral `run --wait` / `--ephemeral` blocks (marked via `options`) — in
+    /// `object_model.json` BEFORE returning the HTTP response so live blocks
+    /// survive daemon restarts (boot step 4) without being reaped as orphans (N2).
     pub fn model_register_local_block(&self, blk: &BlockInfo) -> Result<()> {
-        if blk.ephemeral {
-            return Ok(());
-        }
         let Some(ref ms) = self.model_store else {
             return Ok(());
         };
@@ -389,6 +433,7 @@ impl DaemonState {
         let host_id = self.identity.host_id.clone();
         let node_id = self.identity.node_id.clone();
         let created_at_ms = blk.created_at.saturating_mul(1000);
+        let ephemeral_opts = blk.ephemeral.then(|| serde_json::json!({ "ephemeral": true }));
         ms.mutate_sync(StoreChange::SyncRevision, |s| {
             let sess_idx = s
                 .sessions
@@ -411,7 +456,9 @@ impl DaemonState {
                     target_sid.clone()
                 }
             };
-            if s.block(&bid).is_none() {
+            if let Some(existing) = s.blocks.iter_mut().find(|b| b.block_id == bid) {
+                existing.options = ephemeral_opts;
+            } else {
                 s.blocks.push(BlockEntity {
                     block_id: bid.clone(),
                     session_id: sid.clone(),
@@ -421,7 +468,7 @@ impl DaemonState {
                     host_id,
                     node_id: Some(node_id.clone()),
                     legacy_node_ip: None,
-                    options: None,
+                    options: ephemeral_opts,
                     created_at_ms,
                     last_exit: None,
                 });
@@ -444,6 +491,18 @@ impl DaemonState {
         Ok(())
     }
 
+    /// Async wrapper running `model_register_local_block` on Tokio's blocking
+    /// thread pool so JSON serialization + `fsync` never stall async workers (L1).
+    pub async fn model_register_local_block_async(&self, blk: BlockInfo) -> Result<()> {
+        if self.model_store.is_none() {
+            return Ok(());
+        }
+        let st = self.clone();
+        tokio::task::spawn_blocking(move || st.model_register_local_block(&blk))
+            .await
+            .map_err(|e| anyhow::anyhow!("model_register_local_block join error: {e}"))?
+    }
+
     /// Durably remove a killed/closed block from `object_model.json` and local
     /// PTY tracking while maintaining all store invariants.
     pub fn model_remove_block(&self, block_id: &str) {
@@ -460,6 +519,15 @@ impl DaemonState {
         }
     }
 
+    /// Async wrapper running `model_remove_block` on Tokio's blocking pool (L1).
+    pub async fn model_remove_block_async(&self, block_id: String) {
+        if self.model_store.is_none() {
+            return;
+        }
+        let st = self.clone();
+        let _ = tokio::task::spawn_blocking(move || st.model_remove_block(&block_id)).await;
+    }
+
     pub fn notify_roster(&self) {
         let _ = self.roster_tx.send(());
     }
@@ -473,9 +541,9 @@ impl DaemonState {
     }
 
     pub fn persist_layout_tree(&self, tree: &LayoutTree) {
-        if self.model_store.is_some() {
-            return;
-        }
+        // Keep persisting `state/layout_tree.json` while the v2.0 layout API
+        // remains the active reader (original `.v2_0` rollback backups are
+        // never overwritten, N1).
         self.store.save_layout_tree(tree);
     }
 
@@ -819,7 +887,21 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
             let reaped = cp_pty.sweep_exited_ephemeral(15);
             if !reaped.is_empty() {
                 for bid in reaped {
-                    cp_state.layout_remove_leaf(&bid);
+                    cp_state.input_dedup
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .purge_block(&bid);
+                    let snap = {
+                        let mut tree = cp_state
+                            .layout_tree
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        tree.remove_leaf(&bid).then(|| tree.clone())
+                    };
+                    if let Some(tree) = snap {
+                        cp_state.broadcast_layout_tree(&tree);
+                    }
+                    cp_state.model_remove_block_async(bid).await;
                 }
                 cp_state.notify_roster();
             }

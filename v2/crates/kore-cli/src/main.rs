@@ -794,12 +794,16 @@ async fn run_main(cli: Cli) -> Result<()> {
             ..
         } => {
             let home_trimmed = home.trim();
-            if home_trimmed.is_empty() || uuid::Uuid::parse_str(home_trimmed).is_err() {
-                return Err(CliExitError::usage(format!(
-                    "--home must be a valid node UUID (got {home_trimmed:?})"
-                ))
-                .into());
-            }
+            let home_canonical = match uuid::Uuid::parse_str(home_trimmed) {
+                Ok(u) => u.hyphenated().to_string(),
+                Err(_) => {
+                    return Err(CliExitError::usage(format!(
+                        "--home must be a valid node UUID (got {home_trimmed:?})"
+                    ))
+                    .into());
+                }
+            };
+            let home_trimmed = home_canonical.as_str();
             let rdir = runtime_dir.unwrap_or_else(default_runtime_dir);
             let sock_path = rdir.join("daemon.sock");
             let (reaped_ptys, deleted_checkpoints, via_daemon) = if sock_path.exists() {

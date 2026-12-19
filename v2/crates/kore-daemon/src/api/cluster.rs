@@ -81,27 +81,30 @@ async fn api_reap_foreign(
             Json(json!({ "ok": false, "code": "bad_request", "error": "home_node_id is required" })),
         );
     }
-    if uuid::Uuid::parse_str(home).is_err() {
+    let home_uuid = match uuid::Uuid::parse_str(home) {
+        Ok(u) => u.hyphenated().to_string(),
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "code": "bad_request",
+                    "error": format!("invalid home_node_id UUID: {home:?}")
+                })),
+            );
+        }
+    };
+    if home_uuid.eq_ignore_ascii_case(&st.identity.node_id.0) {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({
                 "ok": false,
                 "code": "bad_request",
-                "error": format!("invalid home_node_id UUID: {home:?}")
+                "error": format!("refusing to reap this daemon's own node_id ({home_uuid})")
             })),
         );
     }
-    if home.eq_ignore_ascii_case(&st.identity.node_id.0) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "ok": false,
-                "code": "bad_request",
-                "error": format!("refusing to reap this daemon's own node_id ({home})")
-            })),
-        );
-    }
-    let home_id = kore_proto::object_model::NodeId::from(home);
+    let home_id = kore_proto::object_model::NodeId::from(home_uuid.as_str());
     let protected: std::collections::BTreeSet<String> = st
         .model_store
         .as_ref()

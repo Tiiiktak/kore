@@ -167,7 +167,7 @@ async fn api_undo_post(
                 .await
             {
                 Ok(blk) => {
-                    if let Err(e) = st.model_register_local_block(&blk) {
+                    if let Err(e) = st.model_register_local_block_async(blk.clone()).await {
                         let _ = st.pty.kill_block(&blk.id);
                         return (
                             StatusCode::INTERNAL_SERVER_ERROR,
