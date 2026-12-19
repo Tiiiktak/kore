@@ -152,6 +152,10 @@ public final class KoreMetalRenderer {
     /// Full rebuilds allowed after atlas resets within one update.
     static let maxAtlasRebuilds = 3
 
+    /// `true` when the most recent update needed more glyphs than a full
+    /// atlas holds, so some cells were drawn blank.
+    public private(set) var lastUpdateDroppedGlyphs = false
+
     private func rebuild(_ grid: KoreTerminalGrid, rows: IndexSet) {
         var resets = atlas.resetCount
         var rebuilt = builder.build(grid, rows: rows, glyphs: atlas)
@@ -165,8 +169,23 @@ public final class KoreMetalRenderer {
             rebuilt = builder.build(grid, rows: nil, glyphs: atlas)
             passes += 1
         }
+        lastUpdateDroppedGlyphs = atlas.resetCount != resets
+        if lastUpdateDroppedGlyphs {
+            // The last pass reset too, so rows built before that reset still
+            // point at emptied slots. Rebuild every row against the atlas as
+            // it is now, without adding glyphs: cached glyphs are valid and
+            // the rest are drawn blank, so no instance keeps stale UVs.
+            rebuilt = builder.build(grid, rows: nil, glyphs: FrozenGlyphs(atlas: atlas))
+        }
         tracker.markDirty(rebuilt)
         lastRebuiltRows = rebuilt
+    }
+
+    /// Looks glyphs up without ever changing the atlas.
+    private final class FrozenGlyphs: KoreGlyphSource {
+        let atlas: KoreGlyphAtlas
+        init(atlas: KoreGlyphAtlas) { self.atlas = atlas }
+        func glyph(for key: KoreGlyphKey) -> KoreGlyphEntry? { atlas.cachedGlyph(for: key) }
     }
 
     private func allocateBuffers(cells: Int) {

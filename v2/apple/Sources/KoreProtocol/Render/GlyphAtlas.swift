@@ -161,6 +161,12 @@ public final class KoreGlyphAtlas: KoreGlyphSource {
         return entry
     }
 
+    /// The entry for `key` if it is already in the atlas. Never rasterizes,
+    /// places or resets.
+    public func cachedGlyph(for key: KoreGlyphKey) -> KoreGlyphEntry? {
+        cache[key]
+    }
+
     /// Called by the renderer once it has copied the dirty regions to the GPU.
     public func markUploaded() {
         grayscale.dirtyRegion = nil

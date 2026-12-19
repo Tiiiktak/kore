@@ -949,6 +949,52 @@ final class MetalRendererTests: XCTestCase {
         assertGlyphsMatchAtlas(renderer, grid)
     }
 
+    /// A screen with more distinct glyphs than a full atlas holds resets on
+    /// every rebuild pass. After the last pass no instance may point at a
+    /// slot emptied by a reset: each one is either blank or the atlas entry
+    /// its cell maps to now.
+    func testAtlasOverflowAfterAllRebuildPassesDrawsBlanksNotStaleGlyphs() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        let limits = KoreMetalRenderer.AtlasLimits(initialSize: 64, maxSize: 64, maxColorSize: 32)
+        let renderer = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2, atlasLimits: limits)
+        var grid = KoreTerminalGrid(cols: 20, rows: 3)
+        var scalar = 0x4E00
+        for row in 0..<grid.rows {
+            for col in stride(from: 0, to: grid.cols, by: 2) {
+                grid[row, col] = KoreCell(text: String(UnicodeScalar(UInt32(scalar))!), width: 2)
+                grid[row, col + 1] = KoreCell(text: "", width: 0)
+                scalar += 1
+            }
+        }
+        renderer.update(grid: grid)
+        XCTAssertGreaterThan(renderer.atlas.resetCount, KoreMetalRenderer.maxAtlasRebuilds,
+                             "every pass overflowed the small atlas")
+        XCTAssertTrue(renderer.lastUpdateDroppedGlyphs)
+        XCTAssertEqual(renderer.lastRebuiltRows, IndexSet(0..<3))
+
+        var drawn = 0, blank = 0
+        for row in 0..<grid.rows {
+            for col in stride(from: 0, to: grid.cols, by: 2) {
+                let cell = grid[row, col]
+                let key = KoreGlyphKey(text: cell.text, variant: KoreFontVariant(style: cell.style), span: 2)
+                let instance = renderer.builder.glyphs[row * grid.cols + col]
+                let cached = renderer.atlas.cachedGlyph(for: key)
+                XCTAssertEqual(instance.isEmpty ? nil : instance.atlasOrigin, cached?.atlasOrigin,
+                               "stale glyph at \(row),\(col)")
+                if instance.isEmpty { blank += 1 } else { drawn += 1 }
+            }
+        }
+        XCTAssertGreaterThan(drawn, 0, "glyphs still in the atlas are drawn")
+        XCTAssertGreaterThan(blank, 0, "glyphs that do not fit are blank")
+
+        // A screen that fits again is drawn in full.
+        var small = KoreTerminalGrid(cols: 20, rows: 3)
+        small[0, 0] = KoreCell(text: "A")
+        renderer.update(grid: small)
+        XCTAssertFalse(renderer.lastUpdateDroppedGlyphs)
+        assertGlyphsMatchAtlas(renderer, small)
+    }
+
     func testRendersSampleGridOffscreen() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
         let renderer = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2)
