@@ -458,6 +458,24 @@ final class GlyphAtlasTests: XCTestCase {
         XCTAssertEqual(retina.cellWidth, standard.cellWidth * 2, accuracy: 1.5)
     }
 
+    func testUnknownOrProportionalFontFallsBackToSystemMonospaced() {
+        let system = CTFontCopyPostScriptName(KoreTerminalFont(pointSize: 13, scale: 2).font(for: [])) as String
+        for name in ["Helvetica", "NoSuchFont-Kore-Test"] {
+            let resolved = KoreTerminalFont(name: name, pointSize: 13, scale: 2)
+            XCTAssertEqual(CTFontCopyPostScriptName(resolved.font(for: [])) as String, system, name)
+            XCTAssertTrue(KoreTerminalFont.isMonospaced(resolved.font(for: [])), name)
+            XCTAssertEqual(KoreTerminalFont.metrics(name: name, pointSize: 13, scale: 2), resolved.metrics)
+        }
+        XCTAssertFalse(KoreTerminalFont.isMonospaced(CTFontCreateWithName("Helvetica" as CFString, 26, nil)))
+    }
+
+    func testInstalledMonospacedFontIsKeptByFamilyOrPostScriptName() {
+        for name in ["Menlo", "Menlo-Regular", "menlo"] {
+            let font = KoreTerminalFont(name: name, pointSize: 13, scale: 2)
+            XCTAssertEqual(CTFontCopyFamilyName(font.font(for: [])) as String, "Menlo", name)
+        }
+    }
+
     func testCachesAndSkipsBlanks() {
         let atlas = KoreGlyphAtlas(font: font, initialSize: 256)
         XCTAssertNil(atlas.glyph(for: KoreGlyphKey(text: " ")))

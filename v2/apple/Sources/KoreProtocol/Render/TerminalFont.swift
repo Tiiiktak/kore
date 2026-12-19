@@ -73,11 +73,40 @@ public final class KoreTerminalFont {
     }
 
     private static func baseFont(name: String?, size: CGFloat, bold: Bool) -> CTFont {
-        if let name, !name.isEmpty {
-            let font = CTFontCreateWithName(name as CFString, size, nil)
+        if let name, !name.isEmpty, let font = namedMonospacedFont(name, size: size) {
             guard bold else { return font }
             return CTFontCreateCopyWithSymbolicTraits(font, size, nil, .traitBold, .traitBold) ?? font
         }
+        return systemMonospacedFont(size: size, bold: bold)
+    }
+
+    /// The font called `name`, or `nil` when it is not installed or is not
+    /// monospaced. `CTFontCreateWithName` silently substitutes another
+    /// (usually proportional) font for unknown names, which would break the
+    /// cell grid.
+    static func namedMonospacedFont(_ name: String, size: CGFloat) -> CTFont? {
+        let font = CTFontCreateWithName(name as CFString, size, nil)
+        let wanted = name.lowercased()
+        let names = [CTFontCopyPostScriptName(font), CTFontCopyFamilyName(font), CTFontCopyFullName(font)]
+            .map { ($0 as String).lowercased() }
+        guard names.contains(wanted), isMonospaced(font) else { return nil }
+        return font
+    }
+
+    static func isMonospaced(_ font: CTFont) -> Bool {
+        if CTFontGetSymbolicTraits(font).contains(.traitMonoSpace) { return true }
+        // Some monospaced fonts do not set the trait; compare advances.
+        var characters = "iMW.".utf16.map { $0 }
+        var glyphs = [CGGlyph](repeating: 0, count: characters.count)
+        guard CTFontGetGlyphsForCharacters(font, &characters, &glyphs, characters.count) else { return false }
+        var advances = [CGSize](repeating: .zero, count: glyphs.count)
+        CTFontGetAdvancesForGlyphs(font, .horizontal, glyphs, &advances, glyphs.count)
+        let widths = advances.map(\.width)
+        guard let first = widths.first, first > 0 else { return false }
+        return widths.allSatisfy { abs($0 - first) <= first * 0.01 }
+    }
+
+    private static func systemMonospacedFont(size: CGFloat, bold: Bool) -> CTFont {
         #if canImport(AppKit)
         return NSFont.monospacedSystemFont(ofSize: size, weight: bold ? .bold : .regular) as CTFont
         #elseif canImport(UIKit)
