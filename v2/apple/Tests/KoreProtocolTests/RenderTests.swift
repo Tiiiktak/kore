@@ -694,6 +694,14 @@ final class MetalRendererTests: XCTestCase {
         grid.dirtyRows = IndexSet()
         renderer.update(grid: grid)
         XCTAssertEqual(renderer.lastRebuiltRows, IndexSet([3]))
+
+        // An untracked grid followed by generation 1 is not a chain either:
+        // 0 + 1 == 1 must not make the hint look consecutive.
+        grid.generation = 1
+        grid[4, 0] = KoreCell(text: "!")
+        grid.dirtyRows = IndexSet()
+        renderer.update(grid: grid)
+        XCTAssertEqual(renderer.lastRebuiltRows, IndexSet([4]))
     }
 
     /// SwiftUI may coalesce grid updates: A (dirty [3]) is never handed to the

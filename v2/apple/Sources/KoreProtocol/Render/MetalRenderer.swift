@@ -134,7 +134,8 @@ public final class KoreMetalRenderer {
             rebuildAll(newGrid)
             return
         }
-        let consecutive = newGrid.generation != 0 && newGrid.generation == previous.generation &+ 1
+        let consecutive = previous.generation != 0 && newGrid.generation != 0
+            && newGrid.generation == previous.generation &+ 1
         let hint = consecutive ? newGrid.dirtyRows : nil
         let dirty = hint ?? KoreGridDiff.changedRows(from: previous, to: newGrid) ?? IndexSet(integersIn: 0..<newGrid.rows)
         rebuild(newGrid, rows: dirty)
