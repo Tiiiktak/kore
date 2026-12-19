@@ -1952,6 +1952,106 @@ impl InputDedupKey {
     }
 }
 
+/// Checks `hello.client.instance_id`: 1 to 64 bytes, no control characters.
+/// A hello whose `instance_id` is present but fails this is refused: the
+/// server closes the connection with 1008 `bad instance_id`, as v2.0 now
+/// answers a bad `client_id` with an explicit `err`. Silently keying such
+/// a client by its `client_id` would make it believe its input dedup
+/// survives a reconnect when it doesn't.
+pub fn validate_instance_id(instance_id: &str) -> Result<(), RpcError> {
+    if instance_id.is_empty() || instance_id.len() > INSTANCE_ID_MAX_BYTES || instance_id.chars().any(char::is_control) {
+        return Err(RpcError::new(ErrorCode::BadRequest, "bad instance_id"));
+    }
+    Ok(())
+}
+
+/// `client_seq` values the input-dedup cache keeps per key and block
+/// (section 2.1.1).
+pub const INPUT_DEDUP_WINDOW: usize = 512;
+
+/// One `(InputDedupKey, block_id)` entry of the input-dedup cache. It
+/// follows main's reserve and rollback (`ws/dedup.rs`): a `client_seq` is
+/// reserved before the write, kept when the write succeeds, and forgotten
+/// when it fails, so a retry can write. A duplicate that arrives while the
+/// original is still in flight is never acked as `deduped`, since the
+/// original may yet fail; it gets [`InputVerdict::InFlight`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InputDedupWindow {
+    slots: BTreeMap<u64, bool>,
+}
+
+/// What to do with one input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputVerdict {
+    /// Write it; then [`InputDedupWindow::commit`] or `rollback`.
+    Write,
+    /// Already written: skip it, ack `ok: true, deduped: true`.
+    Duplicate,
+    /// The original is still being written: skip it, ack
+    /// `ok: false, deduped: false, error: "in_flight"`. The client keeps it
+    /// and sends it again after the original's ack, which then gets
+    /// `Duplicate` or, if the original failed, `Write`.
+    InFlight,
+}
+
+/// The `term_input_ack` fields a verdict or a write's outcome gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputAck {
+    pub ok: bool,
+    pub deduped: bool,
+    pub error: Option<&'static str>,
+}
+
+impl InputVerdict {
+    /// The ack for a verdict that skips the write (`None` for `Write`,
+    /// whose ack comes from the write's outcome).
+    pub fn ack(self) -> Option<InputAck> {
+        match self {
+            InputVerdict::Write => None,
+            InputVerdict::Duplicate => Some(InputAck { ok: true, deduped: true, error: None }),
+            InputVerdict::InFlight => Some(InputAck { ok: false, deduped: false, error: Some("in_flight") }),
+        }
+    }
+}
+
+impl InputDedupWindow {
+    /// Checks and reserves `client_seq`. 0 is unsequenced: always written,
+    /// never recorded.
+    pub fn reserve(&mut self, client_seq: u64) -> InputVerdict {
+        if client_seq == 0 {
+            return InputVerdict::Write;
+        }
+        match self.slots.get(&client_seq) {
+            Some(true) => return InputVerdict::Duplicate,
+            Some(false) => return InputVerdict::InFlight,
+            None => {}
+        }
+        self.slots.insert(client_seq, false);
+        while self.slots.len() > INPUT_DEDUP_WINDOW {
+            // Evict the oldest written value; an in-flight one stays.
+            let Some(oldest) = self.slots.iter().find(|(_, written)| **written).map(|(s, _)| *s) else { break };
+            self.slots.remove(&oldest);
+        }
+        InputVerdict::Write
+    }
+
+    /// The write of a reserved `client_seq` succeeded.
+    pub fn commit(&mut self, client_seq: u64) {
+        if let Some(w) = self.slots.get_mut(&client_seq) {
+            *w = true;
+        }
+    }
+
+    /// The write failed, or its outcome was lost: forget `client_seq` so a
+    /// retry writes. (A bridged write whose ack was lost with the peer link
+    /// is rolled back too; the node's own window catches the retry.)
+    pub fn rollback(&mut self, client_seq: u64) {
+        if self.slots.get(&client_seq) == Some(&false) {
+            self.slots.remove(&client_seq);
+        }
+    }
+}
+
 /// The input-dedup key of a client: its principal's stable identity plus its
 /// `instance_id`, so a reconnect that gets a new `client_id` still
 /// deduplicates, and no principal shares a window with another. The key is
@@ -4245,16 +4345,41 @@ pub struct WelcomeClient {
 /// the new one, until the client proves it has the new one: by sending any
 /// frame on the connection that got the welcome ([`Self::confirm`]), or by
 /// presenting the new token. At most one predecessor is ever kept.
+///
+/// A client has at most one connection. A resume takes the client over:
+/// the connection that had it is closed (a quick retry, or a half-open old
+/// connection, never leaves two connections acting as one client), and
+/// only frames on the connection that got the latest welcome confirm.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconnectTokens {
     current: String,
     previous: Option<String>,
+    /// Numbers the client's connections; the newest welcome's is current.
+    connection: u64,
+}
+
+/// What a resume did ([`ReconnectTokens::rotate`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "close the replaced connection"]
+pub struct Takeover {
+    /// The number of the connection that got this welcome. Pass it to
+    /// [`ReconnectTokens::confirm`] with that connection's frames.
+    pub connection: u64,
+    /// The connection that had the client until now. If it is still open,
+    /// the server stops reading it and closes it with 1008
+    /// `resumed on another connection` before it sends the welcome.
+    pub replaces: u64,
 }
 
 impl ReconnectTokens {
-    /// The token of a new client's first welcome.
+    /// The token of a new client's first welcome, on connection 1.
     pub fn new(first: impl Into<String>) -> Self {
-        Self { current: first.into(), previous: None }
+        Self { current: first.into(), previous: None, connection: 1 }
+    }
+
+    /// The connection that got the latest welcome.
+    pub fn connection(&self) -> u64 {
+        self.connection
     }
 
     /// The token the latest welcome carried.
@@ -4272,16 +4397,25 @@ impl ReconnectTokens {
 
     /// A welcome carrying `new` answers a hello that presented `used`, a
     /// token [`Self::accepts`] took. `used` is the one token the client is
-    /// known to hold, so it stays valid until [`Self::confirm`].
-    pub fn rotate(&mut self, used: &str, new: impl Into<String>) {
+    /// known to hold, so it stays valid until [`Self::confirm`]. The new
+    /// connection takes the client over.
+    pub fn rotate(&mut self, used: &str, new: impl Into<String>) -> Takeover {
         self.previous = Some(used.to_string());
         self.current = new.into();
+        let replaces = self.connection;
+        self.connection += 1;
+        Takeover { connection: self.connection, replaces }
     }
 
-    /// The client sent a frame on the connection that got the latest
-    /// welcome, so it holds [`Self::current`]: the predecessor stops working.
-    pub fn confirm(&mut self) {
-        self.previous = None;
+    /// The client sent a frame on `connection`. Only the connection that
+    /// got the latest welcome proves the client holds [`Self::current`],
+    /// and then the predecessor stops working. Returns whether it did.
+    pub fn confirm(&mut self, connection: u64) -> bool {
+        let latest = connection == self.connection;
+        if latest {
+            self.previous = None;
+        }
+        latest
     }
 }
 
@@ -6597,19 +6731,73 @@ mod tests {
         let mut t = ReconnectTokens::new("t0");
         assert!(t.accepts("t0") && !t.accepts("t1"));
         // Reconnect with t0; the welcome with t1 is lost on a flaky link.
-        t.rotate("t0", "t1");
+        let _ = t.rotate("t0", "t1");
         assert!(t.accepts("t0"), "the client still holds only t0");
         assert!(t.accepts("t1"));
         // It reconnects with t0 again and this welcome (t2) arrives.
-        t.rotate("t0", "t2");
+        let b = t.rotate("t0", "t2");
         assert!(!t.accepts("t1"), "t1 was never confirmed and is superseded");
         assert!(t.accepts("t0") && t.accepts("t2"));
         // Its first frame on that connection proves it holds t2.
-        t.confirm();
+        assert!(t.confirm(b.connection));
         assert!(!t.accepts("t0"), "an already used token now gets a new client");
         assert_eq!(t.current(), "t2");
         assert!(t.accepts("t2"));
         assert!(!t.accepts("t2x") && !t.accepts(""));
+    }
+
+    #[test]
+    fn a_resume_takes_the_client_over_from_its_older_connection() {
+        // Round 3 finding 9: two hellos with one token (a quick retry, or a
+        // half-open old connection). The second takes over; the first is
+        // closed, and its frames confirm nothing.
+        let mut r = ReconnectTokens::new("t0");
+        assert_eq!(r.connection(), 1);
+        let a = r.rotate("t0", "t1");
+        assert_eq!((a.connection, a.replaces), (2, 1));
+        assert!(r.accepts("t0"), "predecessor kept until confirm");
+        let b = r.rotate("t0", "t2");
+        assert_eq!(b.replaces, a.connection, "the server closes connection A");
+        assert!(!r.confirm(a.connection), "a frame on A proves nothing");
+        assert!(r.accepts("t0"), "so the predecessor still works");
+        assert!(r.confirm(b.connection));
+        assert!(!r.accepts("t0") && !r.accepts("t1") && r.accepts("t2"));
+    }
+
+    #[test]
+    fn input_dedup_reserves_rolls_back_and_never_dedups_in_flight_input() {
+        // Round 3 finding 10: main reserves before the write and rolls back
+        // on failure. A duplicate that arrives in flight isn't `deduped`.
+        let mut w = InputDedupWindow::default();
+        assert_eq!(w.reserve(0), InputVerdict::Write, "unsequenced");
+        assert_eq!(w.reserve(0), InputVerdict::Write, "and never recorded");
+        assert_eq!(w.reserve(7), InputVerdict::Write);
+        let dup = w.reserve(7);
+        assert_eq!(dup, InputVerdict::InFlight);
+        assert_eq!(dup.ack(), Some(InputAck { ok: false, deduped: false, error: Some("in_flight") }), "retryable, never deduped");
+        // The original fails: rolled back, the retry writes.
+        w.rollback(7);
+        assert_eq!(w.reserve(7), InputVerdict::Write);
+        w.commit(7);
+        assert_eq!(w.reserve(7), InputVerdict::Duplicate);
+        assert_eq!(InputVerdict::Duplicate.ack(), Some(InputAck { ok: true, deduped: true, error: None }));
+        w.rollback(7);
+        assert_eq!(w.reserve(7), InputVerdict::Duplicate, "a written value is never rolled back");
+        assert_eq!(InputVerdict::Write.ack(), None);
+        // Bounded, oldest written first; an in-flight value is never evicted.
+        let mut w = InputDedupWindow::default();
+        assert_eq!(w.reserve(1), InputVerdict::Write);
+        for seq in 2..=(INPUT_DEDUP_WINDOW as u64 + 1) {
+            assert_eq!(w.reserve(seq), InputVerdict::Write);
+            w.commit(seq);
+        }
+        assert_eq!(w.reserve(1), InputVerdict::InFlight, "still in flight");
+        assert_eq!(w.reserve(2), InputVerdict::Write, "the oldest written value was evicted");
+
+        // Finding 13: a bad instance_id is refused, not silently replaced.
+        assert_eq!(validate_instance_id("bad\u{7}id").unwrap_err().code, ErrorCode::BadRequest);
+        assert!(validate_instance_id("").is_err() && validate_instance_id(&"x".repeat(65)).is_err());
+        assert!(validate_instance_id("tab-7f3a").is_ok() && validate_instance_id(&"x".repeat(64)).is_ok());
     }
 
     #[test]
