@@ -95,8 +95,18 @@ public struct KoreRasterizedGlyph: Equatable, Sendable {
 /// Glyph cache backed by two atlases: 8-bit coverage for text and RGBA for
 /// colour glyphs (emoji). Glyphs are rasterized the first time they are seen.
 public final class KoreGlyphAtlas: KoreGlyphSource {
+    /// Coverage atlas edge limit: 4096^2 x 1 byte = 16 MB on the GPU plus
+    /// the same again for the CPU copy.
+    public static let defaultMaxSize = 4096
+    /// Colour atlas edge limit: 2048^2 x 4 bytes = 16 MB plus the CPU copy.
+    public static let defaultMaxColorSize = 2048
+
     public let font: KoreTerminalFont
+    /// Largest edge of the coverage atlas. Past it the atlas is emptied
+    /// instead of growing.
     public let maxSize: Int
+    /// Largest edge of the colour atlas.
+    public let maxColorSize: Int
     public private(set) var grayscale: KoreAtlasBitmap
     public private(set) var color: KoreAtlasBitmap
     /// Bumped when the atlas was full at `maxSize` and had to be emptied.
@@ -109,13 +119,19 @@ public final class KoreGlyphAtlas: KoreGlyphSource {
     private var cache: [KoreGlyphKey: KoreGlyphEntry] = [:]
     private var blanks: Set<KoreGlyphKey> = []
 
-    public init(font: KoreTerminalFont, initialSize: Int = 1024, maxSize: Int = 8192) {
+    /// The CPU copies are kept because growing an atlas re-uploads its old
+    /// contents into a larger texture; the size limits bound both copies.
+    public init(font: KoreTerminalFont, initialSize: Int = 1024, maxSize: Int = KoreGlyphAtlas.defaultMaxSize,
+                maxColorSize: Int = KoreGlyphAtlas.defaultMaxColorSize) {
         self.font = font
+        let initialSize = max(1, initialSize)
         self.maxSize = max(initialSize, maxSize)
+        let colorSize = max(1, min(initialSize / 2, maxColorSize))
+        self.maxColorSize = max(colorSize, maxColorSize)
         grayscale = KoreAtlasBitmap(width: initialSize, height: initialSize, bytesPerPixel: 1)
-        color = KoreAtlasBitmap(width: initialSize / 2, height: initialSize / 2, bytesPerPixel: 4)
+        color = KoreAtlasBitmap(width: colorSize, height: colorSize, bytesPerPixel: 4)
         grayscalePacker = KoreAtlasPacker(width: initialSize, height: initialSize)
-        colorPacker = KoreAtlasPacker(width: initialSize / 2, height: initialSize / 2)
+        colorPacker = KoreAtlasPacker(width: colorSize, height: colorSize)
     }
 
     public var cachedGlyphCount: Int { cache.count }
@@ -170,8 +186,8 @@ public final class KoreGlyphAtlas: KoreGlyphSource {
 
     private func grow(isColor: Bool) -> Bool {
         if isColor {
-            guard color.width < maxSize else { return false }
-            let size = min(maxSize, color.width * 2)
+            guard color.width < maxColorSize else { return false }
+            let size = min(maxColorSize, color.width * 2)
             color.resize(width: size, height: size)
             colorPacker.grow(toWidth: size, height: size)
         } else {

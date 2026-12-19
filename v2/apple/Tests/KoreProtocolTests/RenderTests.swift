@@ -513,6 +513,24 @@ final class GlyphAtlasTests: XCTestCase {
         XCTAssertNotNil(atlas.glyph(for: KoreGlyphKey(text: "Z")))
     }
 
+    func testAtlasSizesAreCapped() {
+        let atlas = KoreGlyphAtlas(font: font)
+        XCTAssertEqual(atlas.maxSize, 4096)
+        XCTAssertEqual(atlas.maxColorSize, 2048)
+        XCTAssertLessThanOrEqual(atlas.maxSize * atlas.maxSize + atlas.maxColorSize * atlas.maxColorSize * 4, 32 << 20,
+                                 "both atlases together stay within 32 MB per copy")
+
+        let small = KoreGlyphAtlas(font: font, initialSize: 64, maxSize: 256, maxColorSize: 64)
+        XCTAssertEqual(small.color.width, 32)
+        for scalar in 0x1F600..<0x1F600 + 40 {
+            _ = small.glyph(for: KoreGlyphKey(text: String(Unicode.Scalar(scalar)!), span: 2))
+            XCTAssertLessThanOrEqual(small.color.width, 64)
+        }
+        XCTAssertEqual(small.color.width, 64, "colour atlas grew to its own limit")
+        XCTAssertEqual(small.grayscale.width, 64, "coverage atlas did not grow with it")
+        XCTAssertGreaterThan(small.resetCount, 0, "a full colour atlas resets instead of growing")
+    }
+
     func testRealAtlasBuildTime200x60() {
         let grid = KoreSampleGrid.dense(cols: 200, rows: 60)
         let atlas = KoreGlyphAtlas(font: font)
