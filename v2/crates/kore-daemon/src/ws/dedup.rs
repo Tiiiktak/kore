@@ -82,7 +82,7 @@ impl InputDedupCache {
         let now = Instant::now();
         let key = (client_id.to_string(), block_id.to_string());
         if let Some(win) = self.entries.get_mut(&key) {
-            if now.duration_since(win.last_used) > ENTRY_TTL {
+            if now.duration_since(win.last_used) > ENTRY_TTL && win.in_flight.is_empty() {
                 self.entries.remove(&key);
                 return false;
             }
@@ -177,11 +177,13 @@ impl InputDedupCache {
     }
 
     fn evict_stale(&mut self, now: Instant) {
-        self.entries.retain(|_, w| now.duration_since(w.last_used) <= ENTRY_TTL);
+        self.entries
+            .retain(|_, w| !w.in_flight.is_empty() || now.duration_since(w.last_used) <= ENTRY_TTL);
         while self.entries.len() >= MAX_KEYS {
             let Some(oldest_key) = self
                 .entries
                 .iter()
+                .filter(|(_, w)| w.in_flight.is_empty())
                 .min_by_key(|(_, w)| w.last_used)
                 .map(|(k, _)| k.clone())
             else {
@@ -270,5 +272,37 @@ mod tests {
         // Seq 0 always succeeds without recording.
         assert_eq!(c.reserve("cli-a", "blk-1", 0), ReserveVerdict::Accept);
         assert_eq!(c.reserve("cli-a", "blk-1", 0), ReserveVerdict::Accept);
+    }
+
+    #[test]
+    fn rv2_lru_eviction_drops_in_flight_reservation() {
+        let mut c = InputDedupCache::new();
+        assert_eq!(c.reserve("cli-old", "blk-1", 7), ReserveVerdict::Accept);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        for i in 0..MAX_KEYS {
+            let _ = c.reserve(&format!("cli-{i}"), "blk-x", 1);
+            c.commit(&format!("cli-{i}"), "blk-x", 1);
+        }
+        // Original seq 7 is still being written; a replay must not be Accept.
+        let replay = c.reserve("cli-old", "blk-1", 7);
+        c.commit("cli-old", "blk-1", 7);
+        assert_ne!(
+            replay,
+            ReserveVerdict::Accept,
+            "in-flight seq evicted; replay accepted -> double write"
+        );
+    }
+
+    #[test]
+    fn rv2_lru_eviction_with_all_in_flight_keys_preserves_oldest() {
+        let mut c = InputDedupCache::new();
+        assert_eq!(c.reserve("cli-old", "blk-1", 7), ReserveVerdict::Accept);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        for i in 0..MAX_KEYS {
+            let _ = c.reserve(&format!("cli-{i}"), "blk-x", 1);
+        }
+        let replay = c.reserve("cli-old", "blk-1", 7);
+        c.commit("cli-old", "blk-1", 7);
+        assert_eq!(replay, ReserveVerdict::InFlight);
     }
 }

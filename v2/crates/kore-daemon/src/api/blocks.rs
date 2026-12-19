@@ -511,17 +511,20 @@ async fn api_input_block(
     if body["enter"].as_bool().unwrap_or(false) {
         bytes.push(b'\r');
     }
+    // Timeout wraps ONLY cancel-safe `enqueue_input` (F4): once enqueue returns Ok,
+    // the bytes are guaranteed to be written to the shim, so we never return 504 for
+    // bytes that still reach the PTY later.
     match tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        st.pty.write_input_acked(&bid, Bytes::from(bytes)),
+        st.pty.enqueue_input(&bid, Bytes::from(bytes)),
     )
     .await
     {
-        Ok(Ok(())) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Ok(Ok(_pending)) => (StatusCode::OK, Json(json!({ "ok": true }))),
         Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e.to_string() }))),
         Err(_) => (
             StatusCode::GATEWAY_TIMEOUT,
-            Json(json!({ "ok": false, "error": "timed out waiting for PTY input backpressure" })),
+            Json(json!({ "ok": false, "error": "timed out waiting for PTY input queue" })),
         ),
     }
 }

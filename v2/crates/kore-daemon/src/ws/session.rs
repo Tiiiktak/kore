@@ -5,7 +5,7 @@
 //! pagination (Tier 3), and zero-copy multi-host remote bridging.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD as B64;
@@ -15,13 +15,14 @@ use kore_proto::model::PaneSize;
 use kore_proto::wire::{ResizeLeaseAction, ScrollbackChunk, ScrollbackRequest};
 use kore_proto::APP_VERSION;
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::api::cluster::build_cluster_roster_json;
 use crate::server::DaemonState;
-use crate::ws::dedup::{sanitize_client_id, ReserveVerdict};
+use crate::ws::dedup::sanitize_client_id;
+use crate::ws::input_queue::AckTarget;
 use crate::ws::outbox::{OutboxTier, PriorityOutbox, WsFrame};
 use crate::ws::pump::{emit_attach_payload, spawn_broadcast_pusher, spawn_local_pump};
 use crate::ws::remote_bridge::RemoteBridge;
@@ -30,28 +31,12 @@ use crate::ws::{
     FTYPE_TERM_RESIZE, FTYPE_TERM_SCROLLBACK, FTYPE_TERM_SCROLLBACK_REQ,
 };
 
-/// Bounded per-subscription FIFO input queue (>= Apple client's 256 non-bulk window
-/// and Tier-0's 256 ACK cap) plus an 8 MiB byte budget so memory stays bounded even
-/// under large frames.
-const LOCAL_SUB_INPUT_CAP: usize = 256;
-const LOCAL_SUB_INPUT_MAX_BYTES: usize = 8 * 1024 * 1024;
-
-struct LocalInputItem {
-    client_seq: u64,
-    bytes: Bytes,
-}
-
 enum SubBackend {
     Local {
         block_id: String,
         paused: Arc<AtomicBool>,
         last_sent_seq: Arc<AtomicU64>,
         task: JoinHandle<()>,
-        input_tx: Option<mpsc::Sender<LocalInputItem>>,
-        input_queued_bytes: Arc<AtomicUsize>,
-        input_closed: Arc<AtomicBool>,
-        input_cancel: Arc<Notify>,
-        input_task: JoinHandle<()>,
     },
     Remote(RemoteBridge),
 }
@@ -64,156 +49,14 @@ struct SubEntry {
 impl SubEntry {
     async fn shutdown(&mut self) {
         match &mut self.backend {
-            SubBackend::Local {
-                task,
-                input_tx,
-                input_closed,
-                input_cancel,
-                input_task,
-                ..
-            } => {
+            SubBackend::Local { task, .. } => {
+                // Only abort the output pump; the daemon-scoped `(client_id, block_id)`
+                // input queue keeps draining reserved items in strict FIFO order (F1/F2).
                 task.abort();
-                input_closed.store(true, Ordering::Relaxed);
-                input_tx.take();
-                input_cancel.notify_one();
-                let _ = tokio::time::timeout(std::time::Duration::from_millis(200), input_task).await;
             }
             SubBackend::Remote(bridge) => bridge.shutdown().await,
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_local_input_task(
-    st: DaemonState,
-    client_id: String,
-    sub_key: String,
-    sub_id: u16,
-    block_id: String,
-    outbox: PriorityOutbox,
-    mut rx: mpsc::Receiver<LocalInputItem>,
-    queued_bytes: Arc<AtomicUsize>,
-    closed: Arc<AtomicBool>,
-    cancel: Arc<Notify>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let release_bytes = |qb: &AtomicUsize, n: usize| {
-            let _ = qb.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                Some(cur.saturating_sub(n))
-            });
-        };
-        let rollback_remaining = |st: &DaemonState,
-                                  client_id: &str,
-                                  block_id: &str,
-                                  rx: &mut mpsc::Receiver<LocalInputItem>,
-                                  qb: &AtomicUsize| {
-            let mut dedup = st.input_dedup.lock().unwrap_or_else(|e| e.into_inner());
-            while let Ok(rem) = rx.try_recv() {
-                release_bytes(qb, rem.bytes.len());
-                dedup.rollback(client_id, block_id, rem.client_seq);
-            }
-        };
-
-        while let Some(item) = rx.recv().await {
-            let item_len = item.bytes.len();
-            if closed.load(Ordering::Relaxed) {
-                release_bytes(&queued_bytes, item_len);
-                st.input_dedup
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .rollback(&client_id, &block_id, item.client_seq);
-                rollback_remaining(&st, &client_id, &block_id, &mut rx, &queued_bytes);
-                break;
-            }
-
-            // Phase 1 (cancel-safe): acquire permit & enqueue into shim writer channel.
-            // If cancelled BEFORE enqueue succeeds, zero bytes reached the shim writer,
-            // so roll back this seq AND all queued seqs behind it cleanly.
-            let enq_res = tokio::select! {
-                res = st.pty.enqueue_input(&block_id, item.bytes) => Some(res),
-                _ = cancel.notified() => None,
-            };
-            release_bytes(&queued_bytes, item_len);
-            let pending = match enq_res {
-                None => {
-                    st.input_dedup
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .rollback(&client_id, &block_id, item.client_seq);
-                    rollback_remaining(&st, &client_id, &block_id, &mut rx, &queued_bytes);
-                    break;
-                }
-                Some(Ok(p)) => p,
-                Some(Err(e)) => {
-                    st.input_dedup
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .rollback(&client_id, &block_id, item.client_seq);
-                    outbox.send_json(
-                        OutboxTier::Critical,
-                        &json!({
-                            "t": "term_input_ack",
-                            "id": sub_key,
-                            "sub_id": sub_id,
-                            "client_seq": item.client_seq,
-                            "ok": false,
-                            "deduped": false,
-                            "error": e.to_string(),
-                        }),
-                    );
-                    continue;
-                }
-            };
-
-            // Phase 2 (bytes already enqueued in shim writer): wait for shim socket
-            // acceptance, then commit (or rollback on shim failure). If the WS session
-            // cancels during Phase 2, move `wait_fut` into a tiny finisher so `client_seq`
-            // still transitions accurately from `in_flight` to `committed` or rolled back,
-            // while rolling back all unstarted items behind it immediately.
-            let mut wait_fut = Box::pin(pending.wait());
-            let wait_res = tokio::select! {
-                res = &mut wait_fut => Some(res),
-                _ = cancel.notified() => None,
-            };
-            let Some(res) = wait_res else {
-                let st_fin = st.clone();
-                let cid_fin = client_id.clone();
-                let bid_fin = block_id.clone();
-                let seq_fin = item.client_seq;
-                tokio::spawn(async move {
-                    let ok = wait_fut.await.is_ok();
-                    let mut dedup = st_fin.input_dedup.lock().unwrap_or_else(|e| e.into_inner());
-                    if ok {
-                        dedup.commit(&cid_fin, &bid_fin, seq_fin);
-                    } else {
-                        dedup.rollback(&cid_fin, &bid_fin, seq_fin);
-                    }
-                });
-                rollback_remaining(&st, &client_id, &block_id, &mut rx, &queued_bytes);
-                break;
-            };
-            {
-                let mut dedup = st.input_dedup.lock().unwrap_or_else(|e| e.into_inner());
-                if res.is_ok() {
-                    dedup.commit(&client_id, &block_id, item.client_seq);
-                } else {
-                    dedup.rollback(&client_id, &block_id, item.client_seq);
-                }
-            }
-            let mut ack = json!({
-                "t": "term_input_ack",
-                "id": sub_key,
-                "sub_id": sub_id,
-                "client_seq": item.client_seq,
-                "ok": res.is_ok(),
-                "deduped": false,
-            });
-            if let Err(e) = res {
-                ack["error"] = json!(e.to_string());
-            }
-            outbox.send_json(OutboxTier::Critical, &ack);
-        }
-    })
 }
 
 struct SessionCtx {
@@ -641,103 +484,25 @@ impl SessionCtx {
     /// - Currently in-flight `client_seq > 0`: replies Tier-0 ACK (`ok: false, deduped: false, error: "in_flight"`)
     ///   per PROTOCOL_V2 §2.1.1 so the client retains and retries it rather than discarding un-written input.
     /// - Failed or over-budget PTY write: rolled back in dedup cache so caller retry succeeds.
-    #[allow(clippy::too_many_arguments)]
     fn write_local_input(
         &self,
         sub_key: &str,
         sub_id: u16,
         block_id: &str,
-        input_tx: Option<&mpsc::Sender<LocalInputItem>>,
-        queued_bytes: &AtomicUsize,
         client_seq: u64,
         bytes: Bytes,
     ) {
-        if bytes.is_empty() {
-            self.outbox.send_json(
-                OutboxTier::Critical,
-                &json!({
-                    "t": "term_input_ack",
-                    "id": sub_key,
-                    "sub_id": sub_id,
-                    "client_seq": client_seq,
-                    "ok": true,
-                    "deduped": false,
-                }),
-            );
-            return;
-        }
-        let verdict = self
-            .st
-            .input_dedup
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .reserve(&self.bound_client_id, block_id, client_seq);
-        match verdict {
-            ReserveVerdict::Duplicate => {
-                self.outbox.send_json(
-                    OutboxTier::Critical,
-                    &json!({
-                        "t": "term_input_ack",
-                        "id": sub_key,
-                        "sub_id": sub_id,
-                        "client_seq": client_seq,
-                        "ok": true,
-                        "deduped": true,
-                    }),
-                );
-                return;
-            }
-            ReserveVerdict::InFlight => {
-                self.outbox.send_json(
-                    OutboxTier::Critical,
-                    &json!({
-                        "t": "term_input_ack",
-                        "id": sub_key,
-                        "sub_id": sub_id,
-                        "client_seq": client_seq,
-                        "ok": false,
-                        "deduped": false,
-                        "error": "in_flight",
-                    }),
-                );
-                return;
-            }
-            ReserveVerdict::Accept => {}
-        }
-        let byte_len = bytes.len();
-        let prev_bytes = queued_bytes.fetch_add(byte_len, Ordering::Relaxed);
-        let over_budget = prev_bytes > 0 && prev_bytes.saturating_add(byte_len) > LOCAL_SUB_INPUT_MAX_BYTES;
-        let send_err = if over_budget {
-            "input queue byte budget exceeded"
-        } else {
-            match input_tx {
-                Some(tx) => match tx.try_send(LocalInputItem { client_seq, bytes }) {
-                    Ok(()) => return,
-                    Err(mpsc::error::TrySendError::Full(_)) => "input queue full",
-                    Err(mpsc::error::TrySendError::Closed(_)) => "subscription input closed",
-                },
-                None => "subscription input closed",
-            }
-        };
-        let _ = queued_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-            Some(cur.saturating_sub(byte_len))
-        });
-        self.st
-            .input_dedup
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .rollback(&self.bound_client_id, block_id, client_seq);
-        self.outbox.send_json(
-            OutboxTier::Critical,
-            &json!({
-                "t": "term_input_ack",
-                "id": sub_key,
-                "sub_id": sub_id,
-                "client_seq": client_seq,
-                "ok": false,
-                "deduped": false,
-                "error": send_err,
-            }),
+        self.st.input_queues.submit(
+            &self.st,
+            &self.bound_client_id,
+            block_id,
+            AckTarget {
+                sub_key: sub_key.to_string(),
+                sub_id,
+                outbox: self.outbox.clone(),
+            },
+            client_seq,
+            bytes,
         );
     }
 
@@ -750,28 +515,10 @@ impl SessionCtx {
         let Some(id) = self.num_to_id.get(&sub_id).cloned() else { return };
         let Some(entry) = self.subs_by_id.get(&id) else { return };
         match (ftype, &entry.backend) {
-            (
-                FTYPE_TERM_INPUT,
-                SubBackend::Local {
-                    block_id,
-                    input_tx,
-                    input_queued_bytes,
-                    ..
-                },
-            ) => {
+            (FTYPE_TERM_INPUT, SubBackend::Local { block_id, .. }) => {
                 let bid = block_id.clone();
-                let itx = input_tx.clone();
-                let iqb = Arc::clone(input_queued_bytes);
                 self.hello_bound = true;
-                self.write_local_input(
-                    &id,
-                    sub_id,
-                    &bid,
-                    itx.as_ref(),
-                    &iqb,
-                    seq,
-                    Bytes::copy_from_slice(payload),
-                );
+                self.write_local_input(&id, sub_id, &bid, seq, Bytes::copy_from_slice(payload));
             }
             (FTYPE_TERM_RESIZE, SubBackend::Local { block_id, .. }) => {
                 self.hello_bound = true;
@@ -1078,21 +825,17 @@ impl SessionCtx {
             &self.st, id.clone(), sub_id, block_id.clone(), attach.rx,
             Arc::clone(&paused), Arc::clone(&last_sent_seq), Arc::clone(&self.focused), self.outbox.clone(),
         );
-        let (input_tx, input_rx) = mpsc::channel::<LocalInputItem>(LOCAL_SUB_INPUT_CAP);
-        let input_queued_bytes = Arc::new(AtomicUsize::new(0));
-        let input_closed = Arc::new(AtomicBool::new(false));
-        let input_cancel = Arc::new(Notify::new());
-        let input_task = spawn_local_input_task(
-            self.st.clone(),
-            self.bound_client_id.clone(),
-            id.clone(),
-            sub_id,
-            block_id.clone(),
-            self.outbox.clone(),
-            input_rx,
-            Arc::clone(&input_queued_bytes),
-            Arc::clone(&input_closed),
-            Arc::clone(&input_cancel),
+        // Re-bind the daemon-scoped `(client_id, block_id)` input queue's ACK sink
+        // to this new subscription so any in-flight writes from a prior sub/reconnect
+        // deliver their `term_input_ack` here (F1/F2).
+        self.st.input_queues.bind_ack_target(
+            &self.bound_client_id,
+            &block_id,
+            AckTarget {
+                sub_key: id.clone(),
+                sub_id,
+                outbox: self.outbox.clone(),
+            },
         );
         self.num_to_id.insert(sub_id, id.clone());
         self.subs_by_id.insert(
@@ -1104,11 +847,6 @@ impl SessionCtx {
                     paused,
                     last_sent_seq,
                     task,
-                    input_tx: Some(input_tx),
-                    input_queued_bytes,
-                    input_closed,
-                    input_cancel,
-                    input_task,
                 },
             },
         );
@@ -1150,18 +888,11 @@ impl SessionCtx {
         let Some(id) = self.resolve_sub_key(v) else { return };
         if let Some(entry) = self.subs_by_id.get(&id) {
             match &entry.backend {
-                SubBackend::Local {
-                    block_id,
-                    input_tx,
-                    input_queued_bytes,
-                    ..
-                } => {
+                SubBackend::Local { block_id, .. } => {
                     self.write_local_input(
                         &id,
                         entry.sub_id,
                         block_id,
-                        input_tx.as_ref(),
-                        input_queued_bytes,
                         client_seq,
                         Bytes::from(raw_bytes),
                     );
