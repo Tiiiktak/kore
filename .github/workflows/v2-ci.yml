@@ -1,0 +1,82 @@
+name: CI (v2 Rust & Web)
+
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - "v2/**"
+      - "scripts/leakscan"
+      - ".github/workflows/v2-ci.yml"
+  pull_request:
+    paths:
+      - "v2/**"
+      - "scripts/leakscan"
+      - ".github/workflows/v2-ci.yml"
+
+concurrency:
+  group: v2-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-linux:
+    name: Rust workspace (Linux x86_64)
+    runs-on: ubuntu-latest
+    env:
+      LIBGHOSTTY_VT_VERSION: "1.1.0"
+      LIBGHOSTTY_VT_PREFIX: "${{ runner.temp }}/libghostty-vt-1.1.0-gnu"
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore cached libghostty-vt 1.1.0 static library
+        id: cache-ghostty
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LIBGHOSTTY_VT_PREFIX }}
+          key: libghostty-vt-${{ env.LIBGHOSTTY_VT_VERSION }}-x86_64-linux-gnu-v1
+
+      - name: Set up Zig 0.17.1 (cache miss only)
+        if: steps.cache-ghostty.outputs.cache-hit != 'true'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Build official libghostty-vt 1.1.0 static library
+        if: steps.cache-ghostty.outputs.cache-hit != 'true'
+        run: |
+          bash v2/scripts/build-libghostty-vt.sh x86_64-linux-gnu "$LIBGHOSTTY_VT_PREFIX"
+
+      - name: Set up Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: v2
+
+      - name: Run full Rust workspace tests (-D warnings)
+        working-directory: v2
+        env:
+          LIBGHOSTTY_VT_LIB_DIR: "${{ env.LIBGHOSTTY_VT_PREFIX }}/lib"
+        run: cargo test --workspace
+
+      - name: Leak gate over the whole tree
+        run: python3 scripts/leakscan --tree HEAD --no-local
+
+  web:
+    name: Web workbench (TypeScript & Vite build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies, typecheck, and build
+        working-directory: v2/web
+        run: |
+          npm install --no-audit --no-fund
+          npx tsc --noEmit
+          npm run build

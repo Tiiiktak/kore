@@ -24,7 +24,7 @@ Single WS endpoint `/ws` serving Web UI, CLI, and future native iOS/macOS client
 | `ftype` | Name | Direction | Payload |
 |---|---|---|---|
 | `0x01` | `TERM_DATA` | S → C | Raw PTY UTF-8/VT bytes (`seq` = monotonic byte offset) |
-| `0x02` | `TERM_VIEWPORT` | S → C | `KORESNP1` binary snapshot (`[8B magic "KORESNP1"][u8 flags: bit0=zlib][u32 crc32 BE][payload]`). Payload is JSON `ViewportSnapshot` (compact: `size`, `cursor`, `mode_bits`, `seq`, `scrollback_lines`, `title`, `cwd`, `viewport_ansi`, `scrollback_ansi=""`). Trailing blank rows are trimmed! |
+| `0x02` | `TERM_VIEWPORT` | S → C | `KORESNP1` binary snapshot (`[8B magic "KORESNP1"][u8 flags: bit0=zlib][u32 crc32 BE][payload]`). Payload is JSON `ViewportSnapshot` (compact: `size`, `cursor` with real DECSCUSR `style` 1..6, `mode_bits`, `seq`, `scrollback_lines`, `title`, `cwd`, `viewport_ansi`, `scrollback_ansi=""`, and optional libghostty-generated `restore_ansi` state trailer). Trailing blank rows are trimmed! When negotiated (see §2.5), `TERM_VIEWPORT` may carry native `GHOSTSNP` instead of `KORESNP1`. |
 | `0x03` | `TERM_INPUT` | C → S | Raw keystroke bytes (`seq` = `client_seq` for at-most-once dedup & ACK; see §2.1.1). Server replies immediately on **Tier 0** with JSON `{"t":"term_input_ack","id":"<sub_id_str>","sub_id":<u16>,"client_seq":<u64>,"ok":true,"deduped":false}`. |
 | `0x04` | `TERM_RESIZE` | C ↔ S | JSON `{"cols":u16,"rows":u16,"pixel_w":u16,"pixel_h":u16,"lease":"take"|"request"|"disown"}` |
 | `0x05` | `TERM_RESUME_ACK` | S → C | Header `seq` = authoritative resume watermark `u64`; JSON payload `{"resumed":true,"cols":u16,"rows":u16,"delta_bytes":usize}`. When `delta_bytes == 0`, no delta `TERM_DATA` follows and clients may advance `last_seq = header.seq`; when `delta_bytes > 0`, a single `TERM_DATA` frame carrying `delta_bytes` with the same `header.seq` immediately follows, so clients MUST NOT advance `last_seq` ahead of that `TERM_DATA` frame. |
@@ -129,6 +129,27 @@ observation timestamp in Unix seconds, matching `record.updated_at` for
 - **Tier 2 (Background, capacity 256)**: `TERM_DATA` for unfocused panes, `roster`, `layout_sync`, `activity`, `undo_close`
 - **Tier 3 (Bulk Scrollback, capacity 64)**: `TERM_SCROLLBACK` lazy history chunks
 - Single writer task drains strictly `Tier 0 -> Tier 1 -> Tier 2 -> Tier 3` using `tokio::sync::Notify` + `VecDeque` per tier so a flooding background pane NEVER delays keystroke ACKs or active pane rendering!
+
+### 2.5 Dual-Track Snapshot Protocol & Capability Negotiation (Draft — aligns with v2.1 `hello`/`welcome` & `sub`)
+
+`TERM_VIEWPORT` (`0x02`) supports two tracks so Ghostty-based native clients get lossless full-state seeding while cross-engine clients (Web/xterm.js, CLI) stay compact and self-contained without a hand-written VT encoder:
+
+1. **Track A — Cross-engine (`KORESNP1`, default, always supported)**:
+   - Magic `KORESNP1` (`[8B magic][u8 flags: bit0=zlib][u32 crc32 BE][JSON ViewportSnapshot]`).
+   - `ViewportSnapshot` carries real DECSCUSR `cursor.style` (`1..=6`) and optional `restore_ansi` generated directly by `libghostty-vt`'s formatter extras (`MODES`, `SCROLLING_REGION`, `KEYBOARD`, `CURSOR`, `STYLE`, `HYPERLINK`, `PROTECTION`, `KITTY_KEYBOARD`, `CHARSETS`), fed immediately after `viewport_ansi`.
+   - Older clients ignore `restore_ansi` and fall back to `cursor` + `mode_bits`.
+
+2. **Track B — Native Ghostty↔Ghostty (`GHOSTSNP`, capability-negotiated, draft)**:
+   - **Handshake (`hello` / `welcome`, aligned with PR #5's `ControlHello` / `ControlWelcome`)**:
+     - Client advertises supported optional features in `hello.features?: string[]` (e.g. `["snapshot.ghostty.v1"]`) and its linked library version in `hello.vt_abi?: string` (optional, e.g. `"libghostty-vt-1.1"`).
+     - Server advertises supported features in `welcome.features: string[]` (already present in PR #5 `ControlWelcome.features`, e.g. `["federation", "snapshot.ghostty.v1"]`).
+   - **Per-subscription opt-in (`sub`)**:
+     - Client may pass `snapshot_format?: "koresnp1" | "ghostsnp"` on `sub` (default `"koresnp1"`). When `"ghostsnp"` is requested AND `"snapshot.ghostty.v1"` was advertised by the server in `welcome.features`, the daemon may emit `GHOSTSNP` in `TERM_VIEWPORT` (`0x02`).
+     - Clients MUST dispatch `TERM_VIEWPORT` (`0x02`) payloads by their **8-byte magic header** (`b"KORESNP1"` vs `b"GHOSTSNP"`), so the daemon can always fall back to `KORESNP1` (e.g., if a federated peer does not support `GHOSTSNP`, or if the encoded `GHOSTSNP` exceeds `MAX_GHOSTSNP_BYTES`).
+   - **Wire framing (`GHOSTSNP`, draft)**:
+     - `[8B magic "GHOSTSNP"][u8 flags: bit0=zlib][u32 crc32 BE][u32 meta_len BE][JSON meta][raw ghostty_snapshot_encode_alloc bytes]` (zlib, when set, wraps `[u32 meta_len BE][JSON meta][raw ghostty bytes]`).
+     - `JSON meta`: `{"seq":u64,"scrollback_lines":usize,"mode_bits":u32,"title":string,"cwd":string,"ghostty_vt_version":string}` (carries Kore-level metadata such as `CANONICAL_ECHO`, `seq`, and `scrollback_lines` that `ghostty_snapshot` does not model).
+     - **Size budget & scrollback**: To preserve fast TTFF over WAN/mobile, `GHOSTSNP` is bounded by `MAX_GHOSTSNP_BYTES` (default `512 KiB` compressed); if a block's serialized `GHOSTSNP` exceeds that cap (e.g. huge scrollback with images), the daemon falls back to `KORESNP1` + lazy `TERM_SCROLLBACK` pagination automatically (unless a future `libghostty` viewport-only snapshot flag becomes available).
 
 ---
 

@@ -3,18 +3,19 @@
 
 use std::io::{self, Read};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use serde_json::json;
 
 use crate::client::KoreClient;
+use crate::exit::CliExitError;
 use crate::ws;
 
 /// Translate a tmux/REX key name (e.g. `Enter`, `C-c`, `Up`, `PgDn`) into VT bytes.
 pub fn send_key_to_bytes(key: &str) -> Result<Vec<u8>> {
     if key.is_empty() {
-        return Err(anyhow!("empty key name"));
+        return Err(CliExitError::usage("empty key name").into());
     }
     if key.chars().count() == 1 {
         return Ok(key.as_bytes().to_vec());
@@ -39,10 +40,10 @@ pub fn send_key_to_bytes(key: &str) -> Result<Vec<u8>> {
                 b']' => Ok(vec![0x1d]),
                 b'^' => Ok(vec![0x1e]),
                 b'_' => Ok(vec![0x1f]),
-                _ => Err(anyhow!("unsupported Ctrl key '{key}'")),
+                _ => Err(CliExitError::usage(format!("unsupported Ctrl key '{key}'")).into()),
             };
         }
-        return Err(anyhow!("unsupported Ctrl key '{key}'"));
+        return Err(CliExitError::usage(format!("unsupported Ctrl key '{key}'")).into());
     }
 
     if let Some(rest) = key
@@ -56,7 +57,7 @@ pub fn send_key_to_bytes(key: &str) -> Result<Vec<u8>> {
             out.extend_from_slice(rest.as_bytes());
             return Ok(out);
         }
-        return Err(anyhow!("unsupported Meta/Alt key '{key}'"));
+        return Err(CliExitError::usage(format!("unsupported Meta/Alt key '{key}'")).into());
     }
 
     let lower = key.to_ascii_lowercase();
@@ -89,20 +90,44 @@ pub fn send_key_to_bytes(key: &str) -> Result<Vec<u8>> {
         "f10" => b"\x1b[21~",
         "f11" => b"\x1b[23~",
         "f12" => b"\x1b[24~",
-        _ => return Err(anyhow!("unknown key '{key}'")),
+        _ => return Err(CliExitError::usage(format!("unknown key '{key}'")).into()),
     };
     Ok(seq.to_vec())
 }
 
+/// Parse repeatable `-e/--env KEY=VAL` arguments into a JSON object map.
+pub fn parse_env_pairs(pairs: &[String]) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let mut map = serde_json::Map::new();
+    for raw in pairs {
+        let Some((k, v)) = raw.split_once('=') else {
+            return Err(CliExitError::usage(format!(
+                "invalid --env '{raw}'; expected KEY=VAL"
+            ))
+            .into());
+        };
+        if k.is_empty() || k.contains('\0') {
+            return Err(CliExitError::usage(format!(
+                "invalid --env key in '{raw}'; key must be non-empty"
+            ))
+            .into());
+        }
+        map.insert(k.to_string(), json!(v));
+    }
+    Ok(map)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn cmd_new(
     client: &KoreClient,
     name: Option<String>,
     cwd: Option<String>,
     node: Option<&str>,
+    env: &[String],
     ephemeral: bool,
     command: Vec<String>,
     json_out: bool,
 ) -> Result<()> {
+    let env_map = parse_env_pairs(env)?;
     let mut body = json!({
         "ephemeral": ephemeral,
         "client_request_id": uuid::Uuid::new_v4().to_string(),
@@ -112,6 +137,9 @@ pub async fn cmd_new(
     }
     if let Some(d) = cwd {
         body["cwd"] = json!(d);
+    }
+    if !env_map.is_empty() {
+        body["env"] = serde_json::Value::Object(env_map);
     }
     if !command.is_empty() {
         body["command"] = json!(command);
@@ -177,12 +205,14 @@ pub async fn cmd_run(
     name: Option<String>,
     cwd: Option<String>,
     node: Option<&str>,
+    env: &[String],
     wait: bool,
     keep: bool,
     ephemeral: bool,
     command: Vec<String>,
     json_out: bool,
-) -> Result<i32> {
+) -> Result<ws::WaitResult> {
+    let env_map = parse_env_pairs(env)?;
     let auto_gc = wait && !keep;
     let effective_ephemeral = if auto_gc { true } else { ephemeral };
     let mut body = json!({
@@ -195,6 +225,9 @@ pub async fn cmd_run(
     }
     if let Some(d) = cwd {
         body["cwd"] = json!(d);
+    }
+    if !env_map.is_empty() {
+        body["env"] = serde_json::Value::Object(env_map);
     }
     let resp = client.create_block(body, node).await?;
     let target = resp["name"]
@@ -210,26 +243,39 @@ pub async fn cmd_run(
         } else {
             println!("{target}");
         }
-        return Ok(0);
+        return Ok(ws::WaitResult::from_raw(Some(0)));
+    }
+
+    if json_out {
+        // Emit creation payload BEFORE blocking on wait so streaming JSON callers
+        // know the spawned block ID immediately (matches Rex `run --wait --json`).
+        let created = json!({
+            "event": "created",
+            "ok": true,
+            "name": target,
+            "block_id": resp["entity_id"].as_str().or_else(|| resp["block"]["id"].as_str()).unwrap_or(&target),
+        });
+        println!("{}", serde_json::to_string(&created)?);
     }
 
     let wait_res = ws::wait_block(client, &target, node, None, !json_out).await;
     if auto_gc {
         let _ = client.kill_block_opts(&target, node, true).await;
     }
-    let code = wait_res?;
+    let outcome = wait_res?;
     if json_out {
         println!(
             "{}",
-            serde_json::to_string_pretty(&json!({
+            serde_json::to_string(&json!({
+                "event": "exited",
                 "ok": true,
                 "name": target,
-                "exit_code": code,
+                "exit_code": outcome.json_exit_code(),
                 "removed": auto_gc,
             }))?
         );
     }
-    Ok(code)
+    Ok(outcome)
 }
 
 pub async fn cmd_send(
@@ -368,5 +414,23 @@ mod tests {
         assert_eq!(send_key_to_bytes("M-x").unwrap(), b"\x1bx");
         assert_eq!(send_key_to_bytes("A").unwrap(), b"A");
         assert!(send_key_to_bytes("NotARealKey").is_err());
+    }
+
+    #[test]
+    fn parse_env_pairs_validates_and_preserves_equals_in_value() {
+        let m = parse_env_pairs(&[
+            "FOO=bar".into(),
+            "TOKEN=a=b==c".into(),
+            "EMPTY=".into(),
+        ])
+        .unwrap();
+        assert_eq!(m["FOO"], json!("bar"));
+        assert_eq!(m["TOKEN"], json!("a=b==c"));
+        assert_eq!(m["EMPTY"], json!(""));
+
+        let missing_eq = parse_env_pairs(&["NOEQUALS".into()]).unwrap_err();
+        assert_eq!(crate::exit::classify_error(&missing_eq), crate::exit::EXIT_USAGE);
+        let empty_key = parse_env_pairs(&["=val".into()]).unwrap_err();
+        assert_eq!(crate::exit::classify_error(&empty_key), crate::exit::EXIT_USAGE);
     }
 }
