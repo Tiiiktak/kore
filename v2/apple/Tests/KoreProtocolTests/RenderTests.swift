@@ -791,6 +791,76 @@ final class MetalRendererTests: XCTestCase {
         XCTAssertEqual(pixels, try target.render(fresh), "matches a renderer that never reset")
     }
 
+    func testResizeRebuildsAndUploadsEveryRowToEverySlot() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        let renderer = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2)
+        var small = KoreSampleGrid.make(cols: 20, rows: 4)
+        small.generation = 1
+        renderer.update(grid: small)
+        let smallTarget = try OffscreenTarget(renderer: renderer, cols: 20, rows: 4)
+        for _ in 0..<KoreMetalRenderer.maxFramesInFlight { _ = try smallTarget.render(renderer) }
+
+        // A consecutive generation with a narrow hint still rebuilds all
+        // rows when the size changes.
+        var large = KoreSampleGrid.make(cols: 32, rows: 9)
+        large.generation = 2
+        large.dirtyRows = IndexSet([0])
+        renderer.update(grid: large)
+        XCTAssertEqual(renderer.lastRebuiltRows, IndexSet(0..<9))
+        XCTAssertEqual(renderer.builder.glyphs.count, 32 * 9)
+
+        let target = try OffscreenTarget(renderer: renderer, cols: 32, rows: 9)
+        var pixels: [UInt8] = []
+        for _ in 0..<KoreMetalRenderer.maxFramesInFlight {
+            pixels = try target.render(renderer)
+            XCTAssertEqual(renderer.lastUploadedRows, IndexSet(0..<9))
+        }
+        let fresh = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2)
+        fresh.update(grid: large)
+        XCTAssertEqual(pixels, try target.render(fresh), "resized buffers hold the whole larger grid")
+
+        // Shrinking back works the same way.
+        small.generation = 3
+        renderer.update(grid: small)
+        XCTAssertEqual(renderer.lastRebuiltRows, IndexSet(0..<4))
+        for _ in 0..<KoreMetalRenderer.maxFramesInFlight {
+            pixels = try smallTarget.render(renderer)
+            XCTAssertEqual(renderer.lastUploadedRows, IndexSet(0..<4))
+        }
+        let freshSmall = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2)
+        freshSmall.update(grid: small)
+        XCTAssertEqual(pixels, try smallTarget.render(freshSmall))
+    }
+
+    func testFontAndScaleChangesRebuildAndUploadEveryRow() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        let renderer = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2)
+        let grid = KoreSampleGrid.make(cols: 24, rows: 6)
+        renderer.update(grid: grid)
+        let before = try OffscreenTarget(renderer: renderer, cols: 24, rows: 6)
+        for _ in 0..<KoreMetalRenderer.maxFramesInFlight { _ = try before.render(renderer) }
+
+        renderer.setFont(name: nil, size: 13, scale: 2)
+        _ = try before.render(renderer)
+        XCTAssertEqual(renderer.lastUploadedRows, IndexSet(), "unchanged font is a no-op")
+
+        for (size, scale) in [(CGFloat(17), CGFloat(2)), (CGFloat(17), CGFloat(1))] {
+            let oldMetrics = renderer.metrics
+            renderer.setFont(name: nil, size: size, scale: scale)
+            XCTAssertNotEqual(renderer.metrics, oldMetrics)
+            XCTAssertEqual(renderer.lastRebuiltRows, IndexSet(0..<6))
+            let target = try OffscreenTarget(renderer: renderer, cols: 24, rows: 6)
+            var pixels: [UInt8] = []
+            for _ in 0..<KoreMetalRenderer.maxFramesInFlight {
+                pixels = try target.render(renderer)
+                XCTAssertEqual(renderer.lastUploadedRows, IndexSet(0..<6), "\(size)pt @\(scale)x")
+            }
+            let fresh = try KoreMetalRenderer(device: device, fontSize: size, scale: scale)
+            fresh.update(grid: grid)
+            XCTAssertEqual(pixels, try target.render(fresh), "\(size)pt @\(scale)x matches a fresh renderer")
+        }
+    }
+
     func testUnplaceableGlyphOnScreenDoesNotResetAtlasEachUpdate() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
         let limits = KoreMetalRenderer.AtlasLimits(initialSize: 32, maxSize: 32, maxColorSize: 32)
