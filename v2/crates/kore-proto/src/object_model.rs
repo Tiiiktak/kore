@@ -2628,6 +2628,10 @@ pub struct BlockMethodRequest {
     pub method: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args: Option<Value>,
+    /// Kore-only, as in [`NamedBlockMethodRequest::client_seq`], when
+    /// `method` is `write`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_seq: Option<u64>,
 }
 
 /// The body of a full-name block method call such as `kore.terminal.write`.
@@ -2638,7 +2642,16 @@ pub struct NamedBlockMethodRequest {
     pub block_id: BlockId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args: Option<Value>,
+    /// Kore-only: at-most-once input dedup for `kore.terminal.write`,
+    /// shared with every other input path's `client_seq`. It sits beside
+    /// `args`, never inside, so `args` stays Rex's `{data}`. Sent with any
+    /// other block method, the call fails with `bad_request`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_seq: Option<u64>,
 }
+
+/// The block method that takes [`NamedBlockMethodRequest::client_seq`].
+pub const DEDUP_BLOCK_METHOD: &str = "write";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BlockCreatorListResponse {
@@ -2965,6 +2978,184 @@ pub struct TerminalFormatResult {
     /// Sent only when the request set `max_bytes`; left out when 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total: Option<u64>,
+}
+
+/// `kore.terminal.write` args (rex-api/com.superlogical.terminal.write.txt:
+/// `{data}`, no other field). Kore's dedup `client_seq` is not here: it is
+/// a top-level field of the call ([`NamedBlockMethodRequest::client_seq`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalWriteArgs {
+    pub data: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalWriteResult {
+    pub bytes_written: u64,
+}
+
+/// One client's size request, in `kore.terminal.size`'s `desired`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesiredSize {
+    /// Required, `null` for a request that no client made.
+    pub client_id: Option<ClientId>,
+    pub columns: u32,
+    pub rows: u32,
+    pub updated_at: String,
+}
+
+/// `kore.terminal.size` result, and the `size_changed` event's payload
+/// (rex-api/com.superlogical.terminal.size.txt).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalSizeResult {
+    pub columns: u32,
+    pub rows: u32,
+    pub cell_width_px: u32,
+    pub cell_height_px: u32,
+    /// Required, `null` when the block has no owner.
+    pub owner: Option<ClientId>,
+    #[serde(deserialize_with = "null_default")]
+    pub desired: Vec<DesiredSize>,
+}
+
+/// A process, as `process`, `ports`, and `process_changed` report it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessInfo {
+    pub pid: i64,
+    pub user_id: i64,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invoked_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv0: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
+}
+
+/// `kore.terminal.process` result (rex-api/com.superlogical.terminal.process.txt).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalProcessResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground: Option<ProcessInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child: Option<ProcessInfo>,
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "Vec::is_empty")]
+    pub ancestors: Vec<ProcessInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<String>,
+    /// Required: `null` while the program runs, and always for a terminal
+    /// that didn't start a program of its own.
+    pub last_exit: Option<LastExit>,
+}
+
+/// The `process_changed` block event's payload: a generation counter and
+/// the foreground process as `process` reports it (study, live frame).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessChangedPayload {
+    pub generation: u64,
+    pub foreground: ProcessInfo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListeningPort {
+    pub port: u16,
+    pub address: String,
+    pub protocol: String,
+    pub first_seen_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<i64>,
+}
+
+/// `kore.terminal.ports` result, and the `ports_changed` event's payload
+/// (rex-api/com.superlogical.terminal.ports.txt).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalPortsResult {
+    pub status: String,
+    #[serde(deserialize_with = "null_default")]
+    pub ports: Vec<ListeningPort>,
+    #[serde(deserialize_with = "null_default")]
+    pub processes: Vec<ProcessInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+}
+
+/// The program that set a terminal's title or working directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramOwner {
+    pub pid: i64,
+    pub name: String,
+}
+
+/// `kore.terminal.pwd` result, and the `pwd_changed` event's payload.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalPwdResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<ProgramOwner>,
+}
+
+/// `kore.terminal.title` result, and the `title_changed` event's payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalTitleResult {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<ProgramOwner>,
+}
+
+/// `kore.terminal.wake` (Kore-only) result: `woken` is false if the block
+/// wasn't dormant, which is not an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalWakeResult {
+    pub woken: bool,
+}
+
+/// `kore.terminal.set_ephemeral` (Kore-only) args. The result is `{}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalSetEphemeralArgs {
+    pub ephemeral: bool,
+}
+
+/// `server.version` result (rex-api/server.version.txt). Kore puts its own
+/// version, as `kore version` prints it, in `rex_version`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerVersion {
+    pub rex_version: String,
+    pub platform: String,
+    pub dirty: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub built_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_revision: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_min_revision: Option<u32>,
+}
+
+/// `server.whoami` result (rex-api/server.whoami.txt).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerWhoami {
+    pub principal: Principal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+}
+
+/// `server.stop` request (study). The result is `{}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerStopRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_idle: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4743,11 +4934,70 @@ mod tests {
         golden::<BlockMethodRequest>(
             r#"{"session_id": "session:<uuid>", "block_id": "block:<uuid>", "method": "write", "args": {"data": "echo hello\n"}}"#,
         );
-        roundtrip(&NamedBlockMethodRequest { session_id: "s".into(), block_id: "b".into(), args: Some(json!({"data": "ls\n"})) });
+        roundtrip(&NamedBlockMethodRequest {
+            session_id: "s".into(),
+            block_id: "b".into(),
+            args: Some(json!({"data": "ls\n"})),
+            client_seq: None,
+        });
+        // Kore's write dedup: client_seq beside args, so args stays Rex's {data}.
+        let w: NamedBlockMethodRequest = golden(
+            r#"{"session_id": "session:<uuid>", "block_id": "block:<uuid>", "args": {"data": "ls\n"}, "client_seq": 7}"#,
+        );
+        assert_eq!(w.client_seq, Some(7));
+        let args: TerminalWriteArgs = serde_json::from_value(w.args.unwrap()).unwrap();
+        assert_eq!(args.data, "ls\n");
+        assert!(serde_json::from_value::<TerminalWriteArgs>(json!({"data": "x", "client_seq": 7})).is_err(), "not inside args");
+        let m: BlockMethodRequest = golden(
+            r#"{"session_id": "session:<uuid>", "block_id": "block:<uuid>", "method": "write", "args": {"data": "x"}, "client_seq": 8}"#,
+        );
+        assert_eq!((m.method.as_str(), m.client_seq), (DEDUP_BLOCK_METHOD, Some(8)));
+        golden::<TerminalWriteResult>(r#"{"bytes_written": 3}"#);
         golden::<DataConnectRequest>(
             r#"{"session_id": "session:<uuid>", "block_id": "block:<uuid>", "data_ref_id": "terminal", "subprotocol": "rex.data.terminal.v1"}"#,
         );
         golden::<DataConnectResponse>(r#"{"ticket": "AAECAwQFBgcICQoLDA0ODw", "expires_in_ms": 60000}"#);
+    }
+
+    #[test]
+    fn terminal_results_and_their_events_share_one_shape() {
+        let size: TerminalSizeResult = golden(
+            r#"{"columns": 120, "rows": 40, "cell_width_px": 9, "cell_height_px": 18, "owner": null,
+              "desired": [{"client_id": "client:<uuid>", "columns": 100, "rows": 30, "updated_at": "2026-10-03T12:00:00Z"},
+                          {"client_id": null, "columns": 80, "rows": 24, "updated_at": "2026-10-03T12:00:01Z"}]}"#,
+        );
+        assert_eq!(size.owner, None);
+        let json = serde_json::to_value(&size).unwrap();
+        assert!(json["owner"].is_null() && json.get("owner").is_some(), "owner is required, null when unowned");
+        assert!(serde_json::from_value::<TerminalSizeResult>(json!({"columns": 1, "rows": 1, "cell_width_px": 1, "cell_height_px": 1, "owner": null})).is_err(), "desired is required");
+        let p: TerminalProcessResult = golden(
+            r#"{"foreground": {"pid": 4242, "user_id": 501, "name": "vim", "cwd": "/tmp"}, "home": "/Users/a", "last_exit": null}"#,
+        );
+        assert_eq!(p.foreground.unwrap().user_id, 501);
+        assert!(serde_json::from_value::<ProcessInfo>(json!({"pid": 1, "name": "sh"})).is_err(), "user_id is required");
+        let exited: TerminalProcessResult = golden(r#"{"last_exit": {"exit_code": 1, "error": "exec failed"}}"#);
+        assert_eq!(exited.last_exit.unwrap().exit_code, 1);
+        golden::<ProcessChangedPayload>(r#"{"generation": 3, "foreground": {"pid": 7, "user_id": 0, "name": "top"}}"#);
+        let ports: TerminalPortsResult = golden(
+            r#"{"status": "ok", "ports": [{"port": 8080, "address": "127.0.0.1", "protocol": "tcp", "first_seen_at": "2026-10-03T12:00:00Z", "pid": 7}],
+              "processes": [{"pid": 7, "user_id": 501, "name": "node"}]}"#,
+        );
+        assert_eq!(ports.ports[0].port, 8080);
+        assert!(serde_json::from_value::<TerminalPortsResult>(json!({"status": "ok", "ports": []})).is_err(), "processes is required");
+        golden::<TerminalPwdResult>(r#"{"pwd": "/tmp", "owner": {"pid": 7, "name": "zsh"}}"#);
+        golden::<TerminalTitleResult>(r#"{"title": "vim"}"#);
+        golden::<TerminalWakeResult>(r#"{"woken": true}"#);
+        golden::<TerminalSetEphemeralArgs>(r#"{"ephemeral": false}"#);
+        let v: ServerVersion = golden(
+            r#"{"rex_version": "1.2.0-snapshot.214", "platform": "darwin_arm64", "commit": "9a754d1234567890",
+              "built_at": "2026-06-06T13:00:25Z", "dirty": false}"#,
+        );
+        assert_eq!(v.api_revision, None, "a missing api_revision means 0");
+        let who: ServerWhoami = golden(
+            r#"{"principal": {"kind": "peer", "transport": "unix", "display": "uid 501", "uid": 501, "gid": 20, "pid": 4242}, "account": "alice"}"#,
+        );
+        assert_eq!(who.principal.uid, Some(501));
+        golden::<ServerStopRequest>(r#"{"if_idle": true}"#);
     }
 
     #[test]

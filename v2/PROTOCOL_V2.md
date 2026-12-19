@@ -512,17 +512,17 @@ Terminal block events. A `kore.terminal` block sends these as `block_event` with
 | `child_exited` | supported | `{exit_code, error?}`, the `process` method's `last_exit` | study §2.2 (`exit_code`); v2.0 `TERM_EVENT` `child_exited` |
 | `clipboard_written` | supported | `{id, total, text?}`: the copy's ID for `clipboard_read`, its length in bytes, and the text when it fits in one event | rex-api/com.superlogical.terminal.clipboard_read.txt ("from a clipboard_written event"); OSC 52 write |
 | `desktop_notification` | supported | `{title, body}` | study §3.2; v2.0 `notification` (OSC 9 / OSC 777) |
-| `ports_changed` | supported | the `ports` method's result: `{ports, processes?, status, truncated?, id?}` | rex-api/com.superlogical.terminal.ports.txt ("follow the ports_changed event"); Kore scans `/proc/net/tcp*` for the block's process tree, which replaces `GET /api/v2/ports` |
-| `process_changed` | supported | `{generation, foreground: {pid, user_id?, user?, name, path?, invoked_path?, argv0?, cwd?}}` | study §4.3 (live frame); Kore's foreground-process probe |
+| `ports_changed` | supported | exactly the `ports` method's result (`TerminalPortsResult`): `{status, ports, processes, truncated?, id?}`, `processes` required | rex-api/com.superlogical.terminal.ports.txt ("follow the ports_changed event"); Kore scans `/proc/net/tcp*` for the block's process tree, which replaces `GET /api/v2/ports` |
+| `process_changed` | supported | `{generation, foreground}` (`ProcessChangedPayload`), `foreground` a process as the `process` method reports it: `{pid, user_id, name, user?, path?, invoked_path?, argv0?, cwd?, script?}`, `user_id` required | study §4.3 (live frame); Kore's foreground-process probe |
 | `program_resume_changed` | not in v2.1 | Rex: the records without `command` and `env` | rex-api/com.superlogical.terminal.program_resume_records.txt; Kore has no OSC 7577 support yet, so `program_resume_records` returns `{records: []}` |
 | `program_status_changed` | supported | `{id, record, reason: "report"}` | study (rex-cli-study/01); v2.0 `program_status` (OSC 7501) |
 | `program_status_removed` | supported | `{ids, reason}`, `reason` one of `clear`, `child_exited`, `reset`, `prompt`, `foreground`, `evicted` | study (rex-cli-study/01); v2.0 `program_status` with state `clear` |
 | `progress_report` | supported | `{state, progress}`, as section 2.1.2 `progress` | study §3.2; v2.0 `progress` (OSC 9;4) |
-| `pwd_changed` | supported | the `pwd` method's result: `{pwd, owner?}` | study §3.2 (OSC 7); v2.0 snapshot `cwd` |
+| `pwd_changed` | supported | exactly the `pwd` method's result (`TerminalPwdResult`): `{pwd?, owner?: {pid, name}}` | study §3.2 (OSC 7); v2.0 snapshot `cwd` |
 | `selection_copied` | not in v2.1 | Rex: `{id, ...}`, text left out when large, read with `blob_read` | rex-api/com.superlogical.terminal.blob_read.txt; Kore selections live in the clients, so the server never sees one (open question 12) |
 | `semantic_prompt` | supported, Kore-only | section 2.1.2 `semantic_prompt` | Rex doesn't expose OSC 133 (study) |
-| `size_changed` | supported | the `size` method's result: `{columns, rows, cell_width_px, cell_height_px, owner?}` | study §2.2 (`resize`); v2.0 `resize` |
-| `title_changed` | supported | the `title` method's result: `{title, owner?}` | rex-api/com.superlogical.terminal.title.txt ("as title_changed reported it"); v2.0 `title` |
+| `size_changed` | supported | exactly the `size` method's result (`TerminalSizeResult`): `{columns, rows, cell_width_px, cell_height_px, owner, desired: [{client_id, columns, rows, updated_at}]}`, `owner` required and `null` when unowned | study §2.2 (`resize`); v2.0 `resize` |
+| `title_changed` | supported | exactly the `title` method's result (`TerminalTitleResult`): `{title, owner?: {pid, name}}` | rex-api/com.superlogical.terminal.title.txt ("as title_changed reported it"); v2.0 `title` |
 | `url_clicked` | not in v2.1 | Rex: `{url}` | study §3.2; Kore clients open links themselves (open question 12) |
 
 `TERM_EVENT` (`0x08`) keeps carrying the v2.0 metadata payloads of section 2.1.2 on data subscriptions (open question 10).
@@ -710,9 +710,9 @@ Targets, server, and hosts
 | `target.resolve` | REST | `{kinds, queries, context?, scope?}` -> `{results: [{query, status, target?, candidates?, reason?}]}` | `bad_request` (2) | rex-api/target.resolve.txt |
 | `target.complete` | REST | `{kinds, prefix, context?, scope?}` -> `{completions: [{value, form, target}]}` | `bad_request` (2) | rex-api/target.complete.txt |
 | `server.status` | REST | `{}` -> `{pid, instance_id, host_id?, started_at, exit_empty, session_count, config, api_revision?, api_min_revision?, listeners?, version?, boot_id?, node_id?}`. `host_id` is optional, as in Rex. Kore never sends Rex's `tailscale` and `pairing`; `version`, `boot_id`, and `node_id` are Kore-only | none | rex-api/server.status.txt |
-| `server.version`, `server.whoami` | REST | as Rex | none | rex-api/server.version.txt, rex-api/server.whoami.txt |
+| `server.version`, `server.whoami` | REST | `{}` -> `{rex_version, platform, dirty, commit?, built_at?, api_revision?, api_min_revision?}` (`ServerVersion`) and `{}` -> `{principal, account?}` (`ServerWhoami`), as Rex. Kore puts its own version, as `kore version` prints it, in `rex_version`, and its own API revisions | none | rex-api/server.version.txt, rex-api/server.whoami.txt |
 | `server.config_reload` | REST, local only | `{}` -> `{generation, diagnostics}` (`diagnostics` required, empty when none); a file that fails to load doesn't fail the call. Sends `keymap_changed` to every client, and `hosts_changed` if the host list changed. Rex accepts it only over the local socket (`Local: true`); elsewhere, including Kore's TCP REST, it fails with `refused` (403) | `refused` (1) | rex-api/server.config_reload.txt |
-| `server.stop` | REST, owner only | `{if_idle?}` -> `{}` | `conflict` (1) busy with `if_idle`; `refused` (1) share principal | study |
+| `server.stop` | REST, owner only | `{if_idle?}` -> `{}` (`ServerStopRequest`) | `conflict` (1) busy with `if_idle`; `refused` (1) share principal | study |
 | `hosts.list` | REST | `{}` -> `{hosts: [HostEntry], hash, diagnostics?}` | `conflict` (1) broken store | rex-api/hosts.list.txt |
 | `hosts.put`, `hosts.remove` | REST, owner only | `{host}` -> `{host, hash}` and `{id?}` -> `{removed, hash}` as Rex (`HostsPutRequest`, `HostsRemoveRequest`); replace `POST /api/v2/peers` and `/api/v2/peers/register` ("Multi-node federation"). `online` and `node_id` in a put are dropped. A put or remove that changes the list sends `hosts_changed` to every client; removing an absent host is not an error | `bad_request` (2) a field fails a check or a malformed `id`; `conflict` (1) duplicate label ignoring case, or a broken host store; `not_supported` (2) no state directory; `too_large` (2) the store would exceed 1 MiB; `refused` (1) share principal | rex-api/hosts.put.txt, rex-api/hosts.remove.txt |
 | `help.all` | REST | `{}` -> `{methods, block_types}` generated from `METHODS` and creator schemas | none | rex-api/help.all.txt |
@@ -727,12 +727,13 @@ Block methods of `kore.terminal` (Rex `com.superlogical.terminal.*`, rex-api/com
 
 | Kore method | Replaces | Notes |
 |---|---|---|
-| `kore.terminal.write` | `POST /api/v2/blocks/input` | `{data}`; Kore adds `client_seq` dedup |
+| `kore.terminal.write` | `POST /api/v2/blocks/input` | `args` is Rex's `{data}` exactly (`TerminalWriteArgs`) -> `{bytes_written}`. Kore's dedup `client_seq` is a top-level field of the call, beside `args`, never inside it: `{session_id, block_id, args: {data}, client_seq?}` (`NamedBlockMethodRequest`). `block.method` with `method: "write"` takes the same top-level `client_seq` and deduplicates the same way. `client_seq` with any other block method fails with `bad_request` |
 | `kore.terminal.format` | `GET /api/v2/blocks/capture` | `{format?: text\|html\|vt, trim?, unwrap?, max_bytes?, extra_charsets?, extra_cursor?, extra_hyperlink?, extra_keyboard?, extra_kitty_keyboard?, extra_modes?, extra_palette?, extra_protection?, extra_pwd?, extra_scrolling_region?, extra_style?, extra_tabstops?}` -> `{content, eof?, id?, total?}` (`TerminalFormatArgs`, `TerminalFormatResult`). `format` defaults to `text`; the `extra_*` flags apply to `vt` only. With `max_bytes` (capped at 983040), a longer output returns its first part with `id`, read on with `blob_read`; without it, output that doesn't fit one reply fails with `too_large` (rex-api/com.superlogical.terminal.format.txt) |
 | `kore.terminal.resize` | `POST /api/v2/blocks/resize`, `own_block` WS lease | applies at once only for the owner or an unowned block |
-| `kore.terminal.size`, `title`, `pwd`, `process`, `modes`, `input_mode`, `clear`, `reset`, `set_theme`, `program_status`, `program_resume_records`, `ports`, `list_dir`, `clipboard_read`, `blob_read`, `upload_begin`, `download_begin` | `GET /api/v2/ports`, `/api/v2/fs/*` for terminal-relative paths, `/api/v2/upload` | same arguments and results as Rex |
-| `kore.terminal.wake` (Kore) | `POST /api/v2/blocks/wake` | wakes a dormant block |
-| `kore.terminal.set_ephemeral` (Kore) | `POST /api/v2/blocks/promote` | `{ephemeral}` |
+| `kore.terminal.size`, `title`, `pwd`, `process`, `ports` | `GET /api/v2/ports` | same arguments and results as Rex (`TerminalSizeResult`, `TerminalTitleResult`, `TerminalPwdResult`, `TerminalProcessResult`, `TerminalPortsResult`); each is also its event's payload |
+| `kore.terminal.modes`, `input_mode`, `clear`, `reset`, `set_theme`, `program_status`, `program_resume_records`, `list_dir`, `clipboard_read`, `blob_read`, `upload_begin`, `download_begin` | `/api/v2/fs/*` for terminal-relative paths, `/api/v2/upload` | same arguments and results as Rex, taken verbatim from the describe files; their Rust types are not written yet (open question 14) |
+| `kore.terminal.wake` (Kore) | `POST /api/v2/blocks/wake` | `{}` -> `{woken}` (`TerminalWakeResult`); wakes a dormant block, `woken: false` if it wasn't dormant |
+| `kore.terminal.set_ephemeral` (Kore) | `POST /api/v2/blocks/promote` | `{ephemeral}` -> `{}` (`TerminalSetEphemeralArgs`) |
 
 `DELETE /api/v2/blocks/:id` and `POST /api/v2/blocks/kill` become `block.close`. `POST /api/v2/blocks/title` becomes `session.set_block_label`. `POST /api/v2/blocks` becomes `session.new_block` or a layout method. `GET /api/v2/blocks` becomes `session.list_blocks`.
 
@@ -769,6 +770,8 @@ Methods and errors
 - Not provided: `server.pairing.*`, `server.tailscale.*`, `server.apple.*`, and the `com.superlogical.fs`, `com.superlogical.tunnel`, and `com.superlogical.onboarding` creators ("Not provided by Kore").
 - `client.keymap`, `client.action`, `client.key`, and `client.set_script` return `not_supported` (open question 6).
 - `program_resume_records` always returns no records (no OSC 7577 yet).
+- `server.version.rex_version` holds Kore's version, not a Rex version ("Kore surface").
+- `kore.terminal.write` and `block.method` `write` take Kore's top-level `client_seq` beside `args`.
 
 
 Multi-node federation. Rex has one server per machine; clients connect to each host separately, and a session's blocks all run on its server, while `host_id` only tells a client whether a block sees the same files (rex-api/session.view.txt, rex-api/hosts.list.txt). Kore keeps its hub federation:
@@ -844,6 +847,7 @@ Numbers stay stable across revisions of this draft, and "open question N" elsewh
 - Q11. `kore.terminal` creator name. Keep `kore.terminal`, or reuse Rex's `com.superlogical.terminal`? Rex clients can't talk to Kore unchanged anyway (`t`, `/ws`, tickets in `sub`), so the gain is limited to scripts and saved layouts that name the flavor.
 - Q12. `selection_copied` and `url_clicked`. Neither the describe files nor the study say what produces them in Rex (a client report, or the server's own selection and link handling). Until that is known, Kore doesn't send them.
 - Q13. Program exit. Rex's `exit` option values and its quick-failure threshold aren't in the describe files. The draft uses `close` / `keep_open` and 5 seconds. Also, Rex says a kept block "accepts no input" without saying whether input calls fail; the draft accepts and discards it.
+- Q14. Rust types for the remaining terminal methods (`modes`, `input_mode`, `clear`, `reset`, `set_theme`, `program_status`, `program_resume_records`, `list_dir`, `clipboard_read`, `blob_read`, `upload_begin`, `download_begin`) and for the `help.all` and `session.help` documents. The contract takes Rex's schemas verbatim; should the types land with the daemon work that implements each method, or before it?
 
 Resolved in this revision:
 
