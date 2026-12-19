@@ -12,7 +12,9 @@ let package = Package(
         // the libghostty-vt xcframework.
         .library(name: "KoreTerminalCore", targets: ["KoreTerminalCore"]),
         // Liquid Glass design system with a Classic fallback (docs/LIQUID_GLASS_DESIGN.md).
-        .library(name: "KoreDesign", targets: ["KoreDesign"])
+        .library(name: "KoreDesign", targets: ["KoreDesign"]),
+        // Rex-compatible action registry, keymap resolver and key router. Foundation only.
+        .library(name: "KoreWorkbench", targets: ["KoreWorkbench"])
     ],
     targets: [
         .target(name: "KoreProtocol", linkerSettings: [.linkedLibrary("z")]),
@@ -26,7 +28,9 @@ let package = Package(
         .testTarget(name: "KoreProtocolTests", dependencies: ["KoreProtocol"], linkerSettings: [.linkedLibrary("z")]),
         .testTarget(name: "KoreTerminalCoreTests", dependencies: ["KoreTerminalCore", "KoreProtocol"]),
         .target(name: "KoreDesign"),
-        .testTarget(name: "KoreDesignTests", dependencies: ["KoreDesign"])
+        .testTarget(name: "KoreDesignTests", dependencies: ["KoreDesign"]),
+        .target(name: "KoreWorkbench"),
+        .testTarget(name: "KoreWorkbenchTests", dependencies: ["KoreWorkbench"])
     ],
     swiftLanguageModes: [.v5]
 )
