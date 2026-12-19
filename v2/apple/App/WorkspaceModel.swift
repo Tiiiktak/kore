@@ -9,6 +9,12 @@ import AppKit
 import UIKit
 #endif
 
+struct KoreUnsafePaste: Identifiable, Equatable {
+    let id = UUID()
+    let blockID: String
+    let text: String
+}
+
 struct KoreUIPrompt: Identifiable, Equatable {
     let id: String
     var title: String
@@ -37,6 +43,8 @@ final class WorkspaceModel: ObservableObject {
     @Published private(set) var serverZoomedBlock: String?
     @Published private(set) var undoCloseEntries: [KoreUndoCloseEntry] = []
     @Published var pendingPrompt: KoreUIPrompt?
+    /// A paste waiting for the person's go-ahead ("Paste Unsafe Text?").
+    @Published var unsafePaste: KoreUnsafePaste?
     @Published private(set) var lastOpenURL: URL?
     @Published private(set) var terminalNotifications: [KoreTerminalNotification] = []
     private var resources: KoreResources?
@@ -226,9 +234,24 @@ final class WorkspaceModel: ObservableObject {
         terminalStream?.sendTextInput(blockID: blockID, text)
     }
 
-    /// Clipboard text, bracketed when the program asked for it.
+    /// Clipboard text, bracketed when the program asked for it. A paste
+    /// that could run commands before it can be reviewed (a line break
+    /// without bracketed paste, control characters, the bracketed-paste end
+    /// marker) waits in `unsafePaste` for confirmation, as in Rex and Ghostty.
     func sendTerminalPaste(blockID: String, _ text: String) {
-        terminalStream?.sendPaste(blockID: blockID, text)
+        guard let stream = terminalStream else { return }
+        if stream.pasteNeedsConfirmation(blockID: blockID, text) {
+            unsafePaste = KoreUnsafePaste(blockID: blockID, text: text)
+            return
+        }
+        stream.sendPaste(blockID: blockID, text)
+    }
+
+    /// The person confirmed the unsafe paste.
+    func confirmUnsafePaste() {
+        guard let paste = unsafePaste else { return }
+        unsafePaste = nil
+        terminalStream?.sendPaste(blockID: paste.blockID, paste.text)
     }
 
     func terminalCursorCell(blockID: String) -> KoreGridPoint? {

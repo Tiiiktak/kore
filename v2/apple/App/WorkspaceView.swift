@@ -37,6 +37,16 @@ struct WorkspaceView: View {
                 }
         }
         .sheet(isPresented: $showConnection) { ConnectionView() }
+        // Rex's wording (BlockUI.TerminalContentView, UnsafePasteAlert).
+        .alert("Paste Unsafe Text?", isPresented: Binding(
+            get: { model.unsafePaste != nil },
+            set: { if !$0 { model.unsafePaste = nil } }
+        )) {
+            Button("Paste", role: .destructive) { model.confirmUnsafePaste() }
+            Button("Cancel", role: .cancel) { model.unsafePaste = nil }
+        } message: {
+            Text("This paste could run commands before you can review them. Paste it anyway?")
+        }
         .frame(minWidth: 320, minHeight: 400)
     }
 }
