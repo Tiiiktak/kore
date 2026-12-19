@@ -223,12 +223,13 @@ public final class KoreTerminalStreamController: ObservableObject {
     }
 
     /// Reconnects from scratch: every tracked pane takes a full snapshot.
-    /// Tracking, sizes, pending input and `client_seq` counters are kept.
+    /// Tracking, sizes, pending input and `client_seq` counters are kept,
+    /// and so is the daemon's boot ID: pending input is only replayed into
+    /// the same boot, whose dedup cache knows it.
     public func restart() {
         stop()
         intentionalClose = false
         attempt = 0
-        lastBootID = nil
         lastRTTms = nil
         layoutTree = nil
         lastLayoutRevision = 0
@@ -334,10 +335,18 @@ public final class KoreTerminalStreamController: ObservableObject {
         let beforeLine: Int?
         let epoch: UInt64?
         if let render = streams[blockID]?.render {
-            // Pages end where the engine's own scrollback begins.
-            guard let line = render.nextHistoryRequestLine else { return }
-            beforeLine = line
-            epoch = render.historyEpoch
+            if render.takeHistoryProbe() {
+                // After a width change the daemon numbers lines in a newer
+                // epoch; a request without epoch returns the newest page
+                // with the new coordinates.
+                beforeLine = nil
+                epoch = nil
+            } else {
+                // Pages end where the engine's own scrollback begins.
+                guard let line = render.nextHistoryRequestLine else { return }
+                beforeLine = line
+                epoch = render.historyEpoch
+            }
         } else {
             guard let line = panes[blockID]?.scrollback.beginLoadPage(count: count) else { return }
             beforeLine = line
@@ -575,7 +584,8 @@ public final class KoreTerminalStreamController: ObservableObject {
         attempt = 0
         state = .open
 
-        let restarted = lastBootID != nil && hello.bootID != nil && hello.bootID != lastBootID
+        // A missing boot ID after a known one is a different daemon too.
+        let restarted = lastBootID != nil && hello.bootID != lastBootID
         lastBootID = hello.bootID
         if restarted {
             // The daemon's streams and dedup cache are gone with its boot.
@@ -678,7 +688,10 @@ public final class KoreTerminalStreamController: ObservableObject {
             let message = object["error"] as? String ?? "server error"
             if let id = object["id"] as? String, panes[id] != nil {
                 panes[id]?.lastError = message
-                if historyLoading.remove(id) != nil { panes[id]?.scrollback.cancelLoadPage() }
+                if historyLoading.remove(id) != nil {
+                panes[id]?.scrollback.cancelLoadPage()
+                streams[id]?.render?.cancelHistoryProbe()
+            }
             } else {
                 state = .failed(message)
             }
@@ -769,14 +782,21 @@ public final class KoreTerminalStreamController: ObservableObject {
             historyLoading.remove(id)
             panes[id]?.scrollback.merge(chunk)
             if let render = stream.render, let scrollback = panes[id]?.scrollback {
-                render.updateServerHistory(scrollback.linesByIndex, baseLine: scrollback.baseLine, epoch: chunk.epoch)
+                if let epoch = chunk.epoch, epoch != scrollback.epoch {
+                    // A late page from an older epoch; merge dropped it.
+                    render.cancelHistoryProbe()
+                } else {
+                    render.updateServerHistory(scrollback.linesByIndex, baseLine: scrollback.baseLine,
+                                               epoch: scrollback.epoch, totalLines: scrollback.totalLines)
+                }
             }
         case .duplicateData, .held, .ignoredResume, .redundantGap, .lost, .malformed:
             break
         }
-        if let before = colsBefore, let after = stream.render?.cols, before != after {
-            // The daemon reflows history at the new width.
-            resetHistory(id)
+        // A snapshot brings its own coordinates (handled above); any other
+        // width change means the daemon reflowed its history.
+        if case .snapshot = update {} else if let before = colsBefore, let after = stream.render?.cols, before != after {
+            historyReflowed(id)
         }
         if stream.needsResync, subscribed.contains(id) {
             subscribe(id, resync: true)
@@ -803,13 +823,26 @@ public final class KoreTerminalStreamController: ObservableObject {
         guard let stream = streams[id] else { return }
         let before = stream.render?.cols
         stream.resize(cols: cols, rows: rows)
-        if let before, before != stream.render?.cols { resetHistory(id) }
+        if let before, before != stream.render?.cols { historyReflowed(id) }
         if stream.needsPublish { coalescer.markDirty(id) }
     }
 
     private func resetHistory(_ id: String) {
         historyLoading.remove(id)
         panes[id]?.scrollback.reset()
+    }
+
+    /// The daemon reflowed its history at a new width. With epochs it moved
+    /// to a newer one: pages of the old one are dropped and refused, and
+    /// the render state probes for the new coordinates. Without epochs the
+    /// numbers simply changed.
+    private func historyReflowed(_ id: String) {
+        historyLoading.remove(id)
+        if panes[id]?.scrollback.epoch != nil || streams[id]?.render?.historyEpoch != nil {
+            panes[id]?.scrollback.expectNewerEpoch()
+        } else {
+            panes[id]?.scrollback.reset()
+        }
     }
 
     private func applyMetadata(_ event: KoreTerminalMetadataEvent, to id: String) {
@@ -860,7 +893,10 @@ public final class KoreTerminalStreamController: ObservableObject {
         isBound = false
         lastPingSentAt = nil
         subscribed.removeAll()
-        for id in historyLoading { panes[id]?.scrollback.cancelLoadPage() }
+        for id in historyLoading {
+            panes[id]?.scrollback.cancelLoadPage()
+            streams[id]?.render?.cancelHistoryProbe()
+        }
         historyLoading.removeAll()
         for id in trackedOrder where panes[id]?.started == true {
             panes[id]?.started = false

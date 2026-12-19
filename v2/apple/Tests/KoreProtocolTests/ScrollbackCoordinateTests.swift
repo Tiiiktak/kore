@@ -99,4 +99,32 @@ final class ScrollbackCoordinateTests: XCTestCase {
         XCTAssertTrue(state.hasMore)
         XCTAssertNil(state.epoch)
     }
+
+    func testLatePagesOfAnOlderEpochAreDropped() {
+        var state = KoreScrollbackState()
+        state.observeSnapshot(epoch: 1, baseLine: 0, totalLines: 500)
+        state.observeSnapshot(epoch: 2, baseLine: 0, totalLines: 300)
+        // A page requested in epoch 1 arrives after the epoch-2 snapshot.
+        let inserted = state.merge(KoreScrollbackChunk(startLine: 300, totalLines: 500, lines: ["old"], baseLine: 0, epoch: 1))
+        XCTAssertFalse(inserted)
+        XCTAssertEqual(state.epoch, 2, "epochs never go back")
+        XCTAssertTrue(state.isEmpty)
+        XCTAssertEqual(state.totalLines, 300)
+        state.merge(KoreScrollbackChunk(startLine: 299, totalLines: 300, lines: ["new"], baseLine: 0, epoch: 2))
+        XCTAssertEqual(state.linesByIndex[299], "new")
+    }
+
+    func testAfterAReflowOnlyANewerEpochIsTaken() {
+        var state = KoreScrollbackState()
+        state.observeSnapshot(epoch: 3, baseLine: 0, totalLines: 100)
+        state.merge(KoreScrollbackChunk(startLine: 90, totalLines: 100, lines: Array(repeating: "x", count: 10), baseLine: 0, epoch: 3))
+        state.expectNewerEpoch()
+        XCTAssertTrue(state.isEmpty)
+        XCTAssertFalse(state.merge(KoreScrollbackChunk(startLine: 80, totalLines: 100, lines: ["late"], baseLine: 0, epoch: 3)),
+                       "a page of the reflowed epoch is stale")
+        XCTAssertTrue(state.isEmpty)
+        state.merge(KoreScrollbackChunk(startLine: 60, totalLines: 70, lines: Array(repeating: "y", count: 10), baseLine: 0, epoch: 4))
+        XCTAssertEqual(state.epoch, 4)
+        XCTAssertEqual(state.oldestLoadedLine, 60)
+    }
 }

@@ -63,9 +63,13 @@ public final class KoreTerminalPaneRenderState {
     public private(set) var historyBaseLine = 0
     /// Scrollback epoch of the last snapshot; nil from older daemons.
     public private(set) var historyEpoch: UInt64?
-    /// False after the daemon's coordinates moved to an epoch this state has
-    /// no snapshot for; no history is shown or requested until the next one.
+    /// False after a width change: the daemon reflowed into a newer epoch
+    /// whose line numbers are unknown. No history is shown or paged until a
+    /// snapshot or a scrollback reply of a newer epoch brings them
+    /// (`needsHistoryProbe` asks for one).
     public private(set) var historyAvailable = true
+    /// A probe for the new epoch's coordinates was handed out.
+    private var historyProbeSent = false
     /// Absolute daemon line index of the first history line shown above the
     /// engine's scrollback. Equals `historyCutoff` when none is loaded.
     public private(set) var serverFirstLine = 0
@@ -121,6 +125,7 @@ public final class KoreTerminalPaneRenderState {
         historyBaseLine = Int(clamping: snapshot.scrollbackBaseLine ?? 0)
         historyCutoff = historyBaseLine + max(0, Int(clamping: snapshot.scrollbackLines) - seededLines)
         historyAvailable = true
+        historyProbeSent = false
         // The owner passes the pages that are still valid for this snapshot
         // (`KoreScrollbackState.observeSnapshot`) to updateServerHistory.
         serverHistory.removeAll()
@@ -173,7 +178,10 @@ public final class KoreTerminalPaneRenderState {
             // next snapshot.
             serverHistory.removeAll()
             serverCells.removeAll()
-            if historyEpoch != nil { historyAvailable = false }
+            if historyEpoch != nil {
+                historyAvailable = false
+                historyProbeSent = false
+            }
             recomputeServerLines()
             clearSelection()
         }
@@ -185,20 +193,81 @@ public final class KoreTerminalPaneRenderState {
     /// just before `historyCutoff` is shown; later lines duplicate the
     /// engine's own scrollback.
     ///
-    /// `baseLine` and `epoch` are the coordinates the pages came with. Pages
-    /// from another epoch than the last snapshot's are not shown, and no
-    /// more are requested until the next snapshot; that also happens when
-    /// the daemon answers a request with its new epoch.
-    public func updateServerHistory(_ lines: [Int: String], baseLine: Int = 0, epoch: UInt64? = nil) {
-        if let epoch, epoch != historyEpoch {
-            historyAvailable = false
-            serverHistory.removeAll()
-            serverCells.removeAll()
-        } else {
+    /// `baseLine`, `epoch` and `totalLines` are the coordinates the pages
+    /// came with (`KoreScrollbackState`). Epochs only grow (PROTOCOL_V2
+    /// §2.6), so:
+    /// - an older epoch is a late reply from before a reflow and is ignored;
+    /// - the current epoch updates the pages, unless a width change is
+    ///   waiting for a newer epoch, in which case it is stale too;
+    /// - a newer epoch replaces the coordinates: the engine's scrollback is
+    ///   taken to end where the daemon's does (both reflowed the same
+    ///   screen), and paging continues in the new numbering.
+    public func updateServerHistory(_ lines: [Int: String], baseLine: Int = 0, epoch: UInt64? = nil,
+                                    totalLines: Int? = nil) {
+        guard let epoch else {
+            // Older daemons: numbers are only valid for this snapshot.
             historyBaseLine = baseLine
             serverHistory = lines
+            recomputeServerLines()
+            return
         }
+        if let current = historyEpoch {
+            if epoch < current { return }
+            if epoch == current {
+                guard historyAvailable else { return }
+                historyBaseLine = baseLine
+                serverHistory = lines
+                recomputeServerLines()
+                return
+            }
+        }
+        guard let totalLines else { return }
+        guard !engine.isAlternateScreen else {
+            // No engine scrollback to line the new numbers up with; probe
+            // again once the primary screen is back.
+            historyEpoch = epoch
+            historyAvailable = false
+            historyProbeSent = false
+            serverHistory.removeAll()
+            serverCells.removeAll()
+            recomputeServerLines()
+            return
+        }
+        adoptCoordinates(epoch: epoch, baseLine: baseLine, totalLines: totalLines)
+        serverHistory = lines
         recomputeServerLines()
+    }
+
+    /// The probe from `takeHistoryProbe()` failed (error, disconnect); the
+    /// next scroll to the top may send another.
+    public func cancelHistoryProbe() {
+        if !historyAvailable { historyProbeSent = false }
+    }
+
+    /// True when history is unavailable after a width change and nothing
+    /// has asked for the new coordinates yet. Send one
+    /// `TERM_SCROLLBACK_REQ` without `before_line` and without `epoch`; its
+    /// reply carries them. Calling this marks the probe as sent.
+    public func takeHistoryProbe() -> Bool {
+        guard needsHistoryProbe else { return false }
+        historyProbeSent = true
+        return true
+    }
+
+    public var needsHistoryProbe: Bool {
+        !historyAvailable && historyEpoch != nil && !historyProbeSent && !engine.isAlternateScreen
+    }
+
+    private func adoptCoordinates(epoch: UInt64, baseLine: Int, totalLines: Int) {
+        historyEpoch = epoch
+        historyBaseLine = baseLine
+        historyCutoff = max(baseLine, baseLine + totalLines - engineHistoryRows)
+        historyAvailable = true
+        historyProbeSent = false
+        serverHistory.removeAll()
+        serverCells.removeAll()
+        _ = engine.takePrunedRowCount()
+        lastHistoryCount = engineHistoryRows
     }
 
     // MARK: - Scrolling
@@ -227,7 +296,7 @@ public final class KoreTerminalPaneRenderState {
     /// True when the view shows the top of the document and the daemon has
     /// older lines that are not loaded yet.
     public var needsOlderHistory: Bool {
-        nextHistoryRequestLine != nil && scrollOffset >= maxScrollOffset
+        (nextHistoryRequestLine != nil || needsHistoryProbe) && scrollOffset >= maxScrollOffset
     }
 
     /// `before_line` for the next `TERM_SCROLLBACK_REQ`, or nil when the
@@ -408,8 +477,10 @@ public final class KoreTerminalPaneRenderState {
     /// lines are joined and trailing spaces trimmed.
     public func selectedText() -> String? {
         guard let selection = documentSelection else { return nil }
-        let first = min(selection.start, selection.end)
+        let origin = KoreGridPoint(row: 0, col: 0)
+        let first = max(origin, min(selection.start, selection.end))
         let last = max(selection.start, selection.end)
+        guard last >= origin else { return nil }
         let serverRows = documentServerRows
         let lowCol = min(selection.start.col, selection.end.col)
         let highCol = max(selection.start.col, selection.end.col)
@@ -501,6 +572,58 @@ public final class KoreTerminalPaneRenderState {
         scrollOffset = min(scrollOffset, maxScrollOffset)
     }
 
+    /// Keeps document positions on their text when the daemon history part
+    /// changes: rows in it map through their daemon line index, rows after
+    /// it move with its size. A point on a line that left the document is
+    /// clamped to the nearest remaining row; a selection with no remaining
+    /// row is dropped.
+    private func remapDocumentRows(oldFirst: Int, oldCount: Int, newFirst: Int, newCount: Int) {
+        enum Mapped { case row(Int), before, after }
+        func map(_ row: Int) -> Mapped {
+            guard row < oldCount else { return .row(row - oldCount + newCount) }
+            let line = oldFirst + max(0, row)
+            if line < newFirst { return .before }
+            if line >= newFirst + newCount { return .after }
+            return .row(line - newFirst)
+        }
+        func point(_ point: KoreGridPoint, _ mapped: Mapped) -> KoreGridPoint {
+            switch mapped {
+            case let .row(row): return KoreGridPoint(row: row, col: point.col)
+            case .before: return KoreGridPoint(row: 0, col: 0)
+            case .after: return KoreGridPoint(row: newCount, col: 0)
+            }
+        }
+        var dropped = false
+        if let selection = documentSelection {
+            let low = min(selection.start, selection.end), high = max(selection.start, selection.end)
+            let lowMapped = map(low.row), highMapped = map(high.row)
+            switch (lowMapped, highMapped) {
+            case (.before, .before), (.after, .after), (.after, .before):
+                dropped = true
+            default:
+                let start = point(low, lowMapped)
+                var end = point(high, highMapped)
+                if case .after = highMapped { end = KoreGridPoint(row: max(0, newCount - 1), col: max(0, cols - 1)) }
+                if end < start {
+                    dropped = true
+                } else {
+                    documentSelection = KoreGridSelection(start: start, end: end, rectangular: selection.rectangular)
+                }
+            }
+        }
+        if dropped {
+            clearSelection()
+        } else {
+            if let anchor = selectionAnchor { selectionAnchor = point(anchor, map(anchor.row)) }
+            if let unit = anchorUnit { anchorUnit = (point(unit.start, map(unit.start.row)), point(unit.end, map(unit.end.row))) }
+        }
+        switch map(publishedTop) {
+        case let .row(row): publishedTop = max(0, row)
+        case .before: publishedTop = 0
+        case .after: publishedTop = newCount
+        }
+    }
+
     /// Moves selection points in the engine part of the document (rows at
     /// or after `serverRows`). A selection whose rows were all pruned is
     /// dropped; one partly pruned starts at the oldest remaining row.
@@ -545,16 +668,8 @@ public final class KoreTerminalPaneRenderState {
         while first > 0, serverHistory[first - 1] != nil { first -= 1 }
         let lines = (first..<historyCutoff).map { serverHistory[$0] ?? "" }
         guard lines != serverLines || first != serverFirstLine else { return }
-        // Lines loaded above the document push existing text down.
-        let added = lines.count - serverLines.count
-        if added != 0 {
-            selectionAnchor?.row += added
-            anchorUnit?.start.row += added
-            anchorUnit?.end.row += added
-            documentSelection?.start.row += added
-            documentSelection?.end.row += added
-            publishedTop = max(0, publishedTop + added)
-        }
+        remapDocumentRows(oldFirst: serverFirstLine, oldCount: documentServerRows,
+                          newFirst: first, newCount: engine.isAlternateScreen ? 0 : lines.count)
         serverLines = lines
         serverFirstLine = first
         markChanged()

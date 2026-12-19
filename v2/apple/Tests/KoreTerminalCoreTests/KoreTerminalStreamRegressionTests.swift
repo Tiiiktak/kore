@@ -400,22 +400,31 @@ final class KoreTerminalStreamRegressionTests: XCTestCase {
         c.loadScrollback(blockID: "b1", count: 10)
         await waitUntil("req") { histories().count == 1 }
         XCTAssertEqual(histories().last, .history(subID: sub, beforeLine: 70, count: 10, epoch: 3))
-        // Daemon reflowed meanwhile: replies with epoch 4 and no lines.
+        // Daemon moved on meanwhile (CSI 3 J, reset, a ring-sized burst):
+        // replies with epoch 4, its coordinates and no lines. Epochs only
+        // grow, so the reply's coordinates are adopted and paging goes on
+        // in epoch 4 without waiting for a snapshot (agy's PR #8 sign-off).
         socket.emit(.binary(BinaryFrame(type: .termScrollback, subID: sub, seq: 0,
             payload: Data(#"{"start_line":0,"total_lines":40,"base_line":0,"epoch":4,"lines":[]}"#.utf8)).encode()))
         await waitUntil("reply") { c.panes["b1"]?.scrollback.epoch == 4 }
         let render = try XCTUnwrap(c.renderState(for: "b1"))
-        XCTAssertFalse(render.historyAvailable)
+        XCTAssertTrue(render.historyAvailable)
+        XCTAssertEqual(render.historyEpoch, 4)
         c.loadScrollback(blockID: "b1", count: 10)
-        await settle()
-        XCTAssertEqual(histories().count, 1, "no request in a stale epoch")
-        // Next snapshot in epoch 4 re-enables paging in the new coordinates.
+        await waitUntil("req in epoch 4") { histories().count == 2 }
+        XCTAssertEqual(histories().last, .history(subID: sub, beforeLine: 40, count: 10, epoch: 4),
+                       "no request in the stale epoch")
+        socket.emit(.binary(BinaryFrame(type: .termScrollback, subID: sub, seq: 0,
+            payload: Data(#"{"start_line":30,"total_lines":40,"base_line":0,"epoch":4,"lines":["a","b","c","d","e","f","g","h","i","j"]}"#.utf8)).encode()))
+        await waitUntil("page") { c.panes["b1"]?.scrollback.linesByIndex.count == 10 }
+        // A snapshot in epoch 4 keeps the page and paging goes on below it.
         socket.emit(.binary(event(sub, seq: 30, "seq_gap")))
         socket.emit(.binary(snap(sub, seq: 30, "live", extra: ["scrollback_lines": 40, "scrollback_base_line": 0, "scrollback_epoch": 4])))
         await waitUntil("snap2") { c.paneStream(for: "b1")?.resumeSinceSeq == 30 }
+        await settle()
         c.loadScrollback(blockID: "b1", count: 10)
-        await waitUntil("req2") { histories().count == 2 }
-        XCTAssertEqual(histories().last, .history(subID: sub, beforeLine: 40, count: 10, epoch: 4))
+        await waitUntil("req2") { histories().count == 3 }
+        XCTAssertEqual(histories().last, .history(subID: sub, beforeLine: 30, count: 10, epoch: 4))
     }
 
     // MARK: Regression hunt

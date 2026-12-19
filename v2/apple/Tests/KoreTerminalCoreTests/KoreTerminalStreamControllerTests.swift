@@ -569,7 +569,8 @@ final class KoreTerminalStreamControllerTests: XCTestCase {
         await waitUntil("the epoch reply") { controller.panes["b1"]?.scrollback.epoch == 2 }
         XCTAssertEqual(render.serverFirstLine, render.historyCutoff, "no page of the old epoch is shown")
         XCTAssertTrue(controller.panes["b1"]?.scrollback.isEmpty ?? false)
-        XCTAssertNil(render.nextHistoryRequestLine, "nothing is requested until a snapshot of the new epoch")
+        XCTAssertEqual(render.historyEpoch, 2, "the reply's coordinates are adopted")
+        XCTAssertEqual(render.nextHistoryRequestLine, 80, "paging restarts at the newest line of epoch 2")
     }
 
     func testHistoryWithoutEpochsIsDroppedOnEverySnapshot() async throws {
@@ -620,6 +621,154 @@ final class KoreTerminalStreamControllerTests: XCTestCase {
         await waitUntil("the arrows") { sent().count == 3 }
         XCTAssertEqual(sent().last, Data("\u{1B}[B\u{1B}[B".utf8))
         XCTAssertTrue(controller.acceptsWheel(blockID: "b1"))
+    }
+
+    private func resizeFrame(subID: UInt16, cols: Int, rows: Int) -> Data {
+        BinaryFrame(type: .termResize, subID: subID, seq: 0,
+                    payload: Data(#"{"cols":\#(cols),"rows":\#(rows),"pixel_w":0,"pixel_h":0}"#.utf8)).encode()
+    }
+
+    func testFirstSnapshotWiderThanTheDefaultKeepsItsHistoryCoordinates() async throws {
+        try XCTSkipUnless(KoreTerminalStreamController.usesEngine, "needs the VT engine")
+        let controller = makeController()
+        controller.setTrackedBlocks(["b1"])
+        await connect(controller)
+        await waitUntil("the subscription") { subs(socket).count == 1 }
+        let sub = subID(controller, "b1")
+        // The pane's engine starts at 80 columns; the block is 120 wide.
+        socket.emit(.binary(snapshotFrame(subID: sub, seq: 10, ansi: "live",
+                                          extra: ["size": ["cols": 120, "rows": 4], "scrollback_lines": 100,
+                                                  "scrollback_base_line": 0, "scrollback_epoch": 1])))
+        await waitUntil("the snapshot") { controller.paneStream(for: "b1")?.resumeSinceSeq == 10 }
+        XCTAssertEqual(controller.renderState(for: "b1")?.cols, 120)
+        XCTAssertEqual(controller.panes["b1"]?.scrollback.epoch, 1, "the snapshot's coordinates are not reset")
+        XCTAssertEqual(controller.panes["b1"]?.scrollback.totalLines, 100)
+        XCTAssertEqual(controller.renderState(for: "b1")?.historyAvailable, true)
+        controller.loadScrollback(blockID: "b1", count: 50)
+        await waitUntil("the request") { histories(socket).count == 1 }
+        XCTAssertEqual(histories(socket).last, .history(subID: sub, beforeLine: 100, count: 50, epoch: 1))
+    }
+
+    func testLiveResizeProbesForTheNewEpochAndPagingResumes() async throws {
+        try XCTSkipUnless(KoreTerminalStreamController.usesEngine, "needs the VT engine")
+        let controller = makeController()
+        controller.setTrackedBlocks(["b1"])
+        await connect(controller)
+        await waitUntil("the subscription") { subs(socket).count == 1 }
+        let sub = subID(controller, "b1")
+        socket.emit(.binary(snapshotFrame(subID: sub, seq: 10, ansi: "live",
+                                          extra: ["size": ["cols": 80, "rows": 4], "scrollback_lines": 100,
+                                                  "scrollback_base_line": 0, "scrollback_epoch": 1])))
+        await waitUntil("the snapshot") { controller.paneStream(for: "b1")?.resumeSinceSeq == 10 }
+        let lines = (80..<100).map { "\"h\($0)\"" }.joined(separator: ",")
+        controller.loadScrollback(blockID: "b1", count: 20)
+        await waitUntil("the first page request") { histories(socket).count == 1 }
+        socket.emit(.binary(scrollbackFrame(subID: sub,
+            #"{"start_line":80,"total_lines":100,"base_line":0,"epoch":1,"lines":[\#(lines)]}"#)))
+        await waitUntil("the page") { controller.panes["b1"]?.scrollback.linesByIndex.count == 20 }
+
+        // The lease resizes the PTY: the daemon sends TERM_RESIZE, no snapshot.
+        socket.emit(.binary(resizeFrame(subID: sub, cols: 120, rows: 4)))
+        await waitUntil("the resize") { controller.renderState(for: "b1")?.cols == 120 }
+        let render = try XCTUnwrap(controller.renderState(for: "b1"))
+        XCTAssertFalse(render.historyAvailable)
+        XCTAssertTrue(controller.panes["b1"]?.scrollback.isEmpty ?? false)
+
+        // Scrolling to the top sends one probe without an epoch.
+        controller.loadScrollback(blockID: "b1", count: 20)
+        controller.loadScrollback(blockID: "b1", count: 20)
+        await waitUntil("the probe") { histories(socket).count == 2 }
+        await settle()
+        XCTAssertEqual(histories(socket).count, 2, "one probe")
+        XCTAssertEqual(histories(socket).last, .history(subID: sub, beforeLine: nil, count: 20, epoch: nil))
+
+        // A late page of epoch 1 is ignored; the probe's reply moves to epoch 2.
+        socket.emit(.binary(scrollbackFrame(subID: sub,
+            #"{"start_line":60,"total_lines":100,"base_line":0,"epoch":1,"lines":["stale"]}"#)))
+        let newest = (50..<70).map { "\"n\($0)\"" }.joined(separator: ",")
+        socket.emit(.binary(scrollbackFrame(subID: sub,
+            #"{"start_line":50,"total_lines":70,"base_line":0,"epoch":2,"lines":[\#(newest)]}"#)))
+        await waitUntil("the new epoch") { render.historyEpoch == 2 }
+        XCTAssertTrue(render.historyAvailable)
+        XCTAssertEqual(controller.panes["b1"]?.scrollback.epoch, 2)
+        XCTAssertEqual(controller.panes["b1"]?.scrollback.linesByIndex[60], "n60", "the stale page was not merged")
+        XCTAssertEqual(render.nextHistoryRequestLine, 50)
+        controller.loadScrollback(blockID: "b1", count: 20)
+        await waitUntil("paging in epoch 2") { histories(socket).count == 3 }
+        XCTAssertEqual(histories(socket).last, .history(subID: sub, beforeLine: 50, count: 20, epoch: 2))
+    }
+
+    func testLatePageOfAnOlderEpochAfterANewSnapshotIsIgnored() async throws {
+        try XCTSkipUnless(KoreTerminalStreamController.usesEngine, "needs the VT engine")
+        let controller = makeController()
+        controller.setTrackedBlocks(["b1"])
+        await connect(controller)
+        await waitUntil("the subscription") { subs(socket).count == 1 }
+        let sub = subID(controller, "b1")
+        socket.emit(.binary(snapshotFrame(subID: sub, seq: 10, ansi: "live",
+                                          extra: ["scrollback_lines": 100, "scrollback_epoch": 1])))
+        await waitUntil("the snapshot") { controller.paneStream(for: "b1")?.resumeSinceSeq == 10 }
+        socket.emit(.binary(eventFrame(subID: sub, seq: 50, type: "seq_gap")))
+        socket.emit(.binary(snapshotFrame(subID: sub, seq: 50, ansi: "live",
+                                          extra: ["scrollback_lines": 40, "scrollback_epoch": 2])))
+        socket.emit(.binary(scrollbackFrame(subID: sub,
+            #"{"start_line":90,"total_lines":100,"base_line":0,"epoch":1,"lines":["old"]}"#)))
+        await waitUntil("the late page") { controller.paneStream(for: "b1")?.resumeSinceSeq == 50 }
+        await settle()
+        XCTAssertEqual(controller.panes["b1"]?.scrollback.epoch, 2, "the epoch does not go back")
+        XCTAssertTrue(controller.panes["b1"]?.scrollback.isEmpty ?? false)
+        let render = try XCTUnwrap(controller.renderState(for: "b1"))
+        XCTAssertTrue(render.historyAvailable)
+        XCTAssertEqual(render.historyEpoch, 2)
+        XCTAssertEqual(render.nextHistoryRequestLine, 40)
+    }
+
+    func testManualRestartIntoARestartedDaemonDropsPendingInput() async {
+        let controller = makeController()
+        controller.setTrackedBlocks(["b1"])
+        await connect(controller, bootID: "boot-1")
+        await waitUntil("the subscription") { subs(socket).count == 1 }
+        controller.sendText("rm -rf build\r", blockID: "b1")
+        await waitUntil("the input") { inputs(socket).count == 1 }
+
+        controller.restart()
+        await waitUntil("the new connection") { sockets.count == 2 && socket.calls.contains(.open) }
+        socket.emit(hello(clientID: identity.clientID, bootID: "boot-2"))
+        await waitUntil("the subscription") { subs(socket).count == 1 }
+        await settle()
+        XCTAssertTrue(inputs(socket).isEmpty, "keystrokes for the old daemon are not replayed into the new one")
+        XCTAssertTrue(controller.panes["b1"]?.input.pending.isEmpty ?? false)
+        XCTAssertEqual(controller.lastBootID, "boot-2")
+    }
+
+    func testManualRestartIntoTheSameDaemonReplaysPendingInput() async {
+        let controller = makeController()
+        controller.setTrackedBlocks(["b1"])
+        await connect(controller, bootID: "boot-1")
+        await waitUntil("the subscription") { subs(socket).count == 1 }
+        controller.sendText("x", blockID: "b1")
+        await waitUntil("the input") { inputs(socket).count == 1 }
+        controller.restart()
+        XCTAssertEqual(controller.lastBootID, "boot-1", "restart keeps the boot ID")
+        await waitUntil("the new connection") { sockets.count == 2 && socket.calls.contains(.open) }
+        socket.emit(hello(clientID: identity.clientID, bootID: "boot-1"))
+        await waitUntil("the replay") { inputs(socket) == [1] }
+    }
+
+    func testAHelloWithoutBootIDAfterAKnownOneIsARestart() async {
+        let controller = makeController()
+        controller.setTrackedBlocks(["b1"])
+        await connect(controller, bootID: "boot-1")
+        await waitUntil("the subscription") { subs(socket).count == 1 }
+        controller.sendText("x", blockID: "b1")
+        await waitUntil("the input") { inputs(socket).count == 1 }
+        socket.finish()
+        await waitUntil("the new connection") { sockets.count == 2 && socket.calls.contains(.open) }
+        socket.emit(hello(clientID: identity.clientID, bootID: nil))
+        await waitUntil("the subscription") { subs(socket).count == 1 }
+        await settle()
+        XCTAssertTrue(inputs(socket).isEmpty)
+        XCTAssertTrue(controller.panes["b1"]?.input.pending.isEmpty ?? false)
     }
 
     private static func crc32(_ data: Data) -> UInt32 {

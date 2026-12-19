@@ -63,23 +63,25 @@ final class KoreTerminalHistoryAndSelectionTests: XCTestCase {
         XCTAssertNil(state.nextHistoryRequestLine)
     }
 
-    func testAnotherEpochStopsHistoryUntilTheNextSnapshot() throws {
+    func testANewerEpochReplyIsAdopted() throws {
         let state = KoreTerminalPaneRenderState()
         state.apply(try snapshot(["scrollback_lines": 10, "scrollback_base_line": 0, "scrollback_epoch": 1]))
-        state.updateServerHistory(pages(6..<10), baseLine: 0, epoch: 1)
+        state.updateServerHistory(pages(6..<10), baseLine: 0, epoch: 1, totalLines: 10)
         XCTAssertEqual(state.maxScrollOffset, 4)
 
-        // The daemon's reply to a request carries epoch 2 and no lines.
-        state.updateServerHistory([:], baseLine: 0, epoch: 2)
-        XCTAssertFalse(state.historyAvailable)
-        XCTAssertNil(state.nextHistoryRequestLine)
-        XCTAssertEqual(state.maxScrollOffset, 0, "pages of the old epoch are not shown")
-
-        state.apply(try snapshot(["scrollback_lines": 5, "scrollback_base_line": 0, "scrollback_epoch": 2]))
+        // The daemon's reply to a request for epoch 1 carries no lines and
+        // its current coordinates: epoch 2, keeping 0..<8.
+        state.updateServerHistory([:], baseLine: 0, epoch: 2, totalLines: 8)
         XCTAssertTrue(state.historyAvailable)
-        XCTAssertEqual(state.nextHistoryRequestLine, 5, "nothing loaded yet: the first page ends at the cutoff")
-        state.updateServerHistory(pages(3..<5), baseLine: 0, epoch: 2)
+        XCTAssertEqual(state.historyEpoch, 2)
+        XCTAssertEqual(state.maxScrollOffset, 0, "pages of the old epoch are not shown")
+        XCTAssertEqual(state.nextHistoryRequestLine, 8, "paging restarts at the newest line of the new epoch")
+        state.updateServerHistory(pages(3..<8), baseLine: 0, epoch: 2, totalLines: 8)
         XCTAssertEqual(state.nextHistoryRequestLine, 3)
+
+        // A snapshot of the new epoch keeps working as before.
+        state.apply(try snapshot(["scrollback_lines": 5, "scrollback_base_line": 0, "scrollback_epoch": 2]))
+        XCTAssertEqual(state.nextHistoryRequestLine, 5, "nothing loaded yet: the first page ends at the cutoff")
     }
 
     func testWidthChangeWaitsForANewEpochOnlyWithEpochs() throws {
@@ -95,6 +97,79 @@ final class KoreTerminalHistoryAndSelectionTests: XCTestCase {
         legacy.resize(cols: 30, rows: 4)
         XCTAssertTrue(legacy.historyAvailable, "older daemons: pages are reloaded as before")
         XCTAssertEqual(legacy.nextHistoryRequestLine, 10)
+    }
+
+    func testOlderEpochPagesAreIgnored() throws {
+        let state = KoreTerminalPaneRenderState()
+        state.apply(try snapshot(["scrollback_lines": 10, "scrollback_epoch": 2]))
+        state.updateServerHistory(pages(6..<10), baseLine: 0, epoch: 2, totalLines: 10)
+        state.updateServerHistory(pages(0..<10), baseLine: 0, epoch: 1, totalLines: 50)
+        XCTAssertTrue(state.historyAvailable, "a late page does not disable history")
+        XCTAssertEqual(state.historyEpoch, 2)
+        XCTAssertEqual(state.serverFirstLine, 6)
+    }
+
+    func testAfterAWidthChangeAProbeAdoptsTheNewEpoch() throws {
+        let state = KoreTerminalPaneRenderState()
+        state.apply(try snapshot(["scrollback_lines": 10, "scrollback_epoch": 1]))
+        state.updateServerHistory(pages(6..<10), baseLine: 0, epoch: 1, totalLines: 10)
+        state.resize(cols: 30, rows: 4)
+        XCTAssertFalse(state.historyAvailable)
+        XCTAssertNil(state.nextHistoryRequestLine)
+        XCTAssertTrue(state.needsOlderHistory, "at the top: a probe is wanted")
+        XCTAssertTrue(state.takeHistoryProbe())
+        XCTAssertFalse(state.takeHistoryProbe(), "one probe at a time")
+        state.updateServerHistory(pages(0..<6), baseLine: 0, epoch: 1, totalLines: 10)
+        XCTAssertFalse(state.historyAvailable, "the reflowed epoch's pages are stale")
+
+        // The reply: epoch 2, the daemon keeps 3..<12 at the new width, newest page 7..<12.
+        state.updateServerHistory(pages(7..<12), baseLine: 3, epoch: 2, totalLines: 9)
+        XCTAssertTrue(state.historyAvailable)
+        XCTAssertEqual(state.historyEpoch, 2)
+        XCTAssertEqual(state.historyCutoff, 12, "the engine holds no scrollback, so all 9 lines are pages")
+        XCTAssertEqual(state.serverFirstLine, 7)
+        XCTAssertEqual(state.nextHistoryRequestLine, 7, "paging goes on in the new numbering")
+        state.scroll(by: state.maxScrollOffset)
+        let top = try XCTUnwrap(state.publish())
+        XCTAssertEqual(screenText(top), ["h7", "h8", "h9", "h10"])
+
+        state.cancelHistoryProbe()
+        XCTAssertFalse(state.needsHistoryProbe)
+    }
+
+    func testShrinkingHistoryKeepsTheSelectionInRange() throws {
+        let state = KoreTerminalPaneRenderState()
+        state.apply(try snapshot(["scrollback_lines": 4, "viewport_ansi": "now"]))
+        state.updateServerHistory([0: "old0", 1: "old1", 2: "old2", 3: "old3"])
+        state.scroll(by: state.maxScrollOffset)
+        _ = state.publish()
+        // Select old1 through old2.
+        state.beginSelection(at: KoreGridPoint(row: 1, col: 0))
+        state.extendSelection(to: KoreGridPoint(row: 2, col: 3))
+        XCTAssertEqual(state.selectedText(), "old1\nold2")
+
+        // Lines 0 and 1 leave the document: the selection keeps old2.
+        state.updateServerHistory([2: "old2", 3: "old3"])
+        let selection = try XCTUnwrap(state.selection)
+        XCTAssertEqual(min(selection.start, selection.end), KoreGridPoint(row: 0, col: 0), "clamped, not negative")
+        XCTAssertEqual(state.selectedText(), "old2", "clamped to the first remaining line, no stray rows")
+
+        // All of its lines leave: the selection is dropped.
+        state.updateServerHistory([3: "old3"])
+        XCTAssertNil(state.selectedText())
+        XCTAssertNil(state.selection)
+
+        // A selection on the screen is unaffected and moves with the history above it.
+        state.updateServerHistory([2: "old2", 3: "old3"])
+        state.scrollToBottom()
+        _ = state.publish()
+        state.beginSelection(at: KoreGridPoint(row: 0, col: 0))
+        state.extendSelection(to: KoreGridPoint(row: 0, col: 2))
+        XCTAssertEqual(state.selectedText(), "now")
+        state.updateServerHistory([3: "old3"])
+        XCTAssertEqual(state.selectedText(), "now")
+        state.updateServerHistory([:])
+        XCTAssertEqual(state.selectedText(), "now")
     }
 
     // MARK: Engine pruning

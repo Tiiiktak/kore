@@ -344,6 +344,9 @@ public struct KoreScrollbackState: Equatable, Sendable {
     /// Oldest line the daemon still keeps.
     public private(set) var baseLine: Int = 0
     public private(set) var epoch: UInt64?
+    /// Chunks from epochs below this are late replies and are dropped.
+    /// Epochs only grow (PROTOCOL_V2 §2.6).
+    public private(set) var epochFloor: UInt64 = 0
     public private(set) var oldestLoadedLine: Int?
     public private(set) var isLoadingPage = false
     public private(set) var hasMore: Bool = true
@@ -363,6 +366,8 @@ public struct KoreScrollbackState: Equatable, Sendable {
         let kept = epoch != nil && epoch == self.epoch
         if !kept { reset() }
         self.epoch = epoch
+        // Snapshots arrive in stream order, so theirs is the current epoch.
+        epochFloor = epoch ?? 0
         self.baseLine = baseLine
         self.totalLines = totalLines
         // Lines the daemon trimmed since stay loaded; they can only not be
@@ -371,13 +376,32 @@ public struct KoreScrollbackState: Equatable, Sendable {
         return kept
     }
 
-    /// Merge one server page. Returns false when the page carried no new lines.
-    /// A page from another epoch drops every loaded line first.
+    /// The daemon reflowed (a width change) into a newer epoch whose
+    /// numbers are not known yet: loaded lines are dropped, and chunks of
+    /// the current or older epochs are refused from now on.
+    public mutating func expectNewerEpoch() {
+        let floor = (epoch ?? epochFloor) + 1
+        reset()
+        epochFloor = floor
+    }
+
+    /// Merge one server page. Returns false when the page carried no new
+    /// lines. Pages travel on a lower-priority queue than snapshots, so a
+    /// page from an older epoch can still arrive after a newer snapshot; it
+    /// is dropped. A page from a newer epoch drops every loaded line first.
     @discardableResult
     public mutating func merge(_ chunk: KoreScrollbackChunk) -> Bool {
-        if let chunkEpoch = chunk.epoch, chunkEpoch != epoch {
-            reset()
-            epoch = chunkEpoch
+        if let chunkEpoch = chunk.epoch {
+            if chunkEpoch < max(epochFloor, epoch ?? 0) {
+                isLoadingPage = false
+                return false
+            }
+            if chunkEpoch != epoch {
+                let floor = epochFloor
+                reset()
+                epoch = chunkEpoch
+                epochFloor = max(floor, chunkEpoch)
+            }
         }
         // The daemon answers with an empty page and total 0 while the
         // alternate screen is active. That says nothing about the primary
@@ -423,6 +447,7 @@ public struct KoreScrollbackState: Equatable, Sendable {
         totalLines = 0
         baseLine = 0
         epoch = nil
+        epochFloor = 0
         oldestLoadedLine = nil
         isLoadingPage = false
         hasMore = true

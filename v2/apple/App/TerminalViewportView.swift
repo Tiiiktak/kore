@@ -374,10 +374,12 @@ final class TerminalInputNSView: NSView {
     /// edge, as AppKit text views do.
     private func startAutoscroll() {
         guard autoscrollTimer == nil else { return }
-        autoscrollTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+        autoscrollTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] timer in
             MainActor.assumeIsolated {
-                guard let self, self.isSelecting, let pointer = self.pointer, let point = self.lastDragPoint,
-                      pointer.onAutoscroll(pointer.cell(at: point)) else { self?.stopAutoscroll(); return }
+                // A view released mid-drag must not leave the timer on the run loop.
+                guard let self else { timer.invalidate(); return }
+                guard self.isSelecting, self.window != nil, let pointer = self.pointer, let point = self.lastDragPoint,
+                      pointer.onAutoscroll(pointer.cell(at: point)) else { self.stopAutoscroll(); return }
             }
         }
     }
@@ -385,6 +387,18 @@ final class TerminalInputNSView: NSView {
     private func stopAutoscroll() {
         autoscrollTimer?.invalidate()
         autoscrollTimer = nil
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            stopAutoscroll()
+            isSelecting = false
+        }
+    }
+
+    isolated deinit {
+        autoscrollTimer?.invalidate()
     }
 
     private func topLeftPoint(_ event: NSEvent) -> CGPoint {
