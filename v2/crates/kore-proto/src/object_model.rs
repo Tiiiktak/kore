@@ -4920,78 +4920,199 @@ impl ErrorCode {
         }
     }
 
-    /// The `kore` CLI exit code for this error, at Rex 1.0.1's measured
-    /// levels (rex-probe `b_exit_codes.json`, `d_limits.json`): something
-    /// that names nothing (`not_found`, `session_not_found`, and
-    /// `method_not_found`, like a target that doesn't resolve or is
-    /// ambiguous) exits 3, and every other error the server returns,
-    /// `bad_request` and `conflict` included, exits 1. Exit 2 is only for
-    /// errors the CLI finds in its own command line, never for a server
-    /// error. Kore's own `unauthorized` and `host_unreachable` exit 4, as no
-    /// reachable server does. The CLI classifies by this code, read from
-    /// the response's `error.code`, not by HTTP status alone: a code-less
-    /// 403 or 504 from a proxy is a transport failure (4,
-    /// [`cli_exit_code_for_status`]), while `refused` and `timeout` are
-    /// server answers (1).
+    /// The `kore` CLI exit code for this error when a server returns it on
+    /// an open connection, at Rex 1.0.1's measured levels (rex-probe). Only
+    /// `method_not_found` exits 3 (`api call does.not.exist`); every other
+    /// code a server returns in-band exits 1, `bad_request`, `conflict`,
+    /// `timeout`, an in-band 403, and a `not_found` or `session_not_found`
+    /// that a method returns included. A target that doesn't resolve is not
+    /// an error code: `target.resolve` reports it as a result status, which
+    /// exits 3 ([`CliFailure::Target`]). Kore's `unauthorized` and
+    /// `host_unreachable` exit 4, as a connection that can't be used does.
+    /// Commands that aren't `api call` use [`CliFailure::exit_code`], which
+    /// also knows `block call`'s difference.
     pub fn cli_exit_code(self) -> i32 {
         match self {
-            ErrorCode::NotFound | ErrorCode::SessionNotFound | ErrorCode::MethodNotFound => 3,
-            ErrorCode::Unauthorized | ErrorCode::HostUnreachable => 4,
+            ErrorCode::MethodNotFound => cli_exit::TARGET,
+            ErrorCode::Unauthorized | ErrorCode::HostUnreachable => cli_exit::UNREACHABLE,
             ErrorCode::BadRequest
             | ErrorCode::NotSupported
             | ErrorCode::RevisionTooLow
             | ErrorCode::Refused
+            | ErrorCode::NotFound
+            | ErrorCode::SessionNotFound
             | ErrorCode::Conflict
             | ErrorCode::ClientUnavailable
             | ErrorCode::TooLarge
             | ErrorCode::Timeout
-            | ErrorCode::Internal => 1,
+            | ErrorCode::Internal => cli_exit::ERROR,
         }
     }
 }
 
-/// Exit codes the CLI produces without a server error ([`ErrorCode::cli_exit_code`]
-/// covers those), at Rex 1.0.1's measured levels (rex-probe).
+/// The CLI's exit levels, Rex 1.0.1's (rex-probe batches 1 and 2).
 pub mod cli_exit {
     /// Success.
     pub const OK: i32 = 0;
-    /// A server error other than "names nothing".
-    pub const SERVER_ERROR: i32 = 1;
-    /// The CLI rejected its own command line: an unknown flag or
-    /// shorthand, a ratio out of range, a label over 128 characters, an
-    /// unknown key name. Nothing is sent to the server.
+    /// Everything not below: a server error on an open connection, a
+    /// local failure, `wait --for` expiry.
+    pub const ERROR: i32 = 1;
+    /// The CLI rejected its own command line, flags or argument values,
+    /// before sending anything.
     pub const USAGE: i32 = 2;
-    /// A target that resolves to nothing, or to more than one thing.
-    pub const NOT_FOUND_OR_AMBIGUOUS: i32 = 3;
-    /// No server is reachable (and autostart is off).
+    /// A target that resolves to nothing or to several things, no app
+    /// client for `open`, and `api call` of an unknown method.
+    pub const TARGET: i32 = 3;
+    /// The CLI can't reach or keep the server.
     pub const UNREACHABLE: i32 = 4;
     /// `kore events` stopped by an interrupt.
     pub const INTERRUPTED: i32 = 130;
 }
 
-/// The exit level for an HTTP status with no readable error code, such as
-/// a proxy's error page or a v2.0 string error. Auth and gateway statuses
-/// are transport failures (4); 404 and 410 name nothing (3); any other
-/// answer is a server error (1), as in Rex, where only the CLI's own
-/// command-line errors exit 2.
-pub fn cli_exit_code_for_status(status: u16) -> i32 {
-    match status {
-        401 | 403 | 408 | 502 | 503 | 504 => 4,
-        404 | 410 => 3,
-        _ => 1,
+/// The command that met a server error, where that changes the exit
+/// ([`CliFailure::Server`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliCommand {
+    /// `kore api call` and every command that isn't listed below.
+    Api,
+    /// `kore block call METHOD`. Rex checks `METHOD` against the block's
+    /// `api.methods` (from `session.describe_block`) before calling and
+    /// exits 1 with `block <short-id> has no method "<m>"; methods: ...`
+    /// (rex-probe `block_call_unknown_method`); a `method_not_found` the
+    /// server still returns, because the methods changed in between,
+    /// exits 1 the same way.
+    BlockCall,
+}
+
+/// How the CLI connects or why it couldn't, for [`CliFailure::Connect`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectFailure {
+    /// Nothing listens at the address and autostart is off, or the
+    /// connection is refused or reset.
+    NoServer,
+    /// The global `--timeout` expired while connecting (Rex:
+    /// `connecting to Rex server <addr> timed out after 1s; increase
+    /// --timeout`). A CLI transport condition, not a server error code.
+    Deadline,
+    /// The server answered the `/ws` upgrade, or a REST call's auth check,
+    /// with this HTTP status instead of accepting. 401 and 403 exit 4
+    /// whatever the body says, coded (`unauthenticated`,
+    /// `permission_denied`, `forbidden`) or not (measured); Kore exits 4
+    /// for every other status here too.
+    HttpStatus(u16),
+    /// The connection closed before `welcome` (no common API revision, a
+    /// bad `instance_id`, the 5-second hello deadline).
+    ClosedBeforeWelcome,
+}
+
+/// One way a `kore` command can fail, and its exit code. The class, not
+/// the error code alone, decides: Rex exits 4 for a 403 that refuses the
+/// connection and 1 for a 403 on one request of an open connection, and 3
+/// for `api call` of an unknown method but 1 for `block call` of one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliFailure {
+    /// The CLI rejected its own command line: an unknown flag or
+    /// shorthand, a bad argument value (`split --ratio 0`, a 129-character
+    /// label, an unknown key, invalid JSON for `block call`,
+    /// `window move --index 0`, `cp` of a directory without `-r`), or a
+    /// target with a control character ([`check_cli_target`]).
+    Usage,
+    /// `target.resolve` returned `not_found` or `ambiguous` for an
+    /// argument, including `open`'s empty client query with no app
+    /// connected (`client target default not found: no app client is
+    /// connected`). Kore's `open` resolves its client this way, never
+    /// through `client_unavailable`.
+    Target,
+    /// The CLI couldn't open a usable connection.
+    Connect(ConnectFailure),
+    /// The connection was lost after it opened, as when the server goes
+    /// away while `events` streams (Rex: `server went away`), or a request
+    /// got no answer before its deadline.
+    ConnectionLost,
+    /// The server answered a request with an error on an open connection.
+    Server { code: ErrorCode, command: CliCommand },
+    /// A failure on the CLI's side that isn't about the command line: a
+    /// missing local `cp` source, `wait --for` expiry, an unknown host
+    /// label for `hosts edit` or `hosts remove`, an unimplemented command.
+    Local,
+    /// `kore events` stopped by an interrupt.
+    Interrupted,
+}
+
+impl CliFailure {
+    pub fn exit_code(self) -> i32 {
+        match self {
+            CliFailure::Usage => cli_exit::USAGE,
+            CliFailure::Target => cli_exit::TARGET,
+            // Measured for 401 and 403 whatever the body; Kore choice for
+            // every other status that refuses the connection, which leaves
+            // the CLI without a usable server just the same.
+            CliFailure::Connect(_) | CliFailure::ConnectionLost => cli_exit::UNREACHABLE,
+            CliFailure::Server { code: ErrorCode::MethodNotFound, command: CliCommand::BlockCall } => cli_exit::ERROR,
+            CliFailure::Server { code, .. } => code.cli_exit_code(),
+            CliFailure::Local => cli_exit::ERROR,
+            CliFailure::Interrupted => cli_exit::INTERRUPTED,
+        }
     }
 }
 
-/// Classifies a failed REST call (`POST /api/v2/call/<method>`): the
-/// `{"error":{"code",...}}` body's code decides; the HTTP status is used
-/// only when the body has no code. An unknown code is `internal` (1).
+/// The CLI's own check of a target argument before any request, as Rex
+/// does: a control character fails with Rex's message,
+/// `target "bad\nquery" contains a control character`, and exit 2
+/// ([`CliFailure::Usage`]). The server would answer `bad_request`, which
+/// exits 1; the CLI never sends it.
+pub fn check_cli_target(query: &str) -> Result<(), String> {
+    if !query.chars().any(char::is_control) {
+        return Ok(());
+    }
+    let mut quoted = String::from("\"");
+    for c in query.chars() {
+        match c {
+            '\n' => quoted.push_str("\\n"),
+            '\t' => quoted.push_str("\\t"),
+            '\r' => quoted.push_str("\\r"),
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            c if (c as u32) < 0x80 && c.is_control() => quoted.push_str(&format!("\\x{:02x}", c as u32)),
+            c if c.is_control() => quoted.push_str(&format!("\\u{:04x}", c as u32)),
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    Err(format!("target {quoted} contains a control character"))
+}
+
+/// The exit level for a REST error body with no readable error code, such
+/// as a proxy's page or a v2.0 string error. 401 and 403 are refusals by
+/// an auth layer (4); 404 and 410 name nothing (3); 408 and the gateway
+/// statuses are transport failures (4); any other answer is a server
+/// error (1). Only the CLI's own command-line errors exit 2.
+pub fn cli_exit_code_for_status(status: u16) -> i32 {
+    match status {
+        401 | 403 | 408 | 502 | 503 | 504 => cli_exit::UNREACHABLE,
+        404 | 410 => cli_exit::TARGET,
+        _ => cli_exit::ERROR,
+    }
+}
+
+/// Classifies a failed REST call (`POST /api/v2/call/<method>`). A REST
+/// call has no separate connect phase, so its auth check plays that part:
+/// a 401 exits 4 whatever the body says, and so does a 403 unless its code
+/// is `refused`, the only code Kore's method layer answers with 403 (an
+/// in-band refusal, exit 1). Other statuses: the body's code decides, and
+/// the status is used only when the body has no code. An unknown code is
+/// `internal` (1).
 pub fn cli_exit_code_for_rest(status: u16, body: &[u8]) -> i32 {
     let code = serde_json::from_slice::<Value>(body)
         .ok()
         .and_then(|v| v.get("error")?.get("code")?.as_str().map(str::to_owned));
-    match code {
-        Some(c) => serde_json::from_value::<ErrorCode>(Value::String(c)).map_or(1, ErrorCode::cli_exit_code),
-        None => cli_exit_code_for_status(status),
+    let parsed = code.as_deref().map(|c| serde_json::from_value::<ErrorCode>(Value::String(c.to_owned())).unwrap_or(ErrorCode::Internal));
+    match (status, code.as_deref(), parsed) {
+        (401, _, _) => CliFailure::Connect(ConnectFailure::HttpStatus(401)).exit_code(),
+        (403, Some("refused"), _) => ErrorCode::Refused.cli_exit_code(),
+        (403, _, _) => CliFailure::Connect(ConnectFailure::HttpStatus(403)).exit_code(),
+        (_, _, Some(c)) => c.cli_exit_code(),
+        (_, _, None) => cli_exit_code_for_status(status),
     }
 }
 
@@ -7162,8 +7283,8 @@ mod tests {
             roundtrip(&e);
             assert!((1..=4).contains(&code.cli_exit_code()));
         }
-        assert_eq!(ErrorCode::NotFound.cli_exit_code(), 3);
-        assert_eq!(ErrorCode::SessionNotFound.cli_exit_code(), 3);
+        assert_eq!(ErrorCode::NotFound.cli_exit_code(), 1, "a method's not_found; targets exit 3 through CliFailure::Target");
+        assert_eq!(ErrorCode::SessionNotFound.cli_exit_code(), 1);
         assert_eq!(ErrorCode::BadRequest.cli_exit_code(), 1, "rex-probe bad_arg_swap_same");
         assert_eq!(ErrorCode::MethodNotFound.cli_exit_code(), 3, "rex-probe bad_arg_api_bad_method");
         assert_eq!(ErrorCode::Conflict.cli_exit_code(), 1, "rex-probe d_limits");
@@ -7171,12 +7292,64 @@ mod tests {
         // No server error ever exits 2: that level is the CLI's own.
         assert!(ErrorCode::ALL.iter().all(|c| c.cli_exit_code() != cli_exit::USAGE));
         assert_eq!(
-            (cli_exit::OK, cli_exit::SERVER_ERROR, cli_exit::USAGE, cli_exit::NOT_FOUND_OR_AMBIGUOUS, cli_exit::UNREACHABLE, cli_exit::INTERRUPTED),
+            (cli_exit::OK, cli_exit::ERROR, cli_exit::USAGE, cli_exit::TARGET, cli_exit::UNREACHABLE, cli_exit::INTERRUPTED),
             (0, 1, 2, 3, 4, 130)
         );
         assert_eq!(ErrorCode::Conflict.http_status(), 409);
         let unknown: ErrorCode = serde_json::from_str(r#""quota_exceeded""#).unwrap();
         assert_eq!(unknown, ErrorCode::Internal);
+    }
+
+    #[test]
+    fn cli_failures_exit_as_rex_measured() {
+        use CliFailure as F;
+        use ConnectFailure as C;
+        let api = |code| F::Server { code, command: CliCommand::Api };
+        let cases = [
+            // e1: the global --timeout expiring while connecting exits 4;
+            // wait --for expiry is a local outcome and exits 1.
+            (F::Connect(C::Deadline), 4, "global_timeout_1s_ls"),
+            (F::Local, 1, "wait_for_300ms_human"),
+            (api(ErrorCode::Timeout), 1, "a server-reported timeout"),
+            // e2: 401 or 403 refusing the connection exits 4, whatever the
+            // body; an in-band 403 follows its code.
+            (F::Connect(C::HttpStatus(401)), 4, "http_401_json_ls"),
+            (F::Connect(C::HttpStatus(403)), 4, "http_403_api_code_ls"),
+            (api(ErrorCode::Internal), 1, "http_anon_config_reload: status=403 code=internal"),
+            (api(ErrorCode::Refused), 1, "Kore's in-band 403"),
+            (F::Connect(C::NoServer), 4, "unreachable_ls"),
+            (F::Connect(C::ClosedBeforeWelcome), 4, "Kore choice"),
+            // e2: the server going away while events streams exits 4.
+            (F::ConnectionLost, 4, "events_midstream_server_kill"),
+            // e8: a control character in a target exits 2, before any request.
+            (F::Usage, 2, "ctrl_char_newline_query"),
+            // e4, e6: a method's not_found exits 1; target resolution exits 3.
+            (api(ErrorCode::NotFound), 1, "cp_missing_remote_src"),
+            (api(ErrorCode::SessionNotFound), 1, "a method's session_not_found"),
+            (F::Target, 3, "block_close_not_found, ambiguous_kill"),
+            // api call of an unknown method exits 3; block call of one exits 1.
+            (api(ErrorCode::MethodNotFound), 3, "bad_arg_api_bad_method"),
+            (F::Server { code: ErrorCode::MethodNotFound, command: CliCommand::BlockCall }, 1, "block_call_unknown_method"),
+            (F::Server { code: ErrorCode::NotFound, command: CliCommand::BlockCall }, 1, "block call on a block that closed"),
+            // e5: open with no app client is a client target not found.
+            (F::Target, 3, "open_url_no_app_client"),
+            (api(ErrorCode::ClientUnavailable), 1, "a named client gone mid-call"),
+            (api(ErrorCode::BadRequest), 1, "bad_arg_swap_same"),
+            (api(ErrorCode::Conflict), 1, "d_limits"),
+            (F::Local, 1, "cp_missing_local_src, do_syntax_error, block_new_terminal"),
+            (F::Interrupted, 130, "events_3s_human"),
+        ];
+        for (f, exit, why) in cases {
+            assert_eq!(f.exit_code(), exit, "{f:?}: {why}");
+        }
+        for status in [404, 408, 410, 500, 502, 503, 504] {
+            assert_eq!(F::Connect(C::HttpStatus(status)).exit_code(), 4, "{status}: a refused connection leaves no server");
+        }
+        // The CLI checks targets itself, with Rex's message.
+        assert_eq!(check_cli_target("bad\nquery").unwrap_err(), r#"target "bad\nquery" contains a control character"#);
+        assert_eq!(check_cli_target("bad\u{1b}query").unwrap_err(), r#"target "bad\x1bquery" contains a control character"#);
+        assert_eq!(check_cli_target("bad\tquery").unwrap_err(), r#"target "bad\tquery" contains a control character"#);
+        assert!(check_cli_target("dup-label").is_ok() && check_cli_target("").is_ok() && check_cli_target("café 2").is_ok());
     }
 
     #[test]
@@ -7245,9 +7418,9 @@ mod tests {
             ("revision_too_low", 400, 1),
             ("unauthorized", 401, 4),
             ("refused", 403, 1),
-            ("not_found", 404, 3),
+            ("not_found", 404, 1),
             ("method_not_found", 404, 3),
-            ("session_not_found", 404, 3),
+            ("session_not_found", 404, 1),
             ("conflict", 409, 1),
             ("client_unavailable", 409, 1),
             ("too_large", 413, 1),
@@ -7264,7 +7437,7 @@ mod tests {
             assert_eq!(cli_exit_code_for_rest(status, &body), exit, "{name} over REST");
         }
         // Codes whose status alone gives a different level: only the code is right.
-        for (name, status) in [("refused", 403), ("timeout", 504)] {
+        for (name, status) in [("refused", 403), ("timeout", 504), ("not_found", 404)] {
             let body = serde_json::to_vec(&json!({"error": {"code": name, "message": "m", "status": status}})).unwrap();
             assert_ne!(cli_exit_code_for_rest(status, &body), cli_exit_code_for_status(status), "{name}");
         }
@@ -7272,6 +7445,18 @@ mod tests {
         assert_eq!(cli_exit_code_for_rest(502, b"Bad Gateway"), 4);
         assert_eq!(cli_exit_code_for_rest(400, b"Bad Request"), 1, "a server answered: not a usage error");
         assert_eq!(cli_exit_code_for_rest(404, br#"{"ok":false,"error":"no such block"}"#), 3, "v2.0 string errors");
+        // An auth layer's 401 or 403 exits 4 whatever code it carries
+        // (rex-probe http_401_json_ls, http_403_json_ls, http_403_api_code_ls).
+        for body in [
+            &br#"{"error":{"code":"unauthenticated","message":"invalid token"}}"#[..],
+            br#"{"error":{"code":"permission_denied","message":"access denied"}}"#,
+            br#"{"error":{"code":"forbidden","message":"forbidden"}}"#,
+            br#"{"error":{"code":"unauthorized","message":"m"}}"#,
+            b"forbidden",
+        ] {
+            assert_eq!(cli_exit_code_for_rest(401, body), 4);
+            assert_eq!(cli_exit_code_for_rest(403, body), 4);
+        }
         assert_eq!(cli_exit_code_for_rest(500, br#"{"error":{"code":"quota_exceeded"}}"#), 1, "unknown code");
     }
 
