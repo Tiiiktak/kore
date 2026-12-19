@@ -119,7 +119,7 @@ For any non-empty query string, the server evaluates four steps in strict order 
   The noun names the kinds searched: `session target` for `kill` and `session inspect`, `block, window, or session target` for `wait`.
 - If no step matches, the result is `status: "not_found"`. The CLI exits `3` with nothing on stdout (measured: rex 1.0.1 probe, `b_exit_codes.json:not_found_wait`, `not_found_focus`, `not_found_kill`, `not_found_capture`, `not_found_block_inspect`, `not_found_session_inspect`). Stderr names the kinds searched, for example `Error: block or window target "x" not found: no block or window matched` (`wait`, `focus`), `Error: session target "x" not found` (`kill`, `session inspect`), `Error: block target "x" not found` (`capture`, `block inspect`). `rex_forward_new.txt` also documents `3` for "a session that does not exist".
 - If a scope (`-s` / `-w`) fails to resolve, every result gets that `not_found` or `ambiguous` status, and `reason` names the failed scope.
-- A query or scope that contains a control character, such as a newline, fails the API call with `bad_request`. The CLI exit code is (unverified: derive from live rex).
+- A query or scope that contains a control character, such as a newline, fails the API call with `bad_request`. Under Rex's measured rule that a server `bad_request` exits `1` (§1.5), the CLI exits `1`; this case itself was not probed.
 - Without `scope.session`, windows and blocks are searched only in the caller's session (the session holding `context.block_id` if open, else `context.session_id`). This applies to full IDs too, so a block's full ID in another session is `not_found` for a window or block query.
 - Block searches include detached blocks (running but not placed in any window). `scope.window` (`-w`) leaves them out.
 
@@ -181,9 +181,21 @@ Rex help, the API docs and the agent guide have no general exit-code table. The 
 
 **`wait --for` expiry is not measured.** The probe's `wait --for 200ms` cases exited `3`, but their stderr is `Error: block or window target "block:<uuid>" not found`: the target block had already ended during the preceding `--timeout 1s` case, so they measured not-found, not expiry (`b_exit_codes.json:timeout_wait_for_200ms`, `timeout_wait_for_200ms_json`). The help example `rex wait --for 10m $B || echo timed out` shows only that expiry is non-zero; the exact code is (unverified: derive from live rex).
 
-**Still open** (unverified: derive from live rex): the codes for authentication failure (HTTP 401/403), connection refused or reset with autostart enabled, `--timeout` expiry of a non-streaming request, `wait --for` expiry, a query containing a control character, and the API codes the probe did not trigger (`not_found` and `session_not_found` returned by a method rather than by target resolution, `not_supported`, `too_large`, `timeout`, `client_unavailable`).
+**Still open** (unverified: derive from live rex): the codes for authentication failure (HTTP 401/403), connection refused or reset with autostart enabled, `--timeout` expiry of a non-streaming request, and `wait --for` expiry.
 
-**Kore status (`exit.rs::classify_error`):** HTTP 401/403/408/504, `reqwest` errors and refused/reset/timed-out I/O map to `4`; 404/410 map to `3`; 400/422 map to `2`; everything else maps to `1`. There is also a message-substring fallback ("unauthorized", "timed out", "connection refused" give `4`; "not found" gives `3`). Measured differences from Rex: Kore maps HTTP 400 to `2`, but Rex exits `1` for a server `bad_request` and reserves `2` for errors the CLI finds in its own command line; Kore has no ambiguous-target handling, where Rex exits `3`; Kore has no `130` for an interrupted `events` (Kore's `events` exits `0` on Ctrl+C). Kore matches Rex on HTTP 404 → `3` (Rex's `method_not_found`) and HTTP 409 → `1` (Rex's limit `conflict`). Kore's `wait` does not reduce statuses modulo 256.
+**Contract choices for codes the probe did not trigger** (v2.1 contract, `ErrorCode::cli_exit_code`, Tiiiktak/kore#5). These follow Rex's measured rule that any server error other than a missing or ambiguous target or an unknown method exits `1`:
+
+| Case | Exit | Basis |
+| --- | --- | --- |
+| `not_supported`, `revision_too_low`, `refused`, `client_unavailable`, `too_large`, `timeout`, `internal`, unknown codes | `1` | Rex rule |
+| `not_found`, `session_not_found` returned by a method | `3` | Rex rule |
+| A query containing a control character (`bad_request`) | `1` | Rex rule |
+| `unauthorized`, `host_unreachable` (Kore-only codes) | `4` | Kore choice |
+| Error without a code: HTTP 401, 403, 408, 502, 503, 504 | `4` | Kore choice |
+| Error without a code: HTTP 404, 410 | `3` | Kore choice |
+| Error without a code: any other status | `1` | Kore choice |
+
+**Kore status (`exit.rs::classify_error` on main; Tiiiktak/kore#9 is changing it to the levels above):** HTTP 401/403/408/504, `reqwest` errors and refused/reset/timed-out I/O map to `4`; 404/410 map to `3`; 400/422 map to `2`; everything else maps to `1`. There is also a message-substring fallback ("unauthorized", "timed out", "connection refused" give `4`; "not found" gives `3`). Measured differences from Rex: Kore maps HTTP 400 to `2`, but Rex exits `1` for a server `bad_request` and reserves `2` for errors the CLI finds in its own command line; Kore has no ambiguous-target handling, where Rex exits `3`; Kore has no `130` for an interrupted `events` (Kore's `events` exits `0` on Ctrl+C). Kore matches Rex on HTTP 404 → `3` (Rex's `method_not_found`) and HTTP 409 → `1` (Rex's limit `conflict`). Kore's `wait` does not reduce statuses modulo 256.
 
 ### 1.6 Server Limits
 
