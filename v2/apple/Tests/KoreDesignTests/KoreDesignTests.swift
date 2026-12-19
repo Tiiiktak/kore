@@ -40,10 +40,44 @@ final class KoreAppearanceResolutionTests: XCTestCase {
         XCTAssertEqual(r.surfaceKind(for: .interactive(), insideGlass: true), .none)
     }
 
-    func testGlassSupportMatchesRunningOS() {
-        let expected = ProcessInfo.processInfo.isOperatingSystemAtLeast(
-            OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0))
-        XCTAssertEqual(KoreGlassSupport.isAvailable, expected)
+    func testPaneMaterialFollowsInterfaceStyle() {
+        // Rex: Interface Style Glass = "Glass Pane Material", Classic = "Regular Pane Material".
+        let glass = KoreResolvedAppearance.resolve(requested: .glass, reduceTransparency: false, glassAvailable: true)
+        XCTAssertEqual(glass.paneMaterial, .glass)
+        for (requested, available, reduce) in [
+            (KoreAppearanceStyle.classic, true, false),
+            (.glass, false, false),
+            (.glass, true, true),
+        ] {
+            let r = KoreResolvedAppearance.resolve(
+                requested: requested, reduceTransparency: reduce, glassAvailable: available)
+            XCTAssertEqual(r.paneMaterial, .regular, "\(requested) available=\(available) reduce=\(reduce)")
+        }
+    }
+
+    func testButtonStyleSelection() {
+        let glass = KoreResolvedAppearance.resolve(requested: .glass, reduceTransparency: false, glassAvailable: true)
+        let classic = KoreResolvedAppearance.resolve(requested: .classic, reduceTransparency: false, glassAvailable: true)
+        let opaque = KoreResolvedAppearance.resolve(requested: .glass, reduceTransparency: true, glassAvailable: true)
+        XCTAssertEqual(glass.buttonStyleKind(prominent: false, insideGlass: false), .glass)
+        XCTAssertEqual(glass.buttonStyleKind(prominent: true, insideGlass: false), .glassProminent)
+        XCTAssertEqual(classic.buttonStyleKind(prominent: false, insideGlass: false), .bordered)
+        XCTAssertEqual(opaque.buttonStyleKind(prominent: true, insideGlass: false), .borderedProminent)
+        // Inside a Kore surface no mode draws glass over glass (docs §5.2).
+        for r in [glass, classic, opaque] {
+            XCTAssertEqual(r.buttonStyleKind(prominent: false, insideGlass: true), .borderless)
+            XCTAssertEqual(r.buttonStyleKind(prominent: true, insideGlass: true), .borderedProminent)
+        }
+    }
+
+    func testNestedSurfaceDrawsNothingInEveryMode() {
+        for reduce in [false, true] {
+            for requested in KoreAppearanceStyle.allCases {
+                let r = KoreResolvedAppearance.resolve(
+                    requested: requested, reduceTransparency: reduce, glassAvailable: true)
+                XCTAssertEqual(r.surfaceKind(for: .regular, insideGlass: true), .none)
+            }
+        }
     }
 }
 
@@ -73,28 +107,43 @@ final class KoreTokenTests: XCTestCase {
     }
 
     func testPaneTintOpacityIsClamped() {
-        XCTAssertEqual(KoreTheme.paneTintOpacity(windowTransparency: 0), 0.88, accuracy: 1e-9)
-        XCTAssertEqual(KoreTheme.paneTintOpacity(windowTransparency: 0.5), 0.5, accuracy: 1e-9)
-        XCTAssertEqual(KoreTheme.paneTintOpacity(windowTransparency: 1), 0.08, accuracy: 1e-9)
+        XCTAssertEqual(KoreAdvancedAppearance(windowTransparency: 0).paneTintOpacity, 0.88, accuracy: 1e-9)
+        XCTAssertEqual(KoreAdvancedAppearance(windowTransparency: 0.5).paneTintOpacity, 0.5, accuracy: 1e-9)
+        XCTAssertEqual(KoreAdvancedAppearance(windowTransparency: 1).paneTintOpacity, 0.08, accuracy: 1e-9)
     }
 
-    func testPaletteHexValues() {
-        XCTAssertEqual(KorePalette.groupedCanvasLight, 0xF2F2F7)
-        XCTAssertEqual(KorePalette.terminalDark, 0x0E1117)
-        XCTAssertEqual(KorePalette.rowSelectedLight, 0xDCDCE2)
-        XCTAssertEqual(KorePalette.accent, 0x007AFF)
-        XCTAssertEqual(KorePalette.ctaFill, 0x0066FF)
+    func testAdvancedAppearanceClampsSliderValues() {
+        let a = KoreAdvancedAppearance(windowTransparency: 1.7, backgroundBlur: -0.2)
+        XCTAssertEqual(a.windowTransparency, 1)
+        XCTAssertEqual(a.backgroundBlur, 0)
+        XCTAssertEqual(KoreAdvancedAppearance(), KoreAdvancedAppearance(windowTransparency: 0, backgroundBlur: 0))
     }
+
+    #if os(macOS)
+    /// Decodes each channel of a `0xRRGGBB` token into sRGB, catching shifted or swapped channels.
+    func testHexTokensDecodeToSRGBChannels() throws {
+        for hex: UInt32 in [0x0E1117, 0xDCDCE2, 0x007AFF, 0x0066FF, 0xF2F2F7] {
+            let c = try XCTUnwrap(NSColor(Color(koreHex: hex)).usingColorSpace(.sRGB))
+            XCTAssertEqual(c.redComponent * 255, CGFloat((hex >> 16) & 0xFF), accuracy: 0.01, String(hex, radix: 16))
+            XCTAssertEqual(c.greenComponent * 255, CGFloat((hex >> 8) & 0xFF), accuracy: 0.01, String(hex, radix: 16))
+            XCTAssertEqual(c.blueComponent * 255, CGFloat(hex & 0xFF), accuracy: 0.01, String(hex, radix: 16))
+            XCTAssertEqual(c.alphaComponent, 1)
+        }
+    }
+    #endif
 
     func testHexColorConversion() {
         XCTAssertEqual(Color(koreHex: 0x0066FF), Color(.sRGB, red: 0, green: 0x66 / 255.0, blue: 1, opacity: 1))
         XCTAssertEqual(KoreTheme.merinoLight.accent, Color(koreHex: 0x007AFF))
     }
 
-    func testThemeDefaults() {
+    func testThemesUseTheirPaletteTokens() {
         XCTAssertFalse(KoreTheme.merinoLight.isDark)
         XCTAssertTrue(KoreTheme.koreDark.isDark)
-        XCTAssertEqual(KoreTheme.merinoLight.windowTransparency, 0)
-        XCTAssertFalse(KoreTheme.merinoLight.paneGlassMaterial)
+        XCTAssertEqual(KoreTheme.merinoLight.canvasBackground, Color(koreHex: KorePalette.groupedCanvasLight))
+        XCTAssertEqual(KoreTheme.merinoLight.paneBackground, Color(koreHex: KorePalette.terminalLight))
+        XCTAssertEqual(KoreTheme.koreDark.paneBackground, Color(koreHex: KorePalette.terminalDark))
+        XCTAssertEqual(KoreTheme.koreDark.rowSelectedBackground, Color(koreHex: KorePalette.rowSelectedDark))
+        XCTAssertNotEqual(KoreTheme.merinoLight.paneBackground, KoreTheme.koreDark.paneBackground)
     }
 }

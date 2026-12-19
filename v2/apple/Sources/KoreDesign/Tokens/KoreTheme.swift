@@ -52,18 +52,13 @@ public struct KoreTheme: Sendable, Equatable {
     public var secondaryText: Color
     public var tertiaryText: Color
     public var accent: Color
-    /// 0.0 = opaque. The upper bound of Rex's slider is unverified.
-    public var windowTransparency: Double
-    /// Kore flag for "Glass Pane Material" (Rex: `PaneGlassMaterial`).
-    public var paneGlassMaterial: Bool
 
     public init(
         id: String, name: String, isDark: Bool,
         canvasBackground: Color, sidebarBackground: Color, paneBackground: Color,
         cardBackground: Color, rowSelectedBackground: Color, divider: Color,
         activePaneBorder: Color, primaryText: Color, secondaryText: Color,
-        tertiaryText: Color, accent: Color,
-        windowTransparency: Double = 0, paneGlassMaterial: Bool = false
+        tertiaryText: Color, accent: Color
     ) {
         self.id = id
         self.name = name
@@ -79,18 +74,6 @@ public struct KoreTheme: Sendable, Equatable {
         self.secondaryText = secondaryText
         self.tertiaryText = tertiaryText
         self.accent = accent
-        self.windowTransparency = windowTransparency
-        self.paneGlassMaterial = paneGlassMaterial
-    }
-
-    /// Kore's pane tint opacity: `clamp(1 - windowTransparency, 0.08, 0.88)`.
-    /// This formula is a Kore choice, not a measured Rex value.
-    public static func paneTintOpacity(windowTransparency: Double) -> Double {
-        max(0.08, min(0.88, 1.0 - windowTransparency))
-    }
-
-    public func paneGlassTint() -> Color {
-        paneBackground.opacity(Self.paneTintOpacity(windowTransparency: windowTransparency))
     }
 }
 

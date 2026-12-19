@@ -67,6 +67,50 @@ public enum KoreGlassSupport {
     }
 }
 
+/// Rex's pane material. It is not a separate setting: Interface Style picks it
+/// (Glass → "Glass Pane Material", Classic → "Regular Pane Material").
+public enum KorePaneMaterial: Sendable, Equatable {
+    /// Liquid Glass pane backdrop (`NSGlassEffectView`).
+    case glass
+    /// Theme-colored layer fill with a hairline border.
+    case regular
+}
+
+/// Rex's Advanced Appearance window settings (`AppearanceSettingsView`).
+/// They belong to the appearance settings, not to a theme.
+public struct KoreAdvancedAppearance: Sendable, Equatable, Codable {
+    /// 0 = opaque, 1 = fully transparent. Rex's slider range is unverified.
+    public var windowTransparency: Double
+    /// 0 = no blur, 1 = maximum blur. Rex's slider range is unverified.
+    public var backgroundBlur: Double
+
+    public init(windowTransparency: Double = 0, backgroundBlur: Double = 0) {
+        self.windowTransparency = min(max(windowTransparency, 0), 1)
+        self.backgroundBlur = min(max(backgroundBlur, 0), 1)
+    }
+
+    /// Kore's pane glass tint opacity: `clamp(1 - windowTransparency, 0.08, 0.88)`.
+    /// This formula is a Kore choice, not a measured Rex value.
+    public var paneTintOpacity: Double {
+        max(0.08, min(0.88, 1.0 - windowTransparency))
+    }
+
+    /// Tint for a Glass Pane Material backdrop.
+    public func paneGlassTint(theme: KoreTheme) -> Color {
+        theme.paneBackground.opacity(paneTintOpacity)
+    }
+}
+
+/// The button style `koreGlassButton` applies.
+public enum KoreButtonStyleKind: Sendable, Equatable {
+    case glass
+    case glassProminent
+    case bordered
+    case borderedProminent
+    /// Plain button inside an existing Kore surface, so no second glass or bezel layer is drawn.
+    case borderless
+}
+
 /// How a single surface is drawn after resolving style, OS support and accessibility.
 public enum KoreSurfaceKind: Sendable, Equatable {
     /// No backdrop: `.identity` variant, or already inside a glass surface.
@@ -109,9 +153,20 @@ public struct KoreResolvedAppearance: Sendable, Equatable {
         return KoreResolvedAppearance(style: .classic, usesOpaqueSurfaces: false)
     }
 
+    /// Glass in Glass style, regular in Classic style and under Reduce Transparency.
+    public var paneMaterial: KorePaneMaterial { usesGlass ? .glass : .regular }
+
+    /// `insideGlass` is `koreInsideGlassSurface`: `true` inside any Kore surface.
     public func surfaceKind(for variant: KoreGlassVariant, insideGlass: Bool) -> KoreSurfaceKind {
         if variant == .identity || insideGlass { return .none }
         if usesOpaqueSurfaces { return .opaque }
         return usesGlass ? .glass : .material
+    }
+
+    /// Buttons inside a Kore surface never add a second glass layer (docs §5.2).
+    public func buttonStyleKind(prominent: Bool, insideGlass: Bool) -> KoreButtonStyleKind {
+        if insideGlass { return prominent ? .borderedProminent : .borderless }
+        if usesGlass { return prominent ? .glassProminent : .glass }
+        return prominent ? .borderedProminent : .bordered
     }
 }
