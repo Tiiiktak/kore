@@ -405,6 +405,52 @@ final class OverlayBuilderTests: XCTestCase {
         XCTAssertLessThan(rects[0].color.w, 255)
         XCTAssertTrue(KoreOverlayBuilder.selection(nil, grid: grid, metrics: metrics, theme: .standard).isEmpty)
     }
+
+    func testPreeditLayoutShiftsToFitAndClipsWideCharacters() {
+        // "中文a" (5 cells) at col 4 of 8 shifts left to start at col 3.
+        let grid = KoreTerminalGrid(cols: 8, rows: 2)
+        let glyphs = FakeGlyphs()
+        let shifted = KoreOverlayBuilder.preedit(KorePreedit(text: "中文a", cursorCol: 4, cursorRow: 1), grid: grid,
+                                                 metrics: metrics, theme: .standard, glyphs: glyphs)
+        XCTAssertEqual(shifted.cells, [KorePreeditCell(text: "中", col: 3, span: 2), KorePreeditCell(text: "文", col: 5, span: 2),
+                                       KorePreeditCell(text: "a", col: 7, span: 1)])
+        XCTAssertEqual(shifted.backgrounds.map(\.origin), [SIMD2(30, 20), SIMD2(50, 20), SIMD2(70, 20)])
+        XCTAssertEqual(shifted.backgrounds.map(\.size.x), [20, 20, 10])
+        XCTAssertTrue(shifted.backgrounds.allSatisfy { $0.color == KoreColorResolver.rgba(grid.defaultBackground) })
+        XCTAssertEqual(shifted.glyphs.map(\.cell), [SIMD2(3, 1), SIMD2(5, 1), SIMD2(7, 1)])
+        XCTAssertTrue(shifted.glyphs.allSatisfy { $0.color == KoreColorResolver.rgba(grid.defaultForeground) })
+        XCTAssertEqual(glyphs.requests.map(\.span), [2, 2, 1])
+        XCTAssertEqual(shifted.decorations.count, 2, "one underline and the caret")
+        let underline = shifted.decorations[0]
+        XCTAssertEqual(underline.origin, SIMD2(30, 20 + metrics.underlineY))
+        XCTAssertEqual(underline.size, SIMD2(50, metrics.strokeThickness))
+        // The caret after the last cell stays inside the grid.
+        let caret = shifted.decorations[1]
+        XCTAssertEqual(caret.size, SIMD2(3, metrics.cellHeight))
+        XCTAssertEqual(caret.origin, SIMD2(80 - 3, 20))
+        XCTAssertEqual(caret.color, KoreColorResolver.rgba(KoreRenderTheme.standard.cursorColor))
+
+        // Wider than the grid: clipped, and a wide char is never split.
+        let narrow = KoreTerminalGrid(cols: 3, rows: 1)
+        let clipped = KoreOverlayBuilder.preedit(KorePreedit(text: "中文", cursorCol: 0, cursorRow: 0), grid: narrow,
+                                                 metrics: metrics, theme: .standard, glyphs: FakeGlyphs())
+        XCTAssertEqual(clipped.cells, [KorePreeditCell(text: "中", col: 0, span: 2)])
+        XCTAssertEqual(clipped.decorations[0].size.x, 20)
+        XCTAssertEqual(clipped.decorations[1].origin.x, 20)
+
+        // Caret inside the text sits before the Character at that offset.
+        let inside = KoreOverlayBuilder.preedit(KorePreedit(text: "zh", cursorCol: 2, cursorRow: 0, caret: 1), grid: grid,
+                                                metrics: metrics, theme: .standard, glyphs: FakeGlyphs())
+        XCTAssertEqual(inside.decorations[1].origin.x, 30)
+
+        // Rows outside the grid and empty text draw nothing.
+        for preedit in [KorePreedit(text: "a", cursorCol: 0, cursorRow: 2), KorePreedit(text: "a", cursorCol: 0, cursorRow: -1),
+                        KorePreedit(text: "", cursorCol: 0, cursorRow: 0)] {
+            let result = KoreOverlayBuilder.preedit(preedit, grid: grid, metrics: metrics, theme: .standard, glyphs: FakeGlyphs())
+            XCTAssertTrue(result.isEmpty)
+            XCTAssertEqual(result, KorePreeditInstances())
+        }
+    }
 }
 
 final class DirtyRowTests: XCTestCase {
@@ -960,6 +1006,112 @@ final class MetalRendererTests: XCTestCase {
         _ = try OffscreenTarget(renderer: renderer, cols: 6, rows: 3).render(renderer)
     }
 
+    /// BGRA pixel at absolute coordinates.
+    private func pixel(_ pixels: [UInt8], target: OffscreenTarget, x: Int, y: Int) -> [UInt8] {
+        let index = (y * target.width + x) * 4
+        return Array(pixels[index..<(index + 4)])
+    }
+
+    private func bgra(_ color: KoreANSIColor) -> [UInt8] {
+        let rgba = KoreColorResolver.rgba(color)
+        return [rgba.z, rgba.y, rgba.x, rgba.w]
+    }
+
+    func testPreeditDrawsOverGridAndClearsWithoutTouchingIt() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        let renderer = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2)
+        var grid = KoreTerminalGrid(cols: 6, rows: 1)
+        for (col, character) in "abcdef".enumerated() { grid[0, col] = KoreCell(text: String(character)) }
+        grid.cursor = KoreGridCursor(col: 1, row: 0)
+        renderer.update(grid: grid)
+        let normalizedGrid = renderer.grid
+        let target = try OffscreenTarget(renderer: renderer, cols: 6, rows: 1)
+        // One frame per slot, so later frames upload no rows.
+        var original: [UInt8] = []
+        for _ in 0..<KoreMetalRenderer.maxFramesInFlight { original = try target.render(renderer) }
+        let rebuilt = renderer.lastRebuiltRows
+
+        renderer.setPreedit(text: "中", cursorCol: 1, cursorRow: 0)
+        XCTAssertEqual(renderer.preedit, KorePreedit(text: "中", cursorCol: 1, cursorRow: 0))
+        let shown = try target.render(renderer)
+        XCTAssertEqual(renderer.lastUploadedRows, IndexSet(), "a preedit uploads no grid rows")
+        XCTAssertEqual(renderer.lastRebuiltRows, rebuilt, "a preedit rebuilds no grid rows")
+        XCTAssertEqual(renderer.grid, normalizedGrid, "the preedit is never written to the grid")
+        XCTAssertNotEqual(shown, original)
+
+        // Reference: the same glyph as a width-2 grid cell, with nothing
+        // around it that could overhang into cells 1-2.
+        var reference = KoreTerminalGrid(cols: 6, rows: 1)
+        reference[0, 1] = KoreCell(text: "中", width: 2)
+        reference[0, 2] = KoreCell(text: "", width: 0)
+        reference.cursor.visible = false
+        let fresh = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2)
+        fresh.update(grid: reference)
+        let expected = try OffscreenTarget(renderer: fresh, cols: 6, rows: 1).render(fresh)
+
+        let cellWidth = Int(renderer.metrics.cellWidth)
+        let cellHeight = Int(renderer.metrics.cellHeight)
+        let underlineY = renderer.metrics.underlineY
+        let underlineRows = Int((underlineY - 0.5).rounded(.up))..<Int((underlineY + renderer.metrics.strokeThickness - 0.5).rounded(.up))
+        XCTAssertFalse(underlineRows.isEmpty)
+        let background = bgra(grid.defaultBackground)
+        let foreground = bgra(grid.defaultForeground)
+        var ink = 0
+        for y in 0..<cellHeight {
+            for x in cellWidth..<(cellWidth * 3) {
+                let actual = pixel(shown, target: target, x: x, y: y)
+                if underlineRows.contains(y) {
+                    XCTAssertEqual(actual, foreground, "underline at (\(x), \(y))")
+                } else {
+                    XCTAssertEqual(actual, pixel(expected, target: target, x: x, y: y), "glyph pixel at (\(x), \(y))")
+                    if actual != background { ink += 1 }
+                }
+            }
+        }
+        XCTAssertGreaterThan(ink, 0, "the preedit glyph has ink")
+
+        renderer.setPreedit(text: "中", cursorCol: 1, cursorRow: 0)
+        XCTAssertEqual(renderer.preedit?.text, "中", "same value is a no-op")
+        renderer.clearPreedit()
+        XCTAssertNil(renderer.preedit)
+        renderer.clearPreedit()
+        XCTAssertEqual(try target.render(renderer), original, "clearing restores the grid as it was")
+        XCTAssertEqual(renderer.lastRebuiltRows, rebuilt)
+        XCTAssertEqual(renderer.grid, normalizedGrid)
+
+        renderer.setPreedit(text: "x", cursorCol: 0, cursorRow: 0)
+        renderer.setPreedit(text: "", cursorCol: 0, cursorRow: 0)
+        XCTAssertNil(renderer.preedit, "empty text clears")
+    }
+
+    func testPreeditReplacesTheCursorWithACaret() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        let renderer = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2)
+        var grid = KoreTerminalGrid(cols: 6, rows: 1)
+        grid.cursor = KoreGridCursor(col: 1, row: 0, shape: .block)
+        renderer.update(grid: grid)
+        let target = try OffscreenTarget(renderer: renderer, cols: 6, rows: 1)
+        let cellWidth = Int(renderer.metrics.cellWidth)
+        let middle = Int(renderer.metrics.cellHeight) / 2
+        let cursor = bgra(renderer.theme.cursorColor)
+        let background = bgra(grid.defaultBackground)
+
+        let before = try target.render(renderer)
+        XCTAssertEqual(pixel(before, target: target, x: cellWidth + 1, y: 1), cursor, "block cursor underlay")
+
+        renderer.setPreedit(text: "  ", cursorCol: 1, cursorRow: 0)
+        let shown = try target.render(renderer)
+        XCTAssertEqual(pixel(shown, target: target, x: cellWidth + 1, y: 1), background, "no block cursor underlay")
+        // The caret is a bar after the preedit (cols 1-2), at col 3.
+        XCTAssertEqual(pixel(shown, target: target, x: cellWidth * 3, y: middle), cursor, "caret")
+        XCTAssertEqual(pixel(shown, target: target, x: cellWidth * 3 + 3, y: middle), background, "caret is a thin bar")
+        let cursorPixels = stride(from: 0, to: shown.count, by: 4).filter { Array(shown[$0..<($0 + 4)]) == cursor }.count
+        XCTAssertEqual(cursorPixels, 3 * Int(renderer.metrics.cellHeight), "only the caret uses the cursor colour")
+
+        renderer.clearPreedit()
+        XCTAssertEqual(try target.render(renderer), before, "cursor restored")
+    }
+
     func testSnapshotIdentityIsCheapForTrackedGrids() {
         var grid = KoreTerminalGrid(cols: 4, rows: 2)
         var other = grid
@@ -1024,6 +1176,43 @@ final class MetalRendererTests: XCTestCase {
             }
         }
         XCTAssertEqual(renderer.atlas.resetCount, resets, "verification lookups were all cache hits", file: file, line: line)
+    }
+
+    /// Preedit glyphs are added to the atlas at encode time. When that
+    /// resets the atlas, the grid rows must be rebuilt against it.
+    func testAtlasResetFromPreeditGlyphsRebuildsGridRows() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        let limits = KoreMetalRenderer.AtlasLimits(initialSize: 128, maxSize: 128, maxColorSize: 64)
+        let renderer = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2, atlasLimits: limits)
+        var grid = KoreTerminalGrid(cols: 10, rows: 2)
+        for col in 0..<10 { grid[0, col] = KoreCell(text: String(UnicodeScalar(UInt8(65 + col)))) }
+        grid.cursor.visible = false
+        renderer.update(grid: grid)
+        let target = try OffscreenTarget(renderer: renderer, cols: 10, rows: 2)
+        _ = try target.render(renderer)
+
+        var scalar = 0x4E00
+        var resetSeen = false
+        for _ in 0..<200 {
+            let text = (0..<4).map { _ -> String in
+                defer { scalar += 1 }
+                return String(UnicodeScalar(UInt32(scalar))!)
+            }.joined()
+            renderer.setPreedit(text: text, cursorCol: 0, cursorRow: 1)
+            let resets = renderer.atlas.resetCount
+            let pixels = try target.render(renderer)
+            guard renderer.atlas.resetCount != resets else { continue }
+            resetSeen = true
+            XCTAssertEqual(renderer.lastUploadedRows, IndexSet(0..<2), "every row re-uploaded after the reset")
+            assertGlyphsMatchAtlas(renderer, grid)
+            let fresh = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2)
+            fresh.update(grid: grid)
+            fresh.setPreedit(text: text, cursorCol: 0, cursorRow: 1)
+            XCTAssertEqual(pixels, try target.render(fresh), "matches a fresh render with the same preedit")
+            break
+        }
+        XCTAssertTrue(resetSeen, "the small atlas reset")
+        XCTAssertEqual(renderer.grid, grid)
     }
 
     func testAtlasResetDuringIncrementalUpdateRebuildsAndUploadsEveryRow() throws {
@@ -1374,6 +1563,22 @@ final class TerminalMTKViewTests: XCTestCase {
         // Single property setters still apply.
         view.fontSize = 15
         XCTAssertEqual(view.renderer.font.pointSize, 15)
+    }
+
+    func testPreeditForwardsToRendererWithoutRebuildingRows() throws {
+        let view = try makeView()
+        view.grid = KoreSampleGrid.make(cols: 10, rows: 4)
+        let rebuilt = view.renderer.lastRebuiltRows
+        let preedit = KorePreedit(text: "中文", cursorCol: 2, cursorRow: 1, caret: 1)
+        view.preedit = preedit
+        XCTAssertEqual(view.renderer.preedit, preedit)
+        XCTAssertEqual(view.renderer.lastRebuiltRows, rebuilt)
+        view.preedit = KorePreedit(text: "", cursorCol: 0, cursorRow: 0)
+        XCTAssertNil(view.preedit, "empty text is stored as nil")
+        XCTAssertNil(view.renderer.preedit)
+        view.preedit = preedit
+        view.preedit = nil
+        XCTAssertNil(view.renderer.preedit)
     }
 
     func testBackingScaleIsNeverZeroOffWindow() throws {

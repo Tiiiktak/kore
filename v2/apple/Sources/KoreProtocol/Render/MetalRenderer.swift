@@ -12,8 +12,10 @@ public enum KoreRendererError: Error {
 /// Draws a `KoreTerminalGrid` with Metal.
 ///
 /// Passes, back to front: cell backgrounds, selection, focused block cursor,
-/// glyphs (coverage and colour atlases), decorations, other cursor shapes.
-/// All geometry is instanced quads expanded from a 4-vertex triangle strip.
+/// glyphs (coverage and colour atlases), decorations, other cursor shapes,
+/// then the IME preedit (backgrounds, glyphs, underline and caret) over
+/// everything, replacing the cursor while it is shown. All geometry is
+/// instanced quads expanded from a 4-vertex triangle strip.
 ///
 /// Thread model: call every method on one thread (the main thread for the
 /// platform views). The GPU reads per-frame instance buffers and staged
@@ -49,6 +51,24 @@ public final class KoreMetalRenderer {
     /// Grid origin inside the render target, in pixels.
     public var gridOffset: SIMD2<Float> = .zero
     public private(set) var grid: KoreTerminalGrid?
+    /// IME marked text drawn over the grid at the cursor. It is never
+    /// written into the grid, so changing it rebuilds no rows.
+    public private(set) var preedit: KorePreedit?
+
+    /// Shows IME marked text at a grid cell; empty `text` clears it.
+    /// Setting the current value again is a no-op.
+    public func setPreedit(text: String, cursorCol: Int, cursorRow: Int, caret: Int? = nil) {
+        guard !text.isEmpty else {
+            clearPreedit()
+            return
+        }
+        let next = KorePreedit(text: text, cursorCol: cursorCol, cursorRow: cursorRow, caret: caret)
+        if next != preedit { preedit = next }
+    }
+
+    public func clearPreedit() {
+        if preedit != nil { preedit = nil }
+    }
 
     /// Rows rebuilt by the most recent `update(grid:)`, for tests and diagnostics.
     public private(set) var lastRebuiltRows = IndexSet()
@@ -75,6 +95,7 @@ public final class KoreMetalRenderer {
         var glyphs: MTLBuffer?
         var decorations: MTLBuffer?
         var overlays: MTLBuffer?
+        var preeditGlyphs: MTLBuffer?
     }
 
     /// Glyph atlas sizes; tests shrink them to force resets.
@@ -271,6 +292,8 @@ public final class KoreMetalRenderer {
             return false
         }
         inFlight.wait()
+        // Before planning the upload, so new preedit glyphs ship this frame.
+        let preeditInstances = resolvePreedit()
         guard let upload = planAtlasUpload(), encodeAtlasUpload(upload, into: commandBuffer),
               let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else {
             // Nothing references the slot, so give it back right away. The
@@ -291,8 +314,9 @@ public final class KoreMetalRenderer {
 
         commitAtlasUpload(upload)
         uploadRows(slot: slot)
-        let overlays = buildOverlays()
+        let overlays = buildOverlays(preedit: preeditInstances)
         let overlayBuffer = uploadOverlays(overlays.rects, slot: slot)
+        let preeditGlyphBuffer = uploadPreeditGlyphs(preeditInstances.glyphs, slot: slot)
 
         var uniforms = KoreRenderUniforms(
             viewportSize: viewportSize,
@@ -332,10 +356,28 @@ public final class KoreMetalRenderer {
         if builder.totalDecorations > 0, let buffer = frame.decorations {
             drawQuads(encoder, buffer: buffer, offset: 0, count: cells * KoreInstanceBuilder.decorationsPerCell)
         }
+        let rectStride = MemoryLayout<KoreRectInstance>.stride
+        var first = overlays.selectionCount + overlays.underlayCount
         if let overlayBuffer, overlays.overlayCount > 0 {
-            let first = overlays.selectionCount + overlays.underlayCount
-            drawQuads(encoder, buffer: overlayBuffer, offset: first * MemoryLayout<KoreRectInstance>.stride,
-                      count: overlays.overlayCount)
+            drawQuads(encoder, buffer: overlayBuffer, offset: first * rectStride, count: overlays.overlayCount)
+        }
+        first += overlays.overlayCount
+
+        // The preedit covers the grid: its opaque backgrounds hide every
+        // grid pass below, then its glyphs, then underline and caret.
+        if let overlayBuffer, overlays.preeditBackgroundCount > 0 {
+            drawQuads(encoder, buffer: overlayBuffer, offset: first * rectStride, count: overlays.preeditBackgroundCount)
+        }
+        first += overlays.preeditBackgroundCount
+        if let preeditGlyphBuffer, let coverageTexture, let colorTexture {
+            encoder.setRenderPipelineState(glyphPipeline)
+            encoder.setFragmentTexture(coverageTexture, index: 0)
+            encoder.setFragmentTexture(colorTexture, index: 1)
+            drawQuads(encoder, buffer: preeditGlyphBuffer, offset: 0, count: preeditInstances.glyphs.count)
+            encoder.setRenderPipelineState(rectPipeline)
+        }
+        if let overlayBuffer, overlays.preeditDecorationCount > 0 {
+            drawQuads(encoder, buffer: overlayBuffer, offset: first * rectStride, count: overlays.preeditDecorationCount)
         }
         encoder.endEncoding()
         return true
@@ -377,17 +419,65 @@ public final class KoreMetalRenderer {
         var selectionCount: Int
         var underlayCount: Int
         var overlayCount: Int
+        var preeditBackgroundCount = 0
+        var preeditDecorationCount = 0
         var cursor: KoreCursorInstances
     }
 
-    private func buildOverlays() -> Overlays {
+    /// Rect layout: selection, cursor underlay, cursor overlay, preedit
+    /// backgrounds, preedit decorations.
+    private func buildOverlays(preedit: KorePreeditInstances) -> Overlays {
         guard let grid else {
             return Overlays(rects: [], selectionCount: 0, underlayCount: 0, overlayCount: 0, cursor: KoreCursorInstances())
         }
         let selected = KoreOverlayBuilder.selection(selection, grid: grid, metrics: metrics, theme: theme)
-        let cursor = KoreOverlayBuilder.cursor(for: grid, metrics: metrics, theme: theme, focused: focused, blinkOn: blinkOn)
-        return Overlays(rects: selected + cursor.underlay + cursor.overlay, selectionCount: selected.count,
-                        underlayCount: cursor.underlay.count, overlayCount: cursor.overlay.count, cursor: cursor)
+        // A shown preedit draws its own caret instead of the cursor.
+        let cursor = preedit.isEmpty
+            ? KoreOverlayBuilder.cursor(for: grid, metrics: metrics, theme: theme, focused: focused, blinkOn: blinkOn)
+            : KoreCursorInstances()
+        return Overlays(rects: selected + cursor.underlay + cursor.overlay + preedit.backgrounds + preedit.decorations,
+                        selectionCount: selected.count, underlayCount: cursor.underlay.count,
+                        overlayCount: cursor.overlay.count, preeditBackgroundCount: preedit.backgrounds.count,
+                        preeditDecorationCount: preedit.decorations.count, cursor: cursor)
+    }
+
+    /// Builds the preedit instances, adding its glyphs to the atlas. When
+    /// that resets the atlas, every grid row points at emptied slots, so
+    /// the grid is rebuilt and the preedit resolved again, until a pass
+    /// completes without a reset. If the bound is hit, grid and preedit
+    /// are built from the atlas as it is without adding glyphs, so no
+    /// instance keeps stale coordinates.
+    private func resolvePreedit() -> KorePreeditInstances {
+        guard let grid, let preedit else { return KorePreeditInstances() }
+        var resets = atlas.resetCount
+        var result = KoreOverlayBuilder.preedit(preedit, grid: grid, metrics: metrics, theme: theme, glyphs: atlas)
+        var passes = 0
+        while atlas.resetCount != resets, passes < Self.maxAtlasRebuilds {
+            rebuild(grid, rows: IndexSet(integersIn: 0..<grid.rows))
+            resets = atlas.resetCount
+            result = KoreOverlayBuilder.preedit(preedit, grid: grid, metrics: metrics, theme: theme, glyphs: atlas)
+            passes += 1
+        }
+        if atlas.resetCount != resets {
+            let frozen = FrozenGlyphs(atlas: atlas)
+            let rebuilt = builder.build(grid, rows: nil, glyphs: frozen)
+            tracker.markDirty(rebuilt)
+            lastRebuiltRows = rebuilt
+            lastUpdateDroppedGlyphs = true
+            result = KoreOverlayBuilder.preedit(preedit, grid: grid, metrics: metrics, theme: theme, glyphs: frozen)
+        }
+        return result
+    }
+
+    private func uploadPreeditGlyphs(_ glyphs: [KoreGlyphInstance], slot: Int) -> MTLBuffer? {
+        guard !glyphs.isEmpty else { return nil }
+        let length = glyphs.count * MemoryLayout<KoreGlyphInstance>.stride
+        if (frames[slot].preeditGlyphs?.length ?? 0) < length {
+            frames[slot].preeditGlyphs = device.makeBuffer(length: max(length, 1024), options: .storageModeShared)
+        }
+        guard let buffer = frames[slot].preeditGlyphs else { return nil }
+        glyphs.withUnsafeBytes { buffer.contents().copyMemory(from: $0.baseAddress!, byteCount: length) }
+        return buffer
     }
 
     private func uploadOverlays(_ rects: [KoreRectInstance], slot: Int) -> MTLBuffer? {

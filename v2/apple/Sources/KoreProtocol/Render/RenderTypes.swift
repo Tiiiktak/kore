@@ -154,6 +154,25 @@ public struct KoreRenderTheme: Equatable, Sendable {
     public static let standard = KoreRenderTheme()
 }
 
+/// IME marked text shown at the terminal cursor while it is being composed.
+/// The renderer draws it over the grid and never writes it to the grid.
+public struct KorePreedit: Equatable, Sendable {
+    /// Marked text from the IME, e.g. "zhong" or "中文".
+    public var text: String
+    /// Grid cell where the preedit starts (the terminal cursor).
+    public var cursorCol: Int
+    public var cursorRow: Int
+    /// Caret offset inside `text`, in Characters (graphemes); nil = end of text.
+    public var caret: Int?
+
+    public init(text: String, cursorCol: Int, cursorRow: Int, caret: Int? = nil) {
+        self.text = text
+        self.cursorCol = cursorCol
+        self.cursorRow = cursorRow
+        self.caret = caret
+    }
+}
+
 public struct KoreGridPoint: Equatable, Hashable, Comparable, Sendable {
     public var row: Int
     public var col: Int
