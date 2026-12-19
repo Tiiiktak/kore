@@ -40,6 +40,34 @@ pub const DATA_REF_TERMINAL: &str = "terminal";
 pub const SUBPROTOCOL_TERMINAL_WS: &str = "kore.data.terminal.v2";
 /// Subprotocol for terminal state sync over the mosh-style UDP transport.
 pub const SUBPROTOCOL_TERMINAL_SSP: &str = "kore.data.terminal.ssp1";
+/// Subprotocol for one file's bytes on `/ws` binary frames, the tickets of
+/// `kore.terminal.upload_begin` and `download_begin` (Rex: `rex.data.bytes.v1`).
+pub const SUBPROTOCOL_BYTES: &str = "kore.data.bytes.v1";
+
+/// Binary frame types and limits of [`SUBPROTOCOL_BYTES`]. They use the
+/// 12-byte header of PROTOCOL_V2.md section 2.1; `sub_id` names the stream.
+pub mod bytes_frame {
+    /// Either direction. Header `seq`: offset of the chunk's first byte.
+    /// Payload: 1 to [`MAX_CHUNK`] raw bytes.
+    pub const DATA: u8 = 0x0A;
+    /// Either direction. Header `seq`: total bytes the sender sent.
+    /// Payload: JSON [`super::BytesEnd`].
+    pub const END: u8 = 0x0B;
+    /// Either direction. Header `seq`: total bytes the receiver lets the
+    /// sender have sent so far. Payload: empty.
+    pub const CREDIT: u8 = 0x0C;
+    pub const MAX_CHUNK: usize = 64 * 1024;
+    /// Credit each side has at the start, before any `CREDIT` frame.
+    pub const INITIAL_CREDIT: u64 = 256 * 1024;
+}
+
+/// The JSON payload of a [`bytes_frame::END`] frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BytesEnd {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<RpcError>,
+}
 
 /// Max characters in a session, window, or block label (rex-api/session.set_label.txt).
 pub const LABEL_MAX_CHARS: usize = 128;
@@ -4465,6 +4493,18 @@ mod tests {
         assert_eq!(method("session.own_block").unwrap().attach, Attach::Joined);
         assert!(method("session.nope").is_none());
         assert!(TERMINAL_METHODS.contains(&"format"));
+    }
+
+    #[test]
+    fn bytes_subprotocol_frames() {
+        let ids = [bytes_frame::DATA, bytes_frame::END, bytes_frame::CREDIT];
+        for id in ids {
+            assert!(crate::wire::FrameType::from_u8(id).is_none(), "0x{id:02x} collides with a v2.0 frame type");
+        }
+        assert!(bytes_frame::INITIAL_CREDIT >= bytes_frame::MAX_CHUNK as u64);
+        golden::<BytesEnd>(r#"{"ok": true}"#);
+        let e: BytesEnd = golden(r#"{"ok": false, "error": {"code": "not_found", "message": "ticket expired", "status": 404}}"#);
+        assert_eq!(e.error.unwrap().code, ErrorCode::NotFound);
     }
 
     #[test]

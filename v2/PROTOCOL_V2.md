@@ -501,7 +501,14 @@ Terminal block events. A `kore.terminal` block sends these as `block_event` with
 - `session.attach_all` receives events without joining: the connection can call methods on every session but isn't listed by `session.list_clients`, can't call `data.connect`, and can't own blocks (rex-api/session.attach_all.txt).
 - `session.detach` leaves a session; detaching from a session it isn't attached to succeeds (rex-api/session.detach.txt).
 - Methods that take a `session_id` need an attachment of either kind, else `conflict` (rex-api/session.attach.txt). `data.connect` needs a join (`conflict`); `own_block` and `disown_block` need a join (`bad_request`) (rex-api/data.connect.txt, rex-api/session.own_block.txt). `MethodSpec::attach` records this per method.
-- Data connections: `data.connect` returns a single-use ticket valid for `expires_in_ms` (60 s) and bound to the user. In Kore the ticket goes in the existing `/ws` `sub` message as `ticket` instead of `name`/`node_ip`, and a ticket may be bound to `subprotocol` `kore.data.terminal.v2` (binary frames of section 2) or `kore.data.terminal.ssp1` (mosh carrier) (rex-api/data.connect.txt).
+- Data connections: `data.connect` returns a single-use ticket valid for `expires_in_ms` (60 s) and bound to the user. In Kore the ticket goes in the existing `/ws` `sub` message as `ticket` instead of `name`/`node_ip`, and a ticket may be bound to `subprotocol` `kore.data.terminal.v2` (binary frames of section 2) or `kore.data.terminal.ssp1` (mosh carrier) (rex-api/data.connect.txt). A ticket works once, even if the `sub` fails. A `sub` whose `subprotocol` differs from the ticket's fails before any data is sent, as Rex's REJECT 0x07 does.
+
+Byte transfer: `kore.data.bytes.v1` (Kore's `rex.data.bytes.v1`). `kore.terminal.upload_begin` and `kore.terminal.download_begin` take Rex's arguments (`ref` is `upload:<uuid>` or `download:<uuid>`, chosen by the client) and return Rex's results, including a `ticket` for this subprotocol (rex-api/com.superlogical.terminal.upload_begin.txt, rex-api/com.superlogical.terminal.download_begin.txt). One stream carries one file's bytes on `/ws` binary frames with the 12-byte header of section 2.1 (`object_model::bytes_frame`):
+- Open: `{"t":"sub","id":"<ref>","sub_id":<u16>,"ticket":"<ticket>","subprotocol":"kore.data.bytes.v1"}`. The ticket names the block, the direction, and the file. A bad, used, or expired ticket, or a wrong subprotocol, is answered with `BYTES_END` `{ok:false, error}` on that `sub_id`.
+- `0x0A BYTES_DATA`, either direction: header `seq` is the offset of the chunk's first byte; payload is 1 to 65536 raw bytes. Chunks arrive in offset order without gaps.
+- `0x0C BYTES_CREDIT`, either direction: header `seq` is the total number of bytes the receiver lets the sender have sent; empty payload. Each side starts with 256 KiB of credit and never sends beyond its credit. Credit keeps a transfer from starving the control lane or the terminal frames, so the outbox queues byte frames after Tier 3 and never evicts them.
+- `0x0B BYTES_END`, either direction: header `seq` is the total number of bytes the sender sent; payload JSON `{"ok":true}` or `{"ok":false,"error":{"code","message","status"}}` (`BytesEnd`). Download: the server sends the file and then `BYTES_END`. Upload: the client sends exactly `size` bytes and `BYTES_END {ok:true}`; the server answers `BYTES_END {ok:true}` once the file is in place, and once every file of a `batch` is in place the terminal types their paths as if pasted (rex-api/com.superlogical.terminal.upload_begin.txt). Either side aborts with `BYTES_END {ok:false}` at any time.
+- No resume: Rex resumes data streams by byte offset (study §2.2); a `kore.data.bytes.v1` stream ends when its `/ws` connection drops, and the client calls `*_begin` again. Byte streams never use the mosh carrier.
 
 ### Target resolution
 
@@ -653,7 +660,11 @@ Targets, server, and hosts
 | `hosts.put`, `hosts.remove` | REST | as Rex; replace `POST /api/v2/peers` | `bad_request` (2) | rex-api/hosts.put.txt, rex-api/hosts.remove.txt |
 | `help.all` | REST | `{}` -> `{methods, block_types}` generated from `METHODS` and creator schemas | none | rex-api/help.all.txt |
 
-Not provided by Kore: `server.pairing.*`, `server.tailscale.*`, `server.apple.*`. Kore pairs through the relay (`/api/v2/remote/pair`) and has no built-in tailnet. Calls fail with `method_not_found`.
+Not provided by Kore. Calls fail with `method_not_found`; flavors of a missing creator aren't in `block_creator.list`, so creating one fails with `not_found`.
+- `server.pairing.*`, `server.tailscale.*`, `server.apple.*`: Kore pairs through the relay (`/api/v2/remote/pair`) and has no built-in tailnet.
+- The `com.superlogical.fs` creator (`download_begin`, `upload_begin`: directory trees as tar over `rex.data.bytes.v1`): single files go through `kore.terminal.upload_begin` and `download_begin`; directory operations stay on `/api/v2/fs/*`.
+- The `com.superlogical.tunnel` creator (`info`; flavors `dial` and `listen`, event `connection_requested`): Kore's port forwarding stays on `/api/v2/tunnels`, which isn't modeled as blocks.
+- The `com.superlogical.onboarding` creator (`set_step`, `state`, event `step_changed`): Rex.app's walkthrough has no Kore counterpart.
 
 Block methods of `kore.terminal` (Rex `com.superlogical.terminal.*`, rex-api/com.superlogical.terminal.*.txt), and the v2.0 route each replaces:
 
