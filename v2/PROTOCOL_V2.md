@@ -333,7 +333,12 @@ Undo
 ```
 
 Rules (rex-api/session.view.txt unless noted):
-- `revision` starts at 0, goes up by one per visible change, and is compared only within one session. A restored session's revision jumps ahead. Kore adds 1024 on restore (`REVISION_RESTORE_JUMP`) and flushes the store at least every 512 revisions (`REVISION_FLUSH_EVERY`), so a restart can never reuse a revision.
+- `revision` starts at 0, goes up by one per visible change, and is compared only within one session. A restored session's revision jumps ahead (rex-api/session.attach.txt `revision`).
+- Kore's persistence rule, so that a restart can never reuse a revision (`ObjectModelStore::restore`, `RestoredStore::persist`, `FlushTracker`):
+  1. On boot, the daemon loads `object_model.json`, adds `REVISION_RESTORE_JUMP` (1024) to every session's revision, and writes the store back atomically before it serves any request. If that write fails, the daemon doesn't serve.
+  2. While running, the daemon counts revisions raised since the last completed write, in total across all sessions. At `REVISION_FLUSH_EVERY` (512) it starts a background write. If the count reaches 1023 before a write completes, the next change waits for a synchronous write. So the disk is never 1024 revisions behind any session.
+  3. A persisted change that raises no revision is written synchronously before the call's response or events are queued: `session.create`, `session.destroy`, `session.move`, `session.new_block` (detached), relabeling or closing a detached block, freeing a held block, a program exit, and boot reconciliation. A destroyed session therefore can't come back after a crash.
+  4. A crash loses at most the last unwritten revisions of layout state, never a session's existence or a block's identity.
 - `session_view_changed` carries only the revision. It can arrive out of order; re-fetch `session.view` only when its revision is higher than the one you hold.
 - `window_created`, `window_closed`, `window_label_changed`, `active_window_changed`, and `session_label_changed` arrive before the `session_view_changed` of the same change.
 - Only placed blocks appear. `session.list_blocks` lists detached ones too.
@@ -651,7 +656,7 @@ Today the daemon has one global `LayoutTree` (`layout_tree.rs`), persisted to `<
 What v2.1 persists: one document, `<state_dir>/object_model.json` (`ObjectModelStore`), written atomically like the other state files. It holds `schema`, the daemon's `host_id`, sessions in list order with windows, layers, split trees, focus and zoom, labels and `auto_label`, revisions, detached block IDs, and every block's identity (`block_id`, `session_id`, `label`, `creator_name`, `flavor`, `host_id`, `options`, `created_at_ms`). Runtime-only state is not persisted: clients, ownership, attachments, event rings, undo holds, focus history, idempotency keys. PTY content stays in the existing VT checkpoints.
 
 First start of a v2.1 daemon (`migrate_layout_tree`):
-1. If `object_model.json` exists, load it, run `check_invariants`, and add `REVISION_RESTORE_JUMP` to every revision.
+1. If `object_model.json` exists, load it, run `check_invariants`, add `REVISION_RESTORE_JUMP` to every revision, and write it back before serving (`ObjectModelStore::restore`, then `RestoredStore::persist`). This happens on every boot, not only the first.
 2. Otherwise read `layout_tree.json` and create one session labeled `default` with one window. Its tiled layer is the old tree: `leaf` becomes a block node, `split` keeps `ratio`, `dir: row` becomes `horizontal` and `col` becomes `vertical`, `a` becomes `before` and `b` becomes `after`, and every `sp-N` split gets a new `split:<uuid>`. `focused_block` becomes the window's focused block; `zoomed_block` becomes `tiled_zoomed_block_id`. The revision is the old revision plus the jump.
 3. Leaves naming blocks that no longer exist are dropped and their parent split collapses. Remote leaves the hub kept for peers become blocks with the peer's `host_id`.
 4. Every other known block, including ephemeral ones, becomes a detached block of `default`. v2.1 never auto-places blocks: the reconcile step of `server.rs` that re-inserts every running block into the tree is deleted.
@@ -664,7 +669,6 @@ No backward-compatible API is kept. Removed in v2.1: `/api/v2/layout/*`, `GET/PO
 
 1. Event payload fields. The describe files name most events but give no payload shapes. Payloads marked "Kore" in the catalog are a proposal. Should we capture live Rex frames for each event before freezing them?
 2. Resume. Is a per-client replay ring worth its memory, or should Kore copy Rex exactly (no replay; reconnect means bootstrap)? If kept, is 60 seconds and the 8 MiB backlog the right bound for the ring?
-3. Revision persistence. Is "persist at least every 512 revisions, jump 1024 on restore" acceptable, or should every revision change be written through (layout changes are rare, `resize_pane` drags are not)?
 4. Session home and federation. Should a session be pinned to the node that created it, or can its home move? What happens to a hub session when the hub itself goes down while its blocks run on live nodes?
 5. Detached blocks on a remote node whose home session is destroyed: reap at once, or keep for undo when `undoable` is set?
 6. Keymaps and Lua. `client.keymap`, `client.action`, `client.key`, and `client.set_script` need a scripting runtime (mlua) or a declarative replacement. Until then they return `not_supported`. Which way?

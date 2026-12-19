@@ -68,8 +68,11 @@ pub const IDEMPOTENCY_KEY_MAX_BYTES: usize = 128;
 pub const IDEMPOTENCY_TTL_SECS: u64 = 15;
 /// Kore choice: a restored session's revision is the persisted one plus this.
 pub const REVISION_RESTORE_JUMP: u64 = 1024;
-/// Kore choice: the daemon flushes the store before this many unpersisted revisions.
+/// Kore choice: the daemon starts a background write of the store once this
+/// many revisions, counted across all sessions, are not yet on disk.
 pub const REVISION_FLUSH_EVERY: u64 = 512;
+// A restart must land above every revision a client may hold.
+const _: () = assert!(REVISION_FLUSH_EVERY < REVISION_RESTORE_JUMP);
 /// Version of the persisted `object_model.json` document.
 pub const STORE_SCHEMA_VERSION: u32 = 1;
 
@@ -872,12 +875,21 @@ impl ObjectModelStore {
         Self { schema: STORE_SCHEMA_VERSION, host_id, sessions: Vec::new(), blocks: Vec::new() }
     }
 
-    /// Applied once when a restarted daemon loads the store: every revision
-    /// jumps ahead so clients see restored views as newer (rex-api/session.view.txt).
+    /// Every revision jumps ahead so clients see restored views as newer
+    /// (rex-api/session.view.txt). A booting daemon calls [`Self::restore`]
+    /// instead, which also forces the write-back.
     pub fn restore_revisions(&mut self) {
         for s in &mut self.sessions {
             s.revision = s.revision.saturating_add(REVISION_RESTORE_JUMP);
         }
+    }
+
+    /// Boot step 1: jump every revision. The result can't serve requests
+    /// until [`RestoredStore::persist`] has written the jumped revisions, so
+    /// a second restart can never restore the same revisions again.
+    pub fn restore(mut self) -> RestoredStore {
+        self.restore_revisions();
+        RestoredStore(self)
     }
 
     pub fn block(&self, id: &BlockId) -> Option<&BlockEntity> {
@@ -992,6 +1004,115 @@ impl ObjectModelStore {
             }
         }
         Ok(())
+    }
+}
+
+/// A loaded store whose revisions jumped but aren't on disk yet.
+#[derive(Debug)]
+#[must_use = "persist the restored revisions before serving any request"]
+pub struct RestoredStore(ObjectModelStore);
+
+impl RestoredStore {
+    /// The store to write.
+    pub fn store(&self) -> &ObjectModelStore {
+        &self.0
+    }
+
+    /// Writes the jumped revisions atomically with `write` and only then
+    /// yields the store to serve. A failed write keeps the daemon from
+    /// serving, since it could otherwise hand out revisions a later restart
+    /// would reuse.
+    pub fn persist<E>(self, write: impl FnOnce(&ObjectModelStore) -> Result<(), E>) -> Result<ObjectModelStore, E> {
+        write(&self.0)?;
+        Ok(self.0)
+    }
+}
+
+/// A change to the persisted object model, for [`FlushTracker`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreChange {
+    /// One session's revision went up by one.
+    Revision,
+    /// A persisted change that raises no revision: `session.create`,
+    /// `session.destroy`, `session.move`, a detached block created by
+    /// `session.new_block`, relabeled, or closed, a held block freed, a
+    /// program exit, and boot reconciliation.
+    Unrevisioned,
+}
+
+/// What the daemon must do after recording a change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlushAction {
+    /// Nothing yet.
+    None,
+    /// Start a background write; requests keep being served.
+    Background,
+    /// Write, and wait for the write, before queuing this change's
+    /// response or events.
+    Sync,
+}
+
+/// Decides when the daemon writes `object_model.json`. Revisions are
+/// counted in total across every session, so no single session can get
+/// [`REVISION_RESTORE_JUMP`] revisions ahead of the disk.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FlushTracker {
+    /// Revisions raised since boot, all sessions together.
+    raised: u64,
+    /// The value of `raised` the last completed write captured.
+    durable: u64,
+    /// The value of `raised` an unfinished write captured.
+    in_flight: Option<u64>,
+}
+
+/// A write of the store that has captured its contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub struct WriteTicket {
+    captured: u64,
+}
+
+impl FlushTracker {
+    /// Revisions in memory that no completed write holds yet.
+    pub fn unwritten(&self) -> u64 {
+        self.raised - self.durable
+    }
+
+    pub fn record(&mut self, change: StoreChange) -> FlushAction {
+        match change {
+            StoreChange::Unrevisioned => FlushAction::Sync,
+            StoreChange::Revision => {
+                self.raised += 1;
+                if self.unwritten() >= REVISION_RESTORE_JUMP - 1 {
+                    FlushAction::Sync
+                } else if self.unwritten() >= REVISION_FLUSH_EVERY && self.in_flight.is_none() {
+                    FlushAction::Background
+                } else {
+                    FlushAction::None
+                }
+            }
+        }
+    }
+
+    /// Call when a write captures the store, under the same lock as the changes.
+    pub fn begin_write(&mut self) -> WriteTicket {
+        self.in_flight = Some(self.raised);
+        WriteTicket { captured: self.raised }
+    }
+
+    /// Call when the write is on disk (renamed into place).
+    pub fn finish_write(&mut self, t: WriteTicket) {
+        self.durable = self.durable.max(t.captured);
+        if self.in_flight.is_some_and(|c| c <= t.captured) {
+            self.in_flight = None;
+        }
+    }
+
+    /// Call when a write failed. The revisions stay unwritten.
+    pub fn abandon_write(&mut self, t: WriteTicket) {
+        if self.in_flight == Some(t.captured) {
+            self.in_flight = None;
+        }
     }
 }
 
@@ -4177,6 +4298,64 @@ mod tests {
             *r = 0.0;
         }
         assert!(ratio.check_invariants().unwrap_err().contains("ratio"));
+    }
+
+    #[test]
+    fn restore_persists_jumped_revisions_before_serving() {
+        // Persisted R = 100.
+        let mut on_disk = sample_store();
+        on_disk.sessions[0].revision = 100;
+        let mut writes = Vec::new();
+        // Boot 1: the jump is written back before the store is served.
+        let restored = on_disk.clone().restore();
+        assert_eq!(restored.store().sessions[0].revision, 100 + REVISION_RESTORE_JUMP);
+        let mut live = restored
+            .persist(|s| {
+                writes.push(s.sessions[0].revision);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert_eq!(writes, [1124]);
+        on_disk = live.clone();
+        // Clients see 1125..=1300: under the background threshold, so no write.
+        let mut flush = FlushTracker::default();
+        for _ in 0..176 {
+            live.sessions[0].revision += 1;
+            assert_eq!(flush.record(StoreChange::Revision), FlushAction::None);
+        }
+        let client_holds = live.sessions[0].revision;
+        assert_eq!(client_holds, 1300);
+        // Crash, then boot 2 restores from disk (1124), not from 100.
+        let live2 = on_disk.restore().persist(|_| Ok::<_, ()>(())).unwrap();
+        assert!(live2.sessions[0].revision > client_holds, "a restart never reuses a revision");
+        // A failed write-back refuses to serve.
+        assert_eq!(sample_store().restore().persist(|_| Err("disk full")).unwrap_err(), "disk full");
+    }
+
+    #[test]
+    fn flush_tracker_counts_revisions_across_sessions() {
+        let mut f = FlushTracker::default();
+        assert_eq!(f.record(StoreChange::Unrevisioned), FlushAction::Sync, "destroy, new_block, move: write at once");
+        // Two sessions take turns; the count is the total.
+        for i in 1..REVISION_FLUSH_EVERY {
+            assert_eq!(f.record(StoreChange::Revision), FlushAction::None, "revision {i}");
+        }
+        assert_eq!(f.record(StoreChange::Revision), FlushAction::Background);
+        let t = f.begin_write();
+        // While the write runs, no second background write is asked for.
+        assert_eq!(f.record(StoreChange::Revision), FlushAction::None);
+        f.finish_write(t);
+        assert_eq!(f.unwritten(), 1, "the revision raised during the write is still unwritten");
+        // A write that never finishes: the tracker forces a synchronous write
+        // before the unwritten count could reach the restore jump.
+        let stuck = f.begin_write();
+        f.abandon_write(stuck);
+        let mut last = FlushAction::None;
+        while f.unwritten() < REVISION_RESTORE_JUMP - 1 {
+            last = f.record(StoreChange::Revision);
+        }
+        assert_eq!(last, FlushAction::Sync);
+        assert!(f.unwritten() < REVISION_RESTORE_JUMP);
     }
 
     #[test]
