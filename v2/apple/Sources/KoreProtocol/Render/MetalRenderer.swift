@@ -120,11 +120,12 @@ public final class KoreMetalRenderer {
 
     /// Hands the renderer a new grid.
     ///
-    /// `grid.dirtyRows` is trusted only when `grid.generation` directly
-    /// follows the generation of the previous grid this renderer saw (see
-    /// `KoreTerminalGrid.dirtyRows`). Otherwise, e.g. when the host skipped
-    /// intermediate grids, the renderer diffs every row against the previous
-    /// grid, so rows dirtied in a skipped grid are still rebuilt.
+    /// `grid.dirtyRows` is trusted only when the grid comes from the same
+    /// source as the previous grid this renderer saw and its generation
+    /// directly follows (`KoreTerminalGrid.directlyFollows`). Otherwise, e.g.
+    /// when the host skipped intermediate grids or switched to another
+    /// session, the renderer diffs every row against the previous grid, so
+    /// rows dirtied in a skipped grid are still rebuilt.
     public func update(grid newGrid: KoreTerminalGrid) {
         let previous = grid
         grid = newGrid
@@ -134,9 +135,7 @@ public final class KoreMetalRenderer {
             rebuildAll(newGrid)
             return
         }
-        let consecutive = previous.generation != 0 && newGrid.generation != 0
-            && newGrid.generation == previous.generation &+ 1
-        let hint = consecutive ? newGrid.dirtyRows : nil
+        let hint = newGrid.directlyFollows(previous) ? newGrid.dirtyRows : nil
         let dirty = hint ?? KoreGridDiff.changedRows(from: previous, to: newGrid) ?? IndexSet(integersIn: 0..<newGrid.rows)
         rebuild(newGrid, rows: dirty)
     }

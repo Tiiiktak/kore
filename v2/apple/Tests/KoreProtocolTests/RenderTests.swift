@@ -670,6 +670,7 @@ final class MetalRendererTests: XCTestCase {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
         let renderer = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2)
         var grid = KoreSampleGrid.make(cols: 20, rows: 10)
+        grid.sourceID = 7
         grid.generation = 1
         renderer.update(grid: grid)
 
@@ -702,6 +703,62 @@ final class MetalRendererTests: XCTestCase {
         grid.dirtyRows = IndexSet()
         renderer.update(grid: grid)
         XCTAssertEqual(renderer.lastRebuiltRows, IndexSet([4]))
+
+        // A chain without a source identity is not trusted.
+        grid.sourceID = 0
+        grid.generation = 2
+        grid[6, 0] = KoreCell(text: "^")
+        grid.dirtyRows = IndexSet()
+        renderer.update(grid: grid)
+        XCTAssertEqual(renderer.lastRebuiltRows, IndexSet([6]))
+    }
+
+    /// SwiftUI can reuse one view for another session. The new stream's
+    /// generation may happen to follow the old stream's; its dirty rows
+    /// describe the new stream only, so every row must be diffed.
+    func testDirtyRowsFromAnotherSourceAreNotTrusted() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        var sessionA = KoreSampleGrid.make(cols: 20, rows: 10)
+        sessionA.sourceID = KoreTerminalGrid.makeSourceID()
+        sessionA.generation = 41
+        var sessionB = KoreTerminalGrid(cols: 20, rows: 10)
+        sessionB.sourceID = KoreTerminalGrid.makeSourceID()
+        XCTAssertNotEqual(sessionA.sourceID, sessionB.sourceID)
+        sessionB.generation = 42
+        sessionB[0, 0] = KoreCell(text: "B")
+        sessionB.dirtyRows = IndexSet([0])
+        XCTAssertFalse(sessionB.directlyFollows(sessionA))
+
+        let renderer = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2)
+        renderer.update(grid: sessionA)
+        renderer.update(grid: sessionB)
+        let changed = try XCTUnwrap(KoreGridDiff.changedRows(from: sessionA, to: sessionB))
+        XCTAssertGreaterThan(changed.count, 1)
+        XCTAssertEqual(renderer.lastRebuiltRows, changed, "rows of session A that B does not touch are redrawn")
+
+        let fresh = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2)
+        fresh.update(grid: sessionB)
+        let target = try OffscreenTarget(renderer: renderer, cols: 20, rows: 10)
+        XCTAssertEqual(try target.render(renderer), try target.render(fresh), "no rows of session A remain")
+    }
+
+    func testSnapshotIdentityIsCheapForTrackedGrids() {
+        var grid = KoreTerminalGrid(cols: 4, rows: 2)
+        var other = grid
+        other[0, 0] = KoreCell(text: "x")
+        XCTAssertTrue(grid.isSameSnapshot(as: grid))
+        XCTAssertFalse(grid.isSameSnapshot(as: other), "untracked grids compare contents")
+        grid.sourceID = 3
+        grid.generation = 5
+        other.sourceID = 3
+        other.generation = 5
+        XCTAssertTrue(grid.isSameSnapshot(as: other), "tracked grids compare (sourceID, generation) only")
+        other.generation = 6
+        XCTAssertFalse(grid.isSameSnapshot(as: other))
+        XCTAssertTrue(other.directlyFollows(grid))
+        other.sourceID = 4
+        XCTAssertFalse(grid.isSameSnapshot(as: other))
+        XCTAssertFalse(other.directlyFollows(grid))
     }
 
     /// SwiftUI may coalesce grid updates: A (dirty [3]) is never handed to the
@@ -709,6 +766,7 @@ final class MetalRendererTests: XCTestCase {
     func testCoalescedUpdateStillRebuildsRowsFromSkippedGrid() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
         var base = KoreSampleGrid.make(cols: 20, rows: 10)
+        base.sourceID = 1
         base.generation = 1
         var a = base
         a.generation = 2
@@ -759,6 +817,7 @@ final class MetalRendererTests: XCTestCase {
             grid[0, col] = KoreCell(text: String(UnicodeScalar(UInt8(65 + col))))
             grid[1, col] = KoreCell(text: String(UnicodeScalar(UInt8(97 + col))))
         }
+        grid.sourceID = 1
         grid.generation = 1
         renderer.update(grid: grid)
         let target = try OffscreenTarget(renderer: renderer, cols: 10, rows: 4)
@@ -803,6 +862,7 @@ final class MetalRendererTests: XCTestCase {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
         let renderer = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2)
         var small = KoreSampleGrid.make(cols: 20, rows: 4)
+        small.sourceID = 1
         small.generation = 1
         renderer.update(grid: small)
         let smallTarget = try OffscreenTarget(renderer: renderer, cols: 20, rows: 4)
@@ -811,6 +871,7 @@ final class MetalRendererTests: XCTestCase {
         // A consecutive generation with a narrow hint still rebuilds all
         // rows when the size changes.
         var large = KoreSampleGrid.make(cols: 32, rows: 9)
+        large.sourceID = 1
         large.generation = 2
         large.dirtyRows = IndexSet([0])
         renderer.update(grid: large)
@@ -876,6 +937,7 @@ final class MetalRendererTests: XCTestCase {
         var grid = KoreTerminalGrid(cols: 4, rows: 2)
         grid[0, 0] = KoreCell(text: "M")
         grid[0, 1] = KoreCell(text: ".")
+        grid.sourceID = 1
         grid.generation = 1
         renderer.update(grid: grid)
         grid[1, 0] = KoreCell(text: ".")
@@ -961,6 +1023,7 @@ final class TerminalMTKViewTests: XCTestCase {
         let view = try makeView()
         var grid = KoreTerminalGrid(cols: 10, rows: 4)
         grid.cursor = KoreGridCursor(col: 0, row: 1, blinking: true)
+        grid.sourceID = 1
         grid.generation = 1
         view.grid = grid
         let first = try XCTUnwrap(view.blinkTimer, "blinking cursor starts the timer")

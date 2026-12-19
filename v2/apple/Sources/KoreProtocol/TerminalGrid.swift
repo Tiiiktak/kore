@@ -53,18 +53,31 @@ public struct KoreTerminalGrid: Equatable, Sendable {
     public var isAlternateScreen: Bool
     public var title: String
     public var cwd: String
-    /// Sequence number of this snapshot. A producer that tracks dirty rows
-    /// bumps it by exactly one per emitted grid; `0` means "not tracked".
+    /// Identity of the stream (one VT engine instance) that produced this
+    /// grid; `0` means "no identity". Generations are only comparable
+    /// between grids with the same non-zero `sourceID`.
+    ///
+    /// Producers that set `generation` must also set `sourceID`, to a value
+    /// that stays fixed for the life of the stream and differs from every
+    /// other stream in the process (`KoreTerminalGrid.makeSourceID()`).
+    /// Without it, a consumer reused for another session (SwiftUI may keep
+    /// the same view) could match the new stream's generation against the
+    /// old one's and keep rows from the wrong screen.
+    public var sourceID: UInt64
+    /// Sequence number of this snapshot within its `sourceID`; `0` means
+    /// "not tracked". A producer that tracks dirty rows bumps it by exactly
+    /// one per emitted grid, and never emits two different grids with the
+    /// same `(sourceID, generation)`.
     public var generation: UInt64
-    /// Rows changed relative to the grid with `generation - 1`; `nil` means
-    /// everything may have changed.
+    /// Rows changed relative to the grid with `generation - 1` from the same
+    /// source; `nil` means everything may have changed.
     ///
     /// This is only a hint. Hosts such as SwiftUI coalesce updates, so a
     /// consumer may never see the intermediate grid that `dirtyRows` was
-    /// computed against. Consumers must trust `dirtyRows` only when the grid
-    /// they last processed has `generation == self.generation - 1` (and
-    /// `generation != 0`); otherwise they diff rows against the grid they
-    /// last processed. `KoreMetalRenderer.update(grid:)` follows this rule.
+    /// computed against. Consumers must trust `dirtyRows` only when
+    /// `directlyFollows(previous)` holds for the grid they last processed;
+    /// otherwise they diff rows against that grid.
+    /// `KoreMetalRenderer.update(grid:)` follows this rule.
     public var dirtyRows: IndexSet?
 
     public init(cols: Int, rows: Int,
@@ -80,8 +93,35 @@ public struct KoreTerminalGrid: Equatable, Sendable {
         self.isAlternateScreen = false
         self.title = ""
         self.cwd = ""
+        self.sourceID = 0
         self.generation = 0
         self.dirtyRows = nil
+    }
+
+    /// A random non-zero stream identity for `sourceID`.
+    public static func makeSourceID() -> UInt64 {
+        UInt64.random(in: 1...UInt64.max)
+    }
+
+    /// Whether this grid carries a source identity and a tracked generation.
+    public var isTracked: Bool { sourceID != 0 && generation != 0 }
+
+    /// `true` when this grid is the next snapshot after `previous` from the
+    /// same stream, which is the only case where `dirtyRows` is valid
+    /// relative to `previous`.
+    public func directlyFollows(_ previous: KoreTerminalGrid) -> Bool {
+        isTracked && previous.isTracked && sourceID == previous.sourceID
+            && generation == previous.generation &+ 1
+    }
+
+    /// Cheap identity check for hosts that are handed the same grid again:
+    /// tracked grids compare `(sourceID, generation)` in O(1); untracked
+    /// grids fall back to comparing every field.
+    public func isSameSnapshot(as other: KoreTerminalGrid) -> Bool {
+        if isTracked && other.isTracked {
+            return sourceID == other.sourceID && generation == other.generation
+        }
+        return self == other
     }
 
     public subscript(row: Int, col: Int) -> KoreCell {
