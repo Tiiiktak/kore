@@ -3,6 +3,7 @@ import UIKit
 import SwiftUI
 import Combine
 import KoreDesign
+import KoreProtocol
 import KoreTerminalCore
 
 /// Native UIKit `UIInputView` (`inputAccessoryView`) docked directly above the iOS software
@@ -10,7 +11,7 @@ import KoreTerminalCore
 /// (with opaque fallback when Reduce Transparency is enabled).
 ///
 /// Keys: Esc, Tab, sticky Ctrl, Ctrl-C, ←, ↓, ↑, →, Paste (`UIPasteControl`), and Keyboard Dismiss.
-/// Sticky Ctrl state is owned solely by `IOSStickyModifierState.shared`.
+/// Sticky Ctrl state is owned per-scene by `IOSStickyModifierState`.
 @MainActor
 final class IOSTerminalInputAccessoryView: UIInputView {
     var onKey: ((KoreKeyEvent) -> Void)?
@@ -19,23 +20,31 @@ final class IOSTerminalInputAccessoryView: UIInputView {
     var onDismissKeyboard: (() -> Void)?
     var onSwipeUpComposer: (() -> Void)?
 
+    var stickyModifiers: IOSStickyModifierState {
+        didSet {
+            guard stickyModifiers !== oldValue else { return }
+            bindStickyObserver()
+            updateCtrlAppearance()
+        }
+    }
+
     private weak var pasteTarget: (any UIPasteConfigurationSupporting)?
     private var ctrlButton: UIButton?
     private var ctrlGlassView: UIVisualEffectView?
     private var stickyObserver: AnyCancellable?
 
-    init(pasteTarget: (any UIPasteConfigurationSupporting)? = nil) {
+    init(
+        pasteTarget: (any UIPasteConfigurationSupporting)? = nil,
+        stickyModifiers: IOSStickyModifierState? = nil
+    ) {
         self.pasteTarget = pasteTarget
+        self.stickyModifiers = stickyModifiers ?? IOSStickyModifierState()
         super.init(frame: CGRect(x: 0, y: 0, width: 390, height: 48), inputViewStyle: .keyboard)
         allowsSelfSizing = true
         backgroundColor = .clear
         overrideUserInterfaceStyle = .dark
         buildLayout()
-        stickyObserver = IOSStickyModifierState.shared.$isCtrlLatched
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.updateCtrlAppearance()
-            }
+        bindStickyObserver()
         updateCtrlAppearance()
     }
 
@@ -46,6 +55,14 @@ final class IOSTerminalInputAccessoryView: UIInputView {
 
     override var intrinsicContentSize: CGSize {
         CGSize(width: UIView.noIntrinsicMetric, height: 48)
+    }
+
+    private func bindStickyObserver() {
+        stickyObserver = stickyModifiers.$isCtrlLatched
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.updateCtrlAppearance()
+            }
     }
 
     private func buildLayout() {
@@ -149,12 +166,12 @@ final class IOSTerminalInputAccessoryView: UIInputView {
     }
 
     private func sendKeyWithSticky(_ key: KorePhysicalKey) {
-        let mods: KoreKeyModifiers = IOSStickyModifierState.shared.consumeCtrl() ? .control : []
+        let mods: KoreKeyModifiers = stickyModifiers.consumeCtrl() ? .control : []
         onKey?(KoreKeyEvent(key: key, modifiers: mods))
     }
 
     private func sendExplicitKey(_ event: KoreKeyEvent) {
-        IOSStickyModifierState.shared.clear()
+        stickyModifiers.clear()
         onKey?(event)
     }
 
@@ -169,8 +186,8 @@ final class IOSTerminalInputAccessoryView: UIInputView {
         button.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
         button.tintColor = .white
         button.accessibilityLabel = "Control Modifier"
-        button.addAction(UIAction { _ in
-            IOSStickyModifierState.shared.toggleCtrl()
+        button.addAction(UIAction { [weak self] _ in
+            self?.stickyModifiers.toggleCtrl()
         }, for: .touchUpInside)
         let (wrapper, glassView) = wrapInGlassPill(content: button, minWidth: 46, horizontalInset: 10)
         return (wrapper, button, glassView)
@@ -195,7 +212,7 @@ final class IOSTerminalInputAccessoryView: UIInputView {
     }
 
     private func updateCtrlAppearance() {
-        let latched = IOSStickyModifierState.shared.isCtrlLatched
+        let latched = stickyModifiers.isCtrlLatched
         if let ctrlGlassView {
             let effect = UIGlassEffect(style: .regular)
             effect.isInteractive = true
@@ -278,6 +295,7 @@ final class IOSTerminalInputAccessoryView: UIInputView {
 struct IOSComposerBar: View {
     let onSubmitPaste: (String) -> Void
     let onClose: () -> Void
+    var onFocusChange: ((Bool) -> Void)? = nil
 
     @State private var composerText = ""
     @FocusState private var isFocused: Bool
@@ -286,6 +304,7 @@ struct IOSComposerBar: View {
         HStack(alignment: .bottom, spacing: 8) {
             Button {
                 isFocused = false
+                onFocusChange?(false)
                 onClose()
             } label: {
                 Image(systemName: "chevron.down")
@@ -324,10 +343,17 @@ struct IOSComposerBar: View {
         .padding(.horizontal, 12)
         .padding(.bottom, 8)
         .environment(\.colorScheme, .dark)
+        .onChange(of: isFocused) { _, focused in
+            onFocusChange?(focused)
+        }
         .onAppear {
+            onFocusChange?(true)
             DispatchQueue.main.async {
                 isFocused = true
             }
+        }
+        .onDisappear {
+            onFocusChange?(false)
         }
     }
 
@@ -339,16 +365,21 @@ struct IOSComposerBar: View {
     }
 }
 
-/// SwiftUI Liquid Glass key accessory row for compact terminals
+/// SwiftUI Liquid Glass key accessory row for compact terminals and narrow-column iPad pager
 /// (used when toggled from the bottom dock or when a hardware keyboard suppresses the software keyboard).
-/// Shares `IOSStickyModifierState.shared` with the UIKit accessory and terminal input view.
+/// Shares the scene's `IOSStickyModifierState` with the UIKit accessory and terminal input view.
 struct IOSKeyboardKeyRowBar: View {
-    @ObservedObject private var sticky = IOSStickyModifierState.shared
+    @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject var sticky: IOSStickyModifierState
     @Binding var composerExpanded: Bool
     let onKey: (KoreKeyEvent) -> Void
     let onDismiss: () -> Void
 
     @Namespace private var rowNS
+
+    private var keyForeground: Color {
+        colorScheme == .dark ? .white : Color(koreHex: KorePalette.textPrimaryLight)
+    }
 
     var body: some View {
         KoreGlassContainer(spacing: 6) {
@@ -368,7 +399,7 @@ struct IOSKeyboardKeyRowBar: View {
                     } label: {
                         Text("Ctrl")
                             .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(sticky.isCtrlLatched ? Color.white : keyForeground)
                             .padding(.horizontal, 10)
                             .frame(minWidth: 38, minHeight: 34)
                             .contentShape(Capsule())
@@ -444,7 +475,7 @@ struct IOSKeyboardKeyRowBar: View {
         Button(action: action) {
             Text(title)
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.white)
+                .foregroundStyle(keyForeground)
                 .padding(.horizontal, 10)
                 .frame(minWidth: 38, minHeight: 34)
                 .contentShape(Capsule())
@@ -458,7 +489,7 @@ struct IOSKeyboardKeyRowBar: View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(keyForeground)
                 .frame(width: 34, height: 34)
                 .contentShape(Capsule())
         }
@@ -466,6 +497,95 @@ struct IOSKeyboardKeyRowBar: View {
         .koreGlassSurface(.interactive(), in: .capsule)
         .koreGlassID(id, in: rowNS)
         .accessibilityLabel(label)
+    }
+}
+
+/// Shared bottom floating Liquid Glass Pane-Switcher Dock used on iPhone full-screen
+/// terminals and on iPad windows whose split layout falls below the 40-column minimum.
+struct IOSPaneSwitcherDock: View {
+    @EnvironmentObject private var model: WorkspaceModel
+    @Environment(\.colorScheme) private var colorScheme
+    let paneIDs: [String]
+    let activeBlockID: String
+    let isBusy: Bool
+    let onSelectPane: (String) -> Void
+    let onAddPane: () -> Void
+    let onShowKeyRow: () -> Void
+
+    @Namespace private var dockNS
+
+    private var activeForeground: Color {
+        colorScheme == .dark ? .white : Color(koreHex: KorePalette.textPrimaryLight)
+    }
+
+    private var inactiveForeground: Color {
+        colorScheme == .dark ? Color.white.opacity(0.60) : Color(koreHex: KorePalette.textSecondaryLight)
+    }
+
+    private var activePillFill: Color {
+        colorScheme == .dark ? Color.white.opacity(0.26) : Color.black.opacity(0.11)
+    }
+
+    var body: some View {
+        KoreGlassContainer(spacing: 10) {
+            HStack(spacing: 10) {
+                HStack(spacing: 2) {
+                    ForEach(paneIDs, id: \.self) { id in
+                        let isActive = id == activeBlockID
+                        let kind = IOSProgramKind(block: model.block(id))
+                        Button {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                onSelectPane(id)
+                            }
+                        } label: {
+                            Image(systemName: kind.dockSymbolName)
+                                .font(.system(size: 13, weight: isActive ? .semibold : .regular))
+                                .foregroundStyle(isActive ? activeForeground : inactiveForeground)
+                                .frame(width: 38, height: 28)
+                                .background {
+                                    if isActive {
+                                        Capsule()
+                                            .fill(activePillFill)
+                                            .matchedGeometryEffect(id: "active-pane-pill", in: dockNS)
+                                    }
+                                }
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(IOSBlockPresentation.displayTitle(model.block(id), fallback: id))
+                    }
+                }
+                .padding(3)
+                .frame(height: 34)
+                .koreGlassSurface(.regular, in: .capsule)
+                .koreGlassID("pane-strip", in: dockNS)
+
+                Button(action: onAddPane) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(activeForeground)
+                        .frame(width: 34, height: 34)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .koreGlassSurface(.interactive(), in: .circle)
+                .koreGlassID("add-pane", in: dockNS)
+                .disabled(isBusy)
+                .accessibilityLabel("Add Pane")
+
+                Button(action: onShowKeyRow) {
+                    Image(systemName: "keyboard")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(activeForeground)
+                        .frame(width: 34, height: 34)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .koreGlassSurface(.interactive(), in: .circle)
+                .koreGlassID("key-row", in: dockNS)
+                .accessibilityLabel("Show Key Row")
+            }
+        }
     }
 }
 

@@ -683,9 +683,13 @@ struct TerminalInputBridge: UIViewRepresentable {
     let isActive: Bool
     let keyboard: TerminalKeyboardConfig
     var pointer: TerminalPointerConfig? = nil
+    var stickyModifiers: IOSStickyModifierState? = nil
+
+    @Environment(\.koreIOSStickyModifiers) private var envStickyModifiers
 
     func makeUIView(context: Context) -> TerminalInputUIView {
         let view = TerminalInputUIView()
+        view.stickyModifiers = stickyModifiers ?? envStickyModifiers
         view.blockID = blockID
         view.keyboard = keyboard
         view.pointer = pointer
@@ -694,6 +698,7 @@ struct TerminalInputBridge: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: TerminalInputUIView, context: Context) {
+        uiView.stickyModifiers = stickyModifiers ?? envStickyModifiers
         uiView.blockID = blockID
         uiView.keyboard = keyboard
         uiView.pointer = pointer
@@ -730,12 +735,29 @@ final class TerminalTextRange: UITextRange {
 /// committed text is sent as is (never as a paste), and hardware keys go
 /// through `pressesBegan`/`pressesEnded` and the key encoder.
 final class TerminalInputUIView: UIView, UITextInput {
-    /// Changing it drops an unfinished composition (pane reuse) and clears sticky Ctrl.
+    private let fallbackStickyModifiers = IOSStickyModifierState()
+    var stickyModifiers: IOSStickyModifierState? {
+        didSet {
+            guard stickyModifiers !== oldValue else { return }
+            if let accessory = loadedAccessoryView {
+                accessory.stickyModifiers = activeStickyModifiers
+            }
+        }
+    }
+    private var activeStickyModifiers: IOSStickyModifierState {
+        stickyModifiers ?? fallbackStickyModifiers
+    }
+
+    /// Changing it drops an unfinished composition (pane reuse). Only clears sticky Ctrl
+    /// when this view actually owned focus (never on initial mount or inactive pane updates).
     var blockID = "" {
         didSet {
             if blockID != oldValue {
                 endComposition()
-                IOSStickyModifierState.shared.clear()
+                stopKeyRepeat()
+                if !oldValue.isEmpty, isFirstResponder {
+                    activeStickyModifiers.clear()
+                }
             }
         }
     }
@@ -744,7 +766,10 @@ final class TerminalInputUIView: UIView, UITextInput {
         didSet {
             if !isActive, oldValue {
                 endComposition()
-                IOSStickyModifierState.shared.clear()
+                stopKeyRepeat()
+                if isFirstResponder {
+                    activeStickyModifiers.clear()
+                }
             }
         }
     }
@@ -760,8 +785,19 @@ final class TerminalInputUIView: UIView, UITextInput {
     private var lastPanY: CGFloat = 0
     /// Presses the encoder handled, so their releases go to it too.
     private var encodedPresses: [ObjectIdentifier: KoreKeyEvent] = [:]
+    /// Presses consumed by `KoreKeyRouter`, so repeats route and releases don't leak to `super`.
+    private var routedPresses: [ObjectIdentifier: UIKey] = [:]
+    private enum RepeatTarget {
+        case encoded(KoreKeyEvent)
+        case routed(UIKey)
+    }
+    private var repeatingPressID: ObjectIdentifier?
+    private var repeatingTarget: RepeatTarget?
+    private var repeatDelayTimer: Timer?
+    private var repeatIntervalTimer: Timer?
+    private var loadedAccessoryView: IOSTerminalInputAccessoryView?
     private lazy var glassAccessoryView: IOSTerminalInputAccessoryView = {
-        let bar = IOSTerminalInputAccessoryView(pasteTarget: self)
+        let bar = IOSTerminalInputAccessoryView(pasteTarget: self, stickyModifiers: activeStickyModifiers)
         bar.onKey = { [weak self] event in
             guard let self, self.isActive else { return }
             self.keyboard?.onKey(event)
@@ -779,10 +815,24 @@ final class TerminalInputUIView: UIView, UITextInput {
         bar.onSwipeUpComposer = { [weak self] in
             NotificationCenter.default.post(name: .koreIOSOpenComposer, object: self?.window?.windowScene)
         }
+        loadedAccessoryView = bar
         return bar
     }()
     override var inputAccessoryView: UIView? { glassAccessoryView }
     override var canBecomeFirstResponder: Bool { true }
+
+    /// Exposes Rex's keymap shortcuts to the iPadOS Cmd-hold discoverability HUD with
+    /// `wantsPriorityOverSystemBehavior` and labels taken from the keymap.
+    override var keyCommands: [UIKeyCommand]? {
+        IOSWorkspaceActions.shared.discoverableKeyCommands(
+            action: #selector(handleDiscoverableKeyCommand(_:)),
+            in: window?.windowScene
+        )
+    }
+
+    @objc private func handleDiscoverableKeyCommand(_ command: UIKeyCommand) {
+        IOSWorkspaceActions.shared.performKeyCommand(command, in: window?.windowScene)
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -794,6 +844,11 @@ final class TerminalInputUIView: UIView, UITextInput {
         fatalError("init(coder:) has not been implemented")
     }
 
+    deinit {
+        repeatDelayTimer?.invalidate()
+        repeatIntervalTimer?.invalidate()
+    }
+
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window != nil {
@@ -802,6 +857,7 @@ final class TerminalInputUIView: UIView, UITextInput {
                 IOSTerminalFocusCoordinator.shared.noteActivated(self)
             }
         } else {
+            stopKeyRepeat()
             IOSTerminalFocusCoordinator.shared.unregister(self)
         }
     }
@@ -937,7 +993,8 @@ final class TerminalInputUIView: UIView, UITextInput {
 
     override func resignFirstResponder() -> Bool {
         endComposition()
-        IOSStickyModifierState.shared.clear()
+        stopKeyRepeat()
+        activeStickyModifiers.clear()
         return super.resignFirstResponder()
     }
 
@@ -970,28 +1027,85 @@ final class TerminalInputUIView: UIView, UITextInput {
         )
     }
 
+    private static let keyRepeatInitialDelay: TimeInterval = 0.40
+    private static let keyRepeatInterval: TimeInterval = 0.033
+
+    private func startKeyRepeat(for pressID: ObjectIdentifier, target: RepeatTarget) {
+        stopKeyRepeat()
+        repeatingPressID = pressID
+        repeatingTarget = target
+        repeatDelayTimer = Timer.scheduledTimer(withTimeInterval: Self.keyRepeatInitialDelay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.repeatingPressID == pressID else { return }
+                self.fireKeyRepeat()
+                self.repeatIntervalTimer = Timer.scheduledTimer(withTimeInterval: Self.keyRepeatInterval, repeats: true) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, self.repeatingPressID == pressID else { return }
+                        self.fireKeyRepeat()
+                    }
+                }
+            }
+        }
+    }
+
+    private func fireKeyRepeat() {
+        guard isActive, isFirstResponder, !composer.hasMarkedText, window != nil,
+              let target = repeatingTarget else {
+            stopKeyRepeat()
+            return
+        }
+        switch target {
+        case .encoded(var event):
+            event.action = .repeat
+            keyboard?.onKey(event)
+        case .routed(let key):
+            _ = IOSWorkspaceActions.shared.handleHardwareKey(key, in: window?.windowScene, isRepeat: true)
+        }
+    }
+
+    private func stopKeyRepeat() {
+        repeatDelayTimer?.invalidate()
+        repeatDelayTimer = nil
+        repeatIntervalTimer?.invalidate()
+        repeatIntervalTimer = nil
+        repeatingPressID = nil
+        repeatingTarget = nil
+    }
+
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         guard isActive, let keyboard else { super.pressesBegan(presses, with: event); return }
         var passOn = Set<UIPress>()
         for press in presses {
+            let pressID = ObjectIdentifier(press)
             if !composer.hasMarkedText, let key = press.key,
-               IOSWorkspaceActions.shared.handleHardwareKey(key, in: window?.windowScene) {
-                IOSStickyModifierState.shared.clear()
+               IOSWorkspaceActions.shared.handleHardwareKey(key, in: window?.windowScene, isRepeat: false) {
+                activeStickyModifiers.clear()
+                routedPresses[pressID] = key
+                let isModifier = KorePhysicalKey(hidUsage: key.keyCode.rawValue)?.isModifier ?? false
+                if !isModifier {
+                    startKeyRepeat(for: pressID, target: .routed(key))
+                }
                 continue
             }
             guard let key = press.key, case let .encode(keyEvent) = route(key, action: .press) else {
                 passOn.insert(press)
                 continue
             }
-            IOSStickyModifierState.shared.clear()
-            encodedPresses[ObjectIdentifier(press)] = keyEvent
+            activeStickyModifiers.clear()
+            encodedPresses[pressID] = keyEvent
             keyboard.onKey(keyEvent)
+            if !keyEvent.key.isModifier {
+                startKeyRepeat(for: pressID, target: .encoded(keyEvent))
+            }
         }
         if !passOn.isEmpty { super.pressesBegan(passOn, with: event) }
     }
 
     override func pressesChanged(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        let passOn = presses.filter { encodedPresses[ObjectIdentifier($0)] == nil }
+        let passOn = presses.filter {
+            let id = ObjectIdentifier($0)
+            return encodedPresses[id] == nil && routedPresses[id] == nil
+        }
         if !passOn.isEmpty { super.pressesChanged(passOn, with: event) }
     }
 
@@ -1004,13 +1118,19 @@ final class TerminalInputUIView: UIView, UITextInput {
     }
 
     /// Releases of encoded presses go to the encoder (bytes only in kitty
-    /// report-events mode); the rest are passed on.
+    /// report-events mode); routed presses stop repeating; the rest are passed on.
     private func endPresses(_ presses: Set<UIPress>, passOn: (Set<UIPress>) -> Void) {
         var rest = Set<UIPress>()
         for press in presses {
-            if var keyEvent = encodedPresses.removeValue(forKey: ObjectIdentifier(press)) {
+            let pressID = ObjectIdentifier(press)
+            if repeatingPressID == pressID {
+                stopKeyRepeat()
+            }
+            if var keyEvent = encodedPresses.removeValue(forKey: pressID) {
                 keyEvent.action = .release
                 keyboard?.onKey(keyEvent)
+            } else if routedPresses.removeValue(forKey: pressID) != nil {
+                continue
             } else {
                 rest.insert(press)
             }
@@ -1050,7 +1170,7 @@ final class TerminalInputUIView: UIView, UITextInput {
         }
         // Consume sticky Ctrl unconditionally on any non-composing insert so it
         // never leaks onto a subsequent keystroke.
-        let hadStickyCtrl = !wasMarked ? IOSStickyModifierState.shared.consumeCtrl() : false
+        let hadStickyCtrl = !wasMarked ? activeStickyModifiers.consumeCtrl() : false
         let stickyMods: KoreKeyModifiers = hadStickyCtrl ? .control : []
 
         // Return and Tab from the software keyboard are keys, so kitty
@@ -1086,7 +1206,7 @@ final class TerminalInputUIView: UIView, UITextInput {
         guard isActive else { return }
         // An input method edits its own marked text through setMarkedText.
         if composer.hasMarkedText { return }
-        let mods: KoreKeyModifiers = IOSStickyModifierState.shared.consumeCtrl() ? .control : []
+        let mods: KoreKeyModifiers = activeStickyModifiers.consumeCtrl() ? .control : []
         keyboard?.onKey(KoreKeyEvent(key: .backspace, modifiers: mods))
     }
 

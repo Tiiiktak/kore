@@ -64,25 +64,42 @@ enum IOSActivityState: Int, Comparable, CaseIterable, Sendable {
 }
 
 /// Tracks per-block viewed state so attention dots clear as soon as a pane is opened or focused,
-/// and reappear only when newer activity arrives or the user explicitly toggles unread (`client.tab.unread`).
+/// never reappear on a pane while it is being viewed, and persist across app relaunches in
+/// `UserDefaults` (block IDs and timestamps only; no secrets).
 @MainActor
 final class IOSUnreadTracker: ObservableObject {
     static let shared = IOSUnreadTracker()
 
-    private struct Snapshot: Equatable {
+    private struct Snapshot: Codable, Equatable {
         let updatedAt: UInt64
         let status: String
         let activity: String?
     }
 
+    private struct PersistedState: Codable {
+        var viewed: [String: Snapshot]
+        var manualUnread: [String]
+    }
+
+    private static let defaultsKey = "KoreIOSUnreadStateV1"
+    private static let maxPersistedEntries = 512
+
     @Published private var viewed: [String: Snapshot] = [:]
     @Published private var manualUnread: Set<String> = []
 
+    private init() {
+        loadPersistedState()
+    }
+
     func markViewed(block: KoreBlock) {
-        manualUnread.remove(block.id)
+        let removedManual = manualUnread.remove(block.id) != nil
         let snap = Snapshot(updatedAt: block.updatedAt, status: block.status, activity: block.agent?.activity)
-        if viewed[block.id] != snap {
+        let changedViewed = viewed[block.id] != snap
+        if changedViewed {
             viewed[block.id] = snap
+        }
+        if removedManual || changedViewed {
+            persistState()
         }
     }
 
@@ -91,12 +108,18 @@ final class IOSUnreadTracker: ObservableObject {
             markViewed(block: block)
         } else {
             manualUnread.insert(block.id)
+            persistState()
         }
     }
 
-    func hasUnreadAttention(block: KoreBlock?, pane: KoreTerminalPaneState? = nil) -> Bool {
+    func hasUnreadAttention(
+        block: KoreBlock?,
+        pane: KoreTerminalPaneState? = nil,
+        isCurrentlyViewed: Bool = false
+    ) -> Bool {
         guard let block else { return false }
         if manualUnread.contains(block.id) { return true }
+        if isCurrentlyViewed { return false }
         guard let state = IOSActivityState(block: block, pane: pane), state.needsAttention else {
             return false
         }
@@ -107,6 +130,29 @@ final class IOSUnreadTracker: ObservableObject {
             return false
         }
         return true
+    }
+
+    private func loadPersistedState() {
+        guard let data = UserDefaults.standard.data(forKey: Self.defaultsKey),
+              let decoded = try? JSONDecoder().decode(PersistedState.self, from: data) else {
+            return
+        }
+        viewed = decoded.viewed
+        manualUnread = Set(decoded.manualUnread)
+    }
+
+    private func persistState() {
+        var prunedViewed = viewed
+        if prunedViewed.count > Self.maxPersistedEntries {
+            let newest = prunedViewed.sorted { $0.value.updatedAt > $1.value.updatedAt }
+                .prefix(Self.maxPersistedEntries)
+            prunedViewed = Dictionary(uniqueKeysWithValues: newest.map { ($0.key, $0.value) })
+            viewed = prunedViewed
+        }
+        let state = PersistedState(viewed: prunedViewed, manualUnread: Array(manualUnread).sorted())
+        if let data = try? JSONEncoder().encode(state) {
+            UserDefaults.standard.set(data, forKey: Self.defaultsKey)
+        }
     }
 }
 

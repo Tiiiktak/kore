@@ -10,6 +10,7 @@ struct IOSConnectHostSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showManualSetup = false
     @State private var showQRPlaceholder = false
+    @State private var keychainError: String?
 
     var body: some View {
         NavigationStack {
@@ -105,13 +106,26 @@ struct IOSConnectHostSheet: View {
                         .foregroundStyle(.red)
                 }
             }
+            if let keychainError {
+                Section {
+                    Label(keychainError, systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                }
+            }
             Section {
                 Button {
                     Task {
+                        keychainError = nil
+                        IOSAppLifecycleCoordinator.shared.markUserConnecting()
                         await model.connect()
                         if model.connected && model.error == nil {
-                            IOSConnectionKeychain.save(url: model.address, token: model.token)
-                            dismiss()
+                            do {
+                                try IOSConnectionKeychain.save(url: model.address, token: model.token)
+                                dismiss()
+                            } catch {
+                                keychainError = error.localizedDescription
+                            }
                         }
                     }
                 } label: {
@@ -131,11 +145,24 @@ struct IOSConnectHostSheet: View {
                 if model.connected {
                     Button("Disconnect", role: .destructive) {
                         IOSConnectionKeychain.clear()
+                        IOSAppLifecycleCoordinator.shared.markUserDisconnected()
                         model.disconnect()
                         dismiss()
                     }
                 }
             }
+        }
+        .alert("Couldn't Save Credentials", isPresented: Binding(
+            get: { keychainError != nil },
+            set: { if !$0 { keychainError = nil } }
+        )) {
+            Button("Continue Anyway") {
+                keychainError = nil
+                dismiss()
+            }
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(keychainError ?? "Unable to store credentials in the Keychain.")
         }
         .navigationTitle("Set Up Manually")
         .navigationBarTitleDisplayMode(.inline)

@@ -9,18 +9,16 @@ import KoreTerminalCore
 /// - Compact width (all iPhones including Pro Max in landscape, and iPad Slide Over / narrow Split View):
 ///   `NavigationStack` from grouped Host → Session → Tab list to full-screen swipeable terminal.
 /// - Regular width on iPad (`userInterfaceIdiom == .pad && horizontalSizeClass == .regular`):
-///   Collapsible sidebar + multi-pane `KoreWindowLayout` split workspace with floating Liquid Glass Title Pill.
+///   Collapsible sidebar + multi-pane `KoreWindowLayout` split workspace (or one-pane pager when
+///   narrow columns fall below 40 columns) with floating Liquid Glass Title Pill.
 struct IOSWorkspaceRootView: View {
     @EnvironmentObject private var model: WorkspaceModel
     @ObservedObject private var preferences = IOSPreferences.shared
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(\.scenePhase) private var scenePhase
 
     @StateObject private var shell = IOSSceneShellState()
     @State private var appliedDebugLaunchScreen = false
-    @State private var attemptedKeychainConnect = false
-    @State private var wasBackgrounded = false
 
     private var useIPadLayout: Bool {
         UIDevice.current.userInterfaceIdiom == .pad && horizontalSizeClass == .regular
@@ -60,16 +58,16 @@ struct IOSWorkspaceRootView: View {
         }
         .environment(\.koreTheme, theme)
         .environment(\.koreTerminalFont, preferences.terminalFont(offset: shell.fontSizeOffset))
+        .environment(\.koreIOSStickyModifiers, shell.stickyModifiers)
         .preferredColorScheme(preferences.appearance.colorScheme)
         .onAppear {
             _ = IOSKeyboardObserver.shared
             shell.supportsSidebar = useIPadLayout
             IOSWorkspaceActions.shared.install(model: model)
             IOSWorkspaceActions.shared.register(shell)
+            IOSAppLifecycleCoordinator.shared.startLaunchConnectIfNeeded(model: model)
+            shell.reconcileSelection(in: model)
             applyDebugScreenIfNeeded()
-        }
-        .task {
-            await connectFromKeychainIfNeeded()
         }
         .onChange(of: useIPadLayout) { wasIPad, isIPad in
             shell.supportsSidebar = isIPad
@@ -81,33 +79,13 @@ struct IOSWorkspaceRootView: View {
                     shell.navigationPath = [active]
                 }
             } else if !wasIPad && isIPad {
-                if let active = shell.activeBlockID, model.block(active) != nil, model.selectedBlock != active {
-                    model.select(block: active)
+                if let active = shell.activeBlockID, model.block(active) != nil {
+                    shell.select(block: active, in: model, focusTerminal: false)
                 }
-            }
-        }
-        .onChange(of: scenePhase) { _, newPhase in
-            switch newPhase {
-            case .background:
-                wasBackgrounded = true
-            case .active:
-                let needsStreamRecovery: Bool
-                switch model.terminalState {
-                case .failed, .reconnecting:
-                    needsStreamRecovery = true
-                default:
-                    needsStreamRecovery = false
-                }
-                if model.connected && (wasBackgrounded || needsStreamRecovery) {
-                    model.reconnectTerminal()
-                    Task { await model.refresh() }
-                }
-                wasBackgrounded = false
-            default:
-                break
             }
         }
         .onChange(of: model.blocks.map(\.id)) { _, _ in
+            shell.reconcileSelection(in: model)
             applyDebugScreenIfNeeded()
         }
         .onReceive(NotificationCenter.default.publisher(for: .koreIOSOpenComposer)) { note in
@@ -177,34 +155,24 @@ struct IOSWorkspaceRootView: View {
             IOSSessionsListView(
                 style: .iphoneCard,
                 initialAgentFocus: startAgentFocus,
+                selectedBlockID: shell.activeBlockID,
                 onSelectBlock: { blockID in
-                    shell.activeBlockID = blockID
+                    shell.select(block: blockID, in: model, focusTerminal: false)
                     shell.navigationPath = [blockID]
                 },
                 onOpenSettings: { shell.openSettings() },
-                onOpenConnect: { shell.openConnect() }
+                onOpenConnect: { shell.openConnect() },
+                onSearchFocusChange: { shell.isSearchFocused = $0 }
             )
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: String.self) { blockID in
                 IOSFullScreenTerminalView(shell: shell, initialBlockID: blockID) {
                     shell.composerExpanded = false
+                    shell.isComposerFocused = false
                     shell.navigationPath.removeAll()
                 }
             }
         }
-    }
-
-    private func connectFromKeychainIfNeeded() async {
-        guard !attemptedKeychainConnect else { return }
-        attemptedKeychainConnect = true
-        // Let launch-argument auto-connect win when provided (e.g. E2E / simulator harness).
-        if KoreAutoConnect.parse(arguments: ProcessInfo.processInfo.arguments) != nil {
-            return
-        }
-        guard !model.connected, !model.busy, let saved = IOSConnectionKeychain.load() else { return }
-        model.address = saved.url
-        model.token = saved.token
-        await model.connect()
     }
 
     private func handleOpenURL(_ url: URL) {
@@ -218,29 +186,18 @@ struct IOSWorkspaceRootView: View {
             if !trimmed.isEmpty { sessionParam = trimmed }
         }
 
-        if let blockID = blockParam, let block = model.block(blockID) {
-            if block.sessionID != model.selectedSession {
-                model.select(session: block.sessionID)
-            }
-            model.select(block: blockID)
-            shell.activeBlockID = blockID
-            IOSUnreadTracker.shared.markViewed(block: block)
+        if let blockID = blockParam, model.block(blockID) != nil {
+            shell.select(block: blockID, in: model, focusTerminal: true)
             if !useIPadLayout {
                 shell.navigationPath = [blockID]
             }
-            IOSTerminalFocusCoordinator.shared.requestFocusOnActivePane(in: shell.window)
         } else if let sessionID = sessionParam, model.sessions.contains(sessionID) {
-            model.select(session: sessionID)
+            shell.selectedSessionID = sessionID
             if let first = model.tabs(in: sessionID).first {
-                model.select(block: first)
-                shell.activeBlockID = first
-                if let block = model.block(first) {
-                    IOSUnreadTracker.shared.markViewed(block: block)
-                }
+                shell.select(block: first, in: model, focusTerminal: true)
                 if !useIPadLayout {
                     shell.navigationPath = [first]
                 }
-                IOSTerminalFocusCoordinator.shared.requestFocusOnActivePane(in: shell.window)
             }
         }
     }
@@ -250,9 +207,9 @@ struct IOSWorkspaceRootView: View {
         guard !appliedDebugLaunchScreen, let screen = debugLaunchScreen else { return }
         switch screen {
         case "terminal", "keyRow":
-            if let first = model.selectedBlock ?? model.blocks.first?.id {
+            if let first = shell.activeBlockID ?? model.selectedBlock ?? model.blocks.first?.id {
                 appliedDebugLaunchScreen = true
-                shell.activeBlockID = first
+                shell.select(block: first, in: model, focusTerminal: false)
                 if screen == "keyRow" {
                     shell.showKeyRowBar = true
                 }

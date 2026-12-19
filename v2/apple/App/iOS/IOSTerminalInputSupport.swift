@@ -1,16 +1,17 @@
 #if os(iOS)
 import UIKit
+import SwiftUI
 import Combine
 import GameController
 import KoreTerminalCore
 
-/// Single source of truth for the iOS sticky Ctrl latch across `TerminalInputUIView`,
-/// the UIKit `IOSTerminalInputAccessoryView`, and the SwiftUI `IOSKeyboardKeyRowBar`.
+/// Per-scene sticky Ctrl latch shared between a scene's active `TerminalInputUIView`,
+/// its UIKit `IOSTerminalInputAccessoryView`, and its SwiftUI `IOSKeyboardKeyRowBar`.
 @MainActor
 final class IOSStickyModifierState: ObservableObject {
-    static let shared = IOSStickyModifierState()
-
     @Published private(set) var isCtrlLatched = false
+
+    init() {}
 
     func toggleCtrl() {
         isCtrlLatched.toggle()
@@ -42,6 +43,17 @@ final class IOSStickyModifierState: ObservableObject {
     }
 }
 
+private struct KoreIOSStickyModifiersKey: EnvironmentKey {
+    static var defaultValue: IOSStickyModifierState? { nil }
+}
+
+extension EnvironmentValues {
+    var koreIOSStickyModifiers: IOSStickyModifierState? {
+        get { self[KoreIOSStickyModifiersKey.self] }
+        set { self[KoreIOSStickyModifiersKey.self] = newValue }
+    }
+}
+
 /// Tracks software keyboard visibility across the process so newly presented views
 /// immediately know whether the keyboard is already on screen.
 @MainActor
@@ -68,7 +80,8 @@ final class IOSKeyboardObserver: ObservableObject {
 
 /// Coordinates UIKit first-responder handoff between `TerminalInputUIView` panes in the
 /// same window so focus moves seamlessly on Cmd+], Cmd+Alt+arrows, sidebar taps, and swipes
-/// without dropping the software keyboard or losing hardware-keyboard focus.
+/// without dropping the software keyboard, losing hardware-keyboard focus, or stealing first
+/// responder away from a text field (composer, sidebar search, or modal sheet).
 @MainActor
 final class IOSTerminalFocusCoordinator {
     static let shared = IOSTerminalFocusCoordinator()
@@ -81,6 +94,7 @@ final class IOSTerminalFocusCoordinator {
         weak var deactivatedFirstResponder: TerminalInputUIView?
         weak var activatedTarget: TerminalInputUIView?
         var explicitFocusRequested = false
+        var allowStealingFromTextInput = false
         var scheduled = false
     }
 
@@ -120,19 +134,25 @@ final class IOSTerminalFocusCoordinator {
         guard let window = view.window else { return }
         let state = transferState(for: window)
         state.activatedTarget = view
-        if anyOtherFirstResponder(in: window, excluding: view) != nil {
-            state.deactivatedFirstResponder = anyOtherFirstResponder(in: window, excluding: view)
+        if let other = anyOtherFirstResponder(in: window, excluding: view) {
+            state.deactivatedFirstResponder = other
         }
         scheduleSync(for: window)
     }
 
     /// Called on explicit pane switches (sidebar row tap, key command, swipe) to ensure
-    /// the newly selected pane claims focus when a previous pane had it or a hardware keyboard is attached.
+    /// the newly selected pane claims focus when a previous pane had it or a hardware keyboard
+    /// is attached — while never stealing focus away from an active text field or sheet.
     func requestFocusOnActivePane(in window: UIWindow? = nil, forceIfHardwareKeyboard: Bool = true) {
         let targetWindow = window ?? activeKeyWindow
         guard let targetWindow else { return }
-        let state = transferState(for: targetWindow)
-        if anyTerminalFirstResponder(in: targetWindow) != nil || (forceIfHardwareKeyboard && isHardwareKeyboardAttached) {
+        guard !hasPresentedModal(in: targetWindow),
+              !hasNonTerminalTextFocus(in: targetWindow) else {
+            return
+        }
+        let hadTerminal = anyTerminalFirstResponder(in: targetWindow) != nil
+        if hadTerminal || (forceIfHardwareKeyboard && isHardwareKeyboardAttached) {
+            let state = transferState(for: targetWindow)
             state.explicitFocusRequested = true
             scheduleSync(for: targetWindow)
         }
@@ -141,8 +161,10 @@ final class IOSTerminalFocusCoordinator {
     /// Returns focus to the currently active terminal pane in the given window (e.g. after closing composer).
     func restoreFocusToActivePane(in window: UIWindow?) {
         guard let targetWindow = window ?? activeKeyWindow else { return }
+        guard !hasPresentedModal(in: targetWindow) else { return }
         let state = transferState(for: targetWindow)
         state.explicitFocusRequested = true
+        state.allowStealingFromTextInput = true
         scheduleSync(for: targetWindow)
     }
 
@@ -178,7 +200,34 @@ final class IOSTerminalFocusCoordinator {
     }
 
     private func hasPresentedModal(in window: UIWindow) -> Bool {
-        window.rootViewController?.presentedViewController != nil
+        if window.rootViewController?.presentedViewController != nil {
+            return true
+        }
+        if let shell = IOSWorkspaceActions.shared.shell(for: window.windowScene), shell.hasPresentedSheet {
+            return true
+        }
+        return false
+    }
+
+    private func currentFirstResponder(in view: UIView) -> UIView? {
+        if view.isFirstResponder { return view }
+        for subview in view.subviews {
+            if let found = currentFirstResponder(in: subview) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private func hasNonTerminalTextFocus(in window: UIWindow) -> Bool {
+        if let responder = currentFirstResponder(in: window), !(responder is TerminalInputUIView) {
+            return true
+        }
+        if let shell = IOSWorkspaceActions.shared.shell(for: window.windowScene),
+           shell.isComposerFocused || shell.isSearchFocused {
+            return true
+        }
+        return false
     }
 
     private func scheduleSync(for window: UIWindow) {
@@ -193,8 +242,18 @@ final class IOSTerminalFocusCoordinator {
             guard let window, let pending else { return }
 
             let outgoing = pending.deactivatedFirstResponder
+            let currentFR = self.currentFirstResponder(in: window)
+            let currentIsTerminalOrNil = (currentFR == nil) || (currentFR is TerminalInputUIView)
             let hadTerminalFocus = (outgoing != nil) || (self.anyTerminalFirstResponder(in: window) != nil)
             let modalUp = self.hasPresentedModal(in: window)
+            let nonTerminalFocus = !currentIsTerminalOrNil || self.hasNonTerminalTextFocus(in: window)
+
+            if modalUp || (nonTerminalFocus && !pending.allowStealingFromTextInput) {
+                if let outgoing, !outgoing.isActive, outgoing.isFirstResponder {
+                    _ = outgoing.resignFirstResponder()
+                }
+                return
+            }
 
             let candidate: TerminalInputUIView?
             if let activated = pending.activatedTarget, activated.window === window, activated.isActive {
@@ -203,11 +262,9 @@ final class IOSTerminalFocusCoordinator {
                 candidate = self.activeView(in: window)
             }
 
-            let shouldFocusCandidate = !modalUp && (
-                hadTerminalFocus
+            let shouldFocusCandidate = hadTerminalFocus
                 || pending.explicitFocusRequested
-                || self.isHardwareKeyboardAttached
-            )
+                || (self.isHardwareKeyboardAttached && currentIsTerminalOrNil)
 
             if let target = candidate, shouldFocusCandidate {
                 if !target.isFirstResponder {

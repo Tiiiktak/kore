@@ -9,15 +9,16 @@ import KoreTerminalCore
 ///   "Sessions" history), active tab icon + title + `~/cwd` + session subtitle, circular dark
 ///   Liquid Glass `...` menu (split, zoom, new tab, copy link, close).
 /// - Horizontal paged swipe between panes (`TabView(.page)`) without mutating desktop layout,
-///   with bottom safe area respected so bottom rows stay visible above the dock and home indicator.
+///   with bottom safe area respected so bottom rows stay visible above the dock and home indicator,
+///   and PTY size reported ONLY for the currently visible pane.
 /// - Bottom floating dark Liquid Glass Pane-Switcher Dock, Key Row, or expandable Composer Bar.
 struct IOSFullScreenTerminalView: View {
     @EnvironmentObject private var model: WorkspaceModel
     @ObservedObject var shell: IOSSceneShellState
     @ObservedObject private var keyboardObserver = IOSKeyboardObserver.shared
     @ObservedObject private var unreadTracker = IOSUnreadTracker.shared
+    @Environment(\.scenePhase) private var scenePhase
     @Namespace private var headerNS
-    @Namespace private var dockNS
 
     let initialBlockID: String
     let onBack: () -> Void
@@ -31,7 +32,7 @@ struct IOSFullScreenTerminalView: View {
             get: { shell.activeBlockID ?? initialBlockID },
             set: { newValue in
                 if shell.activeBlockID != newValue {
-                    shell.activeBlockID = newValue
+                    shell.select(block: newValue, in: model, focusTerminal: true)
                 }
             }
         )
@@ -42,7 +43,7 @@ struct IOSFullScreenTerminalView: View {
     /// On v2.0 daemons where each block has its own session_id inside one shared host layout tree,
     /// page across the window's placed blocks so horizontal swipe still navigates every split pane.
     private var paneIDs: [String] {
-        let currentSession = model.block(activeBlockID)?.sessionID ?? model.selectedSession
+        let currentSession = model.block(activeBlockID)?.sessionID ?? shell.selectedSessionID ?? model.selectedSession
         if let session = currentSession {
             let sessionPanes = model.tabs(in: session)
             if sessionPanes.count > 1 {
@@ -64,8 +65,13 @@ struct IOSFullScreenTerminalView: View {
         model.block(activeBlockID)
     }
 
+    private var viewedBlockSignature: String {
+        guard let block = activeBlock else { return "" }
+        return "\(block.id)|\(block.updatedAt)|\(block.status)|\(block.agent?.activity ?? "")"
+    }
+
     private var sessionName: String {
-        guard let sid = activeBlock?.sessionID ?? model.selectedSession else { return "session" }
+        guard let sid = activeBlock?.sessionID ?? shell.selectedSessionID ?? model.selectedSession else { return "session" }
         return IOSBlockPresentation.sessionDisplayName(sid)
     }
 
@@ -112,15 +118,18 @@ struct IOSFullScreenTerminalView: View {
                         shell.submitComposerPaste(payload, blockID: activeBlockID, model: model)
                     },
                     onClose: {
+                        shell.isComposerFocused = false
                         withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
                             shell.composerExpanded = false
                         }
                         IOSTerminalFocusCoordinator.shared.restoreFocusToActivePane(in: shell.window)
-                    }
+                    },
+                    onFocusChange: { shell.isComposerFocused = $0 }
                 )
             } else if !keyboardObserver.isVisible && !paneIDs.isEmpty {
                 if shell.showKeyRowBar {
                     IOSKeyboardKeyRowBar(
+                        sticky: shell.stickyModifiers,
                         composerExpanded: $shell.composerExpanded,
                         onKey: { event in
                             model.sendTerminalKey(blockID: activeBlockID, event)
@@ -132,38 +141,56 @@ struct IOSFullScreenTerminalView: View {
                         }
                     )
                 } else {
-                    paneSwitcherDock
-                        .padding(.bottom, 12)
+                    IOSPaneSwitcherDock(
+                        paneIDs: paneIDs,
+                        activeBlockID: activeBlockID,
+                        isBusy: model.busy,
+                        onSelectPane: { id in
+                            shell.select(block: id, in: model, focusTerminal: true)
+                        },
+                        onAddPane: {
+                            Task { await splitPane(direction: "right") }
+                        },
+                        onShowKeyRow: {
+                            withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                                shell.showKeyRowBar = true
+                            }
+                        }
+                    )
+                    .padding(.bottom, 12)
                 }
             }
         }
         .onAppear {
             if shell.activeBlockID == nil {
-                shell.activeBlockID = initialBlockID
+                shell.select(block: initialBlockID, in: model, focusTerminal: true)
+            } else {
+                markActiveBlockViewedIfActive()
             }
-            syncSelectionToModel(activeBlockID)
         }
-        .onChange(of: shell.activeBlockID) { _, newValue in
-            guard let newValue else { return }
-            syncSelectionToModel(newValue)
+        .onChange(of: viewedBlockSignature) { _, _ in
+            markActiveBlockViewedIfActive()
         }
-        .onChange(of: model.selectedBlock) { _, newValue in
-            if let newValue, newValue != activeBlockID, paneIDs.contains(newValue) {
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                    shell.activeBlockID = newValue
-                }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                markActiveBlockViewedIfActive()
             }
         }
         .onChange(of: model.blocks.map(\.id)) { _, ids in
             guard !ids.contains(activeBlockID) else { return }
             if let fallback = model.selectedBlock, ids.contains(fallback) {
-                shell.activeBlockID = fallback
+                shell.select(block: fallback, in: model, focusTerminal: false)
             } else if let first = ids.first {
-                shell.activeBlockID = first
+                shell.select(block: first, in: model, focusTerminal: false)
             } else {
                 onBack()
             }
         }
+    }
+
+    private func markActiveBlockViewedIfActive() {
+        guard scenePhase == .active, let block = activeBlock else { return }
+        unreadTracker.markViewed(block: block)
     }
 
     // MARK: - Top Floating Header Bar (Spec §2.3 / S3)
@@ -173,7 +200,11 @@ struct IOSFullScreenTerminalView: View {
         let cwd = IOSBlockPresentation.abbreviatedCwd(activeBlock)
         let kind = IOSProgramKind(block: activeBlock)
         let state = IOSActivityState(block: activeBlock, pane: model.terminalPanes[activeBlockID])
-        let hasUnread = unreadTracker.hasUnreadAttention(block: activeBlock, pane: model.terminalPanes[activeBlockID])
+        let hasUnread = unreadTracker.hasUnreadAttention(
+            block: activeBlock,
+            pane: model.terminalPanes[activeBlockID],
+            isCurrentlyViewed: scenePhase == .active
+        )
 
         return KoreGlassContainer(spacing: 10) {
             HStack(spacing: 12) {
@@ -339,114 +370,29 @@ struct IOSFullScreenTerminalView: View {
 
     @ViewBuilder
     private func terminalPane(for id: String) -> some View {
-        Group {
-            if KoreTerminalStreamController.usesEngine {
-                TerminalMetalPaneView(id: id)
-            } else {
-                TerminalViewportView(
-                    pane: model.terminalPane(for: id),
-                    isActive: model.selectedBlock == id,
-                    onInput: { bytes in model.sendTerminalInput(blockID: id, bytes: bytes) },
-                    onResize: { cols, rows in model.reportTerminalSize(blockID: id, cols: cols, rows: rows) },
-                    onLoadScrollback: { model.loadScrollback(blockID: id) }
-                )
+        let isVisible = (id == activeBlockID)
+        IOSTerminalPaneView(
+            id: id,
+            isActive: isVisible,
+            stickyModifiers: shell.stickyModifiers,
+            reportsSize: isVisible,
+            minimumColsToReport: 20,
+            onActivate: {
+                shell.select(block: id, in: model, focusTerminal: false)
             }
-        }
+        )
         .padding(.horizontal, 6)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(IOSBlockPresentation.terminalSurfaceColor)
     }
 
-    // MARK: - Bottom Floating Pane-Switcher Dock (Spec §2.3 / S3)
-
-    private var paneSwitcherDock: some View {
-        KoreGlassContainer(spacing: 10) {
-            HStack(spacing: 10) {
-                HStack(spacing: 2) {
-                    ForEach(paneIDs, id: \.self) { id in
-                        let isActive = id == activeBlockID
-                        let kind = IOSProgramKind(block: model.block(id))
-                        Button {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                                shell.activeBlockID = id
-                            }
-                        } label: {
-                            Image(systemName: kind.dockSymbolName)
-                                .font(.system(size: 13, weight: isActive ? .semibold : .regular))
-                                .foregroundStyle(isActive ? Color.white : Color.white.opacity(0.60))
-                                .frame(width: 38, height: 28)
-                                .background {
-                                    if isActive {
-                                        Capsule()
-                                            .fill(Color.white.opacity(0.26))
-                                            .matchedGeometryEffect(id: "active-pane-pill", in: dockNS)
-                                    }
-                                }
-                                .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(IOSBlockPresentation.displayTitle(model.block(id), fallback: id))
-                    }
-                }
-                .padding(3)
-                .frame(height: 34)
-                .koreGlassSurface(.regular, in: .capsule)
-                .koreGlassID("pane-strip", in: dockNS)
-
-                Button {
-                    Task { await splitPane(direction: "right") }
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 34, height: 34)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .koreGlassSurface(.interactive(), in: .circle)
-                .koreGlassID("add-pane", in: dockNS)
-                .disabled(model.busy)
-                .accessibilityLabel("Add Pane")
-
-                Button {
-                    withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
-                        shell.showKeyRowBar = true
-                    }
-                } label: {
-                    Image(systemName: "keyboard")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(.white)
-                        .frame(width: 34, height: 34)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .koreGlassSurface(.interactive(), in: .circle)
-                .koreGlassID("key-row", in: dockNS)
-                .accessibilityLabel("Show Key Row")
-            }
-        }
-    }
-
     // MARK: - Actions
-
-    private func syncSelectionToModel(_ id: String) {
-        if let session = model.block(id)?.sessionID, session != model.selectedSession {
-            model.select(session: session)
-        }
-        if model.selectedBlock != id {
-            model.select(block: id)
-        }
-        if let block = model.block(id) {
-            unreadTracker.markViewed(block: block)
-        }
-        IOSTerminalFocusCoordinator.shared.requestFocusOnActivePane(in: shell.window)
-    }
 
     private func splitPane(direction: String) async {
         await model.split(block: activeBlockID, direction: direction)
         if let created = model.selectedBlock {
             withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                shell.activeBlockID = created
+                shell.select(block: created, in: model, focusTerminal: true)
             }
         }
     }
@@ -455,7 +401,7 @@ struct IOSFullScreenTerminalView: View {
         await model.createBlock()
         if let created = model.selectedBlock {
             withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                shell.activeBlockID = created
+                shell.select(block: created, in: model, focusTerminal: true)
             }
         }
     }

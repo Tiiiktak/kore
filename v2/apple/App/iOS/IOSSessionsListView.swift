@@ -25,14 +25,18 @@ struct IOSSessionsListView: View {
 
     @EnvironmentObject private var model: WorkspaceModel
     @ObservedObject private var unreadTracker = IOSUnreadTracker.shared
+    @ObservedObject private var lifecycle = IOSAppLifecycleCoordinator.shared
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.koreTheme) private var theme
+    @Environment(\.scenePhase) private var scenePhase
 
     let style: PresentationStyle
     let initialAgentFocus: Bool
+    let selectedBlockID: String?
     let onSelectBlock: (String) -> Void
     let onOpenSettings: () -> Void
     let onOpenConnect: () -> Void
+    var onSearchFocusChange: ((Bool) -> Void)? = nil
 
     @State private var isAgentFocusActive: Bool
     @State private var collapsedSessions: Set<String> = []
@@ -40,20 +44,25 @@ struct IOSSessionsListView: View {
     @State private var searchText = ""
     @State private var statusFilter: IOSSessionFilter = .all
     @State private var showFilterSheet = false
+    @FocusState private var isSearchFieldFocused: Bool
 
     init(
         style: PresentationStyle,
         initialAgentFocus: Bool = false,
+        selectedBlockID: String? = nil,
         onSelectBlock: @escaping (String) -> Void,
         onOpenSettings: @escaping () -> Void,
-        onOpenConnect: @escaping () -> Void
+        onOpenConnect: @escaping () -> Void,
+        onSearchFocusChange: ((Bool) -> Void)? = nil
     ) {
         self.style = style
         self.initialAgentFocus = initialAgentFocus
+        self.selectedBlockID = selectedBlockID
         self._isAgentFocusActive = State(initialValue: initialAgentFocus)
         self.onSelectBlock = onSelectBlock
         self.onOpenSettings = onOpenSettings
         self.onOpenConnect = onOpenConnect
+        self.onSearchFocusChange = onSearchFocusChange
     }
 
     private var canvasBackground: Color {
@@ -119,11 +128,21 @@ struct IOSSessionsListView: View {
             onSearch: {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
                     isSearchVisible.toggle()
-                    if !isSearchVisible { searchText = "" }
+                    if !isSearchVisible {
+                        searchText = ""
+                        isSearchFieldFocused = false
+                        onSearchFocusChange?(false)
+                    }
                 }
             },
             onFilter: { showFilterSheet = true }
         )
+        .onChange(of: isSearchFieldFocused) { _, focused in
+            onSearchFocusChange?(focused)
+        }
+        .onDisappear {
+            onSearchFocusChange?(false)
+        }
         .confirmationDialog("Filter Tabs", isPresented: $showFilterSheet, titleVisibility: .visible) {
             ForEach(IOSSessionFilter.allCases) { filter in
                 Button(filter == statusFilter ? "✓ \(filter.rawValue)" : filter.rawValue) {
@@ -236,6 +255,7 @@ struct IOSSessionsListView: View {
                 if model.connected {
                     Button(role: .destructive) {
                         IOSConnectionKeychain.clear()
+                        IOSAppLifecycleCoordinator.shared.markUserDisconnected()
                         model.disconnect()
                     } label: {
                         Label("Disconnect", systemImage: "eject")
@@ -336,16 +356,14 @@ struct IOSSessionsListView: View {
         let pane = model.terminalPanes[blockID]
         let state = IOSActivityState(block: block, pane: pane)
         let kind = IOSProgramKind(block: block)
-        let isSelected = style == .ipadSidebar && model.selectedBlock == blockID
+        let activeSelection = selectedBlockID ?? model.selectedBlock
+        let isSelected = style == .ipadSidebar && activeSelection == blockID
+        let isCurrentlyViewed = isSelected && scenePhase == .active
         let halo = style == .iphoneCard
             ? cardBackground
             : (isSelected ? selectedRowFill : canvasBackground)
 
         return Button {
-            if let session = block?.sessionID, session != model.selectedSession {
-                model.select(session: session)
-            }
-            model.select(block: blockID)
             if let block {
                 unreadTracker.markViewed(block: block)
             }
@@ -353,9 +371,9 @@ struct IOSSessionsListView: View {
         } label: {
             Group {
                 if isAgentFocusActive {
-                    agentFocusRowContent(blockID: blockID, block: block, kind: kind, state: state, halo: halo)
+                    agentFocusRowContent(blockID: blockID, block: block, kind: kind, state: state, isCurrentlyViewed: isCurrentlyViewed, halo: halo)
                 } else {
-                    allTabsRowContent(blockID: blockID, block: block, kind: kind, state: state, paneCount: sessionBlockCount, halo: halo)
+                    allTabsRowContent(blockID: blockID, block: block, kind: kind, state: state, paneCount: sessionBlockCount, isCurrentlyViewed: isCurrentlyViewed, halo: halo)
                 }
             }
             .contentShape(Rectangle())
@@ -413,6 +431,7 @@ struct IOSSessionsListView: View {
         kind: IOSProgramKind,
         state: IOSActivityState?,
         paneCount: Int,
+        isCurrentlyViewed: Bool,
         halo: Color
     ) -> some View {
         let primaryColor = colorScheme == .dark ? Color(koreHex: KorePalette.textPrimaryDark) : Color(koreHex: KorePalette.textPrimaryLight)
@@ -421,7 +440,11 @@ struct IOSSessionsListView: View {
         let cwd = IOSBlockPresentation.abbreviatedCwd(block)
         let approvalOverride = IOSBlockPresentation.approvalOverride(block: block, state: state)
 
-        let hasUnread = unreadTracker.hasUnreadAttention(block: block, pane: model.terminalPanes[blockID])
+        let hasUnread = unreadTracker.hasUnreadAttention(
+            block: block,
+            pane: model.terminalPanes[blockID],
+            isCurrentlyViewed: isCurrentlyViewed
+        )
 
         return HStack(spacing: 12) {
             IOSTabIconView(
@@ -473,6 +496,7 @@ struct IOSSessionsListView: View {
         block: KoreBlock?,
         kind: IOSProgramKind,
         state: IOSActivityState?,
+        isCurrentlyViewed: Bool,
         halo: Color
     ) -> some View {
         let primaryColor = colorScheme == .dark ? Color(koreHex: KorePalette.textPrimaryDark) : Color(koreHex: KorePalette.textPrimaryLight)
@@ -484,7 +508,11 @@ struct IOSSessionsListView: View {
         let summary = IOSBlockPresentation.taskSummary(block: block, state: state)
         let elapsed = IOSBlockPresentation.elapsedText(for: block)
 
-        let hasUnread = unreadTracker.hasUnreadAttention(block: block, pane: model.terminalPanes[blockID])
+        let hasUnread = unreadTracker.hasUnreadAttention(
+            block: block,
+            pane: model.terminalPanes[blockID],
+            isCurrentlyViewed: isCurrentlyViewed
+        )
 
         return HStack(spacing: 12) {
             IOSTabIconView(
@@ -558,6 +586,7 @@ struct IOSSessionsListView: View {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(Color(koreHex: KorePalette.textTertiary))
             TextField("Search sessions or tabs", text: $searchText)
+                .focused($isSearchFieldFocused)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             if !searchText.isEmpty {
@@ -590,14 +619,35 @@ struct IOSSessionsListView: View {
         .background(Color(koreHex: KorePalette.accent).opacity(0.12), in: Capsule())
     }
 
+    private var canRetrySavedHost: Bool {
+        !model.connected && (!model.address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || IOSConnectionKeychain.load() != nil)
+    }
+
     private func errorBanner(_ error: String) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(.orange)
-            Text(error)
-                .font(.caption)
-                .lineLimit(2)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(error)
+                    .font(.caption)
+                    .lineLimit(2)
+                if lifecycle.isRetryingLaunchConnect {
+                    Text("Retrying connection…")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
             Spacer()
+            if canRetrySavedHost {
+                Button("Retry") {
+                    lifecycle.retryNow()
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+                .tint(Color(koreHex: KorePalette.ctaFill))
+                .disabled(model.busy)
+            }
             Button { model.error = nil } label: {
                 Image(systemName: "xmark")
                     .font(.caption.weight(.semibold))
@@ -613,14 +663,23 @@ struct IOSSessionsListView: View {
             Image(systemName: "server.rack")
                 .font(.system(size: 38, weight: .light))
                 .foregroundStyle(Color(koreHex: KorePalette.textTertiary))
-            Text("No Remote Host Connected")
+            Text(lifecycle.isRetryingLaunchConnect ? "Reconnecting to Remote Host…" : "No Remote Host Connected")
                 .font(.system(size: 17, weight: .semibold))
             Text("Connect to a Kore server to browse live sessions and panes.")
                 .font(.system(size: 14))
                 .foregroundStyle(Color(koreHex: KorePalette.textTertiary))
                 .multilineTextAlignment(.center)
-            Button("Connect to Remote Host") { onOpenConnect() }
-                .koreGlassButton(tint: Color(koreHex: KorePalette.ctaFill), prominent: true)
+            HStack(spacing: 10) {
+                if canRetrySavedHost {
+                    Button(model.busy ? "Connecting…" : "Retry") {
+                        lifecycle.retryNow()
+                    }
+                    .koreGlassButton()
+                    .disabled(model.busy)
+                }
+                Button("Connect to Remote Host") { onOpenConnect() }
+                    .koreGlassButton(tint: Color(koreHex: KorePalette.ctaFill), prominent: true)
+            }
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 64)

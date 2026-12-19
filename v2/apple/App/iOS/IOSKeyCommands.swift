@@ -10,38 +10,80 @@ typealias IOSActionArgs = KoreWorkbench.KoreJSONValue
 
 /// Per-window/scene shell state on iOS & iPadOS.
 /// Owned by each `IOSWorkspaceRootView` via `@StateObject` so:
-/// 1. Multiple iPad windows never overwrite each other's shortcut handlers (Finding 8).
+/// 1. Multiple iPad windows have independent pane selection, sidebar visibility, sticky Ctrl,
+///    and shortcut dispatch (Findings 8, N6, N8).
 /// 2. Size-class changes (Split View resize, Slide Over) preserve active pane, key row,
 ///    composer, sidebar visibility, and font offset (Finding 9).
+/// 3. Focus tracking (`isComposerFocused`, `isSearchFocused`, `hasPresentedSheet`) ensures
+///    the terminal never steals first responder from a text field (N2).
 @MainActor
 final class IOSSceneShellState: ObservableObject {
-    @Published var sidebarVisible = true
+    @Published var sidebarVisible = false
     @Published var showConnectSheet = false
     @Published var showSettingsSheet = false
     @Published var pendingOpenConnect = false
     @Published var navigationPath: [String] = []
     @Published var activeBlockID: String?
+    @Published var selectedSessionID: String?
     @Published var showKeyRowBar = false
     @Published var composerExpanded = false
+    @Published var isComposerFocused = false
+    @Published var isSearchFocused = false
     @Published var fontSizeOffset: Double = 0
-    /// Whether this scene is currently showing the iPad multi-pane workspace (supports sidebar toggle).
+    /// Whether this scene is currently showing the iPad workspace (supports sidebar toggle).
     @Published var supportsSidebar = false
     /// When the composer triggers the unsafe-paste alert, remember which block should receive
     /// Enter once the user confirms.
     var pendingEnterAfterUnsafePasteBlockID: String?
 
+    /// Per-scene sticky Ctrl state so latching Ctrl in one window or pane is never cleared
+    /// by another window or an inactive pane mounting.
+    let stickyModifiers = IOSStickyModifierState()
+
+    private(set) var lastLayoutWasPortrait: Bool?
+    private var userHidSidebarInLandscape = false
+
     weak var window: UIWindow?
     weak var windowScene: UIWindowScene?
+
+    var hasPresentedSheet: Bool {
+        showConnectSheet || showSettingsSheet
+    }
 
     func attach(window: UIWindow?) {
         self.window = window
         self.windowScene = window?.windowScene
+        if let size = window?.bounds.size, size.width > 0, size.height > 0, lastLayoutWasPortrait == nil {
+            applyLayoutSize(size)
+        }
+    }
+
+    /// Updates default sidebar visibility for portrait vs landscape (hidden by default in
+    /// portrait or narrow windows, shown by default in landscape unless the user hid it).
+    func applyLayoutSize(_ size: CGSize) {
+        guard size.width > 0, size.height > 0 else { return }
+        let isPortrait = size.height > size.width
+        let prefersSidebarOpen = !isPortrait && size.width >= 900
+        if lastLayoutWasPortrait == nil {
+            lastLayoutWasPortrait = isPortrait
+            sidebarVisible = prefersSidebarOpen
+        } else if lastLayoutWasPortrait != isPortrait {
+            lastLayoutWasPortrait = isPortrait
+            if isPortrait {
+                sidebarVisible = false
+            } else if prefersSidebarOpen && !userHidSidebarInLandscape {
+                sidebarVisible = true
+            }
+        }
     }
 
     func toggleSidebar() {
         guard supportsSidebar else { return }
         withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
             sidebarVisible.toggle()
+            if lastLayoutWasPortrait == false {
+                userHidSidebarInLandscape = !sidebarVisible
+            }
         }
     }
 
@@ -51,6 +93,50 @@ final class IOSSceneShellState: ObservableObject {
 
     func openConnect() {
         showConnectSheet = true
+    }
+
+    /// Selects a block for THIS window only, marks it viewed, updates the stream priority
+    /// without overwriting other windows' selections, and optionally transfers terminal focus.
+    func select(block id: String, in model: WorkspaceModel, focusTerminal: Bool = true) {
+        activeBlockID = id
+        if let sid = model.block(id)?.sessionID {
+            selectedSessionID = sid
+        }
+        if let block = model.block(id) {
+            IOSUnreadTracker.shared.markViewed(block: block)
+        }
+        // Keep the daemon stream's priority tier aligned with the most recently interacted pane
+        // without changing other scenes' `activeBlockID`.
+        if model.selectedBlock != id {
+            model.select(block: id)
+        }
+        if focusTerminal {
+            IOSTerminalFocusCoordinator.shared.requestFocusOnActivePane(in: window)
+        }
+    }
+
+    /// Reconciles this window's selection when `model.blocks` changes (initial connect or
+    /// daemon-side block close), without mirroring another window's selection changes.
+    func reconcileSelection(in model: WorkspaceModel) {
+        let ids = model.blocks.map(\.id)
+        if let current = activeBlockID, ids.contains(current) {
+            if let sid = model.block(current)?.sessionID, selectedSessionID == nil {
+                selectedSessionID = sid
+            }
+            return
+        }
+        if let sid = selectedSessionID, let sameSession = model.tabs(in: sid).first, ids.contains(sameSession) {
+            activeBlockID = sameSession
+        } else if let modelSelected = model.selectedBlock, ids.contains(modelSelected) {
+            activeBlockID = modelSelected
+            selectedSessionID = model.block(modelSelected)?.sessionID
+        } else if let first = ids.first {
+            activeBlockID = first
+            selectedSessionID = model.block(first)?.sessionID
+        } else {
+            activeBlockID = nil
+            selectedSessionID = nil
+        }
     }
 
     func submitComposerPaste(_ text: String, blockID: String, model: WorkspaceModel) {
@@ -94,8 +180,8 @@ struct IOSWindowSceneReader: UIViewRepresentable {
 }
 
 /// Bridges UIKit `UIKey` hardware keyboard presses to `KoreWorkbench`'s `KoreKeyPress`,
-/// formats glyphs for the iPadOS menu bar, and translates `pane.send_key` spellings into
-/// `KoreKeyEvent` values.
+/// builds `UIKeyCommand` descriptors for iPadOS Cmd-hold discoverability, formats glyphs
+/// for the iPadOS menu bar, and translates `pane.send_key` spellings into `KoreKeyEvent` values.
 enum KoreIOSKeyChord {
     static func modifiers(_ flags: UIKeyModifierFlags) -> KoreModifiers {
         var mods: KoreModifiers = []
@@ -104,6 +190,15 @@ enum KoreIOSKeyChord {
         if flags.contains(.shift) { mods.insert(.shift) }
         if flags.contains(.command) { mods.insert(.cmd) }
         return mods
+    }
+
+    static func uiModifierFlags(_ mods: KoreModifiers) -> UIKeyModifierFlags {
+        var flags: UIKeyModifierFlags = []
+        if mods.contains(.ctrl) { flags.insert(.control) }
+        if mods.contains(.alt) { flags.insert(.alternate) }
+        if mods.contains(.shift) { flags.insert(.shift) }
+        if mods.contains(.cmd) { flags.insert(.command) }
+        return flags
     }
 
     static func physicalKey(_ key: KoreTerminalCore.KorePhysicalKey) -> KoreWorkbench.KorePhysicalKey? {
@@ -158,6 +253,52 @@ enum KoreIOSKeyChord {
             return physicalChord.map { KoreKeyPress($0, isRepeat: isRepeat) }
         }
         return KoreKeyPress(KoreKeyChord(layoutKey, modifiers: mods), physical: physicalChord, isRepeat: isRepeat)
+    }
+
+    static func uiKeyCommandInput(_ chord: KoreKeyChord) -> (input: String, modifiers: UIKeyModifierFlags)? {
+        let input: String
+        switch chord.key {
+        case .character(let c):
+            input = String(c)
+        case .physical(let p):
+            guard let c = usCharacters[p] else { return nil }
+            input = String(c)
+        case .function(let n):
+            switch n {
+            case 1: input = UIKeyCommand.f1
+            case 2: input = UIKeyCommand.f2
+            case 3: input = UIKeyCommand.f3
+            case 4: input = UIKeyCommand.f4
+            case 5: input = UIKeyCommand.f5
+            case 6: input = UIKeyCommand.f6
+            case 7: input = UIKeyCommand.f7
+            case 8: input = UIKeyCommand.f8
+            case 9: input = UIKeyCommand.f9
+            case 10: input = UIKeyCommand.f10
+            case 11: input = UIKeyCommand.f11
+            case 12: input = UIKeyCommand.f12
+            default: return nil
+            }
+        case .named(let n):
+            switch n {
+            case .enter: input = "\r"
+            case .esc: input = UIKeyCommand.inputEscape
+            case .tab: input = "\t"
+            case .space: input = " "
+            case .backspace: input = "\u{8}"
+            case .delete: input = UIKeyCommand.inputDelete
+            case .home: input = UIKeyCommand.inputHome
+            case .end: input = UIKeyCommand.inputEnd
+            case .pageup: input = UIKeyCommand.inputPageUp
+            case .pagedown: input = UIKeyCommand.inputPageDown
+            case .up: input = UIKeyCommand.inputUpArrow
+            case .down: input = UIKeyCommand.inputDownArrow
+            case .left: input = UIKeyCommand.inputLeftArrow
+            case .right: input = UIKeyCommand.inputRightArrow
+            case .insert: return nil
+            }
+        }
+        return (input, uiModifierFlags(chord.modifiers))
     }
 
     static func keyboardShortcut(_ chord: KoreKeyChord) -> KeyboardShortcut? {
@@ -261,7 +402,7 @@ enum KoreIOSKeyChord {
 }
 
 /// Runs Rex's `KoreWorkbench` action catalog and keymap on iOS / iPadOS for hardware keyboard
-/// shortcuts and the iPadOS menu bar, with per-scene window dispatch.
+/// shortcuts, the iPadOS Cmd-hold shortcut overlay, and the menu bar, with per-scene dispatch.
 @MainActor
 final class IOSWorkspaceActions: ObservableObject {
     static let shared = IOSWorkspaceActions()
@@ -277,11 +418,16 @@ final class IOSWorkspaceActions: ObservableObject {
         weak var shell: IOSSceneShellState?
     }
 
+    private enum ExecutionSource {
+        case router
+        case command
+    }
+
     private var shells: [WeakShell] = []
     private var router: KoreKeyRouter
     private var pendingTimer: Timer?
     private var routingScene: UIWindowScene?
-    private var lastRouterExecution: (canonical: KoreActionInvocation, uptime: TimeInterval)?
+    private var lastExecution: (canonical: KoreActionInvocation, source: ExecutionSource, uptime: TimeInterval)?
     private var creatingBlock = false
 
     static let sequenceTimeout: TimeInterval = 2
@@ -302,6 +448,10 @@ final class IOSWorkspaceActions: ObservableObject {
     func register(_ shell: IOSSceneShellState) {
         shells.removeAll { $0.shell == nil || $0.shell === shell }
         shells.append(WeakShell(shell: shell))
+    }
+
+    var anyConnectSheetPresented: Bool {
+        shells.compactMap(\.shell).contains { $0.showConnectSheet }
     }
 
     func shell(for scene: UIWindowScene? = nil) -> IOSSceneShellState? {
@@ -339,6 +489,101 @@ final class IOSWorkspaceActions: ObservableObject {
         return label.isEmpty ? nil : label
     }
 
+    /// Builds `UIKeyCommand` descriptors directly from the active `KoreKeymap` for the iPadOS
+    /// Cmd-hold shortcut discoverability overlay, with `wantsPriorityOverSystemBehavior = true`
+    /// and human-readable labels taken from the keymap / action catalog.
+    func discoverableKeyCommands(action selector: Selector, in scene: UIWindowScene?) -> [UIKeyCommand] {
+        struct ChordKey: Hashable {
+            let input: String
+            let modifiersRaw: Int
+        }
+
+        let previousScene = routingScene
+        routingScene = scene
+        defer { routingScene = previousScene }
+
+        var seenChords = Set<ChordKey>()
+        var commands: [UIKeyCommand] = []
+        let encoder = JSONEncoder()
+
+        for binding in keymap.bindings(mode: activeMode, startingWith: []) {
+            guard !binding.keys.isSequence,
+                  let chord = binding.keys.keys.first?.chord,
+                  chord.modifiers.contains(.cmd) else {
+                continue
+            }
+            // `client.settings` (Cmd+,) already carries a SwiftUI `.keyboardShortcut` in `IOSWorkspaceCommands`.
+            if catalog.canonical(binding.invocation).action == "client.settings" {
+                continue
+            }
+            guard canPerform(binding.invocation, in: scene),
+                  let mapped = KoreIOSKeyChord.uiKeyCommandInput(chord) else {
+                continue
+            }
+            let key = ChordKey(input: mapped.input, modifiersRaw: mapped.modifiers.rawValue)
+            guard seenChords.insert(key).inserted else { continue }
+
+            let label = discoverabilityTitle(for: binding)
+            var plist: [String: String] = ["action": binding.action]
+            if let args = binding.args, let data = try? encoder.encode(args),
+               let json = String(data: data, encoding: .utf8) {
+                plist["args"] = json
+            }
+            let cmd = UIKeyCommand(
+                title: label,
+                image: nil,
+                action: selector,
+                input: mapped.input,
+                modifierFlags: mapped.modifiers,
+                propertyList: plist
+            )
+            cmd.discoverabilityTitle = label
+            cmd.wantsPriorityOverSystemBehavior = true
+            commands.append(cmd)
+        }
+        return commands
+    }
+
+    func performKeyCommand(_ command: UIKeyCommand, in scene: UIWindowScene?) {
+        guard let plist = command.propertyList as? [String: String],
+              let action = plist["action"] else {
+            return
+        }
+        let args: IOSActionArgs?
+        if let json = plist["args"], let data = json.data(using: .utf8) {
+            args = try? JSONDecoder().decode(IOSActionArgs.self, from: data)
+        } else {
+            args = nil
+        }
+        perform(action, args, in: scene)
+    }
+
+    private func discoverabilityTitle(for binding: KoreResolvedBinding) -> String {
+        let canonical = catalog.canonical(binding.invocation)
+        if canonical.action == "client.tab.goto",
+           let index = canonical.args?["index"]?.numberValue.map(Int.init) {
+            return index == -1 ? "Go to Last Tab" : "Go to Tab \(index)"
+        }
+        if canonical.action == "pane.send_key", let desc = binding.description, !desc.isEmpty {
+            return sentenceCase(desc)
+        }
+        if let title = catalog[binding.action]?.title, !title.isEmpty {
+            return title
+        }
+        if let title = catalog[canonical.action]?.title, !title.isEmpty {
+            return title
+        }
+        if let desc = binding.description, !desc.isEmpty {
+            return sentenceCase(desc)
+        }
+        return binding.action
+    }
+
+    private func sentenceCase(_ text: String) -> String {
+        guard let first = text.first else { return text }
+        return String(first).uppercased() + text.dropFirst()
+    }
+
     /// Routes every hardware keyboard press through `KoreKeyRouter` (not only Cmd chords).
     /// Returns `true` when the keymap consumed the key so it is not forwarded to the PTY.
     func handleHardwareKey(_ key: UIKey, in scene: UIWindowScene? = nil, isRepeat: Bool = false) -> Bool {
@@ -362,25 +607,40 @@ final class IOSWorkspaceActions: ObservableObject {
             return true
         case .perform(let perform):
             let canonical = catalog.canonical(perform.invocation)
-            lastRouterExecution = (canonical, now)
+            // Guard against cross-source double-execution when UIKit fires a UIKeyCommand
+            // immediately before `pressesBegan` for the same chord. Same-source repeats are
+            // never suppressed.
+            if !isRepeat,
+               let last = lastExecution,
+               last.source == .command,
+               last.canonical == canonical,
+               now - last.uptime < 0.15 {
+                lastExecution = nil
+                return true
+            }
+            lastExecution = (canonical, .router, now)
             execute(perform.invocation, in: scene)
             return true
         }
     }
 
-    func perform(_ action: String, _ args: IOSActionArgs? = nil) {
+    func perform(_ action: String, _ args: IOSActionArgs? = nil, in scene: UIWindowScene? = nil) {
         let invocation = KoreActionInvocation(action: action, args: args)
         let canonical = catalog.canonical(invocation)
         let now = ProcessInfo.processInfo.systemUptime
-        // Guard against UIKit firing a menu shortcut immediately after `pressesBegan`
-        // already routed and executed the same chord.
-        if let last = lastRouterExecution, last.canonical == canonical, now - last.uptime < 0.15 {
-            lastRouterExecution = nil
+        // Guard against UIKit firing a menu / UIKeyCommand shortcut immediately after
+        // `pressesBegan` already routed and executed the same chord.
+        if let last = lastExecution,
+           last.source == .router,
+           last.canonical == canonical,
+           now - last.uptime < 0.15 {
+            lastExecution = nil
             return
         }
+        lastExecution = (canonical, .command, now)
         router.perform(invocation)
         syncRouterState()
-        execute(invocation, in: nil)
+        execute(invocation, in: scene)
     }
 
     private func schedulePendingTimeout() {
@@ -401,11 +661,11 @@ final class IOSWorkspaceActions: ObservableObject {
         if activeMode != router.activeMode { activeMode = router.activeMode }
     }
 
-    func canPerform(_ invocation: KoreActionInvocation) -> Bool {
+    func canPerform(_ invocation: KoreActionInvocation, in scene: UIWindowScene? = nil) -> Bool {
         let action = catalog.canonical(invocation).action
         let connected = model?.connected == true
-        let hasPane = connected && model?.selectedBlock != nil
-        let targetShell = shell()
+        let targetShell = shell(for: scene)
+        let hasPane = connected && selectedBlock(for: targetShell) != nil
         switch action {
         case "pane.split", "pane.close", "pane.zoom", "pane.focus", "pane.focus_next", "pane.focus_previous",
              "pane.move", "pane.send_key", "pane.select_all", "pane.copy", "pane.paste",
@@ -467,8 +727,8 @@ final class IOSWorkspaceActions: ObservableObject {
             break
         }
 
-        guard canPerform(invocation), let model else { return }
-        let selected = model.selectedBlock
+        guard canPerform(invocation, in: scene), let model else { return }
+        let selected = selectedBlock(for: targetShell)
 
         switch resolved.action {
         case "pane.split":
@@ -478,7 +738,7 @@ final class IOSWorkspaceActions: ObservableObject {
             Task {
                 await model.split(block: id, direction: direction)
                 if let created = model.selectedBlock {
-                    selectBlockAndSession(created, in: model, shell: targetShell)
+                    selectBlockInScene(created, in: model, shell: targetShell)
                 }
             }
         case "pane.close", "client.tab.close":
@@ -487,19 +747,19 @@ final class IOSWorkspaceActions: ObservableObject {
             if let id = selected { Task { await model.zoom(block: id) } }
         case "pane.focus":
             guard let dir = args?["direction"]?.stringValue.flatMap(KoreFocusDirection.init(rawValue:)),
-                  let window = focusWindow,
+                  let window = focusWindow(for: targetShell),
                   let target = KoreFocusNavigation.neighbor(dir, in: window, wrap: args?["wrap"]?.boolValue ?? true)
             else { return }
-            selectBlockAndSession(target, in: model, shell: targetShell)
+            selectBlockInScene(target, in: model, shell: targetShell)
         case "pane.focus_next", "pane.focus_previous":
-            guard let window = focusWindow else { return }
+            guard let window = focusWindow(for: targetShell) else { return }
             let next = resolved.action == "pane.focus_next"
                 ? KoreFocusNavigation.nextPane(in: window, wrap: true)
                 : KoreFocusNavigation.previousPane(in: window, wrap: true)
-            if let next { selectBlockAndSession(next, in: model, shell: targetShell) }
+            if let next { selectBlockInScene(next, in: model, shell: targetShell) }
         case "pane.move":
             guard let id = selected, let raw = args?["direction"]?.stringValue,
-                  let direction = KoreFocusDirection(rawValue: raw), let window = focusWindow,
+                  let direction = KoreFocusDirection(rawValue: raw), let window = focusWindow(for: targetShell),
                   let target = KoreFocusNavigation.neighbor(direction, in: window, wrap: false) else { return }
             Task { await model.moveBlock(id, beside: target, direction: raw) }
         case "pane.send_key":
@@ -523,7 +783,7 @@ final class IOSWorkspaceActions: ObservableObject {
                 defer { creatingBlock = false }
                 await model.createBlock()
                 if let created = model.selectedBlock {
-                    selectBlockAndSession(created, in: model, shell: targetShell)
+                    selectBlockInScene(created, in: model, shell: targetShell)
                 }
             }
         case "client.tab.next", "client.tab.previous":
@@ -531,14 +791,14 @@ final class IOSWorkspaceActions: ObservableObject {
             guard !order.isEmpty else { return }
             let index = selected.flatMap(order.firstIndex(of:)) ?? 0
             let step = resolved.action == "client.tab.next" ? 1 : order.count - 1
-            selectBlockAndSession(order[(index + step) % order.count], in: model, shell: targetShell)
+            selectBlockInScene(order[(index + step) % order.count], in: model, shell: targetShell)
         case "client.tab.goto":
             let order = model.tabOrder
             guard let index = args?["index"]?.numberValue.map({ Int($0) }), !order.isEmpty else { return }
             if index == -1 {
-                selectBlockAndSession(order[order.count - 1], in: model, shell: targetShell)
+                selectBlockInScene(order[order.count - 1], in: model, shell: targetShell)
             } else if (1...order.count).contains(index) {
-                selectBlockAndSession(order[index - 1], in: model, shell: targetShell)
+                selectBlockInScene(order[index - 1], in: model, shell: targetShell)
             }
         case "client.tab.unread":
             if let id = selected, let block = model.block(id) {
@@ -551,12 +811,13 @@ final class IOSWorkspaceActions: ObservableObject {
                 Task {
                     await model.restoreUndoClose(entry)
                     if let restored = model.selectedBlock {
-                        selectBlockAndSession(restored, in: model, shell: targetShell)
+                        selectBlockInScene(restored, in: model, shell: targetShell)
                     }
                 }
             }
         case "client.host.disconnect":
             IOSConnectionKeychain.clear()
+            IOSAppLifecycleCoordinator.shared.markUserDisconnected()
             model.disconnect()
         case "client.scroll.top":
             if let id = selected { model.scrollTerminal(blockID: id, lines: Int(Int32.max)) }
@@ -585,21 +846,28 @@ final class IOSWorkspaceActions: ObservableObject {
         }
     }
 
-    private func selectBlockAndSession(_ blockID: String, in model: WorkspaceModel, shell: IOSSceneShellState?) {
-        if let sid = model.block(blockID)?.sessionID, sid != model.selectedSession {
-            model.select(session: sid)
+    private func selectedBlock(for shell: IOSSceneShellState?) -> String? {
+        if let active = shell?.activeBlockID, model?.block(active) != nil {
+            return active
         }
-        model.select(block: blockID)
-        shell?.activeBlockID = blockID
-        if let block = model.block(blockID) {
-            IOSUnreadTracker.shared.markViewed(block: block)
-        }
-        IOSTerminalFocusCoordinator.shared.requestFocusOnActivePane(in: shell?.window)
+        return model?.selectedBlock ?? model?.blocks.first?.id
     }
 
-    private var focusWindow: KoreWindowView? {
+    private func selectBlockInScene(_ blockID: String, in model: WorkspaceModel, shell: IOSSceneShellState?) {
+        if let shell {
+            shell.select(block: blockID, in: model, focusTerminal: true)
+        } else {
+            model.select(block: blockID)
+            if let block = model.block(blockID) {
+                IOSUnreadTracker.shared.markViewed(block: block)
+            }
+            IOSTerminalFocusCoordinator.shared.requestFocusOnActivePane(in: nil)
+        }
+    }
+
+    private func focusWindow(for shell: IOSSceneShellState?) -> KoreWindowView? {
         guard var window = model?.objectModel?.view.windows.first else { return nil }
-        if let selected = model?.selectedBlock { window.focusedBlockID = selected }
+        if let selected = selectedBlock(for: shell) { window.focusedBlockID = selected }
         return window
     }
 
@@ -615,10 +883,9 @@ final class IOSWorkspaceActions: ObservableObject {
 
 /// Native iPadOS 26 menu bar commands driven by `KoreWorkbench` (spec §2.4 / S8).
 ///
-/// Chords owned by `KoreKeyRouter` do NOT register `.keyboardShortcut(...)` here, so UIKit
-/// never intercepts or double-fires them ahead of `TerminalInputUIView.pressesBegan` (Finding 7).
-/// Instead, the chord glyphs are displayed cleanly in the menu item title, while menu taps
-/// invoke `actions.perform(...)`.
+/// Router-owned chords are exposed to the iPadOS Cmd-hold overlay via `UIKeyCommand` on
+/// `TerminalInputUIView` (with `wantsPriorityOverSystemBehavior` and keymap labels) while
+/// menu items display chord glyphs and route through `actions.perform(...)`.
 struct IOSWorkspaceCommands: Commands {
     @ObservedObject var actions: IOSWorkspaceActions
     @ObservedObject var model: WorkspaceModel

@@ -4,35 +4,54 @@ import KoreDesign
 import KoreProtocol
 import KoreTerminalCore
 
-/// iPadOS split workspace matching rex-ios-ui-spec §2.4 / S6 & S8:
-/// - Collapsible `284pt` sidebar reusing `IOSSessionsListView(style: .ipadSidebar)`.
-/// - Multi-pane split detail driven directly by `KoreWindowLayout` (`Sources/KoreProtocol/LayoutGeometry.swift`).
-/// - Rounded `18pt` pane cards over `6pt` gutters, draggable split dividers, per-pane top-right `...` menu.
-/// - Floating top-left `KoreGlassContainer` header bar whose measured frame reserves top clearance
-///   on every intersecting pane so neighbouring panes are never covered.
+/// iPadOS workspace matching rex-ios-ui-spec §2.4 / S6 & S8, with portrait & narrow-column
+/// adaptation:
+/// - Collapsible `284pt` sidebar reusing `IOSSessionsListView(style: .ipadSidebar)`, hidden by
+///   default in portrait and toggleable at any time.
+/// - Multi-pane split detail driven by `KoreWindowLayout` when every pane fits at least 40
+///   columns at the current terminal font size.
+/// - When any pane in the split would fall below 40 columns, switches THAT window to the
+///   phone's one-pane horizontal pager and bottom Liquid Glass pane-switcher dock, reporting
+///   only the visible pane's real size so narrow layouts never shrink other clients' panes.
+/// - Per-window active pane selection (`shell.activeBlockID`) and per-scene sticky Ctrl.
 struct IPadWorkspaceView: View {
     @EnvironmentObject private var model: WorkspaceModel
     @ObservedObject var shell: IOSSceneShellState
+    @ObservedObject private var keyboardObserver = IOSKeyboardObserver.shared
     @ObservedObject private var unreadTracker = IOSUnreadTracker.shared
+    @ObservedObject private var lifecycle = IOSAppLifecycleCoordinator.shared
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.koreTerminalFont) private var terminalFont
 
     let onOpenSettings: () -> Void
     let onOpenConnect: () -> Void
 
     @Namespace private var headerNS
     @State private var headerSize = CGSize(width: 360, height: 36)
-    @State private var detailWidth: CGFloat = 700
+
+    static let minimumMultiPaneColumns = 40
+    private static let paneGutter: CGFloat = 6
 
     private var gutterColor: Color {
         colorScheme == .dark ? Color.black : Color(koreHex: 0xEBEBF0)
     }
 
     private var focusedBlockID: String? {
-        model.selectedBlock ?? model.blocks.first?.id
+        if let active = shell.activeBlockID, model.block(active) != nil {
+            return active
+        }
+        return model.selectedBlock ?? model.blocks.first?.id
     }
 
     private var focusedBlock: KoreBlock? {
         focusedBlockID.flatMap(model.block(_:))
+    }
+
+    private var viewedBlockSignature: String {
+        guard let block = focusedBlock else { return "" }
+        return "\(block.id)|\(block.updatedAt)|\(block.status)|\(block.agent?.activity ?? "")"
     }
 
     private var hasActiveTerminal: Bool {
@@ -49,23 +68,34 @@ struct IPadWorkspaceView: View {
         )
     }
 
+    private var estimatedCellWidth: CGFloat {
+        let measured = KoreTerminalFont(
+            name: terminalFont.name,
+            pointSize: terminalFont.size,
+            scale: max(1, displayScale)
+        ).metrics.pointSize.width
+        return measured > 0 ? measured : max(6, terminalFont.size * 0.6)
+    }
+
     var body: some View {
         HStack(spacing: 0) {
             if shell.sidebarVisible {
                 IOSSessionsListView(
                     style: .ipadSidebar,
+                    selectedBlockID: focusedBlockID,
                     onSelectBlock: { id in
                         selectPane(id)
                     },
                     onOpenSettings: onOpenSettings,
-                    onOpenConnect: onOpenConnect
+                    onOpenConnect: onOpenConnect,
+                    onSearchFocusChange: { shell.isSearchFocused = $0 }
                 )
                 .frame(width: 284)
                 .transition(.move(edge: .leading))
 
                 Rectangle()
                     .fill(gutterColor)
-                    .frame(width: 6)
+                    .frame(width: Self.paneGutter)
                     .ignoresSafeArea()
             }
 
@@ -73,115 +103,236 @@ struct IPadWorkspaceView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(gutterColor.ignoresSafeArea())
+        .onGeometryChange(for: CGSize.self) { proxy in
+            proxy.size
+        } action: { newSize in
+            shell.applyLayoutSize(newSize)
+        }
         .animation(.spring(response: 0.28, dampingFraction: 0.88), value: shell.sidebarVisible)
         .onAppear {
-            if let block = focusedBlock {
-                shell.activeBlockID = block.id
-                unreadTracker.markViewed(block: block)
-            }
+            shell.reconcileSelection(in: model)
+            markFocusedBlockViewedIfActive()
         }
-        .onChange(of: model.selectedBlock) { _, newID in
-            if let newID {
-                shell.activeBlockID = newID
-                if let block = model.block(newID) {
-                    unreadTracker.markViewed(block: block)
-                }
+        .onChange(of: viewedBlockSignature) { _, _ in
+            markFocusedBlockViewedIfActive()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                markFocusedBlockViewedIfActive()
             }
         }
     }
 
-    private func selectPane(_ id: String) {
-        if let sid = model.block(id)?.sessionID, sid != model.selectedSession {
-            model.select(session: sid)
-        }
-        model.select(block: id)
-        shell.activeBlockID = id
-        if let block = model.block(id) {
-            unreadTracker.markViewed(block: block)
-        }
-        IOSTerminalFocusCoordinator.shared.requestFocusOnActivePane(in: shell.window)
+    private func markFocusedBlockViewedIfActive() {
+        guard scenePhase == .active, let block = focusedBlock else { return }
+        unreadTracker.markViewed(block: block)
     }
 
-    // MARK: - Detail Multi-Pane Workspace
+    private func selectPane(_ id: String, focusTerminal: Bool = true) {
+        shell.select(block: id, in: model, focusTerminal: focusTerminal)
+    }
+
+    /// Returns true when laying out `window` in `detailSize` would squeeze any pane below
+    /// `minimumMultiPaneColumns` (~40 columns), triggering the one-pane pager + dock fallback.
+    private func shouldUseCompactPager(for window: KoreWindowView, in detailSize: CGSize) -> Bool {
+        guard detailSize.width > 0 else { return false }
+        let gutter = Self.paneGutter
+        let canvas = CGSize(width: detailSize.width + gutter, height: max(1, detailSize.height) + gutter)
+        let layout = KoreWindowLayout(window: window, size: canvas, dividerThickness: gutter + 10, scale: displayScale)
+        guard layout.blocks.count > 1, layout.zoomedBlockID == nil else {
+            return false
+        }
+        let cellWidth = estimatedCellWidth
+        let horizontalChrome = 20 + 2 * KoreMetalTerminalView.contentInset
+        for item in layout.blocks {
+            let cardWidth = max(0, item.frame.width - gutter)
+            let innerWidth = max(0, cardWidth - horizontalChrome)
+            let cols = Int(floor(innerWidth / cellWidth))
+            if cols < Self.minimumMultiPaneColumns {
+                return true
+            }
+        }
+        return false
+    }
+
+    // MARK: - Detail Workspace (Multi-Pane Split or Narrow-Column Pager)
 
     @ViewBuilder
     private var detailWorkspace: some View {
-        ZStack(alignment: .topLeading) {
-            if !model.connected {
-                disconnectedDetail
-            } else if let window = model.objectModel?.view.windows.first, !window.blockIDs.isEmpty {
-                IPadWindowLayoutView(
-                    window: window,
-                    gutterColor: gutterColor,
-                    headerOcclusionRect: headerOcclusionRect,
-                    onSelectPane: { selectPane($0) }
-                )
-            } else if let id = focusedBlockID {
-                IPadPaneCardView(
-                    id: id,
-                    headerClearance: headerOcclusionRect.maxY,
-                    menuTopInset: 10,
-                    onSelectPane: { selectPane($0) }
-                )
-            } else {
-                emptyDetail
-            }
+        GeometryReader { detailProxy in
+            let detailSize = detailProxy.size
+            let window = model.objectModel?.view.windows.first
+            let paneIDs = window?.blockIDs ?? model.blocks.map(\.id)
+            let usePager = model.connected
+                && window != nil
+                && !(window?.blockIDs.isEmpty ?? true)
+                && shouldUseCompactPager(for: window!, in: detailSize)
 
-            floatingDetailHeaderBar
-                .onGeometryChange(for: CGSize.self) { proxy in
-                    proxy.size
-                } action: { newSize in
-                    if newSize.width > 0 && newSize.height > 0 {
-                        headerSize = newSize
+            ZStack(alignment: .topLeading) {
+                if !model.connected {
+                    disconnectedDetail
+                } else if let window, !window.blockIDs.isEmpty {
+                    if usePager {
+                        iPadCompactPager(paneIDs: window.blockIDs, detailWidth: detailSize.width)
+                    } else {
+                        IPadWindowLayoutView(
+                            window: window,
+                            focusedBlockID: focusedBlockID,
+                            stickyModifiers: shell.stickyModifiers,
+                            gutterColor: gutterColor,
+                            headerOcclusionRect: headerOcclusionRect,
+                            minimumColsToReport: window.blockIDs.count > 1 && window.zoomedBlockID == nil
+                                ? Self.minimumMultiPaneColumns
+                                : 20,
+                            onSelectPane: { selectPane($0) }
+                        )
+                    }
+                } else if let id = focusedBlockID {
+                    IPadPaneCardView(
+                        id: id,
+                        isFocused: true,
+                        stickyModifiers: shell.stickyModifiers,
+                        reportsSize: true,
+                        minimumColsToReport: 20,
+                        headerClearance: headerOcclusionRect.maxY,
+                        menuTopInset: 10,
+                        onSelectPane: { selectPane($0) }
+                    )
+                } else {
+                    emptyDetail
+                }
+
+                floatingDetailHeaderBar(detailWidth: detailSize.width)
+                    .onGeometryChange(for: CGSize.self) { proxy in
+                        proxy.size
+                    } action: { newSize in
+                        if newSize.width > 0 && newSize.height > 0 {
+                            headerSize = newSize
+                        }
+                    }
+                    .padding(.top, 12)
+                    .padding(.leading, 12)
+
+                VStack(spacing: 6) {
+                    IOSConnectionStatusBanner()
+                }
+                .padding(.top, headerOcclusionRect.maxY + 4)
+                .padding(.horizontal, 16)
+                .frame(maxWidth: 460)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .koreSafeAreaBar(edge: .bottom) {
+                if shell.composerExpanded, let activeID = focusedBlockID, model.connected {
+                    IOSComposerBar(
+                        onSubmitPaste: { payload in
+                            shell.submitComposerPaste(payload, blockID: activeID, model: model)
+                        },
+                        onClose: {
+                            shell.isComposerFocused = false
+                            withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                                shell.composerExpanded = false
+                            }
+                            IOSTerminalFocusCoordinator.shared.restoreFocusToActivePane(in: shell.window)
+                        },
+                        onFocusChange: { shell.isComposerFocused = $0 }
+                    )
+                    .padding(.bottom, 6)
+                } else if usePager && !keyboardObserver.isVisible && !paneIDs.isEmpty,
+                          let activeID = focusedBlockID {
+                    if shell.showKeyRowBar {
+                        IOSKeyboardKeyRowBar(
+                            sticky: shell.stickyModifiers,
+                            composerExpanded: $shell.composerExpanded,
+                            onKey: { event in
+                                model.sendTerminalKey(blockID: activeID, event)
+                            },
+                            onDismiss: {
+                                withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                                    shell.showKeyRowBar = false
+                                }
+                            }
+                        )
+                    } else {
+                        IOSPaneSwitcherDock(
+                            paneIDs: paneIDs,
+                            activeBlockID: activeID,
+                            isBusy: model.busy,
+                            onSelectPane: { id in
+                                selectPane(id)
+                            },
+                            onAddPane: {
+                                Task { await splitFocusedPane(direction: "right") }
+                            },
+                            onShowKeyRow: {
+                                withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                                    shell.showKeyRowBar = true
+                                }
+                            }
+                        )
+                        .padding(.bottom, 10)
                     }
                 }
-                .padding(.top, 12)
-                .padding(.leading, 12)
+            }
+        }
+        .padding(Self.paneGutter)
+    }
 
-            VStack(spacing: 6) {
-                IOSConnectionStatusBanner()
+    private func iPadCompactPager(paneIDs: [String], detailWidth: CGFloat) -> some View {
+        let active = (focusedBlockID.flatMap { paneIDs.contains($0) ? $0 : nil }) ?? paneIDs.first ?? ""
+        let topRightOverlaps = (detailWidth - 44) < headerOcclusionRect.maxX
+        let menuTopInset: CGFloat = topRightOverlaps ? max(10, headerOcclusionRect.maxY + 2) : 10
+        let binding = Binding<String>(
+            get: { active },
+            set: { newID in
+                if shell.activeBlockID != newID {
+                    selectPane(newID)
+                }
             }
-            .padding(.top, headerOcclusionRect.maxY + 4)
-            .padding(.horizontal, 16)
-            .frame(maxWidth: 460)
-            .frame(maxWidth: .infinity, alignment: .trailing)
-        }
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.width
-        } action: { newWidth in
-            if newWidth > 0 { detailWidth = newWidth }
-        }
-        .padding(6)
-        .koreSafeAreaBar(edge: .bottom) {
-            if shell.composerExpanded, let activeID = focusedBlockID, model.connected {
-                IOSComposerBar(
-                    onSubmitPaste: { payload in
-                        shell.submitComposerPaste(payload, blockID: activeID, model: model)
-                    },
-                    onClose: {
-                        withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
-                            shell.composerExpanded = false
-                        }
-                        IOSTerminalFocusCoordinator.shared.restoreFocusToActivePane(in: shell.window)
-                    }
+        )
+        return TabView(selection: binding) {
+            ForEach(paneIDs, id: \.self) { id in
+                let isVisible = (id == active)
+                IPadPaneCardView(
+                    id: id,
+                    isFocused: isVisible,
+                    stickyModifiers: shell.stickyModifiers,
+                    reportsSize: isVisible,
+                    minimumColsToReport: 20,
+                    headerClearance: headerOcclusionRect.maxY,
+                    menuTopInset: menuTopInset,
+                    onSelectPane: { selectPane($0) }
                 )
-                .padding(.bottom, 6)
+                .tag(id)
             }
+        }
+        .tabViewStyle(.page(indexDisplayMode: .never))
+    }
+
+    private func splitFocusedPane(direction: String) async {
+        guard let activeID = focusedBlockID else { return }
+        await model.split(block: activeID, direction: direction)
+        if let created = model.selectedBlock {
+            selectPane(created)
         }
     }
 
     // MARK: - Floating Detail Header Bar + Liquid Glass Title Pill (Spec §1.3 & §2.4 / S6, S8)
 
-    private var floatingDetailHeaderBar: some View {
+    private func floatingDetailHeaderBar(detailWidth: CGFloat) -> some View {
         let id = focusedBlockID ?? ""
         let block = focusedBlock
         let title = IOSBlockPresentation.displayTitle(block, fallback: model.connected ? "Terminal" : "Kore")
         let cwd = IOSBlockPresentation.abbreviatedCwd(block)
         let kind = IOSProgramKind(block: block)
         let state = IOSActivityState(block: block, pane: model.terminalPanes[id])
-        let hasUnread = unreadTracker.hasUnreadAttention(block: block, pane: model.terminalPanes[id])
+        let hasUnread = unreadTracker.hasUnreadAttention(
+            block: block,
+            pane: model.terminalPanes[id],
+            isCurrentlyViewed: scenePhase == .active
+        )
         let paneCount = model.objectModel?.view.windows.first?.blockIDs.count ?? max(1, model.blocks.count)
-        let sessionSubtitle = (block?.sessionID ?? model.selectedSession)
+        let sessionSubtitle = (block?.sessionID ?? shell.selectedSessionID ?? model.selectedSession)
             .map(IOSBlockPresentation.sessionDisplayName)
             ?? IOSBlockPresentation.hostDisplayName(model.host)
         let usesDarkChrome = hasActiveTerminal || colorScheme == .dark
@@ -255,12 +406,12 @@ struct IPadWorkspaceView: View {
                 if let activeID = focusedBlockID {
                     Menu {
                         Button {
-                            Task { await model.split(block: activeID, direction: "right") }
+                            Task { await splitFocusedPane(direction: "right") }
                         } label: {
                             Label("Split Right", systemImage: "rectangle.split.2x1")
                         }
                         Button {
-                            Task { await model.split(block: activeID, direction: "down") }
+                            Task { await splitFocusedPane(direction: "down") }
                         } label: {
                             Label("Split Down", systemImage: "rectangle.split.1x2")
                         }
@@ -274,7 +425,12 @@ struct IPadWorkspaceView: View {
                             )
                         }
                         Button {
-                            Task { await model.createBlock() }
+                            Task {
+                                await model.createBlock()
+                                if let created = model.selectedBlock {
+                                    selectPane(created)
+                                }
+                            }
                         } label: {
                             Label("New Tab", systemImage: "plus.square")
                         }
@@ -327,18 +483,33 @@ struct IPadWorkspaceView: View {
         .environment(\.colorScheme, usesDarkChrome ? .dark : colorScheme)
     }
 
+    private var canRetrySavedHost: Bool {
+        !model.connected && (!model.address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || IOSConnectionKeychain.load() != nil)
+    }
+
     private var disconnectedDetail: some View {
         VStack(spacing: 16) {
             Image(systemName: "server.rack")
                 .font(.system(size: 42, weight: .light))
                 .foregroundStyle(.secondary)
-            Text("Connect to a Remote Host")
+            Text(lifecycle.isRetryingLaunchConnect ? "Reconnecting to Remote Host…" : "Connect to a Remote Host")
                 .font(.title3.weight(.semibold))
-            Text("Your desktop split layout appears here as soon as you connect.")
+            Text(model.error ?? "Your desktop split layout appears here as soon as you connect.")
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
-            Button("Connect to Remote Host") { onOpenConnect() }
-                .koreGlassButton(tint: Color(koreHex: KorePalette.ctaFill), prominent: true)
+                .foregroundStyle(model.error != nil ? Color.orange : Color.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
+            HStack(spacing: 12) {
+                if canRetrySavedHost {
+                    Button(model.busy ? "Connecting…" : "Retry") {
+                        lifecycle.retryNow()
+                    }
+                    .koreGlassButton()
+                    .disabled(model.busy)
+                }
+                Button("Connect to Remote Host") { onOpenConnect() }
+                    .koreGlassButton(tint: Color(koreHex: KorePalette.ctaFill), prominent: true)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(
@@ -371,8 +542,11 @@ struct IPadWindowLayoutView: View {
     @Environment(\.displayScale) private var displayScale
 
     let window: KoreWindowView
+    let focusedBlockID: String?
+    let stickyModifiers: IOSStickyModifierState
     let gutterColor: Color
     let headerOcclusionRect: CGRect
+    let minimumColsToReport: Int
     let onSelectPane: (String) -> Void
 
     @State private var drag: (splitID: String, ratio: Double)?
@@ -410,6 +584,10 @@ struct IPadWindowLayoutView: View {
 
                     IPadPaneCardView(
                         id: item.blockID,
+                        isFocused: focusedBlockID == item.blockID,
+                        stickyModifiers: stickyModifiers,
+                        reportsSize: true,
+                        minimumColsToReport: minimumColsToReport,
                         headerClearance: headerClearance,
                         menuTopInset: menuTopInset,
                         onSelectPane: onSelectPane
@@ -454,15 +632,18 @@ struct IPadWindowLayoutView: View {
     }
 }
 
-/// Rounded terminal card for iPad multi-pane split view (spec §2.4 / S6 & S8).
+/// Rounded terminal card for iPad multi-pane split and compact pager views (spec §2.4 / S6 & S8).
 private struct IPadPaneCardView: View {
     @EnvironmentObject private var model: WorkspaceModel
     let id: String
+    let isFocused: Bool
+    let stickyModifiers: IOSStickyModifierState
+    let reportsSize: Bool
+    let minimumColsToReport: Int
     let headerClearance: CGFloat
     let menuTopInset: CGFloat
     let onSelectPane: (String) -> Void
 
-    private var isFocused: Bool { model.selectedBlock == id }
     private var block: KoreBlock? { model.block(id) }
 
     var body: some View {
@@ -472,19 +653,14 @@ private struct IPadPaneCardView: View {
                     Color.clear.frame(height: headerClearance)
                 }
 
-                Group {
-                    if KoreTerminalStreamController.usesEngine {
-                        TerminalMetalPaneView(id: id)
-                    } else {
-                        TerminalViewportView(
-                            pane: model.terminalPane(for: id),
-                            isActive: isFocused,
-                            onInput: { bytes in model.sendTerminalInput(blockID: id, bytes: bytes) },
-                            onResize: { cols, rows in model.reportTerminalSize(blockID: id, cols: cols, rows: rows) },
-                            onLoadScrollback: { model.loadScrollback(blockID: id) }
-                        )
-                    }
-                }
+                IOSTerminalPaneView(
+                    id: id,
+                    isActive: isFocused,
+                    stickyModifiers: stickyModifiers,
+                    reportsSize: reportsSize,
+                    minimumColsToReport: minimumColsToReport,
+                    onActivate: { onSelectPane(id) }
+                )
                 .padding(.horizontal, 10)
                 .padding(.bottom, 8)
                 .padding(.top, headerClearance > 0 ? 4 : 10)

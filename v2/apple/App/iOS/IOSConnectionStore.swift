@@ -2,7 +2,11 @@
 import Foundation
 import Security
 import SwiftUI
+import UIKit
+import Combine
+import OSLog
 import KoreDesign
+import KoreProtocol
 import KoreTerminalCore
 
 /// Persists the remote server URL and bearer token exclusively in the iOS Keychain
@@ -13,14 +17,36 @@ enum IOSConnectionKeychain {
         let token: String
     }
 
+    enum SaveError: LocalizedError, Equatable {
+        case emptyURL
+        case encodingFailed
+        case keychain(OSStatus)
+
+        var errorDescription: String? {
+            switch self {
+            case .emptyURL:
+                return "Server address is empty."
+            case .encodingFailed:
+                return "Unable to encode connection credentials."
+            case .keychain(let status):
+                return "Connected, but couldn't save credentials to Keychain (OSStatus \(status))."
+            }
+        }
+    }
+
     private static let service = "com.kore.client.ios.connection"
     private static let account = "default-host"
+    private static let logger = Logger(subsystem: "com.kore.client.ios", category: "keychain")
 
-    static func save(url: String, token: String) {
+    /// Saves or updates the credentials in the iOS Keychain without wiping existing entries
+    /// if the write fails. Throws `SaveError` on failure so callers can display a visible error.
+    static func save(url: String, token: String) throws {
         let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedURL.isEmpty,
-              let data = try? JSONEncoder().encode(Credentials(url: trimmedURL, token: token)) else {
-            return
+        guard !trimmedURL.isEmpty else {
+            throw SaveError.emptyURL
+        }
+        guard let data = try? JSONEncoder().encode(Credentials(url: trimmedURL, token: token)) else {
+            throw SaveError.encodingFailed
         }
 
         let query: [String: Any] = [
@@ -28,12 +54,28 @@ enum IOSConnectionKeychain {
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
-        SecItemDelete(query as CFDictionary)
+        let updates: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+
+        let updateStatus = SecItemUpdate(query as CFDictionary, updates as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return
+        }
+        if updateStatus != errSecItemNotFound {
+            logger.error("Keychain update failed with OSStatus \(updateStatus)")
+            throw SaveError.keychain(updateStatus)
+        }
 
         var attributes = query
         attributes[kSecValueData as String] = data
         attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        SecItemAdd(attributes as CFDictionary, nil)
+        let addStatus = SecItemAdd(attributes as CFDictionary, nil)
+        guard addStatus == errSecSuccess else {
+            logger.error("Keychain add failed with OSStatus \(addStatus)")
+            throw SaveError.keychain(addStatus)
+        }
     }
 
     static func load() -> Credentials? {
@@ -59,6 +101,160 @@ enum IOSConnectionKeychain {
             kSecAttrAccount as String: account,
         ]
         SecItemDelete(query as CFDictionary)
+    }
+}
+
+/// Process-wide lifecycle coordinator so foreground recovery and launch auto-connect with
+/// exponential backoff run once per app (never once per scene) and never reset a healthy stream.
+@MainActor
+final class IOSAppLifecycleCoordinator: ObservableObject {
+    static let shared = IOSAppLifecycleCoordinator()
+
+    @Published private(set) var isRetryingLaunchConnect = false
+
+    private weak var model: WorkspaceModel?
+    private var didBecomeActiveCancellable: AnyCancellable?
+    private var launchConnectTask: Task<Void, Never>?
+    private var launchConnectStarted = false
+    private var userDisconnected = false
+
+    private static let retryDelays: [TimeInterval] = [1, 2, 4, 8, 15, 30]
+
+    private init() {
+        didBecomeActiveCancellable = NotificationCenter.default
+            .publisher(for: UIApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in
+                self?.handleDidBecomeActive()
+            }
+    }
+
+    func install(model: WorkspaceModel) {
+        self.model = model
+    }
+
+    /// Starts the initial Keychain auto-connect once per app launch. If it fails, retries
+    /// with exponential backoff until connected, manually disconnected, or exhausted (and
+    /// resumes again on foreground return).
+    func startLaunchConnectIfNeeded(model: WorkspaceModel) {
+        install(model: model)
+        guard !launchConnectStarted else { return }
+        launchConnectStarted = true
+
+        // Let launch-argument auto-connect win when provided (e.g. E2E / simulator harness).
+        if KoreAutoConnect.parse(arguments: ProcessInfo.processInfo.arguments) != nil {
+            return
+        }
+        guard !userDisconnected, !model.connected, IOSConnectionKeychain.load() != nil else {
+            return
+        }
+        startBackoffConnectLoop(immediate: true)
+    }
+
+    func markUserDisconnected() {
+        userDisconnected = true
+        cancelLaunchRetry()
+    }
+
+    func markUserConnecting() {
+        userDisconnected = false
+        cancelLaunchRetry()
+    }
+
+    func cancelLaunchRetry() {
+        launchConnectTask?.cancel()
+        launchConnectTask = nil
+        isRetryingLaunchConnect = false
+    }
+
+    /// Immediately retries connecting using the current address/token or saved Keychain credentials.
+    func retryNow() {
+        guard let model, !model.connected, !model.busy else { return }
+        userDisconnected = false
+        if model.address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let saved = IOSConnectionKeychain.load() {
+            model.address = saved.url
+            model.token = saved.token
+        }
+        guard !model.address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        startBackoffConnectLoop(immediate: true)
+    }
+
+    /// Runs once per app when returning to the foreground:
+    /// - When connected: reconnect and refresh ONLY if the terminal stream is `.failed` or `.reconnecting`.
+    ///   Never resets a healthy (`.open` or `.connecting`) stream.
+    /// - When disconnected: if credentials exist and the user didn't disconnect, retry connecting.
+    private func handleDidBecomeActive() {
+        guard let model else { return }
+
+        if model.connected {
+            switch model.terminalState {
+            case .failed, .reconnecting:
+                model.reconnectTerminal()
+                Task { await model.refresh() }
+            case .open, .connecting, .idle:
+                break
+            }
+            return
+        }
+
+        guard !userDisconnected,
+              !model.busy,
+              !IOSWorkspaceActions.shared.anyConnectSheetPresented,
+              KoreAutoConnect.parse(arguments: ProcessInfo.processInfo.arguments) == nil,
+              IOSConnectionKeychain.load() != nil else {
+            return
+        }
+        startBackoffConnectLoop(immediate: true)
+    }
+
+    private func startBackoffConnectLoop(immediate: Bool) {
+        launchConnectTask?.cancel()
+        launchConnectTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if !Task.isCancelled {
+                    self.isRetryingLaunchConnect = false
+                    self.launchConnectTask = nil
+                }
+            }
+
+            let maxAttempts = Self.retryDelays.count + 1
+            for attempt in 0..<maxAttempts {
+                guard !Task.isCancelled, !self.userDisconnected, let model = self.model else { return }
+                if model.connected { return }
+
+                if attempt > 0 || !immediate {
+                    let delay = Self.retryDelays[min(max(attempt - (immediate ? 1 : 0), 0), Self.retryDelays.count - 1)]
+                    self.isRetryingLaunchConnect = true
+                    do {
+                        try await Task.sleep(for: .seconds(delay))
+                    } catch {
+                        return
+                    }
+                }
+
+                guard !Task.isCancelled, !self.userDisconnected, let model = self.model else { return }
+                if model.connected { return }
+                if IOSWorkspaceActions.shared.anyConnectSheetPresented {
+                    // Don't overwrite fields while the user is editing in the Connect sheet.
+                    return
+                }
+                if model.busy {
+                    continue
+                }
+                if let saved = IOSConnectionKeychain.load() {
+                    model.address = saved.url
+                    model.token = saved.token
+                } else if model.address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return
+                }
+
+                await model.connect()
+                if model.connected {
+                    return
+                }
+            }
+        }
     }
 }
 
