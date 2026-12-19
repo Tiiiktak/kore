@@ -3323,7 +3323,14 @@ pub struct ControlWelcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limits {
     pub max_message_bytes: u32,
+    /// Kore-only. Rex's welcome has only `max_message_bytes` (study); a
+    /// reader that gets no value assumes [`EVENT_BACKLOG_MAX_BYTES`].
+    #[serde(default = "default_event_backlog_bytes")]
     pub event_backlog_bytes: u32,
+}
+
+fn default_event_backlog_bytes() -> u32 {
+    EVENT_BACKLOG_MAX_BYTES as u32
 }
 
 impl Default for Limits {
@@ -3345,10 +3352,59 @@ pub struct WelcomeClient {
     /// Rex client always does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replayed: Option<bool>,
-    /// Kore-only, set when `replayed`: the `seq` of the first event that
-    /// wasn't sent before the drop.
+    /// Kore-only, set when `replayed`: `hello.last_seq + 1`, the `seq` of
+    /// the first replayed event. The server re-sends every ringed event
+    /// above `last_seq`, including ones it had already written to the old
+    /// connection, which may never have arrived.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_seq: Option<u64>,
+}
+
+/// The reconnect tokens the server accepts for one client during its grace
+/// period. Every welcome rotates the token, but a connection can drop after
+/// the server used the old token and before the client read the welcome
+/// with the new one. So the token the client presented stays valid, beside
+/// the new one, until the client proves it has the new one: by sending any
+/// frame on the connection that got the welcome ([`Self::confirm`]), or by
+/// presenting the new token. At most one predecessor is ever kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconnectTokens {
+    current: String,
+    previous: Option<String>,
+}
+
+impl ReconnectTokens {
+    /// The token of a new client's first welcome.
+    pub fn new(first: impl Into<String>) -> Self {
+        Self { current: first.into(), previous: None }
+    }
+
+    /// The token the latest welcome carried.
+    pub fn current(&self) -> &str {
+        &self.current
+    }
+
+    /// Whether a `hello.reconnect_token` resumes this client. Compared in
+    /// constant time.
+    pub fn accepts(&self, token: &str) -> bool {
+        use subtle::ConstantTimeEq;
+        let eq = |a: &str| bool::from(a.as_bytes().ct_eq(token.as_bytes()));
+        eq(&self.current) | self.previous.as_deref().is_some_and(eq)
+    }
+
+    /// A welcome carrying `new` answers a hello that presented `used`, a
+    /// token [`Self::accepts`] took. `used` is the one token the client is
+    /// known to hold, so it stays valid until [`Self::confirm`].
+    pub fn rotate(&mut self, used: &str, new: impl Into<String>) {
+        self.previous = Some(used.to_string());
+        self.current = new.into();
+    }
+
+    /// The client sent a frame on the connection that got the latest
+    /// welcome, so it holds [`Self::current`]: the predecessor stops working.
+    pub fn confirm(&mut self) {
+        self.previous = None;
+    }
 }
 
 /// What a `hello` gets (section "Resume").
@@ -5076,6 +5132,43 @@ mod tests {
         assert_eq!(decide_resume(true, Some(60), Some(ring)), ResumeDecision::Resumed { replayed: false });
         assert_eq!(decide_resume(true, None, Some(ring)), ResumeDecision::Resumed { replayed: false }, "a Rex client");
         assert_eq!(decide_resume(false, Some(41), Some(ring)), ResumeDecision::NewClient);
+
+        // Events produced while the client was lost are ringed too: the
+        // ring that held 30..=45 when the link died now holds 30..=59, and a
+        // client that applied up to 41 gets 42..=59, including 42..=45 that
+        // were written to the dead socket.
+        let grown = EventRing { first_seq: Some(30), next_seq: 60 };
+        assert_eq!(decide_resume(true, Some(41), Some(grown)), ResumeDecision::Resumed { replayed: true });
+        // The ring overflowed during the gap: it was discarded, but seq kept
+        // advancing, so a client that missed anything is told to bootstrap.
+        let overflowed = EventRing { first_seq: None, next_seq: 9_000 };
+        assert_eq!(decide_resume(true, Some(41), Some(overflowed)), ResumeDecision::Resumed { replayed: false });
+    }
+
+    #[test]
+    fn a_lost_welcome_keeps_the_presented_token_valid() {
+        let mut t = ReconnectTokens::new("t0");
+        assert!(t.accepts("t0") && !t.accepts("t1"));
+        // Reconnect with t0; the welcome with t1 is lost on a flaky link.
+        t.rotate("t0", "t1");
+        assert!(t.accepts("t0"), "the client still holds only t0");
+        assert!(t.accepts("t1"));
+        // It reconnects with t0 again and this welcome (t2) arrives.
+        t.rotate("t0", "t2");
+        assert!(!t.accepts("t1"), "t1 was never confirmed and is superseded");
+        assert!(t.accepts("t0") && t.accepts("t2"));
+        // Its first frame on that connection proves it holds t2.
+        t.confirm();
+        assert!(!t.accepts("t0"), "an already used token now gets a new client");
+        assert_eq!(t.current(), "t2");
+        assert!(t.accepts("t2"));
+        assert!(!t.accepts("t2x") && !t.accepts(""));
+    }
+
+    #[test]
+    fn rex_welcome_limits_parse_without_event_backlog_bytes() {
+        let l: Limits = serde_json::from_str(r#"{"max_message_bytes":1048576}"#).unwrap();
+        assert_eq!(l, Limits::default());
     }
 
     #[test]
