@@ -159,6 +159,10 @@ public final class KoreVTEngine: KoreVTEngineInterface {
         }
         if !snapshot.scrollbackANSI.isEmpty {
             feed(snapshot.scrollbackANSI)
+            // Drop the history's last SGR before the line feeds: with a
+            // background set, each scrolled-in row would be painted with it
+            // (background color erase).
+            feed("\u{1B}[0m")
             // One line feed per screen row pushes every history line above
             // the screen; the erase below would otherwise drop the ones still
             // on it. kore-vt's restore_snapshot does the same.
@@ -167,7 +171,9 @@ public final class KoreVTEngine: KoreVTEngineInterface {
         if snapshot.modeBits & KoreTerminalMode.altScreen != 0 {
             feed("\u{1B}[?1049h")
         }
-        if !snapshot.viewportANSI.isEmpty {
+        // Erase with a default pen even when the viewport is empty (e.g.
+        // right after `clear`), so nothing from the history replay remains.
+        if !snapshot.scrollbackANSI.isEmpty || !snapshot.viewportANSI.isEmpty {
             feed("\u{1B}[0m\u{1B}[H\u{1B}[2J")
             feed(snapshot.viewportANSI)
         }

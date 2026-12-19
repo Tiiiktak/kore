@@ -494,6 +494,33 @@ final class KoreVTEngineTests: XCTestCase {
         XCTAssertEqual(engine.historyRows(0..<6).map(rowText), (0..<6).map { "old \($0)" })
     }
 
+    func testSeedDoesNotLeakHistoryPenIntoEmptyViewport() throws {
+        // The last history line leaves a blue background pen set and the
+        // viewport is empty (the user just ran `clear`). Neither the line
+        // feeds that push history off the screen nor later output may pick
+        // up that background.
+        let snap = try snapshot([
+            "size": ["cols": 10, "rows": 3],
+            "cursor": ["x": 0, "y": 0, "visible": true, "style": 0],
+            "scrollback_lines": 2,
+            "scrollback_ansi": "plain\r\n\(esc)[44mblue",
+            "viewport_ansi": "",
+        ])
+        let engine = KoreVTEngine(snapshot: snap)
+        XCTAssertEqual(engine.scrollbackRowCount, 2)
+        var grid = engine.snapshotGrid()
+        for row in 0..<grid.rows {
+            for col in 0..<grid.cols {
+                XCTAssertNil(grid[row, col].style.background, "cell \(row),\(col)")
+            }
+        }
+
+        engine.feed("x")
+        grid = engine.snapshotGrid()
+        XCTAssertEqual(rowText(grid, 0), "x")
+        XCTAssertEqual(grid[0, 0].style, KoreANSIStyle())
+    }
+
     func testSeedRestoresKittyKeyboard() throws {
         for screen in [0, KoreTerminalMode.altScreen] {
             let bits = screen | KoreTerminalMode.cursorVisible | KoreTerminalMode.kittyKeyboard
