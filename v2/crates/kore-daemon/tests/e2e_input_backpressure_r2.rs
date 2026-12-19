@@ -264,11 +264,168 @@ async fn rv2_byte_budget_rejection_then_smaller_item_accepted() {
     drop(s.tx);
     let _ = tokio::time::timeout(Duration::from_secs(3), s.task).await;
     let _ = std::fs::remove_dir_all(&root);
-    let rejected_4 = errs.iter().any(|(q, e)| *q == 4 && e.contains("budget"));
-    let seq5_not_rejected = !errs.iter().any(|(q, _)| *q == 5);
+    let rejected_4 = errs.iter().any(|(q, e)| *q == 4 && e == "in_flight");
+    let rejected_5 = errs.iter().any(|(q, e)| *q == 5 && e == "in_flight");
     assert!(
-        !(rejected_4 && seq5_not_rejected),
-        "seq 4 rejected for budget while later seq 5 was accepted: hole in input stream ({errs:?})"
+        rejected_4 && rejected_5,
+        "seq 4 (byte budget) and smaller seq 5 must both answer retryable in_flight while backpressured ({errs:?})"
+    );
+}
+
+/// N1 regression: once queue/block drains, transient `in_flight` backpressure MUST
+/// clear automatically without waiting for a specific seq to be resent (even with
+/// `client_seq == 0` traffic).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rv3_backpressure_clears_automatically_after_drain_without_resubmit() {
+    let root = tmp_root("n1clear");
+    let st = make_state("host-rv3-n1", root.join("run")).await;
+    let sizes: [usize; 3] = [4 << 20, 4 << 20, (7 << 20) / 2];
+    let accepted: usize = sizes.iter().sum();
+    let (bid, out) = reader_block(&st, &root, "n1", 1.5, accepted + 16).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let mut s = open_session(&st, "cli-n1").await;
+    sub(&s, &bid);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    for (i, sz) in sizes.iter().enumerate() {
+        send(&s, (i + 1) as u64, &tagged(i + 1, *sz));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    send(&s, 4, &tagged(4, 1 << 20));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    send(&s, 5, &tagged(5, CHUNK));
+    let mut ok = HashSet::new();
+    let mut errs = Vec::new();
+    drain_acks(&mut s, 400, &mut ok, &mut errs).await;
+    assert!(
+        errs.iter().any(|(q, e)| *q == 4 && e == "in_flight"),
+        "setup: expected seq 4 in_flight, got {errs:?}"
+    );
+    assert!(
+        errs.iter().any(|(q, e)| *q == 5 && e == "in_flight"),
+        "setup: expected seq 5 in_flight, got {errs:?}"
+    );
+
+    // Wait for seqs 1..3 to drain completely without ever resending 4 or 5.
+    let dl = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < dl {
+        let len = std::fs::metadata(&out).map(|m| m.len() as usize).unwrap_or(0);
+        if len >= accepted {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    // Send unsequenced traffic + new seq 6 (client dropped 4 & 5).
+    send(&s, 0, b"0000000|");
+    send(&s, 6, &tagged(6, 8));
+    let mut got_6 = false;
+    let dl2 = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl2 && !got_6 {
+        if let Ok(Some(v)) = tokio::time::timeout(Duration::from_millis(300), s.ctl.recv()).await {
+            if v["t"] == "term_input_ack" && v["client_seq"].as_u64() == Some(6) && v["ok"] == true {
+                got_6 = true;
+            }
+        }
+    }
+    let _ = st.pty.kill_block(&bid);
+    drop(s.tx);
+    let _ = tokio::time::timeout(Duration::from_secs(3), s.task).await;
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(got_6, "new seq 6 was not accepted immediately after queue drained");
+}
+
+/// N2 regression: a late frame from old connection A after B subscribed and sent
+/// seqs 41..50 MUST NEVER steal B's ACKs onto A's closing outbox.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rv3_stale_connection_frame_never_steals_acks() {
+    let root = tmp_root("n2steal");
+    let st = make_state("host-rv3-n2", root.join("run")).await;
+    let (bid, out) = reader_block(&st, &root, "n2", 2.5, 50 * CHUNK).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let mut a = open_session(&st, "cli-steal").await;
+    sub(&a, &bid);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    for q in 1..=40u64 {
+        send(&a, q, &tagged(q as usize, CHUNK));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut a_ok = HashSet::new();
+    let mut a_errs = Vec::new();
+    drain_acks(&mut a, 200, &mut a_ok, &mut a_errs).await;
+
+    let mut b = open_session(&st, "cli-steal").await;
+    sub(&b, &bid);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    for q in 1..=40u64 {
+        if !a_ok.contains(&q) {
+            send(&b, q, &tagged(q as usize, CHUNK));
+        }
+    }
+    for q in 41..=50u64 {
+        send(&b, q, &tagged(q as usize, CHUNK));
+    }
+    let mut b_ok = HashSet::new();
+    let mut b_errs = Vec::new();
+    drain_acks(&mut b, 250, &mut b_ok, &mut b_errs).await;
+
+    // Late stale frame on A right before A disconnects.
+    send(&a, 3, &tagged(3, CHUNK));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    drop(a.tx);
+    let _ = tokio::time::timeout(Duration::from_secs(5), a.task).await;
+
+    let _ = wait_done(&out, 30).await;
+    let dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < dl && !(41..=50u64).all(|q| b_ok.contains(&q)) {
+        drain_acks(&mut b, 250, &mut b_ok, &mut b_errs).await;
+    }
+    let missing_b: Vec<u64> = (41..=50).filter(|q| !b_ok.contains(q)).collect();
+    let _ = st.pty.kill_block(&bid);
+    drop(b.tx);
+    let _ = tokio::time::timeout(Duration::from_secs(3), b.task).await;
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(
+        missing_b.is_empty(),
+        "stale frame on old connection stole ACKs for B's seqs: {missing_b:?}"
+    );
+}
+
+/// N4 regression: shared per-block byte budget (32 MiB) bounds total queued
+/// memory across many distinct disconnected `client_id`s on one stalled block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rv3_per_block_byte_budget_bounds_disconnected_clients() {
+    let root = tmp_root("n4mem");
+    let st = make_state("host-rv3-n4", root.join("run")).await;
+    let (bid, _out) = reader_block(&st, &root, "n4", 600.0, 240 << 20).await;
+    let mut accepted_bytes = 0usize;
+    let mut saw_in_flight = false;
+    for c in 0..16usize {
+        let mut s = open_session(&st, &format!("cli-mem-{c}")).await;
+        sub(&s, &bid);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        for q in 1..=8u64 {
+            send(&s, q, &vec![b'x'; 1 << 20]);
+        }
+        let mut ok = HashSet::new();
+        let mut errs = Vec::new();
+        drain_acks(&mut s, 250, &mut ok, &mut errs).await;
+        if errs.iter().any(|(_, e)| e == "in_flight") {
+            saw_in_flight = true;
+        }
+        let rejected: HashSet<u64> = errs.iter().map(|(q, _)| *q).collect();
+        accepted_bytes += (1..=8u64).filter(|q| !rejected.contains(q)).count() << 20;
+        drop(s.tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), s.task).await;
+    }
+    let _ = st.pty.kill_block(&bid);
+    st.layout_remove_leaf(&bid);
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(saw_in_flight, "expected shared per-block byte budget to answer in_flight");
+    assert!(
+        accepted_bytes <= 48 << 20,
+        "shared per-block budget failed to bound queued input across disconnected clients: {} MiB",
+        accepted_bytes >> 20
     );
 }
 

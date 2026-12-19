@@ -511,9 +511,10 @@ async fn api_input_block(
     if body["enter"].as_bool().unwrap_or(false) {
         bytes.push(b'\r');
     }
-    // Timeout wraps ONLY cancel-safe `enqueue_input` (F4): once enqueue returns Ok,
-    // the bytes are guaranteed to be written to the shim, so we never return 504 for
-    // bytes that still reach the PTY later.
+    // Timeout wraps ONLY cancel-safe `enqueue_input` (F4): HTTP 200 means the bytes
+    // were accepted into the block's bounded input queue and will be written in order
+    // unless the block exits/is killed; HTTP 504 means nothing was queued and retrying
+    // will not duplicate input.
     match tokio::time::timeout(
         std::time::Duration::from_secs(30),
         st.pty.enqueue_input(&bid, Bytes::from(bytes)),
