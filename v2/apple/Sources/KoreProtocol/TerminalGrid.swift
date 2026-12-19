@@ -53,8 +53,18 @@ public struct KoreTerminalGrid: Equatable, Sendable {
     public var isAlternateScreen: Bool
     public var title: String
     public var cwd: String
-    /// Rows changed since the previous grid handed to the renderer; `nil`
-    /// means everything may have changed.
+    /// Sequence number of this snapshot. A producer that tracks dirty rows
+    /// bumps it by exactly one per emitted grid; `0` means "not tracked".
+    public var generation: UInt64
+    /// Rows changed relative to the grid with `generation - 1`; `nil` means
+    /// everything may have changed.
+    ///
+    /// This is only a hint. Hosts such as SwiftUI coalesce updates, so a
+    /// consumer may never see the intermediate grid that `dirtyRows` was
+    /// computed against. Consumers must trust `dirtyRows` only when the grid
+    /// they last processed has `generation == self.generation - 1` (and
+    /// `generation != 0`); otherwise they diff rows against the grid they
+    /// last processed. `KoreMetalRenderer.update(grid:)` follows this rule.
     public var dirtyRows: IndexSet?
 
     public init(cols: Int, rows: Int,
@@ -70,6 +80,7 @@ public struct KoreTerminalGrid: Equatable, Sendable {
         self.isAlternateScreen = false
         self.title = ""
         self.cwd = ""
+        self.generation = 0
         self.dirtyRows = nil
     }
 

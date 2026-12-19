@@ -603,6 +603,62 @@ final class MetalRendererTests: XCTestCase {
         #endif
     }
 
+    func testDirtyRowsAreTrustedOnlyForTheNextGeneration() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        let renderer = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2)
+        var grid = KoreSampleGrid.make(cols: 20, rows: 10)
+        grid.generation = 1
+        renderer.update(grid: grid)
+
+        // Consecutive generation: the hint is used as is, even rows that
+        // did not actually change.
+        grid.generation = 2
+        grid[5, 0] = KoreCell(text: "#")
+        grid.dirtyRows = IndexSet([5, 6])
+        renderer.update(grid: grid)
+        XCTAssertEqual(renderer.lastRebuiltRows, IndexSet([5, 6]))
+
+        // Skipped generation: the hint is ignored and rows are diffed.
+        grid.generation = 4
+        grid[2, 0] = KoreCell(text: "$")
+        grid.dirtyRows = IndexSet([8])
+        renderer.update(grid: grid)
+        XCTAssertEqual(renderer.lastRebuiltRows, IndexSet([2]))
+
+        // Untracked grids (generation 0) are always diffed.
+        grid.generation = 0
+        grid[3, 0] = KoreCell(text: "%")
+        grid.dirtyRows = IndexSet()
+        renderer.update(grid: grid)
+        XCTAssertEqual(renderer.lastRebuiltRows, IndexSet([3]))
+    }
+
+    /// SwiftUI may coalesce grid updates: A (dirty [3]) is never handed to the
+    /// renderer, only B (dirty [7] relative to A). Row 3 must still be drawn.
+    func testCoalescedUpdateStillRebuildsRowsFromSkippedGrid() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        var base = KoreSampleGrid.make(cols: 20, rows: 10)
+        base.generation = 1
+        var a = base
+        a.generation = 2
+        a[3, 0] = KoreCell(text: "@", style: KoreANSIStyle(background: KoreANSIColor(red: 1, green: 0, blue: 0)))
+        a.dirtyRows = IndexSet([3])
+        var b = a
+        b.generation = 3
+        b[7, 0] = KoreCell(text: "&")
+        b.dirtyRows = IndexSet([7])
+
+        let renderer = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2)
+        renderer.update(grid: base)
+        renderer.update(grid: b)
+        XCTAssertEqual(renderer.lastRebuiltRows, IndexSet([3, 7]))
+
+        let fresh = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2)
+        fresh.update(grid: b)
+        let target = try OffscreenTarget(renderer: renderer, cols: 20, rows: 10)
+        XCTAssertEqual(try target.render(renderer), try target.render(fresh), "row 3 matches a full render of B")
+    }
+
     func testRendersSampleGridOffscreen() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
         let renderer = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2)
