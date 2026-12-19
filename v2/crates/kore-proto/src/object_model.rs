@@ -634,10 +634,53 @@ pub struct BlockSpec {
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<Value>,
-    /// Kore-only: the federated host to run the block on, by host label,
-    /// `host_id`, or node address. Left out runs it on the session's own host.
+    /// Kore-only: the federated node to run the block on, by `node_id`,
+    /// host-list label, node address, v2.0 host name, or a `host_id` exactly
+    /// one node has, tried in that order ([`resolve_block_host`]). Left out
+    /// runs it on the session's home.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+}
+
+/// A node `BlockSpec.host` can name: the home itself and every host-list
+/// peer whose `node_id` is known.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostCandidate {
+    pub node_id: NodeId,
+    /// Its host-list label, if it has an entry.
+    pub label: Option<String>,
+    /// Its host-list `endpoints`, as written there.
+    pub endpoints: Vec<String>,
+    pub host_id: Option<HostId>,
+    /// Its v2.0 host name (`--host-id`, the hostname), accepted as an alias
+    /// of its `node_id` ("Migration", step 6).
+    pub legacy_alias: Option<String>,
+}
+
+/// Resolves `BlockSpec.host` and `NewBlockRequest.host`. The steps are
+/// tried in order, stopping at the first that matches anything: `node_id`,
+/// label ignoring case, an exact endpoint, the v2.0 alias, `host_id`. A step
+/// that matches several nodes fails with `bad_request` (ambiguous; a
+/// `host_id` shared by an NFS cluster is the usual case), and no match
+/// fails with `not_found`.
+pub fn resolve_block_host(query: &str, nodes: &[HostCandidate]) -> Result<NodeId, RpcError> {
+    type Step = fn(&HostCandidate, &str) -> bool;
+    let steps: [(&str, Step); 5] = [
+        ("node_id", |n, q| n.node_id.0 == q),
+        ("label", |n, q| n.label.as_deref().is_some_and(|l| l.to_lowercase() == q.to_lowercase())),
+        ("endpoint", |n, q| n.endpoints.iter().any(|e| e == q)),
+        ("v2.0 host name", |n, q| n.legacy_alias.as_deref() == Some(q)),
+        ("host_id", |n, q| n.host_id.as_ref().is_some_and(|h| h.0 == q)),
+    ];
+    for (what, matches) in steps {
+        let found: Vec<&HostCandidate> = nodes.iter().filter(|n| matches(n, query)).collect();
+        match found.as_slice() {
+            [] => continue,
+            [one] => return Ok(one.node_id.clone()),
+            _ => return Err(RpcError::new(ErrorCode::BadRequest, format!("host {query:?} matches {} nodes by {what}", found.len()))),
+        }
+    }
+    Err(RpcError::new(ErrorCode::NotFound, format!("no node is named {query:?}")))
 }
 
 /// A split of two layout nodes.
@@ -5855,6 +5898,33 @@ mod tests {
         assert_eq!(ErrorCode::Conflict.http_status(), 409);
         let unknown: ErrorCode = serde_json::from_str(r#""quota_exceeded""#).unwrap();
         assert_eq!(unknown, ErrorCode::Internal);
+    }
+
+    #[test]
+    fn block_host_resolves_in_a_fixed_order() {
+        let node = |id: &str, label: &str, ep: &str, host: &str, alias: &str| HostCandidate {
+            node_id: id.into(),
+            label: Some(label.into()),
+            endpoints: vec![ep.into()],
+            host_id: Some(host.into()),
+            legacy_alias: Some(alias.into()),
+        };
+        // gpu1 and gpu2 share an NFS home, so one host_id. A label equal to
+        // another node's address loses to nothing earlier: label wins.
+        let nodes = [
+            node("n-1", "gpu1", "10.0.0.1:7297", "h-nfs", "gpu1.old"),
+            node("n-2", "gpu2", "10.0.0.2:7297", "h-nfs", "gpu2.old"),
+            node("n-3", "10.0.0.1:7297", "10.0.0.3:7297", "h-3", "box3"),
+        ];
+        let ok = |q: &str| resolve_block_host(q, &nodes).map(|n| n.0);
+        assert_eq!(ok("n-2").unwrap(), "n-2", "node_id first");
+        assert_eq!(ok("GPU1").unwrap(), "n-1", "label, ignoring case");
+        assert_eq!(ok("10.0.0.1:7297").unwrap(), "n-3", "a label beats another node's address");
+        assert_eq!(ok("10.0.0.2:7297").unwrap(), "n-2", "endpoint");
+        assert_eq!(ok("gpu2.old").unwrap(), "n-2", "v2.0 alias");
+        assert_eq!(ok("h-3").unwrap(), "n-3", "a host_id one node has");
+        assert_eq!(resolve_block_host("h-nfs", &nodes).unwrap_err().code, ErrorCode::BadRequest, "shared host_id");
+        assert_eq!(resolve_block_host("nowhere", &nodes).unwrap_err().code, ErrorCode::NotFound);
     }
 
     #[test]

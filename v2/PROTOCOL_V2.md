@@ -618,7 +618,7 @@ Session lifecycle and attachment
 
 | Method | Surface | Request -> Response | Errors (exit) | Source |
 |---|---|---|---|---|
-| `session.create` | REST | `{label?, initial_windows?: [{layout, window_label?}], idempotency_key?}` -> `{session_id, initial_windows?: [{window_id, block_ids, revision}]}` | `bad_request` (2) malformed layout; `not_found` (3) flavor; `conflict` (1) session limit | rex-api/session.create.txt |
+| `session.create` | REST | `{label?, initial_windows?: [{layout, window_label?}], idempotency_key?}` -> `{session_id, initial_windows?: [{window_id, block_ids, revision}]}` | `bad_request` (2) malformed layout or ambiguous `host`; `not_found` (3) flavor or `host`; `conflict` (1) session limit; `host_unreachable` (4) remote `host` | rex-api/session.create.txt |
 | `session.destroy` | REST | `{session_id, undoable?}` -> `{}` | `session_not_found` (3); `conflict` (1) not attached | rex-api/session.destroy.txt |
 | `session.list` | REST | `{}` -> `{sessions: [{session_id, label}]}` | none | rex-api/session.list.txt |
 | `session.move` | REST | `{session_id, before_session_id?}` -> `{}` | `bad_request` (2) before itself; `session_not_found` (3); `conflict` (1) | rex-api/session.move.txt |
@@ -648,7 +648,7 @@ Splits, blocks, and panes
 
 | Method | Surface | Request -> Response | Errors (exit) | Source |
 |---|---|---|---|---|
-| `session.new_split` O | REST | `{session_id, direction, side, layout, anchor_id?, window_id?, ratio?, focus?, idempotency_key?}` -> `{anchor_id, block_ids, split_ids, revision}` | `bad_request` (2) both anchors, ratio, layout; `not_found` (3) anchor or flavor; `conflict` (1) no windows or limits | rex-api/session.new_split.txt |
+| `session.new_split` O | REST | `{session_id, direction, side, layout, anchor_id?, window_id?, ratio?, focus?, idempotency_key?}` -> `{anchor_id, block_ids, split_ids, revision}` | `bad_request` (2) both anchors, ratio, layout; `not_found` (3) anchor or flavor; `conflict` (1) no windows or limits; `host_unreachable` (4) remote `host` | rex-api/session.new_split.txt |
 | `session.new_block` | REST | `{session_id, flavor, label?, options?, idempotency_key?, host?}` -> `{block_id, revision}` | `bad_request` (2); `not_found` (3) flavor; `conflict` (1) limit; `host_unreachable` (4) | rex-api/session.new_block.txt |
 | `session.describe_block` | REST | `{session_id, block_id}` -> `{block: BlockListing, api?: {methods, events}}` | `not_found` (3) | rex-api/session.describe_block.txt |
 | `session.detach_block` O | REST | `{session_id, block_id}` -> `{revision}` | `not_found` (3) | rex-api/session.detach_block.txt |
@@ -673,7 +673,7 @@ Floating layers
 
 | Method | Surface | Request -> Response | Errors (exit) | Source |
 |---|---|---|---|---|
-| `session.new_layer` O | REST | `{session_id, bounds, layout, window_id?, focus?, idempotency_key?}` -> `{layer_id, block_ids, revision}` | `bad_request` (2) bounds or layout; `not_found` (3); `conflict` (1) | rex-api/session.new_layer.txt |
+| `session.new_layer` O | REST | `{session_id, bounds, layout, window_id?, focus?, idempotency_key?}` -> `{layer_id, block_ids, revision}` | `bad_request` (2) bounds or layout; `not_found` (3); `conflict` (1); `host_unreachable` (4) remote `host` | rex-api/session.new_layer.txt |
 | `session.float_block` O | REST | `{session_id, block_id, bounds}` -> `{layer_id, revision}` | `bad_request` (2) already floating or bounds; `not_found` (3) | rex-api/session.float_block.txt |
 | `session.close_layer` O | REST | `{session_id, layer_id}` -> `{revision}` | `bad_request` (2) tiled layer; `not_found` (3) | rex-api/session.close_layer.txt |
 | `session.raise_layer` O, `session.lower_layer` O | REST | `{session_id, layer_id, relative_layer_id?}` -> `{revision}` | `bad_request` (2) tiled, same, other window; `not_found` (3) | rex-api/session.raise_layer.txt, rex-api/session.lower_layer.txt |
@@ -777,7 +777,7 @@ Methods and errors
 Multi-node federation. Rex has one server per machine; clients connect to each host separately, and a session's blocks all run on its server, while `host_id` only tells a client whether a block sees the same files (rex-api/session.view.txt, rex-api/hosts.list.txt). Kore keeps its hub federation:
 - Two IDs. `host_id` keeps Rex's meaning: a UUID kept in `$XDG_CONFIG_HOME/kore/host_id` (default `~/.config/kore/host_id`), created once with an exclusive create and read once at boot. Nodes that share a home directory, such as an NFS or GPFS cluster, therefore report the same `host_id`, exactly when they see the same files. `node_id` is Kore's routing key: a UUIDv7 in the daemon's local `<state_dir>/node_id`, unique per daemon (`NodeId`). `welcome`, `server.status`, and `hosts.list` entries carry both; `node_id` is Kore-only.
 - A session lives on exactly one daemon, its home. The home owns the session's structure, revision, events, focus, ownership, and undo. Other daemons never hold a copy.
-- A block may run on another node. `BlockSpec.host` and `NewBlockRequest.host` pick the node by host-list label, `node_id`, or node address; a `host_id` is accepted only when exactly one node has it. The home asks that node to start the PTY over the authenticated peer link and records the block with the node's `node_id` and `host_id`.
+- A block may run on another node. `BlockSpec.host` and `NewBlockRequest.host` pick the node (`resolve_block_host`), trying these in order and stopping at the first that matches anything: `node_id`, host-list label ignoring case, an exact host-list endpoint, the node's v2.0 host name (Migration, step 6), and a `host_id`. A step that matches several nodes fails with `bad_request` (so a `host_id` is accepted only when exactly one node has it), and no match fails with `not_found`. A label that equals another node's address therefore names the labeled node. The home asks that node to start the PTY over the authenticated peer link and records the block with the node's `node_id` and `host_id`.
 - Block IDs are UUIDv7 minted by the home, globally unique, so no node prefix is needed. The home keeps `block_id -> node_id -> peer endpoint`. `block.method`, `block.event`, `data.connect` streams, and `kore.terminal.*` are routed by that table through the existing `RemoteBridge`. Clients never send `node_ip` in v2.1; the `node_ip` routing of section 1 is removed for object-model calls.
 - When a node goes down: its blocks stay in the view with `reachable: false`, every session showing one gets a new revision and `session_view_changed`, `host_reachability_changed` goes out to `attach_all` connections, and calls routed to the blocks fail with `host_unreachable`. Closing such a block removes it from the view at once, and the node hangs up the PTY when it comes back (boot reconciliation, step 5). Coming back raises the revisions again.
 - The host list (`hosts.*`) is the federation peer list: each peer is a `HostEntry` with `endpoints` in dial order. `hosts_changed` replaces today's `roster` push for peer changes. The list keeps Rex's semantics exactly:
