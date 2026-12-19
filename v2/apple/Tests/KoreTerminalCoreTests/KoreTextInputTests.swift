@@ -1,0 +1,289 @@
+import XCTest
+import KoreProtocol
+@testable import KoreTerminalCore
+#if os(macOS)
+import AppKit
+#endif
+
+/// Composition rules for the text input views. Real input methods need a
+/// person at the keyboard, so these drive the composer with the call
+/// sequences AppKit and UIKit make for pinyin, kana, dead keys and plain
+/// typing, and check what reaches the PTY.
+final class KoreTextInputComposerTests: XCTestCase {
+    private var outputs: [KoreTextInputComposer.Output] = []
+    private var composer: KoreTextInputComposer!
+    private let encoder = KoreKeyEncoder()
+
+    override func setUp() {
+        outputs = []
+        composer = KoreTextInputComposer { [unowned self] in self.outputs.append($0) }
+    }
+
+    /// The bytes the PTY would get, through the real key encoder.
+    private var bytes: String {
+        var data = Data()
+        for output in outputs {
+            switch output {
+            case .key(let key): data.append(encoder.encode(key))
+            case .text(let text): data.append(Data(text.utf8))
+            case .preedit: break
+            }
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private var preedits: [String] {
+        outputs.compactMap { if case let .preedit(text, _) = $0 { return text } else { return nil } }
+    }
+
+    /// One key-down as `TerminalInputNSView.keyDown` handles it: the IME
+    /// callbacks run between `beginKey` and `endKey`.
+    private func key(_ key: KorePhysicalKey, _ text: String, mods: KoreKeyModifiers = [],
+                     ime: () -> Void = {}) {
+        composer.beginKey()
+        ime()
+        composer.endKey(KoreKeyEvent(key: key, modifiers: mods, text: text))
+    }
+
+    func testPlainTypingSendsEachKeyThroughTheEncoder() {
+        key(.l, "l") { composer.insertText("l") }
+        key(.s, "s") { composer.insertText("s") }
+        key(.enter, "\r")
+        XCTAssertEqual(bytes, "ls\r")
+        XCTAssertTrue(preedits.isEmpty)
+    }
+
+    func testPinyinCompositionSendsOnlyTheCommittedText() {
+        key(.n, "n") { composer.setMarkedText("n", selectedRange: NSRange(location: 1, length: 0)) }
+        key(.i, "i") { composer.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0)) }
+        XCTAssertEqual(bytes, "", "nothing reaches the PTY while composing")
+        XCTAssertEqual(composer.markedText, "ni")
+        XCTAssertEqual(composer.markedRange, NSRange(location: 0, length: 2))
+        // Space picks the first candidate.
+        key(.space, " ") { composer.insertText("你") }
+        XCTAssertEqual(bytes, "你")
+        XCTAssertFalse(composer.hasMarkedText)
+        XCTAssertEqual(preedits, ["n", "ni", ""])
+        XCTAssertEqual(outputs.last, .key(KoreKeyEvent(key: .space, text: "你", unshiftedCodepoint: 0x20)))
+    }
+
+    func testBackspaceAndEscapeInsideACompositionAreNotSent() {
+        key(.k, "k") { composer.setMarkedText("k", selectedRange: NSRange(location: 1, length: 0)) }
+        key(.backspace, "") { composer.setMarkedText("", selectedRange: NSRange(location: 0, length: 0)) }
+        XCTAssertEqual(bytes, "", "Backspace ended the composition; it must not delete text before it")
+        key(.a, "a") { composer.setMarkedText("あ", selectedRange: NSRange(location: 1, length: 0)) }
+        key(.escape, "") { composer.unmarkText(commit: false) }
+        XCTAssertEqual(bytes, "")
+        // Now outside any composition Backspace is a key again.
+        key(.backspace, "")
+        XCTAssertEqual(bytes, "\u{7F}")
+    }
+
+    func testEnterCommitsKanaWithoutSendingReturn() {
+        key(.k, "k") { composer.setMarkedText("k", selectedRange: NSRange(location: 1, length: 0)) }
+        key(.a, "a") { composer.setMarkedText("か", selectedRange: NSRange(location: 1, length: 0)) }
+        key(.enter, "\r") { composer.insertText("か") }
+        XCTAssertEqual(bytes, "か")
+    }
+
+    func testDeadKeyComposesOneCharacter() {
+        // Option-e on a US layout marks "´", then e commits "é".
+        key(.e, "´", mods: .option) { composer.setMarkedText("´", selectedRange: NSRange(location: 1, length: 0)) }
+        XCTAssertEqual(bytes, "")
+        key(.e, "e") { composer.insertText("é") }
+        XCTAssertEqual(bytes, "é")
+        XCTAssertEqual(preedits, ["´", ""])
+    }
+
+    func testOptionComposedCharacterIsSentAsTyped() {
+        composer.beginKey()
+        composer.insertText("å")
+        composer.endKey(KoreKeyEvent(key: .a, modifiers: .option, consumedModifiers: .option, text: "å"))
+        XCTAssertEqual(bytes, "å")
+    }
+
+    func testTextCommittedOutsideAKeyIsSentAsTextNotAPaste() {
+        composer.setMarkedText("zhongwen", selectedRange: NSRange(location: 8, length: 0))
+        composer.insertText("中文")
+        XCTAssertEqual(outputs.last, .text("中文"))
+        XCTAssertEqual(bytes, "中文")
+        XCTAssertFalse(bytes.contains("\u{1B}[200~"))
+    }
+
+    func testUIKitUnmarkCommitsTheMarkedText() {
+        composer.setMarkedText("拼音", selectedRange: NSRange(location: 2, length: 0))
+        composer.unmarkText(commit: true)
+        XCTAssertEqual(bytes, "拼音")
+        XCTAssertEqual(preedits, ["拼音", ""])
+        composer.setMarkedText("x", selectedRange: NSRange(location: 1, length: 0))
+        composer.discardMarkedText()
+        XCTAssertEqual(bytes, "拼音")
+    }
+
+    func testCaretIsReportedInCharacters() {
+        composer.setMarkedText("中文ab", selectedRange: NSRange(location: 1, length: 0))
+        XCTAssertEqual(outputs.last, .preedit("中文ab", caret: 1))
+        composer.setMarkedText("👍🏽x", selectedRange: NSRange(location: 4, length: 0))
+        XCTAssertEqual(outputs.last, .preedit("👍🏽x", caret: 1))
+        composer.setMarkedText("ab", selectedRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertEqual(outputs.last, .preedit("ab", caret: 2))
+        XCTAssertEqual(KoreTextInputComposer.characterOffset(utf16: 3, in: "👍🏽x"), 0, "inside a grapheme")
+    }
+
+    func testKittyKeysCarryCommittedText() {
+        let kitty = KoreKeyEncoder(options: KoreKeyEncoderOptions(kittyFlags: .disambiguate))
+        var sent = Data()
+        let composer = KoreTextInputComposer {
+            if case let .key(key) = $0 { sent.append(kitty.encode(key)) }
+        }
+        composer.beginKey()
+        composer.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0))
+        composer.endKey(KoreKeyEvent(key: .i, text: "i"))
+        XCTAssertTrue(sent.isEmpty)
+        composer.beginKey()
+        composer.insertText("你")
+        composer.endKey(KoreKeyEvent(key: .space, text: " "))
+        XCTAssertEqual(String(decoding: sent, as: UTF8.self), "你")
+    }
+}
+
+#if os(macOS)
+final class KoreMacKeyInputTests: XCTestCase {
+    private func event(_ type: NSEvent.EventType = .keyDown, keyCode: UInt16, characters: String,
+                       ignoring: String? = nil, flags: NSEvent.ModifierFlags = [], repeating: Bool = false) -> NSEvent {
+        NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0,
+                         context: nil, characters: characters, charactersIgnoringModifiers: ignoring ?? characters,
+                         isARepeat: repeating, keyCode: keyCode)!
+    }
+
+    func testModifiersAndSides() {
+        XCTAssertEqual(KoreMacKeyInput.modifiers([.shift, .control]), [.shift, .control])
+        let rightOption = NSEvent.ModifierFlags(rawValue: NSEvent.ModifierFlags.option.rawValue | 0x40)
+        XCTAssertEqual(KoreMacKeyInput.modifiers(rightOption), [.option, .rightOption])
+        let leftOption = NSEvent.ModifierFlags(rawValue: NSEvent.ModifierFlags.option.rawValue | 0x20)
+        XCTAssertEqual(KoreMacKeyInput.modifiers(leftOption), [.option])
+        XCTAssertEqual(KoreMacKeyInput.modifiers(.capsLock), [.capsLock])
+    }
+
+    func testKeyEventsUsePhysicalKeysAndDropFunctionCharacters() {
+        let up = KoreMacKeyInput.keyEvent(event(keyCode: 0x7E, characters: "\u{F700}", flags: [.shift, .numericPad, .function]))
+        XCTAssertEqual(up.key, .arrowUp)
+        XCTAssertEqual(up.text, "")
+        XCTAssertEqual(up.modifiers, .shift)
+        XCTAssertEqual(KoreKeyEncoder().encode(up), Data("\u{1B}[1;2A".utf8), "consumed Shift still reaches a function key")
+
+        let a = KoreMacKeyInput.keyEvent(event(keyCode: 0x00, characters: "a"))
+        XCTAssertEqual(a.key, .a)
+        XCTAssertEqual(a.text, "a")
+        XCTAssertEqual(a.action, .press)
+        XCTAssertEqual(KoreMacKeyInput.keyEvent(event(keyCode: 0x00, characters: "a", repeating: true)).action, .repeat)
+        XCTAssertEqual(KoreMacKeyInput.keyEvent(event(.keyUp, keyCode: 0x00, characters: "a")).action, .release)
+
+        let ctrlC = KoreMacKeyInput.keyEvent(event(keyCode: 0x08, characters: "\u{03}", ignoring: "c", flags: .control))
+        XCTAssertEqual(ctrlC.key, .c)
+        XCTAssertFalse(ctrlC.text.unicodeScalars.contains { $0.value < 0x20 })
+        XCTAssertFalse(ctrlC.consumedModifiers.contains(.control))
+        XCTAssertEqual(KoreKeyEncoder().encode(ctrlC), Data([0x03]))
+    }
+
+    func testOptionAsAltTranslationRemovesOption() {
+        let optionA = event(keyCode: 0x00, characters: "å", ignoring: "a", flags: .option)
+        XCTAssertTrue(KoreMacKeyInput.translationEvent(optionA, optionAsAlt: .none) === optionA)
+        let translated = KoreMacKeyInput.translationEvent(optionA, optionAsAlt: .both)
+        XCTAssertFalse(translated.modifierFlags.contains(.option))
+        XCTAssertEqual(translated.keyCode, 0x00)
+        let key = KoreMacKeyInput.keyEvent(optionA, translation: translated, text: "a")
+        XCTAssertEqual(key.modifiers, .option)
+        XCTAssertFalse(key.consumedModifiers.contains(.option))
+        XCTAssertEqual(KoreKeyEncoder(optionAsAlt: .both).encode(key), Data("\u{1B}a".utf8))
+
+        // Option composing: Option is consumed and the layout's text is sent.
+        let composed = KoreMacKeyInput.keyEvent(optionA, translation: optionA, text: "å")
+        XCTAssertTrue(composed.consumedModifiers.contains(.option))
+        XCTAssertEqual(KoreKeyEncoder().encode(composed), Data("å".utf8))
+    }
+
+    func testModifierKeyPressAndRelease() {
+        func flags(_ device: UInt, _ flag: NSEvent.ModifierFlags) -> NSEvent.ModifierFlags {
+            NSEvent.ModifierFlags(rawValue: flag.rawValue | device)
+        }
+        func changed(_ keyCode: UInt16, _ flags: NSEvent.ModifierFlags) -> KoreKeyEvent? {
+            let event = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: flags,
+                                         timestamp: 0, windowNumber: 0, context: nil, characters: "",
+                                         charactersIgnoringModifiers: "", isARepeat: false, keyCode: keyCode)!
+            return KoreMacKeyInput.modifierKeyEvent(event)
+        }
+        XCTAssertEqual(changed(0x38, flags(0x02, .shift))?.action, .press)
+        XCTAssertEqual(changed(0x38, flags(0x02, .shift))?.key, .shiftLeft)
+        XCTAssertEqual(changed(0x38, [])?.action, .release)
+        // Right Shift released while left Shift is still held.
+        XCTAssertEqual(changed(0x3C, flags(0x02, .shift))?.action, .release)
+        XCTAssertEqual(changed(0x3D, flags(0x40, .option))?.key, .altRight)
+        XCTAssertEqual(changed(0x3D, flags(0x40, .option))?.modifiers, [.option, .rightOption])
+        XCTAssertNil(changed(0x00, []), "not a modifier key")
+        let report = KoreKeyEncoder(options: KoreKeyEncoderOptions(kittyFlags: [.disambiguate, .reportAll]))
+        XCTAssertEqual(report.encode(KoreKeyEvent(key: .shiftLeft, modifiers: .shift)), Data("\u{1B}[57441;2u".utf8))
+        XCTAssertTrue(KoreKeyEncoder().encode(KoreKeyEvent(key: .shiftLeft, modifiers: .shift)).isEmpty)
+    }
+}
+#endif
+
+/// iOS hardware keys: which presses the terminal encodes itself.
+final class KoreHardwareKeyRoutingTests: XCTestCase {
+    private func route(_ key: KorePhysicalKey, _ characters: String, ignoring: String? = nil,
+                       mods: KoreKeyModifiers = [], composing: Bool = false, language: String? = "en-US",
+                       optionAsAlt: KoreOptionAsAlt = .none) -> KoreHardwareKeyRouting.Route {
+        KoreHardwareKeyRouting.route(key: key, modifiers: mods, characters: characters,
+                                     charactersIgnoringModifiers: ignoring ?? characters, composing: composing,
+                                     inputLanguage: language, optionAsAlt: optionAsAlt)
+    }
+
+    private func bytes(_ route: KoreHardwareKeyRouting.Route, _ encoder: KoreKeyEncoder = KoreKeyEncoder()) -> String? {
+        guard case let .encode(event) = route else { return nil }
+        return String(decoding: encoder.encode(event), as: UTF8.self)
+    }
+
+    func testSpecialKeysAreEncoded() {
+        XCTAssertEqual(bytes(route(.arrowUp, "UIKeyInputUpArrow")), "\u{1B}[A")
+        XCTAssertEqual(bytes(route(.arrowUp, "UIKeyInputUpArrow", mods: .shift)), "\u{1B}[1;2A")
+        XCTAssertEqual(bytes(route(.escape, "UIKeyInputEscape")), "\u{1B}")
+        XCTAssertEqual(bytes(route(.enter, "\r")), "\r")
+        XCTAssertEqual(bytes(route(.tab, "\t")), "\t")
+        XCTAssertEqual(bytes(route(.backspace, "\u{08}")), "\u{7F}")
+        XCTAssertEqual(bytes(route(.f5, "UIKeyInputF5", mods: .control)), "\u{1B}[15;5~")
+        // Even with a Chinese keyboard selected.
+        XCTAssertEqual(bytes(route(.arrowLeft, "UIKeyInputLeftArrow", language: "zh-Hans")), "\u{1B}[D")
+    }
+
+    func testControlAndAltAreEncodedFromThePhysicalKey() {
+        XCTAssertEqual(bytes(route(.c, "c", mods: .control)), "\u{03}")
+        XCTAssertEqual(bytes(route(.c, "c", mods: .control, language: "ja-JP")), "\u{03}")
+        XCTAssertEqual(bytes(route(.a, "å", ignoring: "a", mods: .option, optionAsAlt: .both),
+                             KoreKeyEncoder(optionAsAlt: .both)), "\u{1B}a")
+        // The setting applies to both sides: iOS cannot tell them apart.
+        XCTAssertEqual(bytes(route(.a, "å", ignoring: "a", mods: .option, optionAsAlt: .left),
+                             KoreKeyEncoder(optionAsAlt: .both)), "\u{1B}a")
+    }
+
+    func testPlainTypingIsEncodedUnlessAnInputMethodOrDeadKeyNeedsIt() {
+        XCTAssertEqual(bytes(route(.a, "a")), "a")
+        XCTAssertEqual(bytes(route(.a, "A", ignoring: "a", mods: .shift)), "A")
+        XCTAssertEqual(bytes(route(.a, "å", ignoring: "a", mods: .option)), "å", "Option composes when it is not Alt")
+        let reportAll = KoreKeyEncoder(options: KoreKeyEncoderOptions(kittyFlags: [.disambiguate, .reportAll]))
+        XCTAssertEqual(bytes(route(.a, "a"), reportAll), "\u{1B}[97u")
+        XCTAssertEqual(route(.n, "n", language: "zh-Hans"), .textSystem)
+        XCTAssertEqual(route(.k, "k", language: "ko-KR"), .textSystem)
+        XCTAssertEqual(route(.e, "", ignoring: "e", mods: .option), .textSystem, "dead key")
+        XCTAssertEqual(route(.a, "a", composing: true), .textSystem)
+        XCTAssertEqual(route(.arrowUp, "UIKeyInputUpArrow", composing: true), .textSystem)
+        XCTAssertEqual(route(.v, "v", mods: .command), .textSystem)
+    }
+
+    func testComposingLanguages() {
+        XCTAssertTrue(KoreHardwareKeyRouting.isComposingLanguage("zh-Hans"))
+        XCTAssertTrue(KoreHardwareKeyRouting.isComposingLanguage("ja-JP"))
+        XCTAssertFalse(KoreHardwareKeyRouting.isComposingLanguage("en-US"))
+        XCTAssertFalse(KoreHardwareKeyRouting.isComposingLanguage(nil))
+        XCTAssertFalse(KoreHardwareKeyRouting.isComposingLanguage("zu"))
+    }
+}
