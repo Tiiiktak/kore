@@ -10,7 +10,9 @@ let package = Package(
         .library(name: "KoreProtocol", targets: ["KoreProtocol"]),
         // Separate product so protocol-only consumers do not fetch or link
         // the libghostty-vt xcframework.
-        .library(name: "KoreTerminalCore", targets: ["KoreTerminalCore"])
+        .library(name: "KoreTerminalCore", targets: ["KoreTerminalCore"]),
+        // Liquid Glass design system with a Classic fallback (docs/LIQUID_GLASS_DESIGN.md).
+        .library(name: "KoreDesign", targets: ["KoreDesign"])
     ],
     targets: [
         .target(name: "KoreProtocol", linkerSettings: [.linkedLibrary("z")]),
@@ -22,7 +24,9 @@ let package = Package(
         ),
         .target(name: "KoreTerminalCore", dependencies: ["KoreProtocol", "GhosttyVt"]),
         .testTarget(name: "KoreProtocolTests", dependencies: ["KoreProtocol"], linkerSettings: [.linkedLibrary("z")]),
-        .testTarget(name: "KoreTerminalCoreTests", dependencies: ["KoreTerminalCore", "KoreProtocol"])
+        .testTarget(name: "KoreTerminalCoreTests", dependencies: ["KoreTerminalCore", "KoreProtocol"]),
+        .target(name: "KoreDesign"),
+        .testTarget(name: "KoreDesignTests", dependencies: ["KoreDesign"])
     ],
     swiftLanguageModes: [.v5]
 )
