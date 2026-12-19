@@ -18,9 +18,7 @@ an approximation of the daemon's engine, not a copy.
 - `BRACKETED_PASTE`, `APP_CURSOR_KEYS`, `FOCUS_EVENTS`, `SYNC_OUTPUT`,
   `MOUSE_SGR` and `AUTO_WRAP`, exactly.
 - `MOUSE_ANY` as normal tracking (mode 1000).
-- `KITTY_KEYBOARD` as flag 1 (disambiguate) on the active screen. Only the
-  Apple client does this; kore-vt's `restore_snapshot` does not restore kitty
-  flags yet.
+- `KITTY_KEYBOARD` as flag 1 (disambiguate) on the active screen.
 - Title and working directory.
 
 ## Not restored

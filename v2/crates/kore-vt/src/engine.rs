@@ -509,6 +509,13 @@ impl VtEngine for GhosttyVtEngine {
         if (snap.mode_bits & mode_bits::MOUSE_ANY) != 0 {
             self.set_mode(MODE_MOUSE_EVENT_NORMAL, true);
         }
+        // KITTY_KEYBOARD only says the flags were non-zero. Push the
+        // disambiguate flag (1), the base level every kitty-aware program
+        // requests; it lands on the active screen's stack. Same as the Apple
+        // client's KoreVTEngine.apply.
+        if (snap.mode_bits & mode_bits::KITTY_KEYBOARD) != 0 {
+            self.feed(b"\x1b[>1u");
+        }
 
         if !snap.title.is_empty() {
             let s = GhosttyString {
@@ -797,6 +804,45 @@ mod tests {
             !screen.contains("\x1b["),
             "output after the seed picked up the history pen: {screen:?}"
         );
+    }
+
+    #[test]
+    fn restore_snapshot_restores_kitty_keyboard() {
+        let snapshot = |bits: u32| ViewportSnapshot {
+            size: PaneSize {
+                cols: 20,
+                rows: 4,
+                pixel_w: 0,
+                pixel_h: 0,
+            },
+            cursor: CursorState {
+                x: 0,
+                y: 0,
+                visible: true,
+                style: 0,
+            },
+            mode_bits: bits,
+            seq: 1,
+            scrollback_lines: 0,
+            title: String::new(),
+            cwd: String::new(),
+            viewport_ansi: "x".to_string(),
+            scrollback_ansi: String::new(),
+        };
+        // The flags live on each screen's own stack; the bit must survive
+        // a restore on either screen.
+        for screen in [0, mode_bits::ALT_SCREEN] {
+            let bits = screen | mode_bits::CURSOR_VISIBLE | mode_bits::KITTY_KEYBOARD;
+            let mut engine = engine();
+            engine.restore_snapshot(&snapshot(bits));
+            assert_eq!(engine.mode_bits(), bits, "screen bit {screen}");
+        }
+
+        // A restore without the bit drops flags pushed before it.
+        let mut engine = engine();
+        engine.feed(b"\x1b[>1u");
+        engine.restore_snapshot(&snapshot(mode_bits::CURSOR_VISIBLE));
+        assert_eq!(engine.mode_bits() & mode_bits::KITTY_KEYBOARD, 0);
     }
 
     fn strip_ansi(value: &str) -> String {
