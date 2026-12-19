@@ -1,7 +1,7 @@
 //! Authoritative PTY block manager backed by immortal C99 `kore-pty-shim` processes,
 //! native `kore-vt` engines, 4 MiB byte rings, and CRC32 `VtStore` checkpoints.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use kore_proto::model::{BlockInfo, BlockStatus, PaneSize};
+use kore_proto::object_model::{parse_full_id, BlockId, IdKind, LocalPty, NodeId};
 use kore_proto::terminal_event::ProgramStatusState;
 use kore_proto::wire::ResizeLeaseAction;
 use kore_proto::APP_VERSION;
@@ -19,7 +20,10 @@ use uuid::Uuid;
 use crate::binder::probe_live_process;
 use crate::osc7577::{Osc7577Scanner, ProgramResumeRecord};
 use crate::ring::ByteRing;
-use crate::shim::{ensure_shim_binary, probe_shim_meta, spawn_shim, ShimStoredMeta};
+use crate::shim::{
+    ensure_shim_binary, hangup_shim_socket, probe_shim_meta, spawn_shim, update_shim_meta,
+    ShimStoredMeta,
+};
 use crate::store::VtStore;
 pub use crate::types::{BlockAttach, BlockEvent, CreateBlockOpts, GlobalBlockEvent};
 use crate::types::{
@@ -184,13 +188,24 @@ impl PtyManager {
     pub(crate) fn build_block_env(
         &self,
         block_id: &str,
-        name: &str,
+        session_id: &str,
+        home_node_id: Option<&str>,
         resume_token: &str,
         extra: Vec<(String, String)>,
     ) -> Vec<(String, String)> {
         let (server_url, host_id) = {
             let env = self.server_env.lock().unwrap_or_else(|e| e.into_inner());
             (env.server_url.clone(), env.host_id.clone())
+        };
+        // Per PROTOCOL_V2.md ("Environment of a new shell"):
+        // - Local block (home == this node or unset): KORE_SERVER = local UDS/server_url.
+        // - Remote block (home != this node): KORE_SERVER = relay socket `<runtime_dir>/relay/<home>.sock`.
+        // Auth tokens are NEVER placed in child environments (Q15).
+        let effective_server_url = match home_node_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(home) if !host_id.is_empty() && home != host_id => {
+                format!("unix://{}/relay/{home}.sock", self.runtime_dir.display())
+            }
+            _ => server_url,
         };
         let mut out = Vec::with_capacity(extra.len() + 10);
         out.push(("TERM".into(), "xterm-256color".into()));
@@ -200,8 +215,8 @@ impl PtyManager {
         if !host_id.is_empty() {
             out.push(("KORE_HOST".into(), host_id));
         }
-        if !server_url.is_empty() {
-            out.push(("KORE_SERVER".into(), server_url));
+        if !effective_server_url.is_empty() {
+            out.push(("KORE_SERVER".into(), effective_server_url));
         }
         for (k, v) in extra {
             if validate_user_env_pair(&k, &v).is_ok() {
@@ -211,7 +226,7 @@ impl PtyManager {
         // Kore-managed terminal identity and OSC 7577 MAC token are placed last so
         // user `--env` pairs cannot spoof block identity or resume verification.
         out.push(("KORE_BLOCK".into(), block_id.to_string()));
-        out.push(("KORE_SESSION".into(), name.to_string()));
+        out.push(("KORE_SESSION".into(), session_id.to_string()));
         if !resume_token.is_empty() {
             out.push(("OSC7577_TOKEN".into(), resume_token.to_string()));
         }
@@ -234,7 +249,24 @@ impl PtyManager {
 
     pub async fn create_block(self: &Arc<Self>, opts: CreateBlockOpts) -> Result<BlockInfo> {
         let short = &Uuid::new_v4().simple().to_string()[..8];
-        let id = format!("block:{short}");
+        let id = match opts.block_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(custom) => {
+                match parse_full_id(custom) {
+                    Ok((IdKind::Block, _)) => {}
+                    _ => bail!("bad_request: invalid block_id {custom:?}"),
+                }
+                if self
+                    .blocks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(custom)
+                {
+                    bail!("conflict: block_id already exists: {custom}");
+                }
+                custom.to_string()
+            }
+            None => format!("block:{short}"),
+        };
         let name = opts
             .name
             .map(|s| s.trim().to_string())
@@ -244,6 +276,10 @@ impl PtyManager {
             .session_id
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("session:{short}"));
+        let home_node_id = opts
+            .home_node_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let cwd = resolve_cwd(opts.cwd.as_deref());
         let command = opts
             .command
@@ -262,9 +298,16 @@ impl PtyManager {
             command: bound_meta_command(&command),
             provider: "shell".into(),
             created_at: now,
+            home_node_id: home_node_id.clone(),
         };
         let resume_token = Uuid::new_v4().simple().to_string();
-        let env_vars = self.build_block_env(&id, &name, &resume_token, opts.env);
+        let env_vars = self.build_block_env(
+            &id,
+            &session_id,
+            home_node_id.as_deref(),
+            &resume_token,
+            opts.env,
+        );
 
         spawn_shim(
             &self.shim_bin,
@@ -320,6 +363,7 @@ impl PtyManager {
             waking: false,
             last_output_at: None,
             resume_token: resume_token.clone(),
+            home_node_id,
             program_status: ProgramStatusState::default(),
             osc7577: Osc7577Scanner::new(resume_token),
         };
@@ -664,6 +708,223 @@ impl PtyManager {
         }
         self.store.remove(block_id);
         Ok(())
+    }
+
+    /// Snapshot the current live shims and VT checkpoints on this node in the
+    /// exact `BTreeMap<BlockId, LocalPty>` shape expected by
+    /// `ObjectModelStore::reconcile_boot` and `BootedStore::reconcile_home_list`.
+    pub fn local_pty_inventory(&self) -> BTreeMap<BlockId, LocalPty> {
+        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = BTreeMap::new();
+        for blk in map.values() {
+            let home = blk.home_node_id.as_deref().map(NodeId::from);
+            let entry = match blk.info.status {
+                BlockStatus::Running => LocalPty::Live { home },
+                BlockStatus::Dormant => LocalPty::Checkpoint { home },
+                BlockStatus::Exited => continue,
+            };
+            out.insert(BlockId::new(&blk.info.id), entry);
+        }
+        out
+    }
+
+    /// Idempotently rewrite a block's `home_node_id` in memory, in its on-disk
+    /// checkpoint metadata, and on its live shim (`C2S_SET_META`).
+    /// Must complete BEFORE removing a given-up block from the peer's store.
+    pub async fn rewrite_home_node_id(&self, block_id: &str, home: &NodeId) -> Result<()> {
+        let (sock_path, is_running, shim_meta, cp_meta) = {
+            let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+            let blk = map
+                .get_mut(block_id)
+                .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+            blk.home_node_id = Some(home.0.clone());
+            let shim_meta = ShimStoredMeta {
+                id: blk.info.id.clone(),
+                name: blk.info.name.clone(),
+                session_id: blk.info.session_id.clone(),
+                cwd: blk.info.cwd.clone(),
+                command: bound_meta_command(&blk.command),
+                provider: blk
+                    .info
+                    .agent
+                    .as_ref()
+                    .map(|a| a.provider.clone())
+                    .unwrap_or_else(|| "shell".into()),
+                created_at: blk.info.created_at,
+                home_node_id: blk.home_node_id.clone(),
+            };
+            let (cp_meta, _) = Self::build_checkpoint(blk);
+            (
+                blk.sock_path.clone(),
+                blk.info.status == BlockStatus::Running,
+                shim_meta,
+                cp_meta,
+            )
+        };
+        self.store.save_meta_only(&cp_meta)?;
+        if is_running {
+            let _ = update_shim_meta(&sock_path, &shim_meta).await?;
+        }
+        Ok(())
+    }
+
+    /// Re-key a local block from `old_id` to `new_id` (used during v2.0→v2.1
+    /// migration when a local 8-hex block collides with a remote leaf, BEFORE
+    /// boot reconciliation so the renamed block is never reaped).
+    pub async fn rekey_block_id(self: &Arc<Self>, old_id: &str, new_id: &str) -> Result<()> {
+        if old_id == new_id {
+            return Ok(());
+        }
+        match parse_full_id(new_id) {
+            Ok((IdKind::Block, _)) => {}
+            _ => bail!("bad_request: invalid rekey target block_id {new_id:?}"),
+        }
+        let (sock_path, is_running, since_seq, old_cmd_tx, shim_meta, cp_meta) = {
+            let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+            if map.contains_key(new_id) {
+                bail!("conflict: rekey target block_id already exists: {new_id}");
+            }
+            let mut blk = map
+                .remove(old_id)
+                .ok_or_else(|| anyhow!("block not found for rekey: {old_id}"))?;
+            let old_tx = blk.cmd_tx.take();
+            let is_running = blk.info.status == BlockStatus::Running;
+            let since_seq = blk.ring.head_seq();
+            blk.info.id = new_id.to_string();
+            let shim_meta = ShimStoredMeta {
+                id: blk.info.id.clone(),
+                name: blk.info.name.clone(),
+                session_id: blk.info.session_id.clone(),
+                cwd: blk.info.cwd.clone(),
+                command: bound_meta_command(&blk.command),
+                provider: blk
+                    .info
+                    .agent
+                    .as_ref()
+                    .map(|a| a.provider.clone())
+                    .unwrap_or_else(|| "shell".into()),
+                created_at: blk.info.created_at,
+                home_node_id: blk.home_node_id.clone(),
+            };
+            let (cp_meta, _) = Self::build_checkpoint(&blk);
+            let sock_path = blk.sock_path.clone();
+            map.insert(new_id.to_string(), blk);
+            (sock_path, is_running, since_seq, old_tx, shim_meta, cp_meta)
+        };
+
+        self.store.rekey(old_id, &cp_meta)?;
+        if is_running {
+            if let Some(tx) = old_cmd_tx {
+                let _ = tx.send(ShimCmd::Detach);
+            }
+            let _ = update_shim_meta(&sock_path, &shim_meta).await?;
+            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<ShimCmd>();
+            {
+                let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(blk) = map.get_mut(new_id) {
+                    blk.cmd_tx = Some(cmd_tx);
+                }
+            }
+            self.spawn_shim_pump(new_id.to_string(), sock_path, since_seq, cmd_rx);
+        }
+        Ok(())
+    }
+
+    /// Hang up a running shim and remove its socket & checkpoint (used by boot
+    /// step 4 `plan.reap()` and `reap_foreign_home`).
+    pub async fn reap_block(&self, block_id: &str) -> Result<()> {
+        let sock_opt = {
+            let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(block_id).map(|blk| {
+                if let Some(tx) = &blk.cmd_tx {
+                    let _ = tx.send(ShimCmd::KillAndExit(350));
+                }
+                blk.sock_path
+            })
+        };
+        if let Some(sp) = sock_opt {
+            let _ = hangup_shim_socket(&sp).await;
+        }
+        self.store.remove(block_id);
+        Ok(())
+    }
+
+    /// Remove a dormant block's checkpoint from memory and disk (`plan.delete_checkpoints()`).
+    pub fn delete_checkpoint(&self, block_id: &str) {
+        let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(blk) = map.get(block_id) {
+            if blk.info.status != BlockStatus::Running {
+                map.remove(block_id);
+            }
+        }
+        self.store.remove(block_id);
+    }
+
+    /// Reap every live PTY and checkpoint homed on `home` (`kore daemon reap --home`).
+    /// Returns `(reaped_ptys, deleted_checkpoints)`.
+    pub async fn reap_foreign_home(&self, home: &NodeId) -> Result<(usize, usize)> {
+        let target = home.0.as_str();
+        let (live_ids, cp_ids): (Vec<String>, Vec<String>) = {
+            let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+            let mut live = Vec::new();
+            let mut cps = Vec::new();
+            for blk in map.values() {
+                if blk.home_node_id.as_deref() == Some(target) {
+                    match blk.info.status {
+                        BlockStatus::Running => live.push(blk.info.id.clone()),
+                        BlockStatus::Dormant => cps.push(blk.info.id.clone()),
+                        BlockStatus::Exited => {}
+                    }
+                }
+            }
+            (live, cps)
+        };
+        for id in &live_ids {
+            self.reap_block(id).await?;
+        }
+        for id in &cp_ids {
+            self.delete_checkpoint(id);
+        }
+        Ok((live_ids.len(), cp_ids.len()))
+    }
+
+    /// Offline reap of foreign PTYs and checkpoints homed on `home` in `runtime_dir`
+    /// (called by `kore daemon reap --home` when no daemon is running locally, while
+    /// holding `daemon.lock`).
+    pub async fn reap_foreign_home_offline(
+        runtime_dir: &Path,
+        home: &NodeId,
+    ) -> Result<(usize, usize)> {
+        let target = home.0.as_str();
+        let mut reaped_ptys = 0usize;
+        let mut reaped_ids = std::collections::HashSet::new();
+        let sock_dir = runtime_dir.join("s");
+        if let Ok(entries) = std::fs::read_dir(&sock_dir) {
+            for ent in entries.flatten() {
+                let sp = ent.path();
+                if sp.extension().and_then(|e| e.to_str()) != Some("sock") {
+                    continue;
+                }
+                if let Ok((bin, Some(meta))) = probe_shim_meta(&sp).await {
+                    if bin.child_alive && meta.home_node_id.as_deref() == Some(target) {
+                        let _ = hangup_shim_socket(&sp).await;
+                        reaped_ids.insert(meta.id);
+                        reaped_ptys += 1;
+                    }
+                }
+            }
+        }
+        let store = VtStore::open(runtime_dir)?;
+        let mut deleted_checkpoints = 0usize;
+        for (meta, _) in store.load_all() {
+            if meta.home_node_id.as_deref() == Some(target) || reaped_ids.contains(&meta.id) {
+                store.remove(&meta.id);
+                if !reaped_ids.contains(&meta.id) {
+                    deleted_checkpoints += 1;
+                }
+            }
+        }
+        Ok((reaped_ptys, deleted_checkpoints))
     }
 }
 

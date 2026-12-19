@@ -46,6 +46,7 @@ fn sh(name: &str) -> CreateBlockOpts {
         size: Some(PaneSize::clamped(100, 30, 800, 480)),
         env: Vec::new(),
         ephemeral: false,
+        ..Default::default()
     }
 }
 

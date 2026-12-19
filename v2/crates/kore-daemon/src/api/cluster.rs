@@ -33,6 +33,7 @@ pub fn routes() -> Router<DaemonState> {
         .route("/api/v2/ports", get(api_ports))
         .route("/api/v2/latest", get(api_latest))
         .route("/api/v2/capabilities", get(api_capabilities))
+        .route("/api/v2/daemon/reap-foreign", post(api_reap_foreign))
 }
 
 async fn api_host(
@@ -48,9 +49,60 @@ async fn api_host(
     let mut val = serde_json::to_value(&info).unwrap_or_else(|_| json!({}));
     if let Some(obj) = val.as_object_mut() {
         obj.insert("ok".into(), json!(true));
+        obj.insert("node_id".into(), json!(st.identity.node_id.0.as_str()));
+        obj.insert("v2_1_host_id".into(), json!(st.identity.host_id.0.as_str()));
+        obj.insert(
+            "foreign_ptys".into(),
+            json!(st.model_store.as_ref().map(|m| m.foreign_blocks().len()).unwrap_or(0)),
+        );
         obj.insert("host".into(), serde_json::to_value(&info).unwrap_or_default());
     }
     (StatusCode::OK, Json(val))
+}
+
+async fn api_reap_foreign(
+    State(st): State<DaemonState>,
+    Extension(is_uds): Extension<IsLocalUds>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQ>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
+        return e;
+    }
+    let home = body["home_node_id"]
+        .as_str()
+        .or_else(|| body["home"].as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if home.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "code": "bad_request", "error": "home_node_id is required" })),
+        );
+    }
+    let home_id = kore_proto::object_model::NodeId::from(home);
+    match st.pty.reap_foreign_home(&home_id).await {
+        Ok((reaped_ptys, deleted_checkpoints)) => {
+            if let Some(ref ms) = st.model_store {
+                ms.clear_foreign_for_home(&home_id);
+            }
+            st.notify_roster();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "home_node_id": home,
+                    "reaped_ptys": reaped_ptys,
+                    "deleted_checkpoints": deleted_checkpoints,
+                })),
+            )
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "code": "internal", "error": e.to_string() })),
+        ),
+    }
 }
 
 async fn api_roster(

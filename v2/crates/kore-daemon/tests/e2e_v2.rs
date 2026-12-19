@@ -57,6 +57,7 @@ fn sh_opts(name: &str, cols: u16, rows: u16) -> CreateBlockOpts {
         size: Some(PaneSize::clamped(cols, rows, cols * 8, rows * 16)),
         env: Vec::new(),
         ephemeral: false,
+        ..Default::default()
     }
 }
 
@@ -645,6 +646,7 @@ async fn e2e_layout_tree_restores_and_tracks_wake_and_terminal_exit() {
             updated_at: 1,
             resume_token: String::new(),
             resume_records: Vec::new(),
+            home_node_id: None,
         };
         let snap = ViewportSnapshot {
             size: dormant_size,

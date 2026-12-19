@@ -1,6 +1,7 @@
 //! Async shim IPC pump loop and dormant/exited block wake lifecycle.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,7 +18,7 @@ use crate::manager::PtyManager;
 use crate::osc7577::read_process_owner;
 use crate::shim::{
     encode_resize, probe_shim_meta, read_frame, spawn_shim, write_frame, ShimFrame, ShimStoredMeta,
-    C2S_ACK_EXIT, C2S_ATTACH, C2S_INPUT, C2S_KILL_AND_EXIT, C2S_RESIZE,
+    C2S_ACK_EXIT, C2S_ATTACH, C2S_DETACH, C2S_INPUT, C2S_KILL_AND_EXIT, C2S_RESIZE,
 };
 use crate::types::{
     bound_meta_command, unix_now, BlockEvent, GlobalBlockEvent, ShimCmd, DEFAULT_RING_BYTES,
@@ -47,6 +48,8 @@ impl PtyManager {
             }
 
             let writer_bid = block_id.clone();
+            let detached = Arc::new(AtomicBool::new(false));
+            let detached_wr = Arc::clone(&detached);
             let writer_task = tokio::spawn(async move {
                 while let Some(cmd) = cmd_rx.recv().await {
                     let res = match cmd {
@@ -67,6 +70,11 @@ impl PtyManager {
                             write_frame(&mut wr, C2S_KILL_AND_EXIT, &grace.to_le_bytes()).await
                         }
                         ShimCmd::AckExit => write_frame(&mut wr, C2S_ACK_EXIT, &[]).await,
+                        ShimCmd::Detach => {
+                            detached_wr.store(true, Ordering::Relaxed);
+                            let _ = write_frame(&mut wr, C2S_DETACH, &[]).await;
+                            break;
+                        }
                     };
                     if let Err(e) = res {
                         debug!(block_id = %writer_bid, error = %e, "shim writer closed");
@@ -288,7 +296,7 @@ impl PtyManager {
                     Ok(None) | Err(_) => break,
                 }
             }
-            if !clean_exit {
+            if !clean_exit && !detached.load(Ordering::Relaxed) {
                 mgr.mark_unexpected_exit(&block_id);
             }
             // Wait briefly so writer_task flushes C2S_ACK_EXIT cleanly before abort
@@ -322,7 +330,18 @@ impl PtyManager {
     }
 
     pub async fn wake_block(self: &Arc<Self>, block_id: &str) -> Result<BlockInfo> {
-        let (name, session_id, cwd, command, resume_env, size, sock_path, created_at, new_token) = {
+        let (
+            name,
+            session_id,
+            home_node_id,
+            cwd,
+            command,
+            resume_env,
+            size,
+            sock_path,
+            created_at,
+            new_token,
+        ) = {
             let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
             let blk = map
                 .get_mut(block_id)
@@ -354,6 +373,7 @@ impl PtyManager {
             (
                 blk.info.name.clone(),
                 blk.info.session_id.clone(),
+                blk.home_node_id.clone(),
                 wake_cwd,
                 wake_cmd,
                 wake_env,
@@ -367,13 +387,20 @@ impl PtyManager {
         let meta = ShimStoredMeta {
             id: block_id.to_string(),
             name: name.clone(),
-            session_id,
+            session_id: session_id.clone(),
             cwd: cwd.clone(),
             command: bound_meta_command(&command),
             provider: "shell".into(),
             created_at,
+            home_node_id: home_node_id.clone(),
         };
-        let env_vars = self.build_block_env(block_id, &name, &new_token, resume_env);
+        let env_vars = self.build_block_env(
+            block_id,
+            &session_id,
+            home_node_id.as_deref(),
+            &new_token,
+            resume_env,
+        );
 
         let spawn_res = spawn_shim(
             &self.shim_bin,

@@ -153,6 +153,8 @@ async fn api_undo_post(
             match st
                 .pty
                 .create_block(CreateBlockOpts {
+                    block_id: None,
+                    home_node_id: Some(st.identity.node_id.0.clone()),
                     name: Some(rec.name.clone()),
                     session_id: None,
                     cwd: if rec.cwd.is_empty() { None } else { Some(rec.cwd) },

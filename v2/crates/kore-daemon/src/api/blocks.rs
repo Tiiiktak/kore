@@ -255,7 +255,17 @@ async fn api_create_block(
 
     match st
         .pty
-        .create_block(CreateBlockOpts { name: Some(name), session_id: None, cwd, command, size, env, ephemeral })
+        .create_block(CreateBlockOpts {
+            block_id: None,
+            home_node_id: Some(st.identity.node_id.0.clone()),
+            name: Some(name),
+            session_id: None,
+            cwd,
+            command,
+            size,
+            env,
+            ephemeral,
+        })
         .await
     {
         Ok(blk) => {

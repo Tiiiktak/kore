@@ -93,6 +93,13 @@ pub struct BlockAttach {
 
 #[derive(Debug, Clone, Default)]
 pub struct CreateBlockOpts {
+    /// Optional caller-minted block ID (`block:<uuid>`). When supplied,
+    /// `PtyManager::create_block` validates it via `parse_full_id` and rejects
+    /// duplicates instead of minting a fresh ID.
+    pub block_id: Option<String>,
+    /// `node_id` of the home daemon whose `object_model.json` owns this block.
+    /// Persisted in shim metadata and checkpoint meta for boot step 4/5.
+    pub home_node_id: Option<String>,
     pub name: Option<String>,
     pub session_id: Option<String>,
     pub cwd: Option<String>,
@@ -107,6 +114,7 @@ pub(crate) enum ShimCmd {
     Resize(PaneSize),
     KillAndExit(u32),
     AckExit,
+    Detach,
 }
 
 pub(crate) struct ResizeLease {
@@ -134,6 +142,7 @@ pub(crate) struct ManagedBlock {
     pub(crate) waking: bool,
     pub(crate) last_output_at: Option<Instant>,
     pub(crate) resume_token: String,
+    pub(crate) home_node_id: Option<String>,
     pub(crate) program_status: ProgramStatusState,
     pub(crate) osc7577: Osc7577Scanner,
 }

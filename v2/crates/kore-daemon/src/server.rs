@@ -1,6 +1,6 @@
 //! Axum HTTP + Unified WS v2 daemon server with dual TCP + `0600` Unix Domain Socket listeners.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -16,8 +16,7 @@ use axum::{Json, Router};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use kore_proto::auth::{ct_eq, parse_bearer};
-use kore_proto::model::HostInfo;
-use kore_proto::model::BlockStatus;
+use kore_proto::model::{BlockStatus, HostInfo};
 use kore_proto::APP_VERSION;
 use kore_pty::PtyManager;
 use serde::Deserialize;
@@ -26,8 +25,11 @@ use tokio::sync::{broadcast, mpsc};
 use tracing::info;
 
 use crate::api::v2_routes;
+use crate::boot;
 use crate::cluster::{spawn_hub_join_task, ClusterRegistry};
+use crate::identity::NodeIdentity;
 use crate::layout_tree::LayoutTree;
+use crate::model_store::ModelStore;
 use crate::notify::NotifyDispatcher;
 use crate::relay_client::RelayController;
 use crate::share_store::unix_now;
@@ -211,6 +213,10 @@ pub struct DaemonState {
     pub started_epoch: u64,
     /// Unique identifier for this daemon process lifetime (changes on daemon restart).
     pub boot_id: String,
+    /// Persistent v2.1 host/node identity (`host_id`, `node_id`, legacy v2.0 alias).
+    pub identity: NodeIdentity,
+    /// Sealed v2.1 persisted object-model store (`object_model.json`), populated on `serve`.
+    pub model_store: Option<Arc<ModelStore>>,
     pub pty: Arc<PtyManager>,
     pub store: WorkbenchStore,
     pub cluster: ClusterRegistry,
@@ -297,6 +303,12 @@ impl DaemonState {
             crate::share_store::read_json::<LayoutTree>(&store.layout_tree_path())
                 .unwrap_or_default(),
         ));
+        let identity = NodeIdentity::load_or_init(runtime_dir, Some(runtime_dir), host_id.clone())
+            .unwrap_or_else(|_| NodeIdentity {
+                host_id: kore_proto::object_model::HostId(uuid::Uuid::new_v4().hyphenated().to_string()),
+                node_id: kore_proto::object_model::NodeId(crate::identity::mint_uuid_v7_string()),
+                legacy_host_name: host_id.clone(),
+            });
         let state = Self {
             host_id,
             label,
@@ -307,6 +319,8 @@ impl DaemonState {
             started_at: Instant::now(),
             started_epoch: unix_now(),
             boot_id: format!("boot_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+            identity,
+            model_store: None,
             pty,
             store,
             cluster,
@@ -319,11 +333,19 @@ impl DaemonState {
             recent_starts: Arc::new(Mutex::new(HashMap::new())),
             input_dedup: Arc::new(Mutex::new(InputDedupCache::new())),
         };
-        let has_peers = !state.cluster.list_peers().is_empty();
-        if let Some(tree) = reconcile_layout_tree(&state.pty, &state.layout_tree, has_peers) {
-            state.persist_layout_tree(&tree);
+        if !crate::model_store::object_model_path(runtime_dir).exists() {
+            let has_peers = !state.cluster.list_peers().is_empty();
+            if let Some(tree) = reconcile_layout_tree(&state.pty, &state.layout_tree, has_peers) {
+                state.persist_layout_tree(&tree);
+            }
         }
         state
+    }
+
+    pub fn with_v2_1(mut self, identity: NodeIdentity, model_store: Arc<ModelStore>) -> Self {
+        self.identity = identity;
+        self.model_store = Some(model_store);
+        self
     }
 
     pub fn notify_roster(&self) {
@@ -606,7 +628,18 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
     kore_proto::fs_sec::ensure_private_dir(&cfg.runtime_dir)
         .map_err(|e| anyhow::anyhow!("verify runtime directory {}: {e}", cfg.runtime_dir.display()))?;
 
-    let pty = PtyManager::boot(cfg.host_id.clone(), cfg.runtime_dir.clone()).await?;
+    let wb_store = WorkbenchStore::open(&cfg.runtime_dir);
+    let peers_pending = !cfg.peers.is_empty() || !wb_store.list_peers().is_empty();
+    let boot = boot::boot_v2_1(
+        &cfg.runtime_dir,
+        None,
+        cfg.host_id.clone(),
+        &BTreeMap::new(),
+        peers_pending,
+        &[],
+    )
+    .await?;
+    let pty = Arc::clone(&boot.pty);
     let hostname = std::fs::read_to_string("/etc/hostname")
         .ok()
         .map(|s| s.trim().to_string())
@@ -623,10 +656,11 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
         None => 0,
     };
     let sock_path = cfg.runtime_dir.join("daemon.sock");
-    // In-pane CLI calls prefer the local `0600` UDS socket (`unix://...`).
+    // In-pane CLI calls prefer the local `0600` UDS socket (`unix://...`) and
+    // advertise this node's v2.1 `node_id` in `KORE_HOST`.
     pty.set_server_env(
         format!("unix://{}", sock_path.display()),
-        cfg.host_id.clone(),
+        boot.identity.node_id.0.clone(),
     );
 
     let state = DaemonState::new_with_peers(
@@ -641,7 +675,8 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
         &cfg.peers,
         Arc::clone(&pty),
         &cfg.runtime_dir,
-    );
+    )
+    .with_v2_1(boot.identity.clone(), Arc::clone(&boot.model_store));
 
     if let Some(join_url) = cfg.join_url.filter(|s| !s.trim().is_empty()) {
         if bound_port == 0 {
@@ -689,24 +724,27 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
         crate::uds::spawn_uds_listener_with_lock(state.clone(), sock_path.clone(), Some(daemon_lock))
             .await?;
     let shutdown_pty = Arc::clone(&pty);
+    let shutdown_model = Arc::clone(&boot.model_store);
     let shutdown_sock = sock_path.clone();
 
     if let Some(listener) = tcp_listener {
         let bound_addr = listener.local_addr()?;
-        info!(bind = %bound_addr, uds = %sock_path.display(), host_id = %cfg.host_id, "kore-daemon v2 listening");
+        info!(bind = %bound_addr, uds = %sock_path.display(), host_id = %cfg.host_id, node_id = %boot.identity.node_id.0, "kore-daemon v2 listening");
         let app = build_router(state);
         axum::serve(listener, app)
             .with_graceful_shutdown(async move {
                 let _ = tokio::signal::ctrl_c().await;
-                info!("kore-daemon shutting down; flushing VtStore checkpoints (live shims remain running)");
+                info!("kore-daemon shutting down; flushing object_model.json & VtStore checkpoints (live shims remain running)");
+                let _ = shutdown_model.flush_sync();
                 shutdown_pty.flush_checkpoints();
                 let _ = std::fs::remove_file(&shutdown_sock);
             })
             .await?;
     } else {
-        info!(uds = %sock_path.display(), host_id = %cfg.host_id, "kore-daemon v2 listening (local UDS only)");
+        info!(uds = %sock_path.display(), host_id = %cfg.host_id, node_id = %boot.identity.node_id.0, "kore-daemon v2 listening (local UDS only)");
         let _ = tokio::signal::ctrl_c().await;
-        info!("kore-daemon shutting down; flushing VtStore checkpoints (live shims remain running)");
+        info!("kore-daemon shutting down; flushing object_model.json & VtStore checkpoints (live shims remain running)");
+        let _ = shutdown_model.flush_sync();
         shutdown_pty.flush_checkpoints();
         let _ = std::fs::remove_file(&shutdown_sock);
     }

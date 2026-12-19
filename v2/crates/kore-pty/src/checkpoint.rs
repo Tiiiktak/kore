@@ -49,11 +49,15 @@ impl PtyManager {
                         let mut title_source = String::new();
                         let mut resume_token = String::new();
                         let mut resume_records = Vec::new();
+                        let mut home_node_id = meta.home_node_id.clone();
                         if let Some((cp_meta, snap_opt)) = checkpoints.get(&meta.id) {
                             custom_title = cp_meta.custom_title.clone();
                             title_source = cp_meta.title_source.clone();
                             resume_token = cp_meta.resume_token.clone();
                             resume_records = cp_meta.resume_records.clone();
+                            if home_node_id.is_none() {
+                                home_node_id = cp_meta.home_node_id.clone();
+                            }
                             if let Some(snap) = snap_opt {
                                 vt.restore_snapshot(snap);
                                 since_seq = cp_meta.checkpoint_seq;
@@ -114,6 +118,7 @@ impl PtyManager {
                             waking: false,
                             last_output_at: None,
                             resume_token: resume_token.clone(),
+                            home_node_id,
                             program_status: ProgramStatusState::default(),
                             osc7577: Osc7577Scanner::with_state(resume_token, resume_records),
                         };
@@ -202,6 +207,7 @@ impl PtyManager {
                 waking: false,
                 last_output_at: None,
                 resume_token: meta.resume_token.clone(),
+                home_node_id: meta.home_node_id.clone(),
                 program_status: ProgramStatusState::default(),
                 osc7577: Osc7577Scanner::with_state(meta.resume_token, meta.resume_records),
             };
@@ -233,6 +239,7 @@ impl PtyManager {
             updated_at: blk.info.updated_at,
             resume_token: blk.resume_token.clone(),
             resume_records: blk.osc7577.records().to_vec(),
+            home_node_id: blk.home_node_id.clone(),
         };
         let mut snap = blk.vt.viewport_snapshot(blk.info.seq, true);
         apply_shim_canonical_echo(&mut snap, blk.shim_mode_bits);
@@ -330,7 +337,8 @@ mod tests {
         mgr.set_server_env("http://198.51.100.5:8198".into(), "node-gpu-01".into());
         let env = mgr.build_block_env(
             "block:abcd1234",
-            "kore-dev",
+            "session:01900000-0000-7000-8000-000000000001",
+            Some("node-gpu-01"),
             "tok1234567890abcdef",
             vec![
                 ("FOO".into(), "bar".into()),
@@ -348,13 +356,32 @@ mod tests {
         assert_eq!(map.get("OSC7577_TOKEN").map(String::as_str), Some("tok1234567890abcdef"));
         assert_eq!(map.get("KORE_HOST").map(String::as_str), Some("node-gpu-01"));
         assert_eq!(map.get("KORE_SERVER").map(String::as_str), Some("http://198.51.100.5:8198"));
-        assert_eq!(map.get("KORE_SESSION").map(String::as_str), Some("kore-dev"));
+        assert_eq!(
+            map.get("KORE_SESSION").map(String::as_str),
+            Some("session:01900000-0000-7000-8000-000000000001")
+        );
         assert_eq!(map.get("FOO").map(String::as_str), Some("bar"));
+
+        // Remote home_node_id derives relay socket KORE_SERVER (never injects auth token).
+        let remote_env: HashMap<String, String> = mgr
+            .build_block_env(
+                "block:abcd1234",
+                "session:01900000-0000-7000-8000-000000000001",
+                Some("hub-node-uuid"),
+                "",
+                Vec::new(),
+            )
+            .into_iter()
+            .collect();
+        assert_eq!(
+            remote_env.get("KORE_SERVER").map(String::as_str),
+            Some(format!("unix://{}/relay/hub-node-uuid.sock", dir.display()).as_str())
+        );
 
         // Empty host_id preserves existing host_id
         mgr.set_server_env("http://127.0.0.1:8198".into(), String::new());
         let env2: HashMap<String, String> = mgr
-            .build_block_env("block:abcd1234", "kore-dev", "", Vec::new())
+            .build_block_env("block:abcd1234", "session:01900000-0000-7000-8000-000000000001", None, "", Vec::new())
             .into_iter()
             .collect();
         assert_eq!(env2.get("KORE_HOST").map(String::as_str), Some("node-gpu-01"));
@@ -403,6 +430,7 @@ mod tests {
             waking: false,
             last_output_at: None,
             resume_token: String::new(),
+            home_node_id: None,
             program_status: ProgramStatusState::default(),
             osc7577: Osc7577Scanner::new(String::new()),
         };

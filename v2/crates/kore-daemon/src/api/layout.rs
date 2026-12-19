@@ -148,6 +148,8 @@ async fn api_layout_split(
         match st
             .pty
             .create_block(CreateBlockOpts {
+                block_id: None,
+                home_node_id: Some(st.identity.node_id.0.clone()),
                 name: Some(name),
                 session_id: None,
                 cwd,

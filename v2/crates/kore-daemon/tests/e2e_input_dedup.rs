@@ -115,6 +115,7 @@ async fn e2e_term_input_dedup_across_same_conn_reconnect_restart_and_zero_seq() 
             size: Some(PaneSize::clamped(80, 24, 640, 384)),
             env: Vec::new(),
             ephemeral: true,
+            ..Default::default()
         })
         .await
         .unwrap();

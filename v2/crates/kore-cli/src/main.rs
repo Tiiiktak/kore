@@ -85,9 +85,25 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum DaemonSubcommand {
+    /// Reap foreign PTYs and VT checkpoints homed on a retired daemon
+    Reap {
+        /// Home daemon `node_id` whose orphaned PTYs and checkpoints should be reaped
+        #[arg(long)]
+        home: String,
+        #[arg(long, env = "KORE_RUNTIME_DIR")]
+        runtime_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Run the native Rust kore-daemon (default: local 0600 UDS only; pass --bind for TCP)
     Daemon {
+        #[command(subcommand)]
+        sub: Option<DaemonSubcommand>,
         /// Optional TCP bind address (omitted = local UDS only; non-loopback requires --allow-plaintext until TLS)
         #[arg(long)]
         bind: Option<SocketAddr>,
@@ -760,7 +776,7 @@ async fn run_main(cli: Cli) -> Result<()> {
         verbose,
         cmd,
     } = cli;
-    let is_server = matches!(cmd, Command::Daemon { .. } | Command::Relay { .. });
+    let is_server = matches!(cmd, Command::Daemon { sub: None, .. } | Command::Relay { .. });
     init_tracing(is_server, verbose, color);
     let req_timeout = exit::parse_duration(&timeout)?;
 
@@ -770,6 +786,72 @@ async fn run_main(cli: Cli) -> Result<()> {
 
     match cmd {
         Command::Daemon {
+            sub: Some(DaemonSubcommand::Reap {
+                home,
+                runtime_dir,
+                json,
+            }),
+            ..
+        } => {
+            let home_trimmed = home.trim();
+            if home_trimmed.is_empty() {
+                return Err(CliExitError::usage("--home <node_id> must not be empty").into());
+            }
+            let rdir = runtime_dir.unwrap_or_else(default_runtime_dir);
+            let sock_path = rdir.join("daemon.sock");
+            let (reaped_ptys, deleted_checkpoints, via_daemon) = if sock_path.exists() {
+                let c = KoreClient::with_options(
+                    format!("unix://{}", sock_path.display()),
+                    String::new(),
+                    None,
+                    None,
+                    req_timeout,
+                    false,
+                )?;
+                match c
+                    .api(
+                        "POST",
+                        "/api/v2/daemon/reap-foreign",
+                        Some(&serde_json::json!({ "home_node_id": home_trimmed })),
+                    )
+                    .await
+                {
+                    Ok(v) => (
+                        v["reaped_ptys"].as_u64().unwrap_or(0) as usize,
+                        v["deleted_checkpoints"].as_u64().unwrap_or(0) as usize,
+                        true,
+                    ),
+                    Err(_) => {
+                        let home_id = kore_proto::object_model::NodeId::from(home_trimmed);
+                        let (p, cp) = kore_daemon::boot::reap_foreign_home_offline(&rdir, &home_id).await?;
+                        (p, cp, false)
+                    }
+                }
+            } else {
+                let home_id = kore_proto::object_model::NodeId::from(home_trimmed);
+                let (p, cp) = kore_daemon::boot::reap_foreign_home_offline(&rdir, &home_id).await?;
+                (p, cp, false)
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "home_node_id": home_trimmed,
+                        "reaped_ptys": reaped_ptys,
+                        "deleted_checkpoints": deleted_checkpoints,
+                        "via_daemon": via_daemon,
+                    }))?
+                );
+            } else {
+                println!(
+                    "reaped {reaped_ptys} PTY(s) and {deleted_checkpoints} checkpoint(s) for home {home_trimmed}"
+                );
+            }
+            return Ok(());
+        }
+        Command::Daemon {
+            sub: None,
             bind,
             allow_plaintext,
             allow_root,
@@ -1183,5 +1265,8 @@ mod tests {
         assert_eq!(p.parse_ref(&cmd, None, std::ffi::OsStr::new("0")).unwrap(), false);
         assert_eq!(p.parse_ref(&cmd, None, std::ffi::OsStr::new("true")).unwrap(), true);
         assert_eq!(p.parse_ref(&cmd, None, std::ffi::OsStr::new("yes")).unwrap(), true);
+        // M1: `kore daemon reap --home <node_id>` parses cleanly alongside `kore daemon --bind ...`.
+        assert!(Cli::try_parse_from(["kore", "daemon", "reap", "--home", "node-123", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["kore", "daemon", "--bind", "127.0.0.1:8198"]).is_ok());
     }
 }

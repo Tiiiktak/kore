@@ -36,6 +36,9 @@ pub struct StoredBlockMeta {
     pub resume_token: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resume_records: Vec<ProgramResumeRecord>,
+    /// `node_id` of the home daemon whose `object_model.json` owns this block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_node_id: Option<String>,
 }
 
 pub struct VtStore {
@@ -89,6 +92,28 @@ impl VtStore {
         Self::write_atomic_0600(&self.snap_path(&meta.id), &snap_bytes)?;
         let meta_bytes = serde_json::to_vec_pretty(meta)?;
         Self::write_atomic_0600(&self.meta_path(&meta.id), &meta_bytes)?;
+        Ok(())
+    }
+
+    /// Atomically persist updated `StoredBlockMeta` without rewriting `.koresnp`.
+    pub fn save_meta_only(&self, meta: &StoredBlockMeta) -> Result<()> {
+        let meta_bytes = serde_json::to_vec_pretty(meta)?;
+        Self::write_atomic_0600(&self.meta_path(&meta.id), &meta_bytes)?;
+        Ok(())
+    }
+
+    /// Re-key an existing checkpoint from `old_id` to `new_meta.id` atomically
+    /// (writes new `.koresnp` + `.meta.json` before removing old files).
+    pub fn rekey(&self, old_id: &str, new_meta: &StoredBlockMeta) -> Result<()> {
+        if old_id == new_meta.id {
+            return self.save_meta_only(new_meta);
+        }
+        if let Ok(snap_bytes) = fs::read(self.snap_path(old_id)) {
+            Self::write_atomic_0600(&self.snap_path(&new_meta.id), &snap_bytes)?;
+        }
+        let meta_bytes = serde_json::to_vec_pretty(new_meta)?;
+        Self::write_atomic_0600(&self.meta_path(&new_meta.id), &meta_bytes)?;
+        self.remove(old_id);
         Ok(())
     }
 
