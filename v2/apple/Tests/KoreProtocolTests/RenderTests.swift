@@ -493,6 +493,22 @@ final class GlyphAtlasTests: XCTestCase {
         XCTAssertLessThanOrEqual(Float(cjk.offset.x + cjk.width), font.metrics.cellWidth * 2 + 2)
     }
 
+    func testTextInsideColorClusterIsNotBlack() throws {
+        // The red square has no white pixels, so any opaque white comes from "A".
+        let raster = try XCTUnwrap(KoreGlyphAtlas.rasterize(KoreGlyphKey(text: "A\u{1F7E5}", span: 2), font: font))
+        XCTAssertTrue(raster.isColor)
+        var white = 0
+        var black = 0
+        for index in stride(from: 0, to: raster.pixels.count, by: 4) {
+            let (r, g, b, a) = (raster.pixels[index], raster.pixels[index + 1], raster.pixels[index + 2], raster.pixels[index + 3])
+            guard a > 200 else { continue }
+            if r > 200, g > 200, b > 200 { white += 1 }
+            if r < 30, g < 30, b < 30 { black += 1 }
+        }
+        XCTAssertGreaterThan(white, 10, "text run drawn with the white context fill")
+        XCTAssertEqual(black, 0, "no run falls back to a black fill")
+    }
+
     func testCombiningClusterIsOneGlyphTallerThanBase() throws {
         let base = try XCTUnwrap(KoreGlyphAtlas.rasterize(KoreGlyphKey(text: "e"), font: font))
         let accented = try XCTUnwrap(KoreGlyphAtlas.rasterize(KoreGlyphKey(text: "e\u{301}"), font: font))

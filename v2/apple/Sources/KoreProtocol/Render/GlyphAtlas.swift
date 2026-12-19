@@ -256,6 +256,11 @@ public final class KoreGlyphAtlas: KoreGlyphSource {
 
         if isColor {
             context.clear(CGRect(x: 0, y: 0, width: canvasWidth, height: canvasHeight))
+            // Runs without colour glyphs (text next to an emoji in one
+            // cluster) take the context fill colour. The colour atlas is not
+            // tinted, so use white, which stays legible on dark themes,
+            // instead of the default black.
+            context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
         } else {
             context.setFillColor(gray: 0, alpha: 1)
             context.fill(CGRect(x: 0, y: 0, width: canvasWidth, height: canvasHeight))
