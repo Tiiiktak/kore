@@ -315,9 +315,13 @@ public actor KoreWebSocket {
         try await sendControl(Control(t: "term_pause", id: id))
     }
 
-    public func requestScrollback(subID: UInt16, beforeLine: Int? = nil, count: Int = 200) async throws {
+    /// `before_line` is a monotonic line index within `epoch` when the daemon
+    /// reports epochs (PROTOCOL_V2 §2.6). With `epoch`, a daemon whose epoch
+    /// moved on answers with no lines and its current epoch.
+    public func requestScrollback(subID: UInt16, beforeLine: Int? = nil, count: Int = 200,
+                                  epoch: UInt64? = nil) async throws {
         guard subID != 0 else { throw KoreWebSocketError.invalidSubscription }
-        let payload = ScrollbackRequest(beforeLine: beforeLine, count: max(1, min(2000, count)))
+        let payload = ScrollbackRequest(beforeLine: beforeLine, count: max(1, min(2000, count)), epoch: epoch)
         let data = try JSONEncoder().encode(payload)
         try await send(.data(BinaryFrame(type: .termScrollbackReq, subID: subID, seq: 0, payload: data).encode()))
     }
@@ -398,10 +402,11 @@ private struct ResumeControl: Encodable {
     let sinceSeq: UInt64
     enum CodingKeys: String, CodingKey { case t, id, sinceSeq = "since_seq" }
 }
-private struct ScrollbackRequest: Encodable {
+struct ScrollbackRequest: Encodable {
     let beforeLine: Int?
     let count: Int
-    enum CodingKeys: String, CodingKey { case beforeLine = "before_line", count }
+    let epoch: UInt64?
+    enum CodingKeys: String, CodingKey { case beforeLine = "before_line", count, epoch }
 }
 private struct ResizeRequest: Encodable {
     let cols: UInt16

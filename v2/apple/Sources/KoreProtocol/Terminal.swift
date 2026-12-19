@@ -285,20 +285,32 @@ public struct KoreTerminalSyncState: Equatable, Sendable {
 
 /// One lazy page of ANSI-formatted scrollback lines returned by
 /// `TERM_SCROLLBACK` (0x06) in response to `TERM_SCROLLBACK_REQ` (0x07).
+///
+/// With monotonic coordinates (PROTOCOL_V2 §2.6) `startLine` is an absolute
+/// line index within `epoch`, and the daemon keeps lines
+/// `baseLine ..< baseLine + totalLines`. Older daemons send neither field;
+/// their line numbers start at 0 in the current ring (`baseLine` 0).
 public struct KoreScrollbackChunk: Decodable, Equatable, Sendable {
     public let startLine: Int
     public let totalLines: Int
+    public let baseLine: Int
+    /// Nil from older daemons (or 0, the daemon's "unknown").
+    public let epoch: UInt64?
     public let lines: [String]
 
     enum CodingKeys: String, CodingKey {
         case startLine = "start_line"
         case totalLines = "total_lines"
+        case baseLine = "base_line"
+        case epoch
         case lines
     }
 
-    public init(startLine: Int, totalLines: Int, lines: [String]) {
+    public init(startLine: Int, totalLines: Int, lines: [String], baseLine: Int = 0, epoch: UInt64? = nil) {
         self.startLine = startLine
         self.totalLines = totalLines
+        self.baseLine = baseLine
+        self.epoch = epoch
         self.lines = lines
     }
 
@@ -306,8 +318,13 @@ public struct KoreScrollbackChunk: Decodable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         startLine = try c.decode(Int.self, forKey: .startLine)
         totalLines = try c.decode(Int.self, forKey: .totalLines)
+        baseLine = try c.decodeIfPresent(Int.self, forKey: .baseLine) ?? 0
+        epoch = try c.decodeIfPresent(UInt64.self, forKey: .epoch).flatMap { $0 == 0 ? nil : $0 }
         lines = try c.decode([String].self, forKey: .lines)
     }
+
+    /// One past the newest line the daemon keeps.
+    public var endLine: Int { baseLine + totalLines }
 }
 
 /// Client-side paging state for lazily loaded scrollback history.
@@ -315,9 +332,18 @@ public struct KoreScrollbackChunk: Decodable, Equatable, Sendable {
 /// Lines are keyed by their absolute index so overlapping pages from retries or
 /// reconnects merge idempotently. `oldestLoadedLine` is the next line to request
 /// when the user scrolls toward the top of the viewport.
+///
+/// With monotonic coordinates (`epoch` non-nil) indices stay valid while the
+/// daemon trims old lines, so loaded lines are kept across snapshots of the
+/// same epoch and dropped when the epoch changes. Without them (older
+/// daemons) indices shift on every trim, and the owner must `reset()` on
+/// every snapshot, gap or width change.
 public struct KoreScrollbackState: Equatable, Sendable {
     public private(set) var linesByIndex: [Int: String] = [:]
     public private(set) var totalLines: Int = 0
+    /// Oldest line the daemon still keeps.
+    public private(set) var baseLine: Int = 0
+    public private(set) var epoch: UInt64?
     public private(set) var oldestLoadedLine: Int?
     public private(set) var isLoadingPage = false
     public private(set) var hasMore: Bool = true
@@ -330,9 +356,29 @@ public struct KoreScrollbackState: Equatable, Sendable {
 
     public var isEmpty: Bool { linesByIndex.isEmpty }
 
+    /// Takes the coordinates of a new snapshot. Returns true when loaded
+    /// lines were kept (same epoch), false when they were dropped.
+    @discardableResult
+    public mutating func observeSnapshot(epoch: UInt64?, baseLine: Int, totalLines: Int) -> Bool {
+        let kept = epoch != nil && epoch == self.epoch
+        if !kept { reset() }
+        self.epoch = epoch
+        self.baseLine = baseLine
+        self.totalLines = totalLines
+        // Lines the daemon trimmed since stay loaded; they can only not be
+        // requested again.
+        hasMore = (oldestLoadedLine ?? (baseLine + totalLines)) > baseLine
+        return kept
+    }
+
     /// Merge one server page. Returns false when the page carried no new lines.
+    /// A page from another epoch drops every loaded line first.
     @discardableResult
     public mutating func merge(_ chunk: KoreScrollbackChunk) -> Bool {
+        if let chunkEpoch = chunk.epoch, chunkEpoch != epoch {
+            reset()
+            epoch = chunkEpoch
+        }
         // The daemon answers with an empty page and total 0 while the
         // alternate screen is active. That says nothing about the primary
         // screen's history, so it must not end paging for good.
@@ -340,20 +386,21 @@ public struct KoreScrollbackState: Equatable, Sendable {
             isLoadingPage = false
             return false
         }
-        totalLines = max(totalLines, chunk.totalLines)
+        baseLine = chunk.baseLine
+        totalLines = chunk.epoch == nil ? max(totalLines, chunk.totalLines) : chunk.totalLines
         var inserted = false
         for (offset, line) in chunk.lines.enumerated() {
             let index = chunk.startLine + offset
-            guard index >= 0, index < chunk.totalLines else { continue }
+            guard index >= chunk.baseLine, index < chunk.endLine else { continue }
             if linesByIndex[index] == nil { inserted = true }
             linesByIndex[index] = line
         }
         if let first = linesByIndex.keys.min() {
             oldestLoadedLine = first
-        } else if chunk.startLine > 0 {
+        } else if chunk.startLine > baseLine {
             oldestLoadedLine = chunk.startLine
         }
-        hasMore = (oldestLoadedLine ?? 0) > 0
+        hasMore = (oldestLoadedLine ?? baseLine) > baseLine
         isLoadingPage = false
         return inserted
     }
@@ -364,7 +411,7 @@ public struct KoreScrollbackState: Equatable, Sendable {
     public mutating func beginLoadPage(count _: Int = 200) -> Int? {
         guard !isLoadingPage, hasMore else { return nil }
         isLoadingPage = true
-        return oldestLoadedLine ?? totalLines
+        return oldestLoadedLine ?? (baseLine + totalLines)
     }
 
     public mutating func cancelLoadPage() {
@@ -374,6 +421,8 @@ public struct KoreScrollbackState: Equatable, Sendable {
     public mutating func reset() {
         linesByIndex.removeAll()
         totalLines = 0
+        baseLine = 0
+        epoch = nil
         oldestLoadedLine = nil
         isLoadingPage = false
         hasMore = true
