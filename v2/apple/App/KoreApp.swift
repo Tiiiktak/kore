@@ -46,6 +46,8 @@ struct KoreApp: App {
         .windowStyle(.hiddenTitleBar)
         .windowToolbarStyle(.unified(showsTitle: false))
         .commands { WorkspaceCommands(actions: actions, model: model) }
+        #elseif os(iOS)
+        .commands { IOSWorkspaceCommands(actions: IOSWorkspaceActions.shared, model: model) }
         #endif
     }
 

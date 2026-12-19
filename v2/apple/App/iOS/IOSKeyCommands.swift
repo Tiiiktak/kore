@@ -295,4 +295,75 @@ final class IOSWorkspaceActions: ObservableObject {
         return window
     }
 }
+
+/// Native iPadOS 26 menu bar commands driven by `KoreWorkbench` (spec §2.4 / S8).
+struct IOSWorkspaceCommands: Commands {
+    @ObservedObject var actions: IOSWorkspaceActions
+    @ObservedObject var model: WorkspaceModel
+
+    var body: some Commands {
+        CommandGroup(replacing: .newItem) {
+            item("client.tab.new")
+            item("session.new")
+            Divider()
+            item("client.host.connect")
+            item("client.host.disconnect")
+        }
+        CommandGroup(replacing: .saveItem) {
+            item("pane.close")
+            item("client.tab.close")
+            Divider()
+            item("session.undo_close")
+        }
+        CommandGroup(replacing: .sidebar) {
+            item("client.sidebar.toggle")
+            Divider()
+            item("client.scroll.top")
+            item("client.scroll.bottom")
+            item("client.scroll.page_up")
+            item("client.scroll.page_down")
+        }
+        CommandMenu("Tab") {
+            item("client.tab.new")
+            item("client.tab.close")
+            Divider()
+            item("client.tab.next")
+            item("client.tab.previous")
+            Menu("Go to Tab") {
+                ForEach(1...8, id: \.self) { index in
+                    item("client.tab.goto", ["index": .integer(index)], title: "Tab \(index)")
+                }
+                item("client.tab.goto", ["index": .integer(-1)], title: "Last Tab")
+            }
+        }
+        CommandMenu("Pane") {
+            item("pane.split.right")
+            item("pane.split.down")
+            Divider()
+            item("pane.focus.left")
+            item("pane.focus.right")
+            item("pane.focus.up")
+            item("pane.focus.down")
+            item("pane.focus_next")
+            item("pane.focus_previous")
+            Divider()
+            item("pane.zoom")
+            item("pane.close")
+        }
+    }
+
+    @ViewBuilder
+    private func item(_ action: String, _ args: [String: IOSActionArgs]? = nil, title: String? = nil) -> some View {
+        let value = args.map(IOSActionArgs.object)
+        let invocation = KoreActionInvocation(action: action, args: value)
+        if let shortcut = actions.shortcut(action, value) {
+            Button(title ?? actions.title(action)) { actions.perform(action, value) }
+                .keyboardShortcut(shortcut)
+                .disabled(!actions.canPerform(invocation))
+        } else {
+            Button(title ?? actions.title(action)) { actions.perform(action, value) }
+                .disabled(!actions.canPerform(invocation))
+        }
+    }
+}
 #endif

@@ -28,16 +28,32 @@ struct IOSSessionsListView: View {
     @Environment(\.koreTheme) private var theme
 
     let style: PresentationStyle
+    let initialAgentFocus: Bool
     let onSelectBlock: (String) -> Void
     let onOpenSettings: () -> Void
     let onOpenConnect: () -> Void
 
-    @State private var isAgentFocusActive = false
+    @State private var isAgentFocusActive: Bool
     @State private var collapsedSessions: Set<String> = []
     @State private var isSearchVisible = false
     @State private var searchText = ""
     @State private var statusFilter: IOSSessionFilter = .all
     @State private var showFilterSheet = false
+
+    init(
+        style: PresentationStyle,
+        initialAgentFocus: Bool = false,
+        onSelectBlock: @escaping (String) -> Void,
+        onOpenSettings: @escaping () -> Void,
+        onOpenConnect: @escaping () -> Void
+    ) {
+        self.style = style
+        self.initialAgentFocus = initialAgentFocus
+        self._isAgentFocusActive = State(initialValue: initialAgentFocus)
+        self.onSelectBlock = onSelectBlock
+        self.onOpenSettings = onOpenSettings
+        self.onOpenConnect = onOpenConnect
+    }
 
     private var canvasBackground: Color {
         switch style {
