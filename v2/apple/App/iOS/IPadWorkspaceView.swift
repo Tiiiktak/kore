@@ -359,6 +359,7 @@ struct IPadWorkspaceView: View {
         let sessionSubtitle = IOSBlockPresentation.sessionSubtitle(
             sessionID: block?.sessionID ?? shell.selectedSessionID ?? model.selectedSession,
             objectModel: model.objectModel,
+            sessions: model.sessionSummaries,
             block: block,
             fallbackHost: model.host
         )

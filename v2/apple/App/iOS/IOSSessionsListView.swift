@@ -187,6 +187,7 @@ struct IOSSessionsListView: View {
                 let sessionName = IOSBlockPresentation.sessionSectionTitle(
                     sessionID: session,
                     objectModel: model.objectModel,
+                    sessions: model.sessionSummaries,
                     blocks: [block]
                 ).lowercased()
                 let sessionID = IOSBlockPresentation.sessionDisplayName(session).lowercased()
@@ -314,6 +315,7 @@ struct IOSSessionsListView: View {
         let sectionTitle = IOSBlockPresentation.sessionSectionTitle(
             sessionID: session,
             objectModel: model.objectModel,
+            sessions: model.sessionSummaries,
             blocks: blockIDs.compactMap(model.block(_:))
         )
         return HStack(spacing: 8) {

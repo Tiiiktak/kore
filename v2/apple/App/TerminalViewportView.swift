@@ -792,6 +792,13 @@ final class TerminalInputUIView: UIView, UITextInput {
     private enum RepeatTarget {
         case encoded(KoreKeyEvent)
         case routed(UIKey)
+
+        var modifiers: KoreKeyModifiers {
+            switch self {
+            case .encoded(let event): return event.modifiers
+            case .routed(let key): return TerminalInputUIView.modifiers(key.modifierFlags)
+            }
+        }
     }
     private var repeatingPressID: ObjectIdentifier?
     private var repeatingTarget: RepeatTarget?
@@ -1060,11 +1067,12 @@ final class TerminalInputUIView: UIView, UITextInput {
 
     private var optionAsAlt: KoreOptionAsAlt { keyboard?.optionAsAlt() ?? .none }
 
-    private func route(_ key: UIKey, action: KoreKeyAction) -> KoreHardwareKeyRouting.Route {
+    private func route(_ key: UIKey, action: KoreKeyAction, charactersOverride: String? = nil) -> KoreHardwareKeyRouting.Route {
         guard let physical = KorePhysicalKey(hidUsage: key.keyCode.rawValue) else { return .textSystem }
         return KoreHardwareKeyRouting.route(
             action: action, key: physical, modifiers: Self.modifiers(key.modifierFlags),
-            characters: key.characters, charactersIgnoringModifiers: key.charactersIgnoringModifiers,
+            characters: charactersOverride ?? key.characters,
+            charactersIgnoringModifiers: key.charactersIgnoringModifiers,
             composing: composer.hasMarkedText, inputLanguage: textInputMode?.primaryLanguage, optionAsAlt: optionAsAlt
         )
     }
@@ -1107,8 +1115,9 @@ final class TerminalInputUIView: UIView, UITextInput {
             event.action = .repeat
             keyboard?.onKey(event)
         case .routed(let key):
-            if case .consumed(shouldRepeat: false) = IOSWorkspaceActions.shared.handleHardwareKey(key, in: window.windowScene, isRepeat: true) {
+            guard case .consumed(shouldRepeat: true) = IOSWorkspaceActions.shared.handleHardwareKey(key, in: window.windowScene, isRepeat: true) else {
                 stopKeyRepeat()
+                return
             }
         }
     }
@@ -1160,11 +1169,62 @@ final class TerminalInputUIView: UIView, UITextInput {
     }
 
     override func pressesChanged(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        updateKeyRepeatForChangedPresses(presses)
         let passOn = presses.filter {
             let id = ObjectIdentifier($0)
             return encodedPresses[id] == nil && routedPresses[id] == nil && !suppressedCommandPresses.contains(id)
         }
         if !passOn.isEmpty { super.pressesChanged(passOn, with: event) }
+    }
+
+    /// Keeps repeat in sync when a modifier (e.g. Shift or Cmd) changes while a key is held:
+    /// an encoded repeat switches to the unmodified key when all modifiers are released, and
+    /// stops on any other modifier change so a modified key is never repeated after release.
+    private func updateKeyRepeatForChangedPresses(_ presses: Set<UIPress>) {
+        guard let activePressID = repeatingPressID else { return }
+        for press in presses {
+            guard let target = repeatingTarget else { return }
+            let pressID = ObjectIdentifier(press)
+            if pressID == activePressID {
+                guard let key = press.key else {
+                    stopKeyRepeat()
+                    return
+                }
+                let newMods = Self.modifiers(key.modifierFlags)
+                switch target {
+                case .encoded(let oldEvent):
+                    guard newMods != oldEvent.modifiers else { continue }
+                    if newMods.isEmpty,
+                       case let .encode(updatedEvent) = route(
+                           key,
+                           action: .press,
+                           charactersOverride: key.charactersIgnoringModifiers
+                       ),
+                       !updatedEvent.key.isModifier {
+                        encodedPresses[pressID] = updatedEvent
+                        repeatingTarget = .encoded(updatedEvent)
+                    } else {
+                        stopKeyRepeat()
+                        return
+                    }
+                case .routed(let oldKey):
+                    if newMods != Self.modifiers(oldKey.modifierFlags) {
+                        stopKeyRepeat()
+                        return
+                    }
+                }
+            } else if let key = press.key,
+                      let physical = KorePhysicalKey(hidUsage: key.keyCode.rawValue),
+                      physical.isModifier {
+                let flag = Self.modifierFlag(for: physical)
+                if !flag.isEmpty,
+                   target.modifiers.contains(flag),
+                   !Self.modifiers(key.modifierFlags).contains(flag) {
+                    stopKeyRepeat()
+                    return
+                }
+            }
+        }
     }
 
     override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
@@ -1176,13 +1236,24 @@ final class TerminalInputUIView: UIView, UITextInput {
     }
 
     /// Releases of encoded presses go to the encoder (bytes only in kitty
-    /// report-events mode); routed presses stop repeating; the rest are passed on.
+    /// report-events mode); routed presses stop repeating; releasing a modifier
+    /// carried by the active repeat target stops repeating so a modified key
+    /// never keeps firing after Shift/Cmd/Ctrl/Option is lifted; the rest are passed on.
     private func endPresses(_ presses: Set<UIPress>, passOn: (Set<UIPress>) -> Void) {
         var rest = Set<UIPress>()
         for press in presses {
             let pressID = ObjectIdentifier(press)
             if repeatingPressID == pressID {
                 stopKeyRepeat()
+            } else if let target = repeatingTarget {
+                let physicalKey = encodedPresses[pressID]?.key
+                    ?? press.key.flatMap { KorePhysicalKey(hidUsage: $0.keyCode.rawValue) }
+                if let physicalKey, physicalKey.isModifier {
+                    let releasedMod = Self.modifierFlag(for: physicalKey)
+                    if !releasedMod.isEmpty, target.modifiers.contains(releasedMod) {
+                        stopKeyRepeat()
+                    }
+                }
             }
             if var keyEvent = encodedPresses.removeValue(forKey: pressID) {
                 keyEvent.action = .release
@@ -1196,6 +1267,17 @@ final class TerminalInputUIView: UIView, UITextInput {
             }
         }
         if !rest.isEmpty { passOn(rest) }
+    }
+
+    private static func modifierFlag(for physicalKey: KorePhysicalKey) -> KoreKeyModifiers {
+        switch physicalKey {
+        case .shiftLeft, .shiftRight: return .shift
+        case .controlLeft, .controlRight: return .control
+        case .altLeft, .altRight: return .option
+        case .metaLeft, .metaRight: return .command
+        case .capsLock: return .capsLock
+        default: return []
+        }
     }
 
     private static func modifiers(_ flags: UIKeyModifierFlags) -> KoreKeyModifiers {

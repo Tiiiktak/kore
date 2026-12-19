@@ -92,6 +92,9 @@ final class IOSUnreadTracker: ObservableObject {
 
     @Published private var viewedByHost: [String: [String: Snapshot]] = [:]
     @Published private var manualUnreadByHost: [String: Set<String>] = [:]
+    /// Worker/host bucket keys seen under each primary host during this app run, so closing the
+    /// last block on a worker node still prunes that worker's bucket without touching other servers.
+    private var seenHostsByPrimary: [String: Set<String>] = [:]
 
     private var persistTask: Task<Void, Never>?
     private var isDirty = false
@@ -174,9 +177,37 @@ final class IOSUnreadTracker: ObservableObject {
         return true
     }
 
-    /// Drops persisted unread/viewed entries for blocks that no longer exist on `hostID`.
-    func prune(hostID: String?, keeping blockIDs: Set<String>) {
-        guard let hostID, !hostID.isEmpty else { return }
+    /// Drops persisted unread/viewed entries for blocks that no longer exist on the connected
+    /// daemon, covering the primary host, every worker node host ID present in `blocks` (or
+    /// previously seen for this primary host), and the `"default"` bucket used by blocks with
+    /// an empty `host_id`.
+    func prune(primaryHostID: String?, blocks: [KoreBlock]) {
+        var keptByHost: [String: Set<String>] = [:]
+        for block in blocks {
+            let key = hostKey(for: block, fallbackHostID: nil)
+            keptByHost[key, default: []].insert(block.id)
+        }
+
+        let primaryKey = (primaryHostID?.isEmpty == false) ? primaryHostID! : "default"
+        var hostsToPrune: Set<String> = ["default", primaryKey]
+        hostsToPrune.formUnion(keptByHost.keys)
+        if let seen = seenHostsByPrimary[primaryKey] {
+            hostsToPrune.formUnion(seen)
+        }
+        seenHostsByPrimary[primaryKey, default: []].formUnion(keptByHost.keys)
+
+        var changed = false
+        for host in hostsToPrune {
+            if pruneBucket(host, keeping: keptByHost[host] ?? []) {
+                changed = true
+            }
+        }
+        if changed {
+            schedulePersist()
+        }
+    }
+
+    private func pruneBucket(_ hostID: String, keeping blockIDs: Set<String>) -> Bool {
         var changed = false
         if let existingViewed = viewedByHost[hostID] {
             let filtered = existingViewed.filter { blockIDs.contains($0.key) }
@@ -200,9 +231,7 @@ final class IOSUnreadTracker: ObservableObject {
                 changed = true
             }
         }
-        if changed {
-            schedulePersist()
-        }
+        return changed
     }
 
     private func loadPersistedState() {
@@ -484,8 +513,8 @@ enum IOSBlockPresentation {
         return sessionID
     }
 
-    /// Returns the human-readable session subtitle from the object model (`KoreSessionSummary.label`
-    /// or `KoreSessionView.label`), falling back to a readable block name, host label, or stripped ID.
+    /// Returns the human-readable session subtitle for `sessionID` from `KoreSessionSummary.label`
+    /// or a matching `KoreSessionView.label`, falling back to a readable block name, host label, or stripped ID.
     static func sessionSubtitle(
         sessionID: String?,
         objectModel: KoreAdaptedObjectModel?,
@@ -493,12 +522,13 @@ enum IOSBlockPresentation {
         block: KoreBlock? = nil,
         fallbackHost: KoreHost? = nil
     ) -> String {
-        if let sid = sessionID,
-           let summary = sessions.first(where: { $0.sessionID == sid && !$0.label.isEmpty }) {
-            return summary.label
-        }
-        if let label = objectModel?.view.label, !label.isEmpty {
-            return label
+        if let sid = sessionID, !sid.isEmpty {
+            if let summary = sessions.first(where: { $0.sessionID == sid && !$0.label.isEmpty }) {
+                return summary.label
+            }
+            if let view = objectModel?.view, view.sessionID == sid, !view.label.isEmpty {
+                return view.label
+            }
         }
         if let name = block?.name, !name.isEmpty, name != block?.id {
             return name

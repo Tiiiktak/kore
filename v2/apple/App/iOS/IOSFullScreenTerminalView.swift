@@ -74,6 +74,7 @@ struct IOSFullScreenTerminalView: View {
         IOSBlockPresentation.sessionSubtitle(
             sessionID: activeBlock?.sessionID ?? shell.selectedSessionID ?? model.selectedSession,
             objectModel: model.objectModel,
+            sessions: model.sessionSummaries,
             block: activeBlock,
             fallbackHost: model.host
         )

@@ -71,6 +71,9 @@ struct IOSTerminalPaneView: View {
         }
     }
 
+    /// Same visible-only and R3-2 multi-device sizing rule as `IOSTerminalMetalScreenView.reportSize`:
+    /// an idle device does not reclaim its size after another client resizes the pane; it reclaims
+    /// it on tap or when returning to the foreground.
     private func reportFallbackSize(cols: Int, rows: Int, force: Bool) {
         guard reportsSize, cols >= minimumColsToReport, rows >= 5 else {
             model.unregisterVisibleSizeReporter(fallbackReporterToken, for: id)
@@ -256,6 +259,9 @@ private struct IOSTerminalMetalScreenView: View {
             cellSize: layout?.metrics.pointSize ?? CGSize(width: 8, height: 16),
             contentInset: KoreMetalTerminalView.contentInset,
             onActivate: {
+                // R3-2 multi-device sizing rule: an idle device does not proactively reclaim its
+                // size after another client resizes the pane; it reclaims it here on tap/long-press
+                // (when the daemon's viewport differs) or on foreground (`scenePhase == .active`).
                 if reportsSize, let layout {
                     let targetCols = min(500, layout.cols)
                     let targetRows = min(200, layout.rows)
@@ -299,6 +305,10 @@ private struct IOSTerminalMetalScreenView: View {
     /// Reports the pane's real visible size only when this pane is permitted to report
     /// (e.g. visible in pager or readable in multi-pane layout) and meets the minimum column threshold.
     /// Releases the cached size if the pane is hidden or falls below its visible minimum.
+    ///
+    /// R3-2 multi-device sizing rule: an idle device does not reclaim its size after another client
+    /// resizes the pane; it reclaims it on tap/long-press (`onActivate`) or when returning to the
+    /// foreground (`scenePhase == .active`), or when pane visibility/identity changes.
     private func reportSize(_ layout: KoreTerminalLayout, force: Bool) {
         guard reportsSize,
               layout.cols >= minimumColsToReport,

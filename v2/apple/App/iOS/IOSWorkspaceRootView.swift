@@ -84,12 +84,17 @@ struct IOSWorkspaceRootView: View {
                 }
             }
         }
-        .onChange(of: model.blocks.map(\.id)) { _, ids in
+        .onChange(of: model.blocks.map(\.id)) { _, _ in
             shell.reconcileSelection(in: model)
-            if model.connected, let hostID = model.host?.hostID {
-                IOSUnreadTracker.shared.prune(hostID: hostID, keeping: Set(ids))
+            if model.connected {
+                IOSUnreadTracker.shared.prune(primaryHostID: model.host?.hostID, blocks: model.blocks)
             }
             applyDebugScreenIfNeeded()
+        }
+        .onChange(of: model.connected) { _, isConnected in
+            if isConnected {
+                IOSUnreadTracker.shared.prune(primaryHostID: model.host?.hostID, blocks: model.blocks)
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .koreIOSOpenComposer)) { note in
             if let senderScene = note.object as? UIWindowScene,

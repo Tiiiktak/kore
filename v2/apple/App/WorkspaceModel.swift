@@ -41,6 +41,10 @@ final class WorkspaceModel: ObservableObject {
     @Published private(set) var terminalRTTms: Int?
     @Published private(set) var terminalShouldRetry = false
     @Published private(set) var serverZoomedBlock: String?
+    #if os(iOS)
+    /// Session summaries from `GET /api/v2/sessions` (`session.list`) when supported by the daemon.
+    @Published private(set) var sessionSummaries: [KoreSessionSummary] = []
+    #endif
     @Published private(set) var undoCloseEntries: [KoreUndoCloseEntry] = []
     @Published var pendingPrompt: KoreUIPrompt?
     /// A paste waiting for the person's go-ahead ("Paste Unsafe Text?").
@@ -116,6 +120,9 @@ final class WorkspaceModel: ObservableObject {
         generation += 1
         resources = nil; host = nil; blocks = []; tree = nil
         selectedSession = nil; selectedBlock = nil; connected = false; localZoom = false
+        #if os(iOS)
+        sessionSummaries = []
+        #endif
         let current = generation
         // Never send the token to a server reached via an HTTP redirect.
         let config = URLSessionConfiguration.ephemeral
@@ -134,6 +141,9 @@ final class WorkspaceModel: ObservableObject {
             reconcileSelection(synchronizeStream: false)
             startTerminalStream(endpoint: endpoint)
             await refreshUndoClose()
+            #if os(iOS)
+            await refreshSessionSummaries()
+            #endif
         } catch {
             guard generation == current else { return }
             self.error = Self.message(error)
@@ -179,6 +189,9 @@ final class WorkspaceModel: ObservableObject {
             reconcileSelection(synchronizeStream: false)
             synchronizeTerminalStream()
             await refreshUndoClose()
+            #if os(iOS)
+            await refreshSessionSummaries()
+            #endif
         } catch {
             guard generation == current else { return }
             self.error = Self.message(error)
@@ -226,6 +239,9 @@ final class WorkspaceModel: ObservableObject {
         terminalShouldRetry = false
         serverZoomedBlock = nil
         undoCloseEntries = []
+        #if os(iOS)
+        sessionSummaries = []
+        #endif
         pendingPrompt = nil
         lastOpenURL = nil
         terminalNotifications = []
@@ -517,6 +533,21 @@ final class WorkspaceModel: ObservableObject {
             // workspace error banner.
         }
     }
+
+    #if os(iOS)
+    func refreshSessionSummaries() async {
+        guard let resources else { return }
+        let current = generation
+        do {
+            let data = try await resources.http.send(path: "/api/v2/sessions")
+            guard generation == current else { return }
+            sessionSummaries = try JSONDecoder().decode(KoreSessionListResponse.self, from: data).sessions
+        } catch {
+            // `/api/v2/sessions` is a v2.1 read-only alias (`session.list`);
+            // v2.0 daemons do not expose it, so failures must not poison `error`.
+        }
+    }
+    #endif
 
     func sendText(to blockID: String, text: String) async {
         guard let resources else { return }
