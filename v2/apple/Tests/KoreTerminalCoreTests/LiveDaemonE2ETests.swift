@@ -71,7 +71,6 @@ final class LiveDaemonE2ETests: XCTestCase {
 
         // (c) Burst: 5000 lines must all arrive, in order, without a gap.
         let framesBefore = live.dataFrames
-        let gridsBefore = live.gridsPublished
         live.send("seq 1 5000; echo kore-burst-$((40+2))\r")
         try await live.wait("burst end marker", timeout: 30) { live.gridLines().contains("kore-burst-42") }
         XCTAssertEqual(live.allLines().compactMap { Int($0) }, Array(1...5000), "engine screen + scrollback hold 1...5000 contiguously")
@@ -81,10 +80,9 @@ final class LiveDaemonE2ETests: XCTestCase {
         XCTAssertEqual(rows[markerRow - 1], "5000", "the published grid ends at 5000")
         XCTAssertEqual(live.resyncs, 0)
         let burstFrames = live.dataFrames - framesBefore
-        let burstGrids = live.gridsPublished - gridsBefore
         let document = try await live.scrollDocument()
         XCTAssertEqual(document.compactMap { Int($0) }, Array(1...5000), "scrolling the pane pages through the whole document")
-        log("(c) ok: 5000 lines in \(burstFrames) TERM_DATA frames, \(burstGrids) grids published; engine scrollback \(live.render.engine.scrollbackRowCount) rows; scrolled document holds 1...5000; resyncs \(live.resyncs)")
+        log("(c) ok: 5000 lines in \(burstFrames) TERM_DATA frames; engine scrollback \(live.render.engine.scrollbackRowCount) rows; scrolled document holds 1...5000; resyncs \(live.resyncs)")
 
         // (d) Drop the socket mid-stream; the controller reconnects, resumes
         // with since_seq and takes the missed bytes from the delta once.
@@ -235,7 +233,6 @@ private final class LiveSession {
     private(set) var dataFrames = 0
     private(set) var heldFrames = 0
     private(set) var resyncs = 0
-    private(set) var gridsPublished = 0
     private(set) var lastGrid: KoreTerminalGrid?
     private(set) var resumeAcks: [ResumeRecord] = []
     private(set) var framesSinceConnect: [FrameRecord] = []
@@ -285,7 +282,7 @@ private final class LiveSession {
 
     func publish() {
         controller.publishFrame()
-        guard let grid = pane?.grid, grid.generation != lastGrid?.generation || grid.sourceID != lastGrid?.sourceID else { return }
+        guard let grid = controller.screen(for: blockID)?.grid, grid.generation != lastGrid?.generation || grid.sourceID != lastGrid?.sourceID else { return }
         if let previous = lastGrid {
             XCTAssertEqual(grid.generation, previous.generation + 1, "one generation per published grid")
             if grid.sourceID == previous.sourceID, grid.cols == previous.cols, grid.rows == previous.rows {
@@ -294,7 +291,6 @@ private final class LiveSession {
         }
         XCTAssertNotEqual(grid.sourceID, 0)
         lastGrid = grid
-        gridsPublished += 1
     }
 
     func gridLines() -> [String] {

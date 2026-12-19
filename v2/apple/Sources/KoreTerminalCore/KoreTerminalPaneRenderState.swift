@@ -29,10 +29,18 @@ import KoreProtocol
 /// the new snapshot replaces it.
 ///
 /// Scrollback: the pane can be scrolled into a document made of the
-/// daemon's paged history (`updateServerHistory(_:)`, the lines the engine
-/// never saw), then the engine's own scrollback, then the screen. On the
-/// alternate screen there is no scrollback. Selection is kept in document
-/// coordinates so it stays on its text while the view scrolls.
+/// daemon's paged history (`updateServerHistory(_:baseLine:epoch:)`, the
+/// lines the engine never saw), then the engine's own scrollback, then the
+/// screen. On the alternate screen there is no scrollback. Selection is kept
+/// in document coordinates so it stays on its text while the view scrolls,
+/// while output arrives, and while the engine prunes its oldest rows.
+///
+/// History line numbers: with a daemon that reports monotonic scrollback
+/// coordinates (`scrollback_epoch`, PROTOCOL_V2 §2.6) they are absolute
+/// within the epoch, so loaded pages stay valid across daemon trims and
+/// snapshots of the same epoch; another epoch drops them. Without epochs
+/// they are offsets into the daemon's current ring, valid only until the
+/// next trim, and the owner reloads pages after every snapshot.
 ///
 /// Not thread-safe. Confine it to one thread, like the engine.
 public final class KoreTerminalPaneRenderState {
@@ -47,9 +55,17 @@ public final class KoreTerminalPaneRenderState {
     public private(set) var hasPendingChanges = false
     /// Rows scrolled back from the bottom of the document; 0 follows output.
     public private(set) var scrollOffset = 0
-    /// Number of daemon history lines (from line 0) that the engine does not
-    /// hold, taken from the last snapshot's `scrollback_lines`.
+    /// Line index of the first daemon history line the engine holds itself:
+    /// pages are shown for the lines before it. From the last snapshot's
+    /// `scrollback_base_line + scrollback_lines` minus the lines it seeded.
     public private(set) var historyCutoff = 0
+    /// Oldest line the daemon keeps; older lines cannot be requested.
+    public private(set) var historyBaseLine = 0
+    /// Scrollback epoch of the last snapshot; nil from older daemons.
+    public private(set) var historyEpoch: UInt64?
+    /// False after the daemon's coordinates moved to an epoch this state has
+    /// no snapshot for; no history is shown or requested until the next one.
+    public private(set) var historyAvailable = true
     /// Absolute daemon line index of the first history line shown above the
     /// engine's scrollback. Equals `historyCutoff` when none is loaded.
     public private(set) var serverFirstLine = 0
@@ -63,8 +79,24 @@ public final class KoreTerminalPaneRenderState {
     private var publishedTop = 0
     private var publishedWasScrolled = false
     private var selectionAnchor: KoreGridPoint?
+    /// For word and line selection: the unit under the first click.
+    private var anchorUnit: (start: KoreGridPoint, end: KoreGridPoint)?
+    private var selectionGranularity = SelectionGranularity.cell
     private var documentSelection: KoreGridSelection?
     private var rectangularSelection = false
+
+    public enum SelectionGranularity: Sendable {
+        /// Drag from cell to cell.
+        case cell
+        /// Double click: whole words.
+        case word
+        /// Triple click: whole rows.
+        case line
+    }
+
+    /// Characters that end a word for double-click selection, as in
+    /// Ghostty's default `selection-word-chars`; blank cells end one too.
+    public static let wordBoundaries: Set<Character> = [" ", "\t", "'", "\"", "│", "`", "|", ":", ";", ",", "(", ")", "[", "]", "{", "}", "<", ">", "$"]
 
     public init(cols: Int = 80, rows: Int = 24, scrollback: Int = 10_000, theme: KoreVTTheme = .kore) {
         engine = KoreVTEngine(cols: cols, rows: rows, scrollback: scrollback, theme: theme)
@@ -81,15 +113,21 @@ public final class KoreTerminalPaneRenderState {
         isAwaitingSnapshot = false
         scrollOffset = 0
         clearSelection()
+        // The daemon joins lines with "\r\n", which Swift treats as one
+        // Character, so count newline bytes rather than splitting on "\n".
         let seededLines = snapshot.scrollbackANSI.isEmpty
-            ? 0 : snapshot.scrollbackANSI.split(separator: "\n", omittingEmptySubsequences: false).count
-        historyCutoff = max(0, Int(clamping: snapshot.scrollbackLines) - seededLines)
-        // Line numbers of earlier pages belong to the old history; the caller
-        // must load pages again for this snapshot.
+            ? 0 : snapshot.scrollbackANSI.utf8.reduce(1) { $1 == 0x0A ? $0 + 1 : $0 }
+        historyEpoch = snapshot.scrollbackEpoch
+        historyBaseLine = Int(clamping: snapshot.scrollbackBaseLine ?? 0)
+        historyCutoff = historyBaseLine + max(0, Int(clamping: snapshot.scrollbackLines) - seededLines)
+        historyAvailable = true
+        // The owner passes the pages that are still valid for this snapshot
+        // (`KoreScrollbackState.observeSnapshot`) to updateServerHistory.
         serverHistory.removeAll()
         serverCells.removeAll()
         recomputeServerLines()
         lastHistoryCount = engineHistoryRows
+        _ = engine.takePrunedRowCount()
         markChanged()
     }
 
@@ -123,33 +161,42 @@ public final class KoreTerminalPaneRenderState {
     public func resize(cols: Int, rows: Int) {
         guard cols > 0, rows > 0, cols != engine.cols || rows != engine.rows else { return }
         let colsChanged = cols != engine.cols
+        // Count pruned rows before the resize restarts the count.
+        anchorToHistory()
         engine.resize(cols: cols, rows: rows, cellPixelWidth: nil, cellPixelHeight: nil)
+        _ = engine.takePrunedRowCount()
+        lastHistoryCount = engineHistoryRows
         if colsChanged {
             // The daemon reflows its history at the new width, so loaded
-            // pages no longer line up with its line numbers.
+            // pages no longer line up with its line numbers. A daemon with
+            // epochs starts a new one; its numbers are unknown until the
+            // next snapshot.
             serverHistory.removeAll()
             serverCells.removeAll()
+            if historyEpoch != nil { historyAvailable = false }
             recomputeServerLines()
             clearSelection()
         }
         markChanged()
     }
 
-    /// Replaces the daemon history pages (`KoreScrollbackState.linesByIndex`).
-    /// Only the contiguous run of lines ending just before `historyCutoff`
-    /// is shown; later lines duplicate the engine's own scrollback.
+    /// Replaces the daemon history pages (`KoreScrollbackState.linesByIndex`),
+    /// keyed by daemon line index. Only the contiguous run of lines ending
+    /// just before `historyCutoff` is shown; later lines duplicate the
+    /// engine's own scrollback.
     ///
-    /// `lineOffset` is added to every page index first. The daemon numbers
-    /// history lines from the start of its current ring, which moves when
-    /// it trims old lines; once the protocol reports a monotonic base line,
-    /// pass `snapshotBase - pageBase` here to keep pages aligned. Until then
-    /// it is 0 and pages are reloaded after every snapshot, gap or width
-    /// change, which is when the numbering is known to shift.
-    public func updateServerHistory(_ lines: [Int: String], lineOffset: Int = 0) {
-        if lineOffset == 0 {
-            serverHistory = lines
+    /// `baseLine` and `epoch` are the coordinates the pages came with. Pages
+    /// from another epoch than the last snapshot's are not shown, and no
+    /// more are requested until the next snapshot; that also happens when
+    /// the daemon answers a request with its new epoch.
+    public func updateServerHistory(_ lines: [Int: String], baseLine: Int = 0, epoch: UInt64? = nil) {
+        if let epoch, epoch != historyEpoch {
+            historyAvailable = false
+            serverHistory.removeAll()
+            serverCells.removeAll()
         } else {
-            serverHistory = Dictionary(uniqueKeysWithValues: lines.map { ($0.key + lineOffset, $0.value) })
+            historyBaseLine = baseLine
+            serverHistory = lines
         }
         recomputeServerLines()
     }
@@ -180,13 +227,14 @@ public final class KoreTerminalPaneRenderState {
     /// True when the view shows the top of the document and the daemon has
     /// older lines that are not loaded yet.
     public var needsOlderHistory: Bool {
-        !engine.isAlternateScreen && serverFirstLine > 0 && scrollOffset >= maxScrollOffset
+        nextHistoryRequestLine != nil && scrollOffset >= maxScrollOffset
     }
 
     /// `before_line` for the next `TERM_SCROLLBACK_REQ`, or nil when the
-    /// beginning of the daemon history is already loaded.
+    /// oldest line the daemon keeps is already loaded (or history is
+    /// unavailable). Send `historyEpoch` with it.
     public var nextHistoryRequestLine: Int? {
-        serverFirstLine > 0 ? serverFirstLine : nil
+        historyAvailable && !engine.isAlternateScreen && serverFirstLine > historyBaseLine ? serverFirstLine : nil
     }
 
     // MARK: - Publishing
@@ -247,22 +295,103 @@ public final class KoreTerminalPaneRenderState {
 
     // MARK: - Selection
 
-    /// Starts a selection at a cell of the published grid. Nothing is
-    /// selected until `extendSelection(to:)`, so a plain click clears it.
-    public func beginSelection(at point: KoreGridPoint, rectangular: Bool = false) {
-        selectionAnchor = documentPoint(point)
+    /// Starts a selection at a cell of the published grid. With `.cell`
+    /// nothing is selected until `extendSelection(to:)`, so a plain click
+    /// clears it; `.word` and `.line` select the word or row under the point
+    /// at once, and extending then grows by whole words or rows.
+    public func beginSelection(at point: KoreGridPoint, rectangular: Bool = false,
+                               granularity: SelectionGranularity = .cell) {
+        anchorToHistory()
+        let anchor = documentPoint(point)
+        selectionAnchor = anchor
+        selectionGranularity = rectangular ? .cell : granularity
         rectangularSelection = rectangular
+        anchorUnit = nil
         documentSelection = nil
+        guard selectionGranularity != .cell else { return }
+        let unit = unitRange(at: point)
+        anchorUnit = unit
+        documentSelection = KoreGridSelection(start: unit.start, end: unit.end)
     }
 
+    /// Extends the selection to a cell of the published grid. Points above
+    /// or below the grid are clamped to its edge rows; see
+    /// `autoscrollSelection(toward:)` for scrolling while dragging there.
     public func extendSelection(to point: KoreGridPoint) {
         guard let anchor = selectionAnchor else { return }
-        documentSelection = KoreGridSelection(start: anchor, end: documentPoint(point), rectangular: rectangularSelection)
+        anchorToHistory()
+        guard let unit = anchorUnit else {
+            documentSelection = KoreGridSelection(start: anchor, end: documentPoint(point), rectangular: rectangularSelection)
+            return
+        }
+        let other = unitRange(at: point)
+        documentSelection = KoreGridSelection(start: min(unit.start, other.start), end: max(unit.end, other.end))
+    }
+
+    /// While a drag is held past the top or bottom edge, scrolls one row
+    /// toward it and extends the selection to the newly shown row. Returns
+    /// false when the point is inside the grid or the view cannot scroll
+    /// further. Call it repeatedly (e.g. on a timer) while the drag lasts.
+    @discardableResult
+    public func autoscrollSelection(toward point: KoreGridPoint) -> Bool {
+        guard selectionAnchor != nil else { return false }
+        let step: Int
+        if point.row < 0 { step = 1 } else if point.row >= rows { step = -1 } else { return false }
+        guard scroll(by: step) else { return false }
+        // The view has not been republished yet: aim at where the edge row
+        // will be after this scroll.
+        publishedTop -= step
+        extendSelection(to: KoreGridPoint(row: step > 0 ? 0 : rows - 1, col: point.col))
+        return true
+    }
+
+    /// Selects the whole document: loaded daemon history, the engine's
+    /// scrollback and the screen.
+    public func selectAll() {
+        anchorToHistory()
+        let last = max(0, documentRowCount - 1)
+        selectionAnchor = KoreGridPoint(row: 0, col: 0)
+        anchorUnit = nil
+        selectionGranularity = .cell
+        rectangularSelection = false
+        documentSelection = KoreGridSelection(start: KoreGridPoint(row: 0, col: 0),
+                                              end: KoreGridPoint(row: last, col: max(0, cols - 1)))
+        markChanged()
     }
 
     public func clearSelection() {
         selectionAnchor = nil
+        anchorUnit = nil
         documentSelection = nil
+    }
+
+    /// Columns of the word under `col` in a row of cells: a run of word
+    /// characters, a run of blanks, or a single boundary character. Wide
+    /// characters count with their spacer cells.
+    public static func wordRange(in cells: [KoreCell], at col: Int) -> ClosedRange<Int> {
+        guard !cells.isEmpty else { return 0...0 }
+        var col = min(max(0, col), cells.count - 1)
+        while col > 0, cells[col].width == 0 { col -= 1 }
+        enum Kind { case blank, boundary, word }
+        func kind(_ index: Int) -> Kind {
+            var index = index
+            while index > 0, cells[index].width == 0 { index -= 1 }
+            let text = cells[index].text
+            if text.isEmpty || text.allSatisfy({ $0 == " " }) { return .blank }
+            if text.count == 1, let character = text.first, wordBoundaries.contains(character) { return .boundary }
+            return .word
+        }
+        let target = kind(col)
+        var lower = col
+        var upper = col
+        while upper + 1 < cells.count, cells[upper + 1].width == 0 { upper += 1 }
+        guard target != .boundary else { return lower...upper }
+        while lower > 0, kind(lower - 1) == target {
+            lower -= 1
+            while lower > 0, cells[lower].width == 0 { lower -= 1 }
+        }
+        while upper + 1 < cells.count, kind(upper + 1) == target { upper += 1 }
+        return lower...upper
     }
 
     /// The selection in the coordinates of the published grid, for the
@@ -315,15 +444,86 @@ public final class KoreTerminalPaneRenderState {
         hasPendingChanges = true
     }
 
-    /// Keeps a scrolled-back view on the same text while output adds
-    /// history rows under it.
+    private var documentRowCount: Int { documentServerRows + engineHistoryRows + rows }
+
+    /// The word or row under a point of the published grid, in document
+    /// coordinates.
+    private func unitRange(at point: KoreGridPoint) -> (start: KoreGridPoint, end: KoreGridPoint) {
+        let document = documentPoint(point)
+        let lastCol = max(0, cols - 1)
+        guard selectionGranularity == .word, let grid else {
+            return (KoreGridPoint(row: document.row, col: 0), KoreGridPoint(row: document.row, col: lastCol))
+        }
+        let row = min(max(0, point.row), grid.rows - 1)
+        let range = Self.wordRange(in: Array(grid.row(row)), at: document.col)
+        return (KoreGridPoint(row: document.row, col: range.lowerBound), KoreGridPoint(row: document.row, col: range.upperBound))
+    }
+
+    /// Keeps a scrolled-back view and the selection on the same text while
+    /// output adds rows below them and the engine prunes rows above them.
     private func anchorToHistory() {
+        let measured = engine.isAlternateScreen ? 0 : engine.takePrunedRowCount()
         let history = engineHistoryRows
-        if scrollOffset > 0, history > lastHistoryCount {
-            scrollOffset += history - lastHistoryCount
+        guard let pruned = measured else {
+            // Everything the engine held at the last check is gone: the
+            // selection in it, the scrolled position and, with monotonic
+            // numbers, where the engine starts in the daemon's history.
+            shiftEngineRows(by: -(documentRowCount + lastHistoryCount + rows), below: documentServerRows)
+            if historyEpoch != nil {
+                historyAvailable = false
+                serverHistory.removeAll()
+                serverCells.removeAll()
+                recomputeServerLines()
+            }
+            if scrollOffset > 0 { scrollOffset = maxScrollOffset }
+            lastHistoryCount = history
+            return
+        }
+        if pruned > 0 {
+            // Engine rows moved up by `pruned`; daemon history rows did not.
+            let serverRows = documentServerRows
+            shiftEngineRows(by: -pruned, below: serverRows)
+            if publishedTop >= serverRows { publishedTop = max(serverRows, publishedTop - pruned) }
+            // With monotonic numbers the engine now starts `pruned` lines
+            // later in the daemon's history.
+            if historyEpoch != nil {
+                historyCutoff += pruned
+                recomputeServerLines()
+            }
+        }
+        if scrollOffset > 0 {
+            // Rows added below the view: the growth of the scrollback plus
+            // what pruning took from its top. Pruning itself does not move
+            // the view's distance from the bottom.
+            scrollOffset += max(0, history - lastHistoryCount + pruned)
         }
         lastHistoryCount = history
         scrollOffset = min(scrollOffset, maxScrollOffset)
+    }
+
+    /// Moves selection points in the engine part of the document (rows at
+    /// or after `serverRows`). A selection whose rows were all pruned is
+    /// dropped; one partly pruned starts at the oldest remaining row.
+    private func shiftEngineRows(by delta: Int, below serverRows: Int) {
+        func shifted(_ point: KoreGridPoint) -> KoreGridPoint {
+            guard point.row >= serverRows else { return point }
+            let row = point.row + delta
+            return row >= serverRows ? KoreGridPoint(row: row, col: point.col) : KoreGridPoint(row: serverRows, col: 0)
+        }
+        if var selection = documentSelection {
+            let last = max(selection.start, selection.end)
+            if last.row >= serverRows, last.row + delta < serverRows {
+                clearSelection()
+                markChanged()
+                return
+            }
+            selection.start = shifted(selection.start)
+            selection.end = shifted(selection.end)
+            documentSelection = selection
+            markChanged()
+        }
+        if let anchor = selectionAnchor { selectionAnchor = shifted(anchor) }
+        if let unit = anchorUnit { anchorUnit = (shifted(unit.start), shifted(unit.end)) }
     }
 
     private var engineHistoryRows: Int {
@@ -349,9 +549,11 @@ public final class KoreTerminalPaneRenderState {
         let added = lines.count - serverLines.count
         if added != 0 {
             selectionAnchor?.row += added
+            anchorUnit?.start.row += added
+            anchorUnit?.end.row += added
             documentSelection?.start.row += added
             documentSelection?.end.row += added
-            publishedTop += added
+            publishedTop = max(0, publishedTop + added)
         }
         serverLines = lines
         serverFirstLine = first

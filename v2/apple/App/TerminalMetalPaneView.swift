@@ -10,7 +10,34 @@ import KoreTerminalCore
 struct TerminalMetalPaneView: View {
     @EnvironmentObject private var model: WorkspaceModel
     let id: String
+
+    var body: some View {
+        // The screen exists once the pane is tracked; `terminalPanes`
+        // changes then, which re-runs this body.
+        if let screen = model.terminalScreen(for: id) {
+            TerminalMetalScreenView(id: id, screen: screen)
+        } else {
+            TerminalMetalScreenView(id: id, screen: nil)
+        }
+    }
+}
+
+/// Draws one pane's grid. It observes the pane's `KoreTerminalPaneScreen`,
+/// so a published grid invalidates this view and nothing above it.
+private struct TerminalMetalScreenView: View {
+    @EnvironmentObject private var model: WorkspaceModel
+    let id: String
+    @ObservedObject private var screen: KoreTerminalPaneScreen
     @State private var layout: KoreTerminalLayout?
+
+    init(id: String, screen: KoreTerminalPaneScreen?) {
+        self.id = id
+        self._screen = ObservedObject(wrappedValue: screen ?? Self.placeholderScreen(id))
+    }
+
+    @MainActor private static func placeholderScreen(_ id: String) -> KoreTerminalPaneScreen {
+        KoreTerminalPaneScreen.placeholder(blockID: id)
+    }
 
     private var pane: KoreTerminalPaneState? { model.terminalPane(for: id) }
     private var isActive: Bool { model.selectedBlock == id }
@@ -27,15 +54,15 @@ struct TerminalMetalPaneView: View {
     var body: some View {
         ZStack {
             KoreMetalTerminalView(
-                grid: pane?.grid ?? Self.emptyGrid,
-                selection: pane?.selection,
+                grid: screen.grid ?? Self.emptyGrid,
+                selection: screen.selection,
                 isFocused: isActive,
                 onLayoutChange: { next in
                     layout = next
                     reportSize(next)
                 }
             )
-            if pane?.grid == nil {
+            if screen.grid == nil {
                 placeholder
             }
         }
@@ -54,9 +81,9 @@ struct TerminalMetalPaneView: View {
             if let layout { reportSize(layout) }
         }
         .overlay(alignment: .bottomTrailing) {
-            if let offset = pane?.scrollOffset, offset > 0 {
+            if screen.scrollOffset > 0 {
                 Button { model.scrollTerminalToBottom(blockID: id) } label: {
-                    Label("回到底部（\(offset) 行）", systemImage: "arrow.down.to.line")
+                    Label("回到底部（\(screen.scrollOffset) 行）", systemImage: "arrow.down.to.line")
                 }
                 .font(.caption)
                 .buttonStyle(.borderless)
@@ -75,12 +102,16 @@ struct TerminalMetalPaneView: View {
             cellSize: layout?.metrics.pointSize ?? CGSize(width: 8, height: 16),
             contentInset: KoreMetalTerminalView.contentInset,
             onActivate: { if model.selectedBlock != id { model.select(block: id) } },
-            onScroll: { model.scrollTerminal(blockID: id, lines: $0) },
-            onSelectionBegin: { model.beginTerminalSelection(blockID: id, at: $0, rectangular: $1) },
+            onWheel: { model.terminalWheel(blockID: id, lines: $0, cell: $1, modifiers: $2) },
+            onSelectionBegin: { model.beginTerminalSelection(blockID: id, at: $0, rectangular: $1, granularity: $2) },
             onSelectionExtend: { model.extendTerminalSelection(blockID: id, to: $0) },
             onSelectionClear: { model.clearTerminalSelection(blockID: id) },
+            onSelectAll: { model.selectAllTerminal(blockID: id) },
+            onAutoscroll: { model.autoscrollTerminalSelection(blockID: id, toward: $0) },
             selectedText: { model.terminalSelectedText(blockID: id) },
-            canScroll: { model.terminalCanScroll(blockID: id) }
+            reportsMouse: { model.terminalReportsMouse(blockID: id) },
+            onMouse: { model.sendTerminalMouse(blockID: id, $0, button: $1, cell: $2, modifiers: $3, buttonsHeld: $4) },
+            acceptsWheel: { model.terminalCanScroll(blockID: id) }
         )
     }
 

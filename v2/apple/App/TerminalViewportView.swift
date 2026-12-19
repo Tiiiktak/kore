@@ -115,22 +115,24 @@ struct TerminalPointerConfig {
     /// Distance from the view's top-left corner to cell (0, 0), in points.
     var contentInset: CGFloat
     var onActivate: () -> Void
-    /// Positive values scroll toward older output.
-    var onScroll: (Int) -> Void
-    var onSelectionBegin: (KoreGridPoint, _ rectangular: Bool) -> Void
+    /// Wheel or pan of this many lines (positive is toward older output) at
+    /// a cell: the pane decides between scrolling its view, wheel reports
+    /// and arrow keys.
+    var onWheel: (Int, KoreGridPoint, KoreMouseModifiers) -> Void
+    var onSelectionBegin: (KoreGridPoint, _ rectangular: Bool, KoreTerminalPaneRenderState.SelectionGranularity) -> Void
     var onSelectionExtend: (KoreGridPoint) -> Void
     var onSelectionClear: () -> Void
+    var onSelectAll: () -> Void
+    /// One autoscroll step for a selection drag at a point past the grid's
+    /// edge; false when there is nothing (more) to scroll.
+    var onAutoscroll: (KoreGridPoint) -> Bool
     var selectedText: () -> String?
-    /// Whether the pane has history to scroll into right now.
-    var canScroll: () -> Bool = { true }
-
-    /// Metrics of the ANSI fallback renderer (`TerminalGridMetrics`), with
-    /// no pointer actions.
-    static let legacy = TerminalPointerConfig(
-        cellSize: CGSize(width: TerminalGridMetrics.standard.cellWidth, height: TerminalGridMetrics.standard.lineHeight),
-        contentInset: 0, onActivate: {}, onScroll: { _ in }, onSelectionBegin: { _, _ in },
-        onSelectionExtend: { _ in }, onSelectionClear: {}, selectedText: { nil }, canScroll: { false }
-    )
+    /// Whether clicks and motion go to the program right now.
+    var reportsMouse: () -> Bool
+    /// Sends one mouse event; `buttonsHeld` says whether any button is down.
+    var onMouse: (KoreMouseAction, KoreMouseButton?, KoreGridPoint, KoreMouseModifiers, _ buttonsHeld: Bool) -> Void
+    /// Whether a wheel or pan would do anything right now.
+    var acceptsWheel: () -> Bool
 
     /// The cell under `point`, a top-left-origin location in the view.
     /// Rows and columns may be negative or past the grid; callers clamp.
@@ -235,22 +237,18 @@ final class TerminalInputNSView: NSView {
     var isActive = false { didSet { if isActive != oldValue { updateTrackingAreas() } } }
     var modeBits: UInt32 = 0
     private var trackingArea: NSTrackingArea?
-    private var mouseDownButton: Int?
+    /// Buttons whose press was reported to the program, so their release
+    /// and drags are reported too.
+    private var reportedButtons: Set<KoreMouseButton> = []
     /// Whether the current left-button drag selects text (rather than being
     /// reported to the program).
     private var isSelecting = false
     private var scrollRemainder: CGFloat = 0
+    private var autoscrollTimer: Timer?
+    private var lastDragPoint: CGPoint?
 
     private var applicationCursorKeys: Bool {
         (modeBits & KoreTerminalMode.appCursorKeys) != 0
-    }
-
-    private var mouseReporting: Bool {
-        (modeBits & KoreTerminalMode.mouseAny) != 0
-    }
-
-    private var sgrMouse: Bool {
-        (modeBits & KoreTerminalMode.mouseSGR) != 0
     }
 
     private var bracketedPaste: Bool {
@@ -275,7 +273,8 @@ final class TerminalInputNSView: NSView {
 
     /// Shift bypasses mouse reporting so text can still be selected.
     private func reportsMouse(_ event: NSEvent) -> Bool {
-        isActive && mouseReporting && !event.modifierFlags.contains(.shift)
+        guard isActive, let pointer, !event.modifierFlags.contains(.shift) else { return false }
+        return pointer.reportsMouse()
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -287,89 +286,105 @@ final class TerminalInputNSView: NSView {
         }
         isSelecting = false
         if reportsMouse(event) {
-            sendMouse(event, button: 0, pressed: true)
+            press(.left, event)
         } else if let pointer {
             isSelecting = true
-            pointer.onSelectionBegin(pointer.cell(at: topLeftPoint(event)), event.modifierFlags.contains(.option))
+            let granularity: KoreTerminalPaneRenderState.SelectionGranularity =
+                event.clickCount >= 3 ? .line : event.clickCount == 2 ? .word : .cell
+            pointer.onSelectionBegin(cell(event), event.modifierFlags.contains(.option) && granularity == .cell, granularity)
         }
     }
 
     override func mouseUp(with event: NSEvent) {
+        stopAutoscroll()
         if isSelecting {
             isSelecting = false
         } else {
-            sendMouse(event, button: mouseDownButton ?? 0, pressed: false)
+            release(.left, event)
         }
-        mouseDownButton = nil
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        sendMouse(event, button: 2, pressed: true)
+        if reportsMouse(event) { press(.right, event) } else { super.rightMouseDown(with: event) }
     }
 
     override func rightMouseUp(with event: NSEvent) {
-        sendMouse(event, button: 2, pressed: false)
+        if reportedButtons.contains(.right) { release(.right, event) } else { super.rightMouseUp(with: event) }
     }
 
     override func otherMouseDown(with event: NSEvent) {
-        sendMouse(event, button: 1, pressed: true)
+        if reportsMouse(event) { press(.middle, event) } else { super.otherMouseDown(with: event) }
     }
 
     override func otherMouseUp(with event: NSEvent) {
-        sendMouse(event, button: 1, pressed: false)
+        if reportedButtons.contains(.middle) { release(.middle, event) } else { super.otherMouseUp(with: event) }
     }
 
     override func scrollWheel(with event: NSEvent) {
-        guard isActive, mouseReporting else {
-            guard let pointer else { super.scrollWheel(with: event); return }
-            // Trackpads report points, wheels report lines.
-            let lines = event.hasPreciseScrollingDeltas
-                ? event.scrollingDeltaY / max(1, pointer.cellSize.height)
-                : event.scrollingDeltaY * 3
-            scrollRemainder += lines
-            let whole = Int(scrollRemainder.rounded(.towardZero))
-            if whole != 0 {
-                scrollRemainder -= CGFloat(whole)
-                pointer.onScroll(whole)
-            }
-            return
-        }
-        guard event.scrollingDeltaY != 0 else { return }
-        let point = cellPoint(for: event)
-        let button = event.scrollingDeltaY > 0 ? 64 : 65
-        sendMouse(button: button, point: point, pressed: true, flags: event.modifierFlags)
+        guard let pointer else { super.scrollWheel(with: event); return }
+        // Trackpads report points, wheels report lines.
+        let lines = event.hasPreciseScrollingDeltas
+            ? event.scrollingDeltaY / max(1, pointer.cellSize.height)
+            : event.scrollingDeltaY * 3
+        scrollRemainder += lines
+        let whole = Int(scrollRemainder.rounded(.towardZero))
+        guard whole != 0 else { return }
+        scrollRemainder -= CGFloat(whole)
+        pointer.onWheel(whole, cell(event), Self.modifiers(event.modifierFlags))
     }
 
     override func mouseMoved(with event: NSEvent) {
-        guard isActive, mouseReporting else { super.mouseMoved(with: event); return }
-        sendMouse(button: 35, point: cellPoint(for: event), pressed: true, flags: event.modifierFlags)
+        guard reportsMouse(event), let pointer else { super.mouseMoved(with: event); return }
+        // Only modes 1003 and 1002 (with a button held) report motion; the
+        // encoder decides and drops motion within one cell.
+        pointer.onMouse(.motion, nil, cell(event), Self.modifiers(event.modifierFlags), false)
     }
 
     override func mouseDragged(with event: NSEvent) {
         if isSelecting, let pointer {
-            pointer.onSelectionExtend(pointer.cell(at: topLeftPoint(event)))
+            let point = topLeftPoint(event)
+            lastDragPoint = point
+            pointer.onSelectionExtend(pointer.cell(at: point))
+            if pointer.onAutoscroll(pointer.cell(at: point)) { startAutoscroll() } else { stopAutoscroll() }
             return
         }
-        guard isActive, mouseReporting else { super.mouseDragged(with: event); return }
-        sendMouse(button: (mouseDownButton ?? 0) + 32, point: cellPoint(for: event), pressed: true, flags: event.modifierFlags)
+        drag(.left, event)
     }
 
-    private func sendMouse(_ event: NSEvent, button: Int, pressed: Bool) {
-        guard isActive, mouseReporting else { return }
-        if pressed { mouseDownButton = button }
-        sendMouse(button: button, point: cellPoint(for: event), pressed: pressed, flags: event.modifierFlags)
+    override func rightMouseDragged(with event: NSEvent) { drag(.right, event) }
+    override func otherMouseDragged(with event: NSEvent) { drag(.middle, event) }
+
+    private func press(_ button: KoreMouseButton, _ event: NSEvent) {
+        guard let pointer else { return }
+        reportedButtons.insert(button)
+        pointer.onMouse(.press, button, cell(event), Self.modifiers(event.modifierFlags), true)
     }
 
-    private func sendMouse(button: Int, point: (x: Int, y: Int), pressed: Bool, flags: NSEvent.ModifierFlags) {
-        let modifiers = Self.mouseModifiers(for: flags)
-        onInput?(KoreTerminalInput.mouse(
-            button: button,
-            x: point.x,
-            y: point.y,
-            pressed: pressed,
-            modifiers: modifiers,
-            sgr: sgrMouse
-        ))
+    private func release(_ button: KoreMouseButton, _ event: NSEvent) {
+        guard reportedButtons.remove(button) != nil, let pointer else { return }
+        pointer.onMouse(.release, button, cell(event), Self.modifiers(event.modifierFlags), !reportedButtons.isEmpty)
+    }
+
+    private func drag(_ button: KoreMouseButton, _ event: NSEvent) {
+        guard reportedButtons.contains(button), let pointer else { return }
+        pointer.onMouse(.motion, button, cell(event), Self.modifiers(event.modifierFlags), true)
+    }
+
+    /// Keeps scrolling while a selection drag rests past the top or bottom
+    /// edge, as AppKit text views do.
+    private func startAutoscroll() {
+        guard autoscrollTimer == nil else { return }
+        autoscrollTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isSelecting, let pointer = self.pointer, let point = self.lastDragPoint,
+                      pointer.onAutoscroll(pointer.cell(at: point)) else { self?.stopAutoscroll(); return }
+            }
+        }
+    }
+
+    private func stopAutoscroll() {
+        autoscrollTimer?.invalidate()
+        autoscrollTimer = nil
     }
 
     private func topLeftPoint(_ event: NSEvent) -> CGPoint {
@@ -377,18 +392,17 @@ final class TerminalInputNSView: NSView {
         return CGPoint(x: location.x, y: isFlipped ? location.y : bounds.height - location.y)
     }
 
-    /// 1-based cell for mouse reports.
-    private func cellPoint(for event: NSEvent) -> (x: Int, y: Int) {
-        let config = pointer ?? TerminalPointerConfig.legacy
-        let cell = config.cell(at: topLeftPoint(event))
-        return (max(1, cell.col + 1), max(1, cell.row + 1))
+    /// The cell under the event; may lie outside the grid (callers clamp).
+    private func cell(_ event: NSEvent) -> KoreGridPoint {
+        pointer?.cell(at: topLeftPoint(event)) ?? KoreGridPoint(row: 0, col: 0)
     }
 
-    private static func mouseModifiers(for flags: NSEvent.ModifierFlags) -> Int {
-        var value = 0
-        if flags.contains(.shift) { value |= 4 }
-        if flags.contains(.option) { value |= 8 }
-        if flags.contains(.control) { value |= 16 }
+    private static func modifiers(_ flags: NSEvent.ModifierFlags) -> KoreMouseModifiers {
+        var value: KoreMouseModifiers = []
+        if flags.contains(.shift) { value.insert(.shift) }
+        if flags.contains(.option) { value.insert(.option) }
+        if flags.contains(.control) { value.insert(.control) }
+        if flags.contains(.command) { value.insert(.command) }
         return value
     }
 
@@ -450,7 +464,11 @@ final class TerminalInputNSView: NSView {
     }
 
     func cut(_ sender: Any?) {}
-    override func selectAll(_ sender: Any?) {}
+
+    override func selectAll(_ sender: Any?) {
+        guard let pointer else { super.selectAll(sender); return }
+        pointer.onSelectAll()
+    }
 
     private static func specialKey(for keyCode: UInt16) -> KoreTerminalKey? {
         switch keyCode {
@@ -555,13 +573,14 @@ final class TerminalInputUIView: UIView, UIKeyInput {
             lastPanY = y
             scrollRemainder = 0
         case .changed:
-            // Dragging down reveals older output.
+            // Dragging down reveals older output; on the alternate screen
+            // the pane turns it into arrow keys or wheel reports.
             scrollRemainder += (y - lastPanY) / max(1, pointer.cellSize.height)
             lastPanY = y
             let whole = Int(scrollRemainder.rounded(.towardZero))
             if whole != 0 {
                 scrollRemainder -= CGFloat(whole)
-                pointer.onScroll(whole)
+                pointer.onWheel(whole, pointer.cell(at: gesture.location(in: self)), [])
             }
         default:
             break
@@ -574,10 +593,9 @@ final class TerminalInputUIView: UIView, UIKeyInput {
         let cell = pointer.cell(at: location)
         switch gesture.state {
         case .began:
+            // Selecting does not raise the keyboard; only a tap does.
             pointer.onActivate()
-            becomeFirstResponder()
-            pointer.onSelectionBegin(cell, false)
-            pointer.onSelectionExtend(cell)
+            pointer.onSelectionBegin(cell, false, .word)
         case .changed:
             pointer.onSelectionExtend(cell)
         case .ended:
@@ -625,7 +643,7 @@ final class TerminalInputUIView: UIView, UIKeyInput {
     override func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
         // Leave vertical drags to an enclosing scroll view when the pane has
         // no history to scroll.
-        if gesture is UIPanGestureRecognizer, pointer?.canScroll() == false { return false }
+        if gesture is UIPanGestureRecognizer, pointer?.acceptsWheel() == false { return false }
         return super.gestureRecognizerShouldBegin(gesture)
     }
 

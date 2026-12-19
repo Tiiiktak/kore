@@ -17,7 +17,7 @@ final class FakeTerminalSocket: KoreTerminalSocket, @unchecked Sendable {
         case resume(String, since: UInt64)
         case input(subID: UInt16, clientSeq: UInt64, bytes: Data)
         case lease(String, cols: UInt16?, rows: UInt16?)
-        case history(subID: UInt16, beforeLine: Int?, count: Int)
+        case history(subID: UInt16, beforeLine: Int?, count: Int, epoch: UInt64?)
         case ping
     }
 
@@ -59,8 +59,8 @@ final class FakeTerminalSocket: KoreTerminalSocket, @unchecked Sendable {
         record(.input(subID: subID, clientSeq: clientSeq, bytes: bytes))
     }
     func takeLease(name: String, cols: UInt16?, rows: UInt16?) async throws { record(.lease(name, cols: cols, rows: rows)) }
-    func requestHistory(subID: UInt16, beforeLine: Int?, count: Int) async throws {
-        record(.history(subID: subID, beforeLine: beforeLine, count: count))
+    func requestHistory(subID: UInt16, beforeLine: Int?, count: Int, epoch: UInt64?) async throws {
+        record(.history(subID: subID, beforeLine: beforeLine, count: count, epoch: epoch))
     }
     func sendPing() async throws { record(.ping) }
 }
@@ -141,12 +141,14 @@ final class KoreTerminalStreamControllerTests: XCTestCase {
         await waitUntil("the bound state") { controller.state == .open }
     }
 
-    private func snapshotFrame(subID: UInt16, seq: UInt64, ansi: String) -> Data {
-        let body = try! JSONSerialization.data(withJSONObject: [
+    private func snapshotFrame(subID: UInt16, seq: UInt64, ansi: String, extra: [String: Any] = [:]) -> Data {
+        var json: [String: Any] = [
             "size": ["cols": 20, "rows": 4], "cursor": ["x": ansi.count, "y": 0, "visible": true, "style": 0],
             "mode_bits": KoreTerminalMode.cursorVisible | KoreTerminalMode.autoWrap, "seq": seq,
             "scrollback_lines": 0, "viewport_ansi": ansi,
-        ])
+        ]
+        json.merge(extra) { $1 }
+        let body = try! JSONSerialization.data(withJSONObject: json)
         var payload = Data("KORESNP1".utf8)
         payload.append(0)
         var crc = Self.crc32(body).bigEndian
@@ -165,7 +167,7 @@ final class KoreTerminalStreamControllerTests: XCTestCase {
     }
 
     private func firstRow(_ controller: KoreTerminalStreamController, _ id: String) -> String {
-        guard let grid = controller.panes[id]?.grid else { return "" }
+        guard let grid = controller.screen(for: id)?.grid else { return "" }
         var text = grid.row(0).filter { $0.width > 0 }.map(\.text).joined()
         while text.hasSuffix(" ") { text.removeLast() }
         return text
@@ -393,7 +395,7 @@ final class KoreTerminalStreamControllerTests: XCTestCase {
         await waitUntil("the held frame") { controller.paneStream(for: "b1")?.heldFrameCount == 1 }
         XCTAssertEqual(controller.paneStream(for: "b1")?.resumeSinceSeq, 0)
         controller.publishFrame()
-        XCTAssertNil(controller.panes["b1"]?.grid)
+        XCTAssertNil(controller.screen(for: "b1")?.grid)
 
         socket.emit(.binary(snapshotFrame(subID: sub, seq: 10, ansi: "ab")))
         await waitUntil("the snapshot") { controller.paneStream(for: "b1")?.resumeSinceSeq == 12 }
@@ -472,6 +474,152 @@ final class KoreTerminalStreamControllerTests: XCTestCase {
         controller.stop()
         XCTAssertEqual(scheduler.invalidations, 1)
         XCTAssertEqual(controller.state, .idle)
+    }
+
+    private func scrollbackFrame(subID: UInt16, _ json: String) -> Data {
+        BinaryFrame(type: .termScrollback, subID: subID, seq: 0, payload: Data(json.utf8)).encode()
+    }
+
+    private func histories(_ socket: FakeTerminalSocket) -> [FakeTerminalSocket.Call] {
+        socket.calls.filter { if case .history = $0 { return true } else { return false } }
+    }
+
+    func testGridPublishDoesNotRepublishPanes() async throws {
+        try XCTSkipUnless(KoreTerminalStreamController.usesEngine, "needs the VT engine")
+        let controller = makeController()
+        controller.setTrackedBlocks(["a", "b"])
+        await connect(controller)
+        await waitUntil("both subscriptions") { subs(socket).count == 2 }
+        let subA = subID(controller, "a")
+        socket.emit(.binary(snapshotFrame(subID: subA, seq: 10, ansi: "ab")))
+        await waitUntil("the snapshot") { controller.paneStream(for: "a")?.resumeSinceSeq == 10 }
+        controller.publishFrame()
+        let screen = try XCTUnwrap(controller.screen(for: "a"))
+        let other = try XCTUnwrap(controller.screen(for: "b"))
+
+        var panePublishes = 0, screenPublishes = 0, otherPublishes = 0
+        let observers = [
+            controller.$panes.dropFirst().sink { _ in panePublishes += 1 },
+            screen.objectWillChange.sink { screenPublishes += 1 },
+            other.objectWillChange.sink { otherPublishes += 1 },
+        ]
+        defer { observers.forEach { $0.cancel() } }
+        for i in 0..<5 {
+            socket.emit(.binary(dataFrame(subID: subA, seq: 11 + UInt64(i), "x")))
+            await waitUntil("frame \(i)") { controller.paneStream(for: "a")?.resumeSinceSeq == 11 + UInt64(i) }
+            controller.publishFrame()
+        }
+        XCTAssertEqual(firstRow(controller, "a"), "abxxxxx")
+        XCTAssertEqual(screenPublishes, 5, "each frame publishes the pane's own screen")
+        XCTAssertEqual(panePublishes, 0, "output alone never republishes the workspace-level panes")
+        XCTAssertEqual(otherPublishes, 0, "nor another pane's screen")
+
+        // A title change is slow state and does reach `panes`.
+        socket.emit(.binary(dataFrame(subID: subA, seq: 15 + 7, "\u{1B}]2;hi\u{07}")))
+        await waitUntil("the title") { controller.paneStream(for: "a")?.resumeSinceSeq == 22 }
+        controller.publishFrame()
+        XCTAssertEqual(panePublishes, 1)
+        XCTAssertEqual(controller.panes["a"]?.viewport.title, "hi")
+    }
+
+    func testHistoryWithEpochsIsKeptAcrossSnapshotsOfTheSameEpoch() async throws {
+        try XCTSkipUnless(KoreTerminalStreamController.usesEngine, "needs the VT engine")
+        let controller = makeController()
+        controller.setTrackedBlocks(["b1"])
+        await connect(controller)
+        await waitUntil("the subscription") { subs(socket).count == 1 }
+        let sub = subID(controller, "b1")
+        socket.emit(.binary(snapshotFrame(subID: sub, seq: 10, ansi: "live",
+                                          extra: ["scrollback_lines": 100, "scrollback_base_line": 0, "scrollback_epoch": 1])))
+        await waitUntil("the snapshot") { controller.paneStream(for: "b1")?.resumeSinceSeq == 10 }
+        controller.loadScrollback(blockID: "b1", count: 50)
+        await waitUntil("the request") { histories(socket).count == 1 }
+        XCTAssertEqual(histories(socket).last, .history(subID: sub, beforeLine: 100, count: 50, epoch: 1))
+        let lines = (50..<100).map { "\"h\($0)\"" }.joined(separator: ",")
+        socket.emit(.binary(scrollbackFrame(subID: sub,
+            #"{"start_line":50,"total_lines":100,"base_line":0,"epoch":1,"lines":[\#(lines)]}"#)))
+        await waitUntil("the page") { controller.panes["b1"]?.scrollback.linesByIndex.count == 50 }
+        XCTAssertEqual(controller.renderState(for: "b1")?.nextHistoryRequestLine, 50)
+
+        // A reconnect snapshot after the daemon wrote 30 lines and trimmed
+        // 30: it keeps 30..<130, same epoch.
+        socket.emit(.binary(eventFrame(subID: sub, seq: 90, type: "seq_gap")))
+        socket.emit(.binary(snapshotFrame(subID: sub, seq: 90, ansi: "live",
+                                          extra: ["scrollback_lines": 100, "scrollback_base_line": 30, "scrollback_epoch": 1])))
+        await waitUntil("the second snapshot") { controller.paneStream(for: "b1")?.resumeSinceSeq == 90 }
+        XCTAssertEqual(controller.panes["b1"]?.scrollback.linesByIndex.count, 50, "the pages are still valid")
+        let render = try XCTUnwrap(controller.renderState(for: "b1"))
+        XCTAssertEqual(render.historyBaseLine, 30)
+        XCTAssertEqual(render.serverFirstLine, 130, "lines 100..<130 are missing between the pages and the screen")
+        controller.loadScrollback(blockID: "b1", count: 50)
+        await waitUntil("the next request") { histories(socket).count == 2 }
+        XCTAssertEqual(histories(socket).last, .history(subID: sub, beforeLine: 130, count: 50, epoch: 1))
+        let newer = (100..<130).map { "\"h\($0)\"" }.joined(separator: ",")
+        socket.emit(.binary(scrollbackFrame(subID: sub,
+            #"{"start_line":100,"total_lines":100,"base_line":30,"epoch":1,"lines":[\#(newer)]}"#)))
+        await waitUntil("the newer page") { controller.panes["b1"]?.scrollback.linesByIndex.count == 80 }
+        XCTAssertEqual(render.serverFirstLine, 50, "the old pages join up again without being reloaded")
+        controller.loadScrollback(blockID: "b1", count: 50)
+        await waitUntil("the request after that") { histories(socket).count == 3 }
+        XCTAssertEqual(histories(socket).last, .history(subID: sub, beforeLine: 50, count: 50, epoch: 1))
+
+        // The daemon answers from a new epoch: everything loaded is dropped.
+        socket.emit(.binary(scrollbackFrame(subID: sub,
+            #"{"start_line":0,"total_lines":80,"base_line":0,"epoch":2,"lines":[]}"#)))
+        await waitUntil("the epoch reply") { controller.panes["b1"]?.scrollback.epoch == 2 }
+        XCTAssertEqual(render.serverFirstLine, render.historyCutoff, "no page of the old epoch is shown")
+        XCTAssertTrue(controller.panes["b1"]?.scrollback.isEmpty ?? false)
+        XCTAssertNil(render.nextHistoryRequestLine, "nothing is requested until a snapshot of the new epoch")
+    }
+
+    func testHistoryWithoutEpochsIsDroppedOnEverySnapshot() async throws {
+        let controller = makeController()
+        controller.setTrackedBlocks(["b1"])
+        await connect(controller)
+        await waitUntil("the subscription") { subs(socket).count == 1 }
+        let sub = subID(controller, "b1")
+        socket.emit(.binary(snapshotFrame(subID: sub, seq: 10, ansi: "live", extra: ["scrollback_lines": 100])))
+        await waitUntil("the snapshot") { controller.paneStream(for: "b1")?.resumeSinceSeq == 10 }
+        socket.emit(.binary(scrollbackFrame(subID: sub, #"{"start_line":98,"total_lines":100,"lines":["a","b"]}"#)))
+        await waitUntil("the page") { controller.panes["b1"]?.scrollback.linesByIndex.count == 2 }
+        socket.emit(.binary(eventFrame(subID: sub, seq: 50, type: "seq_gap")))
+        socket.emit(.binary(snapshotFrame(subID: sub, seq: 50, ansi: "live", extra: ["scrollback_lines": 100])))
+        await waitUntil("the second snapshot") { controller.paneStream(for: "b1")?.resumeSinceSeq == 50 }
+        XCTAssertTrue(controller.panes["b1"]?.scrollback.isEmpty ?? false, "older daemons: line numbers moved")
+    }
+
+    func testMouseAndWheelFollowTheProgramsModes() async throws {
+        try XCTSkipUnless(KoreTerminalStreamController.usesEngine, "needs the VT engine")
+        let controller = makeController()
+        controller.setTrackedBlocks(["b1"])
+        await connect(controller)
+        await waitUntil("the subscription") { subs(socket).count == 1 }
+        let sub = subID(controller, "b1")
+        let origin = KoreGridPoint(row: 0, col: 0)
+        func sent() -> [Data] {
+            socket.calls.compactMap { if case let .input(_, 0, bytes) = $0 { return bytes } else { return nil } }
+        }
+        socket.emit(.binary(snapshotFrame(subID: sub, seq: 10, ansi: "")))
+        await waitUntil("the snapshot") { controller.paneStream(for: "b1")?.resumeSinceSeq == 10 }
+        XCTAssertFalse(controller.reportsMouse(blockID: "b1"))
+        XCTAssertFalse(controller.sendMouse(blockID: "b1", .press, button: .left, cell: origin))
+
+        // The program turns on 1002 + SGR.
+        socket.emit(.binary(dataFrame(subID: sub, seq: 26, "\u{1B}[?1002h\u{1B}[?1006h")))
+        await waitUntil("the modes") { controller.reportsMouse(blockID: "b1") }
+        XCTAssertTrue(controller.sendMouse(blockID: "b1", .press, button: .left, cell: KoreGridPoint(row: 1, col: 2), buttonsHeld: true))
+        controller.wheel(blockID: "b1", lines: 1, cell: origin)
+        await waitUntil("two reports") { sent().count == 2 }
+        XCTAssertEqual(sent().map { String(decoding: $0, as: UTF8.self) }, ["\u{1B}[<0;3;2M", "\u{1B}[<64;1;1M"])
+        XCTAssertTrue(controller.panes["b1"]?.input.pending.isEmpty ?? false, "mouse reports are not retried")
+
+        // Alternate screen without mouse modes: the wheel sends arrows.
+        socket.emit(.binary(dataFrame(subID: sub, seq: 26 + 24, "\u{1B}[?1002l\u{1B}[?1006l\u{1B}[?1049h")))
+        await waitUntil("the alternate screen") { !controller.reportsMouse(blockID: "b1") }
+        controller.wheel(blockID: "b1", lines: -2, cell: origin)
+        await waitUntil("the arrows") { sent().count == 3 }
+        XCTAssertEqual(sent().last, Data("\u{1B}[B\u{1B}[B".utf8))
+        XCTAssertTrue(controller.acceptsWheel(blockID: "b1"))
     }
 
     private static func crc32(_ data: Data) -> UInt32 {

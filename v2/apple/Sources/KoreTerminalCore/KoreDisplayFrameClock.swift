@@ -1,8 +1,9 @@
 import Foundation
 import QuartzCore
-import KoreTerminalCore
 #if canImport(AppKit)
 import AppKit
+#elseif canImport(UIKit)
+import UIKit
 #endif
 
 /// Calls `onFrame` on the next display refresh after `requestFrame()`, at
@@ -14,13 +15,18 @@ import AppKit
 /// away. With no screen at all (headless) frames are delivered on the next
 /// main-queue turn.
 @MainActor
-final class DisplayFrameClock: KoreFrameScheduler {
-    var onFrame: (() -> Void)?
+public final class KoreDisplayFrameClock: KoreFrameScheduler {
+    public var onFrame: (() -> Void)?
     private var link: CADisplayLink?
     private var observers: [NSObjectProtocol] = []
     private var pending = false
 
-    init() {
+    /// Frames delivered so far, for tests and diagnostics.
+    public private(set) var framesDelivered = 0
+    /// Whether a display link exists (false headless or after `invalidate`).
+    public var isLinked: Bool { link != nil }
+
+    public init() {
         #if canImport(AppKit)
         let center = NotificationCenter.default
         let rebind: @Sendable (Notification) -> Void = { [weak self] _ in
@@ -38,7 +44,7 @@ final class DisplayFrameClock: KoreFrameScheduler {
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
     }
 
-    func requestFrame() {
+    public func requestFrame() {
         pending = true
         if link == nil {
             link = makeLink()
@@ -54,15 +60,17 @@ final class DisplayFrameClock: KoreFrameScheduler {
         link.isPaused = false
     }
 
-    func invalidate() {
+    public func invalidate() {
         pending = false
         link?.invalidate()
         link = nil
     }
 
     fileprivate func tick() {
+        guard pending else { link?.isPaused = true; return }
         pending = false
         link?.isPaused = true
+        framesDelivered += 1
         onFrame?()
     }
 
@@ -78,7 +86,9 @@ final class DisplayFrameClock: KoreFrameScheduler {
     private func makeLink() -> CADisplayLink? {
         let target = DisplayFrameTarget(clock: self)
         #if canImport(AppKit)
-        let window = NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first { $0.isVisible }
+        // NSApp is nil outside an app (tests, command-line hosts).
+        let app = NSApp as NSApplication?
+        let window = app?.keyWindow ?? app?.mainWindow ?? app?.windows.first { $0.isVisible }
         guard let screen = window?.screen ?? NSScreen.main else { return nil }
         return screen.displayLink(target: target, selector: #selector(DisplayFrameTarget.step(_:)))
         #else
@@ -89,9 +99,9 @@ final class DisplayFrameClock: KoreFrameScheduler {
 
 /// The display link retains its target; this breaks the cycle.
 private final class DisplayFrameTarget: NSObject {
-    weak var clock: DisplayFrameClock?
+    weak var clock: KoreDisplayFrameClock?
 
-    init(clock: DisplayFrameClock) {
+    init(clock: KoreDisplayFrameClock) {
         self.clock = clock
     }
 

@@ -20,7 +20,9 @@ public protocol KoreTerminalSocket: AnyObject, Sendable {
     func sendTerminalInput(subID: UInt16, clientSeq: UInt64, bytes: Data) async throws
     /// `own_block` with action `take`, optionally resizing the PTY.
     func takeLease(name: String, cols: UInt16?, rows: UInt16?) async throws
-    func requestHistory(subID: UInt16, beforeLine: Int?, count: Int) async throws
+    /// `epoch` is the scrollback epoch the lines are numbered in, when the
+    /// daemon reports one.
+    func requestHistory(subID: UInt16, beforeLine: Int?, count: Int, epoch: UInt64?) async throws
     /// Binary `PING`; the daemon echoes it as a `PONG` frame on sub 0.
     func sendPing() async throws
 }
@@ -43,8 +45,8 @@ extension KoreWebSocket: KoreTerminalSocket {
     public func takeLease(name: String, cols: UInt16?, rows: UInt16?) async throws {
         try await ownBlock(name: name, action: "take", cols: cols, rows: rows)
     }
-    public func requestHistory(subID: UInt16, beforeLine: Int?, count: Int) async throws {
-        try await requestScrollback(subID: subID, beforeLine: beforeLine, count: count)
+    public func requestHistory(subID: UInt16, beforeLine: Int?, count: Int, epoch: UInt64?) async throws {
+        try await requestScrollback(subID: subID, beforeLine: beforeLine, count: count, epoch: epoch)
     }
     public func sendPing() async throws { try await ping() }
 }

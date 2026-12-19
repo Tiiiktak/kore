@@ -19,18 +19,14 @@ public struct KoreTerminalViewport: Equatable, Sendable {
     public init() {}
 }
 
+/// A pane's slowly changing state: geometry, title, input queue, program
+/// status. The per-frame part (grid, selection, scroll position) lives in
+/// `KoreTerminalPaneScreen`, so drawing output does not touch this.
 public struct KoreTerminalPaneState: Equatable, Sendable {
     public var blockID: String
     public var subID: UInt16
     public var viewport = KoreTerminalViewport()
     public var scrollback = KoreScrollbackState()
-    /// The screen to draw, from the pane's VT engine; nil until the first
-    /// snapshot. Published at most once per display frame.
-    public var grid: KoreTerminalGrid?
-    /// Selection in `grid` coordinates.
-    public var selection: KoreGridSelection?
-    /// Rows scrolled back into history; 0 follows output.
-    public var scrollOffset = 0
     public var input = KoreInputTrackingState()
     public var programStatus = KoreProgramStatusState()
     public var progress = KoreTerminalProgressState()
@@ -45,6 +41,30 @@ public struct KoreTerminalPaneState: Equatable, Sendable {
         self.blockID = blockID
         self.subID = subID
         self.input = input
+    }
+}
+
+/// The per-frame part of one engine pane, observed only by the view that
+/// draws it. Publishing a grid here invalidates that view alone, not
+/// whatever observes `KoreTerminalStreamController.panes`.
+@MainActor
+public final class KoreTerminalPaneScreen: ObservableObject {
+    public let blockID: String
+    /// The screen to draw; nil until the first snapshot. Published at most
+    /// once per display frame.
+    @Published public internal(set) var grid: KoreTerminalGrid?
+    /// Selection in `grid` coordinates.
+    @Published public internal(set) var selection: KoreGridSelection?
+    /// Rows scrolled back into history; 0 follows output.
+    @Published public internal(set) var scrollOffset = 0
+
+    init(blockID: String) {
+        self.blockID = blockID
+    }
+
+    /// An empty screen for a pane that is not tracked yet.
+    public static func placeholder(blockID: String) -> KoreTerminalPaneScreen {
+        KoreTerminalPaneScreen(blockID: blockID)
     }
 }
 
@@ -68,8 +88,8 @@ public struct KoreTerminalPaneState: Equatable, Sendable {
 ///   restart (new `boot_id`), a gap, or `session_woken`, which resubscribe
 ///   for a full snapshot.
 ///
-/// Grids are published into `panes[id].grid` at most once per frame of the
-/// `KoreFrameScheduler`.
+/// Grids are published into `screen(for:)` at most once per frame of the
+/// `KoreFrameScheduler`; `panes` only changes when slow state does.
 @MainActor
 public final class KoreTerminalStreamController: ObservableObject {
     public enum State: Equatable, Sendable {
@@ -118,6 +138,7 @@ public final class KoreTerminalStreamController: ObservableObject {
     private var subIDs: [String: UInt16] = [:]
     private var blockForSubID: [UInt16: String] = [:]
     private var streams: [String: KoreTerminalPaneStream] = [:]
+    private var screens: [String: KoreTerminalPaneScreen] = [:]
     private var desiredSizes: [String: (cols: Int, rows: Int)] = [:]
     /// Next `client_seq` per block; outlives the pane.
     private var nextClientSeqs: [String: UInt64] = [:]
@@ -207,7 +228,7 @@ public final class KoreTerminalStreamController: ObservableObject {
         for id in trackedOrder {
             streams[id]?.restart()
             panes[id]?.scrollback.reset()
-            panes[id]?.selection = nil
+            screens[id]?.selection = nil
         }
         Task { await openSocket() }
     }
@@ -230,6 +251,7 @@ public final class KoreTerminalStreamController: ObservableObject {
             subscribed.remove(id)
             historyLoading.remove(id)
             streams.removeValue(forKey: id)
+            screens.removeValue(forKey: id)
             desiredSizes.removeValue(forKey: id)
             panes.removeValue(forKey: id)
             coalescer.remove(id)
@@ -244,6 +266,7 @@ public final class KoreTerminalStreamController: ObservableObject {
             panes[id] = KoreTerminalPaneState(blockID: id, subID: subID,
                                               input: KoreInputTrackingState(nextClientSeq: nextClientSeqs[id] ?? 1))
             streams[id] = KoreTerminalPaneStream(render: Self.usesEngine ? KoreTerminalPaneRenderState() : nil)
+            screens[id] = KoreTerminalPaneScreen(blockID: id)
             if isBound { subscribe(id) }
         }
     }
@@ -302,16 +325,19 @@ public final class KoreTerminalStreamController: ObservableObject {
         guard panes[blockID] != nil, let subID = subIDs[blockID], subscribed.contains(blockID),
               !historyLoading.contains(blockID) else { return }
         let beforeLine: Int?
+        let epoch: UInt64?
         if let render = streams[blockID]?.render {
             // Pages end where the engine's own scrollback begins.
             guard let line = render.nextHistoryRequestLine else { return }
             beforeLine = line
+            epoch = render.historyEpoch
         } else {
             guard let line = panes[blockID]?.scrollback.beginLoadPage(count: count) else { return }
             beforeLine = line
+            epoch = panes[blockID]?.scrollback.epoch
         }
         historyLoading.insert(blockID)
-        enqueue { try await $0.requestHistory(subID: subID, beforeLine: beforeLine, count: count) }
+        enqueue { try await $0.requestHistory(subID: subID, beforeLine: beforeLine, count: count, epoch: epoch) }
     }
 
     // MARK: - Pause
@@ -339,6 +365,47 @@ public final class KoreTerminalStreamController: ObservableObject {
         }
     }
 
+    // MARK: - Mouse (engine panes)
+
+    /// Whether clicks on the pane go to the program: it enabled mouse
+    /// tracking, and the view shows the live screen (rows scrolled back
+    /// into history are never reported).
+    public func reportsMouse(blockID: String) -> Bool {
+        guard let render = streams[blockID]?.render else { return false }
+        return render.scrollOffset == 0 && render.engine.reportsMouse
+    }
+
+    /// Encodes a mouse event at a cell of the published grid with the
+    /// engine's mouse encoder and sends it. Returns false when nothing was
+    /// sent (mouse not reported, or the mode ignores this event).
+    @discardableResult
+    public func sendMouse(blockID: String, _ action: KoreMouseAction, button: KoreMouseButton?, cell: KoreGridPoint,
+                          modifiers: KoreMouseModifiers = [], buttonsHeld: Bool = false) -> Bool {
+        guard reportsMouse(blockID: blockID), let engine = streams[blockID]?.render?.engine else { return false }
+        let bytes = engine.encodeMouse(action, button: button, cell: cell, modifiers: modifiers, buttonsHeld: buttonsHeld)
+        guard !bytes.isEmpty else { return false }
+        return sendInput(blockID: blockID, bytes: bytes, sequenced: false)
+    }
+
+    /// Wheel input of `lines` notches (positive is toward older output).
+    /// On the live screen the program gets wheel reports, or arrow keys on
+    /// the alternate screen (for less and man); otherwise the view scrolls.
+    public func wheel(blockID: String, lines: Int, cell: KoreGridPoint, modifiers: KoreMouseModifiers = []) {
+        guard lines != 0, let render = streams[blockID]?.render else { return }
+        if render.scrollOffset == 0, let bytes = render.engine.encodeWheel(lines: lines, cell: cell, modifiers: modifiers) {
+            if !bytes.isEmpty { sendInput(blockID: blockID, bytes: bytes, sequenced: false) }
+            return
+        }
+        scroll(blockID: blockID, lines: lines)
+    }
+
+    /// Whether `wheel` would do anything: the view has history to scroll,
+    /// or the program takes wheel reports or arrow keys.
+    public func acceptsWheel(blockID: String) -> Bool {
+        guard let render = streams[blockID]?.render else { return false }
+        return render.maxScrollOffset > 0 || render.engine.encodeWheel(lines: 0, cell: KoreGridPoint(row: 0, col: 0), modifiers: []) != nil
+    }
+
     // MARK: - Scrolling and selection (engine panes)
 
     public func scroll(blockID: String, lines: Int) {
@@ -352,10 +419,30 @@ public final class KoreTerminalStreamController: ObservableObject {
         coalescer.markDirty(blockID)
     }
 
-    public func beginSelection(blockID: String, at point: KoreGridPoint, rectangular: Bool) {
+    /// `granularity` `.word` and `.line` are double and triple click.
+    public func beginSelection(blockID: String, at point: KoreGridPoint, rectangular: Bool,
+                               granularity: KoreTerminalPaneRenderState.SelectionGranularity = .cell) {
         guard let render = streams[blockID]?.render else { return }
-        render.beginSelection(at: point, rectangular: rectangular)
+        render.beginSelection(at: point, rectangular: rectangular, granularity: granularity)
         setSelection(render.selection, for: blockID)
+    }
+
+    public func selectAll(blockID: String) {
+        guard let render = streams[blockID]?.render else { return }
+        render.selectAll()
+        setSelection(render.selection, for: blockID)
+        coalescer.markDirty(blockID)
+    }
+
+    /// One autoscroll step of a selection drag held past the grid's top or
+    /// bottom edge. Returns false when there is nothing to scroll.
+    @discardableResult
+    public func autoscrollSelection(blockID: String, toward point: KoreGridPoint) -> Bool {
+        guard let render = streams[blockID]?.render, render.autoscrollSelection(toward: point) else { return false }
+        setSelection(render.selection, for: blockID)
+        coalescer.markDirty(blockID)
+        if point.row < 0, render.needsOlderHistory { loadScrollback(blockID: blockID) }
+        return true
     }
 
     public func extendSelection(blockID: String, to point: KoreGridPoint) {
@@ -383,38 +470,43 @@ public final class KoreTerminalStreamController: ObservableObject {
         streams[blockID]
     }
 
+    /// The per-frame state of a tracked pane, for the view that draws it.
+    public func screen(for blockID: String) -> KoreTerminalPaneScreen? {
+        screens[blockID]
+    }
+
     private func setSelection(_ selection: KoreGridSelection?, for blockID: String) {
-        if panes[blockID]?.selection != selection { panes[blockID]?.selection = selection }
+        if let screen = screens[blockID], screen.selection != selection { screen.selection = selection }
     }
 
     // MARK: - Publishing
 
     /// Publishes the grids of panes that changed since the last frame.
     /// Called by the frame scheduler; tests may call it directly.
+    /// Grids go to each pane's `KoreTerminalPaneScreen`; `panes` is only
+    /// republished when a title, working directory or mode changed.
     public func publishFrame() {
         let ids = coalescer.takeFrame()
         guard !ids.isEmpty else { return }
         var updated = panes
         var changed = false
         for id in ids {
-            guard let render = streams[id]?.render, updated[id] != nil else { continue }
+            guard let render = streams[id]?.render, let screen = screens[id], var viewport = updated[id]?.viewport
+            else { continue }
             if let grid = render.publish() {
-                updated[id]?.grid = grid
-                updated[id]?.viewport.title = grid.title
-                updated[id]?.viewport.cwd = grid.cwd
+                screen.grid = grid
                 // The engine's modes drive input encoding (cursor keys,
                 // bracketed paste, mouse reporting).
-                updated[id]?.viewport.modeBits = grid.modeBits
-                updated[id]?.viewport.cursorX = grid.cursor.col
-                updated[id]?.viewport.cursorY = grid.cursor.row
-                updated[id]?.viewport.cursorVisible = grid.cursor.visible
-                changed = true
+                if viewport.title != grid.title || viewport.cwd != grid.cwd || viewport.modeBits != grid.modeBits {
+                    viewport.title = grid.title
+                    viewport.cwd = grid.cwd
+                    viewport.modeBits = grid.modeBits
+                    updated[id]?.viewport = viewport
+                    changed = true
+                }
             }
-            if updated[id]?.selection != render.selection || updated[id]?.scrollOffset != render.scrollOffset {
-                updated[id]?.selection = render.selection
-                updated[id]?.scrollOffset = render.scrollOffset
-                changed = true
-            }
+            if screen.selection != render.selection { screen.selection = render.selection }
+            if screen.scrollOffset != render.scrollOffset { screen.scrollOffset = render.scrollOffset }
         }
         if changed { panes = updated }
     }
@@ -484,7 +576,7 @@ public final class KoreTerminalStreamController: ObservableObject {
                 streams[id]?.restart()
                 if streams[id]?.needsPublish == true { coalescer.markDirty(id) }
                 panes[id]?.input.discardPending(reason: "daemon_restarted")
-                panes[id]?.selection = nil
+                screens[id]?.selection = nil
                 panes[id]?.viewport = KoreTerminalViewport()
                 panes[id]?.scrollback.reset()
                 panes[id]?.programStatus.clear()
@@ -602,8 +694,16 @@ public final class KoreTerminalStreamController: ObservableObject {
         onUpdate?(id, frame, update)
         switch update {
         case let .snapshot(snapshot):
-            resetHistory(id)
-            panes[id]?.selection = nil
+            // Pages of the same scrollback epoch stay valid; any other
+            // snapshot starts history over.
+            let kept = panes[id]?.scrollback.observeSnapshot(
+                epoch: snapshot.scrollbackEpoch, baseLine: Int(clamping: snapshot.scrollbackBaseLine ?? 0),
+                totalLines: Int(clamping: snapshot.scrollbackLines)) ?? false
+            if !kept { historyLoading.remove(id) }
+            if kept, let render = stream.render, let scrollback = panes[id]?.scrollback {
+                render.updateServerHistory(scrollback.linesByIndex, baseLine: scrollback.baseLine, epoch: scrollback.epoch)
+            }
+            screens[id]?.selection = nil
             if stream.render != nil {
                 panes[id]?.viewport.cols = Int(snapshot.size.cols)
                 panes[id]?.viewport.rows = Int(snapshot.size.rows)
@@ -635,8 +735,10 @@ public final class KoreTerminalStreamController: ObservableObject {
             panes[id]?.viewport.cols = cols
             panes[id]?.viewport.rows = rows
         case .gap, .woken:
-            resetHistory(id)
-            panes[id]?.selection = nil
+            // With epochs the snapshot that follows decides whether loaded
+            // pages are still valid; without them they never are.
+            if panes[id]?.scrollback.epoch == nil { resetHistory(id) }
+            screens[id]?.selection = nil
             panes[id]?.viewport.ansi.removeAll()
             panes[id]?.programStatus.clear()
             panes[id]?.progress.clear()
@@ -658,8 +760,8 @@ public final class KoreTerminalStreamController: ObservableObject {
                   let chunk = try? JSONDecoder().decode(KoreScrollbackChunk.self, from: frame.payload) else { return }
             historyLoading.remove(id)
             panes[id]?.scrollback.merge(chunk)
-            if let render = stream.render, let lines = panes[id]?.scrollback.linesByIndex {
-                render.updateServerHistory(lines)
+            if let render = stream.render, let scrollback = panes[id]?.scrollback {
+                render.updateServerHistory(scrollback.linesByIndex, baseLine: scrollback.baseLine, epoch: chunk.epoch)
             }
         case .duplicateData, .held, .ignoredResume, .redundantGap, .lost, .malformed:
             break

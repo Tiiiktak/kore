@@ -229,8 +229,33 @@ final class WorkspaceModel: ObservableObject {
         terminalStream?.scrollToBottom(blockID: blockID)
     }
 
-    func beginTerminalSelection(blockID: String, at point: KoreGridPoint, rectangular: Bool) {
-        terminalStream?.beginSelection(blockID: blockID, at: point, rectangular: rectangular)
+    func beginTerminalSelection(blockID: String, at point: KoreGridPoint, rectangular: Bool,
+                                granularity: KoreTerminalPaneRenderState.SelectionGranularity = .cell) {
+        terminalStream?.beginSelection(blockID: blockID, at: point, rectangular: rectangular, granularity: granularity)
+    }
+
+    func selectAllTerminal(blockID: String) {
+        terminalStream?.selectAll(blockID: blockID)
+    }
+
+    @discardableResult
+    func autoscrollTerminalSelection(blockID: String, toward point: KoreGridPoint) -> Bool {
+        terminalStream?.autoscrollSelection(blockID: blockID, toward: point) ?? false
+    }
+
+    func terminalReportsMouse(blockID: String) -> Bool {
+        terminalStream?.reportsMouse(blockID: blockID) ?? false
+    }
+
+    @discardableResult
+    func sendTerminalMouse(blockID: String, _ action: KoreMouseAction, button: KoreMouseButton?, cell: KoreGridPoint,
+                           modifiers: KoreMouseModifiers, buttonsHeld: Bool) -> Bool {
+        terminalStream?.sendMouse(blockID: blockID, action, button: button, cell: cell,
+                                  modifiers: modifiers, buttonsHeld: buttonsHeld) ?? false
+    }
+
+    func terminalWheel(blockID: String, lines: Int, cell: KoreGridPoint, modifiers: KoreMouseModifiers) {
+        terminalStream?.wheel(blockID: blockID, lines: lines, cell: cell, modifiers: modifiers)
     }
 
     func extendTerminalSelection(blockID: String, to point: KoreGridPoint) {
@@ -242,7 +267,7 @@ final class WorkspaceModel: ObservableObject {
     }
 
     func terminalCanScroll(blockID: String) -> Bool {
-        (terminalStream?.renderState(for: blockID)?.maxScrollOffset ?? 0) > 0
+        terminalStream?.acceptsWheel(blockID: blockID) ?? false
     }
 
     func terminalSelectedText(blockID: String) -> String? {
@@ -340,6 +365,12 @@ final class WorkspaceModel: ObservableObject {
         terminalPanes[blockID]
     }
 
+    /// The per-frame state (grid, selection) of a tracked engine pane. Not
+    /// published here: only the pane's own view observes it.
+    func terminalScreen(for blockID: String) -> KoreTerminalPaneScreen? {
+        terminalStream?.screen(for: blockID)
+    }
+
     private func startTerminalStream(endpoint: KoreEndpoint) {
         terminalStream?.stop()
         terminalObservers.removeAll()
@@ -348,7 +379,7 @@ final class WorkspaceModel: ObservableObject {
         let session = URLSession(configuration: config, delegate: RedirectGuard(), delegateQueue: nil)
         let stream = KoreTerminalStreamController(endpoint: endpoint, identity: clientIdentity,
                                                   clientKind: Self.clientKind, session: session,
-                                                  frameScheduler: DisplayFrameClock())
+                                                  frameScheduler: KoreDisplayFrameClock())
         terminalStream = stream
         terminalObservers = [
             stream.$state.sink { [weak self, weak stream] state in
@@ -369,12 +400,14 @@ final class WorkspaceModel: ObservableObject {
                 self?.synchronizeTerminalStream()
             },
             stream.$panes.sink { [weak self, weak stream] panes in
-                guard self?.terminalStream === stream else { return }
-                self?.terminalPanes = panes
-                let merged = panes.values
+                guard let self, self.terminalStream === stream else { return }
+                // Assigning a @Published value fires even when it is equal.
+                if self.terminalPanes != panes { self.terminalPanes = panes }
+                let merged = Array(panes.values
                     .flatMap(\.notifications)
                     .sorted { $0.date > $1.date }
-                self?.terminalNotifications = Array(merged.prefix(32))
+                    .prefix(32))
+                if self.terminalNotifications != merged { self.terminalNotifications = merged }
             },
             stream.$lastRTTms.sink { [weak self, weak stream] rtt in
                 guard self?.terminalStream === stream else { return }
