@@ -511,9 +511,18 @@ async fn api_input_block(
     if body["enter"].as_bool().unwrap_or(false) {
         bytes.push(b'\r');
     }
-    match st.pty.write_input_acked(&bid, Bytes::from(bytes)).await {
-        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e.to_string() }))),
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        st.pty.write_input_acked(&bid, Bytes::from(bytes)),
+    )
+    .await
+    {
+        Ok(Ok(())) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e.to_string() }))),
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({ "ok": false, "error": "timed out waiting for PTY input backpressure" })),
+        ),
     }
 }
 

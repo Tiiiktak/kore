@@ -12,9 +12,25 @@ const MAX_SEQS_PER_KEY: usize = 512;
 const MAX_KEYS: usize = 4096;
 const ENTRY_TTL: Duration = Duration::from_secs(300);
 
+/// Outcome of atomically reserving a `client_seq` in `InputDedupCache`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReserveVerdict {
+    /// Fresh sequence number: caller now owns the reservation and MUST call
+    /// `commit` after the write completes or `rollback` if it fails/is cancelled
+    /// before reaching the PTY writer.
+    Accept,
+    /// Already committed within the 512-entry window: reply `ok:true, deduped:true`.
+    Duplicate,
+    /// Currently reserved and in-flight (or all 512 slots are in-flight): reply
+    /// `ok:false, deduped:false, error:"in_flight"` per PROTOCOL_V2 §2.1.1 so the
+    /// client keeps and retries it rather than discarding un-written input.
+    InFlight,
+}
+
 struct DedupWindow {
     order: VecDeque<u64>,
-    seen: HashSet<u64>,
+    committed: HashSet<u64>,
+    in_flight: HashSet<u64>,
     last_used: Instant,
 }
 
@@ -22,22 +38,24 @@ impl DedupWindow {
     fn new(now: Instant) -> Self {
         Self {
             order: VecDeque::with_capacity(64),
-            seen: HashSet::with_capacity(64),
+            committed: HashSet::with_capacity(64),
+            in_flight: HashSet::with_capacity(16),
             last_used: now,
         }
     }
 
-    fn contains(&self, seq: u64) -> bool {
-        self.seen.contains(&seq)
+    fn contains_committed(&self, seq: u64) -> bool {
+        self.committed.contains(&seq)
     }
 
-    fn insert(&mut self, seq: u64, now: Instant) {
+    fn commit(&mut self, seq: u64, now: Instant) {
         self.last_used = now;
-        if self.seen.insert(seq) {
+        self.in_flight.remove(&seq);
+        if self.committed.insert(seq) {
             self.order.push_back(seq);
             while self.order.len() > MAX_SEQS_PER_KEY {
                 if let Some(old) = self.order.pop_front() {
-                    self.seen.remove(&old);
+                    self.committed.remove(&old);
                 }
             }
         }
@@ -68,7 +86,7 @@ impl InputDedupCache {
                 self.entries.remove(&key);
                 return false;
             }
-            if win.contains(client_seq) {
+            if win.contains_committed(client_seq) {
                 win.last_used = now;
                 return true;
             }
@@ -76,46 +94,64 @@ impl InputDedupCache {
         false
     }
 
-    /// Atomically check and reserve a non-zero `client_seq` for `(client_id, block_id)`.
+    /// Atomically reserve a non-zero `client_seq` for `(client_id, block_id)`.
     ///
-    /// Returns `true` if newly reserved (caller should proceed with PTY write and call
-    /// `rollback` on write error), or `false` if already seen/in-flight (duplicate!).
-    /// Always returns `true` for `client_seq == 0` without recording.
-    pub fn try_reserve(&mut self, client_id: &str, block_id: &str, client_seq: u64) -> bool {
+    /// - Returns `ReserveVerdict::Accept` when newly reserved (caller MUST call
+    ///   `commit` after `write_input_acked` succeeds, or `rollback` on failure/cancel).
+    /// - Returns `ReserveVerdict::Duplicate` ONLY after `commit` has succeeded.
+    /// - Returns `ReserveVerdict::InFlight` while the original attempt is still in-flight
+    ///   (or if all 512 slots are currently in-flight), preventing false `deduped:true`
+    ///   acknowledgements before bytes are committed.
+    /// - Always returns `ReserveVerdict::Accept` for `client_seq == 0` without recording.
+    pub fn reserve(&mut self, client_id: &str, block_id: &str, client_seq: u64) -> ReserveVerdict {
         if client_seq == 0 || client_id.is_empty() || block_id.is_empty() {
-            return true;
+            return ReserveVerdict::Accept;
         }
         let now = Instant::now();
         let key = (client_id.to_string(), block_id.to_string());
         if let Some(win) = self.entries.get_mut(&key) {
-            if now.duration_since(win.last_used) > ENTRY_TTL {
+            if now.duration_since(win.last_used) > ENTRY_TTL && win.in_flight.is_empty() {
                 self.entries.remove(&key);
-            } else if win.contains(client_seq) {
+            } else if win.contains_committed(client_seq) {
                 win.last_used = now;
-                return false;
+                return ReserveVerdict::Duplicate;
+            } else if win.in_flight.contains(&client_seq)
+                || win.in_flight.len() >= MAX_SEQS_PER_KEY
+            {
+                win.last_used = now;
+                return ReserveVerdict::InFlight;
             }
         }
         if self.entries.len() >= MAX_KEYS {
             self.evict_stale(now);
         }
         let win = self.entries.entry(key).or_insert_with(|| DedupWindow::new(now));
-        win.insert(client_seq, now);
-        true
+        win.last_used = now;
+        win.in_flight.insert(client_seq);
+        ReserveVerdict::Accept
     }
 
-    /// Remove a previously reserved `client_seq` after a failed PTY write so the
-    /// client can retry cleanly once the block recovers or wakes.
+    /// Commit a previously reserved `client_seq` after the PTY write succeeded.
+    pub fn commit(&mut self, client_id: &str, block_id: &str, client_seq: u64) {
+        if client_seq == 0 || client_id.is_empty() || block_id.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let key = (client_id.to_string(), block_id.to_string());
+        if let Some(win) = self.entries.get_mut(&key) {
+            win.commit(client_seq, now);
+        }
+    }
+
+    /// Remove an in-flight reservation after a failed or cancelled PTY write so the
+    /// client can retry cleanly. Never removes an already-committed `client_seq`.
     pub fn rollback(&mut self, client_id: &str, block_id: &str, client_seq: u64) {
         if client_seq == 0 || client_id.is_empty() || block_id.is_empty() {
             return;
         }
         let key = (client_id.to_string(), block_id.to_string());
         if let Some(win) = self.entries.get_mut(&key) {
-            if win.seen.remove(&client_seq) {
-                if let Some(pos) = win.order.iter().position(|&s| s == client_seq) {
-                    win.order.remove(pos);
-                }
-            }
+            win.in_flight.remove(&client_seq);
         }
     }
 
@@ -132,7 +168,7 @@ impl InputDedupCache {
         }
         let key = (client_id.to_string(), block_id.to_string());
         let win = self.entries.entry(key).or_insert_with(|| DedupWindow::new(now));
-        win.insert(client_seq, now);
+        win.commit(client_seq, now);
     }
 
     /// Remove all dedup windows for a killed block so dead IDs never linger.
@@ -218,16 +254,21 @@ mod tests {
     }
 
     #[test]
-    fn try_reserve_and_rollback_prevent_concurrent_double_write() {
+    fn reserve_in_flight_commit_and_rollback_semantics() {
         let mut c = InputDedupCache::new();
-        assert!(c.try_reserve("cli-a", "blk-1", 42));
-        // Second concurrent attempt with same seq is rejected atomically.
-        assert!(!c.try_reserve("cli-a", "blk-1", 42));
-        // Rollback after failed PTY write allows clean retry.
+        assert_eq!(c.reserve("cli-a", "blk-1", 42), ReserveVerdict::Accept);
+        // Replay while still in-flight MUST return InFlight (never Duplicate).
+        assert_eq!(c.reserve("cli-a", "blk-1", 42), ReserveVerdict::InFlight);
+        // Rollback after failed/cancelled write allows clean retry.
         c.rollback("cli-a", "blk-1", 42);
-        assert!(c.try_reserve("cli-a", "blk-1", 42));
+        assert_eq!(c.reserve("cli-a", "blk-1", 42), ReserveVerdict::Accept);
+        // Commit transitions to Duplicate; subsequent rollback is a no-op.
+        c.commit("cli-a", "blk-1", 42);
+        assert_eq!(c.reserve("cli-a", "blk-1", 42), ReserveVerdict::Duplicate);
+        c.rollback("cli-a", "blk-1", 42);
+        assert_eq!(c.reserve("cli-a", "blk-1", 42), ReserveVerdict::Duplicate);
         // Seq 0 always succeeds without recording.
-        assert!(c.try_reserve("cli-a", "blk-1", 0));
-        assert!(c.try_reserve("cli-a", "blk-1", 0));
+        assert_eq!(c.reserve("cli-a", "blk-1", 0), ReserveVerdict::Accept);
+        assert_eq!(c.reserve("cli-a", "blk-1", 0), ReserveVerdict::Accept);
     }
 }

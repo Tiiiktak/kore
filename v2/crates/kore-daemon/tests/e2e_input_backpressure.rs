@@ -311,22 +311,38 @@ async fn e2e_kill_block_succeeds_while_shim_input_is_backpressured() {
         .unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    // Push > 2 MiB in a background task so the attached shim socket hits EPOLLIN pause.
+    // Push > 2.5 MiB in a background task so the attached shim socket hits EPOLLIN pause.
     let pty_clone = state.pty.clone();
     let bid_clone = blk.id.clone();
+    let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let completed_bg = Arc::clone(&completed);
+    let saw_err = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_err_bg = Arc::clone(&saw_err);
     let flood = tokio::spawn(async move {
         let chunk = bytes::Bytes::from(vec![b'A'; 64 * 1024]);
-        for _ in 0..40 {
-            if pty_clone
+        for _ in 0..64 {
+            match pty_clone
                 .write_input_acked(&bid_clone, chunk.clone())
                 .await
-                .is_err()
             {
-                break;
+                Ok(()) => {
+                    completed_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(_) => {
+                    saw_err_bg.store(true, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
             }
         }
     });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Wait until writes stall due to shim backpressure (progress stops below 64 chunks).
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before_kill = completed.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        before_kill > 0 && before_kill < 64,
+        "expected write_input_acked to actually pause on shim backpressure (completed={before_kill}/64)"
+    );
 
     // Killing the wedged block must succeed immediately and unblock the pending write with Err.
     state.pty.kill_block(&blk.id).unwrap();
@@ -334,4 +350,227 @@ async fn e2e_kill_block_succeeds_while_shim_input_is_backpressured() {
         .await
         .expect("kill_block must unblock stalled write_input_acked")
         .unwrap();
+    assert!(
+        saw_err.load(std::sync::atomic::Ordering::Relaxed),
+        "pending write_input_acked must return Err after kill_block"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_old_session_teardown_after_replay_never_loses_or_dups_input() {
+    let chunk_size: usize = 64 * 1024;
+    let n: usize = 40; // 2.5 MiB
+    let tmp_root = std::env::temp_dir().join(format!(
+        "kore-bp-replay-{}",
+        &Uuid::new_v4().simple().to_string()[..8]
+    ));
+    std::fs::create_dir_all(&tmp_root).unwrap();
+    let rdir = tmp_root.join("run");
+    let out_file = tmp_root.join("replay.bin");
+    let done_file = tmp_root.join("replay.done");
+    let mut guard = TestRuntimeGuard::new(tmp_root.clone());
+    let state = make_state("host-bpreplay", rdir).await;
+    guard.track(state.pty.clone());
+
+    let script = tmp_root.join("stalled_reader.py");
+    std::fs::write(
+        &script,
+        format!(
+            r#"import os, select, sys, time, tty
+tty.setraw(0)
+time.sleep(3.5)
+target = {target}
+got = 0
+with open({out:?}, 'wb') as f:
+    while got < target:
+        r, _, _ = select.select([0], [], [], 5)
+        if not r:
+            break
+        d = os.read(0, 65536)
+        if not d:
+            break
+        f.write(d)
+        f.flush()
+        got += len(d)
+open({done:?}, 'w').write(str(got))
+time.sleep(30)
+"#,
+            target = n * chunk_size,
+            out = out_file.to_string_lossy(),
+            done = done_file.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+
+    let blk = state
+        .pty
+        .create_block(CreateBlockOpts {
+            name: Some("stalled".into()),
+            cwd: Some(tmp_root.to_string_lossy().to_string()),
+            command: Some(vec!["python3".into(), "-u".into(), script.to_string_lossy().to_string()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let make_chunk = |i: usize| -> Vec<u8> {
+        format!("{i:07}|").into_bytes().repeat(chunk_size / 8)
+    };
+
+    let open_sess = |st: DaemonState, cid: &'static str| async move {
+        let (in_tx, in_rx) = mpsc::unbounded_channel::<WsFrame>();
+        let (outbox, mut out_rx) = PriorityOutbox::new();
+        let task = tokio::spawn(run_ws_session(st, in_rx, outbox));
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<Value>();
+        tokio::spawn(async move {
+            while let Some(f) = out_rx.recv().await {
+                if let WsFrame::Text(t) = f {
+                    if let Ok(v) = serde_json::from_str::<Value>(&t) {
+                        let _ = ctl_tx.send(v);
+                    }
+                }
+            }
+        });
+        let _ = ctl_rx.recv().await;
+        in_tx
+            .send(WsFrame::Text(
+                json!({"t":"hello","client_id":cid,"client_kind":"macos"}).to_string(),
+            ))
+            .unwrap();
+        loop {
+            let v = tokio::time::timeout(Duration::from_secs(5), ctl_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if v["t"] == "hello" && v["dedup_client_id"] == cid {
+                break;
+            }
+        }
+        (in_tx, ctl_rx, task)
+    };
+
+    // Session A blasts all 40 chunks into the stalled PTY.
+    let (a_tx, mut a_ctl, a_task) = open_sess(state.clone(), "cli-replay-c1").await;
+    a_tx.send(WsFrame::Text(
+        json!({"t":"sub","id":"p1","sub_id":1,"name":blk.id,"since_seq":0}).to_string(),
+    ))
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for i in 0..n {
+        a_tx.send(WsFrame::Binary(pack_frame(
+            FTYPE_TERM_INPUT,
+            1,
+            (i + 1) as u64,
+            &make_chunk(i),
+        )))
+        .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let mut acked = std::collections::HashSet::new();
+    while let Ok(Some(v)) = tokio::time::timeout(Duration::from_millis(150), a_ctl.recv()).await {
+        if v["t"] == "term_input_ack" && v["ok"] == true {
+            acked.insert(v["client_seq"].as_u64().unwrap());
+        }
+    }
+    assert!(
+        acked.len() < n,
+        "expected some chunks still in-flight on stalled reader (acked={}/{n})",
+        acked.len()
+    );
+
+    // Session B reconnects while A is half-open and replays every unacked chunk.
+    // Uncommitted chunks MUST receive `ok:false, error:"in_flight"` (NEVER `deduped:true`).
+    let (b_tx, mut b_ctl, _b_task) = open_sess(state.clone(), "cli-replay-c1").await;
+    b_tx.send(WsFrame::Text(
+        json!({"t":"sub","id":"p1","sub_id":1,"name":blk.id,"since_seq":0}).to_string(),
+    ))
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for i in 0..n {
+        let seq = (i + 1) as u64;
+        if !acked.contains(&seq) {
+            b_tx.send(WsFrame::Binary(pack_frame(
+                FTYPE_TERM_INPUT,
+                1,
+                seq,
+                &make_chunk(i),
+            )))
+            .unwrap();
+        }
+    }
+    let mut saw_in_flight = 0usize;
+    while let Ok(Some(v)) = tokio::time::timeout(Duration::from_millis(300), b_ctl.recv()).await {
+        if v["t"] == "term_input_ack" {
+            if v["ok"] == true {
+                acked.insert(v["client_seq"].as_u64().unwrap());
+            } else if v["error"] == "in_flight" {
+                saw_in_flight += 1;
+            }
+        }
+    }
+    assert!(
+        saw_in_flight > 0,
+        "replay of still-queued chunks must return in_flight instead of deduped:true"
+    );
+
+    // Tear down half-open session A while reader is still stalled.
+    drop(a_tx);
+    tokio::time::timeout(Duration::from_secs(5), a_task)
+        .await
+        .expect("session A teardown must not hang")
+        .unwrap();
+
+    // Session B retries every chunk not yet acked ok:true until all 40 succeed.
+    let retry_dl = Instant::now() + Duration::from_secs(20);
+    while acked.len() < n && Instant::now() < retry_dl {
+        for i in 0..n {
+            let seq = (i + 1) as u64;
+            if !acked.contains(&seq) {
+                b_tx.send(WsFrame::Binary(pack_frame(
+                    FTYPE_TERM_INPUT,
+                    1,
+                    seq,
+                    &make_chunk(i),
+                )))
+                .unwrap();
+            }
+        }
+        let until = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < until && acked.len() < n {
+            if let Ok(Some(v)) = tokio::time::timeout(Duration::from_millis(150), b_ctl.recv()).await
+            {
+                if v["t"] == "term_input_ack" && v["ok"] == true {
+                    acked.insert(v["client_seq"].as_u64().unwrap());
+                }
+            }
+        }
+    }
+    assert_eq!(acked.len(), n, "all {n} chunks must eventually ack ok:true");
+
+    let dl = Instant::now() + Duration::from_secs(25);
+    while !done_file.is_file() && Instant::now() < dl {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        done_file.is_file(),
+        "reader never received all {n} chunks (got {:?} bytes)",
+        std::fs::metadata(&out_file).map(|m| m.len())
+    );
+    let data = std::fs::read(&out_file).unwrap();
+    assert_eq!(data.len(), n * chunk_size);
+    let mut counts = std::collections::BTreeMap::<usize, usize>::new();
+    for unit in data.chunks_exact(8) {
+        let s = std::str::from_utf8(unit).unwrap();
+        let id: usize = s.strip_suffix('|').unwrap().parse().unwrap();
+        *counts.entry(id).or_default() += 1;
+    }
+    for i in 0..n {
+        assert_eq!(
+            counts.get(&i).copied().unwrap_or(0),
+            chunk_size / 8,
+            "chunk {i} must arrive exactly once"
+        );
+    }
+    drop(b_tx);
 }

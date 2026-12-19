@@ -1,6 +1,8 @@
 //! Shared types, constants, and pure helpers for `PtyManager`.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -136,6 +138,8 @@ pub(crate) struct ManagedBlock {
     pub(crate) tx: broadcast::Sender<BlockEvent>,
     pub(crate) input_tx: Option<mpsc::Sender<ShimInput>>,
     pub(crate) ctrl_tx: Option<mpsc::UnboundedSender<ShimCtrl>>,
+    /// True while `writer_task` is actively writing `C2S_INPUT` to the shim UDS.
+    pub(crate) input_writing: Arc<AtomicBool>,
     pub(crate) lease: Option<ResizeLease>,
     pub(crate) fg_pgid: u32,
     pub(crate) shim_mode_bits: u8,

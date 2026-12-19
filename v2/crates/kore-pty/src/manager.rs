@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,8 +21,8 @@ use crate::binder::probe_live_process;
 use crate::osc7577::{Osc7577Scanner, ProgramResumeRecord};
 use crate::ring::ByteRing;
 use crate::shim::{
-    ensure_shim_binary, probe_shim_meta, spawn_shim, write_frame, ShimStoredMeta,
-    C2S_KILL_AND_EXIT,
+    encode_resize, ensure_shim_binary, probe_shim_meta, spawn_shim, write_frame, ShimStoredMeta,
+    C2S_KILL_AND_EXIT, C2S_RESIZE,
 };
 use crate::store::VtStore;
 pub use crate::types::{BlockAttach, BlockEvent, CreateBlockOpts, GlobalBlockEvent};
@@ -64,6 +65,23 @@ impl std::fmt::Display for ResolveBlockError {
 }
 
 impl std::error::Error for ResolveBlockError {}
+
+/// Handle representing an input write that has ALREADY been enqueued into the
+/// block's shim writer channel. Awaiting `wait()` completes once the shim socket
+/// accepts every chunk (or errors if the shim closes first).
+pub struct PendingShimWrite {
+    done_rx: Option<oneshot::Receiver<()>>,
+}
+
+impl PendingShimWrite {
+    pub async fn wait(self) -> Result<()> {
+        let Some(rx) = self.done_rx else {
+            return Ok(());
+        };
+        rx.await
+            .map_err(|_| anyhow!("shim closed before accepting input"))
+    }
+}
 
 pub struct PtyManager {
     pub(crate) host_id: String,
@@ -285,6 +303,7 @@ impl PtyManager {
         let (tx, _) = broadcast::channel(256);
         let (input_tx, input_rx) = mpsc::channel::<ShimInput>(SHIM_INPUT_QUEUE_CAP);
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<ShimCtrl>();
+        let input_writing = Arc::new(AtomicBool::new(false));
         let vt = create_engine(size, DEFAULT_SCROLLBACK_LINES);
         let ring = ByteRing::new(DEFAULT_RING_BYTES);
 
@@ -319,6 +338,7 @@ impl PtyManager {
             tx,
             input_tx: Some(input_tx),
             ctrl_tx: Some(ctrl_tx),
+            input_writing: Arc::clone(&input_writing),
             lease: None,
             fg_pgid: bin.fg_pgid,
             shim_mode_bits: bin.mode_bits,
@@ -340,7 +360,7 @@ impl PtyManager {
         if let Some((cp_meta, cp_snap)) = initial_cp {
             self.save_checkpoint_pair(&cp_meta, &cp_snap);
         }
-        self.spawn_shim_pump(id, sock_path, 0, input_rx, ctrl_rx);
+        self.spawn_shim_pump(id, sock_path, 0, input_rx, ctrl_rx, input_writing);
         Ok(info)
     }
 
@@ -607,12 +627,14 @@ impl PtyManager {
         })
     }
 
-    /// Write PTY input with true end-to-end backpressure, returning `Ok(())` only after
-    /// the shim writer has handed every chunk to the shim Unix socket (which applies
-    /// EPOLLIN backpressure when `pty_out` reaches high-water and never discards input).
-    pub async fn write_input_acked(&self, block_id: &str, data: Bytes) -> Result<()> {
+    /// Cancel-safely acquire a slot in the bounded shim input channel and enqueue `data`.
+    /// If the future is dropped before returning `Ok`, zero bytes were enqueued so the
+    /// caller may safely roll back any dedup reservation. Once `Ok(pending)` is returned,
+    /// the bytes are owned by the shim writer; call `pending.wait().await` to observe
+    /// shim acceptance.
+    pub async fn enqueue_input(&self, block_id: &str, data: Bytes) -> Result<PendingShimWrite> {
         if data.is_empty() {
-            return Ok(());
+            return Ok(PendingShimWrite { done_rx: None });
         }
         let tx = {
             let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
@@ -623,17 +645,25 @@ impl PtyManager {
                 .clone()
                 .ok_or_else(|| anyhow!("block {block_id} is dormant/exited; wake it first"))?
         };
+        let permit = tx
+            .reserve_owned()
+            .await
+            .map_err(|_| anyhow!("shim input channel closed"))?;
         let (done_tx, done_rx) = oneshot::channel();
-        tx.send(ShimInput {
+        permit.send(ShimInput {
             data,
             done: Some(done_tx),
+        });
+        Ok(PendingShimWrite {
+            done_rx: Some(done_rx),
         })
-        .await
-        .map_err(|_| anyhow!("shim input channel closed"))?;
-        done_rx
-            .await
-            .map_err(|_| anyhow!("shim closed before accepting input"))?;
-        Ok(())
+    }
+
+    /// Write PTY input with true end-to-end backpressure, returning `Ok(())` only after
+    /// the shim writer has handed every chunk to the shim Unix socket (which applies
+    /// EPOLLIN backpressure when `pty_out` reaches high-water and never discards input).
+    pub async fn write_input_acked(&self, block_id: &str, data: Bytes) -> Result<()> {
+        self.enqueue_input(block_id, data).await?.wait().await
     }
 
     /// Authoritative REX resize lease (`take` | `request` | `disown`).
@@ -682,6 +712,21 @@ impl PtyManager {
                 blk.vt.resize(clamped);
                 if let Some(tx) = &blk.ctrl_tx {
                     let _ = tx.send(ShimCtrl::Resize(clamped));
+                }
+                // If input is currently backpressured on the attached socket, also deliver
+                // C2S_RESIZE out-of-band so PTY TIOCSWINSZ stays in sync with daemon VT.
+                let input_busy = blk.input_writing.load(Ordering::Relaxed)
+                    || blk
+                        .input_tx
+                        .as_ref()
+                        .is_some_and(|tx| tx.capacity() < SHIM_INPUT_QUEUE_CAP);
+                if input_busy && tokio::runtime::Handle::try_current().is_ok() {
+                    let sock_path = blk.sock_path.clone();
+                    tokio::spawn(async move {
+                        if let Ok(mut stream) = tokio::net::UnixStream::connect(&sock_path).await {
+                            let _ = write_frame(&mut stream, C2S_RESIZE, &encode_resize(clamped)).await;
+                        }
+                    });
                 }
                 let _ = blk.tx.send(BlockEvent::Resized { size: clamped });
             } else {

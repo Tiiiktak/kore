@@ -1,6 +1,7 @@
 //! Async shim IPC pump loop and dormant/exited block wake lifecycle.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -32,6 +33,7 @@ impl PtyManager {
         since_seq: u64,
         mut input_rx: mpsc::Receiver<ShimInput>,
         mut ctrl_rx: mpsc::UnboundedReceiver<ShimCtrl>,
+        input_writing: Arc<AtomicBool>,
     ) {
         let mgr = Arc::clone(self);
         tokio::spawn(async move {
@@ -48,6 +50,7 @@ impl PtyManager {
             }
 
             let writer_bid = block_id.clone();
+            let writing_flag = Arc::clone(&input_writing);
             let mut writer_task = tokio::spawn(async move {
                 loop {
                     let res = tokio::select! {
@@ -66,6 +69,7 @@ impl PtyManager {
                         }
                         req = input_rx.recv() => {
                             let Some(req) = req else { break };
+                            writing_flag.store(true, Ordering::Relaxed);
                             let mut r = Ok(());
                             for chunk in req.data.chunks(SHIM_INPUT_CHUNK) {
                                 r = write_frame(&mut wr, C2S_INPUT, chunk).await;
@@ -73,6 +77,7 @@ impl PtyManager {
                                     break;
                                 }
                             }
+                            writing_flag.store(false, Ordering::Relaxed);
                             if r.is_ok() {
                                 if let Some(done) = req.done {
                                     let _ = done.send(());
@@ -82,6 +87,7 @@ impl PtyManager {
                         }
                     };
                     if let Err(e) = res {
+                        writing_flag.store(false, Ordering::Relaxed);
                         debug!(block_id = %writer_bid, error = %e, "shim writer closed");
                         break;
                     }
@@ -440,6 +446,7 @@ impl PtyManager {
 
         let (input_tx, input_rx) = mpsc::channel::<ShimInput>(SHIM_INPUT_QUEUE_CAP);
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<ShimCtrl>();
+        let input_writing = Arc::new(AtomicBool::new(false));
         let (info, checkpoint_to_save) = {
             let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
             let blk = map
@@ -448,6 +455,7 @@ impl PtyManager {
             blk.waking = false;
             blk.input_tx = Some(input_tx);
             blk.ctrl_tx = Some(ctrl_tx);
+            blk.input_writing = Arc::clone(&input_writing);
             blk.fg_pgid = bin.fg_pgid;
             blk.shim_mode_bits = bin.mode_bits;
             // Reset stale alt-screen / modes cleanly and align ring watermark to fresh shim seq=0
@@ -477,7 +485,14 @@ impl PtyManager {
         if let Some((meta, snap)) = checkpoint_to_save {
             self.save_checkpoint_pair(&meta, &snap);
         }
-        self.spawn_shim_pump(block_id.to_string(), sock_path, 0, input_rx, ctrl_rx);
+        self.spawn_shim_pump(
+            block_id.to_string(),
+            sock_path,
+            0,
+            input_rx,
+            ctrl_rx,
+            input_writing,
+        );
         Ok(info)
     }
 }

@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use kore_proto::model::{BlockInfo, BlockStatus, PaneSize};
@@ -97,6 +98,7 @@ impl PtyManager {
                         let (tx, _) = broadcast::channel(256);
                         let (input_tx, input_rx) = mpsc::channel::<ShimInput>(SHIM_INPUT_QUEUE_CAP);
                         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<ShimCtrl>();
+                        let input_writing = Arc::new(AtomicBool::new(false));
                         let blk = ManagedBlock {
                             info,
                             command: if meta.command.is_empty() {
@@ -110,6 +112,7 @@ impl PtyManager {
                             tx,
                             input_tx: Some(input_tx),
                             ctrl_tx: Some(ctrl_tx),
+                            input_writing: Arc::clone(&input_writing),
                             lease: None,
                             fg_pgid: bin.fg_pgid,
                             shim_mode_bits: bin.mode_bits,
@@ -124,7 +127,14 @@ impl PtyManager {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .insert(meta.id.clone(), blk);
-                        self.spawn_shim_pump(meta.id.clone(), sp, since_seq, input_rx, ctrl_rx);
+                        self.spawn_shim_pump(
+                            meta.id.clone(),
+                            sp,
+                            since_seq,
+                            input_rx,
+                            ctrl_rx,
+                            input_writing,
+                        );
                         info!(block_id = %meta.id, pid = bin.child_pid, "re-attached live immortal shim");
                     }
                     Ok((bin, _)) if !bin.child_alive => {
@@ -199,6 +209,7 @@ impl PtyManager {
                 tx,
                 input_tx: None,
                 ctrl_tx: None,
+                input_writing: Arc::new(AtomicBool::new(false)),
                 lease: None,
                 fg_pgid: 0,
                 shim_mode_bits: 0,
@@ -401,6 +412,7 @@ mod tests {
             tx,
             input_tx: None,
             ctrl_tx: None,
+            input_writing: Arc::new(AtomicBool::new(false)),
             lease: None,
             fg_pgid: 0,
             shim_mode_bits: 0,

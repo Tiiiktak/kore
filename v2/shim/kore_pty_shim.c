@@ -313,14 +313,23 @@ static bool pty_input_paused(const ShimState *st) {
 
 static void update_client_events(ShimState *st, Client *c) {
     if (c->fd < 0) return;
-    uint32_t ev = EPOLLRDHUP;
-    /* Apply backpressure to attached clients while pty_out is above high-water;
-     * non-attached control/probe connections (GET_META, KILL_AND_EXIT) stay readable. */
-    if (!c->peer_eof && !(c->attached && pty_input_paused(st))) {
-        ev |= EPOLLIN;
+    uint32_t ev = 0;
+    /* Once peer_eof is set, NEVER re-arm EPOLLIN or level-triggered EPOLLRDHUP
+     * (keeping EPOLLRDHUP armed after peer SHUT_WR would busy-spin epoll_wait). */
+    if (!c->peer_eof) {
+        ev |= EPOLLRDHUP;
+        /* Apply backpressure to attached clients while pty_out is above high-water;
+         * non-attached control/probe connections (GET_META, KILL_AND_EXIT, RESIZE) stay readable. */
+        if (!(c->attached && pty_input_paused(st))) {
+            ev |= EPOLLIN;
+        }
     }
     if (buf_avail(&c->out_buf) > 0 || c->replaying) ev |= EPOLLOUT;
-    epoll_mod_fd(st->ep_fd, c->fd, ev, c);
+    if (ev == 0) {
+        epoll_ctl(st->ep_fd, EPOLL_CTL_DEL, c->fd, NULL);
+    } else {
+        epoll_mod_fd(st->ep_fd, c->fd, ev, c);
+    }
 }
 
 static void update_all_client_events(ShimState *st) {
@@ -508,10 +517,17 @@ static void pump_client_replay(ShimState *st, Client *c) {
     }
 }
 
+static void drain_client_before_close(ShimState *st, Client *c);
+
 static void handle_attach(ShimState *st, Client *c, uint64_t since_seq) {
-    /* Replace any stale attached client cleanly */
+    /* Drain & flush any buffered/unread input from the replaced client before closing it
+     * so a daemon restart/re-attach while paused never loses already-sent input bytes. */
     if (st->attached_client != NULL && st->attached_client != c) {
-        close_client(st, st->attached_client);
+        Client *old = st->attached_client;
+        drain_client_before_close(st, old);
+        if (old->fd >= 0) {
+            close_client(st, old);
+        }
     }
     st->attached_client = c;
     c->attached = true;
@@ -623,8 +639,10 @@ static void dispatch_client_frame(ShimState *st, Client *c, uint8_t ftype,
                 const char *msg = "pty input buffer overflow";
                 fprintf(stderr, "kore-pty-shim: %s (have=%zu add=%u max=%u); closing client\n",
                         msg, buf_avail(&st->pty_out), plen, (unsigned)MAX_PTY_OUTBUF);
+                buf_free(&c->in_buf);
+                c->peer_eof = true;
+                c->close_after_flush = true;
                 send_frame(st, c, S2C_ERROR, 0, msg, (uint32_t)strlen(msg));
-                close_client(st, c);
                 return;
             }
             update_pty_events(st);
@@ -676,28 +694,26 @@ static void dispatch_client_frame(ShimState *st, Client *c, uint8_t ftype,
 
 static void flush_pty_write(ShimState *st);
 
-static void parse_client_frames(ShimState *st, Client *c) {
+static void parse_client_frames_ex(ShimState *st, Client *c, bool ignore_high_water) {
     while (c->fd >= 0 && buf_avail(&c->in_buf) >= FRAME_HDR_LEN) {
         const uint8_t *p = c->in_buf.data + c->in_buf.head;
         uint8_t ftype = p[0];
         uint32_t plen = get_u32_le(p + 4);
         if (plen > MAX_FRAME_PAYLOAD) {
-            close_client(st, c);
+            const char *msg = "frame payload exceeds limit";
+            fprintf(stderr, "kore-pty-shim: %s (%u > %u); closing client\n",
+                    msg, plen, (unsigned)MAX_FRAME_PAYLOAD);
+            buf_free(&c->in_buf);
+            c->peer_eof = true;
+            c->close_after_flush = true;
+            send_frame(st, c, S2C_ERROR, 0, msg, (uint32_t)strlen(msg));
             return;
         }
         if (buf_avail(&c->in_buf) < FRAME_HDR_LEN + (size_t)plen) break;
         if (ftype == C2S_INPUT && st->master_fd >= 0 && plen > 0) {
-            if ((size_t)plen > MAX_PTY_OUTBUF) {
-                const char *msg = "single input frame exceeds pty buffer cap";
-                fprintf(stderr, "kore-pty-shim: %s (%u > %u); closing client\n",
-                        msg, plen, (unsigned)MAX_PTY_OUTBUF);
-                send_frame(st, c, S2C_ERROR, 0, msg, (uint32_t)strlen(msg));
-                close_client(st, c);
-                return;
-            }
             size_t queued = buf_avail(&st->pty_out);
-            if ((queued >= PTY_OUT_HIGH_WATER && queued > 0) ||
-                queued + (size_t)plen > MAX_PTY_OUTBUF) {
+            bool above_hw = !ignore_high_water && queued >= PTY_OUT_HIGH_WATER && queued > 0;
+            if (above_hw || queued + (size_t)plen > MAX_PTY_OUTBUF) {
                 /* Pause parsing in strict FIFO order until master_fd drains pty_out. */
                 update_client_events(st, c);
                 break;
@@ -716,6 +732,42 @@ static void parse_client_frames(ShimState *st, Client *c) {
         buf_consume(&c->in_buf, FRAME_HDR_LEN + (size_t)plen);
         dispatch_client_frame(st, c, ftype, pl_copy, plen);
         free(pl_copy);
+    }
+}
+
+static void parse_client_frames(ShimState *st, Client *c) {
+    parse_client_frames_ex(st, c, false);
+}
+
+/* Drain unread socket bytes up to max_inbuf ignoring high-water, and flush
+ * complete buffered frames into pty_out (up to MAX_PTY_OUTBUF) before a peer
+ * EOF/HUP/re-attach tears down the client connection. */
+static void drain_client_before_close(ShimState *st, Client *c) {
+    if (c->fd < 0) return;
+    uint8_t tmp[65536];
+    const size_t max_inbuf = MAX_FRAME_PAYLOAD + FRAME_HDR_LEN + sizeof(tmp);
+    while (c->fd >= 0 && buf_avail(&c->in_buf) + sizeof(tmp) <= max_inbuf) {
+        ssize_t n = read(c->fd, tmp, sizeof(tmp));
+        if (n > 0) {
+            if (!buf_append(&c->in_buf, tmp, (size_t)n, max_inbuf)) {
+                break;
+            }
+            parse_client_frames_ex(st, c, true);
+        } else if (n == 0) {
+            c->peer_eof = true;
+            break;
+        } else {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            c->peer_eof = true;
+            break;
+        }
+    }
+    if (c->fd >= 0) {
+        parse_client_frames_ex(st, c, true);
+    }
+    if (st->master_fd >= 0 && buf_avail(&st->pty_out) > 0) {
+        flush_pty_write(st);
     }
 }
 
@@ -1232,17 +1284,22 @@ int main(int argc, char **argv) {
                 Client *c = (Client *)ptr;
                 if (c->fd >= 0 && (ev & EPOLLIN)) {
                     on_client_readable(&st, c);
-                } else if (c->fd >= 0 && (ev & (EPOLLHUP | EPOLLERR))) {
-                    close_client(&st, c);
-                } else if (c->fd >= 0 && (ev & EPOLLRDHUP)) {
-                    c->peer_eof = true;
-                    if (buf_avail(&c->in_buf) == 0 && buf_avail(&c->out_buf) == 0 && !c->replaying) {
-                        close_client(&st, c);
-                    } else {
-                        if (buf_avail(&c->in_buf) == 0) {
-                            c->close_after_flush = true;
+                }
+                if (c->fd >= 0 && (ev & (EPOLLRDHUP | EPOLLHUP | EPOLLERR))) {
+                    drain_client_before_close(&st, c);
+                    if (c->fd >= 0) {
+                        c->peer_eof = true;
+                        if ((ev & (EPOLLHUP | EPOLLERR)) && buf_avail(&c->in_buf) == 0) {
+                            close_client(&st, c);
+                        } else if (buf_avail(&c->in_buf) == 0 &&
+                                   buf_avail(&c->out_buf) == 0 && !c->replaying) {
+                            close_client(&st, c);
+                        } else {
+                            if (buf_avail(&c->in_buf) == 0) {
+                                c->close_after_flush = true;
+                            }
+                            update_client_events(&st, c);
                         }
-                        update_client_events(&st, c);
                     }
                 }
                 if (c->fd >= 0 && (ev & EPOLLOUT)) {
