@@ -1740,6 +1740,11 @@ pub enum PrincipalIdentity {
     Share { share_id: String },
     /// `node`: a federated peer daemon, by its `node_id`.
     Node { node_id: NodeId },
+    /// A CLI relayed from a block on another node (`peer` over transport
+    /// `relay`): the uid that node attested, and the node. Never the same
+    /// as a local `Peer` with that uid, since the two machines' uids are
+    /// unrelated.
+    Relayed { node_id: NodeId, uid: i64 },
     /// `anonymous`: not identified, so never the same as anyone else.
     Anonymous,
 }
@@ -1796,6 +1801,11 @@ impl InputDedupKey {
                     PrincipalIdentity::Node { node_id } => {
                         part("node");
                         part(&node_id.0);
+                    }
+                    PrincipalIdentity::Relayed { node_id, uid } => {
+                        part("relayed");
+                        part(&node_id.0);
+                        part(&uid.to_string());
                     }
                     PrincipalIdentity::Anonymous => part("anonymous"),
                 }
@@ -2109,6 +2119,9 @@ pub struct AttachAllRequest {
     pub event_scope: EventScope,
 }
 
+/// `Principal::kind` of a share link's client.
+pub const PRINCIPAL_KIND_SHARE: &str = "share";
+
 /// What `session.attach_all` returns: the sessions when events started.
 pub type AttachAllResponse = SessionListResponse;
 
@@ -2123,6 +2136,24 @@ pub struct BootstrapRequest {
     pub data_tickets: Vec<DataTicketRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_session_id: Option<SessionId>,
+}
+
+impl BootstrapRequest {
+    /// The checks a share principal's `session.bootstrap` gets on top of
+    /// [`Access::Share`], all `refused`: `event_scope: all` (it would carry
+    /// other clients and every session's block events), and any session
+    /// other than the shared one in `attach_session_ids` or
+    /// `preferred_session_id`.
+    pub fn check_share(&self, shared: &SessionId) -> Result<(), RpcError> {
+        if self.event_scope == EventScope::All {
+            return Err(RpcError::new(ErrorCode::Refused, "a share link can't receive event_scope all"));
+        }
+        let named = self.attach_session_ids.iter().flatten().chain(self.preferred_session_id.as_ref());
+        if named.into_iter().any(|s| s != shared) {
+            return Err(RpcError::new(ErrorCode::Refused, "a share link can attach only the shared session"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3794,6 +3825,9 @@ impl Event {
     /// `client_prompt_requested`, with its own `call_id`, for every connected
     /// app ([`prompt_recipients`]). Other events are not addressed; pass `None`.
     pub fn delivered_to(&self, addressee: Option<&ClientId>, rx: &Receiver<'_>) -> bool {
+        if let Some(share) = rx.share {
+            return addressee.is_none() && self.delivered_to_share(share, rx);
+        }
         match self {
             Event::ClientPerformRequested(_) | Event::ClientCallRequested(_) | Event::ClientPromptEnded(_) => {
                 addressee == Some(rx.client_id)
@@ -3831,6 +3865,25 @@ impl Event {
             // receiving connection afterwards ([`Event::dropped`]).
             Event::EventDropped(_) => false,
             Event::Unknown => false,
+        }
+    }
+
+    /// A share connection's rule ([`ShareScope`]): never addressed, never a
+    /// server-wide event, and only the shared session's events once it is
+    /// attached, without the client events that carry principals and with
+    /// `block_event` only of the shared block.
+    fn delivered_to_share(&self, share: ShareScope<'_>, rx: &Receiver<'_>) -> bool {
+        let on = rx.joined.contains(share.session_id) || rx.scope.is_some();
+        match self {
+            Event::SessionEvent(e) if on && &e.session_id == share.session_id => match &e.event {
+                SessionEvent::BlockEvent(be) => &be.block_id == share.block_id,
+                SessionEvent::ClientConnected(_)
+                | SessionEvent::ClientDisconnected(_)
+                | SessionEvent::ClientConnectionChanged(_) => false,
+                _ => true,
+            },
+            Event::SessionDestroyed(r) => on && &r.session_id == share.session_id,
+            _ => false,
         }
     }
 
@@ -3882,15 +3935,52 @@ pub struct Receiver<'a> {
     pub scope: Option<EventScope>,
     /// Sessions it joined with `session.attach` or `session.bootstrap`.
     pub joined: &'a BTreeSet<SessionId>,
+    /// Set when the connection's principal is a share link: what it shares.
+    pub share: Option<ShareScope<'a>>,
+}
+
+/// What a share link shares: one session, and one block in it. A share
+/// connection gets only that session's events, `block_event` only of that
+/// block, and no event that names other clients' principals or other
+/// nodes.
+#[derive(Debug, Clone, Copy)]
+pub struct ShareScope<'a> {
+    pub session_id: &'a SessionId,
+    pub block_id: &'a BlockId,
+}
+
+/// What a data stream may send to its block. A share link's stream is
+/// read-only: its `TERM_INPUT` and `term_input` get `term_input_ack`
+/// `{ok: false, deduped: false, error: "refused"}` and write nothing, and its
+/// `TERM_RESIZE` and `resize` get `err` with code `refused` and change no
+/// size. The ticket records the access of the principal that asked for it,
+/// so the stream keeps it on whichever connection carries the `sub`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataAccess {
+    ReadWrite,
+    ReadOnly,
+}
+
+impl DataAccess {
+    pub fn for_caller(caller: CallerKind) -> Self {
+        if caller == CallerKind::Share { DataAccess::ReadOnly } else { DataAccess::ReadWrite }
+    }
+
+    /// Whether input and size requests on the stream reach the block.
+    pub fn allows_input(self) -> bool {
+        self == DataAccess::ReadWrite
+    }
 }
 
 /// The clients a `client_prompt_requested` goes to: every connected app,
 /// each with its own `call_id` (rex-api/client.reply.txt). A client whose
-/// connection is lost is skipped.
+/// connection is lost is skipped, and so is a share link's client, which
+/// may answer nothing.
 pub fn prompt_recipients<'a>(clients: impl IntoIterator<Item = &'a ClientInfo>) -> Vec<&'a ClientId> {
     clients
         .into_iter()
         .filter(|c| c.info.as_ref().and_then(|i| i.kind) == Some(ClientKind::App))
+        .filter(|c| c.principal.kind != PRINCIPAL_KIND_SHARE)
         .filter(|c| c.connection_state != Some(ConnectionState::Lost))
         .map(|c| &c.client_id)
         .collect()
@@ -4524,13 +4614,20 @@ pub enum Attach {
 /// `server.config_reload` "with status 403".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
-    /// Kore: every authenticated principal, share links included. For a
-    /// share principal the call is limited to the shared session and block:
-    /// any other `session_id` or `block_id` is `refused`, and session lists
-    /// name only the shared session.
+    /// Kore: every principal [`Access::Any`] allows, plus share links. For
+    /// a share principal the call is limited to the shared session and
+    /// block: any other `session_id` or `block_id` is `refused`, session
+    /// lists name only the shared session, `session.bootstrap` refuses
+    /// `event_scope: all` ([`BootstrapRequest::check_share`]), and its data
+    /// streams are read-only ([`DataAccess`]).
     Share,
-    /// Every authenticated principal except share links.
+    /// Every authenticated client principal: the local socket, bearer
+    /// tokens, and CLIs relayed from a remote block. Not share links, and
+    /// not peer daemons, which use the peer link's own calls.
     Any,
+    /// Kore: [`Access::Any`] plus peer daemons (`node`), for the read-only
+    /// server calls a peer may make about the daemon it links to.
+    Federated,
     /// Kore: the local Unix socket or a bearer-token principal; never a
     /// share link or a peer daemon.
     Owner,
@@ -4547,6 +4644,11 @@ pub enum CallerKind {
     Token,
     /// A federated peer daemon (`node`).
     Node,
+    /// Kore: a `kore` CLI in a block running on another node, which that
+    /// node's daemon relays to the session's home over the peer link
+    /// (open question 15). The principal is the uid the node read with
+    /// `SO_PEERCRED`, attested by the node.
+    Relayed,
     /// A share link (`share`).
     Share,
     /// Not identified (`anonymous`): Kore lets it call nothing.
@@ -4557,8 +4659,9 @@ impl Access {
     pub fn allows(self, caller: CallerKind) -> bool {
         use CallerKind::*;
         match self {
-            Access::Share => caller != Anonymous,
-            Access::Any => !matches!(caller, Share | Anonymous),
+            Access::Share => matches!(caller, LocalSocket | Token | Relayed | Share),
+            Access::Any => matches!(caller, LocalSocket | Token | Relayed),
+            Access::Federated => matches!(caller, LocalSocket | Token | Relayed | Node),
             Access::Owner => matches!(caller, LocalSocket | Token),
             Access::Local => caller == LocalSocket,
         }
@@ -4675,9 +4778,9 @@ pub const METHODS: &[MethodSpec] = &[
     m("target.resolve", false, N, B, true),
     m("target.complete", false, N, B, true),
     // server and hosts
-    m("server.status", false, N, B, true),
-    m("server.version", false, N, B, true),
-    m("server.whoami", false, N, B, true),
+    restricted(m("server.status", false, N, B, true), Access::Federated),
+    restricted(m("server.version", false, N, B, true), Access::Federated),
+    restricted(m("server.whoami", false, N, B, true), Access::Federated),
     restricted(m("server.config_reload", false, N, B, true), Access::Local),
     restricted(m("server.stop", false, N, B, true), Access::Owner),
     m("hosts.list", false, N, B, true),
@@ -5515,7 +5618,7 @@ mod tests {
         assert!(SessionId::parse(env.session_id.as_str()).is_ok());
         assert!(BlockId::parse(be.block_id.as_str()).is_ok());
         let me = ClientId::from_uuid(1);
-        let rx = |scope, joined| Receiver { client_id: &me, kind: Some(ClientKind::App), scope, joined };
+        let rx = |scope, joined| Receiver { client_id: &me, kind: Some(ClientKind::App), scope, joined, share: None };
         let none = BTreeSet::new();
         assert!(!ev.delivered_to(None, &rx(Some(EventScope::Session), &none)));
         assert!(ev.delivered_to(None, &rx(Some(EventScope::All), &none)));
@@ -5689,12 +5792,94 @@ mod tests {
     }
 
     #[test]
+    fn share_links_get_read_only_streams_and_only_their_session() {
+        // Round 3 finding 1: data.connect stays on the allowlist, but the
+        // stream it opens for a share link is read-only.
+        assert!(method("data.connect").unwrap().access.allows(CallerKind::Share));
+        assert_eq!(DataAccess::for_caller(CallerKind::Share), DataAccess::ReadOnly);
+        assert!(!DataAccess::for_caller(CallerKind::Share).allows_input());
+        for c in [CallerKind::LocalSocket, CallerKind::Token, CallerKind::Relayed] {
+            assert!(DataAccess::for_caller(c).allows_input(), "{c:?}");
+        }
+        assert!(!SHARE_TERMINAL_METHODS.contains(&"write") && !method("block.event").unwrap().access.allows(CallerKind::Share));
+
+        // Finding 6: bootstrap with scope all is refused for a share link,
+        // and so is any session but the shared one.
+        let shared = SessionId::from_uuid(1);
+        let req = |scope, ids: Option<Vec<SessionId>>, pref| BootstrapRequest {
+            event_scope: scope,
+            attach_session_ids: ids,
+            data_tickets: vec![],
+            preferred_session_id: pref,
+        };
+        assert_eq!(req(EventScope::All, None, None).check_share(&shared).unwrap_err().code, ErrorCode::Refused);
+        assert!(req(EventScope::Session, Some(vec![shared.clone()]), None).check_share(&shared).is_ok());
+        assert!(req(EventScope::Session, None, Some(shared.clone())).check_share(&shared).is_ok());
+        assert!(req(EventScope::Session, Some(vec![SessionId::from_uuid(2)]), None).check_share(&shared).is_err());
+        assert!(req(EventScope::Session, None, Some(SessionId::from_uuid(2))).check_share(&shared).is_err());
+
+        // Even with a scope, a share connection gets only its session's
+        // events, and nothing server-wide (agy's condition).
+        let me = ClientId::from_uuid(7);
+        let block = b(1);
+        let joined: BTreeSet<SessionId> = [shared.clone()].into();
+        let rx = |scope| Receiver {
+            client_id: &me,
+            kind: Some(ClientKind::App),
+            scope,
+            joined: &joined,
+            share: Some(ShareScope { session_id: &shared, block_id: &block }),
+        };
+        let in_session = |sid: &SessionId, event| Event::SessionEvent(SessionEventEnvelope { session_id: sid.clone(), event });
+        let block_event = |id: BlockId| {
+            SessionEvent::BlockEvent(BlockEventPayload { block_id: id, creator_name: TERMINAL_CREATOR.into(), name: "title_changed".into(), payload: json!({"title": "x"}) })
+        };
+        for scope in [None, Some(EventScope::Session), Some(EventScope::All)] {
+            let rx = rx(scope);
+            let other = SessionId::from_uuid(2);
+            assert!(!Event::SessionCreated(SessionCreatedPayload { session: SessionSummary { session_id: other.clone(), label: "private".into() } }).delivered_to(None, &rx));
+            assert!(!in_session(&other, SessionEvent::SessionViewChanged(RevisionPayload { revision: 1 })).delivered_to(None, &rx));
+            assert!(!Event::SessionDestroyed(SessionRef { session_id: other.clone() }).delivered_to(None, &rx));
+            assert!(Event::SessionDestroyed(SessionRef { session_id: shared.clone() }).delivered_to(None, &rx));
+            assert!(in_session(&shared, SessionEvent::SessionViewChanged(RevisionPayload { revision: 1 })).delivered_to(None, &rx));
+            assert!(in_session(&shared, block_event(block.clone())).delivered_to(None, &rx));
+            assert!(!in_session(&shared, block_event(b(2))).delivered_to(None, &rx), "another block's titles stay private");
+            let connected = ClientConnectedPayload { client_id: ClientId::from_uuid(3), principal: client_info().principal, connected_at: "t".into() };
+            assert!(!in_session(&shared, SessionEvent::ClientConnected(connected)).delivered_to(None, &rx), "no principals");
+            assert!(!Event::ClientJoined(ClientPayload { client: client_info() }).delivered_to(None, &rx));
+            assert!(!Event::HostsChanged(HostsChangedPayload { hash: "h".into() }).delivered_to(None, &rx));
+            assert!(!Event::KeymapChanged(KeymapChangedPayload { generation: 1, hash: "h".into() }).delivered_to(None, &rx));
+            let reach = HostReachabilityPayload { node_id: "n".into(), host_id: None, online: true, label: None };
+            assert!(!Event::HostReachabilityChanged(reach).delivered_to(None, &rx));
+            let prompt = Event::ClientPromptRequested(ClientPromptRequestedPayload { call_id: "1".into(), prompt: json!({}) });
+            assert!(!prompt.delivered_to(Some(&me), &rx), "a share link answers no prompt");
+        }
+        // Not attached yet: nothing, even of the shared session.
+        let none = BTreeSet::new();
+        let unattached = Receiver { client_id: &me, kind: None, scope: None, joined: &none, share: Some(ShareScope { session_id: &shared, block_id: &block }) };
+        assert!(!in_session(&shared, SessionEvent::SessionViewChanged(RevisionPayload { revision: 1 })).delivered_to(None, &unattached));
+        // prompt_recipients skips share clients.
+        let mut web = client_info();
+        web.client_id = me.clone();
+        web.connection_state = Some(ConnectionState::Connected);
+        web.info.as_mut().unwrap().kind = Some(ClientKind::App);
+        let mut share_tab = web.clone();
+        share_tab.client_id = ClientId::from_uuid(8);
+        share_tab.principal.kind = PRINCIPAL_KIND_SHARE.into();
+        assert_eq!(prompt_recipients([&web, &share_tab]), [&me]);
+        // Relayed CLIs have their own dedup and focus identity.
+        let relayed = PrincipalIdentity::Relayed { node_id: "n-gpu".into(), uid: 501 };
+        let c = ClientId::from_uuid(1);
+        assert_ne!(input_dedup_key(&relayed, Some("t"), &c), input_dedup_key(&PrincipalIdentity::Peer { uid: 501 }, Some("t"), &c));
+    }
+
+    #[test]
     fn delivery_follows_scope_attachment_and_addressee() {
         let (me, other) = (ClientId::from_uuid(1), ClientId::from_uuid(2));
         let s = SessionId::from_uuid(10);
         let none = BTreeSet::new();
         let joined: BTreeSet<SessionId> = [s.clone()].into();
-        let rx = |kind, scope, joined| Receiver { client_id: &me, kind, scope, joined };
+        let rx = |kind, scope, joined| Receiver { client_id: &me, kind, scope, joined, share: None };
         let app = Some(ClientKind::App);
 
         // session_destroyed reaches a connection joined only with session.attach.
@@ -6507,7 +6692,18 @@ mod tests {
             assert!(!method(name).unwrap().access.allows(share), "{name} is outside the share allowlist");
         }
         assert!(method("session.view").unwrap().access.allows(share));
-        assert!(method("session.destroy").unwrap().access.allows(CallerKind::Node));
+        // Round 3: peer daemons get only the read-only server calls; their
+        // block traffic uses the peer link's own calls.
+        assert_eq!(by(Access::Federated), ["server.status", "server.version", "server.whoami"]);
+        let node = CallerKind::Node;
+        for spec in METHODS {
+            assert_eq!(spec.access.allows(node), spec.access == Access::Federated, "{} for a peer daemon", spec.name);
+        }
+        // A CLI relayed from a remote block acts as a client, not an owner.
+        let relayed = CallerKind::Relayed;
+        assert!(method("session.destroy").unwrap().access.allows(relayed));
+        assert!(method("session.view").unwrap().access.allows(relayed));
+        assert!(!method("hosts.put").unwrap().access.allows(relayed) && !method("server.config_reload").unwrap().access.allows(relayed));
         assert!(!Access::Owner.allows(CallerKind::Node) && Access::Owner.allows(CallerKind::Token));
         assert!(!Access::Local.allows(CallerKind::Token) && Access::Local.allows(CallerKind::LocalSocket));
         assert!(!Access::Share.allows(CallerKind::Anonymous));
