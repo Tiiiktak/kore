@@ -51,8 +51,7 @@ struct TerminalViewportView: View {
         .overlay(alignment: .topLeading) {
             TerminalInputBridge(
                 isActive: isActive,
-                modeBits: pane?.viewport.modeBits ?? 0,
-                onInput: onInput
+                keyboard: .legacy(modeBits: pane?.viewport.modeBits ?? 0, onInput: onInput)
             )
                 .frame(width: 1, height: 1)
                 .opacity(0)
@@ -102,6 +101,40 @@ struct TerminalStatusBadge: View {
         .background(.regularMaterial, in: Capsule())
         .padding(8)
         .allowsHitTesting(false)
+    }
+}
+
+/// Keyboard hooks of a terminal input view. Keys go to `onKey` to be
+/// encoded with the pane's terminal modes; text an input method commits
+/// goes to `onText` and is sent as typed; clipboard text goes to
+/// `onPaste`. `onPreedit` receives the marked text to draw at the cursor
+/// (empty when composition ends) with its caret in Characters.
+struct TerminalKeyboardConfig {
+    var optionAsAlt: () -> KoreOptionAsAlt
+    var onKey: (KoreKeyEvent) -> Void
+    var onText: (String) -> Void
+    var onPaste: (String) -> Void
+    /// The cursor cell, which input-method windows are placed next to.
+    var cursorCell: () -> KoreGridPoint?
+    var onPreedit: (String, Int?) -> Void
+
+    /// For panes without an engine: keys are encoded from the daemon's
+    /// mode bits and the result handed to `onInput`.
+    static func legacy(modeBits: UInt32, onInput: @escaping (Data) -> Void) -> TerminalKeyboardConfig {
+        let bracketed = modeBits & KoreTerminalMode.bracketedPaste != 0
+        return TerminalKeyboardConfig(
+            optionAsAlt: { KoreOptionAsAlt.current() },
+            onKey: { event in
+                let encoder = KoreKeyEncoder(options: KoreKeyEncoderOptions(modeBits: modeBits),
+                                             optionAsAlt: KoreOptionAsAlt.current())
+                let bytes = encoder.encode(event)
+                if !bytes.isEmpty { onInput(bytes) }
+            },
+            onText: { if !$0.isEmpty { onInput(Data($0.utf8)) } },
+            onPaste: { if !$0.isEmpty { onInput(KoreTerminalPaste.encode($0, bracketed: bracketed)) } },
+            cursorCell: { nil },
+            onPreedit: { _, _ in }
+        )
     }
 }
 
@@ -203,23 +236,21 @@ import AppKit
 
 struct TerminalInputBridge: NSViewRepresentable {
     let isActive: Bool
-    let modeBits: UInt32
-    let onInput: (Data) -> Void
+    let keyboard: TerminalKeyboardConfig
     var pointer: TerminalPointerConfig? = nil
 
     func makeNSView(context: Context) -> TerminalInputNSView {
         let view = TerminalInputNSView()
-        view.onInput = onInput
+        view.keyboard = keyboard
         view.pointer = pointer
         return view
     }
 
     func updateNSView(_ nsView: TerminalInputNSView, context: Context) {
-        nsView.onInput = onInput
+        nsView.keyboard = keyboard
         nsView.pointer = pointer
         let activated = isActive && !nsView.isActive
         nsView.isActive = isActive
-        nsView.modeBits = modeBits
         // Only when the pane becomes active: views update on every published
         // frame, and taking focus each time would steal it from sheets and
         // text fields. Clicks take focus themselves.
@@ -231,11 +262,20 @@ struct TerminalInputBridge: NSViewRepresentable {
     }
 }
 
-final class TerminalInputNSView: NSView {
-    var onInput: ((Data) -> Void)?
+/// The pane's keyboard and pointer view. Keys go through AppKit's text
+/// input system (`interpretKeyEvents`), so input methods, dead keys and
+/// Option-composed characters work, and `KoreTextInputComposer` decides
+/// what reaches the PTY, as in Ghostty's `SurfaceView`.
+final class TerminalInputNSView: NSView, NSTextInputClient {
+    var keyboard: TerminalKeyboardConfig?
     var pointer: TerminalPointerConfig?
-    var isActive = false { didSet { if isActive != oldValue { updateTrackingAreas() } } }
-    var modeBits: UInt32 = 0
+    var isActive = false {
+        didSet {
+            guard isActive != oldValue else { return }
+            updateTrackingAreas()
+            if !isActive { endComposition() }
+        }
+    }
     private var trackingArea: NSTrackingArea?
     /// Buttons whose press was reported to the program, so their release
     /// and drags are reported too.
@@ -247,12 +287,9 @@ final class TerminalInputNSView: NSView {
     private var autoscrollTimer: Timer?
     private var lastDragPoint: CGPoint?
 
-    private var applicationCursorKeys: Bool {
-        (modeBits & KoreTerminalMode.appCursorKeys) != 0
-    }
-
-    private var bracketedPaste: Bool {
-        (modeBits & KoreTerminalMode.bracketedPaste) != 0
+    /// Internal so tests and the app's debug hooks can drive composition.
+    private(set) lazy var composer = KoreTextInputComposer { [weak self] output in
+        self?.deliver(output)
     }
 
     override var acceptsFirstResponder: Bool { true }
@@ -278,6 +315,9 @@ final class TerminalInputNSView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        // A click may land while composing; let the input method see it
+        // (it usually commits), as text views do.
+        if composer.hasMarkedText, inputContext?.handleEvent(event) == true { return }
         if let pointer {
             pointer.onActivate()
             window?.makeFirstResponder(self)
@@ -394,6 +434,7 @@ final class TerminalInputNSView: NSView {
         if window == nil {
             stopAutoscroll()
             isSelecting = false
+            endComposition()
         }
     }
 
@@ -420,55 +461,159 @@ final class TerminalInputNSView: NSView {
         return value
     }
 
+    // MARK: - Keyboard
+
     override func keyDown(with event: NSEvent) {
-        guard isActive else { super.keyDown(with: event); return }
-        // Command shortcuts belong to the menus (copy, paste, ...), not the PTY.
-        if event.modifierFlags.contains(.command) { super.keyDown(with: event); return }
-        if let key = Self.specialKey(for: event.keyCode) {
-            onInput?(KoreTerminalInput.key(
-                key,
-                control: event.modifierFlags.contains(.control),
-                option: event.modifierFlags.contains(.option),
-                applicationCursorKeys: applicationCursorKeys
-            ))
+        guard isActive, let keyboard else { super.keyDown(with: event); return }
+        // Command shortcuts the menus did not take go up the chain (beep),
+        // as in a text view; Command is never sent to the program.
+        if event.modifierFlags.contains(.command), !composer.hasMarkedText { super.keyDown(with: event); return }
+        let translation = KoreMacKeyInput.translationEvent(event, optionAsAlt: keyboard.optionAsAlt())
+        composer.beginKey()
+        // Input methods and dead keys run here and call back into
+        // setMarkedText / insertText / doCommand.
+        interpretKeyEvents([translation])
+        composer.endKey(KoreMacKeyInput.keyEvent(event, translation: translation))
+    }
+
+    override func keyUp(with event: NSEvent) {
+        // Releases only produce bytes in kitty report-events mode.
+        guard isActive, let keyboard, !composer.hasMarkedText, !event.modifierFlags.contains(.command) else {
+            super.keyUp(with: event)
             return
         }
-        if event.keyCode == 36 || event.keyCode == 76 {
-            onInput?(KoreTerminalInput.key(.enter)); return
-        }
-        if event.keyCode == 48 {
-            onInput?(KoreTerminalInput.key(.tab, control: event.modifierFlags.contains(.control))); return
-        }
-        if event.keyCode == 53 {
-            onInput?(KoreTerminalInput.key(.escape)); return
-        }
-        if event.modifierFlags.contains(.control), let characters = event.characters, !characters.isEmpty {
-            onInput?(KoreTerminalInput.key(.character(characters), control: true)); return
-        }
-        if event.modifierFlags.contains(.option), let characters = event.characters, !characters.isEmpty {
-            onInput?(KoreTerminalInput.key(.character(characters), option: true)); return
-        }
-        if let characters = event.characters, !characters.isEmpty {
-            onInput?(Data(characters.utf8)); return
-        }
-        super.keyDown(with: event)
+        let translation = KoreMacKeyInput.translationEvent(event, optionAsAlt: keyboard.optionAsAlt())
+        keyboard.onKey(KoreMacKeyInput.keyEvent(event, translation: translation))
     }
 
-    override func insertText(_ string: Any) {
-        guard isActive else { return }
-        let text: String
-        if let attributed = string as? NSAttributedString { text = attributed.string }
-        else if let plain = string as? String { text = plain }
-        else { return }
-        if !text.isEmpty { onInput?(Data(text.utf8)) }
+    override func flagsChanged(with event: NSEvent) {
+        // Modifier presses only produce bytes in kitty report-all mode.
+        if isActive, let keyboard, !composer.hasMarkedText, let key = KoreMacKeyInput.modifierKeyEvent(event) {
+            keyboard.onKey(key)
+        }
+        super.flagsChanged(with: event)
     }
 
+    /// Commands AppKit maps keys to (moveUp:, insertNewline:, ...). The
+    /// key itself is encoded when `keyDown` ends, so nothing to do here;
+    /// without this override NSResponder would beep.
     override func doCommand(by selector: Selector) {}
-    override func performKeyEquivalent(with event: NSEvent) -> Bool { false }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        // While composing, Command keys belong to the input method (some
+        // use Command-arrow to pick candidates).
+        if composer.hasMarkedText, window?.firstResponder === self {
+            keyDown(with: event)
+            return true
+        }
+        return false
+    }
+
+    override func resignFirstResponder() -> Bool {
+        endComposition()
+        return super.resignFirstResponder()
+    }
+
+    /// Drops an unfinished composition without sending it.
+    private func endComposition() {
+        guard composer.hasMarkedText else { return }
+        inputContext?.discardMarkedText()
+        composer.discardMarkedText()
+    }
+
+    private func deliver(_ output: KoreTextInputComposer.Output) {
+        guard let keyboard else { return }
+        switch output {
+        case .key(let key): keyboard.onKey(key)
+        case .text(let text): keyboard.onText(text)
+        case .preedit(let text, let caret): keyboard.onPreedit(text, caret)
+        }
+    }
+
+    // MARK: NSTextInputClient
+
+    func insertText(_ string: Any, replacementRange: NSRange) {
+        guard isActive, let text = Self.plainString(string) else { return }
+        composer.insertText(text)
+    }
+
+    func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        guard isActive, let text = Self.plainString(string) else { return }
+        composer.setMarkedText(text, selectedRange: selectedRange)
+    }
+
+    /// AppKit input methods commit through `insertText` before unmarking,
+    /// so the marked text is dropped here (Ghostty does the same).
+    func unmarkText() {
+        composer.unmarkText(commit: false)
+    }
+
+    func hasMarkedText() -> Bool { composer.hasMarkedText }
+
+    func markedRange() -> NSRange { composer.markedRange }
+
+    /// The insertion point inside the marked text, or an empty range at
+    /// the start of the (empty) document.
+    func selectedRange() -> NSRange {
+        composer.hasMarkedText ? composer.markedSelection : NSRange(location: 0, length: 0)
+    }
+
+    func validAttributesForMarkedText() -> [NSAttributedString.Key] {
+        [.underlineStyle, .underlineColor, .markedClauseSegment]
+    }
+
+    /// The document is only the marked text; nothing of the terminal's
+    /// screen is offered to the input method.
+    func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
+        let marked = composer.markedText as NSString
+        guard range.location != NSNotFound, range.location <= marked.length else { return nil }
+        let clipped = NSRange(location: range.location, length: min(range.length, marked.length - range.location))
+        actualRange?.pointee = clipped
+        return NSAttributedString(string: marked.substring(with: clipped))
+    }
+
+    func characterIndex(for point: NSPoint) -> Int {
+        composer.hasMarkedText ? 0 : NSNotFound
+    }
+
+    /// Where the input method puts its candidate window: the cursor cell
+    /// (plus the caret's offset inside the marked text), in screen
+    /// coordinates.
+    func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        actualRange?.pointee = range
+        let local = caretRect(atUTF16Offset: range.location == NSNotFound ? 0 : range.location)
+        guard let window else { return local }
+        return window.convertToScreen(convert(local, to: nil))
+    }
+
+    /// The cursor cell in this view's coordinates, moved right by the
+    /// marked text before `offset`.
+    func caretRect(atUTF16Offset offset: Int) -> NSRect {
+        guard let pointer, let cursor = keyboard?.cursorCell() else {
+            return NSRect(x: 0, y: 0, width: 1, height: max(bounds.height, 1))
+        }
+        let prefix = (composer.markedText as NSString).substring(to: min(max(0, offset), (composer.markedText as NSString).length))
+        let cells = prefix.reduce(0) { $0 + Self.cellWidth($1) }
+        let x = pointer.contentInset + CGFloat(cursor.col + cells) * pointer.cellSize.width
+        let top = pointer.contentInset + CGFloat(cursor.row) * pointer.cellSize.height
+        let y = isFlipped ? top : bounds.height - top - pointer.cellSize.height
+        return NSRect(x: x, y: y, width: pointer.cellSize.width, height: pointer.cellSize.height)
+    }
+
+    static func cellWidth(_ character: Character) -> Int {
+        min(2, max(1, character.unicodeScalars.map { KoreANSIParser.cellWidth(of: $0) }.max() ?? 1))
+    }
+
+    private static func plainString(_ string: Any) -> String? {
+        if let attributed = string as? NSAttributedString { return attributed.string }
+        return string as? String
+    }
+
+    // MARK: - Clipboard
 
     @objc func paste(_ sender: Any?) {
         guard isActive, let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else { return }
-        onInput?(KoreTerminalInput.paste(text, bracketed: bracketedPaste))
+        keyboard?.onPaste(text)
     }
 
     @objc func copy(_ sender: Any?) {
@@ -483,59 +628,28 @@ final class TerminalInputNSView: NSView {
         guard let pointer else { super.selectAll(sender); return }
         pointer.onSelectAll()
     }
-
-    private static func specialKey(for keyCode: UInt16) -> KoreTerminalKey? {
-        switch keyCode {
-        case 123: return .arrowLeft
-        case 124: return .arrowRight
-        case 125: return .arrowDown
-        case 126: return .arrowUp
-        case 115: return .home
-        case 119: return .end
-        case 116: return .pageUp
-        case 121: return .pageDown
-        case 117: return .deleteForward
-        case 114: return .insert
-        case 51: return .backspace
-        case 122: return .f1
-        case 120: return .f2
-        case 99: return .f3
-        case 118: return .f4
-        case 96: return .f5
-        case 97: return .f6
-        case 98: return .f7
-        case 100: return .f8
-        case 101: return .f9
-        case 103: return .f10
-        case 105: return .f11
-        case 106: return .f12
-        default: return nil
-        }
-    }
 }
 #else
 import UIKit
 
 struct TerminalInputBridge: UIViewRepresentable {
     let isActive: Bool
-    let modeBits: UInt32
-    let onInput: (Data) -> Void
+    let keyboard: TerminalKeyboardConfig
     var pointer: TerminalPointerConfig? = nil
 
     func makeUIView(context: Context) -> TerminalInputUIView {
         let view = TerminalInputUIView()
-        view.onInput = onInput
+        view.keyboard = keyboard
         view.pointer = pointer
         view.backgroundColor = .clear
         return view
     }
 
     func updateUIView(_ uiView: TerminalInputUIView, context: Context) {
-        uiView.onInput = onInput
+        uiView.keyboard = keyboard
         uiView.pointer = pointer
         let deactivated = !isActive && uiView.isActive
         uiView.isActive = isActive
-        uiView.modeBits = modeBits
         // The keyboard comes up on an explicit tap on the terminal only;
         // selecting a pane some other way does not raise it, and later view
         // updates never bring back a keyboard the user dismissed.
@@ -545,10 +659,30 @@ struct TerminalInputBridge: UIViewRepresentable {
     }
 }
 
-final class TerminalInputUIView: UIView, UIKeyInput {
-    var onInput: ((Data) -> Void)?
-    var isActive = false
-    var modeBits: UInt32 = 0
+/// A position in the input view's document, which is only the marked text
+/// (UTF-16 offsets).
+final class TerminalTextPosition: UITextPosition {
+    let offset: Int
+    init(_ offset: Int) { self.offset = offset }
+}
+
+final class TerminalTextRange: UITextRange {
+    let range: NSRange
+    init(_ range: NSRange) { self.range = range }
+    override var start: UITextPosition { TerminalTextPosition(range.location) }
+    override var end: UITextPosition { TerminalTextPosition(range.location + range.length) }
+    override var isEmpty: Bool { range.length == 0 }
+}
+
+/// The pane's keyboard and touch view. It adopts `UITextInput` so
+/// input methods can show marked text and the candidate bar; typed and
+/// committed text is sent as is (never as a paste), and hardware keys go
+/// through `pressesBegan`/`pressesEnded` and the key encoder.
+final class TerminalInputUIView: UIView, UITextInput {
+    var keyboard: TerminalKeyboardConfig?
+    var isActive = false {
+        didSet { if !isActive, oldValue { endComposition() } }
+    }
     /// Setting a config installs the touch gestures (tap to focus, pan to
     /// scroll, long-press drag to select, edit menu to copy).
     var pointer: TerminalPointerConfig? {
@@ -557,8 +691,26 @@ final class TerminalInputUIView: UIView, UIKeyInput {
     private var editMenu: UIEditMenuInteraction?
     private var scrollRemainder: CGFloat = 0
     private var lastPanY: CGFloat = 0
+    /// Presses the encoder handled, so their releases go to it too.
+    private var encodedPresses: [ObjectIdentifier: KoreKeyEvent] = [:]
     override var canBecomeFirstResponder: Bool { true }
-    var hasText: Bool { false }
+
+    private(set) lazy var composer = KoreTextInputComposer { [weak self] output in
+        self?.deliver(output)
+    }
+
+    // MARK: UITextInputTraits
+
+    var autocorrectionType: UITextAutocorrectionType = .no
+    var autocapitalizationType: UITextAutocapitalizationType = .none
+    var spellCheckingType: UITextSpellCheckingType = .no
+    var smartQuotesType: UITextSmartQuotesType = .no
+    var smartDashesType: UITextSmartDashesType = .no
+    var smartInsertDeleteType: UITextSmartInsertDeleteType = .no
+    var inlinePredictionType: UITextInlinePredictionType = .no
+    var keyboardType: UIKeyboardType = .asciiCapable
+    var keyboardAppearance: UIKeyboardAppearance = .dark
+    var returnKeyType: UIReturnKeyType = .default
 
     private func installGestures() {
         let menu = UIEditMenuInteraction(delegate: nil)
@@ -631,27 +783,9 @@ final class TerminalInputUIView: UIView, UIKeyInput {
         UIPasteboard.general.string = text
     }
 
-    private static let controlKeyCommands: [UIKeyCommand] = [
-        UIKeyCommand(title: "取消", image: nil, action: #selector(escapeKey), input: "\u{1B}", modifierFlags: [], propertyList: nil, alternates: [], discoverabilityTitle: nil),
-        UIKeyCommand(title: "Tab", image: nil, action: #selector(tabKey), input: "\t", modifierFlags: [], propertyList: nil, alternates: [], discoverabilityTitle: nil),
-        UIKeyCommand(title: "上", image: nil, action: #selector(arrowUp), input: "\u{1B}[A", modifierFlags: [], propertyList: nil, alternates: [], discoverabilityTitle: nil),
-        UIKeyCommand(title: "下", image: nil, action: #selector(arrowDown), input: "\u{1B}[B", modifierFlags: [], propertyList: nil, alternates: [], discoverabilityTitle: nil),
-        UIKeyCommand(title: "左", image: nil, action: #selector(arrowLeft), input: "\u{1B}[D", modifierFlags: [], propertyList: nil, alternates: [], discoverabilityTitle: nil),
-        UIKeyCommand(title: "右", image: nil, action: #selector(arrowRight), input: "\u{1B}[C", modifierFlags: [], propertyList: nil, alternates: [], discoverabilityTitle: nil),
-        UIKeyCommand(title: "上翻页", image: nil, action: #selector(pageUp), input: "\u{1B}[5~", modifierFlags: [], propertyList: nil, alternates: [], discoverabilityTitle: nil),
-        UIKeyCommand(title: "下翻页", image: nil, action: #selector(pageDown), input: "\u{1B}[6~", modifierFlags: [], propertyList: nil, alternates: [], discoverabilityTitle: nil),
-        UIKeyCommand(title: "Ctrl-C", image: nil, action: #selector(ctrlC), input: "c", modifierFlags: .control, propertyList: nil, alternates: [], discoverabilityTitle: nil),
-        UIKeyCommand(title: "Ctrl-D", image: nil, action: #selector(ctrlD), input: "d", modifierFlags: .control, propertyList: nil, alternates: [], discoverabilityTitle: nil),
-        UIKeyCommand(title: "Ctrl-Z", image: nil, action: #selector(ctrlZ), input: "z", modifierFlags: .control, propertyList: nil, alternates: [], discoverabilityTitle: nil),
-        UIKeyCommand(title: "Ctrl-L", image: nil, action: #selector(ctrlL), input: "l", modifierFlags: .control, propertyList: nil, alternates: [], discoverabilityTitle: nil),
-    ]
-
-    private var applicationCursorKeys: Bool {
-        (modeBits & KoreTerminalMode.appCursorKeys) != 0
-    }
-
-    private var bracketedPaste: Bool {
-        (modeBits & KoreTerminalMode.bracketedPaste) != 0
+    override func paste(_ sender: Any?) {
+        guard isActive, let text = UIPasteboard.general.string, !text.isEmpty else { return }
+        keyboard?.onPaste(text)
     }
 
     override func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
@@ -661,49 +795,259 @@ final class TerminalInputUIView: UIView, UIKeyInput {
         return super.gestureRecognizerShouldBegin(gesture)
     }
 
+    override func resignFirstResponder() -> Bool {
+        endComposition()
+        return super.resignFirstResponder()
+    }
+
+    private func endComposition() {
+        guard composer.hasMarkedText else { return }
+        inputDelegate?.textWillChange(self)
+        composer.discardMarkedText()
+        inputDelegate?.textDidChange(self)
+    }
+
+    private func deliver(_ output: KoreTextInputComposer.Output) {
+        guard let keyboard else { return }
+        switch output {
+        case .key(let key): keyboard.onKey(key)
+        case .text(let text): keyboard.onText(text)
+        case .preedit(let text, let caret): keyboard.onPreedit(text, caret)
+        }
+    }
+
+    // MARK: Hardware keyboard
+
+    private var optionAsAlt: KoreOptionAsAlt { keyboard?.optionAsAlt() ?? .none }
+
+    private func route(_ key: UIKey, action: KoreKeyAction) -> KoreHardwareKeyRouting.Route {
+        guard let physical = KorePhysicalKey(hidUsage: key.keyCode.rawValue) else { return .textSystem }
+        return KoreHardwareKeyRouting.route(
+            action: action, key: physical, modifiers: Self.modifiers(key.modifierFlags),
+            characters: key.characters, charactersIgnoringModifiers: key.charactersIgnoringModifiers,
+            composing: composer.hasMarkedText, inputLanguage: textInputMode?.primaryLanguage, optionAsAlt: optionAsAlt
+        )
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        guard isActive, let keyboard else { super.pressesBegan(presses, with: event); return }
+        var passOn = Set<UIPress>()
+        for press in presses {
+            guard let key = press.key, case let .encode(keyEvent) = route(key, action: .press) else {
+                passOn.insert(press)
+                continue
+            }
+            encodedPresses[ObjectIdentifier(press)] = keyEvent
+            keyboard.onKey(keyEvent)
+        }
+        if !passOn.isEmpty { super.pressesBegan(passOn, with: event) }
+    }
+
+    override func pressesChanged(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let passOn = presses.filter { encodedPresses[ObjectIdentifier($0)] == nil }
+        if !passOn.isEmpty { super.pressesChanged(passOn, with: event) }
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        endPresses(presses) { super.pressesEnded($0, with: event) }
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        endPresses(presses) { super.pressesCancelled($0, with: event) }
+    }
+
+    /// Releases of encoded presses go to the encoder (bytes only in kitty
+    /// report-events mode); the rest are passed on.
+    private func endPresses(_ presses: Set<UIPress>, passOn: (Set<UIPress>) -> Void) {
+        var rest = Set<UIPress>()
+        for press in presses {
+            if var keyEvent = encodedPresses.removeValue(forKey: ObjectIdentifier(press)) {
+                keyEvent.action = .release
+                keyboard?.onKey(keyEvent)
+            } else {
+                rest.insert(press)
+            }
+        }
+        if !rest.isEmpty { passOn(rest) }
+    }
+
+    private static func modifiers(_ flags: UIKeyModifierFlags) -> KoreKeyModifiers {
+        var mods: KoreKeyModifiers = []
+        if flags.contains(.shift) { mods.insert(.shift) }
+        if flags.contains(.control) { mods.insert(.control) }
+        if flags.contains(.alternate) { mods.insert(.option) }
+        if flags.contains(.command) { mods.insert(.command) }
+        if flags.contains(.alphaShift) { mods.insert(.capsLock) }
+        return mods
+    }
+
+    // MARK: UIKeyInput
+
+    var hasText: Bool { true }
+
+    /// The software keyboard and UIKit's text system (hardware typing
+    /// with an input method or dead key) end up here.
     func insertText(_ text: String) {
-        guard isActive, !text.isEmpty else { return }
-        if text == "\r" || text == "\n" {
-            onInput?(KoreTerminalInput.key(.enter)); return
+        guard isActive else { return }
+        let wasMarked = composer.hasMarkedText
+        if wasMarked { inputDelegate?.textWillChange(self) }
+        defer { if wasMarked { inputDelegate?.textDidChange(self) } }
+        // Return and Tab from the software keyboard are keys, so kitty
+        // modes and the encoder see them.
+        if !wasMarked, text == "\n" || text == "\r" {
+            keyboard?.onKey(KoreKeyEvent(key: .enter))
+            return
         }
-        if text == "\t" {
-            onInput?(KoreTerminalInput.key(.tab)); return
+        if !wasMarked, text == "\t" {
+            keyboard?.onKey(KoreKeyEvent(key: .tab))
+            return
         }
-        if text == "\u{1B}" {
-            onInput?(KoreTerminalInput.key(.escape)); return
-        }
-        onInput?(KoreTerminalInput.paste(text, bracketed: bracketedPaste))
+        composer.insertText(text)
     }
 
     func deleteBackward() {
         guard isActive else { return }
-        onInput?(KoreTerminalInput.key(.backspace))
+        // An input method edits its own marked text through setMarkedText.
+        if composer.hasMarkedText { return }
+        keyboard?.onKey(KoreKeyEvent(key: .backspace))
     }
 
-    override var keyCommands: [UIKeyCommand]? {
-        Self.controlKeyCommands
+    // MARK: UITextInput
+
+    weak var inputDelegate: UITextInputDelegate?
+    var markedTextStyle: [NSAttributedString.Key: Any]?
+    lazy var tokenizer: UITextInputTokenizer = UITextInputStringTokenizer(textInput: self)
+
+    private var documentLength: Int { (composer.markedText as NSString).length }
+
+    private func offset(_ position: UITextPosition) -> Int {
+        min(max(0, (position as? TerminalTextPosition)?.offset ?? 0), documentLength)
     }
 
-    private func send(_ key: KoreTerminalKey) {
-        onInput?(KoreTerminalInput.key(key, applicationCursorKeys: applicationCursorKeys))
+    private func nsRange(_ range: UITextRange) -> NSRange {
+        if let range = range as? TerminalTextRange { return range.range }
+        let start = offset(range.start)
+        return NSRange(location: start, length: max(0, offset(range.end) - start))
     }
 
-    @objc private func arrowUp() { send(.arrowUp) }
-    @objc private func arrowDown() { send(.arrowDown) }
-    @objc private func arrowLeft() { send(.arrowLeft) }
-    @objc private func arrowRight() { send(.arrowRight) }
-    @objc private func pageUp() { send(.pageUp) }
-    @objc private func pageDown() { send(.pageDown) }
-    @objc private func escapeKey() { send(.escape) }
-    @objc private func tabKey() { send(.tab) }
-    @objc private func ctrlC() { onInput?(KoreTerminalInput.key(.character("c"), control: true)) }
-    @objc private func ctrlD() { onInput?(KoreTerminalInput.key(.character("d"), control: true)) }
-    @objc private func ctrlZ() { onInput?(KoreTerminalInput.key(.character("z"), control: true)) }
-    @objc private func ctrlL() { onInput?(KoreTerminalInput.key(.character("l"), control: true)) }
-
-    override func paste(_ sender: Any?) {
-        guard isActive, let text = UIPasteboard.general.string, !text.isEmpty else { return }
-        onInput?(KoreTerminalInput.paste(text, bracketed: bracketedPaste))
+    func text(in range: UITextRange) -> String? {
+        let marked = composer.markedText as NSString
+        let range = nsRange(range)
+        guard range.location + range.length <= marked.length else { return nil }
+        return marked.substring(with: range)
     }
+
+    /// Autocorrection and similar replacements: commit the text.
+    func replace(_ range: UITextRange, withText text: String) {
+        insertText(text)
+    }
+
+    var selectedTextRange: UITextRange? {
+        get { TerminalTextRange(composer.hasMarkedText ? composer.markedSelection : NSRange(location: 0, length: 0)) }
+        set {}
+    }
+
+    var markedTextRange: UITextRange? {
+        composer.hasMarkedText ? TerminalTextRange(composer.markedRange) : nil
+    }
+
+    func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
+        guard isActive else { return }
+        composer.setMarkedText(markedText ?? "", selectedRange: selectedRange)
+    }
+
+    func setAttributedMarkedText(_ markedText: NSAttributedString?, selectedRange: NSRange) {
+        setMarkedText(markedText?.string, selectedRange: selectedRange)
+    }
+
+    /// UIKit commits marked text by unmarking it.
+    func unmarkText() {
+        composer.unmarkText(commit: true)
+    }
+
+    var beginningOfDocument: UITextPosition { TerminalTextPosition(0) }
+    var endOfDocument: UITextPosition { TerminalTextPosition(documentLength) }
+
+    func textRange(from fromPosition: UITextPosition, to toPosition: UITextPosition) -> UITextRange? {
+        let a = offset(fromPosition), b = offset(toPosition)
+        return TerminalTextRange(NSRange(location: min(a, b), length: abs(b - a)))
+    }
+
+    func position(from position: UITextPosition, offset delta: Int) -> UITextPosition? {
+        let target = offset(position) + delta
+        guard target >= 0, target <= documentLength else { return nil }
+        return TerminalTextPosition(target)
+    }
+
+    func position(from position: UITextPosition, in direction: UITextLayoutDirection, offset delta: Int) -> UITextPosition? {
+        switch direction {
+        case .left, .up: return self.position(from: position, offset: -delta)
+        default: return self.position(from: position, offset: delta)
+        }
+    }
+
+    func compare(_ position: UITextPosition, to other: UITextPosition) -> ComparisonResult {
+        let a = offset(position), b = offset(other)
+        return a < b ? .orderedAscending : a > b ? .orderedDescending : .orderedSame
+    }
+
+    func offset(from: UITextPosition, to toPosition: UITextPosition) -> Int {
+        offset(toPosition) - offset(from)
+    }
+
+    func position(within range: UITextRange, farthestIn direction: UITextLayoutDirection) -> UITextPosition? {
+        switch direction {
+        case .left, .up: return range.start
+        default: return range.end
+        }
+    }
+
+    func characterRange(byExtending position: UITextPosition, in direction: UITextLayoutDirection) -> UITextRange? {
+        switch direction {
+        case .left, .up: return textRange(from: beginningOfDocument, to: position)
+        default: return textRange(from: position, to: endOfDocument)
+        }
+    }
+
+    func baseWritingDirection(for position: UITextPosition, in direction: UITextStorageDirection) -> NSWritingDirection {
+        .leftToRight
+    }
+
+    func setBaseWritingDirection(_ writingDirection: NSWritingDirection, for range: UITextRange) {}
+
+    /// The candidate bar and system loupe anchor to the cursor cell.
+    func firstRect(for range: UITextRange) -> CGRect {
+        let range = nsRange(range)
+        let start = caretRect(atUTF16Offset: range.location)
+        let end = caretRect(atUTF16Offset: range.location + range.length)
+        return CGRect(x: start.minX, y: start.minY, width: max(end.minX - start.minX, start.width), height: start.height)
+    }
+
+    func caretRect(for position: UITextPosition) -> CGRect {
+        let rect = caretRect(atUTF16Offset: offset(position))
+        return CGRect(x: rect.minX, y: rect.minY, width: 2, height: rect.height)
+    }
+
+    /// The cursor cell in this view's coordinates, moved right by the
+    /// marked text before `offset`.
+    func caretRect(atUTF16Offset offset: Int) -> CGRect {
+        guard let pointer, let cursor = keyboard?.cursorCell() else {
+            return CGRect(x: 0, y: 0, width: 1, height: max(bounds.height, 1))
+        }
+        let marked = composer.markedText as NSString
+        let prefix = marked.substring(to: min(max(0, offset), marked.length))
+        let cells = prefix.reduce(0) { $0 + min(2, max(1, $1.unicodeScalars.map { KoreANSIParser.cellWidth(of: $0) }.max() ?? 1)) }
+        return CGRect(x: pointer.contentInset + CGFloat(cursor.col + cells) * pointer.cellSize.width,
+                      y: pointer.contentInset + CGFloat(cursor.row) * pointer.cellSize.height,
+                      width: pointer.cellSize.width, height: pointer.cellSize.height)
+    }
+
+    func selectionRects(for range: UITextRange) -> [UITextSelectionRect] { [] }
+
+    func closestPosition(to point: CGPoint) -> UITextPosition? { endOfDocument }
+
+    func closestPosition(to point: CGPoint, within range: UITextRange) -> UITextPosition? { range.end }
+
+    func characterRange(at point: CGPoint) -> UITextRange? { nil }
 }
 #endif

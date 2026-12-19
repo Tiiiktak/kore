@@ -224,8 +224,8 @@ struct PaneView: View {
                 }
                 .frame(minHeight: 160)
                 HStack(spacing: 8) {
-                    ForEach(quickKeys, id: \.self) { key in
-                        Button(key) { model.sendTerminalInput(blockID: id, bytes: Data(key.utf8)) }
+                    ForEach(Self.quickKeys, id: \.title) { key in
+                        Button(key.title) { model.sendTerminalKey(blockID: id, key.event) }
                             .buttonStyle(.borderless)
                             .font(.caption.monospaced())
                             .padding(.horizontal, 6)
@@ -252,7 +252,14 @@ struct PaneView: View {
         } message: { Text("这会在服务器创建终端并修改共享布局。") }
     }
 
-    private var quickKeys: [String] { ["\u{1B}", "\t", "\u{11}", "\u{03}"] }
+    /// Esc, Tab, Ctrl-Q and Ctrl-C, encoded like the keyboard's keys so
+    /// kitty-mode programs get the same sequences.
+    private static let quickKeys: [(title: String, event: KoreKeyEvent)] = [
+        ("Esc", KoreKeyEvent(key: .escape)),
+        ("Tab", KoreKeyEvent(key: .tab)),
+        ("⌃Q", KoreKeyEvent(key: .q, modifiers: .control, text: "q")),
+        ("⌃C", KoreKeyEvent(key: .c, modifiers: .control, text: "c")),
+    ]
 }
 
 private struct TerminalMetadataBar: View {
