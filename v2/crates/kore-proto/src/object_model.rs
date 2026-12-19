@@ -4711,7 +4711,7 @@ mod tests {
         assert_eq!(t.observe(5, Some(&sa)), SeqVerdict::Apply);
         // The response read B's view at seq 3.
         let covers = SnapshotScope::covered_by("session.attach", &req, &json!({}));
-        assert_eq!(covers, [sb.clone()]);
+        assert_eq!(covers, std::slice::from_ref(&sb));
         t.end_snapshot(&pending, 3, &covers);
         assert_eq!(t.settle(3, Some(&sb)), SeqVerdict::Stale, "covered by the view");
         assert_eq!(t.settle(4, Some(&sb)), SeqVerdict::Apply, "newer than the view, even though it came first");
@@ -4723,7 +4723,7 @@ mod tests {
         let view = PendingSnapshot::Scope(sa.clone());
         t.begin_snapshot(&view);
         assert_eq!(t.observe(8, Some(&sb)), SeqVerdict::Apply);
-        t.end_snapshot(&view, 8, &[sa.clone()]);
+        t.end_snapshot(&view, 8, std::slice::from_ref(&sa));
         assert_eq!(t.covered(&sb), 3);
         assert_eq!(t.covered(&sa), 8);
         // A failed snapshot covers nothing; its deferred events then apply.
