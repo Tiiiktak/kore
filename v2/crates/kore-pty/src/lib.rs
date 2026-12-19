@@ -14,6 +14,7 @@ pub mod shim;
 pub mod store;
 mod types;
 
+pub use kore_vt::{CaptureFormat, CaptureOptions};
 pub use manager::{BlockAttach, BlockEvent, CreateBlockOpts, PtyManager, ResolveBlockError};
 pub use osc7577::{ProgramResumeRecord, ProgramResumeSummary};
 pub use types::GlobalBlockEvent;

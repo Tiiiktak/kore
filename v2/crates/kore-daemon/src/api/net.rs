@@ -402,30 +402,70 @@ async fn api_call_method(
                 StatusCode::OK,
                 Json(json!({
                     "pid": std::process::id(),
+                    "instance_id": st.boot_id,
                     "host_id": st.host_id,
                     "label": st.label,
+                    "started_at": kore_proto::rfc3339_from_unix(st.started_epoch),
+                    "kore_version": kore_proto::APP_VERSION,
                     "version": kore_proto::APP_VERSION,
+                    "api_revision": kore_proto::API_REVISION,
+                    "exit_empty": false,
                     "boot_id": st.boot_id,
                     "session_count": blocks.len(),
+                    "tailscale": {
+                        "state": "disabled",
+                        "allow_tailnet_members": false,
+                    },
                 })),
             )
         }
         "server.version" => (
             StatusCode::OK,
             Json(json!({
+                "kore_version": kore_proto::APP_VERSION,
+                "platform": kore_proto::platform_string(),
+                "commit": kore_proto::BUILD_COMMIT,
+                "built_at": kore_proto::BUILD_TIME,
+                "dirty": kore_proto::BUILD_DIRTY,
+                "api_revision": kore_proto::API_REVISION,
                 "version": kore_proto::APP_VERSION,
-                "protocol": 2,
+                "protocol": kore_proto::PROTOCOL_VERSION,
                 "vt_engine": kore_pty::vt_engine_version(),
             })),
         ),
-        "server.whoami" => (
-            StatusCode::OK,
-            Json(json!({
-                "host_id": st.host_id,
-                "label": st.label,
-                "transport": if is_uds.0 { "unix" } else { "tcp" },
-            })),
-        ),
+        "server.whoami" => {
+            #[cfg(unix)]
+            let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+            #[cfg(not(unix))]
+            let (uid, gid) = (0u32, 0u32);
+            let account = std::env::var("USER")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| if uid == 0 { "root".into() } else { format!("uid {uid}") });
+            let (kind, transport, display) = if is_uds.0 {
+                ("peer", "unix", format!("uid {uid}"))
+            } else {
+                ("token", "tcp", "bearer token".to_string())
+            };
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "principal": {
+                        "kind": kind,
+                        "transport": transport,
+                        "display": display,
+                        "remote_addr": if is_uds.0 { "@" } else { "tcp" },
+                        "uid": uid,
+                        "gid": gid,
+                        "pid": std::process::id(),
+                    },
+                    "account": account,
+                    "host_id": st.host_id,
+                    "label": st.label,
+                    "transport": transport,
+                })),
+            )
+        }
         "session.list" => (
             StatusCode::OK,
             Json(json!({ "blocks": st.pty.list_blocks() })),

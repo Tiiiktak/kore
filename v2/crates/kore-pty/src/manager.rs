@@ -43,7 +43,7 @@ impl std::fmt::Display for ResolveBlockError {
         match self {
             Self::NotFound(q) => write!(f, "block target \"{q}\" not found"),
             Self::Ambiguous { query, candidates } => {
-                write!(f, "block target \"{query}\" is ambiguous; matches:")?;
+                write!(f, "block target \"{query}\" is ambiguous")?;
                 for c in candidates {
                     let label = c.name.strip_prefix("kore-").unwrap_or(&c.name);
                     let hex: String = c.id.chars().filter(|ch| ch.is_ascii_hexdigit()).collect();
@@ -490,12 +490,14 @@ impl PtyManager {
         if exact_id.len() == 1 {
             return Ok(exact_id[0].info.id.clone());
         }
-        // Name / stripped-label / session_id match (must be unique!)
+        // Name / stripped-label / session_id match (case-insensitive, must be unique!)
         let mut by_name: Vec<BlockInfo> = map
             .values()
             .filter(|b| {
                 let b_stripped = b.info.name.strip_prefix("kore-").unwrap_or(&b.info.name);
-                b.info.name == q || b_stripped == stripped || b.info.session_id == q
+                b.info.name.eq_ignore_ascii_case(q)
+                    || b_stripped.eq_ignore_ascii_case(stripped)
+                    || b.info.session_id.eq_ignore_ascii_case(q)
             })
             .map(|b| b.info.clone())
             .collect();
@@ -583,6 +585,14 @@ impl PtyManager {
         } else {
             blk.vt.plain_text_tail(lines, screen_only)
         })
+    }
+
+    pub fn capture_opts(&self, block_id: &str, opts: kore_vt::CaptureOptions) -> Result<String> {
+        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        let blk = map
+            .get(block_id)
+            .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        Ok(blk.vt.capture(opts))
     }
 
     pub fn write_input(&self, block_id: &str, data: Bytes) -> Result<()> {

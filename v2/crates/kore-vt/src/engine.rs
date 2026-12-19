@@ -13,7 +13,7 @@ use crate::callbacks::{
     on_semantic_prompt, on_title_changed, on_write_pty, trim_trailing_empty_lines, CallbackState,
     MAX_CWD_CHARS, MAX_TITLE_CHARS,
 };
-use crate::format::{format_range_lines, format_restore_ansi, format_text_tail};
+use crate::format::{format_capture, format_range_lines, format_restore_ansi, format_text_tail};
 use crate::sys::*;
 use crate::VtEngine;
 
@@ -624,6 +624,18 @@ impl VtEngine for GhosttyVtEngine {
             lines,
             screen_only,
             true,
+        )
+    }
+
+    fn capture(&self, opts: crate::CaptureOptions) -> String {
+        format_capture(
+            self.raw,
+            self.size.cols,
+            self.size.rows,
+            self.get_usize(GHOSTTY_TERMINAL_DATA_TOTAL_ROWS),
+            self.get_usize(GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS),
+            self.is_alt_screen(),
+            opts,
         )
     }
 

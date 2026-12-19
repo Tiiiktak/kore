@@ -12,87 +12,10 @@ use crate::client::KoreClient;
 use crate::exit::CliExitError;
 use crate::ws;
 
-/// Translate a tmux/REX key name (e.g. `Enter`, `C-c`, `Up`, `PgDn`) into VT bytes.
+/// Translate a Rex or tmux key name (e.g. `ctrl+c`, `shift+left`, `[KeyQ]`, `Enter`, `C-c`) into VT bytes.
+#[cfg(test)]
 pub fn send_key_to_bytes(key: &str) -> Result<Vec<u8>> {
-    if key.is_empty() {
-        return Err(CliExitError::usage("empty key name").into());
-    }
-    if key.chars().count() == 1 {
-        return Ok(key.as_bytes().to_vec());
-    }
-
-    if let Some(rest) = key
-        .strip_prefix("C-")
-        .or_else(|| key.strip_prefix("c-"))
-        .or_else(|| key.strip_prefix("Ctrl-"))
-        .or_else(|| key.strip_prefix("ctrl-"))
-    {
-        if rest.eq_ignore_ascii_case("space") || rest == "@" {
-            return Ok(vec![0x00]);
-        }
-        if rest.len() == 1 {
-            let b = rest.as_bytes()[0];
-            return match b {
-                b'a'..=b'z' => Ok(vec![b - b'a' + 1]),
-                b'A'..=b'Z' => Ok(vec![b - b'A' + 1]),
-                b'[' => Ok(vec![0x1b]),
-                b'\\' => Ok(vec![0x1c]),
-                b']' => Ok(vec![0x1d]),
-                b'^' => Ok(vec![0x1e]),
-                b'_' => Ok(vec![0x1f]),
-                _ => Err(CliExitError::usage(format!("unsupported Ctrl key '{key}'")).into()),
-            };
-        }
-        return Err(CliExitError::usage(format!("unsupported Ctrl key '{key}'")).into());
-    }
-
-    if let Some(rest) = key
-        .strip_prefix("M-")
-        .or_else(|| key.strip_prefix("m-"))
-        .or_else(|| key.strip_prefix("Alt-"))
-        .or_else(|| key.strip_prefix("alt-"))
-    {
-        if rest.chars().count() == 1 {
-            let mut out = vec![0x1b];
-            out.extend_from_slice(rest.as_bytes());
-            return Ok(out);
-        }
-        return Err(CliExitError::usage(format!("unsupported Meta/Alt key '{key}'")).into());
-    }
-
-    let lower = key.to_ascii_lowercase();
-    let seq: &[u8] = match lower.as_str() {
-        "enter" | "cr" | "return" => b"\r",
-        "tab" => b"\t",
-        "btab" | "s-tab" => b"\x1b[Z",
-        "esc" | "escape" => b"\x1b",
-        "bspace" | "backspace" | "bs" => b"\x7f",
-        "space" => b" ",
-        "up" => b"\x1b[A",
-        "down" => b"\x1b[B",
-        "right" => b"\x1b[C",
-        "left" => b"\x1b[D",
-        "home" => b"\x1b[H",
-        "end" => b"\x1b[F",
-        "pgup" | "pageup" | "ppage" => b"\x1b[5~",
-        "pgdn" | "pagedown" | "npage" => b"\x1b[6~",
-        "dc" | "del" | "delete" => b"\x1b[3~",
-        "ic" | "ins" | "insert" => b"\x1b[2~",
-        "f1" => b"\x1bOP",
-        "f2" => b"\x1bOQ",
-        "f3" => b"\x1bOR",
-        "f4" => b"\x1bOS",
-        "f5" => b"\x1b[15~",
-        "f6" => b"\x1b[17~",
-        "f7" => b"\x1b[18~",
-        "f8" => b"\x1b[19~",
-        "f9" => b"\x1b[20~",
-        "f10" => b"\x1b[21~",
-        "f11" => b"\x1b[23~",
-        "f12" => b"\x1b[24~",
-        _ => return Err(CliExitError::usage(format!("unknown key '{key}'")).into()),
-    };
-    Ok(seq.to_vec())
+    Ok(crate::send_key::parse_rex_key(key)?.vt_bytes)
 }
 
 /// Parse repeatable `-e/--env KEY=VAL` arguments into a JSON object map.
@@ -317,14 +240,16 @@ pub async fn cmd_send_key(
     client: &KoreClient,
     target: &str,
     keys: &[String],
+    action: Option<crate::send_key::KeyAction>,
     node: Option<&str>,
     json_out: bool,
 ) -> Result<()> {
-    let mut bytes = Vec::new();
-    for k in keys {
-        bytes.extend_from_slice(&send_key_to_bytes(k)?);
-    }
-    let payload = json!({ "data_b64": B64.encode(&bytes) });
+    // Validate and encode ALL keys before resolving/contacting the server (Rex parity: exit 2).
+    let (bytes, key_events) = crate::send_key::encode_keys(keys, action)?;
+    let payload = json!({
+        "data_b64": B64.encode(&bytes),
+        "key_events": key_events,
+    });
     let resp = client.send_input(target, node, payload).await?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -332,16 +257,36 @@ pub async fn cmd_send_key(
     Ok(())
 }
 
+/// Validate `--format` for `kore capture` (`text`, `html`, `vt`).
+pub fn validate_capture_format(raw: &str) -> Result<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "text" => Ok("text"),
+        "html" => Ok("html"),
+        "vt" => Ok("vt"),
+        _ => Err(CliExitError::usage(format!(
+            "invalid format {}: want text, html, or vt",
+            crate::exit::go_quote(raw)
+        ))
+        .into()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn cmd_capture(
     client: &KoreClient,
     target: &str,
-    lines: usize,
-    ansi: bool,
+    format: &str,
+    trim: bool,
+    unwrap: bool,
+    lines: Option<usize>,
     screen: bool,
     node: Option<&str>,
     json_out: bool,
 ) -> Result<()> {
-    let resp = client.capture(target, node, lines, ansi, screen).await?;
+    let norm_fmt = validate_capture_format(format)?;
+    let resp = client
+        .capture(target, node, norm_fmt, trim, unwrap, lines, screen)
+        .await?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&resp)?);
         return Ok(());
@@ -351,7 +296,8 @@ pub async fn cmd_capture(
         .or_else(|| resp["output"].as_str())
         .unwrap_or("");
     print!("{txt}");
-    if !txt.is_empty() && !txt.ends_with('\n') {
+    // Rex parity: capture output ALWAYS ends with a newline (even when empty).
+    if !txt.ends_with('\n') {
         println!();
     }
     Ok(())
@@ -372,17 +318,38 @@ pub async fn cmd_wake(
     Ok(())
 }
 
+/// Rex-parity `kore kill SESSION...`: validates and resolves EVERY target atomically
+/// before destroying any, and prints nothing on success.
 pub async fn cmd_kill(
     client: &KoreClient,
-    target: &str,
+    targets: &[String],
     node: Option<&str>,
-    json_out: bool,
 ) -> Result<()> {
-    let resp = client.kill_block(target, node).await?;
-    if json_out {
-        println!("{}", serde_json::to_string_pretty(&resp)?);
-    } else {
-        println!("killed {target}");
+    for t in targets {
+        crate::exit::validate_target(t)?;
+    }
+    // Phase 1: resolve every target before destroying any.
+    let mut resolved_ids = Vec::with_capacity(targets.len());
+    for t in targets {
+        let info = client
+            .get_block(t, node)
+            .await
+            .map_err(|e| crate::exit::rewrite_target_error(e, t, "session", false))?;
+        let id = info["block"]["id"]
+            .as_str()
+            .or_else(|| info["id"].as_str())
+            .unwrap_or(t)
+            .to_string();
+        if !resolved_ids.contains(&id) {
+            resolved_ids.push(id);
+        }
+    }
+    // Phase 2: destroy all resolved targets silently.
+    for id in &resolved_ids {
+        client
+            .kill_block(id, node)
+            .await
+            .map_err(|e| crate::exit::rewrite_target_error(e, id, "session", false))?;
     }
     Ok(())
 }
@@ -412,8 +379,19 @@ mod tests {
         assert_eq!(send_key_to_bytes("C-Z").unwrap(), vec![0x1a]);
         assert_eq!(send_key_to_bytes("C-]").unwrap(), vec![0x1d]);
         assert_eq!(send_key_to_bytes("M-x").unwrap(), b"\x1bx");
-        assert_eq!(send_key_to_bytes("A").unwrap(), b"A");
+        assert_eq!(send_key_to_bytes("A").unwrap(), b"a");
+        assert_eq!(send_key_to_bytes("shift+a").unwrap(), b"A");
+        assert_eq!(send_key_to_bytes("ctrl+c").unwrap(), vec![0x03]);
+        assert_eq!(send_key_to_bytes("shift+left").unwrap(), b"\x1b[1;2D");
+        assert_eq!(send_key_to_bytes("[KeyQ]").unwrap(), b"q");
         assert!(send_key_to_bytes("NotARealKey").is_err());
+
+        assert_eq!(validate_capture_format("text").unwrap(), "text");
+        assert_eq!(validate_capture_format("html").unwrap(), "html");
+        assert_eq!(validate_capture_format("vt").unwrap(), "vt");
+        let bad_fmt = validate_capture_format("pdf").unwrap_err();
+        assert_eq!(crate::exit::classify_error(&bad_fmt), crate::exit::EXIT_USAGE);
+        assert_eq!(bad_fmt.to_string(), r#"invalid format "pdf": want text, html, or vt"#);
     }
 
     #[test]

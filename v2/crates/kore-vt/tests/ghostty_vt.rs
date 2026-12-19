@@ -102,3 +102,56 @@ fn resize_reflow_graphemes_osc7_da1_and_restore_roundtrip() {
     assert_ne!(vt2.mode_bits() & mode_bits::BRACKETED_PASTE, 0);
     assert!(vt2.plain_text_tail(5, true).contains("TAIL"));
 }
+
+#[test]
+fn capture_formats_trim_unwrap_and_full_scrollback() {
+    use kore_vt::{CaptureFormat, CaptureOptions};
+
+    let mut vt = GhosttyVtEngine::new(PaneSize::clamped(20, 6, 160, 96), 2000);
+    // Emit 240 lines (> old 200-line cap) plus a soft-wrapped 30-char line with color
+    for i in 1..=240 {
+        vt.feed(format!("L{i:03}\r\n").as_bytes());
+    }
+    vt.feed(b"\x1b[31m0123456789abcdefghij0123456789\x1b[0m\r\n");
+
+    let full_text = vt.capture(CaptureOptions {
+        format: CaptureFormat::Text,
+        trim: true,
+        unwrap: false,
+        lines: None,
+        screen_only: false,
+    });
+    assert!(full_text.contains("L001"), "full scrollback missing L001");
+    assert!(full_text.contains("L240"), "full scrollback missing L240");
+
+    let unwrapped = vt.capture(CaptureOptions {
+        format: CaptureFormat::Text,
+        trim: true,
+        unwrap: true,
+        lines: None,
+        screen_only: false,
+    });
+    assert!(
+        unwrapped.contains("0123456789abcdefghij0123456789"),
+        "unwrap did not join soft-wrapped line:\n{unwrapped}"
+    );
+
+    let html = vt.capture(CaptureOptions {
+        format: CaptureFormat::Html,
+        trim: false,
+        unwrap: false,
+        lines: None,
+        screen_only: false,
+    });
+    assert!(html.contains('<') && html.contains("L001") && html.contains("L240"));
+
+    let vt_out = vt.capture(CaptureOptions {
+        format: CaptureFormat::Vt,
+        trim: true,
+        unwrap: false,
+        lines: None,
+        screen_only: false,
+    });
+    assert!(vt_out.contains("\x1b["), "vt capture missing escape sequences");
+    assert!(vt_out.contains("L001") && vt_out.contains("L240"));
+}

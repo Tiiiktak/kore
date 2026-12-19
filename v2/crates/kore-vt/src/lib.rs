@@ -16,6 +16,28 @@ use kore_proto::snapshot::ViewportSnapshot;
 
 pub use engine::{libghostty_version, GhosttyVtEngine};
 
+/// Output format for `kore capture --format`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CaptureFormat {
+    #[default]
+    Text,
+    Html,
+    Vt,
+}
+
+/// Options for rendering terminal screen + scrollback (`kore capture`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CaptureOptions {
+    pub format: CaptureFormat,
+    pub trim: bool,
+    pub unwrap: bool,
+    /// When `None`, capture the full scrollback + active viewport (Rex default).
+    /// When `Some(n)`, keep only the trailing `n` lines (`[Kore-only]`).
+    pub lines: Option<usize>,
+    /// Capture only the visible active viewport (`[Kore-only]`).
+    pub screen_only: bool,
+}
+
 /// Authoritative server-side VT engine contract.
 pub trait VtEngine: Send {
     /// Feed raw PTY output bytes into the emulator.
@@ -52,8 +74,17 @@ pub trait VtEngine: Send {
     /// Render plain text tail (`lines` trailing lines from scrollback + viewport) for `kore capture`.
     fn plain_text_tail(&self, lines: usize, screen_only: bool) -> String;
 
-    /// Render ANSI text tail (`lines` trailing lines) for `kore capture --ansi`.
+    /// Render ANSI text tail (`lines` trailing lines) for `kore capture --format vt`.
     fn ansi_text_tail(&self, lines: usize, screen_only: bool) -> String;
+
+    /// Render terminal scrollback/viewport using Rex-parity `CaptureOptions` (`text|html|vt`, `trim`, `unwrap`).
+    fn capture(&self, opts: CaptureOptions) -> String {
+        let lines = opts.lines.unwrap_or(usize::MAX);
+        match opts.format {
+            CaptureFormat::Vt => self.ansi_text_tail(lines, opts.screen_only),
+            CaptureFormat::Text | CaptureFormat::Html => self.plain_text_tail(lines, opts.screen_only),
+        }
+    }
 
     /// Drain any synthetic device query replies (DA1/DA2/DSR/DECRPM) generated while detached.
     fn take_pending_replies(&mut self) -> Vec<Vec<u8>>;

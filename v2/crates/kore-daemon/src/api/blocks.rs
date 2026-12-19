@@ -550,16 +550,21 @@ struct CaptureQ {
     node_ip: Option<String>,
     #[serde(default)]
     name: String,
-    #[serde(default = "default_cap_lines")]
-    lines: usize,
+    #[serde(default)]
+    lines: Option<usize>,
     #[serde(default)]
     ansi: Option<String>,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    trim: Option<String>,
+    #[serde(default)]
+    unwrap: Option<String>,
     #[serde(default)]
     screen: Option<String>,
     #[serde(default)]
     token: Option<String>,
 }
-fn default_cap_lines() -> usize { 200 }
 
 async fn api_capture_block(
     State(st): State<DaemonState>,
@@ -570,18 +575,67 @@ async fn api_capture_block(
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
     let ansi = parse_bool_q(q.ansi.as_deref());
     let screen = parse_bool_q(q.screen.as_deref());
+    let unwrap = parse_bool_q(q.unwrap.as_deref());
+    let format = match q.format.as_deref().map(str::trim) {
+        Some(f) if !f.is_empty() => match f.to_ascii_lowercase().as_str() {
+            "text" | "plain" => kore_pty::CaptureFormat::Text,
+            "html" => kore_pty::CaptureFormat::Html,
+            "vt" => kore_pty::CaptureFormat::Vt,
+            other => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "ok": false,
+                        "code": "bad_request",
+                        "error": format!("invalid format {other:?}: want text, html, or vt"),
+                    })),
+                );
+            }
+        },
+        _ if ansi => kore_pty::CaptureFormat::Vt,
+        _ => kore_pty::CaptureFormat::Text,
+    };
+    let explicit_format = q.format.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let trim = match q.trim.as_deref() {
+        Some(v) => parse_bool_q(Some(v)),
+        None => !explicit_format,
+    };
+    let effective_lines = match q.lines {
+        Some(0) => None,
+        Some(n) => Some(n.clamp(1, 100_000)),
+        None if explicit_format => None,
+        None => Some(200),
+    };
     if let Some(peer) = remote_peer_for(&st, q.node_ip.as_deref()) {
-        let qs = format!(
-            "/api/v2/blocks/capture?name={}&lines={}&ansi={}&screen={}",
-            pct_q(&q.name), q.lines, usize::from(ansi), usize::from(screen),
+        let mut qs = format!(
+            "/api/v2/blocks/capture?name={}&screen={}&trim={}&unwrap={}",
+            pct_q(&q.name),
+            usize::from(screen),
+            usize::from(trim),
+            usize::from(unwrap),
         );
+        if let Some(ref fmt) = q.format {
+            qs.push_str(&format!("&format={}", pct_q(fmt)));
+        } else if ansi {
+            qs.push_str("&ansi=1");
+        }
+        if let Some(n) = effective_lines {
+            qs.push_str(&format!("&lines={n}"));
+        }
         return st.cluster.proxy_get(&peer, &qs).await;
     }
     let bid = match resolve_block_or_err(&st, &q.name) {
         Ok(b) => b,
         Err(e) => return e,
     };
-    let text = match st.pty.capture(&bid, q.lines.clamp(1, 10_000), ansi, screen) {
+    let opts = kore_pty::CaptureOptions {
+        format,
+        trim,
+        unwrap,
+        lines: effective_lines,
+        screen_only: screen,
+    };
+    let text = match st.pty.capture_opts(&bid, opts) {
         Ok(t) => t,
         Err(e) => return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": e.to_string() }))),
     };

@@ -473,7 +473,7 @@ pub async fn wait_block(
     if blk["status"].as_str() == Some("exited") {
         let code = blk["exit_code"].as_i64().map(|c| c as i32);
         if stream_output {
-            if let Ok(cap) = client.capture(&canonical_id, node_ip, 500, false, false).await {
+            if let Ok(cap) = client.capture(&canonical_id, node_ip, "text", true, false, Some(500), false).await {
                 let txt = cap["text"].as_str().or_else(|| cap["output"].as_str()).unwrap_or("");
                 if !txt.is_empty() {
                     let mut stdout = io::stdout();
@@ -556,7 +556,7 @@ pub async fn wait_block(
                         PollBlockState::Exited(raw_code) => {
                             let res = WaitResult::from_raw(raw_code);
                             if stream_output && !saw_output {
-                                if let Ok(cap) = client.capture(&canonical_id, node_ip, 500, false, false).await {
+                                if let Ok(cap) = client.capture(&canonical_id, node_ip, "text", true, false, Some(500), false).await {
                                     let txt = cap["text"].as_str().or_else(|| cap["output"].as_str()).unwrap_or("");
                                     if !txt.is_empty() {
                                         let _ = write!(stdout, "{txt}");

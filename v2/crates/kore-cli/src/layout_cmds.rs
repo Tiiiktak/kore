@@ -19,7 +19,7 @@ pub struct SplitArgs {
     /// Anchor block ID to split (defaults to focused block)
     #[arg(long)]
     pub target: Option<String>,
-    /// Existing block ID for the new pane (spawns a fresh block if omitted)
+    /// [Kore-only] Existing block ID for the new pane (spawns a fresh block if omitted)
     #[arg(long = "new-block")]
     pub new_block: Option<String>,
     /// Working directory when spawning a new block
@@ -31,7 +31,7 @@ pub struct SplitArgs {
     /// Extra environment variable(s) (`KEY=VAL`, repeatable)
     #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
     pub env: Vec<String>,
-    /// Target cluster node IP when spawning a new block
+    /// [Kore-only] Target cluster node IP when spawning a new block
     #[arg(long)]
     pub node: Option<String>,
     /// Output JSON
@@ -74,13 +74,13 @@ pub struct SwapArgs {
 pub struct ResizeArgs {
     /// Block ID whose split border to resize (defaults to focused block)
     pub block: Option<String>,
-    /// Direction of the split axis to adjust: right, down, left, or up
+    /// [Kore-only] Direction of the split axis to adjust: right, down, left, or up
     #[arg(long)]
     pub dir: Option<String>,
-    /// Relative ratio adjustment (e.g. 0.05 or -0.05)
+    /// [Kore-only] Relative ratio adjustment (e.g. 0.05 or -0.05)
     #[arg(long, allow_hyphen_values = true)]
     pub delta: Option<f32>,
-    /// Explicit split ratio percentage between 1 and 99
+    /// [Kore-only] Explicit split ratio percentage between 1 and 99
     #[arg(long)]
     pub ratio: Option<i32>,
 }
@@ -137,7 +137,10 @@ pub async fn cmd_focus(client: &KoreClient, args: FocusArgs, json_out: bool) -> 
     if target.is_empty() {
         return Err(CliExitError::usage("focus target cannot be empty").into());
     }
-    let resp = client.layout_focus(target).await?;
+    let resp = client
+        .layout_focus(target)
+        .await
+        .map_err(|e| crate::exit::rewrite_target_error(e, target, "block or window", true))?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&resp)?);
     } else {

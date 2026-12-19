@@ -58,6 +58,17 @@ pub(crate) fn format_selection_with_extras(
     trim: bool,
     extras: GhosttyFormatterExtras,
 ) -> String {
+    format_selection_opts(terminal, selection, emit, trim, false, extras)
+}
+
+pub(crate) fn format_selection_opts(
+    terminal: GhosttyTerminal,
+    selection: Option<GhosttySelection>,
+    emit: GhosttyFormatterFormat,
+    trim: bool,
+    unwrap: bool,
+    extras: GhosttyFormatterExtras,
+) -> String {
     let mut fmt: GhosttyFormatter = ptr::null_mut();
     let rc = unsafe { ghostty_formatter_terminal_new(ptr::null(), &mut fmt, terminal) };
     if rc != GHOSTTY_SUCCESS || fmt.is_null() {
@@ -71,7 +82,6 @@ pub(crate) fn format_selection_with_extras(
     }
     let _guard = Guard(fmt);
 
-    let unwrap = false;
     unsafe {
         let _ = ghostty_formatter_set(
             fmt,
@@ -266,4 +276,74 @@ pub(crate) fn format_text_tail(
     }
     let start = out_lines.len().saturating_sub(keep);
     out_lines[start..].join("\n")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn format_capture(
+    terminal: GhosttyTerminal,
+    cols: u16,
+    rows: u16,
+    total_rows: usize,
+    scrollback_rows: usize,
+    in_alt: bool,
+    opts: crate::CaptureOptions,
+) -> String {
+    let emit = match opts.format {
+        crate::CaptureFormat::Text => GHOSTTY_FORMATTER_FORMAT_PLAIN,
+        crate::CaptureFormat::Html => GHOSTTY_FORMATTER_FORMAT_HTML,
+        crate::CaptureFormat::Vt => GHOSTTY_FORMATTER_FORMAT_VT,
+    };
+    let selection = if opts.screen_only || in_alt {
+        selection_for_rows(
+            terminal,
+            cols,
+            GHOSTTY_POINT_TAG_ACTIVE,
+            0,
+            u32::from(rows.saturating_sub(1)),
+        )
+    } else if total_rows == 0 {
+        return String::new();
+    } else if let Some(keep) = opts.lines {
+        let keep = keep.max(1);
+        let start_y = scrollback_rows.saturating_sub(keep) as u32;
+        let end_y = total_rows.saturating_sub(1) as u32;
+        selection_for_rows(terminal, cols, GHOSTTY_POINT_TAG_SCREEN, start_y, end_y)
+    } else {
+        // Full scrollback + active viewport (Rex default).
+        None
+    };
+
+    // Always trim trailing whitespace per line via GhosttyFormatter when `opts.trim` is set;
+    // for HTML emit, return the formatter HTML output verbatim without line splitting.
+    let raw = format_selection_opts(
+        terminal,
+        selection,
+        emit,
+        opts.trim,
+        opts.unwrap,
+        GHOSTTY_FORMATTER_EXTRAS_NONE,
+    );
+    if opts.format == crate::CaptureFormat::Html {
+        return raw;
+    }
+
+    let mut out_lines: Vec<String> = split_formatted_lines(&raw)
+        .into_iter()
+        .map(|line| {
+            if opts.trim {
+                trim_trailing_plain_spaces(&line)
+            } else {
+                line
+            }
+        })
+        .collect();
+    if opts.trim && !in_alt {
+        trim_trailing_empty_lines(&mut out_lines);
+    }
+    if let Some(keep) = opts.lines {
+        let keep = keep.max(1);
+        let start = out_lines.len().saturating_sub(keep);
+        return out_lines[start..].join("\n");
+    }
+    out_lines.join("\n")
 }

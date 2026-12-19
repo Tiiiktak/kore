@@ -186,10 +186,12 @@ impl KoreClient {
         if let Some(b) = body {
             rb = rb.json(b);
         }
-        let resp = rb
-            .send()
-            .await
-            .with_context(|| format!("HTTP {method} {url}"))?;
+        let resp = rb.send().await.map_err(|e| {
+            anyhow::Error::from(crate::exit::CliExitError::unreachable(format!(
+                "connecting to Kore server {}: {e}",
+                self.base_url
+            )))
+        })?;
         let status = resp.status().as_u16();
         let bytes = resp.bytes().await?.to_vec();
         Ok((status, bytes))
@@ -197,20 +199,13 @@ impl KoreClient {
 
     // ---- Cluster & Host ----
 
+    pub async fn call_method(&self, method: &str, body: Value) -> Result<Value> {
+        let path = format!("/api/v2/call/{}", pct_encode(method));
+        self.api("POST", &path, Some(&body)).await
+    }
+
     pub async fn host_info(&self) -> Result<Value> {
         self.api("GET", "/api/v2/host", None).await
-    }
-
-    pub async fn roster(&self) -> Result<Value> {
-        self.api("GET", "/api/v2/roster", None).await
-    }
-
-    pub async fn join_info(&self) -> Result<Value> {
-        self.api("GET", "/api/v2/join", None).await
-    }
-
-    pub async fn relay_hosts(&self) -> Result<Value> {
-        self.api("GET", "/api/hosts", None).await
     }
 
     // ---- Blocks ----
@@ -287,22 +282,29 @@ impl KoreClient {
         self.api("POST", "/api/v2/blocks/input", Some(&payload)).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn capture(
         &self,
         name: &str,
         node_ip: Option<&str>,
-        lines: usize,
-        ansi: bool,
+        format: &str,
+        trim: bool,
+        unwrap: bool,
+        lines: Option<usize>,
         screen: bool,
     ) -> Result<Value> {
         crate::exit::validate_target(name)?;
         let mut path = format!(
-            "/api/v2/blocks/capture?name={}&lines={}&ansi={}&screen={}",
+            "/api/v2/blocks/capture?name={}&format={}&trim={}&unwrap={}&screen={}",
             pct_encode(name),
-            lines,
-            if ansi { 1 } else { 0 },
+            pct_encode(format),
+            if trim { 1 } else { 0 },
+            if unwrap { 1 } else { 0 },
             if screen { 1 } else { 0 },
         );
+        if let Some(n) = lines {
+            path.push_str(&format!("&lines={n}"));
+        }
         if let Some(n) = self.effective_node(node_ip) {
             path.push_str("&node_ip=");
             path.push_str(&pct_encode(n));
@@ -311,6 +313,23 @@ impl KoreClient {
     }
 
     // ---- Filesystem ----
+
+    pub async fn fs_list(&self, remote_path: &str, node_ip: Option<&str>) -> Result<Value> {
+        let mut path = format!("/api/v2/fs/list?path={}&hidden=1", pct_encode(remote_path));
+        if let Some(n) = self.effective_node(node_ip) {
+            path.push_str("&node_ip=");
+            path.push_str(&pct_encode(n));
+        }
+        self.api("GET", &path, None).await
+    }
+
+    pub async fn fs_mkdir(&self, remote_path: &str, node_ip: Option<&str>) -> Result<Value> {
+        let mut body = json!({ "path": remote_path });
+        if let Some(n) = self.effective_node(node_ip) {
+            body["node_ip"] = json!(n);
+        }
+        self.api("POST", "/api/v2/fs/mkdir", Some(&body)).await
+    }
 
     pub async fn fs_readb(
         &self,

@@ -58,16 +58,97 @@ impl fmt::Display for CliExitError {
 
 impl std::error::Error for CliExitError {}
 
+/// Format a string using Go `strconv.Quote` style escapes (`\n`, `\t`, `\x1b`, etc.)
+/// matching Rex's CLI error messages.
+pub fn go_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\x07' => out.push_str("\\a"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x0b' => out.push_str("\\v"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
+            c if c.is_control() => {
+                let code = c as u32;
+                if code <= 0xffff {
+                    out.push_str(&format!("\\u{code:04x}"));
+                } else {
+                    out.push_str(&format!("\\U{code:08x}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Reject targets containing ASCII/Unicode control characters before sending
 /// any request to the server (Rex Batch-E measured: exit 2).
 pub fn validate_target(target: &str) -> anyhow::Result<()> {
     if target.chars().any(char::is_control) {
         return Err(
-            CliExitError::usage(format!("invalid target {:?}: control characters are not allowed", target))
+            CliExitError::usage(format!("target {} contains a control character", go_quote(target)))
                 .into(),
         );
     }
     Ok(())
+}
+
+/// Rewrite a server target-resolution error (`not_found` / `ambiguous`) so its
+/// resource-kind noun matches Rex's per-command wording (e.g. `session target`,
+/// `block or window target`, `block, window, or session target`).
+pub fn rewrite_target_error(
+    err: anyhow::Error,
+    query: &str,
+    kind_noun: &str,
+    not_found_suffix: bool,
+) -> anyhow::Error {
+    if let Some(he) = err.downcast_ref::<HttpStatusError>() {
+        if he.code.as_deref() == Some("not_found")
+            || (he.code.is_none() && he.status == 404)
+        {
+            let msg = if not_found_suffix {
+                format!("{kind_noun} target {} not found: no {kind_noun} matched", go_quote(query))
+            } else {
+                format!("{kind_noun} target {} not found", go_quote(query))
+            };
+            return CliExitError::not_found(msg).into();
+        }
+        if he.code.as_deref() == Some("ambiguous") {
+            let cleaned = he.message.replace("; matches:", "");
+            let rewritten = if let Some(rest) = cleaned.strip_prefix("block target ") {
+                format!("{kind_noun} target {rest}")
+            } else {
+                cleaned
+            };
+            return CliExitError::not_found(rewritten).into();
+        }
+    }
+    err
+}
+
+/// Parse a Go `time.ParseDuration` flag value and format any error in Rex/Cobra style:
+/// `invalid argument "<v>" for "--<flag>" flag: time: invalid duration "<v>"`.
+pub fn parse_duration_for_flag(flag: &str, raw: &str) -> anyhow::Result<Duration> {
+    parse_duration(raw).map_err(|_| {
+        CliExitError::usage(format!(
+            "invalid argument {} for {} flag: time: invalid duration {}",
+            go_quote(raw),
+            go_quote(flag),
+            go_quote(raw)
+        ))
+        .into()
+    })
 }
 
 /// Normalize a child process exit code for pass-through (`run --wait` / `wait`).
@@ -323,7 +404,60 @@ mod tests {
         assert_eq!(classify_error(&CliExitError::interrupted("interrupted").into()), EXIT_INTERRUPTED);
         assert_eq!(classify_error(&validate_target("bad\x07target").unwrap_err()), EXIT_USAGE);
         assert_eq!(classify_error(&validate_target("bad\ntarget").unwrap_err()), EXIT_USAGE);
+        assert_eq!(
+            validate_target("bad\nq").unwrap_err().to_string(),
+            r#"target "bad\nq" contains a control character"#
+        );
+        assert_eq!(
+            validate_target("bad\tq").unwrap_err().to_string(),
+            r#"target "bad\tq" contains a control character"#
+        );
+        assert_eq!(
+            validate_target("bad\x1bq").unwrap_err().to_string(),
+            r#"target "bad\x1bq" contains a control character"#
+        );
         assert!(validate_target("block:abcd1234").is_ok());
+
+        // Rex/Cobra duration flag error wording
+        assert_eq!(
+            parse_duration_for_flag("--timeout", "abc").unwrap_err().to_string(),
+            r#"invalid argument "abc" for "--timeout" flag: time: invalid duration "abc""#
+        );
+        assert_eq!(
+            parse_duration_for_flag("--for", "abc").unwrap_err().to_string(),
+            r#"invalid argument "abc" for "--for" flag: time: invalid duration "abc""#
+        );
+
+        // Rex per-command target error wording
+        let nf: anyhow::Error = HttpStatusError::with_code(
+            404,
+            "POST",
+            "/api/v2/layout/focus",
+            r#"block target "zz" not found"#,
+            Some("not_found".into()),
+        )
+        .into();
+        let rw_focus = rewrite_target_error(nf, "zz", "block or window", true);
+        assert_eq!(classify_error(&rw_focus), EXIT_NOT_FOUND);
+        assert_eq!(
+            rw_focus.to_string(),
+            r#"block or window target "zz" not found: no block or window matched"#
+        );
+
+        let amb: anyhow::Error = HttpStatusError::with_code(
+            409,
+            "POST",
+            "/api/v2/blocks/kill",
+            "block target \"dup\" is ambiguous; matches:\n  dup  …a1b2c3",
+            Some("ambiguous".into()),
+        )
+        .into();
+        let rw_amb = rewrite_target_error(amb, "dup", "session", false);
+        assert_eq!(classify_error(&rw_amb), EXIT_NOT_FOUND);
+        assert_eq!(
+            rw_amb.to_string(),
+            "session target \"dup\" is ambiguous\n  dup  …a1b2c3"
+        );
         // Plain untyped errors with "not found" text must NOT trigger substring heuristics.
         let untyped = anyhow::anyhow!("arbitrary message mentioning not found");
         assert_eq!(classify_error(&untyped), EXIT_RUNTIME);
