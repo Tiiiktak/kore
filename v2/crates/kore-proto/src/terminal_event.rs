@@ -345,20 +345,25 @@ pub fn decode_term_event_payload(raw: &[u8]) -> Result<TermEventPayload, serde_j
     }
 
     let probe: TypeProbe = serde_json::from_slice(raw)?;
-    let is_known_metadata = matches!(
-        probe.event_type.as_deref(),
-        Some("program_status" | "semantic_prompt" | "notification" | "progress")
+    let event_type = probe.event_type.as_deref();
+    let is_lifecycle = matches!(
+        event_type,
+        Some(
+            "child_exited"
+                | "session_dormant"
+                | "session_woken"
+                | "seq_gap"
+                | "title"
+                | "resize"
+                | "theme"
+        )
     );
-    if is_known_metadata || probe.event_type.is_some() {
-        let mut value: serde_json::Value = serde_json::from_slice(raw)?;
-        if let Some(object) = value.as_object_mut() {
-            // Older producers only sent `at`; it is the same stream position.
-            if !object.contains_key("seq") {
-                if let Some(at) = object.get("at").cloned() {
-                    object.insert("seq".into(), at);
-                }
-            }
-        }
+    if is_lifecycle {
+        let value: serde_json::Value = serde_json::from_slice(raw)?;
+        return Ok(TermEventPayload::Other(value));
+    }
+    if event_type.is_some() {
+        let value: serde_json::Value = serde_json::from_slice(raw)?;
         return match serde_json::from_value::<TermEventPayloadRepr>(value.clone()) {
             Ok(payload) => Ok(payload.into()),
             Err(_) => Ok(TermEventPayload::Other(value)),
@@ -395,23 +400,47 @@ mod tests {
                     app: "cargo".into(),
                     title: "tests".into(),
                     message: "running".into(),
-                    updated_at: 7,
+                    updated_at: 1797612000,
                     seq: 11,
                 },
             }),
             block_id: "block-1".into(),
-            at: 9,
-            seq: 9,
+            at: 1797612000,
+            seq: 11,
         };
         let value = serde_json::to_value(&payload).unwrap();
         assert_eq!(value["type"], "program_status");
         assert_eq!(value["block_id"], "block-1");
         assert_eq!(value["record"]["progress"], 42);
-        assert_eq!(value["at"], 9);
+        assert_eq!(value["at"], 1797612000);
+        assert_eq!(value["seq"], 11);
         assert_eq!(value["record"]["seq"], 11);
 
         let decoded = decode_term_event_payload(&serde_json::to_vec(&value).unwrap()).unwrap();
         assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn lifecycle_events_decode_as_other_and_do_not_copy_at_into_seq() {
+        let gap = decode_term_event_payload(
+            br#"{"type":"seq_gap","seq":42,"reason":"since_seq_unavailable"}"#,
+        )
+        .unwrap();
+        assert!(matches!(gap, TermEventPayload::Other(ref v) if v["type"] == "seq_gap"));
+
+        let exited = decode_term_event_payload(br#"{"type":"child_exited","exit_code":0}"#).unwrap();
+        assert!(matches!(exited, TermEventPayload::Other(ref v) if v["type"] == "child_exited"));
+
+        // An unknown future metadata type still decodes as UnknownMetadata, and
+        // `at` (Unix seconds) is kept separate from `seq` (byte watermark).
+        let future = decode_term_event_payload(
+            br#"{"type":"future_meta","block_id":"block-1","at":1797612000}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            future,
+            TermEventPayload::UnknownMetadata { at: 1797612000, seq: 0, .. }
+        ));
     }
 
     #[test]

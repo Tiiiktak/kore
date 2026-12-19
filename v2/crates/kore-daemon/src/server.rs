@@ -62,10 +62,17 @@ pub struct IsLocalUds(pub bool);
 fn reconcile_layout_tree_for_blocks(
     blocks: &[kore_proto::model::BlockInfo],
     layout_tree: &Arc<Mutex<LayoutTree>>,
+    preserve_unknown_remote: bool,
+    known_remote_live: Option<&HashSet<String>>,
 ) -> Option<LayoutTree> {
     let live_ids: HashSet<String> = blocks
         .iter()
         .filter(|b| !b.ephemeral && b.status != BlockStatus::Exited)
+        .map(|b| b.id.clone())
+        .collect();
+    let local_dead_ids: HashSet<String> = blocks
+        .iter()
+        .filter(|b| b.ephemeral || b.status == BlockStatus::Exited)
         .map(|b| b.id.clone())
         .collect();
     let mut ordered_ids: Vec<String> = live_ids.iter().cloned().collect();
@@ -88,7 +95,16 @@ fn reconcile_layout_tree_for_blocks(
         }
         let mut changed = false;
         for id in tree.leaf_ids() {
-            if !live_ids.contains(&id) {
+            let should_remove = if local_dead_ids.contains(&id) {
+                true
+            } else if live_ids.contains(&id) {
+                false
+            } else if let Some(remote_live) = known_remote_live {
+                !remote_live.contains(&id)
+            } else {
+                !preserve_unknown_remote
+            };
+            if should_remove {
                 changed |= tree.remove_leaf(&id);
             }
         }
@@ -111,13 +127,39 @@ fn reconcile_layout_tree_for_blocks(
     snap
 }
 
-fn reconcile_layout_tree(pty: &Arc<PtyManager>, layout_tree: &Arc<Mutex<LayoutTree>>) -> Option<LayoutTree> {
+fn reconcile_layout_tree(
+    pty: &Arc<PtyManager>,
+    layout_tree: &Arc<Mutex<LayoutTree>>,
+    preserve_unknown_remote: bool,
+) -> Option<LayoutTree> {
     let blocks = pty.list_blocks();
-    reconcile_layout_tree_for_blocks(&blocks, layout_tree)
+    reconcile_layout_tree_for_blocks(&blocks, layout_tree, preserve_unknown_remote, None)
 }
 
 pub(crate) fn sync_layout_from_blocks(st: &DaemonState, blocks: &[kore_proto::model::BlockInfo]) {
-    let Some(tree) = reconcile_layout_tree_for_blocks(blocks, &st.layout_tree) else {
+    let has_peers = !st.cluster.list_peers().is_empty();
+    let Some(tree) = reconcile_layout_tree_for_blocks(blocks, &st.layout_tree, has_peers, None)
+    else {
+        return;
+    };
+    st.persist_layout_tree(&tree);
+    let _ = st.broadcast_tx.send(BroadcastEvent::LayoutTree(serde_json::json!({
+        "t": "layout_tree",
+        "tree": tree,
+    })));
+}
+
+pub(crate) fn sync_layout_from_cluster(
+    st: &DaemonState,
+    local_blocks: &[kore_proto::model::BlockInfo],
+    remote_live_ids: &HashSet<String>,
+) {
+    let Some(tree) = reconcile_layout_tree_for_blocks(
+        local_blocks,
+        &st.layout_tree,
+        false,
+        Some(remote_live_ids),
+    ) else {
         return;
     };
     st.persist_layout_tree(&tree);
@@ -218,7 +260,8 @@ impl DaemonState {
             recent_starts: Arc::new(Mutex::new(HashMap::new())),
             input_dedup: Arc::new(Mutex::new(InputDedupCache::new())),
         };
-        if let Some(tree) = reconcile_layout_tree(&state.pty, &state.layout_tree) {
+        let has_peers = !state.cluster.list_peers().is_empty();
+        if let Some(tree) = reconcile_layout_tree(&state.pty, &state.layout_tree, has_peers) {
             state.persist_layout_tree(&tree);
         }
         state
@@ -269,7 +312,8 @@ impl DaemonState {
     /// This is used after startup recovery and periodic roster refresh so a missed
     /// lifecycle event cannot leave a running terminal invisible to clients.
     pub fn reconcile_layout_blocks(&self) {
-        if let Some(tree) = reconcile_layout_tree(&self.pty, &self.layout_tree) {
+        let has_peers = !self.cluster.list_peers().is_empty();
+        if let Some(tree) = reconcile_layout_tree(&self.pty, &self.layout_tree, has_peers) {
             self.broadcast_layout_tree(&tree);
         }
     }
@@ -614,7 +658,7 @@ mod tests {
             block("b-late", 20, false, BlockStatus::Running),
             block("b-early", 10, false, BlockStatus::Running),
         ];
-        let reconciled = reconcile_layout_tree_for_blocks(&blocks, &tree).unwrap();
+        let reconciled = reconcile_layout_tree_for_blocks(&blocks, &tree, false, None).unwrap();
         assert_eq!(reconciled.leaf_ids(), vec!["b-early".to_string(), "b-late".to_string()]);
         assert!(reconciled.revision > 0);
         assert_eq!(reconciled.focused_block.as_deref(), Some("b-early"));
@@ -632,7 +676,7 @@ mod tests {
             block("a", 1, false, BlockStatus::Running),
             block("b", 2, false, BlockStatus::Running),
         ];
-        let reconciled = reconcile_layout_tree_for_blocks(&blocks, &tree).unwrap();
+        let reconciled = reconcile_layout_tree_for_blocks(&blocks, &tree, false, None).unwrap();
         assert_eq!(reconciled.leaf_ids(), vec!["a".to_string(), "b".to_string()]);
         match reconciled.root.as_ref().unwrap() {
             crate::layout_tree::SplitNode::Split { .. } => {}
@@ -650,7 +694,40 @@ mod tests {
             block("temp", 2, true, BlockStatus::Running),
             block("done", 3, false, BlockStatus::Exited),
         ];
-        let reconciled = reconcile_layout_tree_for_blocks(&blocks, &tree).unwrap();
+        let reconciled = reconcile_layout_tree_for_blocks(&blocks, &tree, false, None).unwrap();
         assert_eq!(reconciled.leaf_ids(), vec!["live".to_string()]);
+    }
+
+    #[test]
+    fn reconcile_preserves_remote_panes_on_hub_and_prunes_only_with_full_cluster_view() {
+        let tree = Arc::new(Mutex::new(LayoutTree::new()));
+        {
+            let mut t = tree.lock().unwrap();
+            t.split(None, "right", 0.5, "local-1").unwrap();
+            t.split(Some("local-1"), "right", 0.5, "remote-1").unwrap();
+            t.split(Some("remote-1"), "down", 0.5, "local-dead").unwrap();
+        }
+        let local_blocks = vec![
+            block("local-1", 1, false, BlockStatus::Running),
+            block("local-dead", 2, false, BlockStatus::Exited),
+        ];
+        // Local-only refresh on a multi-host hub must remove dead local panes
+        // without wiping remote peer panes.
+        let after_local =
+            reconcile_layout_tree_for_blocks(&local_blocks, &tree, true, None).unwrap();
+        assert_eq!(
+            after_local.leaf_ids(),
+            vec!["local-1".to_string(), "remote-1".to_string()]
+        );
+
+        // Full cluster view keeps live remote panes and prunes dead remote ones.
+        let remote_live: HashSet<String> = ["remote-1".to_string()].into_iter().collect();
+        assert!(reconcile_layout_tree_for_blocks(&local_blocks, &tree, false, Some(&remote_live)).is_none());
+
+        let empty_remote: HashSet<String> = HashSet::new();
+        let after_remote_gone =
+            reconcile_layout_tree_for_blocks(&local_blocks, &tree, false, Some(&empty_remote))
+                .unwrap();
+        assert_eq!(after_remote_gone.leaf_ids(), vec!["local-1".to_string()]);
     }
 }

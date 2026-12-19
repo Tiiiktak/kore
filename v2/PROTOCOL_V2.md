@@ -36,7 +36,7 @@ Single WS endpoint `/ws` serving Web UI, CLI, and future native iOS/macOS client
 ### 2.1.1 `TERM_INPUT` (`0x03` & `"term_input"`) Deduplication & ACK Contract
 - **Scope**: Daemon maintains an in-memory bounded cache keyed by **`(client_id, block_id)`** (sliding window of the last **512** `client_seq` values per key, up to **4,096** keys, **5-minute** idle TTL; purged immediately when the block is killed).
 - **Client Identity (`hello`)**: Each new WS connection starts with an ephemeral random `ws_<12hex>` ID. To enable **cross-reconnect deduplication**, clients generate one stable `client_id` per running client process/tab and send `{"t":"hello","client_id":"<id>","client_kind":"macos|ios|web|cli"}` immediately after WS open (before `sub` / `TERM_INPUT`). `RemoteBridge` forwards `hello.client_id` to peer nodes so remote-bridged inputs deduplicate identically.
-- **Identity binding is once per connection**: The first valid `hello` binds both the session `client_id` and the input-dedup identity (`dedup_client_id`, echoed in the server `hello`). Later `hello` frames on the same connection are identity probes and cannot re-key input dedup or resize-lease ownership. A client that needs a new identity must open a new WS connection (and must mint a fresh `client_id` after a client process restart). If an existing connection legitimately changes identity via its first `hello`, the daemon disowns leases tied to the previous identity and tears down old subscriptions before rebinding.
+- **Identity binding is once per connection**: The first valid `hello` supplying a `client_id`/`reconnect_token` (or the first stateful subscription/input/resize on the connection) binds both the session `client_id` and the input-dedup identity (`dedup_client_id`, echoed in the server `hello`). A bare `{"t":"hello"}` probe without `client_id` before any subscription/input echoes the current identity without consuming the one-time bind. Later `hello` frames after binding are identity probes and cannot re-key input dedup or resize-lease ownership. A client that needs a new identity must open a new WS connection (and must mint a fresh `client_id` after a client process restart). If an existing connection legitimately changes identity via its first `hello`, the daemon disowns leases tied to the previous identity and tears down old subscriptions before rebinding.
 - **Unsequenced Writes (`client_seq == 0`)**: Always written to PTY and never recorded in the dedup cache; ACKed with `ok: true, deduped: false`.
 - **Duplicate `client_seq > 0`**: If `(client_id, block_id)` already recorded `client_seq`, the daemon **skips writing to PTY** (zero duplicate execution) and immediately replies on **Tier 0** with `{"t":"term_input_ack","id":"...","sub_id":<u16>,"client_seq":<u64>,"ok":true,"deduped":true}` so the client can drain its retry buffer.
 - **Failed PTY Write**: Only **successful** `pty.write_input(...)` calls record `client_seq` in the dedup cache. On error, daemon replies `{"t":"term_input_ack",...,"ok":false,"deduped":false,"error":"..."}` and leaves `client_seq` unrecorded so client retries can succeed once the block recovers/wakes.
@@ -44,7 +44,7 @@ Single WS endpoint `/ws` serving Web UI, CLI, and future native iOS/macOS client
   - **Client restart / new tab**: Client mints a fresh `client_id` and resets `client_seq` to `1` — isolated from previous client instances.
   - **Daemon restart**: Dedup cache is in-memory and resets on daemon boot. Server `hello` includes a per-boot `boot_id` (`boot_<12hex>`). If a reconnecting client observes a changed `boot_id`, it knows the daemon rebooted and should not blindly replay stale pre-reboot inputs.
 - **Reconnect Replay Safety**: A reconnecting client must wait for the server `hello` and verify `boot_id` before replaying any unacked input. If `boot_id` changed (or is missing where the client previously observed one), the client must discard its pre-reboot input queue rather than replaying it. The first `hello` on a fresh connection binds the stable `client_id`; only `client_seq` values issued after that bind may enter the retry queue.
-- **Resume Gap**: If `since_seq` is evicted from the 4 MiB ring or is ahead of the daemon's current `head_seq` (for example after a shim/daemon restart), the daemon sends `TERM_EVENT` `{"type":"seq_gap","seq":<new_head>,"reason":"since_seq_unavailable"}` around a full `TERM_VIEWPORT` snapshot. The client must discard its previous terminal state and replace it with the snapshot before applying further `TERM_DATA`.
+- **Resume Gap**: If `since_seq` is evicted from the 4 MiB ring or is ahead of the daemon's current `head_seq` (for example after a shim/daemon restart), the daemon sends a single `TERM_EVENT` `{"type":"seq_gap","seq":<new_head>,"reason":"since_seq_unavailable"}` immediately before a full `TERM_VIEWPORT` snapshot on the same outbox tier (strict FIFO within tier). The client must discard its previous terminal state upon receiving `seq_gap` and replace it with the immediately following `TERM_VIEWPORT` snapshot before applying further `TERM_DATA`.
 
 ### 2.2 Mode Bits (`ViewportSnapshot.mode_bits` — u32 bitmask)
 - `1 << 0` (`0x01`): `ALT_SCREEN`
@@ -63,9 +63,10 @@ Single WS endpoint `/ws` serving Web UI, CLI, and future native iOS/macOS client
 
 Terminal metadata is produced by `libghostty-vt` while feeding PTY output and
 forwarded after the corresponding `TERM_DATA` frame. The binary frame header
-`seq` is the PTY byte watermark at which the event was observed. Every metadata
-payload also contains `block_id` and `at` (the same observation timestamp in
-Unix seconds as the enclosing event record's creation time).
+`seq` (and JSON `seq`) is the PTY byte watermark at which the event was
+observed. Every metadata payload also contains `block_id` and `at` (the
+observation timestamp in Unix seconds, matching `record.updated_at` for
+`program_status`).
 
 `program_status` (OSC 7501):
 ```json

@@ -1,5 +1,6 @@
 //! Roster JSON builders: local block -> session projection and concurrent multi-host peer fan-out.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
@@ -184,6 +185,7 @@ pub async fn build_cluster_roster_json(st: &DaemonState) -> Value {
     }
 
     let mut unreachable = Vec::new();
+    let mut remote_live_ids: HashSet<String> = HashSet::new();
     for h in handles {
         let Ok((peer, opt_val)) = h.await else { continue };
         let Some(pv) = opt_val else {
@@ -202,6 +204,15 @@ pub async fn build_cluster_roster_json(st: &DaemonState) -> Value {
             }
         }
         if let Some(p_sess) = pv["sessions"].as_array() {
+            for s in p_sess {
+                let dead = s["state"].as_str() == Some("dead");
+                let eph = s["ephemeral"].as_bool().unwrap_or(false);
+                if !dead && !eph {
+                    if let Some(eid) = s["entity_id"].as_str() {
+                        remote_live_ids.insert(eid.to_string());
+                    }
+                }
+            }
             if let Some(dst_sess) = base["sessions"].as_array_mut() {
                 dst_sess.extend(p_sess.iter().cloned());
             }
@@ -220,6 +231,11 @@ pub async fn build_cluster_roster_json(st: &DaemonState) -> Value {
                     .or_insert_with(|| json!({ "name": peer.label, "icon": "" }));
             }
         }
+    }
+
+    if unreachable.is_empty() {
+        let local_blocks = st.pty.list_blocks();
+        crate::server::sync_layout_from_cluster(st, &local_blocks, &remote_live_ids);
     }
 
     let count = base["sessions"].as_array().map(|a| a.len()).unwrap_or(0);

@@ -224,6 +224,30 @@ impl ClusterRegistry {
         }
     }
 
+    /// Forward a DELETE request transparently to a remote peer node.
+    pub async fn proxy_delete(&self, peer: &PeerEntry, path_and_query: &str) -> (StatusCode, Json<Value>) {
+        let url = format!("{}{}", peer.base_url, path_and_query);
+        let mut rb = self.http.delete(&url);
+        if !peer.token.is_empty() {
+            rb = rb.bearer_auth(&peer.token);
+        }
+        match rb.send().await {
+            Ok(resp) => {
+                let code = StatusCode::from_u16(resp.status().as_u16())
+                    .unwrap_or(StatusCode::BAD_GATEWAY);
+                let val = resp
+                    .json::<Value>()
+                    .await
+                    .unwrap_or_else(|e| json!({ "ok": false, "error": format!("peer decode error: {e}") }));
+                (code, Json(val))
+            }
+            Err(e) => (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "ok": false, "error": format!("peer {} unreachable: {e}", peer.node_ip) })),
+            ),
+        }
+    }
+
     /// Forward raw binary upload body transparently to a remote peer node.
     pub async fn proxy_raw_post(
         &self,

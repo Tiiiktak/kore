@@ -133,23 +133,12 @@ pub(crate) fn emit_attach_payload(
             outbox.send_binary(tier, pack_frame(FTYPE_TERM_EVENT, sub_id, vp.seq, &ev));
         }
         if let Ok(snap_bytes) = vp.to_bytes(true) {
+            // `PriorityOutbox` is strict FIFO within the same `tier`, so the
+            // single `seq_gap` emitted above always precedes `TERM_VIEWPORT`.
             outbox.send_binary(
                 tier,
                 pack_frame(FTYPE_TERM_VIEWPORT, sub_id, vp.seq, &snap_bytes),
             );
-            if attach.had_gap {
-                // The outbox is priority-based and not a strict FIFO across tiers,
-                // so repeat the marker after the authoritative viewport snapshot.
-                // Clients that discard state on `seq_gap` still observe the reset
-                // once the replacement snapshot has arrived.
-                let ev = serde_json::to_vec(&json!({
-                    "type": "seq_gap",
-                    "seq": vp.seq,
-                    "reason": "since_seq_unavailable",
-                }))
-                .unwrap_or_default();
-                outbox.send_binary(tier, pack_frame(FTYPE_TERM_EVENT, sub_id, vp.seq, &ev));
-            }
         }
         if want_scrollback && vp.scrollback_lines > 0 {
             if let Ok((start, total, lines)) = st.pty.scrollback_slice(block_id, None, 200) {
@@ -204,10 +193,18 @@ pub(crate) fn spawn_local_pump(
                         continue;
                     }
                     let tier = tier_for_sub(&focused, sub_id);
+                    let at = match &event {
+                        kore_proto::terminal_event::TerminalMetadataEvent::ProgramStatus(st)
+                            if st.record.updated_at > 0 =>
+                        {
+                            st.record.updated_at
+                        }
+                        _ => crate::share_store::unix_now(),
+                    };
                     let payload = match serde_json::to_vec(&TermEventPayload::Metadata {
                         event,
                         block_id: block_id.clone(),
-                        at: seq,
+                        at,
                         seq,
                     }) {
                         Ok(payload) => payload,

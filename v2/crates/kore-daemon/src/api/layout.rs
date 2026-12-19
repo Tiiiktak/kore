@@ -88,8 +88,8 @@ async fn api_layout_split(
         }
     }
 
-    let (new_bid, created_block, created_now) = if let Some(nb) = explicit_new {
-        (nb, None, false)
+    let (new_bid, created_block, created_now, created_remote_peer) = if let Some(nb) = explicit_new {
+        (nb, None, false, None)
     } else if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
         let mut req = json!({ "provider": "shell" });
         if let Some(c) = body["cwd"].as_str().filter(|s| !s.trim().is_empty()) {
@@ -112,8 +112,7 @@ async fn api_layout_split(
                 Json(json!({ "ok": false, "error": "remote peer returned no block id" })),
             );
         };
-        st.notify_roster();
-        (bid, Some(resp["block"].clone()), true)
+        (bid, Some(resp["block"].clone()), true, Some(peer))
     } else {
         let name = full_session_name(body["name"].as_str().unwrap_or(""));
         let cwd = body["cwd"].as_str().filter(|s| !s.trim().is_empty()).map(String::from);
@@ -135,8 +134,7 @@ async fn api_layout_split(
                 let _ = st.broadcast_tx.send(BroadcastEvent::BlockLifecycle(json!({
                     "t": "block_created", "node_ip": st.self_ip, "block": blk_json,
                 })));
-                st.notify_roster();
-                (blk.id, Some(blk_json), true)
+                (blk.id, Some(blk_json), true, None)
             }
             Err(e) => {
                 return (
@@ -149,42 +147,51 @@ async fn api_layout_split(
 
     // Serialize the tree mutation with block creation. Split owns leaf insertion
     // so a newly created block becomes the focused split leaf instead of being
-    // pre-appended as an unfocused root leaf.
-    let tree_snap = {
+    // pre-appended as an unfocused root leaf. Release the mutex guard before any
+    // error cleanup to avoid re-entrant locking via `layout_remove_leaf`.
+    let tree_result = {
         let mut tree = st.layout_tree.lock().unwrap_or_else(|e| e.into_inner());
         let split_result = if tree.contains(&new_bid) {
             // A concurrently reconciled leaf can already contain the id. The
             // split call below would reject it, so surface the duplicate.
             Err(format!("block already in layout tree: {new_bid}"))
-        } else {
-            let result = if tree.root.is_none() {
-                if let Some(ref a) = anchor {
-                    if a == &new_bid {
-                        tree.ensure_leaf(&new_bid);
-                        Ok(())
-                    } else {
-                        tree.split(Some(a), dir, ratio, &new_bid).map_err(|e| e.to_string())
-                    }
-                } else {
-                    // First block in an empty window becomes the root leaf.
+        } else if tree.root.is_none() {
+            if let Some(ref a) = anchor {
+                if a == &new_bid {
                     tree.ensure_leaf(&new_bid);
                     Ok(())
+                } else {
+                    tree.split(Some(a), dir, ratio, &new_bid).map_err(|e| e.to_string())
                 }
             } else {
-                tree.split(anchor.as_deref(), dir, ratio, &new_bid).map_err(|e| e.to_string())
-            };
-            result
+                // First block in an empty window becomes the root leaf.
+                tree.ensure_leaf(&new_bid);
+                Ok(())
+            }
+        } else {
+            tree.split(anchor.as_deref(), dir, ratio, &new_bid).map_err(|e| e.to_string())
         };
-        if let Err(e) = split_result {
+        split_result.map(|()| tree.clone())
+    };
+
+    let tree_snap = match tree_result {
+        Ok(snap) => snap,
+        Err(e) => {
             if created_now {
-                let _ = st.pty.kill_block(&new_bid);
+                if let Some(peer) = created_remote_peer {
+                    let _ = st.cluster.proxy_delete(&peer, &format!("/api/v2/blocks/{new_bid}")).await;
+                } else {
+                    let _ = st.pty.kill_block(&new_bid);
+                }
                 st.layout_remove_leaf(&new_bid);
             }
-            return bad_req(e.to_string());
+            return bad_req(e);
         }
-        tree.clone()
     };
     st.broadcast_layout_tree(&tree_snap);
+    if created_now {
+        st.notify_roster();
+    }
 
     let mut out = json!({ "ok": true, "block_id": new_bid, "tree": tree_snap });
     if let Some(blk) = created_block {

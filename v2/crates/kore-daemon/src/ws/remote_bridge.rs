@@ -6,8 +6,8 @@
 
 use std::sync::atomic::AtomicU16;
 use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::Result;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -19,6 +19,7 @@ use crate::ws::outbox::{OutboxTier, PriorityOutbox};
 use crate::ws::{tier_for_ftype, HEADER_LEN, WIRE_VERSION};
 
 const REMOTE_SUB_ID: u16 = 1;
+const BRIDGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct RemoteBridge {
     peer_tx: Option<mpsc::Sender<TungMsg>>,
@@ -27,8 +28,11 @@ pub struct RemoteBridge {
 }
 
 impl RemoteBridge {
+    /// Spawn a background remote bridge without blocking the caller's multiplexed
+    /// WebSocket receive loop. Connection and initial handshake are bounded by
+    /// `BRIDGE_CONNECT_TIMEOUT` and cancellable immediately via `shutdown()`.
     #[allow(clippy::too_many_arguments)]
-    pub async fn spawn(
+    pub fn spawn(
         ws_url: String,
         client_id: String,
         local_id: String,
@@ -39,20 +43,31 @@ impl RemoteBridge {
         want_scrollback: bool,
         focused: Arc<AtomicU16>,
         outbox: PriorityOutbox,
-    ) -> Result<Self> {
-        connect_remote_bridge(
+    ) -> Self {
+        let (peer_tx, peer_rx) = mpsc::channel::<TungMsg>(256);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let profile = BridgeProfile {
+            local_id: local_id.clone(),
+            local_sub_id,
+            focused,
+            outbox,
+        };
+        let task = tokio::spawn(run_remote_bridge(
             ws_url,
             client_id,
-            local_id,
-            local_sub_id,
             node_ip,
             name,
             since_seq,
             want_scrollback,
-            focused,
-            outbox,
-        )
-        .await
+            peer_rx,
+            shutdown_rx,
+            profile,
+        ));
+        Self {
+            peer_tx: Some(peer_tx),
+            task,
+            shutdown_tx: Some(shutdown_tx),
+        }
     }
 
     /// Forward a binary client frame (`TERM_INPUT`, `TERM_RESIZE`, `TERM_SCROLLBACK_REQ`)
@@ -90,7 +105,7 @@ impl RemoteBridge {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
-        if tokio::time::timeout(std::time::Duration::from_millis(500), &mut self.task)
+        if tokio::time::timeout(Duration::from_millis(500), &mut self.task)
             .await
             .is_err()
         {
@@ -107,69 +122,76 @@ struct BridgeProfile {
     outbox: PriorityOutbox,
 }
 
-/// Connect to a peer daemon and run one remapped subscription bridge.
-///
-/// The returned future resolves once the peer has accepted the WebSocket and
-/// accepted the initial `sub` request. The bridge then keeps running in the
-/// background until `shutdown` or the peer disconnects.
-pub(crate) async fn connect_remote_bridge(
+#[allow(clippy::too_many_arguments)]
+async fn run_remote_bridge(
     ws_url: String,
     client_id: String,
-    local_id: String,
-    local_sub_id: u16,
     node_ip: String,
     name: String,
     since_seq: u64,
     want_scrollback: bool,
-    focused: Arc<AtomicU16>,
-    outbox: PriorityOutbox,
-) -> Result<RemoteBridge> {
-    let (ws, _) = tokio_tungstenite::connect_async(&ws_url)
-        .await
-        .map_err(|e| anyhow::anyhow!("remote host {node_ip} unreachable: {e}"))?;
-    let (mut sink, stream) = ws.split();
-
-    if !client_id.is_empty() {
-        let hello_cmd = json!({
-            "t": "hello",
-            "client_id": client_id,
-            "client_kind": "bridge",
-        });
-        sink.send(TungMsg::Text(hello_cmd.to_string()))
+    peer_rx: mpsc::Receiver<TungMsg>,
+    mut shutdown_rx: oneshot::Receiver<()>,
+    profile: BridgeProfile,
+) {
+    let connect_fut = tokio::time::timeout(BRIDGE_CONNECT_TIMEOUT, async {
+        let (ws, _) = tokio_tungstenite::connect_async(&ws_url)
             .await
-            .map_err(|e| anyhow::anyhow!("remote host {node_ip} hello failed: {e}"))?;
-    }
+            .map_err(|e| format!("remote host {node_ip} unreachable: {e}"))?;
+        let (mut sink, stream) = ws.split();
 
-    let sub_cmd = json!({
-        "t": "sub",
-        "id": local_id,
-        "sub_id": REMOTE_SUB_ID,
-        "node_ip": node_ip,
-        "name": name,
-        "since_seq": since_seq,
-        "want_scrollback": want_scrollback,
+        if !client_id.is_empty() {
+            let hello_cmd = json!({
+                "t": "hello",
+                "client_id": client_id,
+                "client_kind": "bridge",
+            });
+            sink.send(TungMsg::Text(hello_cmd.to_string()))
+                .await
+                .map_err(|e| format!("remote host {node_ip} hello failed: {e}"))?;
+        }
+
+        let sub_cmd = json!({
+            "t": "sub",
+            "id": profile.local_id,
+            "sub_id": REMOTE_SUB_ID,
+            "node_ip": node_ip,
+            "name": name,
+            "since_seq": since_seq,
+            "want_scrollback": want_scrollback,
+        });
+        sink.send(TungMsg::Text(sub_cmd.to_string()))
+            .await
+            .map_err(|e| format!("remote host {node_ip} subscribe failed: {e}"))?;
+        Ok::<_, String>((sink, stream))
     });
-    sink.send(TungMsg::Text(sub_cmd.to_string()))
-        .await
-        .map_err(|e| anyhow::anyhow!("remote host {node_ip} subscribe failed: {e}"))?;
 
-    let (peer_tx, peer_rx) = mpsc::channel::<TungMsg>(256);
-    let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let profile = BridgeProfile {
-        local_id,
-        local_sub_id,
-        focused,
-        outbox,
+    let (sink, stream) = tokio::select! {
+        _ = &mut shutdown_rx => return,
+        res = connect_fut => match res {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => {
+                profile.outbox.send_json(
+                    OutboxTier::Critical,
+                    &json!({ "t": "err", "id": profile.local_id, "error": err }),
+                );
+                return;
+            }
+            Err(_) => {
+                profile.outbox.send_json(
+                    OutboxTier::Critical,
+                    &json!({
+                        "t": "err",
+                        "id": profile.local_id,
+                        "error": format!("remote host {node_ip} connect timed out"),
+                    }),
+                );
+                return;
+            }
+        }
     };
-    let task = tokio::spawn(remote_bridge_loop(
-        sink,
-        stream,
-        peer_rx,
-        shutdown_rx,
-        profile,
-    ));
 
-    Ok(RemoteBridge { peer_tx: Some(peer_tx), task, shutdown_tx: Some(shutdown_tx) })
+    remote_bridge_loop(sink, stream, peer_rx, shutdown_rx, profile).await;
 }
 
 async fn remote_bridge_loop(

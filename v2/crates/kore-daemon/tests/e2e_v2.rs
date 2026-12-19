@@ -166,29 +166,42 @@ async fn e2e_ws_v2_koresnp1_lazy_scrollback_delta_and_broadcast() {
     assert!(saw_ack && ack_seq > vp.seq && delta_buf.contains("DELTA_RESUME_OK"));
 
     // A cursor ahead of the daemon head is not resumable: the daemon must signal
-    // a gap and replace stale client state with a fresh viewport snapshot.
+    // a single `seq_gap` strictly BEFORE the replacement viewport snapshot.
     sink.send(WsMsg::Text(json!({
         "t": "term_resume", "id": "tab-bench", "since_seq": u64::MAX / 4
     }).to_string())).await.unwrap();
-    let (mut saw_gap, mut saw_viewport) = (false, false);
+    let (mut gap_count, mut saw_viewport) = (0usize, false);
     let gap_end = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < gap_end && !(saw_gap && saw_viewport) {
+    while Instant::now() < gap_end && !(gap_count > 0 && saw_viewport) {
         if let Ok(Some(Ok(WsMsg::Binary(raw)))) = tokio::time::timeout(Duration::from_millis(400), stream.next()).await {
             if let Some((FTYPE_TERM_EVENT, 7, gap_seq, pl)) = unpack_frame(&raw) {
                 let ev: Value = serde_json::from_slice(pl).unwrap();
                 if ev["type"] == "seq_gap" {
+                    assert!(!saw_viewport, "seq_gap must arrive BEFORE TERM_VIEWPORT, never after");
                     assert_eq!(ev["reason"], "since_seq_unavailable");
                     assert_eq!(gap_seq, ev["seq"]);
-                    saw_gap = true;
+                    gap_count += 1;
                 }
             }
             if let Some((FTYPE_TERM_VIEWPORT, 7, vp_seq, _)) = unpack_frame(&raw) {
+                assert!(gap_count == 1, "expected exactly one seq_gap before TERM_VIEWPORT");
                 assert!(vp_seq >= vp.seq);
                 saw_viewport = true;
             }
         }
     }
-    assert!(saw_gap && saw_viewport, "ahead cursor must emit seq_gap and a viewport snapshot");
+    assert!(gap_count == 1 && saw_viewport, "ahead cursor must emit one seq_gap followed by a viewport snapshot");
+    // Confirm no trailing duplicate `seq_gap` arrives after `TERM_VIEWPORT`.
+    let drain_end = Instant::now() + Duration::from_millis(150);
+    while Instant::now() < drain_end {
+        if let Ok(Some(Ok(WsMsg::Binary(raw)))) = tokio::time::timeout(Duration::from_millis(50), stream.next()).await {
+            if let Some((FTYPE_TERM_EVENT, 7, _, pl)) = unpack_frame(&raw) {
+                if let Ok(ev) = serde_json::from_slice::<Value>(pl) {
+                    assert_ne!(ev["type"], "seq_gap", "must not emit duplicate seq_gap after TERM_VIEWPORT");
+                }
+            }
+        }
+    }
 
     // Broadcast delivery of ui_prompt & open_url on Tier 0
     http.post(format!("{base}/api/v2/ui-prompt")).bearer_auth(token)

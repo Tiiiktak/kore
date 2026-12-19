@@ -292,6 +292,110 @@ mod tests {
         task.await.unwrap();
         let _ = std::fs::remove_dir_all(&rdir);
     }
+
+    #[tokio::test]
+    async fn empty_hello_probe_does_not_block_initial_identity_bind() {
+        let rdir = std::env::temp_dir().join(format!(
+            "kore-ws-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&rdir).unwrap();
+        let pty = std::sync::Arc::new(kore_pty::PtyManager::with_shim_binary_for_test(
+            "host".into(),
+            rdir.clone(),
+            std::path::PathBuf::from("/bin/false"),
+        ).unwrap());
+        let st = DaemonState::new(
+            "host".into(),
+            "host".into(),
+            "test-host".into(),
+            "127.0.0.1".into(),
+            0,
+            "token".into(),
+            None,
+            None,
+            pty,
+            &rdir,
+        );
+        let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (outbox, mut out_rx) = PriorityOutbox::new();
+        let task = tokio::spawn(run_ws_session(st, in_rx, outbox));
+
+        let initial = recv_text(&mut out_rx).await;
+        let ephemeral = initial["client_id"].as_str().unwrap().to_string();
+
+        // Bare hello probe before binding must echo ephemeral ID without locking out bind.
+        in_tx.send(WsFrame::Text(json!({ "t": "hello" }).to_string())).unwrap();
+        let probe = recv_text(&mut out_rx).await;
+        assert_eq!(probe["client_id"], ephemeral);
+
+        // First hello with client_id still binds cleanly.
+        in_tx.send(WsFrame::Text(json!({ "t": "hello", "client_id": "mac-client-1" }).to_string())).unwrap();
+        let bound = recv_text(&mut out_rx).await;
+        assert_eq!(bound["client_id"], "mac-client-1");
+        assert_eq!(bound["dedup_client_id"], "mac-client-1");
+
+        // Subsequent hello with another client_id must be ignored.
+        in_tx.send(WsFrame::Text(json!({ "t": "hello", "client_id": "attacker" }).to_string())).unwrap();
+        let dup = recv_text(&mut out_rx).await;
+        assert_eq!(dup["client_id"], "mac-client-1");
+        assert_eq!(dup["dedup_client_id"], "mac-client-1");
+
+        drop(in_tx);
+        task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&rdir);
+    }
+
+    #[tokio::test]
+    async fn layout_only_sub_with_magic_name_returns_tree_without_error() {
+        let rdir = std::env::temp_dir().join(format!(
+            "kore-ws-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&rdir).unwrap();
+        let pty = std::sync::Arc::new(kore_pty::PtyManager::with_shim_binary_for_test(
+            "host".into(),
+            rdir.clone(),
+            std::path::PathBuf::from("/bin/false"),
+        ).unwrap());
+        let st = DaemonState::new(
+            "host".into(),
+            "host".into(),
+            "test-host".into(),
+            "127.0.0.1".into(),
+            0,
+            "token".into(),
+            None,
+            None,
+            pty,
+            &rdir,
+        );
+        let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (outbox, mut out_rx) = PriorityOutbox::new();
+        let task = tokio::spawn(run_ws_session(st, in_rx, outbox));
+
+        let _initial = recv_text(&mut out_rx).await;
+
+        in_tx.send(WsFrame::Text(json!({
+            "t": "sub",
+            "id": "layout-sub",
+            "sub_id": 1,
+            "name": "__layout__",
+        }).to_string())).unwrap();
+        let msg = recv_text(&mut out_rx).await;
+        assert_eq!(msg["t"], "layout_tree");
+
+        // Send a ping right after; if `sub __layout__` had emitted an `err`, we'd see `err` before `pong`.
+        in_tx.send(WsFrame::Text(json!({ "t": "ping", "ts": 123 }).to_string())).unwrap();
+        let pong = recv_text(&mut out_rx).await;
+        assert_eq!(pong["t"], "pong");
+
+        drop(in_tx);
+        task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&rdir);
+    }
 }
 
 impl SessionCtx {
@@ -413,9 +517,12 @@ impl SessionCtx {
         let Some(entry) = self.subs_by_id.get(&id) else { return };
         match (ftype, &entry.backend) {
             (FTYPE_TERM_INPUT, SubBackend::Local { block_id, .. }) => {
-                self.write_local_input(&id, sub_id, block_id, seq, Bytes::copy_from_slice(payload));
+                let bid = block_id.clone();
+                self.hello_bound = true;
+                self.write_local_input(&id, sub_id, &bid, seq, Bytes::copy_from_slice(payload));
             }
             (FTYPE_TERM_RESIZE, SubBackend::Local { block_id, .. }) => {
+                self.hello_bound = true;
                 if let Ok(v) = serde_json::from_slice::<Value>(payload) {
                     let cols = u16::try_from(v["cols"].as_u64().unwrap_or(0)).unwrap_or(0);
                     let rows = u16::try_from(v["rows"].as_u64().unwrap_or(0)).unwrap_or(0);
@@ -475,12 +582,16 @@ impl SessionCtx {
                     .or_else(|| v["reconnect_token"].as_str())
                     .and_then(sanitize_client_id);
                 let (dedup_identity, identity_rebound) = if !self.hello_bound {
-                    self.hello_bound = true;
                     match requested {
                         Some(cid) => {
+                            // First valid `hello` carrying a client identity locks
+                            // dedup and lease ownership for this connection.
+                            self.hello_bound = true;
                             let rebound = self.bound_client_id != cid;
                             (cid, rebound)
                         }
+                        // A bare `{"t":"hello"}` probe without `client_id` echoes
+                        // the current identity without consuming the one-time bind.
                         None => (self.bound_client_id.clone(), false),
                     }
                 } else {
@@ -490,9 +601,12 @@ impl SessionCtx {
                 };
                 if identity_rebound {
                     // Lease ownership belongs to the identity that took it. Release
-                    // the previous identity's leases before switching dedup/lease key.
+                    // previous leases and tear down any existing subscriptions before
+                    // switching the dedup/lease key.
                     let mut old_entries: Vec<SubEntry> =
                         self.subs_by_id.drain().map(|(_, entry)| entry).collect();
+                    self.num_to_id.clear();
+                    self.focused.store(0, Ordering::Relaxed);
                     for entry in &mut old_entries {
                         entry.shutdown().await;
                         if let SubBackend::Local { block_id, .. } = &entry.backend {
@@ -504,10 +618,6 @@ impl SessionCtx {
                             );
                         }
                     }
-                    // Keep the local `sub_id -> id` routing entries valid. The
-                    // protocol forbids re-keying an established connection via a
-                    // duplicate hello, so the old remote bridges are replaced with
-                    // fresh local subscriptions below using the same client id.
                     for bid in self.owned_blocks.drain() {
                         let _ = self.st.pty.own_block(
                             &bid,
@@ -613,14 +723,18 @@ impl SessionCtx {
         }
         let since_seq = v["since_seq"].as_u64().unwrap_or(0);
         let want_sb = v["want_scrollback"].as_bool().unwrap_or(false);
-        if want_layout && name.is_empty() && !remote_requested {
-            self.num_to_id.insert(sub_id, id.clone());
+        let layout_only = want_layout && (name.is_empty() || name == "__layout__");
+        if layout_only && !remote_requested {
             return;
         }
         if name.is_empty() {
             self.outbox.send_json(OutboxTier::Critical, &json!({ "t": "err", "id": id, "error": "missing block name" }));
             return;
         }
+
+        // Once a terminal subscription begins, lock the active identity so a
+        // subsequent `hello` cannot re-key dedup or leases mid-session.
+        self.hello_bound = true;
 
         self.remove_sub(&id).await;
         if let Some(prev_id) = self.num_to_id.get(&sub_id).cloned() {
@@ -635,16 +749,10 @@ impl SessionCtx {
                 self.outbox.send_json(OutboxTier::Critical, &json!({ "t": "err", "id": id, "error": format!("unknown remote node: {node_ip}") }));
                 return;
             };
-            let bridge = match RemoteBridge::spawn(
+            let bridge = RemoteBridge::spawn(
                 peer.ws_v2_url(), self.bound_client_id.clone(), id.clone(), sub_id, node_ip, name, since_seq, want_sb,
                 Arc::clone(&self.focused), self.outbox.clone(),
-            ).await {
-                Ok(bridge) => bridge,
-                Err(e) => {
-                    self.outbox.send_json(OutboxTier::Critical, &json!({ "t": "err", "id": id, "error": e.to_string() }));
-                    return;
-                }
-            };
+            );
             self.num_to_id.insert(sub_id, id.clone());
             self.subs_by_id.insert(id, SubEntry { sub_id, backend: SubBackend::Remote(bridge) });
             return;
@@ -697,7 +805,8 @@ impl SessionCtx {
         }
     }
 
-    fn handle_text_input(&self, v: &Value, raw_txt: String) {
+    fn handle_text_input(&mut self, v: &Value, raw_txt: String) {
+        self.hello_bound = true;
         let client_seq = v["client_seq"].as_u64().unwrap_or(0);
         let raw_bytes = if let Some(b64) = v["data_b64"].as_str() {
             B64.decode(b64).unwrap_or_default()
@@ -716,6 +825,7 @@ impl SessionCtx {
     }
 
     fn handle_own_block(&mut self, v: &Value, raw_txt: String) {
+        self.hello_bound = true;
         let node_ip = v["node_ip"].as_str().unwrap_or(&self.st.self_ip);
         let name = v["name"].as_str().or_else(|| v["block_id"].as_str()).unwrap_or("");
         if !node_ip.is_empty() && node_ip != self.st.self_ip {
@@ -743,6 +853,7 @@ impl SessionCtx {
     }
 
     fn handle_text_resize(&mut self, v: &Value, raw_txt: String) {
+        self.hello_bound = true;
         let cols = u16::try_from(v["cols"].as_u64().unwrap_or(0)).unwrap_or(0);
         let rows = u16::try_from(v["rows"].as_u64().unwrap_or(0)).unwrap_or(0);
         if cols == 0 || rows == 0 { return; }

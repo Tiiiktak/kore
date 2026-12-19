@@ -12,7 +12,7 @@ export interface TermSubHandlers {
   onGeom?: (cols: number, rows: number) => void
   onError?: (err: string) => void
   onDisconnect?: () => void
-  onReconnect?: () => void
+  onReconnect?: (restarted: boolean) => void
 }
 
 interface SubRecord {
@@ -47,6 +47,8 @@ class KoreWsClient {
   private subIdToKey = new Map<number, string>()
   private nextSubId = 1
   private focusedId: string | null = null
+  private lastBootId: string | null = null
+  private pendingReconnectReplay = false
   private readonly clientId = `web_${typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID().replace(/-/g, '').slice(0, 12) : Math.random().toString(36).slice(2, 14)}`
 
   constructor() {
@@ -99,6 +101,8 @@ class KoreWsClient {
     this.wsUrl = nextUrl
     this.attempt = 0
     this.hasOpenedOnce = false
+    this.lastBootId = null
+    this.pendingReconnectReplay = false
     this.closeSocketOnly()
     this.connectNow()
   }
@@ -141,10 +145,10 @@ class KoreWsClient {
       this.startHeartbeat()
 
       this.sendJson({ t: 'hello', client_id: this.clientId, client_kind: 'web', protocol_version: 2 })
+      this.pendingReconnectReplay = isReconnect
       this.sendJson({ t: 'roster_sub' })
       for (const sub of this.subsById.values()) {
         this.sendSub(sub)
-        if (isReconnect) { try { sub.handlers.onReconnect?.() } catch { /* ignore */ } }
       }
       if (this.focusedId && this.subsById.has(this.focusedId)) this.sendJson({ t: 'focus', id: this.focusedId })
       this.sendBinaryPing()
@@ -220,7 +224,26 @@ class KoreWsClient {
     } catch { return }
 
     const t = typeof msg.t === 'string' ? msg.t : ''
-    if (t === 'pong' && typeof msg.ts === 'number') this.updateRtt(msg.ts)
+    if (t === 'hello') {
+      const bootId = typeof msg.boot_id === 'string' && msg.boot_id ? msg.boot_id : null
+      const echoClient = typeof msg.dedup_client_id === 'string' && msg.dedup_client_id
+        ? msg.dedup_client_id
+        : (typeof msg.client_id === 'string' ? msg.client_id : '')
+      if (this.pendingReconnectReplay) {
+        // Wait for the bound hello reply (or accept any hello on older daemons
+        // that omit client_id/dedup_client_id) before replaying unacked inputs.
+        if (!echoClient || echoClient === this.clientId || !echoClient.startsWith('ws_')) {
+          const restarted = Boolean(this.lastBootId && (!bootId || bootId !== this.lastBootId))
+          this.lastBootId = bootId
+          this.pendingReconnectReplay = false
+          for (const sub of this.subsById.values()) {
+            try { sub.handlers.onReconnect?.(restarted) } catch { /* ignore */ }
+          }
+        }
+      } else if (bootId) {
+        this.lastBootId = bootId
+      }
+    } else if (t === 'pong' && typeof msg.ts === 'number') this.updateRtt(msg.ts)
     else if (t === 'term_input_ack') {
       const sub = this.resolveSub(msg)
       if (sub && typeof msg.client_seq === 'number') sub.handlers.onInputAck?.(msg.client_seq)

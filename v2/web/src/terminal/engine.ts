@@ -69,6 +69,7 @@ export class TerminalEngine {
   private disposed = false;
 
   private lastSeq = 0;
+  private pendingSeqReset = false;
   private modeBits = 0;
   private hasLivePaint = false;
   private dirtySinceSnap = false;
@@ -133,7 +134,7 @@ export class TerminalEngine {
       },
       onGeom: (cols, rows) => this.handleServerGeom(cols, rows),
       onError: (err) => this.cb.onError?.(err),
-      onReconnect: () => this.handleReconnect(),
+      onReconnect: (restarted) => this.handleReconnect(restarted),
     });
 
     if (this.focused && this.visible) koreWs.focusTerm(this.subKey);
@@ -357,7 +358,14 @@ export class TerminalEngine {
         if (sz.cols && sz.rows) this.handleServerGeom(sz.cols, sz.rows);
       } catch { /* ignore */ }
     } else if (frame.ftype === FTYPE_TERM_EVENT) {
-      try { this.cb.onEvent?.(JSON.parse(dec.decode(frame.payload)) as TermEventPayload); } catch { /* ignore */ }
+      try {
+        const ev = JSON.parse(dec.decode(frame.payload)) as TermEventPayload;
+        if (ev && ev.type === 'seq_gap') {
+          this.pendingSeqReset = true;
+          this.lastSeq = 0;
+        }
+        this.cb.onEvent?.(ev);
+      } catch { /* ignore */ }
     }
   }
 
@@ -371,7 +379,12 @@ export class TerminalEngine {
     if (!vp) return;
 
     this.hasLivePaint = true;
-    this.lastSeq = Math.max(this.lastSeq, vp.seq);
+    if (this.pendingSeqReset) {
+      this.lastSeq = vp.seq;
+      this.pendingSeqReset = false;
+    } else {
+      this.lastSeq = Math.max(this.lastSeq, vp.seq);
+    }
     this.modeBits = vp.mode_bits;
     this.dirtySinceSnap = false;
     this.pager.reset(vp);
@@ -406,7 +419,8 @@ export class TerminalEngine {
   private handleResumeAck(frame: DecodedFrame): void {
     try {
       const ack = JSON.parse(dec.decode(frame.payload)) as { cols?: number; rows?: number; seq?: number };
-      if (typeof ack.seq === 'number') this.lastSeq = Math.max(this.lastSeq, ack.seq);
+      const resumeSeq = frame.seq > 0 ? frame.seq : (typeof ack.seq === 'number' ? ack.seq : 0);
+      if (resumeSeq > 0) this.lastSeq = Math.max(this.lastSeq, resumeSeq);
       if (ack.cols && ack.rows && ack.cols >= 2 && ack.rows >= 2 && (this.term.cols !== ack.cols || this.term.rows !== ack.rows)) {
         this.term.resize(ack.cols, ack.rows);
       }
@@ -421,10 +435,14 @@ export class TerminalEngine {
     }
   }
 
-  private handleReconnect(): void {
+  private handleReconnect(restarted: boolean): void {
     if (this.disposed) return;
     if (this.focused && this.visible) koreWs.focusTerm(this.subKey);
     if (!this.visible) koreWs.pauseTerm(this.subKey);
+    if (restarted) {
+      this.inFlight = [];
+      return;
+    }
     for (const item of this.inFlight) koreWs.sendInput(this.subId, item.seq, item.bytes);
   }
 
