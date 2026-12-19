@@ -134,8 +134,15 @@ public final class KoreVTEngine {
     ///
     /// Call this for the first snapshot of a subscription and again whenever
     /// the daemon reports a `seq_gap`, then feed `TERM_DATA` payloads whose
-    /// bytes come after `snapshot.seq`. The sequence mirrors the daemon's
-    /// own `restore_snapshot`, so both engines end in the same state.
+    /// bytes come after `snapshot.seq`. The steps follow kore-vt's
+    /// `restore_snapshot`.
+    ///
+    /// The result approximates the daemon's engine but is not identical: the
+    /// snapshot carries screen contents, cursor, title, cwd and `mode_bits`,
+    /// and nothing else. Scroll region, the SGR pen, origin and insert modes,
+    /// pending-wrap, charsets and tab stops start from defaults; `mouseAny`
+    /// becomes normal (1000) tracking and `kittyKeyboard` becomes flag 1.
+    /// `docs/snapshot-seeding.md` lists the gaps and a protocol follow-up.
     public func apply(_ snapshot: ViewportSnapshot) {
         reset()
         let size = snapshot.size
