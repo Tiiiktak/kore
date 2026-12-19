@@ -844,9 +844,13 @@ final class TerminalInputUIView: UIView, UITextInput {
     }
 
     override func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
-        // Leave vertical drags to an enclosing scroll view when the pane has
-        // no history to scroll.
-        if gesture is UIPanGestureRecognizer, pointer?.acceptsWheel() == false { return false }
+        // Leave horizontal swipes to an enclosing paged TabView (swipe between panes)
+        // and vertical drags to an enclosing scroll view when the pane has no scrollback.
+        if let pan = gesture as? UIPanGestureRecognizer {
+            let velocity = pan.velocity(in: self)
+            if abs(velocity.x) > abs(velocity.y) { return false }
+            if pointer?.acceptsWheel() == false { return false }
+        }
         return super.gestureRecognizerShouldBegin(gesture)
     }
 

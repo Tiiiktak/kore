@@ -31,7 +31,9 @@ struct IOSWorkspaceRootView: View {
             )
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: String.self) { blockID in
-                IOSBlockPlaceholderTerminalView(blockID: blockID)
+                IOSFullScreenTerminalView(initialBlockID: blockID) {
+                    navigationPath.removeAll()
+                }
             }
         }
         .environment(\.koreTheme, theme)
@@ -50,32 +52,6 @@ struct IOSWorkspaceRootView: View {
         } message: {
             Text("This paste could run commands before you can review them. Paste it anyway?")
         }
-    }
-}
-
-/// Minimal terminal destination for Step 1 (replaced by the full-screen swipeable terminal in Step 2).
-private struct IOSBlockPlaceholderTerminalView: View {
-    @EnvironmentObject private var model: WorkspaceModel
-    let blockID: String
-
-    var body: some View {
-        Group {
-            if KoreTerminalStreamController.usesEngine {
-                TerminalMetalPaneView(id: blockID)
-            } else {
-                TerminalViewportView(
-                    pane: model.terminalPane(for: blockID),
-                    isActive: model.selectedBlock == blockID,
-                    onInput: { bytes in model.sendTerminalInput(blockID: blockID, bytes: bytes) },
-                    onResize: { cols, rows in model.reportTerminalSize(blockID: blockID, cols: cols, rows: rows) },
-                    onLoadScrollback: { model.loadScrollback(blockID: blockID) }
-                )
-            }
-        }
-        .background(Color(koreHex: KorePalette.terminalDark).ignoresSafeArea())
-        .navigationTitle(IOSBlockPresentation.displayTitle(model.block(blockID), fallback: blockID))
-        .navigationBarTitleDisplayMode(.inline)
-        .onAppear { model.select(block: blockID) }
     }
 }
 #endif

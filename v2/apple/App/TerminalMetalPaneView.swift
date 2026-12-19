@@ -122,7 +122,11 @@ private struct TerminalMetalScreenView: View {
         .overlay(alignment: .bottomTrailing) {
             if screen.scrollOffset > 0 {
                 Button { model.scrollTerminalToBottom(blockID: id) } label: {
+                    #if os(iOS)
+                    Label("Bottom (\(screen.scrollOffset))", systemImage: "arrow.down.to.line")
+                    #else
                     Label("回到底部（\(screen.scrollOffset) 行）", systemImage: "arrow.down.to.line")
+                    #endif
                 }
                 .font(.caption)
                 .buttonStyle(.borderless)
