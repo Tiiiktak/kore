@@ -279,49 +279,55 @@ public final class KoreVTEngine: KoreVTEngineInterface {
         colors.size = MemoryLayout<GhosttyRenderStateColors>.stride
         let haveColors = ghostty_render_state_get(renderState, GHOSTTY_RENDER_STATE_DATA_COLORS, &colors) == GHOSTTY_SUCCESS
         let palette = haveColors ? Self.paletteArray(colors.palette) : theme.paletteRGB()
+        let gridCursor = cursor()
+
+        // Move the cached cells out of the engine so updating them in place
+        // does not copy the buffer once the renderer has released its grid.
+        var previous = cachedCells
+        cachedCells = nil
+        var cells: [KoreCell]
+        var dirtyRows: IndexSet?
+        if updated == GHOSTTY_SUCCESS,
+           ghostty_render_state_get(renderState, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &rowIterator) == GHOSTTY_SUCCESS {
+            var dirty = GHOSTTY_RENDER_STATE_DIRTY_FULL
+            _ = ghostty_render_state_get(renderState, GHOSTTY_RENDER_STATE_DATA_DIRTY, &dirty)
+
+            if previous?.count == cols * rows, dirty != GHOSTTY_RENDER_STATE_DIRTY_FULL {
+                cells = previous ?? []
+                previous = nil
+                var changed = IndexSet()
+                var y: UInt16 = 0
+                while ghostty_render_state_row_iterator_next_dirty(rowIterator, &y) {
+                    guard Int(y) < rows else { continue }
+                    readRow(Int(y), into: &cells, palette: palette)
+                    changed.insert(Int(y))
+                }
+                dirtyRows = changed
+            } else {
+                cells = Array(repeating: .blank, count: cols * rows)
+                var y = 0
+                while y < rows && ghostty_render_state_row_iterator_next(rowIterator) {
+                    readRow(y, into: &cells, palette: palette)
+                    y += 1
+                }
+            }
+            _ = ghostty_render_state_clean(renderState)
+            cachedCells = cells
+        } else {
+            cells = Array(repeating: .blank, count: cols * rows)
+        }
+
         var grid = KoreTerminalGrid(
-            cols: cols, rows: rows,
+            cols: cols, rows: rows, cells: cells,
             defaultForeground: haveColors ? KoreANSIColor(colors.foreground) : theme.foreground,
             defaultBackground: haveColors ? KoreANSIColor(colors.background) : theme.background
         )
+        grid.dirtyRows = dirtyRows
         grid.modeBits = modeBits
         grid.isAlternateScreen = isAlternateScreen
         grid.title = title
         grid.cwd = cwd
-        grid.cursor = cursor()
-
-        guard updated == GHOSTTY_SUCCESS,
-              ghostty_render_state_get(renderState, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &rowIterator) == GHOSTTY_SUCCESS
-        else {
-            cachedCells = nil
-            return grid
-        }
-
-        var dirty = GHOSTTY_RENDER_STATE_DIRTY_FULL
-        _ = ghostty_render_state_get(renderState, GHOSTTY_RENDER_STATE_DATA_DIRTY, &dirty)
-
-        if var cells = cachedCells, cells.count == cols * rows, dirty != GHOSTTY_RENDER_STATE_DIRTY_FULL {
-            var changed = IndexSet()
-            var y: UInt16 = 0
-            while ghostty_render_state_row_iterator_next_dirty(rowIterator, &y) {
-                guard Int(y) < rows else { continue }
-                readRow(Int(y), into: &cells, palette: palette)
-                changed.insert(Int(y))
-            }
-            grid.cells = cells
-            grid.dirtyRows = changed
-        } else {
-            var cells = grid.cells
-            var y = 0
-            while y < rows && ghostty_render_state_row_iterator_next(rowIterator) {
-                readRow(y, into: &cells, palette: palette)
-                y += 1
-            }
-            grid.cells = cells
-            grid.dirtyRows = nil
-        }
-        _ = ghostty_render_state_clean(renderState)
-        cachedCells = grid.cells
+        grid.cursor = gridCursor
         return grid
     }
 
