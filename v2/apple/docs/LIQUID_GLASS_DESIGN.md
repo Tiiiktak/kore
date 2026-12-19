@@ -9,7 +9,7 @@
 - Repo paths are relative to the repo root (for example `v2/apple/Package.swift`).
 
 **Deployment & SDK Baseline**:
-- **Target Minimum OS**: `macOS 15.0` and `iOS 26.0`. Rex's `Info.plist` has `LSMinimumSystemVersion = 15.0` (built with `DTSDKName = macosx27.0`). The iOS 26.0 floor comes from App Store metadata quoted in `specs/rex-ios-ui-spec.md`; no Rex iOS binary was inspected. Kore's `v2/apple/KoreApp.xcodeproj/project.pbxproj` sets `MACOSX_DEPLOYMENT_TARGET = 14.0` and `IPHONEOS_DEPLOYMENT_TARGET = 18.0`; raise them to `15.0` and `26.0`. `v2/apple/Package.swift` now declares `platforms: [.macOS("15.0"), .iOS("26.0")]`.
+- **Target Minimum OS**: `macOS 15.0` and `iOS 26.0`. Rex's `Info.plist` has `LSMinimumSystemVersion = 15.0` (built with `DTSDKName = macosx27.0`). The iOS 26.0 floor comes from App Store metadata quoted in `specs/rex-ios-ui-spec.md`; no Rex iOS binary was inspected. Kore already matches: `v2/apple/KoreApp.xcodeproj/project.pbxproj` sets `MACOSX_DEPLOYMENT_TARGET = 15.0` and `IPHONEOS_DEPLOYMENT_TARGET = 26.0`, and `v2/apple/Package.swift` (`swift-tools-version: 6.2`) declares `platforms: [.macOS(.v15), .iOS(.v26)]`.
 - **Verified SDKs**: `MacOSX27.3.sdk`, `iPhoneOS27.3.sdk`, `iPhoneSimulator27.3.sdk` (Xcode 27.3, Swift 6.4.4).
 - **Official-API-Only Policy**: Rex's macOS binary strings (`specs/rex-mac-src/ui-strings.txt`) contain custom specular rim classes (`CASDFElementLayer`, `CASDFKeyFillHighlightEffect`, `GlintPass`). Whether these wrap private Core Animation API is our inference. **Kore must not use any private Core Animation or SPI symbols.** Edge highlights come only from Apple's `NSGlassEffectView`, `UIGlassEffect` and SwiftUI `.glassEffect(_:in:)`, plus ordinary SwiftUI `strokeBorder` / `CALayer` borders where needed (for example the active pane focus border).
 
@@ -78,7 +78,7 @@ Because Kore targets **macOS 15.0** and **iOS 26.0**:
 | `UIBackgroundExtensionView` | — | 26.0 | None on iOS 26+ | `UK-BgExt` | N/A |
 | `UIButton.Configuration` (`.glass()`, `.prominentGlass()`, `.clearGlass()`, `.prominentClearGlass()`) | — | 26.0 | None on iOS 26+ | `UK-Button` | N/A |
 | `UIBarButtonItem` (`.style = .prominent`, `.fixedSpace()`, `.hidesSharedBackground`, `.sharesBackground`) | — | 26.0 | None on iOS 26+ | `UK-BarItem` | N/A (`visibilityPriority` and `isPaddingRemoved` are iOS 27.0; `axisBehavior` is iOS 27.1) |
-| SwiftPM `SupportedPlatform.MacOSVersion.v15` / `IOSVersion.v26` | — | — | Needs `swift-tools-version: 6.0` (`.v15`) / `6.2` (`.v26`) | `PD` | With `swift-tools-version: 5.9` (this repo), use `.macOS("15.0")` / `.iOS("26.0")` |
+| SwiftPM `SupportedPlatform.MacOSVersion.v15` / `IOSVersion.v26` | — | — | Needs `swift-tools-version: 6.0` (`.v15`) / `6.2` (`.v26`) | `PD` | This repo uses `swift-tools-version: 6.2`, so `.macOS(.v15)` / `.iOS(.v26)` work as written |
 
 ### 1.3 Verbatim Verified Signatures (Key APIs)
 
@@ -237,9 +237,9 @@ Every Rex surface documented in `specs/rex-mac-ui-spec.md` and `specs/rex-ios-ui
 | Rex Surface | Official Liquid Glass Component (macOS 26+ / iOS 26+) | Shape & Corner Radius | Tint & Interactive Variant | Classic Fallback (macOS 15 or Classic Style) |
 |---|---|---|---|---|
 | **1. Window Chrome & Toolbar** *(macOS borderless `WorkspaceWindow`, traffic lights, `[◧] [◉] [⌘] [+]` cluster, optional Back/Forward)* | `NSWindow` (`.fullSizeContentView`, `titlebarAppearsTransparent = true`). Toolbar controls wrapped in `GlassEffectContainer(spacing: 8)` (`SUICore-mac`) with `.glassEffectID(_:in:)` for morphing when Eye/Back-Forward/Sidebar buttons appear or shift. Native toolbar windows (e.g., Settings/Diagnostics) use `ToolbarSpacer(.fixed/.flexible)` + `.sharedBackgroundVisibility(.automatic / .hidden)` (`SUI-mac`). | Circular buttons `28–30pt` (`.circle`) or grouped capsule (`height: 28pt`, `.capsule`) via `glassEffectUnion(id:namespace:)` for paired Back/Forward. (unverified: sizes) | `.regular.interactive()` for neutral buttons; Eye button switches to `.regular.tint(theme.accent).interactive()` when Activity mode is active (unverified on macOS; only the iOS Eye is seen turning blue). | `NSVisualEffectView` (`.headerView` / `.titlebar`, `blendingMode = .withinWindow`, `state = .followsWindowActiveState`) + flat rounded hover fill (`6pt`, unverified) and `0.5pt` hairline border. |
-| **2. Sidebar** *(macOS resizable left/right sidebar, width range unverified; iPadOS 270–300pt sidebar)* | **macOS**: Outer `NSGlassEffectView` (`style = .regular`, `AK-Glass`) or SwiftUI `NavigationSplitView` sidebar column with `.backgroundExtensionEffect()` (`SUI-mac`) on the terminal detail canvas where sidebar overlaps. Scrollable tree uses `.scrollEdgeEffectStyle(.soft, for: [.top, .bottom])` (`SUI-mac`) under the top control cluster and `SidebarFooterView`. **Active tab row**: non-glass tinted pill (`ConcentricRectangle(corners: .concentric(minimum: 10))`) so it never creates glass-over-glass. **Footer bar**: `.safeAreaBar(edge: .bottom)` (`SUI-mac`). **iPadOS**: System sidebar material + bottom floating 3-piece `GlassEffectContainer`. | Outer sidebar card in floating style: `ConcentricRectangle(corners: .concentric(minimum: 14))`. Selected tab row: `RoundedRectangle(cornerRadius: 10–12, style: .continuous)` (macOS, unverified) / `12–14pt` (iPad). | Sidebar glass tinted subtly with `theme.sidebarTint` (0–15% opacity blend in Glass mode, unverified); non-interactive container (`effectIsInteractive = false`). Footer buttons use `.buttonStyle(.glass)`. | `NSVisualEffectView` (`material = .sidebar`, `blendingMode = .behindWindow`); top/bottom scroll fades use linear gradient masks; active row uses `theme.rowSelected` fill (`#DCDCE2` light / `#2C2C2E` dark, measured on the iPad sidebar; applying it to the macOS Classic sidebar is unverified). |
+| **2. Sidebar** *(macOS resizable left/right sidebar, width range unverified; iPadOS 270–300pt sidebar)* | **macOS**: Outer `NSGlassEffectView` (`style = .regular`, `AK-Glass`) or SwiftUI `NavigationSplitView` sidebar column with `.backgroundExtensionEffect()` (`SUI-mac`) on the terminal detail canvas where sidebar overlaps. Scrollable tree uses `.scrollEdgeEffectStyle(.soft, for: [.top, .bottom])` (`SUI-mac`) under the top control cluster and `SidebarFooterView`. **Active tab row**: non-glass tinted pill (`ConcentricRectangle(corners: .concentric(minimum: 10))`) so it never creates glass-over-glass. **Footer bar**: `.safeAreaBar(edge: .bottom)` (`SUI-mac`). **iPadOS**: System sidebar material + bottom floating 3-piece `GlassEffectContainer`. | Outer sidebar card in floating style: `ConcentricRectangle(corners: .concentric(minimum: 14))`. Selected tab row: `RoundedRectangle(cornerRadius: 10–12, style: .continuous)` (macOS, unverified) / `12–14pt` (iPad). | Sidebar glass tinted subtly with `theme.sidebarTint` (0–15% opacity blend in Glass mode, unverified); non-interactive container (`effectIsInteractive = false`). Footer buttons sit inside the sidebar glass, so they use `.koreGlassButton()`, which picks `.borderless` inside a Kore surface (no glass over glass, §5.2). | `NSVisualEffectView` (`material = .sidebar`, `blendingMode = .behindWindow`); top/bottom scroll fades use linear gradient masks; active row uses `theme.rowSelected` fill (`#DCDCE2` light / `#2C2C2E` dark, measured on the iPad sidebar; applying it to the macOS Classic sidebar is unverified). |
 | **3. Horizontal Tab Strip** *(macOS `HorizontalTabBarView` top/bottom edge, up to 5 pane icons, overflow mask, session picker)* | Anchored via `.safeAreaBar(edge: .top / .bottom)` (`SUI-mac`). Individual tab capsules and Session Picker live inside a single `GlassEffectContainer(spacing: 6)` with `.glassEffectID(tab.id, in: ns)` so reordering/closing tabs morphs smoothly. Overflow uses `.scrollEdgeEffectStyle(.soft, for: [.leading, .trailing])` (`SUI-mac`). | Active tab: `.capsule` (`height: 28pt` Compact / `32pt` Comfortable, unverified); Session picker: `.capsule`. | Active tab: `.regular.tint(theme.tabActiveTint).interactive()`; inactive tabs: **no glass** (`Glass.identity`, plain hover pill) to avoid visual clutter and GPU cost; `+` button: `.regular.interactive()` in `.circle`. | `NSVisualEffectView` (`.headerView`) strip + `0.5pt` bottom/top hairline divider + solid `theme.tabActiveFill` capsule for active tab. |
-| **4. Pane Cards, Pane Headers & 5 Hover Buttons** *(Split Right, Split Down, Float, Zoom, Close)* | **Multi-pane container**: Single AppKit `NSGlassEffectContainerView` (`AK-Glass`) wrapping the split tree, modeled on Rex's `SuperSplitGlassEffectContainerView` (ui-strings.txt; how Rex configures it is unverified). Default `spacing = 0` for tiled panes (batches all pane glass passes without warping split gutters); use a small positive `spacing` (Kore choice, e.g. `6pt`) only inside a pane's floating header chrome or tightly grouped control strip. **Pane backdrop**: When Glass Pane Material is enabled (Rex: `PaneGlassMaterial`, "Glass Pane Material"; Kore: `KoreTheme.paneGlassMaterial`), `NSGlassEffectView` (`style = .clear` or `.regular` per transparency slider, `tintColor = theme.paneBackground.withAlphaComponent(opacity)`). **Always header**: integrated top strip inside pane (`Glass.identity` when pane itself is glass). **On Hover / Hidden+Reveal header**: floating `GlassEffectContainer(spacing: 4)` capsule (`NativePaneFloatingHeaderContainer`) overlaying top of pane with leading title pill + trailing 5-button action capsule (`glassEffectUnion(id: "pane-actions", namespace: ns)`). | Pane card: `containerShape(.rect(cornerRadius: density.paneRadius, style: .continuous))` (`14pt` Comfortable / `8pt` Compact on macOS, unverified: research only says "generous rounding" vs "tighter radii"; `18–20pt` iPad fullscreen, `16pt` iPad windowed). Nested floating header & badges use `ConcentricRectangle(corners: .concentric(minimum: 8))` (`SUICore-mac`). Hover action buttons: `24×24pt` inside `.capsule` (unverified). | Pane backdrop: non-interactive (`effectIsInteractive = false`), optional `Fill with Program Colors` tint blend (`tintColor`). Floating hover header capsule: `.regular.interactive()` (`.clear` when pane background is dark & high-contrast). | Opaque or alpha-blended `CALayer` (`theme.paneBackground`) with `cornerRadius` + `0.5pt` `theme.paneBorder` stroke; `On Hover` header uses `NSVisualEffectView` (`.hudWindow`, `cornerRadius = 12pt`) + drop shadow. |
+| **4. Pane Cards, Pane Headers & 5 Hover Buttons** *(Split Right, Split Down, Float, Zoom, Close)* | **Multi-pane container**: Single AppKit `NSGlassEffectContainerView` (`AK-Glass`) wrapping the split tree, modeled on Rex's `SuperSplitGlassEffectContainerView` (ui-strings.txt; how Rex configures it is unverified). Default `spacing = 0` for tiled panes (batches all pane glass passes without warping split gutters); use a small positive `spacing` (Kore choice, e.g. `6pt`) only inside a pane's floating header chrome or tightly grouped control strip. **Pane backdrop**: Glass Pane Material (Rex: `PaneGlassMaterial`) is the Glass option of Interface Style, not a separate setting (`specs/rex-mac-ui-spec.md`, Interface tab); Kore derives it as `KoreResolvedAppearance.paneMaterial`. `KorePaneGlassHostView` attaches `NSGlassEffectView` only when `wantsGlassBackdrop` is on (`style = .clear` or `.regular` per the Advanced Appearance transparency slider, `glassTintColor = theme.paneBackground` at `KoreAdvancedAppearance.paneTintOpacity`), and then makes the terminal layer non-opaque with a clear background so the glass shows. Wrap the split tree in `KorePaneGlassContainerView` (`NSGlassEffectContainerView`, `spacing = 0`). **Always header**: integrated top strip inside pane (`Glass.identity` when pane itself is glass). **On Hover / Hidden+Reveal header**: floating `GlassEffectContainer(spacing: 4)` capsule (`NativePaneFloatingHeaderContainer`) overlaying top of pane with leading title pill + trailing 5-button action capsule (`glassEffectUnion(id: "pane-actions", namespace: ns)`). | Pane card: `containerShape(.rect(cornerRadius: density.paneRadius, style: .continuous))` (`14pt` Comfortable / `8pt` Compact on macOS, unverified: research only says "generous rounding" vs "tighter radii"; `18–20pt` iPad fullscreen, `16pt` iPad windowed). Nested floating header & badges use `ConcentricRectangle(corners: .concentric(minimum: 8))` (`SUICore-mac`). Hover action buttons: `24×24pt` inside `.capsule` (unverified). | Pane backdrop: non-interactive (`effectIsInteractive = false`), optional `Fill with Program Colors` tint blend (`tintColor`). Floating hover header capsule: `.regular.interactive()` (`.clear` when pane background is dark & high-contrast). | Regular Pane Material: opaque or alpha-blended host `CALayer` fill (`theme.paneBackground`, `KorePaneGlassHostView.fillColor`) with `cornerRadius` + `0.5pt` hairline border, matching Rex's `SurfaceFillLayer` + `SurfaceStrokeLayer`. No `NSVisualEffectView` behind panes. `On Hover` header chrome uses `NSVisualEffectView` (`.hudWindow`, `cornerRadius = 12pt`) + drop shadow. |
 | **5. Split Dividers & Active Pane Focus Border** | **Never glass.** Crisp interactive AppKit divider (`SuperSplitDividerNSView` pattern, `1pt` visible hairline centered inside a `6pt` or `4pt` gutter hit target (unverified), `NSCursor.resizeLeftRight` / `.resizeUpDown`). **Active Pane Border**: standard SwiftUI `.overlay(ConcentricRectangle(...).strokeBorder(accent, lineWidth: 1.5))` or `CALayer` border, never a private `CASDF*` rim. | Gutter width: `6pt` (Comfortable) / `4pt` (Compact) (unverified on macOS; iPad gutter is 6pt). Focus border matches pane card corner radius exactly. | Divider uses `theme.divider` (subtle blended line); focus border uses `theme.activePaneBorder` (configurable color & opacity; animated pulse honors Reduce Motion). | Identical on Classic & macOS 15. |
 | **6. Floating Panes & Floating Taskbar** *(elevated z-order panes + 4-corner minimized capsules)* | **Floating Pane**: Dedicated `NSGlassEffectView` (`style = .regular`, `tintColor = theme.floatingTint`) inside an elevated layer (`FloatingWindowsContainerView`) with standard AppKit shadow (`NSShadow` / `CALayer.shadowOpacity`) and 8-edge resize tracking. **Floating Taskbar**: Corner `GlassEffectContainer(spacing: 8)` holding minimized pane capsules with `.glassEffectID(pane.id, in: floatNS)` and `.glassEffectTransition(.matchedGeometry)` (`SUICore-mac`) for minimize/restore morphs. | Floating pane: `RoundedRectangle(cornerRadius: 16, style: .continuous)` + `.containerShape(...)`. Minimized taskbar capsules: `.capsule` (`height: 30pt`). (unverified: both sizes) | Floating pane backdrop: `.regular`, non-interactive; taskbar capsules: `.regular.interactive()` with unread/attention tint if blocked. | `NSVisualEffectView` (`.hudWindow` / `.popover`) + `1pt` rim stroke + drop shadow; `.matchedGeometryEffect` on macOS 15. |
 | **7. Zoom Pane Chrome** *(maximized pane across workspace + pinch-to-zoom)* | Reuses the exact `PaneCard` container expanded to full workspace bounds; zoom button in header transitions via `.glassEffectID("zoom", in: ns)` / spring animation (`Snappy` / `Natural` / `Off` under Reduce Motion). Displays subtle zoom-active pill inside header actions (`buttonStyle(.glassProminent)` or tinted `.glass(.regular.tint(theme.accent))`). | Workspace-inset `ConcentricRectangle(corners: .concentric(minimum: 12))` matching window inner corner. | Active zoom toggle: tinted `.regular.tint(theme.accent).interactive()`. | Solid/classic pane card + accent-filled zoom icon pill. |
@@ -248,8 +248,8 @@ Every Rex surface documented in `specs/rex-mac-ui-spec.md` and `specs/rex-ios-ui
 | **10. Settings Window (macOS) & Settings Sheet (iOS)** | **macOS**: Dedicated settings window with 9 categories. Rex uses an AppKit sidebar (`SettingsSidebarViewController`, `SettingsSidebarNativeMaterial`); Kore may use `NavigationSplitView`. Left sidebar has live search + Back/Forward toolbar items using `ToolbarSpacer` (`SUI-mac`). Detail scroll view applies `.scrollEdgeEffectStyle(.soft, for: .top)` (`SUI-mac`), similar to Rex's `SettingsSoftTopScrollEdge`, and `.safeAreaBar(edge: .bottom)` for reset/diagnostics bars where needed. **iOS**: Native `.sheet` (`cornerRadius ~38pt` concentric to device screen), top-right circular `.buttonStyle(.glass)` `xmark` (`40pt`), bottom `.safeAreaBar(edge: .bottom)` full-width `.glassEffect(.regular.interactive(), in: .capsule)` search field (`height: 44pt`). | macOS cards: `RoundedRectangle(cornerRadius: 10, style: .continuous)` (unverified). iOS grouped sections: `List { }.listStyle(.insetGrouped)` (`cornerRadius: 22pt`); sheet uses concentric system shape. | Neutral `.regular` glass for iOS `xmark` and bottom search pill; `.interactive()`. | macOS 15: standard sidebar (`NSVisualEffectView.Material.sidebar`) + linear top fade overlay instead of `scrollEdgeEffectStyle(.soft)`. |
 | **11. Sheets, Popovers & HUD Notices** *(Insert Path, Pane Find Bar, Host Filter, Server Status, Upload List, Quick Terminal, Close Confirmation, iOS Connect Sheet)* | **Pane Find Bar (`PaneFindBarPanel`)**: Floating top-right `.glassEffect(.regular, in: .capsule)` pill (`height: 34pt`, unverified) inside pane overlay. **Popovers** (`InsertPathPopover`, `SidebarHostFilterPopover`, `ServerStatusDetailsPopover`, `UploadListPanel`): Native `NSPopover` / `.popover`, which take the system Liquid Glass look on macOS 26 (system behavior, not an SDK declaration). **HUD Notices (`FloatingNotice`)**: `.glassEffect(.regular.tint(severityTint), in: .capsule)` with `.glassEffectTransition(.materialize)`. **Quick Terminal (`NSPanel`)**: Same `NSGlassEffectView` / Glass Pane Material pipeline as main workspace, pinned to screen edge. **iOS `Connect to Remote Host` sheet**: Native iOS 26 detached `.sheet` (`.presentationDetents([.fraction(0.33)])`; research measures "~33%" of the screen; system concentric `~38pt` radius) with secondary `.buttonStyle(.glass)` `"Set Up Manually"` (`height: 52pt`) and primary `.buttonStyle(.glassProminent)` (`.tint(Color(koreHex: 0x0066FF))`) `"Pair via QR Code"` (`height: 52pt`). | Find Bar & HUD Notices: `.capsule`. Popovers: system concentric (`14–16pt`, unverified). Close Confirmation card: `RoundedRectangle(cornerRadius: 16)` (unverified). iOS Connect Sheet CTAs: `.capsule` (`height: 52pt`). | Find Bar / Popover controls: `.regular.interactive()`. Primary CTA: `.glassProminent` tinted `#0066FF`. Warning/Disconnect HUD: `.regular.tint(.orange.opacity(0.25))` (unverified). | `NSVisualEffectView` (`.popover` / `.hudWindow`) for Find Bar, HUD Notices, and Quick Terminal; `.borderedProminent` / `.bordered` buttons on macOS 15. |
 | **12. iOS Session List** *(iPhone All-Tabs & Agent-Focus modes; iPad Sidebar)* | **iPhone**: Standard `ScrollView` / `List` with `.listStyle(.insetGrouped)` on `#F2F2F7` canvas (dark `#000000` unverified for this screen); white `#FFFFFF` rounded cards (`cornerRadius: 22pt`) with `0.5pt` `#E5E5EA` dividers. **List cards themselves are NOT glass**; glass is reserved for floating chrome above the list. Applies `.scrollEdgeEffectStyle(.soft, for: .bottom)` (`SUI-iOS`) so scrolling rows soften cleanly behind the floating bottom glass dock. **iPad Sidebar**: Flat `#F2F2F7` / `#111215` background with `#DCDCE2` / `#2C2C2E` rounded pill selection (`12–14pt`). | iPhone card: `22pt` continuous; row icon `28–30pt` (`7pt` radius) in All-Tabs, `32pt` (`8pt` radius) in Agent-Focus. Unread dot: `7–8pt` `#007AFF` with `1.5pt` surface-colored halo. | Content cards: solid opaque (high legibility). No glass on list rows. | N/A (iOS min OS is 26.0). |
-| **13. iOS Terminal Title Pill, Key Accessory Row & Swipe-Up Composer** | **iPhone Top Bar**: Left circular `.glassEffect(.regular.interactive(), in: .circle)` Back (`40pt`, `chevron.left`) + **borderless** center title block (`Claude Code ~/code/storefront` / `storefront`) + right circular `.glassEffect(.regular.interactive(), in: .circle)` Menu (`40pt`, `ellipsis`). **iPad Top Bar**: Left-aligned `GlassEffectContainer(spacing: 8)` containing circular `sidebar.left` (`34pt`) + **Glass Title Pill** (`.glassEffect(.regular.interactive(), in: .capsule)`, `height: 36pt`) + circular `ellipsis` (`34pt`). **Software Keyboard Key Accessory Row**: Hosted in `UIInputView` (`inputAccessoryView`) or `.safeAreaBar(edge: .bottom)` when keyboard active, using a `UIVisualEffectView` whose effect is a `UIGlassContainerEffect` with `spacing = 6` (`UK-Glass`; it has no `spacing:` initializer) wrapping key pills (`Esc`, `Tab`, `Ctrl-C`, `←↓↑→`, composer grabber) with `UIGlassEffect(style: .regular)` (`isInteractive = true`). **Swipe-Up Composer**: Interactive expandable sheet docked above accessory row using `.glassEffect(.regular, in: ConcentricRectangle(corners: .concentric(minimum: 20)))`, `+` Photo/File button (`.buttonStyle(.glass)`), and Send button (`.buttonStyle(.glassProminent)`). | iPhone header buttons: `40pt` `.circle`. iPad title pill: `.capsule` (`height: 36pt`); side buttons: `34pt` `.circle`. Keycap pills: `.capsule` (`height: 32pt`, unverified; research gives a `~40–44pt` row). Composer container: `ConcentricRectangle` (`20pt` min, unverified). | Dark terminal screens apply `.preferredColorScheme(.dark)` (or theme color scheme) so `.regular` glass adapts to the dark background. Keycaps are `.interactive()`. | N/A (iOS 26.0+ only). |
-| **14. iOS Bottom Bars** *(Sessions 3-Piece Dock, iPhone Pane-Switcher Dock, Tab Overview Host Picker Pill)* | **Sessions 3-Piece Dock**: Anchored via `.safeAreaBar(edge: .bottom)` (`SUI-iOS`) wrapping `GlassEffectContainer(spacing: 10)` (`SUICore-iOS`): left `44pt` `.circle` Gear button (`.glassEffect(.regular.interactive(), in: .circle)`); `Spacer()`; right `92×44pt` Search+Filter capsule (`.glassEffectUnion(id: "search-filter", namespace: ns)` + `.glassEffect(.regular.interactive(), in: .capsule)`); far-right `44pt` `.circle` Eye toggle (inactive: `.regular.interactive()`, active: `.regular.tint(Color(koreHex: 0x0066FF)).interactive()`). Research also measures `44–46pt` / `92×46pt`. **iPhone Terminal Pane-Switcher Dock** *(keyboard hidden)*: `.safeAreaBar(edge: .bottom)` + `GlassEffectContainer(spacing: 10)` holding centered dark `.glassEffect(.regular, in: .capsule)` (`height: 34pt`, inner active segment uses non-glass `rgba(255,255,255,0.26)` capsule with `matchedGeometryEffect`) + `34pt` circular `+` button (`.regular.interactive()`). **Tab Overview Host Picker Pill**: Centered `.glassEffect(.regular.interactive(), in: .capsule)` (`height: 36pt`) above session title and page dots. *(Note on `tabViewBottomAccessory` & `tabBarMinimizeBehavior`: the iOS research reads Rex's screenshots as `NavigationStack` + custom bottom docks with no `TabView` tab bar (an architecture inference from screenshots, not a binary symbol). If Kore ever adds a multi-tab root `TabView`, use `.tabViewBottomAccessory` + `.tabBarMinimizeBehavior(.onScrollDown)` (`SUI-iOS`), guarding `tabViewBottomAccessory(isEnabled:content:)` with `if #available(iOS 26.1, *)`.)* | Sessions dock: `44pt` `.circle` + `92×44pt` `.capsule` + `44pt` `.circle` (`16pt` side padding). Pane switcher: `34pt` `.capsule` + `34pt` `.circle` (`10pt` spacing). Host picker: `36pt` `.capsule`. | Eye active toggle: `#0066FF` tint + `.interactive()`. Pane-switcher & Host Picker sit on dark `#0E1117`/`#000000` canvas, where dark-scheme `.regular` glass keeps a visible edge. | N/A (iOS 26.0+ only). |
+| **13. iOS Terminal Title Pill, Key Accessory Row & Swipe-Up Composer** | **iPhone Top Bar**: Left circular `.glassEffect(.regular.interactive(), in: .circle)` Back (`40pt`, `chevron.left`) + **borderless** center title block (`Claude Code ~/code/storefront` / `storefront`) + right circular `.glassEffect(.regular.interactive(), in: .circle)` Menu (`40pt`, `ellipsis`). **iPad Top Bar**: Left-aligned `GlassEffectContainer(spacing: 8)` containing circular `sidebar.left` (`34pt`) + **Glass Title Pill** (`.glassEffect(.regular.interactive(), in: .capsule)`, `height: 36pt`) + circular `ellipsis` (`34pt`). **Software Keyboard Key Accessory Row**: Hosted in `UIInputView` (`inputAccessoryView`) or `.safeAreaBar(edge: .bottom)` when keyboard active, using a `UIVisualEffectView` whose effect is a `UIGlassContainerEffect` with `spacing = 6` (`UK-Glass`; it has no `spacing:` initializer) wrapping key pills (`Esc`, `Tab`, `Ctrl-C`, `←↓↑→`, composer grabber) with `UIGlassEffect(style: .regular)` (`isInteractive = true`). **Swipe-Up Composer**: Interactive expandable sheet docked above accessory row using `.glassEffect(.regular, in: ConcentricRectangle(corners: .concentric(minimum: 20)))`. Its `+` Photo/File and Send buttons sit inside that glass, so they use `.koreGlassButton()` / `.koreGlassButton(prominent: true)`, which resolve to `.borderless` / `.borderedProminent` there (no glass over glass, §5.2). | iPhone header buttons: `40pt` `.circle`. iPad title pill: `.capsule` (`height: 36pt`); side buttons: `34pt` `.circle`. Keycap pills: `.capsule` (`height: 32pt`, unverified; research gives a `~40–44pt` row). Composer container: `ConcentricRectangle` (`20pt` min, unverified). | Dark terminal screens apply `.preferredColorScheme(.dark)` (or theme color scheme) so `.regular` glass adapts to the dark background. Keycaps are `.interactive()`. | N/A (iOS 26.0+ only). |
+| **14. iOS Bottom Bars** *(Sessions 3-Piece Dock, iPhone Pane-Switcher Dock, Tab Overview Host Picker Pill)* | **Sessions 3-Piece Dock**: Anchored `12–16pt` above the bottom safe area via `.koreSafeAreaBar(edge: .bottom)` (`.safeAreaBar`, `SUI-iOS`; Kore uses `12pt`) wrapping `GlassEffectContainer(spacing: 10)` (`SUICore-iOS`): left `44pt` `.circle` Gear button (`.glassEffect(.regular.interactive(), in: .circle)`); `Spacer()`; right `92×44pt` Search+Filter capsule (`.glassEffectUnion(id: "search-filter", namespace: ns)` + `.glassEffect(.regular.interactive(), in: .capsule)`); far-right `44pt` `.circle` Eye toggle (inactive: `.regular.interactive()`, active: `.regular.tint(Color(koreHex: 0x0066FF)).interactive()`). Research also measures `44–46pt` / `92×46pt`. **iPhone Terminal Pane-Switcher Dock** *(keyboard hidden)*: `.safeAreaBar(edge: .bottom)` + `GlassEffectContainer(spacing: 10)` holding centered dark `.glassEffect(.regular, in: .capsule)` (`height: 34pt`, inner active segment uses non-glass `rgba(255,255,255,0.26)` capsule with `matchedGeometryEffect`) + `34pt` circular `+` button (`.regular.interactive()`). **Tab Overview Host Picker Pill**: Centered `.glassEffect(.regular.interactive(), in: .capsule)` (`height: 36pt`) above session title and page dots. *(Note on `tabViewBottomAccessory` & `tabBarMinimizeBehavior`: the iOS research reads Rex's screenshots as `NavigationStack` + custom bottom docks with no `TabView` tab bar (an architecture inference from screenshots, not a binary symbol). If Kore ever adds a multi-tab root `TabView`, use `.tabViewBottomAccessory` + `.tabBarMinimizeBehavior(.onScrollDown)` (`SUI-iOS`), guarding `tabViewBottomAccessory(isEnabled:content:)` with `if #available(iOS 26.1, *)`.)* | Sessions dock: `44pt` `.circle` + `92×44pt` `.capsule` + `44pt` `.circle` (`16pt` side padding). Pane switcher: `34pt` `.capsule` + `34pt` `.circle` (`10pt` spacing). Host picker: `36pt` `.capsule`. | Eye active toggle: `#0066FF` tint + `.interactive()`. Pane-switcher & Host Picker sit on dark `#0E1117`/`#000000` canvas, where dark-scheme `.regular` glass keeps a visible edge. | N/A (iOS 26.0+ only). |
 
 ---
 
@@ -294,7 +294,7 @@ Rex ships 41 themes with about 75 semantic tokens each, in Display P3 (`specs/re
   - `status.done`: `#34C759` (Light) / `#30D158` (Dark) (unverified; system green) + `#007AFF` unread dot until focused
   - `status.working`: `text.tertiary` `•••` (`WorkingDots`) / `ProgressPieView` (OSC 9;4)
 - **Theme Glass Tint Formula** (Rex: *"Glass panes blend the theme background colors"*; the formula below is a Kore choice, unverified against Rex):
-  - `KoreTheme.paneTintOpacity(windowTransparency:)` = `clamp(1.0 - windowTransparency, 0.08, 0.88)` for Glass Pane Material panes; for chrome (sidebar, floating headers, palette), clamp tint opacity to `0.06...0.18` so Apple's Liquid Glass refraction and contrast adaptation remain crisp.
+  - `KoreAdvancedAppearance.paneTintOpacity` = `clamp(1.0 - windowTransparency, 0.08, 0.88)` for Glass Pane Material panes (window transparency and blur are Advanced Appearance settings in Rex, not theme fields); for chrome (sidebar, floating headers, palette), clamp tint opacity to `0.06...0.18` so Apple's Liquid Glass refraction and contrast adaptation remain crisp.
   - **Program Colors Wash**: When `Fill with Program Colors` is enabled, blend `programColor.opacity(0.08)` (unverified) into the pane tint (and optionally pane padding / pane header via the two granular toggles).
 
 ### 3.2 Typography Tokens
@@ -369,25 +369,25 @@ Rex has Comfortable and Compact densities. Which is the default, and every metri
 
 ## 4. `KoreDesign` Swift Module API
 
-`KoreDesign` is a library target in `v2/apple/Package.swift` alongside `KoreProtocol`. The package keeps `swift-tools-version: 5.9`, so platforms are declared as `.macOS("15.0")` and `.iOS("26.0")`; the `.v15` / `.v26` enum cases need tools 6.0 / 6.2 (`PD`).
+`KoreDesign` is a library target in `v2/apple/Package.swift` alongside `KoreProtocol`. The package uses `swift-tools-version: 6.2` and declares `platforms: [.macOS(.v15), .iOS(.v26)]`; the `.v15` / `.v26` enum cases need tools 6.0 / 6.2 (`PD`).
 
-The code in this section is copied from `v2/apple/Sources/KoreDesign/` and builds with no warnings for macOS (`swift build`, deployment target macOS 15) and the iOS Simulator (`xcodebuild -destination 'generic/platform=iOS Simulator'`, deployment target iOS 26). Non-visual logic is covered by `v2/apple/Tests/KoreDesignTests`.
+The code in this section is copied from `v2/apple/Sources/KoreDesign/` and builds with no warnings for macOS (`swift build`, deployment target macOS 15) and the iOS Simulator (`xcodebuild -destination 'generic/platform=iOS Simulator'`, deployment target iOS 26). `v2/apple/Tests/KoreDesignTests` covers the resolution logic, the SwiftUI modifiers' environment propagation (through `NSHostingView`), and `KorePaneGlassHostView` in an offscreen `NSWindow` (first responder, window membership, rebuild counts, opacity, layer reset).
 
 ```text
 v2/apple/Sources/KoreDesign/
 ├── Tokens/
-│   ├── KoreAppearanceConfig.swift   // style/density/layout/header/animation enums, KoreResolvedAppearance
+│   ├── KoreAppearanceConfig.swift   // style/density/layout/header/animation enums, KorePaneMaterial, KoreAdvancedAppearance, KoreResolvedAppearance
 │   └── KoreTheme.swift              // KorePalette hex tokens, Color(koreHex:), KoreTheme (+ .merinoLight, .koreDark)
 ├── Environment/
 │   └── KoreDesignEnvironment.swift  // @Entry keys
 ├── Surfaces/
 │   ├── KoreGlassSurface.swift       // KoreGlassContainer, .koreGlassSurface, .koreGlassButton, .koreGlassID, .koreScrollEdgeSoft, .koreSafeAreaBar
-│   └── KoreGlassHostView.swift      // AppKit NSGlassEffectView / NSVisualEffectView / opaque bridge
+│   └── KoreGlassHostView.swift      // AppKit pane host (NSGlassEffectView or theme fill) + KorePaneGlassContainerView
 └── Components/
     └── KoreSessionsDock.swift       // iOS sessions dock sketch (internal)
 ```
 
-Planned, not yet written: full ANSI 0–15 theme palettes, typography tokens, `KoreTabIconView` (stacked pane icons + unread halo), `KoreActivityBadge` (Blocked/Error/Done capsules, WorkingDots, ProgressPie), `KorePaneChrome` (Always / On Hover / Hidden header + 5 hover actions), and an AppKit `NSGlassEffectContainerView` wrapper for the split tree.
+Planned, not yet written: full ANSI 0–15 theme palettes, typography tokens, `KoreTabIconView` (stacked pane icons + unread halo), `KoreActivityBadge` (Blocked/Error/Done capsules, WorkingDots, ProgressPie), and `KorePaneChrome` (Always / On Hover / Hidden header + 5 hover actions).
 
 ### 4.1 Core Types, Appearance Resolution & Environment Keys (`@Entry`)
 
@@ -468,6 +468,50 @@ public enum KoreGlassSupport {
     }
 }
 
+/// Rex's pane material. It is not a separate setting: Interface Style picks it
+/// (Glass → "Glass Pane Material", Classic → "Regular Pane Material").
+public enum KorePaneMaterial: Sendable, Equatable {
+    /// Liquid Glass pane backdrop (`NSGlassEffectView`).
+    case glass
+    /// Theme-colored layer fill with a hairline border.
+    case regular
+}
+
+/// Rex's Advanced Appearance window settings (`AppearanceSettingsView`).
+/// They belong to the appearance settings, not to a theme.
+public struct KoreAdvancedAppearance: Sendable, Equatable, Codable {
+    /// 0 = opaque, 1 = fully transparent. Rex's slider range is unverified.
+    public var windowTransparency: Double
+    /// 0 = no blur, 1 = maximum blur. Rex's slider range is unverified.
+    public var backgroundBlur: Double
+
+    public init(windowTransparency: Double = 0, backgroundBlur: Double = 0) {
+        self.windowTransparency = min(max(windowTransparency, 0), 1)
+        self.backgroundBlur = min(max(backgroundBlur, 0), 1)
+    }
+
+    /// Kore's pane glass tint opacity: `clamp(1 - windowTransparency, 0.08, 0.88)`.
+    /// This formula is a Kore choice, not a measured Rex value.
+    public var paneTintOpacity: Double {
+        max(0.08, min(0.88, 1.0 - windowTransparency))
+    }
+
+    /// Tint for a Glass Pane Material backdrop.
+    public func paneGlassTint(theme: KoreTheme) -> Color {
+        theme.paneBackground.opacity(paneTintOpacity)
+    }
+}
+
+/// The button style `koreGlassButton` applies.
+public enum KoreButtonStyleKind: Sendable, Equatable {
+    case glass
+    case glassProminent
+    case bordered
+    case borderedProminent
+    /// Plain button inside an existing Kore surface, so no second glass or bezel layer is drawn.
+    case borderless
+}
+
 /// How a single surface is drawn after resolving style, OS support and accessibility.
 public enum KoreSurfaceKind: Sendable, Equatable {
     /// No backdrop: `.identity` variant, or already inside a glass surface.
@@ -510,10 +554,21 @@ public struct KoreResolvedAppearance: Sendable, Equatable {
         return KoreResolvedAppearance(style: .classic, usesOpaqueSurfaces: false)
     }
 
+    /// Glass in Glass style, regular in Classic style and under Reduce Transparency.
+    public var paneMaterial: KorePaneMaterial { usesGlass ? .glass : .regular }
+
+    /// `insideGlass` is `koreInsideGlassSurface`: `true` inside any Kore surface.
     public func surfaceKind(for variant: KoreGlassVariant, insideGlass: Bool) -> KoreSurfaceKind {
         if variant == .identity || insideGlass { return .none }
         if usesOpaqueSurfaces { return .opaque }
         return usesGlass ? .glass : .material
+    }
+
+    /// Buttons inside a Kore surface never add a second glass layer (docs §5.2).
+    public func buttonStyleKind(prominent: Bool, insideGlass: Bool) -> KoreButtonStyleKind {
+        if insideGlass { return prominent ? .borderedProminent : .borderless }
+        if usesGlass { return prominent ? .glassProminent : .glass }
+        return prominent ? .borderedProminent : .bordered
     }
 }
 ```
@@ -575,18 +630,13 @@ public struct KoreTheme: Sendable, Equatable {
     public var secondaryText: Color
     public var tertiaryText: Color
     public var accent: Color
-    /// 0.0 = opaque. The upper bound of Rex's slider is unverified.
-    public var windowTransparency: Double
-    /// Kore flag for "Glass Pane Material" (Rex: `PaneGlassMaterial`).
-    public var paneGlassMaterial: Bool
 
     public init(
         id: String, name: String, isDark: Bool,
         canvasBackground: Color, sidebarBackground: Color, paneBackground: Color,
         cardBackground: Color, rowSelectedBackground: Color, divider: Color,
         activePaneBorder: Color, primaryText: Color, secondaryText: Color,
-        tertiaryText: Color, accent: Color,
-        windowTransparency: Double = 0, paneGlassMaterial: Bool = false
+        tertiaryText: Color, accent: Color
     ) {
         self.id = id
         self.name = name
@@ -602,18 +652,6 @@ public struct KoreTheme: Sendable, Equatable {
         self.secondaryText = secondaryText
         self.tertiaryText = tertiaryText
         self.accent = accent
-        self.windowTransparency = windowTransparency
-        self.paneGlassMaterial = paneGlassMaterial
-    }
-
-    /// Kore's pane tint opacity: `clamp(1 - windowTransparency, 0.08, 0.88)`.
-    /// This formula is a Kore choice, not a measured Rex value.
-    public static func paneTintOpacity(windowTransparency: Double) -> Double {
-        max(0.08, min(0.88, 1.0 - windowTransparency))
-    }
-
-    public func paneGlassTint() -> Color {
-        paneBackground.opacity(Self.paneTintOpacity(windowTransparency: windowTransparency))
     }
 }
 
@@ -663,13 +701,15 @@ import SwiftUI
 
 public extension EnvironmentValues {
     @Entry var koreAppearanceStyle: KoreAppearanceStyle = .glass
+    @Entry var koreAdvancedAppearance: KoreAdvancedAppearance = KoreAdvancedAppearance()
     @Entry var koreTheme: KoreTheme = .merinoLight
     @Entry var korePaneDensity: KorePaneDensity = .comfortable
     @Entry var koreToolbarLayout: KoreToolbarLayout = .verticalLeft
     @Entry var koreToolbarBehavior: KoreToolbarBehavior = .always
     @Entry var korePaneHeaderVisibility: KorePaneHeaderVisibility = .always
     @Entry var koreAnimationStyle: KoreAnimationStyle = .snappy
-    /// Set to `true` inside an existing glass surface to forbid nested glass-over-glass.
+    /// `true` inside any `koreGlassSurface` (glass, material or opaque). Nested surfaces then draw
+    /// no backdrop and `koreGlassButton` uses a non-glass style, in every appearance mode.
     @Entry var koreInsideGlassSurface: Bool = false
 }
 ```
@@ -724,6 +764,7 @@ private struct KoreGlassSurfaceModifier<S: InsettableShape>: ViewModifier {
         case .opaque:
             // Solid surface with a crisp border when Reduce Transparency is on.
             content
+                .environment(\.koreInsideGlassSurface, true)
                 .background(theme.cardBackground, in: shape)
                 .overlay(
                     shape.strokeBorder(
@@ -734,8 +775,8 @@ private struct KoreGlassSurfaceModifier<S: InsettableShape>: ViewModifier {
         case .glass:
             if #available(macOS 26.0, iOS 26.0, *) {
                 content
-                    .glassEffect(resolveGlass(), in: shape)
                     .environment(\.koreInsideGlassSurface, true)
+                    .glassEffect(resolveGlass(), in: shape)
                     .overlay {
                         if contrast == .increased {
                             shape.strokeBorder(theme.primaryText.opacity(0.35), lineWidth: 1)
@@ -752,6 +793,7 @@ private struct KoreGlassSurfaceModifier<S: InsettableShape>: ViewModifier {
     /// Classic / macOS 15 fallback.
     private func materialSurface(_ content: Content) -> some View {
         content
+            .environment(\.koreInsideGlassSurface, true)
             .background(classicMaterial, in: shape)
             .overlay(
                 shape.strokeBorder(
@@ -780,28 +822,39 @@ private struct KoreGlassSurfaceModifier<S: InsettableShape>: ViewModifier {
 
 private struct KoreGlassButtonModifier: ViewModifier {
     @Environment(\.koreAppearanceStyle) private var style
+    @Environment(\.koreInsideGlassSurface) private var insideGlass
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     let tint: Color?
     let prominent: Bool
 
+    @ViewBuilder
     func body(content: Content) -> some View {
         let resolved = KoreResolvedAppearance.resolve(requested: style, reduceTransparency: reduceTransparency)
-        if resolved.usesGlass, #available(macOS 26.0, iOS 26.0, *) {
-            if prominent {
-                content.buttonStyle(.glassProminent).tint(tint)
-            } else if let tint {
-                // `.glass(_:)` is available from 26.0; `GlassButtonStyle.init(_:)` needs 26.1.
-                content.buttonStyle(.glass(.regular.tint(tint).interactive()))
-            } else {
-                content.buttonStyle(.glass)
-            }
-        } else {
-            if prominent {
-                content.buttonStyle(.borderedProminent).tint(tint)
+        switch resolved.buttonStyleKind(prominent: prominent, insideGlass: insideGlass) {
+        case .glass:
+            if #available(macOS 26.0, iOS 26.0, *) {
+                if let tint {
+                    // `.glass(_:)` is available from 26.0; `GlassButtonStyle.init(_:)` needs 26.1.
+                    content.buttonStyle(.glass(.regular.tint(tint).interactive()))
+                } else {
+                    content.buttonStyle(.glass)
+                }
             } else {
                 content.buttonStyle(.bordered).tint(tint)
             }
+        case .glassProminent:
+            if #available(macOS 26.0, iOS 26.0, *) {
+                content.buttonStyle(.glassProminent).tint(tint)
+            } else {
+                content.buttonStyle(.borderedProminent).tint(tint)
+            }
+        case .bordered:
+            content.buttonStyle(.bordered).tint(tint)
+        case .borderedProminent:
+            content.buttonStyle(.borderedProminent).tint(tint)
+        case .borderless:
+            content.buttonStyle(.borderless).tint(tint)
         }
     }
 }
@@ -815,7 +868,9 @@ public extension View {
         modifier(KoreGlassSurfaceModifier(variant: variant, shape: shape, classicMaterial: classicFallback))
     }
 
-    /// Glass button on macOS 26+ / iOS 26+ in Glass mode; bordered button otherwise.
+    /// Glass button on macOS 26+ / iOS 26+ in Glass mode; bordered button in Classic mode.
+    /// Inside a `koreGlassSurface` it uses `.borderless` (or `.borderedProminent` when prominent),
+    /// so it never draws glass over glass.
     func koreGlassButton(tint: Color? = nil, prominent: Bool = false) -> some View {
         modifier(KoreGlassButtonModifier(tint: tint, prominent: prominent))
     }
@@ -858,7 +913,13 @@ public extension View {
 
 ### 4.3 AppKit Bridge for Live Metal Panes (`NSGlassEffectView`)
 
-For macOS split workspaces where the Metal terminal view lives inside AppKit split trees, `KorePaneGlassHostView` wraps Apple's `NSGlassEffectView` (`AK-Glass`) with a macOS 15 / Classic `NSVisualEffectView` fallback (`AK-VEV`), an opaque Reduce Transparency path that re-evaluates on `NSWorkspace.accessibilityDisplayOptionsDidChangeNotification` (`AK-AX`), and a macOS 27 guard for `effectIsInteractive`.
+For macOS split workspaces where the Metal terminal view lives inside AppKit split trees, `KorePaneGlassHostView` hosts one pane:
+- It attaches Apple's `NSGlassEffectView` (`AK-Glass`) only on macOS 26+, in Glass style, with Reduce Transparency off and `wantsGlassBackdrop` on. Glass mode makes the hosted layer non-opaque with a clear background and reports it through `contentOpacityDidChange`, so the renderer can clear with alpha 0.
+- Otherwise it draws a theme `fillColor` layer with a hairline border (Rex's Regular Pane Material). Under Reduce Transparency the fill is always opaque; `fillColor` defaults to `windowBackgroundColor`.
+- It re-evaluates on `NSWorkspace.accessibilityDisplayOptionsDidChangeNotification` (`AK-AX`) but changes nothing unless the resolved backdrop changes. A real change moves the content between the glass `contentView` and the host with `addSubview`, which re-parents in place, so the Metal view never leaves the window and keeps first responder. `removeFromSuperview` or `contentView = nil` would detach it.
+- `effectIsInteractive` is guarded with `#available(macOS 27.0, *)`.
+
+Put all pane hosts inside one `KorePaneGlassContainerView`, which wraps the split tree in `NSGlassEffectContainerView` with `spacing = 0` on macOS 26 and a plain view on macOS 15. It picks the wrapper from the OS only, so style changes never re-parent the split tree.
 
 `Surfaces/KoreGlassHostView.swift`:
 
@@ -866,22 +927,278 @@ For macOS split workspaces where the Metal terminal view lives inside AppKit spl
 #if os(macOS)
 import AppKit
 
-/// AppKit pane backdrop: `NSGlassEffectView` on macOS 26+, `NSVisualEffectView` on macOS 15
-/// or in Classic mode, and an opaque layer under Reduce Transparency.
+/// The accessibility display options `KorePaneGlassHostView` reacts to.
+struct KoreAccessibilityDisplayOptions: Equatable {
+    var reduceTransparency: Bool
+    var increaseContrast: Bool
+
+    @MainActor static func current() -> KoreAccessibilityDisplayOptions {
+        let workspace = NSWorkspace.shared
+        return KoreAccessibilityDisplayOptions(
+            reduceTransparency: workspace.accessibilityDisplayShouldReduceTransparency,
+            increaseContrast: workspace.accessibilityDisplayShouldIncreaseContrast
+        )
+    }
+}
+
+/// AppKit backdrop for one live Metal terminal pane (docs/LIQUID_GLASS_DESIGN.md §4.3, §5.1).
+///
+/// - **Glass**: the hosted content sits in `NSGlassEffectView.contentView`. Used only on macOS 26+,
+///   in Glass style, with Reduce Transparency off and `wantsGlassBackdrop == true`. The hosted
+///   view's layer is made non-opaque with a clear background so the glass shows, and
+///   `contentOpacityDidChange(false)` tells the renderer to clear with alpha 0.
+/// - **Fill**: a plain layer-backed view filled with `fillColor` plus a hairline border (Rex's
+///   Regular Pane Material). Used in Classic style, on macOS 15 and when `wantsGlassBackdrop` is
+///   off. Under Reduce Transparency the fill is always fully opaque.
+///
+/// The hosted content never leaves the window: a real change moves it between the glass and this
+/// view in place, so it keeps first responder and its drawable. Nothing is rebuilt when an input or
+/// an accessibility notification leaves the resolved backdrop unchanged.
+///
+/// Put every pane host inside one `KorePaneGlassContainerView` so pane glass is batched.
 @MainActor
 public final class KorePaneGlassHostView: NSView {
-    private var glassView: NSView?          // NSGlassEffectView on macOS 26+
-    private var classicEffectView: NSVisualEffectView?
-    private let contentContainer = NSView() // always owns the Metal terminal + chrome
+    enum Backdrop: Equatable {
+        case glass
+        case fill(opaque: Bool)
+    }
 
-    public var appearanceStyle: KoreAppearanceStyle = .glass { didSet { rebuildBackdrop() } }
+    private struct ResolvedState: Equatable {
+        var backdrop: Backdrop
+        var increaseContrast: Bool
+    }
+
+    /// Requested Interface Style.
+    public var appearanceStyle: KoreAppearanceStyle = .glass {
+        didSet { if oldValue != appearanceStyle { update() } }
+    }
+    /// Attach glass behind the pane. Feed it from the pane material
+    /// (`KoreResolvedAppearance.paneMaterial == .glass`); leave it off to keep the terminal opaque.
+    public var wantsGlassBackdrop: Bool = false {
+        didSet { if oldValue != wantsGlassBackdrop { update() } }
+    }
+    /// Pane fill for the non-glass backdrop: the theme's `paneBackground`.
+    public var fillColor: NSColor = .windowBackgroundColor { didSet { applyStyle() } }
+    /// Fill opacity in Classic style. Ignored under Reduce Transparency, where the fill is opaque.
+    public var fillOpacity: CGFloat = 1 { didSet { applyStyle() } }
+    /// Hairline border for the non-glass backdrop (Rex: `SurfaceStrokeLayer`).
+    public var borderColor: NSColor = .separatorColor { didSet { applyStyle() } }
     public var cornerRadius: CGFloat = 14 { didSet { applyStyle() } }
-    public var tintColor: NSColor? { didSet { applyStyle() } }
+    /// Glass tint, for example `theme.paneBackground` at `KoreAdvancedAppearance.paneTintOpacity`.
+    public var glassTintColor: NSColor? { didSet { applyStyle() } }
     public var isClearStyle: Bool = false { didSet { applyStyle() } }
     /// Applied only on macOS 27+ (`NSGlassEffectView.effectIsInteractive` is `macos(27.0)`).
     public var isInteractive: Bool = false { didSet { applyStyle() } }
+    /// Called with `false` when glass is attached and `true` when it is removed. The terminal
+    /// renderer should clear with alpha 0 while it is `false`.
+    public var contentOpacityDidChange: ((_ isOpaque: Bool) -> Void)?
+
+    /// `false` while glass is attached behind the hosted content.
+    public private(set) var hostedContentShouldBeOpaque = true
+
+    // Test seams.
+    var accessibilityOptionsProvider: @MainActor () -> KoreAccessibilityDisplayOptions = { .current() } {
+        didSet { update() }
+    }
+    var glassAvailable: Bool = KoreGlassSupport.isAvailable {
+        didSet { update() }
+    }
+    private(set) var rebuildCount = 0
+    var currentBackdrop: Backdrop? { state?.backdrop }
+
+    private var glassView: NSView?          // NSGlassEffectView on macOS 26+
+    private let contentContainer = NSView() // always owns the Metal terminal + chrome
+    private var hostedView: NSView?
+    private var hostedViewLayerWasOpaque = true
+    private var hostedViewLayerBackground: CGColor?
+    private var state: ResolvedState?
 
     public override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        commonInit()
+    }
+
+    /// `fillColor` is the theme's `paneBackground`.
+    public convenience init(frame frameRect: NSRect = .zero, fillColor: NSColor) {
+        self.init(frame: frameRect)
+        self.fillColor = fillColor
+    }
+
+    public required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        commonInit()
+    }
+
+    private func commonInit() {
+        wantsLayer = true
+        contentContainer.frame = bounds
+        contentContainer.autoresizingMask = [.width, .height]
+        addSubview(contentContainer)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(accessibilityDisplayOptionsDidChange(_:)),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil
+        )
+        update()
+    }
+
+    @objc private func accessibilityDisplayOptionsDidChange(_ note: Notification) {
+        update()
+    }
+
+    public override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyStyle() // re-resolve dynamic system colors
+    }
+
+    public func setHostedContent(_ view: NSView) {
+        if let old = hostedView, old !== view {
+            restoreHostedLayer(old)
+            old.removeFromSuperview()
+        }
+        hostedView = view
+        view.wantsLayer = true
+        hostedViewLayerWasOpaque = view.layer?.isOpaque ?? true
+        hostedViewLayerBackground = view.layer?.backgroundColor
+        if view.superview !== contentContainer {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            contentContainer.addSubview(view)
+            NSLayoutConstraint.activate([
+                view.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
+                view.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor),
+                view.topAnchor.constraint(equalTo: contentContainer.topAnchor),
+                view.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor),
+            ])
+        }
+        applyContentOpacity()
+    }
+
+    static func backdrop(for resolved: KoreResolvedAppearance, wantsGlassBackdrop: Bool) -> Backdrop {
+        if resolved.paneMaterial == .glass && wantsGlassBackdrop { return .glass }
+        return .fill(opaque: resolved.usesOpaqueSurfaces)
+    }
+
+    private func update() {
+        let options = accessibilityOptionsProvider()
+        let resolved = KoreResolvedAppearance.resolve(
+            requested: appearanceStyle,
+            reduceTransparency: options.reduceTransparency,
+            glassAvailable: glassAvailable
+        )
+        var backdrop = Self.backdrop(for: resolved, wantsGlassBackdrop: wantsGlassBackdrop)
+        if backdrop == .glass, !Self.osHasGlass { backdrop = .fill(opaque: false) }
+        let newState = ResolvedState(backdrop: backdrop, increaseContrast: options.increaseContrast)
+        guard newState != state else { return }
+        let structureChanged = (state?.backdrop == .glass) != (backdrop == .glass)
+        state = newState
+        if structureChanged {
+            rebuildBackdrop(glass: backdrop == .glass)
+        }
+        applyStyle()
+    }
+
+    private static var osHasGlass: Bool {
+        if #available(macOS 26.0, *) { return true } else { return false }
+    }
+
+    /// Moves `contentContainer` between this view and the glass without removing it from the
+    /// window. `NSView.addSubview` and `NSGlassEffectView.contentView` both re-parent in place;
+    /// `removeFromSuperview` or `contentView = nil` would detach it and drop first responder.
+    private func rebuildBackdrop(glass: Bool) {
+        rebuildCount += 1
+        let responder = window?.firstResponder as? NSView
+        let keptResponder = responder.flatMap { $0.isDescendant(of: contentContainer) ? $0 : nil }
+
+        if glass, #available(macOS 26.0, *) {
+            let effect = NSGlassEffectView(frame: bounds)
+            effect.autoresizingMask = [.width, .height]
+            addSubview(effect, positioned: .below, relativeTo: contentContainer)
+            contentContainer.frame = effect.bounds
+            // NSGlassEffectView.h: only `contentView` is guaranteed to be placed inside the glass.
+            effect.contentView = contentContainer
+            glassView = effect
+        } else {
+            let oldGlass = glassView
+            contentContainer.frame = bounds
+            addSubview(contentContainer)
+            // Leave `oldGlass.contentView` alone: clearing it would remove `contentContainer`.
+            oldGlass?.removeFromSuperview()
+            glassView = nil
+        }
+
+        if let keptResponder, let window, window.firstResponder !== keptResponder {
+            window.makeFirstResponder(keptResponder)
+        }
+        applyContentOpacity()
+    }
+
+    private func applyContentOpacity() {
+        let opaque = state?.backdrop != .glass
+        if let view = hostedView {
+            if opaque {
+                restoreHostedLayer(view)
+            } else {
+                view.layer?.isOpaque = false
+                view.layer?.backgroundColor = NSColor.clear.cgColor
+            }
+        }
+        if opaque != hostedContentShouldBeOpaque {
+            hostedContentShouldBeOpaque = opaque
+            contentOpacityDidChange?(opaque)
+        }
+    }
+
+    private func restoreHostedLayer(_ view: NSView) {
+        view.layer?.isOpaque = hostedViewLayerWasOpaque
+        view.layer?.backgroundColor = hostedViewLayerBackground
+    }
+
+    private func applyStyle() {
+        guard let state, let layer else { return }
+        switch state.backdrop {
+        case .glass:
+            // Reset everything the fill path sets, so nothing clips or covers the glass.
+            layer.backgroundColor = nil
+            layer.cornerRadius = 0
+            layer.masksToBounds = false
+            layer.borderWidth = 0
+            layer.borderColor = nil
+            if #available(macOS 26.0, *), let effect = glassView as? NSGlassEffectView {
+                effect.cornerRadius = cornerRadius
+                effect.tintColor = glassTintColor
+                effect.style = isClearStyle ? .clear : .regular
+                if #available(macOS 27.0, *) {
+                    effect.effectIsInteractive = isInteractive
+                }
+            }
+        case .fill(let opaque):
+            let fill = fillColor.withAlphaComponent(opaque ? 1 : fillOpacity)
+            let border = state.increaseContrast ? NSColor.labelColor.withAlphaComponent(0.45) : borderColor
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                layer.backgroundColor = fill.cgColor
+                layer.borderColor = border.cgColor
+            }
+            layer.cornerRadius = cornerRadius
+            layer.masksToBounds = true
+            layer.borderWidth = state.increaseContrast ? 1 : 0.5
+        }
+    }
+}
+
+/// Wraps the pane split tree. On macOS 26+ the tree sits in an `NSGlassEffectContainerView`
+/// `contentView` with `spacing = 0`, which batches the panes' glass without merging it across split
+/// gutters (`NSGlassEffectView.h`; docs §5.1). On macOS 15 it is a plain view.
+///
+/// The wrapper is picked once from the OS, never from the appearance, so a style change never
+/// re-parents the split tree. Add the split tree to `contentView`.
+@MainActor
+public final class KorePaneGlassContainerView: NSView {
+    /// Add the split tree (the `KorePaneGlassHostView`s and dividers) here.
+    public let contentView = NSView()
+    private(set) var glassContainer: NSView?
+
+    public override init(frame frameRect: NSRect = .zero) {
         super.init(frame: frameRect)
         commonInit()
     }
@@ -892,99 +1209,18 @@ public final class KorePaneGlassHostView: NSView {
     }
 
     private func commonInit() {
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self,
-            selector: #selector(accessibilityDisplayOptionsDidChange(_:)),
-            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
-            object: nil
-        )
-        rebuildBackdrop()
-    }
-
-    @objc private func accessibilityDisplayOptionsDidChange(_ note: Notification) {
-        rebuildBackdrop()
-    }
-
-    public func setHostedContent(_ view: NSView) {
-        contentContainer.subviews.forEach { $0.removeFromSuperview() }
-        view.translatesAutoresizingMaskIntoConstraints = false
-        contentContainer.addSubview(view)
-        NSLayoutConstraint.activate([
-            view.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
-            view.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor),
-            view.topAnchor.constraint(equalTo: contentContainer.topAnchor),
-            view.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor),
-        ])
-    }
-
-    private func pin(_ child: NSView, to parent: NSView) {
-        child.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            child.leadingAnchor.constraint(equalTo: parent.leadingAnchor),
-            child.trailingAnchor.constraint(equalTo: parent.trailingAnchor),
-            child.topAnchor.constraint(equalTo: parent.topAnchor),
-            child.bottomAnchor.constraint(equalTo: parent.bottomAnchor),
-        ])
-    }
-
-    private func rebuildBackdrop() {
-        let resolved = KoreResolvedAppearance.resolve(
-            requested: appearanceStyle,
-            reduceTransparency: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-        )
-
-        glassView?.removeFromSuperview()
-        glassView = nil
-        classicEffectView?.removeFromSuperview()
-        classicEffectView = nil
-        contentContainer.removeFromSuperview()
-        wantsLayer = true
-        layer?.backgroundColor = nil
-
-        if resolved.usesGlass, #available(macOS 26.0, *) {
-            let effect = NSGlassEffectView()
-            // NSGlassEffectView.h: only `contentView` is guaranteed to be placed inside the glass.
-            contentContainer.translatesAutoresizingMaskIntoConstraints = true
-            contentContainer.autoresizingMask = [.width, .height]
-            effect.contentView = contentContainer
-            addSubview(effect)
-            pin(effect, to: self)
-            glassView = effect
-        } else if !resolved.usesOpaqueSurfaces {
-            let vev = NSVisualEffectView()
-            vev.material = .hudWindow
-            vev.blendingMode = .behindWindow
-            vev.state = .followsWindowActiveState
-            vev.wantsLayer = true
-            addSubview(vev)
-            pin(vev, to: self)
-            vev.addSubview(contentContainer)
-            pin(contentContainer, to: vev)
-            classicEffectView = vev
+        contentView.autoresizingMask = [.width, .height]
+        if #available(macOS 26.0, *) {
+            let container = NSGlassEffectContainerView(frame: bounds)
+            container.spacing = 0
+            container.autoresizingMask = [.width, .height]
+            addSubview(container)
+            contentView.frame = container.bounds
+            container.contentView = contentView
+            glassContainer = container
         } else {
-            // Reduce Transparency: opaque themed layer.
-            addSubview(contentContainer)
-            pin(contentContainer, to: self)
-        }
-        applyStyle()
-    }
-
-    private func applyStyle() {
-        if #available(macOS 26.0, *), let effect = glassView as? NSGlassEffectView {
-            effect.cornerRadius = cornerRadius
-            effect.tintColor = tintColor
-            effect.style = isClearStyle ? .clear : .regular
-            if #available(macOS 27.0, *) {
-                effect.effectIsInteractive = isInteractive
-            }
-        } else if let vev = classicEffectView {
-            vev.layer?.cornerRadius = cornerRadius
-            vev.layer?.masksToBounds = true
-            vev.layer?.backgroundColor = tintColor?.cgColor
-        } else {
-            layer?.cornerRadius = cornerRadius
-            layer?.masksToBounds = true
-            layer?.backgroundColor = tintColor?.withAlphaComponent(1.0).cgColor
+            contentView.frame = bounds
+            addSubview(contentView)
         }
     }
 }
@@ -1049,7 +1285,28 @@ struct SessionsBottomDock: View {
             }
             .buttonStyle(.plain)
             .padding(.horizontal, 16)
-            .padding(.bottom, 8)
+            // Research: anchored 12–16pt above the bottom safe area.
+            .padding(.bottom, 12)
+        }
+    }
+}
+
+extension View {
+    /// Anchors `SessionsBottomDock` above the bottom safe area through `koreSafeAreaBar`, so the
+    /// list scrolls under it (docs §2 row 14).
+    func sessionsBottomDock(
+        isAgentFocusActive: Binding<Bool>,
+        onSettings: @escaping () -> Void,
+        onSearch: @escaping () -> Void,
+        onFilter: @escaping () -> Void
+    ) -> some View {
+        koreSafeAreaBar(edge: .bottom) {
+            SessionsBottomDock(
+                isAgentFocusActive: isAgentFocusActive,
+                onSettings: onSettings,
+                onSearch: onSearch,
+                onFilter: onFilter
+            )
         }
     }
 }
@@ -1069,7 +1326,7 @@ struct SessionsBottomDock: View {
 
 **Official Apple Mitigations & Rex's Pattern**:
 1. **Batch via `NSGlassEffectContainerView` with `spacing = 0` (`AK-Glass`) / `GlassEffectContainer` (`SUICore-mac`)**: `NSGlassEffectView.h` says the default spacing of zero "is sufficient for batch processing eligible glass effect views, while avoiding distortion and merging effects for other views in close proximity." Rex has a `SuperSplitGlassEffectContainerView` class (`specs/rex-mac-src/ui-strings.txt`); that it wraps the whole split tree with spacing 0 is unverified.
-2. **Keep Terminal Content Opaque Unless Translucent Glass Is Requested** (Kore choice): When `windowTransparency == 0`, render the Metal terminal `CAMetalLayer` (`isOpaque = true`) with standard rounded corners and reserve Liquid Glass for chrome (sidebar, toolbar clusters, floating headers, Find Bar, Command Palette, Floating Taskbar). Attach `NSGlassEffectView` behind a pane only when transparency > 0 or Glass Pane Material (`PaneGlassMaterial`) is enabled.
+2. **Keep Terminal Content Opaque Unless Translucent Glass Is Requested** (Kore choice): When `windowTransparency == 0`, render the Metal terminal `CAMetalLayer` (`isOpaque = true`) with standard rounded corners and reserve Liquid Glass for chrome (sidebar, toolbar clusters, floating headers, Find Bar, Command Palette, Floating Taskbar). Attach `NSGlassEffectView` behind a pane only when transparency > 0 or Glass Pane Material (`PaneGlassMaterial`, the Glass option of Interface Style) is in effect: pass that as `KorePaneGlassHostView.wantsGlassBackdrop`. With glass attached, the terminal layer must be non-opaque and cleared with alpha 0, or the glass is fully covered while still costing backdrop and portal passes.
 3. **Mount Floating Hover Headers Lazily**: In `On Hover` and `Hidden` header modes, do not keep invisible `opacity(0)` glass capsules alive over all panes. Insert the floating header view only for the hovered/revealed pane (using `.glassEffectTransition(.materialize)`), so idle panes run no refraction passes.
 4. **Pause Off-Screen Panes & Throttle Live Resize**: Stream only visible panes in the active tab; pause subscriptions/redraws for hidden tabs/sessions, and throttle PTY rewrap during split divider drags (Rex's `LiveResizeRewrapThrottle`), so divider drags don't reallocate glass geometry every frame.
 5. **Respect `NSGlassEffectView.contentView` Contract (`AK-Glass`)**: Never add direct subviews to `NSGlassEffectView` outside `contentView`; the header gives no z-order guarantee for them.
@@ -1078,7 +1335,7 @@ struct SessionsBottomDock: View {
 **The Problem**: Nesting one `.glassEffect` or `NSGlassEffectView` inside another produces muddy double refraction, blown-out rims, illegible terminal text, and extra compositor cost.
 
 **Mitigations**:
-1. **Propagate `koreInsideGlassSurface`**: `KoreGlassSurfaceModifier` sets `.environment(\.koreInsideGlassSurface, true)` on its subtree, and any nested `.koreGlassSurface` call draws no backdrop. Use `KoreGlassVariant.identity` (`Glass.identity`, `SUICore-mac`) when an inner view must opt out explicitly. (The spec previously attributed `noGlass` / `replacesGlass` states to Rex; neither string appears in the Rex research.)
+1. **Propagate `koreInsideGlassSurface`**: `KoreGlassSurfaceModifier` sets `.environment(\.koreInsideGlassSurface, true)` on its subtree in the glass, material and opaque cases, so any nested `.koreGlassSurface` call draws no backdrop in every mode, and `.koreGlassButton()` uses `.borderless` / `.borderedProminent` instead of a glass button style. Use `KoreGlassVariant.identity` (`Glass.identity`, `SUICore-mac`) when an inner view must opt out explicitly. (The spec previously attributed `noGlass` / `replacesGlass` states to Rex; neither string appears in the Rex research.)
 2. **Concrete Non-Glass Inner Surfaces**:
    - **Active sidebar tab pill** inside the glass sidebar → flat tinted fill (`bg.rowSelected`), **not** glass.
    - **Command Palette search field & selected row** inside the glass `NSPanel` → flat tint fill, **not** glass.
@@ -1090,7 +1347,7 @@ struct SessionsBottomDock: View {
 ### 5.3 Accessibility (Reduce Transparency, Increase Contrast, Reduce Motion, VoiceOver)
 | System Setting | Official SDK API | Required `KoreDesign` Behavior |
 |---|---|---|
-| **Reduce Transparency** | SwiftUI `@Environment(\.accessibilityReduceTransparency)`; AppKit `NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency` + `NSWorkspace.accessibilityDisplayOptionsDidChangeNotification` (`AK-AX`); UIKit `UIAccessibility.isReduceTransparencyEnabled` (`UK-AX`) | `KoreResolvedAppearance` resolves to Classic with opaque surfaces: no `NSGlassEffectView`, `.glassEffect` or `NSVisualEffectView`; render opaque `theme.cardBackground` / `theme.paneBackground` with crisp `0.5–1pt` borders. `KorePaneGlassHostView` re-evaluates on the notification. |
+| **Reduce Transparency** | SwiftUI `@Environment(\.accessibilityReduceTransparency)`; AppKit `NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency` + `NSWorkspace.accessibilityDisplayOptionsDidChangeNotification` (`AK-AX`); UIKit `UIAccessibility.isReduceTransparencyEnabled` (`UK-AX`) | `KoreResolvedAppearance` resolves to Classic with opaque surfaces: no `NSGlassEffectView`, `.glassEffect` or `NSVisualEffectView`; render opaque `theme.cardBackground` / `theme.paneBackground` with crisp `0.5–1pt` borders. `KorePaneGlassHostView` re-evaluates on the notification and fills its layer with `fillColor` at alpha 1. |
 | **Increase Contrast** | SwiftUI `@Environment(\.colorSchemeContrast)` (`.increased`, `SUICore-mac`); AppKit `NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast` (`AK-AX`); UIKit `UIAccessibility.isDarkerSystemColorsEnabled` (`UK-AX`) | Add `1pt` high-contrast strokes around glass capsules, pane cards, and selected sidebar pills; raise terminal minimum contrast ratio; disable translucent tint wash on pane headers. Rex has an `Improve Text Contrast` setting and `RaisedTextContrastNotice`; whether they follow the system Increase Contrast setting is unverified. |
 | **Reduce Motion** | SwiftUI `@Environment(\.accessibilityReduceMotion)`; AppKit `NSWorkspace.shared.accessibilityDisplayShouldReduceMotion` (`AK-AX`); UIKit `UIAccessibility.isReduceMotionEnabled` (`UK-AX`) | Force `KoreAnimationStyle` to `.off` (matching Rex), replace `.glassEffectTransition(.matchedGeometry)` with `.glassEffectTransition(.identity)` (`SUICore-mac`), and disable `Animate Blocked Tabs` (matching Rex) and `Animate Active Pane Highlight` (unverified for Rex). |
 | **Differentiate Without Color** | SwiftUI `@Environment(\.accessibilityDifferentiateWithoutColor)`; AppKit `accessibilityDisplayShouldDifferentiateWithoutColor` (`AK-AX`); UIKit `UIAccessibility.shouldDifferentiateWithoutColor` (`UK-AX`) | Pair every status color dot (`Blocked`, `Error`, `Done`, unread) with an explicit glyph/text capsule (e.g., `Blocked` pill, checkmark, exclamation mark) so state is never conveyed by color alone. |
@@ -1117,7 +1374,7 @@ The first draft of this document was checked against the SDK and the Rex researc
   - The four-corner `ConcentricRectangle` initializer has no `isUniform` parameter (`SUICore-mac`).
   - `GlassEffectContainer`, `safeAreaBar` and `tabViewBottomAccessory` take `@ContentBuilder` closures, a typealias of `ViewBuilder` (`SUICore-mac`).
   - `sharedBackgroundVisibility(_:)` is unavailable on tvOS, watchOS and visionOS, and also exists on `CustomizableToolbarContent` (`SUI-mac`).
-  - `.macOS(.v15)` / `.iOS(.v26)` in `Package.swift` need tools 6.0 / 6.2. This 5.9 manifest must use `.macOS("15.0")` / `.iOS("26.0")` (`PD`).
+  - `.macOS(.v15)` / `.iOS(.v26)` in `Package.swift` need tools 6.0 / 6.2 (`PD`). The manifest is `swift-tools-version: 6.2`, so it uses them directly. (An earlier draft wrongly said the manifest was 5.9 and the Xcode project targeted 14.0 / 18.0.)
   - `NSToolbarItem.style` / `backgroundTintColor` are also `ios(26.0)`, for Mac Catalyst (`AK-Toolbar`).
 - **Code**:
   - `KoreTheme.merinoLight` was referenced but never defined. This was the only compile error.
@@ -1127,5 +1384,14 @@ The first draft of this document was checked against the SDK and the Rex researc
   - `koreGlassButton` used glass even in Classic mode and under Reduce Transparency, and dropped the tint on the Classic non-prominent path.
   - The `koreSafeAreaBar` fallback turned `spacing: nil` (system default) into `0`.
   - `paneGlassTint` clamped to `0.92`, while §3.1 says `0.88`.
+- **Review fixes** (each covered by `KoreDesignTests`):
+  - `KorePaneGlassHostView` rebuilt its tree on every accessibility notification and every `appearanceStyle` assignment. It called `removeFromSuperview` on the content, which detached the Metal view from the window and moved first responder to the `NSWindow`. It now returns early when the resolved backdrop is unchanged and moves the content in place on a real change.
+  - It put `NSGlassEffectView` behind an opaque `CAMetalLayer`, so the glass ran backdrop and portal passes but was never visible. Glass now needs `wantsGlassBackdrop`, and makes the hosted layer non-opaque and clear.
+  - Its Reduce Transparency path set no background when `tintColor` was `nil`. The fill is now a required `fillColor` drawn at alpha 1.
+  - Classic panes used `NSVisualEffectView` (`.hudWindow`, `.behindWindow`), which is a dark HUD material that shows the desktop. They now use a theme fill and hairline, as in Rex.
+  - The host layer kept `cornerRadius` and `masksToBounds` after leaving the opaque path.
+  - `koreGlassButton` ignored `koreInsideGlassSurface`, and only the glass case of `koreGlassSurface` set it.
+  - Glass Pane Material and window transparency were theme fields. They are now derived from Interface Style and stored in `KoreAdvancedAppearance`.
+  - The sessions dock used an `8pt` bottom offset and was not anchored through `koreSafeAreaBar`.
 - **Rex claims**: these symbols do not appear in the Rex research and were removed or replaced: `paneLiquidGlass` (real: `PaneGlassMaterial`, "Glass Pane Material"), `glassMergeSpacingFactor`, `paneGlassContainerView` (real: `SuperSplitGlassEffectContainerView`), `noGlass`, `replacesGlass`, and the `inactivePaneContentOpacity` / `inactivePaneSurfaceOpacity` keys (real: setting titles). Unsupported macOS measurements, dark colors, typography, defaults and behaviors are marked (unverified). Values that differ from the research were corrected: sheet detent ~33%, iPad selected-row radius 12–14pt, and the macOS settings sidebar (AppKit `SettingsSidebarViewController`).
 - **Kore repo facts**: the hard-coded terminal color lives in `TerminalViewportView.swift`, not `WorkspaceView.swift`. The quick-key and metadata rows live in `PaneView` in `WorkspaceView.swift`, not under `#if os(macOS)` in `TerminalViewportView.swift`.
