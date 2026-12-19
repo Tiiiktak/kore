@@ -20,8 +20,8 @@ use crate::shim::{
     C2S_ACK_EXIT, C2S_ATTACH, C2S_INPUT, C2S_KILL_AND_EXIT, C2S_RESIZE,
 };
 use crate::types::{
-    bound_meta_command, unix_now, BlockEvent, GlobalBlockEvent, ShimCmd, DEFAULT_RING_BYTES,
-    SHIM_INPUT_CHUNK,
+    bound_meta_command, unix_now, BlockEvent, GlobalBlockEvent, ShimCtrl, ShimInput,
+    DEFAULT_RING_BYTES, SHIM_INPUT_CHUNK, SHIM_INPUT_QUEUE_CAP,
 };
 
 impl PtyManager {
@@ -30,7 +30,8 @@ impl PtyManager {
         block_id: String,
         sock_path: PathBuf,
         since_seq: u64,
-        mut cmd_rx: mpsc::UnboundedReceiver<ShimCmd>,
+        mut input_rx: mpsc::Receiver<ShimInput>,
+        mut ctrl_rx: mpsc::UnboundedReceiver<ShimCtrl>,
     ) {
         let mgr = Arc::clone(self);
         tokio::spawn(async move {
@@ -47,26 +48,38 @@ impl PtyManager {
             }
 
             let writer_bid = block_id.clone();
-            let writer_task = tokio::spawn(async move {
-                while let Some(cmd) = cmd_rx.recv().await {
-                    let res = match cmd {
-                        ShimCmd::Input(data) => {
+            let mut writer_task = tokio::spawn(async move {
+                loop {
+                    let res = tokio::select! {
+                        biased;
+                        ctrl = ctrl_rx.recv() => {
+                            let Some(ctrl) = ctrl else { break };
+                            match ctrl {
+                                ShimCtrl::Resize(sz) => {
+                                    write_frame(&mut wr, C2S_RESIZE, &encode_resize(sz)).await
+                                }
+                                ShimCtrl::KillAndExit(grace) => {
+                                    write_frame(&mut wr, C2S_KILL_AND_EXIT, &grace.to_le_bytes()).await
+                                }
+                                ShimCtrl::AckExit => write_frame(&mut wr, C2S_ACK_EXIT, &[]).await,
+                            }
+                        }
+                        req = input_rx.recv() => {
+                            let Some(req) = req else { break };
                             let mut r = Ok(());
-                            for chunk in data.chunks(SHIM_INPUT_CHUNK) {
+                            for chunk in req.data.chunks(SHIM_INPUT_CHUNK) {
                                 r = write_frame(&mut wr, C2S_INPUT, chunk).await;
                                 if r.is_err() {
                                     break;
                                 }
                             }
+                            if r.is_ok() {
+                                if let Some(done) = req.done {
+                                    let _ = done.send(());
+                                }
+                            }
                             r
                         }
-                        ShimCmd::Resize(sz) => {
-                            write_frame(&mut wr, C2S_RESIZE, &encode_resize(sz)).await
-                        }
-                        ShimCmd::KillAndExit(grace) => {
-                            write_frame(&mut wr, C2S_KILL_AND_EXIT, &grace.to_le_bytes()).await
-                        }
-                        ShimCmd::AckExit => write_frame(&mut wr, C2S_ACK_EXIT, &[]).await,
                     };
                     if let Err(e) = res {
                         debug!(block_id = %writer_bid, error = %e, "shim writer closed");
@@ -126,8 +139,11 @@ impl PtyManager {
                                     for reply in replies {
                                         let is_osc7501_reply = reply.starts_with(b"\x1b]7501;");
                                         if is_osc7501_reply || detached {
-                                            if let Some(tx) = &blk.cmd_tx {
-                                                let _ = tx.send(ShimCmd::Input(Bytes::from(reply)));
+                                            if let Some(tx) = &blk.input_tx {
+                                                let _ = tx.try_send(ShimInput {
+                                                    data: Bytes::from(reply),
+                                                    done: None,
+                                                });
                                             }
                                         }
                                     }
@@ -265,8 +281,9 @@ impl PtyManager {
                                         state: blk.program_status.clone(),
                                     });
                                 }
-                                if let Some(tx) = blk.cmd_tx.take() {
-                                    let _ = tx.send(ShimCmd::AckExit);
+                                blk.input_tx = None;
+                                if let Some(tx) = blk.ctrl_tx.take() {
+                                    let _ = tx.send(ShimCtrl::AckExit);
                                 }
                                 let _ = blk.tx.send(BlockEvent::Exited {
                                     exit_code,
@@ -291,8 +308,14 @@ impl PtyManager {
             if !clean_exit {
                 mgr.mark_unexpected_exit(&block_id);
             }
-            // Wait briefly so writer_task flushes C2S_ACK_EXIT cleanly before abort
-            let _ = tokio::time::timeout(Duration::from_millis(200), writer_task).await;
+            // Wait briefly so writer_task flushes C2S_ACK_EXIT cleanly, then abort so
+            // any pending input oneshots fail promptly rather than hanging.
+            if tokio::time::timeout(Duration::from_millis(200), &mut writer_task)
+                .await
+                .is_err()
+            {
+                writer_task.abort();
+            }
         });
     }
 
@@ -301,7 +324,8 @@ impl PtyManager {
         if let Some(blk) = map.get_mut(block_id) {
             if blk.info.status == BlockStatus::Running {
                 blk.info.status = BlockStatus::Exited;
-                blk.cmd_tx = None;
+                blk.input_tx = None;
+                blk.ctrl_tx = None;
                 blk.info.updated_at = unix_now();
                 let removed = blk.program_status.clear_with_ids();
                 if !removed.is_empty() {
@@ -414,14 +438,16 @@ impl PtyManager {
             }
         };
 
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<ShimCmd>();
+        let (input_tx, input_rx) = mpsc::channel::<ShimInput>(SHIM_INPUT_QUEUE_CAP);
+        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<ShimCtrl>();
         let (info, checkpoint_to_save) = {
             let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
             let blk = map
                 .get_mut(block_id)
                 .ok_or_else(|| anyhow!("block vanished during wake: {block_id}"))?;
             blk.waking = false;
-            blk.cmd_tx = Some(cmd_tx);
+            blk.input_tx = Some(input_tx);
+            blk.ctrl_tx = Some(ctrl_tx);
             blk.fg_pgid = bin.fg_pgid;
             blk.shim_mode_bits = bin.mode_bits;
             // Reset stale alt-screen / modes cleanly and align ring watermark to fresh shim seq=0
@@ -451,7 +477,7 @@ impl PtyManager {
         if let Some((meta, snap)) = checkpoint_to_save {
             self.save_checkpoint_pair(&meta, &snap);
         }
-        self.spawn_shim_pump(block_id.to_string(), sock_path, 0, cmd_rx);
+        self.spawn_shim_pump(block_id.to_string(), sock_path, 0, input_rx, ctrl_rx);
         Ok(info)
     }
 }

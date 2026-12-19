@@ -511,7 +511,7 @@ async fn api_input_block(
     if body["enter"].as_bool().unwrap_or(false) {
         bytes.push(b'\r');
     }
-    match st.pty.write_input(&bid, Bytes::from(bytes)) {
+    match st.pty.write_input_acked(&bid, Bytes::from(bytes)).await {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e.to_string() }))),
     }
