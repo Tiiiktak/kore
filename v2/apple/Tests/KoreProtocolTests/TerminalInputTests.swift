@@ -31,7 +31,9 @@ final class TerminalInputTests: XCTestCase {
 
     func testPasteAndFocusEncoding() {
         XCTAssertEqual(KoreTerminalInput.paste("a", bracketed: false), Data("a".utf8))
-        XCTAssertEqual(KoreTerminalInput.paste("a", bracketed: true), Data("\u{1B}[2004ha\u{1B}[2004l".utf8))
+        XCTAssertEqual(KoreTerminalInput.paste("a", bracketed: true), Data("\u{1B}[200~a\u{1B}[201~".utf8))
+        XCTAssertEqual(KoreTerminalInput.paste("a\nb", bracketed: false), Data("a\rb".utf8))
+        XCTAssertEqual(KoreTerminalInput.paste("x\u{1B}[201~y", bracketed: true), Data("\u{1B}[200~x [201~y\u{1B}[201~".utf8))
         XCTAssertEqual(KoreTerminalInput.focus(true), Data("\u{1B}[I".utf8))
         XCTAssertEqual(KoreTerminalInput.focus(false), Data("\u{1B}[O".utf8))
     }

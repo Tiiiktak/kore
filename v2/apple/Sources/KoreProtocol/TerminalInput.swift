@@ -119,15 +119,36 @@ public enum KoreTerminalInput {
         return Data([0x1B, 0x5B, 0x4D, cb, cx, cy])
     }
 
-    /// Wrap pasted text with the terminal's bracketed-paste markers when the
-    /// active VT mode requests them.
+    /// Clipboard text for the PTY with Ghostty's paste rules
+    /// (`ghostty_paste_encode`, which `KoreTerminalPaste` calls where
+    /// libghostty-vt is linked): ESC, NUL, DEL and the C0 controls the tty
+    /// line discipline acts on become spaces, so a paste cannot end the
+    /// bracket early (`ESC [ 201 ~`) or inject sequences and signals. With
+    /// bracketed paste (mode 2004) the text is framed by `ESC [ 200 ~` and
+    /// `ESC [ 201 ~`; without it LF becomes CR, as the Enter key sends.
     public static func paste(_ text: String, bracketed: Bool) -> Data {
         var data = Data()
-        if bracketed { data.append(contentsOf: [0x1B, 0x5B, 0x32, 0x30, 0x30, 0x34, 0x68]) }
-        data.append(Data(text.utf8))
-        if bracketed { data.append(contentsOf: [0x1B, 0x5B, 0x32, 0x30, 0x30, 0x34, 0x6C]) }
+        data.reserveCapacity(text.utf8.count + 12)
+        if bracketed { data.append(contentsOf: pasteStart) }
+        for byte in text.utf8 {
+            if byte == 0x0A {
+                data.append(bracketed ? 0x0A : 0x0D)
+            } else if pasteStrippedBytes.contains(byte) {
+                data.append(0x20)
+            } else {
+                data.append(byte)
+            }
+        }
+        if bracketed { data.append(contentsOf: pasteEnd) }
         return data
     }
+
+    /// `ESC [ 200 ~` and `ESC [ 201 ~`.
+    public static let pasteStart: [UInt8] = Array("\u{1B}[200~".utf8)
+    public static let pasteEnd: [UInt8] = Array("\u{1B}[201~".utf8)
+    /// Bytes a paste replaces with a space (the set `ghostty_paste_encode` uses).
+    public static let pasteStrippedBytes: Set<UInt8> = [0x00, 0x03, 0x04, 0x05, 0x08, 0x0F, 0x11, 0x12, 0x13,
+                                                        0x15, 0x16, 0x17, 0x1A, 0x1B, 0x1C, 0x7F]
 
     /// Focus-in and focus-out notifications for terminals with mode 1004.
     public static func focus(_ focused: Bool) -> Data {
