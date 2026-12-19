@@ -114,12 +114,19 @@ public final class KoreVTEngine: KoreVTEngineInterface {
     // MARK: - Geometry and lifecycle
 
     /// Resizes the grid. The primary screen reflows when wraparound is on.
+    /// If libghostty rejects the size (e.g. out of memory), the engine keeps
+    /// its previous size and `cols`/`rows` still describe the terminal.
     public func resize(cols: Int, rows: Int, cellPixelWidth: Int? = nil, cellPixelHeight: Int? = nil) {
-        self.cols = Self.clampDimension(cols)
-        self.rows = Self.clampDimension(rows)
-        if let cellPixelWidth { self.cellPixelWidth = UInt32(clamping: max(1, cellPixelWidth)) }
-        if let cellPixelHeight { self.cellPixelHeight = UInt32(clamping: max(1, cellPixelHeight)) }
-        _ = ghostty_terminal_resize(terminal, UInt16(self.cols), UInt16(self.rows), self.cellPixelWidth, self.cellPixelHeight)
+        let newCols = Self.clampDimension(cols)
+        let newRows = Self.clampDimension(rows)
+        let newWidth = cellPixelWidth.map { UInt32(clamping: max(1, $0)) } ?? self.cellPixelWidth
+        let newHeight = cellPixelHeight.map { UInt32(clamping: max(1, $0)) } ?? self.cellPixelHeight
+        guard ghostty_terminal_resize(terminal, UInt16(newCols), UInt16(newRows), newWidth, newHeight) == GHOSTTY_SUCCESS
+        else { return }
+        self.cols = newCols
+        self.rows = newRows
+        self.cellPixelWidth = newWidth
+        self.cellPixelHeight = newHeight
         cachedCells = nil
     }
 

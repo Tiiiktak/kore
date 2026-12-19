@@ -77,5 +77,38 @@ final class KoreVTEngineInterfaceTests: XCTestCase {
     func testRealEngineIsSupportedWhereLibghosttyLinks() {
         XCTAssertTrue(KoreVTEngine.isSupported)
     }
+
+    /// The stub reports the same cursor and mode bits as the real engine,
+    /// fresh and after seeding, so callers falling back to the ANSI renderer
+    /// still see the daemon's cursor.
+    func testUnavailableEngineMatchesRealCursorAndModes() throws {
+        let freshReal = KoreVTEngine(cols: 10, rows: 2)
+        let freshStub = KoreVTUnavailableEngine(cols: 10, rows: 2)
+        XCTAssertEqual(freshStub.modeBits, freshReal.modeBits)
+        XCTAssertEqual(freshStub.snapshotGrid().cursor, freshReal.snapshotGrid().cursor)
+
+        let modes = [
+            KoreTerminalMode.cursorVisible | KoreTerminalMode.autoWrap,
+            KoreTerminalMode.altScreen | KoreTerminalMode.mouseAny | KoreTerminalMode.kittyKeyboard,
+            KoreTerminalMode.canonicalEcho | KoreTerminalMode.bracketedPaste,
+        ]
+        for style in 0...6 {
+            for visible in [true, false] {
+                for bits in modes {
+                    // (30, 9) lies outside the 12x3 screen and is clamped.
+                    for (x, y) in [(4, 1), (30, 9)] {
+                        let json = #"{"size":{"cols":12,"rows":3},"cursor":{"x":\#(x),"y":\#(y),"visible":\#(visible),"style":\#(style)},"mode_bits":\#(bits),"seq":1,"scrollback_lines":0,"viewport_ansi":"hi"}"#
+                        let snap = try JSONDecoder().decode(ViewportSnapshot.self, from: Data(json.utf8))
+                        let real = KoreVTEngine(snapshot: snap)
+                        let stub = KoreVTUnavailableEngine(snapshot: snap)
+                        let label = "style \(style) visible \(visible) bits \(bits) at \(x),\(y)"
+                        XCTAssertEqual(stub.modeBits, real.modeBits, label)
+                        XCTAssertEqual(stub.cursorPosition, real.cursorPosition, label)
+                        XCTAssertEqual(stub.snapshotGrid().cursor, real.snapshotGrid().cursor, label)
+                    }
+                }
+            }
+        }
+    }
     #endif
 }

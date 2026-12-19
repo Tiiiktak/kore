@@ -25,8 +25,13 @@ public final class KoreVTUnavailableEngine: KoreVTEngineInterface {
     public let theme: KoreVTTheme
     public private(set) var title = ""
     public private(set) var cwd = ""
-    public private(set) var modeBits: UInt32 = 0
+    /// Starts with the modes a fresh libghostty terminal reports.
+    public private(set) var modeBits = KoreVTUnavailableEngine.defaultModeBits
     public private(set) var cursorPosition = KoreVTPoint(row: 0, col: 0)
+    private var cursorShape = KoreCursorShape.block
+    private var cursorBlinking = false
+
+    private static let defaultModeBits = KoreTerminalMode.cursorVisible | KoreTerminalMode.autoWrap
 
     public var isAlternateScreen: Bool { modeBits & KoreTerminalMode.altScreen != 0 }
     public var scrollbackRowCount: Int { 0 }
@@ -56,8 +61,10 @@ public final class KoreVTUnavailableEngine: KoreVTEngineInterface {
     public func reset() {
         title = ""
         cwd = ""
-        modeBits = 0
+        modeBits = Self.defaultModeBits
         cursorPosition = KoreVTPoint(row: 0, col: 0)
+        cursorShape = .block
+        cursorBlinking = false
     }
 
     public func apply(_ snapshot: ViewportSnapshot) {
@@ -67,8 +74,23 @@ public final class KoreVTUnavailableEngine: KoreVTEngineInterface {
         }
         title = snapshot.title
         cwd = snapshot.cwd
-        modeBits = snapshot.modeBits
-        cursorPosition = KoreVTPoint(row: Int(snapshot.cursor.y), col: Int(snapshot.cursor.x))
+        // Same results as KoreVTEngine.apply: the cursor's own visibility
+        // wins over the mode bit, canonicalEcho is not VT state, the cursor
+        // is clamped to the screen, and `style` is a DECSCUSR parameter.
+        var bits = snapshot.modeBits & ~(KoreTerminalMode.cursorVisible | KoreTerminalMode.canonicalEcho)
+        if snapshot.cursor.visible { bits |= KoreTerminalMode.cursorVisible }
+        modeBits = bits
+        cursorPosition = KoreVTPoint(row: min(Int(snapshot.cursor.y), rows - 1),
+                                     col: min(Int(snapshot.cursor.x), cols - 1))
+        switch snapshot.cursor.style {
+        case 1, 2: cursorShape = .block
+        case 3, 4: cursorShape = .underline
+        case 5, 6: cursorShape = .bar
+        default: break
+        }
+        if (1...6).contains(snapshot.cursor.style) {
+            cursorBlinking = snapshot.cursor.style % 2 == 1
+        }
     }
 
     public func snapshotGrid() -> KoreTerminalGrid {
@@ -79,7 +101,8 @@ public final class KoreVTUnavailableEngine: KoreVTEngineInterface {
         grid.title = title
         grid.cwd = cwd
         grid.cursor = KoreGridCursor(col: cursorPosition.col, row: cursorPosition.row,
-                                     visible: modeBits & KoreTerminalMode.cursorVisible != 0)
+                                     visible: modeBits & KoreTerminalMode.cursorVisible != 0,
+                                     shape: cursorShape, blinking: cursorBlinking)
         return grid
     }
 
