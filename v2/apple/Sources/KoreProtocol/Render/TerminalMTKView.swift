@@ -23,7 +23,13 @@ public final class KoreTerminalMTKView: MTKView {
         didSet {
             guard let grid else { return }
             renderer.update(grid: grid)
-            updateBlinkTimer()
+            // Like other terminals, show the cursor solid again whenever it
+            // moves or the text on its row changes (typing, output).
+            if oldValue?.cursor != grid.cursor || renderer.lastRebuiltRows.contains(grid.cursor.row) {
+                restartBlink()
+            } else {
+                updateBlinkTimer()
+            }
             requestDraw()
         }
     }
@@ -72,7 +78,8 @@ public final class KoreTerminalMTKView: MTKView {
     private var deliveredLayout: KoreTerminalLayout?
     private var layoutDeliveryPending = false
 
-    private var blinkTimer: Timer?
+    /// Internal so tests can observe the blink phase.
+    private(set) var blinkTimer: Timer?
 
     public init?(fontName: String? = nil, fontSize: CGFloat = 13) {
         guard let renderer = try? KoreMetalRenderer(fontName: fontName, fontSize: fontSize, scale: 2) else { return nil }
@@ -138,6 +145,14 @@ public final class KoreTerminalMTKView: MTKView {
         #else
         setNeedsDisplay()
         #endif
+    }
+
+    /// Starts a fresh blink cycle with the cursor visible.
+    private func restartBlink() {
+        blinkTimer?.invalidate()
+        blinkTimer = nil
+        renderer.blinkOn = true
+        updateBlinkTimer()
     }
 
     private func updateBlinkTimer() {

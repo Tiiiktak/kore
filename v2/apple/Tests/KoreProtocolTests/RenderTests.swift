@@ -879,6 +879,47 @@ final class TerminalMTKViewTests: XCTestCase {
         return try XCTUnwrap(KoreTerminalMTKView(fontSize: 13))
     }
 
+    func testBlinkPhaseRestartsWhenCursorMovesOrItsRowChanges() throws {
+        let view = try makeView()
+        var grid = KoreTerminalGrid(cols: 10, rows: 4)
+        grid.cursor = KoreGridCursor(col: 0, row: 1, blinking: true)
+        grid.generation = 1
+        view.grid = grid
+        let first = try XCTUnwrap(view.blinkTimer, "blinking cursor starts the timer")
+
+        // Output on another row keeps the current phase.
+        view.renderer.blinkOn = false
+        grid[3, 0] = KoreCell(text: "x")
+        grid.generation += 1
+        view.grid = grid
+        XCTAssertFalse(view.renderer.blinkOn)
+        XCTAssertTrue(view.blinkTimer === first)
+
+        // Moving the cursor shows it and restarts the cycle.
+        grid.cursor.col = 1
+        grid.generation += 1
+        view.grid = grid
+        XCTAssertTrue(view.renderer.blinkOn)
+        let second = try XCTUnwrap(view.blinkTimer)
+        XCTAssertFalse(second === first)
+        XCTAssertFalse(first.isValid)
+
+        // So does new text on the cursor row with the cursor in place.
+        view.renderer.blinkOn = false
+        grid[1, 5] = KoreCell(text: "y")
+        grid.generation += 1
+        view.grid = grid
+        XCTAssertTrue(view.renderer.blinkOn)
+        XCTAssertFalse(view.blinkTimer === second)
+
+        // A non-blinking cursor stops the timer.
+        grid.cursor.blinking = false
+        grid.generation += 1
+        view.grid = grid
+        XCTAssertNil(view.blinkTimer)
+        XCTAssertTrue(view.renderer.blinkOn)
+    }
+
     func testLayoutChangesAreDeliveredAsynchronouslyAndCoalesced() throws {
         let view = try makeView()
         var delivered: [KoreTerminalLayout] = []
