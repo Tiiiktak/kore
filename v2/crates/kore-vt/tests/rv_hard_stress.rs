@@ -231,3 +231,28 @@ fn rv_hard_legacy_client_tail_request_after_eviction() {
     );
     assert_eq!(web.lines, tail.lines);
 }
+
+#[test]
+fn rv_hard_restore_snapshot_epoch_never_goes_backwards() {
+    let mut pre = GhosttyVtEngine::new(PaneSize::clamped(80, 24, 640, 384), 500);
+    for i in 0..40 {
+        pre.feed(format!("line-{i:03}\r\n").as_bytes());
+    }
+    for _ in 0..6 {
+        pre.feed(b"\x1b[3J");
+        pre.feed(b"after-clear\r\n");
+    }
+    let snap = pre.viewport_snapshot(1234, true);
+    let pre_epoch = snap.scrollback_epoch;
+    assert!(pre_epoch >= 7, "expected pre_epoch >= 7, got {pre_epoch}");
+
+    let mut post = GhosttyVtEngine::new(PaneSize::clamped(80, 24, 640, 384), 500);
+    post.restore_snapshot(&snap);
+    let post_snap = post.viewport_snapshot(1234, false);
+    assert!(
+        post_snap.scrollback_epoch > pre_epoch,
+        "post-restart epoch {} must strictly exceed persisted epoch {}",
+        post_snap.scrollback_epoch,
+        pre_epoch
+    );
+}
