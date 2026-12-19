@@ -789,13 +789,21 @@ No backward-compatible API is kept. Removed in v2.1: `/api/v2/layout/*`, `GET/PO
 
 ### Open questions for the server team
 
-1. Event payload fields. The describe files name most events but give no payload shapes. Payloads marked "Kore" in the catalog are a proposal. Should we capture live Rex frames for each event before freezing them?
-2. Resume. Is a per-client replay ring worth its memory, or should Kore copy Rex exactly (no replay; reconnect means bootstrap)? If kept, is 60 seconds and the 8 MiB backlog the right bound for the ring?
-4. Session home and federation. Should a session be pinned to the node that created it, or can its home move? What happens to a hub session when the hub itself goes down while its blocks run on live nodes?
-5. Detached blocks on a remote node whose home session is destroyed: reap at once, or keep for undo when `undoable` is set?
-6. Keymaps and Lua. `client.keymap`, `client.action`, `client.key`, and `client.set_script` need a scripting runtime (mlua) or a declarative replacement. Until then they return `not_supported`. Which way?
-7. Limits. Rex enforces windows per session, blocks per window, and blocks per server, but the describe files don't give the numbers. Proposed: 64 windows, 32 blocks per window, 512 blocks per daemon.
-8. Principals for the Web client and share links: which methods may a `share` principal call, and should `token` principals be per device (ties into pairing)?
-9. REST calls act as transient `attach_all` clients. Should `undoable` work over REST (with a server-side owner such as the CLI's stable client ID), so `kore kill` can be undone?
-10. `TERM_EVENT` duplication. Terminal metadata goes out both as `TERM_EVENT` on data subscriptions and as `block_event`. Keep both, or drop `TERM_EVENT` metadata once clients use `block_event`?
-11. `kore.terminal` creator name. Keep `kore.terminal`, or reuse Rex's `com.superlogical.terminal` so Rex clients and scripts work against Kore unchanged?
+Numbers stay stable across revisions of this draft, and "open question N" elsewhere means QN. Resolved questions keep their number under "Resolved".
+
+- Q1. Event payload fields. The describe files name most events but give no payload shapes. Payloads marked "Kore" in the catalogs are a proposal. Should we capture live Rex frames for each event before freezing them?
+- Q4. Session home and federation. Should a session be pinned to the node that created it, or can its home move? What happens to a hub session when the hub itself goes down while its blocks run on live nodes?
+- Q6. Keymaps and Lua. `client.keymap`, `client.action`, `client.key`, and `client.set_script` need a scripting runtime (mlua) or a declarative replacement. Until then they return `not_supported`. Which way?
+- Q7. Limits. Rex enforces windows per session, blocks per window, and blocks per server, but the describe files don't give the numbers. Proposed: 64 windows, 32 blocks per window, 512 blocks per daemon.
+- Q8. Principals for the Web client and share links: which methods may a `share` principal call, and should `token` principals be per device (ties into pairing)? The draft makes `server.stop` and `hosts.*` writes owner-only and `server.config_reload` local-only.
+- Q9. REST calls act as transient `attach_all` clients. Should `undoable` work over REST (with a server-side owner such as the CLI's `instance_id`), so `kore kill` can be undone?
+- Q10. `TERM_EVENT` duplication. Terminal metadata goes out both as `TERM_EVENT` on data subscriptions and as `block_event`. Keep both, or drop `TERM_EVENT` metadata once clients use `block_event`?
+- Q11. `kore.terminal` creator name. Keep `kore.terminal`, or reuse Rex's `com.superlogical.terminal`? Rex clients can't talk to Kore unchanged anyway (`t`, `/ws`, tickets in `sub`), so the gain is limited to scripts and saved layouts that name the flavor.
+- Q12. `selection_copied` and `url_clicked`. Neither the describe files nor the study say what produces them in Rex (a client report, or the server's own selection and link handling). Until that is known, Kore doesn't send them.
+- Q13. Program exit. Rex's `exit` option values and its quick-failure threshold aren't in the describe files. The draft uses `close` / `keep_open` and 5 seconds. Also, Rex says a kept block "accepts no input" without saying whether input calls fail; the draft accepts and discards it.
+
+Resolved in this revision:
+
+- Q2. Resume. Identity follows Rex exactly: a valid token within the grace period keeps the client whether or not events can be replayed. Replay is a separate optimization bounded by the grace period and `event_backlog_bytes`; when it isn't possible the client bootstraps, as a Rex client always does (Resume).
+- Q3. Revision persistence. Keep the jump of 1024, write the jumped revisions back before serving, count unwritten revisions across all sessions with a background write at 512 and a synchronous one before 1024, and write changes that raise no revision synchronously (`session.view` rules).
+- Q5. Blocks of a destroyed session on a remote node. `session.destroy` closes every block of the session, so the node hangs them up at once; with `undoable`, the home holds the whole session, blocks running, for about a minute, and frees them when the hold ends (rex-api/session.destroy.txt, rex-api/client.undo_close.txt). A node that is down at that moment hangs them up when its link comes back (boot reconciliation, step 5).
