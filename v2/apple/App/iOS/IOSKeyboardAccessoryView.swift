@@ -295,8 +295,8 @@ struct IOSKeyboardKeyRowBar: View {
                             Text("Ctrl")
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(.white)
-                                .padding(.horizontal, 12)
-                                .frame(height: 34)
+                                .padding(.horizontal, 10)
+                                .frame(minWidth: 38, minHeight: 34)
                                 .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
@@ -407,8 +407,8 @@ struct IOSKeyboardKeyRowBar: View {
             Text(title)
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .frame(minWidth: 42, minHeight: 34)
+                .padding(.horizontal, 10)
+                .frame(minWidth: 38, minHeight: 34)
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -421,7 +421,7 @@ struct IOSKeyboardKeyRowBar: View {
             Image(systemName: symbol)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.white)
-                .frame(width: 38, height: 34)
+                .frame(width: 34, height: 34)
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)

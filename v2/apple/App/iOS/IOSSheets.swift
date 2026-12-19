@@ -19,7 +19,7 @@ struct IOSConnectHostSheet: View {
             }
         }
         .presentationDetents(showManualSetup ? [.medium, .large] : [.height(290), .medium])
-        .presentationDragIndicator(.visible)
+        .presentationDragIndicator(.hidden)
         .presentationCornerRadius(38)
     }
 
@@ -237,10 +237,8 @@ struct IOSSettingsSheet: View {
                     Button { dismiss() } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 15, weight: .semibold))
-                            .frame(width: 36, height: 36)
                     }
-                    .koreGlassSurface(.interactive(), in: .circle)
-                    .buttonStyle(.plain)
+                    .accessibilityLabel("Close Settings")
                 }
             }
         }

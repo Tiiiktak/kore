@@ -137,7 +137,7 @@ struct IPadWorkspaceView: View {
                         agentFocusStyle: false,
                         orientation: .vertical,
                         hasUnreadDot: state?.needsAttention == true,
-                        haloColor: Color(koreHex: KorePalette.terminalDark)
+                        haloColor: IOSBlockPresentation.terminalSurfaceColor
                     )
 
                     VStack(alignment: .leading, spacing: 0) {
@@ -429,7 +429,7 @@ private struct IPadPaneCardView: View {
             .padding(.trailing, 10)
             .accessibilityLabel("Pane Actions")
         }
-        .background(Color(koreHex: KorePalette.terminalDark))
+        .background(IOSBlockPresentation.terminalSurfaceColor)
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 18, style: .continuous)

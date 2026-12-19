@@ -182,6 +182,13 @@ enum IOSProgramKind: Equatable, Sendable {
 
 /// Text & metadata formatting helpers matching rex-ios-ui-spec §1.2, §2.1, §2.2.
 enum IOSBlockPresentation {
+    /// Matches the live Metal VT renderer background (`KoreVTTheme.kore.background`)
+    /// so the header bar, pane card padding, and terminal canvas have zero seam.
+    static var terminalSurfaceColor: Color {
+        let c = KoreVTTheme.kore.background
+        return Color(red: c.red, green: c.green, blue: c.blue)
+    }
+
     static func displayTitle(_ block: KoreBlock?, fallback: String) -> String {
         guard let block else { return fallback }
         if let custom = block.customTitle, !custom.isEmpty { return custom }

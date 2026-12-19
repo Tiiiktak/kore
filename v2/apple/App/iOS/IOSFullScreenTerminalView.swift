@@ -87,7 +87,7 @@ struct IOSFullScreenTerminalView: View {
 
             panePager
         }
-        .background(Color(koreHex: KorePalette.terminalDark).ignoresSafeArea())
+        .background(IOSBlockPresentation.terminalSurfaceColor.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .toolbar(.hidden, for: .navigationBar)
         .koreSafeAreaBar(edge: .bottom) {
@@ -187,7 +187,7 @@ struct IOSFullScreenTerminalView: View {
                         agentFocusStyle: false,
                         orientation: .vertical,
                         hasUnreadDot: state?.needsAttention == true,
-                        haloColor: Color(koreHex: KorePalette.terminalDark)
+                        haloColor: IOSBlockPresentation.terminalSurfaceColor
                     )
 
                     VStack(alignment: .leading, spacing: 1) {
@@ -336,7 +336,7 @@ struct IOSFullScreenTerminalView: View {
         }
         .padding(.horizontal, 6)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(koreHex: KorePalette.terminalDark))
+        .background(IOSBlockPresentation.terminalSurfaceColor)
     }
 
     // MARK: - Bottom Floating Pane-Switcher Dock (Spec §2.3 / S3)
