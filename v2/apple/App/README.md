@@ -1,6 +1,6 @@
 # Kore Apple app
 
-Open `../KoreApp.xcodeproj`, or build from `v2/apple`:
+Open `../KoreApp.xcodeproj` or build from `v2/apple`. The package pulls the official libghostty-vt 1.1.0 xcframework from release.files.ghostty.org on first resolve (`swift package resolve`) and verifies its checksum:
 
 ```sh
 xcodebuild -project KoreApp.xcodeproj -scheme KoreApp -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO build
@@ -12,3 +12,5 @@ The app connects to a Kore v2 daemon over REST and the terminal WebSocket. It gr
 Layout mutations (split, server zoom, close/restore, focus) are explicit server operations and update the shared layout. Undo-close entries can be restored from the workspace footer. `ui_prompt`, `open_url` and client-action messages are surfaced in the workspace UI where the daemon sends them.
 
 The app permits HTTP to support private Kore endpoints. HTTP sends the bearer token in cleartext, so use HTTPS or a trusted network. Redirects are refused. Tokens are held in memory and cleared on disconnect, not persisted. Signing and provisioning are needed for physical devices and distribution.
+
+`KoreTerminalCore` (`Sources/KoreTerminalCore`) wraps libghostty-vt 1.1.0 as `KoreVTEngine`: seed it with `apply(_:)` from a `TERM_VIEWPORT` snapshot, `feed(_:)` `TERM_DATA` payloads in order, and read frames with `snapshotGrid()` (a `KoreTerminalGrid` with dirty rows), scrollback with `historyRows(_:)` and selection text with `text(from:to:)`. The xcframework has no x86_64 iOS simulator slice; that slice gets a stub with `KoreVTEngine.isSupported == false`.
