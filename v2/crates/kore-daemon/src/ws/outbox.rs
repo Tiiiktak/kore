@@ -194,15 +194,38 @@ impl PriorityOutbox {
         }
     }
 
-    /// Evict the oldest discardable frame (falling back to front only if every
-    /// queued frame is non-discardable) from tier `idx`, purging any remaining
-    /// discardable frames of the evicted `sub_id` and flagging it for resync.
+    /// Evict a discardable frame from tier `idx`, preferring the `sub_id` with
+    /// the largest discardable backlog in that tier so a flooding pane absorbs
+    /// its own overflow rather than evicting quiet neighbor panes. Purges all
+    /// remaining discardable frames of the evicted `sub_id` (preserving
+    /// non-discardable lifecycle/metadata frames) and flags it for resync.
     /// Returns `(evicted_sub, triggered_resync)`.
     fn evict_one_locked(g: &mut OutboxInner, idx: usize) -> (Option<u16>, bool) {
-        let evict_pos = g.queues[idx]
-            .iter()
-            .position(|item| item.discardable)
-            .unwrap_or(0);
+        let evict_pos = if idx == OutboxTier::Active as usize || idx == OutboxTier::Background as usize {
+            let mut counts: std::collections::HashMap<u16, (usize, usize)> =
+                std::collections::HashMap::new();
+            for (pos, item) in g.queues[idx].iter().enumerate() {
+                if item.discardable {
+                    if let Some(sid) = item.sub_id {
+                        counts
+                            .entry(sid)
+                            .and_modify(|(cnt, _)| *cnt += 1)
+                            .or_insert((1, pos));
+                    }
+                }
+            }
+            counts
+                .into_values()
+                .max_by(|(c1, p1), (c2, p2)| c1.cmp(c2).then_with(|| p2.cmp(p1)))
+                .map(|(_, first_pos)| first_pos)
+                .or_else(|| g.queues[idx].iter().position(|item| item.discardable))
+                .unwrap_or(0)
+        } else {
+            g.queues[idx]
+                .iter()
+                .position(|item| item.discardable)
+                .unwrap_or(0)
+        };
         let Some(evicted) = g.queues[idx].remove(evict_pos) else {
             return (None, false);
         };

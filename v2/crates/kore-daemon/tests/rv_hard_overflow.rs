@@ -241,8 +241,14 @@ async fn rv_hard_paused_sub_evicted_by_noisy_neighbor_does_not_spin_and_resyncs_
     }
     assert_eq!(seen_vps, 3, "expected initial viewports for all 3 subs");
 
-    // Stop reading out_rx: queue frames for quiet sub A, pause A, then flood noisy sub B
-    // until A's queued frames are deterministically evicted from Tier 2 (Background)!
+    // Stop reading out_rx:
+    // 1) Queue 2 quiet frames on sub C (must NOT be evicted when noisy sub B floods — largest-backlog victim selection).
+    // 2) Queue frames on sub A, pause A, then overflow Tier 2 directly on A so A is evicted while paused
+    //    (proving paused pump does NOT spin at 100% CPU and DOES emit seq_gap + TERM_VIEWPORT on term_resume).
+    state
+        .pty
+        .write_input(&c.id, bytes::Bytes::from_static(b"echo quiet-neighbor\r"))
+        .unwrap();
     state
         .pty
         .write_input(
@@ -256,6 +262,7 @@ async fn rv_hard_paused_sub_evicted_by_noisy_neighbor_does_not_spin_and_resyncs_
         .unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
 
+    // Flooding sub B should evict B (the largest backlog), sparing quiet sub C (sub_id=1).
     state
         .pty
         .write_input(
@@ -265,13 +272,27 @@ async fn rv_hard_paused_sub_evicted_by_noisy_neighbor_does_not_spin_and_resyncs_
             ),
         )
         .unwrap();
-    let evict_deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < evict_deadline && !outbox.needs_resync(2) {
+    let evict_b_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < evict_b_deadline && !outbox.needs_resync(3) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(
+        outbox.needs_resync(3),
+        "flooding sub B (sub_id=3) should absorb its own Tier 2 overflow"
+    );
+    assert!(
+        !outbox.needs_resync(1),
+        "quiet neighbor sub C (sub_id=1) must NOT be evicted by flooding sub B"
+    );
+
+    // Now force eviction on paused sub A (sub_id=2) via synthetic backlog push so its pump
+    // sits paused with pending_resync=true and must not busy-loop.
+    for s in 100_000..100_300u64 {
+        outbox.send_binary_sub(2, kore_daemon::ws::pack_frame(FTYPE_TERM_DATA, 2, s, b"x"));
+    }
+    assert!(
         outbox.needs_resync(2),
-        "quiet paused sub A (sub_id=2) should be flagged for resync after noisy B overflows Tier 2"
+        "paused sub A (sub_id=2) should be flagged for resync after its own backlog overflows"
     );
 
     // Stop B's flood so only a spinning pump would burn CPU.

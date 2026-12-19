@@ -233,6 +233,9 @@ pub(crate) fn spawn_local_pump(
                                     break;
                                 }
                             }
+                        } else {
+                            // Block no longer exists; stop the pump cleanly rather than spinning.
+                            break;
                         }
                     }
                 }

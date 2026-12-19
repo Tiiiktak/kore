@@ -901,7 +901,14 @@ impl VtEngine for GhosttyVtEngine {
         self.cb.replies.clear();
         self.cb.events.clear();
         self.cb.reset_seen = false;
-        self.bump_scrollback_epoch();
+        // Guarantee scrollback_epoch stays strictly monotonic across daemon
+        // restarts so clients never see a repeated epoch for different content.
+        self.scrollback_epoch = self
+            .scrollback_epoch
+            .max(snap.scrollback_epoch)
+            .saturating_add(1);
+        self.scrollback_base_line = 0;
+        self.clear_scrollback_anchor();
         self.repin_scrollback_anchor();
     }
 
