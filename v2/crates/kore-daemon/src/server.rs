@@ -1,5 +1,6 @@
 //! Axum HTTP + Unified WS v2 daemon server with dual TCP + `0600` Unix Domain Socket listeners.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -7,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse};
@@ -28,12 +29,15 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
 use tracing::info;
 
+use crate::api::rpc::RpcIdempotencyCache;
 use crate::api::v2_routes;
+use crate::auth::{authenticate_request, AuthContext, UdsPeerCred};
 use crate::boot;
 use crate::cluster::{spawn_hub_join_task, ClusterRegistry};
+use crate::event_bus::EventBus;
 use crate::identity::NodeIdentity;
 use crate::layout_tree::LayoutTree;
-use crate::model_store::ModelStore;
+use crate::model_store::{object_model_path, ModelStore};
 use crate::notify::NotifyDispatcher;
 use crate::relay_client::RelayController;
 use crate::share_store::unix_now;
@@ -219,8 +223,12 @@ pub struct DaemonState {
     pub boot_id: String,
     /// Persistent v2.1 host/node identity (`host_id`, `node_id`, legacy v2.0 alias).
     pub identity: NodeIdentity,
-    /// Sealed v2.1 persisted object-model store (`object_model.json`), populated on `serve`.
-    pub model_store: Option<Arc<ModelStore>>,
+    /// Sealed v2.1 persisted object-model store (`object_model.json`).
+    pub model_store: Arc<ModelStore>,
+    /// Ordered v2.1 control-plane client registry and event bus.
+    pub event_bus: EventBus,
+    /// Short-lived 15s idempotency cache for v2.1 create RPCs.
+    pub rpc_idempotency: RpcIdempotencyCache,
     pub pty: Arc<PtyManager>,
     pub store: WorkbenchStore,
     pub cluster: ClusterRegistry,
@@ -324,6 +332,11 @@ impl DaemonState {
         }
         let layout_tree = Arc::new(Mutex::new(initial_tree));
         let identity = NodeIdentity::ephemeral(host_id.clone());
+        let model_store = Arc::new(ModelStore::empty_at(
+            object_model_path(runtime_dir),
+            identity.host_id.clone(),
+            identity.node_id.clone(),
+        ));
         let state = Self {
             host_id,
             label,
@@ -335,7 +348,9 @@ impl DaemonState {
             started_epoch: unix_now(),
             boot_id: format!("boot_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
             identity,
-            model_store: None,
+            model_store,
+            event_bus: EventBus::new(),
+            rpc_idempotency: RpcIdempotencyCache::new(),
             pty,
             store,
             cluster,
@@ -348,7 +363,7 @@ impl DaemonState {
             recent_starts: Arc::new(Mutex::new(HashMap::new())),
             input_dedup: Arc::new(Mutex::new(InputDedupCache::new())),
         };
-        if !crate::model_store::object_model_path(runtime_dir).exists() {
+        if !object_model_path(runtime_dir).exists() {
             let has_peers = !state.cluster.list_peers().is_empty();
             if let Some(tree) = reconcile_layout_tree(&state.pty, &state.layout_tree, has_peers) {
                 state.persist_layout_tree(&tree);
@@ -359,7 +374,7 @@ impl DaemonState {
 
     pub fn with_v2_1(mut self, identity: NodeIdentity, model_store: Arc<ModelStore>) -> Self {
         self.identity = identity;
-        self.model_store = Some(model_store);
+        self.model_store = model_store;
         self
     }
 
@@ -368,10 +383,11 @@ impl DaemonState {
     /// (`session:<uuidv7>`) from `object_model.json` so concurrent HTTP creates
     /// always agree on the same `KORE_SESSION` (L8).
     pub fn mint_local_block_ids(&self) -> (Option<String>, Option<String>) {
-        let Some(ref ms) = self.model_store else {
+        if !self.model_store.path().exists() {
             return (None, None);
-        };
+        }
         let block_id = BlockId::from_uuid(crate::identity::mint_uuid_v7()).0;
+        let ms = &self.model_store;
         let snap = ms.snapshot();
         if let Some(s) = snap
             .sessions
@@ -417,9 +433,10 @@ impl DaemonState {
     /// `object_model.json` BEFORE returning the HTTP response so live blocks
     /// survive daemon restarts (boot step 4) without being reaped as orphans (N2).
     pub fn model_register_local_block(&self, blk: &BlockInfo) -> Result<()> {
-        let Some(ref ms) = self.model_store else {
+        if !self.model_store.path().exists() {
             return Ok(());
-        };
+        }
+        let ms = &self.model_store;
         let bid = BlockId::new(&blk.id);
         let target_sid = SessionId::parse(&blk.session_id)
             .unwrap_or_else(|_| SessionId::from_uuid(crate::identity::mint_uuid_v7()));
@@ -494,7 +511,7 @@ impl DaemonState {
     /// Async wrapper running `model_register_local_block` on Tokio's blocking
     /// thread pool so JSON serialization + `fsync` never stall async workers (L1).
     pub async fn model_register_local_block_async(&self, blk: BlockInfo) -> Result<()> {
-        if self.model_store.is_none() {
+        if !self.model_store.path().exists() {
             return Ok(());
         }
         let st = self.clone();
@@ -506,9 +523,10 @@ impl DaemonState {
     /// Durably remove a killed/closed block from `object_model.json` and local
     /// PTY tracking while maintaining all store invariants.
     pub fn model_remove_block(&self, block_id: &str) {
-        let Some(ref ms) = self.model_store else {
+        if !self.model_store.path().exists() {
             return;
-        };
+        }
+        let ms = &self.model_store;
         let bid = BlockId::new(block_id);
         ms.set_local_pty(bid.clone(), None);
         if let Err(e) = ms.mutate_sync(StoreChange::SyncRevision, |s| {
@@ -521,7 +539,7 @@ impl DaemonState {
 
     /// Async wrapper running `model_remove_block` on Tokio's blocking pool (L1).
     pub async fn model_remove_block_async(&self, block_id: String) {
-        if self.model_store.is_none() {
+        if !self.model_store.path().exists() {
             return;
         }
         let st = self.clone();
@@ -918,6 +936,24 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
     }
 
     let global_bridge = state.spawn_global_event_bridge();
+    let grace_state = state.clone();
+    let grace_reaper = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            tick.tick().await;
+            let expired = grace_state.event_bus.sweep_expired_clients();
+            for (cid, blocks) in expired {
+                for bid in blocks {
+                    let _ = grace_state.pty.own_block(
+                        bid.as_str(),
+                        cid.as_str(),
+                        kore_proto::wire::ResizeLeaseAction::Disown,
+                        None,
+                    );
+                }
+            }
+        }
+    });
     let uds_handle =
         crate::uds::spawn_uds_listener_with_lock(state.clone(), sock_path.clone(), Some(daemon_lock))
             .await?;
@@ -948,6 +984,7 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
     }
     uds_handle.abort();
     global_bridge.abort();
+    grace_reaper.abort();
     Ok(())
 }
 
@@ -1032,35 +1069,53 @@ async fn ws_handler(
     ws: WebSocketUpgrade,
     State(st): State<DaemonState>,
     Extension(is_uds): Extension<IsLocalUds>,
+    peer_cred: Option<Extension<Option<UdsPeerCred>>>,
     headers: HeaderMap,
     Query(q): Query<WsQuery>,
 ) -> impl IntoResponse {
-    if !is_uds.0 && !st.authorized(&headers, q.token.as_deref()) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+    let cred = peer_cred.and_then(|e| e.0);
+    let auth = match authenticate_request(&st, &headers, is_uds, cred, q.token.as_deref()) {
+        Ok(a) => a,
+        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+    };
     ws.max_message_size(MAX_WS_MSG_BYTES)
-        .on_upgrade(move |socket| handle_unified_ws(st, socket))
+        .on_upgrade(move |socket| handle_unified_ws(st, auth, socket))
 }
 
-async fn handle_unified_ws(st: DaemonState, socket: WebSocket) {
+async fn handle_unified_ws(st: DaemonState, auth: AuthContext, socket: WebSocket) {
     let (mut sink, mut stream) = socket.split();
     let (in_tx, in_rx) = mpsc::unbounded_channel::<WsFrame>();
     let (outbox, mut out_rx) = PriorityOutbox::new();
 
     let mut writer = tokio::spawn(async move {
         while let Some(frame) = out_rx.recv().await {
-            let msg = match frame {
-                WsFrame::Text(s) => Message::Text(s),
-                WsFrame::Binary(b) => Message::Binary(b.to_vec()),
-            };
-            if sink.send(msg).await.is_err() {
-                break;
+            match frame {
+                WsFrame::Text(s) => {
+                    if sink.send(Message::Text(s)).await.is_err() {
+                        break;
+                    }
+                }
+                WsFrame::Binary(b) => {
+                    if sink.send(Message::Binary(b.to_vec())).await.is_err() {
+                        break;
+                    }
+                }
+                WsFrame::Close { code, reason } => {
+                    let _ = sink
+                        .send(Message::Close(Some(CloseFrame {
+                            code,
+                            reason: Cow::Owned(reason),
+                        })))
+                        .await;
+                    let _ = sink.flush().await;
+                    break;
+                }
             }
         }
     });
 
     let session_task = tokio::spawn(async move {
-        run_ws_session(st, in_rx, outbox).await;
+        run_ws_session(st, auth, in_rx, outbox).await;
     });
 
     loop {

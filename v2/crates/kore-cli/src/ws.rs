@@ -136,6 +136,44 @@ pub async fn connect_ws(client: &KoreClient, relay_host: Option<&str>) -> Result
     Ok((WsSink::Tcp(sink), WsStream::Tcp(strm)))
 }
 
+/// Complete the mandatory v2.1 `/ws` `hello` -> `welcome` handshake for CLI clients.
+async fn cli_ws_handshake(sink: &mut WsSink, stream: &mut WsStream) -> Result<Value> {
+    sink.send_json(&json!({
+        "t": "hello",
+        "api_revision": kore_proto::object_model::KORE_API_REVISION,
+        "api_min_revision": kore_proto::object_model::KORE_API_MIN_REVISION,
+        "client": {
+            "kind": "cli",
+            "platform": std::env::consts::OS,
+            "name": "kore-cli",
+        }
+    }))
+    .await?;
+    match tokio::time::timeout(Duration::from_secs(5), stream.next()).await {
+        Ok(Some(Ok(WsMsg::Text(txt)))) => {
+            let v: Value = serde_json::from_str(&txt)
+                .map_err(|e| crate::exit::CliExitError::unreachable(format!("bad welcome JSON: {e}")))?;
+            if v["t"].as_str() == Some("welcome") {
+                Ok(v)
+            } else {
+                Err(crate::exit::CliExitError::unreachable(format!(
+                    "expected welcome, got {}",
+                    v["t"]
+                ))
+                .into())
+            }
+        }
+        Ok(Some(Ok(WsMsg::Close(_)))) | Ok(None) => {
+            Err(crate::exit::CliExitError::unreachable("server closed before welcome").into())
+        }
+        Ok(Some(Err(e))) => Err(crate::exit::CliExitError::unreachable(format!(
+            "WS error before welcome: {e}"
+        ))
+        .into()),
+        _ => Err(crate::exit::CliExitError::unreachable("timed out waiting for welcome").into()),
+    }
+}
+
 fn decode_viewport(payload: &[u8]) -> Result<ViewportSnapshot> {
     if let Ok(vp) = ViewportSnapshot::from_bytes(payload) {
         return Ok(vp);
@@ -182,22 +220,10 @@ pub async fn attach(
 ) -> Result<()> {
     crate::exit::validate_target(target)?;
     let (mut sink, mut stream) = connect_ws(client, relay_host).await?;
+    let _welcome = cli_ws_handshake(&mut sink, &mut stream).await?;
     let eff_node = client.effective_node(node_ip).unwrap_or("");
     let _raw_guard = RawModeGuard::enter().ok();
     let init_size = terminal_size().unwrap_or_default();
-
-    // Acquire resize lease + viewport-first subscribe + Tier 1 focus promotion
-    sink.send_json(&json!({
-        "t": "own_block",
-        "node_ip": eff_node,
-        "name": target,
-        "action": "take",
-        "cols": init_size.cols,
-        "rows": init_size.rows,
-        "pixel_w": init_size.pixel_w,
-        "pixel_h": init_size.pixel_h,
-    }))
-    .await?;
 
     sink.send_json(&json!({
         "t": "sub",
@@ -207,6 +233,16 @@ pub async fn attach(
         "name": target,
         "since_seq": 0u64,
         "want_scrollback": false,
+    }))
+    .await?;
+
+    sink.send_json(&json!({
+        "t": "resize",
+        "id": target,
+        "cols": init_size.cols,
+        "rows": init_size.rows,
+        "pixel_w": init_size.pixel_w,
+        "pixel_h": init_size.pixel_h,
     }))
     .await?;
 
@@ -372,10 +408,17 @@ pub fn format_event_human(raw: &str) -> String {
     }
 }
 
-/// Stream live WS v2 `events_sub` events until Ctrl-C (human-readable by default, NDJSON with `--json`).
+/// Stream live WS v2.1 control events (`session.attach_all`) until Ctrl-C.
 pub async fn stream_events(client: &KoreClient, json_mode: bool) -> Result<()> {
     let (mut sink, mut stream) = connect_ws(client, None).await?;
-    sink.send_json(&json!({ "t": "events_sub" })).await?;
+    let _welcome = cli_ws_handshake(&mut sink, &mut stream).await?;
+    sink.send_json(&json!({
+        "t": "request",
+        "id": "events-attach",
+        "method": "session.attach_all",
+        "payload": { "event_scope": "all" }
+    }))
+    .await?;
 
     let mut stdout = io::stdout();
     loop {
@@ -490,19 +533,23 @@ pub async fn wait_block(
 
     let eff_node = client.effective_node(node_ip).unwrap_or("");
     let ws_pair = connect_ws(client, None).await.ok();
-    let mut stream = if let Some((mut sink, strm)) = ws_pair {
-        let _ = sink
-            .send_json(&json!({
-                "t": "sub",
-                "id": canonical_id,
-                "sub_id": 1u16,
-                "node_ip": eff_node,
-                "name": canonical_id,
-                "since_seq": 0u64,
-                "want_scrollback": false,
-            }))
-            .await;
-        Some((sink, strm))
+    let mut stream = if let Some((mut sink, mut strm)) = ws_pair {
+        if cli_ws_handshake(&mut sink, &mut strm).await.is_ok() {
+            let _ = sink
+                .send_json(&json!({
+                    "t": "sub",
+                    "id": canonical_id,
+                    "sub_id": 1u16,
+                    "node_ip": eff_node,
+                    "name": canonical_id,
+                    "since_seq": 0u64,
+                    "want_scrollback": false,
+                }))
+                .await;
+            Some((sink, strm))
+        } else {
+            None
+        }
     } else {
         None
     };

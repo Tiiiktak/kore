@@ -185,7 +185,17 @@ async fn e2e_multi_host_cluster_federation_and_security() {
     let ws_url = format!("ws://127.0.0.1:{hub_port}/ws?token={token}");
     let (ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
     let (mut sink, mut stream) = ws.split();
-    let _ = stream.next().await; // hello
+    sink.send(WsMsg::Text(
+        json!({
+            "t": "hello",
+            "api_revision": 1,
+            "client": { "kind": "app", "platform": "linux", "instance_id": "cluster-test" }
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+    let _welcome = stream.next().await;
 
     sink.send(WsMsg::Text(
         json!({

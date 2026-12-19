@@ -47,6 +47,12 @@ pub trait VtEngine: Send {
     /// Set `include_scrollback = true` only for durable disk checkpoints.
     fn viewport_snapshot(&self, seq: u64, include_scrollback: bool) -> ViewportSnapshot;
 
+    /// Encode a raw lossless `libghostty-vt` binary snapshot for Ghostty↔Ghostty
+    /// `GHOSTSNP` transport (`PROTOCOL_V2.md` §2.5). Returns `None` if unsupported.
+    fn ghostty_snapshot_raw(&self) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Return a lazy slice of ANSI-formatted scrollback lines in monotonic coordinates
     /// (`[base_line .. base_line + total_lines)` within `epoch`). When `req_epoch` is
     /// `Some(e)` and differs from the current `scrollback_epoch`, returns empty `lines`

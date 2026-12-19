@@ -53,7 +53,7 @@ async fn api_host(
         obj.insert("v2_1_host_id".into(), json!(st.identity.host_id.0.as_str()));
         obj.insert(
             "foreign_ptys".into(),
-            json!(st.model_store.as_ref().map(|m| m.foreign_blocks().len()).unwrap_or(0)),
+            json!(st.model_store.foreign_blocks().len()),
         );
         obj.insert("host".into(), serde_json::to_value(&info).unwrap_or_default());
     }
@@ -107,20 +107,14 @@ async fn api_reap_foreign(
     let home_id = kore_proto::object_model::NodeId::from(home_uuid.as_str());
     let protected: std::collections::BTreeSet<String> = st
         .model_store
-        .as_ref()
-        .map(|ms| {
-            ms.snapshot()
-                .blocks
-                .into_iter()
-                .map(|b| b.block_id.0)
-                .collect()
-        })
-        .unwrap_or_default();
+        .snapshot()
+        .blocks
+        .into_iter()
+        .map(|b| b.block_id.0)
+        .collect();
     match st.pty.reap_foreign_home(&home_id, &protected).await {
         Ok((reaped_ptys, deleted_checkpoints)) => {
-            if let Some(ref ms) = st.model_store {
-                ms.clear_foreign_for_home(&home_id);
-            }
+            st.model_store.clear_foreign_for_home(&home_id);
             st.notify_roster();
             (
                 StatusCode::OK,

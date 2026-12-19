@@ -17,6 +17,7 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
+use kore_proto::object_model::{close_code, EVENT_BACKLOG_MAX_BYTES};
 use serde_json::Value;
 use tokio::sync::Notify;
 
@@ -31,6 +32,19 @@ pub const TIER_CAPS: [usize; 4] = [256, 256, 256, 64];
 /// Sized above Rex's 64-record `program_status` cap + root clear + resize/progress
 /// events so a full status snapshot never self-triggers eviction.
 pub const MAX_LIFECYCLE_PER_SUB: usize = 96;
+/// Deficit Round Robin quantum (64 KiB) shared between `BytesQueue` (`0x0A BYTES_DATA`)
+/// and Tiers 2+3 (`Background` + `Bulk`) per PROTOCOL_V2.md §Byte transfer.
+pub const DRR_QUANTUM_BYTES: isize = 64 * 1024;
+
+/// Error returned when enqueueing onto the non-evicting Control Lane fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlSendError {
+    /// The outbox was already closed.
+    Closed,
+    /// Enqueueing this frame would exceed `event_backlog_max_bytes`; the outbox
+    /// has been closed with WebSocket status 1008 (`event backlog exceeded`).
+    BacklogExceeded,
+}
 
 /// Optional per-subscription coalescing key for state-snapshot lifecycle frames.
 /// Enqueuing a newer frame with the same `(sub_id, CoalesceKey)` replaces any
@@ -83,6 +97,23 @@ pub enum OutboxTier {
 pub enum WsFrame {
     Text(String),
     Binary(Bytes),
+    Close { code: u16, reason: String },
+}
+
+impl WsFrame {
+    pub fn byte_len(&self) -> usize {
+        match self {
+            WsFrame::Text(s) => s.len(),
+            WsFrame::Binary(b) => b.len(),
+            WsFrame::Close { reason, .. } => 2 + reason.len(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrrTurn {
+    Bytes,
+    TermBgBulk,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,11 +166,29 @@ fn frame_kind_for(frame: &WsFrame) -> FrameKind {
         }
         WsFrame::Binary(_) => FrameKind::Discardable,
         WsFrame::Text(_) => FrameKind::Discardable,
+        WsFrame::Close { .. } => FrameKind::Lifecycle,
     }
 }
 
 struct OutboxInner {
     queues: [VecDeque<QueuedFrame>; 4],
+    /// Non-evicting Control Lane FIFO carrying `welcome`, `response`, `event`,
+    /// `BYTES_CREDIT`, and `BYTES_END` strictly after Tier 0 and before Tier 1.
+    control_queue: VecDeque<WsFrame>,
+    control_bytes: usize,
+    event_backlog_max_bytes: usize,
+    /// Non-evicting byte transfer queue carrying `0x0A BYTES_DATA`, scheduled
+    /// with 64 KiB Deficit Round Robin against Tiers 2+3.
+    bytes_queue: VecDeque<WsFrame>,
+    drr_turn: DrrTurn,
+    drr_bytes_deficit: isize,
+    drr_term_deficit: isize,
+    /// Explicit policy/abort close frame emitted immediately before terminating
+    /// `OutboxReceiver::recv()` (e.g. 1008 backlog exceeded / handshake / takeover).
+    pending_close: Option<(u16, String)>,
+    /// True once `close_with` / backlog overflow has aborted the stream (do not
+    /// drain stale frames after emitting `pending_close`).
+    aborted: bool,
     focused_sub: u16,
     /// Subscriptions that experienced a terminal frame eviction and must have
     /// discardable `TERM_DATA` suppressed until their pump emits `seq_gap` + `TERM_VIEWPORT`.
@@ -168,6 +217,10 @@ pub struct OutboxReceiver {
 
 impl PriorityOutbox {
     pub fn new() -> (Self, OutboxReceiver) {
+        Self::with_backlog_limit(EVENT_BACKLOG_MAX_BYTES)
+    }
+
+    pub fn with_backlog_limit(event_backlog_max_bytes: usize) -> (Self, OutboxReceiver) {
         let shared = Arc::new(OutboxShared {
             inner: Mutex::new(OutboxInner {
                 queues: [
@@ -176,6 +229,15 @@ impl PriorityOutbox {
                     VecDeque::with_capacity(64),
                     VecDeque::with_capacity(16),
                 ],
+                control_queue: VecDeque::with_capacity(64),
+                control_bytes: 0,
+                event_backlog_max_bytes,
+                bytes_queue: VecDeque::with_capacity(16),
+                drr_turn: DrrTurn::Bytes,
+                drr_bytes_deficit: 0,
+                drr_term_deficit: 0,
+                pending_close: None,
+                aborted: false,
                 focused_sub: 0,
                 pending_resync: HashSet::new(),
                 resync_edge: HashSet::new(),
@@ -191,6 +253,110 @@ impl PriorityOutbox {
             },
             OutboxReceiver { shared },
         )
+    }
+
+    pub fn event_backlog_max_bytes(&self) -> usize {
+        self.shared
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .event_backlog_max_bytes
+    }
+
+    /// Enqueue a frame onto the non-evicting Control Lane (`welcome`, `response`,
+    /// `event`, `BYTES_CREDIT`, `BYTES_END`). If adding this frame would exceed
+    /// `event_backlog_max_bytes` (8 MiB default), closes the outbox with
+    /// WebSocket status 1008 (`event backlog exceeded`) and returns
+    /// `Err(ControlSendError::BacklogExceeded)`.
+    pub fn send_control(&self, frame: WsFrame) -> Result<(), ControlSendError> {
+        let res = {
+            let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.closed {
+                return Err(ControlSendError::Closed);
+            }
+            let sz = frame.byte_len();
+            if g.control_bytes.saturating_add(sz) > g.event_backlog_max_bytes {
+                g.control_queue.clear();
+                g.control_bytes = 0;
+                g.closed = true;
+                g.aborted = true;
+                g.pending_close = Some((close_code::POLICY, "event backlog exceeded".into()));
+                Err(ControlSendError::BacklogExceeded)
+            } else {
+                g.control_bytes = g.control_bytes.saturating_add(sz);
+                g.control_queue.push_back(frame);
+                Ok(())
+            }
+        };
+        self.shared.notify.notify_one();
+        if res.is_err() {
+            self.shared.notify.notify_waiters();
+            self.shared.resync_notify.notify_waiters();
+        }
+        res
+    }
+
+    /// Atomically enqueue a FIFO batch of Control Lane frames (e.g. `welcome`
+    /// followed by replayed `event` frames). If the batch would exceed
+    /// `event_backlog_max_bytes`, closes with 1008 (`event backlog exceeded`).
+    pub fn send_control_batch(&self, frames: Vec<WsFrame>) -> Result<(), ControlSendError> {
+        let res = {
+            let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.closed {
+                return Err(ControlSendError::Closed);
+            }
+            let total: usize = frames.iter().map(WsFrame::byte_len).fold(0usize, |a, b| a.saturating_add(b));
+            if g.control_bytes.saturating_add(total) > g.event_backlog_max_bytes {
+                g.control_queue.clear();
+                g.control_bytes = 0;
+                g.closed = true;
+                g.aborted = true;
+                g.pending_close = Some((close_code::POLICY, "event backlog exceeded".into()));
+                Err(ControlSendError::BacklogExceeded)
+            } else {
+                g.control_bytes = g.control_bytes.saturating_add(total);
+                for frame in frames {
+                    g.control_queue.push_back(frame);
+                }
+                Ok(())
+            }
+        };
+        self.shared.notify.notify_one();
+        if res.is_err() {
+            self.shared.notify.notify_waiters();
+            self.shared.resync_notify.notify_waiters();
+        }
+        res
+    }
+
+    /// Enqueue a `0x0A BYTES_DATA` frame onto the non-evicting byte transfer queue,
+    /// scheduled with 64 KiB Deficit Round Robin against Tiers 2+3.
+    pub fn send_bytes_data(&self, bytes: Bytes) -> bool {
+        {
+            let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.closed {
+                return false;
+            }
+            g.bytes_queue.push_back(WsFrame::Binary(bytes));
+        }
+        self.shared.notify.notify_one();
+        true
+    }
+
+    /// Close the outbox and emit an explicit WebSocket Close frame (`code`, `reason`)
+    /// before terminating the writer task.
+    pub fn close_with(&self, code: u16, reason: impl Into<String>) {
+        {
+            let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !g.aborted {
+                g.closed = true;
+                g.aborted = true;
+                g.pending_close = Some((code, reason.into()));
+            }
+        }
+        self.shared.notify.notify_one();
+        self.shared.notify.notify_waiters();
+        self.shared.resync_notify.notify_waiters();
     }
 
     fn tier_idx_for_sub(focused_sub: u16, sub_id: u16) -> usize {
@@ -882,18 +1048,93 @@ impl PriorityOutbox {
 }
 
 impl OutboxReceiver {
-    /// Drain the highest-priority available frame strictly in order `0 -> 1 -> 2 -> 3`.
+    fn pop_term_bg_or_bulk(g: &mut OutboxInner) -> Option<WsFrame> {
+        g.queues[OutboxTier::Background as usize]
+            .pop_front()
+            .or_else(|| g.queues[OutboxTier::Bulk as usize].pop_front())
+            .map(|item| item.frame)
+    }
+
+    fn has_term_bg_or_bulk(g: &OutboxInner) -> bool {
+        !g.queues[OutboxTier::Background as usize].is_empty()
+            || !g.queues[OutboxTier::Bulk as usize].is_empty()
+    }
+
+    /// Drain the highest-priority available frame strictly in order:
+    /// `Close (if closed) -> Tier 0 (Critical) -> Control Lane -> Tier 1 (Active) -> DRR(BytesQueue, Tiers 2+3)`.
     pub async fn recv(&mut self) -> Option<WsFrame> {
         loop {
             {
                 let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-                for q in &mut g.queues {
-                    if let Some(item) = q.pop_front() {
-                        return Some(item.frame);
+                if g.aborted {
+                    if let Some((code, reason)) = g.pending_close.take() {
+                        return Some(WsFrame::Close { code, reason });
                     }
-                }
-                if g.closed {
                     return None;
+                }
+                // 1. Tier 0 (Critical): term_input_ack, pong, err, binary PING_PONG.
+                if let Some(item) = g.queues[OutboxTier::Critical as usize].pop_front() {
+                    return Some(item.frame);
+                }
+                // 2. Control Lane (FIFO, never evicts): welcome, response, event, BYTES_CREDIT, BYTES_END.
+                if let Some(frame) = g.control_queue.pop_front() {
+                    g.control_bytes = g.control_bytes.saturating_sub(frame.byte_len());
+                    return Some(frame);
+                }
+                // 3. Tier 1 (Active focused pane).
+                if let Some(item) = g.queues[OutboxTier::Active as usize].pop_front() {
+                    return Some(item.frame);
+                }
+                // 4. Deficit Round Robin (64 KiB quantum) between BytesQueue and Tiers 2+3.
+                let has_bytes = !g.bytes_queue.is_empty();
+                let has_term = Self::has_term_bg_or_bulk(&g);
+                match (has_bytes, has_term) {
+                    (true, false) => {
+                        g.drr_bytes_deficit = 0;
+                        g.drr_term_deficit = 0;
+                        if let Some(frame) = g.bytes_queue.pop_front() {
+                            return Some(frame);
+                        }
+                    }
+                    (false, true) => {
+                        g.drr_bytes_deficit = 0;
+                        g.drr_term_deficit = 0;
+                        if let Some(frame) = Self::pop_term_bg_or_bulk(&mut g) {
+                            return Some(frame);
+                        }
+                    }
+                    (true, true) => {
+                        let frame = match g.drr_turn {
+                            DrrTurn::Bytes => {
+                                if g.drr_bytes_deficit <= 0 {
+                                    g.drr_bytes_deficit += DRR_QUANTUM_BYTES;
+                                }
+                                let f = g.bytes_queue.pop_front().expect("checked non-empty");
+                                g.drr_bytes_deficit -= f.byte_len() as isize;
+                                if g.drr_bytes_deficit <= 0 || g.bytes_queue.is_empty() {
+                                    g.drr_turn = DrrTurn::TermBgBulk;
+                                }
+                                f
+                            }
+                            DrrTurn::TermBgBulk => {
+                                if g.drr_term_deficit <= 0 {
+                                    g.drr_term_deficit += DRR_QUANTUM_BYTES;
+                                }
+                                let f = Self::pop_term_bg_or_bulk(&mut g).expect("checked non-empty");
+                                g.drr_term_deficit -= f.byte_len() as isize;
+                                if g.drr_term_deficit <= 0 || !Self::has_term_bg_or_bulk(&g) {
+                                    g.drr_turn = DrrTurn::Bytes;
+                                }
+                                f
+                            }
+                        };
+                        return Some(frame);
+                    }
+                    (false, false) => {
+                        if g.closed {
+                            return None;
+                        }
+                    }
                 }
             }
             self.shared.notify.notified().await;
@@ -1579,5 +1820,73 @@ mod rv_hard_tests {
         assert_eq!(payloads.len(), 65);
         assert_eq!(payloads[0], "root-clear");
         assert!(payloads.iter().all(|p| !p.starts_with("old-")));
+    }
+
+    #[tokio::test]
+    async fn control_lane_drains_after_tier0_before_tier1_and_closes_1008_on_overflow() {
+        let (tx, mut rx) = PriorityOutbox::with_backlog_limit(1024);
+        tx.send(OutboxTier::Background, WsFrame::Text("bg".into()));
+        tx.send(OutboxTier::Active, WsFrame::Text("active".into()));
+        assert_eq!(tx.send_control(WsFrame::Text("ctrl-1".into())), Ok(()));
+        assert_eq!(tx.send_control(WsFrame::Text("ctrl-2".into())), Ok(()));
+        tx.send(OutboxTier::Critical, WsFrame::Text("tier0".into()));
+
+        assert_eq!(rx.recv().await, Some(WsFrame::Text("tier0".into())));
+        assert_eq!(rx.recv().await, Some(WsFrame::Text("ctrl-1".into())));
+        assert_eq!(rx.recv().await, Some(WsFrame::Text("ctrl-2".into())));
+        assert_eq!(rx.recv().await, Some(WsFrame::Text("active".into())));
+        assert_eq!(rx.recv().await, Some(WsFrame::Text("bg".into())));
+
+        // Fill up to 1024 bytes without evicting, then exceed by 1 byte -> 1008 close!
+        assert_eq!(tx.send_control(WsFrame::Text("a".repeat(600))), Ok(()));
+        assert_eq!(tx.send_control(WsFrame::Text("b".repeat(424))), Ok(()));
+        assert_eq!(
+            tx.send_control(WsFrame::Text("x".into())),
+            Err(ControlSendError::BacklogExceeded)
+        );
+        assert_eq!(
+            rx.recv().await,
+            Some(WsFrame::Close {
+                code: close_code::POLICY,
+                reason: "event backlog exceeded".into(),
+            })
+        );
+        assert_eq!(rx.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn drr_bytes_queue_shares_link_fairly_with_bg_and_yields_to_tier1_and_control() {
+        let (tx, mut rx) = PriorityOutbox::new();
+        // Queue 3 x 64 KiB BYTES_DATA chunks and 12 x 16 KiB Background frames (192 KiB each)
+        for i in 0..3u8 {
+            tx.send_bytes_data(Bytes::from(vec![i; 64 * 1024]));
+        }
+        for i in 0..12u8 {
+            tx.send(
+                OutboxTier::Background,
+                WsFrame::Binary(Bytes::from(vec![0x80 + i; 16 * 1024])),
+            );
+        }
+        // Enqueue 1 Control frame and 1 Active frame -> both MUST preempt DRR
+        assert_eq!(tx.send_control(WsFrame::Text("ctrl".into())), Ok(()));
+        tx.send(OutboxTier::Active, WsFrame::Text("active".into()));
+
+        assert_eq!(rx.recv().await, Some(WsFrame::Text("ctrl".into())));
+        assert_eq!(rx.recv().await, Some(WsFrame::Text("active".into())));
+
+        // First 64 KiB turn: 1 BYTES_DATA chunk, then 4 x 16 KiB Background frames!
+        let mut order = Vec::new();
+        tx.close();
+        while let Some(WsFrame::Binary(b)) = rx.recv().await {
+            order.push((b[0] < 0x80, b.len()));
+        }
+        // Must interleave bytes and bg turns (not all bytes first, not all bg first)
+        assert_eq!(order[0], (true, 64 * 1024));
+        assert_eq!(order[1], (false, 16 * 1024));
+        assert_eq!(order[2], (false, 16 * 1024));
+        assert_eq!(order[3], (false, 16 * 1024));
+        assert_eq!(order[4], (false, 16 * 1024));
+        assert_eq!(order[5], (true, 64 * 1024));
+        assert_eq!(order.len(), 15);
     }
 }

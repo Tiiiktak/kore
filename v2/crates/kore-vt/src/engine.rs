@@ -742,6 +742,23 @@ impl VtEngine for GhosttyVtEngine {
         }
     }
 
+    fn ghostty_snapshot_raw(&self) -> Option<Vec<u8>> {
+        let mut out_ptr: *mut u8 = ptr::null_mut();
+        let mut out_len: usize = 0;
+        let rc = unsafe {
+            ghostty_snapshot_encode_alloc(self.raw, ptr::null(), &mut out_ptr, &mut out_len)
+        };
+        if rc != GHOSTTY_SUCCESS || out_ptr.is_null() || out_len == 0 {
+            if !out_ptr.is_null() {
+                unsafe { ghostty_free(ptr::null(), out_ptr, out_len) };
+            }
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(out_ptr, out_len).to_vec() };
+        unsafe { ghostty_free(ptr::null(), out_ptr, out_len) };
+        Some(bytes)
+    }
+
     fn scrollback_slice(
         &self,
         before_line: Option<usize>,
@@ -1497,5 +1514,28 @@ mod tests {
         assert_eq!(vp4.scrollback_epoch, e0 + 2);
         assert_eq!(vp4.scrollback_base_line, 0);
         assert_eq!(vp4.scrollback_lines, 0);
+    }
+
+    #[test]
+    fn ghostty_snapshot_raw_roundtrips_through_decoder() {
+        let mut src = GhosttyVtEngine::new(PaneSize::clamped(80, 24, 640, 384), 200);
+        src.feed(b"\x1b[31mGHOST_HELLO\x1b[0m\r\n");
+        let raw = src
+            .ghostty_snapshot_raw()
+            .expect("ghostty_snapshot_encode_alloc should succeed");
+        assert!(!raw.is_empty());
+
+        let mut dec: GhosttySnapshotDecoder = ptr::null_mut();
+        let rc = unsafe {
+            ghostty_snapshot_decoder_new_buf(ptr::null(), &mut dec, raw.as_ptr(), raw.len())
+        };
+        assert_eq!(rc, GHOSTTY_SUCCESS);
+        let mut decoded_term: GhosttyTerminal = ptr::null_mut();
+        let rc = unsafe { ghostty_snapshot_decoder_ready(dec, &mut decoded_term) };
+        assert_eq!(rc, GHOSTTY_SUCCESS);
+        let _ = unsafe { ghostty_snapshot_decoder_next(dec) };
+        unsafe { ghostty_snapshot_decoder_free(dec) };
+        assert!(!decoded_term.is_null());
+        unsafe { ghostty_terminal_free(decoded_term) };
     }
 }

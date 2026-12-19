@@ -14,6 +14,10 @@ use thiserror::Error;
 use crate::model::{CursorState, PaneSize};
 
 pub const MAGIC_KORESNP1: &[u8; 8] = b"KORESNP1";
+pub const MAGIC_GHOSTSNP: &[u8; 8] = b"GHOSTSNP";
+/// Maximum compressed wire size for a `GHOSTSNP` frame before falling back to
+/// `KORESNP1` + lazy `TERM_SCROLLBACK` pagination (PROTOCOL_V2.md §2.5).
+pub const MAX_GHOSTSNP_BYTES: usize = 512 * 1024;
 const FLAG_ZLIB: u8 = 1 << 0;
 
 #[derive(Debug, Error)]
@@ -127,6 +131,112 @@ impl ViewportSnapshot {
     }
 }
 
+/// Kore-level metadata header carried alongside raw `libghostty-vt` snapshot bytes
+/// inside a `GHOSTSNP` frame (PROTOCOL_V2.md §2.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GhosttySnapshotMeta {
+    pub seq: u64,
+    pub scrollback_lines: usize,
+    #[serde(default)]
+    pub scrollback_base_line: u64,
+    #[serde(default)]
+    pub scrollback_epoch: u64,
+    pub mode_bits: u32,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default)]
+    pub ghostty_vt_version: String,
+}
+
+/// Native Ghostty↔Ghostty lossless snapshot (`GHOSTSNP`, PROTOCOL_V2.md §2.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GhosttySnapshot {
+    pub meta: GhosttySnapshotMeta,
+    pub raw_ghostty: Vec<u8>,
+}
+
+impl GhosttySnapshot {
+    /// Encode as `[8B "GHOSTSNP"][u8 flags][u32 crc32 BE][body]`, where `body`
+    /// (optionally zlib-compressed) is `[u32 meta_len BE][JSON meta][raw_ghostty]`.
+    pub fn to_bytes(&self, compress: bool) -> Result<Vec<u8>, SnapshotError> {
+        let meta_json = serde_json::to_vec(&self.meta)?;
+        let meta_len = u32::try_from(meta_json.len()).map_err(|_| {
+            SnapshotError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "ghostty snapshot meta exceeds u32::MAX",
+            ))
+        })?;
+        let mut plain = Vec::with_capacity(4 + meta_json.len() + self.raw_ghostty.len());
+        plain.extend_from_slice(&meta_len.to_be_bytes());
+        plain.extend_from_slice(&meta_json);
+        plain.extend_from_slice(&self.raw_ghostty);
+
+        let (flags, body) = if compress && plain.len() > 512 {
+            let mut enc = ZlibEncoder::new(Vec::with_capacity(plain.len() / 2), Compression::fast());
+            enc.write_all(&plain)?;
+            let zipped = enc.finish()?;
+            if zipped.len() < plain.len() {
+                (FLAG_ZLIB, zipped)
+            } else {
+                (0, plain)
+            }
+        } else {
+            (0, plain)
+        };
+        let crc = crc32fast::hash(&body);
+        let mut out = Vec::with_capacity(8 + 1 + 4 + body.len());
+        out.extend_from_slice(MAGIC_GHOSTSNP);
+        out.push(flags);
+        out.extend_from_slice(&crc.to_be_bytes());
+        out.extend_from_slice(&body);
+        Ok(out)
+    }
+
+    /// Decode and verify CRC32 integrity of a `GHOSTSNP` frame.
+    pub fn from_bytes(raw: &[u8]) -> Result<Self, SnapshotError> {
+        if raw.len() < 13 {
+            return Err(SnapshotError::TooShort(raw.len()));
+        }
+        if &raw[..8] != MAGIC_GHOSTSNP {
+            return Err(SnapshotError::BadMagic);
+        }
+        let flags = raw[8];
+        let expected = u32::from_be_bytes([raw[9], raw[10], raw[11], raw[12]]);
+        let body = &raw[13..];
+        let actual = crc32fast::hash(body);
+        if actual != expected {
+            return Err(SnapshotError::CrcMismatch { expected, actual });
+        }
+        let plain = if (flags & FLAG_ZLIB) != 0 {
+            const MAX_DECOMPRESSED: u64 = 32 * 1024 * 1024;
+            let mut dec = ZlibDecoder::new(body).take(MAX_DECOMPRESSED + 1);
+            let mut buf = Vec::new();
+            dec.read_to_end(&mut buf)?;
+            if buf.len() as u64 > MAX_DECOMPRESSED {
+                return Err(SnapshotError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "decompressed ghostty snapshot exceeds 32 MiB limit",
+                )));
+            }
+            buf
+        } else {
+            body.to_vec()
+        };
+        if plain.len() < 4 {
+            return Err(SnapshotError::TooShort(plain.len()));
+        }
+        let meta_len = u32::from_be_bytes([plain[0], plain[1], plain[2], plain[3]]) as usize;
+        if plain.len() < 4 + meta_len {
+            return Err(SnapshotError::TooShort(plain.len()));
+        }
+        let meta: GhosttySnapshotMeta = serde_json::from_slice(&plain[4..4 + meta_len])?;
+        let raw_ghostty = plain[4 + meta_len..].to_vec();
+        Ok(Self { meta, raw_ghostty })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,6 +269,36 @@ mod tests {
         bad[last] ^= 0xff;
         assert!(matches!(
             ViewportSnapshot::from_bytes(&bad),
+            Err(SnapshotError::CrcMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn ghostsnp_crc_and_zlib_roundtrip() {
+        let snap = GhosttySnapshot {
+            meta: GhosttySnapshotMeta {
+                seq: 42,
+                scrollback_lines: 100,
+                scrollback_base_line: 12,
+                scrollback_epoch: 3,
+                mode_bits: mode_bits::CURSOR_VISIBLE | mode_bits::CANONICAL_ECHO,
+                title: "vim".into(),
+                cwd: "/tmp".into(),
+                ghostty_vt_version: "1.1.0".into(),
+            },
+            raw_ghostty: vec![0xAB; 2048],
+        };
+        let encoded = snap.to_bytes(true).unwrap();
+        assert_eq!(&encoded[..8], MAGIC_GHOSTSNP);
+        assert!(encoded.len() < 300);
+        let decoded = GhosttySnapshot::from_bytes(&encoded).unwrap();
+        assert_eq!(decoded, snap);
+
+        let mut bad = encoded.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 0x55;
+        assert!(matches!(
+            GhosttySnapshot::from_bytes(&bad),
             Err(SnapshotError::CrcMismatch { .. })
         ));
     }

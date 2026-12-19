@@ -30,6 +30,9 @@ pub const FTYPE_TERM_SCROLLBACK: u8 = 0x06;
 pub const FTYPE_TERM_SCROLLBACK_REQ: u8 = 0x07;
 pub const FTYPE_TERM_EVENT: u8 = 0x08;
 pub const FTYPE_PING_PONG: u8 = 0x09;
+pub const FTYPE_BYTES_DATA: u8 = 0x0A;
+pub const FTYPE_BYTES_END: u8 = 0x0B;
+pub const FTYPE_BYTES_CREDIT: u8 = 0x0C;
 
 /// Broadcast events pushed from REST APIs / daemon internals to connected WS v2 clients.
 #[derive(Debug, Clone)]

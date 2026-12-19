@@ -604,6 +604,45 @@ impl PtyManager {
         })
     }
 
+    /// Encode a `TERM_VIEWPORT` (`0x02`) payload for `block_id`, using native
+    /// `GHOSTSNP` when `prefer_ghostsnp` is true AND the compressed payload fits
+    /// within `MAX_GHOSTSNP_BYTES` (512 KiB), otherwise falling back seamlessly
+    /// to `KORESNP1` (`PROTOCOL_V2.md` §2.5).
+    pub fn encode_viewport_for_sub(
+        &self,
+        block_id: &str,
+        vp: &kore_proto::snapshot::ViewportSnapshot,
+        prefer_ghostsnp: bool,
+    ) -> Result<Vec<u8>> {
+        if prefer_ghostsnp {
+            let raw_ghostty = {
+                let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+                map.get(block_id).and_then(|blk| blk.vt.ghostty_snapshot_raw())
+            };
+            if let Some(raw_ghostty) = raw_ghostty {
+                let gsnap = kore_proto::snapshot::GhosttySnapshot {
+                    meta: kore_proto::snapshot::GhosttySnapshotMeta {
+                        seq: vp.seq,
+                        scrollback_lines: vp.scrollback_lines,
+                        scrollback_base_line: vp.scrollback_base_line,
+                        scrollback_epoch: vp.scrollback_epoch,
+                        mode_bits: vp.mode_bits,
+                        title: vp.title.clone(),
+                        cwd: vp.cwd.clone(),
+                        ghostty_vt_version: crate::vt_engine_version().to_string(),
+                    },
+                    raw_ghostty,
+                };
+                if let Ok(bytes) = gsnap.to_bytes(true) {
+                    if bytes.len() <= kore_proto::snapshot::MAX_GHOSTSNP_BYTES {
+                        return Ok(bytes);
+                    }
+                }
+            }
+        }
+        vp.to_bytes(true).map_err(Into::into)
+    }
+
     pub fn scrollback_slice(
         &self,
         block_id: &str,
@@ -694,6 +733,46 @@ impl PtyManager {
                 blk.info.size.pixel_w = clamped.pixel_w;
                 blk.info.size.pixel_h = clamped.pixel_h;
             }
+        }
+        Ok(blk.info.size)
+    }
+
+    /// Apply a client's size request (`TERM_RESIZE` / `resize` / `kore.terminal.resize`)
+    /// without changing block ownership (`PROTOCOL_V2.md` §Size and ownership):
+    /// applies immediately iff `client_id` owns the block or no client owns it.
+    pub fn request_resize(
+        &self,
+        block_id: &str,
+        client_id: &str,
+        size: PaneSize,
+    ) -> Result<PaneSize> {
+        let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        let blk = map
+            .get_mut(block_id)
+            .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        let now = Instant::now();
+        if let Some(l) = &blk.lease {
+            if l.expires_at <= now {
+                blk.lease = None;
+            }
+        }
+        if let Some(l) = &blk.lease {
+            if l.owner != client_id {
+                return Ok(blk.info.size);
+            }
+        }
+        let clamped = PaneSize::clamped(size.cols, size.rows, size.pixel_w, size.pixel_h);
+        let geom_changed = clamped.cols != blk.info.size.cols || clamped.rows != blk.info.size.rows;
+        if geom_changed {
+            blk.info.size = clamped;
+            blk.vt.resize(clamped);
+            if let Some(tx) = &blk.cmd_tx {
+                let _ = tx.send(ShimCmd::Resize(clamped));
+            }
+            let _ = blk.tx.send(BlockEvent::Resized { size: clamped });
+        } else {
+            blk.info.size.pixel_w = clamped.pixel_w;
+            blk.info.size.pixel_h = clamped.pixel_h;
         }
         Ok(blk.info.size)
     }

@@ -1,7 +1,7 @@
 //! Network, real TCP tunnels, real webhook notifications, dynamic remote relay,
 //! single-use pairing codes, and WS broadcast endpoints (`/api/v2/{tunnels,config,notify,remote,ui-prompt,open-url}`, `/pair`).
 
-use axum::extract::{Extension, Path as AxumPath, Query, State};
+use axum::extract::{Extension, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -29,8 +29,6 @@ pub fn routes() -> Router<DaemonState> {
         .route("/pair", get(api_pair_redeem))
         .route("/api/v2/ui-prompt", post(api_ui_prompt))
         .route("/api/v2/open-url", post(api_open_url))
-        .route("/api/v2/help", get(api_help))
-        .route("/api/v2/call/:method", post(api_call_method))
 }
 
 async fn api_tunnels_list(
@@ -357,97 +355,4 @@ async fn api_open_url(
     let payload = json!({ "t": "open_url", "url": url });
     let delivered = st.broadcast_tx.send(BroadcastEvent::OpenUrl(payload)).unwrap_or(0);
     (StatusCode::OK, Json(json!({ "ok": true, "url": url, "delivered": delivered })))
-}
-
-const V2_CALL_METHODS: &[(&str, &str)] = &[
-    ("server.status", "Return daemon status, host identity, and session count"),
-    ("server.version", "Return Kore daemon version, protocol version, and VT engine version"),
-    ("server.whoami", "Return caller identity and daemon host info"),
-    ("session.list", "List active terminal blocks/sessions"),
-    ("layout.tree", "Return the authoritative layout tree snapshot"),
-    ("help.all", "Describe available API methods"),
-];
-
-async fn api_help(
-    State(st): State<DaemonState>,
-    Extension(is_uds): Extension<IsLocalUds>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQ>,
-) -> impl IntoResponse {
-    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
-        return e;
-    }
-    let methods: Vec<Value> = V2_CALL_METHODS
-        .iter()
-        .map(|(name, desc)| json!({ "name": name, "description": desc }))
-        .collect();
-    (StatusCode::OK, Json(json!({ "methods": methods })))
-}
-
-async fn api_call_method(
-    State(st): State<DaemonState>,
-    Extension(is_uds): Extension<IsLocalUds>,
-    AxumPath(method): AxumPath<String>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQ>,
-    Json(_body): Json<Value>,
-) -> impl IntoResponse {
-    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
-        return e;
-    }
-    match method.as_str() {
-        "server.status" => {
-            let blocks = st.pty.list_blocks();
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "pid": std::process::id(),
-                    "host_id": st.host_id,
-                    "label": st.label,
-                    "version": kore_proto::APP_VERSION,
-                    "boot_id": st.boot_id,
-                    "session_count": blocks.len(),
-                })),
-            )
-        }
-        "server.version" => (
-            StatusCode::OK,
-            Json(json!({
-                "version": kore_proto::APP_VERSION,
-                "protocol": 2,
-                "vt_engine": kore_pty::vt_engine_version(),
-            })),
-        ),
-        "server.whoami" => (
-            StatusCode::OK,
-            Json(json!({
-                "host_id": st.host_id,
-                "label": st.label,
-                "transport": if is_uds.0 { "unix" } else { "tcp" },
-            })),
-        ),
-        "session.list" => (
-            StatusCode::OK,
-            Json(json!({ "blocks": st.pty.list_blocks() })),
-        ),
-        "layout.tree" => {
-            let tree = st.layout_tree.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            (StatusCode::OK, Json(json!({ "tree": tree })))
-        }
-        "help.all" => {
-            let methods: Vec<Value> = V2_CALL_METHODS
-                .iter()
-                .map(|(name, desc)| json!({ "name": name, "description": desc }))
-                .collect();
-            (StatusCode::OK, Json(json!({ "methods": methods })))
-        }
-        _ => (
-            StatusCode::NOT_FOUND,
-            Json(json!({
-                "ok": false,
-                "code": "method_not_found",
-                "error": format!("unknown method \"{method}\" (status=404 code=method_not_found)")
-            })),
-        ),
-    }
 }

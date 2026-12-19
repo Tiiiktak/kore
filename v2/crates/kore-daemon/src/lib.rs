@@ -6,8 +6,10 @@
 //! multi-host cluster federation, and dynamically controllable outbound `kore-relay` tunnels.
 
 pub mod api;
+pub mod auth;
 pub mod boot;
 pub mod cluster;
+pub mod event_bus;
 pub mod fs_api;
 pub mod identity;
 pub mod layout_tree;

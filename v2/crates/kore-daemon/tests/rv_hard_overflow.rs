@@ -10,6 +10,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use kore_daemon::server::DaemonState;
+use kore_daemon::auth::AuthContext;
 use kore_daemon::ws::outbox::{PriorityOutbox, WsFrame};
 use kore_daemon::ws::session::run_ws_session;
 use kore_daemon::ws::{unpack_frame, FTYPE_TERM_DATA, FTYPE_TERM_EVENT, FTYPE_TERM_VIEWPORT};
@@ -64,9 +65,17 @@ async fn rv_hard_outbox_overflow_resync_no_dup_no_silent_hole() {
     let blk = state.pty.create_block(sh("flood")).await.unwrap();
     let (in_tx, in_rx) = mpsc::unbounded_channel::<WsFrame>();
     let (outbox, mut out_rx) = PriorityOutbox::new();
-    let sess_task = tokio::spawn(run_ws_session(state.clone(), in_rx, outbox.clone()));
+    let sess_task = tokio::spawn(run_ws_session(
+        state.clone(),
+        AuthContext::local_current_user(None),
+        in_rx,
+        outbox.clone(),
+    ));
 
-    let _hello = out_rx.recv().await.unwrap();
+    in_tx
+        .send(WsFrame::Text(json!({"t":"hello","api_revision":1}).to_string()))
+        .unwrap();
+    let _welcome = out_rx.recv().await.unwrap();
     in_tx
         .send(WsFrame::Text(
             json!({"t":"sub","id":"f","sub_id":3,"name":blk.name,"since_seq":0}).to_string(),
@@ -173,7 +182,7 @@ async fn rv_hard_outbox_overflow_resync_no_dup_no_silent_hole() {
                     _ => {}
                 }
             }
-            Ok(Some(WsFrame::Text(_))) => {}
+            Ok(Some(WsFrame::Text(_))) | Ok(Some(WsFrame::Close { .. })) => {}
         }
     }
     drop(in_tx);
@@ -218,8 +227,16 @@ async fn rv_hard_paused_sub_evicted_by_noisy_neighbor_does_not_spin_and_resyncs_
 
     let (in_tx, in_rx) = mpsc::unbounded_channel::<WsFrame>();
     let (outbox, mut out_rx) = PriorityOutbox::new();
-    let sess_task = tokio::spawn(run_ws_session(state.clone(), in_rx, outbox.clone()));
-    let _hello = out_rx.recv().await.unwrap();
+    let sess_task = tokio::spawn(run_ws_session(
+        state.clone(),
+        AuthContext::local_current_user(None),
+        in_rx,
+        outbox.clone(),
+    ));
+    in_tx
+        .send(WsFrame::Text(json!({"t":"hello","api_revision":1}).to_string()))
+        .unwrap();
+    let _welcome = out_rx.recv().await.unwrap();
 
     for (id, sid, name) in [("c", 1u16, &c.name), ("a", 2, &a.name), ("b", 3, &b.name)] {
         in_tx
@@ -340,7 +357,7 @@ async fn rv_hard_paused_sub_evicted_by_noisy_neighbor_does_not_spin_and_resyncs_
                     }
                 }
             }
-            Ok(Some(WsFrame::Text(_))) => {}
+            Ok(Some(WsFrame::Text(_))) | Ok(Some(WsFrame::Close { .. })) => {}
             _ => break,
         }
     }
@@ -366,9 +383,17 @@ async fn rv3_metadata_notifications_survive_overflow_resync() {
     let blk = state.pty.create_block(sh("meta-flood")).await.unwrap();
     let (in_tx, in_rx) = mpsc::unbounded_channel::<WsFrame>();
     let (outbox, mut out_rx) = PriorityOutbox::new();
-    let sess_task = tokio::spawn(run_ws_session(state.clone(), in_rx, outbox.clone()));
+    let sess_task = tokio::spawn(run_ws_session(
+        state.clone(),
+        AuthContext::local_current_user(None),
+        in_rx,
+        outbox.clone(),
+    ));
 
-    let _hello = out_rx.recv().await.unwrap();
+    in_tx
+        .send(WsFrame::Text(json!({"t":"hello","api_revision":1}).to_string()))
+        .unwrap();
+    let _welcome = out_rx.recv().await.unwrap();
     in_tx
         .send(WsFrame::Text(
             json!({"t":"sub","id":"m","sub_id":4,"name":blk.name,"since_seq":0}).to_string(),
@@ -443,7 +468,7 @@ async fn rv3_metadata_notifications_survive_overflow_resync() {
                     }
                 }
             }
-            Ok(Some(WsFrame::Text(_))) => {}
+            Ok(Some(WsFrame::Text(_))) | Ok(Some(WsFrame::Close { .. })) => {}
         }
     }
     drop(in_tx);
@@ -478,8 +503,16 @@ async fn rv4_term_resume_since_seq_zero_preserves_queued_term_data_without_silen
     let blk = state.pty.create_block(sh("resume-fifo")).await.unwrap();
     let (in_tx, in_rx) = mpsc::unbounded_channel::<WsFrame>();
     let (outbox, mut out_rx) = PriorityOutbox::new();
-    let sess_task = tokio::spawn(run_ws_session(state.clone(), in_rx, outbox.clone()));
-    let _hello = out_rx.recv().await.unwrap();
+    let sess_task = tokio::spawn(run_ws_session(
+        state.clone(),
+        AuthContext::local_current_user(None),
+        in_rx,
+        outbox.clone(),
+    ));
+    in_tx
+        .send(WsFrame::Text(json!({"t":"hello","api_revision":1}).to_string()))
+        .unwrap();
+    let _welcome = out_rx.recv().await.unwrap();
 
     in_tx
         .send(WsFrame::Text(
@@ -553,7 +586,7 @@ async fn rv4_term_resume_since_seq_zero_preserves_queued_term_data_without_silen
                     }
                 }
             }
-            Ok(Some(WsFrame::Text(_))) => {}
+            Ok(Some(WsFrame::Text(_))) | Ok(Some(WsFrame::Close { .. })) => {}
             _ => {
                 if saw_resume_ack
                     && String::from_utf8_lossy(&collected).contains("WHILE_PAUSED_MARKER")

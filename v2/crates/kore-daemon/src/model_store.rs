@@ -187,8 +187,40 @@ impl ModelStore {
         }
     }
 
+    /// Construct an empty bootstrapped `ModelStore` at `path` (used by unit tests
+    /// or `DaemonState::new` when `boot::boot_v2_1` was not called).
+    pub fn empty_at(
+        path: PathBuf,
+        host_id: kore_proto::object_model::HostId,
+        node_id: NodeId,
+    ) -> Self {
+        let mut local = BTreeMap::new();
+        let booted = ObjectModelStore::new(host_id, node_id)
+            .reconcile_boot(&local)
+            .applied(&mut local);
+        Self::from_booted(
+            path,
+            booted,
+            local,
+            Vec::new(),
+            Arc::new(Mutex::new(StoreFile::default())),
+            FlushTracker::default(),
+        )
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Run a read closure while holding `store_lock` (required by Ordering Rule 2
+    /// so reads and queuing their WS responses/events are atomic with respect to
+    /// object-model mutations).
+    pub fn read_locked<R, F>(&self, f: F) -> R
+    where
+        F: FnOnce(&ObjectModelStore) -> R,
+    {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        f(g.booted.store())
     }
 
     /// Snapshot the current [`ObjectModelStore`] under `store_lock`.

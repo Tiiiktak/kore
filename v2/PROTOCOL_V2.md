@@ -133,7 +133,7 @@ observation timestamp in Unix seconds, matching `record.updated_at` for
 - **Explicit `seq_gap` on Outbox Overflow (No Silent Byte Loss)**: When Tier 1 or Tier 2 reaches its 256-frame cap and evicts a terminal frame tagged with `sub_id`, the outbox purges remaining stale queued frames for that `sub_id`, suppresses further `TERM_DATA` for `sub_id`, and wakes that subscription's pump to emit an explicit `TERM_EVENT {"type":"seq_gap","seq":vp.seq,"reason":"outbox_overflow"}` followed immediately by a fresh `TERM_VIEWPORT` and refreshed `program_status` metadata (or, for a bridged remote pane, an explicit `seq_gap` + upstream `sub(since_seq: 0)` resync). Plain delta `term_resume` (`TERM_RESUME_ACK` + delta `TERM_DATA`) appends in FIFO order without purging queued-but-undelivered `TERM_DATA`, falling back to `seq_gap(outbox_overflow)` + `TERM_VIEWPORT` if appending overflows. Non-terminal snapshot broadcasts (`roster`, `activity`, `layout_tree`) still drop oldest on overflow.
 - **Bounded Lifecycle Events & State Coalescing**: State-snapshot lifecycle events (`program_status` per record ID, `progress`, `TERM_RESIZE`, `resize`, `geom`) coalesce in-place per `sub_id` so only the newest value remains queued. Each subscription's lifecycle backlog is hard-capped at **64 frames** (`MAX_LIFECYCLE_PER_SUB`) and each tier remains strictly capped at **256 frames** (`TIER_CAPS`) even under unbounded OSC 9 / 9;4 / 7501 floods: past the cap, the outbox evicts the oldest non-critical lifecycle frame from the largest-backlog subscription (sparing critical events such as `child_exited`) and flags that subscription for explicit `seq_gap(outbox_overflow)` + `TERM_VIEWPORT` + fresh `program_status` resync.
 
-### 2.5 Dual-Track Snapshot Protocol & Capability Negotiation (Draft — aligns with v2.1 `hello`/`welcome` & `sub`)
+### 2.5 Dual-Track Snapshot Protocol & Capability Negotiation (v2.1 `hello`/`welcome` & `sub`)
 
 `TERM_VIEWPORT` (`0x02`) supports two tracks so Ghostty-based native clients get lossless full-state seeding while cross-engine clients (Web/xterm.js, CLI) stay compact and self-contained without a hand-written VT encoder:
 
@@ -142,14 +142,14 @@ observation timestamp in Unix seconds, matching `record.updated_at` for
    - `ViewportSnapshot` carries real DECSCUSR `cursor.style` (`1..=6`) and optional `restore_ansi` generated directly by `libghostty-vt`'s formatter extras (`MODES`, `SCROLLING_REGION`, `KEYBOARD`, `CURSOR`, `STYLE`, `HYPERLINK`, `PROTECTION`, `KITTY_KEYBOARD`, `CHARSETS`), fed immediately after `viewport_ansi`.
    - Older clients ignore `restore_ansi` and fall back to `cursor` + `mode_bits`.
 
-2. **Track B — Native Ghostty↔Ghostty (`GHOSTSNP`, capability-negotiated, draft)**:
-   - **Handshake (`hello` / `welcome`, aligned with PR #5's `ControlHello` / `ControlWelcome`)**:
+2. **Track B — Native Ghostty↔Ghostty (`GHOSTSNP`, capability-negotiated)**:
+   - **Handshake (`hello` / `welcome`, folded into v2.1 `ControlHello` / `ControlWelcome`)**:
      - Client advertises supported optional features in `hello.features?: string[]` (e.g. `["snapshot.ghostty.v1"]`) and its linked library version in `hello.vt_abi?: string` (optional, e.g. `"libghostty-vt-1.1"`).
-     - Server advertises supported features in `welcome.features: string[]` (already present in PR #5 `ControlWelcome.features`, e.g. `["federation", "snapshot.ghostty.v1"]`).
+     - Server advertises supported features in `welcome.features: string[]` (`["federation", "snapshot.ghostty.v1"]`).
    - **Per-subscription opt-in (`sub`)**:
-     - Client may pass `snapshot_format?: "koresnp1" | "ghostsnp"` on `sub` (default `"koresnp1"`). When `"ghostsnp"` is requested AND `"snapshot.ghostty.v1"` was advertised by the server in `welcome.features`, the daemon may emit `GHOSTSNP` in `TERM_VIEWPORT` (`0x02`).
+     - Client may pass `snapshot_format?: "koresnp1" | "ghostsnp"` on `sub` (default `"koresnp1"`). When `"ghostsnp"` is requested AND `"snapshot.ghostty.v1"` was advertised by the server in `welcome.features`, the daemon emits `GHOSTSNP` in `TERM_VIEWPORT` (`0x02`).
      - Clients MUST dispatch `TERM_VIEWPORT` (`0x02`) payloads by their **8-byte magic header** (`b"KORESNP1"` vs `b"GHOSTSNP"`), so the daemon can always fall back to `KORESNP1` (e.g., if a federated peer does not support `GHOSTSNP`, or if the encoded `GHOSTSNP` exceeds `MAX_GHOSTSNP_BYTES`).
-   - **Wire framing (`GHOSTSNP`, draft)**:
+   - **Wire framing (`GHOSTSNP`)**:
      - `[8B magic "GHOSTSNP"][u8 flags: bit0=zlib][u32 crc32 BE][u32 meta_len BE][JSON meta][raw ghostty_snapshot_encode_alloc bytes]` (zlib, when set, wraps `[u32 meta_len BE][JSON meta][raw ghostty bytes]`).
      - `JSON meta`: `{"seq":u64,"scrollback_lines":usize,"scrollback_base_line":u64,"scrollback_epoch":u64,"mode_bits":u32,"title":string,"cwd":string,"ghostty_vt_version":string}` (carries Kore-level metadata such as `CANONICAL_ECHO`, `seq`, and monotonic scrollback coordinates that `ghostty_snapshot` does not model).
      - **Size budget & scrollback**: To preserve fast TTFF over WAN/mobile, `GHOSTSNP` is bounded by `MAX_GHOSTSNP_BYTES` (default `512 KiB` compressed); if a block's serialized `GHOSTSNP` exceeds that cap (e.g. huge scrollback with images), the daemon falls back to `KORESNP1` + lazy `TERM_SCROLLBACK` pagination automatically (unless a future `libghostty` viewport-only snapshot flag becomes available).

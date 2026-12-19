@@ -21,6 +21,7 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 
+use crate::auth::AuthContext;
 use crate::server::DaemonState;
 use crate::ws::outbox::{PriorityOutbox, WsFrame};
 use crate::ws::session::run_ws_session;
@@ -195,12 +196,18 @@ where
                         let (outbox, mut out_rx) = PriorityOutbox::new();
                         clients.insert(conn_id, in_tx);
 
+                        let st_clone = state.clone();
+                        let auth = AuthContext::relay_token(&st_clone.token);
                         let t_tx = tunnel_out_tx.clone();
                         tokio::spawn(async move {
                             while let Some(frame) = out_rx.recv().await {
                                 let encoded = match frame {
                                     WsFrame::Text(s) => encode_tunnel_msg(OP_DAEMON_TEXT, conn_id, s.as_bytes()),
                                     WsFrame::Binary(b) => encode_tunnel_msg(OP_DAEMON_BIN, conn_id, &b),
+                                    WsFrame::Close { .. } => {
+                                        let _ = t_tx.send(encode_tunnel_msg(OP_CLIENT_CLOSE, conn_id, &[]));
+                                        break;
+                                    }
                                 };
                                 if t_tx.send(encoded).is_err() {
                                     break;
@@ -208,9 +215,8 @@ where
                             }
                         });
 
-                        let st_clone = state.clone();
                         tokio::spawn(async move {
-                            run_ws_session(st_clone, in_rx, outbox).await;
+                            run_ws_session(st_clone, auth, in_rx, outbox).await;
                         });
                     }
                     OP_CLIENT_CLOSE => {

@@ -222,17 +222,46 @@ async fn run_remote_bridge(
         let (ws, _) = tokio_tungstenite::connect_async(&ws_url)
             .await
             .map_err(|e| format!("remote host {node_ip} unreachable: {e}"))?;
-        let (mut sink, stream) = ws.split();
+        let (mut sink, mut stream) = ws.split();
 
+        // v2.1 bridge hello carrying `forwarded_instance_id` (`PROTOCOL_V2.md` §Bridged input).
+        let mut client_obj = json!({
+            "kind": "other",
+            "name": "kore-bridge",
+        });
         if !client_id.is_empty() {
-            let hello_cmd = json!({
-                "t": "hello",
-                "client_id": client_id,
-                "client_kind": "bridge",
-            });
-            sink.send(TungMsg::Text(hello_cmd.to_string()))
-                .await
-                .map_err(|e| format!("remote host {node_ip} hello failed: {e}"))?;
+            client_obj["instance_id"] = json!(client_id);
+        }
+        let hello_cmd = json!({
+            "t": "hello",
+            "api_revision": kore_proto::object_model::KORE_API_REVISION,
+            "api_min_revision": kore_proto::object_model::KORE_API_MIN_REVISION,
+            "client": client_obj,
+        });
+        sink.send(TungMsg::Text(hello_cmd.to_string()))
+            .await
+            .map_err(|e| format!("remote host {node_ip} hello failed: {e}"))?;
+
+        // Wait for `welcome` before subscribing so handshake failures surface cleanly.
+        match stream.next().await {
+            Some(Ok(TungMsg::Text(txt))) => {
+                let ok_welcome = serde_json::from_str::<Value>(&txt)
+                    .ok()
+                    .and_then(|v| v["t"].as_str().map(|t| t == "welcome"))
+                    .unwrap_or(false);
+                if !ok_welcome {
+                    return Err(format!("remote host {node_ip} rejected bridge hello"));
+                }
+            }
+            Some(Ok(TungMsg::Close(_))) | None => {
+                return Err(format!("remote host {node_ip} closed during bridge hello"));
+            }
+            Some(Err(e)) => {
+                return Err(format!("remote host {node_ip} hello recv failed: {e}"));
+            }
+            _ => {
+                return Err(format!("remote host {node_ip} unexpected frame during bridge hello"));
+            }
         }
 
         let sub_cmd = json!({

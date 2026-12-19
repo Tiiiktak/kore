@@ -3,7 +3,6 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 use kore_proto::terminal_event::{ProgramStatusEvent, TermEventPayload, TerminalMetadataEvent};
 use kore_pty::BlockEvent;
@@ -11,91 +10,12 @@ use serde_json::json;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
-use crate::api::cluster::build_cluster_roster_json;
 use crate::server::DaemonState;
 use crate::ws::outbox::{CoalesceKey, OutboxTier, PriorityOutbox, WsFrame};
 use crate::ws::{
-    pack_frame, BroadcastEvent, FTYPE_TERM_DATA, FTYPE_TERM_EVENT, FTYPE_TERM_RESIZE,
-    FTYPE_TERM_RESUME_ACK, FTYPE_TERM_SCROLLBACK, FTYPE_TERM_VIEWPORT,
+    pack_frame, FTYPE_TERM_DATA, FTYPE_TERM_EVENT, FTYPE_TERM_RESIZE, FTYPE_TERM_RESUME_ACK,
+    FTYPE_TERM_SCROLLBACK, FTYPE_TERM_VIEWPORT,
 };
-
-pub(crate) fn spawn_broadcast_pusher(
-    st: DaemonState,
-    outbox: PriorityOutbox,
-    roster_sub: Arc<AtomicBool>,
-    events_sub: Arc<AtomicBool>,
-) -> JoinHandle<()> {
-    let mut roster_rx = st.roster_tx.subscribe();
-    let mut bcast_rx = st.broadcast_tx.subscribe();
-    tokio::spawn(async move {
-        let mut periodic = tokio::time::interval(Duration::from_secs(5));
-        periodic.tick().await;
-        loop {
-            tokio::select! {
-                ev = bcast_rx.recv() => {
-                    match ev {
-                        Ok(BroadcastEvent::UiPrompt(v)) | Ok(BroadcastEvent::OpenUrl(v)) => {
-                            if !outbox.send_json(OutboxTier::Critical, &v) && outbox.is_closed() {
-                                break;
-                            }
-                        }
-                        Ok(BroadcastEvent::LayoutSync(v)) => {
-                            if !outbox.send_json(OutboxTier::Background, &v) && outbox.is_closed() {
-                                break;
-                            }
-                        }
-                        Ok(BroadcastEvent::LayoutTree(v)) => {
-                            if !outbox.send_json(OutboxTier::Background, &v) && outbox.is_closed() {
-                                break;
-                            }
-                        }
-                        Ok(BroadcastEvent::UndoClose(v)) | Ok(BroadcastEvent::Activity(v)) => {
-                            if (roster_sub.load(Ordering::Relaxed) || events_sub.load(Ordering::Relaxed))
-                                && !outbox.send_json(OutboxTier::Background, &v)
-                                && outbox.is_closed()
-                            {
-                                break;
-                            }
-                        }
-                        Ok(BroadcastEvent::BlockLifecycle(v)) => {
-                            if events_sub.load(Ordering::Relaxed)
-                                && !outbox.send_json(OutboxTier::Background, &v)
-                                && outbox.is_closed()
-                            {
-                                break;
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-                res = roster_rx.recv() => {
-                    if matches!(res, Err(broadcast::error::RecvError::Closed)) {
-                        break;
-                    }
-                    if roster_sub.load(Ordering::Relaxed) || events_sub.load(Ordering::Relaxed) {
-                        let data = build_cluster_roster_json(&st).await;
-                        if !outbox.send_json(OutboxTier::Background, &json!({ "t": "roster", "data": data }))
-                            && outbox.is_closed()
-                        {
-                            break;
-                        }
-                    }
-                }
-                _ = periodic.tick() => {
-                    if roster_sub.load(Ordering::Relaxed) {
-                        let data = build_cluster_roster_json(&st).await;
-                        if !outbox.send_json(OutboxTier::Background, &json!({ "t": "roster", "data": data }))
-                            && outbox.is_closed()
-                        {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    })
-}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_attach_payload(
@@ -104,6 +24,7 @@ pub(crate) fn emit_attach_payload(
     block_id: &str,
     sub_id: u16,
     want_scrollback: bool,
+    prefer_ghostsnp: bool,
     force_overflow_gap: bool,
     attach: &kore_pty::BlockAttach,
     outbox: &PriorityOutbox,
@@ -158,7 +79,9 @@ pub(crate) fn emit_attach_payload(
                         vp.seq,
                         &ev,
                     )));
-                    if let Ok(snap_bytes) = vp.to_bytes(true) {
+                    if let Ok(snap_bytes) =
+                        st.pty.encode_viewport_for_sub(block_id, &vp, prefer_ghostsnp)
+                    {
                         resync.push(WsFrame::Binary(pack_frame(
                             FTYPE_TERM_VIEWPORT,
                             sub_id,
@@ -189,7 +112,7 @@ pub(crate) fn emit_attach_payload(
             .unwrap_or_default();
             batch.push(WsFrame::Binary(pack_frame(FTYPE_TERM_EVENT, sub_id, vp.seq, &ev)));
         }
-        if let Ok(snap_bytes) = vp.to_bytes(true) {
+        if let Ok(snap_bytes) = st.pty.encode_viewport_for_sub(block_id, vp, prefer_ghostsnp) {
             batch.push(WsFrame::Binary(pack_frame(
                 FTYPE_TERM_VIEWPORT,
                 sub_id,
@@ -277,6 +200,7 @@ pub(crate) fn spawn_local_pump(
     id: String,
     sub_id: u16,
     block_id: String,
+    prefer_ghostsnp: bool,
     mut rx: broadcast::Receiver<BlockEvent>,
     paused: Arc<AtomicBool>,
     last_sent_seq: Arc<AtomicU64>,
@@ -313,7 +237,9 @@ pub(crate) fn spawn_local_pump(
                                     vp.seq,
                                     &ev,
                                 )));
-                                if let Ok(snap) = vp.to_bytes(true) {
+                                if let Ok(snap) =
+                                    pty.encode_viewport_for_sub(&block_id, &vp, prefer_ghostsnp)
+                                {
                                     frames.push(WsFrame::Binary(pack_frame(
                                         FTYPE_TERM_VIEWPORT,
                                         sub_id,
@@ -464,7 +390,11 @@ pub(crate) fn spawn_local_pump(
                                         vp.seq,
                                         &ev,
                                     )));
-                                    if let Ok(snap) = vp.to_bytes(true) {
+                                    if let Ok(snap) = pty.encode_viewport_for_sub(
+                                        &block_id,
+                                        &vp,
+                                        prefer_ghostsnp,
+                                    ) {
                                         frames.push(WsFrame::Binary(pack_frame(
                                             FTYPE_TERM_VIEWPORT,
                                             sub_id,
