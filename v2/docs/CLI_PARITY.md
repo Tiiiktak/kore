@@ -553,7 +553,7 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
 
 ### Group B: Layout Commands
 
-> **Exit-code and output convention for Groups B and C.** Rex help documents only these exit codes for the commands in Groups B and C: `2` for a bad command line (unknown flag, wrong argument count) and `3` for a target that does not exist. Every other mapping below (API `bad_request` → `2`, `conflict` → `1`, ambiguous target, unreachable/timeout → `4`) is the §1.5 proposal, marked **(unverified: derive from live rex)**. The same applies to human (non-JSON) output layouts: Rex help names no columns, so any column list is a proposal.
+> **Exit-code and output convention for Groups B and C.** Rex help for the commands in Groups B and C documents no exit codes of its own; §1.5 lists the only sourced codes (`3` appears in ground truth only for `forward new` and `wait`). So every mapping below (bad command line → `2`, missing target → `3`, API `bad_request` → `2`, `conflict` → `1`, ambiguous target, unreachable/timeout → `4`) is the §1.5 proposal, marked **(unverified: derive from live rex)**. The same applies to human (non-JSON) output layouts: Rex help names no columns, so any column list is a proposal.
 
 #### B.1 `rex focus`
 - **Usage:** `rex focus TARGET|DIRECTION [flags]`
@@ -1975,7 +1975,7 @@ Commands and capabilities with **no Rex counterpart**. They must be marked **[Ko
 | 7 | `rex send-key` | `kore send-key` | `exists-but-differs` | `shared` | Needs Rex key syntax (`ctrl+c`, `[KeyQ]`), `--action`, `-b/-s/-w`, `block.event` key payload |
 | 8 | `rex capture` | `kore capture` | `exists-but-differs` | `shared` | Needs `-b/-s/-w`, `--format text\|html\|vt`, `--trim`, `--unwrap`, full scrollback + `blob_read` pagination |
 | 9 | `rex kill` | `kore kill` | `exists-but-differs` | `shared` | Kills single block today; must atomically resolve and `session.destroy` multiple `SESSION...` |
-| 10 | `rex open` | `kore open URL` | `exists-but-differs` | `shared` | Kore takes one URL and broadcasts an open-url event. Needs client selection (`-C`/`REX_CLIENT` order from `rex_open.txt`), files, multiple `URL\|FILE...`. Whether Rex installs a `rex-open` multicall name: (unverified: derive from live rex); Kore has none |
+| 10 | `rex open` | `kore open URL` | `exists-but-differs` | `shared` | Kore takes one URL and broadcasts an open-url event. Needs client selection (`-C`/`REX_CLIENT` order from `rex_open.txt`), files, multiple `URL\|FILE...`. Rex is also installed as `rex-open` and sets `BROWSER=rex-open` in its terminals (`rex_open.txt`, see §A.10); Kore has no `kore-open` multicall name yet |
 | 11 | `rex cp` | `kore cp` | `exists-but-differs` | `shared` | Needs `fs` block creator, `HOSTLABEL:path`, `-r`, `--progress`, `-s`, multi-source, globs, atomic staging |
 | 12 | `rex forward` (`fwd`) | `kore forward` (`fwd`) | `exists-but-differs` | `shared` | Subcommand set differs (Kore `list/add/rm` vs Rex `new/open/share/ssh-agent/ls/close`). Bare `kore forward` runs `list` |
 | 13 | `rex forward new` | — (`kore forward add` is unrelated) | `missing` | `shared` | Needs the `com.superlogical.tunnel` block creator, `-L`/`-R`, Unix sockets; exit `3` when its session is missing or destroyed |
