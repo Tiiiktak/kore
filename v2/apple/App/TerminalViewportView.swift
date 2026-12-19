@@ -482,10 +482,18 @@ final class TerminalInputNSView: NSView, NSTextInputClient {
         // as in a text view; Command is never sent to the program.
         if event.modifierFlags.contains(.command), !composer.hasMarkedText { super.keyDown(with: event); return }
         let translation = KoreMacKeyInput.translationEvent(event, optionAsAlt: keyboard.optionAsAlt())
+        let composingBefore = composer.hasMarkedText
+        let sourceBefore = composingBefore ? nil : KoreMacKeyInput.currentInputSourceID()
         composer.beginKey()
         // Input methods and dead keys run here and call back into
         // setMarkedText / insertText / doCommand.
         interpretKeyEvents([translation])
+        // A key that switched the input source (Ctrl+Space, Caps Lock for
+        // an input method) belongs to the system, as in Ghostty.
+        if !composingBefore, sourceBefore != KoreMacKeyInput.currentInputSourceID() {
+            composer.abandonKey()
+            return
+        }
         composer.endKey(KoreMacKeyInput.keyEvent(event, translation: translation))
     }
 
@@ -512,14 +520,31 @@ final class TerminalInputNSView: NSView, NSTextInputClient {
     /// without this override NSResponder would beep.
     override func doCommand(by selector: Selector) {}
 
+    /// Ghostty's special cases: AppKit offers Ctrl+Return and Ctrl+/ as key
+    /// equivalents (a context-menu shortcut, and a beep), so they never
+    /// reach `keyDown`. Everything else, Command shortcuts included even
+    /// while composing, is left to the menus.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        // While composing, Command keys belong to the input method (some
-        // use Command-arrow to pick candidates).
-        if composer.hasMarkedText, window?.firstResponder === self {
-            keyDown(with: event)
-            return true
+        guard event.type == .keyDown, isActive, window?.firstResponder === self else { return false }
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let equivalent: String
+        switch event.charactersIgnoringModifiers {
+        case "\r" where flags.contains(.control):
+            equivalent = "\r"
+        case "/" where flags.contains(.control) && flags.isDisjoint(with: [.shift, .command, .option]):
+            // Ctrl+/ is Ctrl+_ (0x1F), as in Ghostty.
+            equivalent = "_"
+        default:
+            return false
         }
-        return false
+        guard let rewritten = NSEvent.keyEvent(
+            with: .keyDown, location: event.locationInWindow, modifierFlags: event.modifierFlags,
+            timestamp: event.timestamp, windowNumber: event.windowNumber, context: nil,
+            characters: equivalent, charactersIgnoringModifiers: equivalent,
+            isARepeat: event.isARepeat, keyCode: event.keyCode
+        ) else { return false }
+        keyDown(with: rewritten)
+        return true
     }
 
     override func resignFirstResponder() -> Bool {
