@@ -51,7 +51,28 @@ struct SessionsBottomDock: View {
             }
             .buttonStyle(.plain)
             .padding(.horizontal, 16)
-            .padding(.bottom, 8)
+            // Research: anchored 12–16pt above the bottom safe area.
+            .padding(.bottom, 12)
+        }
+    }
+}
+
+extension View {
+    /// Anchors `SessionsBottomDock` above the bottom safe area through `koreSafeAreaBar`, so the
+    /// list scrolls under it (docs §2 row 14).
+    func sessionsBottomDock(
+        isAgentFocusActive: Binding<Bool>,
+        onSettings: @escaping () -> Void,
+        onSearch: @escaping () -> Void,
+        onFilter: @escaping () -> Void
+    ) -> some View {
+        koreSafeAreaBar(edge: .bottom) {
+            SessionsBottomDock(
+                isAgentFocusActive: isAgentFocusActive,
+                onSettings: onSettings,
+                onSearch: onSearch,
+                onFilter: onFilter
+            )
         }
     }
 }
