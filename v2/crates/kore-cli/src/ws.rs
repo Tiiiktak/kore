@@ -317,9 +317,24 @@ pub async fn wait_block(
     client: &KoreClient,
     target: &str,
     node_ip: Option<&str>,
-    timeout_secs: Option<u64>,
+    timeout: Option<Duration>,
     stream_output: bool,
 ) -> Result<i32> {
+    // Check initial existence before subscribing: waiting on a nonexistent or
+    // already-closed target must return exit code 3 (`EXIT_NOT_FOUND`).
+    match poll_block_state(client, target, node_ip).await? {
+        PollBlockState::Missing => {
+            return Err(crate::exit::CliExitError::not_found(format!(
+                "block not found: '{target}'"
+            ))
+            .into());
+        }
+        PollBlockState::Exited(code) => {
+            return Ok(crate::exit::normalize_child_exit_code(code));
+        }
+        PollBlockState::Running => {}
+    }
+
     let eff_node = client.effective_node(node_ip).unwrap_or("");
     let ws_pair = connect_ws(client, None).await.ok();
     let mut stream = if let Some((mut sink, strm)) = ws_pair {
@@ -339,7 +354,7 @@ pub async fn wait_block(
         None
     };
 
-    let deadline = timeout_secs.map(|s| tokio::time::Instant::now() + Duration::from_secs(s));
+    let deadline = timeout.map(|d| tokio::time::Instant::now() + d);
     let mut poll_tick = tokio::time::interval(Duration::from_secs(1));
     poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -367,26 +382,36 @@ pub async fn wait_block(
 
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {
-                    return Err(anyhow!("interrupted while waiting for '{target}'"));
+                    return Err(crate::exit::CliExitError::runtime(format!("interrupted while waiting for '{target}'")).into());
                 }
                 _ = timeout_fut => {
-                    return Err(anyhow!("timed out waiting for block '{target}'"));
+                    return Err(crate::exit::CliExitError::unreachable(format!("timed out waiting for block '{target}'")).into());
                 }
                 _ = poll_tick.tick() => {
-                    if let Some(code) = poll_block_exit(client, target, node_ip).await? {
-                        if stream_output && !saw_output {
-                            if let Ok(cap) = client.capture(target, node_ip, 500, false, false).await {
-                                let txt = cap["text"].as_str().or_else(|| cap["output"].as_str()).unwrap_or("");
-                                if !txt.is_empty() {
-                                    let _ = write!(stdout, "{txt}");
-                                    if !txt.ends_with('\n') {
-                                        let _ = writeln!(stdout);
+                    match poll_block_state(client, target, node_ip).await? {
+                        PollBlockState::Running => {}
+                        PollBlockState::Missing => {
+                            return Err(crate::exit::CliExitError::not_found(format!(
+                                "block '{target}' closed before exit status was observed"
+                            ))
+                            .into());
+                        }
+                        PollBlockState::Exited(raw_code) => {
+                            let code = crate::exit::normalize_child_exit_code(raw_code);
+                            if stream_output && !saw_output {
+                                if let Ok(cap) = client.capture(target, node_ip, 500, false, false).await {
+                                    let txt = cap["text"].as_str().or_else(|| cap["output"].as_str()).unwrap_or("");
+                                    if !txt.is_empty() {
+                                        let _ = write!(stdout, "{txt}");
+                                        if !txt.ends_with('\n') {
+                                            let _ = writeln!(stdout);
+                                        }
+                                        let _ = stdout.flush();
                                     }
-                                    let _ = stdout.flush();
                                 }
                             }
+                            return Ok(code);
                         }
-                        return Ok(code);
                     }
                 }
                 msg = ws_next => {
@@ -403,7 +428,8 @@ pub async fn wait_block(
                                         if let Ok(v) = serde_json::from_slice::<Value>(&frame.payload) {
                                             let kind = v["type"].as_str().or_else(|| v["event"].as_str()).unwrap_or("");
                                             if kind == "child_exited" || kind == "exited" {
-                                                return Ok(v["exit_code"].as_i64().unwrap_or(0) as i32);
+                                                let raw_code = v["exit_code"].as_i64().map(|c| c as i32);
+                                                return Ok(crate::exit::normalize_child_exit_code(raw_code));
                                             }
                                         }
                                     }
@@ -425,10 +451,16 @@ pub async fn wait_block(
     }
 }
 
-async fn poll_block_exit(client: &KoreClient, target: &str, node_ip: Option<&str>) -> Result<Option<i32>> {
+enum PollBlockState {
+    Running,
+    Exited(Option<i32>),
+    Missing,
+}
+
+async fn poll_block_state(client: &KoreClient, target: &str, node_ip: Option<&str>) -> Result<PollBlockState> {
     let v = client.list_blocks(node_ip).await?;
     let Some(arr) = v["blocks"].as_array() else {
-        return Ok(None);
+        return Ok(PollBlockState::Missing);
     };
     let found = arr.iter().find(|b| {
         b["id"].as_str() == Some(target) || b["name"].as_str() == Some(target)
@@ -436,12 +468,12 @@ async fn poll_block_exit(client: &KoreClient, target: &str, node_ip: Option<&str
     match found {
         Some(b) => {
             if b["status"].as_str() == Some("exited") {
-                Ok(Some(b["exit_code"].as_i64().unwrap_or(0) as i32))
+                Ok(PollBlockState::Exited(b["exit_code"].as_i64().map(|c| c as i32)))
             } else {
-                Ok(None)
+                Ok(PollBlockState::Running)
             }
         }
-        None => Ok(Some(0)),
+        None => Ok(PollBlockState::Missing),
     }
 }
 

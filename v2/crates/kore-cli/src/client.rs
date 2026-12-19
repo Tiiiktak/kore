@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
-const REQ_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_REQ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Typed HTTP error preserving status code for 5-level CLI exit code classification.
 #[derive(Debug)]
@@ -47,19 +47,35 @@ pub struct KoreClient {
     pub base_url: String,
     pub token: String,
     pub default_node: Option<String>,
+    pub client_target: Option<String>,
+    pub timeout: Duration,
     http: reqwest::Client,
 }
 
 impl KoreClient {
+    #[allow(dead_code)]
     pub fn new(base_url: String, token: String, default_node: Option<String>) -> Result<Self> {
+        Self::with_options(base_url, token, default_node, None, DEFAULT_REQ_TIMEOUT)
+    }
+
+    pub fn with_options(
+        base_url: String,
+        token: String,
+        default_node: Option<String>,
+        client_target: Option<String>,
+        timeout: Duration,
+    ) -> Result<Self> {
         let http = reqwest::Client::builder()
             .no_proxy()
-            .timeout(REQ_TIMEOUT)
+            .connect_timeout(timeout)
+            .timeout(timeout)
             .build()?;
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             token,
             default_node: default_node.filter(|s| !s.trim().is_empty()),
+            client_target: client_target.filter(|s| !s.trim().is_empty()),
+            timeout,
             http,
         })
     }
@@ -83,7 +99,7 @@ impl KoreClient {
             format!("/{path}")
         };
         let (status, bytes) = if let Some(sock) = self.uds_path() {
-            uds_http_request(sock, method, &norm_path, &self.token, body).await?
+            uds_http_request(sock, method, &norm_path, &self.token, body, self.timeout).await?
         } else {
             self.tcp_http_request(method, &norm_path, body).await?
         };
@@ -320,7 +336,10 @@ impl KoreClient {
     }
 
     pub async fn open_url(&self, url: &str) -> Result<Value> {
-        let body = json!({ "url": url });
+        let mut body = json!({ "url": url });
+        if let Some(ref cid) = self.client_target {
+            body["client"] = json!(cid);
+        }
         self.api("POST", "/api/v2/open-url", Some(&body)).await
     }
 
@@ -387,6 +406,7 @@ async fn uds_http_request(
     path: &str,
     token: &str,
     body: Option<&Value>,
+    timeout: Duration,
 ) -> Result<(u16, Vec<u8>)> {
     let payload = match body {
         Some(v) => serde_json::to_vec(v)?,
@@ -412,7 +432,7 @@ async fn uds_http_request(
     let mut req_bytes = req.into_bytes();
     req_bytes.extend_from_slice(&payload);
 
-    let raw = tokio::time::timeout(REQ_TIMEOUT, async {
+    let raw = tokio::time::timeout(timeout, async {
         let mut stream = UnixStream::connect(sock_path)
             .await
             .with_context(|| format!("connect UDS {sock_path}"))?;
@@ -423,7 +443,7 @@ async fn uds_http_request(
         Ok::<Vec<u8>, anyhow::Error>(buf)
     })
     .await
-    .map_err(|_| anyhow!("UDS request timed out ({sock_path})"))??;
+    .map_err(|_| crate::exit::CliExitError::unreachable(format!("UDS request timed out ({sock_path})")))??;
 
     parse_http_response(&raw)
 }

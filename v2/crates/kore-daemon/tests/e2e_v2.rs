@@ -5,6 +5,8 @@
 //! 4. Real Tokio TCP tunnel forwarding (`POST /api/v2/tunnels`) with live byte counters
 //! 5. Dynamic `POST /api/v2/remote/start` & `stop` against live `kore-relay`
 
+mod common;
+
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
@@ -74,8 +76,10 @@ fn collect_layout_leaf_ids(node: &Value, out: &mut Vec<String>) {
 #[tokio::test]
 async fn e2e_ws_v2_koresnp1_lazy_scrollback_delta_and_broadcast() {
     let rdir = temp_runtime_dir("ws2");
+    let mut guard = common::TestRuntimeGuard::new(rdir.clone());
     let token = "tok-ws2-test";
     let (addr, state) = spawn_test_daemon("host-ws2", token, rdir.clone()).await;
+    guard.track(state.pty.clone());
     let base = format!("http://{addr}");
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
 
@@ -231,7 +235,9 @@ async fn e2e_ws_v2_koresnp1_lazy_scrollback_delta_and_broadcast() {
 #[tokio::test]
 async fn e2e_immortal_shim_survives_daemon_restart() {
     let rdir = temp_runtime_dir("immortal");
+    let mut guard = common::TestRuntimeGuard::new(rdir.clone());
     let pty1 = PtyManager::boot("host-imm".into(), rdir.clone()).await.unwrap();
+    guard.track(pty1.clone());
     let blk = pty1.create_block(sh_opts("imm", 80, 24)).await.unwrap();
     let orig_pid = blk.pid.expect("live shim pid");
     pty1.write_input(&blk.id, bytes::Bytes::from_static(b"IMM_TOKEN=survived_9876\r")).unwrap();
@@ -241,6 +247,7 @@ async fn e2e_immortal_shim_survives_daemon_restart() {
     tokio::time::sleep(Duration::from_millis(150)).await;
 
     let pty2 = PtyManager::boot("host-imm".into(), rdir.clone()).await.unwrap();
+    guard.track(pty2.clone());
     let found = pty2.list_blocks().into_iter().find(|b| b.id == blk.id).expect("block must survive restart");
     assert_eq!(found.status, BlockStatus::Running);
     assert_eq!(found.pid, Some(orig_pid));
@@ -263,16 +270,20 @@ async fn e2e_immortal_shim_survives_daemon_restart() {
 #[tokio::test]
 async fn e2e_uds_auth_free_and_real_tcp_tunnels() {
     let rdir = temp_runtime_dir("uds-tun");
+    let mut guard = common::TestRuntimeGuard::new(rdir.clone());
     let token = "tok-uds-secret";
     let (addr, state) = spawn_test_daemon("host-uds", token, rdir.clone()).await;
+    guard.track(state.pty.clone());
     let sock_path = rdir.join("daemon.sock");
-    let uds_task = spawn_uds_listener(state.clone(), addr, sock_path.clone()).await.unwrap();
+    let uds_task = spawn_uds_listener(state.clone(), sock_path.clone()).await.unwrap();
 
+    let dir_mode = std::fs::metadata(&rdir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700);
     let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
 
     let mut uds = UnixStream::connect(&sock_path).await.unwrap();
-    uds.write_all(b"GET /api/v2/host HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+    uds.write_all(b"GET /api/v2/host HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
     let mut resp_bytes = Vec::new();
     uds.read_to_end(&mut resp_bytes).await.unwrap();
     let resp_str = String::from_utf8_lossy(&resp_bytes);
@@ -324,8 +335,10 @@ async fn e2e_uds_auth_free_and_real_tcp_tunnels() {
 #[tokio::test]
 async fn e2e_dynamic_relay_start_stop_and_ws_roundtrip() {
     let rdir = temp_runtime_dir("relay-dyn");
+    let mut guard = common::TestRuntimeGuard::new(rdir.clone());
     let token = "tok-relay-dyn";
     let (addr, state) = spawn_test_daemon("node-intranet", token, rdir.clone()).await;
+    guard.track(state.pty.clone());
     let base = format!("http://{addr}");
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
 
@@ -383,8 +396,10 @@ async fn e2e_dynamic_relay_start_stop_and_ws_roundtrip() {
 #[tokio::test]
 async fn e2e_authoritative_layout_tree_ops_and_ws_broadcast() {
     let rdir = temp_runtime_dir("layout-tree");
+    let mut guard = common::TestRuntimeGuard::new(rdir.clone());
     let token = "tok-layout-v2";
     let (addr, state) = spawn_test_daemon("host-layout", token, rdir.clone()).await;
+    guard.track(state.pty.clone());
     let base = format!("http://{addr}");
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
 
@@ -525,8 +540,10 @@ async fn e2e_authoritative_layout_tree_ops_and_ws_broadcast() {
 #[tokio::test]
 async fn e2e_layout_tree_restores_and_tracks_wake_and_terminal_exit() {
     let rdir = temp_runtime_dir("layout-restore");
+    let mut guard = common::TestRuntimeGuard::new(rdir.clone());
     let token = "tok-layout-restore";
     let (addr, state) = spawn_test_daemon("host-layout-restore", token, rdir.clone()).await;
+    guard.track(state.pty.clone());
     let base = format!("http://{addr}");
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
 
@@ -618,6 +635,7 @@ async fn e2e_layout_tree_restores_and_tracks_wake_and_terminal_exit() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let pty3 = PtyManager::boot("host-layout-restore".into(), rdir.clone()).await.unwrap();
+    guard.track(pty3.clone());
     let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr3 = listener3.local_addr().unwrap();
     let state3 = DaemonState::new(
@@ -643,4 +661,124 @@ async fn e2e_layout_tree_restores_and_tracks_wake_and_terminal_exit() {
     let _ = state3.pty.kill_block(&b1);
     let _ = state3.pty.kill_block(&dormant_id);
     let _ = std::fs::remove_dir_all(&rdir);
+}
+
+#[tokio::test]
+async fn e2e_native_uds_only_http_and_ws_without_tcp() {
+    let rdir = temp_runtime_dir("uds-only");
+    let mut guard = common::TestRuntimeGuard::new(rdir.clone());
+    let pty = PtyManager::boot("host-uds-only".into(), rdir.clone()).await.unwrap();
+    guard.track(pty.clone());
+
+    // No TcpListener bound at all: UDS must serve HTTP + WS natively.
+    let state = DaemonState::new(
+        "host-uds-only".into(),
+        "host-uds-only".into(),
+        "uds-only-host".into(),
+        "127.0.0.1".into(),
+        0,
+        "uds-secret-unused-over-peercred".into(),
+        None,
+        None,
+        pty,
+        &rdir,
+    );
+    let sock_path = rdir.join("daemon.sock");
+    let uds_task = spawn_uds_listener(state.clone(), sock_path.clone())
+        .await
+        .unwrap();
+
+    // Verify socket permissions are strictly 0600 and parent dir is 0700.
+    let sock_mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(sock_mode, 0o600, "daemon.sock must be 0600");
+    let dir_mode = std::fs::metadata(&rdir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700, "runtime dir must be 0700");
+
+    // 1. Raw HTTP/1.1 request over UDS without Authorization header must succeed via SO_PEERCRED.
+    let body = r#"{"name":"uds-only-blk","cols":80,"rows":24,"cwd":"/tmp","command":["/bin/sh"]}"#;
+    let req = format!(
+        "POST /api/v2/blocks HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let mut stream = UnixStream::connect(&sock_path).await.unwrap();
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut raw_resp = Vec::new();
+    stream.read_to_end(&mut raw_resp).await.unwrap();
+    let resp_text = String::from_utf8_lossy(&raw_resp);
+    assert!(
+        resp_text.starts_with("HTTP/1.1 200 OK"),
+        "expected HTTP 200 over UDS without bearer token, got: {resp_text}"
+    );
+    let body_str = resp_text.split("\r\n\r\n").nth(1).unwrap_or("");
+    let created: Value = serde_json::from_str(body_str).unwrap();
+    let block_id = created["block"]["id"].as_str().unwrap().to_string();
+    let block_name = created["block"]["name"].as_str().unwrap().to_string();
+
+    // 2. Native WebSocket upgrade over UDS without token query/header.
+    let ws_stream = UnixStream::connect(&sock_path).await.unwrap();
+    let (mut ws, _) = tokio_tungstenite::client_async("ws://localhost/ws", ws_stream)
+        .await
+        .unwrap();
+    let hello_msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let hello: Value = serde_json::from_str(hello_msg.to_text().unwrap()).unwrap();
+    assert_eq!(hello["t"], "hello");
+
+    ws.send(WsMsg::Text(
+        json!({
+            "t": "sub",
+            "id": "uds-sub",
+            "sub_id": 1,
+            "name": block_name,
+            "since_seq": 0,
+            "want_scrollback": false
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+
+    // Wait for initial snapshot/resume ack, then send command and verify output arrives over UDS WS.
+    let mut subscribed = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !subscribed {
+        if let Ok(Some(Ok(WsMsg::Binary(bin)))) =
+            tokio::time::timeout(Duration::from_millis(500), ws.next()).await
+        {
+            if let Some((ftype, 1, _, _)) = unpack_frame(&bin) {
+                if ftype == FTYPE_TERM_VIEWPORT || ftype == FTYPE_TERM_RESUME_ACK {
+                    subscribed = true;
+                }
+            }
+        }
+    }
+    assert!(subscribed, "expected snapshot/resume_ack over native UDS WS");
+
+    let input_frame = pack_frame(FTYPE_TERM_INPUT, 1, 1, b"echo UDS_NATIVE_OK\r").to_vec();
+    ws.send(WsMsg::Binary(input_frame)).await.unwrap();
+
+    let mut seen_output = String::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !seen_output.contains("UDS_NATIVE_OK") {
+        if let Ok(Some(Ok(WsMsg::Binary(bin)))) =
+            tokio::time::timeout(Duration::from_millis(500), ws.next()).await
+        {
+            if let Some((ftype, 1, _, payload)) = unpack_frame(&bin) {
+                if ftype == FTYPE_TERM_DATA {
+                    seen_output.push_str(&String::from_utf8_lossy(payload));
+                }
+            }
+        }
+    }
+    assert!(
+        seen_output.contains("UDS_NATIVE_OK"),
+        "expected UDS_NATIVE_OK over UDS WS, got: {seen_output:?}"
+    );
+
+    let _ = state.pty.kill_block(&block_id);
+    uds_task.abort();
 }

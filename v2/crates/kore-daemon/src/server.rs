@@ -8,15 +8,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Extension, Query, Request, State};
+use axum::extract::{Extension, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::middleware::{self, Next};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{Html, IntoResponse};
 use axum::routing::get;
 use axum::{Json, Router};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use kore_proto::auth::{ct_eq, generate_token, parse_bearer};
+use kore_proto::auth::{ct_eq, parse_bearer};
 use kore_proto::model::HostInfo;
 use kore_proto::model::BlockStatus;
 use kore_proto::APP_VERSION;
@@ -50,7 +49,6 @@ const PWA_MANIFEST: &str = include_str!("../../../web/public/manifest.webmanifes
 const PWA_ICON_SVG: &str = include_str!("../../../web/public/icon.svg");
 const PWA_SW_JS: &str = include_str!("../../../web/public/sw.js");
 const MAX_WS_MSG_BYTES: usize = 4 * 1024 * 1024;
-const UDS_SECRET_HDR: &str = "x-kore-local-uds";
 
 pub use crate::uds::spawn_uds_listener;
 
@@ -188,7 +186,9 @@ pub(crate) fn sync_layout_from_cluster(
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
-    pub bind: SocketAddr,
+    /// Optional TCP bind address. When `None`, the daemon listens ONLY on the
+    /// local `0600` Unix Domain Socket (`<runtime_dir>/daemon.sock`).
+    pub bind: Option<SocketAddr>,
     pub host_id: String,
     pub label: String,
     pub token: String,
@@ -207,7 +207,6 @@ pub struct DaemonState {
     pub self_ip: String,
     pub bind_port: u16,
     pub token: String,
-    pub uds_secret: String,
     pub started_at: Instant,
     pub started_epoch: u64,
     /// Unique identifier for this daemon process lifetime (changes on daemon restart).
@@ -305,7 +304,6 @@ impl DaemonState {
             self_ip,
             bind_port,
             token,
-            uds_secret: generate_token(),
             started_at: Instant::now(),
             started_epoch: unix_now(),
             boot_id: format!("boot_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
@@ -409,22 +407,7 @@ impl DaemonState {
     }
 }
 
-async fn inject_uds_ext(
-    State(st): State<DaemonState>,
-    mut req: Request,
-    next: Next,
-) -> Response {
-    let is_uds = req
-        .headers()
-        .get(UDS_SECRET_HDR)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| ct_eq(v, &st.uds_secret));
-    req.headers_mut().remove(UDS_SECRET_HDR);
-    req.extensions_mut().insert(IsLocalUds(is_uds));
-    next.run(req).await
-}
-
-pub fn build_router(state: DaemonState) -> Router {
+fn build_router_with_uds(state: DaemonState, is_uds: bool) -> Router {
     Router::new()
         .route("/", get(index_handler))
         .route("/manifest.webmanifest", get(pwa_manifest_handler))
@@ -438,8 +421,18 @@ pub fn build_router(state: DaemonState) -> Router {
         .route("/healthz", get(health_handler))
         .route("/ws", get(ws_handler))
         .merge(v2_routes())
-        .layer(middleware::from_fn_with_state(state.clone(), inject_uds_ext))
+        .layer(Extension(IsLocalUds(is_uds)))
         .with_state(state)
+}
+
+/// Build the TCP-facing router (`IsLocalUds(false)` unconditionally — requires Bearer/query token).
+pub fn build_router(state: DaemonState) -> Router {
+    build_router_with_uds(state, false)
+}
+
+/// Build the local UDS-facing router (`IsLocalUds(true)` — only served after `SO_PEERCRED` UID check).
+pub fn build_uds_router(state: DaemonState) -> Router {
+    build_router_with_uds(state, true)
 }
 
 pub async fn serve(cfg: DaemonConfig) -> Result<()> {
@@ -451,10 +444,18 @@ pub async fn serve(cfg: DaemonConfig) -> Result<()> {
         .unwrap_or_else(|| cfg.label.clone());
     let self_ip = detect_self_ip();
 
-    let listener = TcpListener::bind(cfg.bind).await?;
-    let bound_addr = listener.local_addr()?;
+    let tcp_listener = match cfg.bind {
+        Some(addr) => Some(TcpListener::bind(addr).await?),
+        None => None,
+    };
+    let bound_port = match &tcp_listener {
+        Some(l) => l.local_addr()?.port(),
+        None => 0,
+    };
+    let sock_path = cfg.runtime_dir.join("daemon.sock");
+    // In-pane CLI calls prefer the local `0600` UDS socket (`unix://...`).
     pty.set_server_env(
-        format!("http://{self_ip}:{}", bound_addr.port()),
+        format!("unix://{}", sock_path.display()),
         cfg.host_id.clone(),
     );
 
@@ -463,7 +464,7 @@ pub async fn serve(cfg: DaemonConfig) -> Result<()> {
         cfg.label.clone(),
         hostname.clone(),
         self_ip.clone(),
-        bound_addr.port(),
+        bound_port,
         cfg.token.clone(),
         cfg.relay_url.clone(),
         cfg.relay_token.clone(),
@@ -473,13 +474,16 @@ pub async fn serve(cfg: DaemonConfig) -> Result<()> {
     );
 
     if let Some(join_url) = cfg.join_url.filter(|s| !s.trim().is_empty()) {
+        if bound_port == 0 {
+            anyhow::bail!("--join requires an explicit --bind TCP listener");
+        }
         spawn_hub_join_task(
             join_url,
             cfg.token.clone(),
             self_ip,
             hostname,
             cfg.label.clone(),
-            bound_addr.port(),
+            bound_port,
             Arc::clone(&pty),
         );
     }
@@ -510,21 +514,29 @@ pub async fn serve(cfg: DaemonConfig) -> Result<()> {
             .start(state.clone(), Some(relay_url), Some(rtok));
     }
 
-    let sock_path = cfg.runtime_dir.join("daemon.sock");
-    let uds_handle = spawn_uds_listener(state.clone(), bound_addr, sock_path.clone()).await?;
-    info!(bind = %bound_addr, uds = %sock_path.display(), host_id = %cfg.host_id, "kore-daemon v2 listening");
-
-    let app = build_router(state);
+    let uds_handle = spawn_uds_listener(state.clone(), sock_path.clone()).await?;
     let shutdown_pty = Arc::clone(&pty);
     let shutdown_sock = sock_path.clone();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
-            info!("kore-daemon shutting down; flushing VtStore checkpoints (live shims remain running)");
-            shutdown_pty.flush_checkpoints();
-            let _ = std::fs::remove_file(&shutdown_sock);
-        })
-        .await?;
+
+    if let Some(listener) = tcp_listener {
+        let bound_addr = listener.local_addr()?;
+        info!(bind = %bound_addr, uds = %sock_path.display(), host_id = %cfg.host_id, "kore-daemon v2 listening");
+        let app = build_router(state);
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                info!("kore-daemon shutting down; flushing VtStore checkpoints (live shims remain running)");
+                shutdown_pty.flush_checkpoints();
+                let _ = std::fs::remove_file(&shutdown_sock);
+            })
+            .await?;
+    } else {
+        info!(uds = %sock_path.display(), host_id = %cfg.host_id, "kore-daemon v2 listening (local UDS only)");
+        let _ = tokio::signal::ctrl_c().await;
+        info!("kore-daemon shutting down; flushing VtStore checkpoints (live shims remain running)");
+        shutdown_pty.flush_checkpoints();
+        let _ = std::fs::remove_file(&shutdown_sock);
+    }
     uds_handle.abort();
     Ok(())
 }

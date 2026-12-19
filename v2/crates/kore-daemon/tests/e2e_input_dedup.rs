@@ -2,6 +2,8 @@
 //! deduplication across same-connection retries, WS reconnects (`hello.client_id`),
 //! fresh client restarts, unsequenced (`client_seq == 0`) writes, and daemon `boot_id` changes.
 
+mod common;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -97,8 +99,10 @@ where
 #[tokio::test]
 async fn e2e_term_input_dedup_across_same_conn_reconnect_restart_and_zero_seq() {
     let rdir = temp_runtime_dir("ws");
+    let mut guard = common::TestRuntimeGuard::new(rdir.clone());
     let token = "tok-dedup-v2";
     let (addr, state) = spawn_test_daemon(token, rdir.clone()).await;
+    guard.track(state.pty.clone());
 
     let marker_file = rdir.join("executed.log");
     let blk = state
@@ -288,10 +292,8 @@ async fn e2e_term_input_dedup_across_same_conn_reconnect_restart_and_zero_seq() 
 
     // --- 5. Verify daemon restart produces a fresh boot_id ---
     let rdir2 = temp_runtime_dir("ws-boot2");
+    let mut guard2 = common::TestRuntimeGuard::new(rdir2.clone());
     let (_, state2) = spawn_test_daemon(token, rdir2.clone()).await;
+    guard2.track(state2.pty.clone());
     assert_ne!(state.boot_id, state2.boot_id);
-
-    let _ = state.pty.kill_block(&blk.id);
-    let _ = std::fs::remove_dir_all(&rdir);
-    let _ = std::fs::remove_dir_all(&rdir2);
 }

@@ -12,16 +12,25 @@ mod ws;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use kore_daemon::{serve as serve_daemon, DaemonConfig};
 use kore_proto::auth::generate_token;
 use kore_proto::APP_VERSION;
 use kore_relay::serve as serve_relay;
 
 use crate::client::KoreClient;
-use crate::hosts::{resolve_target, HostsConfig, ResolvedTarget};
+use crate::exit::CliExitError;
+use crate::hosts::{default_runtime_dir, resolve_target, HostsConfig, ResolvedTarget};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ColorWhen {
+    Auto,
+    Always,
+    Never,
+}
 
 #[derive(Parser)]
 #[command(
@@ -30,13 +39,33 @@ use crate::hosts::{resolve_target, HostsConfig, ResolvedTarget};
     about = "Kore v2 — Native Rust multi-host terminal multiplexer"
 )]
 struct Cli {
-    /// Target host alias (from hosts.json), HTTP(S) URL, or unix:///path/to/daemon.sock
+    /// Target host alias (from hosts.json), host:port, HTTP(S) URL, or unix:///path/to/daemon.sock
     #[arg(short = 'S', long = "server", global = true)]
     server: Option<String>,
 
+    /// Target client label or ID for client-directed actions
+    #[arg(short = 'C', long = "client", env = "KORE_CLIENT", global = true)]
+    client: Option<String>,
+
     /// Bearer authentication token (optional over local 0600 UDS)
-    #[arg(short = 'T', long = "token", env = "KORE_TOKEN")]
+    #[arg(short = 'T', long = "token", env = "KORE_TOKEN", global = true)]
     token: Option<String>,
+
+    /// Start a missing local server automatically when connecting locally
+    #[arg(long, default_value_t = true, action = ArgAction::Set, global = true)]
+    autostart: bool,
+
+    /// Limit each connection and non-streaming request (e.g. 10s, 500ms, 1m)
+    #[arg(long = "timeout", default_value = "10s", global = true)]
+    timeout: String,
+
+    /// Control colored CLI output (auto, always, never)
+    #[arg(long = "color", value_enum, default_value_t = ColorWhen::Auto, global = true)]
+    color: ColorWhen,
+
+    /// Increase diagnostic verbosity (-v info, -vv debug, -vvv trace)
+    #[arg(short = 'v', long = "verbose", action = ArgAction::Count, global = true)]
+    verbose: u8,
 
     /// Output JSON where supported
     #[arg(long, global = true)]
@@ -48,10 +77,17 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run the native Rust kore-daemon (PTY manager + VT engine + WS v2 + UDS + Relay)
+    /// Run the native Rust kore-daemon (default: local 0600 UDS only; pass --bind for TCP)
     Daemon {
-        #[arg(long, default_value = "0.0.0.0:8198")]
-        bind: SocketAddr,
+        /// Optional TCP bind address (omitted = local UDS only; non-loopback requires --allow-plaintext until TLS)
+        #[arg(long)]
+        bind: Option<SocketAddr>,
+        /// Allow plaintext HTTP/WS on a non-loopback --bind address
+        #[arg(long, env = "KORE_ALLOW_PLAINTEXT")]
+        allow_plaintext: bool,
+        /// Allow running PTY shells as root (uid 0)
+        #[arg(long, env = "KORE_ALLOW_ROOT")]
+        allow_root: bool,
         #[arg(long, env = "KORE_HOST_ID")]
         host_id: Option<String>,
         #[arg(long, env = "KORE_LABEL")]
@@ -154,7 +190,14 @@ enum Command {
     /// Stream live WS v2 `events_sub` JSON lines until Ctrl-C
     Events,
     /// Wait for a terminal block to exit and exit with its child exit code
-    Wait { target: String, #[arg(long)] timeout: Option<u64>, #[arg(long)] node: Option<String> },
+    Wait {
+        target: String,
+        /// Maximum duration to wait (e.g. 30s, 5m)
+        #[arg(long = "for", alias = "wait-timeout")]
+        wait_for: Option<String>,
+        #[arg(long)]
+        node: Option<String>,
+    },
     /// Send a raw REST request to any daemon endpoint (e.g. `kore api GET /api/v2/roster`)
     Api { method: String, path: String, #[arg(short = 'd', long)] data: Option<String> },
     /// Manage ~/.config/kore/hosts.json and query cluster/relay hosts
@@ -277,13 +320,27 @@ fn load_or_create_token(explicit: Option<&str>, runtime_dir: &std::path::Path) -
     Ok(tok)
 }
 
-fn init_tracing(is_server: bool) {
-    let default_level = if is_server { "info" } else { "warn" };
+fn init_tracing(is_server: bool, verbose: u8, color: ColorWhen) {
+    let default_level = match (is_server, verbose) {
+        (true, 0) => "info",
+        (true, 1) => "debug",
+        (true, _) => "trace",
+        (false, 0) => "warn",
+        (false, 1) => "info",
+        (false, 2) => "debug",
+        (false, _) => "trace",
+    };
+    let use_ansi = match color {
+        ColorWhen::Always => true,
+        ColorWhen::Never => false,
+        ColorWhen::Auto => std::env::var_os("NO_COLOR").is_none(),
+    };
     let builder = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_level)),
         )
+        .with_ansi(use_ansi)
         .with_target(false);
     if is_server {
         builder.init();
@@ -294,15 +351,19 @@ fn init_tracing(is_server: bool) {
 
 fn make_client(
     server: Option<&str>,
+    client_target: Option<&str>,
     token: Option<&str>,
     node_override: Option<&str>,
+    timeout: Duration,
 ) -> Result<(KoreClient, ResolvedTarget)> {
     let cfg = HostsConfig::load_default();
     let resolved = resolve_target(server, token, node_override, &cfg);
-    let client = KoreClient::new(
+    let client = KoreClient::with_options(
         resolved.server.clone(),
         resolved.token.clone(),
         resolved.node_ip.clone(),
+        client_target.map(String::from),
+        timeout,
     )?;
     Ok((client, resolved))
 }
@@ -318,19 +379,28 @@ async fn main() {
 async fn run_main() -> Result<()> {
     let Cli {
         server,
+        client: client_target,
         token,
+        autostart: _autostart,
+        timeout,
+        color,
+        verbose,
         json,
         cmd,
     } = Cli::parse();
     let is_server = matches!(cmd, Command::Daemon { .. } | Command::Relay { .. });
-    init_tracing(is_server);
+    init_tracing(is_server, verbose, color);
+    let req_timeout = exit::parse_duration(&timeout)?;
 
     let srv = server.as_deref();
+    let cli_tgt = client_target.as_deref();
     let tok = token.as_deref();
 
     match cmd {
         Command::Daemon {
             bind,
+            allow_plaintext,
+            allow_root,
             host_id,
             label,
             runtime_dir,
@@ -339,16 +409,39 @@ async fn run_main() -> Result<()> {
             peers,
             join,
         } => {
-            let rdir = runtime_dir.unwrap_or_else(|| {
-                let uid = unsafe { libc::geteuid() };
-                PathBuf::from(format!("/tmp/kore-v2-{uid}"))
-            });
+            #[cfg(unix)]
+            if unsafe { libc::geteuid() } == 0 && !allow_root {
+                return Err(CliExitError::usage(
+                    "refusing to run kore-daemon shells as root (uid 0); pass --allow-root or set KORE_ALLOW_ROOT=1 to opt in",
+                )
+                .into());
+            }
+            if let Some(addr) = bind {
+                if !addr.ip().is_loopback() && !allow_plaintext {
+                    return Err(CliExitError::usage(format!(
+                        "refusing plaintext non-loopback listener {addr} without TLS; bind loopback, omit --bind for local UDS only, or pass --allow-plaintext (KORE_ALLOW_PLAINTEXT=1)"
+                    ))
+                    .into());
+                }
+            }
+            let rdir = runtime_dir.unwrap_or_else(default_runtime_dir);
             let daemon_token = load_or_create_token(tok, &rdir)?;
+            let tok_path = rdir.join("token");
             let hn = default_hostname();
             let hid = host_id.unwrap_or(hn);
             let lbl = label.unwrap_or_else(|| hid.clone());
-            println!("kore-daemon v{APP_VERSION} starting on http://{bind} (host={hid})");
-            println!("token: {daemon_token}");
+            if let Some(addr) = bind {
+                eprintln!(
+                    "kore-daemon v{APP_VERSION} starting on http://{addr} + unix://{}/daemon.sock (host={hid}, token_file={})",
+                    rdir.display(),
+                    tok_path.display()
+                );
+            } else {
+                eprintln!(
+                    "kore-daemon v{APP_VERSION} starting local-only on unix://{}/daemon.sock (host={hid})",
+                    rdir.display()
+                );
+            }
             serve_daemon(DaemonConfig {
                 bind,
                 host_id: hid,
@@ -366,24 +459,25 @@ async fn run_main() -> Result<()> {
             let relay_tok = match tok.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(t) => t.to_string(),
                 None => {
-                    let t = generate_token();
-                    println!("generated relay token: {t}");
+                    let rdir = default_runtime_dir();
+                    let t = load_or_create_token(None, &rdir)?;
+                    eprintln!("relay token saved at {}/token", rdir.display());
                     t
                 }
             };
-            println!("kore-relay v{APP_VERSION} listening on http://{bind}");
+            eprintln!("kore-relay v{APP_VERSION} listening on http://{bind}");
             serve_relay(bind, relay_tok).await
         }
         Command::New { name, cwd, node, ephemeral, command } => {
-            let (c, _) = make_client(srv, tok, node.as_deref())?;
+            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
             commands::cmd_new(&c, name, cwd, node.as_deref(), ephemeral, command, json).await
         }
         Command::Ls { node } => {
-            let (c, _) = make_client(srv, tok, node.as_deref())?;
+            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
             commands::cmd_ls(&c, node.as_deref(), json).await
         }
         Command::Run { cwd, name, node, wait, keep, ephemeral, command } => {
-            let (c, _) = make_client(srv, tok, node.as_deref())?;
+            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
             let code = commands::cmd_run(&c, name, cwd, node.as_deref(), wait, keep, ephemeral, command, json).await?;
             if code != 0 {
                 std::process::exit(code);
@@ -391,99 +485,113 @@ async fn run_main() -> Result<()> {
             Ok(())
         }
         Command::Attach { target, relay_host, node } => {
-            let (c, _) = make_client(srv, tok, node.as_deref())?;
+            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
             ws::attach(&c, &target, node.as_deref(), relay_host.as_deref()).await
         }
         Command::Send { target, text, enter, raw, node } => {
-            let (c, _) = make_client(srv, tok, node.as_deref())?;
+            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
             commands::cmd_send(&c, &target, text, enter, raw, node.as_deref(), json).await
         }
         Command::SendKey { target, keys, node } => {
-            let (c, _) = make_client(srv, tok, node.as_deref())?;
+            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
             commands::cmd_send_key(&c, &target, &keys, node.as_deref(), json).await
         }
         Command::Capture { target, lines, ansi, screen, node } => {
-            let (c, _) = make_client(srv, tok, node.as_deref())?;
+            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
             commands::cmd_capture(&c, &target, lines, ansi, screen, node.as_deref(), json).await
         }
         Command::Wake { target, node } => {
-            let (c, _) = make_client(srv, tok, node.as_deref())?;
+            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
             commands::cmd_wake(&c, &target, node.as_deref(), json).await
         }
         Command::Kill { target, node } => {
-            let (c, _) = make_client(srv, tok, node.as_deref())?;
+            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
             commands::cmd_kill(&c, &target, node.as_deref(), json).await
         }
         Command::Split(args) => {
-            let (c, _) = make_client(srv, tok, args.node.as_deref())?;
+            let (c, _) = make_client(srv, cli_tgt, tok, args.node.as_deref(), req_timeout)?;
             layout_cmds::cmd_split(&c, args, json).await
         }
         Command::Focus(args) => {
-            let (c, _) = make_client(srv, tok, None)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout)?;
             layout_cmds::cmd_focus(&c, args, json).await
         }
         Command::Zoom(args) => {
-            let (c, _) = make_client(srv, tok, None)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout)?;
             layout_cmds::cmd_zoom(&c, args, json).await
         }
         Command::Move(args) => {
-            let (c, _) = make_client(srv, tok, None)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout)?;
             layout_cmds::cmd_move(&c, args, json).await
         }
         Command::Swap(args) => {
-            let (c, _) = make_client(srv, tok, None)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout)?;
             layout_cmds::cmd_swap(&c, args, json).await
         }
         Command::Resize(args) => {
-            let (c, _) = make_client(srv, tok, None)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout)?;
             layout_cmds::cmd_resize(&c, args, json).await
         }
         Command::Layout => {
-            let (c, _) = make_client(srv, tok, None)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout)?;
             layout_cmds::cmd_layout(&c, json).await
         }
         Command::Cp { src, dst, node } => {
-            let (c, _) = make_client(srv, tok, node.as_deref())?;
+            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
             net_cmds::cmd_cp(&c, &src, &dst, node.as_deref(), json).await
         }
         Command::Forward { action } => match action.unwrap_or(ForwardAction::List { node: None }) {
             ForwardAction::List { node } => {
-                let (c, _) = make_client(srv, tok, node.as_deref())?;
+                let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
                 net_cmds::cmd_forward_list(&c, node.as_deref(), json).await
             }
             ForwardAction::Add { listen_port, target, node } => {
-                let (c, _) = make_client(srv, tok, node.as_deref())?;
+                let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
                 net_cmds::cmd_forward_add(&c, listen_port, &target, node.as_deref(), json).await
             }
             ForwardAction::Rm { id, node } => {
-                let (c, _) = make_client(srv, tok, node.as_deref())?;
+                let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
                 net_cmds::cmd_forward_rm(&c, &id, node.as_deref(), json).await
             }
         },
         Command::Open { url } => {
-            let (c, _) = make_client(srv, tok, None)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout)?;
             net_cmds::cmd_open(&c, &url, json).await
         }
         Command::Events => {
-            let (c, _) = make_client(srv, tok, None)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout)?;
             ws::stream_events(&c).await
         }
-        Command::Wait { target, timeout, node } => {
-            let (c, _) = make_client(srv, tok, node.as_deref())?;
-            let code = ws::wait_block(&c, &target, node.as_deref(), timeout, false).await?;
+        Command::Wait { target, wait_for, node } => {
+            let wait_dur = match wait_for {
+                Some(raw) => Some(exit::parse_duration(&raw)?),
+                None => None,
+            };
+            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
+            let code = ws::wait_block(&c, &target, node.as_deref(), wait_dur, false).await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&serde_json::json!({
+                        "ok": true,
+                        "target": target,
+                        "exit_code": code,
+                    }))?
+                );
+            }
             if code != 0 {
                 std::process::exit(code);
             }
             Ok(())
         }
         Command::Api { method, path, data } => {
-            let (c, _) = make_client(srv, tok, None)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout)?;
             net_cmds::cmd_api(&c, &method, &path, data.as_deref()).await
         }
         Command::Hosts { action } => match action.unwrap_or(HostsAction::List) {
             HostsAction::List => {
                 let cfg = HostsConfig::load_default();
-                let (c, _) = make_client(srv, tok, None)?;
+                let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout)?;
                 net_cmds::cmd_hosts_list(&c, &cfg, json).await
             }
             HostsAction::Add { alias, url, token: host_tok, node_ip, default } => {
@@ -500,7 +608,7 @@ async fn run_main() -> Result<()> {
             }
         },
         Command::Whoami => {
-            let (c, resolved) = make_client(srv, tok, None)?;
+            let (c, resolved) = make_client(srv, cli_tgt, tok, None, req_timeout)?;
             net_cmds::cmd_whoami(&c, &resolved, json).await
         }
         Command::Skill { action } => match action.unwrap_or(SkillAction::Show) {

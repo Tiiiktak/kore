@@ -142,6 +142,25 @@ impl HostsConfig {
     }
 }
 
+/// Default private per-user runtime directory (`$XDG_RUNTIME_DIR/kore` or `/tmp/kore-v2-<euid>`).
+pub fn default_runtime_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("kore");
+        }
+    }
+    #[cfg(unix)]
+    {
+        let uid = unsafe { libc::geteuid() };
+        PathBuf::from(format!("/tmp/kore-v2-{uid}"))
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join("kore-v2")
+    }
+}
+
 /// Candidate local Unix Domain Socket paths probed when no `-S` or `KORE_SERVER` is specified.
 pub fn candidate_uds_paths() -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -155,27 +174,47 @@ pub fn candidate_uds_paths() -> Vec<PathBuf> {
             out.push(PathBuf::from(xdg.trim()).join("kore").join("daemon.sock"));
         }
     }
-    out.push(PathBuf::from("/tmp/kore-v2-live/daemon.sock"));
     #[cfg(unix)]
     {
         let uid = unsafe { libc::geteuid() };
         out.push(PathBuf::from(format!("/tmp/kore-v2-{uid}/daemon.sock")));
     }
-    out.push(PathBuf::from("/tmp/kore-0/daemon.sock"));
+    out.push(PathBuf::from("/tmp/kore-v2-live/daemon.sock"));
     out
 }
 
-/// Return the first live, connectable local daemon UDS path.
+/// Return the first live, connectable local daemon UDS path owned by the current EUID.
 pub fn discover_local_uds() -> Option<PathBuf> {
     #[cfg(unix)]
     {
+        use std::os::unix::fs::MetadataExt;
+        let my_uid = unsafe { libc::geteuid() };
         for p in candidate_uds_paths() {
-            if p.exists() && std::os::unix::net::UnixStream::connect(&p).is_ok() {
+            let Ok(meta) = fs::metadata(&p) else { continue };
+            if meta.uid() != my_uid {
+                continue;
+            }
+            if std::os::unix::net::UnixStream::connect(&p).is_ok() {
                 return Some(p);
             }
         }
     }
     None
+}
+
+/// Normalize a `-S` / `KORE_SERVER` raw server selector: a bare `host:port`
+/// without a scheme is always treated as an address (`http://host:port`), matching Rex.
+fn normalize_server_selector(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.contains("://") {
+        return trimmed.to_string();
+    }
+    if let Some((_, port_part)) = trimmed.rsplit_once(':') {
+        if !port_part.is_empty() && port_part.bytes().all(|b| b.is_ascii_digit()) {
+            return format!("http://{trimmed}");
+        }
+    }
+    trimmed.to_string()
 }
 
 fn non_empty(s: Option<&str>) -> Option<String> {
@@ -230,7 +269,7 @@ pub fn resolve_target_with(
             return resolve_entry(entry, format!("alias:{}", entry.alias), true);
         }
         return ResolvedTarget {
-            server: raw.trim_end_matches('/').to_string(),
+            server: normalize_server_selector(&raw),
             token: tok_override.unwrap_or_default(),
             node_ip: node_override,
             source: "flag:-S".into(),
@@ -243,7 +282,7 @@ pub fn resolve_target_with(
             return resolve_entry(entry, format!("env:alias:{}", entry.alias), false);
         }
         return ResolvedTarget {
-            server: raw.trim_end_matches('/').to_string(),
+            server: normalize_server_selector(&raw),
             token: tok_override.unwrap_or_default(),
             node_ip: node_override,
             source: "env:KORE_SERVER".into(),
@@ -374,5 +413,9 @@ mod tests {
         let r6 = resolve_target_with(None, None, None, None, None, &empty);
         assert_eq!(r6.server, DEFAULT_FALLBACK_SERVER);
         assert_eq!(r6.source, "fallback");
+
+        // 7. Bare host:port is always treated as an address (matching Rex -S)
+        let r7 = resolve_target_with(Some("127.0.0.1:8298"), None, None, None, None, &empty);
+        assert_eq!(r7.server, "http://127.0.0.1:8298");
     }
 }
