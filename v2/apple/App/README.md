@@ -13,6 +13,8 @@ Layout mutations (split, server zoom, close/restore, focus) are explicit server 
 
 The app permits HTTP to support private Kore endpoints. HTTP sends the bearer token in cleartext, so use HTTPS or a trusted network. Redirects are refused. Tokens are held in memory and cleared on disconnect, not persisted. Signing and provisioning are needed for physical devices and distribution.
 
+The package requires macOS 15 and iOS 26 and has two products: `KoreProtocol` (wire types, ANSI parser, grid; the app links only this) and `KoreTerminalCore` (the engine below, which pulls in the xcframework). Add the `KoreTerminalCore` product to the app target before importing it.
+
 `KoreTerminalCore` (`Sources/KoreTerminalCore`) wraps libghostty-vt 1.1.0 as `KoreVTEngine`: seed it with `apply(_:)` from a `TERM_VIEWPORT` snapshot, `feed(_:)` `TERM_DATA` payloads in order, and read frames with `snapshotGrid()` (a `KoreTerminalGrid` with dirty rows), scrollback with `historyRows(_:)` and selection text with `text(from:to:)`. Seeding restores only what the snapshot carries; [docs/snapshot-seeding.md](../docs/snapshot-seeding.md) lists what is lost.
 
 **Check `KoreVTEngine.isSupported` before using the engine's output.** The xcframework has no x86_64 iOS simulator slice; on that slice `KoreVTEngine` is `KoreVTUnavailableEngine`, which has the same API (both conform to `KoreVTEngineInterface`) but returns blank grids, so the app must fall back to the ANSI renderer there.

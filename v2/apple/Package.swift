@@ -3,10 +3,13 @@ import PackageDescription
 
 let package = Package(
     name: "KoreProtocol",
+    // Rex's minimums. Tools 5.9 has no .v15/.v26 constants, hence strings.
+    platforms: [.macOS("15.0"), .iOS("26.0")],
     products: [
-        // KoreTerminalCore ships inside the KoreProtocol product so the app,
-        // which links only this product, can import it without project edits.
-        .library(name: "KoreProtocol", targets: ["KoreProtocol", "KoreTerminalCore"])
+        .library(name: "KoreProtocol", targets: ["KoreProtocol"]),
+        // Separate product so protocol-only consumers do not fetch or link
+        // the libghostty-vt xcframework.
+        .library(name: "KoreTerminalCore", targets: ["KoreTerminalCore"])
     ],
     targets: [
         .target(name: "KoreProtocol", linkerSettings: [.linkedLibrary("z")]),
