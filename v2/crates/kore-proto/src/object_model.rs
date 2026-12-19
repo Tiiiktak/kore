@@ -2968,6 +2968,22 @@ pub fn prompt_recipients<'a>(clients: impl IntoIterator<Item = &'a ClientInfo>) 
 // Control frames on `/ws` (text). Rex frames with `type` renamed to `t`.
 // ---------------------------------------------------------------------------
 
+/// v2.0 client -> server text messages (`kore_proto::wire::ClientControl`)
+/// that v2.1 keeps, for terminal data subscriptions. They share `/ws` with
+/// [`ClientFrame`] and are told apart by `t`.
+pub const RETAINED_V2_0_CLIENT_MESSAGES: &[&str] =
+    &["sub", "unsub", "focus", "term_pause", "term_resume", "term_input", "resize", "ping"];
+/// v2.0 server -> client text messages (`kore_proto::wire::ServerControl`)
+/// that v2.1 keeps. They stay on outbox Tier 0 and are not part of the
+/// control lane's `seq` order.
+pub const RETAINED_V2_0_SERVER_MESSAGES: &[&str] = &["term_input_ack", "pong", "geom", "err"];
+/// v2.0 text messages v2.1 removes, client -> server and server -> client.
+/// The server `hello` is replaced by `welcome`, which only answers a client
+/// `hello`; the server never sends one unsolicited.
+pub const REMOVED_V2_0_CLIENT_MESSAGES: &[&str] = &["own_block", "roster_sub", "roster_unsub", "events_sub", "layout_sync"];
+pub const REMOVED_V2_0_SERVER_MESSAGES: &[&str] =
+    &["hello", "roster", "layout_sync", "layout_tree", "undo_close", "activity", "ui_prompt", "open_url"];
+
 /// Client -> server frames of the v2.1 control protocol.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
@@ -4767,6 +4783,32 @@ mod tests {
         assert_eq!(method("session.own_block").unwrap().attach, Attach::Joined);
         assert!(method("session.nope").is_none());
         assert!(TERMINAL_METHODS.contains(&"format"));
+    }
+
+    #[test]
+    fn retained_v2_0_messages_coexist_with_v2_1_frames() {
+        let v21_client = ["hello", "request"];
+        let v21_server = ["welcome", "response", "event"];
+        for t in RETAINED_V2_0_CLIENT_MESSAGES {
+            assert!(!v21_client.contains(t), "{t}");
+            assert!(!REMOVED_V2_0_CLIENT_MESSAGES.contains(t), "{t}");
+        }
+        for t in RETAINED_V2_0_SERVER_MESSAGES {
+            assert!(!v21_server.contains(t), "{t}");
+            assert!(!REMOVED_V2_0_SERVER_MESSAGES.contains(t), "{t}");
+        }
+        // Retained server messages still parse with the v2.0 types, and not as v2.1 frames.
+        for raw in [
+            r#"{"t":"term_input_ack","id":"a","sub_id":1,"client_seq":3,"ok":true,"deduped":true}"#,
+            r#"{"t":"pong","ts":5}"#,
+            r#"{"t":"geom","id":"a","cols":80,"rows":24}"#,
+            r#"{"t":"err","id":"a","error":"missing block name"}"#,
+        ] {
+            assert!(serde_json::from_str::<crate::wire::ServerControl>(raw).is_ok(), "{raw}");
+            assert!(serde_json::from_str::<ServerFrame>(raw).is_err(), "{raw}");
+        }
+        // The v2.0 unsolicited server hello is not a v2.1 frame.
+        assert!(serde_json::from_str::<ServerFrame>(r#"{"t":"hello","proto":2,"client_id":"ws_1"}"#).is_err());
     }
 
     #[test]
