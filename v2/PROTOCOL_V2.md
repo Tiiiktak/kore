@@ -287,7 +287,7 @@ Block
 
 Client
 - Created by the control-connection handshake. Joins a session with `session.attach` or `session.bootstrap`, which sends `client_connected` (rex-api/session.attach.txt). Leaves with `session.detach`, which sends `client_disconnected` and passes owned blocks on (rex-api/session.detach.txt).
-- A dropped connection keeps the client ID, attachments, and scripts for 60 seconds with `connection_state: lost`; reconnecting with the `reconnect_token` resumes it (rex-api/session.list_clients.txt; study for the token).
+- A dropped connection keeps the client ID, attachments, and scripts for 60 seconds with `connection_state: lost`, so it can reconnect. A client that wasn't attached to anything and had no scripts leaves at once, as short-lived CLI clients usually do (rex-api/client.list.txt). Kore counts an `attach_all` as an attachment for this rule (Kore reading; Rex doesn't say). Reconnecting with the `reconnect_token` within the grace period keeps the client (see Resume; study for the token).
 
 Undo
 - Each client has one server-wide stack of undoable closes (block, window, session). `client.undo_close` reopens the newest one with the same IDs, owned by the caller, at its old place, and moves focus there for every attached client. There is no redo. Leaving the session frees the caller's held blocks there at once. Nothing left fails with `not_found` (rex-api/client.undo_close.txt).
@@ -356,18 +356,20 @@ Handshake (within 5 seconds of opening, study):
 
 ```json
 {"t":"hello","api_revision":1,"api_min_revision":1,"reconnect_token":"<optional>","last_seq":41,
- "client":{"kind":"app","platform":"web","name":"kore-web","version":"2.1.0","label":"studio"}}
+ "client":{"kind":"app","platform":"web","name":"kore-web","version":"2.1.0","label":"studio","instance_id":"tab-7f3a"}}
 ```
 ```json
 {"t":"welcome","protocol":"kore.control.v2","api_revision":1,"api_min_revision":1,
  "limits":{"max_message_bytes":1048576,"event_backlog_bytes":8388608},
- "client":{"id":"client:<uuid>","reconnect_token":"<new>","resumed":true,"next_seq":42},
+ "client":{"id":"client:<uuid>","reconnect_token":"<new>","resumed":true,"replayed":true,"next_seq":42},
  "host_id":"<uuid>","boot_id":"boot_0123456789ab",
  "carriers":[{"carrier":"mosh-udp","port":60001,"subprotocols":["kore.data.terminal.ssp1"]}],
  "features":["federation"]}
 ```
 
-`hello.client.kind` is `app`, `cli`, `agent`, or `other`; `platform` is `macos`, `ios`, `linux`, `windows`, `freebsd`, `web`, or `other` (rex-api/session.list_clients.txt). Kore's v2.0 `client_kind` values map as `macos|ios|web` to `kind: app` with that platform, and `cli` to `kind: cli`. The input-dedup identity of section 2.1.1 becomes the `client_id`.
+`hello.client.kind` is `app`, `cli`, `agent`, or `other`; `platform` is `macos`, `ios`, `linux`, `windows`, `freebsd`, `web`, or `other` (rex-api/session.list_clients.txt). Kore's v2.0 `client_kind` values map as `macos|ios|web` to `kind: app` with that platform, and `cli` to `kind: cli`.
+
+Input dedup identity (Kore-only). `hello.client.instance_id` is a stable ID the client chooses once per process or tab, at most 64 bytes, no control characters: the value v2.0 clients send as `hello.client_id`. The input-dedup cache of section 2.1.1 is keyed by principal plus `instance_id` plus `block_id` (`input_dedup_key`), not by the server-minted `client_id`, so a reconnect that ends with a new `client_id` still deduplicates retried `TERM_INPUT`, `kore.terminal.write`, and `block.event` writes. The server never shows `instance_id` to other clients (`ClientSelfInfo::public`). A client that sends no `instance_id` is keyed by its `client_id` and must drop its unacked input whenever it gets `resumed: false`. The `boot_id` rule of section 2.1.1 still applies: the dedup cache is in memory, so a client whose `welcome.boot_id` changed drops its unacked input rather than retry it. REST calls have no `hello`, so they ignore `client_seq` and are never deduplicated.
 
 Requests and responses (study, rex-cli-study/03 §2.1):
 
@@ -400,7 +402,10 @@ Overflow and gaps:
 - An event larger than `max_message_bytes` (1 MiB) is replaced, at the same `seq`, by `event_dropped` naming its type (study). The client re-fetches what it describes, such as the view or a block method result.
 - A client that sees a gap in `seq` must treat its state as unknown, close, and bootstrap again. This should never happen.
 
-Resume (Kore-only). Rex resumes the client identity on reconnect (study) but documents no event replay. Kore keeps each client's delivered events in a ring for the 60-second grace period. A `hello` with a valid `reconnect_token` and `last_seq` gets `resumed: true` and the events after `last_seq`, then new events from `next_seq`. If the token is unknown or expired, or the ring no longer holds `last_seq + 1`, or the connection was closed for backlog overflow, the server mints a new client with `resumed: false` and `seq` restarts at 1; the client must bootstrap. Attachments, owned blocks, and undo history survive a successful resume.
+Resume. Identity follows Rex; replay is a separate Kore-only optimization (`decide_resume`).
+- Identity (Rex). A `hello` with a `reconnect_token` that is valid within the 60-second grace period always gets `resumed: true`: the same `client_id`, attachments, scripts, owned blocks (rex-api/session.own_block.txt: an owner gets its blocks back unless they changed hands since), and undo history (rex-api/client.list.txt; study for the token). The token rotates on every welcome. A connection closed for backlog overflow is a dropped connection like any other, so its client also stays within the grace period. An unknown, expired, or already used token, or a client that left at once, gets a new client with `resumed: false`.
+- Replay (Kore-only). Kore keeps each client's delivered events in a ring for the grace period, bounded by `event_backlog_bytes`. If the resumed `hello` has `last_seq` and the ring still holds `last_seq + 1` (or nothing came after `last_seq`), the welcome has `replayed: true` and `next_seq`: the events after `last_seq` follow at once and `seq` continues. Otherwise, as after a backlog overflow, it has `replayed: false`, `seq` restarts at 1, and the client calls `session.bootstrap` as a Rex client does after every reconnect. A Rex client that sends no `last_seq` always gets `replayed: false`.
+- In-flight requests. The ring holds events, not responses. The server finishes every request it already read from the dropped connection, but their responses are lost and are not sent on the new connection. Waiting `client_*_requested` calls addressed to the client fail with `client_unavailable` for their callers (rex-api/client.perform.txt). After a reconnect, the client retries only methods that take an `idempotency_key` (`session.create`, `session.new_window`, `session.new_split`, `session.new_block`, `session.new_layer`), with the same key, and input with the same `client_seq`. For everything else it re-reads state (`session.view`, `session.list_blocks`) to learn whether the call took effect.
 
 Event scope (rex-api/session.attach_all.txt, rex-api/session.bootstrap.txt; `Event::delivered_to`):
 

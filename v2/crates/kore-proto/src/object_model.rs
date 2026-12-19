@@ -1299,6 +1299,36 @@ pub struct ClientSelfInfo {
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Kore-only, `hello` only: a stable ID the client chooses once per
+    /// process or tab (v2.0's `hello.client_id`). It keys input dedup across
+    /// reconnects, separately from the server-minted `client_id`. The
+    /// server never shows it to other clients ([`Self::public`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+}
+
+impl ClientSelfInfo {
+    /// The copy `client.list`, `client.inspect`, and client events show.
+    pub fn public(&self) -> Self {
+        Self { instance_id: None, ..self.clone() }
+    }
+}
+
+/// Max bytes of `hello.client.instance_id`.
+pub const INSTANCE_ID_MAX_BYTES: usize = 64;
+
+/// The key of the input-dedup cache (section 2.1.1) for one block: the
+/// principal plus the client's `instance_id`, so a reconnect that gets a new
+/// `client_id` still deduplicates, and one principal can't collide with
+/// another's key. Without a usable `instance_id`, the server-minted
+/// `client_id` is the key, and a client that gets `resumed: false` must drop
+/// its unacked input.
+pub fn input_dedup_key(principal: &Principal, instance_id: Option<&str>, client_id: &ClientId) -> String {
+    let usable = instance_id.filter(|i| !i.is_empty() && i.len() <= INSTANCE_ID_MAX_BYTES && !i.chars().any(char::is_control));
+    match usable {
+        Some(i) => format!("{}/{}/{}#{i}", principal.kind, principal.transport, principal.display),
+        None => client_id.as_str().to_string(),
+    }
 }
 
 /// A connected client (rex-api/client.list.txt).
@@ -2729,11 +2759,54 @@ impl Default for Limits {
 pub struct WelcomeClient {
     pub id: ClientId,
     pub reconnect_token: String,
+    /// True when a valid `reconnect_token` kept the client: same ID,
+    /// attachments, scripts, owned blocks, and undo history (Rex).
     pub resumed: bool,
-    /// Kore-only: set when `resumed`. Events with `seq` above `last_seq`
-    /// follow at once; the next new event has `next_seq`.
+    /// Kore-only, set when `resumed`. True: the events after `hello.last_seq`
+    /// follow at once and `seq` continues. False: nothing is replayed, `seq`
+    /// restarts at 1, and the client must call `session.bootstrap`, as a
+    /// Rex client always does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replayed: Option<bool>,
+    /// Kore-only, set when `replayed`: the `seq` of the first event that
+    /// wasn't sent before the drop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_seq: Option<u64>,
+}
+
+/// What a `hello` gets (section "Resume").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeDecision {
+    /// No usable token: a new client, `seq` from 1.
+    NewClient,
+    /// The same client. `replayed` as in [`WelcomeClient::replayed`].
+    Resumed { replayed: bool },
+}
+
+/// The old connection's event ring, as the server holds it at reconnect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventRing {
+    /// The lowest `seq` still held; `None` if the ring was discarded, as
+    /// after a backlog-overflow close.
+    pub first_seq: Option<u64>,
+    /// The `seq` the next event would have had.
+    pub next_seq: u64,
+}
+
+/// Rex's rule first: a valid token within the grace period always keeps the
+/// client. Replay is a separate, Kore-only step that needs `last_seq` and a
+/// ring still holding `last_seq + 1`.
+pub fn decide_resume(token_valid: bool, last_seq: Option<u64>, ring: Option<EventRing>) -> ResumeDecision {
+    if !token_valid {
+        return ResumeDecision::NewClient;
+    }
+    let replayed = match (last_seq, ring) {
+        (Some(last), Some(EventRing { first_seq, next_seq })) if last < next_seq => {
+            last + 1 == next_seq || first_seq.is_some_and(|f| f <= last + 1)
+        }
+        _ => false,
+    };
+    ResumeDecision::Resumed { replayed }
 }
 
 /// An extra transport the server offers, such as the mosh-style UDP carrier.
@@ -3855,6 +3928,7 @@ mod tests {
                 name: Some("kore".into()),
                 version: Some("2.1.0".into()),
                 label: None,
+                instance_id: None,
             }),
             connected_at: "2026-12-19T00:00:00Z".into(),
             connection_state: Some(ConnectionState::Lost),
@@ -3992,7 +4066,13 @@ mod tests {
             api_revision: 1,
             api_min_revision: 1,
             limits: Limits::default(),
-            client: WelcomeClient { id: ClientId::from_uuid(5), reconnect_token: "new".into(), resumed: true, next_seq: Some(42) },
+            client: WelcomeClient {
+                id: ClientId::from_uuid(5),
+                reconnect_token: "new".into(),
+                resumed: true,
+                replayed: Some(true),
+                next_seq: Some(42),
+            },
             host_id: "h-1".into(),
             boot_id: "boot_0123456789ab".into(),
             carriers: vec![Carrier { carrier: "mosh-udp".into(), port: Some(60001), subprotocols: vec![SUBPROTOCOL_TERMINAL_SSP.into()] }],
@@ -4085,6 +4165,46 @@ mod tests {
         assert_eq!(t.settle(2, Some(&SnapshotScope::Session(s.clone()))), SeqVerdict::Stale);
         assert_eq!(t.settle(3, Some(&SnapshotScope::Session(s))), SeqVerdict::Apply);
         assert!(PendingSnapshot::for_request("session.new_window", &json!({})).is_none());
+    }
+
+    #[test]
+    fn resume_keeps_identity_even_without_replay() {
+        let ring = EventRing { first_seq: Some(30), next_seq: 50 };
+        assert_eq!(decide_resume(true, Some(41), Some(ring)), ResumeDecision::Resumed { replayed: true });
+        assert_eq!(decide_resume(true, Some(49), Some(ring)), ResumeDecision::Resumed { replayed: true }, "nothing missed");
+        // The ring no longer holds last_seq + 1: identity kept, bootstrap needed.
+        assert_eq!(decide_resume(true, Some(10), Some(ring)), ResumeDecision::Resumed { replayed: false });
+        // Backlog overflow discarded the ring.
+        let gone = EventRing { first_seq: None, next_seq: 50 };
+        assert_eq!(decide_resume(true, Some(41), Some(gone)), ResumeDecision::Resumed { replayed: false });
+        assert_eq!(decide_resume(true, Some(49), Some(gone)), ResumeDecision::Resumed { replayed: true });
+        // A client ahead of the server (another boot's seq) gets no replay.
+        assert_eq!(decide_resume(true, Some(60), Some(ring)), ResumeDecision::Resumed { replayed: false });
+        assert_eq!(decide_resume(true, None, Some(ring)), ResumeDecision::Resumed { replayed: false }, "a Rex client");
+        assert_eq!(decide_resume(false, Some(41), Some(ring)), ResumeDecision::NewClient);
+    }
+
+    #[test]
+    fn input_dedup_key_survives_a_new_client_id() {
+        let p = Principal { kind: "token".into(), transport: "tcp".into(), display: "token".into(), ..Default::default() };
+        let other = Principal { kind: "share".into(), ..p.clone() };
+        let (c1, c2) = (ClientId::from_uuid(1), ClientId::from_uuid(2));
+        let k1 = input_dedup_key(&p, Some("tab-7f3a"), &c1);
+        assert_eq!(k1, input_dedup_key(&p, Some("tab-7f3a"), &c2), "a failed resume mints a new client_id; the key stays");
+        assert_ne!(k1, input_dedup_key(&other, Some("tab-7f3a"), &c1), "keys are per principal");
+        assert_eq!(input_dedup_key(&p, None, &c1), c1.as_str());
+        assert_eq!(input_dedup_key(&p, Some(""), &c1), c1.as_str());
+        assert_eq!(input_dedup_key(&p, Some(&"x".repeat(65)), &c1), c1.as_str());
+        let hello: ControlHello =
+            serde_json::from_str(r#"{"t":"hello","reconnect_token":"tok","client":{"kind":"app","platform":"web","instance_id":"tab-7f3a"}}"#)
+                .map(|f: ClientFrame| match f {
+                    ClientFrame::Hello(h) => h,
+                    _ => panic!(),
+                })
+                .unwrap();
+        let info = hello.client.unwrap();
+        assert_eq!(info.instance_id.as_deref(), Some("tab-7f3a"));
+        assert_eq!(info.public().instance_id, None, "never shown to other clients");
     }
 
     #[test]
