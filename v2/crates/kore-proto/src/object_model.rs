@@ -1087,6 +1087,18 @@ impl ObjectModelStore {
                     if w.focused_block_id.as_ref() != Some(z) {
                         return Err(format!("{}: zoomed_block_id must be the focused block", w.window_id));
                     }
+                    // "If it equals tiled_zoomed_block_id, draw it as that
+                    // field says. Otherwise it is in a floating layer."
+                    if w.tiled_zoomed_block_id.as_ref() != Some(z)
+                        && !w.layer_of(z).is_some_and(|l| l.kind == LayerKind::Floating)
+                    {
+                        return Err(format!("{}: zoomed_block_id {z} is tiled but not the tiled zoom", w.window_id));
+                    }
+                }
+                if let Some(f) = &w.focused_block_id {
+                    if w.layer_of(f).is_some_and(|l| l.state == Some(LayerState::Minimized)) {
+                        return Err(format!("{}: focused_block_id {f} is in a minimized layer", w.window_id));
+                    }
                 }
                 if let Some(t) = &w.tiled_zoomed_block_id {
                     if !first.root.as_ref().is_some_and(|r| r.contains_block(t)) {
@@ -1253,7 +1265,12 @@ impl ObjectModelStore {
                 w.focused_block_id = layer.and_then(|l| {
                     l.last_focused_block_id.clone().or_else(|| l.block_ids().first().map(|b| (*b).clone()))
                 });
-                if w.zoomed_block_id.is_some() && w.zoomed_block_id != w.focused_block_id {
+                // zoomed_block_id is "the focused block, if it is zoomed":
+                // focus that returns to the tiled zoom makes it the zoom
+                // again; focus anywhere else ends a floating zoom.
+                if w.focused_block_id.is_some() && w.focused_block_id == w.tiled_zoomed_block_id {
+                    w.zoomed_block_id = w.tiled_zoomed_block_id.clone();
+                } else if w.zoomed_block_id != w.focused_block_id {
                     w.zoomed_block_id = None;
                 }
             }
@@ -5296,6 +5313,23 @@ mod tests {
         zoom.sessions[0].windows[0].zoomed_block_id = Some(b(1));
         assert!(zoom.check_invariants().is_err());
 
+        // A tiled block can be zoomed only as the tiled zoom.
+        let mut tiled = store.clone();
+        let w = &mut tiled.sessions[0].windows[0];
+        (w.focused_block_id, w.zoomed_block_id, w.tiled_zoomed_block_id) = (Some(b(1)), Some(b(1)), None);
+        assert!(tiled.check_invariants().unwrap_err().contains("not the tiled zoom"));
+
+        // Focus never rests in a minimized layer.
+        let mut minimized = store.clone();
+        let w = &mut minimized.sessions[0].windows[0];
+        (w.focused_block_id, w.zoomed_block_id) = (Some(b(4)), None);
+        assert!(minimized.check_invariants().unwrap_err().contains("minimized layer"));
+        // A floating zoom is fine once its layer is normal.
+        let w = &mut minimized.sessions[0].windows[0];
+        w.layers[1].state = None;
+        w.zoomed_block_id = Some(b(4));
+        minimized.check_invariants().unwrap();
+
         let mut hidden = store.clone();
         hidden.sessions[0].windows[0].layers[0].root = None;
         hidden.sessions[0].windows[0].focused_block_id = Some(b(4));
@@ -5375,6 +5409,39 @@ mod tests {
         assert!(store.sessions[0].windows.is_empty());
         assert_eq!(store.sessions[0].active_window_id, None);
         assert!(store.remove_block(&b(4)).is_none());
+    }
+
+    #[test]
+    fn remove_block_returns_focus_to_the_tiled_zoom_and_zooms_it() {
+        // Focus is in a normal floating layer while b(2) stays the tiled zoom.
+        let mut store = sample_store();
+        let w = &mut store.sessions[0].windows[0];
+        w.layers[1].state = None;
+        w.focused_block_id = Some(b(4));
+        w.zoomed_block_id = None;
+        w.layer_focus_order = vec![LayerId::from_uuid(400), LayerId::from_uuid(401)];
+        store.check_invariants().unwrap();
+        // The floating layer's last block exits: focus goes back to b(2).
+        store.remove_block(&b(4)).unwrap();
+        store.check_invariants().unwrap();
+        let w = &store.sessions[0].windows[0];
+        assert_eq!(w.focused_block_id, Some(b(2)));
+        assert_eq!(w.tiled_zoomed_block_id, Some(b(2)));
+        assert_eq!(w.zoomed_block_id, Some(b(2)), "focus on the tiled zoom makes it zoomed_block_id again");
+        assert_eq!(w.layers.len(), 1, "the empty floating layer is removed");
+
+        // A floating zoom ends when its block goes and focus lands elsewhere.
+        let mut store = sample_store();
+        let w = &mut store.sessions[0].windows[0];
+        w.layers[1].state = None;
+        w.tiled_zoomed_block_id = None;
+        (w.focused_block_id, w.zoomed_block_id) = (Some(b(4)), Some(b(4)));
+        w.layer_focus_order = vec![LayerId::from_uuid(400), LayerId::from_uuid(401)];
+        store.check_invariants().unwrap();
+        store.remove_block(&b(4)).unwrap();
+        store.check_invariants().unwrap();
+        let w = &store.sessions[0].windows[0];
+        assert_eq!((w.focused_block_id.clone(), w.zoomed_block_id.clone()), (Some(b(2)), None));
     }
 
     #[test]

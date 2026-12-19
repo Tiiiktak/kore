@@ -241,7 +241,7 @@ ID rules:
 
 ### Invariants
 
-`ObjectModelStore::check_invariants` checks these:
+`ObjectModelStore::check_invariants` checks invariants 1 to 7 and the uniqueness half of 8 on one snapshot of the store. The other half of 8 and invariant 9 are rules about transitions, which no single snapshot can show; the methods that change the store must keep them.
 
 1. Every block belongs to exactly one session and is either placed in exactly one layer of one window of that session, or listed in the session's detached set (rex-api/session.list_blocks.txt `placement`).
 2. A window's first layer is the tiled layer with bounds `[0,0,1,1]` and is never minimized. Every other layer is floating (rex-api/session.view.txt `layers`; rex-api/session.set_layer_state.txt).
@@ -249,7 +249,7 @@ ID rules:
 4. A window keeps at least one visible block, so minimizing the layer holding the last visible blocks fails with `bad_request` (rex-api/session.set_layer_state.txt).
 5. Floating bounds are fractions of the window, width and height greater than 0, inside the window (rex-api/session.new_layer.txt). Split ratios are strictly between 0 and 1 (rex-api/session.new_split.txt).
 6. A session with windows has an active window; a session without windows has none (rex-api/session.view.txt `active_window_id`).
-7. A window's `focused_block_id` is in the window. `zoomed_block_id`, when set, is the focused block. `tiled_zoomed_block_id`, when set, is in the tiled layer. When the focused block is the tiled zoomed block, `zoomed_block_id` equals `tiled_zoomed_block_id`, since `zoomed_block_id` is "the focused block, if it is zoomed" and a client draws it "as that field says" when the two are equal (rex-api/session.view.txt, rex-api/session.zoom_block.txt).
+7. A window's `focused_block_id` is in the window. `zoomed_block_id`, when set, is the focused block. `tiled_zoomed_block_id`, when set, is in the tiled layer. When the focused block is the tiled zoomed block, `zoomed_block_id` equals `tiled_zoomed_block_id`, since `zoomed_block_id` is "the focused block, if it is zoomed" and a client draws it "as that field says" when the two are equal. A `zoomed_block_id` that differs from `tiled_zoomed_block_id` is in a floating layer ("Otherwise it is in a floating layer"). `focused_block_id` is never in a minimized layer, since minimizing the focused layer moves focus away (rex-api/session.view.txt, rex-api/session.zoom_block.txt, rex-api/session.set_layer_state.txt).
 8. Session IDs, window IDs, layer IDs, and split IDs are unique; splits that already existed keep their IDs across `new_split` and `move_block` (rex-api/session.new_split.txt, rex-api/session.move_block.txt).
 9. Revisions only go up within a session, including across daemon restart (rex-api/session.view.txt).
 
@@ -289,6 +289,7 @@ Block
 - Create placed: inside `new_window`, `new_split`, `new_layer`, or `session.create` layouts. Create detached: `session.new_block`, which doesn't change the revision; an attached caller becomes owner (rex-api/session.new_block.txt).
 - Place or move: `session.move_block` beside an anchor in any window or layer; returns `created_split_id` and `removed_split_id` (rex-api/session.move_block.txt). `session.swap_blocks` swaps two placed blocks; splits keep their IDs (rex-api/session.swap_blocks.txt).
 - Detach: `session.detach_block`; idempotent; if it was the last block the window closes (rex-api/session.detach_block.txt).
+- Last visible block leaves (Kore choice). When a close, program exit, `session.detach_block`, or `session.move_block` takes away a window's last visible blocks while minimized floating layers still hold blocks, the frontmost minimized layer is restored to normal in the same revision, and focus moves to it. This keeps invariant 4, which Rex enforces for `set_layer_state` without saying what other methods do (`ObjectModelStore::remove_block` implements it for closes and exits). If focus then lands on the tiled zoomed block, `zoomed_block_id` is set to it again (invariant 7).
 - Close: `block.close` with exactly one of `block_id` and `window_id` (that window's focused block). `keep_last: true` fails with `bad_request` instead of closing the only block left in a window, counting floating layers. `undoable: true` holds the block for about a minute; the view changes at once and `block_closed` comes when it is freed. A block still starting closes at once all the same (rex-api/block.close.txt).
 - Rename: `session.set_block_label`. Relabeling a detached block sends no event and keeps the revision (rex-api/session.set_block_label.txt).
 - Program exit. A terminal made to run a program normally closes when the program exits; with the `exit` option set to keep it open, or after a quick failure, Rex keeps the block where it is, running nothing and accepting no input, and `process` reports `last_exit` (rex-agent-guide "Inspect a terminal"; rex-api/com.superlogical.terminal.process.txt; study for the `exit` option). Kore does the same:
@@ -729,6 +730,7 @@ Object model and events
 - The terminal block event `semantic_prompt` is Kore-only; `program_resume_changed`, `selection_copied`, and `url_clicked` are not sent ("Terminal block events"). `TERM_EVENT` also carries terminal metadata on data subscriptions.
 - Payloads marked "payload Kore" in the event catalog are Kore's proposal (open question 1). Kore never sends Rex's `tailscale_status_changed`.
 - Creation events follow one order for every creating method, an extension of Rex's documented order ("Creation events").
+- Taking away a window's last visible blocks restores the frontmost minimized layer ("Last visible block leaves").
 - A session snapshot (`session.attach`, `session.bootstrap`) suppresses only the events whose effect is in the view; `block_event`, the client session events, `creator_changed`, and `block_*` events are applied in arrival order (ordering rule 3, Kore reading).
 - Program exit options use Kore's names until Rex's are known ("Program exit").
 
