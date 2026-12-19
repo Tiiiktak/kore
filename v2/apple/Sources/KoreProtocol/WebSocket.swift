@@ -89,7 +89,6 @@ private final class URLSocketTransport: KoreSocketTransport, @unchecked Sendable
 /// Reconnection, subscription replay, heartbeat, and input retry are layered on
 /// by the client model; a successful send only means the local transport
 /// accepted the message.
-@available(macOS 12.0, iOS 15.0, tvOS 15.0, watchOS 8.0, *)
 public actor KoreWebSocket {
     private enum StartState { case idle, pending, started }
     private enum State { case idle, running, closed }
