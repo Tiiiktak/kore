@@ -42,6 +42,22 @@ pub(crate) fn format_selection(
     emit: GhosttyFormatterFormat,
     trim: bool,
 ) -> String {
+    format_selection_with_extras(
+        terminal,
+        selection,
+        emit,
+        trim,
+        GHOSTTY_FORMATTER_EXTRAS_NONE,
+    )
+}
+
+pub(crate) fn format_selection_with_extras(
+    terminal: GhosttyTerminal,
+    selection: Option<GhosttySelection>,
+    emit: GhosttyFormatterFormat,
+    trim: bool,
+    extras: GhosttyFormatterExtras,
+) -> String {
     let mut fmt: GhosttyFormatter = ptr::null_mut();
     let rc = unsafe { ghostty_formatter_terminal_new(ptr::null(), &mut fmt, terminal) };
     if rc != GHOSTTY_SUCCESS || fmt.is_null() {
@@ -56,7 +72,6 @@ pub(crate) fn format_selection(
     let _guard = Guard(fmt);
 
     let unwrap = false;
-    let extras: GhosttyFormatterExtras = GHOSTTY_FORMATTER_EXTRAS_NONE;
     unsafe {
         let _ = ghostty_formatter_set(
             fmt,
@@ -100,6 +115,96 @@ pub(crate) fn format_selection(
         ghostty_free(ptr::null(), out_ptr, out_len);
         text
     }
+}
+
+/// Extract a compact, libghostty-generated VT state-restore trailer (`restore_ansi`)
+/// to be fed *after* `viewport_ansi` on cross-engine clients (xterm.js, CLI, etc.).
+///
+/// Uses libghostty's own `TerminalFormatter` over a 1-cell probe so we never maintain
+/// a hand-written VT encoder and never duplicate screen text:
+/// - Non-default DEC/ANSI modes (stripping alt-screen enter/save-cursor switches that
+///   would clear an already-drawn viewport; `mode_bits::ALT_SCREEN` handles that first),
+/// - Scrolling region (`DECSTBM` / `DECSLRM`) and `modifyOtherKeys`,
+/// - Origin-aware cursor position + pending-wrap state, active SGR pen, OSC 8 hyperlink,
+///   DECSCA protection, exact Kitty keyboard protocol flags, and G0–G3 charsets.
+pub(crate) fn format_restore_ansi(terminal: GhosttyTerminal) -> String {
+    let mut cell = GhosttyGridRef::default();
+    let ok = unsafe {
+        ghostty_terminal_grid_ref(
+            terminal,
+            GhosttyPoint::new(GHOSTTY_POINT_TAG_ACTIVE, 0, 0),
+            &mut cell,
+        ) == GHOSTTY_SUCCESS
+    };
+    if !ok {
+        return String::new();
+    }
+    let probe = Some(GhosttySelection {
+        start: cell,
+        end: cell,
+        rectangle: false,
+    });
+    let cell_only = format_selection_with_extras(
+        terminal,
+        probe,
+        GHOSTTY_FORMATTER_FORMAT_VT,
+        true,
+        GHOSTTY_FORMATTER_EXTRAS_NONE,
+    );
+    let with_modes = format_selection_with_extras(
+        terminal,
+        probe,
+        GHOSTTY_FORMATTER_FORMAT_VT,
+        true,
+        GHOSTTY_FORMATTER_EXTRA_MODES,
+    );
+    let all_extras = GHOSTTY_FORMATTER_EXTRA_MODES
+        | GHOSTTY_FORMATTER_EXTRA_SCROLLING_REGION
+        | GHOSTTY_FORMATTER_EXTRA_KEYBOARD
+        | GHOSTTY_FORMATTER_EXTRA_CURSOR
+        | GHOSTTY_FORMATTER_EXTRA_STYLE
+        | GHOSTTY_FORMATTER_EXTRA_HYPERLINK
+        | GHOSTTY_FORMATTER_EXTRA_PROTECTION
+        | GHOSTTY_FORMATTER_EXTRA_KITTY_KEYBOARD
+        | GHOSTTY_FORMATTER_EXTRA_CHARSETS;
+    let with_all = format_selection_with_extras(
+        terminal,
+        probe,
+        GHOSTTY_FORMATTER_FORMAT_VT,
+        true,
+        all_extras,
+    );
+
+    let raw_modes = with_modes.strip_suffix(&cell_only).unwrap_or("");
+    let trailer = with_all.strip_prefix(&with_modes).unwrap_or("");
+
+    // Strip screen-switching DECSETs from `raw_modes` because `restore_snapshot`
+    // already entered the alternate screen before drawing `viewport_ansi`.
+    let mut filtered_modes = String::with_capacity(raw_modes.len());
+    let mut rest = raw_modes;
+    while !rest.is_empty() {
+        if let Some(after_csi) = rest.strip_prefix("\x1b[") {
+            if let Some(end_idx) = after_csi.find(|c: char| ('@'..='~').contains(&c)) {
+                let seq = &rest[..2 + end_idx + 1];
+                if !matches!(
+                    seq,
+                    "\x1b[?47h" | "\x1b[?1047h" | "\x1b[?1048h" | "\x1b[?1049h"
+                ) {
+                    filtered_modes.push_str(seq);
+                }
+                rest = &rest[2 + end_idx + 1..];
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        filtered_modes.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+
+    let mut out = String::with_capacity(filtered_modes.len() + trailer.len());
+    out.push_str(&filtered_modes);
+    out.push_str(trailer);
+    out
 }
 
 pub(crate) fn format_range_lines(
