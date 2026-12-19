@@ -1,9 +1,25 @@
-name: CI
+name: CI (v0.8 Python)
 
 on:
   push:
     branches: ["**"]
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "kore"
+      - "pyproject.toml"
+      - "install.sh"
+      - "scripts/**"
+      - ".github/workflows/ci.yml"
   pull_request:
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "kore"
+      - "pyproject.toml"
+      - "install.sh"
+      - "scripts/**"
+      - ".github/workflows/ci.yml"
 
 jobs:
   checks:

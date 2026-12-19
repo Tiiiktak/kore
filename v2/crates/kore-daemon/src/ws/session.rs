@@ -149,7 +149,7 @@ mod tests {
             std::process::id(),
             uuid::Uuid::new_v4().simple()
         ));
-        std::fs::create_dir_all(&rdir).unwrap();
+        kore_proto::fs_sec::ensure_private_dir(&rdir).unwrap();
         // Session hello handling does not spawn PTYs; a bogus shim path avoids
         // compiling the Linux-only shim just to exercise pure WS control state.
         let pty = std::sync::Arc::new(kore_pty::PtyManager::with_shim_binary_for_test(
@@ -199,7 +199,7 @@ mod tests {
             std::process::id(),
             uuid::Uuid::new_v4().simple()
         ));
-        std::fs::create_dir_all(&rdir).unwrap();
+        kore_proto::fs_sec::ensure_private_dir(&rdir).unwrap();
         let pty = std::sync::Arc::new(kore_pty::PtyManager::with_shim_binary_for_test(
             "host".into(),
             rdir.clone(),
@@ -242,7 +242,7 @@ mod tests {
             std::process::id(),
             uuid::Uuid::new_v4().simple()
         ));
-        std::fs::create_dir_all(&rdir).unwrap();
+        kore_proto::fs_sec::ensure_private_dir(&rdir).unwrap();
         let pty = std::sync::Arc::new(kore_pty::PtyManager::with_shim_binary_for_test(
             "host".into(),
             rdir.clone(),
@@ -301,7 +301,7 @@ mod tests {
             std::process::id(),
             uuid::Uuid::new_v4().simple()
         ));
-        std::fs::create_dir_all(&rdir).unwrap();
+        kore_proto::fs_sec::ensure_private_dir(&rdir).unwrap();
         let pty = std::sync::Arc::new(kore_pty::PtyManager::with_shim_binary_for_test(
             "host".into(),
             rdir.clone(),
@@ -355,7 +355,7 @@ mod tests {
             std::process::id(),
             uuid::Uuid::new_v4().simple()
         ));
-        std::fs::create_dir_all(&rdir).unwrap();
+        kore_proto::fs_sec::ensure_private_dir(&rdir).unwrap();
         let pty = std::sync::Arc::new(kore_pty::PtyManager::with_shim_binary_for_test(
             "host".into(),
             rdir.clone(),

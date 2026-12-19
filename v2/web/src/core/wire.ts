@@ -50,6 +50,7 @@ export interface ViewportSnapshot {
   cwd?: string
   viewport_ansi: string
   scrollback_ansi?: string
+  restore_ansi?: string
 }
 
 export interface ScrollbackChunk {
@@ -213,6 +214,7 @@ function parseViewportJson(jsonBytes: Uint8Array): ViewportSnapshot | null {
       cwd: typeof raw.cwd === 'string' ? raw.cwd : undefined,
       viewport_ansi: typeof raw.viewport_ansi === 'string' ? raw.viewport_ansi : '',
       scrollback_ansi: typeof raw.scrollback_ansi === 'string' ? raw.scrollback_ansi : undefined,
+      restore_ansi: typeof raw.restore_ansi === 'string' ? raw.restore_ansi : undefined,
     }
   } catch {
     return null
@@ -251,14 +253,16 @@ function isBlankAnsiLine(line: string): boolean {
  * Strips all trailing blank rows so fresh terminals NEVER emit spurious blank lines.
  */
 export function buildViewportRestoreAnsi(vp: {
-  cursor: { x: number; y: number; visible: boolean }
+  cursor: { x: number; y: number; visible: boolean; style?: number }
   mode_bits: number
   viewport_ansi: string
+  restore_ansi?: string
 }): string {
   const bits = vp.mode_bits >>> 0
   const alt = (bits & MODE_ALT_SCREEN) !== 0
   const cx = Math.max(0, Math.floor(vp.cursor.x || 0))
   const cy = Math.max(0, Math.floor(vp.cursor.y || 0))
+  const style = typeof vp.cursor.style === 'number' ? Math.floor(vp.cursor.style) : 0
 
   const rawLines = (vp.viewport_ansi || '').split(/\r?\n/)
   while (rawLines.length > 0 && isBlankAnsiLine(rawLines[rawLines.length - 1])) {
@@ -275,16 +279,28 @@ export function buildViewportRestoreAnsi(vp: {
     parts.push(body, '\x1b[0m')
   }
 
-  parts.push(
-    (bits & MODE_APP_CURSOR_KEYS) !== 0 ? '\x1b[?1h' : '\x1b[?1l',
-    (bits & MODE_AUTO_WRAP) !== 0 ? '\x1b[?7h' : '\x1b[?7l',
-    (bits & MODE_MOUSE_ANY) !== 0 ? '\x1b[?1003h' : '\x1b[?1003l',
-    (bits & MODE_MOUSE_SGR) !== 0 ? '\x1b[?1006h' : '\x1b[?1006l',
-    (bits & MODE_FOCUS_EVENTS) !== 0 ? '\x1b[?1004h' : '\x1b[?1004l',
-    (bits & MODE_BRACKETED_PASTE) !== 0 ? '\x1b[?2004h' : '\x1b[?2004l',
-    `\x1b[${cy + 1};${cx + 1}H`,
-    vp.cursor.visible ? '\x1b[?25h' : '\x1b[?25l',
-  )
+  if (vp.restore_ansi && vp.restore_ansi.length > 0) {
+    // Reset baseline DEC modes and scroll margins before replaying the
+    // libghostty-generated state-restore trailer.
+    parts.push(
+      '\x1b[?1l\x1b[?6l\x1b[?7h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?2004l\x1b[r',
+      vp.restore_ansi,
+    )
+  } else {
+    parts.push(
+      (bits & MODE_APP_CURSOR_KEYS) !== 0 ? '\x1b[?1h' : '\x1b[?1l',
+      (bits & MODE_AUTO_WRAP) !== 0 ? '\x1b[?7h' : '\x1b[?7l',
+      (bits & MODE_MOUSE_ANY) !== 0 ? '\x1b[?1003h' : '\x1b[?1003l',
+      (bits & MODE_MOUSE_SGR) !== 0 ? '\x1b[?1006h' : '\x1b[?1006l',
+      (bits & MODE_FOCUS_EVENTS) !== 0 ? '\x1b[?1004h' : '\x1b[?1004l',
+      (bits & MODE_BRACKETED_PASTE) !== 0 ? '\x1b[?2004h' : '\x1b[?2004l',
+      `\x1b[${cy + 1};${cx + 1}H`,
+    )
+  }
+  if (style >= 1 && style <= 6) {
+    parts.push(`\x1b[${style} q`)
+  }
+  parts.push(vp.cursor.visible ? '\x1b[?25h' : '\x1b[?25l')
   return parts.join('')
 }
 

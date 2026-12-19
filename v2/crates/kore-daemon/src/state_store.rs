@@ -321,6 +321,75 @@ impl WorkbenchStore {
             .collect()
     }
 
+    /// Upsert or clear the aggregated OSC 7501 `ActivityRecord` for a block.
+    ///
+    /// Priority follows Rex's severity order: `error (4) > blocked (3) > working (2) > done (1)`.
+    /// Returns `Some(record)` when an active record was stored, or `None` when cleared/muted.
+    pub fn upsert_program_activity(
+        &self,
+        node_ip: &str,
+        block_name: &str,
+        state: &kore_proto::terminal_event::ProgramStatusState,
+    ) -> Option<ActivityRecord> {
+        let session_key = format!("{node_ip}/{block_name}");
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let priority = match state.activity.as_str() {
+            "error" => 4,
+            "blocked" => 3,
+            "working" => 2,
+            "done" => 1,
+            _ => {
+                g.activities.remove(&session_key);
+                return None;
+            }
+        };
+        if g.muted_sessions.contains(&session_key) {
+            return None;
+        }
+        if g.activities.len() >= 256 && !g.activities.contains_key(&session_key) {
+            return None;
+        }
+        let chosen = state
+            .records
+            .iter()
+            .find(|r| !state.focused_record_id.is_empty() && r.id == state.focused_record_id)
+            .or_else(|| state.records.iter().rev().find(|r| r.state == state.activity))
+            .or_else(|| state.records.last());
+        let now = unix_now();
+        let rec = ActivityRecord {
+            session_key: session_key.clone(),
+            node_ip: node_ip.to_string(),
+            name: block_name.to_string(),
+            id: chosen
+                .map(|r| r.id.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("act_{now}")),
+            state: state.activity.clone(),
+            kind: chosen.map(|r| r.kind.clone()).unwrap_or_default(),
+            progress: chosen.and_then(|r| (r.progress >= 0).then_some(r.progress as f64)),
+            app: chosen.map(|r| r.app.clone()).unwrap_or_default(),
+            title: chosen.map(|r| r.title.clone()).unwrap_or_default(),
+            msg: chosen.map(|r| r.message.clone()).unwrap_or_default(),
+            priority,
+            updated_at: chosen
+                .map(|r| r.updated_at)
+                .filter(|&ts| ts > 0)
+                .unwrap_or(now),
+        };
+        g.activities.insert(session_key, rec.clone());
+        Some(rec)
+    }
+
+    pub fn remove_activity_for_block(&self, node_ip: &str, block_name: &str) -> bool {
+        let session_key = format!("{node_ip}/{block_name}");
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .activities
+            .remove(&session_key)
+            .is_some()
+    }
+
     pub fn mutate_activity(&self, action: &str, session_key: &str, unread: Option<bool>) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match action {

@@ -6,10 +6,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use kore_proto::model::{mode_bits, BlockInfo, PaneSize};
 use kore_proto::snapshot::ViewportSnapshot;
-use kore_proto::terminal_event::TerminalMetadataEvent;
+use kore_proto::terminal_event::{
+    ProgramStatusState, RexProgramStatusRecord, TerminalMetadataEvent,
+};
 use kore_vt::VtEngine;
 use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, mpsc};
+
+use crate::osc7577::{Osc7577Scanner, ProgramResumeSummary};
 
 pub(crate) const DEFAULT_RING_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const DEFAULT_SCROLLBACK_LINES: usize = 10_000;
@@ -36,6 +40,39 @@ pub enum BlockEvent {
     },
     Woken {
         block: Box<BlockInfo>,
+    },
+}
+
+/// Server-wide block status / notification event broadcast regardless of whether
+/// any client is currently attached to that specific pane.
+#[derive(Debug, Clone)]
+pub enum GlobalBlockEvent {
+    ProgramStatusChanged {
+        block_id: String,
+        block_name: String,
+        id: String,
+        record: RexProgramStatusRecord,
+        reason: &'static str,
+        state: ProgramStatusState,
+    },
+    ProgramStatusRemoved {
+        block_id: String,
+        block_name: String,
+        ids: Vec<String>,
+        reason: &'static str,
+        state: ProgramStatusState,
+    },
+    Notification {
+        block_id: String,
+        block_name: String,
+        source: String,
+        title: String,
+        body: String,
+    },
+    ProgramResumeChanged {
+        block_id: String,
+        block_name: String,
+        records: Vec<ProgramResumeSummary>,
     },
 }
 
@@ -96,6 +133,9 @@ pub(crate) struct ManagedBlock {
     pub(crate) shim_mode_bits: u8,
     pub(crate) waking: bool,
     pub(crate) last_output_at: Option<Instant>,
+    pub(crate) resume_token: String,
+    pub(crate) program_status: ProgramStatusState,
+    pub(crate) osc7577: Osc7577Scanner,
 }
 
 pub(crate) fn unix_now() -> u64 {
